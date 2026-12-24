@@ -2,6 +2,8 @@
 //! prompt validation, read-only target protection, and explicit overwrite
 //! confirmation.
 
+mod workspace_bin;
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1441,12 +1443,7 @@ fn game_packages_fill_a_chosen_folder() {
     let tmp = TempTestDir::new("game");
     let mut app = DesktopStudioApp::new_cpu_preview();
     let kind = AuthoringPathKind::ExportGamePackage;
-    if desktop_studio::resolve_broadsword_game_exe(None).is_err() {
-        let error = request(&mut app, kind, &tmp.path().join("game")).unwrap_err();
-        assert!(error.contains("broadsword-game"), "{error}");
-        assert!(names(tmp.path()).is_empty(), "no partial package is left");
-        return;
-    }
+    workspace_bin::build("game-runtime", "broadsword-game");
     export_to_folders(&mut app, kind, tmp.path());
     desktop_studio::verify_portable_game_package(&tmp.path().join("new v1.2")).unwrap();
     desktop_studio::verify_portable_game_package(&tmp.path().join("empty")).unwrap();

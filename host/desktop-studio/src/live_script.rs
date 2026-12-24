@@ -447,7 +447,7 @@ impl Destination {
     fn check_dirs(
         &self,
         folder: &Path,
-        mut created: Option<&mut BTreeMap<PathBuf, fs::Metadata>>,
+        mut created: Option<&mut BTreeMap<PathBuf, foundation::file_id::FileId>>,
     ) -> Result<(), String> {
         let relative = folder
             .strip_prefix(&self.root)
@@ -465,7 +465,9 @@ impl Destination {
                     if !metadata.is_dir() || is_link(&metadata) {
                         return Err(format!("{} is not a real folder", dir.display()));
                     }
-                    created.insert(dir.clone(), metadata);
+                    let id =
+                        foundation::file_id::FileId::from_path(&dir).map_err(|e| io_error(&dir, &e))?;
+                    created.insert(dir.clone(), id);
                 }
                 Err(e) => return Err(io_error(&dir, &e)),
             }
@@ -479,8 +481,9 @@ impl Destination {
 ///
 /// Held while a run changes folders under a project, because workers clean up
 /// on their own threads while other runs start and publish.
-fn lock_created_dirs() -> MutexGuard<'static, BTreeMap<PathBuf, fs::Metadata>> {
-    static CREATED: Mutex<BTreeMap<PathBuf, fs::Metadata>> = Mutex::new(BTreeMap::new());
+fn lock_created_dirs() -> MutexGuard<'static, BTreeMap<PathBuf, foundation::file_id::FileId>> {
+    static CREATED: Mutex<BTreeMap<PathBuf, foundation::file_id::FileId>> =
+        Mutex::new(BTreeMap::new());
     CREATED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -496,11 +499,30 @@ fn is_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+#[derive(Clone)]
+struct Entry {
+    id: foundation::file_id::FileId,
+    metadata: fs::Metadata,
+}
+
+impl Entry {
+    fn from_path(path: &Path, metadata: fs::Metadata) -> Result<Self, String> {
+        let id = foundation::file_id::FileId::from_path(path).map_err(|e| io_error(path, &e))?;
+        Ok(Self { id, metadata })
+    }
+
+    fn from_file(path: &Path, file: &fs::File) -> Result<Self, String> {
+        let metadata = file.metadata().map_err(|e| io_error(path, &e))?;
+        let id = foundation::file_id::FileId::from_file(file).map_err(|e| io_error(path, &e))?;
+        Ok(Self { id, metadata })
+    }
+}
+
 /// Never follow links or replace a directory, device or other special file
 /// with an artifact. Only an absent file is eligible for new publication.
-fn regular_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+fn regular_metadata(path: &Path) -> Result<Option<Entry>, String> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(Some(meta)),
+        Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(Some(Entry::from_path(path, meta)?)),
         Ok(_) => Err(format!("{} is not a regular file", path.display())),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_error(path, &e)),
@@ -511,33 +533,23 @@ fn regular_file(path: &Path) -> Result<bool, String> {
     regular_metadata(path).map(|meta| meta.is_some())
 }
 
-fn same_object(old: &fs::Metadata, now: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        old.dev() == now.dev() && old.ino() == now.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        // Stable std does not expose Windows file indexes. Never accept two
-        // unsupported creation times as evidence of ownership.
-        matches!((old.created(), now.created()), (Ok(a), Ok(b)) if a == b)
-    }
-}
-
 /// Before a move, reject even an in-place Unix edit with a restored mtime.
 /// A rename itself can update ctime, so journal the post-move metadata.
-fn same_revision(old: &fs::Metadata, now: &fs::Metadata) -> bool {
+fn same_revision(old: &Entry, now: &Entry) -> bool {
+    if old.id != now.id {
+        return false;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if (old.ctime(), old.ctime_nsec()) != (now.ctime(), now.ctime_nsec()) {
+        if (old.metadata.ctime(), old.metadata.ctime_nsec())
+            != (now.metadata.ctime(), now.metadata.ctime_nsec())
+        {
             return false;
         }
     }
-    old.len() == now.len()
-        && matches!((old.modified(), now.modified()), (Ok(a), Ok(b)) if a == b)
-        && same_object(old, now)
+    old.metadata.len() == now.metadata.len()
+        && matches!((old.metadata.modified(), now.metadata.modified()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// The shared SHA-256 reader pulls bounded chunks. Check cancellation on
@@ -565,14 +577,14 @@ fn file_digest(path: &Path, job: Option<&BridgeJobContext<'_>>) -> Result<(u64, 
 /// The identity and indexed contents at one end of a journalled move.
 #[derive(Clone)]
 struct Revision {
-    metadata: fs::Metadata,
+    metadata: Entry,
     record: ArtifactRecord,
 }
 
 impl Revision {
     fn move_to(mut self, source: &Path, target: &Path) -> Result<Self, String> {
         let file = fs::File::open(source).map_err(|e| io_error(target, &e))?;
-        let current = file.metadata().map_err(|e| io_error(source, &e))?;
+        let current = Entry::from_file(source, &file)?;
         if !same_revision(&self.metadata, &current) {
             return Err(format!(
                 "file changed before publication: {}",
@@ -583,7 +595,7 @@ impl Revision {
         // A rename may change Unix ctime or the Windows creation time. Read
         // from the open object, never a possible replacement at either path.
         // A failed refresh must not leave a completed move unjournalled.
-        if let Ok(after) = file.metadata() {
+        if let Ok(after) = Entry::from_file(target, &file) {
             self.metadata = after;
         }
         Ok(self)
@@ -689,7 +701,7 @@ struct StagedFile {
     record: ArtifactRecord,
     path: PathBuf,
     /// Identity captured by the worker at hashing time.
-    staged: fs::Metadata,
+    staged: Entry,
     /// Populated only after the incumbent's URI, path, size and digest match.
     previous: Option<Revision>,
 }
@@ -1058,7 +1070,8 @@ impl Drop for StagedOutput {
             };
             if self.kept
                 || self.destination.check_dirs(&dir, None).is_err()
-                || !fs::symlink_metadata(&dir).is_ok_and(|meta| same_object(identity, &meta))
+                || !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+                || !foundation::file_id::FileId::from_path(&dir).is_ok_and(|id| id == *identity)
             {
                 created.remove(&dir);
             } else {

@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use asset_db::{AssetKind, sha256_hex};
@@ -18,6 +17,10 @@ use live_link::{PlayableLevel, export_glb_bytes, import_glb_mesh_bytes};
 use timeline::time::Time;
 
 mod scratch;
+mod workspace_bin;
+
+/// Payload files in a package. Linux adds SDL3 and its licence.
+const FILES: usize = if cfg!(target_os = "linux") { 9 } else { 7 };
 
 struct Folder(PathBuf);
 
@@ -38,32 +41,7 @@ impl Drop for Folder {
 
 // Like the cross-studio suite, use the real workspace player even on a fresh target.
 fn player() -> &'static Path {
-    static GAME: OnceLock<PathBuf> = OnceLock::new();
-    GAME.get_or_init(|| {
-        let path = Path::new(env!("CARGO_BIN_EXE_broadsword-studio"))
-            .with_file_name(GAME_EXE_PACKAGE_NAME);
-        if !path.is_file() {
-            let profile = path.parent().unwrap();
-            let mut build = Command::new(env!("CARGO"));
-            build
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .args([
-                    "build",
-                    "--locked",
-                    "--offline",
-                    "-p",
-                    "game-runtime",
-                    "--bin",
-                    "broadsword-game",
-                ])
-                .env("CARGO_TARGET_DIR", profile.parent().unwrap());
-            if profile.ends_with("release") {
-                build.arg("--release");
-            }
-            assert!(build.status().unwrap().success() && path.is_file());
-        }
-        path
-    })
+    workspace_bin::build("game-runtime", "broadsword-game")
 }
 
 // A real glTF extras object is part of the selected GLB, including its padding.
@@ -307,7 +285,7 @@ fn saved_private_documents_stay_in_the_project_and_the_selected_glb_survives() {
     let summary = app
         .export_portable_game_package(&out, Some(player()))
         .unwrap();
-    assert_eq!(verify_portable_game_package(&out).unwrap(), 7);
+    assert_eq!(verify_portable_game_package(&out).unwrap(), FILES);
     assert_settings_only(&out.join("assets/session.bssession"));
     assert!(
         app.workspace
@@ -473,7 +451,7 @@ fn background_package_omits_a_hidden_glb_but_keeps_it_in_the_project() {
         std::thread::sleep(Duration::from_millis(5));
     }
     app.step_and_render().unwrap();
-    assert_eq!(verify_portable_game_package(&out).unwrap(), 7);
+    assert_eq!(verify_portable_game_package(&out).unwrap(), FILES);
     let manifest = fs::read_to_string(out.join("export_manifest.json")).unwrap();
     assert!(!manifest.contains("private_model"));
     assert!(!manifest.contains(&sha256_hex(&source)));

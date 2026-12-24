@@ -7,10 +7,12 @@
 //! read.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::Metadata;
+use std::fs::File;
 use std::io::{self, BufRead, Read};
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
+use foundation::file_id::FileId;
 use foundation::sha256::sha256_reader;
 use gis_core::gdal_native::{GdalOpenFlags, GdalRuntime};
 
@@ -27,7 +29,6 @@ use crate::project_docs::{
 };
 use crate::session::StudioSessionData;
 use crate::session::members::Folder;
-use crate::session::storage::same_object;
 
 const FOLDER: &str = "sources";
 const URI_PREFIX: &str = "source://";
@@ -170,7 +171,9 @@ fn linked_groups(data: &StudioSessionData, folder: &Path) -> Result<BTreeSet<Str
 fn stage_sidecars(subject: Subject, path: &Path) -> Result<Vec<String>, String> {
     let (folder, name) = open_parent(path).map_err(|e| describe(&e))?;
     open_regular(&folder, &name).map_err(|e| describe(&e))?;
-    let base = path.parent().ok_or("missing folder")?;
+    let base = folder.path();
+    let resolved = base.join(&name);
+    let path = resolved.as_path();
     let mut sidecars = Vec::new();
     for other in subject.files(path).map_err(|e| e.to_string())? {
         if other == path {
@@ -236,6 +239,8 @@ fn single_layer_usda(path: &Path) -> Result<(), String> {
 fn raster_sidecars(path: &Path) -> Result<Vec<String>, String> {
     let (folder, name) = open_parent(path).map_err(|e| describe(&e))?;
     let (file, _) = open_regular(&folder, &name).map_err(|e| describe(&e))?;
+    let resolved = folder.path().join(&name);
+    let path = resolved.as_path();
     let mut head = Vec::new();
     file.take(512)
         .read_to_end(&mut head)
@@ -440,18 +445,37 @@ fn split_extension(name: &str) -> (&str, &str) {
     }
 }
 
-fn unchanged(before: &Metadata, now: &Metadata) -> bool {
+/// Which file a source was and how it stood, to notice one that changes
+/// during the export.
+#[derive(PartialEq)]
+struct Revision {
+    id: FileId,
+    bytes: u64,
+    modified: SystemTime,
     #[cfg(unix)]
-    let status = {
-        use std::os::unix::fs::MetadataExt;
-        (before.ctime(), before.ctime_nsec()) == (now.ctime(), now.ctime_nsec())
-    };
-    #[cfg(not(unix))]
-    let status = true;
-    status
-        && same_object(before, now)
-        && before.len() == now.len()
-        && before.modified().ok() == now.modified().ok()
+    changed: (i64, i64),
+}
+
+impl Revision {
+    fn of(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            id: FileId::from_file(file)?,
+            bytes: meta.len(),
+            modified: meta.modified()?,
+            #[cfg(unix)]
+            changed: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.ctime(), meta.ctime_nsec())
+            },
+        })
+    }
+
+    /// The file `path` leads to now, which must not be a link itself.
+    fn now(path: &Path) -> io::Result<Self> {
+        let (folder, name) = open_parent(path)?;
+        Self::of(&open_regular(&folder, &name)?.0)
+    }
 }
 
 /// Size, SHA-256 and extension. Readers choose a format by the extension.
@@ -467,7 +491,7 @@ struct Source {
     name: String,
     bytes: u64,
     sha256: String,
-    seen: Metadata,
+    seen: Revision,
 }
 
 /// Holds the folder of a linked file and returns its name there.
@@ -485,9 +509,10 @@ fn open_parent(path: &Path) -> io::Result<(Folder, String)> {
 /// Hashes a linked file, streaming it.
 fn fingerprint(path: &Path) -> io::Result<Source> {
     let (folder, name) = open_parent(path)?;
-    let (mut file, seen) = open_regular(&folder, &name)?;
+    let (mut file, _) = open_regular(&folder, &name)?;
+    let seen = Revision::of(&file)?;
     let (bytes, sha256) = sha256_reader(&mut file)?;
-    if bytes != seen.len() || !unchanged(&seen, &file.metadata()?) {
+    if bytes != seen.bytes || Revision::of(&file)? != seen {
         return Err(io::Error::other("changed while it was being read"));
     }
     Ok(Source {
@@ -513,7 +538,7 @@ struct Carried<'a> {
     placed: BTreeMap<PathBuf, String>,
     /// Content to copy, so equal content is stored once.
     content: BTreeMap<ContentKey, String>,
-    seen: Vec<(PathBuf, Metadata)>,
+    seen: Vec<(PathBuf, Revision)>,
 }
 
 impl<'a> Carried<'a> {
@@ -587,7 +612,7 @@ impl<'a> Carried<'a> {
         {
             return Err("it changed since it was imported. Import it again".into());
         }
-        (file.check)(&file.path)?;
+        (file.check)(&source.folder.path().join(&source.name))?;
         let copy = match self.recorded(&file.path) {
             Some(copy) => copy,
             None => self.carry(file, &source)?,
@@ -684,10 +709,8 @@ impl<'a> Carried<'a> {
     /// was copied.
     fn finish(&self) -> Result<(), String> {
         for (path, before) in &self.seen {
-            if !path
-                .symlink_metadata()
-                .is_ok_and(|now| unchanged(before, &now))
-            {
+            // Through the linked path again, so a retargeted folder link shows.
+            if !Revision::now(path).is_ok_and(|now| now == *before) {
                 return Err(format!(
                     "portable export: '{}' changed while it was being exported",
                     path.display()

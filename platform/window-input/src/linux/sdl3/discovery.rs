@@ -11,15 +11,23 @@ pub const SDL3_SONAME: &str = "libSDL3.so.0";
 /// Pinned source-built SDL3 SDK package directory names searched under configured SDK roots.
 const SDL3_SDK_SUBDIRS: &[&str] = &["sdl3-3.4.22-linux-x86_64", "sdl3-3.4.22"];
 
+/// A library file that passed the confinement checks.
+struct Found {
+    file: PathBuf,
+    /// The name it was found under, before following the SONAME symlink.
+    named: PathBuf,
+    label: &'static str,
+}
+
 /// Resolve only inside the configured SDK root and library directory.
 /// Allow the usual in-directory SONAME symlink, but reject links escaping
 /// either the library directory or the SDK root before executing any library code.
-fn open_sdl3_library_confined(
+fn find_sdl3_library_confined(
     root: &Path,
     lib_dir: &Path,
     soname: &str,
-    label: &str,
-) -> Result<DynLib, String> {
+    label: &'static str,
+) -> Result<Found, String> {
     if !root.is_absolute() || !lib_dir.is_absolute() {
         return Err(format!("{label} must be an absolute SDK library directory"));
     }
@@ -31,8 +39,11 @@ fn open_sdl3_library_confined(
     if !canon_dir.starts_with(&canon_root) || canon_file.parent() != Some(canon_dir.as_path()) {
         return Err(format!("{} resolves outside {label}", path.display()));
     }
-    DynLib::open_path(&canon_file)
-        .map_err(|e| format!("failed to load {} from {label}: {e}", path.display()))
+    Ok(Found {
+        file: canon_file,
+        named: path,
+        label,
+    })
 }
 
 pub(super) fn resolve_sdl3_library(soname: &str) -> Result<DynLib, String> {
@@ -41,11 +52,37 @@ pub(super) fn resolve_sdl3_library(soname: &str) -> Result<DynLib, String> {
     resolve_sdl3_library_with(soname, |k| std::env::var_os(k), native_base)
 }
 
+/// The SDL3 library this process would load, without loading it. A game
+/// package copies this file so the game runs where no SDK is installed.
+pub fn sdl3_library_file() -> Result<PathBuf, String> {
+    let native_base =
+        resolve_from_manifest_or_cwd(NativeLib::Base, option_env!("CARGO_MANIFEST_DIR")).ok();
+    Ok(find_sdl3_library_with(SDL3_SONAME, |k| std::env::var_os(k), native_base)?.file)
+}
+
 pub(super) fn resolve_sdl3_library_with<F>(
+    soname: &str,
+    env_fn: F,
+    native_base: Option<PathBuf>,
+) -> Result<DynLib, String>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    let found = find_sdl3_library_with(soname, env_fn, native_base)?;
+    DynLib::open_path(&found.file).map_err(|e| {
+        format!(
+            "failed to load {} from {}: {e}",
+            found.named.display(),
+            found.label
+        )
+    })
+}
+
+fn find_sdl3_library_with<F>(
     soname: &str,
     mut env_fn: F,
     native_base: Option<PathBuf>,
-) -> Result<DynLib, String>
+) -> Result<Found, String>
 where
     F: FnMut(&str) -> Option<OsString>,
 {
@@ -59,7 +96,7 @@ where
     // Explicit FORGE_SDL3_DIR takes precedence and always fails closed (never falls back).
     if let Some(dir) = env_fn("FORGE_SDL3_DIR") {
         let dir = PathBuf::from(dir);
-        return open_sdl3_library_confined(&dir, &dir, soname, "FORGE_SDL3_DIR");
+        return find_sdl3_library_confined(&dir, &dir, soname, "FORGE_SDL3_DIR");
     }
 
     // Otherwise discover the source-built SDL3 SDK strictly from configured SDK roots:
@@ -101,7 +138,7 @@ where
         match path.symlink_metadata() {
             Ok(_) => {
                 // Present (file or symlink): enforce confinement and fail closed.
-                return open_sdl3_library_confined(&root, &lib_dir, soname, label);
+                return find_sdl3_library_confined(&root, &lib_dir, soname, label);
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 searched.push(lib_dir.display().to_string());

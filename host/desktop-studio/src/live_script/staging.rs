@@ -2,7 +2,7 @@
 //! queueing, worker completion, publication and rollback.
 
 use super::{
-    Destination, LiveOutput, io_error, is_link, regular_metadata, same_object, same_revision,
+    Destination, Entry, LiveOutput, io_error, is_link, regular_metadata, same_revision,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone)]
 struct Directory {
-    metadata: fs::Metadata,
+    id: foundation::file_id::FileId,
     // Keep the inode allocated even if the directory is unlinked and another
     // directory immediately created at the same path.
     #[cfg(unix)]
@@ -21,7 +21,7 @@ struct Directory {
 pub(super) struct Staging {
     pub(super) root: PathBuf,
     dirs: BTreeMap<PathBuf, Directory>,
-    files: BTreeMap<PathBuf, fs::Metadata>,
+    files: BTreeMap<PathBuf, Entry>,
     writing: bool,
 }
 
@@ -56,13 +56,14 @@ impl Staging {
         if !metadata.is_dir() || is_link(&metadata) {
             return Err(format!("{} is not a real folder", dir.display()));
         }
+        let id = foundation::file_id::FileId::from_path(dir).map_err(|e| io_error(dir, &e))?;
         #[cfg(unix)]
         let pin = {
             let handle = fs::File::open(dir).map_err(|e| io_error(dir, &e))?;
-            if !same_object(
-                &metadata,
-                &handle.metadata().map_err(|e| io_error(dir, &e))?,
-            ) {
+            if id
+                != foundation::file_id::FileId::from_file(&handle)
+                    .map_err(|e| io_error(dir, &e))?
+            {
                 return Err(format!("folder changed: {}", dir.display()));
             }
             std::sync::Arc::new(handle)
@@ -70,7 +71,7 @@ impl Staging {
         self.dirs.insert(
             dir.to_owned(),
             Directory {
-                metadata,
+                id,
                 #[cfg(unix)]
                 _pin: pin,
             },
@@ -86,10 +87,9 @@ impl Staging {
             let current = fs::symlink_metadata(path).map_err(|e| io_error(path, &e))?;
             if !current.is_dir()
                 || is_link(&current)
-                || !self
-                    .dirs
-                    .get(path)
-                    .is_some_and(|original| same_object(&original.metadata, &current))
+                || !self.dirs.get(path).is_some_and(|original| {
+                    foundation::file_id::FileId::from_path(path).is_ok_and(|id| id == original.id)
+                })
             {
                 return Err(format!("folder changed: {}", path.display()));
             }
@@ -138,7 +138,7 @@ impl Staging {
         &mut self,
         dest: &Destination,
         path: &Path,
-    ) -> Result<fs::Metadata, String> {
+    ) -> Result<Entry, String> {
         let mut folder = self.root.join("bridge");
         self.check_dir(dest, &folder)?;
         let parent = path

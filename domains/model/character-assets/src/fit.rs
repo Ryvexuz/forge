@@ -364,20 +364,18 @@ pub fn fit_bundle_to_reference(
                 }
                 recompute_submesh_tangents_and_normals(sub);
             }
-            "head_face_neck" | "lips" => {
-                if (r_head_x - 1.0).abs() > 1e-5 {
-                    for p in &mut sub.positions {
-                        let y = f64::from(p[1]);
-                        let neck_blend = ((y - 1.495) / 0.055).clamp(0.0, 1.0);
-                        let sx = 1.0 + (r_head_x - 1.0) * neck_blend;
-                        let new_x = (f64::from(p[0]) * sx) as f32;
-                        if (new_x - p[0]).abs() > 1e-6 {
-                            p[0] = new_x;
-                            displaced_vertices += 1;
-                        }
+            "head_face_neck" | "lips" if (r_head_x - 1.0).abs() > 1e-5 => {
+                for p in &mut sub.positions {
+                    let y = f64::from(p[1]);
+                    let neck_blend = ((y - 1.495) / 0.055).clamp(0.0, 1.0);
+                    let sx = 1.0 + (r_head_x - 1.0) * neck_blend;
+                    let new_x = (f64::from(p[0]) * sx) as f32;
+                    if (new_x - p[0]).abs() > 1e-6 {
+                        p[0] = new_x;
+                        displaced_vertices += 1;
                     }
-                    recompute_submesh_tangents_and_normals(sub);
                 }
+                recompute_submesh_tangents_and_normals(sub);
             }
             _ => {}
         }

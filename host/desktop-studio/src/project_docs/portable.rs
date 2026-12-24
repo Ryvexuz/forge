@@ -89,8 +89,7 @@ mod tests {
 
     fn media_payload() -> String {
         let mut app = DesktopStudioApp::new_cpu_preview();
-        // The playhead alone is not an edit.
-        app.workspace.interactive.media.clips[0].gain_db = 1.0;
+        app.workspace.interactive.media.clips[0].name = "Opening".into();
         media_ws::capture(&app)
             .expect("capture media")
             .expect("edited media")

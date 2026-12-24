@@ -1,0 +1,861 @@
+//! The functions and types scripts see. `types/forge.d.luau` describes them for editors, and a test
+//! keeps the two in step.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use foundation::quat::Quat;
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+use mlua::{
+    AnyUserData, Error, Function, Lua, MetaMethod, MultiValue, Table, UserDataFields,
+    UserDataMethods, Value, Variadic, Vector,
+};
+
+use crate::host::{
+    AnimationRequest, EntityId, LevelRequest, LogLevel, Menu, ScreenText, SoundRequest,
+};
+use crate::runtime::Event;
+use crate::shared::{Action, Phase, Shared, Timer};
+use crate::value::{MAX_DEPTH, MAX_ITEMS, ScriptValue};
+
+type Result<T> = mlua::Result<T>;
+
+/// Shortest pause between two runs of `task.every`, so that it cannot fall behind forever.
+const MIN_INTERVAL: f64 = 0.001;
+
+/// What a script holds when it holds an entity. The entity itself may be gone.
+struct EntityRef(EntityId);
+
+pub(crate) fn entity(lua: &Lua, id: EntityId) -> Result<AnyUserData> {
+    lua.create_any_userdata(EntityRef(id))
+}
+
+pub(crate) fn entity_or_nil(lua: &Lua, id: Option<EntityId>) -> Result<Value> {
+    id.map_or(Ok(Value::Nil), |id| entity(lua, id).map(Value::UserData))
+}
+
+fn fail<T>(message: impl std::fmt::Display) -> Result<T> {
+    Err(Error::runtime(message))
+}
+
+pub(crate) fn vector(v: Vec3) -> Vector {
+    Vector::new(v.x, v.y, v.z)
+}
+
+fn vec3(what: &str, v: Vector) -> Result<Vec3> {
+    let v = Vec3::new(v.x(), v.y(), v.z());
+    if v.is_finite() {
+        return Ok(v);
+    }
+    fail(format_args!("{what} must be made of finite numbers"))
+}
+
+fn finite(what: &str, value: f64) -> Result<f32> {
+    if (value as f32).is_finite() {
+        return Ok(value as f32);
+    }
+    fail(format_args!("{what} must be a finite number"))
+}
+
+// ---------------------------------------------------------------- plain data
+
+pub(crate) fn to_lua(lua: &Lua, value: &ScriptValue) -> Result<Value> {
+    Ok(match value {
+        ScriptValue::Bool(v) => Value::Boolean(*v),
+        ScriptValue::Number(v) => Value::Number(*v),
+        ScriptValue::Text(v) => Value::String(lua.create_string(v)?),
+        ScriptValue::Vec3([x, y, z]) => Value::Vector(Vector::new(*x, *y, *z)),
+        ScriptValue::Entity(id) => Value::UserData(entity(lua, *id)?),
+        ScriptValue::List(items) => {
+            let table = lua.create_table_with_capacity(items.len(), 0)?;
+            for item in items {
+                table.raw_push(to_lua(lua, item)?)?;
+            }
+            Value::Table(table)
+        }
+        ScriptValue::Map(map) => Value::Table(map_to_lua(lua, map)?),
+    })
+}
+
+pub(crate) fn map_to_lua(lua: &Lua, map: &BTreeMap<String, ScriptValue>) -> Result<Table> {
+    let table = lua.create_table_with_capacity(0, map.len())?;
+    for (key, value) in map {
+        table.raw_set(key.as_str(), to_lua(lua, value)?)?;
+    }
+    Ok(table)
+}
+
+/// Copies a value out of the interpreter. Functions, coroutines and tables that mix list items with
+/// named entries have no plain form.
+pub(crate) fn from_lua(lua: &Lua, shared: &Shared, value: &Value) -> Result<ScriptValue> {
+    copy(lua, shared, value, 0, &mut 0)
+}
+
+/// Like [`from_lua`], with `nil` as `None`.
+fn from_lua_or_nil(lua: &Lua, shared: &Shared, value: &Value) -> Result<Option<ScriptValue>> {
+    match value {
+        Value::Nil => Ok(None),
+        value => from_lua(lua, shared, value).map(Some),
+    }
+}
+
+fn copy(
+    lua: &Lua,
+    shared: &Shared,
+    value: &Value,
+    depth: usize,
+    items: &mut usize,
+) -> Result<ScriptValue> {
+    *items += 1;
+    if depth > MAX_DEPTH || *items > MAX_ITEMS {
+        return fail(format_args!(
+            "the table is too large to copy: at most {MAX_ITEMS} values and {MAX_DEPTH} levels, and it must not contain itself"
+        ));
+    }
+    shared.charge(lua, 1)?;
+    Ok(match value {
+        Value::Boolean(v) => ScriptValue::Bool(*v),
+        Value::Integer(v) => ScriptValue::Number(*v as f64),
+        Value::Number(v) => ScriptValue::Number(*v),
+        Value::String(v) => {
+            let text = v
+                .to_str()
+                .map_err(|_| Error::runtime("the text is not valid UTF-8"))?;
+            // Copies live outside the interpreter's memory limit, so long ones cost work.
+            shared.charge(lua, u32::try_from(text.len() / 64).unwrap_or(u32::MAX))?;
+            ScriptValue::Text(text.to_owned())
+        }
+        Value::Vector(v) => ScriptValue::Vec3([v.x(), v.y(), v.z()]),
+        Value::UserData(v) => ScriptValue::Entity(v.borrow::<EntityRef>()?.0),
+        Value::Table(table) => {
+            let length = table.raw_len();
+            let mut list = Vec::new();
+            let mut map = BTreeMap::new();
+            for pair in table.pairs::<Value, Value>() {
+                let (key, item) = pair?;
+                match key {
+                    Value::String(key) if length == 0 => {
+                        let key = key
+                            .to_str()
+                            .map_err(|_| Error::runtime("a table key is not valid UTF-8"))?
+                            .to_owned();
+                        let item = copy(lua, shared, &item, depth + 1, items)
+                            .map_err(|e| Error::runtime(format!("in `{key}`: {}", plain(&e))))?;
+                        map.insert(key, item);
+                    }
+                    Value::Integer(_) | Value::Number(_) if length > 0 && list.len() < length => {
+                        // List items come in order. The reads below would find a gap.
+                        list.push(copy(lua, shared, &item, depth + 1, items)?);
+                    }
+                    _ => return fail("a table must be either a list or have only text keys"),
+                }
+            }
+            if length > 0 {
+                if list.len() != length {
+                    return fail("a list must not have gaps");
+                }
+                ScriptValue::List(list)
+            } else {
+                ScriptValue::Map(map)
+            }
+        }
+        Value::Nil => return fail("nil has no plain form"),
+        other => return fail(format_args!("a {} cannot be copied", kind(other))),
+    })
+}
+
+/// The type of a value as scripts know it. The binding tells whole numbers apart, Luau does not.
+pub(crate) fn kind(value: &Value) -> &'static str {
+    match value {
+        Value::Integer(_) => "number",
+        other => other.type_name(),
+    }
+}
+
+/// The message of an error without the traceback.
+fn plain(error: &Error) -> String {
+    match error {
+        Error::RuntimeError(text) => text.lines().next().unwrap_or("").to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// Text for `print`. Tables and functions show no address, because that differs from run to run.
+fn show(value: &Value) -> Result<String> {
+    Ok(match value {
+        Value::Table(table) => {
+            let custom = table
+                .metatable()
+                .is_some_and(|meta| meta.contains_key("__tostring").unwrap_or(false));
+            if custom {
+                value.to_string()?
+            } else {
+                "table".to_owned()
+            }
+        }
+        Value::Vector(v) => format!("{}, {}, {}", v.x(), v.y(), v.z()),
+        Value::Function(_) | Value::Thread(_) | Value::Buffer(_) => value.type_name().to_owned(),
+        other => other.to_string()?,
+    })
+}
+
+/// A table of named options, checked for typing mistakes.
+struct Options(Option<Table>);
+
+impl Options {
+    fn new(table: Option<Table>, known: &[&str]) -> Result<Self> {
+        if let Some(table) = &table {
+            for pair in table.pairs::<Value, Value>() {
+                let (key, _) = pair?;
+                let key = show(&key)?;
+                if !known.contains(&key.as_str()) {
+                    return fail(format_args!(
+                        "there is no option `{key}`, only {}",
+                        known.join(", ")
+                    ));
+                }
+            }
+        }
+        Ok(Self(table))
+    }
+
+    fn get<T: mlua::FromLua>(&self, key: &str) -> Result<Option<T>> {
+        let Some(table) = &self.0 else {
+            return Ok(None);
+        };
+        table
+            .raw_get(key)
+            .map_err(|e| Error::runtime(format!("option `{key}`: {e}")))
+    }
+
+    fn number(&self, key: &str, default: f32) -> Result<f32> {
+        self.get::<f64>(key)?
+            .map_or(Ok(default), |value| finite(key, value))
+    }
+
+    fn flag(&self, key: &str) -> Result<bool> {
+        Ok(self.get::<bool>(key)?.unwrap_or(false))
+    }
+}
+
+// ---------------------------------------------------------------- entities
+
+impl Shared {
+    fn transform_of(&self, id: EntityId) -> Result<Transform> {
+        self.host(|host| host.transform(id))?
+            .ok_or_else(|| Error::runtime(format!("entity {id} no longer exists")))
+    }
+
+    fn change_transform(
+        &self,
+        id: EntityId,
+        what: &str,
+        change: impl FnOnce(&mut Transform),
+    ) -> Result<()> {
+        self.need_running(what)?;
+        let mut transform = self.transform_of(id)?;
+        change(&mut transform);
+        self.host(|host| host.set_transform(id, transform))?
+            .map_err(Error::runtime)
+    }
+}
+
+/// Angles in degrees around x, then y, then z.
+fn to_degrees(q: Quat) -> Vector {
+    let (x, y, z) = q.to_euler_xyz();
+    Vector::new(x.to_degrees(), y.to_degrees(), z.to_degrees())
+}
+
+fn from_degrees(v: Vec3) -> Quat {
+    Quat::from_euler_xyz(v.x.to_radians(), v.y.to_radians(), v.z.to_radians())
+}
+
+/// The rotation without roll that points -Z along `direction`.
+fn look_rotation(direction: Vec3) -> Result<Quat> {
+    let d = direction
+        .try_normalize_scaled()
+        .ok_or_else(|| Error::runtime("look_at needs a point away from the entity"))?;
+    let yaw = (-d.x).atan2(-d.z);
+    let pitch = d.y.clamp(-1.0, 1.0).asin();
+    Ok(Quat::from_axis_angle(Vec3::Y, yaw) * Quat::from_axis_angle(Vec3::X, pitch))
+}
+
+fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
+    lua.register_userdata_type::<EntityRef>(|r| {
+        let s = shared.clone();
+        r.add_field_method_get("id", |_, this| Ok(this.0 as f64));
+        r.add_field_method_get("valid", move |_, this| {
+            Ok(!s.is_doomed(this.0) && s.host(|host| host.exists(this.0))?)
+        });
+        let s = shared.clone();
+        r.add_field_method_get("name", move |_, this| {
+            s.host(|host| host.name(this.0))?
+                .ok_or_else(|| Error::runtime(format!("entity {} no longer exists", this.0)))
+        });
+        let s = shared.clone();
+        r.add_field_method_get("parent", move |lua, this| {
+            entity_or_nil(lua, s.host(|host| host.parent(this.0))?)
+        });
+
+        let s = shared.clone();
+        r.add_field_method_get("position", move |_, this| {
+            Ok(vector(s.transform_of(this.0)?.translation))
+        });
+        let s = shared.clone();
+        r.add_field_method_set("position", move |_, this, v: Vector| {
+            let v = vec3("position", v)?;
+            s.change_transform(this.0, "position", |t| t.translation = v)
+        });
+        let s = shared.clone();
+        r.add_field_method_get("rotation", move |_, this| {
+            Ok(to_degrees(s.transform_of(this.0)?.rotation))
+        });
+        let s = shared.clone();
+        r.add_field_method_set("rotation", move |_, this, v: Vector| {
+            let q = from_degrees(vec3("rotation", v)?);
+            s.change_transform(this.0, "rotation", |t| t.rotation = q)
+        });
+        let s = shared.clone();
+        r.add_field_method_get("scale", move |_, this| {
+            Ok(vector(s.transform_of(this.0)?.scale))
+        });
+        let s = shared.clone();
+        r.add_field_method_set("scale", move |_, this, v: Vector| {
+            let v = vec3("scale", v)?;
+            if v.to_array().contains(&0.0) {
+                return fail("scale must not be zero");
+            }
+            s.change_transform(this.0, "scale", |t| t.scale = v)
+        });
+        let s = shared.clone();
+        r.add_field_method_get("forward", move |_, this| {
+            let t = s.transform_of(this.0)?;
+            Ok(vector(t.rotation.rotate_vec(-Vec3::Z)))
+        });
+        let s = shared.clone();
+        r.add_field_method_get("velocity", move |_, this| {
+            Ok(vector(s.host(|host| host.velocity(this.0))?.unwrap_or(Vec3::ZERO)))
+        });
+        let s = shared.clone();
+        r.add_field_method_set("velocity", move |_, this, v: Vector| {
+            s.need_step("velocity")?;
+            let v = vec3("velocity", v)?;
+            s.host(|host| host.set_velocity(this.0, v))?
+                .map_err(Error::runtime)
+        });
+
+        let s = shared.clone();
+        r.add_method("has_tag", move |_, this, tag: String| {
+            s.host(|host| host.has_tag(this.0, &tag))
+        });
+        let s = shared.clone();
+        r.add_method("get", move |lua, this, key: String| {
+            match s.host(|host| host.property(this.0, &key))? {
+                Some(value) => to_lua(lua, &value),
+                None => Ok(Value::Nil),
+            }
+        });
+        let s = shared.clone();
+        r.add_method("set", move |lua, this, (key, value): (String, Value)| {
+            s.need_step("entity:set")?;
+            let value = from_lua_or_nil(lua, &s, &value)?;
+            s.host(|host| host.set_property(this.0, &key, value))?
+                .map_err(Error::runtime)
+        });
+        let s = shared.clone();
+        r.add_method("send", move |lua, this, (name, data): (String, Value)| {
+            send(lua, &s, "entity:send", Some(this.0), name, &data)
+        });
+        let s = shared.clone();
+        r.add_method("destroy", move |_, this, ()| {
+            s.need_step("entity:destroy")?;
+            // Its children stop acting at once as well.
+            let gone = s.host(|host| match host.exists(this.0) {
+                true => host.subtree(this.0),
+                false => Vec::new(),
+            })?;
+            s.doomed.borrow_mut().extend(gone);
+            Ok(())
+        });
+        let s = shared.clone();
+        r.add_method("look_at", move |_, this, point: Vector| {
+            let from = s.transform_of(this.0)?.translation;
+            let q = look_rotation(vec3("the point", point)? - from)?;
+            s.change_transform(this.0, "entity:look_at", |t| t.rotation = q)
+        });
+        let s = shared.clone();
+        r.add_method(
+            "play_animation",
+            move |_, this, (clip, options): (String, Option<Table>)| {
+                s.need_running("entity:play_animation")?;
+                let options = Options::new(options, &["loop", "speed", "blend"])?;
+                let request = AnimationRequest {
+                    clip,
+                    looping: options.flag("loop")?,
+                    speed: options.number("speed", 1.0)?,
+                    blend: options.number("blend", 0.2)?.max(0.0),
+                };
+                s.host(|host| host.play_animation(this.0, request))?
+                    .map_err(Error::runtime)
+            },
+        );
+
+        r.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other.borrow::<EntityRef>().is_ok_and(|other| other.0 == this.0))
+        });
+        let s = shared.clone();
+        r.add_meta_method(MetaMethod::ToString, move |_, this, ()| {
+            let name = s.host(|host| host.name(this.0))?;
+            Ok(format!("Entity({}, {})", this.0, name.as_deref().unwrap_or("gone")))
+        });
+        // Reached only for names that no field or method above has.
+        r.add_meta_method(MetaMethod::Index, |_, _, key: Value| {
+            let key = show(&key)?;
+            fail::<Value>(format_args!(
+                "an entity has no `{key}`; properties are read with entity:get(\"{key}\")"
+            ))
+        });
+        r.add_meta_method(MetaMethod::NewIndex, |_, _, (key, _): (Value, Value)| {
+            let key = show(&key)?;
+            fail::<()>(format_args!(
+                "`{key}` of an entity cannot be set; properties are set with entity:set(\"{key}\", value)"
+            ))
+        });
+    })
+}
+
+fn send(
+    lua: &Lua,
+    shared: &Shared,
+    what: &str,
+    target: Option<EntityId>,
+    name: String,
+    data: &Value,
+) -> Result<()> {
+    shared.need_step(what)?;
+    let data = from_lua_or_nil(lua, shared, data)?;
+    let event = Event {
+        name,
+        data,
+        sender: Some(shared.entity.get()),
+    };
+    shared.events.borrow_mut().push((target, event));
+    Ok(())
+}
+
+// ---------------------------------------------------------------- libraries
+
+/// Collects the functions of one library table.
+struct Library<'a> {
+    lua: &'a Lua,
+    shared: &'a Rc<Shared>,
+    table: Table,
+}
+
+impl<'a> Library<'a> {
+    fn new(lua: &'a Lua, shared: &'a Rc<Shared>, name: &str) -> Result<Self> {
+        let table = lua.create_table()?;
+        lua.globals().raw_set(name, &table)?;
+        Ok(Self { lua, shared, table })
+    }
+
+    fn add<A, R>(
+        &self,
+        name: &str,
+        function: impl Fn(&Lua, &Rc<Shared>, A) -> Result<R> + 'static,
+    ) -> Result<()>
+    where
+        A: mlua::FromLuaMulti,
+        R: mlua::IntoLuaMulti,
+    {
+        let shared = self.shared.clone();
+        let function = self
+            .lua
+            .create_function(move |lua, args: A| function(lua, &shared, args))?;
+        self.table.raw_set(name, function)
+    }
+}
+
+pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
+    register_entity(lua, shared)?;
+    globals(lua, shared)?;
+    world(&Library::new(lua, shared, "world")?)?;
+    audio(&Library::new(lua, shared, "audio")?)?;
+    input(&Library::new(lua, shared, "input")?)?;
+    ui(&Library::new(lua, shared, "ui")?)?;
+    save(&Library::new(lua, shared, "save")?)?;
+    game(&Library::new(lua, shared, "game")?)?;
+    let tasks = Library::new(lua, shared, "task")?;
+    task(&tasks)?;
+    lua.load(include_str!("prelude.luau"))
+        .set_name("=engine")
+        .call::<()>(tasks.table)
+}
+
+fn world(lib: &Library<'_>) -> Result<()> {
+    lib.add("time", |_, s, ()| Ok(s.time.get()))?;
+    lib.add("find", |lua, s, name: String| {
+        entity_or_nil(lua, s.host(|host| host.find_by_name(&name))?)
+    })?;
+    lib.add("find_all", |lua, s, tag: String| {
+        let found = s.host(|host| host.find_by_tag(&tag))?;
+        s.charge(lua, u32::try_from(found.len()).unwrap_or(u32::MAX))?;
+        let list = lua.create_table_with_capacity(found.len(), 0)?;
+        for id in found {
+            list.raw_push(entity(lua, id)?)?;
+        }
+        Ok(list)
+    })?;
+    lib.add(
+        "spawn",
+        |lua, s, (prefab, position, options): (String, Vector, Option<Table>)| {
+            s.need_step("world.spawn")?;
+            s.charge(lua, 500)?;
+            let options = Options::new(options, &["rotation", "scale", "properties"])?;
+            let mut transform = Transform::IDENTITY;
+            transform.translation = vec3("position", position)?;
+            if let Some(rotation) = options.get("rotation")? {
+                transform.rotation = from_degrees(vec3("rotation", rotation)?);
+            }
+            if let Some(scale) = options.get("scale")? {
+                transform.scale = vec3("scale", scale)?;
+            }
+            let properties = match options.get::<Value>("properties")? {
+                None => BTreeMap::new(),
+                Some(value) => match from_lua(lua, s, &value)? {
+                    ScriptValue::Map(map) => map,
+                    _ => return fail("option `properties` must be a table with text keys"),
+                },
+            };
+            let spawned = s
+                .host(|host| host.spawn(&prefab, transform, properties))?
+                .map_err(Error::runtime)?;
+            s.spawned.borrow_mut().extend(spawned.scripts);
+            entity(lua, spawned.root)
+        },
+    )?;
+    lib.add("broadcast", |lua, s, (name, data): (String, Value)| {
+        send(lua, s, "world.broadcast", None, name, &data)
+    })?;
+    lib.add(
+        "raycast",
+        |lua, s, (origin, direction, distance, ignore): (Vector, Vector, f64, Option<AnyUserData>)| {
+            s.charge(lua, 50)?;
+            let origin = vec3("origin", origin)?;
+            let direction = vec3("direction", direction)?
+                .try_normalize_scaled()
+                .ok_or_else(|| Error::runtime("the direction must not be zero"))?;
+            let distance = finite("the distance", distance)?.max(0.0);
+            let ignore = match ignore {
+                Some(entity) => Some(entity.borrow::<EntityRef>()?.0),
+                None => None,
+            };
+            let hit = s.host(|host| host.raycast(origin, direction, distance, ignore))?;
+            let Some(hit) = hit else {
+                return Ok(None);
+            };
+            let table = lua.create_table_with_capacity(0, 4)?;
+            table.raw_set("entity", entity(lua, hit.entity)?)?;
+            table.raw_set("point", vector(hit.point))?;
+            table.raw_set("normal", vector(hit.normal))?;
+            table.raw_set("distance", hit.distance)?;
+            Ok(Some(table))
+        },
+    )
+}
+
+fn audio(lib: &Library<'_>) -> Result<()> {
+    lib.add("play", |_, s, (sound, options): (String, Option<Table>)| {
+        s.need_running("audio.play")?;
+        let options = Options::new(options, &["at", "volume", "pitch", "loop"])?;
+        let request = SoundRequest {
+            sound,
+            at: options.get("at")?.map(|at| vec3("at", at)).transpose()?,
+            volume: options.number("volume", 1.0)?.max(0.0),
+            pitch: options.number("pitch", 1.0)?.max(0.01),
+            looping: options.flag("loop")?,
+        };
+        let handle = s
+            .host(|host| host.play_sound(request))?
+            .map_err(Error::runtime)?;
+        Ok(handle as f64)
+    })?;
+    lib.add("stop", |_, s, handle: f64| {
+        s.host(|host| host.stop_sound(handle as u64))
+    })
+}
+
+fn input(lib: &Library<'_>) -> Result<()> {
+    // Half way counts as pressed, so that analogue triggers work as buttons.
+    fn down(value: f32) -> bool {
+        value.abs() >= 0.5
+    }
+    fn both(s: &Shared, action: &str) -> Result<(f32, f32)> {
+        s.host(|host| Ok((host.action(action)?, host.previous_action(action)?)))?
+            .map_err(|e: String| Error::runtime(e))
+    }
+    lib.add("value", |_, s, action: String| Ok(both(s, &action)?.0))?;
+    lib.add("down", |_, s, action: String| Ok(down(both(s, &action)?.0)))?;
+    lib.add("pressed", |_, s, action: String| {
+        let (now, before) = both(s, &action)?;
+        Ok(down(now) && !down(before))
+    })?;
+    lib.add("released", |_, s, action: String| {
+        let (now, before) = both(s, &action)?;
+        Ok(!down(now) && down(before))
+    })
+}
+
+fn ui(lib: &Library<'_>) -> Result<()> {
+    lib.add(
+        "text",
+        |_, s, (id, text, options): (String, String, Option<Table>)| {
+            s.need_running("ui.text")?;
+            let options = Options::new(options, &["x", "y", "size", "color", "opacity"])?;
+            let color = match options.get("color")? {
+                Some(color) => vec3("color", color)?,
+                None => Vec3::ONE,
+            };
+            let text = ScreenText {
+                text,
+                x: options.number("x", 0.02)?,
+                y: options.number("y", 0.02)?,
+                size: options.number("size", 0.04)?,
+                color: [color.x, color.y, color.z, options.number("opacity", 1.0)?],
+            };
+            s.host(|host| host.show_text(&id, text))
+        },
+    )?;
+    lib.add("clear", |_, s, id: Option<String>| {
+        s.need_running("ui.clear")?;
+        s.host(|host| host.clear_text(id.as_deref()))
+    })?;
+    lib.add(
+        "menu",
+        |_, s, (id, title, items): (String, String, Vec<String>)| {
+            s.need_running("ui.menu")?;
+            if items.is_empty() {
+                return fail("a menu needs at least one item");
+            }
+            s.host(|host| host.show_menu(&id, Menu { title, items }))
+        },
+    )?;
+    lib.add("close_menu", |_, s, id: String| {
+        s.need_running("ui.close_menu")?;
+        s.host(|host| host.close_menu(&id))
+    })
+}
+
+fn save(lib: &Library<'_>) -> Result<()> {
+    lib.add("set", |lua, s, (key, value): (String, Value)| {
+        s.need_step("save.set")?;
+        let value = from_lua_or_nil(lua, s, &value)?;
+        s.host(|host| host.save_value(&key, value))?
+            .map_err(Error::runtime)
+    })?;
+    lib.add("get", |lua, s, (key, default): (String, Value)| {
+        match s.host(|host| host.load_value(&key))? {
+            Some(value) => to_lua(lua, &value),
+            None => Ok(default),
+        }
+    })
+}
+
+fn game(lib: &Library<'_>) -> Result<()> {
+    fn request(s: &Shared, what: &str, request: LevelRequest) -> Result<()> {
+        s.need_step(what)?;
+        s.host(|host| host.level_request(request))?
+            .map_err(Error::runtime)
+    }
+    lib.add("win", |_, s, message: Option<String>| {
+        request(
+            s,
+            "game.win",
+            LevelRequest::Win(message.unwrap_or_default()),
+        )
+    })?;
+    lib.add("lose", |_, s, message: Option<String>| {
+        request(
+            s,
+            "game.lose",
+            LevelRequest::Lose(message.unwrap_or_default()),
+        )
+    })?;
+    lib.add("load_level", |_, s, name: String| {
+        request(s, "game.load_level", LevelRequest::Load(name))
+    })?;
+    lib.add("restart", |_, s, ()| {
+        request(s, "game.restart", LevelRequest::Restart)
+    })
+}
+
+fn task(lib: &Library<'_>) -> Result<()> {
+    lib.add(
+        "spawn",
+        |lua, s, (function, args): (Function, Variadic<Value>)| {
+            s.need_step("task.spawn")?;
+            let id = s.timers.borrow_mut().new_id();
+            s.run_task(id, lua.create_thread(function)?, args.into())?;
+            Ok(id as f64)
+        },
+    )?;
+    fn later(s: &Shared, seconds: f64, action: Action) -> Result<f64> {
+        if seconds.is_nan() {
+            return fail("the delay is not a number");
+        }
+        let mut timers = s.timers.borrow_mut();
+        let id = timers.new_id();
+        let timer = Timer {
+            id,
+            entity: s.entity.get(),
+            action,
+        };
+        timers.add(s.time.get() + seconds.max(0.0), timer);
+        Ok(id as f64)
+    }
+    lib.add(
+        "delay",
+        |_, s, (seconds, function, args): (f64, Function, Variadic<Value>)| {
+            s.need_step("task.delay")?;
+            later(s, seconds, Action::Call(function, args.into()))
+        },
+    )?;
+    lib.add("every", |_, s, (seconds, function): (f64, Function)| {
+        s.need_step("task.every")?;
+        let seconds = seconds.max(MIN_INTERVAL);
+        later(s, seconds, Action::Repeat(function, seconds))
+    })?;
+    lib.add("cancel", |_, s, id: f64| {
+        Ok(s.timers.borrow_mut().cancel(id as u64, s.entity.get()))
+    })
+}
+
+fn globals(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
+    let globals = lua.globals();
+    let text = |values: Variadic<Value>| -> Result<String> {
+        let all: Vec<_> = values.iter().map(show).collect::<Result<_>>()?;
+        Ok(all.join(" "))
+    };
+    for (name, level) in [("print", LogLevel::Info), ("warn", LogLevel::Warning)] {
+        let s = shared.clone();
+        let log = lua.create_function(move |_, values: Variadic<Value>| {
+            let line = format!(
+                "{} #{}: {}",
+                s.script.borrow(),
+                s.entity.get(),
+                text(values)?
+            );
+            s.host(|host| host.log(level, &line))
+        })?;
+        globals.raw_set(name, log)?;
+    }
+    globals.raw_set(
+        "tostring",
+        lua.create_function(|_, value: Value| show(&value))?,
+    )?;
+
+    let s = shared.clone();
+    let parameters = lua.create_function(move |lua, defaults: Table| {
+        only_while_loading(&s, "parameters")?;
+        let declared = declared(lua, &s, "parameters", &defaults)?;
+        let mut loading = s.loading.borrow_mut();
+        if loading.declared.is_some() {
+            return fail("parameters can be called only once");
+        }
+        let table = lua.create_table_with_capacity(0, declared.len())?;
+        for (key, default) in &declared {
+            let value = match loading.params.get(key) {
+                Some(value) if value.type_name() == default.type_name() => value,
+                Some(value) => {
+                    return fail(format_args!(
+                        "parameter `{key}` must be a {}, but the level sets a {}",
+                        default.type_name(),
+                        value.type_name()
+                    ));
+                }
+                None => default,
+            };
+            table.raw_set(key.as_str(), to_lua(lua, value)?)?;
+        }
+        table.set_readonly(true);
+        loading.declared = Some(declared);
+        Ok(table)
+    })?;
+    globals.raw_set("parameters", parameters)?;
+
+    let s = shared.clone();
+    let persist = lua.create_function(move |lua, defaults: Table| {
+        only_while_loading(&s, "persist")?;
+        let declared = declared(lua, &s, "persist", &defaults)?;
+        let mut loading = s.loading.borrow_mut();
+        if loading.persisted.is_some() {
+            return fail("persist can be called only once");
+        }
+        if let Some(kept) = loading.kept.take() {
+            for (key, value) in &kept {
+                let same = declared
+                    .get(key)
+                    .is_some_and(|default| default.type_name() == value.type_name());
+                if same {
+                    defaults.raw_set(key.as_str(), to_lua(lua, value)?)?;
+                } else {
+                    loading.dropped.push(key.clone());
+                }
+            }
+        }
+        loading.persisted = Some(defaults.clone());
+        Ok(defaults)
+    })?;
+    globals.raw_set("persist", persist)?;
+
+    // Random numbers come from the engine, one stream per entity, so that replays repeat them.
+    let math: Table = globals.raw_get("math")?;
+    math.raw_set("randomseed", Value::Nil)?;
+    let s = shared.clone();
+    let random = lua.create_function(move |_, args: MultiValue| {
+        let mut bounds = [0_i64; 2];
+        for (slot, value) in bounds.iter_mut().zip(args.iter()) {
+            *slot = match value {
+                Value::Integer(v) => *v,
+                Value::Number(v) if v.fract() == 0.0 && v.abs() < 9e15 => *v as i64,
+                _ => return fail("math.random needs whole numbers"),
+            };
+        }
+        let mut rng = s.rng.borrow_mut();
+        let (low, high) = match args.len() {
+            0 => return Ok(rng.next_f64_unit()),
+            1 => (1, bounds[0]),
+            2 => (bounds[0], bounds[1]),
+            _ => return fail("math.random takes at most two numbers"),
+        };
+        if low > high {
+            return fail(format_args!("math.random: {low} to {high} is empty"));
+        }
+        // Both bounds are below 2^53, so the span fits and the remainder's bias is negligible.
+        let span = (high - low) as u64 + 1;
+        Ok((low + (rng.next_u64() % span) as i64) as f64)
+    })?;
+    math.raw_set("random", random)
+}
+
+fn only_while_loading(shared: &Shared, what: &str) -> Result<()> {
+    if shared.phase.get() == Phase::Load {
+        return Ok(());
+    }
+    fail(format_args!(
+        "`{what}` belongs at the top of the script, outside every function"
+    ))
+}
+
+fn declared(
+    lua: &Lua,
+    shared: &Shared,
+    what: &str,
+    defaults: &Table,
+) -> Result<BTreeMap<String, ScriptValue>> {
+    match from_lua(lua, shared, &Value::Table(defaults.clone()))? {
+        ScriptValue::Map(map) => Ok(map),
+        _ => fail(format_args!("{what} needs a table with text keys")),
+    }
+}

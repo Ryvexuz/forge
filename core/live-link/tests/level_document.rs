@@ -1,0 +1,807 @@
+//! Level format version 2: round trips, prefabs, conversion, asset checks and hostile input.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use foundation::quat::Quat;
+use foundation::rng::Rng;
+use foundation::sha256::sha256_hex;
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+use live_link::level::{LevelEntity, LevelEntityKind, LevelError, PlayableLevel, SculptStamp};
+use live_link::level_document::*;
+
+/// A level that uses every feature, in the exact form `to_text` writes.
+fn sample() -> String {
+    format!(
+        r##"BSLEVEL 2
+
+level "Key \"and\" door"
+
+world
+  size 40 12 40
+  gravity 0 -9.81 0
+  sky-top 0.1 0.2 0.3
+  sky-horizon 0.4 0.5 0.6
+  sky-ambient 0.25
+  sky-texture dusk
+  sun -0.4 -1 -0.3 color 1 0.9 0.8 intensity 3 shadows
+  fog 0.5 0.5 0.6 density 0.02 start 10
+  property time-limit number 90.5
+
+terrain
+  size 40
+  height-scale 4
+  surface moss
+  stamp 1 0 -2 radius 3 raise 0.5
+  heights 3 2
+  row 0 0 0.1 0.2
+  row 1 1e-7 -0.25 0.333
+
+asset ding sound "sounds/ding.wav"
+  sha256 {zero}
+  bytes 12
+
+asset door script "scripts/door.luau"
+  sha256 {zero}
+  bytes 34
+
+asset dusk texture "textures/dusk sky.png"
+  sha256 {zero}
+  bytes 56
+
+asset gate model "models/gate.glb"
+  sha256 {zero}
+  bytes 78
+
+prefab door
+  node 1 "Door"
+    collider box 2 3 0.25 static friction 0.5 bounce 0
+    script door
+    param handle entity 2
+    param key text "blue"
+    tags door
+    property locked bool true
+  node 2 "Handle"
+    parent 1
+    position 0.5 1 0
+    model gate animation "Turn"
+    light spot 5 20 35 color 1 0.5 0 intensity 2 shadows
+    sound ding volume 0.5 pitch 1 range 8 loop autoplay
+
+entity 1 "Spieler Größe"
+  position 0 1 5
+  rotation 0 0.70710677 0 0.70710677
+  scale 1 2 1
+  collider capsule 0.4 1.8 kinematic friction 0 bounce 0 offset 0 0.9 0
+  spawn player
+  tags hero player
+
+entity 2 "Eye"
+  parent 1
+  position 0 1.6 0
+  camera fov 70 near 0.1 far 500 active
+
+entity 3 "Blue door"
+  position 0 0 -4
+  copy-of door
+  override 1 param key text "red"
+  override 1 param speed number 2
+  override 2 without light
+  override 2 position 0 2 0
+  override 2 collider sphere 0.5 dynamic 2 friction 0.5 bounce 0.25
+  override 2 tags shiny
+
+entity 9 "Rock"
+  collider mesh gate static friction 0.5 bounce 0
+  light point 4 color 1 1 1 intensity 1
+  property look asset gate
+  property note text "two\nlines # not a comment"
+  property opens entity 3
+  property up vec3 0 1 0
+"##,
+        zero = "0".repeat(64)
+    )
+}
+
+#[test]
+fn text_round_trips_without_loss_and_is_stable() {
+    let text = sample();
+    let doc = LevelDocument::from_text(&text).unwrap();
+    assert_eq!(
+        doc.to_text().unwrap(),
+        text,
+        "the sample is the canonical text"
+    );
+    assert_eq!(doc.name, "Key \"and\" door");
+    assert_eq!(doc.entities[&1].name, "Spieler Größe");
+    assert_eq!(doc.next_entity_id(), Some(10));
+    let field = doc.terrain.as_ref().unwrap().heightfield.as_ref().unwrap();
+    assert_eq!(field.heights, [0.0, 0.1, 0.2, 1e-7, -0.25, 0.333]);
+
+    // Line endings, comments, blank lines and indentation carry no meaning.
+    let loose: String = text
+        .lines()
+        .enumerate()
+        .map(|(i, line)| match i {
+            0 => format!("{line}\r\n"),
+            _ => format!("\t{} # a comment\r\n\r\n", line.trim_start()),
+        })
+        .collect();
+    assert_eq!(LevelDocument::from_text(&loose).unwrap(), doc);
+}
+
+#[test]
+fn degrees_are_accepted_and_saved_as_a_quaternion() {
+    let text = "BSLEVEL 2\nlevel \"a\"\nentity 1 \"b\"\nrotation-degrees 0 90 0\n";
+    let doc = LevelDocument::from_text(text).unwrap();
+    let expected = Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2);
+    assert!(
+        doc.entities[&1]
+            .transform
+            .rotation
+            .approx_eq_rotation(expected, 1e-6)
+    );
+    assert_eq!(
+        LevelDocument::from_text(&doc.to_text().unwrap()).unwrap(),
+        doc
+    );
+}
+
+#[test]
+fn one_changed_field_changes_one_line() {
+    let before = sample();
+    let mut doc = LevelDocument::from_text(&before).unwrap();
+    doc.entities.get_mut(&9).unwrap().transform.translation.x = 2.5;
+    let after = doc.to_text().unwrap();
+    let old: Vec<_> = before.lines().collect();
+    let added: Vec<_> = after.lines().filter(|line| !old.contains(line)).collect();
+    assert_eq!(added, ["  position 2.5 0 0"]);
+    assert_eq!(after.lines().count(), old.len() + 1);
+}
+
+#[test]
+fn prefabs_unfold_with_overrides_for_one_copy_only() {
+    let mut doc = LevelDocument::from_text(&sample()).unwrap();
+    doc.entities.insert(
+        4,
+        Entity {
+            content: Content::Instance(PrefabInstance {
+                prefab: "door".into(),
+                ..PrefabInstance::default()
+            }),
+            ..Entity::new("Plain door", Components::default())
+        },
+    );
+    let all = doc.resolve().unwrap();
+    assert!(all.windows(2).all(|pair| pair[0].id < pair[1].id));
+    let by_id: BTreeMap<_, _> = all.iter().map(|e| (e.id, e)).collect();
+    assert_eq!(all.len(), 7);
+
+    let (changed, plain) = (by_id[&3], by_id[&4]);
+    let params = |e: &ResolvedEntity| e.components.script.clone().unwrap().params;
+    assert_eq!(changed.name, "Blue door");
+    assert_eq!(changed.transform.translation, Vec3::new(0.0, 0.0, -4.0));
+    assert_eq!(params(changed)["key"], Value::Text("red".into()));
+    assert_eq!(params(changed)["speed"], Value::Number(2.0));
+    assert_eq!(params(plain)["key"], Value::Text("blue".into()));
+    assert!(!params(plain).contains_key("speed"));
+
+    // A reference to a prefab node points at this copy's own child.
+    let (changed_child, plain_child) = (prefab_child_id(3, 2), prefab_child_id(4, 2));
+    assert_eq!(params(changed)["handle"], Value::Entity(changed_child));
+    assert_eq!(params(plain)["handle"], Value::Entity(plain_child));
+    let (changed, plain) = (by_id[&changed_child], by_id[&plain_child]);
+    assert_eq!((changed.parent, plain.parent), (Some(3), Some(4)));
+    assert!(changed.components.light.is_none() && plain.components.light.is_some());
+    assert!(
+        changed.components.model.is_some(),
+        "untouched components stay"
+    );
+    assert_eq!(changed.transform.translation.y, 2.0);
+    assert_eq!(plain.transform.translation.y, 1.0);
+    assert!(changed.components.tags.contains("shiny"));
+
+    // A level entity may point at a prefab child, but not at one that is not there.
+    let rock = |doc: &mut LevelDocument, id| {
+        let Content::Own(c) = &mut doc.entities.get_mut(&9).unwrap().content else {
+            unreachable!()
+        };
+        c.properties.insert("opens".into(), Value::Entity(id));
+    };
+    rock(&mut doc, plain_child);
+    doc.validate().unwrap();
+    rock(&mut doc, prefab_child_id(4, 7));
+    assert!(doc.validate().is_err());
+}
+
+#[test]
+fn spawning_a_prefab_gives_the_root_first() {
+    let doc = LevelDocument::from_text(&sample()).unwrap();
+    let mut next = FIRST_RUNTIME_ENTITY_ID;
+    let parts = doc
+        .instantiate(
+            &PrefabInstance {
+                prefab: "door".into(),
+                ..PrefabInstance::default()
+            },
+            77,
+            &mut |_| {
+                next += 1;
+                next
+            },
+            Transform::IDENTITY,
+        )
+        .unwrap();
+    let ids: Vec<_> = parts.iter().map(|part| (part.id, part.parent)).collect();
+    assert_eq!(ids, [(77, None), (FIRST_RUNTIME_ENTITY_ID + 1, Some(77))]);
+}
+
+#[test]
+fn version_1_levels_load_and_convert() {
+    let mut old = PlayableLevel::new("Old but gold");
+    old.player_spawn = [1.0, 2.0, 3.0];
+    old.sculpt_stamps.push(SculptStamp {
+        center: [1.0, 0.0, 1.0],
+        radius: 2.0,
+        delta_y: 0.5,
+    });
+    for (id, kind, speed) in [
+        (5, LevelEntityKind::Crystal, 0.0),
+        (u64::MAX - 1, LevelEntityKind::PatrolDrone, 3.5),
+        (1, LevelEntityKind::Prop, 0.0),
+    ] {
+        old.entities.push(LevelEntity {
+            id,
+            name: format!("e{}", kind.as_str()),
+            kind,
+            pos: [4.0, 5.0, 6.0],
+            yaw: 0.5,
+            speed,
+        });
+    }
+    let text = old.to_text().unwrap();
+    assert!(
+        PlayableLevel::from_text(&text).is_ok(),
+        "version 1 still loads as before"
+    );
+    let doc = LevelDocument::from_text(&text).unwrap();
+    assert_eq!(doc.name, "Old but gold");
+    let terrain = doc.terrain.as_ref().unwrap();
+    assert_eq!(
+        (terrain.surface.as_str(), terrain.stamps.len()),
+        ("alpine", 1)
+    );
+
+    let own = |id: u64| match &doc.entities[&id].content {
+        Content::Own(components) => components,
+        Content::Instance(_) => unreachable!(),
+    };
+    assert!(own(5).tags.contains("crystal"));
+    assert!(own(1).tags.contains("prop"));
+    // The id that is too large gets the smallest free one, the player start the next.
+    assert!(own(2).tags.contains("drone"));
+    assert_eq!(own(2).properties["speed"], Value::Number(3.5));
+    assert_eq!(own(3).spawn.as_deref(), Some("player"));
+    assert_eq!(
+        doc.entities[&3].transform.translation,
+        Vec3::new(1.0, 2.0, 3.0)
+    );
+    let expected = Quat::from_axis_angle(Vec3::Y, 0.5);
+    assert_eq!(doc.entities[&5].transform.rotation, expected);
+
+    let again = LevelDocument::from_text(&doc.to_text().unwrap()).unwrap();
+    assert_eq!(again, doc);
+    // The old reader names the version instead of guessing.
+    assert_eq!(
+        PlayableLevel::from_text(&doc.to_text().unwrap()),
+        Err(LevelError::UnsupportedVersion(2))
+    );
+}
+
+/// A project folder that is removed when the test ends.
+struct Project(PathBuf);
+
+impl Project {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("bslevel2-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("project")).unwrap();
+        Self(root)
+    }
+
+    fn root(&self) -> PathBuf {
+        self.0.join("project")
+    }
+
+    fn write(&self, path: &str, data: &[u8]) {
+        let path = self.root().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn with_asset(asset: Asset) -> LevelDocument {
+    let mut doc = LevelDocument::new("assets");
+    doc.assets.insert("it".into(), asset);
+    doc
+}
+
+fn only_problem(doc: &LevelDocument, project: &Project) -> String {
+    let problems = doc.verify_assets(&project.root());
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    problems[0].to_string()
+}
+
+#[test]
+fn assets_must_match_their_size_and_hash() {
+    let project = Project::new("hash");
+    project.write("scripts/a.luau", b"return 1");
+    let asset = Asset::from_file(&project.root(), AssetKind::Script, "scripts/a.luau").unwrap();
+    assert_eq!(asset.sha256, sha256_hex(b"return 1"));
+    let doc = with_asset(asset);
+    assert!(doc.verify_assets(&project.root()).is_empty());
+    assert_eq!(doc.read_asset(&project.root(), "it").unwrap(), b"return 1");
+    assert!(doc.read_asset(&project.root(), "other").is_err());
+
+    project.write("scripts/a.luau", b"return 2");
+    assert!(only_problem(&doc, &project).contains("has changed"));
+    assert!(doc.read_asset(&project.root(), "it").is_err());
+    project.write("scripts/a.luau", b"return 1 -- longer");
+    assert!(only_problem(&doc, &project).contains("the level expects 8"));
+    fs::remove_file(project.root().join("scripts/a.luau")).unwrap();
+    assert!(only_problem(&doc, &project).contains("scripts/a.luau"));
+    fs::create_dir(project.root().join("scripts/a.luau")).unwrap();
+    assert!(only_problem(&doc, &project).contains("not a regular file"));
+}
+
+#[test]
+fn asset_paths_stay_inside_the_project_on_every_system() {
+    let good = Asset {
+        kind: AssetKind::Script,
+        path: "scripts/a.luau".into(),
+        sha256: "0".repeat(64),
+        bytes: 1,
+    };
+    with_asset(good.clone()).validate().unwrap();
+    for path in [
+        "",
+        "/etc/a.luau",
+        "../a.luau",
+        "a/../../b.luau",
+        "a/../b.luau",
+        "./a.luau",
+        "a//b.luau",
+        "C:/a.luau",
+        "C:a.luau",
+        "\\\\host\\a.luau",
+        "a\\b.luau",
+        "a\0.luau",
+        "a:b.luau",
+        "con.luau",
+        "x/LPT1.luau",
+        "a./b.luau",
+        " a.luau",
+        "a\n.luau",
+        "a.exe",
+        "a",
+        "luau",
+    ] {
+        let doc = with_asset(Asset {
+            path: path.into(),
+            ..good.clone()
+        });
+        let error = doc.validate().expect_err(path);
+        assert!(matches!(error, LevelError::Asset(_)), "{path:?}: {error}");
+    }
+    for (sha256, bytes) in [
+        ("0".repeat(63), 1),
+        ("A".repeat(64), 1),
+        ("0".repeat(64), AssetKind::Script.max_bytes() + 1),
+    ] {
+        let doc = with_asset(Asset {
+            sha256,
+            bytes,
+            ..good.clone()
+        });
+        assert!(doc.validate().is_err());
+    }
+    // Two names for one file would be one file on Windows and two on Linux.
+    let mut doc = with_asset(good.clone());
+    let twin = Asset {
+        path: "Scripts/A.luau".into(),
+        ..good
+    };
+    doc.assets.insert("twin".into(), twin);
+    assert!(
+        doc.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("same file")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn links_may_not_lead_out_of_the_project() {
+    use std::os::unix::fs::symlink;
+    let project = Project::new("links");
+    project.write("real/a.luau", b"return 1");
+    fs::write(project.0.join("secret.luau"), b"return 1").unwrap();
+    let make = |path: &str| {
+        with_asset(Asset {
+            kind: AssetKind::Script,
+            path: path.into(),
+            sha256: sha256_hex(b"return 1"),
+            bytes: 8,
+        })
+    };
+    symlink("../secret.luau", project.root().join("file.luau")).unwrap();
+    symlink("..", project.root().join("folder")).unwrap();
+    symlink("real", project.root().join("inside")).unwrap();
+    for path in ["file.luau", "folder/secret.luau"] {
+        assert!(only_problem(&make(path), &project).contains("escapes"));
+        assert!(Asset::from_file(&project.root(), AssetKind::Script, path).is_err());
+    }
+    assert!(
+        make("inside/a.luau")
+            .verify_assets(&project.root())
+            .is_empty()
+    );
+}
+
+fn glb(json: &str) -> Vec<u8> {
+    let mut json = json.as_bytes().to_vec();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let mut out = b"glTF".to_vec();
+    out.extend(2_u32.to_le_bytes());
+    out.extend((20 + json.len() as u32).to_le_bytes());
+    out.extend((json.len() as u32).to_le_bytes());
+    out.extend(b"JSON");
+    out.extend(json);
+    out
+}
+
+#[test]
+fn models_must_list_the_files_they_point_to() {
+    let project = Project::new("gltf");
+    let gltf = br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"box%201.bin","byteLength":4}],
+        "images":[{"uri":"../textures/box.png"},{"uri":"data:image/png;base64,AA=="},{"bufferView":0}]}"#;
+    project.write("models/box.gltf", gltf);
+    project.write("models/box 1.bin", b"1234");
+    project.write("textures/box.png", b"png");
+    let root = project.root();
+    let mut doc = with_asset(Asset::from_file(&root, AssetKind::Model, "models/box.gltf").unwrap());
+    assert!(only_problem(&doc, &project).contains("needs `models/box 1.bin`"));
+    let buffer = Asset::from_file(&root, AssetKind::Data, "models/box 1.bin").unwrap();
+    doc.assets.insert("buffer".into(), buffer);
+    assert!(only_problem(&doc, &project).contains("needs `textures/box.png`"));
+    let image = Asset::from_file(&root, AssetKind::Texture, "textures/box.png").unwrap();
+    doc.assets.insert("image".into(), image);
+    assert!(doc.verify_assets(&root).is_empty());
+
+    for (data, reason) in [
+        (glb(r#"{"asset":{"version":"2.0"}}"#), ""),
+        (
+            glb(r#"{"images":[{"uri":"../../x.png"}]}"#),
+            "outside the project",
+        ),
+        (
+            glb(r#"{"images":[{"uri":"file:///x.png"}]}"#),
+            "outside the project",
+        ),
+        (glb(r#"{"images":"#), "broken"),
+        (b"glTF".to_vec(), "not a glTF 2 binary"),
+        (Vec::new(), "not a glTF 2 binary"),
+    ] {
+        project.write("models/a.glb", &data);
+        let doc = with_asset(Asset::from_file(&root, AssetKind::Model, "models/a.glb").unwrap());
+        if reason.is_empty() {
+            assert!(doc.verify_assets(&root).is_empty());
+        } else {
+            assert!(only_problem(&doc, &project).contains(reason));
+        }
+    }
+}
+
+#[test]
+fn saving_replaces_the_file_and_leaves_nothing_behind() {
+    let project = Project::new("save");
+    let path = project.root().join("levels/one.bslevel");
+    let mut doc = LevelDocument::from_text(&sample()).unwrap();
+    doc.save_to_path(&path).unwrap();
+    doc.name = "second".into();
+    doc.save_to_path(&path).unwrap();
+    assert_eq!(LevelDocument::load_from_path(&path).unwrap(), doc);
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    fs::write(&path, [0xff, 0xfe]).unwrap();
+    assert!(matches!(
+        LevelDocument::load_from_path(&path),
+        Err(LevelError::Io(_))
+    ));
+}
+
+#[test]
+fn broken_levels_are_refused_with_the_line_or_the_reason() {
+    let zero = "0".repeat(64);
+    let start = format!(
+        "BSLEVEL 2\nlevel \"a\"\nasset s script \"s.luau\"\nsha256 {zero}\nbytes 1\n\
+         asset m model \"m.glb\"\nsha256 {zero}\nbytes 1\n\
+         prefab p\nnode 1 \"root\"\nscript s\nnode 2 \"child\"\nparent 1\n"
+    );
+    LevelDocument::from_text(&start).unwrap();
+    for (tail, reason) in [
+        (
+            "entity 1 \"a\"\nposition 1 2",
+            "line 15: a position is missing",
+        ),
+        ("entity 1 \"a\"\nposition 1 2 x", "a position cannot be `x`"),
+        ("entity 1 \"a\"\nposition 1 2 nan", "non-finite"),
+        (
+            "entity 1 \"a\"\nposition 1 2 3 4",
+            "`4` was not expected here",
+        ),
+        (
+            "entity 1 \"a\"\nposition 0 0 0\nposition 0 0 0",
+            "`position` is given twice",
+        ),
+        (
+            "entity 1 \"a\"\nrotation 0 0 0 1\nrotation-degrees 0 0 0",
+            "given twice",
+        ),
+        ("entity 1 \"a\"\nrotation 0 0 0 2", "not a unit quaternion"),
+        ("entity 1 \"a\"\nscale 1 0 1", "must not be zero"),
+        ("entity 1 \"a\"\nfly 1", "line 15: `fly` is not known here"),
+        ("entity 1 a", "must be in quotes"),
+        ("entity 1 \"a", "a quote is not closed"),
+        ("entity 1 \"a\\q\"", "not valid text"),
+        ("entity 1 \"\"", "1 to 128"),
+        ("entity 0 \"a\"", "entity id 0"),
+        ("entity 4294967296 \"a\"", "outside 1 to"),
+        ("entity 1 \"a\"\nentity 1 \"b\"", "entity 1 is given twice"),
+        ("entity 1 \"a\"\nparent 2", "does not exist"),
+        (
+            "entity 1 \"a\"\nparent 2\nentity 2 \"b\"\nparent 1",
+            "parent loop",
+        ),
+        ("entity 1 \"a\"\nmodel m2", "not listed"),
+        (
+            "entity 1 \"a\"\nmodel s",
+            "needs a model, but asset `s` is a script",
+        ),
+        ("entity 1 \"a\"\ncollider mesh m dynamic 1", "dynamic mesh"),
+        (
+            "entity 1 \"a\"\ncollider capsule 1 1 static",
+            "at least twice the radius",
+        ),
+        (
+            "entity 1 \"a\"\ncollider box 1 1 -1 static",
+            "greater than zero",
+        ),
+        ("entity 1 \"a\"\nlight spot 5 50 40", "inner angle"),
+        ("entity 1 \"a\"\ncamera near 2 far 1", "near < far"),
+        ("entity 1 \"a\"\nparam x number 1", "needs a `script` line"),
+        (
+            "entity 1 \"a\"\nscript s\nparam x number 1\nparam x number 1",
+            "`x` is given twice",
+        ),
+        ("entity 1 \"a\"\nproperty x int 1", "`int` is not a type"),
+        ("entity 1 \"a\"\nproperty x entity 5", "does not exist"),
+        (
+            "entity 1 \"a\"\nproperty 1x bool true",
+            "must be 1 to 64 letters",
+        ),
+        ("entity 1 \"a\"\ntags a a", "tag `a` is given twice"),
+        ("entity 1 \"a\"\ncopy-of q", "not a prefab"),
+        (
+            "entity 1 \"a\"\ncopy-of p\nmodel m",
+            "write `override <node> model ...`",
+        ),
+        ("entity 1 \"a\"\nmodel m\ncopy-of p", "must come before"),
+        (
+            "entity 1 \"a\"\ncopy-of p\noverride 3 model m",
+            "no such node",
+        ),
+        (
+            "entity 1 \"a\"\ncopy-of p\noverride 1 position 1 1 1",
+            "move the root",
+        ),
+        (
+            "entity 1 \"a\"\ncopy-of p\noverride 2 param x bool true",
+            "there is no script",
+        ),
+        (
+            "entity 1 \"a\"\ncopy-of p\noverride 2 parent 1",
+            "cannot be overridden",
+        ),
+        ("prefab p", "prefab `p` is given twice"),
+        ("prefab q", "exactly one node without a parent"),
+        (
+            "prefab q\nnode 1 \"a\"\nposition 1 0 0",
+            "cannot have a transform",
+        ),
+        (
+            "prefab q\nnode 1 \"a\"\nproperty x entity 2",
+            "does not exist",
+        ),
+        (
+            "node 3 \"late\"\nentity 1 \"a\"\nnode 4 \"b\"",
+            "only possible inside a prefab",
+        ),
+        ("terrain\nheights 2 2\nrow 0 1 2", "1 of its 2 height rows"),
+        ("terrain\nheights 2 2\nrow 1 1 2", "out of order"),
+        ("terrain\nheights 9999 9999", "columns and rows"),
+        ("terrain\nterrain", "terrain is given twice"),
+        ("world\nsize 1 1 0", "greater than zero"),
+        ("world\nsun 0 0 0", "must not be zero"),
+        ("asset s script \"t.luau\"", "asset `s` is given twice"),
+        ("asset t music \"t.ogg\"", "no asset kind"),
+        ("level \"b\"", "`level` is given twice"),
+    ] {
+        let error = LevelDocument::from_text(&format!("{start}{tail}\n")).expect_err(tail);
+        assert!(error.to_string().contains(reason), "{tail:?}: {error}");
+    }
+    for (text, reason) in [
+        ("", "empty"),
+        ("BSLEVEL 3\n", "unsupported level version: 3"),
+        ("hello", "invalid level header"),
+        ("BSLEVEL 2\n", "line is missing"),
+        ("BSLEVEL 2\nsize 1", "does not start a block"),
+    ] {
+        let error = LevelDocument::from_text(text).unwrap_err();
+        assert!(error.to_string().contains(reason), "{text:?}: {error}");
+    }
+}
+
+fn pick<'a, T>(rng: &mut Rng, items: &'a [T]) -> &'a T {
+    &items[rng.gen_range_usize(items.len())]
+}
+
+/// Damaged files must give an error or a level that saves and loads again, never a crash.
+#[test]
+fn random_damage_never_crashes_the_reader() {
+    let clean = sample();
+    let words = [
+        "entity",
+        "node",
+        "prefab",
+        "copy-of",
+        "override",
+        "1",
+        "-1",
+        "0",
+        "1e39",
+        "-0",
+        "inf",
+        "18446744073709551615",
+        "\"",
+        "\\",
+        "#",
+        "\0",
+        "\r",
+        "ä",
+        "param",
+        "world",
+        "terrain",
+        "heights",
+        "row",
+        "tags",
+        "without",
+        "script",
+        "collider",
+        "box",
+        "asset",
+        "level",
+        " ",
+    ];
+    let mut rng = Rng::from_seed(0x4c45_5645_4c32);
+    let mut accepted = 0;
+    for _ in 0..4_000 {
+        let mut lines: Vec<String> = clean.lines().map(str::to_owned).collect();
+        for _ in 0..=rng.gen_range_usize(3) {
+            let at = 1 + rng.gen_range_usize(lines.len() - 1);
+            match rng.gen_range_usize(6) {
+                0 => {
+                    lines.remove(at);
+                }
+                1 => {
+                    let copy = pick(&mut rng, &lines).clone();
+                    lines.insert(at, copy);
+                }
+                2 => {
+                    let other = rng.gen_range_usize(lines.len());
+                    lines.swap(at, other);
+                }
+                3 => {
+                    let mut tokens: Vec<&str> = lines[at].split(' ').collect();
+                    let spot = rng.gen_range_usize(tokens.len());
+                    tokens[spot] = pick(&mut rng, &words);
+                    lines[at] = tokens.join(" ");
+                }
+                4 => {
+                    let mut bytes = lines[at].clone().into_bytes();
+                    if !bytes.is_empty() {
+                        let spot = rng.gen_range_usize(bytes.len());
+                        bytes[spot] = rng.next_u64() as u8;
+                    }
+                    lines[at] = String::from_utf8_lossy(&bytes).into_owned();
+                }
+                _ => lines.truncate(at + 1),
+            }
+        }
+        if let Ok(doc) = LevelDocument::from_text(&lines.join("\n")) {
+            accepted += 1;
+            let text = doc.to_text().expect("an accepted level can be saved");
+            assert_eq!(LevelDocument::from_text(&text).as_ref(), Ok(&doc));
+            assert_eq!(
+                LevelDocument::from_text(&text).unwrap().to_text().unwrap(),
+                text
+            );
+            doc.resolve().expect("an accepted level unfolds");
+        }
+    }
+    assert!(
+        accepted > 100,
+        "only {accepted} damaged files were still valid"
+    );
+}
+
+#[test]
+fn random_levels_round_trip_exactly() {
+    let mut rng = Rng::from_seed(7);
+    let float = |rng: &mut Rng| loop {
+        let value = f32::from_bits(rng.next_u64() as u32);
+        if value.is_finite() {
+            return value;
+        }
+    };
+    for _ in 0..300 {
+        let mut doc = LevelDocument::new("random");
+        doc.world.gravity = [float(&mut rng), float(&mut rng), float(&mut rng)];
+        for _ in 0..rng.gen_range_usize(20) {
+            let id = 1 + rng.next_u64() % MAX_AUTHORED_ENTITY_ID;
+            let mut components = Components::default();
+            let text: String = (0..rng.gen_range_usize(12))
+                .filter_map(|_| char::from_u32(rng.next_u64() as u32 % 0x3000))
+                .collect();
+            let number = loop {
+                let value = f64::from_bits(rng.next_u64());
+                if value.is_finite() {
+                    break value;
+                }
+            };
+            components.properties = BTreeMap::from([
+                ("t".to_owned(), Value::Text(text)),
+                ("n".to_owned(), Value::Number(number)),
+                ("b".to_owned(), Value::Bool(rng.next_u64() & 1 == 0)),
+                ("e".to_owned(), Value::Entity(id)),
+                (
+                    "v".to_owned(),
+                    Value::Vec3([float(&mut rng), 0.0, float(&mut rng)]),
+                ),
+            ]);
+            let mut entity = Entity::new(format!("entity {id}"), components).at([
+                float(&mut rng),
+                float(&mut rng),
+                float(&mut rng),
+            ]);
+            entity.parent = doc.entities.keys().next().copied();
+            if entity.parent != Some(id) {
+                // Inserting a smaller first id later cannot close a loop: parents only point at
+                // entities that already exist.
+                doc.entities.entry(id).or_insert(entity);
+            }
+        }
+        if doc.validate().is_ok() {
+            let text = doc.to_text().unwrap();
+            assert_eq!(LevelDocument::from_text(&text).unwrap(), doc, "{text}");
+        }
+    }
+}

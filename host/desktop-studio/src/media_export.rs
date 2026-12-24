@@ -159,7 +159,9 @@ impl MovieStage {
         let meta = file
             .metadata()
             .map_err(|e| format!("read verified MP4: {e}"))?;
-        if FileRevision::capture(&meta) != *expected {
+        if FileRevision::from_file(&file).map_err(|e| format!("read verified MP4: {e}"))?
+            != *expected
+        {
             return Err(changed.into());
         }
         let len = usize::try_from(meta.len()).map_err(|_| "staged MP4 is too large")?;
@@ -174,11 +176,8 @@ impl MovieStage {
             .read(&mut [0u8; 1])
             .map_err(|e| format!("read verified MP4: {e}"))?
             != 0
-            || FileRevision::capture(
-                &file
-                    .metadata()
-                    .map_err(|e| format!("read verified MP4: {e}"))?,
-            ) != *expected
+            || FileRevision::from_file(&file).map_err(|e| format!("read verified MP4: {e}"))?
+                != *expected
         {
             return Err(changed.into());
         }
@@ -228,8 +227,9 @@ impl StagedMovie {
         self.stage
             .check_pinned(&self.path, &self.revision, changed)?;
         let mut file = fs::File::open(&self.path).map_err(|e| format!("inspect MP4: {e}"))?;
-        let meta = file.metadata().map_err(|e| format!("inspect MP4: {e}"))?;
-        if FileRevision::capture(&meta) != self.revision {
+        if FileRevision::from_file(&file).map_err(|e| format!("inspect MP4: {e}"))?
+            != self.revision
+        {
             return Err(changed.into());
         }
         let mut buf = [0u8; 64 * 1024];
@@ -245,7 +245,7 @@ impl StagedMovie {
             .read(&mut [0u8; 1])
             .map_err(|e| format!("check MP4: {e}"))?
             != 0
-            || FileRevision::capture(&file.metadata().map_err(|e| format!("check MP4: {e}"))?)
+            || FileRevision::from_file(&file).map_err(|e| format!("check MP4: {e}"))?
                 != self.revision
         {
             return Err(changed.into());

@@ -165,6 +165,9 @@ pub(super) fn decode(path: &Path, root: &str) -> Result<StudioSessionData, Strin
         } else {
             let index = members::get(path, key, len.div_ceil(BLOCK) * KEY_BYTES)?;
             let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len)
+                .map_err(|e| format!("project document {name}: {e}"))?;
             for part in index.as_chunks::<KEY_BYTES>().0 {
                 let hash = std::str::from_utf8(part).map_err(|_| "invalid block key")?;
                 let chunk = members::get(path, hash, BLOCK.min(len - bytes.len()))?;
@@ -222,5 +225,6 @@ pub fn export_portable_project(source: &Path, destination: &Path) -> Result<Path
     guard.check_owner()?;
     publish::exclusive(&stage, &target).map_err(|e| format!("publish portable folder: {e}"))?;
     guard.preserve();
+    storage::sync_folder(&parent);
     Ok(destination.join(name))
 }

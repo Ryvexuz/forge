@@ -1037,25 +1037,11 @@ fn vacant(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn same_entry(opened: &fs::Metadata, named: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        opened.dev() == named.dev() && opened.ino() == named.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        opened
-            .created()
-            .is_ok_and(|stamp| named.created().ok() == Some(stamp))
-    }
-}
-
 /// Retain the identity of each ancestor. A parent can be replaced by a
 /// different ordinary directory as well as by a symlink during generation.
 struct Directory {
     path: PathBuf,
-    metadata: fs::Metadata,
+    id: foundation::file_id::FileId,
     #[cfg(unix)]
     _handle: Option<fs::File>,
 }
@@ -1066,18 +1052,21 @@ impl Directory {
         if !metadata.is_dir() {
             return Err(at(&path, "expected a directory"));
         }
+        let id = foundation::file_id::FileId::from_path(&path).map_err(|e| at(&path, e))?;
         Ok(Self {
             #[cfg(unix)]
             // Pin the inode against reuse where directory read access permits.
             _handle: fs::File::open(&path).ok(),
             path,
-            metadata,
+            id,
         })
     }
 
     fn check(&self) -> Result<(), String> {
         let current = fs::symlink_metadata(&self.path).map_err(|e| at(&self.path, e))?;
-        if !current.is_dir() || !same_entry(&self.metadata, &current) {
+        let current_id =
+            foundation::file_id::FileId::from_path(&self.path).map_err(|e| at(&self.path, e))?;
+        if !current.is_dir() || self.id != current_id {
             return Err(at(&self.path, "directory changed"));
         }
         Ok(())
@@ -1102,13 +1091,14 @@ impl SavedFile {
         if !metadata.is_file() || metadata.permissions().readonly() {
             return Err(at(path, "not a writable regular file"));
         }
+        let named_id = foundation::file_id::FileId::from_path(path).map_err(|e| at(path, e))?;
         let mut handle = OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
             .map_err(|e| at(path, e))?;
-        let opened = handle.metadata().map_err(|e| at(path, e))?;
-        if !same_entry(&opened, &metadata) {
+        let opened_id = foundation::file_id::FileId::from_file(&handle).map_err(|e| at(path, e))?;
+        if opened_id != named_id {
             return Err(at(path, "file changed while opening"));
         }
         let (_, digest) =
@@ -1183,9 +1173,12 @@ impl SavedFile {
     fn check(&self) -> Result<(), String> {
         let path = &self.path;
         let named = fs::symlink_metadata(path).map_err(|e| at(path, e))?;
+        let named_id = foundation::file_id::FileId::from_path(path).map_err(|e| at(path, e))?;
         let opened = self.handle.metadata().map_err(|e| at(path, e))?;
+        let opened_id =
+            foundation::file_id::FileId::from_file(&self.handle).map_err(|e| at(path, e))?;
         if !named.is_file()
-            || !same_entry(&opened, &named)
+            || opened_id != named_id
             || named.permissions() != self.permissions
             || named.len() != opened.len()
         {
@@ -1198,8 +1191,7 @@ impl SavedFile {
             handle.rewind().map_err(|e| at(path, e))?;
             handle
         };
-        // Creation times can be inherited by a replacement at a reused name.
-        // Check the bytes at the name as well on platforms without inode IDs.
+        // Keep the named-path digest check as defense in depth on non-Unix.
         #[cfg(not(unix))]
         let mut file = fs::File::open(path).map_err(|e| at(path, e))?;
         let (_, digest) = foundation::sha256::sha256_reader(&mut file).map_err(|e| at(path, e))?;
@@ -1207,8 +1199,9 @@ impl SavedFile {
             return Err(at(path, "file contents changed"));
         }
         let current = fs::symlink_metadata(path).map_err(|e| at(path, e))?;
+        let current_id = foundation::file_id::FileId::from_path(path).map_err(|e| at(path, e))?;
         if !current.is_file()
-            || !same_entry(&opened, &current)
+            || opened_id != current_id
             || current.permissions() != self.permissions
             || current.len() != opened.len()
         {

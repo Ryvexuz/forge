@@ -14,6 +14,7 @@ use live_link::LiveDocument;
 use live_link::generate_synthetic_dem_ascii;
 use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp};
 
+use self::gpu::RendererChoice;
 use crate::audio_fx::{GameAudioEngine, GameAudioKind};
 use crate::physics::{
     BodyDrive, BodyId, KinematicFallback, PhysicsSettings, PhysicsWorld, RapierPhysicsWorld,
@@ -24,12 +25,14 @@ use crate::NavGrid;
 use crate::win32_game::{InputState, Placement, Win32GameWindow};
 
 mod contact;
+pub mod gpu;
 mod hud;
 mod jewel;
 mod landscape;
 mod groundcover;
 mod material;
 mod runner;
+mod scenery;
 mod sky;
 pub use material::RunnerMaterial;
 
@@ -347,6 +350,8 @@ pub struct PlayableGame {
     drone_alert_cooldowns: Vec<f32>,
     mission_completed_at: Option<f32>,
     habit: bool,
+    /// Changes whenever the level geometry does, and never repeats within a process.
+    scene_id: u64,
     hot_reload_toast_timer: f32,
     sim_tick: u64,
     cam_pivot: [f32; 3],
@@ -580,6 +585,7 @@ impl PlayableGame {
             drone_alert_cooldowns: Vec::new(),
             mission_completed_at: None,
             habit,
+            scene_id: next_scene_id(),
             contact_shadows: true,
             hot_reload_toast_timer: 0.0,
             sim_tick: 0,
@@ -640,6 +646,7 @@ impl PlayableGame {
         self.dag = dag;
         self.gi_grid = gi_grid;
         self.terrain_heights = terrain_heights;
+        self.scene_id = next_scene_id();
         self.authored_level = Some(level.clone());
         self.reset();
         self.hot_reload_toast = Some(format!("RELOADED: {}", level.name.to_ascii_uppercase()));
@@ -2054,30 +2061,41 @@ pub fn builtin_campaign_levels() -> Vec<PlayableLevel> {
 
 /// Launches the live visible `1280 x 720` `"Broadsword Game"` interactive desktop window.
 pub fn run_interactive() -> Result<(), String> {
-    run_interactive_campaign()
+    run_interactive_campaign(RendererChoice::Auto)
 }
 
 /// Launches the live interactive 3-stage campaign desktop window (`Alpine` -> `Forest` -> `Volcanic`).
-pub fn run_interactive_campaign() -> Result<(), String> {
+pub fn run_interactive_campaign(renderer: RendererChoice) -> Result<(), String> {
     let levels = builtin_campaign_levels();
-    run_interactive_game(PlayableGame::from_campaign(levels, false), None)
+    run_interactive_game(PlayableGame::from_campaign(levels, false), None, renderer)
 }
 
 /// Launches the live visible `1280 x 720` interactive game window loaded from an optional `.bslevel`.
-pub fn run_interactive_with_level(level: Option<&PlayableLevel>) -> Result<(), String> {
-    run_interactive_game(PlayableGame::from_level(level, false), None)
+pub fn run_interactive_with_level(
+    level: Option<&PlayableLevel>,
+    renderer: RendererChoice,
+) -> Result<(), String> {
+    run_interactive_game(PlayableGame::from_level(level, false), None, renderer)
 }
 
 /// Launches the live visible `1280 x 720` interactive game window watching a `.bslevel` path for live hot-reload.
-pub fn run_interactive_with_level_path(level_path: &Path) -> Result<(), String> {
+pub fn run_interactive_with_level_path(
+    level_path: &Path,
+    renderer: RendererChoice,
+) -> Result<(), String> {
     let loaded = PlayableLevel::load_from_path(level_path).map_err(|e| e.to_string())?;
-    run_interactive_game(PlayableGame::from_level(Some(&loaded), false), Some(level_path))
+    run_interactive_game(PlayableGame::from_level(Some(&loaded), false), Some(level_path), renderer)
 }
 
-fn run_interactive_game(mut game: PlayableGame, watch_path: Option<&Path>) -> Result<(), String> {
-    let mut win = Win32GameWindow::open("Broadsword Game", GAME_WIDTH, GAME_HEIGHT, Placement::Normal)?;
+fn run_interactive_game(
+    mut game: PlayableGame,
+    watch_path: Option<&Path>,
+    renderer: RendererChoice,
+) -> Result<(), String> {
+    // A step may start this early, so that vsync jitter around 60 Hz never skips or doubles one.
+    const DUE: f32 = FIXED_DT * 0.9;
+    let mut display = gpu::display::Display::open(renderer)?;
     let mut audio_out = crate::GameAudioOut::try_open(44_100, 2).ok();
-    let mut buf = vec![0_u8; GAME_WIDTH * GAME_HEIGHT * 4];
     let mut prev = Instant::now();
     let mut accum = 0.0_f32;
     let mut last_poll = Instant::now();
@@ -2085,11 +2103,7 @@ fn run_interactive_game(mut game: PlayableGame, watch_path: Option<&Path>) -> Re
         .and_then(|p| std::fs::metadata(p).ok())
         .and_then(|m| m.modified().ok());
 
-    while win.is_open() {
-        if !win.poll_events() {
-            break;
-        }
-
+    while display.window.poll_events() {
         if let Some(p) = watch_path
             && last_poll.elapsed() >= Duration::from_millis(500)
         {
@@ -2109,8 +2123,14 @@ fn run_interactive_game(mut game: PlayableGame, watch_path: Option<&Path>) -> Re
         prev = now;
         accum += frame_dt;
 
-        while accum >= FIXED_DT {
-            let input = win.take_tick_input();
+        if accum < DUE {
+            // Nothing has moved since the last image.
+            std::thread::sleep(Duration::from_secs_f32(DUE - accum));
+            continue;
+        }
+
+        while accum >= DUE {
+            let input = display.window.take_tick_input();
             game.step(&input, FIXED_DT);
             if !game.audio_muted
                 && let Some(ref mut ao) = audio_out
@@ -2121,9 +2141,7 @@ fn run_interactive_game(mut game: PlayableGame, watch_path: Option<&Path>) -> Re
             accum -= FIXED_DT;
         }
 
-        game.render_frame(&mut buf, GAME_WIDTH, GAME_HEIGHT);
-        win.present_bgra(&buf, GAME_WIDTH, GAME_HEIGHT)?;
-        std::thread::sleep(Duration::from_millis(2));
+        display.present(&mut game)?;
     }
     Ok(())
 }
@@ -2242,11 +2260,21 @@ fn sample_heights_at(heights: &[f32], x: f32, z: f32) -> f32 {
     sample_terrain_height(heights, TERRAIN_GRID_N, TERRAIN_WORLD_SIZE, x, z)
 }
 
-fn build_level_scene(
-    level: Option<&PlayableLevel>,
-    theme: &BiomeTheme,
-    habit: bool,
-) -> (ClusterDag, VoxelGiGrid, Vec<f32>) {
+fn next_scene_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The meshes a level is made of, before the CPU renderer clusters them.
+struct LevelMeshes {
+    terrain: SourceMesh,
+    terrain_heights: Vec<f32>,
+    props: SourceMesh,
+    surroundings: Option<SourceMesh>,
+}
+
+fn level_meshes(level: Option<&PlayableLevel>, theme: &BiomeTheme, habit: bool) -> LevelMeshes {
     let mut terrain = if habit {
         let n = TERRAIN_GRID_N + 1;
         SourceMesh::from_heightfield(n, n, &vec![0.0; n * n], TERRAIN_WORLD_SIZE, TERRAIN_HEIGHT_SCALE)
@@ -2312,48 +2340,23 @@ fn build_level_scene(
         }
     }
 
-    let mut props_mesh = SourceMesh {
-        positions: Vec::new(),
-        normals: Vec::new(),
-        colors: Vec::new(),
-        indices: Vec::new(),
-        is_foliage: false,
-    };
-    if let Some(lvl) = level {
-        for e in lvl.entities.iter().filter(|e| e.kind == LevelEntityKind::Prop) {
-            let prop_src = SourceMesh::biome_prop(theme.prop_kind, e.id.max(1));
-            let base_v = props_mesh.positions.len() as u32;
-            let ground_y = sample_heights_at(&terrain_heights, e.pos[0], e.pos[2]);
-            let (sy, cy) = e.yaw.sin_cos();
-            for p in &prop_src.positions {
-                let rx = p[0] * cy - p[2] * sy;
-                let rz = p[0] * sy + p[2] * cy;
-                props_mesh
-                    .positions
-                    .push([e.pos[0] + rx, ground_y + p[1], e.pos[2] + rz]);
-            }
-            for n in &prop_src.normals {
-                let rx = n[0] * cy - n[2] * sy;
-                let rz = n[0] * sy + n[2] * cy;
-                props_mesh.normals.push([rx, n[1], rz]);
-            }
-            props_mesh.colors.extend_from_slice(&prop_src.colors);
-            for &[a, b, c] in &prop_src.indices {
-                props_mesh
-                    .indices
-                    .push([base_v + a, base_v + b, base_v + c]);
-            }
-        }
-    }
+    let props_mesh = scenery::build_level_props(level, theme, &terrain_heights, habit);
 
+    let surroundings = (!habit).then(|| landscape::surroundings(&terrain, theme));
+    LevelMeshes { terrain, terrain_heights, props: props_mesh, surroundings }
+}
+
+fn build_level_scene(
+    level: Option<&PlayableLevel>,
+    theme: &BiomeTheme,
+    habit: bool,
+) -> (ClusterDag, VoxelGiGrid, Vec<f32>) {
+    let LevelMeshes { terrain, terrain_heights, props, surroundings } =
+        level_meshes(level, theme, habit);
     let mut meshes = vec![&terrain];
-    let surroundings;
-    if !habit {
-        surroundings = landscape::surroundings(&terrain, theme);
-        meshes.push(&surroundings);
-    }
-    if !props_mesh.indices.is_empty() {
-        meshes.push(&props_mesh);
+    meshes.extend(&surroundings);
+    if !props.indices.is_empty() {
+        meshes.push(&props);
     }
     let dag = if habit {
         ClusterDag::build_multi(&meshes)

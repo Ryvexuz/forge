@@ -1675,9 +1675,29 @@ fn create_staging_dir(out_dir: &Path, name: &str) -> BridgeResult<PathBuf> {
 
 /// Record files actually acquired by this attempt. A recovery directory can
 /// also hold un-restored originals and entries deposited by other writers.
+#[derive(Clone)]
+struct TrackedFile {
+    id: foundation::file_id::FileId,
+    meta: std::fs::Metadata,
+}
+
+impl TrackedFile {
+    fn from_path(path: &Path) -> std::io::Result<Self> {
+        let meta = std::fs::symlink_metadata(path)?;
+        let id = foundation::file_id::FileId::from_path(path)?;
+        Ok(Self { id, meta })
+    }
+
+    fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        let id = foundation::file_id::FileId::from_file(file)?;
+        Ok(Self { id, meta })
+    }
+}
+
 #[derive(Default)]
 struct StageCleanup {
-    files: BTreeMap<PathBuf, std::fs::Metadata>,
+    files: BTreeMap<PathBuf, TrackedFile>,
     previous: bool,
     retain: bool,
 }
@@ -1687,38 +1707,20 @@ fn check_publication_dir(path: &Path) -> BridgeResult<()> {
     require_real_dir(path, &meta)
 }
 
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    let same = {
-        use std::os::unix::fs::MetadataExt;
-        a.dev() == b.dev() && a.ino() == b.ino()
-    };
-    #[cfg(not(unix))]
-    let same = a.created().ok() == b.created().ok();
-    same && a.is_file() && b.is_file()
+fn same_file(a: &TrackedFile, b: &TrackedFile) -> bool {
+    a.id == b.id && a.meta.is_file() && b.meta.is_file()
 }
 
-fn unchanged_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+fn unchanged_file(a: &TrackedFile, b: &TrackedFile) -> bool {
     same_file(a, b)
-        && a.len() == b.len()
-        && a.modified().ok() == b.modified().ok()
-        && a.permissions() == b.permissions()
+        && a.meta.len() == b.meta.len()
+        && a.meta.modified().ok() == b.meta.modified().ok()
+        && a.meta.permissions() == b.meta.permissions()
 }
 
-// NTFS can reuse a prior creation time when a name is reoccupied. Capture
-// the metadata at the new name, keeping the pre-move owner tracked until
-// this succeeds. Unix still requires the very same device and inode.
-fn capture_renamed(path: &Path, owner: &mut std::fs::Metadata) -> std::io::Result<()> {
-    let current = std::fs::symlink_metadata(path)?;
-    #[cfg(unix)]
-    let valid = unchanged_file(&current, owner);
-    #[cfg(not(unix))]
-    let valid = current.is_file()
-        && owner.is_file()
-        && current.len() == owner.len()
-        && current.permissions() == owner.permissions()
-        && current.modified().ok() == owner.modified().ok();
-    if !valid {
+fn capture_renamed(path: &Path, owner: &mut TrackedFile) -> std::io::Result<()> {
+    let current = TrackedFile::from_path(path)?;
+    if !unchanged_file(&current, owner) {
         return Err(std::io::Error::other("artifact changed during rename"));
     }
     *owner = current;
@@ -1729,7 +1731,10 @@ impl StageCleanup {
     fn check_file(&self, path: &Path) -> BridgeResult<()> {
         let changed = || io_msg(path, "staging file missing or changed");
         let expected = self.files.get(path).ok_or_else(changed)?;
-        if !lstat(path)?.is_some_and(|current| unchanged_file(expected, &current)) {
+        let Some(_) = lstat(path)? else {
+            return Err(changed());
+        };
+        if !TrackedFile::from_path(path).is_ok_and(|current| unchanged_file(expected, &current)) {
             return Err(changed());
         }
         Ok(())
@@ -1765,9 +1770,10 @@ fn write_new_file(path: &Path, bytes: &[u8], cleanup: &mut StageCleanup) -> Brid
         .open(path)
         .map_err(|e| io_err(path, e))?;
     let written = f.write_all(bytes).and_then(|()| f.sync_all());
-    let identity = f.metadata().map_err(|e| io_err(path, e))?;
+    let identity = TrackedFile::from_file(&f).map_err(|e| io_err(path, e))?;
     drop(f);
-    let current = lstat(path)?.ok_or_else(|| io_msg(path, "staging file disappeared"))?;
+    let _ = lstat(path)?.ok_or_else(|| io_msg(path, "staging file disappeared"))?;
+    let current = TrackedFile::from_path(path).map_err(|e| io_err(path, e))?;
     if !same_file(&identity, &current) {
         return Err(io_msg(path, "staging file replaced"));
     }
@@ -1866,9 +1872,17 @@ fn stage_and_commit(
         let mut install = || {
             check_publication_dir(job_dir)?;
             check_publication_dir(&backup)?;
-            let old = lstat(&target)?;
+            let old = match lstat(&target)? {
+                Some(meta) => Some(TrackedFile {
+                    id: foundation::file_id::FileId::from_path(&target)
+                        .map_err(|e| io_err(&target, e))?,
+                    meta,
+                }),
+                None => None,
+            };
             let had_previous = old.is_some();
-            if let Some(meta) = &old {
+            if let Some(entry) = &old {
+                let meta = &entry.meta;
                 if meta.file_type().is_symlink() {
                     return Err(io_msg(&target, "refusing to overwrite a symbolic link"));
                 }
@@ -1923,10 +1937,11 @@ fn stage_and_commit(
         let mut restore = || {
             check_publication_dir(job_dir)?;
             let current = lstat(&target)?;
-            if let Some(meta) = &current {
+            if lstat(&target)?.is_some() {
                 let changed = || io_msg(&target, "target occupied or edited");
                 let (expected, installed) = installed.as_ref().ok_or_else(changed)?;
-                if !unchanged_file(meta, installed) {
+                let current = TrackedFile::from_path(&target).map_err(|e| io_err(&target, e))?;
+                if !unchanged_file(&current, installed) {
                     return Err(changed());
                 }
                 use std::io::Read as _;

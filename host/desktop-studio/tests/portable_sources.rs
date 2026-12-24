@@ -536,7 +536,7 @@ fn fixture(path: &str) -> String {
 /// The biped rig with its buffer and a texture in files beside it.
 fn write_rig(path: &Path) {
     let text = fs::read_to_string(fixture(
-        "domains/model/animation-core/tests/fixtures/rigged_biped.gltf",
+        "platform/animation-core/tests/fixtures/rigged_biped.gltf",
     ))
     .unwrap();
     let start = text.find("data:").unwrap();

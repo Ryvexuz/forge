@@ -270,7 +270,7 @@ Studio previews 128 × 128 cells with a procedural base scale of 14. The standal
 | Image and Texture Studio, **GAME VIEW** | The paint revision on a dedicated runner. Painting here tests appearance independently of the terrain editor. |
 | `broadsword-game --level crossing.bslevel` | Interactive movement and prop contact. Use WASD, Shift to sprint, Space to jump, Q/E to turn, R to reset, M for mute and Esc to exit. The loose file can reload while playing. With no arguments or `--campaign` the game opens its three-stage campaign. Press N to cycle between stages. |
 | `dcc_live_bundle` | A navigation snapshot and recorded simulation check for a supported level. |
-| **PKG GAME [F8]** or `--package-game` | A folder with assets and a launcher for a finite automatic check. |
+| **PKG GAME [F8]** or `--package-game` | A folder with assets, the player and a launcher that opens the level. |
 | **EXPORT GAME** in Habit | A playable collection route with a saved input recording and pinned artwork. |
 
 In the standalone game, follow the diamond on the compass toward the nearest remaining crystal. The distance measures horizontal separation in metres. A crystal on a ledge can still require a jump. The clock holds the time of the last pickup after **MISSION COMPLETE**. Press **R** to retry the same route. In the campaign, **N** also lets you switch stages before finishing one.
@@ -303,9 +303,11 @@ Use a matching `broadsword-game` beside Studio. Choose **FILES** → **Export ga
 
 **Check the selected mesh before sharing.** A visible imported GLB travels byte for byte, including hidden nodes and embedded extras. An OBJ conversion uses zero UVs. With no selected import the exporter builds the painted character. The WAV comes from the pattern. The session included here contains settings only. Inspect `assets/` for `level.bslevel`, `hero_character.glb`, `hero_albedo.png`, `soundtrack.wav` and `session.bssession`. Also check `export_manifest.json`, `PACKAGE_MANIFEST.txt`, the executable and the launcher. Check for `is_authored_scene` set to true and `is_demo_fallback` set to false. In the exported level confirm the width of 96 m, height scale of 10 and spawn (0, 1, 12). Older builds could replace that scale with the preview value of 14.
 
-Move the complete folder and run its launcher from another directory. On Linux use `./crossing-game/launch_playtest.sh`. In PowerShell use `.\crossing-game\launch_playtest.bat`. The default check runs eight automatic frames. For an explicit length, run `broadsword-game --manifest crossing-game/export_manifest.json --smoke-frames 60` with a matching trusted player. Expect `manifest_verified=true`, `level=crossing`, four entities and asset hashes. Restore a missing or changed file from the same export or rebuild into another folder.
+Move the complete folder and run its launcher from another directory. On Linux use `./crossing-game/launch_playtest.sh`. In PowerShell use `.\crossing-game\launch_playtest.bat`. The launcher checks every packaged file and opens the level for play. Add `--smoke-frames 60` to run an automatic check without a window instead. Older packages always ran an eight-frame check. You can also run `broadsword-game --manifest crossing-game/export_manifest.json --smoke-frames 60` with a matching trusted player. Expect `manifest_verified=true`, `level=crossing`, four entities and asset hashes. Restore a missing or changed file from the same export or rebuild into another folder.
 
-The manifest route decodes the GLB, PNG and WAV and steps the level. A visible window, manual input, the selected model on screen and soundtrack playback all need separate checks on the destination system. A moved folder can still require platform libraries such as SDL3 on Linux.
+The automatic check decodes the GLB, PNG and WAV and steps the level. The game window plays the exported level with the built-in runner and sound effects. It does not show the packaged GLB or play the packaged WAV yet. Check the window, input and sound on the destination system.
+
+On Linux the package includes `libSDL3.so.0` and `SDL3-LICENSE.txt`, and the launcher uses that copy. The other PC needs no SDL3 installed. It still needs a desktop session, x86-64 and a C library at least as new as the one the player was built with. If Studio cannot find SDL3 while exporting, the export message says so and the other PC must supply SDL3.
 
 ## Finish and move a Habit trail
 

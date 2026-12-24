@@ -7,7 +7,9 @@ mod offscreen;
 pub mod presenter;
 pub mod ray_query;
 pub mod reference;
+mod render_surface;
 pub mod rt_types;
+pub mod scene;
 pub mod visbuffer;
 
 pub use bytemuck;
@@ -20,6 +22,7 @@ pub use offscreen::OffscreenPresenter;
 pub use pollster;
 pub use presenter::{NativeSurfaceTarget, SurfacePresenter};
 pub use ray_query::{RAY_QUERY_BVH_WGSL, RAY_QUERY_HW_WGSL, RayQueryService};
+pub use render_surface::RenderSurface;
 pub use rt_types::{
     AccelBuildStats, GpuAddressMode, GpuTextureAtlas, GpuTextureDesc, GpuTextureFilter,
     GpuTextureFormat, RayTracingBackend,
@@ -141,7 +144,9 @@ fn read_windows_kits_root_from_registry() -> Vec<PathBuf> {
             };
             if q2 == 0 {
                 let words: Vec<u16> = buf[..byte_len as usize]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .take_while(|&w| w != 0)
                     .collect();
@@ -226,9 +231,10 @@ fn find_dynamic_dxc_paths() -> Option<(String, String)> {
 
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
-            && let Some(pair) = has_dxc_pair(exe_dir) {
-                return Some(pair);
-            }
+        && let Some(pair) = has_dxc_pair(exe_dir)
+    {
+        return Some(pair);
+    }
 
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -264,9 +270,10 @@ fn find_dynamic_dxc_paths() -> Option<(String, String)> {
 
     for env_key in ["SystemRoot", "WINDIR"] {
         if let Some(sys_root) = std::env::var_os(env_key)
-            && let Some(pair) = has_dxc_pair(&PathBuf::from(sys_root).join("System32")) {
-                return Some(pair);
-            }
+            && let Some(pair) = has_dxc_pair(&PathBuf::from(sys_root).join("System32"))
+        {
+            return Some(pair);
+        }
     }
     None
 }
@@ -439,16 +446,23 @@ pub fn is_software_adapter_info(device_type: wgpu::DeviceType, name: &str) -> bo
 pub enum GpuError {
     UnknownBackend(String),
     NoAdapter(BackendKind),
-    HardwareAdapterRequired { found: AdapterSummary },
+    HardwareAdapterRequired {
+        found: AdapterSummary,
+    },
     RequestDevice(String),
     BufferMap(String),
     InvalidInput(String),
+    /// The device refused a command or a resource.
+    Rejected(String),
+    DeviceLost(String),
 }
 
 impl fmt::Display for GpuError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownBackend(s) => write!(f, "unknown backend: '{s}' (expected vulkan|dx12|gl)"),
+            Self::UnknownBackend(s) => {
+                write!(f, "unknown backend: '{s}' (expected vulkan|dx12|gl)")
+            }
             Self::NoAdapter(b) => write!(f, "no wgpu adapter available for backend {b}"),
             Self::HardwareAdapterRequired { found } => write!(
                 f,
@@ -458,6 +472,8 @@ impl fmt::Display for GpuError {
             Self::RequestDevice(msg) => write!(f, "request_device failed: {msg}"),
             Self::BufferMap(msg) => write!(f, "buffer map failed: {msg}"),
             Self::InvalidInput(msg) => write!(f, "invalid GPU input: {msg}"),
+            Self::Rejected(msg) => write!(f, "GPU rejected the work: {msg}"),
+            Self::DeviceLost(msg) => write!(f, "GPU device lost: {msg}"),
         }
     }
 }
@@ -837,6 +853,9 @@ impl GpuContext {
             if avail.contains(wgpu::Features::TIMESTAMP_QUERY) {
                 features |= wgpu::Features::TIMESTAMP_QUERY;
             }
+            if avail.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+                features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+            }
             let hw_rt = wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE
                 | wgpu::Features::EXPERIMENTAL_RAY_QUERY;
             if avail.contains(hw_rt) {
@@ -1048,11 +1067,16 @@ impl GpuDevice {
             ("compute_rt.wgsl", COMPUTE_RT_WGSL),
             ("ray_query_bvh.wgsl", RAY_QUERY_BVH_WGSL),
         ] {
-            self.ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let _module = self.ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(src.into()),
-            });
+            self.ctx
+                .device
+                .push_error_scope(wgpu::ErrorFilter::Validation);
+            let _module = self
+                .ctx
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(name),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                });
             if let Some(err) = pollster::block_on(self.ctx.device.pop_error_scope()) {
                 return Err(GpuError::InvalidInput(format!(
                     "WGSL validation failed for {name}: {err}"
@@ -1071,15 +1095,21 @@ impl GpuDevice {
         let mut padded = bytes.to_vec();
         padded.resize(aligned_len as usize, 0);
 
-        let src_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("roundtrip-src"),
-            contents: &padded,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        });
+        let src_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("roundtrip-src"),
+                contents: &padded,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            });
         let readback = self.readback_buffer(aligned_len);
-        let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("roundtrip-enc"),
-        });
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("roundtrip-enc"),
+            });
         encoder.copy_buffer_to_buffer(&src_buf, 0, &readback, 0, aligned_len);
         self.ctx.queue.submit(Some(encoder.finish()));
 
@@ -1100,59 +1130,77 @@ impl GpuDevice {
         let out_bytes = std::mem::size_of_val(input) as u64;
         let hist_bytes = (16 * std::mem::size_of::<u32>()) as u64;
 
-        let in_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("prefix-in"),
-            contents: cast_slice(input),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let in_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("prefix-in"),
+                contents: cast_slice(input),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
         let out_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("prefix-out"),
             size: out_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let hist_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("prefix-hist"),
-            contents: &[0_u8; 64],
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        });
+        let hist_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("prefix-hist"),
+                contents: &[0_u8; 64],
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            });
         let out_readback = self.readback_buffer(out_bytes);
         let hist_readback = self.readback_buffer(hist_bytes);
 
-        let module = self.ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("prefix_sum.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(PREFIX_SUM_WGSL.into()),
-        });
-        let pipeline = self.ctx.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("prefix-sum-pipeline"),
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-        let bind_group = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("prefix-sum-bg"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: in_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: out_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: hist_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let module = self
+            .ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("prefix_sum.wgsl"),
+                source: wgpu::ShaderSource::Wgsl(PREFIX_SUM_WGSL.into()),
+            });
+        let pipeline = self
+            .ctx
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("prefix-sum-pipeline"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+        let bind_group = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("prefix-sum-bg"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: in_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: out_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: hist_buf.as_entire_binding(),
+                    },
+                ],
+            });
 
-        let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("prefix-sum-enc"),
-        });
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("prefix-sum-enc"),
+            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("prefix-sum-pass"),
@@ -1193,21 +1241,30 @@ impl GpuDevice {
         };
         let bytes = (expected * std::mem::size_of::<f32>()) as u64;
 
-        let params_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("matmul-params"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let a_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("matmul-a"),
-            contents: cast_slice(a),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let b_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("matmul-b"),
-            contents: cast_slice(b),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let params_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("matmul-params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let a_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("matmul-a"),
+                contents: cast_slice(a),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let b_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("matmul-b"),
+                contents: cast_slice(b),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
         let c_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("matmul-c"),
             size: bytes,
@@ -1216,45 +1273,57 @@ impl GpuDevice {
         });
         let c_readback = self.readback_buffer(bytes);
 
-        let module = self.ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("matmul.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(MATMUL_WGSL.into()),
-        });
-        let pipeline = self.ctx.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("matmul-pipeline"),
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-        let bind_group = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("matmul-bg"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: a_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: b_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: c_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let module = self
+            .ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("matmul.wgsl"),
+                source: wgpu::ShaderSource::Wgsl(MATMUL_WGSL.into()),
+            });
+        let pipeline = self
+            .ctx
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("matmul-pipeline"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+        let bind_group = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("matmul-bg"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: a_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: b_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: c_buf.as_entire_binding(),
+                    },
+                ],
+            });
 
         let wg = dim.div_ceil(16);
-        let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("matmul-enc"),
-        });
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("matmul-enc"),
+            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("matmul-pass"),
@@ -1273,7 +1342,11 @@ impl GpuDevice {
 
     /// Renders `verts` (triangle list) into an offscreen `size x size` `Rgba8Unorm` texture with
     /// `Depth32Float` depth testing, returning tight row-major RGBA8 bytes.
-    pub fn run_render_triangles(&self, verts: &[TriVertex], size: u32) -> Result<Vec<u8>, GpuError> {
+    pub fn run_render_triangles(
+        &self,
+        verts: &[TriVertex],
+        size: u32,
+    ) -> Result<Vec<u8>, GpuError> {
         if size == 0 || !verts.len().is_multiple_of(3) {
             return Err(GpuError::InvalidInput(format!(
                 "render requires size > 0 and triangle-list vertex count multiple of 3 (size={size}, verts={})",
@@ -1309,70 +1382,79 @@ impl GpuDevice {
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let vbuf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("render-vbuf"),
-            contents: cast_slice(verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
+        let vbuf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("render-vbuf"),
+                contents: cast_slice(verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
 
-        let module = self.ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("triangles.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(TRIANGLES_WGSL.into()),
-        });
-        let pipeline = self.ctx.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("triangles-pipeline"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<TriVertex>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            offset: 0,
-                            shader_location: 0,
-                            format: wgpu::VertexFormat::Float32x3,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 12,
-                            shader_location: 1,
-                            format: wgpu::VertexFormat::Float32x4,
-                        },
-                    ],
-                }],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview: None,
-            cache: None,
-        });
+        let module = self
+            .ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("triangles.wgsl"),
+                source: wgpu::ShaderSource::Wgsl(TRIANGLES_WGSL.into()),
+            });
+        let pipeline = self
+            .ctx
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("triangles-pipeline"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<TriVertex>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                offset: 0,
+                                shader_location: 0,
+                                format: wgpu::VertexFormat::Float32x3,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 12,
+                                shader_location: 1,
+                                format: wgpu::VertexFormat::Float32x4,
+                            },
+                        ],
+                    }],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview: None,
+                cache: None,
+            });
 
         let unpadded_bpr = size * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -1380,9 +1462,12 @@ impl GpuDevice {
         let readback_bytes = (padded_bpr as u64) * (size as u64);
         let readback = self.readback_buffer(readback_bytes);
 
-        let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("render-enc"),
-        });
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("render-enc"),
+            });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("render-pass"),

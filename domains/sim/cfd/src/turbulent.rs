@@ -44,7 +44,7 @@ use std::fmt;
 use numerics::dense::DVector;
 use numerics::sparse::{CsrMatrix, SparseCholeskyFactor};
 
-use crate::solver::{CfdError, KEpsilonState, flux};
+use crate::solver::{CfdError, DEFAULT_UPWIND, KEpsilonState, blended_flux};
 use crate::wall::{WallDiagnostics, WallFunctionParams, WallPointInput, WallSample, WallTreatment};
 
 /// Left/right (x-direction) boundary treatment. Bottom and top are always no-slip walls.
@@ -592,6 +592,8 @@ pub struct TurbulentFlow {
     wall: WallTreatment,
     /// `y+_crit` of the active wall function (unused for `NoSlip`).
     wall_crit: f64,
+    /// Share of donor-cell dissipation in the momentum flux.
+    upwind: f64,
 }
 
 impl fmt::Debug for TurbulentFlow {
@@ -746,7 +748,23 @@ impl TurbulentFlow {
             pressure,
             wall: WallTreatment::NoSlip,
             wall_crit: 0.0,
+            upwind: DEFAULT_UPWIND,
         })
+    }
+
+    /// Set the share of donor-cell (upwind) dissipation in the momentum flux,
+    /// from 0 for central differences to 1 for pure upwind.
+    ///
+    /// The default is [`DEFAULT_UPWIND`]. Upwinding damps wiggles on coarse
+    /// grids but acts like extra viscosity and makes the scheme first order.
+    /// Central differences are second order and need a grid that resolves the
+    /// boundary layers, and a time step below `2 nu / |u|^2`.
+    pub fn with_upwind(mut self, upwind: f64) -> Result<Self, CfdError> {
+        if !(0.0..=1.0).contains(&upwind) {
+            return Err(CfdError::InvalidPhysics("upwind share must be 0 to 1"));
+        }
+        self.upwind = upwind;
+        Ok(self)
     }
 
     /// Select the tangential wall treatment. `NoSlip` is the default.
@@ -1123,6 +1141,7 @@ impl TurbulentFlow {
 
     /// Explicit momentum predictor from the current fields.
     fn predict(&self, dt: f64, v_force: Option<&[f64]>) -> (Vec<f64>, Vec<f64>) {
+        let flux = |speed, low, high| blended_flux(self.upwind, speed, low, high);
         let g = &self.grid;
         let (u, v, nu_t) = (&self.u, &self.v, &self.nu_t);
         let (ni, nj) = (g.ni(), g.nj());

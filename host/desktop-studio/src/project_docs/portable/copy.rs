@@ -3,17 +3,17 @@
 //! Each copy must match an expected size and SHA-256.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+use foundation::file_id::FileId;
 use foundation::sha256::Sha256Hasher;
 
 use super::artifact_index::{self, ArtifactRecord};
 use crate::agent_studio_tools::access::is_link;
 use crate::session::StudioSessionData;
 use crate::session::members::Folder;
-use crate::session::storage::same_object;
 
 /// Copies every indexed file from the folder of `source`, the resolved project
 /// file, to the same relative path under `destination`, a new empty folder.
@@ -112,18 +112,18 @@ pub(super) fn open_root(path: &Path) -> io::Result<Folder> {
     Folder::open(resolved.clone(), &resolved)
 }
 
-/// Opens a regular file in `folder`, refusing links. The metadata identifies
-/// the opened object.
-pub(super) fn open_regular(folder: &Folder, name: &str) -> io::Result<(File, Metadata)> {
+/// Opens a regular file in `folder`, refusing links, and identifies it.
+pub(super) fn open_regular(folder: &Folder, name: &str) -> io::Result<(File, FileId)> {
     let via = folder.at(name);
     let found = via.symlink_metadata()?;
     // Checked before opening: opening a pipe would block.
     if !found.is_file() || is_link(&found) {
         return Err(io::Error::other("not a regular file, links refused"));
     }
+    let found = FileId::from_path(&via)?;
     let input = File::open(&via)?;
-    let opened = input.metadata()?;
-    if !same_object(&found, &opened) {
+    let opened = FileId::from_file(&input)?;
+    if found != opened {
         return Err(io::Error::other("file changed while it was being opened"));
     }
     Ok((input, opened))
@@ -158,8 +158,8 @@ fn descend(root: &Folder, dir: &str) -> io::Result<Option<Folder>> {
 pub(crate) struct Output {
     root: Folder,
     /// Folders and files this export created, by relative path.
-    folders: BTreeMap<String, Metadata>,
-    files: Vec<(String, String, Metadata)>,
+    folders: BTreeMap<String, FileId>,
+    files: Vec<(String, String, FileId)>,
 }
 
 impl Output {
@@ -178,10 +178,10 @@ impl Output {
                 let via = parent.at(name);
                 fs::create_dir(&via)?;
                 self.folders
-                    .insert(relative.clone(), via.symlink_metadata()?);
+                    .insert(relative.clone(), FileId::from_path(&via)?);
             }
             let next = child(parent, name)?;
-            if !same_object(&self.folders[&relative], &next.path().symlink_metadata()?) {
+            if self.folders[&relative] != FileId::from_path(next.path())? {
                 return Err(io::Error::other("portable folder was replaced"));
             }
             current = Some(next);
@@ -193,7 +193,7 @@ impl Output {
         &mut self,
         from: &Folder,
         record: &ArtifactRecord,
-        seen: &mut Vec<Metadata>,
+        seen: &mut Vec<FileId>,
     ) -> io::Result<()> {
         let (dir, name) = split(record.path());
         let held = descend(from, dir)?;
@@ -205,7 +205,7 @@ impl Output {
         };
         let opened = self.copy(folder, name, dir, name, &expected)?;
         from.check()?;
-        if seen.iter().any(|other| same_object(other, &opened)) {
+        if seen.contains(&opened) {
             return Err(io::Error::other("is the same file as another artifact"));
         }
         seen.push(opened);
@@ -221,11 +221,11 @@ impl Output {
         target_dir: &str,
         target_name: &str,
         expected: &Expected<'_>,
-    ) -> io::Result<Metadata> {
+    ) -> io::Result<FileId> {
         let via = folder.at(name);
         let (mut input, opened) = open_regular(folder, name)?;
         let wrong = |what: &str| io::Error::other(format!("{what} {}", expected.differs));
-        if opened.len() != expected.bytes {
+        if input.metadata()?.len() != expected.bytes {
             return Err(wrong("size"));
         }
 
@@ -235,7 +235,7 @@ impl Output {
         self.files.push((
             target_dir.into(),
             target_name.to_owned(),
-            output.metadata()?,
+            FileId::from_file(&output)?,
         ));
 
         let mut hasher = Sha256Hasher::new();
@@ -262,7 +262,7 @@ impl Output {
         output.sync_all()?;
 
         let path = folder.path().join(name);
-        if !same_object(&opened, &via.symlink_metadata()?) || path.canonicalize()? != path {
+        if opened != FileId::from_path(&via)? || path.canonicalize()? != path {
             return Err(io::Error::other("file changed while it was being read"));
         }
         folder.check()?;
@@ -282,15 +282,13 @@ impl Output {
 
     /// Removes only what this export created and can still identify.
     pub(super) fn discard(&self) {
-        let remove = |dir: &str, name: &str, created: &Metadata, is_dir: bool| {
+        let remove = |dir: &str, name: &str, created: &FileId, is_dir: bool| {
             let Ok(held) = descend(&self.root, dir) else {
                 return;
             };
             let via = held.as_ref().unwrap_or(&self.root).at(name);
-            if via
-                .symlink_metadata()
-                .is_ok_and(|now| !is_link(&now) && same_object(created, &now))
-            {
+            // An id can name a link, but never one this export created.
+            if FileId::from_path(&via).is_ok_and(|now| now == *created) {
                 let result = if is_dir {
                     fs::remove_dir(&via)
                 } else {
