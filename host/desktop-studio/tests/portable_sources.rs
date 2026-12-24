@@ -21,6 +21,7 @@ use mediaio::{
     video::VideoFrame,
     yuv::rgb_to_yuv_bt709_limited,
 };
+use nodegraph::graph::NodeId;
 use std::{
     collections::BTreeMap,
     fs,
@@ -729,4 +730,106 @@ fn a_stage_source_that_cannot_be_carried_stops_the_export() {
     fs::write(&rig, text).unwrap();
     fs::remove_file(rig.with_file_name("textures/skin.png")).unwrap();
     root.refused(&project, &["DCC stage rig", "missing texture", "skin.png"]);
+}
+
+// ---------------------------------------------------------------------------
+// Linked material groups
+
+/// The one output port of a linked group node.
+fn output(app: &mut App, node: NodeId) -> String {
+    let reply = app
+        .run_script_text(&format!("graph_ports {}", node.0))
+        .unwrap()
+        .queries
+        .remove(0)
+        .1;
+    reply.split_once(";out=").unwrap().1.to_owned()
+}
+
+/// A saved project whose material links slot 4, which links slot 3. Returns
+/// the project and the painted pixels.
+fn grouped(root: &Root) -> (PathBuf, Vec<[u8; 4]>) {
+    let folder = root.folder("My Project");
+    // Each graph is authored in an app of its own, as one draft is open at a time.
+    let author = || {
+        let mut app = App::new_cpu_preview();
+        app.set_material_library_dir(&folder);
+        app
+    };
+    let mut app = author();
+    app.run_script_text(
+        "graph_new
+         graph_add image.solid 0 0 0.25
+         graph_add image.invert 200 0
+         graph_connect 0 1 a",
+    )
+    .unwrap();
+    app.save_linked_material_slot(3, &[NodeId(0), NodeId(1)])
+        .unwrap();
+    let mut app = author();
+    app.run_script_text("graph_new\ngraph_add image.invert 200 0")
+        .unwrap();
+    let inner = app.insert_linked_material_slot(3, None).unwrap();
+    let port = output(&mut app, inner);
+    app.run_script_text(&format!("graph_connect {} {port} 0 a", inner.0))
+        .unwrap();
+    app.save_linked_material_slot(4, &[NodeId(0), inner])
+        .unwrap();
+    let mut app = author();
+    app.run_script_text(
+        "graph_new
+         graph_add image.solid 0 0 0.1
+         graph_add image.blend 400 0 1.0
+         graph_connect 0 1 a",
+    )
+    .unwrap();
+    let outer = app.insert_linked_material_slot(4, None).unwrap();
+    let port = output(&mut app, outer);
+    app.run_script_text(&format!(
+        "graph_connect {} {port} 1 b\ngraph_assign 1 0",
+        outer.0
+    ))
+    .unwrap();
+    let project = folder.join("edit.bsproject");
+    app.save_project_as(&project).unwrap();
+    (project, app.workspace.interactive.paint.pixels.clone())
+}
+
+#[test]
+fn linked_groups_travel_with_the_material() {
+    let root = Root::new();
+    let (project, pixels) = grouped(&root);
+    let groups = |folder: &Path| -> Vec<String> {
+        tree(folder)
+            .into_keys()
+            .filter(|name| name.ends_with(".bsg"))
+            .collect()
+    };
+    let names = ["material-03.bsg", "material-04.bsg"];
+    let exported = root.export(&project, "Portable copy");
+    assert_eq!(groups(&exported), names);
+
+    let moved = root.0.join("moved elsewhere");
+    fs::rename(&exported, &moved).unwrap();
+    fs::remove_dir_all(root.0.join("My Project")).unwrap();
+    assert_eq!(open(&moved).workspace.interactive.paint.pixels, pixels);
+
+    let second = root.export(&moved.join("edit.bsproject"), "exported again");
+    fs::remove_dir_all(&moved).unwrap();
+    assert_eq!(groups(&second), names);
+    assert_eq!(open(&second).workspace.interactive.paint.pixels, pixels);
+
+    let group = second.join("material-03.bsg");
+    let text = fs::read_to_string(&group).unwrap();
+    let edited = text.replace("value=0.25", "value=0.85");
+    assert_ne!(edited, text);
+    fs::write(&group, edited).unwrap();
+    assert!(
+        App::new_cpu_preview()
+            .open_project_checked(&second.join("edit.bsproject"))
+            .is_err()
+    );
+    root.refused(&second.join("edit.bsproject"), &[]);
+    fs::remove_file(&group).unwrap();
+    root.refused(&second.join("edit.bsproject"), &["material-03.bsg"]);
 }

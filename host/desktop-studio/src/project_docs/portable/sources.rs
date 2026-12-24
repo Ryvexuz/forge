@@ -1,6 +1,7 @@
 //! Copies the files a project links to into `sources/` beside the exported
 //! project and points the exported documents at the copies by relative path.
-//! Each copy is recorded in the artifact index as `source://<path>` with its
+//! Linked material groups are found by name beside the project, so they keep
+//! their names there. Each copy is recorded in the artifact index as `source://<path>` with its
 //! size and SHA-256, so opening the project reports a damaged or replaced copy
 //! and a later export verifies it. The original project and files are only
 //! read.
@@ -18,6 +19,7 @@ use crate::dcc_stage::Subject;
 use crate::geo_real_import::{
     GEO_IMPORTED_TERRAIN_DOC_KEY, decode_remembered_terrain, encode_remembered_terrain,
 };
+use crate::material_graph::linked_group_files;
 use crate::media_import;
 use crate::project_docs::{
     artifact_index::{self, ArtifactIndex, ArtifactRecord},
@@ -141,6 +143,26 @@ fn linked_files(data: &StudioSessionData, folder: &Path) -> Result<Vec<Linked>, 
         }
     }
     Ok(linked)
+}
+
+/// The group files the material and its draft read, by their names beside the
+/// project.
+fn linked_groups(data: &StudioSessionData, folder: &Path) -> Result<BTreeSet<String>, String> {
+    let material = data
+        .material
+        .as_deref()
+        .and_then(|body| body.split_once("\ngraph\n"))
+        .map(|(_, graph)| graph);
+    let mut names = BTreeSet::new();
+    for graph in [material, data.graph_draft.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let files = linked_group_files(graph, folder)
+            .map_err(|e| format!("portable export of linked groups: {e}"))?;
+        names.extend(files);
+    }
+    Ok(names)
 }
 
 /// The files the DCC stage reads along with a rig or character, relative to
@@ -286,6 +308,7 @@ pub(crate) fn export(
 ) -> Result<(), String> {
     let folder = source.parent().ok_or("missing project folder")?;
     let linked = linked_files(data, folder)?;
+    let groups = linked_groups(data, folder)?;
     let index = data
         .studio_doc(artifact_index::DOC_KEY)
         .map(artifact_index::prepare)
@@ -293,14 +316,24 @@ pub(crate) fn export(
         .map_err(|e| super::invalid(artifact_index::DOC_KEY, e))?
         .map(|prepared| prepared.index().clone())
         .unwrap_or_default();
-    let index = without_unused_sources(index, folder, &linked)?;
+    let index = without_unused_sources(index, folder, &linked, &groups)?;
     set_index(data, &index)?;
 
     let output = collect(data, source, destination)?;
     let mut carried = Carried::new(folder, output, index);
-    let result = linked
+    // Groups come first: their names are fixed.
+    let result = groups
         .iter()
-        .try_for_each(|file| carried.place(file).map_err(|e| file.fail(e)))
+        .try_for_each(|name| {
+            carried
+                .group(name)
+                .map_err(|e| format!("portable export of linked group '{name}': {e}"))
+        })
+        .and_then(|()| {
+            linked
+                .iter()
+                .try_for_each(|file| carried.place(file).map_err(|e| file.fail(e)))
+        })
         .and_then(|()| repoint(data, folder, &carried.placed))
         .and_then(|()| set_index(data, &carried.index))
         .and_then(|()| carried.finish());
@@ -315,6 +348,7 @@ fn without_unused_sources(
     mut index: ArtifactIndex,
     folder: &Path,
     linked: &[Linked],
+    groups: &BTreeSet<String>,
 ) -> Result<ArtifactIndex, String> {
     let used: BTreeSet<String> = linked
         .iter()
@@ -322,6 +356,7 @@ fn without_unused_sources(
             let beside = file.sidecars.iter().map(|n| file.path.with_file_name(n));
             beside.chain([file.path.clone()])
         })
+        .chain(groups.iter().map(|name| folder.join(name)))
         .filter_map(|path| stored_form(&index, folder, &path))
         .collect();
     let unused: Vec<String> = index
@@ -576,6 +611,21 @@ impl<'a> Carried<'a> {
         }
         self.seen.push((file.path.clone(), source.seen));
         self.placed.insert(file.path.clone(), copy);
+        Ok(())
+    }
+
+    /// Copies a linked group to the same name beside the exported project.
+    fn group(&mut self, name: &str) -> Result<(), String> {
+        let path = self.project.join(name);
+        let source = fingerprint(&path).map_err(|e| describe(&e))?;
+        portable_name(name)?;
+        if self.recorded(&path).is_none() {
+            if self.taken.contains(&folded(name)) {
+                return Err("its name collides with another copy".into());
+            }
+            self.copy(&source, name)?;
+        }
+        self.seen.push((path, source.seen));
         Ok(())
     }
 

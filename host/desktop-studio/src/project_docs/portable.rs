@@ -33,21 +33,15 @@ pub(crate) fn validate(data: &StudioSessionData) -> Result<(), String> {
         artifact_index::prepare(payload).map_err(|e| invalid(artifact_index::DOC_KEY, e))?;
     }
 
-    let material_graph = data
-        .material
-        .as_deref()
-        .and_then(|body| body.split_once("\ngraph\n"))
-        .map(|(_, graph)| graph);
-    for (label, graph) in [
-        ("material", material_graph),
-        ("material graph draft", data.graph_draft.as_deref()),
-        ("math graph", data.studio_doc(MATH_GRAPH_DOC)),
-    ] {
-        for group in graph.map(linked_groups).unwrap_or_default() {
-            problems.push(format!(
-                "{label} links the group file '{group}': replace the linked group with plain nodes"
-            ));
-        }
+    // A math graph has no linked groups of its own to resolve.
+    for group in data
+        .studio_doc(MATH_GRAPH_DOC)
+        .map(linked_groups)
+        .unwrap_or_default()
+    {
+        problems.push(format!(
+            "math graph links the group file '{group}': replace the linked group with plain nodes"
+        ));
     }
 
     if problems.is_empty() {
@@ -124,7 +118,8 @@ mod tests {
         );
         let mut data = with_doc(artifact_index::DOC_KEY, payload);
         assert_eq!(validate(&data), Ok(()));
-        data.graph_draft = Some("nodes\n0,asset/dirt.bsg,0,0\n".into());
+        data.set_studio_doc(MATH_GRAPH_DOC, "nodes\n0,asset/dirt.bsg,0,0\n".into())
+            .expect("set document");
         let message = validate(&data).expect_err("linked group");
         assert_names(&message, &["dirt.bsg"]);
         assert!(!message.contains("out/a.bin"), "{message}");
@@ -133,20 +128,16 @@ mod tests {
     }
 
     #[test]
-    fn linked_material_groups_are_refused_everywhere_at_once() {
+    fn only_a_math_graph_is_refused_for_linked_groups() {
         let graph = "schema=1\nkind=graph\nnodes\n0,asset/rust.bsg,0,0\nedges\n";
         let mut data = with_doc(MATH_GRAPH_DOC, graph.replace("rust", "sum"));
         data.material = Some(format!("material=hero/base_color\ngraph\n{graph}"));
         data.graph_draft = Some(graph.replace("rust", "dirt"));
         let message = refusal(&data);
-        assert_names(
-            &message,
-            &[
-                "material links the group file 'rust.bsg'",
-                "draft links the group file 'dirt.bsg'",
-                "math graph links the group file 'sum.bsg'",
-            ],
-        );
+        assert_names(&message, &["math graph links the group file 'sum.bsg'"]);
+        for carried in ["rust.bsg", "dirt.bsg"] {
+            assert!(!message.contains(carried), "{message}");
+        }
     }
 
     #[test]

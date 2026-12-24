@@ -105,6 +105,9 @@ project links to into `sources`:
 - the DCC stage's USD file, if it is one text `.usda` layer that names no other
   file.
 
+Linked library groups (`.bsg`) used by the material, including groups inside
+them, are copied beside the project file under the same names.
+
 The exported project points at those copies by relative path, so you can move
 the folder again, save it, or export it again. Your original project and files
 are not changed. Two clips that play the same content share one copy. Files
@@ -123,9 +126,9 @@ export cannot list everything they read.
 
 A failed export never creates the destination folder, so you can fix the problem
 and run the same command again. Export leaves the active project, recovery
-copies, unreferenced assets and unrelated neighboring files behind. If it
-reports a linked library group or a USD stage it cannot carry, keep the
-originals and their dependencies together.
+copies, unreferenced assets and unrelated neighboring files behind. A linked
+library group in a math graph is refused. If export reports that or a USD stage
+it cannot carry, keep the originals and their dependencies together.
 
 A Studio build from before this change cannot find the copied footage or DEM
 when it opens an exported project. It does find the copied DCC files. Use the same or a newer build on the other machine.
