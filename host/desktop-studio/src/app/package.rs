@@ -23,7 +23,8 @@ use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel};
 
 use crate::app::frame::build_dcc_hero_mesh;
 use crate::background_actions::{
-    BackgroundAction, FolderRevision, Publication, StagingDir, StagingPlan, Step, asset_state,
+    BackgroundAction, FileRevision, FolderRevision, Publication, StagingDir, StagingPlan, Step,
+    asset_state,
 };
 use crate::path_requests::{check_new_folder_target, check_parent_folder};
 use crate::sculpt::{TERRAIN_WORLD_SIZE, sample_terrain_height};
@@ -111,7 +112,8 @@ impl DesktopStudioApp {
         exe_override: Option<&Path>,
     ) -> Result<String, String> {
         let mut inputs = self.package_inputs()?;
-        let package = target.stage(&mut inputs, exe_override, &|_, _| Ok(()))?;
+        let player = PlayerSource::capture(exe_override)?;
+        let package = target.stage(&mut inputs, player, &|_, _| Ok(()))?;
         self.publish_package(package, &inputs)
     }
 
@@ -159,9 +161,11 @@ impl DesktopStudioApp {
     ) -> Result<u64, String> {
         self.check_action_free(BackgroundAction::PackageGame)?;
         let mut inputs = self.package_inputs()?;
-        let exe = exe_override.map(Path::to_owned);
+        // Resolve once at dispatch. A missing player still reports through
+        // Jobs like other build errors, even if it appears while queued.
+        let player = PlayerSource::capture(exe_override);
         self.start_action(BackgroundAction::PackageGame, move |step| {
-            let package = target.stage(&mut inputs, exe.as_deref(), step)?;
+            let package = target.stage(&mut inputs, player?, step)?;
             Ok(Box::new(move |app: &mut Self| {
                 app.publish_package(package, &inputs)
                     .map(Publication::Published)
@@ -460,7 +464,7 @@ impl PackageInputs {
     fn build(
         &mut self,
         out_dir: &Path,
-        exe_override: Option<&Path>,
+        player: &PlayerSource,
         step: Step<'_>,
     ) -> Result<(String, PackageRevision), String> {
         let assets_dir = out_dir.join("assets");
@@ -507,32 +511,16 @@ impl PackageInputs {
         ];
 
         step(0.35, "copying the game")?;
-        let src_exe = resolve_broadsword_game_exe(exe_override)?;
         let dest_exe = out_dir.join(session::GAME_EXE_PACKAGE_NAME);
-        let exe_bytes = copy_game_executable(&src_exe, &dest_exe, step)?;
+        let exe_bytes = player.copy_to(&dest_exe, step)?;
         let exe_sha = asset_db::sha256_hex(&exe_bytes);
         let exe_size = exe_bytes.len();
-        let exe_name = src_exe
+        let exe_name = player
+            .path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(session::GAME_EXE_PACKAGE_NAME)
             .to_string();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let src_mode = std::fs::metadata(&src_exe)
-                .map(|m| m.permissions().mode())
-                .unwrap_or(0o755);
-            let mode = (src_mode & 0o777) | 0o111;
-            std::fs::set_permissions(&dest_exe, std::fs::Permissions::from_mode(mode)).map_err(
-                |e| {
-                    format!(
-                        "failed to set execute permission on {}: {e}",
-                        dest_exe.display()
-                    )
-                },
-            )?;
-        }
         let bundled_exe_info = Some((exe_name, exe_size, exe_sha));
         manifest_entries.push((session::GAME_EXE_PACKAGE_NAME, "executable", exe_bytes));
 
@@ -840,35 +828,86 @@ impl PackageInputs {
     }
 }
 
-/// Keep the exact player bytes for both manifests. Check cancellation after
-/// each chunk, while the only copy being modified is in the private stage.
-fn copy_game_executable(src: &Path, dest: &Path, step: Step<'_>) -> Result<Vec<u8>, String> {
-    let failed = |e| {
-        format!(
-            "failed to copy {} to {}: {e}",
-            src.display(),
-            dest.display()
-        )
-    };
-    let mut input = fs::File::open(src).map_err(failed)?;
-    let mut output = fs::File::create_new(dest).map_err(failed)?;
-    let size = input.metadata().map_err(failed)?.len().max(1) as f32;
-    let mut bytes = Vec::new();
-    loop {
-        let start = bytes.len();
-        if (&mut input)
-            .take(1024 * 1024)
-            .read_to_end(&mut bytes)
-            .map_err(failed)?
-            == 0
-        {
-            break;
+/// A rebuild can replace even the automatically discovered player between
+/// dispatch and publication. Keep only its path and revision on the host.
+struct PlayerSource {
+    path: PathBuf,
+    revision: FileRevision,
+}
+
+impl PlayerSource {
+    fn capture(exe_override: Option<&Path>) -> Result<Self, String> {
+        let path = resolve_broadsword_game_exe(exe_override)?;
+        let path = std::path::absolute(&path).map_err(|e| io_error(&path, e))?;
+        let meta = fs::metadata(&path).map_err(|e| io_error(&path, e))?;
+        if !meta.is_file() {
+            return Err(format!("game executable is not a file: {}", path.display()));
         }
-        output.write_all(&bytes[start..]).map_err(failed)?;
-        let progress = (bytes.len() as f32 / size).min(1.0);
-        step(0.35 + 0.2 * progress, "copying the game")?;
+        Ok(Self {
+            path,
+            revision: FileRevision::capture(&meta),
+        })
     }
-    Ok(bytes)
+
+    fn changed(&self) -> String {
+        format!("game executable changed: {}", self.path.display())
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if !self.revision.unchanged(&self.path) {
+            return Err(self.changed());
+        }
+        Ok(())
+    }
+
+    /// Copy only the observed length, checking cancellation after each chunk.
+    /// Both manifests and the execute bits describe this same open file.
+    fn copy_to(&self, dest: &Path, step: Step<'_>) -> Result<Vec<u8>, String> {
+        let failed = |e| {
+            format!(
+                "failed to copy {} to {}: {e}",
+                self.path.display(),
+                dest.display()
+            )
+        };
+        self.check()?;
+        let mut input = fs::File::open(&self.path).map_err(failed)?;
+        let meta = input.metadata().map_err(failed)?;
+        if self.revision != FileRevision::capture(&meta) {
+            return Err(self.changed());
+        }
+        let mut output = fs::File::create_new(dest).map_err(failed)?;
+        let mut bytes = Vec::new();
+        while (bytes.len() as u64) < meta.len() {
+            let start = bytes.len();
+            let chunk = (meta.len() - start as u64).min(1024 * 1024);
+            let read = (&mut input)
+                .take(chunk)
+                .read_to_end(&mut bytes)
+                .map_err(failed)?;
+            if read as u64 != chunk {
+                return Err(self.changed());
+            }
+            output.write_all(&bytes[start..]).map_err(failed)?;
+            let progress = bytes.len() as f32 / meta.len() as f32;
+            step(0.35 + 0.2 * progress, "copying the game")?;
+        }
+        if input.read(&mut [0]).map_err(failed)? != 0
+            || self.revision != FileRevision::capture(&input.metadata().map_err(failed)?)
+        {
+            return Err(self.changed());
+        }
+        self.check()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = (meta.permissions().mode() & 0o777) | 0o111;
+            output
+                .set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(failed)?;
+        }
+        Ok(bytes)
+    }
 }
 
 // The two inventories go last. No other name in the output tree belongs to
@@ -1163,10 +1202,11 @@ impl PackageTarget {
     fn stage(
         self,
         inputs: &mut PackageInputs,
-        exe: Option<&Path>,
+        player: PlayerSource,
         step: Step<'_>,
     ) -> Result<StagedPackage, String> {
         self.check()?;
+        player.check()?;
         if !self.previous.files.is_empty() {
             step(0.01, "checking the previous package")?;
             verify_owned_package(&self.dir).map_err(|e| {
@@ -1179,10 +1219,11 @@ impl PackageTarget {
         step(0.04, "preparing the package")?;
         let folder = self.staging.create()?;
         let new = folder.file(NEW_PACKAGE);
-        let (summary, verified) = inputs.build(&new, exe, step)?;
+        let (summary, verified) = inputs.build(&new, &player, step)?;
         step(0.99, "ready to publish the package")?;
         Ok(StagedPackage {
             target: self,
+            player,
             folder,
             verified,
             summary,
@@ -1192,6 +1233,7 @@ impl PackageTarget {
 
 struct StagedPackage {
     target: PackageTarget,
+    player: PlayerSource,
     folder: StagingDir,
     verified: PackageRevision,
     summary: String,
@@ -1205,6 +1247,7 @@ impl StagedPackage {
             return Err("staged game package changed before publication".into());
         }
         self.target.check()?;
+        self.player.check()?;
         let dir = &self.target.dir;
         if entry(dir)?.is_none() || (cfg!(unix) && self.target.prompt_status.is_some()) {
             fs::rename(&new, dir).map_err(|e| {
@@ -1487,6 +1530,34 @@ mod tests {
     }
 
     #[test]
+    fn player_copy_detects_a_resize_and_never_chases_appended_bytes() {
+        use std::cell::Cell;
+
+        let dir = scratch("package-player-resized");
+        let source = dir.join("player");
+        let file = fs::File::create_new(&source).unwrap();
+        let length = 1024 * 1024 + 1;
+        for resized in [length + 1024, length - 1] {
+            file.set_len(length).unwrap();
+            let player = PlayerSource::capture(Some(&source)).unwrap();
+            let dest = dir.join(format!("copy-{resized}"));
+            let edited = Cell::new(false);
+            let result = player.copy_to(&dest, &|_, _| {
+                if !edited.replace(true) {
+                    assert!(dest.metadata().unwrap().len() < length);
+                    file.set_len(resized).unwrap();
+                }
+                Ok(())
+            });
+            assert!(edited.get());
+            assert!(result.unwrap_err().contains("changed"));
+            assert!(dest.metadata().unwrap().len() <= length);
+        }
+        drop(file);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cancelling_while_copying_the_player_removes_only_the_private_stage() {
         use std::cell::Cell;
         let dir = scratch("package-interrupt-copy");
@@ -1500,7 +1571,8 @@ mod tests {
         let source = std::env::current_exe().unwrap();
         let interrupted = Cell::new(false);
         let target = PackageTarget::update(&out).unwrap();
-        let result = target.stage(&mut inputs, Some(&source), &|fraction, label| {
+        let player = PlayerSource::capture(Some(&source)).unwrap();
+        let result = target.stage(&mut inputs, player, &|fraction, label| {
             if label == "copying the game" && fraction > 0.35 {
                 let path = fs::read_dir(&out)
                     .unwrap()

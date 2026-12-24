@@ -558,9 +558,19 @@ fn live_record_captures_an_overdub_take_while_playing() {
         .unwrap();
     assert_eq!(report.xruns, 0);
     assert_eq!(take.len(), frames);
+    let completed = capture.frames_captured();
+    // Collecting the take and draining output can take longer than one input
+    // ring. A finished overdub must no longer collect unrelated input.
+    let playback = sink.finish().unwrap();
+    assert!(playback.transport_continuity().is_clean(), "{playback:?}");
+    std::thread::sleep(Duration::from_secs_f64(
+        2.0 * cfg.ring_capacity_frames as f64 / RATE as f64,
+    ));
     let ev = capture.finish().unwrap();
+    assert_eq!(ev.frames_captured, completed, "{ev:?}");
+    assert_eq!(ev.frames_read, frames as u64);
+    assert_eq!(ev.frames_dropped, 0, "{ev:?}");
     assert!(ev.transport_continuity().is_clean(), "{ev:?}");
-    sink.finish().unwrap();
     // The captured frames are contiguous input frames: L = c, R = -c, +1 per frame.
     let first = take.iter().position(|f| *f != [0, 0]).unwrap();
     for w in take[first..].windows(2) {
@@ -576,6 +586,123 @@ fn live_record_captures_an_overdub_take_while_playing() {
     p.record("Overdub", t(0), &take).unwrap();
     let out = p.bounce_chain(vec![]).unwrap();
     assert_eq!(&decode(&out.stems[0].1)[..frames], take.as_slice());
+}
+
+fn fixture_transport() -> Transport {
+    let bounce = Bounce {
+        master: include_bytes!(
+            "../../../../platform/mediaio/tests/fixtures/wav/golden_s16_stereo_48k.wav"
+        )
+        .to_vec(),
+        stems: Vec::new(),
+    };
+    Transport::from_bounce(&bounce, 512).unwrap()
+}
+
+#[test]
+fn a_single_block_overdub_starts_the_guide_before_capture_returns() {
+    let case = "a_single_block_overdub_starts_the_guide_before_capture_returns";
+    if !in_child(case) {
+        assert!(child(case, "dummy").status().unwrap().success());
+        return;
+    }
+    let mut transport = fixture_transport();
+    let cfg = audio_device::config::default_profile().unwrap();
+    let mut capture = audio_device::backend::Capture::open(&cfg).unwrap();
+    let mut sink = DeviceSink::open_default(RATE as u32, 2, 512).unwrap();
+    assert!(sink.prefill_frames() > 512);
+    let (report, take) = transport
+        .record(&mut sink, &mut capture, 512, Duration::from_secs(30))
+        .unwrap();
+    assert!(sink.is_running());
+    assert_eq!((report.frames, report.blocks, take.len()), (512, 1, 512));
+    assert_eq!(report.xruns, 0);
+    assert_eq!(transport.position(), t(512));
+    // An intentional tail shorter than a device request is not starvation.
+    std::thread::sleep(Duration::from_millis(120));
+    let output = sink.finish().unwrap();
+    assert_eq!((output.frames_submitted, output.frames_written), (512, 512));
+    assert!(output.transport_continuity().is_clean(), "{output:?}");
+    let input = capture.finish().unwrap();
+    assert_eq!(input.frames_read, 512);
+    assert!(input.transport_continuity().is_clean(), "{input:?}");
+}
+
+#[test]
+fn overdub_checks_the_whole_take_before_opening_the_capture_interval() {
+    let case = "overdub_checks_the_whole_take_before_opening_the_capture_interval";
+    if !in_child(case) {
+        assert!(child(case, "dummy").status().unwrap().success());
+        return;
+    }
+    let mut transport = fixture_transport();
+    transport.seek(t(512)).unwrap();
+    let cfg = audio_device::config::default_profile().unwrap();
+    let mut capture = audio_device::backend::Capture::open(&cfg).unwrap();
+    let mut sink = DeviceSink::open_default(RATE as u32, 2, 512).unwrap();
+    for frames in [0, transport.frames() - 512 + 1, usize::MAX] {
+        assert!(
+            transport
+                .record(&mut sink, &mut capture, frames, Duration::from_secs(30))
+                .is_err()
+        );
+        assert_eq!(transport.position(), t(512));
+        assert!(!sink.is_running());
+        assert_eq!(sink.blocks_written(), 0);
+    }
+    assert!(capture.finish().unwrap_err().contains("never started"));
+}
+
+#[test]
+fn overdub_refuses_to_adopt_input_queued_before_the_take() {
+    let case = "overdub_refuses_to_adopt_input_queued_before_the_take";
+    if !in_child(case) {
+        assert!(child(case, "dummy").status().unwrap().success());
+        return;
+    }
+    let mut transport = fixture_transport();
+    let cfg = audio_device::config::default_profile().unwrap();
+    let mut capture = audio_device::backend::Capture::open(&cfg).unwrap();
+    let mut sink = DeviceSink::open_default(RATE as u32, 2, 512).unwrap();
+    capture.start().unwrap();
+    let wait = std::time::Instant::now();
+    while capture.available_frames() < 512 {
+        assert!(wait.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let error = transport
+        .record(&mut sink, &mut capture, 512, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(error.contains("unstarted capture"), "{error}");
+    assert_eq!(transport.position(), t(0));
+    assert_eq!(sink.blocks_written(), 0);
+    let evidence = capture.finish().unwrap();
+    assert_eq!(evidence.frames_read, 0);
+    assert!(evidence.frames_pending >= 512);
+}
+
+#[test]
+fn rejected_output_does_not_leave_the_input_running() {
+    let case = "rejected_output_does_not_leave_the_input_running";
+    if !in_child(case) {
+        assert!(child(case, "dummy").status().unwrap().success());
+        return;
+    }
+    let mut transport = fixture_transport();
+    let cfg = audio_device::config::default_profile().unwrap();
+    let mut capture = audio_device::backend::Capture::open(&cfg).unwrap();
+    let mut sink = DeviceSink::open_default(44_100, 2, 512).unwrap();
+    let error = transport
+        .record(&mut sink, &mut capture, 512, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(error.contains("block format"), "{error}");
+    assert_eq!(sink.frames_written(), 0);
+    assert_eq!(transport.position(), t(0));
+    assert!(
+        capture.start().is_err(),
+        "failed take still acquiring input"
+    );
+    assert_eq!(capture.finish().unwrap().frames_read, 0);
 }
 
 #[test]
