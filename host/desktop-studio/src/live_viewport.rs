@@ -16,7 +16,8 @@ pub mod user_scene;
 mod wear_material;
 use captured_env::CapturedEnvironment;
 use user_scene::{
-    MAX_USER_TRIANGLES, UserMaterial, UserMaterialState, UserScene, build_user_atlas_and_materials,
+    MAX_USER_TRIANGLES, SourceInstance, UserMaterial, UserMaterialState, UserScene,
+    build_user_atlas_and_materials,
 };
 pub use wear_material::add_wear_material;
 
@@ -589,17 +590,65 @@ impl MaterialScalars {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SceneSync {
+    Current,
+    Stale,
+    /// The old upload is cached but its project subject has been closed.
+    Detached,
+}
+
+struct SourcePlacement {
+    translation: [f32; 3],
+    rotation: [f32; 3],
+    scale: [f32; 3],
+}
+
 /// The project scene on display, with the showcase kept for when it is closed.
 struct UserSceneSlot {
     label: String,
     focus: ([f32; 3], f32),
-    source_instances: Vec<(u64, usize)>,
+    source_instances: Vec<SourceInstance>,
     /// Where the project places each object, before viewport edits.
-    placed: Vec<[f32; 3]>,
+    placed: Vec<SourcePlacement>,
     materials: UserMaterialState,
     /// Compiled inspector-editable scalars for each object before viewport inspector edits.
     compiled_scalars: Vec<MaterialScalars>,
     showcase: SceneState,
+}
+
+/// Unlike the picker's positional IDs, a source instance and its mesh
+/// identify an object through reordering. An ambiguous key in either
+/// scene cannot identify which edits to keep.
+fn unique_instance_indices(
+    old: &[SourceInstance],
+    new: &[SourceInstance],
+) -> BTreeMap<(u64, usize), Option<usize>> {
+    let mut indices = BTreeMap::new();
+    for (index, source) in old.iter().enumerate() {
+        indices
+            .entry(source.identity)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(index));
+    }
+    let mut seen = BTreeSet::new();
+    for source in new {
+        if !seen.insert(source.identity) {
+            indices.remove(&source.identity);
+        }
+    }
+    indices
+}
+
+fn same_instance_mesh(old: &LiveSceneObject, new: &LiveSceneObject) -> bool {
+    // A new project can reuse both IDs and the mesh name. Compare the
+    // source positions, ignoring atlas coordinates and editable materials.
+    old.local_tris.len() == new.local_tris.len()
+        && old
+            .local_tris
+            .iter()
+            .zip(&new.local_tris)
+            .all(|(a, b)| a.p0 == b.p0 && a.e1 == b.e1 && a.e2 == b.e2)
 }
 
 /// Interactive Wave 3 GPU Path-Tracer + Hardware Ray-Query Picker + OCIO ACES 2.0 Engine.
@@ -626,7 +675,7 @@ pub struct LiveViewportEngine {
     last_aov: ViewportAovMode,
     last_aces_enabled: bool,
     user: Option<UserSceneSlot>,
-    user_stale: bool,
+    scene_sync: SceneSync,
 }
 
 impl LiveViewportEngine {
@@ -687,7 +736,7 @@ impl LiveViewportEngine {
             last_aov: ViewportAovMode::Beauty,
             last_aces_enabled: true,
             user: None,
-            user_stale: false,
+            scene_sync: SceneSync::Current,
         };
         engine.upload_active_scene()?;
         engine.last_cold_build_ms = t_cold0.elapsed().as_secs_f64() * 1e3;
@@ -755,48 +804,88 @@ impl LiveViewportEngine {
 
     /// The project geometry changed, so the next frame must convert it again.
     pub fn mark_user_scene_stale(&mut self) {
-        self.user_stale = true;
+        if self.scene_sync != SceneSync::Detached {
+            self.scene_sync = SceneSync::Stale;
+        }
+    }
+
+    pub(crate) fn detach_user_scene(&mut self) {
+        if self.user.is_some() {
+            self.scene_sync = SceneSync::Detached;
+        }
+    }
+
+    pub(crate) fn can_refresh_user_scene(&self, label: &str) -> bool {
+        self.scene_sync != SceneSync::Detached && self.user_scene_label() == Some(label)
     }
 
     #[must_use]
     pub fn needs_user_scene(&self) -> bool {
-        self.user.is_none() || self.user_stale
+        self.user.is_none() || self.scene_sync != SceneSync::Current
     }
 
     /// Displays `scene`. `keep_edits` carries the viewport's transform, live-applied
     /// material maps, and inspector scalar edits over from the previous version of the
     /// same objects. An explicit default drops material edits but keeps the transform.
-    pub fn show_user_scene(
+    pub fn show_user_scene(&mut self, scene: UserScene, keep_edits: bool) -> Result<(), String> {
+        self.show_user_scene_with_selection(scene, keep_edits, None)
+            .map(|_| ())
+    }
+
+    /// Remap a selection by exactly the same identity test as the viewport
+    /// edits. Publish the new ID only after both GPU uploads succeed.
+    pub(crate) fn show_user_scene_with_selection(
         &mut self,
         mut scene: UserScene,
         keep_edits: bool,
-    ) -> Result<(), String> {
+        selected: Option<u64>,
+    ) -> Result<Option<u64>, String> {
+        let mut selection = None;
         let previous = self
             .user
             .as_ref()
-            .filter(|user| keep_edits && user.label == scene.label);
+            .filter(|_| keep_edits && self.can_refresh_user_scene(&scene.label));
         let mut retained = Vec::new();
         if let Some(user) = previous {
+            let sources = unique_instance_indices(&user.source_instances, &scene.source_instances);
             for (index, (object, slot)) in scene
                 .objects
                 .iter()
                 .zip(&mut scene.object_materials)
                 .enumerate()
             {
-                let Some(old) = self.scene_objects.get(index) else {
+                let source = scene.source_instances.get(index);
+                let prior = match source {
+                    Some(source) => match sources.get(&source.identity) {
+                        Some(&Some(prior)) => prior,
+                        _ => continue,
+                    },
+                    None if user.source_instances.is_empty() => index,
+                    None => continue,
+                };
+                let Some(old) = self.scene_objects.get(prior) else {
                     continue;
                 };
-                if old.transform.object_id != object.transform.object_id
-                    || old.transform.name != object.transform.name
-                    || old.mesh_id != object.mesh_id
-                    || user.source_instances.get(index) != scene.source_instances.get(index)
-                {
+                let same_subject = if let Some(source) = source {
+                    old.transform.object_id == user.source_instances[prior].pick_id
+                        && object.transform.object_id == source.pick_id
+                        && old.mesh_id as usize == prior
+                        && object.mesh_id as usize == index
+                        && same_instance_mesh(old, object)
+                } else {
+                    old.transform.object_id == object.transform.object_id
+                        && old.mesh_id == object.mesh_id
+                };
+                if !same_subject || old.transform.name != object.transform.name {
                     continue;
                 }
+                if selected == Some(old.transform.object_id) {
+                    selection = Some(object.transform.object_id);
+                }
                 let reset_material = slot.as_ref().is_some_and(UserMaterial::is_default);
-                retained.push((index, reset_material));
+                retained.push((index, prior, reset_material));
                 if slot.is_none()
-                    && let Some(Some(prev_mat)) = user.materials.object_materials.get(index)
+                    && let Some(Some(prev_mat)) = user.materials.object_materials.get(prior)
                 {
                     *slot = Some(prev_mat.clone());
                 }
@@ -815,32 +904,41 @@ impl LiveViewportEngine {
         let placed: Vec<_> = next
             .scene_objects
             .iter()
-            .map(|o| o.transform.translation)
+            .map(|o| SourcePlacement {
+                translation: o.transform.translation,
+                rotation: o.transform.rotation_euler,
+                scale: o.transform.scale,
+            })
             .collect();
         if let Some(user) = previous {
-            for (index, reset_material) in retained {
+            for (index, prior, reset_material) in retained {
                 let object = &mut next.scene_objects[index];
-                let old = &self.scene_objects[index];
-                let Some(was) = user.placed.get(index) else {
+                let old = &self.scene_objects[prior];
+                let Some(was) = user.placed.get(prior) else {
                     continue;
                 };
-                for (k, was) in was.iter().enumerate() {
-                    object.transform.translation[k] += old.transform.translation[k] - was;
+                for k in 0..3 {
+                    object.transform.translation[k] +=
+                        old.transform.translation[k] - was.translation[k];
+                    if old.transform.rotation_euler[k] != was.rotation[k] {
+                        object.transform.rotation_euler[k] = old.transform.rotation_euler[k];
+                    }
+                    if old.transform.scale[k] != was.scale[k] {
+                        object.transform.scale[k] = old.transform.scale[k];
+                    }
                 }
-                object.transform.rotation_euler = old.transform.rotation_euler;
-                object.transform.scale = old.transform.scale;
                 // Keep only scalar fields the user actually edited in the inspector so new
                 // material values and texture multipliers are not overwritten.
                 if !reset_material
-                    && old.transform.material_id as usize == index
+                    && old.transform.material_id as usize == prior
                     && let (Some(edited), Some(&baseline)) = (
-                        self.rt_scene.materials.get(index),
-                        user.compiled_scalars.get(index),
+                        self.rt_scene.materials.get(prior),
+                        user.compiled_scalars.get(prior),
                     )
                 {
                     let old_base_em = self
                         .base_emissions
-                        .get(index)
+                        .get(prior)
                         .copied()
                         .unwrap_or(edited.emission);
                     baseline.apply_edits(
@@ -863,8 +961,14 @@ impl LiveViewportEngine {
             compiled_scalars,
             showcase,
         });
-        self.user_stale = false;
-        Ok(())
+        self.scene_sync = SceneSync::Current;
+        Ok(selection)
+    }
+
+    pub(crate) fn has_user_material(&self) -> bool {
+        self.user
+            .as_ref()
+            .is_some_and(|user| user.materials.object_materials.iter().any(Option::is_some))
     }
 
     /// Returns the active captured EXR environment, if one is loaded.
@@ -1132,7 +1236,7 @@ impl LiveViewportEngine {
             self.user = Some(user);
             return Err(e);
         }
-        self.user_stale = false;
+        self.scene_sync = SceneSync::Current;
         Ok(true)
     }
 
@@ -1318,6 +1422,19 @@ impl LiveViewportEngine {
         }
     }
 
+    /// A click and the next traced frame must see the same transforms.
+    pub(crate) fn sync_pending_transforms(
+        &mut self,
+        inspector: &mut ViewportInspectorState,
+    ) -> Result<(), String> {
+        if inspector.scene_tlas_dirty {
+            let (tlas_ms, _) = self.sync_object_transforms()?;
+            inspector.accum.last_tlas_update_ms = tlas_ms;
+            inspector.scene_tlas_dirty = false;
+        }
+        Ok(())
+    }
+
     /// Applies any dirty transform/material/lighting edits and renders the next progressive
     /// or interactive GPU frame into `self.accum_rgba8`, returning `(w, h, rgba8)`.
     pub fn render_step(
@@ -1329,11 +1446,7 @@ impl LiveViewportEngine {
         let target_w = target_w.max(1);
         let target_h = target_h.max(1);
 
-        if inspector.scene_tlas_dirty {
-            let (tlas_ms, _) = self.sync_object_transforms()?;
-            inspector.accum.last_tlas_update_ms = tlas_ms;
-            inspector.scene_tlas_dirty = false;
-        }
+        self.sync_pending_transforms(inspector)?;
         if inspector.material_dirty {
             let mat_ms = self.sync_materials_and_lighting(inspector.lighting.light_intensity)?;
             inspector.accum.last_material_update_ms = mat_ms;

@@ -277,6 +277,9 @@ impl DesktopStudioApp {
     /// Re-uploads `&self.mutable_grid.dag` to `gpu_vis` and restores `VisBufferSceneSource::Terrain`.
     pub fn restore_terrain_to_visbuffer(&mut self) {
         self.background_actions.scene_replaced();
+        if let Some(engine) = &mut self.live_viewport {
+            engine.detach_user_scene();
+        }
         self.model_visible = false;
         self.vis_scene_source = VisBufferSceneSource::Terrain;
         self.active_instanced_scene = None;
@@ -347,10 +350,12 @@ impl DesktopStudioApp {
 
     pub fn set_viewport_quality_mode(&mut self, mode: ViewportQualityMode) -> Result<(), String> {
         if mode == ViewportQualityMode::PathTraced {
+            // A selection lost during refresh belonged to a replaced subject.
+            let choose_default = self.viewport_inspector.selected_object_id.is_none();
             self.sync_live_scene()?;
             self.viewport_inspector.quality_mode = mode;
             self.viewport_inspector.reset_accumulation();
-            if self.viewport_inspector.selected_object_id.is_none() {
+            if choose_default && self.viewport_inspector.selected_object_id.is_none() {
                 let id = self
                     .live_viewport
                     .as_ref()
@@ -415,10 +420,9 @@ impl DesktopStudioApp {
         drot: [f32; 3],
         dscale: [f32; 3],
     ) -> Result<bool, String> {
-        let Some(sel_id) = self.viewport_inspector.selected_object_id else {
+        let Some(sel_id) = self.sync_edit_target()? else {
             return Ok(false);
         };
-        let _ = self.ensure_live_viewport()?;
         let Some(engine) = self.live_viewport.as_mut() else {
             return Ok(false);
         };
@@ -444,10 +448,9 @@ impl DesktopStudioApp {
         metallic: Option<f32>,
         emission: Option<[f32; 3]>,
     ) -> Result<bool, String> {
-        let Some(sel_id) = self.viewport_inspector.selected_object_id else {
+        let Some(sel_id) = self.sync_edit_target()? else {
             return Ok(false);
         };
-        let _ = self.ensure_live_viewport()?;
         let Some(engine) = self.live_viewport.as_mut() else {
             return Ok(false);
         };
