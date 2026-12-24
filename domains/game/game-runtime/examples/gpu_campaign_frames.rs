@@ -30,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let size = (side(1, 1920)?, side(2, 1080)?);
     fs::create_dir(&dir)?;
     let mut capture = GameCapture::new()?;
+    gpu::require_named_adapter(&capture.adapter())?;
     if let Some(scale) = args.get(3) {
         capture.set_scale(scale.to_string_lossy().parse()?);
     }

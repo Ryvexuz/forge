@@ -455,6 +455,11 @@ pub enum GpuError {
     HardwareAdapterRequired {
         found: AdapterSummary,
     },
+    /// `WGPU_ADAPTER_NAME` names an adapter other than the one in use.
+    OtherAdapter {
+        wanted: String,
+        in_use: String,
+    },
     RequestDevice(String),
     BufferMap(String),
     InvalidInput(String),
@@ -474,6 +479,10 @@ impl fmt::Display for GpuError {
                 f,
                 "hardware GPU adapter required, but only software fallback '{}' ({}) is available",
                 found.name, found.backend
+            ),
+            Self::OtherAdapter { wanted, in_use } => write!(
+                f,
+                "WGPU_ADAPTER_NAME asks for '{wanted}', but the adapter in use is '{in_use}'"
             ),
             Self::RequestDevice(msg) => write!(f, "request_device failed: {msg}"),
             Self::BufferMap(msg) => write!(f, "buffer map failed: {msg}"),
@@ -928,6 +937,32 @@ impl GpuContext {
     }
 }
 
+/// Fails when `WGPU_ADAPTER_NAME` names an adapter and `in_use` is another one.
+///
+/// Opening a context falls back to the best adapter there is, so programs keep working on a machine
+/// without the named one. A measurement must call this with the name of the adapter it runs on, or
+/// its numbers can belong to a different GPU than the one asked for.
+pub fn require_named_adapter(in_use: &str) -> Result<(), GpuError> {
+    named_adapter_in_use(in_use, std::env::var("WGPU_ADAPTER_NAME").ok())
+}
+
+fn named_adapter_in_use(in_use: &str, wanted: Option<String>) -> Result<(), GpuError> {
+    match wanted {
+        Some(wanted) if !goes_by(in_use, &wanted) => Err(GpuError::OtherAdapter {
+            wanted,
+            in_use: in_use.to_owned(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Whether an adapter called `name` is one that `WGPU_ADAPTER_NAME=wanted` asks for. A blank
+/// request accepts any.
+fn goes_by(name: &str, wanted: &str) -> bool {
+    name.to_ascii_lowercase()
+        .contains(&wanted.trim().to_ascii_lowercase())
+}
+
 fn context_matches_options(ctx: &GpuContext, options: &GpuContextOptions) -> bool {
     if let Some(pref) = options.preferred_backend {
         if ctx.backend != pref {
@@ -941,11 +976,10 @@ fn context_matches_options(ctx: &GpuContext, options: &GpuContextOptions) -> boo
         if backends.is_some_and(|b| !b.contains(ctx.backend.to_wgpu())) {
             return false;
         }
-        if let Ok(needle) = std::env::var("WGPU_ADAPTER_NAME") {
-            let needle = needle.trim().to_ascii_lowercase();
-            if !needle.is_empty() && !ctx.adapter_info.name.to_ascii_lowercase().contains(&needle) {
-                return false;
-            }
+        if std::env::var("WGPU_ADAPTER_NAME")
+            .is_ok_and(|wanted| !goes_by(&ctx.adapter_info.name, &wanted))
+        {
+            return false;
         }
     }
     if !ctx.features.contains(options.required_features) {
@@ -1613,6 +1647,25 @@ mod adapter_tests {
         assert_eq!(choose(Some("integrated"), Some("nvidia")), Ok(1));
         assert_eq!(choose(Some("discrete"), Some("radeon")), Ok(0));
         assert_eq!(choose(None, Some("llvmpipe")), Ok(2));
+    }
+
+    #[test]
+    fn a_measurement_on_another_adapter_than_the_named_one_is_an_error() {
+        let on = "AMD Radeon 740M Graphics (RADV PHOENIX2)";
+        let check = |wanted: Option<&str>| named_adapter_in_use(on, wanted.map(str::to_owned));
+        assert_eq!(check(None), Ok(()));
+        assert_eq!(check(Some(" ")), Ok(()));
+        assert_eq!(check(Some("radeon 740m ")), Ok(()));
+        let refused = check(Some("NVIDIA")).unwrap_err();
+        assert_eq!(
+            refused,
+            GpuError::OtherAdapter {
+                wanted: "NVIDIA".to_owned(),
+                in_use: on.to_owned(),
+            }
+        );
+        let text = refused.to_string();
+        assert!(text.contains("NVIDIA") && text.contains(on), "{text}");
     }
 
     #[test]

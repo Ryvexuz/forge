@@ -456,6 +456,7 @@ fn main() {
     let n_threads = thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
 
     let gpu = GpuTileCompositor::new().expect("hardware GPU required");
+    gpu::require_named_adapter(gpu.adapter_name()).expect("the adapter named in WGPU_ADAPTER_NAME");
     let warp = ExplicitWgpu::new_warp_dx12().ok();
     let pool = PersistentPool::new(n_threads);
 
