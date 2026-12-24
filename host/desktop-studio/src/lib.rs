@@ -114,6 +114,7 @@ pub mod cad_authoring;
 pub mod daw_io;
 pub mod media_import;
 pub mod image_import;
+mod import_scene;
 pub mod eda_authoring;
 pub mod background_actions;
 pub mod file_browser;
@@ -157,7 +158,6 @@ use background_jobs::BackgroundComputePool;
 use editor_shell::viewport_state::{ViewportAovMode, ViewportInspectorState, ViewportQualityMode};
 use live_viewport::{LiveViewportEngine, StudioAssetSync, decode_ppm_rgba8};
 use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer};
-use live_link::import_glb_mesh_bytes;
 use live_link::level::{LevelBiome, LevelEntity, SculptStamp, TerrainHeightfield};
 use crate::studio_shell::{
     StudioId, StudioMode, StudioPreset, StudioWorkspace, WorkflowOutcome, all_studio_presets,
@@ -648,49 +648,33 @@ impl DesktopStudioApp {
     /// Loads a Wavefront `.obj` mesh from disk directly into the Studio GPU VisBuffer (`AG-7`/`AG-8`).
     pub fn load_obj_from_path(&mut self, path: &Path) -> Result<(), String> {
         let mesh = background_actions::read_obj(path, || false)?;
-        let tri_count = mesh.indices.len();
-        let dag = ClusterDag::build(&mesh);
-        let fname = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("mesh.obj");
-        self.imported_glb_bytes = None;
-        self.imported_mesh_source = Some((fname.to_string(), mesh));
-        self.cli_obj_input = Some(fname.to_string());
-        self.activate_imported_dag(dag, false, format!("obj {fname} ({tri_count} tris)"));
-        self.note_imported_mesh(fname.to_string(), true);
+        let doc = session::ImportedMeshDoc {
+            name: path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("mesh.obj")
+                .to_owned(),
+            shown: true,
+            mesh: session::StoredMesh::Obj(mesh),
+        };
+        self.install_imported_mesh(import_scene::PreparedMesh::prepare(doc, || Ok(()))?, true);
         Ok(())
     }
 
-    /// Imports a binary glTF 2.0 (`.glb`) mesh directly into the Studio GPU VisBuffer (`4.3`).
+    /// Imports the primary triangle primitive of a binary glTF 2.0 file.
+    /// See [`Self::imported_glb_report`] for the omitted parts of the asset.
     pub fn load_glb_from_path(&mut self, path: &Path) -> Result<usize, String> {
         let bytes =
             background_actions::read_glb(path, background_actions::MAX_GLB_BYTES, || false)?;
-        let decoded = import_glb_mesh_bytes(&bytes)?;
-        let tri_count = decoded.indices.len();
-        let mesh = SourceMesh {
-            positions: decoded.positions,
-            normals: decoded.normals,
-            colors: decoded.colors,
-            indices: decoded.indices,
-            is_foliage: false,
-        };
-        let dag = ClusterDag::build(&mesh);
-        let fname = path
+        let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("asset.glb")
-            .to_string();
-        self.imported_glb_bytes = Some(bytes);
-        self.imported_mesh_source = None;
-        self.cli_glb_input = Some(fname.clone());
-        self.activate_imported_dag(
-            dag,
-            false,
-            format!("glb {} ({tri_count} tris)", decoded.name),
-        );
-        self.note_imported_mesh(fname, true);
-        Ok(tri_count)
+            .to_owned();
+        let mesh = import_scene::PreparedMesh::glb(name, bytes)?;
+        let triangles = mesh.triangles;
+        self.install_imported_mesh(mesh, true);
+        Ok(triangles)
     }
 
     fn refresh_canvas_from_proc_graph(&mut self, action_label: &str) -> Result<(), String> {
