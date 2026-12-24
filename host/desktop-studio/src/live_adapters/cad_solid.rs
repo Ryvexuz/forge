@@ -35,7 +35,7 @@ use fem::{
 };
 use foundation::json::{JsonValue, to_json_pretty};
 use foundation::sha256::sha256_hex;
-use parametric_cad::occt::OcctPartSession;
+use parametric_cad::occt::{OcctPartEval, OcctPartSession};
 
 /// Schema identifier of the JSON report.
 pub const CAD_SOLID_FEM_SCHEMA: &str = "forge.cad.solid_fem.v1";
@@ -57,6 +57,8 @@ const M_PER_MM: f64 = 1e-3;
 /// Why the open CAD solid could not be analysed. Nothing is written on error.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CadSolidFemError {
+    /// A caller stopped the study at a phase boundary before publication.
+    Cancelled,
     /// The part has no live OCCT solid because the native OCCT library is missing or was
     /// missing when the part was opened.
     OcctUnavailable { part_id: String, reason: String },
@@ -85,6 +87,7 @@ pub enum CadSolidFemError {
 impl fmt::Display for CadSolidFemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cancelled => f.write_str("cancelled"),
             Self::OcctUnavailable { part_id, reason } => write!(
                 f,
                 "CAD part `{part_id}` has no live OCCT solid to mesh ({reason}); \
@@ -147,27 +150,46 @@ pub struct CadSurface {
     pub part_revision: Option<u64>,
 }
 
+pub(crate) fn no_live_solid(part_id: &str) -> CadSolidFemError {
+    let reason = match loaded_bin_dir() {
+        Err(e) => format!("the native OCCT library is unavailable: {e}"),
+        Ok(_) => "it was opened without the native OCCT library; reopen the project".to_owned(),
+    };
+    CadSolidFemError::OcctUnavailable {
+        part_id: part_id.to_owned(),
+        reason,
+    }
+}
+
 /// Tessellates the open part's live OCCT solid.
 pub fn tessellate_open_part(part: &OpenCadPart<'_>) -> Result<CadSurface> {
-    let Some(session) = part.session else {
-        let reason = match loaded_bin_dir() {
-            Err(e) => format!("the native OCCT library is unavailable: {e}"),
-            Ok(_) => "it was opened without the native OCCT library; reopen the project".to_owned(),
-        };
-        return Err(CadSolidFemError::OcctUnavailable {
-            part_id: part.part_id.to_owned(),
-            reason,
-        });
-    };
-    let tess = session
-        .tessellate(part.lin_deflection_mm, part.ang_deflection_rad)
-        .map_err(|e| CadSolidFemError::Tessellation(format!("`{}`: {e}", part.part_id)))?;
+    let session = part.session.ok_or_else(|| no_live_solid(part.part_id))?;
+    tessellate_evaluation(
+        part.part_id,
+        session.revision(),
+        session.eval(),
+        part.lin_deflection_mm,
+        part.ang_deflection_rad,
+    )
+}
+
+/// The live and independently regenerated solids use the same surface extraction.
+pub(crate) fn tessellate_evaluation(
+    part_id: &str,
+    revision: u64,
+    eval: &OcctPartEval,
+    lin_deflection_mm: f64,
+    ang_deflection_rad: f64,
+) -> Result<CadSurface> {
+    let tess = eval
+        .tessellate(lin_deflection_mm, ang_deflection_rad)
+        .map_err(|e| CadSolidFemError::Tessellation(format!("`{part_id}`: {e}")))?;
     Ok(CadSurface {
-        part_id: part.part_id.to_owned(),
+        part_id: part_id.to_owned(),
         vertices_mm: tess.vertices,
         triangles: tess.triangles,
-        cad_volume_mm3: session.mass_properties().map(|m| m.volume_mm3),
-        part_revision: Some(session.revision()),
+        cad_volume_mm3: eval.mass_properties().map(|m| m.volume_mm3),
+        part_revision: Some(revision),
     })
 }
 
@@ -433,10 +455,30 @@ impl CadSolidFemSolution {
     }
 }
 
+/// Each step starts after the preceding kernel has returned. Neither the voxel
+/// mesher nor the elasticity solver has an in-call cancellation hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CadFemStage {
+    Mesh,
+    Supports,
+    Loads,
+    Solve,
+    Results,
+    Write,
+}
+
 /// Meshes a closed CAD surface and solves it. Writes nothing.
 pub fn solve_cad_surface(
     surface: &CadSurface,
     spec: &CadSolidFemSpec,
+) -> Result<CadSolidFemSolution> {
+    solve_with_checkpoints(surface, spec, &|_| Ok(()))
+}
+
+fn solve_with_checkpoints(
+    surface: &CadSurface,
+    spec: &CadSolidFemSpec,
+    checkpoint: &dyn Fn(CadFemStage) -> Result<()>,
 ) -> Result<CadSolidFemSolution> {
     spec.validate()?;
     if let Some(v) = surface.cad_volume_mm3
@@ -448,6 +490,7 @@ pub fn solve_cad_surface(
         )));
     }
 
+    checkpoint(CadFemStage::Mesh)?;
     let voxel = voxel_tet_mesh(&surface.vertices_mm, &surface.triangles, spec.resolution)
         .map_err(CadSolidFemError::Mesh)?;
     let (mesh_mm, report) = (voxel.mesh, voxel.report);
@@ -464,14 +507,17 @@ pub fn solve_cad_surface(
         )));
     }
 
+    checkpoint(CadFemStage::Supports)?;
     let boundary = Boundary::new(&mesh_mm, surface, report.cell_size);
     let (dirichlet, owners, mut supports) = apply_supports(&boundary, &spec.supports)?;
+    checkpoint(CadFemStage::Loads)?;
     let (tractions, loads) = apply_loads(&boundary, &spec.loads, &dirichlet)?;
 
     let mesh = TetMesh {
         nodes: mesh_mm.nodes.iter().map(|&p| p * M_PER_MM).collect(),
         tets: mesh_mm.tets,
     };
+    checkpoint(CadFemStage::Solve)?;
     let elastic = solve_tet3d_elasticity_general(
         &TetElasticProblem {
             mesh: &mesh,
@@ -504,6 +550,7 @@ pub fn solve_cad_surface(
         e => CadSolidFemError::Solve(e.to_string()),
     })?;
 
+    checkpoint(CadFemStage::Results)?;
     // Negated so that NaN is refused too.
     let balanced = elastic.relative_force_residual <= EQUILIBRIUM_REL_TOL
         && elastic.relative_moment_residual <= EQUILIBRIUM_REL_TOL;
@@ -748,9 +795,32 @@ pub fn run_cad_surface_fem(
     out_dir: &Path,
     db: &mut AssetDb,
 ) -> Result<CadSolidFemReport> {
+    run_cad_surface_fem_with_progress(surface, spec, out_dir, db, None)
+}
+
+/// Return false from `begin` to stop before the corresponding phase. Once the
+/// write begins, finish or roll back the entire file set without interruption.
+pub(crate) fn run_cad_surface_fem_with_progress(
+    surface: &CadSurface,
+    spec: &CadSolidFemSpec,
+    out_dir: &Path,
+    db: &mut AssetDb,
+    begin: Option<&dyn Fn(CadFemStage) -> bool>,
+) -> Result<CadSolidFemReport> {
     spec.validate()?;
     validate_out_dir(out_dir)?;
-    let solution = solve_cad_surface(surface, spec)?;
+    let checkpoint = |stage| {
+        if begin.is_none_or(|start| start(stage)) {
+            Ok(())
+        } else {
+            Err(CadSolidFemError::Cancelled)
+        }
+    };
+    let solution = if begin.is_some() {
+        solve_with_checkpoints(surface, spec, &checkpoint)?
+    } else {
+        solve_cad_surface(surface, spec)?
+    };
 
     let mesh_file = format!("{}.cad_solid_fem.vtk", spec.name);
     let report_file = format!("{}.cad_solid_fem.json", spec.name);
@@ -799,6 +869,7 @@ pub fn run_cad_surface_fem(
         .add_dependency(report.asset_id, result_mesh.asset_id)
         .map_err(|e| CadSolidFemError::Publish(e.to_string()))?;
 
+    checkpoint(CadFemStage::Write)?;
     write_files(
         out_dir,
         &spec.name,

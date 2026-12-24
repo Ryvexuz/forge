@@ -3,18 +3,21 @@
 use std::path::Path;
 
 use asset_db::AssetDb;
+use parametric_cad::model::PartDocument;
+use parametric_cad::occt::evaluate_document_occt;
+use parametric_cad::settings::ParametricConfig;
 
 use super::{LiveOutput, LiveRun, run_name};
 use crate::DesktopStudioApp;
 use crate::bridge_jobs::BridgeJobContext;
 use crate::cad_authoring::approximate_fem_status;
 use crate::cad_fem_bridge::StructuralMaterialSpec;
-use crate::cad_workspace::CadWorkspace;
+use crate::cad_workspace::ActiveCadPart;
 use crate::eda_cad_thermal_bridge::{self, EdaThermalBridgeSpec};
 use crate::iw6_script::{parse_count, parse_f64};
 use crate::live_adapters::cad_solid::{
-    BoxSide, CadSolidFemSpec, Load, OpenCadPart, Region, Support, run_cad_surface_fem,
-    tessellate_open_part,
+    BoxSide, CadFemStage, CadSolidFemReport, CadSolidFemSpec, CadSurface, Load, Region, Support,
+    no_live_solid, run_cad_surface_fem_with_progress, tessellate_evaluation,
 };
 use crate::live_adapters::eda_thermal::{
     ComponentThermalInput, EdaThermalAdapterConfig, eda_thermal_spec_from_document,
@@ -175,7 +178,83 @@ fn run_sim_case_live(
     })
 }
 
-/// Tessellates the open part and studies it under the given supports and loads:
+/// Only the committed feature tree and its evaluation settings are needed.
+/// The live OCCT handles, triangulation caches and undo history stay on the
+/// owning thread. Capturing these values requires no OCCT evaluation.
+struct CadSnapshot {
+    part_id: String,
+    document: PartDocument,
+    config: ParametricConfig,
+    lin_deflection_mm: f64,
+    ang_deflection_rad: f64,
+}
+
+impl CadSnapshot {
+    fn capture(part: &ActiveCadPart) -> Result<Self, String> {
+        let workspace = part
+            .as_live()
+            .ok_or_else(|| no_live_solid(part.part_id()).to_string())?;
+        let session = workspace.occt_session();
+        if session.final_shape().is_none() {
+            return Err(format!(
+                "cannot tessellate the CAD part: `{}`: geometry error: no active solid in OCCT part evaluation",
+                part.part_id()
+            ));
+        }
+        Ok(Self {
+            part_id: part.part_id().to_owned(),
+            document: session.document().clone(),
+            config: session.config().clone(),
+            lin_deflection_mm: part.tess_lin_deflection_mm(),
+            ang_deflection_rad: part.tess_ang_deflection_rad(),
+        })
+    }
+
+    /// Build, mesh and drop a fresh set of native handles on this worker.
+    /// OCCT regeneration and triangulation can only be stopped between calls.
+    fn tessellate(
+        self,
+        step: &impl Fn(f32, &'static str) -> Result<(), String>,
+    ) -> Result<CadSurface, String> {
+        step(0.04, "regenerating the CAD solid")?;
+        let eval = evaluate_document_occt(&self.document, &self.config)
+            .map_err(|e| format!("cannot regenerate CAD part `{}`: {e}", self.part_id))?;
+        step(0.14, "tessellating the CAD solid")?;
+        tessellate_evaluation(
+            &self.part_id,
+            self.document.revision,
+            &eval,
+            self.lin_deflection_mm,
+            self.ang_deflection_rad,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn run(
+        self,
+        spec: &CadSolidFemSpec,
+        dir: &Path,
+        db: &mut AssetDb,
+        step: impl Fn(f32, &'static str) -> Result<(), String>,
+    ) -> Result<CadSolidFemReport, String> {
+        let surface = self.tessellate(&step)?;
+        let begin = |stage| {
+            let (progress, summary) = match stage {
+                CadFemStage::Mesh => (0.25, "meshing the CAD surface"),
+                CadFemStage::Supports => (0.35, "applying CAD supports"),
+                CadFemStage::Loads => (0.40, "applying CAD loads"),
+                CadFemStage::Solve => (0.45, "solving CAD elasticity"),
+                CadFemStage::Results => (0.70, "checking CAD reactions and stress"),
+                CadFemStage::Write => (0.77, "staging CAD FEM files"),
+            };
+            step(progress, summary).is_ok()
+        };
+        run_cad_surface_fem_with_progress(&surface, spec, dir, db, Some(&begin))
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Studies the open part under the given supports and loads:
 /// `fix=side` holds a side of the bounding box, `side=fx:fy:fz` spreads a force
 /// in newtons over one, and `cells=n` sets the mesh cells along the longest axis.
 pub(super) fn prepare_cad_fem(
@@ -260,17 +339,12 @@ pub(super) fn prepare_cad_fem(
     spec.validate().map_err(|e| e.to_string())?;
 
     let part = app.active_cad_part().ok_or("no CAD part is open")?;
-    let surface = tessellate_open_part(&OpenCadPart {
-        part_id: part.part_id(),
-        session: part.as_live().map(CadWorkspace::occt_session),
-        lin_deflection_mm: part.tess_lin_deflection_mm(),
-        ang_deflection_rad: part.tess_ang_deflection_rad(),
-    })
-    .map_err(|e| e.to_string())?;
+    let snapshot = CadSnapshot::capture(part)?;
 
     let bridge = move |ctx: &BridgeJobContext<'_>, dir: &Path, db: &mut AssetDb| {
-        ctx.live_step(0.1, "meshing and solving the CAD part")?;
-        let out = run_cad_surface_fem(&surface, &spec, dir, db).map_err(|e| e.to_string())?;
+        let out = snapshot.run(&spec, dir, db, |progress, label| {
+            ctx.live_step(progress, label)
+        })?;
         ctx.live_step(0.8, "collecting CAD FEM results")?;
         let solution = &out.solution;
         Ok(LiveOutput {
@@ -311,5 +385,204 @@ impl DesktopStudioApp {
         let option = check_mesh.then_some("check_mesh");
         let run = prepare_sim_case(self, name, option.as_ref())?;
         self.run_live(run)
+    }
+}
+
+#[cfg(test)]
+mod analysis_worker {
+    use super::*;
+    use crate::background_jobs::BackgroundComputePool;
+    use crate::bridge_jobs::{BridgeJob, BridgeJobError};
+    use crate::cad_workspace::CadWorkspace;
+    use crate::live_adapters::cad_solid::{
+        OpenCadPart, run_open_cad_part_fem, tessellate_open_part,
+    };
+    use fem::voxel_mesh::VoxelResolution;
+    use parametric_cad::occt::{FLANGE_EXTRUDE_ID, FlangedBracketParams};
+    use std::{
+        cell::RefCell,
+        fs,
+        path::PathBuf,
+        sync::mpsc::channel,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            Self(crate::scratch::create_dir(
+                std::env::temp_dir(),
+                "analysis-worker",
+            ))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn edited() -> CadWorkspace {
+        let mut part = CadWorkspace::flanged_bracket("edited", FlangedBracketParams::default())
+            .expect("live OCCT bracket");
+        part.edit_dimension(FLANGE_EXTRUDE_ID, "flange_t", 15.0)
+            .unwrap();
+        part.set_tessellation_deflection(0.08, 0.3).unwrap();
+        part
+    }
+
+    fn study() -> CadSolidFemSpec {
+        let steel = StructuralMaterialSpec::steel_1018();
+        CadSolidFemSpec {
+            name: "bracket".into(),
+            resolution: VoxelResolution::CellsAlongLongestAxis(10),
+            material_name: steel.name,
+            youngs_pa: steel.youngs_pa,
+            poisson: steel.poisson,
+            supports: vec![Support::clamp("fix_z_min", Region::Side(BoxSide::ZMin))],
+            loads: vec![Load {
+                name: "load_z_max".into(),
+                region: Region::Side(BoxSide::ZMax),
+                force_n: [0., 0., -200.],
+            }],
+        }
+    }
+
+    #[test]
+    fn worker_rebuild_matches_the_edited_owner_surface_and_direct_solve_byte_for_byte() {
+        let dir = Scratch::new();
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.set_cad_workspace(edited());
+        app.save_project_as(&dir.0.join("part.bssession")).unwrap();
+        let part = app.cad_workspace().unwrap();
+        let owner = OpenCadPart {
+            part_id: part.part_id(),
+            session: Some(part.occt_session()),
+            lin_deflection_mm: part.tess_lin_deflection_mm(),
+            ang_deflection_rad: part.tess_ang_deflection_rad(),
+        };
+        let expected = tessellate_open_part(&owner).unwrap();
+        let direct =
+            run_open_cad_part_fem(&owner, &study(), &dir.0.join("direct"), &mut AssetDb::new())
+                .unwrap();
+        let start = Instant::now();
+        let snapshot = CadSnapshot::capture(app.active_cad_part().unwrap()).unwrap();
+        eprintln!("CAD value snapshot {:?}", start.elapsed());
+        let rebuilt = thread::spawn(move || snapshot.tessellate(&|_, _| Ok(())))
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(expected, rebuilt);
+
+        let start = Instant::now();
+        let run = prepare_cad_fem(
+            &app,
+            "bracket",
+            "steel",
+            &["fix=z_min", "z_max=0:0:-200", "cells=10"],
+        )
+        .unwrap();
+        let queued = app
+            .with_background_live_runs("cad_live_fem", |app| app.run_live(run))
+            .unwrap();
+        eprintln!("CAD owner preparation and queue {:?}", start.elapsed());
+        let id = queued.strip_prefix("job=").unwrap().parse().unwrap();
+        let compute = Instant::now();
+        let info = app.bg_pool.take_job(id).unwrap().wait();
+        eprintln!("CAD worker wait {:?}", compute.elapsed());
+        assert!(info.succeeded, "{info:?}");
+        assert!(app.artifact_index().unwrap().is_empty());
+        let publish = Instant::now();
+        app.drain_completions();
+        eprintln!("CAD owner publication {:?}", publish.elapsed());
+        let index = app.artifact_index().unwrap();
+        assert_eq!(index.len(), 2, "{}", app.mode_status);
+        for artifact in [direct.report, direct.result_mesh] {
+            let published = index.by_uri(&artifact.uri).unwrap();
+            assert_eq!(published.sha256(), artifact.sha256);
+            let bytes = fs::read(&artifact.path).unwrap();
+            assert!(fs::read(dir.0.join(published.path())).unwrap() == bytes);
+            assert!(
+                app.workspace
+                    .context
+                    .doc
+                    .db
+                    .get_by_uri(&artifact.uri)
+                    .unwrap()
+                    .payload
+                    .as_slice()
+                    == bytes.as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn cancelling_at_each_analysis_boundary_stops_before_the_next_phase_or_file() {
+        const TIMEOUT: Duration = Duration::from_secs(120);
+        let phases = [
+            "regenerating the CAD solid",
+            "tessellating the CAD solid",
+            "meshing the CAD surface",
+            "applying CAD supports",
+            "applying CAD loads",
+            "solving CAD elasticity",
+            "checking CAD reactions and stress",
+            "staging CAD FEM files",
+        ];
+        let part = ActiveCadPart::live(edited());
+        let mut pool = BackgroundComputePool::with_max_concurrent(1);
+        let mut db = AssetDb::new();
+        for (index, until) in phases.iter().copied().enumerate() {
+            // Pause at a real phase boundary instead of racing a fast solver.
+            // Use the live cancellation token and inspect the private DB before
+            // BridgeJob has a chance to discard a result.
+            let dir = Scratch::new();
+            let path = dir.0.clone();
+            let owner = thread::current().id();
+            let input = CadSnapshot::capture(&part).unwrap();
+            let (reached, signal) = channel();
+            let (resume, wait) = channel();
+            let (finished, evidence) = channel();
+            let job = BridgeJob::spawn_with_context(&mut pool, "cad", move |ctx, worker_db| {
+                let seen = RefCell::new(Vec::new());
+                let result = input.run(&study(), &path, worker_db, |progress, label| {
+                    seen.borrow_mut().push((progress, label));
+                    if label == until {
+                        reached.send(thread::current().id()).unwrap();
+                        wait.recv_timeout(TIMEOUT).unwrap();
+                    }
+                    ctx.live_step(progress, label)
+                });
+                finished
+                    .send((
+                        seen.into_inner(),
+                        result.as_ref().err().cloned(),
+                        worker_db.asset_count(),
+                    ))
+                    .unwrap();
+                result.map(drop)
+            })
+            .unwrap();
+            assert_ne!(signal.recv_timeout(TIMEOUT).unwrap(), owner);
+            assert!(job.cancel_in_pool(&pool));
+            resume.send(()).unwrap();
+            let (seen, error, assets) = evidence.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(error.as_deref(), Some("cancelled"));
+            assert_eq!(assets, 0);
+            assert!(seen.windows(2).all(|p| p[0].0 < p[1].0));
+            assert_eq!(
+                seen.iter().map(|p| p.1).collect::<Vec<_>>(),
+                phases[..=index]
+            );
+            assert!(matches!(
+                job.wait_and_commit(&mut db),
+                Err(BridgeJobError::Cancelled)
+            ));
+            assert_eq!(db.asset_count(), 0);
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0, "{until}");
+        }
     }
 }
