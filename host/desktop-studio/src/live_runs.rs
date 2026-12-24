@@ -431,9 +431,7 @@ impl DesktopStudioApp {
         let job_id = run.job.job_id();
         // Unlike the pool's flag, the token also stops a finished run that has
         // not been published.
-        let token = run.job.cancel_token();
-        self.jobs_panel
-            .register_publish_cancel_fn(job_id, move || token.cancel());
+        self.jobs_panel.register_publication(&run.job);
         let completions = self.live_runs.completions();
         run.job
             .on_finished(move || completions.push(move |app| app.finish_tracked_live(job_id)));

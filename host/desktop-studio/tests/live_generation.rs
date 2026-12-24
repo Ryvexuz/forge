@@ -204,3 +204,59 @@ fn msh_publication_rechecks_the_quoted_mesh_input_after_compute() {
     app.run_script_text("sim_live_msh part ../../domains/sim/fem/tests/fixtures/l_bracket.msh steel unit=m fix=x_min x_max=0:-250:0").unwrap();
     assert_eq!(app.check_project_artifacts().unwrap().intact, 2);
 }
+
+#[test]
+fn pending_publication_survives_pool_pruning_and_detachment_until_the_owner_finishes() {
+    for (case, detach, prune_after_selection) in [
+        ("pruned", false, false),
+        ("selected", false, true),
+        ("detached", true, false),
+    ] {
+        let site = Site::new();
+        let mut app = site.app();
+        let count = app.workspace.context.doc.db.asset_count();
+        let job = launch(&mut app, "geo_live_terrain", "ridge");
+        if detach {
+            assert!(app.bg_pool.take_job(job).unwrap().wait().succeeded);
+        } else {
+            ready(&app, job);
+            if !prune_after_selection {
+                assert_eq!(app.bg_pool.prune_finished(), 1);
+            }
+        }
+        app.execute_mode_ui_action(ModeUiAction::JobsPanel(JobsPanelAction::Toggle))
+            .unwrap();
+        assert!(
+            app.jobs_panel.select_job(job),
+            "{case} pending publication missing"
+        );
+        if prune_after_selection {
+            assert_eq!(app.bg_pool.prune_finished(), 1);
+        }
+        assert!(app.bg_pool.job_info(job).is_none());
+        app.jobs_panel.refresh_jobs(&app.bg_pool);
+        let row = app
+            .jobs_panel
+            .selected_job()
+            .expect("pending row stays selected");
+        assert_eq!(row.job_id, job);
+        assert!(row.is_cancellable(), "{case}: {row:?}");
+        app.execute_mode_ui_action(ModeUiAction::JobsPanel(JobsPanelAction::Cancel))
+            .unwrap();
+        assert_eq!(app.mode_status, format!("cancelled job #{job}"));
+        assert!(!app.jobs_panel.cancel_job_in_pool(job, &app.bg_pool));
+        app.step_and_render().unwrap();
+        assert!(
+            app.mode_status.starts_with("Cancelled live run"),
+            "{case}: {}",
+            app.mode_status
+        );
+        assert_eq!(app.workspace.context.doc.db.asset_count(), count);
+        site.assert_unpublished(&app);
+        app.jobs_panel.refresh_jobs(&app.bg_pool);
+        assert!(
+            app.jobs_panel.job(job).is_none(),
+            "pending row leaked past retention"
+        );
+    }
+}

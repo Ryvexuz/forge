@@ -21,7 +21,8 @@ use editor_shell::viewport_state::BackgroundJobInfo;
 use foundation::native::resolve_under_root;
 
 use crate::DesktopStudioApp;
-use crate::background_jobs::BackgroundComputePool;
+use crate::background_jobs::{BackgroundComputePool, BackgroundJobObserver};
+use crate::bridge_jobs::BridgeJob;
 use crate::project_docs::artifact_index::{
     self, ArtifactIndex, ArtifactProblem, ArtifactRecord, ArtifactReport,
 };
@@ -308,6 +309,29 @@ pub struct ArtifactsSummary {
     pub total_disk_bytes: u64,
 }
 
+/// A worker can leave pool history while its owner still holds staged output.
+/// The observer retains only progress and cancellation state.
+#[derive(Clone)]
+enum Publication {
+    Pending(BackgroundJobObserver),
+    Finished(JobStatus),
+}
+
+impl Publication {
+    fn status(&self) -> &JobStatus {
+        match self {
+            Self::Pending(_) => &JobStatus::Running,
+            Self::Finished(status) => status,
+        }
+    }
+}
+
+impl fmt::Debug for Publication {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.status().fmt(f)
+    }
+}
+
 /// UI-agnostic state for the background jobs and saved project artifacts panel.
 #[derive(Debug, Default, Clone)]
 pub struct JobsPanelState {
@@ -318,8 +342,7 @@ pub struct JobsPanelState {
     selected: Option<PanelSelection>,
     cancel_tokens: BTreeMap<u64, JobCancelToken>,
     /// Only for jobs that require an owner-thread publication after compute.
-    /// Running means the owner has yet to report a terminal result.
-    publications: BTreeMap<u64, JobStatus>,
+    publications: BTreeMap<u64, Publication>,
     cancel_requested_ids: BTreeSet<u64>,
     last_status: Option<String>,
 }
@@ -486,13 +509,18 @@ impl JobsPanelState {
     }
 
     /// Until the owner publishes, a successful worker can still be cancelled.
-    pub(crate) fn register_publish_cancel_fn(
-        &mut self,
-        job_id: u64,
-        cancel_fn: impl Fn() + Send + Sync + 'static,
-    ) {
-        self.register_cancel_fn(job_id, cancel_fn);
-        self.publications.insert(job_id, JobStatus::Running);
+    pub(crate) fn register_publication<T, E>(&mut self, job: &BridgeJob<T, E>)
+    where
+        T: Send + 'static,
+        E: fmt::Display + Send + 'static,
+    {
+        let job_id = job.job_id();
+        let token = job.cancel_token();
+        self.register_cancel_fn(job_id, move || token.cancel());
+        self.publications.insert(
+            job_id,
+            Publication::Pending(job.observer().worker().clone()),
+        );
     }
 
     /// Preserve the owner's outcome across worker refreshes, until pruning.
@@ -503,14 +531,18 @@ impl JobsPanelState {
         pool: &BackgroundComputePool,
     ) {
         self.cancel_tokens.remove(&job_id);
-        self.publications.insert(job_id, status);
+        self.publications
+            .insert(job_id, Publication::Finished(status));
         // Respect the pool's retention even when the panel stays closed.
         self.refresh_jobs(pool);
     }
 
     /// Removes and returns any registered cancel token for `job_id`.
     pub fn unregister_cancel_token(&mut self, job_id: u64) -> Option<JobCancelToken> {
-        if self.publications.get(&job_id) == Some(&JobStatus::Running) {
+        if matches!(
+            self.publications.get(&job_id),
+            Some(Publication::Pending(_))
+        ) {
             self.publications.remove(&job_id);
         }
         self.cancel_tokens.remove(&job_id)
@@ -520,13 +552,22 @@ impl JobsPanelState {
     ///
     /// Preserves selection when the selected job is still present and releases
     /// cancel tokens for jobs that have reached a terminal status or are no
-    /// longer present in `infos`.
+    /// longer present in `infos`. An unfinished owner publication remains
+    /// selectable even if its worker has already been pruned or detached.
     pub fn refresh_jobs_from_infos(&mut self, infos: &[BackgroundJobInfo]) {
-        let mut live_ids = BTreeSet::new();
+        let mut live_ids: BTreeSet<_> = infos.iter().map(|i| i.job_id).collect();
+        let mut missing = Vec::new();
+        for (&id, publication) in &self.publications {
+            if let Publication::Pending(worker) = publication
+                && live_ids.insert(id)
+            {
+                missing.push(worker.info());
+            }
+        }
         self.jobs = infos
             .iter()
+            .chain(&missing)
             .map(|info| {
-                live_ids.insert(info.job_id);
                 let token_cancelled = self
                     .cancel_tokens
                     .get(&info.job_id)
@@ -536,8 +577,8 @@ impl JobsPanelState {
                 }
                 let cancel_requested = self.cancel_requested_ids.contains(&info.job_id);
                 let mut row = JobRow::from_info(info, cancel_requested);
-                if let Some(status) = self.publications.get(&info.job_id) {
-                    row.apply_publication(status);
+                if let Some(publication) = self.publications.get(&info.job_id) {
+                    row.apply_publication(publication.status());
                 }
                 if row.status.is_terminal() {
                     self.cancel_tokens.remove(&info.job_id);
@@ -545,6 +586,9 @@ impl JobsPanelState {
                 row
             })
             .collect();
+        if !missing.is_empty() {
+            self.jobs.sort_by_key(|row| row.job_id);
+        }
 
         self.publications.retain(|id, _| live_ids.contains(id));
         self.cancel_tokens.retain(|id, _| live_ids.contains(id));
@@ -815,8 +859,10 @@ impl JobsPanelState {
             // A finished worker cannot acknowledge a pool request. Its
             // pending publication has a separate, still-effective token.
             if !accepted
-                && !(self.publications.get(&job_id) == Some(&JobStatus::Running)
-                    && self.job(job_id).is_some_and(JobRow::is_cancellable))
+                && !(matches!(
+                    self.publications.get(&job_id),
+                    Some(Publication::Pending(_))
+                ) && self.job(job_id).is_some_and(JobRow::is_cancellable))
             {
                 self.last_status = match self.job(job_id) {
                     Some(row) if row.status.is_terminal() => {
