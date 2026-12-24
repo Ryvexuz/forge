@@ -86,6 +86,7 @@ pub enum ModeUiAction {
     GeoCycleBiome,
     GeoPackageGame,
     GeoImportRealDem,
+    GeoPrintSetup,
     // Image
     ImagePaintStart {
         u: f32,
@@ -535,6 +536,7 @@ pub const fn document_buttons(studio: StudioId) -> &'static [DocumentButton] {
             const {
                 &[
                     authoring_button(HEAD_A, "OVERLAY", A::ImportGeoOverlay),
+                    document_button(HEAD_B, "SHEET", ModeUiAction::GeoPrintSetup),
                     document_button(
                         HEAD_C,
                         "IMPORT",

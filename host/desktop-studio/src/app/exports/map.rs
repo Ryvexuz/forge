@@ -20,6 +20,75 @@ impl DesktopStudioApp {
         self.imported_geo_dataset.as_ref()
     }
 
+    /// Sets or clears the user-specified print map title.
+    pub fn set_geo_print_title(&mut self, title: Option<String>) {
+        self.geo_print_settings.title = title.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+    }
+
+    /// Sets or clears the user-specified print map subtitle.
+    pub fn set_geo_print_subtitle(&mut self, subtitle: Option<String>) {
+        self.geo_print_settings.subtitle = subtitle.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+    }
+
+    /// Sets or clears the user-specified print map data credit line.
+    pub fn set_geo_print_credit(&mut self, credit: Option<String>) {
+        self.geo_print_settings.data_credit = credit.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+    }
+
+    /// Sets the print export resolution in DPI (`72..=600`, default `300`).
+    pub fn set_geo_print_dpi(&mut self, dpi: u32) -> Result<(), String> {
+        geo_real_import::validate_print_dpi(dpi)?;
+        self.geo_print_settings.dpi = dpi;
+        Ok(())
+    }
+
+    /// Resolves the default human-readable map title: project name if a project is open,
+    /// else authored scene/level name if set, else humanized DEM dataset name.
+    pub(crate) fn default_geo_map_title(&self) -> String {
+        if let Some(project) = self.project_path()
+            && let Some(stem) = project.file_stem().and_then(|s| s.to_str())
+            && !stem.trim().is_empty()
+        {
+            return geo_real_import::humanize_map_title(stem);
+        }
+        if let Some(level_name) = self.authored_level_name.as_deref() {
+            let trimmed = level_name.trim();
+            if !trimmed.is_empty() && trimmed != "studio_level" {
+                return geo_real_import::humanize_map_title(trimmed);
+            }
+        }
+        if let Some(ds) = self.imported_geo_dataset.as_ref() {
+            return geo_real_import::humanize_map_title(&ds.name);
+        }
+        geo_real_import::humanize_map_title(self.workspace.interactive.geo.preset_name())
+    }
+
+    /// Builds `PrintMapOptions` combining user sheet settings, project/scene default title,
+    /// and chosen DPI (300 dpi by default).
+    #[must_use]
+    pub fn geo_print_options(&self) -> geo_real_import::PrintMapOptions {
+        let mut opts = geo_real_import::PrintMapOptions::with_dpi(self.geo_print_settings.dpi)
+            .unwrap_or_default();
+        opts.title = Some(
+            self.geo_print_settings
+                .title
+                .clone()
+                .unwrap_or_else(|| self.default_geo_map_title()),
+        );
+        opts.subtitle = self.geo_print_settings.subtitle.clone();
+        opts.data_credit = self.geo_print_settings.data_credit.clone();
+        opts
+    }
+
     /// Exports the open imported terrain (with its overlays) as print-ready SVG + PNG when
     /// imported terrain is open, or the active synthetic Geo DEM preset as `.svg` otherwise.
     pub fn export_geo_svg_to_path(&mut self, out_path: &Path) -> Result<(PathBuf, String), String> {
@@ -75,6 +144,7 @@ impl DesktopStudioApp {
                 ));
             }
         }
+        let print_opts = self.geo_print_options();
         let svg_existed_before = target_exists(out_path);
         let map = self
             .workspace
@@ -83,7 +153,7 @@ impl DesktopStudioApp {
             .stage_update(|doc| -> Result<_, String> {
                 let map = geo_real_import::export_print_map_and_publish(
                     &dataset,
-                    &geo_real_import::PrintMapOptions::default(),
+                    &print_opts,
                     doc,
                 )?;
                 write_bytes_atomic(
@@ -110,10 +180,11 @@ impl DesktopStudioApp {
             self.workspace.context.selected_uri = Some(svg_uri);
         }
         self.mode_status = format!(
-            "PRINT MAP {} (1:{}, {}, SVG {}B + PNG {}B)",
+            "PRINT MAP {} (1:{}, {}, {} dpi, SVG {}B + PNG {}B)",
             dataset.name,
             map.scale_denominator,
             map.paper_name,
+            map.dpi,
             map.svg_text.len(),
             map.png_bytes.len()
         );
@@ -205,6 +276,7 @@ impl DesktopStudioApp {
             .as_ref()
             .ok_or_else(|| "Import a GeoTIFF DEM first before adding an overlay".to_string())?;
         let (updated, added_features) = geo_real_import::append_vector_overlay(current, path)?;
+        let print_opts = self.geo_print_options();
         let (map, handoff, accuracy) = self
             .workspace
             .context
@@ -212,7 +284,7 @@ impl DesktopStudioApp {
             .stage_update(|doc| -> Result<_, String> {
                 let map = geo_real_import::export_print_map_and_publish(
                     &updated,
-                    &geo_real_import::PrintMapOptions::default(),
+                    &print_opts,
                     doc,
                 )?;
                 let handoff = geo_real_import::build_game_terrain_handoff(&updated, doc)?;
@@ -262,6 +334,16 @@ impl DesktopStudioApp {
         &mut self,
         config: &geo_real_import::GeoImportConfig,
     ) -> Result<geo_real_import::GeoRealImportSummary, String> {
+        let mut print_opts = self.geo_print_options();
+        if self.geo_print_settings.title.is_none()
+            && self.project_path().is_none()
+            && self
+                .authored_level_name
+                .as_deref()
+                .is_none_or(|n| n.trim().is_empty() || n == "studio_level")
+        {
+            print_opts.title = Some(geo_real_import::humanize_map_title(&config.name));
+        }
         let (dataset, _map, handoff, summary) = self
             .workspace
             .context
@@ -269,7 +351,7 @@ impl DesktopStudioApp {
             .stage_update(|doc| -> Result<_, String> {
                 let (dataset, map, handoff, summary) = geo_real_import::run_geo_real_pipeline(
                     config,
-                    &geo_real_import::PrintMapOptions::default(),
+                    &print_opts,
                     doc,
                 )?;
                 write_scratch_text(&format!("{}_print.svg", summary.name), &map.svg_text)?;

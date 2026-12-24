@@ -6,9 +6,10 @@
 //! pipeline and consumes `gis_core::facade::{GeoRaster, GeoVector, CrsTransform}` backed by
 //! real `gdal_native` and `proj_native`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use asset_db::AssetKind;
@@ -24,6 +25,9 @@ use live_link::level::{
     LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, TerrainHeightfield,
 };
 use mediaio::export_rgba_png_bytes;
+use text::draw::GlyphCache;
+use text::font::{FontFace, OutlineCmd};
+use text::layout::{LayoutOptions, StyleSpan, TextLayout, layout_text};
 use vector2d::geom::Matrix;
 use vector2d::paint::Color;
 use vector2d::path::{FillRule, Path as VecPath};
@@ -236,11 +240,187 @@ impl GeoRealDataset {
     }
 }
 
+/// Default print resolution in dots per inch (ISO A4 Landscape = 3508 × 2480 px).
+pub const DEFAULT_PRINT_MAP_DPI: u32 = 300;
+/// Supported print resolution range in dots per inch.
+pub const MIN_PRINT_MAP_DPI: u32 = 72;
+pub const MAX_PRINT_MAP_DPI: u32 = 600;
+
+/// User-editable print sheet settings stored on `DesktopStudioApp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeoPrintSettings {
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub data_credit: Option<String>,
+    pub dpi: u32,
+}
+
+impl Default for GeoPrintSettings {
+    fn default() -> Self {
+        Self {
+            title: None,
+            subtitle: None,
+            data_credit: None,
+            dpi: DEFAULT_PRINT_MAP_DPI,
+        }
+    }
+}
+
+impl GeoPrintSettings {
+    /// Formats the settings for the in-app editable sheet-setup prompt.
+    #[must_use]
+    pub fn format_prompt_line(&self, fallback_title: &str) -> String {
+        let title = self
+            .title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_title);
+        let subtitle = self.subtitle.as_deref().unwrap_or("");
+        let credit = self.data_credit.as_deref().unwrap_or("");
+        format!(
+            "title={title} | subtitle={subtitle} | credit={credit} | dpi={}",
+            self.dpi
+        )
+    }
+
+    /// Parses `title=... | subtitle=... | credit=... | dpi=...` from the in-app sheet prompt.
+    /// Fails closed on unknown keys or invalid DPI without mutating `self`.
+    pub fn apply_prompt_line(&mut self, line: &str) -> Result<(), String> {
+        let mut next = self.clone();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "Enter title=..., subtitle=..., credit=..., or dpi=300 separated by '|'"
+                    .to_string(),
+            );
+        }
+        for part in trimmed.split('|') {
+            let entry = part.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let Some((raw_k, raw_v)) = entry.split_once('=') else {
+                return Err(format!(
+                    "Expected key=value in '{entry}' (keys: title, subtitle, credit, dpi)"
+                ));
+            };
+            let key = raw_k.trim().to_ascii_lowercase();
+            let val = raw_v.trim();
+            let opt = if val.is_empty() {
+                None
+            } else {
+                Some(val.to_string())
+            };
+            match key.as_str() {
+                "title" => next.title = opt,
+                "subtitle" => next.subtitle = opt,
+                "credit" | "data_credit" => next.data_credit = opt,
+                "dpi" => {
+                    let parsed: u32 = val
+                        .parse()
+                        .map_err(|_| format!("Invalid DPI '{val}' (expected 72..=600)"))?;
+                    validate_print_dpi(parsed)?;
+                    next.dpi = parsed;
+                }
+                _ => {
+                    return Err(format!(
+                        "Unknown map sheet key '{key}' (expected title, subtitle, credit, dpi)"
+                    ));
+                }
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
+/// Validates a print resolution in DPI.
+pub fn validate_print_dpi(dpi: u32) -> Result<u32, String> {
+    if !(MIN_PRINT_MAP_DPI..=MAX_PRINT_MAP_DPI).contains(&dpi) {
+        return Err(format!(
+            "print DPI {dpi} out of supported range {MIN_PRINT_MAP_DPI}..={MAX_PRINT_MAP_DPI}"
+        ));
+    }
+    Ok(dpi)
+}
+
+/// Computes exact pixel dimensions `(width, height)` for physical paper millimetres at `dpi`.
+#[must_use]
+pub fn paper_mm_to_pixels(paper_width_mm: f64, paper_height_mm: f64, dpi: u32) -> (u32, u32) {
+    let w = (paper_width_mm / 25.4 * f64::from(dpi)).round().max(240.0) as u32;
+    let h = (paper_height_mm / 25.4 * f64::from(dpi)).round().max(180.0) as u32;
+    (w, h)
+}
+
+/// Converts a raw file stem or identifier (e.g. `"mt_rainier_patch_utm10n"`) into a clean
+/// human-readable map title (`"Mt. Rainier Patch"`).
+#[must_use]
+pub fn humanize_map_title(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(raw)
+        .trim();
+    let is_crs_token = |tok: &str| {
+        let lower = tok.to_ascii_lowercase();
+        lower == "wgs84"
+            || lower == "nad83"
+            || lower == "dem"
+            || lower == "geotiff"
+            || lower == "tif"
+            || lower == "tiff"
+            || (lower.starts_with("epsg")
+                && lower.len() > 4
+                && lower[4..].chars().all(|c| c.is_ascii_digit()))
+            || (lower.starts_with("utm")
+                && lower.len() >= 5
+                && lower[3..lower.len() - 1].chars().all(|c| c.is_ascii_digit())
+                && matches!(lower.as_bytes().last(), Some(b'n' | b's')))
+    };
+    let mut raw_tokens: Vec<&str> = base
+        .split(|c: char| c == '_' || c == '-' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    while raw_tokens.len() > 1 && raw_tokens.last().is_some_and(|t| is_crs_token(t)) {
+        raw_tokens.pop();
+    }
+    if raw_tokens.is_empty() {
+        return "Topographic Map".to_string();
+    }
+    raw_tokens
+        .into_iter()
+        .map(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            match lower.as_str() {
+                "mt" => "Mt.".to_string(),
+                "st" => "St.".to_string(),
+                "rd" => "Rd.".to_string(),
+                "usgs" | "utm" | "wgs" | "crs" => tok.to_ascii_uppercase(),
+                _ => {
+                    let mut chars = tok.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut word = first.to_uppercase().to_string();
+                            word.push_str(&chars.as_str().to_ascii_lowercase());
+                            word
+                        }
+                        None => String::new(),
+                    }
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Options controlling print-ready cartographic SVG + PNG map export.
 #[derive(Debug, Clone)]
 pub struct PrintMapOptions {
     pub width: u32,
     pub height: u32,
+    /// Target print resolution in dots per inch (default: `300` dpi).
+    pub dpi: u32,
     /// Stated paper size name printed on the sheet (e.g. `"A4 Landscape"`).
     pub paper_name: String,
     /// Physical sheet width in millimetres (default: 297.0 mm, ISO A4 landscape).
@@ -248,6 +428,8 @@ pub struct PrintMapOptions {
     /// Physical sheet height in millimetres (default: 210.0 mm, ISO A4 landscape).
     pub paper_height_mm: f64,
     pub title: Option<String>,
+    /// Optional custom subtitle line; generated from paper, scale, CRS, extent, and elevation if `None`.
+    pub subtitle: Option<String>,
     /// Optional custom data credit line; generated from DEM and overlay sources if `None`.
     pub data_credit: Option<String>,
     /// Target number of contour levels when `contour_interval_m` is `None`.
@@ -264,15 +446,40 @@ pub struct PrintMapOptions {
     pub vertical_exaggeration: f64,
 }
 
+impl PrintMapOptions {
+    /// Creates A4 Landscape print options sized to an exact DPI (`72..=600`).
+    pub fn with_dpi(dpi: u32) -> Result<Self, String> {
+        let mut opts = Self::default();
+        opts.set_dpi(dpi)?;
+        Ok(opts)
+    }
+
+    /// Updates `dpi` and recomputes `(width, height)` for the current paper dimensions.
+    pub fn set_dpi(&mut self, dpi: u32) -> Result<(), String> {
+        validate_print_dpi(dpi)?;
+        let (w, h) = paper_mm_to_pixels(self.paper_width_mm, self.paper_height_mm, dpi);
+        self.dpi = dpi;
+        self.width = w;
+        self.height = h;
+        Ok(())
+    }
+}
+
 impl Default for PrintMapOptions {
     fn default() -> Self {
+        let paper_width_mm = 297.0;
+        let paper_height_mm = 210.0;
+        let (width, height) =
+            paper_mm_to_pixels(paper_width_mm, paper_height_mm, DEFAULT_PRINT_MAP_DPI);
         Self {
-            width: 1485,
-            height: 1050,
+            width,
+            height,
+            dpi: DEFAULT_PRINT_MAP_DPI,
             paper_name: "A4 Landscape".to_string(),
-            paper_width_mm: 297.0,
-            paper_height_mm: 210.0,
+            paper_width_mm,
+            paper_height_mm,
             title: None,
+            subtitle: None,
             data_credit: None,
             contour_levels: 10,
             contour_interval_m: None,
@@ -291,6 +498,7 @@ pub struct PrintMapExport {
     pub png_bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
+    pub dpi: u32,
     pub paper_name: String,
     pub paper_width_mm: f64,
     pub paper_height_mm: f64,
@@ -1462,7 +1670,7 @@ fn build_graticule(
         let hemi = if lon >= 0.0 { 'E' } else { 'W' };
         out.push(GraticuleLine {
             is_meridian: true,
-            label: format!("{:.3} {hemi}", lon.abs()),
+            label: format!("{:.3}° {hemi}", lon.abs()),
             points: pts,
             tick_pos,
         });
@@ -1479,7 +1687,7 @@ fn build_graticule(
         let hemi = if lat >= 0.0 { 'N' } else { 'S' };
         out.push(GraticuleLine {
             is_meridian: false,
-            label: format!("{:.3} {hemi}", lat.abs()),
+            label: format!("{:.3}° {hemi}", lat.abs()),
             points: pts,
             tick_pos,
         });
@@ -1634,10 +1842,43 @@ fn render_hillshade_base_rgba(
     let span_z = (dataset.max_elevation_m - dataset.min_elevation_m).max(1e-3);
     let cols = dataset.raster.width();
     let rows = dataset.raster.height();
-    let step_x_geo = (frame.x_right - frame.x_left) / (cols - 1) as f64;
-    let step_y_geo = (frame.y_north - frame.y_south) / (rows - 1) as f64;
     let step_x_m = (dataset.ground_width_m / (cols - 1) as f64).max(1e-3);
     let step_y_m = (dataset.ground_height_m / (rows - 1) as f64).max(1e-3);
+
+    // Precompute cell-center elevation and surface gradients once for fast 300+ dpi sampling.
+    let mut grid: Vec<Option<(f64, f64, f64)>> = vec![None; cols * rows];
+    for r in 0..rows {
+        for c in 0..cols {
+            let Some(z) = dataset.raster.value_at(c, r) else {
+                continue;
+            };
+            let zl = c
+                .checked_sub(1)
+                .and_then(|cl| dataset.raster.value_at(cl, r));
+            let zr = (c + 1 < cols)
+                .then(|| dataset.raster.value_at(c + 1, r))
+                .flatten();
+            let zn = r
+                .checked_sub(1)
+                .and_then(|rn| dataset.raster.value_at(c, rn));
+            let zs = (r + 1 < rows)
+                .then(|| dataset.raster.value_at(c, r + 1))
+                .flatten();
+            let dz_dx = match (zl, zr) {
+                (Some(l), Some(rv)) => (rv - l) / (2.0 * step_x_m),
+                (Some(l), None) => (z - l) / step_x_m,
+                (None, Some(rv)) => (rv - z) / step_x_m,
+                (None, None) => 0.0,
+            };
+            let dz_dy = match (zs, zn) {
+                (Some(s), Some(n)) => (n - s) / (2.0 * step_y_m),
+                (Some(s), None) => (z - s) / step_y_m,
+                (None, Some(n)) => (n - z) / step_y_m,
+                (None, None) => 0.0,
+            };
+            grid[r * cols + c] = Some((z, dz_dx, dz_dy));
+        }
+    }
 
     let (fx0, fy0) = xform.pt(frame.x, frame.y);
     let (fx1, fy1) = xform.pt(frame.x + frame.w, frame.y + frame.h);
@@ -1649,33 +1890,60 @@ fn render_hillshade_base_rgba(
     let y0 = (fy0.floor() as isize).clamp(0, h as isize) as usize;
     let y1 = (fy1.ceil() as isize).clamp(0, h as isize) as usize;
 
-    let min_gx = frame.x_left.min(frame.x_right);
-    let max_gx = frame.x_left.max(frame.x_right);
-    let min_gy = frame.y_south.min(frame.y_north);
-    let max_gy = frame.y_south.max(frame.y_north);
+    let max_c = (cols - 1) as f64;
+    let max_r = (rows - 1) as f64;
 
     for py in y0..y1 {
         let v = ((py as f64 + 0.5 - fy0) / fh_px).clamp(0.0, 1.0);
-        let gy = frame.y_north + v * (frame.y_south - frame.y_north);
+        let rf = v * max_r;
+        let r0 = (rf.floor() as usize).min(rows - 1);
+        let r1 = (r0 + 1).min(rows - 1);
+        let tr = rf - r0 as f64;
         for px in x0..x1 {
             let u = ((px as f64 + 0.5 - fx0) / fw_px).clamp(0.0, 1.0);
-            let gx = frame.x_left + u * (frame.x_right - frame.x_left);
-            let Some(z) = dataset.raster.sample_bilinear(gx, gy) else {
-                continue;
-            };
-            let gx_l = (gx - 0.5 * step_x_geo).clamp(min_gx, max_gx);
-            let gx_r = (gx + 0.5 * step_x_geo).clamp(min_gx, max_gx);
-            let gy_s = (gy - 0.5 * step_y_geo).clamp(min_gy, max_gy);
-            let gy_n = (gy + 0.5 * step_y_geo).clamp(min_gy, max_gy);
-            let zl = dataset.raster.sample_bilinear(gx_l, gy).unwrap_or(z);
-            let zr = dataset.raster.sample_bilinear(gx_r, gy).unwrap_or(z);
-            let zs = dataset.raster.sample_bilinear(gx, gy_s).unwrap_or(z);
-            let zn = dataset.raster.sample_bilinear(gx, gy_n).unwrap_or(z);
+            let cf = u * max_c;
+            let c0 = (cf.floor() as usize).min(cols - 1);
+            let c1 = (c0 + 1).min(cols - 1);
+            let tc = cf - c0 as f64;
 
-            let dx_frac = ((gx_r - gx_l).abs() / step_x_geo.abs().max(1e-9)).max(1e-3);
-            let dy_frac = ((gy_n - gy_s).abs() / step_y_geo.abs().max(1e-9)).max(1e-3);
-            let dz_dx = (zr - zl) / (dx_frac * step_x_m);
-            let dz_dy = (zn - zs) / (dy_frac * step_y_m);
+            let s00 = grid[r0 * cols + c0];
+            let s10 = grid[r0 * cols + c1];
+            let s01 = grid[r1 * cols + c0];
+            let s11 = grid[r1 * cols + c1];
+            let (z, dz_dx, dz_dy) = match (s00, s10, s01, s11) {
+                (Some(a), Some(b), Some(c), Some(d)) => {
+                    let w00 = (1.0 - tc) * (1.0 - tr);
+                    let w10 = tc * (1.0 - tr);
+                    let w01 = (1.0 - tc) * tr;
+                    let w11 = tc * tr;
+                    (
+                        a.0 * w00 + b.0 * w10 + c.0 * w01 + d.0 * w11,
+                        a.1 * w00 + b.1 * w10 + c.1 * w01 + d.1 * w11,
+                        a.2 * w00 + b.2 * w10 + c.2 * w01 + d.2 * w11,
+                    )
+                }
+                _ => {
+                    let mut sum_w = 0.0_f64;
+                    let mut acc = (0.0_f64, 0.0_f64, 0.0_f64);
+                    for (sample, wt) in [
+                        (s00, (1.0 - tc) * (1.0 - tr)),
+                        (s10, tc * (1.0 - tr)),
+                        (s01, (1.0 - tc) * tr),
+                        (s11, tc * tr),
+                    ] {
+                        if let Some(v3) = sample {
+                            acc.0 += v3.0 * wt;
+                            acc.1 += v3.1 * wt;
+                            acc.2 += v3.2 * wt;
+                            sum_w += wt;
+                        }
+                    }
+                    if sum_w <= 1e-9 {
+                        continue;
+                    }
+                    (acc.0 / sum_w, acc.1 / sum_w, acc.2 / sum_w)
+                }
+            };
 
             let rgb = shaded_relief_rgb(
                 z,
@@ -2843,13 +3111,206 @@ enum TextAnchor {
     End,
 }
 
-impl TextAnchor {
-    const fn svg_attr(self) -> &'static str {
-        match self {
-            Self::Start => "start",
-            Self::Middle => "middle",
-            Self::End => "end",
+const INTER_REGULAR_TTF: &[u8] =
+    include_bytes!("../../../platform/text/assets/fonts/Inter-Regular.ttf");
+const INTER_SEMIBOLD_TTF: &[u8] =
+    include_bytes!("../../../platform/text/assets/fonts/Inter-SemiBold.ttf");
+
+static PRINT_MAP_FONTS: OnceLock<Vec<FontFace>> = OnceLock::new();
+
+fn print_map_fonts() -> &'static [FontFace] {
+    PRINT_MAP_FONTS.get_or_init(|| {
+        let regular = FontFace::from_bytes(INTER_REGULAR_TTF.to_vec(), 0)
+            .expect("embedded Inter-Regular.ttf is valid SFNT");
+        let semibold = FontFace::from_bytes(INTER_SEMIBOLD_TTF.to_vec(), 0)
+            .expect("embedded Inter-SemiBold.ttf is valid SFNT");
+        vec![regular, semibold]
+    })
+}
+
+/// Print-map typography engine powered by `platform/text` and embedded Inter outline fonts.
+/// Shapes text once for exact metrics, extracts vector `<path>` outlines for SVG, and
+/// rasterizes anti-aliased coverage bitmaps for PNG.
+struct PrintMapTextEngine {
+    glyph_cache: GlyphCache,
+    layout_cache: HashMap<(String, u32, bool), TextLayout>,
+}
+
+impl PrintMapTextEngine {
+    fn new() -> Self {
+        Self {
+            glyph_cache: GlyphCache::new(4096),
+            layout_cache: HashMap::with_capacity(256),
         }
+    }
+
+    fn layout_px(&mut self, text: &str, font_size_px: f32, bold: bool) -> TextLayout {
+        let size_key = (font_size_px * 10.0).round().max(1.0) as u32;
+        if let Some(cached) = self.layout_cache.get(&(text.to_owned(), size_key, bold)) {
+            return cached.clone();
+        }
+        if self.layout_cache.len() >= 2048 {
+            self.layout_cache.clear();
+        }
+        let font_id = usize::from(bold);
+        let span = StyleSpan {
+            byte_start: 0,
+            byte_end: text.len(),
+            font_id: Some(font_id),
+            font_size_px,
+            weight: if bold { 600 } else { 400 },
+            italic: false,
+            color: [255, 255, 255, 255],
+        };
+        let opts = LayoutOptions {
+            max_width: f32::INFINITY,
+            default_font_size_px: font_size_px,
+            default_color: [255, 255, 255, 255],
+            base_level: None,
+            features: Vec::new(),
+            disable_bidi: false,
+        };
+        let layout = layout_text(text, &[span], print_map_fonts(), &opts).unwrap_or(TextLayout {
+            width: 0.0,
+            height: font_size_px,
+            lines: Vec::new(),
+        });
+        self.layout_cache
+            .insert((text.to_owned(), size_key, bold), layout.clone());
+        layout
+    }
+
+    fn measure_width_mm(&mut self, text: &str, font_size_mm: f64, bold: bool) -> f64 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        const SHAPE_SCALE: f64 = 100.0;
+        let layout = self.layout_px(text, (font_size_mm * SHAPE_SCALE) as f32, bold);
+        f64::from(layout.width) / SHAPE_SCALE
+    }
+
+    fn measure_width_px(&mut self, text: &str, font_size_px: f32, bold: bool) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        self.layout_px(text, font_size_px, bold).width
+    }
+
+    /// Builds an SVG `<path>` `d` attribute containing real Inter vector glyph outlines
+    /// positioned at `(origin_x_mm, baseline_y_mm)` in page millimetres.
+    fn svg_outline_path_d(
+        &mut self,
+        text: &str,
+        font_size_mm: f64,
+        bold: bool,
+        origin_x_mm: f64,
+        baseline_y_mm: f64,
+    ) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        const SHAPE_SCALE: f64 = 100.0;
+        let layout = self.layout_px(text, (font_size_mm * SHAPE_SCALE) as f32, bold);
+        let fonts = print_map_fonts();
+        let mut d = String::with_capacity(text.len() * 96);
+        for line in &layout.lines {
+            for run in &line.runs {
+                let Some(face) = fonts.get(run.font_id) else {
+                    continue;
+                };
+                let unit_scale = font_size_mm / f64::from(face.units_per_em());
+                for glyph in &run.glyphs {
+                    let Some(cmds) = face.outline_glyph(glyph.glyph_id) else {
+                        continue;
+                    };
+                    let gx = origin_x_mm + f64::from(glyph.x) / SHAPE_SCALE;
+                    let gy = baseline_y_mm + f64::from(glyph.y) / SHAPE_SCALE;
+                    for cmd in cmds {
+                        match cmd {
+                            OutlineCmd::MoveTo(x, y) => {
+                                let _ = write!(
+                                    d,
+                                    "M{:.2} {:.2} ",
+                                    gx + f64::from(x) * unit_scale,
+                                    gy - f64::from(y) * unit_scale
+                                );
+                            }
+                            OutlineCmd::LineTo(x, y) => {
+                                let _ = write!(
+                                    d,
+                                    "L{:.2} {:.2} ",
+                                    gx + f64::from(x) * unit_scale,
+                                    gy - f64::from(y) * unit_scale
+                                );
+                            }
+                            OutlineCmd::QuadTo(x1, y1, x, y) => {
+                                let _ = write!(
+                                    d,
+                                    "Q{:.2} {:.2} {:.2} {:.2} ",
+                                    gx + f64::from(x1) * unit_scale,
+                                    gy - f64::from(y1) * unit_scale,
+                                    gx + f64::from(x) * unit_scale,
+                                    gy - f64::from(y) * unit_scale
+                                );
+                            }
+                            OutlineCmd::CubicTo(x1, y1, x2, y2, x, y) => {
+                                let _ = write!(
+                                    d,
+                                    "C{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} ",
+                                    gx + f64::from(x1) * unit_scale,
+                                    gy - f64::from(y1) * unit_scale,
+                                    gx + f64::from(x2) * unit_scale,
+                                    gy - f64::from(y2) * unit_scale,
+                                    gx + f64::from(x) * unit_scale,
+                                    gy - f64::from(y) * unit_scale
+                                );
+                            }
+                            OutlineCmd::Close => d.push_str("Z "),
+                        }
+                    }
+                }
+            }
+        }
+        d
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_baseline_bgra(
+        &mut self,
+        pixels: &mut [u32],
+        fb_w: usize,
+        fb_h: usize,
+        x: f32,
+        baseline_y: f32,
+        font_size_px: f32,
+        bold: bool,
+        text_str: &str,
+        rgba: [u8; 4],
+        clip: [i32; 4],
+    ) {
+        if text_str.is_empty() {
+            return;
+        }
+        let mut layout = self.layout_px(text_str, font_size_px, bold);
+        let line_base = layout
+            .lines
+            .first()
+            .map_or(font_size_px * 0.80, |l| l.baseline_y);
+        for line in &mut layout.lines {
+            for run in &mut line.runs {
+                run.color = rgba;
+            }
+        }
+        self.glyph_cache.draw_layout_into_bgra_u32(
+            &layout,
+            print_map_fonts(),
+            x,
+            baseline_y - line_base,
+            pixels,
+            fb_w,
+            fb_h,
+            clip,
+        );
     }
 }
 
@@ -2864,6 +3325,7 @@ struct PlacedLabel {
     color: [u8; 3],
     halo: bool,
     clipped_to_map: bool,
+    bbox_mm: Option<RectMm>,
 }
 
 #[derive(Debug, Clone)]
@@ -2878,6 +3340,7 @@ struct ContourLabel {
     font_size_mm: f64,
     text: String,
     color: [u8; 3],
+    aabb_mm: RectMm,
 }
 
 struct SheetLabels {
@@ -2906,6 +3369,141 @@ impl SheetLabels {
 
 type Segment2D = ((f64, f64), (f64, f64));
 type RectMm = (f64, f64, f64, f64);
+
+fn boxes_overlap(a: RectMm, b: RectMm) -> bool {
+    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+}
+
+fn inflate_rect(r: RectMm, pad: f64) -> RectMm {
+    (r.0 - pad, r.1 - pad, r.2 + pad, r.3 + pad)
+}
+
+fn segment_intersects_rect(a: (f64, f64), b: (f64, f64), r: RectMm) -> bool {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [
+        (-dx, a.0 - r.0),
+        (dx, r.2 - a.0),
+        (-dy, a.1 - r.1),
+        (dy, r.3 - a.1),
+    ] {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let s = q / p;
+            if p < 0.0 {
+                if s > t1 {
+                    return false;
+                }
+                if s > t0 {
+                    t0 = s;
+                }
+            } else {
+                if s < t0 {
+                    return false;
+                }
+                if s < t1 {
+                    t1 = s;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+fn rect_fits_inside_polygon(rect: RectMm, ring: &[(f64, f64)], margin: f64) -> bool {
+    if ring.len() < 3 {
+        return false;
+    }
+    let r = inflate_rect(rect, margin);
+    let cx = 0.5 * (r.0 + r.2);
+    let cy = 0.5 * (r.1 + r.3);
+    let test_pts = [
+        (r.0, r.1),
+        (r.2, r.1),
+        (r.2, r.3),
+        (r.0, r.3),
+        (cx, r.1),
+        (cx, r.3),
+        (r.0, cy),
+        (r.2, cy),
+        (cx, cy),
+    ];
+    if !test_pts.iter().all(|&(x, y)| ring_contains_point(ring, x, y)) {
+        return false;
+    }
+    for w in ring.windows(2) {
+        if segment_intersects_rect(w[0], w[1], r) {
+            return false;
+        }
+    }
+    if segment_intersects_rect(ring[ring.len() - 1], ring[0], r) {
+        return false;
+    }
+    true
+}
+
+fn polygon_ring_mm(geom: &GeoGeometry, frame: &MapFrame) -> Option<Vec<(f64, f64)>> {
+    let raw = match geom {
+        GeoGeometry::Polygon { exterior, .. } => exterior.as_slice(),
+        GeoGeometry::MultiPolygon(polys) => polys.first().map(|(ext, _)| ext.as_slice())?,
+        _ => return None,
+    };
+    let pts: Vec<(f64, f64)> = raw.iter().map(|&(gx, gy)| frame.geo_to_px(gx, gy)).collect();
+    if pts.len() < 3 { None } else { Some(pts) }
+}
+
+fn wrap_area_label_candidates(name: &str) -> Vec<Vec<String>> {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![vec![words.join(" ")]];
+    if words.len() == 2 {
+        out.push(vec![words[0].to_string(), words[1].to_string()]);
+    } else if words.len() >= 3 {
+        // Balanced 2-line splits.
+        for split in 1..words.len() {
+            let a = words[..split].join(" ");
+            let b = words[split..].join(" ");
+            out.push(vec![a, b]);
+        }
+        // Balanced 3-line split when 3+ words.
+        if words.len() == 3 {
+            out.push(vec![
+                words[0].to_string(),
+                words[1].to_string(),
+                words[2].to_string(),
+            ]);
+        } else {
+            let s1 = words.len() / 3;
+            let s2 = (words.len() * 2) / 3;
+            out.push(vec![
+                words[..s1].join(" "),
+                words[s1..s2].join(" "),
+                words[s2..].join(" "),
+            ]);
+        }
+    }
+    out
+}
+
+fn min_dist_rect_to_segments(r: RectMm, segs: &[Segment2D]) -> f64 {
+    let cx = 0.5 * (r.0 + r.2);
+    let cy = 0.5 * (r.1 + r.3);
+    let mut best = f64::INFINITY;
+    for &(a, b) in segs {
+        if segment_intersects_rect(a, b, r) {
+            return 0.0;
+        }
+        best = best.min(point_to_segment_dist((cx, cy), a, b));
+    }
+    best
+}
 
 struct ContourLabelCandidate {
     score: f64,
@@ -3096,30 +3694,26 @@ fn obb_aabb(cx: f64, cy: f64, hw: f64, hh: f64, angle_rad: f64) -> (f64, f64, f6
 fn place_major_contour_labels(
     contours: &[ContourLevel],
     frame: &MapFrame,
-    dataset: &GeoRealDataset,
-    avoid_boxes: &[(f64, f64, f64, f64)],
-    landmark_pts: &[(f64, f64)],
-    measure_engine: &mut crate::ui_compositor::StudioTextEngine,
+    overlay_segs: &[Segment2D],
+    avoid_boxes: &[RectMm],
+    marker_boxes: &[RectMm],
+    measure_engine: &mut PrintMapTextEngine,
 ) -> Vec<ContourLabel> {
     let sx = frame.page_w_mm / 297.0;
     let sy = frame.page_h_mm / 210.0;
     let fs = sx.min(sy);
-    let cl_font_mm = 2.15 * fs;
+    let cl_font_mm = 2.25 * fs;
     let frame_margin = 2.8 * fs;
-    let overlay_segs = collect_overlay_segments_mm(dataset, frame);
-    let boxes_overlap = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| {
-        a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
-    };
 
     let mut placed: Vec<ContourLabel> = Vec::new();
-    let mut placed_aabbs: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut placed_aabbs: Vec<RectMm> = Vec::new();
 
     for (level_idx, level) in contours.iter().enumerate() {
         if !level.major || level.segments.is_empty() {
             continue;
         }
         let text = format!("{:.0} m", level.elevation_m);
-        let text_w = conservative_text_width_mm(measure_engine, &text, cl_font_mm, false);
+        let text_w = measure_engine.measure_width_mm(&text, cl_font_mm, true);
         let gap_half_w = 0.5 * text_w + 1.15 * fs;
         let gap_half_h = 0.5 * cl_font_mm + 0.55 * fs;
         let min_chain_len = (gap_half_w * 2.8).max(15.0 * fs);
@@ -3153,7 +3747,6 @@ fn place_major_contour_labels(
                 let straightness = chord_len / (2.0 * gap_half_w).max(1e-6);
 
                 if straightness >= 0.88 && chord_len > 1e-4 {
-                    // Check perpendicular deviation of interior vertices along the label span.
                     let nx = -dy / chord_len;
                     let ny = dx / chord_len;
                     let mut max_dev = 0.0_f64;
@@ -3178,35 +3771,24 @@ fn place_major_contour_labels(
                             && aabb.1 >= frame.y + frame_margin
                             && aabb.3 <= frame.y + frame.h - frame_margin;
 
-                        let pad_box = (
-                            aabb.0 - 1.3 * fs,
-                            aabb.1 - 1.3 * fs,
-                            aabb.2 + 1.3 * fs,
-                            aabb.3 + 1.3 * fs,
-                        );
+                        let pad_box = inflate_rect(aabb, 1.5 * fs);
                         let hits_avoid = avoid_boxes.iter().any(|&b| boxes_overlap(pad_box, b));
-                        let hits_landmark = landmark_pts
+                        let hits_marker = marker_boxes.iter().any(|&b| boxes_overlap(pad_box, b));
+                        let hits_road_or_water = overlay_segs
                             .iter()
-                            .any(|&(lx, ly)| (p_c.0 - lx).hypot(p_c.1 - ly) < gap_half_w + 2.8 * fs);
+                            .any(|&(a, b)| segment_intersects_rect(a, b, inflate_rect(aabb, 1.2 * fs)));
 
-                        if inside_frame && !hits_avoid && !hits_landmark {
+                        if inside_frame && !hits_avoid && !hits_marker && !hits_road_or_water {
                             let edge_dist = (p_c.0 - frame.x)
                                 .min(frame.x + frame.w - p_c.0)
                                 .min(p_c.1 - frame.y)
                                 .min(frame.y + frame.h - p_c.1);
-                            let min_ovl_dist = overlay_segs
-                                .iter()
-                                .map(|&(a, b)| point_to_segment_dist(p_c, a, b))
-                                .fold(f64::INFINITY, f64::min);
-                            let ovl_penalty = if min_ovl_dist < 3.2 * fs {
-                                (3.2 * fs - min_ovl_dist) * 0.9
-                            } else {
-                                0.0
-                            };
+                            let min_ovl_dist = min_dist_rect_to_segments(aabb, overlay_segs);
+                            let ovl_bonus = min_ovl_dist.min(12.0 * fs) * 0.12;
                             let score = straightness * 3.0
                                 + angle_rad.cos() * 1.4
                                 + edge_dist.min(14.0 * fs) * 0.12
-                                - ovl_penalty;
+                                + ovl_bonus;
                             chain_cands.push(ContourLabelCandidate {
                                 score,
                                 arc_s: s,
@@ -3241,12 +3823,7 @@ fn place_major_contour_labels(
                 {
                     continue;
                 }
-                let pad_self = (
-                    aabb.0 - 2.6 * fs,
-                    aabb.1 - 2.6 * fs,
-                    aabb.2 + 2.6 * fs,
-                    aabb.3 + 2.6 * fs,
-                );
+                let pad_self = inflate_rect(aabb, 2.6 * fs);
                 if placed_aabbs.iter().any(|&b| boxes_overlap(pad_self, b))
                     || placed
                         .iter()
@@ -3267,6 +3844,7 @@ fn place_major_contour_labels(
                     font_size_mm: cl_font_mm,
                     text: text.clone(),
                     color: [72, 42, 18],
+                    aabb_mm: aabb,
                 });
             }
         }
@@ -3377,37 +3955,14 @@ fn geometry_polygon_centroid(geom: &GeoGeometry) -> Option<(f64, f64)> {
     Some((sx / pts.len() as f64, sy / pts.len() as f64))
 }
 
-fn measure_text_mm(
-    engine: &mut crate::ui_compositor::StudioTextEngine,
-    text: &str,
-    font_size_mm: f64,
-    bold: bool,
-) -> f64 {
-    const PROBE_PX_PER_MM: f64 = 5.0;
-    let font_px = (font_size_mm * PROBE_PX_PER_MM) as f32;
-    f64::from(engine.measure_width_px(text, font_px, bold)) / PROBE_PX_PER_MM
-}
-
-fn conservative_text_width_mm(
-    engine: &mut crate::ui_compositor::StudioTextEngine,
-    text: &str,
-    font_size_mm: f64,
-    bold: bool,
-) -> f64 {
-    let engine_w = measure_text_mm(engine, text, font_size_mm, bold);
-    let avg_char = if bold { 0.64 } else { 0.60 };
-    let svg_est_w = text.chars().count() as f64 * font_size_mm * avg_char;
-    engine_w.max(svg_est_w)
-}
-
 fn fit_text_to_width_mm(
-    engine: &mut crate::ui_compositor::StudioTextEngine,
+    engine: &mut PrintMapTextEngine,
     text: &str,
     font_size_mm: f64,
     bold: bool,
     max_w_mm: f64,
 ) -> String {
-    if conservative_text_width_mm(engine, text, font_size_mm, bold) <= max_w_mm {
+    if engine.measure_width_mm(text, font_size_mm, bold) <= max_w_mm {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -3417,7 +3972,7 @@ fn fit_text_to_width_mm(
         let mid = lo.midpoint(hi + 1);
         let mut cand: String = chars[..mid].iter().collect();
         cand.push_str("...");
-        if conservative_text_width_mm(engine, &cand, font_size_mm, bold) <= max_w_mm {
+        if engine.measure_width_mm(&cand, font_size_mm, bold) <= max_w_mm {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -3429,7 +3984,7 @@ fn fit_text_to_width_mm(
 }
 
 fn wrap_credit_lines_to_width_mm(
-    engine: &mut crate::ui_compositor::StudioTextEngine,
+    engine: &mut PrintMapTextEngine,
     raw_lines: &[String],
     font_size_mm: f64,
     max_w_mm: f64,
@@ -3440,7 +3995,7 @@ fn wrap_credit_lines_to_width_mm(
         if out.len() >= MAX_CREDIT_LINES {
             break;
         }
-        if conservative_text_width_mm(engine, raw, font_size_mm, false) <= max_w_mm {
+        if engine.measure_width_mm(raw, font_size_mm, false) <= max_w_mm {
             out.push(raw.clone());
             continue;
         }
@@ -3454,10 +4009,9 @@ fn wrap_credit_lines_to_width_mm(
             } else {
                 format!("{current} {token}")
             };
-            if conservative_text_width_mm(engine, &candidate, font_size_mm, false) <= max_w_mm {
+            if engine.measure_width_mm(&candidate, font_size_mm, false) <= max_w_mm {
                 current = candidate;
             } else if current.is_empty() {
-                // Single unbroken token wider than the box: fit-truncate it on its own line.
                 out.push(fit_text_to_width_mm(
                     engine,
                     token,
@@ -3474,7 +4028,7 @@ fn wrap_credit_lines_to_width_mm(
                     current = String::new();
                     break;
                 }
-                if conservative_text_width_mm(engine, token, font_size_mm, false) <= max_w_mm {
+                if engine.measure_width_mm(token, font_size_mm, false) <= max_w_mm {
                     current = token.to_string();
                 } else {
                     current = fit_text_to_width_mm(engine, token, font_size_mm, false, max_w_mm);
@@ -3564,6 +4118,7 @@ fn build_sheet_labels(
     graticule: &[GraticuleLine],
     legend_entries: &[LegendEntry],
     scale_bar_meters: f64,
+    measure_engine: &mut PrintMapTextEngine,
 ) -> SheetLabels {
     let sx = frame.page_w_mm / 297.0;
     let sy = frame.page_h_mm / 210.0;
@@ -3571,55 +4126,60 @@ fn build_sheet_labels(
     let title = options
         .title
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&dataset.name);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| humanize_map_title(&dataset.name));
     let crs_label = dataset.raster.crs().code.as_deref().unwrap_or("CUSTOM CRS");
     let ink = [28, 34, 42];
     let muted = [66, 82, 100];
-    let mut measure_engine = crate::ui_compositor::StudioTextEngine::new();
     let header_max_w = (chrome.border_x + chrome.border_w - 5.0 * sx - chrome.sb_x).max(80.0);
 
     let mut header = Vec::new();
-    let title_str = fit_text_to_width_mm(
-        &mut measure_engine,
-        &format!("BROADSWORD TOPOGRAPHIC MAP - {title}"),
-        4.5 * fs,
-        true,
-        header_max_w,
-    );
+    let title_str = fit_text_to_width_mm(measure_engine, &title, 4.9 * fs, true, header_max_w);
     header.push(PlacedLabel {
         x_mm: chrome.sb_x,
-        y_mm: chrome.border_y + 7.5 * sy,
+        y_mm: chrome.border_y + 7.8 * sy,
         text: title_str,
-        font_size_mm: 4.5 * fs,
+        font_size_mm: 4.9 * fs,
         bold: true,
         anchor: TextAnchor::Start,
         color: ink,
         halo: false,
         clipped_to_map: false,
+        bbox_mm: None,
     });
-    let subtitle = format!(
-        "PAPER: {} ({:.0}x{:.0} mm) | SCALE 1:{} | CRS: {} | EXTENT: {:.0}x{:.0} m | ELEV: {:.0}..{:.0} m",
-        options.paper_name,
-        frame.page_w_mm,
-        frame.page_h_mm,
-        frame.scale_denom,
-        crs_label,
-        dataset.ground_width_m,
-        dataset.ground_height_m,
-        dataset.min_elevation_m,
-        dataset.max_elevation_m,
-    );
+    let subtitle = options
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "{} ({:.0} × {:.0} mm)  ·  SCALE 1:{}  ·  {}  ·  Extent {:.0} × {:.0} m  ·  Elevation {:.0}–{:.0} m",
+                options.paper_name,
+                frame.page_w_mm,
+                frame.page_h_mm,
+                frame.scale_denom,
+                crs_label,
+                dataset.ground_width_m,
+                dataset.ground_height_m,
+                dataset.min_elevation_m,
+                dataset.max_elevation_m,
+            )
+        });
     header.push(PlacedLabel {
         x_mm: chrome.sb_x,
         y_mm: chrome.border_y + 13.8 * sy,
-        text: fit_text_to_width_mm(&mut measure_engine, &subtitle, 2.55 * fs, false, header_max_w),
+        text: fit_text_to_width_mm(measure_engine, &subtitle, 2.55 * fs, false, header_max_w),
         font_size_mm: 2.55 * fs,
         bold: false,
         anchor: TextAnchor::Start,
         color: muted,
         halo: false,
         clipped_to_map: false,
+        bbox_mm: None,
     });
 
     // Graticule labels with spacing guard against overlaps.
@@ -3647,6 +4207,7 @@ fn build_sheet_labels(
                     color: ink,
                     halo: false,
                     clipped_to_map: false,
+                    bbox_mm: None,
                 });
             }
         } else {
@@ -3666,114 +4227,332 @@ fn build_sheet_labels(
                     color: ink,
                     halo: false,
                     clipped_to_map: false,
+                    bbox_mm: None,
                 });
             }
         }
     }
 
-    // Place names (landmarks + named open areas) with exact measured width, frame-edge
-    // clamping, deduplication, and collision avoidance.
-    let mut landmarks: Vec<PlacedLabel> = Vec::new();
-    let mut placed_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
-    let mut placed_anchor_pts: Vec<(String, f64, f64)> = Vec::new();
-    let mut landmark_pts: Vec<(f64, f64)> = Vec::new();
-    let lm_font_mm = 2.6 * fs;
-    let boxes_overlap = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| {
-        a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
-    };
-    let mut place_map_name = |name: &str, mx: f64, my: f64, font_mm: f64, bold: bool, color: [u8; 3], centered_first: bool| {
-        if mx < frame.x || mx > frame.x + frame.w || my < frame.y || my > frame.y + frame.h {
-            return;
-        }
-        let label_text = truncate_chars(name, 28);
-        if placed_anchor_pts.iter().any(|(prev_name, px, py)| {
-            prev_name == &label_text && (mx - px).hypot(my - py) < 12.0 * fs
-        }) {
-            return;
-        }
-        let est_w =
-            conservative_text_width_mm(&mut measure_engine, &label_text, font_mm, bold) + 1.4;
-        let est_h = font_mm * 1.3;
-        let pad_x = 1.6 * sx;
-        let pad_y = 1.6 * sy;
-        let clamped_mid_x = mx.clamp(
-            frame.x + pad_x + 0.5 * est_w,
-            (frame.x + frame.w - pad_x - 0.5 * est_w).max(frame.x + pad_x + 0.5 * est_w),
-        );
-        let clamped_mid_y = my.clamp(frame.y + pad_y + est_h, frame.y + frame.h - pad_y);
-        let candidates: [(f64, f64, TextAnchor); 5] = if centered_first {
-            [
-                (clamped_mid_x, clamped_mid_y, TextAnchor::Middle),
-                (mx, my - 2.6 * sy, TextAnchor::Middle),
-                (mx, my + 4.4 * sy, TextAnchor::Middle),
-                (mx + 2.4 * sx, my + 0.9 * sy, TextAnchor::Start),
-                (mx - 2.4 * sx, my + 0.9 * sy, TextAnchor::End),
-            ]
-        } else {
-            [
-                (mx + 2.6 * sx, my + 0.9 * sy, TextAnchor::Start),
-                (mx - 2.6 * sx, my + 0.9 * sy, TextAnchor::End),
-                (clamped_mid_x, my - 2.8 * sy, TextAnchor::Middle),
-                (clamped_mid_x, my + 4.6 * sy, TextAnchor::Middle),
-                (clamped_mid_x, clamped_mid_y, TextAnchor::Middle),
-            ]
-        };
-        for (cx, cy, anchor) in candidates {
-            let (x0, x1) = match anchor {
-                TextAnchor::Start => (cx, cx + est_w),
-                TextAnchor::End => (cx - est_w, cx),
-                TextAnchor::Middle => (cx - 0.5 * est_w, cx + 0.5 * est_w),
-            };
-            let (y0, y1) = (cy - est_h * 0.85, cy + est_h * 0.25);
-            let inside = x0 >= frame.x + pad_x
-                && x1 <= frame.x + frame.w - pad_x
-                && y0 >= frame.y + pad_y
-                && y1 <= frame.y + frame.h - pad_y;
-            let cand_box = (x0 - 0.7, y0 - 0.5, x1 + 0.7, y1 + 0.5);
-            if inside && !placed_boxes.iter().any(|&b| boxes_overlap(b, cand_box)) {
-                placed_boxes.push(cand_box);
-                placed_anchor_pts.push((label_text.clone(), mx, my));
-                landmarks.push(PlacedLabel {
-                    x_mm: cx,
-                    y_mm: cy,
-                    text: label_text,
-                    font_size_mm: font_mm,
-                    bold,
-                    anchor,
-                    color,
-                    halo: true,
-                    clipped_to_map: true,
-                });
-                break;
-            }
-        }
-    };
+    // Collect obstacles before placing any map-interior labels so landmarks, area labels,
+    // and contour labels stay off markers, roads, waterways, buildings, and each other.
+    let overlay_segs = collect_overlay_segments_mm(dataset, frame);
+    let mut marker_boxes: Vec<RectMm> = Vec::new();
     for feat in &dataset.overlays {
         if feat.kind == VectorOverlayKind::Landmark {
             for (gx, gy) in geometry_points(&feat.geometry) {
                 let (mx, my) = frame.geo_to_px(gx, gy);
-                landmark_pts.push((mx, my));
-                if let Some(name) = feat.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    place_map_name(name, mx, my, lm_font_mm, true, [26, 22, 20], false);
-                }
+                marker_boxes.push((mx - 2.1 * fs, my - 2.1 * fs, mx + 2.1 * fs, my + 2.1 * fs));
             }
-        } else if feat.kind == VectorOverlayKind::Feature
-            && let Some(name) = feat.label.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && let Some((gx, gy)) = geometry_polygon_centroid(&feat.geometry)
-        {
-            let (mx, my) = frame.geo_to_px(gx, gy);
-            place_map_name(name, mx, my, 2.35 * fs, false, [44, 78, 36], true);
         }
     }
 
-    // Major contour elevation labels placed along smooth sections, upright, avoiding place names.
+    let mut landmarks: Vec<PlacedLabel> = Vec::new();
+    let mut placed_boxes: Vec<RectMm> = Vec::new();
+    let mut placed_anchor_pts: Vec<(String, f64, f64)> = Vec::new();
+    let lm_font_mm = 2.65 * fs;
+    let pad_x = 1.8 * sx;
+    let pad_y = 1.8 * sy;
+
+    // 1. Place point landmarks using 8 compass positions, keeping off markers, roads/waterways,
+    //    other labels, and the map frame neatline.
+    for feat in &dataset.overlays {
+        if feat.kind != VectorOverlayKind::Landmark {
+            continue;
+        }
+        let Some(name) = feat.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let label_text = truncate_chars(name, 28);
+        for (gx, gy) in geometry_points(&feat.geometry) {
+            let (mx, my) = frame.geo_to_px(gx, gy);
+            if mx < frame.x || mx > frame.x + frame.w || my < frame.y || my > frame.y + frame.h {
+                continue;
+            }
+            if placed_anchor_pts.iter().any(|(prev_name, px, py)| {
+                prev_name == &label_text && (mx - px).hypot(my - py) < 12.0 * fs
+            }) {
+                continue;
+            }
+            let text_w = measure_engine.measure_width_mm(&label_text, lm_font_mm, true);
+            let asc = lm_font_mm * 0.82;
+            let desc = lm_font_mm * 0.24;
+            let off_x = 2.6 * sx;
+            let off_y = 2.6 * sy;
+            let candidates: [(f64, f64, TextAnchor, f64); 8] = [
+                (mx + off_x, my + 0.34 * lm_font_mm, TextAnchor::Start, 1.0),
+                (mx - off_x, my + 0.34 * lm_font_mm, TextAnchor::End, 0.95),
+                (mx, my - off_y - desc, TextAnchor::Middle, 0.90),
+                (mx, my + off_y + asc, TextAnchor::Middle, 0.85),
+                (mx + off_x * 0.85, my - off_y * 0.75, TextAnchor::Start, 0.75),
+                (mx - off_x * 0.85, my - off_y * 0.75, TextAnchor::End, 0.72),
+                (mx + off_x * 0.85, my + off_y * 0.75 + asc, TextAnchor::Start, 0.70),
+                (mx - off_x * 0.85, my + off_y * 0.75 + asc, TextAnchor::End, 0.68),
+            ];
+            let mut best: Option<(bool, f64, f64, f64, TextAnchor, RectMm)> = None;
+            for (cx, cy, anchor, pref) in candidates {
+                let (x0, x1) = match anchor {
+                    TextAnchor::Start => (cx, cx + text_w),
+                    TextAnchor::End => (cx - text_w, cx),
+                    TextAnchor::Middle => (cx - 0.5 * text_w, cx + 0.5 * text_w),
+                };
+                let raw_box: RectMm = (x0, cy - asc, x1, cy + desc);
+                let halo_box = inflate_rect(raw_box, 0.45 * fs);
+                let inside = halo_box.0 >= frame.x + pad_x
+                    && halo_box.2 <= frame.x + frame.w - pad_x
+                    && halo_box.1 >= frame.y + pad_y
+                    && halo_box.3 <= frame.y + frame.h - pad_y;
+                if !inside {
+                    continue;
+                }
+                let guard_box = inflate_rect(halo_box, 0.6 * fs);
+                if placed_boxes.iter().any(|&b| boxes_overlap(guard_box, b)) {
+                    continue;
+                }
+                if marker_boxes.iter().any(|&m| boxes_overlap(halo_box, m)) {
+                    continue;
+                }
+                let hits_seg = overlay_segs
+                    .iter()
+                    .any(|&(a, b)| segment_intersects_rect(a, b, inflate_rect(halo_box, 0.45 * fs)));
+                let seg_dist = min_dist_rect_to_segments(halo_box, &overlay_segs).min(12.0);
+                let score = pref * 2.0 + seg_dist * 0.25;
+                let better = match best {
+                    None => true,
+                    Some((best_clear, best_score, ..)) => {
+                        let clear = !hits_seg;
+                        (clear && !best_clear) || (clear == best_clear && score > best_score)
+                    }
+                };
+                if better {
+                    best = Some((!hits_seg, score, cx, cy, anchor, halo_box));
+                }
+            }
+            if let Some((_, _, cx, cy, anchor, bbox)) = best {
+                placed_boxes.push(bbox);
+                placed_anchor_pts.push((label_text.clone(), mx, my));
+                landmarks.push(PlacedLabel {
+                    x_mm: cx,
+                    y_mm: cy,
+                    text: label_text.clone(),
+                    font_size_mm: lm_font_mm,
+                    bold: true,
+                    anchor,
+                    color: [24, 20, 18],
+                    halo: true,
+                    clipped_to_map: true,
+                    bbox_mm: Some(bbox),
+                });
+            }
+        }
+    }
+
+    // 2. Place named polygon area labels (e.g. "Paradise Alpine Meadow"):
+    //    wrap or shrink to fit strictly inside the polygon outline first; if too small,
+    //    place beside the polygon, keeping off roads, markers, other labels, and frame edges.
+    for feat in &dataset.overlays {
+        if feat.kind != VectorOverlayKind::Feature {
+            continue;
+        }
+        let Some(name) = feat.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(ring_mm) = polygon_ring_mm(&feat.geometry, frame) else {
+            continue;
+        };
+        let Some((gx, gy)) = geometry_polygon_centroid(&feat.geometry) else {
+            continue;
+        };
+        let (cent_x, cent_y) = frame.geo_to_px(gx, gy);
+        let label_name = truncate_chars(name, 34);
+        if placed_anchor_pts.iter().any(|(prev_name, px, py)| {
+            prev_name == &label_name && (cent_x - px).hypot(cent_y - py) < 12.0 * fs
+        }) {
+            continue;
+        }
+        let wrap_opts = wrap_area_label_candidates(&label_name);
+        let mut chosen_lines: Option<(Vec<String>, f64, f64, f64, TextAnchor, RectMm)> = None;
+
+        // Pass A: fit inside the polygon (prefer larger font, fewer lines, centered).
+        'interior: for &font_mm in &[2.15 * fs, 1.95 * fs, 1.75 * fs, 1.55 * fs] {
+            let line_step = font_mm * 1.32;
+            for lines in &wrap_opts {
+                let max_w = lines
+                    .iter()
+                    .map(|l| measure_engine.measure_width_mm(l, font_mm, false))
+                    .fold(0.0_f64, f64::max);
+                let total_h = (lines.len().saturating_sub(1) as f64) * line_step + font_mm * 1.05;
+                for &(ox, oy) in &[(0.0, 0.0), (0.0, -1.0 * sy), (0.0, 1.0 * sy)] {
+                    let cx = cent_x + ox;
+                    let cy_mid = cent_y + oy;
+                    let group_box: RectMm = (
+                        cx - 0.5 * max_w - 0.4 * fs,
+                        cy_mid - 0.5 * total_h - 0.35 * fs,
+                        cx + 0.5 * max_w + 0.4 * fs,
+                        cy_mid + 0.5 * total_h + 0.35 * fs,
+                    );
+                    let in_frame = group_box.0 >= frame.x + pad_x
+                        && group_box.2 <= frame.x + frame.w - pad_x
+                        && group_box.1 >= frame.y + pad_y
+                        && group_box.3 <= frame.y + frame.h - pad_y;
+                    if !in_frame {
+                        continue;
+                    }
+                    if !rect_fits_inside_polygon(group_box, &ring_mm, 0.75 * fs) {
+                        continue;
+                    }
+                    let guard = inflate_rect(group_box, 0.6 * fs);
+                    if placed_boxes.iter().any(|&b| boxes_overlap(guard, b))
+                        || marker_boxes.iter().any(|&m| boxes_overlap(group_box, m))
+                    {
+                        continue;
+                    }
+                    if overlay_segs
+                        .iter()
+                        .any(|&(a, b)| segment_intersects_rect(a, b, inflate_rect(group_box, 0.4 * fs)))
+                    {
+                        continue;
+                    }
+                    let first_baseline = cy_mid - 0.5 * total_h + font_mm * 0.82;
+                    chosen_lines = Some((
+                        lines.clone(),
+                        font_mm,
+                        cx,
+                        first_baseline,
+                        TextAnchor::Middle,
+                        group_box,
+                    ));
+                    break 'interior;
+                }
+            }
+        }
+
+        // Pass B: fallback beside the polygon if too small to hold wrapped text inside.
+        if chosen_lines.is_none() {
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for &(px, py) in &ring_mm {
+                min_x = min_x.min(px);
+                max_x = max_x.max(px);
+                min_y = min_y.min(py);
+                max_y = max_y.max(py);
+            }
+            let font_mm = 2.0 * fs;
+            let line_step = font_mm * 1.32;
+            let gap = 1.6 * fs;
+            let mut best_beside: Option<(bool, f64, Vec<String>, f64, f64, TextAnchor, RectMm)> =
+                None;
+            for lines in wrap_opts.iter().take(2) {
+                let max_w = lines
+                    .iter()
+                    .map(|l| measure_engine.measure_width_mm(l, font_mm, false))
+                    .fold(0.0_f64, f64::max);
+                let total_h = (lines.len().saturating_sub(1) as f64) * line_step + font_mm * 1.05;
+                let beside_spots: [(f64, f64, TextAnchor); 4] = [
+                    (0.5 * (min_x + max_x), min_y - gap - 0.5 * total_h, TextAnchor::Middle),
+                    (0.5 * (min_x + max_x), max_y + gap + 0.5 * total_h, TextAnchor::Middle),
+                    (max_x + gap, 0.5 * (min_y + max_y), TextAnchor::Start),
+                    (min_x - gap, 0.5 * (min_y + max_y), TextAnchor::End),
+                ];
+                for (anchor_x, cy_mid, anchor) in beside_spots {
+                    let (x0, x1) = match anchor {
+                        TextAnchor::Start => (anchor_x, anchor_x + max_w),
+                        TextAnchor::End => (anchor_x - max_w, anchor_x),
+                        TextAnchor::Middle => (anchor_x - 0.5 * max_w, anchor_x + 0.5 * max_w),
+                    };
+                    let group_box: RectMm = (
+                        x0 - 0.4 * fs,
+                        cy_mid - 0.5 * total_h - 0.35 * fs,
+                        x1 + 0.4 * fs,
+                        cy_mid + 0.5 * total_h + 0.35 * fs,
+                    );
+                    let in_frame = group_box.0 >= frame.x + pad_x
+                        && group_box.2 <= frame.x + frame.w - pad_x
+                        && group_box.1 >= frame.y + pad_y
+                        && group_box.3 <= frame.y + frame.h - pad_y;
+                    if !in_frame {
+                        continue;
+                    }
+                    let guard = inflate_rect(group_box, 0.6 * fs);
+                    if placed_boxes.iter().any(|&b| boxes_overlap(guard, b))
+                        || marker_boxes.iter().any(|&m| boxes_overlap(group_box, m))
+                    {
+                        continue;
+                    }
+                    let hits_seg = overlay_segs
+                        .iter()
+                        .any(|&(a, b)| segment_intersects_rect(a, b, inflate_rect(group_box, 0.4 * fs)));
+                    let dist = min_dist_rect_to_segments(group_box, &overlay_segs).min(12.0);
+                    let clear = !hits_seg;
+                    let better = match &best_beside {
+                        None => true,
+                        Some((best_clear, best_dist, ..)) => {
+                            (clear && !best_clear) || (clear == *best_clear && dist > *best_dist)
+                        }
+                    };
+                    if better {
+                        let first_baseline = cy_mid - 0.5 * total_h + font_mm * 0.82;
+                        best_beside = Some((
+                            clear,
+                            dist,
+                            lines.clone(),
+                            anchor_x,
+                            first_baseline,
+                            anchor,
+                            group_box,
+                        ));
+                    }
+                }
+            }
+            if let Some((_, _, lines, ax, first_base, anchor, group_box)) = best_beside {
+                chosen_lines = Some((lines, font_mm, ax, first_base, anchor, group_box));
+            }
+        }
+
+        if let Some((lines, font_mm, ax, first_base, anchor, group_box)) = chosen_lines {
+            let line_step = font_mm * 1.32;
+            placed_boxes.push(group_box);
+            placed_anchor_pts.push((label_name, cent_x, cent_y));
+            for (li, line_text) in lines.into_iter().enumerate() {
+                let lw = measure_engine.measure_width_mm(&line_text, font_mm, false);
+                let y_mm = first_base + li as f64 * line_step;
+                let (x0, x1) = match anchor {
+                    TextAnchor::Start => (ax, ax + lw),
+                    TextAnchor::End => (ax - lw, ax),
+                    TextAnchor::Middle => (ax - 0.5 * lw, ax + 0.5 * lw),
+                };
+                let line_box: RectMm = (
+                    x0 - 0.35 * fs,
+                    y_mm - font_mm * 0.82 - 0.2 * fs,
+                    x1 + 0.35 * fs,
+                    y_mm + font_mm * 0.24 + 0.2 * fs,
+                );
+                landmarks.push(PlacedLabel {
+                    x_mm: ax,
+                    y_mm,
+                    text: line_text,
+                    font_size_mm: font_mm,
+                    bold: false,
+                    anchor,
+                    color: [42, 74, 34],
+                    halo: true,
+                    clipped_to_map: true,
+                    bbox_mm: Some(line_box),
+                });
+            }
+        }
+    }
+
+    // 3. Major contour elevation labels placed along smooth sections, upright, strictly clear
+    //    of place names, area labels, markers, roads, waterways, and frame edges.
     let contour_labels = place_major_contour_labels(
         contours,
         frame,
-        dataset,
+        &overlay_segs,
         &placed_boxes,
-        &landmark_pts,
-        &mut measure_engine,
+        &marker_boxes,
+        measure_engine,
     );
 
     // Scale bar labels.
@@ -3791,6 +4570,7 @@ fn build_sheet_labels(
             color: ink,
             halo: false,
             clipped_to_map: false,
+            bbox_mm: None,
         },
         PlacedLabel {
             x_mm: chrome.sb_x + chrome.sb_w * 0.5,
@@ -3802,6 +4582,7 @@ fn build_sheet_labels(
             color: ink,
             halo: false,
             clipped_to_map: false,
+            bbox_mm: None,
         },
         PlacedLabel {
             x_mm: chrome.sb_x + chrome.sb_w,
@@ -3813,6 +4594,7 @@ fn build_sheet_labels(
             color: ink,
             halo: false,
             clipped_to_map: false,
+            bbox_mm: None,
         },
     ];
     let scale_info_x = chrome.sb_x + chrome.sb_w + 8.0 * sx;
@@ -3821,9 +4603,9 @@ fn build_sheet_labels(
         x_mm: scale_info_x,
         y_mm: chrome.sb_y + 2.4 * sy,
         text: fit_text_to_width_mm(
-            &mut measure_engine,
+            measure_engine,
             &format!(
-                "SCALE 1:{} | CI {:.0} m | {}",
+                "SCALE 1:{}  ·  CI {:.0} m  ·  {}",
                 frame.scale_denom, contour_interval_m, crs_label
             ),
             2.65 * fs,
@@ -3836,12 +4618,13 @@ fn build_sheet_labels(
         color: ink,
         halo: false,
         clipped_to_map: false,
+        bbox_mm: None,
     });
     scale_bar.push(PlacedLabel {
         x_mm: scale_info_x,
         y_mm: sb_label_y,
         text: fit_text_to_width_mm(
-            &mut measure_engine,
+            measure_engine,
             &format!(
                 "1 cm on page = {} on ground ({})",
                 format_metric_distance(frame.scale_denom as f64 / 100.0),
@@ -3857,6 +4640,7 @@ fn build_sheet_labels(
         color: muted,
         halo: false,
         clipped_to_map: false,
+        bbox_mm: None,
     });
 
     // North arrow label.
@@ -3870,6 +4654,7 @@ fn build_sheet_labels(
         color: ink,
         halo: false,
         clipped_to_map: false,
+        bbox_mm: None,
     }];
 
     // Legend labels (only drawn classes).
@@ -3884,6 +4669,7 @@ fn build_sheet_labels(
             color: ink,
             halo: false,
             clipped_to_map: false,
+            bbox_mm: None,
         },
         PlacedLabel {
             x_mm: chrome.legend_x,
@@ -3895,6 +4681,7 @@ fn build_sheet_labels(
             color: muted,
             halo: false,
             clipped_to_map: false,
+            bbox_mm: None,
         },
         PlacedLabel {
             x_mm: chrome.legend_x,
@@ -3906,6 +4693,7 @@ fn build_sheet_labels(
             color: muted,
             halo: false,
             clipped_to_map: false,
+            bbox_mm: None,
         },
         PlacedLabel {
             x_mm: chrome.legend_x + chrome.legend_w,
@@ -3917,6 +4705,7 @@ fn build_sheet_labels(
             color: muted,
             halo: false,
             clipped_to_map: false,
+            bbox_mm: None,
         },
     ];
     for (idx, &entry) in legend_entries.iter().enumerate() {
@@ -3930,17 +4719,18 @@ fn build_sheet_labels(
             color: ink,
             halo: false,
             clipped_to_map: false,
+            bbox_mm: None,
         });
     }
 
     let mut info_lines = vec![
         format!("PAPER: {}", options.paper_name),
-        format!("SIZE: {:.0} x {:.0} mm", frame.page_w_mm, frame.page_h_mm),
+        format!("SIZE: {:.0} × {:.0} mm", frame.page_w_mm, frame.page_h_mm),
         format!("SCALE: 1:{}", frame.scale_denom),
         format!("CONTOURS: {contour_interval_m:.0} m"),
         format!("CRS: {crs_label}"),
         format!(
-            "DEM: {}x{} | SLOPE {:.1} deg",
+            "DEM: {}×{} · SLOPE {:.1}°",
             dataset.raster.width(),
             dataset.raster.height(),
             dataset.mean_slope_deg
@@ -3977,7 +4767,7 @@ fn build_sheet_labels(
             x_mm: chrome.legend_x,
             y_mm: chrome.info_y0 + idx as f64 * chrome.info_step,
             text: fit_text_to_width_mm(
-                &mut measure_engine,
+                measure_engine,
                 line,
                 2.35 * fs,
                 false,
@@ -3989,16 +4779,17 @@ fn build_sheet_labels(
             color: [38, 50, 66],
             halo: false,
             clipped_to_map: false,
+            bbox_mm: None,
         });
     }
 
-    // Data credit lines measured conservatively against the left footer width so they
-    // never cross the sidebar divider in either PNG or SVG.
+    // Data credit lines measured against the exact left footer width so they never cross
+    // the sidebar divider in either PNG or SVG.
     let credit_font_mm = 2.15 * fs;
     let credit_max_w = (chrome.sidebar_x - 6.0 * sx - chrome.sb_x).max(40.0);
     let raw_credit_lines = format_data_credit_lines(dataset, options);
     let fitted_credit_lines = wrap_credit_lines_to_width_mm(
-        &mut measure_engine,
+        measure_engine,
         &raw_credit_lines,
         credit_font_mm,
         credit_max_w,
@@ -4009,7 +4800,9 @@ fn build_sheet_labels(
         .iter()
         .enumerate()
         .map(|(idx, line)| {
-            let y_mm = chrome.credit_y - ((credit_count.saturating_sub(1) - idx) as f64) * credit_step;
+            let y_mm =
+                chrome.credit_y - ((credit_count.saturating_sub(1) - idx) as f64) * credit_step;
+            let lw = measure_engine.measure_width_mm(line, credit_font_mm, false);
             PlacedLabel {
                 x_mm: chrome.sb_x,
                 y_mm,
@@ -4020,6 +4813,12 @@ fn build_sheet_labels(
                 color: muted,
                 halo: false,
                 clipped_to_map: false,
+                bbox_mm: Some((
+                    chrome.sb_x,
+                    y_mm - credit_font_mm * 0.85,
+                    chrome.sb_x + lw,
+                    y_mm + credit_font_mm * 0.25,
+                )),
             }
         })
         .collect();
@@ -4038,7 +4837,7 @@ fn build_sheet_labels(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_rotated_contour_label_bgra(
-    engine: &mut crate::ui_compositor::StudioTextEngine,
+    engine: &mut PrintMapTextEngine,
     bgra: &mut [u32],
     fb_w: usize,
     fb_h: usize,
@@ -4046,21 +4845,21 @@ fn draw_rotated_contour_label_bgra(
     label: &ContourLabel,
     clip: [i32; 4],
 ) {
-    let font_px = (xform.len(label.font_size_mm) as f32).clamp(6.0, 48.0);
-    let text_w = engine.measure_width_px(&label.text, font_px, false);
-    let pad = 8usize;
+    let font_px = (xform.len(label.font_size_mm) as f32).clamp(6.0, 96.0);
+    let text_w = engine.measure_width_px(&label.text, font_px, true);
+    let pad = ((font_px * 0.45).ceil() as usize).max(8);
     let tile_w = (text_w.ceil() as usize + pad * 2).max(16);
     let tile_h = ((font_px * 1.8).ceil() as usize + pad * 2).max(16);
     let tile_cx = tile_w as f32 * 0.5;
     let tile_cy = tile_h as f32 * 0.5;
     let draw_x = tile_cx - text_w * 0.5;
-    let draw_y = tile_cy - font_px * 0.46;
+    let baseline_y = tile_cy + font_px * 0.36;
     let tile_clip = [0, 0, tile_w as i32, tile_h as i32];
 
-    // Render halo and glyph coverage masks as white on black so alpha is exact.
     let mut halo_tile = vec![0xff00_0000u32; tile_w * tile_h];
-    let r = (font_px * 0.13).clamp(1.1, 2.0);
-    let d = r * 0.72;
+    let r = (font_px * 0.14).clamp(1.2, 4.0);
+    let d = r * 0.707;
+    let r_in = r * 0.55;
     let offsets = [
         (-r, 0.0),
         (r, 0.0),
@@ -4070,20 +4869,20 @@ fn draw_rotated_contour_label_bgra(
         (d, -d),
         (-d, d),
         (d, d),
-        (-0.6, 0.0),
-        (0.6, 0.0),
-        (0.0, -0.6),
-        (0.0, 0.6),
+        (-r_in, 0.0),
+        (r_in, 0.0),
+        (0.0, -r_in),
+        (0.0, r_in),
     ];
     for (ox, oy) in offsets {
-        engine.draw_text_px(
+        engine.draw_text_baseline_bgra(
             &mut halo_tile,
             tile_w,
             tile_h,
             draw_x + ox,
-            draw_y + oy,
+            baseline_y + oy,
             font_px,
-            false,
+            true,
             &label.text,
             [255, 255, 255, 255],
             tile_clip,
@@ -4091,14 +4890,14 @@ fn draw_rotated_contour_label_bgra(
     }
 
     let mut fg_tile = vec![0xff00_0000u32; tile_w * tile_h];
-    engine.draw_text_px(
+    engine.draw_text_baseline_bgra(
         &mut fg_tile,
         tile_w,
         tile_h,
         draw_x,
-        draw_y,
+        baseline_y,
         font_px,
-        false,
+        true,
         &label.text,
         [255, 255, 255, 255],
         tile_clip,
@@ -4191,6 +4990,7 @@ fn render_labels_into_rgba(
     frame: &MapFrame,
     xform: PageTransform,
     labels: &SheetLabels,
+    engine: &mut PrintMapTextEngine,
 ) {
     let w = width as usize;
     let h = height as usize;
@@ -4212,12 +5012,11 @@ fn render_labels_into_rgba(
     ];
     let full_clip = [0, 0, width as i32, height as i32];
 
-    let mut engine = crate::ui_compositor::StudioTextEngine::new();
     for cl in &labels.contour_labels {
-        draw_rotated_contour_label_bgra(&mut engine, &mut bgra, w, h, xform, cl, map_clip);
+        draw_rotated_contour_label_bgra(engine, &mut bgra, w, h, xform, cl, map_clip);
     }
     for label in labels.all() {
-        let font_px = (xform.len(label.font_size_mm) as f32).clamp(6.0, 48.0);
+        let font_px = (xform.len(label.font_size_mm) as f32).clamp(6.0, 128.0);
         let (px, py_baseline) = xform.pt(label.x_mm, label.y_mm);
         let text_w = engine.measure_width_px(&label.text, font_px, label.bold);
         let draw_x = match label.anchor {
@@ -4225,7 +5024,6 @@ fn render_labels_into_rgba(
             TextAnchor::Middle => px as f32 - text_w * 0.5,
             TextAnchor::End => px as f32 - text_w,
         };
-        let draw_y = py_baseline as f32 - font_px * 0.82;
         let clip = if label.clipped_to_map {
             map_clip
         } else {
@@ -4233,8 +5031,9 @@ fn render_labels_into_rgba(
         };
         if label.halo {
             let halo_rgba = [248, 244, 234, 248];
-            let r = (font_px * 0.13).clamp(1.2, 2.2);
-            let d = r * 0.72;
+            let r = (font_px * 0.14).clamp(1.2, 4.2);
+            let d = r * 0.707;
+            let r_in = r * 0.55;
             let offsets = [
                 (-r, 0.0),
                 (r, 0.0),
@@ -4244,18 +5043,18 @@ fn render_labels_into_rgba(
                 (d, -d),
                 (-d, d),
                 (d, d),
-                (-0.7, 0.0),
-                (0.7, 0.0),
-                (0.0, -0.7),
-                (0.0, 0.7),
+                (-r_in, 0.0),
+                (r_in, 0.0),
+                (0.0, -r_in),
+                (0.0, r_in),
             ];
             for (ox, oy) in offsets {
-                engine.draw_text_px(
+                engine.draw_text_baseline_bgra(
                     &mut bgra,
                     w,
                     h,
                     draw_x + ox,
-                    draw_y + oy,
+                    py_baseline as f32 + oy,
                     font_px,
                     label.bold,
                     &label.text,
@@ -4265,12 +5064,12 @@ fn render_labels_into_rgba(
             }
         }
         let col = [label.color[0], label.color[1], label.color[2], 255];
-        engine.draw_text_px(
+        engine.draw_text_baseline_bgra(
             &mut bgra,
             w,
             h,
             draw_x,
-            draw_y,
+            py_baseline as f32,
             font_px,
             label.bold,
             &label.text,
@@ -4287,29 +5086,83 @@ fn render_labels_into_rgba(
     }
 }
 
-fn emit_svg_label(svg: &mut String, label: &PlacedLabel) {
-    let weight = if label.bold {
-        " font-weight=\"bold\""
-    } else {
-        ""
+fn emit_svg_label(svg: &mut String, label: &PlacedLabel, engine: &mut PrintMapTextEngine) {
+    let text_w = engine.measure_width_mm(&label.text, label.font_size_mm, label.bold);
+    let origin_x = match label.anchor {
+        TextAnchor::Start => label.x_mm,
+        TextAnchor::Middle => label.x_mm - 0.5 * text_w,
+        TextAnchor::End => label.x_mm - text_w,
     };
+    let d = engine.svg_outline_path_d(
+        &label.text,
+        label.font_size_mm,
+        label.bold,
+        origin_x,
+        label.y_mm,
+    );
+    if d.is_empty() {
+        return;
+    }
     let halo = if label.halo {
-        " paint-order=\"stroke\" stroke=\"#f8f4ea\" stroke-width=\"1.15\" stroke-linejoin=\"round\""
+        " paint-order=\"stroke\" stroke=\"#f8f4ea\" stroke-width=\"0.95\" stroke-linejoin=\"round\""
     } else {
         ""
     };
+    let bbox_attr = match label.bbox_mm {
+        Some((x0, y0, x1, y1)) => format!(" data-bbox-mm=\"{x0:.2},{y0:.2},{x1:.2},{y1:.2}\""),
+        None => String::new(),
+    };
+    let esc = xml_escape(&label.text);
     let _ = writeln!(
         svg,
-        "  <text x=\"{:.2}\" y=\"{:.2}\" text-anchor=\"{}\" fill=\"#{:02x}{:02x}{:02x}\" font-family=\"sans-serif\" font-size=\"{:.2}\"{weight}{halo}>{}</text>",
-        label.x_mm,
+        "  <path data-label=\"1\" data-text=\"{esc}\" aria-label=\"{esc}\" data-x-mm=\"{origin_x:.2}\" data-y-mm=\"{:.2}\" data-width-mm=\"{text_w:.2}\" data-font-size-mm=\"{:.2}\"{bbox_attr} d=\"{d}\" fill=\"#{:02x}{:02x}{:02x}\"{halo}/>",
         label.y_mm,
-        label.anchor.svg_attr(),
+        label.font_size_mm,
         label.color[0],
         label.color[1],
         label.color[2],
-        label.font_size_mm,
-        xml_escape(&label.text)
     );
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Inserts a standard PNG `pHYs` chunk after `IHDR` recording exact print DPI in pixels/metre.
+fn inject_png_phys_dpi(png_bytes: &[u8], dpi: u32) -> Vec<u8> {
+    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if png_bytes.len() < 33 || png_bytes[..8] != PNG_SIG || &png_bytes[12..16] != b"IHDR" {
+        return png_bytes.to_vec();
+    }
+    let ihdr_len = u32::from_be_bytes([png_bytes[8], png_bytes[9], png_bytes[10], png_bytes[11]])
+        as usize;
+    let insert_at = 8 + 4 + 4 + ihdr_len + 4;
+    if insert_at > png_bytes.len() {
+        return png_bytes.to_vec();
+    }
+    let ppm = (f64::from(dpi.max(1)) / 0.0254).round() as u32;
+    let mut payload = [0u8; 13];
+    payload[0..4].copy_from_slice(b"pHYs");
+    payload[4..8].copy_from_slice(&ppm.to_be_bytes());
+    payload[8..12].copy_from_slice(&ppm.to_be_bytes());
+    payload[12] = 1; // unit = metre
+    let crc = crc32_ieee(&payload);
+
+    let mut out = Vec::with_capacity(png_bytes.len() + 21);
+    out.extend_from_slice(&png_bytes[..insert_at]);
+    out.extend_from_slice(&9u32.to_be_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&png_bytes[insert_at..]);
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4318,18 +5171,20 @@ fn build_print_svg(
     frame: &MapFrame,
     chrome: &SheetChromeGeometry,
     options: &PrintMapOptions,
+    effective_dpi: u32,
     contours: &[ContourLevel],
     graticule: &[GraticuleLine],
     legend_entries: &[LegendEntry],
     scale_bar_meters: f64,
     labels: &SheetLabels,
+    engine: &mut PrintMapTextEngine,
 ) -> String {
     let pw = frame.page_w_mm;
     let ph = frame.page_h_mm;
-    let mut svg = String::with_capacity(64 * 1024);
+    let mut svg = String::with_capacity(128 * 1024);
     let _ = writeln!(
         svg,
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{pw:.2}mm\" height=\"{ph:.2}mm\" viewBox=\"0 0 {pw:.2} {ph:.2}\" data-paper=\"{}\" data-scale=\"1:{}\" data-scale-denominator=\"{}\">",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{pw:.2}mm\" height=\"{ph:.2}mm\" viewBox=\"0 0 {pw:.2} {ph:.2}\" data-paper=\"{}\" data-scale=\"1:{}\" data-scale-denominator=\"{}\" data-dpi=\"{effective_dpi}\" data-font=\"Inter\" data-text-mode=\"outlines\">",
         xml_escape(&options.paper_name),
         frame.scale_denom,
         frame.scale_denom
@@ -4479,7 +5334,7 @@ fn build_print_svg(
         }
     }
     for label in &labels.graticule {
-        emit_svg_label(&mut svg, label);
+        emit_svg_label(&mut svg, label, engine);
     }
     svg.push_str("</g>\n");
 
@@ -4579,26 +5434,32 @@ fn build_print_svg(
         }
     }
     for label in &labels.landmarks {
-        emit_svg_label(&mut svg, label);
+        emit_svg_label(&mut svg, label, engine);
     }
     svg.push_str("</g>\n");
 
-    // 4b. Major contour elevation labels (upright along contour lines, with halo and carved gaps).
+    // 4b. Major contour elevation labels (upright along contour lines, Inter vector outlines,
+    //     with cream halo and carved contour line gaps).
     svg.push_str("<g id=\"contour-labels\" clip-path=\"url(#map-clip)\">\n");
     for cl in &labels.contour_labels {
         let deg = cl.angle_rad.to_degrees();
-        let y_shift = cl.font_size_mm * 0.34;
+        let text_w = engine.measure_width_mm(&cl.text, cl.font_size_mm, true);
+        let y_shift = cl.font_size_mm * 0.36;
+        let d = engine.svg_outline_path_d(&cl.text, cl.font_size_mm, true, -0.5 * text_w, y_shift);
+        if d.is_empty() {
+            continue;
+        }
+        let esc = xml_escape(&cl.text);
+        let (bx0, by0, bx1, by1) = cl.aabb_mm;
         let _ = writeln!(
             svg,
-            "  <text x=\"0\" y=\"{y_shift:.2}\" transform=\"translate({:.2} {:.2}) rotate({deg:.1})\" text-anchor=\"middle\" data-elevation-m=\"{:.0}\" data-angle-deg=\"{deg:.1}\" fill=\"#{:02x}{:02x}{:02x}\" font-family=\"sans-serif\" font-size=\"{:.2}\" paint-order=\"stroke\" stroke=\"#f8f4ea\" stroke-width=\"0.95\" stroke-linejoin=\"round\">{}</text>",
+            "  <g data-contour-label=\"1\" data-text=\"{esc}\" aria-label=\"{esc}\" data-elevation-m=\"{:.0}\" data-angle-deg=\"{deg:.1}\" data-bbox-mm=\"{bx0:.2},{by0:.2},{bx1:.2},{by1:.2}\" transform=\"translate({:.2} {:.2}) rotate({deg:.1})\"><path d=\"{d}\" fill=\"#{:02x}{:02x}{:02x}\" paint-order=\"stroke\" stroke=\"#f8f4ea\" stroke-width=\"0.90\" stroke-linejoin=\"round\"/></g>",
+            cl.elevation_m,
             cl.cx_mm,
             cl.cy_mm,
-            cl.elevation_m,
             cl.color[0],
             cl.color[1],
             cl.color[2],
-            cl.font_size_mm,
-            xml_escape(&cl.text)
         );
     }
     svg.push_str("</g>\n");
@@ -4627,7 +5488,7 @@ fn build_print_svg(
         );
     }
     for label in &labels.scale_bar {
-        emit_svg_label(&mut svg, label);
+        emit_svg_label(&mut svg, label, engine);
     }
     svg.push_str("</g>\n");
 
@@ -4654,7 +5515,7 @@ fn build_print_svg(
         chrome.na_top + chrome.na_h * 0.72
     );
     for label in &labels.north_arrow {
-        emit_svg_label(&mut svg, label);
+        emit_svg_label(&mut svg, label, engine);
     }
     svg.push_str("</g>\n");
 
@@ -4770,19 +5631,19 @@ fn build_print_svg(
         chrome.info_rule_y
     );
     for label in &labels.legend {
-        emit_svg_label(&mut svg, label);
+        emit_svg_label(&mut svg, label, engine);
     }
     svg.push_str("</g>\n");
 
     // 9. Title banner and data credit line.
     svg.push_str("<g id=\"map-chrome\">\n");
     for label in &labels.header {
-        emit_svg_label(&mut svg, label);
+        emit_svg_label(&mut svg, label, engine);
     }
     svg.push_str("</g>\n");
     svg.push_str("<g id=\"data-credit\">\n");
     for label in &labels.credit {
-        emit_svg_label(&mut svg, label);
+        emit_svg_label(&mut svg, label, engine);
     }
     svg.push_str("</g>\n");
     svg.push_str("</svg>\n");
@@ -4875,12 +5736,22 @@ pub fn export_print_map(
         frame.page_w_mm,
         frame.page_h_mm,
     );
+    let effective_dpi = {
+        let (expected_w, expected_h) =
+            paper_mm_to_pixels(frame.page_w_mm, frame.page_h_mm, options.dpi);
+        if options.width == expected_w && options.height == expected_h {
+            options.dpi
+        } else {
+            (xform.px_per_mm * 25.4).round().clamp(1.0, 2400.0) as u32
+        }
+    };
     let (contour_interval_m, mut contours) = extract_contours(dataset, &frame, options);
     let graticule = build_graticule(dataset, &frame, options)?;
     let legend_entries = collect_legend_entries(dataset, &contours, &graticule);
     let max_bar_mm = (frame.sidebar_x_mm - frame.border_mm - 90.0).clamp(32.0, 76.0);
     let (scale_bar_meters, scale_bar_mm) = choose_scale_bar_meters(frame.scale_denom, max_bar_mm);
     let chrome = SheetChromeGeometry::from_frame(&frame, scale_bar_mm, legend_entries.len());
+    let mut text_engine = PrintMapTextEngine::new();
     let labels = build_sheet_labels(
         dataset,
         &frame,
@@ -4891,6 +5762,7 @@ pub fn export_print_map(
         &graticule,
         &legend_entries,
         scale_bar_meters,
+        &mut text_engine,
     );
     mask_contour_segments_for_labels(&mut contours, &labels.contour_labels);
     let contour_segment_count: usize = contours.iter().map(|l| l.segments.len()).sum();
@@ -4900,11 +5772,13 @@ pub fn export_print_map(
         &frame,
         &chrome,
         options,
+        effective_dpi,
         &contours,
         &graticule,
         &legend_entries,
         scale_bar_meters,
         &labels,
+        &mut text_engine,
     );
 
     let mut base_rgba = render_hillshade_base_rgba(dataset, &frame, xform, options);
@@ -4928,15 +5802,18 @@ pub fn export_print_map(
         &frame,
         xform,
         &labels,
+        &mut text_engine,
     );
-    let png_bytes = export_rgba_png_bytes(options.width, options.height, &base_rgba)
+    let raw_png = export_rgba_png_bytes(options.width, options.height, &base_rgba)
         .map_err(|e| format!("PNG encode failed: {e}"))?;
+    let png_bytes = inject_png_phys_dpi(&raw_png, effective_dpi);
 
     Ok(PrintMapExport {
         svg_text,
         png_bytes,
         width: options.width,
         height: options.height,
+        dpi: effective_dpi,
         paper_name: options.paper_name.clone(),
         paper_width_mm: frame.page_w_mm,
         paper_height_mm: frame.page_h_mm,
@@ -5008,6 +5885,7 @@ pub fn export_print_map_and_publish(
     png_meta.insert("format".into(), "png_print_map".into());
     png_meta.insert("width".into(), exported.width.to_string());
     png_meta.insert("height".into(), exported.height.to_string());
+    png_meta.insert("dpi".into(), exported.dpi.to_string());
     doc.db.upsert(
         &png_uri,
         AssetKind::Texture,

@@ -352,6 +352,7 @@ pub struct DesktopStudioApp {
     authored_level_name: Option<String>,
     level_source: Option<level_io::LevelSource>,
     imported_geo_dataset: Option<geo_real_import::GeoRealDataset>,
+    geo_print_settings: geo_real_import::GeoPrintSettings,
     imported_glb_bytes: Option<Vec<u8>>,
     imported_mesh_source: Option<(String, SourceMesh)>,
     /// Set together with either of the two above.
@@ -616,6 +617,7 @@ impl DesktopStudioApp {
             authored_level_name: None,
             level_source: None,
             imported_geo_dataset: None,
+            geo_print_settings: geo_real_import::GeoPrintSettings::default(),
             imported_glb_bytes: None,
             imported_mesh_source: None,
             imported_mesh: None,

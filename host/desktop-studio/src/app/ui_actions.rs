@@ -420,6 +420,9 @@ impl DesktopStudioApp {
                 })?;
                 let _ = self.import_real_geo_and_export_map(&cfg)?;
             }
+            ModeUiAction::GeoPrintSetup => {
+                self.open_geo_print_setup_prompt();
+            }
             ModeUiAction::ImagePaintStart { u, v } => self.ui_image_paint_start(u, v)?,
             ModeUiAction::ImagePaintDrag { u, v } => self.ui_image_paint_drag(u, v)?,
             ModeUiAction::ImageCycleColor => self.ui_image_cycle_color(),

@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq)]
 enum PromptKind {
     ConfirmNew,
+    GeoPrintSetup,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +101,7 @@ impl DesktopStudioApp {
         if let Some(prompt) = self.project.prompt.as_ref() {
             let title = match prompt.kind {
                 PromptKind::ConfirmNew => "Discard unsaved changes",
+                PromptKind::GeoPrintSetup => "Print Map Sheet Setup",
             };
             return Some((title, prompt.text.as_str(), prompt.error.as_deref()));
         }
@@ -511,24 +513,85 @@ impl DesktopStudioApp {
         });
     }
 
+    /// Opens the in-window modal prompt to edit print map title, subtitle, credit, and DPI.
+    pub fn open_geo_print_setup_prompt(&mut self) {
+        self.cancel_contact();
+        self.close_file_browser();
+        self.path_requests.cancel();
+        let fallback_title = self.default_geo_map_title();
+        let text = self.geo_print_settings.format_prompt_line(&fallback_title);
+        self.project.prompt = Some(Prompt {
+            kind: PromptKind::GeoPrintSetup,
+            text,
+            error: None,
+            unsaved: String::new(),
+        });
+    }
+
     pub(super) fn prompt_event(&mut self, ev: HostEvent) {
-        if self.project.prompt.is_none() {
+        let Some(kind) = self.project.prompt.as_ref().map(|p| p.kind.clone()) else {
             return;
-        }
+        };
         let ev = PromptLayout::STANDARD.button_event(ev);
         if matches!(ev, HostEvent::TextEscape | HostEvent::TextEnter) {
             self.cancel_contact();
         }
-        match ev {
-            HostEvent::TextEscape => {
-                self.project.prompt = None;
-                self.mode_status = "Cancelled".into();
-            }
-            HostEvent::TextEnter => {
-                self.project.prompt = None;
-                self.reset_project();
-            }
-            _ => {}
+        match kind {
+            PromptKind::ConfirmNew => match ev {
+                HostEvent::TextEscape => {
+                    self.project.prompt = None;
+                    self.mode_status = "Cancelled".into();
+                }
+                HostEvent::TextEnter => {
+                    self.project.prompt = None;
+                    self.reset_project();
+                }
+                _ => {}
+            },
+            PromptKind::GeoPrintSetup => match ev {
+                HostEvent::TextChar(ch) if !ch.is_control() => {
+                    if let Some(p) = self.project.prompt.as_mut() {
+                        p.text.push(ch);
+                        p.error = None;
+                    }
+                }
+                HostEvent::TextBackspace => {
+                    if let Some(p) = self.project.prompt.as_mut() {
+                        p.text.pop();
+                        p.error = None;
+                    }
+                }
+                HostEvent::TextEscape => {
+                    self.project.prompt = None;
+                    self.mode_status = "Cancelled".into();
+                }
+                HostEvent::TextEnter => {
+                    let line = self
+                        .project
+                        .prompt
+                        .as_ref()
+                        .map(|p| p.text.clone())
+                        .unwrap_or_default();
+                    match self.geo_print_settings.apply_prompt_line(&line) {
+                        Ok(()) => {
+                            self.project.prompt = None;
+                            let opts = self.geo_print_options();
+                            self.mode_status = format!(
+                                "MAP SHEET: {} · {} dpi",
+                                opts.title.as_deref().unwrap_or("Map"),
+                                opts.dpi
+                            );
+                        }
+                        Err(err) => {
+                            if let Some(p) = self.project.prompt.as_mut() {
+                                p.error = Some(err.clone());
+                            }
+                            self.mode_status = err;
+                        }
+                    }
+                }
+                _ => {}
+            },
         }
     }
 
@@ -571,7 +634,11 @@ impl DesktopStudioApp {
             let ink = rgb(237, 242, 250);
             let muted = rgb(173, 195, 221);
             let layout = PromptLayout::STANDARD;
-            layout.draw_header(fb, "B R O A D S W O R D    /    P R O J E C T", title);
+            let header = match prompt.kind {
+                PromptKind::ConfirmNew => "B R O A D S W O R D    /    P R O J E C T",
+                PromptKind::GeoPrintSetup => "B R O A D S W O R D    /    G E O   S H E E T",
+            };
+            layout.draw_header(fb, header, title);
             let body_y = layout.top + 92;
             match prompt.kind {
                 PromptKind::ConfirmNew => {
@@ -583,6 +650,29 @@ impl DesktopStudioApp {
                         "Start a new untitled project and discard them?",
                         ink,
                     );
+                }
+                PromptKind::GeoPrintSetup => {
+                    fb.fill_rect(330, body_y, 620, 34, rgb(13, 19, 30));
+                    let shown: String = {
+                        let chars: Vec<char> = prompt.text.chars().collect();
+                        let tail = chars.len().saturating_sub(84);
+                        let mut s: String = chars[tail..].iter().collect();
+                        if tail > 0 {
+                            s.insert_str(0, "...");
+                        }
+                        s.push('_');
+                        s
+                    };
+                    fb.draw_text(342, body_y + 12, 1, &shown, ink);
+                    if prompt.error.is_none() {
+                        fb.draw_text(
+                            330,
+                            body_y + 48,
+                            1,
+                            "Edit title=..., subtitle=..., credit=..., dpi=72..600",
+                            muted,
+                        );
+                    }
                 }
             }
             if let Some(error) = &prompt.error {
