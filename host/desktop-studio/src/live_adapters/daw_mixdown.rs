@@ -94,7 +94,8 @@ pub fn live_mixdown_spec(
 /// Capture only the trusted catalog bindings actually used by this song.
 /// Loaded CLAP objects never cross threads. As for a DAW bounce, the rendering
 /// thread creates, uses and drops its own instances.
-struct InsertBinding {
+#[derive(PartialEq)]
+pub(crate) struct InsertBinding {
     path: PathBuf,
     identity: PluginIdentity,
     revision: InsertRevision,
@@ -125,6 +126,30 @@ fn insert_revision(path: &Path) -> Result<InsertRevision, DawMixdownError> {
         #[cfg(not(unix))]
         created: meta.created().ok(),
     })
+}
+
+/// The catalog entries and files used by this song, in insert order. Checking
+/// them again before publication needs no new CLAP instances or audio buffers.
+pub(crate) fn capture_inserts(
+    workspace: &DawWorkspace,
+) -> Result<Vec<InsertBinding>, DawMixdownError> {
+    let mut inserts = Vec::new();
+    for (track, id) in workspace.project().inserts() {
+        let entry = workspace.catalog().get(id).ok_or_else(|| {
+            song_err(
+                &format!("track {track:?}"),
+                format!("CLAP plugin {id:?} has not been discovered"),
+            )
+        })?;
+        let path = std::path::absolute(&entry.path)
+            .map_err(|e| song_err(&format!("locate CLAP plugin {id:?}"), e))?;
+        inserts.push(InsertBinding {
+            revision: insert_revision(&path)?,
+            path,
+            identity: entry.identity.clone(),
+        });
+    }
+    Ok(inserts)
 }
 
 /// Bounded value settings carried alongside a shared immutable song.
@@ -181,23 +206,10 @@ impl MixdownPlan {
         {
             return Err(invalid("every track in the open DAW song is muted"));
         }
-        let mut inserts = Vec::new();
-        for (track, id) in project.inserts() {
-            let entry = workspace.catalog().get(id).ok_or_else(|| {
-                song_err(
-                    &format!("track {track:?}"),
-                    format!("CLAP plugin {id:?} has not been discovered"),
-                )
-            })?;
-            let path = std::path::absolute(&entry.path)
-                .map_err(|e| song_err(&format!("locate CLAP plugin {id:?}"), e))?;
-            inserts.push(InsertBinding {
-                revision: insert_revision(&path)?,
-                path,
-                identity: entry.identity.clone(),
-            });
-        }
-        Ok(Self { spec, inserts })
+        Ok(Self {
+            spec,
+            inserts: capture_inserts(workspace)?,
+        })
     }
 
     pub(crate) fn render(
