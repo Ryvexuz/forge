@@ -8,8 +8,10 @@ description = "Undoable game level editor, isolated PIE session, visual scriptin
 
 [dependencies]
 asset-db = { path = "../../../core/asset-db" }
+foundation = { path = "../../../core/foundation" }
 live-link = { path = "../../../core/live-link" }
 game-runtime = { path = "../game-runtime" }
+viewport-tools = { path = "../../../platform/viewport-tools" }
 
 [dev-dependencies]
 agent-api = { path = "../../../core/agent-api" }

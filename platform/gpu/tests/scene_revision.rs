@@ -312,12 +312,12 @@ fn validated<T>(context: &GpuContext, draw: impl FnOnce() -> T) -> T {
         context.adapter.get_info(),
         context.backend_label()
     );
-    context
+    let scope = context
         .device
         .push_error_scope(wgpu::ErrorFilter::Validation);
     let result = draw();
-    context.device.poll(wgpu::Maintain::Wait);
-    let error = pollster::block_on(context.device.pop_error_scope());
+    gpu::wait_idle(&context.device);
+    let error = pollster::block_on(scope.pop());
     assert!(error.is_none(), "scene validation failed: {error:?}");
     result
 }

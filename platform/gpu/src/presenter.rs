@@ -32,7 +32,7 @@ pub enum NativeSurfaceTarget {
 }
 
 impl NativeSurfaceTarget {
-    fn raw(self) -> Result<(rwh::RawDisplayHandle, rwh::RawWindowHandle), GpuError> {
+    pub(crate) fn raw(self) -> Result<(rwh::RawDisplayHandle, rwh::RawWindowHandle), GpuError> {
         let non_null = |ptr, name| {
             NonNull::new(ptr).ok_or_else(|| GpuError::InvalidInput(format!("null {name}")))
         };
@@ -104,7 +104,7 @@ fn choose_present_mode(
         .ok_or_else(|| GpuError::InvalidInput("surface has no present modes".into()))
 }
 
-fn choose_alpha_mode(
+pub(crate) fn choose_alpha_mode(
     modes: &[wgpu::CompositeAlphaMode],
     prefer_premultiplied: bool,
 ) -> Result<wgpu::CompositeAlphaMode, GpuError> {
@@ -224,7 +224,7 @@ impl SurfacePresenter {
             )));
         }
         let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-            raw_display_handle,
+            raw_display_handle: Some(raw_display_handle),
             raw_window_handle,
         };
         // SAFETY: caller upholds handle validity.
@@ -257,7 +257,7 @@ impl SurfacePresenter {
 
         if let Ok(ctx) = shared_context() {
             let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle,
+                raw_display_handle: Some(raw_display_handle),
                 raw_window_handle,
             };
             // SAFETY: caller upholds handle validity.
@@ -318,6 +318,7 @@ impl SurfacePresenter {
         let config = wgpu::SurfaceConfiguration {
             usage,
             format: surface_format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
             present_mode,
@@ -415,7 +416,7 @@ impl SurfacePresenter {
         validate_pixels(rgba8, width, height)?;
         self.resize(width, height)?;
         let frame = acquire_frame(
-            || self.surface.get_current_texture(),
+            || acquired(self.surface.get_current_texture()),
             || self.surface.configure(&self.ctx.device, &self.config),
             &mut self.skipped_frames,
         )?;
@@ -431,18 +432,42 @@ impl SurfacePresenter {
             )?);
         }
         self.ctx.queue.submit(Some(encoder.finish()));
-        frame.present();
+        self.ctx.queue.present(frame);
         Ok(())
     }
 }
 
+/// Why a surface gave no image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoImage {
+    /// The compositor had none to give, or the window is hidden. Try again next frame.
+    NotNow,
+    /// The surface must be configured again first.
+    Stale,
+    Invalid,
+}
+
+/// Some compositors report every image as suboptimal. It still presents correctly, and the
+/// presenters already follow the size of their window.
+pub(crate) fn acquired(
+    texture: wgpu::CurrentSurfaceTexture,
+) -> Result<wgpu::SurfaceTexture, NoImage> {
+    use wgpu::CurrentSurfaceTexture as Current;
+    match texture {
+        Current::Success(frame) | Current::Suboptimal(frame) => Ok(frame),
+        Current::Timeout | Current::Occluded => Err(NoImage::NotNow),
+        Current::Outdated | Current::Lost => Err(NoImage::Stale),
+        Current::Validation => Err(NoImage::Invalid),
+    }
+}
+
 fn acquire_frame<T>(
-    mut acquire: impl FnMut() -> Result<T, wgpu::SurfaceError>,
+    mut acquire: impl FnMut() -> Result<T, NoImage>,
     reconfigure: impl FnOnce(),
     skipped: &mut u64,
 ) -> Result<Option<T>, GpuError> {
     let result = match acquire() {
-        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+        Err(NoImage::Stale) => {
             reconfigure();
             acquire()
         }
@@ -450,11 +475,11 @@ fn acquire_frame<T>(
     };
     match result {
         Ok(frame) => Ok(Some(frame)),
-        Err(wgpu::SurfaceError::Timeout) if !cfg!(windows) => {
+        Err(NoImage::NotNow) if !cfg!(windows) => {
             *skipped += 1;
             Ok(None)
         }
-        Err(e) => Err(GpuError::BufferMap(format!("surface acquire failed: {e}"))),
+        Err(e) => Err(GpuError::BufferMap(format!("surface acquire failed: {e:?}"))),
     }
 }
 
@@ -502,7 +527,7 @@ impl BlitPipeline {
         } else {
             wgpu::TextureFormat::Rgba8Unorm
         };
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("surface_blit.wgsl"),
             source: wgpu::ShaderSource::Wgsl(SURFACE_BLIT_WGSL.into()),
@@ -530,8 +555,8 @@ impl BlitPipeline {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("surface-blit-pl"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("surface-blit-pipeline"),
@@ -563,7 +588,7 @@ impl BlitPipeline {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -571,14 +596,14 @@ impl BlitPipeline {
             label: Some("surface-blit-sampler"),
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
 
         let (src_tex, bind_group) =
             create_source_texture(device, &bgl, &sampler, src_format, width, height);
 
-        if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        if let Some(err) = pollster::block_on(scope.pop()) {
             return Err(GpuError::InvalidInput(format!(
                 "surface presenter pipeline validation failed: {err}"
             )));
@@ -632,6 +657,7 @@ impl BlitPipeline {
                 label: Some("surface-blit-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -641,6 +667,7 @@ impl BlitPipeline {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
@@ -847,12 +874,12 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn timeouts_count_once_even_after_reconfigure() {
-        use wgpu::SurfaceError::{Lost, OutOfMemory, Outdated, Timeout};
+        use NoImage::{Invalid, NotNow, Stale};
         let mut skipped = 0;
         for (first, second, expected) in [
-            (Err(Timeout), None, None),
-            (Err(Lost), Some(Err(Timeout)), None),
-            (Err(Outdated), Some(Ok(7)), Some(7)),
+            (Err(NotNow), None, None),
+            (Err(Stale), Some(Err(NotNow)), None),
+            (Err(Stale), Some(Ok(7)), Some(7)),
         ] {
             let retry = second.is_some();
             let mut calls = [Some(first), second].into_iter().flatten();
@@ -867,7 +894,7 @@ mod tests {
             );
             assert_eq!(reconfigured, retry);
         }
-        assert!(acquire_frame::<()>(|| Err(OutOfMemory), || unreachable!(), &mut skipped).is_err());
+        assert!(acquire_frame::<()>(|| Err(Invalid), || unreachable!(), &mut skipped).is_err());
         assert_eq!(skipped, 2);
     }
 }

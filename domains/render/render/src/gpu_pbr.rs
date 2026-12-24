@@ -20,8 +20,8 @@ use wgpu::util::DeviceExt;
 
 const PBR_WGSL: &str = include_str!("../shaders/pbr.wgsl");
 
-/// Color format of a scene with `Coverage::Blend` surfaces. `Rgba32Float` is not blendable without an
-/// optional feature wgpu 24 does not expose, so blended scenes render to half floats on every adapter.
+/// Color format of a scene with `Coverage::Blend` surfaces. `Rgba32Float` is not blendable without
+/// `FLOAT32_BLENDABLE`, an optional feature, so blended scenes render to half floats on every adapter.
 const BLEND_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Accumulated blend coverage, in the red channel.
 const BLEND_COVERAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -176,14 +176,14 @@ impl GpuPbrRenderer {
 
         let main_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pbr-main-layout"),
-            bind_group_layouts: &[&frame_bgl, &object_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&frame_bgl), Some(&object_bgl)],
+            immediate_size: 0,
         });
 
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pbr-shadow-layout"),
-            bind_group_layouts: &[&shadow_frame_bgl, &shadow_obj_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&shadow_frame_bgl), Some(&shadow_obj_bgl)],
+            immediate_size: 0,
         });
 
         let pipeline_srgb_cull = create_main_pipeline(
@@ -229,7 +229,7 @@ impl GpuPbrRenderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_shadow"),
-                buffers: &[vertex_layout()],
+                buffers: &[Some(vertex_layout())],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: None,
@@ -244,13 +244,13 @@ impl GpuPbrRenderer {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -261,7 +261,7 @@ impl GpuPbrRenderer {
             address_mode_w: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
 
@@ -743,6 +743,7 @@ impl GpuPbrRenderer {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             rpass.set_pipeline(&self.pipeline_shadow);
             rpass.set_bind_group(0, &shadow_frame_bg, &[]);
@@ -786,6 +787,7 @@ impl GpuPbrRenderer {
                 label: Some("pbr-main-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: color_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear_color), store: wgpu::StoreOp::Store },
                 })],
@@ -796,6 +798,7 @@ impl GpuPbrRenderer {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             for obj in &prepared {
                 if obj.blend || obj.index_count == 0 {
@@ -825,7 +828,7 @@ impl GpuPbrRenderer {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
-        self.device.poll(wgpu::Maintain::Wait);
+        gpu::wait_idle(&self.device);
     }
 
     /// Draws the `Coverage::Blend` triangles in [`blend_draw_order`], each run of consecutive
@@ -874,6 +877,7 @@ impl GpuPbrRenderer {
             color_attachments: &[
                 Some(wgpu::RenderPassColorAttachment {
                     view: color_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -882,6 +886,7 @@ impl GpuPbrRenderer {
                 }),
                 Some(wgpu::RenderPassColorAttachment {
                     view: bp.coverage_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -899,6 +904,7 @@ impl GpuPbrRenderer {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         for (oi, first, count) in runs {
             let (obj, Some(ib)) = (&prepared[oi], &index_buffers[oi]) else {
@@ -1082,10 +1088,10 @@ impl GpuPbrRenderer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        gpu::wait_idle(&self.device);
         rx.recv().expect("readback channel").expect("map_async failed");
 
-        let mapped = slice.get_mapped_range();
+        let mapped = slice.get_mapped_range().expect("the buffer is mapped");
         let mut out = Vec::with_capacity((unpadded * height) as usize);
         for row in 0..height as usize {
             let start = row * padded as usize;
@@ -1234,7 +1240,7 @@ fn create_main_pipeline(
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_main"),
-            buffers: &[vertex_layout()],
+            buffers: &[Some(vertex_layout())],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {
@@ -1258,13 +1264,13 @@ fn create_main_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::Less,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     })
 }
@@ -1285,7 +1291,7 @@ fn create_blend_pipeline(
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_main"),
-            buffers: &[vertex_layout()],
+            buffers: &[Some(vertex_layout())],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {
@@ -1316,13 +1322,13 @@ fn create_blend_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::Less,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Less),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     })
 }

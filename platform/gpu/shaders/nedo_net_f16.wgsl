@@ -1,11 +1,11 @@
 // Copyright 2026 Splatterface Games / Jetha.
 // SPDX-License-Identifier: Apache-2.0
-// Packed-FP16 (pack2x16float/unpack2x16float) + Subgroup fused NeDO network pipeline for wgpu 24.
+// Packed-FP16 (pack2x16float/unpack2x16float) + Subgroup fused NeDO network pipeline.
 //
 // - B = 32 vertices per 96-thread workgroup inside 12.6 KiB LDS
 // - Subgroup-size-agnostic `subgroupAdd`/`subgroupMax` cutting LayerNorm barriers 3.5x
 // - Zero VRAM spill of the 384-wide hidden MLP layer (chunked 4x96 in LDS)
-// - Compatible with wgpu 24.0.5 / Naga 24 (uses `Features::SUBGROUP` without `enable f16;`)
+// - Uses `Features::SUBGROUP` and no `enable f16;`
 
 struct NedoParams {
     n_verts: u32,

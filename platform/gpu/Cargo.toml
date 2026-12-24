@@ -13,6 +13,8 @@ wgpu = { workspace = true }
 
 [dev-dependencies]
 log = "0.4"
+mediaio = { path = "../mediaio" }
+scene = { path = "../../core/scene" }
 
 [lints]
 workspace = true

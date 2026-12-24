@@ -58,7 +58,7 @@ struct UploadedRtScene {
     _blas_vbufs: Vec<wgpu::Buffer>,
     _blas_ibufs: Vec<wgpu::Buffer>,
     proto_offsets: Vec<u32>,
-    tlas_pkg: Option<wgpu::TlasPackage>,
+    tlas_pkg: Option<wgpu::Tlas>,
     accel_stats: AccelBuildStats,
 }
 
@@ -182,8 +182,8 @@ impl HardwarePipeline {
             eprintln!("rt-hw-pipeline: creating hardware ray-query shader and pipeline");
         }
         let started = Instant::now();
-        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("hw_ray_query.wgsl"),
             source: wgpu::ShaderSource::Wgsl(HW_RAY_QUERY_WGSL.into()),
@@ -192,7 +192,9 @@ impl HardwarePipeline {
         entries.extend_from_slice(&common_bgl_entries(wgpu::BindGroupLayoutEntry {
             binding: 1,
             visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::AccelerationStructure,
+            ty: wgpu::BindingType::AccelerationStructure {
+                vertex_return: false,
+            },
             count: None,
         }));
         entries.push(bgl_storage(
@@ -206,8 +208,8 @@ impl HardwarePipeline {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rt-hw-pl"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let compile_started = Instant::now();
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -219,8 +221,8 @@ impl HardwarePipeline {
             cache: None,
         });
         let compile_ms = compile_started.elapsed().as_secs_f64() * 1e3;
-        let validation = pollster::block_on(device.pop_error_scope());
-        let out_of_memory = pollster::block_on(device.pop_error_scope());
+        let validation = pollster::block_on(validation_scope.pop());
+        let out_of_memory = pollster::block_on(memory_scope.pop());
         if report {
             eprintln!(
                 "rt-hw-pipeline: create_compute_pipeline={compile_ms:.3} ms total={:.3} ms",
@@ -310,7 +312,7 @@ impl GpuPathTracer {
         let device = context.device.clone();
         let queue = context.queue.clone();
 
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let bvh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compute_rt.wgsl"),
             source: wgpu::ShaderSource::Wgsl(COMPUTE_RT_WGSL.into()),
@@ -325,8 +327,8 @@ impl GpuPathTracer {
         });
         let bvh_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rt-bvh-pl"),
-            bind_group_layouts: &[&bvh_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bvh_bgl)],
+            immediate_size: 0,
         });
         let bvh_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("rt-bvh-pipeline"),
@@ -345,7 +347,7 @@ impl GpuPathTracer {
             cache: None,
         });
 
-        if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        if let Some(err) = pollster::block_on(scope.pop()) {
             return Err(GpuError::InvalidInput(format!(
                 "compute_rt pipeline validation failed: {err}"
             )));
@@ -583,7 +585,7 @@ impl GpuPathTracer {
                     blases.push(b);
                 }
                 state.queue.submit(std::iter::empty());
-                state.device.poll(wgpu::Maintain::Wait);
+                crate::wait_idle(&state.device);
                 let t_b0 = Instant::now();
                 let mut enc_b = state
                     .device
@@ -614,7 +616,7 @@ impl GpuPathTracer {
                     .collect();
                 enc_b.build_acceleration_structures(entries.iter(), std::iter::empty());
                 state.queue.submit(Some(enc_b.finish()));
-                state.device.poll(wgpu::Maintain::Wait);
+                crate::wait_idle(&state.device);
                 blas_build_ms = t_b0.elapsed().as_secs_f64() * 1e3;
             } else {
                 let (vbuf, ibuf, size_desc) = create_blas_buffers(&state.device, tri_slice, 0);
@@ -630,7 +632,7 @@ impl GpuPathTracer {
                 );
 
                 state.queue.submit(std::iter::empty());
-                state.device.poll(wgpu::Maintain::Wait);
+                crate::wait_idle(&state.device);
                 let t_b0 = Instant::now();
                 let mut enc_b = state
                     .device
@@ -654,7 +656,7 @@ impl GpuPathTracer {
                 };
                 enc_b.build_acceleration_structures(std::iter::once(&entry), std::iter::empty());
                 state.queue.submit(Some(enc_b.finish()));
-                state.device.poll(wgpu::Maintain::Wait);
+                crate::wait_idle(&state.device);
                 blas_build_ms = t_b0.elapsed().as_secs_f64() * 1e3;
 
                 blases.push(b);
@@ -665,14 +667,13 @@ impl GpuPathTracer {
             let t_t0 = Instant::now();
             let identity = [RtInstance::identity(0)];
             let instances = if use_instanced_hw { scene.instances.as_slice() } else { &identity };
-            let tlas = state.device.create_tlas(&wgpu::CreateTlasDescriptor {
+            let mut pkg = state.device.create_tlas(&wgpu::CreateTlasDescriptor {
                 label: Some("rt-hw-tlas"),
                 max_instances: instances.len() as u32,
                 flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
                     | wgpu::AccelerationStructureFlags::ALLOW_UPDATE,
                 update_mode: wgpu::AccelerationStructureUpdateMode::Build,
             });
-            let mut pkg = wgpu::TlasPackage::new(tlas);
             build_tlas(&state.device, &state.queue, &mut pkg, &blases, instances)?;
             tlas_build_ms = t_t0.elapsed().as_secs_f64() * 1e3;
             tlas_pkg = Some(pkg);
@@ -956,14 +957,10 @@ impl GpuPathTracer {
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            // Naga 24 SPIR-V diagnostics from spirv-val for the two ray counters:
-            // VUID-StandaloneSpirv-MemorySemantics-10871 (atomicAdd):
-            // "AtomicIAdd: Memory Semantics with at least one Vulkan-supported storage class
-            // semantics bit set (UniformMemory, WorkgroupMemory, ImageMemory, or OutputMemory)
-            // must use a non-relaxed memory order (Acquire, Release, or AcquireRelease)"
-            // VUID-StandaloneSpirv-None-10684 (workgroup scratch):
-            // "Invalid explicit layout decorations on type for operand '78[%78]', the Workgroup
-            // storage class has a explicit layout from the ArrayStride decoration."
+            // Counting rays with one atomicAdd, or in a workgroup scratch array, made spirv-val
+            // reject the shader that naga 24 wrote (VUID-StandaloneSpirv-MemorySemantics-10871 and
+            // VUID-StandaloneSpirv-None-10684). Naga 30 fixed the first but still writes the
+            // ArrayStride behind the second, so each lane keeps its count in this buffer.
             let stats_buf = state.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("rt-ray-stats"),
                 // One group total and 63 scratch counters per 8x8 workgroup.
@@ -1358,16 +1355,11 @@ fn push_f32_packed_vec4(dst: &mut Vec<[f32; 4]>, src: &[f32]) {
     }
 }
 
-/// Vulkan SYNC-HAZARD-READ-AFTER-WRITE on wgpu-core 24.0.5's instances_buffer:
-/// vkCmdCopyBuffer writes it, then vkCmdBuildAccelerationStructuresKHR reads it.
-/// wgpu-hal 24.0.4 permits AS_READ | AS_WRITE but misses SHADER_READ at
-/// ACCELERATION_STRUCTURE_BUILD. The safe API encodes both commands together.
-/// Upload the HAL records separately and wait before the build. Remove after
-/// the wgpu upgrade fixes the barrier.
+/// Checks and writes every instance, then builds the TLAS and waits for it.
 fn build_tlas(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    pkg: &mut wgpu::TlasPackage,
+    pkg: &mut wgpu::Tlas,
     blases: &[wgpu::Blas],
     instances: &[RtInstance],
 ) -> Result<(), GpuError> {
@@ -1396,56 +1388,9 @@ fn build_tlas(
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("rt-hw-tlas-enc"),
     });
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
-    {
-        use wgpu::hal::Device as _;
-        // SAFETY: the callback only serializes descriptors, never retaining or destroying the device.
-        let records = unsafe {
-            device.as_hal::<wgpu::hal::api::Vulkan, _, _>(|vk| {
-                let Some(vk) = vk else { return Ok(None) };
-                let mut bytes = Vec::with_capacity(64 * instances.len());
-                for (idx, inst) in instances.iter().enumerate() {
-                    let blas_address =
-                        blases[inst.prototype_id as usize].handle().ok_or_else(|| {
-                            GpuError::InvalidInput("missing Vulkan BLAS address".into())
-                        })?;
-                    bytes.extend(vk.tlas_instance_to_bytes(wgpu::hal::TlasInstance {
-                        transform: inst.transform,
-                        custom_index: idx as u32,
-                        mask: 0xff,
-                        blas_address,
-                    }));
-                }
-                Ok::<_, GpuError>(Some(bytes))
-            })
-        }?;
-        if let Some(bytes) = records {
-            let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("rt-tlas-input"),
-                contents: &bytes,
-                usage: wgpu::BufferUsages::TLAS_INPUT,
-            });
-            queue.submit([]);
-            device.poll(wgpu::Maintain::Wait);
-            let entry = wgpu::TlasBuildEntry {
-                tlas: pkg.tlas(),
-                instance_buffer: &input,
-                instance_count: instances.len() as u32,
-            };
-            // SAFETY: the Vulkan HAL encoded exactly one valid record per slot.
-            // Both callers wait for BLAS construction. UploadedRtScene retains
-            // the BLASes unchanged for every use, including through TLAS updates.
-            unsafe {
-                encoder.build_acceleration_structures_unsafe_tlas([], [&entry]);
-            }
-            queue.submit([encoder.finish()]);
-            device.poll(wgpu::Maintain::Wait);
-            return Ok(());
-        }
-    }
     encoder.build_acceleration_structures([], [&*pkg]);
     queue.submit([encoder.finish()]);
-    device.poll(wgpu::Maintain::Wait);
+    crate::wait_idle(device);
     Ok(())
 }
 

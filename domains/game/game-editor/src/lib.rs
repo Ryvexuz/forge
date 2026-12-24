@@ -10,6 +10,8 @@ use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, 
 mod habit;
 pub use habit::{HabitPie, HabitProject};
 
+pub mod level_edit;
+
 mod scene_doc;
 pub use scene_doc::{SCENE_DOC_MAX_BYTES, SceneDocError, SceneLoadReport};
 
