@@ -24,6 +24,8 @@ use game_runtime::{
 };
 use live_link::level::{LevelBiome, LevelEntityKind, PlayableLevel, SculptStamp};
 
+use crate::bridge_support;
+
 /// Canonical schema identifier for `bundle_manifest.json`.
 pub const BUNDLE_MANIFEST_SCHEMA: &str = "forge.game_bundle.manifest.v1";
 /// Canonical schema identifier for `replay_report.json`.
@@ -1483,7 +1485,21 @@ fn write_safe_file(path: &Path, bytes: &[u8]) -> Result<(), GameBundleError> {
             path.display()
         )));
     }
-    fs::write(path, bytes).map_err(|e| GameBundleError::Io(format!("write {}: {e}", path.display())))
+    // Rename a new file into place. Writing in place would also change a level
+    // saved under another hard link to the previous file.
+    let io = |e: &dyn fmt::Display| GameBundleError::Io(format!("write {}: {e}", path.display()));
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io(&"missing folder or file name"));
+    };
+    // The caller checked this folder. Its ancestors may still be links, which
+    // `atomic_write` refuses. A relative file name has an empty parent.
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let parent = parent.canonicalize().map_err(|e| io(&e))?;
+    bridge_support::atomic_write(&parent.join(name), bytes).map_err(|e| io(&e))
 }
 
 fn validate_parent_index_acyclic(entities: &[GameBundleEntitySpec]) -> Result<(), GameBundleError> {

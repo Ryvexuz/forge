@@ -54,7 +54,7 @@ use crate::eda_cad_thermal_bridge::{
     self, ComponentSpec, EdaThermalBridgeSpec, EnclosureSpec, KeepoutSpec, MountingHoleSpec,
     NetSpec, PadSpec, ThermalSpec, TraceSpec,
 };
-use crate::game_bundle_bridge::{self, GameBundleSpec};
+use crate::game_bundle_bridge::{self, GameBundleSpec, LEVEL_FILE};
 use crate::geo_terrain_bridge::{self, GeoTerrainSpec};
 use crate::pbr_texture_bridge::{self, PbrTextureBridgeSpec};
 use crate::{DesktopStudioApp, studio_shell};
@@ -584,6 +584,9 @@ impl DesktopStudioApp {
                 let mut spec = GameBundleSpec::default_arena(safe_name(name, "name")?);
                 spec.sim_ticks = parse_count(rest.first(), "ticks", spec.sim_ticks)?;
                 let out_dir = self.iw6_output_dir("game")?;
+                // A reopened bundle can itself supply the open level.
+                let level = out_dir.join(&spec.bundle_name).join(LEVEL_FILE);
+                self.open_level_source().check_outputs([level.as_path()])?;
                 let db = &mut self.workspace.context.doc.db;
                 let out = game_bundle_bridge::run_game_bundle_bridge(&spec, &out_dir, db)
                     .map_err(|e| e.to_string())?;
@@ -751,12 +754,15 @@ impl DesktopStudioApp {
                     description: Some(format!("IW6 studio bundle {bundle_id}")),
                     ..BundleExportSpec::default()
                 };
+                // An exported copy of a level can itself be the open level.
+                let open_level = self.open_level_source();
                 let db = &self.workspace.context.doc.db;
-                let manifest = asset_lineage_bridge::export_portable_bundle(
+                let manifest = asset_lineage_bridge::export_portable_bundle_checked(
                     db,
                     &source_root,
                     &bundle_dir,
                     &spec,
+                    |outputs| open_level.check_outputs(outputs.iter().map(PathBuf::as_path)),
                 )
                 .map_err(|e| e.to_string())?;
                 self.mode_status = format!(

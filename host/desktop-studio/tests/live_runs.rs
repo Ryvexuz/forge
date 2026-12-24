@@ -486,6 +486,145 @@ fn a_bundle_rechecks_the_open_level_at_publication() {
     assert!(host.app.dirty_documents().contains(&StudioDoc::Terrain));
 }
 
+/// Edits the open level and saves it over `path`, which the level was opened from.
+fn save_volcanic(app: &mut DesktopStudioApp, path: &Path) {
+    app.load_level_from_path(path).unwrap();
+    app.run_script_text("set_biome volcanic").unwrap();
+    app.export_level_to_path(path).unwrap();
+    assert_eq!(biome(path), LevelBiome::Volcanic);
+}
+
+fn biome(path: &Path) -> LevelBiome {
+    PlayableLevel::load_from_path(path).unwrap().biome
+}
+
+#[test]
+fn a_demo_bundle_never_replaces_its_reopened_level() {
+    let dir = Scratch::new("demo_open_level");
+    let project = dir.project("demo");
+    let folder = project.parent().unwrap();
+    let mut host = Host::with_project(&project);
+    host.app
+        .run_script_text("dcc_game_bundle arena 30")
+        .unwrap();
+    let bundled = folder.join("demo_artifacts/game/arena/level.bslevel");
+    let demo = fs::read(&bundled).unwrap();
+    save_volcanic(&mut host.app, &bundled);
+    let files = snapshot(folder);
+    let assets = host.app.workspace.context.doc.db.asset_count();
+
+    let error = host
+        .app
+        .run_script_text("dcc_game_bundle arena 60")
+        .expect_err("the bundle holds the open level");
+    assert!(
+        error.contains("open level") && error.contains("level.bslevel"),
+        "{error}"
+    );
+    assert_eq!(snapshot(folder), files);
+
+    // A cached workflow step takes the same route.
+    let manifest = dir.0.join("bundle.json");
+    fs::write(
+        &manifest,
+        r#"{"schema":"forge.workflow.v1","name":"bundle","description":"Demo bundle","steps":[{"id":"level","studio":"dcc","verb":"dcc_game_bundle","args":["arena","60"],"depends_on":[],"produces":["game://bundles/arena/bundle_manifest.json"]}]}"#,
+    )
+    .unwrap();
+    let error = host
+        .app
+        .run_script_text(&format!(
+            "workflow_run_cached '{}' '{}'",
+            manifest.display(),
+            dir.0.join("journal.json").display()
+        ))
+        .expect_err("the step would replace the open level");
+    assert!(error.contains("open level"), "{error}");
+    assert_eq!(snapshot(folder), files);
+    assert_eq!(host.app.workspace.context.doc.db.asset_count(), assets);
+
+    // Another name stays available.
+    host.app.run_script_text("dcc_game_bundle yard 30").unwrap();
+    assert_eq!(fs::read(&bundled).ok(), files[&bundled]);
+
+    // Saving the level elsewhere releases the bundled one.
+    let elsewhere = dir.0.join("elsewhere.bslevel");
+    host.app.export_level_to_path(&elsewhere).unwrap();
+    host.app
+        .run_script_text("dcc_game_bundle arena 60")
+        .expect("the bundle no longer holds the open level");
+    assert_eq!(fs::read(&bundled).unwrap(), demo);
+    assert_eq!(biome(&elsewhere), LevelBiome::Volcanic);
+}
+
+#[test]
+fn a_demo_bundle_keeps_an_open_level_that_is_a_hard_link_to_its_old_file() {
+    let dir = Scratch::new("demo_hard_link");
+    let project = dir.project("demo");
+    let mut host = Host::with_project(&project);
+    host.app
+        .run_script_text("dcc_game_bundle arena 30")
+        .unwrap();
+    let bundled = project
+        .parent()
+        .unwrap()
+        .join("demo_artifacts/game/arena/level.bslevel");
+    let demo = fs::read(&bundled).unwrap();
+    save_volcanic(&mut host.app, &bundled);
+    let kept = dir.0.join("kept.bslevel");
+    fs::hard_link(&bundled, &kept).unwrap();
+    host.app.load_level_from_path(&kept).unwrap();
+
+    // The two names are independent. Only the bundled one is replaced.
+    host.app
+        .run_script_text("dcc_game_bundle arena 30")
+        .unwrap();
+    assert_eq!(fs::read(&bundled).unwrap(), demo);
+    assert_eq!(biome(&kept), LevelBiome::Volcanic);
+}
+
+#[test]
+fn an_asset_bundle_export_never_replaces_its_reopened_level() {
+    let dir = Scratch::new("export_open_level");
+    let project = dir.project("demo");
+    let folder = project.parent().unwrap();
+    let mut host = Host::with_project(&project);
+    host.app
+        .run_script_text("dcc_game_bundle arena 30")
+        .unwrap();
+    let export = "dev_asset_bundle_export kit game/arena/level.bslevel";
+    host.app.run_script_text(export).unwrap();
+    let copy = folder.join("demo_artifacts/bundles/kit/artifacts/game/arena/level.bslevel");
+    let demo = fs::read(&copy).unwrap();
+    save_volcanic(&mut host.app, &copy);
+    let files = snapshot(folder);
+
+    let error = host
+        .app
+        .run_script_text(export)
+        .expect_err("the export holds the open level");
+    assert!(
+        error.contains("open level") && error.contains("level.bslevel"),
+        "{error}"
+    );
+    assert_eq!(snapshot(folder), files);
+
+    // Neither another bundle nor an export without that file replaces it.
+    host.app
+        .run_script_text("dev_asset_bundle_export spare game/arena/level.bslevel")
+        .unwrap();
+    host.app
+        .run_script_text("dev_asset_bundle_export kit")
+        .unwrap();
+    assert_eq!(fs::read(&copy).ok(), files[&copy]);
+
+    // Saving the level elsewhere releases the exported one.
+    host.app
+        .export_level_to_path(&dir.0.join("elsewhere.bslevel"))
+        .unwrap();
+    host.app.run_script_text(export).unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), demo);
+}
+
 /// How far a run has got when the project changes.
 #[derive(Clone, Copy, Debug)]
 enum Stage {
