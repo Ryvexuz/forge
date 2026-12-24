@@ -237,7 +237,7 @@ fn committed_source_is_the_exact_utf8_prefix_and_follows_the_restored_state() {
         )
         .unwrap();
     model.tx(TxOp::Undo, None, Some(2)).unwrap();
-    assert_eq!(model.state().log, [entry.clone()]);
+    assert_eq!(model.state().log, std::slice::from_ref(&entry));
     model.tx(TxOp::Redo, None, Some(3)).unwrap();
     assert_eq!(
         model.state().log[1].committed_source(),
