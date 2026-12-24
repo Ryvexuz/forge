@@ -20,11 +20,17 @@ use crate::{
 
 // Stopped can mean either a finished capture worker or an earlier recording
 // that failed placement. Neither is part of the saved song yet.
-fn pending_recording(state: RecordState) -> bool {
+fn recording_notice(state: RecordState) -> Option<&'static str> {
     match state {
-        RecordState::Starting | RecordState::Recording { .. } | RecordState::Stopped { .. } => true,
-        RecordState::Idle | RecordState::Failed(_) => false,
+        RecordState::Starting => Some("DAW recording (starting)"),
+        RecordState::Recording { .. } => Some("DAW recording (active)"),
+        RecordState::Stopped { .. } => Some("DAW recording (unplaced take)"),
+        RecordState::Idle | RecordState::Failed(_) => None,
     }
+}
+
+fn pending_recording(state: RecordState) -> bool {
+    recording_notice(state).is_some()
 }
 
 /// The imported mesh as a project document.
@@ -309,10 +315,24 @@ impl DesktopStudioApp {
 
     /// Dirty checks do not need to clone any saved document bodies.
     pub(crate) fn capture_material_settings(&self) -> Result<StudioSessionData, String> {
-        self.check_graph_edit()?;
+        if self.graph_draft.is_some() {
+            self.check_graph_edit()?;
+        }
+        self.capture_assigned_settings()
+    }
+
+    /// An unassigned draft coexists with the material already on the canvas.
+    /// Compare and save the latter without assigning or discarding the former.
+    pub(crate) fn capture_assigned_settings(&self) -> Result<StudioSessionData, String> {
         let dir = self.material_library_dir();
         if let Some(policy) = &self.session_files.policy {
             policy.check_folder(&dir)?;
+        }
+        if self.proc_graph.authored {
+            self.workspace
+                .interactive
+                .paint
+                .check_source(&self.workspace.context.doc.db)?;
         }
         let mut data = self.capture_settings();
         data.attach_material(
@@ -336,12 +356,20 @@ impl DesktopStudioApp {
             .is_some_and(|ws| pending_recording(ws.recording_state()))
     }
 
+    pub(crate) fn recording_notice(&self) -> Option<&'static str> {
+        recording_notice(self.daw_workspace()?.recording_state())
+    }
+
     fn check_session_replacement(&self) -> Result<(), String> {
-        self.check_graph_replacement()?;
+        let graph = self.check_graph_replacement();
         if self.has_pending_recording() {
-            return Err("Finish or discard the DAW recording before loading a session".into());
+            let message = "Finish or discard the DAW recording before loading a session";
+            return Err(match graph {
+                Ok(()) => message.into(),
+                Err(reason) => format!("{reason} {message}"),
+            });
         }
-        Ok(())
+        graph
     }
 
     /// Applies a project, resolving linked material groups from the current
@@ -574,37 +602,21 @@ impl DesktopStudioApp {
     }
 
     pub(crate) fn capture_project_to(&self, path: Option<&Path>) -> Result<ProjectCapture, String> {
-        let dir = self.material_library_dir();
-        if let Some(policy) = &self.session_files.policy {
-            policy.check_folder(&dir)?;
-        }
         // Draft envelopes only wrap the project core. Add the final document
         // set afterwards, without serializing or validating stale payloads.
-        let mut data = self.capture_settings();
-        if self.proc_graph.authored {
-            self.workspace
-                .interactive
-                .paint
-                .check_source(&self.workspace.context.doc.db)?;
-        }
-        data.attach_material(
-            &self.proc_graph,
-            &self.workspace.interactive.paint,
-            &self.workspace.context.doc.db,
-            &dir,
-        )?;
+        let mut data = self.capture_assigned_settings()?;
         data.model = self
             .model
             .as_ref()
             .map(|m| (self.model_visible, m.serialize()));
         if let Some(draft) = &self.graph_draft {
+            let dir = self.material_library_dir();
             let envelope = material_graph_session::capture_with_draft(&data, draft, &dir)?;
             data = StudioSessionData::from_text_in(&envelope, &dir)?;
         }
         data.studio_docs = self.unmanaged_project_docs();
         project_docs::capture_all_to(self, &mut data, path)?;
         self.attach_imported_mesh(&mut data);
-        self.note_material_capture(&data);
         let omitted_mesh = self.omitted_mesh_notice(&data);
         Ok(ProjectCapture { data, omitted_mesh })
     }
@@ -622,7 +634,7 @@ impl DesktopStudioApp {
         self.session_files
             .save(self.project_destination(path)?, &data)?;
         self.note_project_model(&data);
-        if let Some(notice) = self.level_omission_notice() {
+        if let Some(notice) = self.session_notice(&data) {
             eprintln!("broadsword_studio: saved session: {notice}");
         }
         Ok(())

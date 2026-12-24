@@ -142,7 +142,7 @@ impl DesktopStudioApp {
     pub fn dirty_documents(&self) -> Vec<StudioDoc> {
         let mut dirty = Vec::new();
         let state = &self.project;
-        match self.capture_material_settings() {
+        match self.capture_assigned_settings() {
             Ok(data) => {
                 if state.material.get() != Some(material_digest(&data)) {
                     dirty.push(StudioDoc::Material);
@@ -151,8 +151,6 @@ impl DesktopStudioApp {
                     dirty.push(StudioDoc::Settings);
                 }
             }
-            // A draft is reported by name. Anything else cannot be saved yet.
-            Err(_) if self.graph_draft.is_some() => {}
             Err(_) => dirty.push(StudioDoc::Material),
         }
         let interactive = &self.workspace.interactive;
@@ -388,7 +386,8 @@ impl DesktopStudioApp {
 
     /// Record the current state as the saved project baseline.
     pub(crate) fn mark_project_saved(&self) {
-        if let Ok(data) = self.capture_material_project() {
+        if let Ok(mut data) = self.capture_assigned_settings() {
+            data.studio_docs = self.project_docs();
             self.project_saved_as(&data);
         }
         self.project

@@ -19,15 +19,29 @@ struct EditRevision {
     mesh: Option<u64>,
     material: u64,
     paint: Option<(AssetId, u64, u64)>,
+    // A background solve may commit after the input-triggered checkpoint.
+    // Compare only the five authored sim_analysis fields, never a surface,
+    // result or transient solve counter.
+    beam: (usize, bool, u32, u32, u32),
+    study_dirty: bool,
 }
 
 impl EditRevision {
     fn current(app: &DesktopStudioApp) -> Self {
+        let sim = &app.workspace.interactive.sim;
         Self {
             session: app.session_identity.clone(),
             documents: app.project_docs_revision(),
             mesh: app.imported_mesh.as_ref().map(|mesh| mesh.revision),
             material: app.material_generation,
+            beam: (
+                sim.preset_idx,
+                sim.supported_strip,
+                sim.load_kn.to_bits(),
+                sim.stiffness_gpa.to_bits(),
+                sim.length_m.to_bits(),
+            ),
+            study_dirty: app.study.dirty(),
             paint: app
                 .workspace
                 .context
@@ -58,9 +72,9 @@ pub struct Recovery {
     closing: bool,
     /// The last mesh reported as too large for the recovery copy.
     omitted_mesh: Option<String>,
-    /// Independent level files are outside the session format. This notice
-    /// never changes which recovery slot holds the latest session.
-    level_notice: Option<&'static str>,
+    /// Independent files and uncommitted inputs never change which mesh
+    /// recovery slot holds the latest session.
+    session_notice: Option<String>,
 }
 
 impl DesktopStudioApp {
@@ -84,7 +98,7 @@ impl Recovery {
             pending: false,
             closing: false,
             omitted_mesh: None,
-            level_notice: None,
+            session_notice: None,
         }
     }
 
@@ -112,7 +126,7 @@ impl Recovery {
 
     pub(crate) fn omission_warning(&self) -> Option<String> {
         let Some(mut warning) = self.omitted_mesh.clone() else {
-            return self.level_notice.map(str::to_owned);
+            return self.session_notice.clone();
         };
         if let Some((path, digest)) = &self.complete
             && unchanged_copy(path, digest)
@@ -122,9 +136,9 @@ impl Recovery {
                 path.display()
             ));
         }
-        if let Some(level) = self.level_notice {
+        if let Some(notice) = &self.session_notice {
             warning.push_str(". ");
-            warning.push_str(level);
+            warning.push_str(notice);
         }
         Some(warning)
     }
@@ -257,10 +271,10 @@ impl Recovery {
         // and preserve a scheduled retry, including its omission diagnostics.
         self.pending = false;
         self.observed = Some(EditRevision::current(app));
-        let level_notice = app.level_omission_notice();
-        if capture.omitted_mesh != self.omitted_mesh || level_notice != self.level_notice {
+        let session_notice = app.session_notice(&data);
+        if capture.omitted_mesh != self.omitted_mesh || session_notice != self.session_notice {
             self.omitted_mesh = capture.omitted_mesh;
-            self.level_notice = level_notice;
+            self.session_notice = session_notice;
             if let Some(notice) = self.omission_warning() {
                 eprintln!("broadsword_studio: recovery copy: {notice}");
                 return Ok(Some(notice));
@@ -306,7 +320,9 @@ impl Recovery {
     pub fn finish(&mut self, app: &DesktopStudioApp) -> Result<(), String> {
         if let Err(save) = app.save_session_to_path(&self.project) {
             if let Err(copy) = self.checkpoint(app) {
-                return Err(format!("{save}. Recovery also failed: {copy}"));
+                return Err(
+                    app.report_failed_recovery(format!("{save}. Recovery also failed: {copy}"))
+                );
             }
             if let Some(file) = self.path() {
                 let mut message = format!(
@@ -321,6 +337,9 @@ impl Recovery {
             }
             return Err(save);
         }
+        // A close-time save must not implicitly discard an unplaced recording
+        // or retire the previous checkpoint while another editor still needs it.
+        app.check_session_finish()?;
         self.retire()
     }
 
@@ -337,7 +356,7 @@ impl Recovery {
             *slot = None;
         }
         self.omitted_mesh = None;
-        self.level_notice = None;
+        self.session_notice = None;
         Ok(())
     }
 }

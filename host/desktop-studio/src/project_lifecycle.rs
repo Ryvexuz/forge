@@ -171,6 +171,117 @@ fn file_label(path: &Path) -> String {
 }
 
 impl DesktopStudioApp {
+    /// These editors and proposals have no project document of their own.
+    /// Preview jobs, cancelled requests and old sessions are not edits.
+    pub(crate) fn separate_editors(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.mix.as_ref().is_some_and(|mix| mix.dirty()) {
+            names.push("Audio mix");
+        }
+        if self.cut_editor.as_ref().is_some_and(|cut| cut.dirty()) {
+            names.push("Media cut");
+        }
+        if self.notebook.as_ref().is_some_and(|book| book.dirty()) {
+            names.push("Sim notebook");
+        }
+        if self.has_pending_study_edit() {
+            names.push("Pending study edit");
+        }
+        if self.proposed_beam().is_some() {
+            names.push("Pending Sim edit");
+        }
+        names
+    }
+
+    pub(crate) fn unsaved_source(&self) -> bool {
+        self.project_dev_workspace()
+            .require_clean_buffers()
+            .is_err()
+    }
+
+    /// Keep session omissions distinct from a dirty document that the session
+    /// actually stores, such as a song, image layer or unassigned graph.
+    /// Do not re-capture the managed documents to build this list.
+    fn omitted_session_edits(&self) -> Vec<&'static str> {
+        let mut outside = self.separate_editors();
+        if self.habit.as_ref().is_some_and(|level| level.dirty()) {
+            outside.push("Habit level");
+        }
+        if let Some(take) = self.recording_notice() {
+            outside.push(take);
+        }
+        if self.study.dirty() {
+            outside.push(StudioDoc::Study.label());
+        }
+        if self.workspace.interactive.motor.dirty() {
+            outside.push(StudioDoc::Motor.label());
+        }
+        outside
+    }
+
+    /// A successful session write alone cannot authorize dropping these edits.
+    /// A source draft or unassigned graph was captured and can reopen in Studio.
+    pub(crate) fn check_session_finish(&self) -> Result<(), String> {
+        let mut outside = self.omitted_session_edits();
+        if self.level_dirty() {
+            outside.push(StudioDoc::Terrain.label());
+        }
+        if outside.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "Saved the session. Keep editing to finish or save {} separately before closing",
+            outside.join(", ")
+        ))
+    }
+
+    /// No new copy exists. A previous copy, if any, cannot be assumed to
+    /// describe the current edits. Keep the original error even if inspecting
+    /// a damaged document also panics during emergency shutdown.
+    pub(crate) fn report_failed_recovery(&self, mut error: String) -> String {
+        if let Ok(names) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.unsaved_documents()))
+            && !names.is_empty()
+        {
+            error.push_str(". No new recovery copy for ");
+            error.push_str(&names.join(", "));
+        }
+        error
+    }
+
+    /// Describe exactly what this capture can restore. Level geometry has
+    /// an independent baseline even when the level is already on disk.
+    pub(crate) fn session_notice(&self, data: &StudioSessionData) -> Option<String> {
+        use crate::material_graph::MATH_GRAPH_DOC;
+        let mut notices = Vec::new();
+        let outside = self.omitted_session_edits();
+        if !outside.is_empty() {
+            notices.push(format!("The session excludes {}", outside.join(", ")));
+        }
+        if let Some(level) = self.level_omission_notice() {
+            notices.push(level.to_owned());
+        }
+        if self.unsaved_source() {
+            notices
+                .push("Dev source drafts are in the session. Save source files separately".into());
+        }
+        if data.graph_draft.is_some() {
+            notices.push("Graph draft stored unassigned".into());
+        }
+        if let Some(math) = data.studio_doc(MATH_GRAPH_DOC)
+            && self
+                .project
+                .docs
+                .borrow()
+                .get(MATH_GRAPH_DOC)
+                .map(String::as_str)
+                != Some(math)
+        {
+            notices.push("Math graph captured for recovery only".into());
+        }
+        (!notices.is_empty()).then(|| notices.join(". "))
+    }
+
     /// The named project that Save writes, if any.
     pub fn project_path(&self) -> Option<PathBuf> {
         self.project.path.borrow().clone()

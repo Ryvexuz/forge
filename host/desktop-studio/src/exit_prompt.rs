@@ -36,23 +36,11 @@ impl DesktopStudioApp {
         if self.model_dirty() {
             editors.push("Model");
         }
-        if self.mix.as_ref().is_some_and(|mix| mix.dirty()) {
-            editors.push("Audio mix");
-        }
+        editors.extend(self.separate_editors());
         if self.has_pending_recording() {
             editors.push("DAW recording");
         }
-        if self.cut_editor.as_ref().is_some_and(|cut| cut.dirty()) {
-            editors.push("Media cut");
-        }
-        if self.notebook.as_ref().is_some_and(|book| book.dirty()) {
-            editors.push("Sim notebook");
-        }
-        if self
-            .project_dev_workspace()
-            .require_clean_buffers()
-            .is_err()
-        {
+        if self.unsaved_source() {
             editors.push("Dev source");
         }
         editors.extend(self.dirty_documents().into_iter().map(|doc| doc.label()));
@@ -125,12 +113,10 @@ impl DesktopStudioApp {
         let muted = rgb(173, 195, 221);
         let accent = rgb(255, 188, 63);
         fb.fill_rect(0, 0, 1280, 720, rgb(13, 19, 30));
-        fb.fill_rounded_rect(348, 206, 584, 298, 12, rgb(25, 34, 49));
-        fb.draw_text(388, 241, 1, "B R O A D S W O R D    /    E X I T", accent);
-        fb.draw_text(388, 275, 2, "Unsaved changes", ink);
         // Wrap the list so every unsaved document stays inside the panel.
         let mut lines = vec![String::new()];
         for name in names {
+            let name = if name == "Level" { "Habit level" } else { name };
             let line = lines.last_mut().expect("one line");
             let next = if line.is_empty() {
                 name.to_string()
@@ -143,8 +129,20 @@ impl DesktopStudioApp {
                 *line = next;
             }
         }
-        let top = 326 - 7 * lines.len().min(3) as i32;
-        for (i, line) in lines.iter().take(3).enumerate() {
+        // Expand upwards so extra lines do not hide the last document or
+        // move the buttons during a pointer gesture.
+        let extra = 14 * lines.len().saturating_sub(3) as i32;
+        fb.fill_rounded_rect(348, 206 - extra, 584, 298 + extra, 12, rgb(25, 34, 49));
+        fb.draw_text(
+            388,
+            241 - extra,
+            1,
+            "B R O A D S W O R D    /    E X I T",
+            accent,
+        );
+        fb.draw_text(388, 275 - extra, 2, "Unsaved changes", ink);
+        let top = 326 - 7 * lines.len().min(3) as i32 - extra;
+        for (i, line) in lines.iter().enumerate() {
             fb.draw_text(388, top + 14 * i as i32, 1, line, muted);
         }
         fb.draw_text(

@@ -467,7 +467,10 @@ impl DesktopStudioApp {
                 }
                 message
             }
-            None => format!("{error}. Recovery also failed: {}", failures.join("; ")),
+            None => self.report_failed_recovery(format!(
+                "{error}. Recovery also failed: {}",
+                failures.join("; ")
+            )),
         }
     }
 
