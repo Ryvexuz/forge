@@ -458,11 +458,12 @@ impl DesktopStudioApp {
         if self.dev_cargo.is_some() {
             return Err("A Dev Cargo job is already running".into());
         }
-        let job = crate::dev_jobs::DevCargoJob::spawn(
+        let job = crate::dev_jobs::DevCargoJob::start(
             &mut self.bg_pool,
             &self.workspace.interactive.dev,
             repo_root,
             kind,
+            Some(self.session_identity.clone()),
         )?;
         self.mode_status = format!("{} running in background", kind.label());
         self.dev_cargo = Some(job);
@@ -475,6 +476,19 @@ impl DesktopStudioApp {
         self.dev_cargo.is_some()
     }
 
+    pub(crate) fn retire_dev_cargo(&mut self) {
+        if let Some(job) = self.dev_cargo.take() {
+            self.bg_pool.request_cancel(job.job_id);
+            job.stop();
+            // Stop owns the direct child. The worker may still be unwinding
+            // its pipes, but can no longer publish into any editor.
+            let _ = self.bg_pool.take_job(job.job_id);
+            if self.mode_status == format!("{} running in background", job.kind.label()) {
+                self.mode_status.clear();
+            }
+        }
+    }
+
     /// Applies a finished Dev Cargo job and keeps the code-editor mirror current.
     pub(crate) fn poll_dev_cargo(&mut self) {
         if self.active_studio == StudioId::DevSelfHost && self.debug.is_none() {
@@ -484,7 +498,12 @@ impl DesktopStudioApp {
             return;
         };
         let (job_id, kind) = (job.job_id, job.kind);
-        let result = match job.poll(&self.bg_pool) {
+        let dev = &self.workspace.interactive.dev;
+        if self.debug.is_some() || !job.still_selected(dev, &self.session_identity) {
+            self.retire_dev_cargo();
+            return;
+        }
+        let result = match job.poll() {
             crate::dev_jobs::JobPoll::Pending => return,
             crate::dev_jobs::JobPoll::Ready(result) => result,
             crate::dev_jobs::JobPoll::TerminatedWithoutResult(reason) => {
@@ -494,14 +513,25 @@ impl DesktopStudioApp {
         if let Some(handle) = self.bg_pool.take_job(job_id) {
             handle.wait();
         }
+        let result = if result.is_ok() && !job.current_content(dev) {
+            Err(format!(
+                "{} result discarded because its input changed",
+                kind.label()
+            ))
+        } else {
+            result
+        };
         self.dev_cargo = None;
-        match result {
-            Ok(outcome) => {
-                let code = outcome.exit_code;
-                crate::dev_jobs::apply_outcome(&mut self.workspace.interactive.dev, outcome);
-                self.mode_status = format!("{} exit {code}", kind.label());
-            }
-            Err(e) => self.mode_status = e,
+        let result = result.and_then(|outcome| {
+            crate::dev_jobs::publish(&mut self.workspace.interactive.dev, outcome)
+        });
+        if self.active_studio == StudioId::DevSelfHost
+            && self.mode_status == format!("{} running in background", kind.label())
+        {
+            self.mode_status = match result {
+                Ok(code) => format!("{} exit {code}", kind.label()),
+                Err(e) => e,
+            };
         }
     }
 

@@ -4,10 +4,16 @@
 //! They now run on a pool worker against a snapshot of the Dev selection. The
 //! live editor stays responsive and receives the log, command and exit code when
 //! the frame loop polls a finished job. One Dev Cargo job runs at a time.
-use crate::background_jobs::BackgroundComputePool;
+mod output;
+mod process;
+
+use crate::SessionIdentity;
+use crate::background_jobs::{BackgroundComputePool, BackgroundJobObserver, BackgroundJobPhase};
 use crate::studio_shell::DevWorkspaceState;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use foundation::sha256::Sha256Hasher;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Which Cargo subcommand a Dev job runs. Mirrors the synchronous
 /// `DevWorkspaceState::run_*_selected` helpers, which remain available.
@@ -41,13 +47,115 @@ pub struct DevCargoOutcome {
 type Slot = Arc<Mutex<Option<Result<DevCargoOutcome, String>>>>;
 
 /// A pending Dev Cargo run registered with the background pool.
-#[derive(Debug)]
 pub struct DevCargoJob {
     pub job_id: u64,
     pub kind: DevCargoKind,
     /// Crate selected when the job started. Results always describe this crate.
     pub crate_path: String,
     slot: Slot,
+    observer: BackgroundJobObserver,
+    owner: Owner,
+    input: Box<Input>,
+}
+
+impl std::fmt::Debug for DevCargoJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevCargoJob")
+            .field("job_id", &self.job_id)
+            .field("kind", &self.kind)
+            .field("crate_path", &self.crate_path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The host owns the child even when someone else takes the pool handle.
+struct Owner(Arc<process::Process>);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+struct Input {
+    session: Option<SessionIdentity>,
+    revision: Weak<()>,
+    selection: (usize, usize),
+    file: Option<String>,
+    repo: PathBuf,
+    content: [u8; 32],
+}
+
+impl Input {
+    // Direct API clients can also mutate public edit/log fields without going
+    // through the editor. Check those at the two boundaries, never per frame.
+    fn content(dev: &DevWorkspaceState) -> [u8; 32] {
+        let mut hash = Sha256Hasher::new();
+        for lines in [&dev.edit_lines, &dev.last_output_lines] {
+            hash.update(&lines.len().to_le_bytes());
+            for line in lines {
+                hash.update(&line.len().to_le_bytes());
+                hash.update(line.as_bytes());
+            }
+        }
+        hash.update(dev.last_command.as_bytes());
+        hash.finalize()
+    }
+
+    fn capture(dev: &DevWorkspaceState, repo: PathBuf, session: Option<SessionIdentity>) -> Self {
+        Self {
+            session,
+            revision: Arc::downgrade(&dev.code.source_revision),
+            selection: (dev.selected_crate_idx, dev.selected_file_idx),
+            file: dev.files.get(dev.selected_file_idx).cloned(),
+            repo,
+            content: Self::content(dev),
+        }
+    }
+
+    /// Compare the saved bytes, including line endings, without reading more
+    /// than the editor's original length plus an EOF check. Never follow a
+    /// persisted loaded path into an unrelated checkout.
+    fn current_source(&self, dev: &DevWorkspaceState, package: &str) -> bool {
+        let Some((loaded, original)) = dev.loaded() else {
+            return true;
+        };
+        let Some(file) = &self.file else { return false };
+        let relative = Path::new(package).join(file);
+        if !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return false;
+        }
+        let nested = self.repo.join("projects/forge");
+        let root = if nested.join("Cargo.toml").is_file() {
+            &nested
+        } else {
+            &self.repo
+        };
+        let path = root.join(&relative);
+        if loaded != path
+            || !path.is_file()
+            || !root
+                .canonicalize()
+                .is_ok_and(|root| path.canonicalize().is_ok_and(|p| p.starts_with(root)))
+        {
+            return false;
+        }
+        let Ok(mut source) = std::fs::File::open(&path) else {
+            return false;
+        };
+        let mut bytes = [0u8; 8192];
+        for chunk in original.as_bytes().chunks(bytes.len()) {
+            if source.read_exact(&mut bytes[..chunk.len()]).is_err()
+                || chunk != &bytes[..chunk.len()]
+            {
+                return false;
+            }
+        }
+        matches!(source.read(&mut bytes[..1]), Ok(0))
+    }
 }
 
 /// Result of polling a background job that publishes through a shared slot.
@@ -121,31 +229,39 @@ impl DevCargoJob {
         repo_root: PathBuf,
         kind: DevCargoKind,
     ) -> Result<Self, String> {
+        Self::start(pool, dev, repo_root, kind, None)
+    }
+
+    pub(crate) fn start(
+        pool: &mut BackgroundComputePool,
+        dev: &DevWorkspaceState,
+        repo_root: PathBuf,
+        kind: DevCargoKind,
+        session: Option<SessionIdentity>,
+    ) -> Result<Self, String> {
         let crate_path = dev
             .crates
             .get(dev.selected_crate_idx)
             .cloned()
             .ok_or("no crate selected in DevWorkspaceState")?;
         // Only the selection is needed. Never move buffers or drafts to the worker.
+        let input = Box::new(Input::capture(dev, repo_root.clone(), session));
+        // Studio's command belongs to the open editor. Its worker also notices
+        // supersession while waiting in the queue, before the next frame.
+        // A standalone caller can still launch from a temporary selection.
+        let revision = input.session.as_ref().map(|_| input.revision.clone());
         let mut snapshot = DevWorkspaceState::default();
-        snapshot.crates = dev.crates.clone();
-        snapshot.selected_crate_idx = dev.selected_crate_idx;
+        snapshot.crates.push(crate_path.clone());
         let slot: Slot = Arc::default();
         let out = Arc::clone(&slot);
-        let job_id = pool.spawn_job(
+        let owner = Owner(Arc::default());
+        let process = Arc::clone(&owner.0);
+        let observer = pool.spawn_observed_job(
             format!("dev cargo {} {crate_path}", kind.label()),
             move |ctx| {
                 ctx.set_progress(0.05, format!("cargo {} running", kind.label()));
-                let result = match kind {
-                    DevCargoKind::Check => snapshot.run_check_selected(&repo_root),
-                    DevCargoKind::Test => snapshot.run_test_selected(&repo_root),
-                    DevCargoKind::Clippy => snapshot.run_clippy_selected(&repo_root),
-                }
-                .map(|exit_code| DevCargoOutcome {
-                    kind,
-                    exit_code,
-                    command: std::mem::take(&mut snapshot.last_command),
-                    output: std::mem::take(&mut snapshot.last_output_lines),
+                let result = run_command(&snapshot, &repo_root, kind, &process, || {
+                    ctx.is_cancelled() || revision.as_ref().is_some_and(|r| r.strong_count() == 0)
                 });
                 let summary = match &result {
                     Ok(o) => Ok(format!("cargo {} exit {}", kind.label(), o.exit_code)),
@@ -156,34 +272,113 @@ impl DevCargoJob {
             },
         )?;
         Ok(Self {
-            job_id,
+            job_id: observer.job_id(),
             kind,
             crate_path,
             slot,
+            observer,
+            owner,
+            input,
         })
+    }
+
+    pub(crate) fn still_selected(
+        &self,
+        dev: &DevWorkspaceState,
+        session: &SessionIdentity,
+    ) -> bool {
+        self.input.session.as_ref() == Some(session)
+            && self
+                .input
+                .revision
+                .ptr_eq(&Arc::downgrade(&dev.code.source_revision))
+            && self.input.selection == (dev.selected_crate_idx, dev.selected_file_idx)
+            && dev.crates.get(dev.selected_crate_idx) == Some(&self.crate_path)
+            && dev.files.get(dev.selected_file_idx) == self.input.file.as_ref()
+    }
+
+    pub(crate) fn current_content(&self, dev: &DevWorkspaceState) -> bool {
+        self.input.content == Input::content(dev)
+            && self.input.current_source(dev, &self.crate_path)
+    }
+
+    pub(crate) fn stop(&self) {
+        self.owner.0.stop();
     }
 
     /// Returns the outcome once the worker has published it.
     pub fn try_take(&self) -> Option<Result<DevCargoOutcome, String>> {
-        self.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+        let result = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        Some(if self.observer.cancellation_requested() {
+            Err(format!("{} cancelled", self.kind.label()))
+        } else {
+            result
+        })
     }
 
     /// Polls the outcome slot together with pool status so terminal jobs
     /// without a published result are reported instead of stalling.
-    pub(crate) fn poll(
-        &self,
-        pool: &BackgroundComputePool,
-    ) -> JobPoll<Result<DevCargoOutcome, String>> {
-        poll_slot(pool, self.job_id, &self.slot)
+    pub(crate) fn poll(&self) -> JobPoll<Result<DevCargoOutcome, String>> {
+        if !matches!(self.observer.phase(), BackgroundJobPhase::Finished(_)) {
+            return JobPoll::Pending;
+        }
+        if self.observer.cancellation_requested() {
+            return JobPoll::TerminatedWithoutResult("cancelled".into());
+        }
+        if let Some(outcome) = self.try_take() {
+            return JobPoll::Ready(outcome);
+        }
+        let info = self.observer.info();
+        JobPoll::TerminatedWithoutResult(terminal_without_result_message(
+            info.succeeded,
+            &info.summary,
+        ))
     }
 }
 
-/// Copies a finished outcome into the live Dev state exactly as the synchronous path does.
+fn run_command(
+    dev: &DevWorkspaceState,
+    repo_root: &Path,
+    kind: DevCargoKind,
+    process: &process::Process,
+    cancelled: impl Fn() -> bool,
+) -> Result<DevCargoOutcome, String> {
+    let (mut command, description) = dev.cargo_command(repo_root, kind.label())?;
+    let mut log = output::Log::default();
+    let status = process.run(&mut command, cancelled, |stream, bytes| {
+        log.push(stream, bytes);
+        Ok(())
+    })?;
+    Ok(DevCargoOutcome {
+        kind,
+        exit_code: status.code().unwrap_or(-1),
+        command: description,
+        output: log.finish(),
+    })
+}
+
+pub(crate) fn run_selected(
+    dev: &mut DevWorkspaceState,
+    repo_root: &Path,
+    kind: DevCargoKind,
+) -> Result<i32, String> {
+    let result = run_command(dev, repo_root, kind, &process::Process::default(), || false)?;
+    publish(dev, result)
+}
+
+pub(crate) fn publish(
+    dev: &mut DevWorkspaceState,
+    outcome: DevCargoOutcome,
+) -> Result<i32, String> {
+    let code = outcome.exit_code;
+    output::publish(dev, outcome.command, Some(code), outcome.output)?;
+    Ok(code)
+}
+
+/// Applies an explicit caller-owned result. If no log can fit in the document,
+/// leave the previous diagnostics intact.
 pub fn apply_outcome(dev: &mut DevWorkspaceState, outcome: DevCargoOutcome) {
-    dev.last_command = outcome.command;
-    dev.last_exit_code = Some(outcome.exit_code);
-    dev.last_output_lines = outcome.output;
-    dev.output_scroll = dev.last_output_lines.len().saturating_sub(8);
+    let _ = publish(dev, outcome);
 }
 
 #[cfg(test)]
