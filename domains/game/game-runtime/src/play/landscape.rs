@@ -73,7 +73,7 @@ pub(super) fn surroundings(terrain: &SourceMesh, theme: &BiomeTheme) -> SourceMe
         LevelBiome::Volcanic => 16.,
     };
     // A continuous foothill shelf, then two interleaved ridgelines.
-    for (ring, radius) in [WORLD_HALF, WORLD_HALF + 9., 76., 111.]
+    for (ring, radius) in [WORLD_HALF, WORLD_HALF + 7., WORLD_HALF + 10., 76., 111.]
         .into_iter()
         .enumerate()
     {
@@ -88,13 +88,14 @@ pub(super) fn surroundings(terrain: &SourceMesh, theme: &BiomeTheme) -> SourceMe
                 + rng.range_f64(-0.08, 0.08) as f32;
             let rise = match ring {
                 0 => 0.,
-                1 => 1.6 * peak,
-                2 => relief * 0.65 * peak,
+                1 => 1.2 * peak,
+                2 => 1.7 * peak,
+                3 => relief * 0.65 * peak,
                 _ => relief * (0.35 + peak),
             };
             let scale = radius / WORLD_HALF;
             mesh.positions.push([x * scale, y + rise, z * scale]);
-            let color = if ring < 2 {
+            let color = if ring < 3 {
                 terrain.colors[j]
             } else {
                 let snow = ((rise / relief - 0.62) * 4.).clamp(0., 1.);
@@ -137,11 +138,17 @@ pub(super) fn surroundings(terrain: &SourceMesh, theme: &BiomeTheme) -> SourceMe
     for slot in 0..theme.canopy_trees {
         let i = ((slot as f64 + rng.next_f64_unit()) * LOOP as f64 / theme.canopy_trees as f64)
             as usize;
-        let t = rng.range_f64(0.60, 0.93) as f32;
-        let anchor: [f32; 3] = std::array::from_fn(|k| {
-            mesh.positions[i][k] * (1. - t) + mesh.positions[i + LOOP][k] * t
-        });
+        let anchor = mesh.positions[LOOP + i];
         let scale = rng.range_f64(0.72, 1.45) as f32;
+        // Bake a soft contact into the shelf around the exact root vertex.
+        // This remains attached at any camera angle without a depth decal.
+        for delta in -3_isize..=3 {
+            let j = LOOP + (i as isize + delta).rem_euclid(LOOP as isize) as usize;
+            let [x, _, z] = mesh.positions[j];
+            let d2 = (x - anchor[0]).powi(2) + (z - anchor[2]).powi(2);
+            let occlusion = 0.82 * (-d2 / (3.5 * scale * scale)).exp();
+            mesh.colors[j] = mesh.colors[j].map(|c| c * (1. - occlusion));
+        }
         let prop = SourceMesh::biome_prop(theme.prop_kind, rng.next_u64());
         let base = mesh.positions.len() as u32;
         for p in prop.positions {
@@ -181,7 +188,7 @@ mod tests {
                 assert_eq!(mesh.positions[i], terrain.positions[boundary(i)]);
                 assert_eq!(mesh.colors[i], terrain.colors[boundary(i)]);
             }
-            assert!(mesh.normals[..4 * LOOP].iter().all(|n| n[1] > 0.));
+            assert!(mesh.normals[..5 * LOOP].iter().all(|n| n[1] > 0.));
             assert!(
                 mesh.positions
                     .iter()
