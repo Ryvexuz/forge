@@ -588,6 +588,27 @@ struct WindowOptions<'a> {
 }
 
 fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
+    with_window_cleanup(|lifetime| run_window_session(options, lifetime))
+}
+
+/// Close the window and drop the app first so queued work is discarded and
+/// current workers see cancellation. A native write may return later. Keep
+/// the process alive until all window-owned pools have released their staging,
+/// including workers still retiring from a previous project. No owner-thread
+/// callbacks are run during shutdown.
+fn with_window_cleanup(
+    run: impl FnOnce(crate::background_jobs::WindowLifetime) -> Result<(), String>,
+) -> Result<(), String> {
+    let (lifetime, drained) = std::sync::mpsc::channel();
+    let result = run(lifetime);
+    let _ = drained.recv(); // The channel carries no values, only disconnection.
+    result
+}
+
+fn run_window_session(
+    options: WindowOptions<'_>,
+    lifetime: crate::background_jobs::WindowLifetime,
+) -> Result<(), String> {
     let WindowOptions {
         level_path,
         obj_path,
@@ -620,6 +641,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
     } else {
         DesktopStudioApp::new()
     };
+    app.bg_pool.attach_window(lifetime);
     let mut window = Win32Window::open(
         "Broadsword Studio",
         VIEWPORT_WIDTH,
@@ -810,6 +832,97 @@ mod tests {
     use super::*;
 
     const INTERVAL_US: u64 = 16_000;
+
+    #[test]
+    fn window_exit_waits_for_current_and_retiring_staging() {
+        use crate::background_actions::StagingDir;
+        use std::process::Command;
+        use std::sync::mpsc;
+
+        // A real child must not exit between the window closing and a native
+        // writer returning. Exercise a worker from either side of New Project.
+        const ROOT: &str = "FORGE_WINDOW_CLOSE_PROBE_DIR";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            let retiring = root.ends_with("retiring");
+            let result = with_window_cleanup(|lifetime| {
+                let mut app = DesktopStudioApp::new_cpu_preview();
+                app.bg_pool.attach_window(lifetime);
+                if !retiring {
+                    app.new_project().unwrap();
+                }
+                let (ready, started) = mpsc::channel();
+                let dir = root.clone();
+                app.bg_pool
+                    .spawn_job("final write", move |ctx| {
+                        let stage = StagingDir::create(dir.join("stage")).unwrap();
+                        fs::write(stage.file("first"), b"in progress").unwrap();
+                        ready.send(()).unwrap();
+                        let deadline = Instant::now() + Duration::from_secs(90);
+                        while !dir.join("release").exists() {
+                            assert!(Instant::now() < deadline, "parent did not release write");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        assert!(ctx.is_cancelled());
+                        fs::write(stage.file("last"), b"complete").unwrap();
+                        drop(stage);
+                        fs::write(dir.join("clean"), b"cancelled").unwrap();
+                        Ok("cancelled".into())
+                    })
+                    .unwrap();
+                started.recv_timeout(Duration::from_secs(90)).unwrap();
+                if retiring {
+                    app.new_project().unwrap();
+                }
+                drop(app);
+                fs::write(root.join("closed"), b"window closed").unwrap();
+                if retiring {
+                    Err("window error".into())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result.err().as_deref(), retiring.then_some("window error"));
+            assert_eq!(fs::read(root.join("clean")).unwrap(), b"cancelled");
+            assert!(!root.join("stage").exists());
+            return;
+        }
+        let parent = crate::scratch::create_dir(std::env::temp_dir(), "window-release");
+        for project in ["current", "retiring"] {
+            let root = parent.join(project);
+            fs::create_dir(&root).unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::window_loop::tests::window_exit_waits_for_current_and_retiring_staging",
+                    "--nocapture",
+                ])
+                .env(ROOT, &root)
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(90);
+            while !root.join("closed").exists() {
+                assert_eq!(
+                    child.try_wait().unwrap(),
+                    None,
+                    "window exited before signalling closure"
+                );
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("window did not close with the writer blocked");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let first = fs::read(root.join("stage/first"));
+            fs::write(root.join("release"), b"finish the write").unwrap();
+            assert!(child.wait().unwrap().success(), "{project}");
+            assert_eq!(first.unwrap(), b"in progress");
+            assert_eq!(fs::read(root.join("clean")).unwrap(), b"cancelled");
+            assert!(!root.join("stage").exists());
+        }
+        fs::remove_dir_all(parent).unwrap();
+    }
 
     #[test]
     fn checkpoint_follows_adoption_and_offers_the_earlier_mesh_after_omission() {

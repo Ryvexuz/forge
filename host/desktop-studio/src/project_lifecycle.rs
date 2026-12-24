@@ -263,6 +263,7 @@ impl DesktopStudioApp {
         // Overwrite permission never carries into another project: Save As
         // replaces only the project that is open (see `write_project`).
         let mut next = Self::init_preview(self.corrupt_mode, self.gpu_vis.is_some());
+        next.bg_pool.inherit_window(&self.bg_pool);
         // The caller's grant still applies during preparation of the new project.
         next.session_files.policy = self.session_files.policy.clone();
         next.paused = self.paused;
