@@ -1,8 +1,17 @@
-# Node 3.5 Path Tracer Contract (`projects/forge/groups/render/path-tracer`)
+# Path tracer contract (Node 3.5)
 
-## Placement (ADR 0004)
-- Home: `projects/forge/groups/render/path-tracer` (strict Rust `std` only; empty `[dependencies]` and `[dev-dependencies]`).
-- Follows ADR 0004 boundary rules (`groups/* -> groups/*` forbidden). Interop with Node `2.5` real-time renderer uses explicit versioned file/capture manifests (`MaterialCaptureManifest`, `capture_v1`).
+## Placement
+
+The [path-tracer package](../Cargo.toml) lives in Forge's render domain at
+`domains/render/path-tracer`. Its Rust library is `path_tracer`. Direct
+dependencies come from Core (`foundation`, `scene`) and Platform (`color`,
+`gpu`, `mediaio`). The earlier ADR 0004 group paths and standalone
+standard-library layout describe the project's history.
+
+The [parity reader](../src/parity.rs) exchanges versioned material captures
+with the real-time renderer (Node 2.5). It checks `capture_v1` metadata and
+loads a `MaterialCapture` for comparison. The budgets below apply to that
+numerical contract independently of where the launcher is installed.
 
 ## Shared Material & Colorimetry Semantics (Khronos glTF 2.0)
 - Color space: linear scene-referred Rec.709 RGB for radiance transport; sRGB transfer (`srgb_encode_channel`) applied strictly on 8-bit PPM display export, never inside transport or linear RMSE comparison.
