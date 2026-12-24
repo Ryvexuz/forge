@@ -2469,6 +2469,9 @@ fn apply_sculpt_stamps(
                 if d2 < r2_max {
                     let u = 1.0 - d2 / r2_max;
                     let w = u * u;
+                    // BSLEVEL 1 stamps have no versioned elevation semantics.
+                    // Preserve legacy replay even on high or low imported terrain.
+                    // Studio rejects newly authored strokes that would snap it.
                     terrain.positions[idx][1] = (p[1] + st.delta_y * w).clamp(-8.0, 36.0);
                 }
             }

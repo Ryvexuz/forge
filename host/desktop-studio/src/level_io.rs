@@ -8,8 +8,8 @@ use crate::{
     capability_pipeline,
     modes_ui::resolve_scratch_file,
     sculpt::{
-        self, MAX_ENTITY_UNDO_STEPS, MAX_SCULPT_UNDO_STEPS, SculptSnapshot, TERRAIN_CHUNKS,
-        TERRAIN_HEIGHT_SCALE, TERRAIN_NX, TERRAIN_NZ, TERRAIN_WORLD_SIZE, apply_brush_at_world,
+        self, BrushEdit, MAX_ENTITY_UNDO_STEPS, MAX_SCULPT_UNDO_STEPS, SculptSnapshot,
+        TERRAIN_CHUNKS, TERRAIN_HEIGHT_SCALE, TERRAIN_NX, TERRAIN_NZ, TERRAIN_WORLD_SIZE,
         intersect_terrain_ray, normalize3, restore_sculpt_snapshot, sample_terrain_height,
     },
     viewport::{VIEWPORT_3D_H, VIEWPORT_3D_W},
@@ -76,6 +76,7 @@ impl DesktopStudioApp {
     /// `128x128` terrain heightfield, applies a smooth quartic brush displacement,
     /// refits only affected `MutableClusterGrid` chunks, and performs targeted GPU
     /// `update_dirty_clusters` buffer uploads.
+    /// Refuses a new stamp if the level format would snap an affected elevation.
     pub fn apply_sculpt_brush(&mut self, norm_x: f32, norm_y: f32, raise: bool) -> bool {
         if self.vis_scene_source != VisBufferSceneSource::Terrain {
             return false;
@@ -94,6 +95,25 @@ impl DesktopStudioApp {
             return false;
         };
 
+        let mut effective_brush = self.brush;
+        let pressure_scale = (0.25 + 0.75 * self.pen_pressure.clamp(0.05, 1.0)).clamp(0.25, 1.0);
+        effective_brush.strength = self.brush.strength * pressure_scale;
+        let edit = match BrushEdit::prepare(
+            effective_brush,
+            hx,
+            hz,
+            raise,
+            &self.sculpt_positions,
+            self.sculpt_stamps.len(),
+        ) {
+            Ok(Some(edit)) => edit,
+            Ok(None) => return false,
+            Err(reason) => {
+                self.show_ui_error("Sculpt refused", reason);
+                return false;
+            }
+        };
+
         let should_push_undo = !self.sculpt_drag_active || !self.drag_sculpt_undo_pushed;
         let pre_snapshot = if should_push_undo {
             Some(SculptSnapshot::capture(
@@ -107,15 +127,7 @@ impl DesktopStudioApp {
             None
         };
 
-        let mut effective_brush = self.brush;
-        let pressure_scale = (0.25 + 0.75 * self.pen_pressure.clamp(0.05, 1.0)).clamp(0.25, 1.0);
-        effective_brush.strength = self.brush.strength * pressure_scale;
-
-        let Some(res) = apply_brush_at_world(
-            effective_brush,
-            hx,
-            hz,
-            raise,
+        let Some(res) = edit.apply(
             &mut self.sculpt_positions,
             &mut self.sculpt_normals,
             &mut self.mutable_grid,
@@ -151,6 +163,9 @@ impl DesktopStudioApp {
 
         self.sculpt_refit_count += 1;
         self.last_refit_us = res.refit_us;
+        if self.mode_status.starts_with("Sculpt refused:") {
+            self.mode_status = "Sculpt applied".into();
+        }
         true
     }
 
@@ -526,11 +541,12 @@ impl DesktopStudioApp {
         let cell_z = TERRAIN_WORLD_SIZE / TERRAIN_NZ as f32;
         let vx = TERRAIN_NX + 1;
 
+        // Existing BSLEVEL 1 strokes have no alternate height semantics.
+        // Keep their original replay, including saturation on imported data.
         for stamp in &level.sculpt_stamps {
             if stamp.radius <= 1e-4 {
                 continue;
             }
-            let r2_max = stamp.radius * stamp.radius;
             let ix_min = (((stamp.center[0] - stamp.radius + half) / cell_x).floor() as isize)
                 .clamp(0, TERRAIN_NX as isize) as usize;
             let ix_max = (((stamp.center[0] + stamp.radius + half) / cell_x).ceil() as isize)
@@ -542,14 +558,8 @@ impl DesktopStudioApp {
             for iz in iz_min..=iz_max {
                 for ix in ix_min..=ix_max {
                     let idx = iz * vx + ix;
-                    let dx = base.positions[idx][0] - stamp.center[0];
-                    let dz = base.positions[idx][2] - stamp.center[2];
-                    let d2 = dx * dx + dz * dz;
-                    if d2 < r2_max {
-                        let u = 1.0 - d2 / r2_max;
-                        let w = u * u;
-                        base.positions[idx][1] =
-                            (base.positions[idx][1] + stamp.delta_y * w).clamp(-8.0, 36.0);
+                    if let Some(height) = sculpt::stamp_height(base.positions[idx], stamp) {
+                        base.positions[idx][1] = sculpt::legacy_height(height);
                     }
                 }
             }
