@@ -1,7 +1,9 @@
 //! A bounded tail in the same stdout-then-stderr order as Cargo's old log.
 use super::process::Stream;
 use crate::{
-    project_docs::dev_workspace::{MAX_LINE_BYTES, MAX_PAYLOAD_BYTES, remaining_log_bytes},
+    project_docs::dev_workspace::{
+        MAX_LINE_BYTES, MAX_OUTPUT_LINES, MAX_PAYLOAD_BYTES, remaining_log_bytes,
+    },
     studio_shell::DevWorkspaceState,
 };
 use foundation::json::write_escaped_str;
@@ -43,15 +45,40 @@ impl Pipe {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Log {
+pub(crate) struct Log {
     stdout: Pipe,
     stderr: Pipe,
+    history: usize,
     bytes: usize,
     omitted: u64,
 }
 
 impl Log {
+    pub(super) fn cargo() -> Self {
+        Self {
+            history: HISTORY,
+            ..Self::workspace()
+        }
+    }
+
+    pub(super) fn workspace() -> Self {
+        Self {
+            stdout: Pipe::default(),
+            stderr: Pipe::default(),
+            history: MAX_OUTPUT_LINES,
+            bytes: 0,
+            omitted: 0,
+        }
+    }
+
+    pub(crate) fn append_diagnostic(&mut self, message: &str) {
+        if !self.stderr.line.is_empty() {
+            self.bytes += self.stderr.terminate(false);
+        }
+        self.push(Stream::Stderr, message.as_bytes());
+        self.push(Stream::Stderr, b"\n");
+    }
+
     pub(super) fn push(&mut self, stream: Stream, bytes: &[u8]) {
         for part in bytes.split_inclusive(|&b| b == b'\n') {
             let pipe = match stream {
@@ -86,12 +113,12 @@ impl Log {
     }
 
     fn trim(&mut self) {
-        while self.count() > HISTORY || self.bytes > MAX_PAYLOAD_BYTES {
+        while self.count() > self.history || self.bytes > MAX_PAYLOAD_BYTES {
             self.omit();
         }
     }
 
-    pub(super) fn finish(mut self) -> Vec<String> {
+    pub(crate) fn finish(mut self) -> Vec<String> {
         for pipe in [&mut self.stdout, &mut self.stderr] {
             if !pipe.line.is_empty() {
                 self.bytes += pipe.terminate(false);
@@ -102,7 +129,7 @@ impl Log {
         if self.omitted > 0 {
             loop {
                 let notice = format!("[{} earlier output lines omitted]", self.omitted);
-                if self.count() < HISTORY && self.bytes + notice.len() <= MAX_PAYLOAD_BYTES {
+                if self.count() < self.history && self.bytes + notice.len() <= MAX_PAYLOAD_BYTES {
                     rows.push(notice);
                     break;
                 }
@@ -112,6 +139,39 @@ impl Log {
         rows.extend(self.stdout.rows);
         rows.extend(self.stderr.rows);
         rows
+    }
+}
+
+/// Git output used to be decoded strictly. Validate even bytes a bounded
+/// display log omits, carrying at most one incomplete UTF-8 scalar between reads.
+#[derive(Default)]
+pub(super) struct Utf8 {
+    tail: Vec<u8>,
+    error: Option<std::str::Utf8Error>,
+}
+
+impl Utf8 {
+    pub(super) fn feed(&mut self, bytes: &[u8]) {
+        if self.error.is_some() {
+            return;
+        }
+        self.tail.extend_from_slice(bytes);
+        match std::str::from_utf8(&self.tail) {
+            Ok(_) => self.tail.clear(),
+            Err(e) if e.error_len().is_none() => {
+                self.tail.drain(..e.valid_up_to());
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    pub(super) fn finish(self) -> Result<(), String> {
+        if let Some(e) = self.error {
+            return Err(e.to_string());
+        }
+        std::str::from_utf8(&self.tail)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -126,7 +186,7 @@ fn fit(mut lines: Vec<String>, room: usize) -> Result<Vec<String>, String> {
         scratch.clear();
         write_escaped_str(line, &mut scratch);
         let count = lines.len() - first;
-        let scroll_extra = (count + 1).saturating_sub(8).to_string().len() - 1;
+        let scroll_extra = (count + 1).saturating_sub(8).checked_ilog10().unwrap_or(0) as usize;
         let added = scratch.len() + usize::from(count != 0);
         if used + added + scroll_extra > room {
             break;
@@ -137,7 +197,7 @@ fn fit(mut lines: Vec<String>, room: usize) -> Result<Vec<String>, String> {
     if first > 0 {
         loop {
             let count = lines.len() - first;
-            let scroll_extra = (count + 1).saturating_sub(8).to_string().len() - 1;
+            let scroll_extra = (count + 1).saturating_sub(8).checked_ilog10().unwrap_or(0) as usize;
             if used + NOTICE.len() + 2 + usize::from(count != 0) + scroll_extra <= room {
                 lines.drain(..first);
                 lines.insert(0, NOTICE.to_owned());
@@ -187,7 +247,7 @@ mod tests {
 
     #[test]
     fn streams_split_crlf_and_scalars_at_the_line_boundary() {
-        let mut log = Log::default();
+        let mut log = Log::cargo();
         log.push(Stream::Stderr, b"last\r");
         log.push(Stream::Stdout, &vec![b'a'; MAX_LINE_BYTES - 2]);
         log.push(Stream::Stdout, &[0xc3]);
@@ -200,7 +260,7 @@ mod tests {
 
     #[test]
     fn noisy_stdout_never_evicts_retained_stderr() {
-        let mut log = Log::default();
+        let mut log = Log::cargo();
         log.push(Stream::Stderr, b"last error\n");
         for _ in 0..HISTORY {
             log.push(Stream::Stdout, b"row\n");
@@ -209,5 +269,18 @@ mod tests {
         assert_eq!(rows.len(), HISTORY);
         assert_eq!(rows[0], "[2 earlier output lines omitted]");
         assert_eq!(rows.last().unwrap(), "last error");
+    }
+
+    #[test]
+    fn validates_omitted_utf8_across_pipe_reads() {
+        let mut valid = Utf8::default();
+        valid.feed(&[0xc3]);
+        valid.feed(&[0xa9, b'x']);
+        valid.finish().unwrap();
+        for bytes in [vec![0xff, b'x'], vec![b'x', 0xc3]] {
+            let mut invalid = Utf8::default();
+            invalid.feed(&bytes);
+            assert!(invalid.finish().is_err());
+        }
     }
 }

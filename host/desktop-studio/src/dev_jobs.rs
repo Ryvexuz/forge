@@ -7,6 +7,8 @@
 mod output;
 mod process;
 
+pub(crate) use output::publish as publish_log;
+
 use crate::SessionIdentity;
 use crate::background_jobs::{BackgroundComputePool, BackgroundJobObserver, BackgroundJobPhase};
 use crate::studio_shell::DevWorkspaceState;
@@ -98,6 +100,8 @@ impl Input {
                 hash.update(line.as_bytes());
             }
         }
+        hash.update(&[u8::from(dev.dirty), u8::from(dev.last_exit_code.is_some())]);
+        hash.update(&dev.last_exit_code.unwrap_or_default().to_le_bytes());
         hash.update(dev.last_command.as_bytes());
         hash.finalize()
     }
@@ -344,7 +348,7 @@ fn run_command(
     cancelled: impl Fn() -> bool,
 ) -> Result<DevCargoOutcome, String> {
     let (mut command, description) = dev.cargo_command(repo_root, kind.label())?;
-    let mut log = output::Log::default();
+    let mut log = output::Log::cargo();
     let status = process.run(&mut command, cancelled, |stream, bytes| {
         log.push(stream, bytes);
         Ok(())
@@ -355,6 +359,41 @@ fn run_command(
         command: description,
         output: log.finish(),
     })
+}
+
+/// Explicit foreground Dev actions use the same child owner and drainers.
+/// Keep protocol stdout separate from the bounded human-readable stderr.
+pub(crate) fn foreground(
+    command: &mut std::process::Command,
+    mut stdout: impl FnMut(&[u8]),
+) -> Result<(std::process::ExitStatus, output::Log), String> {
+    let mut log = output::Log::workspace();
+    let status = process::Process::default().run(
+        command,
+        || false,
+        |stream, bytes| {
+            match stream {
+                process::Stream::Stdout => stdout(bytes),
+                process::Stream::Stderr => log.push(stream, bytes),
+            }
+            Ok(())
+        },
+    )?;
+    Ok((status, log))
+}
+
+pub(crate) fn git_output(command: &mut std::process::Command) -> Result<Vec<String>, String> {
+    let mut output = output::Log::workspace();
+    let mut utf8 = output::Utf8::default();
+    let (status, errors) = foreground(command, |bytes| {
+        utf8.feed(bytes);
+        output.push(process::Stream::Stdout, bytes);
+    })?;
+    if !status.success() {
+        return Err(errors.finish().join("\n"));
+    }
+    utf8.finish()?;
+    Ok(output.finish())
 }
 
 pub(crate) fn run_selected(
