@@ -16,7 +16,7 @@ use std::{
 };
 
 const RIG: &str =
-    include_str!("../../../domains/model/animation-core/tests/fixtures/rigged_biped.gltf");
+    include_str!("../../../platform/animation-core/tests/fixtures/rigged_biped.gltf");
 const TEXTURE: &[u8] = include_bytes!("../../../platform/mediaio/tests/fixtures/png/filter_0.png");
 const FIN: &str = r#"#usda 1.0
 

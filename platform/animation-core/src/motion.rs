@@ -1,0 +1,476 @@
+//! Clips bound to one skeleton: sampling without allocation, phase mapping
+//! through sync markers, root motion and event positions.
+
+use crate::AnimError;
+use crate::clip::{SampledClip, TrackKeys, sample_track_quat, sample_track_vec3};
+use crate::math::{Quat, Transform, Vec3};
+use crate::skeleton::Skeleton;
+use std::f64::consts::{PI, TAU};
+
+/// Planar rigid motion of a character: a translation in its own frame followed
+/// by a turn about `+Y`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RootMotion {
+    pub translation: Vec3,
+    /// Radians about `+Y`. Not wrapped, so whole turns add up.
+    pub yaw: f64,
+}
+
+impl Default for RootMotion {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+/// Rotates `v` by `yaw` radians about `+Y`.
+pub fn rotate_yaw(yaw: f64, v: Vec3) -> Vec3 {
+    let (s, c) = yaw.sin_cos();
+    Vec3::new(c * v.x + s * v.z, v.y, c * v.z - s * v.x)
+}
+
+impl RootMotion {
+    pub const ZERO: Self = Self {
+        translation: Vec3::ZERO,
+        yaw: 0.0,
+    };
+
+    /// This motion followed by `next`, which is expressed in the frame this one
+    /// ends in. A character accumulates with `world = world.then(delta)`.
+    pub fn then(self, next: Self) -> Self {
+        Self {
+            translation: self.translation + rotate_yaw(self.yaw, next.translation),
+            yaw: self.yaw + next.yaw,
+        }
+    }
+
+    pub fn inverse(self) -> Self {
+        Self {
+            translation: rotate_yaw(-self.yaw, -self.translation),
+            yaw: -self.yaw,
+        }
+    }
+
+    pub fn rotation(self) -> Quat {
+        Quat::from_axis_angle(Vec3::Y, self.yaw)
+    }
+
+    /// The motion applied `count` times in a row.
+    pub(crate) fn repeated(self, mut count: u64) -> Self {
+        let mut power = self;
+        let mut total = Self::ZERO;
+        while count > 0 {
+            if count & 1 == 1 {
+                total = total.then(power);
+            }
+            power = power.then(power);
+            count >>= 1;
+        }
+        total
+    }
+
+    pub(crate) fn lerp(self, other: Self, t: f64) -> Self {
+        Self {
+            translation: self.translation.lerp(other.translation, t),
+            yaw: self.yaw + (other.yaw - self.yaw) * t,
+        }
+    }
+}
+
+/// Which parts of the root joint's movement leave the pose and move the
+/// character instead. Horizontal translation is always taken; with `vertical`
+/// the joint also stays at its rest height in the pose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootMotionDef {
+    pub joint: String,
+    pub vertical: bool,
+    pub rotation: bool,
+}
+
+/// Maps the shared cycle phase onto one clip's time, piecewise linear between
+/// sync markers. Without markers phase 0 is time 0.
+#[derive(Debug, Clone)]
+pub(crate) struct PhaseMap {
+    pub duration: f64,
+    pub looping: bool,
+    /// `k + 1` increasing times for `k` segments; the last is the first plus
+    /// one duration.
+    times: Vec<f64>,
+}
+
+impl PhaseMap {
+    fn new(duration: f64, looping: bool, markers: &[f64]) -> Self {
+        let mut times: Vec<f64> = if markers.is_empty() {
+            vec![0.0]
+        } else {
+            markers.to_vec()
+        };
+        // Markers arrive in rotated order, so wrap the ones before the first.
+        let first = times[0];
+        for t in &mut times {
+            if *t < first {
+                *t += duration;
+            }
+        }
+        times.push(first + duration);
+        Self {
+            duration,
+            looping,
+            times,
+        }
+    }
+
+    pub fn segments(&self) -> usize {
+        self.times.len() - 1
+    }
+
+    fn segment(&self, phase: f64) -> (usize, f64) {
+        let x = (phase - phase.floor()) * self.segments() as f64;
+        let index = (x as usize).min(self.segments() - 1);
+        (index, x - index as f64)
+    }
+
+    /// Unwrapped clip time in seconds at an unwrapped phase.
+    pub fn time(&self, phase: f64) -> f64 {
+        if !self.looping {
+            return phase.clamp(0.0, 1.0) * self.duration;
+        }
+        let (i, f) = self.segment(phase);
+        phase.floor() * self.duration + self.times[i] + f * (self.times[i + 1] - self.times[i])
+    }
+
+    /// Seconds of clip time per unit of phase around `phase`.
+    pub fn seconds_per_phase(&self, phase: f64) -> f64 {
+        let (i, _) = self.segment(phase);
+        (self.times[i + 1] - self.times[i]) * self.segments() as f64
+    }
+
+    /// Phase in `[0, 1)` (`[0, 1]` when not looping) of a time in the clip.
+    pub fn phase_of(&self, time: f64) -> f64 {
+        if !self.looping {
+            return (time / self.duration).clamp(0.0, 1.0);
+        }
+        let t = if time < self.times[0] {
+            time + self.duration
+        } else {
+            time
+        };
+        let i = self.times[..self.segments()]
+            .iter()
+            .rposition(|&m| m <= t)
+            .unwrap_or(0);
+        let f = (t - self.times[i]) / (self.times[i + 1] - self.times[i]);
+        let phase = (i as f64 + f) / self.segments() as f64;
+        phase - phase.floor()
+    }
+}
+
+/// One event of a clip, placed in phase so that clips sharing a key agree on
+/// which cycle an occurrence belongs to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClipEvent {
+    pub key: u16,
+    pub name: u16,
+    /// Occurrence `n` sits at unwrapped phase `n + offset`.
+    pub offset: f64,
+}
+
+#[derive(Debug, Clone)]
+struct Channels {
+    translation: Option<TrackKeys<Vec3>>,
+    rotation: Option<TrackKeys<Quat>>,
+    scale: Option<TrackKeys<Vec3>>,
+}
+
+#[derive(Debug, Clone)]
+struct RootTrack {
+    joint: usize,
+    vertical: bool,
+    rotation: bool,
+    /// Heading at each rotation key, unwrapped across keys.
+    yaw_keys: Vec<(f64, f64)>,
+    start_inverse: RootMotion,
+    cycle: RootMotion,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BoundClip {
+    pub name: String,
+    pub map: PhaseMap,
+    /// Marker names in canonical rotation; empty without markers.
+    pub signature: Vec<String>,
+    pub events: Vec<ClipEvent>,
+    pub rest: Vec<Transform>,
+    channels: Vec<(usize, Channels)>,
+    root: Option<RootTrack>,
+    /// Pose at time 0, the reference for clip-relative additive layers.
+    pub start_pose: Vec<Transform>,
+}
+
+fn check_keys<T: Copy>(
+    keys: &TrackKeys<T>,
+    finite: impl Fn(T) -> bool,
+    what: &str,
+) -> Result<(), AnimError> {
+    let mut previous = f64::NEG_INFINITY;
+    let mut check = |t: f64, ok: bool| {
+        if !t.is_finite() || !ok {
+            return Err(AnimError::NonFinite(format!("{what}: non-finite key")));
+        }
+        if t < previous {
+            return Err(AnimError::InvalidInput(format!(
+                "{what}: key times are not in order"
+            )));
+        }
+        previous = t;
+        Ok(())
+    };
+    match keys {
+        TrackKeys::Linear(k) | TrackKeys::Step(k) => {
+            for &(t, v) in k {
+                check(t, finite(v))?;
+            }
+        }
+        TrackKeys::CubicSpline(k) => {
+            for &(t, v) in k {
+                check(
+                    t,
+                    finite(v.value) && finite(v.in_tangent) && finite(v.out_tangent),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn heading(q: Quat) -> f64 {
+    wrap_angle(2.0 * q.y.atan2(q.w))
+}
+
+/// Wraps an angle into `(-pi, pi]`.
+fn wrap_angle(a: f64) -> f64 {
+    a - TAU * ((a - PI) / TAU).ceil()
+}
+
+impl BoundClip {
+    /// `markers` is `(name, time)` in time order; `looping` and markers come
+    /// from the graph data, the keys from the imported clip.
+    pub fn new(
+        source: &SampledClip,
+        skeleton: &Skeleton,
+        looping: bool,
+        markers: &[(String, f64)],
+        root_def: Option<&RootMotionDef>,
+    ) -> Result<Self, AnimError> {
+        let name = source.name.clone();
+        let duration = source.duration;
+        if !duration.is_finite() || duration <= 0.0 {
+            return Err(AnimError::InvalidInput(format!(
+                "clip '{name}': duration must be positive, got {duration}"
+            )));
+        }
+        let mut channels = Vec::with_capacity(source.tracks.len());
+        for track in &source.tracks {
+            let joint = skeleton.joint_index(&track.joint_name).ok_or_else(|| {
+                AnimError::InvalidInput(format!(
+                    "clip '{name}' animates joint '{}' which the skeleton does not have",
+                    track.joint_name
+                ))
+            })?;
+            let what = format!("clip '{name}' joint '{}'", track.joint_name);
+            for keys in [&track.translation, &track.scale].into_iter().flatten() {
+                check_keys(keys, Vec3::is_finite, &what)?;
+            }
+            if let Some(keys) = &track.rotation {
+                check_keys(keys, Quat::is_finite, &what)?;
+            }
+            channels.push((
+                joint,
+                Channels {
+                    translation: track.translation.clone().filter(|k| !k.is_empty()),
+                    rotation: track.rotation.clone().filter(|k| !k.is_empty()),
+                    scale: track.scale.clone().filter(|k| !k.is_empty()),
+                },
+            ));
+        }
+
+        // Start the marker cycle at the lexicographically smallest rotation, so
+        // every clip with the same markers agrees on where phase 0 is.
+        let count = markers.len();
+        let rotated = |r: usize| (0..count).map(move |i| &markers[(r + i) % count].0);
+        let start = (0..count)
+            .min_by(|&a, &b| rotated(a).cmp(rotated(b)))
+            .unwrap_or(0);
+        let signature: Vec<String> = rotated(start).cloned().collect();
+        let marker_times: Vec<f64> = (0..count).map(|i| markers[(start + i) % count].1).collect();
+
+        let mut clip = Self {
+            name,
+            map: PhaseMap::new(duration, looping, &marker_times),
+            signature,
+            events: Vec::new(),
+            rest: skeleton.joints.iter().map(|j| j.rest).collect(),
+            channels,
+            root: None,
+            start_pose: Vec::new(),
+        };
+
+        if let Some(def) = root_def {
+            let joint = skeleton.joint_index(&def.joint).ok_or_else(|| {
+                AnimError::InvalidInput(format!(
+                    "root_motion: the skeleton has no joint '{}'",
+                    def.joint
+                ))
+            })?;
+            if skeleton.joints[joint].parent.is_some() {
+                return Err(AnimError::InvalidInput(format!(
+                    "root_motion: joint '{}' has a parent; root motion needs a root joint",
+                    def.joint
+                )));
+            }
+            clip.bind_root(joint, def.vertical, def.rotation);
+        }
+        let mut start_pose = clip.rest.clone();
+        clip.sample(0.0, &mut start_pose);
+        clip.start_pose = start_pose;
+        Ok(clip)
+    }
+
+    fn bind_root(&mut self, joint: usize, vertical: bool, rotation: bool) {
+        let keys = self
+            .channels
+            .iter()
+            .filter(|(j, _)| *j == joint)
+            .find_map(|(_, c)| c.rotation.as_ref());
+        let raw: Vec<(f64, Quat)> = match keys {
+            Some(TrackKeys::Linear(k) | TrackKeys::Step(k)) => k.clone(),
+            Some(TrackKeys::CubicSpline(k)) => k.iter().map(|&(t, v)| (t, v.value)).collect(),
+            None => vec![(0.0, self.rest[joint].rotation)],
+        };
+        let mut yaw_keys: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
+        for (t, q) in raw {
+            let h = heading(q.normalized());
+            let unwrapped = yaw_keys
+                .last()
+                .map_or(h, |&(_, last)| last + wrap_angle(h - last));
+            yaw_keys.push((t, unwrapped));
+        }
+        self.root = Some(RootTrack {
+            joint,
+            vertical,
+            rotation,
+            yaw_keys,
+            start_inverse: RootMotion::ZERO,
+            cycle: RootMotion::ZERO,
+        });
+        let start = self.root_frame(0.0).inverse();
+        let cycle = start.then(self.root_frame(self.map.duration));
+        if let Some(root) = &mut self.root {
+            root.start_inverse = start;
+            root.cycle = cycle;
+        }
+    }
+
+    fn joint_local(&self, joint: usize, time: f64) -> Transform {
+        let mut local = self.rest[joint];
+        for (j, c) in &self.channels {
+            if *j == joint {
+                apply(c, time, &mut local);
+            }
+        }
+        local
+    }
+
+    /// The part of the root joint that moves the character, at a clip time in
+    /// `[0, duration]`.
+    fn root_frame(&self, time: f64) -> RootMotion {
+        let Some(root) = &self.root else {
+            return RootMotion::ZERO;
+        };
+        let local = self.joint_local(root.joint, time);
+        let y = if root.vertical {
+            local.translation.y
+        } else {
+            0.0
+        };
+        let yaw = if root.rotation {
+            let keys = &root.yaw_keys;
+            let i = keys.partition_point(|k| k.0 <= time);
+            let hint = if i == 0 {
+                keys[0].1
+            } else if i == keys.len() {
+                keys[i - 1].1
+            } else {
+                let (t0, a) = keys[i - 1];
+                let (t1, b) = keys[i];
+                a + (b - a) * (time - t0) / (t1 - t0)
+            };
+            hint + wrap_angle(heading(local.rotation) - hint)
+        } else {
+            0.0
+        };
+        RootMotion {
+            translation: Vec3::new(local.translation.x, y, local.translation.z),
+            yaw,
+        }
+    }
+
+    /// Character movement between two unwrapped clip times, `from <= to`.
+    pub fn root_delta(&self, from: f64, to: f64) -> RootMotion {
+        let Some(root) = &self.root else {
+            return RootMotion::ZERO;
+        };
+        let d = self.map.duration;
+        let split = |t: f64| {
+            if self.map.looping {
+                let n = (t / d).floor();
+                (n, (t - n * d).clamp(0.0, d))
+            } else {
+                (0.0, t.clamp(0.0, d))
+            }
+        };
+        let (n0, r0) = split(from);
+        let (n1, r1) = split(to);
+        let at = |r: f64| root.start_inverse.then(self.root_frame(r));
+        at(r0)
+            .inverse()
+            .then(root.cycle.repeated((n1 - n0).max(0.0) as u64))
+            .then(at(r1))
+    }
+
+    /// Writes the pose at an unwrapped clip time, with root motion removed.
+    pub fn sample(&self, time: f64, out: &mut [Transform]) {
+        let d = self.map.duration;
+        let t = if self.map.looping {
+            time.rem_euclid(d)
+        } else {
+            time.clamp(0.0, d)
+        };
+        out.copy_from_slice(&self.rest);
+        for (joint, c) in &self.channels {
+            apply(c, t, &mut out[*joint]);
+        }
+        if let Some(root) = &self.root {
+            let frame = self.root_frame(t);
+            let local = &mut out[root.joint];
+            local.translation = rotate_yaw(-frame.yaw, local.translation - frame.translation);
+            if root.vertical {
+                local.translation.y += self.rest[root.joint].translation.y;
+            }
+            if frame.yaw != 0.0 {
+                local.rotation = Quat::from_axis_angle(Vec3::Y, -frame.yaw) * local.rotation;
+            }
+        }
+    }
+}
+
+fn apply(c: &Channels, time: f64, local: &mut Transform) {
+    if let Some(keys) = &c.translation {
+        local.translation = sample_track_vec3(keys, time);
+    }
+    if let Some(keys) = &c.rotation {
+        local.rotation = sample_track_quat(keys, time);
+    }
+    if let Some(keys) = &c.scale {
+        local.scale = sample_track_vec3(keys, time);
+    }
+}

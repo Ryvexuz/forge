@@ -3923,7 +3923,7 @@ mod tests {
     #[test]
     fn rigged_biped_gltf_ik_scrub_and_dqs_skinning() {
         let gltf_path =
-            forge_root().join("domains/model/animation-core/tests/fixtures/rigged_biped.gltf");
+            forge_root().join("platform/animation-core/tests/fixtures/rigged_biped.gltf");
         assert!(
             gltf_path.is_file(),
             "expected tracked fixture {}",
@@ -3989,7 +3989,7 @@ mod tests {
     fn stage_state_json_and_session_round_trip() {
         let usda = forge_root().join("core/scene/tests/fixtures/usd/transforms.usda");
         let gltf =
-            forge_root().join("domains/model/animation-core/tests/fixtures/rigged_biped.gltf");
+            forge_root().join("platform/animation-core/tests/fixtures/rigged_biped.gltf");
         let box_glb = forge_root().join("domains/render/render/tests/fixtures/khronos/Box/Box.glb");
 
         let mut session = DccStageSession::new().expect("new DCC stage session");
