@@ -2904,7 +2904,19 @@ impl SheetLabels {
     }
 }
 
-fn stitch_contour_polylines(segments: &[((f64, f64), (f64, f64))]) -> Vec<Vec<(f64, f64)>> {
+type Segment2D = ((f64, f64), (f64, f64));
+type RectMm = (f64, f64, f64, f64);
+
+struct ContourLabelCandidate {
+    score: f64,
+    arc_s: f64,
+    cx: f64,
+    cy: f64,
+    angle_rad: f64,
+    aabb: RectMm,
+}
+
+fn stitch_contour_polylines(segments: &[Segment2D]) -> Vec<Vec<(f64, f64)>> {
     if segments.is_empty() {
         return Vec::new();
     }
@@ -3033,12 +3045,9 @@ fn point_to_segment_dist(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     (p.0 - qx).hypot(p.1 - qy)
 }
 
-fn collect_overlay_segments_mm(
-    dataset: &GeoRealDataset,
-    frame: &MapFrame,
-) -> Vec<((f64, f64), (f64, f64))> {
+fn collect_overlay_segments_mm(dataset: &GeoRealDataset, frame: &MapFrame) -> Vec<Segment2D> {
     let mut segs = Vec::new();
-    let push_pts = |pts: &[(f64, f64)], close: bool, out: &mut Vec<((f64, f64), (f64, f64))>| {
+    let push_pts = |pts: &[(f64, f64)], close: bool, out: &mut Vec<Segment2D>| {
         for w in pts.windows(2) {
             out.push((frame.geo_to_px(w[0].0, w[0].1), frame.geo_to_px(w[1].0, w[1].1)));
         }
@@ -3132,7 +3141,7 @@ fn place_major_contour_labels(
             let margin_s = (gap_half_w + 2.5 * fs).min(total_len * 0.35);
             let step_s = (2.8 * fs).max(1.5);
 
-            let mut chain_cands: Vec<(f64, f64, f64, f64, f64, (f64, f64, f64, f64))> = Vec::new();
+            let mut chain_cands: Vec<ContourLabelCandidate> = Vec::new();
             let mut s = margin_s;
             while s <= total_len - margin_s {
                 let p_c = sample_polyline_at(&chain, &cum, s);
@@ -3198,16 +3207,31 @@ fn place_major_contour_labels(
                                 + angle_rad.cos() * 1.4
                                 + edge_dist.min(14.0 * fs) * 0.12
                                 - ovl_penalty;
-                            chain_cands.push((score, s, p_c.0, p_c.1, angle_rad, aabb));
+                            chain_cands.push(ContourLabelCandidate {
+                                score,
+                                arc_s: s,
+                                cx: p_c.0,
+                                cy: p_c.1,
+                                angle_rad,
+                                aabb,
+                            });
                         }
                     }
                 }
                 s += step_s;
             }
 
-            chain_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+            chain_cands.sort_by(|a, b| b.score.total_cmp(&a.score));
             let mut chosen_s: Vec<f64> = Vec::new();
-            for (_, s_pos, cx, cy, angle_rad, aabb) in chain_cands {
+            for cand in chain_cands {
+                let ContourLabelCandidate {
+                    arc_s: s_pos,
+                    cx,
+                    cy,
+                    angle_rad,
+                    aabb,
+                    ..
+                } = cand;
                 if chosen_s.len() >= target_count {
                     break;
                 }
@@ -3255,7 +3279,7 @@ fn clip_segment_outside_obb(
     a: (f64, f64),
     b: (f64, f64),
     label: &ContourLabel,
-    out: &mut Vec<((f64, f64), (f64, f64))>,
+    out: &mut Vec<Segment2D>,
 ) {
     let ca = label.angle_rad.cos();
     let sa = label.angle_rad.sin();
