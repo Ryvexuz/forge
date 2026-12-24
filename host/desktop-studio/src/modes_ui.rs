@@ -293,6 +293,7 @@ pub struct ModePanelView<'a> {
     pub game_visible: bool,
     pub interactive: &'a StudioInteractiveState,
     pub is_imported_mesh: bool,
+    pub imported_geo_overlays: Option<usize>,
     pub sculpt_stamp_count: usize,
     pub mode_status: &'a str,
     pub active_biome_label: &'a str,
@@ -533,6 +534,7 @@ pub const fn document_buttons(studio: StudioId) -> &'static [DocumentButton] {
         StudioId::Geo => {
             const {
                 &[
+                    authoring_button(HEAD_A, "OVERLAY", A::ImportGeoOverlay),
                     document_button(
                         HEAD_C,
                         "IMPORT",
@@ -1558,7 +1560,7 @@ pub const fn document_authoring_requests(studio: StudioId) -> &'static [Authorin
         StudioId::ImageTexture => &[A::ImportPicture],
         StudioId::Eda => &[A::OpenEdaBoard, A::SaveEdaBoard, A::ExportEdaGerber],
         StudioId::Dcc => &[A::OpenModel, A::SaveModel, A::ExportGamePackage],
-        StudioId::Geo => &[A::ExportGamePackage],
+        StudioId::Geo => &[A::ImportGeoOverlay, A::ExportGamePackage],
         StudioId::SimAnalysis => &[A::ImportMshMesh],
         StudioId::DevSelfHost => &[],
     }

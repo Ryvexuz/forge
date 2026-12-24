@@ -176,17 +176,41 @@ impl DesktopStudioApp {
                         self.mode_status = err.clone();
                         return Err(err);
                     }
-                    if !kind.is_folder() && target_exists(&path) {
-                        if path.is_dir() {
-                            let err = format!("Target path is a directory: {}", path.display());
+                    if !kind.is_folder() {
+                        let companion_png = (kind == PathRequestKind::ExportGeoSvg
+                            && self.has_imported_geo_dataset())
+                        .then(|| path.with_extension("png"));
+                        if let Some(ref png_path) = companion_png
+                            && png_path.is_dir()
+                        {
+                            let err =
+                                format!("Target path is a directory: {}", png_path.display());
                             self.path_requests.fail_to_editing(err.clone());
                             self.mode_status = err.clone();
                             return Err(err);
                         }
-                        self.path_requests
-                            .enter_overwrite_confirmation(path.clone());
-                        self.mode_status = format!("Confirm overwrite of {}", file_label(&path));
-                        return Ok(PathRequestOutcome::NeedsOverwriteConfirmation { kind, path });
+                        let existing_target = if target_exists(&path) {
+                            Some(path.clone())
+                        } else {
+                            companion_png.filter(|png_path| target_exists(png_path))
+                        };
+                        if let Some(conflict) = existing_target {
+                            if conflict.is_dir() {
+                                let err =
+                                    format!("Target path is a directory: {}", conflict.display());
+                                self.path_requests.fail_to_editing(err.clone());
+                                self.mode_status = err.clone();
+                                return Err(err);
+                            }
+                            self.path_requests
+                                .enter_overwrite_confirmation(path.clone());
+                            self.mode_status =
+                                format!("Confirm overwrite of {}", file_label(&conflict));
+                            return Ok(PathRequestOutcome::NeedsOverwriteConfirmation {
+                                kind,
+                                path,
+                            });
+                        }
                     }
                     match self.execute_path_request(
                         kind,

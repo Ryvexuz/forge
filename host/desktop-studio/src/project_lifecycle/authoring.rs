@@ -62,6 +62,7 @@ impl DesktopStudioApp {
             A::ExportGamePackage => self.export_game_package_to_folder(path, parents),
             A::ImportEnvironment => self.load_viewport_environment(path),
             A::ImportMshMesh => self.set_up_msh_study(path),
+            A::ImportGeoOverlay => self.add_geo_overlay_from_path(path).map(drop),
         }
     }
 }

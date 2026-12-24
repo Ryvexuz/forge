@@ -2,12 +2,26 @@ use std::path::{Path, PathBuf};
 
 use super::{write_scratch_bytes, write_scratch_text};
 use crate::modes_ui::resolve_scratch_file;
-use crate::path_requests::{check_parent_folder, check_writable_target, write_bytes_atomic};
+use crate::path_requests::{
+    check_parent_folder, check_writable_target, target_exists, write_bytes_atomic,
+};
 use crate::{DesktopStudioApp, capability_pipeline, geo_real_import};
 
 impl DesktopStudioApp {
-    /// Exports the active Geo DEM preset as a print-ready contour `.svg` sheet.
-    /// The separately imported terrain remains the default for `geo_live_terrain`.
+    /// Returns `true` when an imported real GeoTIFF terrain is currently open in Geo Studio.
+    #[must_use]
+    pub fn has_imported_geo_dataset(&self) -> bool {
+        self.imported_geo_dataset.is_some()
+    }
+
+    /// Returns the currently open imported real GeoTIFF dataset (with any added vector overlays).
+    #[must_use]
+    pub fn imported_geo_dataset(&self) -> Option<&geo_real_import::GeoRealDataset> {
+        self.imported_geo_dataset.as_ref()
+    }
+
+    /// Exports the open imported terrain (with its overlays) as print-ready SVG + PNG when
+    /// imported terrain is open, or the active synthetic Geo DEM preset as `.svg` otherwise.
     pub fn export_geo_svg_to_path(&mut self, out_path: &Path) -> Result<(PathBuf, String), String> {
         self.export_geo_svg_to_path_with_options(out_path, true, true)
     }
@@ -18,12 +32,92 @@ impl DesktopStudioApp {
         create_missing_parents: bool,
         allow_overwrite: bool,
     ) -> Result<(PathBuf, String), String> {
+        if self.imported_geo_dataset.is_some() {
+            return self.export_imported_geo_map_to_path_with_options(
+                out_path,
+                create_missing_parents,
+                allow_overwrite,
+            );
+        }
         check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
         let svg = self.publish_preset_svg(|bytes| {
             write_bytes_atomic(out_path, bytes, create_missing_parents, allow_overwrite)
         })?;
         Ok((out_path.to_path_buf(), svg))
+    }
+
+    fn export_imported_geo_map_to_path_with_options(
+        &mut self,
+        out_path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(PathBuf, String), String> {
+        let dataset = self
+            .imported_geo_dataset
+            .clone()
+            .ok_or_else(|| "No imported terrain is open".to_string())?;
+        let png_path = out_path.with_extension("png");
+        check_parent_folder(out_path, create_missing_parents)?;
+        check_writable_target(out_path)?;
+        check_writable_target(&png_path)?;
+        if !allow_overwrite {
+            if target_exists(out_path) {
+                return Err(format!(
+                    "Target exists — refusing to overwrite {}",
+                    out_path.display()
+                ));
+            }
+            if target_exists(&png_path) {
+                return Err(format!(
+                    "Target exists — refusing to overwrite {}",
+                    png_path.display()
+                ));
+            }
+        }
+        let svg_existed_before = target_exists(out_path);
+        let map = self
+            .workspace
+            .context
+            .doc
+            .stage_update(|doc| -> Result<_, String> {
+                let map = geo_real_import::export_print_map_and_publish(
+                    &dataset,
+                    &geo_real_import::PrintMapOptions::default(),
+                    doc,
+                )?;
+                write_bytes_atomic(
+                    out_path,
+                    map.svg_text.as_bytes(),
+                    create_missing_parents,
+                    allow_overwrite,
+                )?;
+                if let Err(err) = write_bytes_atomic(
+                    &png_path,
+                    &map.png_bytes,
+                    create_missing_parents,
+                    allow_overwrite,
+                ) {
+                    if !svg_existed_before {
+                        let _ = std::fs::remove_file(out_path);
+                    }
+                    return Err(err);
+                }
+                Ok(map)
+            })?;
+        self.workspace.interactive.geo.last_svg_bytes = map.svg_text.len();
+        if let Some(svg_uri) = map.svg_uri.clone() {
+            self.workspace.context.selected_uri = Some(svg_uri);
+        }
+        self.mode_status = format!(
+            "PRINT MAP {} (1:{}, {}, SVG {}B + PNG {}B)",
+            dataset.name,
+            map.scale_denominator,
+            map.paper_name,
+            map.svg_text.len(),
+            map.png_bytes.len()
+        );
+        Ok((out_path.to_path_buf(), map.svg_text))
     }
 
     /// The provider builds a level and its map together. Keep the candidate
@@ -77,10 +171,16 @@ impl DesktopStudioApp {
     }
 
     /// Exports the active Geo DEM preset via `domains/geo/gis-core` as a print-ready contour `.svg`
-    /// sheet into scratch and `AssetDb`.
+    /// sheet into scratch and `AssetDb` (or the open imported terrain as SVG + PNG into scratch).
     pub fn export_geo_svg_to_scratch(&mut self) -> Result<(PathBuf, String), String> {
-        let preset = self.workspace.interactive.geo.preset_name().to_owned();
-        let out_path = resolve_scratch_file(&format!("{preset}_map.svg"));
+        let name = self
+            .imported_geo_dataset
+            .as_ref()
+            .map_or_else(
+                || self.workspace.interactive.geo.preset_name().to_owned(),
+                |ds| ds.name.clone(),
+            );
+        let out_path = resolve_scratch_file(&format!("{name}_map.svg"));
         self.export_geo_svg_to_path(&out_path)
     }
 
@@ -93,6 +193,68 @@ impl DesktopStudioApp {
         self.import_real_geo_and_export_map(&config)
     }
 
+    /// Adds an OSM, GeoJSON, or GeoPackage vector overlay file to the currently open imported
+    /// terrain. A bad, empty, or non-overlapping overlay reports an error and leaves the open
+    /// map, level, and `AssetDb` unchanged.
+    pub fn add_geo_overlay_from_path(
+        &mut self,
+        path: &Path,
+    ) -> Result<geo_real_import::GeoRealImportSummary, String> {
+        let current = self
+            .imported_geo_dataset
+            .as_ref()
+            .ok_or_else(|| "Import a GeoTIFF DEM first before adding an overlay".to_string())?;
+        let (updated, added_features) = geo_real_import::append_vector_overlay(current, path)?;
+        let (map, handoff, accuracy) = self
+            .workspace
+            .context
+            .doc
+            .stage_update(|doc| -> Result<_, String> {
+                let map = geo_real_import::export_print_map_and_publish(
+                    &updated,
+                    &geo_real_import::PrintMapOptions::default(),
+                    doc,
+                )?;
+                let handoff = geo_real_import::build_game_terrain_handoff(&updated, doc)?;
+                let session = geo_real_import::create_game_runtime_session(&handoff);
+                let accuracy = geo_real_import::verify_terrain_elevation_accuracy(
+                    &updated,
+                    &handoff,
+                    &session,
+                    17,
+                    0.1,
+                )?;
+                write_scratch_text(&format!("{}_print.svg", updated.name), &map.svg_text)?;
+                write_scratch_bytes(&format!("{}_print.png", updated.name), &map.png_bytes)?;
+                Ok((map, handoff, accuracy))
+            })?;
+        self.apply_playable_level(&handoff.level)?;
+        let summary = geo_real_import::GeoRealImportSummary {
+            name: updated.name.clone(),
+            dims: (updated.raster.width(), updated.raster.height()),
+            crs_label: updated.raster.crs_definition().to_owned(),
+            min_elevation_m: updated.min_elevation_m,
+            max_elevation_m: updated.max_elevation_m,
+            overlay_features: updated.overlays.len(),
+            svg_uri: map.svg_uri.clone().unwrap_or_default(),
+            png_uri: map.png_uri.clone().unwrap_or_default(),
+            level_uri: handoff.level_uri.clone(),
+            svg_bytes: map.svg_text.len(),
+            png_bytes: map.png_bytes.len(),
+            max_terrain_err_m: accuracy.max_abs_err_m,
+        };
+        self.workspace.interactive.geo.loaded_dem_name = summary.name.clone();
+        self.workspace.interactive.geo.last_dem_dims = summary.dims;
+        self.workspace.interactive.geo.last_svg_bytes = summary.svg_bytes;
+        self.workspace.context.selected_uri = Some(summary.svg_uri.clone());
+        self.mode_status = format!(
+            "OVERLAY +{} ({} total) on {} · 1:{}",
+            added_features, summary.overlay_features, summary.name, map.scale_denominator
+        );
+        self.imported_geo_dataset = Some(updated);
+        Ok(summary)
+    }
+
     /// Imports a real GeoTIFF DEM + OSM/GeoJSON vector dataset via `gis_core::facade`,
     /// renders print-ready SVG + PNG cartography via `vector2d`, hands off the real DEM
     /// heightfield into `game-runtime` and the studio terrain, and publishes `AssetDb` records.
@@ -100,18 +262,25 @@ impl DesktopStudioApp {
         &mut self,
         config: &geo_real_import::GeoImportConfig,
     ) -> Result<geo_real_import::GeoRealImportSummary, String> {
-        let (dataset, map, handoff, summary) = geo_real_import::run_geo_real_pipeline(
-            config,
-            &geo_real_import::PrintMapOptions::default(),
-            &mut self.workspace.context.doc,
-        )?;
+        let (dataset, _map, handoff, summary) = self
+            .workspace
+            .context
+            .doc
+            .stage_update(|doc| -> Result<_, String> {
+                let (dataset, map, handoff, summary) = geo_real_import::run_geo_real_pipeline(
+                    config,
+                    &geo_real_import::PrintMapOptions::default(),
+                    doc,
+                )?;
+                write_scratch_text(&format!("{}_print.svg", summary.name), &map.svg_text)?;
+                write_scratch_bytes(&format!("{}_print.png", summary.name), &map.png_bytes)?;
+                Ok((dataset, map, handoff, summary))
+            })?;
         self.apply_playable_level(&handoff.level)?;
         self.workspace.interactive.geo.loaded_dem_name = summary.name.clone();
         self.workspace.interactive.geo.last_dem_dims = summary.dims;
         self.workspace.interactive.geo.last_svg_bytes = summary.svg_bytes;
         self.workspace.context.selected_uri = Some(summary.svg_uri.clone());
-        let _ = write_scratch_text(&format!("{}_print.svg", summary.name), &map.svg_text);
-        let _ = write_scratch_bytes(&format!("{}_print.png", summary.name), &map.png_bytes);
         if let Err(err) = self.sync_remembered_geo_terrain_doc() {
             self.mode_status = format!(
                 "REAL GEO {} imported, but could not stage terrain reference for save: {err}",
@@ -129,6 +298,7 @@ impl DesktopStudioApp {
             summary.overlay_features,
             summary.max_terrain_err_m
         );
+        self.imported_geo_dataset = Some(dataset);
         Ok(summary)
     }
 }

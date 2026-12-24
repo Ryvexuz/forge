@@ -198,11 +198,13 @@ pub enum AuthoringPathKind {
     ImportEnvironment,
     /// Set up an elastic study of a Gmsh tetrahedral mesh (`.msh`).
     ImportMshMesh,
+    /// Add an OSM, GeoJSON, or GeoPackage vector overlay to the open imported terrain.
+    ImportGeoOverlay,
 }
 
 impl AuthoringPathKind {
     /// Every kind, for menus and tests.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::ImportDawWav,
         Self::ExportDawWav,
         Self::ExportDawStems,
@@ -222,6 +224,7 @@ impl AuthoringPathKind {
         Self::ExportGamePackage,
         Self::ImportEnvironment,
         Self::ImportMshMesh,
+        Self::ImportGeoOverlay,
     ];
 
     /// Returns `true` when this request writes to disk.
@@ -237,6 +240,7 @@ impl AuthoringPathKind {
                 | Self::OpenModel
                 | Self::ImportEnvironment
                 | Self::ImportMshMesh
+                | Self::ImportGeoOverlay
         )
     }
 
@@ -269,7 +273,8 @@ impl AuthoringPathKind {
             | Self::ExportEdaGerber
             | Self::ExportGamePackage
             | Self::ImportEnvironment
-            | Self::ImportMshMesh => &[],
+            | Self::ImportMshMesh
+            | Self::ImportGeoOverlay => &[],
         }
     }
 
@@ -296,6 +301,7 @@ impl AuthoringPathKind {
             Self::ExportGamePackage => "Export game to folder",
             Self::ImportEnvironment => "Load EXR environment",
             Self::ImportMshMesh => "Study MSH mesh",
+            Self::ImportGeoOverlay => "Add Geo overlay",
         }
     }
 
@@ -318,6 +324,7 @@ impl AuthoringPathKind {
             Self::ExportGamePackage => "game package",
             Self::ImportEnvironment => "EXR",
             Self::ImportMshMesh => "MSH",
+            Self::ImportGeoOverlay => "overlay",
         }
     }
 
@@ -329,7 +336,8 @@ impl AuthoringPathKind {
             | Self::ImportFootage
             | Self::ImportPicture
             | Self::ImportEnvironment
-            | Self::ImportMshMesh => "B R O A D S W O R D    /    I M P O R T",
+            | Self::ImportMshMesh
+            | Self::ImportGeoOverlay => "B R O A D S W O R D    /    I M P O R T",
             Self::OpenDawSong
             | Self::SaveDawSong
             | Self::OpenEdaBoard
