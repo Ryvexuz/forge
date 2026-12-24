@@ -63,7 +63,7 @@ fn demo_midi_clip() -> MidiClip {
 }
 
 impl DesktopStudioApp {
-    fn require_audio_for_daw(&self) -> Result<(), String> {
+    pub(crate) fn require_audio_for_daw(&self) -> Result<(), String> {
         if self.active_studio != StudioId::Audio
             || self.workspace.active_mode != StudioMode::Audio
             || self.playtest.is_some()
@@ -112,17 +112,60 @@ impl DesktopStudioApp {
         };
     }
 
-    /// Opens (or returns) the Audio Studio Live DAW v2 workspace.
-    pub fn open_daw_workspace(&mut self) -> Result<&mut DawWorkspace, String> {
-        self.require_audio_for_daw()?;
+    fn new_daw_workspace(&self) -> Result<Box<DawWorkspace>, String> {
+        let mut ws = DawWorkspace::new(8.0)?;
+        let _ = ws.set_undo_capacity(self.document_undo.daw_capacity());
+        let _ = ws.set_undo_memory_budget_bytes(self.document_undo.daw_memory_budget_bytes());
+        Ok(Box::new(ws))
+    }
+
+    fn check_daw_open(&self) -> Result<(), String> {
+        if self.playtest.is_some() {
+            return Err("Switch to Audio Studio first".into());
+        }
         if self.mix.is_some() {
             return Err("Close Offline Mix before opening DAW v2 Workspace".into());
         }
+        Ok(())
+    }
+
+    /// A take waiting for placement isn't part of either saved document.
+    /// An edit saved in the song file or the project can safely be replaced.
+    pub(crate) fn check_daw_song_change(&self) -> Result<(), String> {
+        if self.has_pending_recording() {
+            return Err("Finish the recording before closing or replacing the song".into());
+        }
+        if self.daw_workspace().is_some_and(DawWorkspace::dirty)
+            && self.dirty_documents().contains(&crate::StudioDoc::Daw)
+        {
+            return Err("Save the song or project before closing or replacing the song".into());
+        }
+        Ok(())
+    }
+
+    /// The script can request a song from another studio. Keep the view and
+    /// any existing workspace intact until decoding has succeeded.
+    pub(crate) fn load_daw_song(&mut self, path: &Path) -> Result<daw::project::Format, String> {
+        self.check_daw_open()?;
+        self.check_daw_song_change()?;
+        let format = if let Some(ws) = &mut self.daw_ws {
+            ws.load_daw_file(path)?
+        } else {
+            let mut ws = self.new_daw_workspace()?;
+            let format = ws.load_daw_file(path)?;
+            self.daw_ws = Some(ws);
+            format
+        };
+        self.sync_daw_ui_summary();
+        Ok(format)
+    }
+
+    /// Opens (or returns) the Audio Studio Live DAW v2 workspace.
+    pub fn open_daw_workspace(&mut self) -> Result<&mut DawWorkspace, String> {
+        self.require_audio_for_daw()?;
+        self.check_daw_open()?;
         if self.daw_ws.is_none() {
-            let mut ws = DawWorkspace::new(8.0)?;
-            let _ = ws.set_undo_capacity(self.document_undo.daw_capacity());
-            let _ = ws.set_undo_memory_budget_bytes(self.document_undo.daw_memory_budget_bytes());
-            self.daw_ws = Some(Box::new(ws));
+            self.daw_ws = Some(self.new_daw_workspace()?);
         }
         self.sync_daw_ui_summary();
         self.mode_status = "DAW v2 Workspace ready (48 kHz stereo)".into();
@@ -137,6 +180,8 @@ impl DesktopStudioApp {
         self.daw_ws.as_deref_mut()
     }
 
+    /// Unconditionally drops the workspace in Audio Studio. User actions
+    /// check for unsaved edits and pending takes before calling this.
     pub fn close_daw_workspace(&mut self) -> Result<(), String> {
         self.require_audio_for_daw()?;
         self.publish_finished_bounce();
@@ -223,6 +268,7 @@ impl DesktopStudioApp {
                 return Ok(());
             }
             DawAction::Close => {
+                self.check_daw_song_change()?;
                 return self.close_daw_workspace();
             }
             _ => {}
@@ -284,7 +330,9 @@ impl DesktopStudioApp {
                 RecordState::Idle | RecordState::Failed(_) => {
                     let at = ws.playhead_position();
                     ws.start_recording(at)?;
-                    "Recording from the default input".into()
+                    // Capture opens asynchronously. The live recording state
+                    // reports whether the device opened and frames arrived.
+                    "Requested recording from the default input".into()
                 }
                 RecordState::Starting
                 | RecordState::Recording { .. }
@@ -393,7 +441,7 @@ impl DesktopStudioApp {
                 Ok("daw_v2_open".into())
             }
             ["daw_close"] => {
-                self.close_daw_workspace()?;
+                self.daw_action(DawAction::Close)?;
                 Ok("daw_v2_closed".into())
             }
             ["daw_add_take"] => {
@@ -494,10 +542,9 @@ impl DesktopStudioApp {
                 Ok(format!("saved {bytes} bytes"))
             }
             ["daw_load", path] => {
+                let fmt = self.load_daw_song(Path::new(path))?;
                 self.select_studio(StudioId::Audio);
-                let ws = self.open_daw_workspace()?;
-                let fmt = ws.load_daw_file(Path::new(path))?;
-                self.sync_daw_ui_summary();
+                self.mode_status = format!("Loaded song {path}");
                 Ok(format!("loaded {fmt:?}"))
             }
             _ => Err(format!("unknown DAW command: {line}")),
