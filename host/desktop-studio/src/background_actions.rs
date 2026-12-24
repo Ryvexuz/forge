@@ -1218,6 +1218,15 @@ impl DesktopStudioApp {
         if self.background_actions.background_imports {
             return self.start_mesh_import(format, path).map(drop);
         }
+        self.import_mesh_now(format, path)
+    }
+
+    /// Install the mesh before returning, without relying on a future frame.
+    pub(crate) fn import_mesh_now(
+        &mut self,
+        format: MeshFormat,
+        path: &Path,
+    ) -> Result<(), String> {
         check_mesh_file(format, path)?;
         match format {
             MeshFormat::Obj => self.load_obj_from_path(path),
