@@ -130,6 +130,18 @@ fn run_bridge(
     })
 }
 
+/// Thermal results end with a pass/fail verdict. Keep that verdict intact
+/// when publishing also needs a save or recovery notice. Other live views
+/// identify the completed run by the beginning of the status line.
+fn add_publication_notice(status: &mut String, area: &str, notice: &str) {
+    if area == "eda" {
+        *status = format!("{notice} {status}");
+    } else {
+        status.push_str(". ");
+        status.push_str(notice);
+    }
+}
+
 impl DesktopStudioApp {
     /// The live verb for the open document and the arguments Studio can fill in.
     /// `true` means the verb still needs input only the user has.
@@ -324,8 +336,7 @@ impl DesktopStudioApp {
             } else {
                 "Save the project to keep the new artifact records. Reopening without saving leaves these files unowned."
             };
-            self.mode_status.push_str(". ");
-            self.mode_status.push_str(warning);
+            add_publication_notice(&mut self.mode_status, run.area, warning);
             response.push_str(";warning=");
             response.push_str(warning);
         }
@@ -349,6 +360,23 @@ impl DesktopStudioApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_notices_keep_the_thermal_verdict_and_the_run_name() {
+        for verdict in ["pass", "fail"] {
+            let summary = format!("Live EDA thermal board: max 98.1 C, {verdict}");
+            let mut status = summary.clone();
+            add_publication_notice(&mut status, "eda", "Save the project.");
+            add_publication_notice(&mut status, "eda", "Backup retained.");
+            assert_eq!(
+                status,
+                format!("Backup retained. Save the project. {summary}")
+            );
+        }
+        let mut status = "Live game bundle level: ready".to_owned();
+        add_publication_notice(&mut status, "game", "Save the project.");
+        assert_eq!(status, "Live game bundle level: ready. Save the project.");
+    }
 
     #[test]
     fn completions_run_in_order_and_later_ones_wait_a_frame() {
