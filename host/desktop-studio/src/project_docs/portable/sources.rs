@@ -279,7 +279,7 @@ fn repoint(
             .ok_or_else(|| format!("no portable copy of {}", path.display()))
     };
     if let Some(payload) = data.studio_doc(media_ws::DOC_KEY) {
-        let text = media_ws::rewrite_footage(payload, &target)
+        let text = media_ws::rewrite_footage(payload, target)
             .map_err(|e| super::invalid(media_ws::DOC_KEY, e))?;
         data.studio_docs.insert(media_ws::DOC_KEY.to_owned(), text);
     }
