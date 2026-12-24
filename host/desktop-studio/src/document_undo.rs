@@ -758,7 +758,10 @@ impl Command<SimStudioState> for SimEditCommand {
     }
 }
 
-fn stage_sim_edit(sim: &SimStudioState, edit: &SimEdit) -> Result<SimStudioState, String> {
+pub(crate) fn stage_sim_edit(
+    sim: &SimStudioState,
+    edit: &SimEdit,
+) -> Result<SimStudioState, String> {
     let mut next = sim.clone();
     match *edit {
         SimEdit::CyclePreset => {
@@ -828,7 +831,7 @@ fn stage_sim_edit(sim: &SimStudioState, edit: &SimEdit) -> Result<SimStudioState
     Ok(next)
 }
 
-fn sim_authored_eq(a: &SimStudioState, b: &SimStudioState) -> bool {
+pub(crate) fn sim_authored_eq(a: &SimStudioState, b: &SimStudioState) -> bool {
     a.preset_idx == b.preset_idx
         && a.supported_strip == b.supported_strip
         && a.load_kn.to_bits() == b.load_kn.to_bits()
@@ -3016,11 +3019,26 @@ impl DesktopStudioApp {
     /// (preserving redo), or `Err` on invalid input (leaving state and history untouched).
     pub fn sim_apply_undoable_edit(&mut self, edit: SimEdit) -> Result<bool, String> {
         self.sync_sim_history();
-        let label = edit.label();
         let next = stage_sim_edit(&self.workspace.interactive.sim, &edit)?;
+        self.record_sim_edit(edit, next)
+    }
+
+    pub(crate) fn sim_edit_group_active(&self) -> bool {
+        self.document_undo.sim.tracked.is_group_active()
+    }
+
+    /// An interactive solve supplies the accepted solid as the command's
+    /// after-state. An unsuccessful proposal never invalidates the redo stack.
+    pub(crate) fn record_sim_edit(
+        &mut self,
+        edit: SimEdit,
+        next: SimStudioState,
+    ) -> Result<bool, String> {
+        let label = edit.label();
         if sim_authored_eq(&self.workspace.interactive.sim, &next) {
             return Ok(false);
         }
+        self.sync_sim_history();
         let cmd = SimEditCommand::from_staged(edit, self.workspace.interactive.sim.clone(), next);
         self.document_undo
             .sim

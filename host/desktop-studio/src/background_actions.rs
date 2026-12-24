@@ -28,6 +28,7 @@ use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use adaptive_geom::SourceMesh;
@@ -37,6 +38,7 @@ use live_link::LiveDocument;
 
 use crate::bridge_jobs::{BridgeJob, BridgeJobContext, BridgeJobError};
 use crate::capability_pipeline::{self, FemPipelineResult};
+use crate::document_undo::{DocumentKind, DocumentUndoStatus, SimEdit};
 use crate::import_scene::PreparedMesh;
 use crate::jobs_panel::PublicationOutcome;
 use crate::media_export::REEL_FRAMES;
@@ -196,6 +198,7 @@ struct ActiveAction {
     owner: ActionOwner,
     action: BackgroundAction,
     job: BridgeJob<Publish, String>,
+    beam: Option<Arc<BeamRequest>>,
 }
 
 /// Changes to the contents, including the worker's own files, are expected.
@@ -712,16 +715,60 @@ fn same_solution(a: &SimStudioState, b: &SimStudioState) -> bool {
 
 /// Whether `a` and `b` describe the same beam and load.
 fn same_beam(a: &SimStudioState, b: &SimStudioState) -> bool {
-    let inputs = |sim: &SimStudioState| {
-        (
-            sim.preset_idx,
-            sim.supported_strip,
-            sim.load_kn,
-            sim.stiffness_gpa,
-            sim.length_m,
-        )
-    };
-    inputs(a) == inputs(b)
+    crate::document_undo::sim_authored_eq(a, b)
+}
+
+#[derive(Debug)]
+enum BeamOperation {
+    Entry,
+    Explicit,
+    Edit(SimEdit),
+    History {
+        redo: bool,
+        before: Box<SimStudioState>,
+    },
+}
+
+type BeamAssets = (
+    Option<live_link::PhysicalAssetRecord>,
+    [Option<AssetState>; 3],
+);
+
+fn beam_assets(doc: &LiveDocument) -> BeamAssets {
+    (
+        doc.get_part("sim_cantilever").cloned(),
+        [
+            BEAM_RESULT_URI,
+            "live://cad/sim_cantilever",
+            "live://fem/sim_cantilever",
+        ]
+        .map(|uri| asset_state(&doc.db, uri)),
+    )
+}
+
+#[derive(Debug)]
+struct BeamRequest {
+    operation: BeamOperation,
+    before: SimStudioState,
+    target: SimStudioState,
+    history: DocumentUndoStatus,
+    incumbent: BeamAssets,
+}
+
+impl BeamRequest {
+    fn matches(&self, app: &DesktopStudioApp) -> bool {
+        let current = &app.workspace.interactive.sim;
+        let tracked = matches!(
+            self.operation,
+            BeamOperation::Edit(_) | BeamOperation::History { .. }
+        );
+        same_beam(current, &self.before)
+            && same_solution(current, &self.before)
+            && (!tracked
+                || (!app.sim_edit_group_active()
+                    && app.document_undo_status(DocumentKind::Sim) == self.history))
+            && beam_assets(&app.workspace.context.doc) == self.incumbent
+    }
 }
 
 /// Solves the beam in `sim`, or compares it on a finer mesh.
@@ -891,56 +938,200 @@ impl DesktopStudioApp {
         self.start_beam_job(true)
     }
 
+    fn pending_beam(&self) -> Option<&BeamRequest> {
+        let action = self.active_action(BackgroundAction::SolveFem)?;
+        if !action.owner.current(self) || action.job.is_cancelled() {
+            return None;
+        }
+        let request = action.beam.as_deref()?;
+        request.matches(self).then_some(request)
+    }
+
+    /// A series of button presses before publication describes one proposal.
+    /// The previous document stays editable, saveable and undoable as before.
+    pub(crate) fn proposed_beam(&self) -> Option<&SimStudioState> {
+        let request = self.pending_beam()?;
+        matches!(request.operation, BeamOperation::Edit(_)).then_some(&request.target)
+    }
+
+    pub(crate) fn propose_beam_edit(
+        &mut self,
+        edit: SimEdit,
+        target: SimStudioState,
+    ) -> Result<(), String> {
+        if same_beam(&target, &self.workspace.interactive.sim) {
+            if self.proposed_beam().is_some() {
+                self.cancel_background_action(BackgroundAction::SolveFem);
+            }
+            return Ok(());
+        }
+        let notice = format!(
+            "Proposed {} / {} kN / {} GPa",
+            target.preset_name(),
+            target.load_kn,
+            target.stiffness_gpa
+        );
+        let id = self.queue_beam(BeamOperation::Edit(edit), target)?;
+        self.mode_status = format!("{notice} (job #{id})");
+        if let Some(active) = self.active_action(BackgroundAction::SolveFem) {
+            active.owner.notice.replace(Some(self.mode_status.clone()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn preview_on_sim_entry(&mut self) -> Result<(), String> {
+        if !self.background_ui_actions() {
+            return capability_pipeline::providers::simulation::preview_solid(
+                &mut self.workspace.interactive.sim,
+            );
+        }
+        if self.workspace.interactive.sim.surface.is_none() && self.pending_beam().is_none() {
+            self.queue_beam(BeamOperation::Entry, self.workspace.interactive.sim.clone())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn leave_sim_panel(&mut self) {
+        if matches!(
+            self.pending_beam().map(|r| &r.operation),
+            Some(BeamOperation::Entry)
+        ) {
+            self.cancel_background_action(BackgroundAction::SolveFem);
+        }
+    }
+
+    pub(crate) fn refresh_beam_after_history(
+        &mut self,
+        redo: bool,
+        before: SimStudioState,
+    ) -> Result<(), String> {
+        let mut target = self.workspace.interactive.sim.clone();
+        if self.background_ui_actions() {
+            self.queue_beam(
+                BeamOperation::History {
+                    redo,
+                    before: Box::new(before),
+                },
+                target,
+            )?;
+        } else {
+            capability_pipeline::execute_real_fem_solve(
+                &mut target,
+                &mut self.workspace.context.doc,
+            )?;
+            self.workspace.interactive.sim = target;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_beam_history(
+        &mut self,
+        redo: bool,
+        before: SimStudioState,
+    ) -> Result<(), String> {
+        let restored = if redo {
+            self.undo_document(DocumentKind::Sim)?
+        } else {
+            self.redo_document(DocumentKind::Sim)?
+        };
+        if !restored {
+            return Err("Sim history moved before the failed solve could be restored".into());
+        }
+        self.workspace.interactive.sim = before;
+        Ok(())
+    }
+
     fn start_beam_job(&mut self, check_mesh: bool) -> Result<u64, String> {
         self.workspace.switch_mode(StudioMode::Sim);
-        let input = self.workspace.interactive.sim.clone();
-        let selection = self.workspace.context.selected_uri.clone();
-        let live_result = |app: &Self| {
-            let doc = &app.workspace.context.doc;
-            (
-                doc.get_part("sim_cantilever").cloned(),
-                [
-                    BEAM_RESULT_URI,
-                    "live://cad/sim_cantilever",
-                    "live://fem/sim_cantilever",
-                ]
-                .map(|uri| asset_state(&doc.db, uri)),
-            )
+        // SOLVE or 2X also accepts any proposal already visible to the user.
+        let (operation, target) = match self.pending_beam() {
+            Some(BeamRequest {
+                operation: BeamOperation::Edit(edit),
+                target,
+                ..
+            }) => (BeamOperation::Edit(edit.clone()), target.clone()),
+            _ => (
+                BeamOperation::Explicit,
+                self.workspace.interactive.sim.clone(),
+            ),
         };
-        let previous = live_result(self);
-        self.start_action(BackgroundAction::SolveFem, move |step| {
+        self.queue_beam_with_mesh(operation, target, check_mesh, true)
+    }
+
+    fn queue_beam(
+        &mut self,
+        operation: BeamOperation,
+        target: SimStudioState,
+    ) -> Result<u64, String> {
+        self.queue_beam_with_mesh(operation, target, false, false)
+    }
+
+    fn queue_beam_with_mesh(
+        &mut self,
+        operation: BeamOperation,
+        target: SimStudioState,
+        check_mesh: bool,
+        select: bool,
+    ) -> Result<u64, String> {
+        let request = Arc::new(BeamRequest {
+            operation,
+            target,
+            before: self.workspace.interactive.sim.clone(),
+            history: self.document_undo_status(DocumentKind::Sim),
+            incumbent: beam_assets(&self.workspace.context.doc),
+        });
+        let owner = request.clone();
+        let selection = self.workspace.context.selected_uri.clone();
+        let id = self.start_action(BackgroundAction::SolveFem, move |step| {
             step(0.1, "solving")?;
-            let mut sim = input.clone();
+            let mut sim = request.target.clone();
+            if matches!(request.operation, BeamOperation::Entry) {
+                capability_pipeline::providers::simulation::preview_solid(&mut sim)?;
+                return Ok(Box::new(move |app: &mut Self| {
+                    if app.active_undo_document() != Some(DocumentKind::Sim)
+                        || !request.matches(app)
+                    {
+                        return Ok(Publication::Discarded("Sim preview superseded".into()));
+                    }
+                    app.workspace.interactive.sim = sim;
+                    Ok(Publication::Published("Sim solid preview".into()))
+                }));
+            }
             let mut solved = LiveDocument::new();
             let result = solve_beam(&mut sim, &mut solved, check_mesh)?;
+            step(0.95, "checking solution")?;
             let status = beam_status(&sim, &result, check_mesh)?;
             Ok(Box::new(move |app: &mut Self| {
-                // Editing the beam solves it again, and that result is newer.
-                let current = &app.workspace.interactive.sim;
-                if !same_beam(current, &input)
-                    || !same_solution(current, &input)
-                    || live_result(app) != previous
-                {
+                if !request.matches(app) {
+                    let current = &app.workspace.interactive.sim;
                     let status = "FEM result discarded: the beam was changed meanwhile";
-                    // An edit from the Sim load control expects this specific
-                    // feedback. Never replace an unrelated, later notice.
-                    if current.load_kn != input.load_kn
+                    if current.load_kn != request.before.load_kn
                         && app.mode_status == format!("load: {:.0} kN", current.load_kn)
                     {
                         app.mode_status = status.into();
                     }
                     return Ok(Publication::Discarded(status.into()));
                 }
-                let context = &mut app.workspace.context;
-                publish_beam(&mut context.doc, &solved, &result.asset_uri)?;
-                if context.selected_uri == selection {
-                    context.selected_uri = Some(result.asset_uri);
+                if let BeamOperation::Edit(edit) = &request.operation {
+                    app.accept_sim_edit(edit.clone(), sim, |_, doc| {
+                        publish_beam(doc, &solved, &result.asset_uri)
+                    })?;
+                } else {
+                    publish_beam(&mut app.workspace.context.doc, &solved, &result.asset_uri)?;
+                    app.workspace.interactive.sim = sim;
                 }
-                sim.solve_count = app.workspace.interactive.sim.solve_count + 1;
-                app.workspace.interactive.sim = sim;
+                if select && app.workspace.context.selected_uri == selection {
+                    app.workspace.context.selected_uri = Some(result.asset_uri);
+                }
                 Ok(Publication::Published(status))
             }))
-        })
+        })?;
+        self.background_actions
+            .actions
+            .last_mut()
+            .expect("queued action")
+            .beam = Some(owner);
+        Ok(id)
     }
 
     /// The SOLVE and 2X MESH buttons.
@@ -1039,9 +1230,12 @@ impl DesktopStudioApp {
         job.on_finished(move || completions.push(move |app| app.finish_action(job_id)));
         self.mode_status = format!("Started {} (job #{job_id})", action.label());
         let owner = ActionOwner::new(self);
-        self.background_actions
-            .actions
-            .push(ActiveAction { owner, action, job });
+        self.background_actions.actions.push(ActiveAction {
+            owner,
+            action,
+            job,
+            beam: None,
+        });
         Ok(job_id)
     }
 
@@ -1069,7 +1263,12 @@ impl DesktopStudioApp {
         else {
             return;
         };
-        let ActiveAction { owner, action, job } = actions.remove(at);
+        let ActiveAction {
+            owner,
+            action,
+            job,
+            beam,
+        } = actions.remove(at);
         let report = owner.owns_status(self);
         // The worker's AssetDb stays empty. Only a current owner may execute
         // the closure that publishes files or changes the live project.
@@ -1082,6 +1281,19 @@ impl DesktopStudioApp {
             }
         } else {
             None
+        };
+        // History steps apply immediately. A rejected automatic solve must
+        // return the cursor to its original entry, unless a new owner took over.
+        let published = if owner.current(self)
+            && matches!(published, None | Some(Err(_)))
+            && let Some(request) = beam.as_deref()
+            && let BeamOperation::History { redo, before } = &request.operation
+            && request.matches(self)
+            && let Err(error) = self.restore_beam_history(*redo, (**before).clone())
+        {
+            Some(Err(error))
+        } else {
+            published
         };
         let outcome = match published {
             None => {
