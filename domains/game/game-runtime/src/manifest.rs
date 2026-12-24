@@ -4,11 +4,13 @@
 //! `.bslevel`, `.glb`, `.png`, and `.wav` assets, and runs `N` gameplay/physics frames without
 //! any dependency on `desktop-studio` or `broadsword-studio.exe`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use agent_api::{AgentJsonValueExt, JsonValue, parse_json};
 use asset_db::{fnv1a_64, sha256_hex};
+use foundation::json::{JsonOptions, JsonValue, parse_json_with_options};
 use live_link::import_glb_mesh_bytes;
 use live_link::level::PlayableLevel;
 use mediaio::limits::DecodeLimits;
@@ -44,30 +46,366 @@ pub struct ManifestSmokeReport {
     pub window_backend: &'static str,
 }
 
-fn validate_pkg_rel_path(rel: &str) -> Result<PathBuf, String> {
-    if rel.is_empty()
-        || rel.starts_with('/')
-        || rel.starts_with('\\')
-        || rel.contains('\\')
-        || rel.contains(':')
-        || rel
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(format!("unsafe relative path in manifest: '{rel}'"));
-    }
-    let mut target = PathBuf::new();
-    for seg in rel.split('/') {
-        target.push(seg);
-    }
-    Ok(target)
+pub const GAME_PKG_HEADER: &str = "BSGAMEPKG 1";
+pub const EXPORT_MANIFEST_SCHEMA_VERSION: u64 = 1;
+pub const GAME_EXE_PACKAGE_NAME: &str = if cfg!(windows) {
+    "broadsword-game.exe"
+} else {
+    "broadsword-game"
+};
+pub const LAUNCHER_SCRIPT_NAME: &str = if cfg!(windows) {
+    "launch_playtest.bat"
+} else {
+    "launch_playtest.sh"
+};
+
+const TEXT: &str = "PACKAGE_MANIFEST.txt";
+const JSON: &str = "export_manifest.json";
+const LEVEL: &str = "assets/level.bslevel";
+const MESH: &str = "assets/hero_character.glb";
+const IMAGE: &str = "assets/hero_albedo.png";
+const AUDIO: &str = "assets/soundtrack.wav";
+const SESSION: &str = "assets/session.bssession";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackageUse {
+    // A separately installed game can open a JSON-only scene.
+    Standalone,
+    // Studio exports the current platform's player and launcher together.
+    Portable,
 }
 
-fn json_obj_field<'a>(val: &'a JsonValue, key: &str) -> Result<&'a JsonValue, String> {
-    val.req_object()
-        .map_err(|e| e.to_string())?
+fn io_error(path: &Path, error: std::io::Error) -> String {
+    format!("{}: {error}", path.display())
+}
+
+fn linked(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
+
+fn check_directory(path: &Path) -> Result<(), String> {
+    let meta = path.symlink_metadata().map_err(|e| io_error(path, e))?;
+    if linked(&meta) || !meta.is_dir() {
+        return Err(format!(
+            "invalid or linked package directory {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+// Missing and present-but-unusable are different for the optional text file.
+// Validate directories separately before looking at any of their children.
+fn read_file(path: &Path, expected_len: Option<u64>) -> Result<Option<Vec<u8>>, String> {
+    let meta = match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_error(path, e)),
+        Ok(meta) => meta,
+    };
+    if linked(&meta) || !meta.is_file() {
+        return Err(format!("invalid or linked package file {}", path.display()));
+    }
+    let mut file = fs::File::open(path).map_err(|e| io_error(path, e))?;
+    let opened = file.metadata().map_err(|e| io_error(path, e))?;
+    if !opened.is_file() || expected_len.is_some_and(|len| len != opened.len()) {
+        return Err(format!("file type or size mismatch for {}", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.nlink() != 1 || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+            return Err(format!(
+                "linked or replaced package file {}",
+                path.display()
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| io_error(path, e))?;
+    Ok(Some(bytes))
+}
+
+fn required_file(path: &Path, expected_len: Option<u64>) -> Result<Vec<u8>, String> {
+    read_file(path, expected_len)?.ok_or_else(|| format!("missing package file {}", path.display()))
+}
+
+fn string<'a>(value: &'a JsonValue, key: &str) -> Result<&'a str, String> {
+    value
         .get(key)
-        .ok_or_else(|| format!("manifest missing field '{key}'"))
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| format!("{JSON} missing string '{key}'"))
+}
+
+fn number(value: &JsonValue, key: &str) -> Result<u64, String> {
+    value
+        .get(key)
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| format!("{JSON} missing unsigned integer '{key}'"))
+}
+
+fn boolean(value: &JsonValue, key: &str) -> Result<bool, String> {
+    value
+        .get(key)
+        .and_then(JsonValue::as_bool)
+        .ok_or_else(|| format!("{JSON} missing boolean '{key}'"))
+}
+
+#[derive(PartialEq, Eq)]
+struct Digest<'a> {
+    size: u64,
+    fnv: &'a str,
+}
+
+struct Member<'a> {
+    digest: Digest<'a>,
+    sha: &'a str,
+}
+
+impl Member<'_> {
+    fn verify(&self, name: &str, bytes: &[u8]) -> Result<String, String> {
+        self.digest.verify(name, bytes)?;
+        let actual = sha256_hex(bytes);
+        if actual != self.sha {
+            return Err(format!(
+                "sha256 mismatch for '{name}': expected {}, got {actual}",
+                self.sha
+            ));
+        }
+        Ok(actual)
+    }
+}
+
+impl Digest<'_> {
+    fn verify(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() as u64 != self.size {
+            return Err(format!(
+                "size mismatch for '{name}': expected {}, got {}",
+                self.size,
+                bytes.len()
+            ));
+        }
+        if format!("{:016x}", fnv1a_64(bytes)) != self.fnv {
+            return Err(format!("checksum mismatch for '{name}' (fnv1a64)"));
+        }
+        Ok(())
+    }
+}
+
+fn text_inventory(text: &str) -> Result<BTreeMap<&str, Digest<'_>>, String> {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    if lines.next().map(str::trim) != Some(GAME_PKG_HEADER) {
+        return Err(format!("{TEXT} expected header '{GAME_PKG_HEADER}'"));
+    }
+    let mut members = BTreeMap::new();
+    for line in lines {
+        // Never trim a path or normalize a second spelling into a valid one.
+        let mut fields = line.split('|');
+        let (Some(name), Some(size), Some(fnv), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(format!("malformed {TEXT} entry '{line}'"));
+        };
+        let size = size
+            .parse()
+            .map_err(|_| format!("bad length for '{name}' in {TEXT}"))?;
+        if members.insert(name, Digest { size, fnv }).is_some() {
+            return Err(format!("duplicate {TEXT} member '{name}'"));
+        }
+    }
+    Ok(members)
+}
+
+struct Inventory {
+    count: usize,
+    // Only retain the content the caller needs. In particular, do not reopen a
+    // path after verifying it to decode or inspect different bytes.
+    files: BTreeMap<String, (Vec<u8>, String)>,
+}
+
+impl Inventory {
+    fn take(&mut self, name: &str) -> Result<(Vec<u8>, String), String> {
+        self.files
+            .remove(name)
+            .ok_or_else(|| format!("{JSON} missing '{name}'"))
+    }
+}
+
+fn json_inventory(
+    root: &JsonValue,
+    purpose: PackageUse,
+) -> Result<BTreeMap<&str, Member<'_>>, String> {
+    if number(root, "schema_version")? != EXPORT_MANIFEST_SCHEMA_VERSION
+        || root
+            .get("package_format")
+            .is_some_and(|v| v.as_str() != Some(GAME_PKG_HEADER))
+    {
+        return Err(format!("unsupported {JSON} version or package format"));
+    }
+    if boolean(root, "is_authored_scene")? == boolean(root, "is_demo_fallback")? {
+        return Err(format!(
+            "{JSON} is_authored_scene must be !is_demo_fallback"
+        ));
+    }
+    let exe = root.get("executable").ok_or("missing executable object")?;
+    if !boolean(exe, "present")? {
+        return Err(format!("{JSON} executable.present must be true"));
+    }
+    let player = string(exe, "package_path")?;
+    let launcher = match player {
+        "broadsword-game" => "launch_playtest.sh",
+        "broadsword-game.exe" => "launch_playtest.bat",
+        _ => return Err(format!("unexpected packaged executable '{player}'")),
+    };
+    if purpose == PackageUse::Portable && player != GAME_EXE_PACKAGE_NAME {
+        return Err(format!(
+            "{JSON} executable.package_path must be {GAME_EXE_PACKAGE_NAME}"
+        ));
+    }
+
+    let entries = root
+        .get("assets")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing assets array")?;
+    let mut members = BTreeMap::new();
+
+    // v1 has one canonical ASCII path per role. Checking membership before
+    // filesystem access excludes case, Unicode and component aliases on every
+    // platform, without interpreting foreign paths or scanning neighbors.
+    for entry in entries {
+        let name = string(entry, "path")?;
+        let role = match name {
+            LEVEL => "level",
+            MESH => "mesh",
+            IMAGE => "texture",
+            AUDIO => "audio",
+            SESSION => "session",
+            TEXT => "manifest",
+            rel if rel == player => "executable",
+            rel if rel == launcher => "launcher",
+            _ => return Err(format!("unexpected package member '{name}'")),
+        };
+        if entry.get("kind").is_some_and(|v| v.as_str() != Some(role)) {
+            return Err(format!("wrong role for '{name}', expected '{role}'"));
+        }
+        let digest = Digest {
+            size: number(entry, "size_bytes")?,
+            fnv: string(entry, "fnv1a64")?,
+        };
+        let sha = string(entry, "sha256")?;
+        if name == player
+            && (exe
+                .get("size_bytes")
+                .is_some_and(|v| v.as_u64() != Some(digest.size))
+                || exe.get("sha256").is_some_and(|v| v.as_str() != Some(sha)))
+        {
+            return Err(format!("conflicting executable metadata for '{name}'"));
+        }
+        if members.insert(name, Member { digest, sha }).is_some() {
+            return Err(format!("duplicate {JSON} member '{name}'"));
+        }
+    }
+    for name in [LEVEL, MESH, IMAGE, AUDIO, player, launcher] {
+        let optional = purpose == PackageUse::Standalone && (name == player || name == launcher);
+        if !optional && !members.contains_key(name) {
+            return Err(format!("{JSON} missing '{name}'"));
+        }
+    }
+    Ok(members)
+}
+
+fn verify(manifest_path: &Path, purpose: PackageUse) -> Result<(JsonValue, Inventory), String> {
+    let dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut parent = PathBuf::new();
+    for part in dir.components() {
+        parent.push(part);
+        if matches!(part, std::path::Component::Normal(_)) {
+            check_directory(&parent)?;
+        }
+    }
+    let json = required_file(manifest_path, None)?;
+    let options = JsonOptions {
+        reject_duplicate_keys: true,
+        ..JsonOptions::default()
+    };
+    let root = parse_json_with_options(
+        std::str::from_utf8(&json).map_err(|e| e.to_string())?,
+        options,
+    )
+    .map_err(|e| format!("invalid {JSON}: {e}"))?;
+    let mut members = json_inventory(&root, purpose)?;
+
+    let text = read_file(&dir.join(TEXT), None)?;
+    if purpose == PackageUse::Portable && text.is_none() {
+        return Err(format!("missing {TEXT}"));
+    }
+    let mut listed = text
+        .as_deref()
+        .map(|bytes| text_inventory(std::str::from_utf8(bytes).map_err(|e| e.to_string())?))
+        .transpose()?;
+    // Either inventory may authenticate the other. Check these claims against
+    // the exact inputs parsed above, never an alternate path or serialization.
+    // Studio's public count has always been the number of verified text rows.
+    let count = listed.as_ref().map_or(members.len(), BTreeMap::len);
+    if let Some(member) = members.remove(TEXT) {
+        let bytes = text
+            .as_deref()
+            .ok_or("claimed PACKAGE_MANIFEST.txt is missing")?;
+        member.verify(TEXT, bytes)?;
+    }
+    if let Some(listed) = &mut listed {
+        if let Some(digest) = listed.remove(JSON) {
+            if manifest_path.file_name().and_then(|s| s.to_str()) != Some(JSON) {
+                return Err(format!("{TEXT} points to a different JSON manifest"));
+            }
+            digest.verify(JSON, &json)?;
+        }
+        for (name, member) in &members {
+            if listed.remove(*name).as_ref() != Some(&member.digest) {
+                return Err(format!("{TEXT} and {JSON} disagree about '{name}'"));
+            }
+        }
+        if let Some(name) = listed.keys().next() {
+            return Err(format!("unexpected {TEXT} member '{name}'"));
+        }
+    }
+
+    check_directory(&dir.join("assets"))?;
+    let mut verified = Inventory {
+        count,
+        files: BTreeMap::new(),
+    };
+    for (name, member) in members {
+        let bytes = required_file(&dir.join(name), Some(member.digest.size))?;
+        let actual_sha = member.verify(name, &bytes)?;
+        let keep = match purpose {
+            PackageUse::Standalone => matches!(name, LEVEL | MESH | IMAGE | AUDIO),
+            PackageUse::Portable => name == LAUNCHER_SCRIPT_NAME,
+        };
+        if keep {
+            verified.files.insert(name.to_owned(), (bytes, actual_sha));
+        }
+    }
+    Ok((root, verified))
+}
+
+/// Check both inventories of a self-contained Studio export. Return the number
+/// of verified text rows and the verified launcher source for Studio's platform
+/// and relocation checks. This does not execute the launcher or the player.
+pub fn verify_portable_inventory(dir: &Path) -> Result<(usize, String), String> {
+    let (_, mut verified) = verify(&dir.join(JSON), PackageUse::Portable)?;
+    let (bytes, _) = verified.take(LAUNCHER_SCRIPT_NAME)?;
+    let launcher = String::from_utf8(bytes).map_err(|e| format!("{LAUNCHER_SCRIPT_NAME}: {e}"))?;
+    Ok((verified.count, launcher))
 }
 
 pub fn run_manifest_smoke_session(
@@ -77,155 +415,13 @@ pub fn run_manifest_smoke_session(
     if frames == 0 {
         return Err("smoke session requires --smoke-frames >= 1".to_string());
     }
-    let manifest_txt = std::fs::read_to_string(manifest_path)
-        .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
-    let root_json = parse_json(&manifest_txt)
-        .map_err(|e| format!("invalid export_manifest.json: {e}"))?;
+    let (root, mut verified) = verify(manifest_path, PackageUse::Standalone)?;
+    let scene = root.get("scene").ok_or("missing scene object")?;
+    let expected_level_name = string(scene, "level_name")?;
+    let expected_entity_count =
+        usize::try_from(number(scene, "entity_count")?).map_err(|e| e.to_string())?;
 
-    let schema = json_obj_field(&root_json, "schema_version")?
-        .req_u64()
-        .map_err(|e| e.to_string())?;
-    if schema != 1 {
-        return Err(format!("unsupported export_manifest schema_version {schema}"));
-    }
-
-    let is_authored = json_obj_field(&root_json, "is_authored_scene")?
-        .req_bool()
-        .map_err(|e| e.to_string())?;
-    let is_demo = json_obj_field(&root_json, "is_demo_fallback")?
-        .req_bool()
-        .map_err(|e| e.to_string())?;
-    if is_authored == is_demo {
-        return Err("export_manifest.json invariant violated: is_authored_scene == is_demo_fallback".to_string());
-    }
-
-    let exe_obj = json_obj_field(&root_json, "executable")?;
-    let exe_present = json_obj_field(exe_obj, "present")?
-        .req_bool()
-        .map_err(|e| e.to_string())?;
-    if !exe_present {
-        return Err("export_manifest.json reports executable.present=false".to_string());
-    }
-    let exe_pkg_path = json_obj_field(exe_obj, "package_path")?
-        .req_str()
-        .map_err(|e| e.to_string())?;
-    if exe_pkg_path != "broadsword-game.exe" && exe_pkg_path != "broadsword-game" {
-        return Err(format!(
-            "unexpected packaged executable '{exe_pkg_path}' (expected standalone broadsword-game)"
-        ));
-    }
-
-    let scene_obj = json_obj_field(&root_json, "scene")?;
-    let expected_level_name = json_obj_field(scene_obj, "level_name")?
-        .req_str()
-        .map_err(|e| e.to_string())?
-        .to_string();
-    let expected_entity_count = json_obj_field(scene_obj, "entity_count")?
-        .req_usize()
-        .map_err(|e| e.to_string())?;
-
-    let pkg_root = manifest_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-
-    // Fail closed if PACKAGE_MANIFEST.txt exists and disagrees or has path traversal.
-    let txt_manifest_path = pkg_root.join("PACKAGE_MANIFEST.txt");
-    if txt_manifest_path.is_file() {
-        let txt = std::fs::read_to_string(&txt_manifest_path)
-            .map_err(|e| format!("failed to read PACKAGE_MANIFEST.txt: {e}"))?;
-        let mut lines = txt.lines().map(str::trim).filter(|l| !l.is_empty());
-        let header = lines
-            .next()
-            .ok_or_else(|| "empty PACKAGE_MANIFEST.txt".to_string())?;
-        if header != "BSGAMEPKG 1" {
-            return Err(format!("invalid PACKAGE_MANIFEST.txt header '{header}'"));
-        }
-        for line in lines {
-            let parts: Vec<&str> = line.split('|').collect();
-            if parts.len() != 3 {
-                return Err(format!("malformed PACKAGE_MANIFEST.txt line '{line}'"));
-            }
-            let rel_pb = validate_pkg_rel_path(parts[0])?;
-            let exp_len: usize = parts[1]
-                .parse()
-                .map_err(|_| format!("bad length in PACKAGE_MANIFEST.txt: '{}'", parts[1]))?;
-            let bytes = std::fs::read(pkg_root.join(rel_pb))
-                .map_err(|e| format!("missing package entry '{}': {e}", parts[0]))?;
-            if bytes.len() != exp_len {
-                return Err(format!(
-                    "PACKAGE_MANIFEST.txt size mismatch for '{}': expected {exp_len}, got {}",
-                    parts[0],
-                    bytes.len()
-                ));
-            }
-            let got_fnv = format!("{:016x}", fnv1a_64(&bytes));
-            if got_fnv != parts[2] {
-                return Err(format!(
-                    "PACKAGE_MANIFEST.txt fnv1a64 mismatch for '{}': expected {}, got {got_fnv}",
-                    parts[0], parts[2]
-                ));
-            }
-        }
-    }
-
-    let assets = json_obj_field(&root_json, "assets")?
-        .req_array()
-        .map_err(|e| e.to_string())?;
-
-    let mut level_bytes: Option<Vec<u8>> = None;
-    let mut glb_bytes_and_sha: Option<(Vec<u8>, String)> = None;
-    let mut png_bytes_and_sha: Option<(Vec<u8>, String)> = None;
-    let mut wav_bytes_and_sha: Option<(Vec<u8>, String)> = None;
-
-    for entry in assets {
-        let rel = json_obj_field(entry, "path")?
-            .req_str()
-            .map_err(|e| e.to_string())?;
-        let expected_size = json_obj_field(entry, "size_bytes")?
-            .req_usize()
-            .map_err(|e| e.to_string())?;
-        let expected_sha = json_obj_field(entry, "sha256")?
-            .req_str()
-            .map_err(|e| e.to_string())?;
-        let expected_fnv = json_obj_field(entry, "fnv1a64")?
-            .req_str()
-            .map_err(|e| e.to_string())?;
-
-        let rel_pb = validate_pkg_rel_path(rel)?;
-        let full_path = pkg_root.join(rel_pb);
-        let bytes = std::fs::read(&full_path)
-            .map_err(|e| format!("failed to read asset '{}': {e}", full_path.display()))?;
-        if bytes.len() != expected_size {
-            return Err(format!(
-                "size mismatch for '{rel}': expected {expected_size}, got {}",
-                bytes.len()
-            ));
-        }
-        let actual_sha = sha256_hex(&bytes);
-        if actual_sha != expected_sha {
-            return Err(format!(
-                "SHA-256 tamper detected for '{rel}': expected {expected_sha}, got {actual_sha}"
-            ));
-        }
-        let actual_fnv = format!("{:016x}", fnv1a_64(&bytes));
-        if actual_fnv != expected_fnv {
-            return Err(format!(
-                "FNV-1a tamper detected for '{rel}': expected {expected_fnv}, got {actual_fnv}"
-            ));
-        }
-
-        match rel {
-            "assets/level.bslevel" => level_bytes = Some(bytes),
-            "assets/hero_character.glb" => glb_bytes_and_sha = Some((bytes, actual_sha)),
-            "assets/hero_albedo.png" => png_bytes_and_sha = Some((bytes, actual_sha)),
-            "assets/soundtrack.wav" => wav_bytes_and_sha = Some((bytes, actual_sha)),
-            _ => {}
-        }
-    }
-
-    let level_raw = level_bytes
-        .ok_or_else(|| "export_manifest.json missing assets/level.bslevel".to_string())?;
+    let (level_raw, _) = verified.take(LEVEL)?;
     let level_str = std::str::from_utf8(&level_raw)
         .map_err(|e| format!("assets/level.bslevel invalid UTF-8: {e}"))?;
     let level = PlayableLevel::from_text(level_str).map_err(|e| e.to_string())?;
@@ -243,23 +439,20 @@ pub fn run_manifest_smoke_session(
         ));
     }
 
-    let (glb_bytes, glb_sha256) = glb_bytes_and_sha
-        .ok_or_else(|| "export_manifest.json missing assets/hero_character.glb".to_string())?;
+    let (glb_bytes, glb_sha256) = verified.take(MESH)?;
     let decoded_glb = import_glb_mesh_bytes(&glb_bytes)?;
     if decoded_glb.positions.is_empty() || decoded_glb.indices.is_empty() {
         return Err("hero_character.glb has empty mesh geometry".to_string());
     }
 
-    let (png_bytes, png_sha256) = png_bytes_and_sha
-        .ok_or_else(|| "export_manifest.json missing assets/hero_albedo.png".to_string())?;
+    let (png_bytes, png_sha256) = verified.take(IMAGE)?;
     let decoded_png = decode_png(&png_bytes, &DecodeLimits::standard_4k())
         .map_err(|e| format!("hero_albedo.png decode failed: {e}"))?;
     if decoded_png.width == 0 || decoded_png.height == 0 || decoded_png.data.is_empty() {
         return Err("hero_albedo.png decoded empty image".to_string());
     }
 
-    let (wav_bytes, wav_sha256) = wav_bytes_and_sha
-        .ok_or_else(|| "export_manifest.json missing assets/soundtrack.wav".to_string())?;
+    let (wav_bytes, wav_sha256) = verified.take(AUDIO)?;
     let decoded_wav = decode_wav(&wav_bytes, &DecodeLimits::standard_4k())
         .map_err(|e| format!("soundtrack.wav decode failed: {e}"))?;
     let wav_frames = decoded_wav.frame_count();

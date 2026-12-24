@@ -907,9 +907,9 @@ name = "game-runtime"
 version = "0.1.0"
 dependencies = [
  "adaptive-geom",
- "agent-api",
  "asset-db",
  "audio-device",
+ "foundation",
  "live-link",
  "mediaio",
  "rapier3d",
