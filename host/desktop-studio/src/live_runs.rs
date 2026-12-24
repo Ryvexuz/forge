@@ -553,11 +553,21 @@ impl DesktopStudioApp {
         };
         let run = active.remove(at);
         let title = run.title.clone();
-        let current = run.session == self.session_identity;
+        // Tracking displayed a start notice, so a visible save warning must
+        // be newer. Keep it first, along with any new artifact or cleanup advice.
+        let save_notice = self
+            .showing_project_save_warning()
+            .then(|| self.mode_status.clone());
+        let report = run.session == self.session_identity && save_notice.is_none();
         let status = match self.publish_live(run) {
-            Ok(_) => PublicationOutcome::Published,
+            Ok(_) => {
+                if let Some(notice) = save_notice {
+                    self.mode_status = format!("{notice}. {}", self.mode_status);
+                }
+                PublicationOutcome::Published
+            }
             Err(LiveFailure::Cancelled) => {
-                if current {
+                if report {
                     self.mode_status = format!("Cancelled live run {title}");
                 }
                 PublicationOutcome::Cancelled
@@ -565,7 +575,7 @@ impl DesktopStudioApp {
             Err(LiveFailure::Discarded(message)) => PublicationOutcome::Discarded(message),
             Err(LiveFailure::Failed(message)) => PublicationOutcome::Failed(message),
         };
-        if current
+        if report
             && let PublicationOutcome::Failed(message) | PublicationOutcome::Discarded(message) =
                 &status
         {
@@ -575,7 +585,7 @@ impl DesktopStudioApp {
             .finish_publication(job_id, status, &self.bg_pool);
         if self.jobs_panel.is_open()
             && let Err(message) = self.refresh_jobs_panel()
-            && current
+            && report
         {
             self.show_ui_error("Jobs panel", &message);
         }
