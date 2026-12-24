@@ -14,7 +14,7 @@ use viewport_tools::{
     Camera, Catch, Drag, Gizmo, Handle, Mode, Region, Shape, Snap, Up, View, into_object,
 };
 
-use super::{EditError, LevelEditor};
+use super::{Brush, EditError, LevelEditor, Tool};
 
 /// What objects look like, which the level itself does not know.
 pub trait Shapes {
@@ -63,6 +63,7 @@ enum Action {
         extend: bool,
     },
     Handle(Box<Drag>),
+    Sculpt,
 }
 
 struct Press {
@@ -82,7 +83,11 @@ pub struct Viewport {
     pub snapping: bool,
     /// What a selection rectangle catches.
     pub catch: Catch,
+    /// The brush in hand. With one, the primary button shapes the ground
+    /// instead of selecting.
+    pub sculpt: Option<(Brush, Tool)>,
     size: [f64; 2],
+    cursor: Option<[f64; 2]>,
     press: Option<Press>,
     hover: Option<Handle>,
     clicked: Option<[f64; 2]>,
@@ -100,6 +105,8 @@ impl Default for Viewport {
             },
             snapping: false,
             catch: Catch::Touching,
+            sculpt: None,
+            cursor: None,
             size: [1280.0, 720.0],
             press: None,
             hover: None,
@@ -149,7 +156,9 @@ impl Viewport {
     /// The handles to draw, in pixels.
     pub fn handles(&self, editor: &LevelEditor) -> Vec<Shape> {
         match (self.view(), self.target(editor)) {
-            (Some(view), Some(target)) => self.gizmo.shapes(&view, &target),
+            (Some(view), Some(target)) if self.sculpt.is_none() => {
+                self.gizmo.shapes(&view, &target)
+            }
             _ => Vec::new(),
         }
     }
@@ -178,6 +187,21 @@ impl Viewport {
         }
     }
 
+    /// Where the brush would touch the ground, and a ring around it to draw.
+    pub fn brush_ring(&self, editor: &LevelEditor) -> Option<(DVec3, Vec<DVec3>)> {
+        const POINTS: u32 = 64;
+        let (brush, _) = self.sculpt?;
+        let at = editor.ground_under(self.view()?.ray(self.cursor?))?;
+        let around = (0..POINTS).map(|i| {
+            let turn = f64::from(i) / f64::from(POINTS) * std::f64::consts::TAU;
+            [
+                at.x + brush.radius * turn.cos(),
+                at.z + brush.radius * turn.sin(),
+            ]
+        });
+        Some((at, editor.ground_at(around)))
+    }
+
     /// Whether the movement keys fly the camera now, through [`Camera::fly`].
     pub fn flying(&self) -> bool {
         matches!(
@@ -193,21 +217,28 @@ impl Viewport {
 
     /// The primary button selects and drags handles, or orbits with Alt held.
     /// The middle button pans and the secondary one looks around. While one
-    /// button is held, others do nothing.
+    /// button is held, others do nothing. With a brush in hand, Shift turns
+    /// its effect around and Ctrl smooths. Refused if there is no ground to
+    /// shape.
     pub fn press(
         &mut self,
         editor: &mut LevelEditor,
         button: Button,
         cursor: [f64; 2],
         keys: Keys,
-    ) {
+    ) -> Result<(), EditError> {
+        self.cursor = Some(cursor);
         if self.press.is_some() {
-            return;
+            return Ok(());
         }
         let action = match button {
             Button::Middle => Action::Pan,
             Button::Secondary => Action::Look,
             Button::Primary if keys.alt => Action::Orbit,
+            Button::Primary if let Some((brush, tool)) = self.sculpt => {
+                editor.begin_stroke(brush, held(tool, keys))?;
+                Action::Sculpt
+            }
             Button::Primary => match self.grab(editor, cursor) {
                 Some(drag) => Action::Handle(Box::new(drag)),
                 None => Action::Click {
@@ -224,6 +255,23 @@ impl Viewport {
             last: cursor,
             action,
         });
+        Ok(())
+    }
+
+    /// Let time pass. A brush held down works on the ground, even while the
+    /// mouse rests. Returns the ground that changed, as in
+    /// [`LevelEditor::stroke_to`].
+    pub fn tick(&mut self, editor: &mut LevelEditor, seconds: f64) -> Option<[[f64; 2]; 2]> {
+        let Some(Press {
+            action: Action::Sculpt,
+            last,
+            ..
+        }) = self.press
+        else {
+            return None;
+        };
+        let at = editor.ground_under(self.view()?.ray(last))?;
+        editor.stroke_to([at.x, at.z], seconds)
     }
 
     fn grab(&self, editor: &mut LevelEditor, cursor: [f64; 2]) -> Option<Drag> {
@@ -236,8 +284,10 @@ impl Viewport {
     /// Call this for every cursor event, with or without a button held.
     pub fn moved(&mut self, editor: &mut LevelEditor, cursor: [f64; 2], keys: Keys) {
         let view = self.view();
+        self.cursor = Some(cursor);
         let Some(press) = &mut self.press else {
             self.hover = view
+                .filter(|_| self.sculpt.is_none())
                 .zip(self.target(editor))
                 .and_then(|(view, target)| self.gizmo.hit(&view, &target, cursor));
             return;
@@ -257,6 +307,7 @@ impl Viewport {
                 }
             }
             Action::Rectangle { to, .. } => *to = cursor,
+            Action::Sculpt => {}
             Action::Handle(drag) => {
                 let snap = if self.snapping != keys.ctrl {
                     self.steps
@@ -282,6 +333,7 @@ impl Viewport {
         };
         match press.action {
             Action::Orbit | Action::Pan | Action::Look => {}
+            Action::Sculpt => return editor.finish_stroke(),
             Action::Click { extend } => self.click(editor, shapes, press.from, extend),
             Action::Rectangle { to, extend } => {
                 let mut caught = self.caught(editor, shapes, Region::new(press.from, to));
@@ -302,14 +354,12 @@ impl Viewport {
     }
 
     /// Give up the action in progress, for Escape or a lost window. A handle
-    /// drag goes back to where it started.
+    /// drag or a brush stroke is taken back.
     pub fn cancel(&mut self, editor: &mut LevelEditor) {
-        if let Some(Press {
-            action: Action::Handle(_),
-            ..
-        }) = self.press.take()
-        {
-            editor.cancel_drag();
+        match self.press.take().map(|press| press.action) {
+            Some(Action::Handle(_)) => editor.cancel_drag(),
+            Some(Action::Sculpt) => editor.cancel_stroke(),
+            _ => {}
         }
         self.hover = None;
     }
@@ -444,6 +494,16 @@ impl Viewport {
             caught.retain(|id| !cut.contains(id));
         }
         caught
+    }
+}
+
+/// The brush's tool with these keys held.
+fn held(tool: Tool, keys: Keys) -> Tool {
+    match tool {
+        _ if keys.ctrl => Tool::Smooth { rate: 4.0 },
+        Tool::Raise { rate } if keys.shift => Tool::Raise { rate: -rate },
+        Tool::Noise { rate, size } if keys.shift => Tool::Noise { rate: -rate, size },
+        tool => tool,
     }
 }
 

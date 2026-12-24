@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use foundation::aabb::DAabb3;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
-use game_editor::level_edit::{Button, Keys, LevelEditor, Shapes, Viewport};
-use live_link::level_document::{Components, Entity, LevelDocument, prefab_child_id};
+use game_editor::level_edit::{Brush, Button, Keys, LevelEditor, Shapes, Tool, Viewport};
+use live_link::level_document::{Components, Entity, LevelDocument, Terrain, prefab_child_id};
 use viewport_tools::{Axis, Catch, Handle, Mode, Side};
 
 const NONE: Keys = Keys {
@@ -64,7 +64,7 @@ fn drag(
     to: [f64; 2],
     keys: Keys,
 ) {
-    viewport.press(editor, Button::Primary, from, keys);
+    viewport.press(editor, Button::Primary, from, keys).unwrap();
     for i in 1..=8 {
         let part = |a: usize| from[a] + (to[a] - from[a]) * f64::from(i) / 8.0;
         viewport.moved(editor, [part(0), part(1)], keys);
@@ -128,7 +128,9 @@ fn a_rectangle_selects_across_the_view() {
     let (mut editor, mut viewport) = row();
     let from = pixel(&viewport, [-4.5, 1.2, 0.5]);
     let to = pixel(&viewport, [0.1, -1.2, 0.5]);
-    viewport.press(&mut editor, Button::Primary, from, NONE);
+    viewport
+        .press(&mut editor, Button::Primary, from, NONE)
+        .unwrap();
     viewport.moved(&mut editor, to, NONE);
     let shown = viewport.rectangle().unwrap();
     assert_eq!((shown.min(), shown.max()), (from, to));
@@ -163,7 +165,9 @@ fn icons_are_picked_before_models() {
         [4, 2]
     );
     assert_eq!(viewport.under(&editor, &shapes, [at[0] + 14.0, at[1]]), [2]);
-    viewport.press(&mut editor, Button::Primary, at, NONE);
+    viewport
+        .press(&mut editor, Button::Primary, at, NONE)
+        .unwrap();
     viewport
         .release(&mut editor, &shapes, Button::Primary)
         .unwrap();
@@ -209,13 +213,17 @@ fn giving_up_a_drag_puts_everything_back() {
     editor.select([2]);
     viewport.gizmo.mode = Mode::Scale;
     let from = pixel(&viewport, [0.0, 0.8, 0.0]);
-    viewport.press(&mut editor, Button::Primary, from, NONE);
+    viewport
+        .press(&mut editor, Button::Primary, from, NONE)
+        .unwrap();
     viewport.moved(&mut editor, [from[0], from[1] - 90.0], NONE);
     assert_ne!(editor.level(), &first);
     // The camera and the other buttons wait.
     let camera = viewport.camera;
     viewport.scroll(2.0, from);
-    viewport.press(&mut editor, Button::Middle, from, NONE);
+    viewport
+        .press(&mut editor, Button::Middle, from, NONE)
+        .unwrap();
     assert_eq!(viewport.camera, camera);
     viewport.cancel(&mut editor);
     assert_eq!(editor.level(), &first);
@@ -237,7 +245,9 @@ fn the_other_buttons_move_the_camera() {
         (Button::Secondary, NONE, false, true),
     ] {
         viewport.camera = start;
-        viewport.press(&mut editor, button, [500.0, 400.0], keys);
+        viewport
+            .press(&mut editor, button, [500.0, 400.0], keys)
+            .unwrap();
         assert_eq!(viewport.flying(), button == Button::Secondary);
         viewport.moved(&mut editor, [560.0, 430.0], keys);
         viewport
@@ -270,4 +280,70 @@ fn framing_shows_the_selection_with_its_children() {
     assert!(viewport.camera.distance() < whole / 2.0);
     let empty = LevelEditor::new(LevelDocument::new("empty")).unwrap();
     assert!(!viewport.frame(&empty, &cubes));
+}
+
+#[test]
+fn a_brush_shapes_the_ground_under_the_mouse() {
+    let (mut editor, mut viewport) = row();
+    viewport.camera.orbit([0.0, 120.0]);
+    viewport.sculpt = Some((
+        Brush {
+            radius: 2.0,
+            ..Brush::default()
+        },
+        Tool::Raise { rate: 1.0 },
+    ));
+    let centre = [500.0, 400.0];
+    let primary = Button::Primary;
+    // Without terrain there is nothing to shape, and the user hears why.
+    assert!(viewport.press(&mut editor, primary, centre, NONE).is_err());
+    assert_eq!(viewport.tick(&mut editor, 0.1), None);
+    editor
+        .edit("Terrain", |tx| {
+            *tx.terrain() = Some(Terrain {
+                size: 40.0,
+                height_scale: 1.0,
+                surface: "grass".into(),
+                heightfield: None,
+                stamps: Vec::new(),
+            });
+            Ok(())
+        })
+        .unwrap();
+    let flat = editor.level().clone();
+    viewport.moved(&mut editor, centre, NONE);
+    assert!(viewport.handles(&editor).is_empty());
+    let (at, ring) = viewport.brush_ring(&editor).unwrap();
+    assert!((at - viewport.camera.pivot).length() < 1e-6);
+    assert!(ring.iter().all(|p| ((*p - at).length() - 2.0).abs() < 1e-6));
+
+    let mut hold = |keys: Keys| {
+        viewport.press(&mut editor, primary, centre, keys).unwrap();
+        for _ in 0..10 {
+            assert!(viewport.tick(&mut editor, 0.05).is_some());
+        }
+        let shown = editor.ground_at([[at.x, at.z]])[0].y;
+        viewport
+            .release(&mut editor, &Cubes(Vec::new()), primary)
+            .unwrap();
+        assert_eq!(editor.ground_at([[at.x, at.z]])[0].y, shown);
+        (shown, editor.undo_label().unwrap().to_owned())
+    };
+    // The brush creeps towards the camera as the ground rises to meet it.
+    let (up, label) = hold(NONE);
+    assert!((0.3..=0.5).contains(&up) && label == "Raise Ground", "{up}");
+    let ctrl = Keys { ctrl: true, ..NONE };
+    let (smooth, label) = hold(ctrl);
+    assert!(smooth < up && smooth > 0.0 && label == "Smooth Ground");
+    let (down, label) = hold(SHIFT);
+    assert!(down < smooth - 0.2 && label == "Lower Ground");
+    assert!(editor.undo() && editor.undo());
+
+    viewport.press(&mut editor, primary, centre, NONE).unwrap();
+    viewport.tick(&mut editor, 0.5);
+    viewport.cancel(&mut editor);
+    assert!(!editor.stroking());
+    assert_eq!(editor.ground_at([[at.x, at.z]])[0].y, up);
+    assert!(editor.undo());
+    assert_eq!(editor.level(), &flat);
 }
