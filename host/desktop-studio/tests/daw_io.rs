@@ -253,6 +253,8 @@ fn export_preserves_every_stem_when_names_collide_with_generated_suffixes() {
         assert!(fs::read(path).unwrap() == *wav, "wrong stem for {label}");
     }
     assert_eq!(first.stem_paths[0].1, dir.0.join("stem-Room_Mic.wav"));
+    assert_eq!(first.stem_paths[1].1, dir.0.join("stem-Room_Mic-2.wav"));
+    assert_eq!(first.stem_paths[3].1, dir.0.join("stem-Room_Mic-3.wav"));
     let repeated = ws.export_bounce_wavs(&dir.0, true).unwrap();
     assert_eq!(first.stem_paths, repeated.stem_paths);
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), tracks.len() + 2);
