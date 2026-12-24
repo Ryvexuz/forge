@@ -51,6 +51,7 @@ impl DesktopStudioApp {
     ) -> Result<(String, usize), String> {
         check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
+        self.export_sources().check_outputs([out_path])?;
         let media = &mut self.workspace.interactive.media;
         let edl = media.encode_edl()?;
         write_bytes_atomic(
