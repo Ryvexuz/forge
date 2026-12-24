@@ -188,6 +188,13 @@ fn cpu_reference_tracks_full_ids_cut_membership_and_exact_depth_winners() {
     }
 }
 
+fn rgba_pixels(bytes: &[u8]) -> &[[u8; 4]] {
+    let (pixels, remainder) = bytes.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert_eq!(pixels.len(), (WIDTH * HEIGHT) as usize);
+    pixels
+}
+
 // Linearize the two displayed RGB outputs with the renderer's own transfer.
 // Report differences even on tied pixels, without allowing any image tolerance.
 fn linear_errors(label: &str, left: &[u8], right: &[u8]) {
@@ -195,7 +202,7 @@ fn linear_errors(label: &str, left: &[u8], right: &[u8]) {
     let mut changed = 0;
     let mut max = 0.0_f64;
     let mut squared = 0.0;
-    for (a, b) in left.chunks_exact(4).zip(right.chunks_exact(4)) {
+    for (a, b) in rgba_pixels(left).iter().zip(rgba_pixels(right)) {
         if a != b {
             changed += 1;
             for c in 0..3 {
@@ -297,10 +304,9 @@ impl Pair {
             .iter()
             .map(|p| (p.id, 1_u8 << p.channel, shade(*p)))
             .collect();
-        for (i, ((left, right), mask)) in adaptive
-            .pixels
-            .chunks_exact(4)
-            .zip(gpu.chunks_exact(4))
+        for (i, ((left, right), mask)) in rgba_pixels(&adaptive.pixels)
+            .iter()
+            .zip(rgba_pixels(&gpu))
             .zip(owners.iter().copied())
             .enumerate()
         {
@@ -358,7 +364,7 @@ fn edit_shared_mesh(pair: &mut Pair) {
     assert!(first != tinted);
     for (green, (before, after)) in coverage(&panels, 1.0, 0.0)
         .into_iter()
-        .zip(first.chunks_exact(4).zip(tinted.chunks_exact(4)))
+        .zip(rgba_pixels(&first).iter().zip(rgba_pixels(&tinted)))
     {
         if green == 2 {
             assert_eq!(before, after);
