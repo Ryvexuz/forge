@@ -264,6 +264,8 @@ fn hierarchy_world_transforms_resolve_in_level_and_manifest() {
     let spec = GameBundleSpec {
         bundle_name: "hier_test".into(),
         biome: LevelBiome::Forest,
+        terrain_world_size: 96.0,
+        terrain_height_scale: 10.0,
         entities: vec![root, spawn, crystal, drone],
         sculpt_stamps: Vec::new(),
         nav_cols: 32,
@@ -336,6 +338,8 @@ fn runtime_bundle_spawns_entities_at_resolved_world_positions() {
     let spec = GameBundleSpec {
         bundle_name: "rt_world_pos".into(),
         biome: LevelBiome::Forest,
+        terrain_world_size: 96.0,
+        terrain_height_scale: 10.0,
         entities: vec![root, spawn, crystal, drone],
         sculpt_stamps: Vec::new(),
         nav_cols: 32,
@@ -473,6 +477,8 @@ fn navgrid_routes_around_partial_wall_and_rejects_sealed_wall() {
     let passable_spec = GameBundleSpec {
         bundle_name: "nav_detour".into(),
         biome: LevelBiome::Alpine,
+        terrain_world_size: 96.0,
+        terrain_height_scale: 10.0,
         entities: vec![spawn.clone(), goal.clone()],
         sculpt_stamps: Vec::new(),
         nav_cols: 16,
@@ -517,6 +523,8 @@ fn navgrid_routes_around_partial_wall_and_rejects_sealed_wall() {
     let prop_block_spec = GameBundleSpec {
         bundle_name: "nav_prop_block".into(),
         biome: LevelBiome::Alpine,
+        terrain_world_size: 96.0,
+        terrain_height_scale: 10.0,
         entities: vec![spawn, goal, prop_on_goal],
         sculpt_stamps: Vec::new(),
         nav_cols: 16,
@@ -587,6 +595,26 @@ fn fail_closed_validation_errors() {
                 Err(GameBundleError::InvalidBundleName(_))
             ),
             "expected InvalidBundleName for {bad:?}"
+        );
+    }
+
+    // Stored level dimensions follow the BSLEVEL limits.
+    for (size, scale) in [
+        (0.0, 10.0),
+        (-1.0, 10.0),
+        (f32::NAN, 10.0),
+        (96.0, -1.0),
+        (96.0, f32::INFINITY),
+    ] {
+        let mut s = GameBundleSpec::default_arena("bad_dimensions");
+        s.terrain_world_size = size;
+        s.terrain_height_scale = scale;
+        assert!(
+            matches!(
+                run_game_bundle_bridge(&s, dir.path(), &mut db),
+                Err(GameBundleError::LevelFormat(_))
+            ),
+            "expected LevelFormat for {size} m, scale {scale}"
         );
     }
 

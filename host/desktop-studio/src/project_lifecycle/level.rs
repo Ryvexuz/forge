@@ -30,12 +30,12 @@ impl DesktopStudioApp {
         });
     }
 
+    pub(crate) fn level_destination(&self) -> Option<PathBuf> {
+        self.project.level.borrow().as_ref()?.destination.clone()
+    }
+
     pub(crate) fn has_level_destination(&self) -> bool {
-        self.project
-            .level
-            .borrow()
-            .as_ref()
-            .is_some_and(|saved| saved.destination.is_some())
+        self.level_destination().is_some()
     }
 
     pub(crate) fn is_level_destination(&self, path: &Path) -> bool {

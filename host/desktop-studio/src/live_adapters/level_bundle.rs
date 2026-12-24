@@ -1098,6 +1098,8 @@ macro_rules! game_bundle_spec {
         Spec {
             bundle_name: adapted.bundle_name.clone(),
             biome: adapted.biome,
+            terrain_world_size: adapted.terrain_world_size,
+            terrain_height_scale: adapted.terrain_height_scale,
             entities: adapted
                 .entities
                 .iter()
