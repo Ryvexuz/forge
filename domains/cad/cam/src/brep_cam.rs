@@ -1,10 +1,10 @@
-//! B-rep feature-to-CAM extraction and exact OCCT B-rep backplot verification.
+//! B-rep feature-to-CAM extraction and sampled OCCT B-rep backplot verification.
 //!
 //! Extracts planar facing stock, raised boss steps / recessed pockets, circular bores,
 //! drilled holes (`G81`/`G83`), and outer part silhouette directly from an
-//! [`brep_kernel::occt_native::OcctShape`] (mm, Z-up) and verifies generated RS-274
-//! G-code against the exact B-rep solid (heightmap + OCCT `BRepClass3d_SolidClassifier`)
-//! asserting 0 gouges and 0 rapid crashes.
+//! [`brep_kernel::occt_native::OcctShape`] (mm, Z-up). The backplot checks for
+//! gouges and rapid crashes using a heightmap and sampled solid classifications.
+//! Stock containment, residual material and feature coverage need separate checks.
 
 use std::f64::consts::TAU;
 
@@ -104,7 +104,7 @@ pub struct ExtractedPlanarStep {
     pub bbox_max_xy: [f64; 2],
 }
 
-/// Complete set of 2.5D machining features extracted from an `OcctShape`.
+/// Supported 2.5D features identified on an `OcctShape` for the selected tool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrepCamFeatures {
     pub part_bbox_min: [f64; 3],
@@ -135,6 +135,10 @@ pub struct BrepCamPlan {
 
 /// Extracts 2.5D machining features (top plane, step planes, drilled holes, milled bores,
 /// boss islands, and outer silhouette) directly from an [`OcctShape`].
+///
+/// The silhouette conservatively encloses the projected points. Holes narrower
+/// than the selected tool can be omitted. A drill entry records the nominal
+/// hole diameter, which can exceed the tool diameter.
 pub fn extract_cam_features_from_occt(
     shape: &OcctShape,
     opts: &BrepCamOptions,
@@ -144,9 +148,13 @@ pub fn extract_cam_features_from_occt(
     Ok(features)
 }
 
-/// Extracts B-rep features, generates a complete multi-operation 2.5D CAM toolpath
+/// Extracts B-rep features, generates a multi-operation 2.5D CAM toolpath
 /// (`FaceMill` + boss/bore `Pocket2D` + `Drill` `G81`/`G83` + outer `Contour2D`), and exports
-/// RS-274 G-code ready for backplot verification.
+/// RS-274 G-code for simulation.
+///
+/// The feature selection limits of [`extract_cam_features_from_occt`] apply.
+/// Pockets without a usable offset can be omitted. A drill cycle sweeps only
+/// the selected tool diameter, so a larger target hole can retain material.
 pub fn extract_cam_plan_from_occt(
     shape: &OcctShape,
     opts: &BrepCamOptions,
@@ -350,14 +358,14 @@ pub fn extract_cam_plan_from_occt(
     })
 }
 
-/// Simulates and verifies RS-274 G-code directly against an exact [`OcctShape`] B-rep solid:
-/// 1. Rasterizes fine B-rep tessellation triangles into an exact 2.5D part keepout heightmap.
-/// 2. Simulates every rapid (`G00`), linear (`G01`), arc (`G02`/`G03`), and canned drill
-///    (`G81`/`G83`/`G80`) move, rejecting any rapid crash (`RapidCrashDetected`) or keepout
-///    violation (`GougeDetected`).
-/// 3. Independently verifies swept tool interior points against OCCT's exact
-///    `BRepClass3d_SolidClassifier` (`OcctShape::classify_points`) to confirm 0 gouges against
-///    the exact analytic B-rep solid.
+/// Simulates RS-274 moves on a 2.5D heightmap over the supplied stock. Reports
+/// rapid crashes and keepout violations detected at the chosen resolution.
+/// Also checks a bounded set of tool interior samples against the analytic
+/// [`OcctShape`] using [`OcctShape::classify_points`].
+///
+/// A successful report requires some material removal. It can still describe
+/// stock that excludes part of the solid, missing operations or excess material
+/// left in a feature. Fixture clearance also requires a separate check.
 pub fn simulate_and_verify_gcode_against_occt(
     gcode_text: &str,
     shape: &OcctShape,
