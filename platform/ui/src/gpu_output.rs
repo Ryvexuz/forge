@@ -94,11 +94,8 @@ impl GpuOutput {
                 .create_view(&Default::default());
             // The renderer counts ids up, so this hands out the same ones.
             for number in 0..self.views_added {
-                let id = renderer.register_native_texture(
-                    &ctx.device,
-                    &empty,
-                    wgpu::FilterMode::Linear,
-                );
+                let id =
+                    renderer.register_native_texture(&ctx.device, &empty, wgpu::FilterMode::Linear);
                 if !self.views.contains(&number) {
                     renderer.free_texture(&id);
                 }

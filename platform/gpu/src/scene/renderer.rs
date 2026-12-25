@@ -450,11 +450,7 @@ impl SceneRenderer {
         guarded(&ctx.clone(), || Self::build(ctx, format, detail))
     }
 
-    fn build(
-        ctx: Arc<GpuContext>,
-        format: wgpu::TextureFormat,
-        detail: Detail,
-    ) -> Self {
+    fn build(ctx: Arc<GpuContext>, format: wgpu::TextureFormat, detail: Detail) -> Self {
         let device = &ctx.device;
         let layouts = Layouts::new(device);
         let renderable = wgpu::Features::RG11B10UFLOAT_RENDERABLE;
