@@ -357,12 +357,16 @@ declare input: {
 	hold_mouse: (held: boolean) -> (),
 	-- Where the pointer is, as shares of the width and height of the picture from its top left
 	-- corner. Nil while the game holds the mouse and when it is outside. For one computer only, like
-	-- the two below, so not in `control`.
+	-- the three below, so not in `control`.
 	mouse: () -> (number?, number?),
 	-- What the player used last.
 	device: () -> "keyboard" | "gamepad",
+	-- Whose gamepad it is that was used last, for pictures of its buttons. `other` works but is
+	-- unknown. Nil without a gamepad.
+	gamepad: () -> ("xbox" | "playstation" | "nintendo" | "other")?,
 	-- What drives an action on a device, by default the one that was used last: a name to read, such
-	-- as `Left mouse button`, and the control as in `input.toml`, such as `mouse:left`.
+	-- as `Left mouse button`, and the control as in `input.toml`, such as `mouse:left`. The names of
+	-- buttons are those on the gamepad in use: `pad:south` is `A`, `Cross`, `B` or `Bottom button`.
 	controls: (
 		action: string,
 		device: ("keyboard" | "gamepad")?

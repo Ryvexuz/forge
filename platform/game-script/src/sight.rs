@@ -26,7 +26,7 @@ impl Device {
 /// A key, button or stick behind an action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlName {
-    /// For the player to read, such as `Left mouse button`.
+    /// For the player to read, such as `Left mouse button`, or `Cross` on a gamepad for PlayStations.
     pub label: String,
     /// As in `input.toml`, such as `mouse:left`, to choose a picture by.
     pub control: String,
@@ -56,6 +56,8 @@ pub trait SightHost {
     fn device(&self) -> Device;
     /// What drives an action on a device, the most important first.
     fn controls(&self, action: &str, device: Device) -> Result<Vec<ControlName>, String>;
+    /// Who made the gamepad that is in use: `xbox`, `playstation`, `nintendo` or `other`.
+    fn gamepad(&self) -> Option<&'static str>;
     /// Changes the picture within some seconds. `None` goes back to the usual one.
     fn finish(&mut self, finish: Option<Finish>, seconds: f32);
 }
@@ -95,6 +97,10 @@ pub(crate) fn input(lib: &Library<'_>) -> mlua::Result<()> {
     lib.add("device", |_, s, ()| {
         let device = sight(s, "input.device", |sight| sight.device())?;
         Ok(device.unwrap_or_default().as_str())
+    })?;
+    lib.add("gamepad", |_, s, ()| {
+        let made_by = sight(s, "input.gamepad", |sight| sight.gamepad())?;
+        Ok(made_by.flatten())
     })?;
     lib.add(
         "controls",

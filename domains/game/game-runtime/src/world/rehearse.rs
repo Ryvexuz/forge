@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 
 use foundation::vec::Vec3;
 use game_net::{Conditions, PublicKey, ServerKey, SimNet};
-use game_script::{EntityId, GameHost as _, HostWish, ScriptValue};
+use game_script::{Device, EntityId, GameHost as _, HostWish, ScriptValue};
 use game_ui::Shown;
 use gpu::scene::{CapturedImage, GpuTimes, SceneCapture};
 use window_input::desktop::DesktopEvent;
 use window_input::events::{GamepadAxis, MouseButton};
+use window_input::gamepad::GamepadModel;
 
 use super::game::{Game, GameOptions, Outcome};
 use super::input::{Binding, Control, WHEEL_NOTCH};
@@ -72,6 +73,8 @@ enum Act {
     },
     /// Turns the camera towards a place with the mouse.
     Aim(Target),
+    /// Puts another gamepad in the place of the one that there was, or none.
+    Gamepad(Option<GamepadModel>),
     Size(u32, u32),
     Picture(PathBuf),
     Show(String),
@@ -373,6 +376,7 @@ impl Act {
             ["aim", name] => Self::Aim(Target::Entity(name.to_owned(), 0.0)),
             ["aim", name, above] => Self::Aim(Target::Entity(name.to_owned(), number(above)?)),
             ["aim", x, y, z] => Self::Aim(Target::Place([number(x)?, number(y)?, number(z)?])),
+            ["gamepad", name] => Self::Gamepad(gamepad(name)?),
             ["listen"] => Self::Listen,
             ["press", name] => Self::Press(name.to_owned()),
             ["type", text] => Self::Type(text.to_owned()),
@@ -395,6 +399,27 @@ impl Act {
             [first, ..] => return Err(format!("`{first}` is not an instruction, or lacks words")),
         }))
     }
+}
+
+const GAMEPADS: [(&str, Option<GamepadModel>); 9] = [
+    ("xbox", Some(GamepadModel::Xbox)),
+    ("xbox360", Some(GamepadModel::Xbox360)),
+    ("playstation", Some(GamepadModel::PlayStation5)),
+    ("playstation4", Some(GamepadModel::PlayStation4)),
+    ("playstation3", Some(GamepadModel::PlayStation3)),
+    ("nintendo", Some(GamepadModel::Switch)),
+    ("gamecube", Some(GamepadModel::GameCube)),
+    ("other", Some(GamepadModel::Other)),
+    ("none", None),
+];
+
+fn gamepad(name: &str) -> Result<Option<GamepadModel>, String> {
+    let known = GAMEPADS.iter().find(|(known, _)| *known == name);
+    let model = known.map(|(_, model)| *model);
+    model.ok_or_else(|| {
+        let names = GAMEPADS.map(|(name, _)| name).join(", ");
+        format!("there is no gamepad `{name}`, only {names}")
+    })
 }
 
 /// A control that can be held.
@@ -458,6 +483,10 @@ struct Seat {
     /// Controls that were pressed or let go since the last step.
     touched: Vec<Binding>,
     pointer: (i32, i32),
+    /// Its number. The first is there without a word, and counts as an Xbox one.
+    gamepad: Option<u32>,
+    /// How many there were.
+    gamepads: u32,
     /// Opened for the first picture, so that rehearsals without any need no GPU.
     stage: Option<Stage>,
 }
@@ -481,6 +510,8 @@ impl Seat {
             heard: BTreeSet::new(),
             touched: Vec::new(),
             pointer: (0, 0),
+            gamepad: Some(0),
+            gamepads: 1,
             stage: None,
         };
         seat.resize(seat.size);
@@ -490,6 +521,21 @@ impl Seat {
     fn resize(&mut self, size: (u32, u32)) {
         self.size = size;
         self.game.set_window(size.0 as usize, size.1 as usize);
+    }
+
+    fn change_gamepad(&mut self, model: Option<GamepadModel>) {
+        // The new one comes first, so that there is always one and the player stays with it.
+        let new = model.map(|model| {
+            let gamepad = self.gamepads;
+            self.gamepads += 1;
+            let kind = model.into();
+            let event = DesktopEvent::GamepadConnected { gamepad, kind };
+            self.game.event(&event);
+            gamepad
+        });
+        if let Some(gamepad) = std::mem::replace(&mut self.gamepad, new) {
+            self.game.event(&DesktopEvent::GamepadRemoved { gamepad });
+        }
     }
 }
 
@@ -802,6 +848,10 @@ impl Rehearsal<'_> {
                 // Menus find their new places.
                 self.step()?;
             }
+            Act::Gamepad(model) => {
+                self.seats[self.at].change_gamepad(model);
+                self.step()?;
+            }
             Act::Listen => self.seats[self.at].heard.clear(),
             Act::Serve => {}
             Act::Join(name) => self.join(&name)?,
@@ -825,6 +875,9 @@ impl Rehearsal<'_> {
 
     /// What was just done with a control has to be seen by the game before it is used again.
     fn finish(&mut self, binding: Binding) -> Result<(), String> {
+        if binding.control.device() == Device::Gamepad && self.seats[self.at].gamepad.is_none() {
+            return Err("there is no gamepad since `gamepad none`".to_owned());
+        }
         if self.seats[self.at].touched.contains(&binding) {
             self.step()?;
         }
@@ -979,6 +1032,8 @@ impl Rehearsal<'_> {
     fn control(&mut self, binding: Binding, value: Option<f32>) {
         let down = value.is_some();
         let pointer = self.seats[self.at].pointer;
+        // `finish` has seen to it that there is one.
+        let gamepad = self.seats[self.at].gamepad.unwrap_or_default();
         let signed = value.unwrap_or(0.0) * if binding.reversed { -1.0 } else { 1.0 };
         let event = match binding.control {
             Control::Key(vk) if down => DesktopEvent::KeyDown {
@@ -998,13 +1053,13 @@ impl Rehearsal<'_> {
                 t0_us: 0,
             },
             Control::Pad(button) => DesktopEvent::GamepadButton {
-                gamepad: 0,
+                gamepad,
                 button,
                 down,
                 t0_us: 0,
             },
             Control::PadAxis(axis) => DesktopEvent::GamepadAxis {
-                gamepad: 0,
+                gamepad,
                 axis,
                 value: (signed * f32::from(i16::MAX)) as i16,
                 normalized: signed,
@@ -1226,6 +1281,10 @@ mod tests {
             ("hold hyper", "no control `hyper`"),
             ("hold mouse:x", "cannot be held"),
             ("hold pad:left_x 3", "-1 to 1"),
+            (
+                "gamepad sega",
+                "no gamepad `sega`, only xbox, xbox360, playstation",
+            ),
             ("expect", "expected won"),
             ("expect Door x ~ 3", "not one of"),
             ("expect Door x > wide", "not a number"),

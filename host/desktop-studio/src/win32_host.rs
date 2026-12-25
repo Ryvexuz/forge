@@ -1086,7 +1086,10 @@ impl Win32Window {
                     self.middle_dragging = false;
                     out.push(HostEvent::PointerCancel);
                 }
-                DesktopEvent::KeyUp { .. } => {}
+                // Nothing in Studio shows names of gamepad buttons.
+                DesktopEvent::KeyUp { .. }
+                | DesktopEvent::GamepadConnected { .. }
+                | DesktopEvent::GamepadRemoved { .. } => {}
                 DesktopEvent::GamepadAxis {
                     gamepad,
                     axis,
