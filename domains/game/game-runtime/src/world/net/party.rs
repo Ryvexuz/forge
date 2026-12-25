@@ -138,6 +138,9 @@ pub struct Party {
     pub steering: bool,
     /// Entities that this computer moves ahead of the server.
     pub predicted: BTreeSet<EntityId>,
+    /// Bodies of the server that fall here as well, because the own player pushes them or may do so
+    /// soon.
+    pub pushed: BTreeSet<EntityId>,
     /// The last step of the server.
     pub step: Step,
     pub news: News,
@@ -184,6 +187,7 @@ impl Party {
             acting: Acting::Here,
             steering: false,
             predicted: BTreeSet::new(),
+            pushed: BTreeSet::new(),
             step: 0,
             news: News::default(),
             clips: BTreeMap::new(),
@@ -204,6 +208,7 @@ impl Party {
         self.owners.clear();
         self.rules.clear();
         self.predicted.clear();
+        self.pushed.clear();
         self.clips.clear();
         self.graph_values.clear();
         self.news = News::default();
@@ -225,6 +230,7 @@ impl Party {
         self.owners.remove(&id);
         self.rules.remove(&id);
         self.predicted.remove(&id);
+        self.pushed.remove(&id);
         self.clips.remove(&id);
         self.graph_values.remove(&id);
         self.news.changed.remove(&id);

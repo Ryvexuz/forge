@@ -389,7 +389,32 @@ impl World {
 
     /// Whether physics and scripts of this computer decide where an entity goes.
     pub(super) fn moves_here(&self, id: EntityId) -> bool {
-        self.party.side.server || self.is_local(id) || self.party.predicted.contains(&id)
+        let ahead = self.party.predicted.contains(&id) || self.party.pushed.contains(&id);
+        self.party.side.server || self.is_local(id) || ahead
+    }
+
+    /// Whether an entity falls by itself wherever it is calculated.
+    pub(super) fn falls(&self, id: EntityId) -> bool {
+        let entity = self.entities.get(id);
+        entity.is_some_and(|entity| matches!(body(entity), Some(Body::Dynamic { .. })))
+    }
+
+    /// Whether nothing has broken off an entity. Of what is broken, only the server decides where
+    /// the parts go.
+    pub(super) fn is_whole(&self, id: EntityId) -> bool {
+        !self.bodies.is_broken(id)
+    }
+
+    /// Lets something of the server fall here as well, or not any more.
+    pub(super) fn let_fall(&mut self, id: EntityId, here: bool) -> Result<(), String> {
+        let changed = match here {
+            true => self.party.pushed.insert(id),
+            false => self.party.pushed.remove(&id),
+        };
+        match changed {
+            true => self.take_role(id),
+            false => Ok(()),
+        }
     }
 
     /// Says whether this computer moves an entity ahead of the server from now on.
@@ -398,7 +423,15 @@ impl World {
             true => self.party.predicted.insert(id),
             false => self.party.predicted.remove(&id),
         };
-        let Some(entity) = self.entities.get(id).filter(|_| changed) else {
+        match changed {
+            true => self.take_role(id),
+            false => Ok(()),
+        }
+    }
+
+    /// Makes the body of an entity what it is on this computer.
+    fn take_role(&mut self, id: EntityId) -> Result<(), String> {
+        let Some(entity) = self.entities.get(id) else {
             return Ok(());
         };
         let Some(collider) = &entity.components.collider else {
@@ -462,6 +495,10 @@ impl World {
             Some(Body::Kinematic) => MotionBody::Kinematic {
                 velocity: self.bodies.drive(id),
             },
+            Some(Body::Dynamic { .. }) => {
+                let (velocity, spin) = self.bodies.fall(id)?;
+                MotionBody::Loose { velocity, spin }
+            }
             _ => MotionBody::None,
         };
         let local = entity.local();
@@ -495,6 +532,11 @@ impl World {
             MotionBody::Kinematic { velocity } => {
                 if matches!(self.bodies.kind(id), Some(Body::Kinematic)) {
                     self.bodies.set_velocity(id, velocity)?;
+                }
+            }
+            MotionBody::Loose { velocity, spin } => {
+                if matches!(self.bodies.kind(id), Some(Body::Dynamic { .. })) {
+                    self.bodies.set_fall(id, velocity, spin)?;
                 }
             }
             MotionBody::None => {}

@@ -12,7 +12,7 @@ use game_script::{
     Call, CallTarget, EntityId, GameHost as _, GraphValue, LevelRequest, LogLevel, PlayerId,
     PlayerInfo, ScriptRuntime, ScriptValue, Side,
 };
-use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID};
+use live_link::level_document::FIRST_RUNTIME_ENTITY_ID;
 
 use super::super::input::InputMap;
 use super::super::map::{Area, Cell, Home, cell_of};
@@ -56,6 +56,13 @@ const STAY: f32 = 1.1;
 const CELL: f32 = 64.0;
 /// Distance at which entities count half as much as very near ones.
 const HALF_WEIGHT: f32 = 20.0;
+/// A player hears in every snapshot how things move that fall and are this near, in metres, or this
+/// near to one that does, or still move and are not this far. The player's computer lets fewer of
+/// them fall by itself, so what it needs to compare is always there.
+const TOLD_NEAR: f32 = 4.0;
+const TOLD_BESIDE: f32 = 1.0;
+const PUSHED_FAR: f32 = 40.0;
+const MOST_PUSHED: usize = 32;
 /// How often more a full snapshot is looked through for something small that still fits.
 const TRY_SMALLER: usize = 8;
 
@@ -81,6 +88,8 @@ struct Tracked {
     owner: Option<PlayerId>,
     /// `control` moves it, so its owner predicts it.
     steered: bool,
+    /// It falls and nothing but physics moves it, so whoever pushes it can foresee where it goes.
+    loose: bool,
     at: Vec3,
 }
 
@@ -203,6 +212,8 @@ struct Guest {
     groups: BTreeMap<EntityId, Presence>,
     known: BTreeMap<EntityId, Known>,
     names: BTreeSet<u16>,
+    /// Bodies that the player pushes or may push soon. How they move is in every snapshot.
+    pushed: BTreeSet<EntityId>,
     /// Groups of this level are there without being sent, unless they come and go.
     level: Rc<LoadedLevel>,
     commands: BTreeMap<Step, Command>,
@@ -233,6 +244,7 @@ impl Guest {
             groups: BTreeMap::new(),
             known: BTreeMap::new(),
             names: BTreeSet::new(),
+            pushed: BTreeSet::new(),
             commands: BTreeMap::new(),
             waiting: VecDeque::new(),
             last: Rc::default(),
@@ -1518,14 +1530,16 @@ impl Server {
             }
         }
         let owner = world.owner(id);
-        let steered =
-            scripts.has_control(id) && !matches!(world.bodies.kind(id), Some(Body::Dynamic { .. }));
+        let falls = world.falls(id);
+        let steered = scripts.has_control(id) && !falls;
+        let loose = falls && world.is_whole(id) && foreseeable(id, scripts);
         let step = self.step;
         let fixed = world.level.map.is_fixed(root);
         match self.tracked.get_mut(&id) {
             Some(tracked) => {
                 tracked.owner = owner;
                 tracked.steered = steered;
+                tracked.loose = loose;
                 if *tracked.state != state {
                     if tracked.changed + 1 < step {
                         tracked.since = step;
@@ -1549,6 +1563,7 @@ impl Server {
                     root,
                     owner,
                     steered,
+                    loose,
                     at,
                 };
                 self.tracked.insert(id, tracked);
@@ -1589,6 +1604,7 @@ impl Server {
         let mine = mine.filter(|tracked| tracked.owner == Some(player));
         let eye = mine.max_by_key(|t| t.steered).map(|tracked| tracked.at);
         self.decide_groups(player, guest, world, eye);
+        guest.pushed = self.pushed_by(player, guest, world);
 
         let there = guest
             .groups
@@ -1610,7 +1626,7 @@ impl Server {
                 _ => continue,
             }
             let owner = tracked.owner == Some(player);
-            if owner && tracked.steered {
+            if owner && tracked.steered || guest.pushed.contains(id) {
                 // Every time, because the player's computer wants to compare.
                 all.push((f32::INFINITY, *id));
                 continue;
@@ -1725,6 +1741,57 @@ impl Server {
                 .endpoint
                 .send(peer, Channel::Unreliable, out.as_bytes());
         }
+    }
+
+    /// What falls near to something that a player steers, and near to what of that still moves.
+    fn pushed_by(&self, player: PlayerId, guest: &Guest, world: &World) -> BTreeSet<EntityId> {
+        let owned = world.party.owners.iter();
+        let owned = owned.filter(|(_, owner)| **owner == player);
+        let steered: Vec<(EntityId, Vec3)> = owned
+            .flat_map(|(id, _)| world.entities.subtree(*id))
+            .filter_map(|id| {
+                let tracked = self.tracked.get(&id)?;
+                let own = tracked.steered && tracked.owner == Some(player);
+                (own && world.bodies.kind(id).is_some()).then_some((id, tracked.at))
+            })
+            .collect();
+        let away = |id: EntityId| {
+            let at = self.tracked.get(&id).filter(|tracked| tracked.loose)?.at;
+            let ways = steered.iter().map(|(_, own)| (at - *own).length());
+            ways.min_by(f32::total_cmp)
+        };
+        let near = steered.iter();
+        let near = near.flat_map(|(own, _)| world.bodies.near(*own, TOLD_NEAR));
+        // What rolls away is still on its way.
+        let awake = guest.pushed.iter().copied();
+        let awake = awake.filter(|id| world.bodies.is_awake(*id));
+        let mut found: Vec<(f32, EntityId)> = near
+            .chain(awake)
+            .filter_map(|id| Some((away(id)?, id)))
+            .filter(|(away, _)| *away <= PUSHED_FAR)
+            .collect();
+        found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut out = BTreeSet::new();
+        let mut moving = Vec::new();
+        let mut take = |id: EntityId, moving: &mut Vec<EntityId>| {
+            if out.len() < MOST_PUSHED && out.insert(id) && world.bodies.is_awake(id) {
+                moving.push(id);
+            }
+        };
+        for (_, id) in found {
+            take(id, &mut moving);
+        }
+        // What moves may push others.
+        let mut next = 0;
+        while let Some(id) = moving.get(next).copied() {
+            next += 1;
+            for other in world.bodies.near(id, TOLD_BESIDE) {
+                if away(other).is_some_and(|away| away <= PUSHED_FAR) {
+                    take(other, &mut moving);
+                }
+            }
+        }
+        out
     }
 
     /// Which groups a player should have.
@@ -1868,7 +1935,7 @@ impl Server {
             owner,
         };
         write_state(out, now, base, names);
-        let motion = (owner && tracked.steered)
+        let motion = (owner && tracked.steered || guest.pushed.contains(&id))
             .then(|| world.motion(id))
             .flatten();
         out.flag(motion.is_some());
@@ -1877,6 +1944,11 @@ impl Server {
         }
         created
     }
+}
+
+/// Whether physics alone decides where something that falls goes, once it is pushed.
+pub fn foreseeable(id: EntityId, scripts: &ScriptRuntime) -> bool {
+    !scripts.has_step(id) && !scripts.has_control(id)
 }
 
 /// Bytes of a property that can be sent.

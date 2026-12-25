@@ -115,7 +115,8 @@ they differ, the player hears it. Levels are not sent over the line.
   the owner only never leaves the server for others.
 - In a level with [parts](STREAMING.md) the server has what is around all players.
 - What a client spawns or shows by itself, such as sparks and texts, stays there.
-- Bodies that fall (`dynamic`) are only calculated by the server.
+- Bodies that fall (`dynamic`) belong to the server. What a player pushes also falls on the player's
+  own computer, see [below](#things-that-players-push).
 - Only the server decides what [breaks](../../../../core/live-link/docs/LEVEL2.md#breaking). It says which
   joints have given way, which takes one or two bytes for each, and the computers of players break the
   same ones, with dust and sound. The 100 largest loose parts of a thing go where the server says.
@@ -150,6 +151,26 @@ picture slides to the new place instead of jumping. On moving platforms the plac
 compared, because the platform is shown late.
 
 Input of a step that comes too late is replaced by that of the step before.
+
+### Things that players push
+
+A crate moves on the screen of whoever pushes it in the same step as they touch it. For this, up to 16
+bodies fall on the player's computer as well, ahead of the server like the own character: those that
+stand within 1.5 m of the character, those that it touches, and those next to one of them that moves.
+Both computers then calculate the same push for the same step.
+
+The server says in every snapshot how such bodies move, about 20 bytes for each that moves and 5 for
+each that rests. If place, turn, speed and spin are within 2 cm, 2°, 25 cm/s and 0.5 rad/s of what
+happened here, nothing happens. If not, the body is corrected together with the character: put where the
+server had it, with all steps since then played again. The picture slides and turns to the new place,
+half of the way in four steps.
+
+- What somebody else moves is shown like everything of others, a little late, so that a crate stays in
+  front of whoever pushes it. Only once the own character touches it does it fall here.
+- It goes back to the server when it rests where the server has it and the character is more than 3 m
+  away, or when the server has said nothing about it for three quarters of a second.
+- A body with a script that has `fixed_update` or `control` is left to the server, because nobody else
+  knows what the script will do. A script that throws a body now and then is fine: that is corrected.
 
 ### Hits
 
@@ -203,8 +224,11 @@ Over 100 ± 20 ms with 5 % loss, from the tests in [tests/world/net](../tests/wo
 
 ## Not there yet
 
-- Prediction of bodies that fall: a crate or a loose part of a wall that a player pushes moves on their
-  screen after the way to the server and back.
+- Prediction of parts: a loose piece of something broken that a player pushes moves on their screen
+  after the way to the server and back. Whole things answer at once.
+- Two players who push the same crate at once see it corrected again and again, because each sees the
+  other late.
+- Vehicles and other things that a script drives through physics are not calculated ahead.
 - Voice, matchmaking, finding servers in the local network, and ways through home routers. Whoever
   hosts at home has to open the UDP port.
 - Taking over the server when the host leaves.
