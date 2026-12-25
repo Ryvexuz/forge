@@ -24,6 +24,7 @@ fn main() -> ExitCode {
     let mut renderer = RendererChoice::Auto;
     let mut export: Option<PathBuf> = None;
     let mut slot: Option<String> = None;
+    let mut rehearsal: Option<PathBuf> = None;
     let mut online = OnlineArgs::default();
     let mut i = 0usize;
     while i < args.len() {
@@ -89,6 +90,14 @@ fn main() -> ExitCode {
                 };
                 slot = Some(val.clone());
             }
+            "--rehearse" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("broadsword_game: error: --rehearse requires a file of instructions");
+                    return ExitCode::from(1);
+                };
+                rehearsal = Some(PathBuf::from(val));
+            }
             "--host" => online.host = true,
             "--server" => online.server = true,
             name @ ("--join" | "--listen" | "--name" | "--net-sim") => {
@@ -109,7 +118,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json> [--play]] [--smoke-frames <n>] [--corrupt-sim] [--renderer auto|gpu|cpu]\n       broadsword-game --level <version 2 .bslevel> [--smoke-frames <n> | --slot <name> | --export <new folder>]\n       broadsword-game --level <version 2 .bslevel> [--host | --server | --join <address>] [--listen <address:port>] [--name <name>] [--net-sim delay=100,jitter=20,loss=5]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --manifest checks an exported game and steps it for a few frames. Add --play to open it in a window. --smoke-frames always runs the check.\n  --renderer picks who draws the window: auto uses the GPU and falls back to the CPU, gpu fails without one.\n  --slot names the saved game that a version 2 level continues, `main` by default.\n  --export writes the game around a version 2 level to a folder that runs anywhere.\n  --host plays and lets others join, --server only lets others join and opens no window. Both print the address for --join, which includes the key of the server, and listen at 0.0.0.0:7777 unless --listen says otherwise.\n  --name is what others see. --net-sim makes the line worse, in milliseconds and percent, to try a game under bad conditions."
+                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json> [--play]] [--smoke-frames <n>] [--corrupt-sim] [--renderer auto|gpu|cpu]\n       broadsword-game --level <version 2 .bslevel> [--smoke-frames <n> | --slot <name> | --export <new folder> | --rehearse <file>]\n       broadsword-game --level <version 2 .bslevel> [--host | --server | --join <address>] [--listen <address:port>] [--name <name>] [--net-sim delay=100,jitter=20,loss=5]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --manifest checks an exported game and steps it for a few frames. Add --play to open it in a window. --smoke-frames always runs the check.\n  --renderer picks who draws the window: auto uses the GPU and falls back to the CPU, gpu fails without one.\n  --slot names the saved game that a version 2 level continues, `main` by default.\n  --export writes the game around a version 2 level to a folder that runs anywhere.\n  --rehearse plays a version 2 level by the instructions of a file, without a window, checks what they expect and writes the pictures they ask for.\n  --host plays and lets others join, --server only lets others join and opens no window. Both print the address for --join, which includes the key of the server, and listen at 0.0.0.0:7777 unless --listen says otherwise.\n  --name is what others see. --net-sim makes the line worse, in milliseconds and percent, to try a game under bad conditions."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -137,6 +146,13 @@ fn main() -> ExitCode {
                 "--campaign, --corrupt-sim and --renderer cpu do not go with version 2 levels"
                     .to_owned(),
             )
+        } else if let Some(instructions) = &rehearsal {
+            if smoke_frames.is_some() || export.is_some() || online != OnlineArgs::default() {
+                Err("--rehearse goes with --level or --manifest and nothing else".to_owned())
+            } else {
+                world::rehearse(source, instructions)
+                    .map(|done| println!("broadsword_game: ok {done}"))
+            }
         } else {
             // Like for older packages, a manifest without --play is only checked.
             let packed = manifest_path.is_some() && !play && online == OnlineArgs::default();
@@ -151,9 +167,10 @@ fn main() -> ExitCode {
             }
         };
     }
-    if export.is_some() || slot.is_some() || online != OnlineArgs::default() {
+    if export.is_some() || slot.is_some() || rehearsal.is_some() || online != OnlineArgs::default()
+    {
         eprintln!(
-            "broadsword_game: error: --export, --slot and playing together need a version 2 level"
+            "broadsword_game: error: --export, --slot, --rehearse and playing together need a version 2 level"
         );
         return ExitCode::from(1);
     }

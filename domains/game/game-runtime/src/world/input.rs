@@ -146,7 +146,7 @@ pub struct Binding {
 }
 
 impl Binding {
-    fn parse(text: &str) -> Result<Self, String> {
+    pub(super) fn parse(text: &str) -> Result<Self, String> {
         let (reversed, name) = match text.strip_prefix('-') {
             Some(name) => (true, name),
             None => (false, text),

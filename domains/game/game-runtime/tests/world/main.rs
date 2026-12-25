@@ -11,6 +11,7 @@ mod moving;
 mod net;
 mod package;
 mod parts;
+mod rehearsals;
 mod screens;
 mod shapes;
 mod show;

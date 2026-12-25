@@ -248,6 +248,47 @@ For menus, sounds, effects and others that only scripts name there is *Files for
 properties of the level (nothing selected). *Add* takes a file with everything it needs, and the text
 beside it is the name that scripts use. Removing it also removes the parts that nothing else needs.
 
+## Rehearsals
+
+    broadsword-game --level levels/gate.bslevel --rehearse rehearsals/win.txt
+
+plays a level by a list of instructions, without a window and as fast as the computer can. It is for
+testing a game after every change, and for whoever cannot sit in front of it: a program, or a build
+server. A script error or an expectation that is not met ends it with the line, the step and the
+reason. The last line that it prints has a checksum of the world; the same rehearsal gives the same.
+Nothing is saved. [win.txt](../../../../platform/game-script/examples/key_and_door/rehearsals/win.txt)
+plays the example game to its end.
+
+There is one instruction on a line. Quotes hold names with spaces together, and `#` begins a remark. A
+step is 1/60 s.
+
+| Instruction | What it does |
+|---|---|
+| `wait 60` | Plays 60 steps |
+| `until 600 CHECK` | Plays until the check is true, for 600 steps at most |
+| `expect CHECK` | Ends the rehearsal unless the check is true |
+| `tap space` | Presses a control for a step |
+| `hold w`, `hold pad:left_x -0.5`, `let go w` | Holds a control until it is let go |
+| `go Player 3 -4` | Walks an entity to x and z with the left stick, straight ahead. `by camera` after it is for games in which the stick goes the way that the camera looks |
+| `aim 3 1 -4` | Turns the camera towards a place with the mouse |
+| `look 40 -5` | Moves the mouse by pixels while the window holds it |
+| `point 640 360`, `click 640 360` | The mouse on a menu |
+| `type "Ada"` | Letters, for the text fields of menus |
+| `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given |
+| `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
+| `show Player` | Prints where an entity is, and its properties |
+| `measure 600` | Plays 600 steps and prints what one costs without drawing |
+
+Controls have the names that `input.toml` uses.
+
+| Check | True when |
+|---|---|
+| `won`, `lost`, `playing` | That is how the game stands |
+| `level vault` | That level is being played |
+| `there "Red key"`, `gone "Red key"` | There is an entity of that name, or none |
+| `heard door_open` | That sound began since the last such check |
+| `Player health > 20` | A property of an entity compares like that: `=`, `!=`, `>` or `<`. `x`, `y`, `z`, `speed` and `broken` (from 0 to 1) work for every entity |
+
 ## Packages
 
 A package has the levels, exactly the assets they list, `input.toml`, `network.toml` if the game has
