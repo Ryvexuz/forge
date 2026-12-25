@@ -1036,3 +1036,22 @@ fn being_continuous_does_not_change_how_a_slow_body_moves() {
     };
     assert_eq!(after(false), after(true));
 }
+
+/// Rapier lets a body drift twice its sleep speed. The limit must not move
+/// with the unit it counts lengths in.
+#[test]
+fn a_body_sleeps_below_twice_its_sleep_speed_and_not_above() {
+    let mut w = World::new(Config {
+        gravity: Vec3::ZERO,
+        ..Config::default()
+    })
+    .unwrap();
+    for (id, part) in [(1, 1.5), (2, 2.5)] {
+        let mut spec = dynamic(ball(0.1), 1.0, v(0.0, id as f32, 0.0));
+        spec.velocity = v(spec.sleep_speed * part, 0.0, 0.0);
+        w.add(id, &spec).unwrap();
+    }
+    run(&mut w, 2.0);
+    assert!(w.body(1).unwrap().sleeping);
+    assert!(!w.body(2).unwrap().sleeping);
+}

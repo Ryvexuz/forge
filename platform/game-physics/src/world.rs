@@ -20,6 +20,13 @@ use std::sync::{LazyLock, mpsc};
 static UNSWEPT: LazyLock<SharedShape> =
     LazyLock::new(|| SharedShape::polyline(vec![Vector::ZERO, Vector::X], None));
 
+/// Rapier's length unit, in metres. It pads the broad-phase box of every
+/// collider that has moved by 0.04 of these on each side, and at one metre a
+/// piece of rubble a few centimetres across took five times the pairs on the
+/// step after it came loose. A power of two, so that what else the unit scales
+/// is given back exactly.
+const LENGTH_UNIT: f32 = 0.25;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Static,
@@ -128,6 +135,19 @@ impl World {
         let mut rapier = PhysicsWorld::new();
         rapier.gravity = vector(config.gravity);
         rapier.integration_parameters.num_solver_iterations = config.solver_iterations;
+        // Only the padding is meant to change: the other lengths Rapier counts
+        // in this unit, and each body's sleep speed, stay what they were.
+        let lengths = &mut rapier.integration_parameters;
+        lengths.length_unit = LENGTH_UNIT;
+        for length in [
+            &mut lengths.normalized_allowed_linear_error,
+            &mut lengths.normalized_max_corrective_velocity,
+            &mut lengths.normalized_prediction_distance,
+            &mut lengths.normalized_max_linear_velocity,
+            &mut lengths.normalized_contact_recycle_distance,
+        ] {
+            *length /= LENGTH_UNIT;
+        }
         // Without its own pool Rapier would use every core through Rayon's
         // global one.
         #[cfg(feature = "parallel")]
@@ -224,7 +244,7 @@ impl World {
             && let Some(body) = self.rapier.bodies.get_mut(entity.body)
         {
             let activation = body.activation_mut();
-            activation.normalized_linear_threshold = spec.sleep_speed;
+            activation.normalized_linear_threshold = spec.sleep_speed / LENGTH_UNIT;
             activation.time_until_sleep = spec.sleep_after;
         }
         if kind == Kind::Kinematic {
@@ -250,6 +270,8 @@ impl World {
                 ActiveCollisionTypes::KINEMATIC_FIXED | ActiveCollisionTypes::KINEMATIC_KINEMATIC;
         }
         let collider = self.collider(kind, layer, collider);
+        let mut body = body.build();
+        body.activation_mut().normalized_linear_threshold /= LENGTH_UNIT;
         let body = self.rapier.bodies.insert(body);
         let collider = self.attach(body, collider);
         self.entities
