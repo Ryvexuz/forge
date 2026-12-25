@@ -1,0 +1,82 @@
+# Through the menus with the mouse, the keyboard and a gamepad.
+wait 20
+expect open title
+
+# Mouse: how to play, and back.
+press "How to play"
+wait 10
+expect open how
+press "Done"
+wait 10
+expect closed how
+expect open title
+
+# Keyboard: the settings, a slider to the right and back with escape.
+tap down
+wait 5
+tap down
+wait 5
+tap enter
+wait 10
+expect open settings
+tap down
+tap right
+wait 5
+tap escape
+wait 10
+expect closed settings
+expect open title
+
+# Gamepad: down to the settings again, and back with B.
+tap pad:dpad_down
+wait 5
+tap pad:dpad_down
+wait 5
+tap pad:south
+wait 10
+expect open settings
+tap pad:east
+wait 10
+expect open title
+
+# A shift, with the pad.
+tap pad:south
+wait 10
+expect open choose
+press "Master"
+wait 5
+press night
+until 300 level night
+until 120 open hud
+expect Rules grade = 3
+
+# Pause by gamepad. The clock stands still.
+tap pad:start
+wait 10
+expect open pause
+expect Rules paused = true
+expect Rules clock > 23
+wait 300
+expect Rules clock > 23
+tap pad:east
+wait 10
+expect closed pause
+expect Rules paused = false
+
+# Pause by keyboard, settings from there, and back to the title.
+tap escape
+wait 10
+expect open pause
+press "Settings"
+wait 10
+expect open settings
+press "Off"
+wait 5
+press "Done"
+wait 10
+expect open pause
+expect me help = 0
+press "Leave the shift"
+until 300 level menu
+wait 10
+expect open title

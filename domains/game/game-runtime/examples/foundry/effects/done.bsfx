@@ -1,0 +1,79 @@
+{
+ "format": "particle-effect",
+ "version": 1,
+ "emitters": [
+  {
+   "name": "ring",
+   "looping": false,
+   "rate": 0,
+   "bursts": [
+    {
+     "count": 26
+    }
+   ],
+   "life": [
+    0.5,
+    0.8
+   ],
+   "shape": {
+    "kind": "ring",
+    "radius": 0.7,
+    "width": 0.1
+   },
+   "speed": [
+    0.6,
+    1.2
+   ],
+   "velocity": [
+    0,
+    [
+     1.2,
+     2.6
+    ],
+    0
+   ],
+   "drag": 1.5,
+   "size": [
+    0.03,
+    0.06
+   ],
+   "color": [
+    0.2,
+    0.9,
+    1,
+    1
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.6,
+     1,
+     1,
+     1,
+     0.8
+    ],
+    [
+     1,
+     1,
+     1,
+     1,
+     0
+    ]
+   ],
+   "glow": 7,
+   "look": {
+    "blend": "add",
+    "facing": {
+     "kind": "velocity",
+     "stretch": 0.04
+    }
+   }
+  }
+ ]
+}

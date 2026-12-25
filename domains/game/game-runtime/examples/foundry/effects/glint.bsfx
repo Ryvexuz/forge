@@ -1,0 +1,67 @@
+{
+ "format": "particle-effect",
+ "version": 1,
+ "emitters": [
+  {
+   "name": "glint",
+   "rate": 5,
+   "life": [
+    0.5,
+    0.9
+   ],
+   "shape": {
+    "kind": "sphere",
+    "radius": 0.25
+   },
+   "speed": [
+    0.1,
+    0.3
+   ],
+   "gravity": -0.05,
+   "size": [
+    0.02,
+    0.05
+   ],
+   "color": [
+    0.35,
+    0.9,
+    1,
+    1
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     0
+    ],
+    [
+     0.15,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.5,
+     1,
+     1,
+     1,
+     0.7
+    ],
+    [
+     1,
+     1,
+     1,
+     1,
+     0
+    ]
+   ],
+   "glow": 7,
+   "look": {
+    "blend": "add"
+   }
+  }
+ ]
+}

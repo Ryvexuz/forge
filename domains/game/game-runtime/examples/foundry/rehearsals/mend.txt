@@ -1,0 +1,44 @@
+# The machines get at the furnace for a while; afterwards scrap mends it.
+#   broadsword-game --level levels/day.bslevel --rehearse rehearsals/mend.txt
+wait 10
+tap escape
+wait 5
+press "Settings"
+wait 5
+press "A lot"
+wait 5
+press "Done"
+wait 5
+press "Go on"
+wait 5
+go me 0 8.4 by camera
+go me 3.6 8.8 by camera
+hold e
+until 60 Rules clock = 0
+let go e
+
+# Nobody shoots, and the furnace suffers.
+until 2500 Rules iron < 85
+expect heard furnace_hit
+
+# Now it is their turn.
+go me 0 6.6 by camera
+hold mouse:left
+until 7000 Rules left = 0
+let go mouse:left
+until 200 open cards
+wait 20
+click 640 330
+until 10 closed cards
+wait 5
+
+go me 0 4.8 by camera
+wait 5
+expect Rules iron < 80
+expect Rules scrap = 67
+expect reads "Mend the furnace: 10 scrap"
+hold e
+until 90 Rules scrap = 57
+let go e
+until 5 Rules iron > 91
+expect heard mend

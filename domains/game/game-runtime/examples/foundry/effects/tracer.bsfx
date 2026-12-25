@@ -1,0 +1,58 @@
+{
+ "format": "particle-effect",
+ "version": 1,
+ "emitters": [
+  {
+   "name": "rivet",
+   "looping": false,
+   "rate": 0,
+   "bursts": [
+    {
+     "count": 1
+    }
+   ],
+   "life": 0.35,
+   "shape": {
+    "kind": "cone",
+    "angle": 0
+   },
+   "speed": 95,
+   "size": 0.035,
+   "color": [
+    1,
+    0.72,
+    0.35,
+    1
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     1,
+     1,
+     0.6,
+     0.4,
+     0.4
+    ]
+   ],
+   "glow": 14,
+   "hits": {
+    "bounce": 0,
+    "wear": 1,
+    "radius": 0.1
+   },
+   "look": {
+    "blend": "add",
+    "facing": {
+     "kind": "velocity",
+     "stretch": 0.016
+    }
+   }
+  }
+ ]
+}

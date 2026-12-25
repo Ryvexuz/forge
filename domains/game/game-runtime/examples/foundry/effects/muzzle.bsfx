@@ -1,0 +1,238 @@
+{
+ "format": "particle-effect",
+ "version": 1,
+ "emitters": [
+  {
+   "name": "flash",
+   "looping": false,
+   "rate": 0,
+   "bursts": [
+    {
+     "count": 1
+    }
+   ],
+   "life": 0.05,
+   "speed": 0,
+   "size": [
+    0.63,
+    0.84
+   ],
+   "angle": [
+    0,
+    360
+   ],
+   "color": [
+    0.75,
+    0.9,
+    1,
+    0.9
+   ],
+   "glow": 7,
+   "look": {
+    "picture": "../textures/flash.png",
+    "blend": "add",
+    "soft": 0.189
+   },
+   "lamp": {
+    "intensity": 1.6,
+    "range": 5,
+    "most": 1
+   }
+  },
+  {
+   "name": "sparks",
+   "looping": false,
+   "rate": 0,
+   "bursts": [
+    {
+     "count": [
+      4,
+      7
+     ]
+    }
+   ],
+   "life": [
+    0.05,
+    0.16
+   ],
+   "shape": {
+    "kind": "cone",
+    "angle": 14
+   },
+   "speed": [
+    4,
+    9
+   ],
+   "gravity": 1,
+   "drag": 0.5,
+   "hits": {
+    "bounce": 0.4,
+    "friction": 0.2,
+    "wear": 0.15,
+    "radius": 0.5
+   },
+   "size": [
+    0.01,
+    0.018
+   ],
+   "color": [
+    [
+     1,
+     0.6,
+     0.2,
+     1
+    ],
+    [
+     1,
+     0.4,
+     0.1,
+     1
+    ]
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.5,
+     1,
+     0.55,
+     0.3,
+     1
+    ],
+    [
+     1,
+     0.45,
+     0.08,
+     0.02,
+     0
+    ]
+   ],
+   "glow": 18,
+   "look": {
+    "blend": "add",
+    "facing": {
+     "kind": "velocity",
+     "stretch": 0.03
+    }
+   }
+  },
+  {
+   "name": "steam",
+   "looping": false,
+   "rate": 0,
+   "bursts": [
+    {
+     "count": [
+      1,
+      2
+     ]
+    }
+   ],
+   "life": [
+    0.25,
+    0.5
+   ],
+   "speed": [
+    0.6,
+    1.4
+   ],
+   "shape": {
+    "kind": "sphere",
+    "radius": 0.25
+   },
+   "gravity": -0.06,
+   "drag": 1.8,
+   "turbulence": {
+    "speed": 0.6,
+    "size": 1.4,
+    "drift": 0.4
+   },
+   "size": [
+    0.16,
+    0.28
+   ],
+   "size_over": [
+    [
+     0,
+     0.45
+    ],
+    [
+     0.4,
+     1
+    ],
+    [
+     1,
+     1.7
+    ]
+   ],
+   "angle": [
+    0,
+    360
+   ],
+   "spin": [
+    -25,
+    25
+   ],
+   "color": [
+    [
+     0.5,
+     0.5,
+     0.52,
+     0.22
+    ],
+    [
+     0.85,
+     0.85,
+     0.884,
+     0.22
+    ]
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     0
+    ],
+    [
+     0.1,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.5,
+     1,
+     1,
+     1,
+     0.6
+    ],
+    [
+     1,
+     1,
+     1,
+     1,
+     0
+    ]
+   ],
+   "look": {
+    "picture": "../textures/smoke.png",
+    "grid": [
+     4,
+     4
+    ],
+    "frames": "any",
+    "blend": "alpha",
+    "lit": 1,
+    "soft": 0.4
+   }
+  }
+ ]
+}

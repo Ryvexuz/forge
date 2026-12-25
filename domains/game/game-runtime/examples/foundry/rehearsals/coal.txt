@@ -1,0 +1,28 @@
+# Coal from the yard keeps the fire. Hands that carry it cannot shoot.
+wait 10
+go me 0 14 by camera
+go me -18 14 by camera
+go me -19 5 by camera
+go me -17 0 by camera
+expect reads "Take coal"
+hold e
+until 60 me loaded = true
+expect heard coal
+let go e
+hold mouse:left
+wait 30
+expect me gun = 0
+let go mouse:left
+expect reads "Hands full"
+expect Rules heat < 70
+go me -19 5 by camera
+go me -18 14 by camera
+go me 0 14 by camera
+go me 0 4.8 by camera
+expect reads "Feed the fire"
+hold e
+until 60 me loaded = false
+let go e
+wait 3
+expect heard feed
+expect Rules heat > 90
