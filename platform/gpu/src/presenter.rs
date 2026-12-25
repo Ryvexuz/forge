@@ -327,7 +327,7 @@ impl SurfacePresenter {
             desired_maximum_frame_latency: 1,
         };
         let blit = BlitPipeline::new(&ctx.device, surface_format, width, height)?;
-        surface.configure(&ctx.device, &config);
+        crate::configure_surface(&surface, &ctx.device, &config);
         Ok(Self {
             ctx,
             surface,
@@ -403,7 +403,7 @@ impl SurfacePresenter {
         if self.size() != (width, height) {
             self.config.width = width;
             self.config.height = height;
-            self.surface.configure(&self.ctx.device, &self.config);
+            crate::configure_surface(&self.surface, &self.ctx.device, &self.config);
             self.blit.resize(&self.ctx.device, width, height);
             self.readback = None;
         }
@@ -417,7 +417,7 @@ impl SurfacePresenter {
         self.resize(width, height)?;
         let frame = acquire_frame(
             || acquired(self.surface.get_current_texture()),
-            || self.surface.configure(&self.ctx.device, &self.config),
+            || crate::configure_surface(&self.surface, &self.ctx.device, &self.config),
             &mut self.skipped_frames,
         )?;
         let Some(frame) = frame else {
@@ -431,7 +431,7 @@ impl SurfacePresenter {
                 &frame.texture,
             )?);
         }
-        self.ctx.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.ctx.queue, Some(encoder.finish()));
         self.ctx.queue.present(frame);
         Ok(())
     }

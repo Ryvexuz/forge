@@ -617,7 +617,7 @@ impl GpuTileCompositor {
                     mapped_at_creation: false,
                 });
                 encoder.copy_buffer_to_buffer(&fb_buf, 0, &staging, 0, buf_bytes);
-                queue.submit(Some(encoder.finish()));
+                gpu::submit(queue, Some(encoder.finish()));
 
                 readback_vec4(device, &staging, pixel_count)
             }
@@ -727,7 +727,7 @@ impl GpuTileCompositor {
                     }
                     buffer.unmap();
                     // Drain deferred staging copies before mapping another layer.
-                    queue.submit([]);
+                    gpu::submit(queue, []);
                     gpu::wait_idle(device);
                     layer_bufs.push(buffer);
                 }
@@ -913,7 +913,7 @@ impl GpuTileCompositor {
                     pass.set_bind_group(0, &batch.bg, &[]);
                     pass.dispatch_workgroups(wg_x, 1, 1);
                 }
-                queue.submit(Some(encoder.finish()));
+                gpu::submit(queue, Some(encoder.finish()));
                 gpu::wait_idle(device);
             }
             _ => unreachable!("mismatched compositor and viewport stack backend"),
@@ -932,7 +932,7 @@ impl GpuTileCompositor {
                 });
                 let mut encoder = device.create_command_encoder(&Default::default());
                 encoder.copy_buffer_to_buffer(&s.out_fb, 0, &staging, 0, s.buf_bytes);
-                queue.submit(Some(encoder.finish()));
+                gpu::submit(queue, Some(encoder.finish()));
                 readback_vec4(device, &staging, s.total_pixels)
             }
             _ => unreachable!("mismatched compositor and viewport stack backend"),
@@ -1045,7 +1045,7 @@ impl GpuInnerViewportStack {
                     pass.set_bind_group(0, &batch.bg, &[]);
                     pass.dispatch_workgroups(tile_wg, 1, 1);
                 }
-                queue.submit(Some(encoder.finish()));
+                gpu::submit(queue, Some(encoder.finish()));
             }
         }
     }
