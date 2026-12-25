@@ -45,9 +45,12 @@ fn layers_of_ground_show_their_own_pictures_and_colours() {
 
     let blue = "  layer Sand tile 3 color 0.05 0.05 0.7\n";
     let [left, right] = look(&format!("  layer Clay tile 2 texture paint\n{blue}"));
-    // Both blend evenly between the two edges of the level, and only the edges are pure.
-    assert!(left[0] > 1.5 * left[2], "{left:?}");
-    assert!(right[2] > 1.5 * right[0], "{right:?}");
+    // The mix goes evenly from one side of the level to the other. Here one side has 4.5 times as
+    // much red as the other and the other 5.7 times as much blue, which is about twice in the
+    // numbers of a picture. The sky is blue, so red and blue of one place say less.
+    let both = format!("{left:?} {right:?}");
+    assert!(left[0] > 1.7 * right[0], "{both}");
+    assert!(right[2] > 1.7 * left[2], "{both}");
 
     // Relief that leans to one side catches another share of the sun.
     let relief =
