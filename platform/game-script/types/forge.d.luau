@@ -98,12 +98,53 @@ declare world: {
 	raycast: (origin: vector, direction: vector, distance: number, ignore: Entity?) -> RayHit?,
 }
 
+export type SoundOptions = {
+	at: vector?,
+	on: Entity?,
+	volume: number?,
+	pitch: number?,
+	loop: boolean?,
+	params: { [string]: number }?,
+	state: { [string]: string }?,
+}
+
+export type MusicOptions = {
+	fade: number?,
+	sync: ("immediate" | "beat" | "bar" | "grid" | "end")?,
+	grid: number?,
+	marker: number?,
+	stinger: string?,
+	everyone: boolean?,
+}
+
+export type StingerOptions = {
+	sync: ("immediate" | "beat" | "bar" | "grid")?,
+	grid: number?,
+	volume: number?,
+	everyone: boolean?,
+}
+
 declare audio: {
-	play: (
-		sound: string,
-		options: { at: vector?, volume: number?, pitch: number?, loop: boolean? }?
-	) -> number,
-	stop: (sound: number) -> (),
+	-- Plays a sound asset or an event from a sound bank, optionally at a place or on an entity.
+	play: (sound: string, options: SoundOptions?) -> number,
+	-- Posts an event from a sound bank (or a plain sound), optionally at a place or on an entity.
+	post: (event: string, options: SoundOptions?) -> number,
+	-- Stops a playing sound, fading out over `fade` seconds if given.
+	stop: (sound: number, fade: number?) -> (),
+	-- Sets a numeric parameter globally, or on one playing sound if `sound` is given.
+	set_param: (name: string, value: number, sound: number?) -> (),
+	-- Sets a switch state globally, or on one playing sound if `sound` is given.
+	set_state: (name: string, value: string, sound: number?) -> (),
+	-- Starts or switches interactive music (segment, playlist or state). Local unless `everyone = true` on server.
+	music: (name: string, options: MusicOptions?) -> (),
+	-- Stops interactive music with an optional fade in seconds.
+	stop_music: (fade: number?, everyone: boolean?) -> (),
+	-- Plays a one-shot musical stinger synced to the current music grid.
+	stinger: (sound: string, options: StingerOptions?) -> (),
+	-- Sets a mixer bus volume (`master`, `music`, `effects`, `voice`, `interface`) with optional fade.
+	bus: (name: string, volume: number, fade: number?) -> (),
+	-- Smoothly applies a named mixer snapshot from a sound bank.
+	snapshot: (name: string, fade: number?) -> (),
 }
 
 declare input: {
