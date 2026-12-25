@@ -456,6 +456,9 @@ pub(crate) mod ffi {
     pub const AVSTREAM_NB_FRAMES_OFFSET: usize = 56;
     pub const AVSTREAM_AVG_FRAME_RATE_OFFSET: usize = 88;
 
+    // libavformat/avio.h (AVIOContext)
+    pub const AVIOCONTEXT_BUFFER_OFFSET: usize = 8;
+
     // libavformat/avformat.h:1403 (AVFormatContext)
     pub const AVFORMATCTX_IFORMAT_OFFSET: usize = 8;
     pub const AVFORMATCTX_OFORMAT_OFFSET: usize = 16;
@@ -624,6 +627,17 @@ pub(crate) struct FfmpegApi {
     // avformat-63
     pub avformat_version: unsafe extern "C" fn() -> c_uint,
     pub avformat_configuration: unsafe extern "C" fn() -> *const c_char,
+    pub avformat_alloc_context: unsafe extern "C" fn() -> *mut ffi::AVFormatContext,
+    pub avio_alloc_context: unsafe extern "C" fn(
+        buffer: *mut u8,
+        buffer_size: c_int,
+        write_flag: c_int,
+        opaque: *mut c_void,
+        read_packet: Option<unsafe extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int>,
+        write_packet: Option<unsafe extern "C" fn(*mut c_void, *const u8, c_int) -> c_int>,
+        seek: Option<unsafe extern "C" fn(*mut c_void, i64, c_int) -> i64>,
+    ) -> *mut ffi::AVIOContext,
+    pub avio_context_free: unsafe extern "C" fn(s: *mut *mut ffi::AVIOContext),
     pub avformat_alloc_output_context2: unsafe extern "C" fn(
         ctx: *mut *mut ffi::AVFormatContext,
         oformat: *const ffi::AVOutputFormat,
@@ -1041,6 +1055,7 @@ fn expected_struct_layout_entries() -> Vec<(&'static str, i64)> {
             ffi::AVFORMATCTX_OFORMAT_OFFSET as i64,
         ),
         ("AVFormatContext.pb", ffi::AVFORMATCTX_PB_OFFSET as i64),
+        ("AVIOContext.buffer", ffi::AVIOCONTEXT_BUFFER_OFFSET as i64),
         (
             "AVFormatContext.nb_streams",
             ffi::AVFORMATCTX_NB_STREAMS_OFFSET as i64,
@@ -1193,6 +1208,7 @@ int main(void) {
     EMIT_OFF(AVFormatContext, iformat);
     EMIT_OFF(AVFormatContext, oformat);
     EMIT_OFF(AVFormatContext, pb);
+    EMIT_OFF(AVIOContext, buffer);
     EMIT_OFF(AVFormatContext, nb_streams);
     EMIT_OFF(AVFormatContext, streams);
     EMIT_OFF(AVFormatContext, duration);
@@ -1642,6 +1658,9 @@ impl FfmpegNative {
 
                 avformat_version: avformat.symbol("avformat_version")?,
                 avformat_configuration: avformat.symbol("avformat_configuration")?,
+                avformat_alloc_context: avformat.symbol("avformat_alloc_context")?,
+                avio_alloc_context: avformat.symbol("avio_alloc_context")?,
+                avio_context_free: avformat.symbol("avio_context_free")?,
                 avformat_alloc_output_context2: avformat
                     .symbol("avformat_alloc_output_context2")?,
                 avformat_new_stream: avformat.symbol("avformat_new_stream")?,
