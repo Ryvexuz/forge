@@ -128,11 +128,14 @@ fn walk(surfaces: &[NavMesh], walkers: &[(Vec3, Vec3)], threads: usize) {
     let dt = 1.0 / 60.0;
     let mut planning = Vec::new();
     let mut times = Vec::new();
-    for step in 0..900u32 {
+    for _ in 0..900 {
         let started = Instant::now();
         crowd.step(surfaces, dt);
         let taken = started.elapsed().as_secs_f64() * 1000.0;
-        if step < 16 {
+        let waiting = (0..walkers.len() as u64)
+            .filter(|&id| crowd.state(id).unwrap().status == Status::Planning)
+            .count();
+        if waiting > 0 {
             planning.push(taken);
         } else {
             times.push(taken);
@@ -154,8 +157,9 @@ fn walk(surfaces: &[NavMesh], walkers: &[(Vec3, Vec3)], threads: usize) {
             .count()
     };
     println!(
-        "{} agents, {threads} threads: first 16 steps (path searches) slowest {:.2} ms; after that median {:.2} ms, 99% {:.2} ms, slowest {:.2} ms",
+        "{} agents, {threads} threads: {} steps until all had a path, slowest {:.2} ms; after that median {:.2} ms, 99% {:.2} ms, slowest {:.2} ms",
         walkers.len(),
+        planning.len(),
         percentile(&mut planning, 1.0),
         percentile(&mut times, 0.5),
         percentile(&mut times, 0.99),

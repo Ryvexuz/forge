@@ -42,6 +42,56 @@ declare extern type Entity with
 	function strike(self, impulse: number, at: vector?, reach: number?): ()
 	-- Breaks it into all of its pieces.
 	function shatter(self): ()
+	-- Degrees of a hinge, metres of a slider, or how far the ends of a rope or spring are apart. Nil
+	-- without a joint. Read only.
+	joint_position: number?
+	-- Newtons that the joint of this entity holds. Read only.
+	joint_force: number?
+	-- Fastens this entity to another one or to the world, in place of the joint it had. All is at
+	-- rest as it stands now. Angles are in degrees, places in the space of this entity.
+	function join(self, joint: Joint): ()
+	function unjoin(self): ()
+	-- Hinges and sliders: keeps a speed in degrees or metres per second, with at most this many
+	-- newton metres or newtons. Without a speed it swings freely again.
+	function set_motor(self, speed: number?, force: number?): ()
+	-- Hinges and sliders: goes to an angle or place and holds it.
+	function set_spring(
+		self,
+		target: number,
+		options: { hertz: number?, damping: number?, force: number? }?
+	): ()
+	-- Vehicles: throttle and steering from -1 to 1, brake from 0 to 1. They stay like that.
+	function drive(self, throttle: number, steer: number?, brake: number?): ()
+	-- Metres per second the way a vehicle faces, or nil for what is none. Read only.
+	vehicle_speed: number?
+	wheels_on_ground: number?
+	-- Lets a figure with bones fall without strength. `push` is a blow in newton seconds on the limb
+	-- nearest to `at`, or on all of it. One that lies there already is only pushed.
+	function go_limp(self, options: { push: vector?, at: vector? }?): ()
+	-- Stands up near to where it lies, and goes back to its animation in some seconds, usually 0.5.
+	-- Returns the side it lay on, or nil if it did not lie there or has no room.
+	function get_up(self, seconds: number?): ("back" | "front")?
+	-- Whether it lies or falls without strength. Read only.
+	limp: boolean
+	-- Moves along with another entity from now on, or with a joint of its figure. `position` and
+	-- `rotation` are next to that. With `keep` it stays where it is. It is not a child of it.
+	function attach_to(self, to: Entity, options: { joint: string?, position: vector?, rotation: vector?, keep: boolean? }?): ()
+	-- Lets go. What falls goes on as fast as it was carried.
+	function detach(self): ()
+	-- What it moves along with. Read only.
+	carrier: Entity?
+	-- Where a joint of the figure is in the world, and how it is turned in degrees.
+	function joint_place(self, joint: string): (vector, vector)
+	-- Plays the cutscene of the level's `sequence` line, or another asset. `from` is seconds from its
+	-- beginning, and `roles` names who plays in it besides those of the level.
+	function play_sequence(self, options: { sequence: string?, from: number?, speed: number?, roles: { [string]: Entity }? }?): ()
+	-- Ends it. With `finish` everything is as if it had played to its end.
+	function stop_sequence(self, options: { finish: boolean? }?): ()
+	-- Where the cutscene is, or nil if none plays. Another time can be set. Speed 0 lets it stand still.
+	sequence_time: number?
+	sequence_speed: number?
+	-- Read only.
+	sequence_length: number?
 	function has_tag(self, tag: string): boolean
 	-- Reads a free property from the level or an earlier set.
 	function get(self, key: string): any
@@ -68,6 +118,22 @@ declare extern type Entity with
 	function set_shape(self, name: string, weight: number?): ()
 	-- How much there is of each shape of the model now.
 	function shapes(self): { [string]: number }
+	-- Whether it is seen, with all that hangs on it: models, lights and effects. It still collides,
+	-- and its scripts go on.
+	visible: boolean
+	-- Changes its light. What is left out stays, and without a table it is as the level has it.
+	-- `color` is linear, `range` in metres.
+	function set_light(self, change: LightChange?): ()
+	-- Its light as it is now, or nil if it has none.
+	function light(self): { on: boolean, color: vector, intensity: number, range: number? }?
+	-- Factors for the colours of its model, in linear red, green and blue. Without them it is as
+	-- before.
+	function set_tint(self, tint: vector?): ()
+	-- Linear light that the whole surface of its model gives off, besides that of its materials.
+	function set_glow(self, glow: vector?): ()
+	-- Changes the effect that the level gave it. What is left out stays, and without a table it is
+	-- as the level has it. While `on` is false, no new particles appear.
+	function set_effect(self, change: OwnEffectChange?): ()
 	-- The state that a machine of the animation graph is in or going to.
 	function animation_state(self, machine: string): string?
 	-- How the animation graph moves the entity: metres per second in world space, and degrees per
@@ -75,7 +141,45 @@ declare extern type Entity with
 	function animation_motion(self): (vector, number)
 end
 
+export type LightChange = { on: boolean?, color: vector?, intensity: number?, range: number? }
+export type OwnEffectChange = {
+	on: boolean?,
+	amount: number?,
+	size: number?,
+	speed: number?,
+	tint: vector?,
+	opacity: number?,
+}
 export type WalkOptions = { speed: number?, arrive: number?, size: string? }
+-- See "Joints" in the level format. `kind` is "fixed", "ball", "hinge", "slider", "rope" or
+-- "spring".
+export type Joint = {
+	kind: string,
+	-- What it holds, if not this entity, and what to. Without `to` that is the world.
+	of: Entity?,
+	to: Entity?,
+	at: vector?,
+	-- Hinges and sliders need one.
+	axis: vector?,
+	limits: { number }?,
+	-- How far a ball joint leans and turns.
+	swing: number?,
+	twist: { number }?,
+	-- Speed and force.
+	motor: { number }?,
+	-- The angle or place to go to.
+	spring: number?,
+	-- Where a rope or spring is fastened to the other thing, in the space of this entity.
+	end_at: vector?,
+	length: number?,
+	hertz: number?,
+	damping: number?,
+	force: number?,
+	break_force: number?,
+	break_torque: number?,
+	-- Whether the two still collide with each other.
+	touch: boolean?,
+}
 export type RayHit = { entity: Entity, point: vector, normal: vector, distance: number }
 export type Break = {
 	position: vector,
@@ -129,7 +233,8 @@ declare world: {
 	spawn: (
 		prefab: string,
 		position: vector,
-		options: { rotation: vector?, scale: vector?, properties: { [string]: any }? }?
+		-- After `lifetime` seconds it is destroyed.
+		options: { rotation: vector?, scale: vector?, properties: { [string]: any }?, lifetime: number? }?
 	) -> Entity,
 	-- Calls on_event of every scripted entity in the next fixed step.
 	broadcast: (name: string, data: any?) -> (),
@@ -148,6 +253,25 @@ declare world: {
 	-- Layers are groups of entities that the level names.
 	layer: (name: string) -> boolean,
 	set_layer: (name: string, on: boolean) -> (),
+	-- The next three are about the picture at this computer, so they do not work in `control`.
+	-- Places in it are shares of its width and height from the top left corner.
+	-- Where a line starts that goes from the camera through a place in the picture, and its
+	-- direction, for `raycast`.
+	screen_ray: (x: number, y: number) -> (vector, vector),
+	-- Where a point of the level is in the picture, which may be outside of it. Nil behind the camera.
+	on_screen: (point: vector) -> (number?, number?),
+	-- How the picture is finished, within some seconds. What is left out is as usual, and without
+	-- anything all is. The usual values are 1, 1, 1, 0.05 and 0. A new level starts with them.
+	picture: (
+		finish: {
+			exposure: number?,
+			saturation: number?,
+			contrast: number?,
+			bloom: number?,
+			vignette: number?,
+		}?,
+		seconds: number?
+	) -> (),
 }
 
 export type SoundOptions = {
@@ -199,6 +323,8 @@ declare audio: {
 	snapshot: (name: string, fade: number?) -> (),
 }
 
+export type EffectChange = { amount: number?, size: number?, speed: number?, tint: vector?, opacity: number? }
+
 declare effects: {
 	-- Particles from an effect of the level. With `on` they go along with an entity, and `at` and
 	-- `direction` are in its space. The effect's up points along `direction`.
@@ -215,6 +341,8 @@ declare effects: {
 			opacity: number?,
 		}
 	) -> number,
+	-- Changes an effect that `play` started. What is left out stays.
+	change: (effect: number, change: EffectChange) -> (),
 	-- No new particles appear. Those that are there live on.
 	stop: (effect: number) -> (),
 }
@@ -227,6 +355,18 @@ declare input: {
 	-- Hides the mouse and keeps it in the window, for games that turn a view with it. Menus and
 	-- modal screens get it back for as long as they are open. A new level starts without.
 	hold_mouse: (held: boolean) -> (),
+	-- Where the pointer is, as shares of the width and height of the picture from its top left
+	-- corner. Nil while the game holds the mouse and when it is outside. For one computer only, like
+	-- the two below, so not in `control`.
+	mouse: () -> (number?, number?),
+	-- What the player used last.
+	device: () -> "keyboard" | "gamepad",
+	-- What drives an action on a device, by default the one that was used last: a name to read, such
+	-- as `Left mouse button`, and the control as in `input.toml`, such as `mouse:left`.
+	controls: (
+		action: string,
+		device: ("keyboard" | "gamepad")?
+	) -> { { label: string, control: string } },
 }
 
 -- What `ui.row` and the like take and give back.
@@ -302,6 +442,19 @@ declare game: {
 	-- How many milliseconds the graphics card may take for a picture before it is drawn with fewer
 	-- pixels. 8 at first, which is half of the time at 60 pictures a second. nil is no limit.
 	set_gpu_time: (ms: number?) -> (),
+	-- The next five are about the program of the player here, so they do not work in `control`.
+	-- Stops time or lets it go on. In a pause menus, events, calls and frame_update still work, while
+	-- fixed_update, timers, physics, animation and particles wait. Returns whether time stands still:
+	-- it never does while others are in the game, and goes on by itself when somebody joins.
+	pause: (on: boolean?) -> boolean,
+	is_paused: () -> boolean,
+	-- How fast time goes, from 0.05 to 4, until the next level. Returns whether that works, which is
+	-- as for a pause.
+	set_speed: (speed: number) -> boolean,
+	-- 1 as usual, 0 in a pause.
+	speed: () -> number,
+	-- Ends the program. The game is saved.
+	quit: () -> (),
 }
 
 -- Playing together. A player is a number from 1 on.
@@ -331,6 +484,23 @@ declare net: {
 	-- Like world.raycast. On the server, everything is where the player saw it who calls or whose
 	-- entity is controlled.
 	raycast: (origin: vector, direction: vector, distance: number, ignore: Entity?) -> RayHit?,
+	-- Lets others join, and goes to `level`, or starts this one over. Returns false and the reason if
+	-- that does not work. `players` counts the one here. A `hidden` game is not in net.nearby.
+	host: (
+		options: { level: string?, name: string?, players: number?, port: number?, hidden: boolean? }?
+	) -> (boolean, string?),
+	-- `address`, `address:port`, or either with # and the key of the server. This game goes on until
+	-- the server lets the player in. Returns false and the reason if the address is wrong.
+	join: (address: string, options: { name: string? }?) -> (boolean, string?),
+	-- Goes to the first level alone. While joining, it only gives up.
+	leave: () -> (),
+	-- How things are, and why the last connection ended or did not come about.
+	state: () -> ("alone" | "hosting" | "joining" | "playing" | "ended", string?),
+	-- Where others can join this game while it is hosted, and the key that proves it is this one.
+	address: () -> (string?, string?),
+	-- Hosted copies of this game in the local network. It looks for them while somebody keeps asking.
+	-- `address` is for net.join, `name` that of the player who hosts.
+	nearby: () -> { { address: string, name: string, level: string, players: number, most: number } },
 }
 
 -- The ground that walkers walk on. `size` names a navigation size of the level.
@@ -362,13 +532,16 @@ declare task: {
 -- the server, except where it says otherwise.
 declare start: () -> ()
 declare fixed_update: (dt: number) -> ()
--- On every player's computer.
-declare frame_update: (dt: number) -> ()
+-- On every player's computer. `dt` is how far the time of the game went, which is 0 in a pause, and
+-- `real` how long the picture took.
+declare frame_update: (dt: number, real: number) -> ()
 declare on_trigger_enter: (other: Entity) -> ()
 declare on_trigger_exit: (other: Entity) -> ()
 declare on_collision: (other: Entity, hit: Hit) -> ()
 -- For breakable entities, once for everything that came apart in a step.
 declare on_break: (event: Break) -> ()
+-- For the entity that a joint belonged to and the one it held.
+declare on_joint_break: (event: { joint: Entity, force: number, torque: number }) -> ()
 -- Where the event was sent.
 declare on_event: (name: string, data: any, sender: Entity?) -> ()
 declare on_reload: () -> ()
@@ -390,3 +563,7 @@ declare on_unreachable: () -> ()
 -- A walker is at the start of a `nav-link`. A script with this hook takes it to `to` itself;
 -- without it the game carries the walker across.
 declare on_link: (from: vector, to: vector) -> ()
+-- On the computer of whoever pressed the action `quit`, which is Escape unless a level says
+-- otherwise. A script with this hook decides what happens, such as a menu; `game.quit` ends the
+-- program. Without it the program ends.
+declare on_quit: () -> ()

@@ -10,11 +10,12 @@ use std::path::Path;
 use studio_ui::controls::button::Button;
 use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::PropertyGrid;
+use studio_ui::controls::sides::{Side, Sides};
 use studio_ui::document::Format as _;
 use studio_ui::units::Unit;
 use studio_ui::{
-    CentralPanel, Command, CommandSet, Frame, Icon, Key, Margin, Palette, Panel, RichText,
-    Shortcut, TextureId, Ui, theme, vec2,
+    CentralPanel, Command, CommandSet, Frame, Icon, Key, Margin, Palette, RichText, Shortcut,
+    TextureId, Ui, theme, vec2,
 };
 use vfx::{EffectDef, EmitterDef};
 
@@ -299,31 +300,27 @@ impl EffectScreen {
         self.trial.advance(&ctx, passed);
 
         let p = Palette::of(ui);
-        let side = || Frame::new().fill(p.panel).inner_margin(Margin::same(4));
         // What is chosen here shows in the next frame. A name that is still
-        // being typed on the right belongs to what was chosen before.
-        let mut next = self.chosen.clone();
-        Panel::left("effect parts")
-            .frame(side())
-            .default_size(236.0)
-            .size_range(180.0..=420.0)
-            .show(ui, |ui| {
-                self.setting(ui);
-                ui.add_space(theme::space::S);
-                self.listens = outline::show(ui, &mut self.document, &mut self.trial, &mut next);
-            });
-        let next = (next != self.chosen).then_some(next);
-        Panel::right("effect inspector")
-            .frame(side())
-            .default_size(310.0)
-            .size_range(240.0..=600.0)
-            .show(ui, |ui| {
-                let mut work = Work {
-                    document: &mut self.document,
-                    chosen: &mut self.chosen,
-                    pictures,
-                };
-                inspector::show(ui, &mut work);
+        // being typed among the properties belongs to what was chosen before.
+        let before = self.chosen.clone();
+        let mut next = before.clone();
+        Sides::new("effect")
+            .properties(310.0, 240.0..=600.0)
+            .show(ui, |ui, side| match side {
+                Side::Parts => {
+                    self.setting(ui);
+                    ui.add_space(theme::space::S);
+                    self.listens =
+                        outline::show(ui, &mut self.document, &mut self.trial, &mut next);
+                }
+                Side::Properties => {
+                    let mut work = Work {
+                        document: &mut self.document,
+                        chosen: &mut self.chosen,
+                        pictures,
+                    };
+                    inspector::show(ui, &mut work);
+                }
             });
         CentralPanel::default()
             .frame(Frame::new().fill(p.field))
@@ -340,7 +337,7 @@ impl EffectScreen {
                 }
                 self.listens |= response.has_focus();
             });
-        if let Some(next) = next {
+        if next != before {
             self.chosen = next;
             ctx.request_repaint();
         }

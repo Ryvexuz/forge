@@ -109,12 +109,6 @@ fn kind_of(path: &str) -> Option<AssetKind> {
     game_editor::session::kind_of(path)
 }
 
-/// Whether a file opens in a panel of its own.
-pub fn has_editor(kind: AssetKind) -> bool {
-    use AssetKind::{Animation, Effect, Screen, SoundBank};
-    matches!(kind, Animation | SoundBank | Effect | Screen)
-}
-
 /// The panel for a file.
 pub fn panel_of(path: &str) -> String {
     format!("{PANEL}{path}")
@@ -158,6 +152,13 @@ impl Beside {
 
     pub fn get_mut(&mut self, path: &str) -> Option<&mut Editor> {
         self.open.get_mut(path)
+    }
+
+    /// Every open file by its path.
+    pub fn all(&self) -> impl Iterator<Item = (&str, &Editor)> {
+        self.open
+            .iter()
+            .map(|(path, editor)| (path.as_str(), editor))
     }
 
     pub fn open(&mut self, session: &Session, path: &str) -> Result<(), String> {

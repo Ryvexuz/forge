@@ -2,7 +2,8 @@
 //!
 //! The game names every object with its own `u64` entity id. Bodies, sensors,
 //! characters and vehicles share that id space, one collider each. Only ground
-//! can have many, one for each of its tiles.
+//! has one for each of its tiles, and a static body made with
+//! [`World::add_parts`] one per part.
 //!
 //! The same calls in the same order give the same results, bit for bit, on the
 //! same build and for any thread count. With the `cross-platform-determinism`
@@ -29,6 +30,7 @@ mod character;
 mod gap;
 mod ground;
 mod joint;
+mod load;
 mod mesh;
 mod query;
 mod shape;
@@ -37,8 +39,9 @@ mod types;
 mod vehicle;
 mod world;
 
-pub use gap::{hull_faces, hull_gaps};
+pub use gap::{hull_faces, hull_gaps, shape_gap};
 pub use ground::GroundTile;
 pub use mesh::{Mesh, Prepared};
+pub use shape::ReadyShape;
 pub use types::*;
 pub use world::World;

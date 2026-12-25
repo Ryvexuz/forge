@@ -359,9 +359,10 @@ impl World {
             .filter_map(|(handle, collider)| {
                 let other = *self.owners.get(&handle)?;
                 let kind = self.entities.get(&other)?.kind;
-                let body = self.rapier.bodies.get(collider.parent()?)?;
+                // A part of a body of parts hangs from no body, and stays put.
+                let body = collider.parent().and_then(|p| self.rapier.bodies.get(p));
                 let travel = match kind {
-                    Kind::Kinematic => travel(body, foot),
+                    Kind::Kinematic => body.map_or(Vector::ZERO, |b| travel(b, foot)),
                     // Others on the same ground are carried with it.
                     Kind::Character
                         if ground.is_some_and(|(g, _)| {
@@ -476,7 +477,12 @@ impl World {
                 }
                 Entry::Occupied(mut slot) => {
                     let kept = slot.get_mut();
-                    kept.distance = kept.distance.min(touch.distance);
+                    // The nearest says where, as a body of parts is seen once
+                    // for each part.
+                    if touch.distance < kept.distance {
+                        kept.distance = touch.distance;
+                        (kept.point, kept.normal) = (touch.point, touch.normal);
+                    }
                     kept.impulse = kept.impulse.max(touch.impulse);
                     kept.closing = kept.closing.max(touch.closing);
                 }
@@ -561,7 +567,7 @@ impl World {
                 && collider
                     .parent()
                     .and_then(|parent| self.rapier.bodies.get(parent))
-                    .is_some_and(RigidBody::is_fixed);
+                    .is_none_or(RigidBody::is_fixed);
             // Fixed ground it stood on this step and was already touching needs
             // no second look: only a new touch needs where and how hard.
             if struck.is_none() && fixed_underfoot && self.touching.contains_key(&pair) {

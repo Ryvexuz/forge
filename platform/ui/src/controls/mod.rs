@@ -24,6 +24,7 @@ pub mod property;
 pub mod ruler;
 pub mod scroll;
 pub mod search;
+pub mod sides;
 pub mod slider;
 mod sorting;
 pub mod table;

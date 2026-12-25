@@ -7,17 +7,19 @@
 
 use std::cell::OnceCell;
 use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use egui::accesskit::{self, Role, Toggled};
 use egui::epaint::ClippedPrimitive;
 use egui::{
-    Context, Event, Key, Modifiers, MouseWheelUnit, OutputCommand, PlatformOutput, PointerButton,
-    Pos2, RawInput, Rect, TextureId, Ui, Vec2, ViewportId, pos2, vec2,
+    Context, Event, HoveredFile, Key, Modifiers, MouseWheelUnit, OutputCommand, PlatformOutput,
+    PointerButton, Pos2, RawInput, Rect, TextureId, Ui, Vec2, ViewportId, pos2, vec2,
 };
 
 use window_input::events::EventKind;
 
-use crate::input::put_window_events;
+use crate::input::{FileOnDisk, put_window_events};
 use crate::output::{FrameData, Output as _, Tessellated, discard};
 use crate::software::{Image, SoftwareRenderer};
 use crate::theme::Theme;
@@ -281,6 +283,19 @@ impl<S> Harness<S> {
     pub fn drag(&mut self, from: Pos2, to: Pos2) {
         self.drag_hold(from, to);
         self.release();
+        self.settle();
+    }
+
+    /// Holds files from a file manager over a place and drops them there. Each arrives in a
+    /// frame of its own, as some systems do it.
+    pub fn drop_files(&mut self, paths: &[PathBuf], pos: Pos2) {
+        self.move_to(pos);
+        self.raw.hovered_files = vec![HoveredFile::default()];
+        self.frame();
+        for path in paths {
+            self.raw.dropped_files = vec![Arc::new(FileOnDisk(path.clone()))];
+            self.frame();
+        }
         self.settle();
     }
 

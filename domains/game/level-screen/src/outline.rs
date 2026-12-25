@@ -15,12 +15,13 @@ use crate::commands;
 pub fn icon(mark: Mark) -> Icon {
     match mark {
         Mark::Sun | Mark::Spot | Mark::Lamp => Icon::Light,
-        Mark::Camera => Icon::Camera,
+        Mark::Camera | Mark::Cutscene => Icon::Camera,
         Mark::Effect => Icon::Sparks,
         Mark::Sound => Icon::Sound,
         Mark::Spawn => Icon::Flag,
         Mark::Walker => Icon::StepForward,
-        Mark::NavLink => Icon::Link,
+        Mark::NavLink | Mark::Joint => Icon::Link,
+        Mark::Vehicle | Mark::Wheel => Icon::Wheel,
         Mark::NavVolume => Icon::Zone,
         Mark::Trigger | Mark::Collider => Icon::Zone,
         Mark::Empty => Icon::Folder,

@@ -13,15 +13,17 @@ pub enum Question {
     OpenLevel,
     /// The folder that the new project becomes.
     NewProject(Template),
+    /// Any number of files to bring into the project.
+    BringIn,
 }
 
 /// Opens a dialog that starts in the folder, and gives back where the answer
-/// will arrive: `None` if the person changed their mind.
-pub type Asker = Box<dyn FnMut(Question, Option<PathBuf>) -> Receiver<Option<PathBuf>>>;
+/// will arrive: nothing if the person changed their mind.
+pub type Asker = Box<dyn FnMut(Question, Option<PathBuf>) -> Receiver<Vec<PathBuf>>>;
 
 pub struct Files {
     ask: Asker,
-    open: Option<(Question, Receiver<Option<PathBuf>>)>,
+    open: Option<(Question, Receiver<Vec<PathBuf>>)>,
 }
 
 impl Files {
@@ -41,16 +43,16 @@ impl Files {
         self.open.is_some()
     }
 
-    /// The path that was chosen, once.
-    pub fn answer(&mut self) -> Option<(Question, PathBuf)> {
+    /// The paths that were chosen, once and at least one.
+    pub fn answer(&mut self) -> Option<(Question, Vec<PathBuf>)> {
         let (_, receiver) = self.open.as_ref()?;
-        let path = match receiver.try_recv() {
+        let paths = match receiver.try_recv() {
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => None,
-            Ok(path) => path,
+            Err(TryRecvError::Disconnected) => Vec::new(),
+            Ok(paths) => paths,
         };
         let (question, _) = self.open.take()?;
-        Some((question, path?))
+        (!paths.is_empty()).then_some((question, paths))
     }
 }
 
@@ -64,18 +66,22 @@ pub fn system_dialogs() -> Asker {
             if let Some(folder) = folder {
                 dialog = dialog.set_directory(folder);
             }
-            let path = match question {
-                Question::OpenLevel => dialog
+            let one = |path: Option<PathBuf>| path.into_iter().collect();
+            let paths = match question {
+                Question::BringIn => {
+                    (dialog.set_title("Bring In Files").pick_files()).unwrap_or_default()
+                }
+                Question::OpenLevel => one(dialog
                     .set_title("Open Level")
                     .add_filter("Levels", &["bslevel"])
-                    .pick_file(),
-                Question::NewProject(template) => dialog
+                    .pick_file()),
+                Question::NewProject(template) => one(dialog
                     .set_title("New Project")
                     .set_file_name(template.name())
-                    .save_file(),
+                    .save_file()),
             };
             // Studio may be closed by now.
-            let _ = send.send(path);
+            let _ = send.send(paths);
         });
         receive
     })

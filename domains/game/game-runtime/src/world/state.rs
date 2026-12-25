@@ -12,10 +12,11 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{
-    AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, Contact, EffectRequest,
-    EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, LevelRequest, LoadPoint,
-    LogLevel, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
-    ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, Side, SoundRequest,
+    AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost, ClockHost,
+    Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
+    JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel, LookHost, MeetHost, Menu,
+    MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText,
+    ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost, Side, SightHost, SoundRequest,
     Spawned, StingerRequest,
 };
 use gpu::scene::Quality;
@@ -27,12 +28,16 @@ use super::assets::Assets;
 use super::bank::MAX_PARAMS;
 use super::bodies::Bodies;
 use super::breaking::{News, Recipe};
+use super::clock::Clock;
 use super::crew::Crew;
 use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::far::Far;
 use super::input::{ActionState, Input};
+use super::lives::Lives;
+use super::look::{LOOK, Looks};
 use super::looks;
+use super::meet::Meet;
 use super::memory::Memory;
 use super::models::{Animation, Animations, GraphEvent, Rig};
 use super::net::apart::Apart;
@@ -45,6 +50,8 @@ use super::net::state::{Motion, MotionBody};
 use super::project::{Files, LoadedLevel};
 use super::saves::Saves;
 use super::screen::Screen;
+use super::sequences::Sequences;
+use super::sight::Sight;
 use super::solid::{SolidGround, could_fall};
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
@@ -77,6 +84,7 @@ pub struct World {
     pub(super) entities: Entities,
     pub(super) bodies: Bodies,
     pub(super) animations: Animations,
+    pub(super) sequences: Sequences,
     pub(super) input: Input,
     pub(super) screen: Screen,
     pub(super) saves: Saves,
@@ -85,6 +93,8 @@ pub struct World {
     pub(super) quality: Quality,
     pub(super) gpu_ms: Option<f64>,
     pub(super) effects: Effects,
+    pub(super) looks: Looks,
+    pub(super) lives: Lives,
     pub(super) moment: Moment,
     /// The first win or loss.
     pub(super) outcome: Option<LevelRequest>,
@@ -103,9 +113,16 @@ pub struct World {
     pub(super) crew: Arc<Crew>,
     /// What scripts are still to hear about things that broke.
     pub(super) breaks: Vec<(EntityId, BreakEvent)>,
+    /// What they are still to hear about joints that gave way.
+    pub(super) joint_breaks: Vec<(EntityId, JointBreak)>,
+    /// What moves along with something that is not here, and where it will be next to that.
+    pub(super) waiting: BTreeMap<EntityId, (EntityId, Transform)>,
     /// Broken things whose parts moved in the last step.
     stirred: BTreeSet<EntityId>,
     log: Vec<(LogLevel, String)>,
+    pub(super) meet: Meet,
+    pub(super) clock: Clock,
+    pub(super) sight: Sight,
     next_id: EntityId,
     next_local: EntityId,
 }
@@ -126,6 +143,7 @@ pub(super) struct Setup {
     pub seed: u64,
     /// Threads that work on navigation. The game is the same with any number.
     pub walk_threads: usize,
+    pub meet: Meet,
 }
 
 impl World {
@@ -141,6 +159,7 @@ impl World {
             smooth,
             seed,
             walk_threads,
+            meet,
         } = setup;
         let mut world = Self {
             bodies: Bodies::new(
@@ -157,6 +176,7 @@ impl World {
             level,
             entities: Entities::default(),
             animations: Animations::new(),
+            sequences: Sequences::default(),
             input,
             screen: Screen::default(),
             saves,
@@ -164,14 +184,21 @@ impl World {
             quality: Quality::default(),
             gpu_ms: Some(looks::GPU_MS),
             effects: Effects::default(),
+            looks: Looks::default(),
+            lives: Lives::default(),
             moment: Moment::Step,
             outcome: None,
             change: None,
             levels,
             party,
             breaks: Vec::new(),
+            joint_breaks: Vec::new(),
+            waiting: BTreeMap::new(),
             stirred: BTreeSet::new(),
             log: Vec::new(),
+            meet,
+            clock: Clock::default(),
+            sight: Sight::default(),
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_local: FIRST_LOCAL_ID,
         };
@@ -202,10 +229,17 @@ impl World {
         self.level = level;
         self.entities = Entities::default();
         self.animations.clear();
+        self.sequences.clear();
         self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
+        self.looks.clear();
+        self.lives.clear();
+        self.clock.restart();
+        self.sight = Sight::default();
         self.breaks.clear();
+        self.joint_breaks.clear();
+        self.waiting.clear();
         self.stirred.clear();
         self.outcome = None;
         self.change = None;
@@ -290,17 +324,20 @@ impl World {
         let ids: Vec<EntityId> = group.iter().map(|entity| entity.id).collect();
         self.entities.add(group);
         let mut scripts = Vec::new();
-        for &id in &ids {
-            if let Err(error) = self.equip(id, &mut scripts) {
-                let name = self.name(id).unwrap_or_default();
-                let error = format!("entity {id} `{name}`: {error}");
-                for id in ids {
-                    self.take_out(id);
-                }
-                return Err(error);
+        let equipped = ids
+            .iter()
+            .try_for_each(|&id| self.equip(id, &mut scripts).map_err(|error| (id, error)));
+        if let Err((id, error)) = equipped.and_then(|()| self.hang_at_start(&ids)) {
+            let name = self.name(id).unwrap_or_default();
+            let error = format!("entity {id} `{name}`: {error}");
+            for id in ids {
+                self.take_out(id);
             }
+            return Err(error);
         }
         self.walk_added(&ids);
+        self.fall_at_start(&ids)?;
+        self.carry_waiting(&ids);
         Ok(scripts)
     }
 
@@ -317,8 +354,12 @@ impl World {
         if let Some(collider) = &parts.collider {
             let assets = &self.assets;
             let mesh = |name: &str| assets.model(name).map(|model| &model.solid);
-            let collider = self.role(id, collider);
-            self.bodies.add(id, &collider, entity.world(), mesh)?;
+            if self.is_lifted(id, collider) {
+                self.bodies.lift(id);
+            } else {
+                let collider = self.role(id, collider);
+                self.bodies.add(id, &collider, entity.world(), mesh)?;
+            }
             if self.solid.is_some() && could_fall(collider.body) {
                 // There may be no ground under it yet.
                 self.stream.look_soon();
@@ -334,6 +375,11 @@ impl World {
             let led = !self.party.side.server && !self.is_local(id);
             self.bodies.add_pieces(id, &name, pieces, led);
         }
+        if parts.vehicle.is_some() {
+            self.bodies.vehicles.add(id);
+        }
+        let joint = parts.joint.clone();
+        let sequence = parts.sequence.clone();
         let model = parts.model.as_ref();
         let animation = match model.and_then(|model| model.animation.as_ref()) {
             Some(level_document::Animation::Clip(clip)) => {
@@ -365,7 +411,8 @@ impl World {
                 everyone: false,
             };
             let air = effects::air(&level.document.world);
-            self.effects.play(loaded, &request, &self.entities, &air);
+            self.effects
+                .play_own(loaded, &request, &self.entities, &air);
         }
         if let Some(script) = &parts.script {
             let asset = level.document.assets.get(&script.asset);
@@ -377,13 +424,19 @@ impl World {
             };
             scripts.push((id, binding, None));
         }
+        if let Some(joint) = joint {
+            self.add_joint(id, joint);
+        }
+        if let Some(sequence) = sequence {
+            self.sequence_at_start(id, &sequence)?;
+        }
         Ok(())
     }
 
     /// What the server moves is only shown by the computers of players, where it pushes others but
     /// does not fall or walk by itself.
-    fn role<'a>(&self, id: EntityId, collider: &'a Collider) -> Cow<'a, Collider> {
-        if self.moves_here(id)
+    pub(super) fn role<'a>(&self, id: EntityId, collider: &'a Collider) -> Cow<'a, Collider> {
+        if self.moves_here(id) && !self.sequences.is_led(id)
             || matches!(collider.body, Body::Static | Body::Sensor | Body::Kinematic)
         {
             return Cow::Borrowed(collider);
@@ -405,12 +458,23 @@ impl World {
             true => self.party.predicted.insert(id),
             false => self.party.predicted.remove(&id),
         };
-        let Some(entity) = self.entities.get(id).filter(|_| changed) else {
+        match changed {
+            true => self.fit_body(id),
+            false => Ok(()),
+        }
+    }
+
+    /// Gives an entity the kind of body for whoever moves it now.
+    pub(super) fn fit_body(&mut self, id: EntityId) -> Result<(), String> {
+        let Some(entity) = self.entities.get(id) else {
             return Ok(());
         };
         let Some(collider) = &entity.components.collider else {
             return Ok(());
         };
+        if self.is_lifted(id, collider) {
+            return Ok(());
+        }
         let collider = self.role(id, collider);
         if self.bodies.kind(id) == Some(collider.body) {
             return Ok(());
@@ -420,15 +484,27 @@ impl World {
         self.bodies.change(id, &collider, entity.world(), mesh)
     }
 
-    /// Puts an entity next to its parent, for places that come from the server. `jump` leaves out
-    /// the way between.
+    /// Puts an entity next to what it moves along with, for places that come from the server.
+    /// `jump` leaves out the way between.
     pub(super) fn put(&mut self, id: EntityId, local: Transform, jump: bool) -> Result<(), String> {
+        if let Some((_, waits)) = self.waiting.get_mut(&id) {
+            *waits = local;
+            return Ok(());
+        }
         let Some(old) = self.entities.get(id) else {
             return Ok(());
         };
         let resized = old.local().scale != local.scale;
+        let fits = |s: f32| (1e-6..1e6).contains(&s.abs());
+        if resized && !local.scale.to_array().into_iter().all(fits) {
+            // Before anything has changed: a body of no size cannot be made later either.
+            let mut along = self.entities.riders(id).into_iter();
+            if along.any(|id| self.bodies.kind(id).is_some() || self.bodies.is_lifted(id)) {
+                return Err(format!("nothing solid can have the size {:?}", local.scale));
+            }
+        }
         let mut changed = Vec::new();
-        self.entities.place_next_to_parent(id, local, &mut changed);
+        self.entities.place_next(id, local, &mut changed);
         if jump {
             self.entities.arrive(id);
         }
@@ -446,6 +522,13 @@ impl World {
             }
         }
         Ok(())
+    }
+
+    /// The same for what a server says. A size that nothing can have does not end the game.
+    pub(super) fn put_as_told(&mut self, id: EntityId, local: Transform, jump: bool) {
+        if let Err(why) = self.put(id, local, jump) {
+            self.complain(&format!("entity {id} cannot be there: {why}"));
+        }
     }
 
     /// How an entity that a player steers moves.
@@ -526,17 +609,23 @@ impl World {
 
     /// Plays one step of all animation graphs, and returns what their clips mark.
     pub(super) fn step_graphs(&mut self) -> Result<Vec<(EntityId, GraphEvent)>, String> {
+        self.pose_limp()?;
+        for animation in self.animations.values_mut() {
+            animation.advance(STEP);
+        }
         let mut events = Vec::new();
         for (&id, animation) in &mut self.animations {
             let wrong = |e| format!("the animation graph of entity {id}: {e}");
             animation.step(STEP).map_err(wrong)?;
             events.extend(animation.take_events().into_iter().map(|event| (id, event)));
         }
+        self.carry()?;
         Ok(events)
     }
 
     /// Everything counts as having arrived, and the controls are read.
     pub(super) fn begin_step(&mut self) {
+        self.note_pace();
         self.entities.begin_step();
         for animation in self.animations.values_mut() {
             animation.begin_step();
@@ -546,6 +635,8 @@ impl World {
 
     /// Moves everything by one step and returns what began or stopped touching.
     pub(super) fn simulate(&mut self) -> Result<Vec<Contact>, String> {
+        self.mend_joints();
+        self.mend_vehicles();
         let contacts = self.bodies.step(STEP as f32)?;
         let mut moved: Vec<(usize, EntityId, Transform)> = Vec::new();
         for (id, at) in self.bodies.moved() {
@@ -564,6 +655,16 @@ impl World {
                 moved.push((self.depth(id), id, new));
             }
         }
+        for (id, to) in self.lying() {
+            let Some(entity) = self.entities.get(id) else {
+                continue;
+            };
+            let old = entity.world();
+            let new = Transform::new(to, old.rotation, old.scale);
+            if new != old {
+                moved.push((self.depth(id), id, new));
+            }
+        }
         // What hangs on something else comes first, so that its own way is not lost when it is
         // carried along.
         moved.sort_by_key(|(depth, id, _)| (std::cmp::Reverse(*depth), *id));
@@ -571,7 +672,8 @@ impl World {
         for (_, id, new) in moved {
             changed.clear();
             // Falling things do not hang on anything.
-            let free = |entity: &Entity| matches!(body(entity), Some(Body::Dynamic { .. }));
+            let bodies = &self.bodies;
+            let free = |id: EntityId, entity: &Entity| bodies.goes_alone(id, entity);
             self.entities.place(id, new, free, &mut changed);
             self.note(id);
             for child in changed.iter().filter(|child| **child != id) {
@@ -581,6 +683,8 @@ impl World {
             }
         }
         self.come_apart();
+        self.part_joints();
+        self.turn_wheels();
         if self.party.tells() {
             let now = self.bodies.stirring();
             // Whatever has just come to rest moved a little before that.
@@ -686,8 +790,16 @@ impl World {
     }
 
     pub(super) fn depth(&self, id: EntityId) -> usize {
-        let above = |id: &EntityId| self.entities.get(*id).and_then(|entity| entity.parent);
-        std::iter::successors(above(&id), above).count()
+        self.entities.depth(id)
+    }
+
+    /// Whether there is a level of this name without anything wrong.
+    pub(super) fn can_play(&self, name: &str) -> Result<(), String> {
+        match self.levels.get(name) {
+            None => Err(format!("there is no level `{name}`")),
+            Some(Some(problem)) => Err(format!("level `{name}` cannot be played: {problem}")),
+            Some(None) => Ok(()),
+        }
     }
 
     pub fn entities(&self) -> &Entities {
@@ -753,6 +865,7 @@ impl World {
             }
         }
         self.walk.hash(hash);
+        self.sequences.hash(hash);
     }
 
     fn can_break(&self, id: EntityId) -> Result<(), String> {
@@ -763,7 +876,7 @@ impl World {
         }
     }
 
-    fn known(&self, id: EntityId) -> Result<&Entity, String> {
+    pub(super) fn known(&self, id: EntityId) -> Result<&Entity, String> {
         let entity = self.entities.get(id);
         entity.ok_or_else(|| self.missing(id))
     }
@@ -783,6 +896,7 @@ impl World {
 
     /// Removes an entity and what hangs on it, without a word to anybody.
     pub(super) fn take_out(&mut self, entity: EntityId) {
+        self.drop_riders(&self.entities.subtree(entity));
         for id in self.entities.subtree(entity) {
             if let Some(entity) = self.entities.get(id) {
                 for model in models_of(&entity.components) {
@@ -793,12 +907,23 @@ impl World {
                 }
             }
         }
+        let above = self.entities.get(entity).and_then(|entity| entity.parent);
+        if let Some(above) = above {
+            // It may have been a wheel.
+            self.bodies.vehicles.touched(above);
+        }
         for id in self.entities.remove(entity) {
             self.party.forget(id);
+            self.remove_joint(id);
+            self.waiting.remove(&id);
+            self.bodies.vehicles.remove(id);
             self.bodies.remove(id);
             self.animations.remove(&id);
+            self.sequences.entity_gone(id);
             self.sounds.entity_gone(id);
             self.effects.entity_gone(id);
+            self.looks.forget(id);
+            self.lives.forget(id);
             self.walk_removed(id);
         }
     }
@@ -863,7 +988,39 @@ impl GameHost for World {
         Some(self)
     }
 
+    fn meeting(&mut self) -> Option<&mut dyn MeetHost> {
+        Some(self)
+    }
+
+    fn looks(&mut self) -> Option<&mut dyn LookHost> {
+        Some(self)
+    }
+
+    fn clock(&mut self) -> Option<&mut dyn ClockHost> {
+        Some(self)
+    }
+
+    fn sight(&mut self) -> Option<&mut dyn SightHost> {
+        Some(self)
+    }
+
     fn breaking(&mut self) -> Option<&mut dyn BreakHost> {
+        Some(self)
+    }
+
+    fn limp(&mut self) -> Option<&mut dyn LimpHost> {
+        Some(self)
+    }
+
+    fn carrying(&mut self) -> Option<&mut dyn CarryHost> {
+        Some(self)
+    }
+
+    fn sequences(&mut self) -> Option<&mut dyn SequenceHost> {
+        Some(self)
+    }
+
+    fn joints(&mut self) -> Option<&mut dyn JointHost> {
         Some(self)
     }
 
@@ -908,6 +1065,10 @@ impl GameHost for World {
 
     fn set_transform(&mut self, entity: EntityId, transform: Transform) -> Result<(), String> {
         let old = self.known(entity)?.world();
+        if self.sequences.is_led(entity) {
+            // It goes where the cutscene says.
+            return Ok(());
+        }
         if let Moment::Frame(part) = self.moment {
             // For the eye only: colliders stay where the steps put them.
             self.entities.place_drawn(entity, transform, part);
@@ -916,7 +1077,7 @@ impl GameHost for World {
         let mut changed = Vec::new();
         let mut raised = Vec::new();
         self.entities
-            .place(entity, transform, |_| false, &mut changed);
+            .place(entity, transform, |_, _| false, &mut changed);
         self.stream.moved(old.translation, transform.translation);
         self.note(entity);
         for id in changed {
@@ -934,7 +1095,7 @@ impl GameHost for World {
         }
         for (id, at) in raised {
             let mut above = Vec::new();
-            self.entities.place(id, at, |_| false, &mut above);
+            self.entities.place(id, at, |_, _| false, &mut above);
             self.note(id);
             for child in above.into_iter().filter(|child| *child != id) {
                 if let Some(child_at) = self.entities.get(child).map(Entity::world) {
@@ -956,6 +1117,9 @@ impl GameHost for World {
                 "`{}` cannot have a velocity; it needs a dynamic, kinematic or character collider",
                 found.name
             ));
+        }
+        if self.sequences.is_led(entity) {
+            return Ok(());
         }
         self.bodies.set_velocity(entity, velocity)
     }
@@ -1022,6 +1186,10 @@ impl GameHost for World {
         })
     }
 
+    fn set_lifetime(&mut self, entity: EntityId, seconds: f32) {
+        self.lives.give(entity, seconds);
+    }
+
     fn destroy(&mut self, entity: EntityId) {
         let Some(found) = self.entities.get(entity) else {
             self.destroy_asleep(entity);
@@ -1036,7 +1204,7 @@ impl GameHost for World {
     }
 
     fn raycast(&self, ray: Ray) -> Option<RayHit> {
-        let ignored = ray.ignore.map(|id| self.entities.subtree(id));
+        let ignored = ray.ignore.map(|id| self.own_things(id));
         self.bodies.raycast(ray, &ignored.unwrap_or_default())
     }
 
@@ -1288,7 +1456,9 @@ impl GameHost for World {
         let known = self.entities.get(entity);
         let known = known.ok_or_else(|| format!("entity {entity} no longer exists"))?;
         let animation = self.animations.get_mut(&entity);
-        if let Some(shape) = name.strip_prefix(SHAPE) {
+        if let Some(look) = name.strip_prefix(LOOK) {
+            self.wear(entity, look, value)?;
+        } else if let Some(shape) = name.strip_prefix(SHAPE) {
             let weight = match value {
                 GraphValue::Number(weight) => Some(weight as f32),
                 _ => None,
@@ -1436,13 +1606,10 @@ impl GameHost for World {
                 // Whoever touches the exit and an enemy at once gets what came first.
                 self.outcome.get_or_insert(request);
             }
-            LevelRequest::Load(name) => match self.levels.get(name) {
-                None => return Err(format!("there is no level `{name}`")),
-                Some(Some(problem)) => {
-                    return Err(format!("level `{name}` cannot be played: {problem}"));
-                }
-                Some(None) => self.change = Some(request),
-            },
+            LevelRequest::Load(name) => {
+                self.can_play(name)?;
+                self.change = Some(request);
+            }
             LevelRequest::Restart => self.change = Some(request),
         }
         Ok(())
@@ -1554,7 +1721,7 @@ impl GameHost for World {
         let Some(sight) = player.and_then(|player| self.party.sights.get(&player)) else {
             return self.raycast(ray);
         };
-        let ignored = ray.ignore.map(|id| self.entities.subtree(id));
+        let ignored = ray.ignore.map(|id| self.own_things(id));
         let mut sight = *sight;
         sight.step -= f64::from(late);
         let moved = self.party.past.poses(sight);
@@ -1628,7 +1795,7 @@ fn up_to(way: Vec3) -> Quat {
     }
 }
 
-fn no_action(action: &str) -> String {
+pub(super) fn no_action(action: &str) -> String {
     format!(
         "there is no input action `{action}`; add it to `{}`",
         super::input::INPUT_FILE

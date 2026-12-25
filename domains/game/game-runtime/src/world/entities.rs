@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
@@ -16,25 +17,71 @@ const SLIDE_KEPT: f32 = 0.84;
 /// Too little to be seen, in metres.
 const SLIDE_END: f32 = 0.001;
 
+/// What something moves along with, when that is not as the level has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tie {
+    /// `None` lets it stay where it is in the world.
+    pub to: Option<EntityId>,
+    /// A joint of the figure of that entity.
+    pub joint: Option<String>,
+}
+
+/// The joint of a figure that something is fastened to.
+#[derive(Clone, Debug)]
+pub struct Seat {
+    /// By its place in the skeleton.
+    pub joint: usize,
+    /// Where the joint is in the space of the figure, after the step before and now. It has no size
+    /// of its own.
+    poses: [Transform; 2],
+    /// Where the last frame has the joint.
+    shown: Option<Transform>,
+}
+
+impl Seat {
+    pub fn new(joint: usize, pose: Transform) -> Self {
+        Self {
+            joint,
+            poses: [pose; 2],
+            shown: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Entity {
     pub name: String,
+    /// What it belongs to: the two come and go together.
     pub parent: Option<EntityId>,
     children: BTreeSet<EntityId>,
-    /// Relative to the parent.
+    /// What it moves along with. That is its parent, unless a script fastened it to something else.
+    base: Option<EntityId>,
+    /// What moves along with this.
+    riders: BTreeSet<EntityId>,
+    seat: Option<Seat>,
+    tie: Option<Tie>,
+    /// Relative to what it moves along with.
     local: Transform,
     world: Transform,
     /// World transform after the step before.
     before: Transform,
     /// Whether `before` may differ from `world`.
     moved: bool,
+    /// Where the last frame has it, for what hangs on a joint. Between two steps a joint does not go
+    /// straight.
+    shown: Option<Transform>,
     /// Placed by a frame rather than a step, so it depends on how fast frames are drawn.
     by_frame: bool,
+    /// Next to the parent after the last step, if a frame has changed that since.
+    stepped: Option<Transform>,
     /// Next to the parent, when it came into being.
     start: Transform,
     /// Where it is drawn away from where it is, after the step before and now. A correction by the
     /// server fades out like this.
     slide: [Vec3; 2],
+    /// A wheel has rolled about this axis of its own by so many radians, after the step before and
+    /// now. That is for its model only.
+    pub(super) roll: Option<(Vec3, [f32; 2])>,
     pub components: Components,
     pub properties: BTreeMap<String, ScriptValue>,
 }
@@ -44,9 +91,27 @@ impl Entity {
         self.world
     }
 
-    /// Next to the parent.
+    /// Next to what it moves along with.
     pub fn local(&self) -> Transform {
         self.local
+    }
+
+    /// What it moves along with.
+    pub fn base(&self) -> Option<EntityId> {
+        self.base
+    }
+
+    /// What it moves along with, if that is not as the level has it.
+    pub fn tie(&self) -> Option<&Tie> {
+        self.tie.as_ref()
+    }
+
+    /// The space that its own place is in, when its base is at `base`.
+    fn space(&self, base: Transform, step: usize) -> Transform {
+        match &self.seat {
+            Some(seat) => place(base, seat.poses[step]),
+            None => base,
+        }
     }
 
     /// Next to the parent, as the level or prefab has it.
@@ -63,12 +128,20 @@ impl Entity {
         self.before
     }
 
+    /// Next to the parent, without what frames did to it.
+    pub fn stepped(&self) -> Transform {
+        self.stepped.unwrap_or(self.local)
+    }
+
     pub fn placed_by_frame(&self) -> bool {
         self.by_frame
     }
 
     /// Where to show it, `part` of the way from the last step to this one.
     pub fn drawn(&self, part: f32) -> Transform {
+        if let Some(shown) = self.shown {
+            return shown;
+        }
         let slide = self.slide[0].lerp(self.slide[1], part);
         if !self.moved {
             let at = self.world;
@@ -83,6 +156,24 @@ impl Entity {
     }
 }
 
+impl Entity {
+    /// How far it has rolled, in radians, if it is a wheel.
+    pub fn rolled(&self) -> Option<f32> {
+        self.roll.map(|(_, [_, now])| now)
+    }
+
+    /// Where to show its model: where it is [drawn](Self::drawn), and rolled if it is a wheel.
+    pub fn drawn_model(&self, part: f32) -> Transform {
+        let mut at = self.drawn(part);
+        if let Some((axis, [before, now])) = self.roll {
+            let rolled = before + (now - before) * part;
+            let rolled = Quat::from_axis_angle(axis, rolled.rem_euclid(std::f32::consts::TAU));
+            at.rotation = (at.rotation * rolled).normalize();
+        }
+        at
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Entities {
     all: BTreeMap<EntityId, Entity>,
@@ -90,6 +181,8 @@ pub struct Entities {
     tags: BTreeMap<String, BTreeSet<EntityId>>,
     cameras: BTreeSet<EntityId>,
     moved: Vec<EntityId>,
+    /// What is fastened to joints.
+    seated: BTreeSet<EntityId>,
     sliding: BTreeSet<EntityId>,
 }
 
@@ -155,26 +248,38 @@ impl Entities {
             let properties = entity.components.properties.iter();
             let properties = properties.map(|(k, v)| (k.clone(), v.into())).collect();
             // Children that came first have already made themselves known.
-            let children = self.all.remove(&id).map(|early| early.children);
+            let early = self.all.remove(&id);
+            let (children, riders) = early
+                .map(|early| (early.children, early.riders))
+                .unwrap_or_default();
             self.all.insert(
                 id,
                 Entity {
                     name,
                     parent,
-                    children: children.unwrap_or_default(),
+                    children,
+                    base: parent,
+                    riders,
+                    seat: None,
+                    tie: None,
                     local: entity.transform,
                     world: entity.transform,
                     before: entity.transform,
                     moved: false,
+                    shown: None,
                     by_frame: false,
+                    stepped: None,
                     start: entity.transform,
                     slide: [Vec3::ZERO; 2],
+                    roll: None,
                     components: entity.components,
                     properties,
                 },
             );
             if let Some(parent) = parent {
-                self.child_set(parent).insert(id);
+                let parent = self.early(parent);
+                parent.children.insert(id);
+                parent.riders.insert(id);
             }
         }
         for root in roots {
@@ -182,37 +287,204 @@ impl Entities {
         }
     }
 
-    /// The children of `id`, which is made a placeholder until its own turn comes in [`Self::add`].
-    fn child_set(&mut self, id: EntityId) -> &mut BTreeSet<EntityId> {
-        let entity = self.all.entry(id).or_insert_with(|| Entity {
+    /// The entity `id`, or a placeholder until its own turn comes in [`Self::add`].
+    fn early(&mut self, id: EntityId) -> &mut Entity {
+        self.all.entry(id).or_insert_with(|| Entity {
             name: String::new(),
             parent: None,
             children: BTreeSet::new(),
+            base: None,
+            riders: BTreeSet::new(),
+            seat: None,
+            tie: None,
+            shown: None,
             local: Transform::IDENTITY,
             world: Transform::IDENTITY,
             before: Transform::IDENTITY,
             moved: false,
             by_frame: false,
+            stepped: None,
             start: Transform::IDENTITY,
             slide: [Vec3::ZERO; 2],
+            roll: None,
             components: Components::default(),
             properties: BTreeMap::new(),
-        });
-        &mut entity.children
+        })
     }
 
     /// Works out the world transforms of new entities.
     fn settle(&mut self, root: EntityId) {
         let mut open = vec![root];
         while let Some(id) = open.pop() {
-            let parent = self.all.get(&id).and_then(|entity| entity.parent);
-            let parent = parent
-                .and_then(|parent| self.all.get(&parent))
-                .map(Entity::world);
+            let space = self.space_of(id);
             if let Some(entity) = self.all.get_mut(&id) {
-                entity.world = parent.map_or(entity.local, |parent| place(parent, entity.local));
+                entity.world = space.map_or(entity.local, |space| place(space, entity.local));
                 entity.before = entity.world;
-                open.extend(&entity.children);
+                open.extend(&entity.riders);
+            }
+        }
+    }
+
+    /// The space that the own place of an entity is in, unless that is the world.
+    fn space_of(&self, id: EntityId) -> Option<Transform> {
+        let entity = self.all.get(&id)?;
+        let base = self.all.get(&entity.base?)?;
+        Some(entity.space(base.world, 1))
+    }
+
+    /// Where a place in the world is next to what an entity moves along with.
+    pub fn next_to_base(&self, id: EntityId, world: Transform) -> Transform {
+        (self.space_of(id)).map_or(world, |space| unplace(space, world))
+    }
+
+    /// Fastens an entity to something else, or to nothing. It keeps its place in the world. `tie` is
+    /// what is not as in the level then.
+    pub fn fasten(
+        &mut self,
+        id: EntityId,
+        base: Option<EntityId>,
+        seat: Option<Seat>,
+        tie: Option<Tie>,
+    ) {
+        let Some(entity) = self.all.get_mut(&id) else {
+            return;
+        };
+        match seat.is_some() {
+            true => self.seated.insert(id),
+            false => self.seated.remove(&id),
+        };
+        let old = std::mem::replace(&mut entity.base, base);
+        entity.seat = seat;
+        entity.tie = tie;
+        entity.shown = None;
+        let world = entity.world;
+        if let Some(old) = old.and_then(|old| self.all.get_mut(&old)) {
+            old.riders.remove(&id);
+        }
+        if let Some(base) = base.and_then(|base| self.all.get_mut(&base)) {
+            base.riders.insert(id);
+        }
+        let space = self.space_of(id);
+        if let Some(entity) = self.all.get_mut(&id) {
+            entity.local = space.map_or(world, |space| unplace(space, world));
+            entity.stepped = None;
+        }
+    }
+
+    /// What is fastened to joints, what carries others first.
+    pub fn seated(&self) -> Vec<(EntityId, EntityId, usize)> {
+        let all = self.seated.iter().filter_map(|&id| {
+            let entity = self.all.get(&id)?;
+            Some((
+                self.depth(id),
+                id,
+                entity.base?,
+                entity.seat.as_ref()?.joint,
+            ))
+        });
+        let mut all: Vec<_> = all.collect();
+        all.sort_unstable();
+        all.into_iter()
+            .map(|(_, id, base, joint)| (id, base, joint))
+            .collect()
+    }
+
+    /// How many things carry an entity, one on the other.
+    pub fn depth(&self, id: EntityId) -> usize {
+        let above = |id: &EntityId| self.all.get(id).and_then(|entity| entity.base);
+        std::iter::successors(above(&id), above).count()
+    }
+
+    /// What moves right along with an entity, in ascending order.
+    pub fn carried_by(&self, id: EntityId) -> impl Iterator<Item = EntityId> + use<'_> {
+        let entity = self.all.get(&id);
+        entity.into_iter().flat_map(|e| e.riders.iter().copied())
+    }
+
+    /// `id` and everything that moves along with it, in no order.
+    pub fn riders(&self, id: EntityId) -> Vec<EntityId> {
+        let mut found = vec![id];
+        let mut next = 0;
+        while let Some(at) = found.get(next).copied() {
+            found.extend(self.all.get(&at).into_iter().flat_map(|e| &e.riders));
+            next += 1;
+        }
+        found
+    }
+
+    /// The joint that something is fastened to is here after this step. Lists what that moves.
+    pub fn seat_at(
+        &mut self,
+        id: EntityId,
+        pose: Transform,
+        stays: impl Fn(EntityId, &Entity) -> bool,
+        changed: &mut Vec<EntityId>,
+    ) {
+        let Some(entity) = self.all.get_mut(&id) else {
+            return;
+        };
+        let (local, stepped) = (entity.local, entity.stepped);
+        let Some(seat) = &mut entity.seat else {
+            return;
+        };
+        let old = seat.poses[1];
+        seat.poses = [old, pose];
+        if old == pose {
+            return;
+        }
+        if let Some(space) = self.space_of(id) {
+            self.place(id, place(space, local), stays, changed);
+            // Exactly, and not by way of the place in the world. What frames did to it stays.
+            if let Some(entity) = self.all.get_mut(&id) {
+                entity.local = local;
+                entity.stepped = stepped;
+                entity.by_frame = stepped.is_some();
+            }
+        }
+    }
+
+    /// Draws something that is fastened to a joint where this frame has the joint, in the space of
+    /// the figure, and what moves along with it there, too.
+    pub fn show_seat(&mut self, id: EntityId, joint: Transform, part: f32) {
+        let Some(entity) = self.all.get(&id) else {
+            return;
+        };
+        let base = entity.base.and_then(|base| self.all.get(&base));
+        let Some(base) = base.map(|base| base.drawn(part)) else {
+            return;
+        };
+        let at = place(place(base, joint), entity.local);
+        if let Some(seat) = self
+            .all
+            .get_mut(&id)
+            .and_then(|entity| entity.seat.as_mut())
+        {
+            seat.shown = Some(joint);
+        }
+        let mut open = vec![(id, at)];
+        while let Some((id, at)) = open.pop() {
+            let Some(entity) = self.all.get_mut(&id) else {
+                continue;
+            };
+            let was = entity.world;
+            entity.shown = Some(at);
+            for rider in entity.riders.clone() {
+                let Some(rider_entity) = self.all.get(&rider) else {
+                    continue;
+                };
+                let next = unplace(was, rider_entity.world);
+                open.push((rider, place(at, next)));
+            }
+        }
+    }
+
+    /// Everything is drawn between its last two places again.
+    pub fn forget_shown(&mut self) {
+        for id in self.seated.clone() {
+            for id in self.riders(id) {
+                if let Some(entity) = self.all.get_mut(&id) {
+                    entity.shown = None;
+                }
             }
         }
     }
@@ -242,6 +514,10 @@ impl Entities {
                 continue;
             };
             self.cameras.remove(id);
+            self.seated.remove(id);
+            if let Some(base) = entity.base.and_then(|base| self.all.get_mut(&base)) {
+                base.riders.remove(id);
+            }
             forget(&mut self.names, &entity.name, *id);
             for tag in &entity.components.tags {
                 forget(&mut self.tags, tag, *id);
@@ -258,7 +534,7 @@ impl Entities {
 
     /// Something and what hangs on it did not come here, but is here from now on.
     pub fn arrive(&mut self, id: EntityId) {
-        for id in self.subtree(id) {
+        for id in self.riders(id) {
             if let Some(entity) = self.all.get_mut(&id) {
                 entity.before = entity.world;
                 entity.slide = [Vec3::ZERO; 2];
@@ -268,7 +544,7 @@ impl Entities {
 
     /// Draws something and what hangs on it this far from where it is, and less with every step.
     pub fn slide(&mut self, id: EntityId, by: Vec3) {
-        for id in self.subtree(id) {
+        for id in self.riders(id) {
             if let Some(entity) = self.all.get_mut(&id) {
                 entity.slide = [by; 2];
                 self.sliding.insert(id);
@@ -278,6 +554,7 @@ impl Entities {
 
     /// Everything counts as having arrived where it is.
     pub fn begin_step(&mut self) {
+        self.forget_shown();
         let all = &mut self.all;
         self.sliding.retain(|id| {
             let Some(entity) = all.get_mut(id) else {
@@ -306,57 +583,56 @@ impl Entities {
         &mut self,
         id: EntityId,
         world: Transform,
-        stays: impl Fn(&Entity) -> bool,
+        stays: impl Fn(EntityId, &Entity) -> bool,
         changed: &mut Vec<EntityId>,
     ) {
-        let parent = self.all.get(&id).and_then(|entity| entity.parent);
-        let parent = parent
-            .and_then(|parent| self.all.get(&parent))
-            .map(Entity::world);
+        let space = self.space_of(id);
         let Some(entity) = self.all.get_mut(&id) else {
             return;
         };
-        entity.local = parent.map_or(world, |parent| unplace(parent, world));
+        entity.local = space.map_or(world, |space| unplace(space, world));
+        entity.stepped = None;
         let mut open = vec![(id, world)];
         while let Some((id, world)) = open.pop() {
             let Some(entity) = self.all.get_mut(&id) else {
                 continue;
             };
             entity.world = world;
-            entity.by_frame = false;
+            entity.by_frame = entity.stepped.is_some();
             if !entity.moved {
                 entity.moved = true;
                 self.moved.push(id);
             }
             changed.push(id);
-            for child in entity.children.clone() {
+            for child in entity.riders.clone() {
                 let Some(entity) = self.all.get_mut(&child) else {
                     continue;
                 };
-                if stays(entity) {
-                    entity.local = unplace(world, entity.world);
+                let space = entity.space(world, 1);
+                if stays(child, entity) {
+                    entity.local = unplace(space, entity.world);
+                    entity.stepped = None;
                 } else {
-                    open.push((child, place(world, entity.local)));
+                    open.push((child, place(space, entity.local)));
                 }
             }
         }
     }
 
-    /// Like [`Self::place`], next to its parent.
-    pub fn place_next_to_parent(
-        &mut self,
-        id: EntityId,
-        local: Transform,
-        changed: &mut Vec<EntityId>,
-    ) {
-        let parent = self.all.get(&id).and_then(|entity| entity.parent);
-        let parent = parent.and_then(|parent| self.all.get(&parent));
-        let world = parent.map_or(local, |parent| place(parent.world, local));
-        self.place(id, world, |_| false, changed);
+    /// Like [`Self::place`], next to what it moves along with.
+    pub fn place_next(&mut self, id: EntityId, local: Transform, changed: &mut Vec<EntityId>) {
+        let world = (self.space_of(id)).map_or(local, |space| place(space, local));
+        self.place(id, world, |_, _| false, changed);
         // Exactly, and not by way of the place in the world.
         if let Some(entity) = self.all.get_mut(&id) {
             entity.local = local;
         }
+    }
+
+    /// What hangs right on an entity, in ascending order.
+    pub fn children(&self, id: EntityId) -> impl Iterator<Item = EntityId> + use<'_> {
+        let entity = self.all.get(&id);
+        entity.into_iter().flat_map(|e| e.children.iter().copied())
     }
 
     /// The outermost entity that this one hangs on, or itself.
@@ -366,20 +642,40 @@ impl Entities {
     }
 
     /// Makes an entity appear at `target` in the frame `part` of the way between two steps, for
-    /// scripts that move things while drawing. It keeps its place next to its parent afterwards.
+    /// scripts that move things while drawing. It keeps its place next to its base afterwards.
+    ///
+    /// Only the difference to where it was drawn counts, and it is added to where the last two
+    /// steps put it. So whatever moves it in the steps goes on, and something turned by frames
+    /// still walks.
     pub fn place_drawn(&mut self, id: EntityId, target: Transform, part: f32) {
-        let parent = self.all.get(&id).and_then(|entity| entity.parent);
-        let parent = parent.and_then(|parent| self.all.get(&parent));
-        let shown = parent.map(|parent| parent.drawn(part));
-        let ends = parent.map(|parent| (parent.before, parent.world));
+        let entity = self.all.get(&id);
+        let base = entity.and_then(|entity| Some((entity, self.all.get(&entity.base?)?)));
+        let ends = base.map(|(entity, base)| {
+            let drawn = base.drawn(part);
+            let joint = entity.seat.as_ref().and_then(|seat| seat.shown);
+            (
+                entity.space(base.before, 0),
+                entity.space(base.world, 1),
+                joint.map_or_else(|| entity.space(drawn, 1), |joint| place(drawn, joint)),
+            )
+        });
         let Some(entity) = self.all.get_mut(&id) else {
             return;
         };
-        let local = shown.map_or(target, |shown| unplace(shown, target));
-        entity.local = local;
-        let (before, world) = ends.map_or((target, target), |(before, world)| {
-            (place(before, local), place(world, local))
-        });
+        let drawn = entity.drawn(part);
+        entity.stepped.get_or_insert(entity.local);
+        let (before, world);
+        if let Some((parent_before, parent_world, shown)) = ends {
+            let (from, to) = (unplace(shown, drawn), unplace(shown, target));
+            let change = |at| changed_by(at, from, to);
+            entity.local = change(entity.local);
+            before = place(parent_before, change(unplace(parent_before, entity.before)));
+            world = place(parent_world, entity.local);
+        } else {
+            before = changed_by(entity.before, drawn, target);
+            world = changed_by(entity.world, drawn, target);
+            entity.local = world;
+        }
         let mut open = vec![(id, before, world)];
         while let Some((id, before, world)) = open.pop() {
             let Some(entity) = self.all.get_mut(&id) else {
@@ -389,19 +685,51 @@ impl Entities {
             entity.before = before;
             entity.world = world;
             entity.by_frame = true;
+            entity.shown = None;
             if !entity.moved {
                 entity.moved = true;
                 self.moved.push(id);
             }
-            for child in entity.children.clone() {
+            for child in entity.riders.clone() {
                 if let Some(child_entity) = self.all.get(&child) {
                     let was = unplace(old, child_entity.before);
-                    let now = place(world, child_entity.local);
+                    let now = place(child_entity.space(world, 1), child_entity.local);
                     open.push((child, place(before, was), now));
                 }
             }
         }
     }
+}
+
+/// `at` after the same change that makes `to` out of `from`. What did not change stays exactly.
+fn changed_by(at: Transform, from: Transform, to: Transform) -> Transform {
+    let mut out = at;
+    if to.translation != from.translation {
+        out.translation = if at.translation == from.translation {
+            to.translation
+        } else {
+            at.translation + (to.translation - from.translation)
+        };
+    }
+    if to.rotation != from.rotation {
+        out.rotation = if at.rotation == from.rotation {
+            to.rotation
+        } else {
+            (to.rotation * from.rotation.conjugate() * at.rotation).normalize()
+        };
+    }
+    if to.scale != from.scale {
+        let factor = |at: f32, from: f32, to: f32| match from {
+            0.0 => to,
+            _ => at * to / from,
+        };
+        out.scale = Vec3::new(
+            factor(at.scale.x, from.scale.x, to.scale.x),
+            factor(at.scale.y, from.scale.y, to.scale.y),
+            factor(at.scale.z, from.scale.z, to.scale.z),
+        );
+    }
+    out
 }
 
 fn forget(index: &mut BTreeMap<String, BTreeSet<EntityId>>, key: &str, id: EntityId) {
@@ -464,7 +792,7 @@ mod tests {
             Vec3::ONE * 2.0,
         );
         let mut changed = Vec::new();
-        all.place(1, turned, |_| false, &mut changed);
+        all.place(1, turned, |_, _| false, &mut changed);
         changed.sort_unstable();
         assert_eq!(changed, [1, 3, 5]);
         let end = all.get(3).unwrap().world();
@@ -476,10 +804,10 @@ mod tests {
 
         // Moving a child leaves the parent alone and is remembered relative to it.
         let away = moved_to(Vec3::new(7.0, 7.0, 7.0));
-        all.place(3, away, |_| false, &mut changed);
+        all.place(3, away, |_, _| false, &mut changed);
         assert!(all.get(3).unwrap().world().approx_eq(away, 1e-5));
-        all.place(1, Transform::IDENTITY, |_| false, &mut changed);
-        all.place(1, turned, |_| false, &mut changed);
+        all.place(1, Transform::IDENTITY, |_, _| false, &mut changed);
+        all.place(1, turned, |_, _| false, &mut changed);
         assert!(all.get(3).unwrap().world().approx_eq(away, 1e-4));
 
         assert_eq!(all.remove(5), [3, 5]);
@@ -493,11 +821,11 @@ mod tests {
         let mut all = family();
         let mut changed = Vec::new();
         let to = moved_to(Vec3::new(5.0, 0.0, 0.0));
-        all.place(1, to, |entity| entity.name == "e5", &mut changed);
+        all.place(1, to, |_, entity| entity.name == "e5", &mut changed);
         assert_eq!(changed, [1]);
         assert_eq!(at(&all, 5), [1.0, 1.0, 0.0]);
         assert_eq!(at(&all, 3), [1.0, 1.0, 1.0]);
-        all.place(1, Transform::IDENTITY, |_| false, &mut changed);
+        all.place(1, Transform::IDENTITY, |_, _| false, &mut changed);
         assert_eq!(at(&all, 5), [-4.0, 1.0, 0.0]);
     }
 
@@ -507,7 +835,7 @@ mod tests {
         let mut changed = Vec::new();
         let x = |x: f32| moved_to(Vec3::new(x, 0.0, 0.0));
         all.begin_step();
-        all.place(1, x(3.0), |_| false, &mut changed);
+        all.place(1, x(3.0), |_, _| false, &mut changed);
         let drawn = |all: &Entities, id, part| all.get(id).unwrap().drawn(part).translation.x;
         assert_eq!(drawn(&all, 1, 0.25), 1.5);
         assert_eq!(drawn(&all, 3, 0.5), 2.0);
@@ -522,5 +850,45 @@ mod tests {
         all.begin_step();
         assert_eq!(drawn(&all, 1, 0.0), 3.0);
         assert_eq!(drawn(&all, 6, 0.3), 9.0);
+    }
+
+    #[test]
+    fn what_a_frame_changes_does_not_stop_what_steps_do() {
+        let mut all = family();
+        let mut changed = Vec::new();
+        let turn = |angle: f32| Quat::from_axis_angle(Vec3::Y, angle);
+        let at = |all: &Entities, id, part| all.get(id).unwrap().drawn(part);
+        for step in 1..=60 {
+            all.begin_step();
+            let mut to = all.get(1).unwrap().world();
+            to.translation.x += 0.5;
+            all.place(1, to, |_, _| false, &mut changed);
+            // Two frames in each step turn it, and spin a child of it.
+            for part in [0.25, 0.75] {
+                for id in [1, 5] {
+                    let mut to = at(&all, id, part);
+                    to.rotation = turn(0.01) * to.rotation;
+                    all.place_drawn(id, to, part);
+                    assert!(at(&all, id, part).approx_eq(to, 1e-4));
+                }
+            }
+            let x = at(&all, 1, 0.5).translation.x;
+            assert!((x - (0.75 + 0.5 * step as f32)).abs() < 1e-3, "{step}: {x}");
+        }
+        let one = all.get(1).unwrap();
+        assert!(one.world().rotation.dot(turn(1.2)).abs() > 0.9999);
+        // The child has turned by itself just as far, and is still right above.
+        let child = all.get(5).unwrap();
+        assert!(child.local().rotation.dot(turn(1.2)).abs() > 0.9999);
+        assert!((child.local().translation - Vec3::Y).length() < 1e-3);
+        // What frames did is not a part of the game.
+        assert!(one.placed_by_frame() && child.placed_by_frame());
+        assert_eq!(child.stepped(), child.start());
+        assert_eq!(one.stepped().translation, one.world().translation);
+        let mut to = one.world();
+        to.translation.x += 0.5;
+        all.place(1, to, |_, _| false, &mut changed);
+        let placed = |id| all.get(id).unwrap().placed_by_frame();
+        assert_eq!([1, 3, 5].map(placed), [false, false, true]);
     }
 }

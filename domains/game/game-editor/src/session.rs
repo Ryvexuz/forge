@@ -14,8 +14,9 @@ use game_runtime::world::{Game, GameOptions, Model, Project, SoundBank};
 use game_ui::{FileUse, ScreenDef};
 use live_link::land::{Land, TILE};
 use live_link::level_document::{
-    Asset, AssetKind, Components, Effect, Entity, LevelDocument, Sound, Terrain,
+    Asset, AssetKind, Components, Effect, Entity, LevelDocument, Sequence, Sound, Terrain,
 };
+use sequence::SequenceDef;
 use vfx::EffectDef;
 
 use crate::level_edit::{EditError, LevelEditor, ModelShapes, Viewport};
@@ -76,6 +77,15 @@ pub struct OtherFile {
     pub path: String,
 }
 
+/// Who takes part in a cutscene.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cast {
+    /// Their names, and the prefab that is made for one that nobody plays.
+    pub roles: Vec<(String, Option<String>)>,
+    /// The files that say so: the cutscene and its shots.
+    pub files: Vec<String>,
+}
+
 /// What [`Session::other_files`] found, until something changes.
 #[derive(Default)]
 struct Others {
@@ -103,6 +113,15 @@ fn part(path: &str, file: &str, kind: AssetKind) -> Result<String, EditError> {
         return Ok(part);
     }
     Err(wrong(path, &format!("`{file}` is no {}", kind.as_str())))
+}
+
+fn kind_of_use(what: sequence::FileUse) -> AssetKind {
+    match what {
+        sequence::FileUse::Clips => AssetKind::Model,
+        sequence::FileUse::Sound => AssetKind::Sound,
+        sequence::FileUse::SoundBank => AssetKind::SoundBank,
+        sequence::FileUse::Sequence => AssetKind::Sequence,
+    }
 }
 
 /// The kind of asset that a file is by its ending.
@@ -193,6 +212,13 @@ impl Session {
             })
             .collect();
         self.shapes = ModelShapes(shapes);
+        let models = assets.iter().filter(|(_, a)| a.kind == AssetKind::Model);
+        let figures = models.filter_map(|(name, asset)| {
+            let joints = &self.files.model(&asset.path)?.joints;
+            Some((name.clone(), joints.clone()))
+        });
+        let figures = figures.collect();
+        self.editor.set_figures(figures);
         changed
     }
 
@@ -324,8 +350,59 @@ impl Session {
                 let sounds = self.sounds_of_bank(path)?.into_iter();
                 Ok(sounds.map(|file| (AssetKind::Sound, file)).collect())
             }
+            AssetKind::Sequence => {
+                let all = self.sequence_and_shots(path)?;
+                let mut files: Vec<(AssetKind, String)> = Vec::new();
+                for (path, sequence) in &all {
+                    for (what, file) in sequence.files() {
+                        let kind = kind_of_use(what);
+                        let file = part(path, &file, kind)?;
+                        if kind != AssetKind::Sequence {
+                            files.extend(self.needs(kind, &file)?);
+                        }
+                        files.push((kind, file));
+                    }
+                }
+                files.sort();
+                files.dedup();
+                Ok(files)
+            }
             _ => Ok(Vec::new()),
         }
+    }
+
+    /// A cutscene with the shots in it, and those in them, each once and by its path. It comes
+    /// first.
+    fn sequence_and_shots(&self, path: &str) -> Result<Vec<(String, SequenceDef)>, EditError> {
+        let mut all: Vec<(String, SequenceDef)> = Vec::new();
+        let mut open = vec![path.to_owned()];
+        while let Some(path) = open.pop() {
+            if all.iter().any(|(known, _)| *known == path) {
+                continue;
+            }
+            let sequence = SequenceDef::from_json(&self.text_of(AssetKind::Sequence, &path)?);
+            let sequence = sequence.map_err(|e| wrong(&path, &e))?;
+            for shot in sequence.shots.iter().rev() {
+                open.push(part(&path, &shot.sequence, AssetKind::Sequence)?);
+            }
+            all.push((path, sequence));
+        }
+        Ok(all)
+    }
+
+    /// Who takes part in a cutscene and its shots.
+    pub fn cast_of(&self, path: &str) -> Result<Cast, EditError> {
+        let mut cast = Cast::default();
+        for (path, sequence) in self.sequence_and_shots(path)? {
+            for role in sequence.roles {
+                match cast.roles.iter_mut().find(|(name, _)| *name == role.name) {
+                    Some((_, spawn)) => *spawn = spawn.take().or(role.spawn),
+                    None => cast.roles.push((role.name, role.spawn)),
+                }
+            }
+            cast.files.push(path);
+        }
+        Ok(cast)
     }
 
     fn bank(&self, path: &str) -> Result<SoundBank, EditError> {
@@ -522,7 +599,7 @@ impl Session {
         })
     }
 
-    /// Place a model, an effect or a sound of the project folder as a new object, and
+    /// Place a model, an effect, a sound or a cutscene of the project folder as a new object, and
     /// select it. This is what happens when a file is dropped into the view. A sound bank
     /// plays its first event.
     pub fn place(&mut self, path: &str, at: DVec3) -> Result<u64, EditError> {
@@ -554,6 +631,7 @@ impl Session {
                 });
             }
             Some(AssetKind::Effect) => components.effect = Some(Effect::new(asset)),
+            Some(AssetKind::Sequence) => components.sequence = Some(Sequence::new(asset)),
             _ => return refuse(format!("`{path}` cannot stand in a level by itself")),
         }
         let mut entity = Entity::new(title(path), components);
@@ -753,6 +831,35 @@ impl Session {
         self.editor.refresh_assets(level.assets);
         self.editor.mark_saved();
         Ok(())
+    }
+
+    /// Goes on after files of the project were moved, and maybe the level with them. `new_path`
+    /// says where a file is now. The steps to undo stay.
+    ///
+    /// `false` if that cannot be done, because the level has unsaved changes or its file has
+    /// changed in other ways as well. Nothing has happened then, and the level can be read again.
+    pub fn follow(&mut self, new_path: &dyn Fn(&str) -> Option<String>) -> Result<bool, EditError> {
+        if self.editor.is_dirty() {
+            return Ok(false);
+        }
+        let old = self.path.strip_prefix(&self.root).ok();
+        let old = old.and_then(Path::to_str);
+        let old = old.map(|path| path.replace(std::path::MAIN_SEPARATOR, "/"));
+        let path = match old.and_then(|old| new_path(&old)) {
+            Some(new) => self.root.join(new),
+            None => self.path.clone(),
+        };
+        if Project::root_of(&path) != self.root {
+            return Ok(false);
+        }
+        let file = Stamp::of(&path);
+        let now = LevelDocument::load_from_path(&path)?;
+        if !self.editor.follow(&now, new_path) {
+            return Ok(false);
+        }
+        self.path = path;
+        self.file = file;
+        Ok(true)
     }
 
     /// Read the level file again and forget all changes and steps.

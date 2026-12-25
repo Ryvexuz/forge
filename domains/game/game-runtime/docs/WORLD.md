@@ -36,7 +36,8 @@ folder up to date:
 Steps last 1/60 s. In each, input is sampled, physics moves, scripts run, and then a level change is
 carried out. A frame can take several steps, or none. It is drawn between the last two steps, and
 `frame_update` sees the same places. What `frame_update` moves is for the eye only: colliders stay,
-and the checksum of the game leaves it out, so the frame rate does not change what happens. A
+the change comes on top of what the steps do and does not stop it, the other players and saved games do not
+get it, and the checksum of the game leaves it out, so the frame rate does not change what happens. A
 computer that would need more than eight steps in a frame plays in slow motion instead.
 
 ## Bodies
@@ -122,8 +123,34 @@ end
   it changes, and `"at": [x, y]` in a state is where it is drawn.
 - Graphs move in steps, and pictures lie between two of them. Events come to `on_event` in the next
   step.
+- `entity:go_limp()` lets a figure fall. Its limbs are made when the model loads: joints that hold
+  hardly any skin, such as fingers, belong to the limb above them. Up to 24 limbs are bodies with joints between
+  them; the pose follows the limbs, and joints without one keep the angle they had. A body that lies still
+  sleeps and costs next to nothing. Characters walk through bodies, and everything else hits them.
+  Bodies stay as they lie in saved games and in parts of the level that sleep.
+- [Swords, riders and crates](../../../../platform/game-script/README.md#carrying-things) go along with a joint or
+  with a whole entity. After each step they are where the pose has the joint, and in each picture exactly where
+  the figure is drawn. What is carried is so in saved games and in parts of the level that sleep, and is loaded where
+  its carrier is. Clips go on in steps like graphs do, so a joint is in the same place at any frame rate.
 - With several players each computer plays the graphs by itself, from the values the server sends.
   Events therefore happen on every computer, and a sound that one starts is heard there only.
+
+## Cutscenes
+
+[Scripts](../../../../platform/game-script/README.md#cutscenes) and the level say who plays in a
+[sequence](../../../../platform/sequence/docs/SEQUENCES.md) and when.
+
+- It goes on by a step before physics. What it moves is a body that nothing pushes, so a lift in a cutscene carries what
+  stands on it, and a figure that is led pushes crates.
+- The picture is from the camera that it cuts to. Between two steps the view is where the time of the picture is, and
+  never halfway of a cut or of a place that jumps. Parts of the level around that camera are loaded.
+- `fade` and `bars` are behind the menus and displays of scripts, and `lines` in front of them.
+- A clip takes over from the graph or the clip of a figure by its weight. It can be from another model whose joints have
+  the same names.
+- What it can change of a role is listed with the [sequences](../../../../platform/sequence/docs/SEQUENCES.md#values).
+  Everything that it changed goes back at its end, unless it `stay`s.
+- What does not fit, such as a clip that a figure does not have, is said once in the log, and the rest plays.
+- A role that nobody plays and that has no `spawn` is left out, with its sounds.
 
 ## Walking
 
@@ -137,9 +164,12 @@ builds nothing and pays nothing.
   things that move are walked around, as discs.
 - A whole level is built when it is entered, a level in parts where something is loaded: one square
   of terrain and up to 8 tiles of each size at a time. A played game cuts and builds beside the step
-  and takes what is done; otherwise the game waits, so that the same input gives the same game. A
+  and takes what is done; otherwise the game waits, so that the same input gives the same game. The
+  editor's Play is a played game. A
   walker that is sent beyond what is loaded goes to the nearest loaded place on the way, and on from
   there.
+- A step spends a fixed amount of work on path searches. Walkers that are all sent at once get their
+  ways over the next steps, the longest waiting first, and stand until then.
 - Walking runs after the graphs and before `fixed_update`, so what a script says in a step wins.
   Walkers turn where they go, unless their script has turned them, and set the number `speed` of
   their graph if it has one.
@@ -163,11 +193,40 @@ builds nothing and pays nothing.
 `menu_down`, `menu_left`, `menu_right`, `menu_accept`, `menu_back` and `quit`. A player's own `input.toml` in the folder of the saved games
 goes before the one of the game.
 
+| Control | Names |
+|---|---|
+| Keys | `a` to `z`, `0` to `9`, `f1` to `f12`, `space`, `enter`, `escape`, `tab`, `backspace`, `delete`, `shift`, `ctrl`, `alt`, `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `minus`, `equals`, `left_bracket`, `right_bracket`, `keypad_plus`, `keypad_minus`, and only on Windows `comma` and `period` |
+| Mouse | `mouse:left`, `mouse:right`, `mouse:middle`, and as movement `mouse:x`, `mouse:y`, `mouse:wheel` |
+| Gamepad buttons | `pad:south` (A on an Xbox controller), `pad:east` (B), `pad:west` (X), `pad:north` (Y), `pad:left_shoulder`, `pad:right_shoulder`, `pad:left_stick`, `pad:right_stick`, `pad:dpad_up`, `pad:dpad_down`, `pad:dpad_left`, `pad:dpad_right`, `pad:start`, `pad:back`, `pad:guide` |
+| Gamepad sticks and triggers | `pad:left_x`, `pad:left_y`, `pad:right_x`, `pad:right_y` from -1 to 1, where 1 is right and down, `pad:left_trigger`, `pad:right_trigger` from 0 to 1 |
+
+A `-` before the name turns a control around: `move_x = ["d", "-a", "pad:left_x"]`. Rehearsals use the same names.
+
 `input.hold_mouse(true)` hides the mouse and keeps it in the window, so that `look_x` and `look_y` never
 stop at the edge of the screen. Menus and modal screens have it for as long as they are open. In
 Studio, Escape gives it back until the next click into the game.
 
 `frame_update` sees all input since the last frame, and none twice.
+
+`input.controls("use")` gives the names of what drives an action on the device that was used last, for
+hints on the screen. Buttons of gamepads are called as on an Xbox controller, because the window layer does
+not say which kind of gamepad it is.
+
+`quit` ends the program, unless a script has `on_quit`: then the game decides what Escape does. Closing the
+window always ends it. A computer that is still joining, or whose game with others is over, has no scripts to
+ask, so there it ends the program too.
+
+## Time
+
+`game.pause()` and `game.set_speed()` are for a player who is alone, also one who hosts and waits for others;
+the [game-script README](../../../../platform/game-script/README.md#time-the-program-and-the-picture) has the
+whole list of what waits in a pause and what goes on.
+
+- Time that is slower or faster changes how many steps a frame takes, not how long a step is. A slow game
+  is therefore as exact as a usual one, and pictures lie between two steps as always.
+- Menus go at real time whatever the game does. Input that comes between two slow steps is for the next one.
+  Input that comes in a pause is only for menus and `frame_update`.
+- A new level, and somebody who joins, end both.
 
 ## Menus and displays
 
@@ -190,9 +249,17 @@ plain data. [Show](../src/world/show.rs) hands the picture to `gpu::scene`,
 not drawn yet, with one warning per level. Nothing is drawn without
 a GPU.
 
+Scripts change lights, tints, glows, effects and whether something is seen with `entity:set_light` and the
+others that the [game-script README](../../../../platform/game-script/README.md) lists. They travel and are
+saved like the values of animation graphs, so whoever joins later sees them, and so does whoever
+comes back to a part of the world. An entity that is not seen hides what hangs on it, still collides, and is
+heard. Tints and glows get as far as the picture: `gpu::scene` cannot draw them yet, and *Show* says so once
+per level.
+
 ## Sound banks, music, reverb zones and occlusion
 
-A level can list JSON sound banks (`asset main sound-bank "audio/main.bsbank"`). Every sound file
+A level can list JSON sound banks (`asset main sound-bank "audio/main.bsbank"`).
+[SOUND_BANKS.md](SOUND_BANKS.md) describes the format and has an example. Every sound file
 referenced by a bank (in events, containers, music layers, stingers or bridges) must also be a
 `sound` asset of the level; missing or mismatched files are refused when the level loads. A bank
 names a sound by its asset name, its path in the project or its path from the folder of the bank.
@@ -225,7 +292,8 @@ object, and later ones when the level is saved or played.
 `effect fire` in an entity lets particles of an [effect file](../../../../platform/vfx/docs/EFFECTS.md)
 come from it from the start. Its up axis is the way they fly. Scripts start and stop others with
 `effects.play` and `effects.stop`. When the entity is gone, no new ones appear, and those that are out
-there live on. They move in fixed steps with the level's gravity and `wind`, and hit bodies if the
+there live on. `entity:set_effect` changes the entity's own effect and `effects.change` one that a script
+started. They move in fixed steps with the level's gravity and `wind`, and hit bodies if the
 effect says so. The pictures of an effect have to be assets of the level too; the editor adds them.
 
 Studio makes and edits effects ([effect-screen](../../effect-screen/src/lib.rs)): *Create, Particle
@@ -267,38 +335,41 @@ step is 1/60 s.
 
 | Instruction | What it does |
 |---|---|
-| `wait 60` | Plays 60 steps |
-| `until 600 CHECK` | Plays until the check is true, for 600 steps at most |
+| `wait 60` | Plays 60 steps, which also pass in a pause of the game |
+| `until 600 CHECK` | Plays until the check is true, for 600 steps at most. If the game is lost meanwhile, it gives up 300 steps later |
 | `expect CHECK` | Ends the rehearsal unless the check is true |
 | `tap space` | Presses a control for a step |
-| `hold w`, `hold pad:left_x -0.5`, `let go w` | Holds a control until it is let go |
+| `hold w`, `hold pad:left_x -0.5`, `let go w` | Holds a control until it is let go. Between two uses of the same control at least one step passes |
 | `go Player 3 -4` | Walks an entity to x and z with the left stick, straight ahead. `by camera` after it is for games in which the stick goes the way that the camera looks |
-| `aim 3 1 -4` | Turns the camera towards a place with the mouse |
+| `aim 3 1 -4`, `aim Guard`, `aim Guard 1.5` | Turns the camera with the mouse towards a place, an entity, or so many metres above one |
 | `look 40 -5` | Moves the mouse by pixels while the window holds it |
-| `press "Try again"` | Clicks on the part of a menu that has this text or key |
+| `press "Try again"` | Clicks on the part of a menu that has this text or key, and waits up to 60 steps for it to appear |
 | `point 640 360`, `click 640 360` | The mouse at a pixel |
 | `type "Ada"` | Letters, for the text fields of menus |
-| `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given |
+| `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given. Takes a step |
 | `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows` |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
+| `listen` | Forgets all sounds until now, for `heard` |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
-| `show Player` | Prints where an entity is, and its properties |
+| `show Player` | Prints where an entity is, and its properties. If there are several of that name, all of them |
 | `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, and the hooks of each script |
 | `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it, without menus |
 | `measure 100 still` | Draws the same moment again and again, to compare one quality or place with another |
 
-Controls have the names that `input.toml` uses. `me` as the name of an entity is the one that belongs to
-the player.
+Controls have the [names that `input.toml` uses](#input). `me` as the name of an entity is the one that belongs to
+the player. If several have the same name, `Crate` is the oldest of them and `Crate#2` the second oldest.
 
 | Check | True when |
 |---|---|
 | `won`, `lost`, `playing` | That is how the game stands |
+| `quit` | The program would end now. The rehearsal goes on |
 | `level vault` | That level is being played |
 | `there "Red key"`, `gone "Red key"` | There is an entity of that name, or none |
-| `heard door_open` | That sound began since the last such check |
+| `heard door_open` | That sound began since the last check for it, or since `listen` |
 | `open pause`, `closed pause` | A menu or display of that name is open, or not |
 | `reads locked` | The word is somewhere on the screen |
 | `Player health > 20` | A property of an entity compares like that: `=`, `!=`, `>` or `<`. `x`, `y`, `z`, `speed` and `broken` (from 0 to 1) work for every entity |
+| `won or lost`, `gone Door or Door open = true` | One of several is true |
 
 A rehearsal can have several players, each with a computer, a screen and a line of their own. All of it
 is in memory and in step, so it is fast and the same every time.
@@ -310,8 +381,15 @@ is in memory and in step, so it is fast and the same every time.
 | `leave Bo` | Bo leaves the game |
 | `network delay=100,jitter=20,loss=5` | How bad the line is from now on, in milliseconds and percent |
 | `serve` | As the first instruction: nobody plays at the computer that decides |
+| `computer Bo` | Bo starts the game at another computer, alone. See below |
 
 Lines without a name are for the first computer, which decides what happens.
+
+`computer` is for games whose menus [host and join](../../../../platform/game-script/README.md#hosting-and-joining).
+With it in a rehearsal, the first computer starts alone as well, and whoever wants company has to ask for
+it in a menu. The first computer has the address `10.0.0.1`, the next ones `10.0.0.2` and so on, in the
+order in which they come. A rehearsal without `join`, `serve` and `computer` has no others, and `net.host`
+and `net.join` say so.
 
 ## What a game costs
 

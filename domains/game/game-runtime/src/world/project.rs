@@ -15,6 +15,7 @@ use live_link::level_document::{
     Animation, Asset, AssetKind, Components, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity,
     Shape,
 };
+use sequence::{FileUse as SceneFile, Sequence, SequenceDef};
 
 use super::assets::Need;
 use super::bank::{LevelSoundBanks, SoundBank};
@@ -81,6 +82,8 @@ pub struct LoadedLevel {
     pub effects: BTreeMap<String, Arc<LoadedEffect>>,
     /// Menus and displays that were made in an editor. They name files as the level does.
     pub screens: BTreeMap<String, Arc<ScreenDef>>,
+    /// Cutscenes. They name files as the level does.
+    pub sequences: BTreeMap<String, Arc<Sequence>>,
     /// None if it is too large for that, and then it is in `land`.
     pub ground: Option<Ground>,
     pub land: Option<Land>,
@@ -178,6 +181,7 @@ enum Loaded {
     Graph(GraphDef),
     Effect(LoadedEffect),
     Screen(ScreenDef),
+    Sequence(SequenceDef),
     Bank(SoundBank),
     Model(Arc<Model>),
     Texture(Vec<u8>),
@@ -227,6 +231,7 @@ impl Loader {
             banks: LevelSoundBanks::default(),
             effects: BTreeMap::new(),
             screens: BTreeMap::new(),
+            sequences: BTreeMap::new(),
             ground: terrain.filter(|t| t.file.is_none()).map(Ground::new),
             // What an editor has made of it, or else the file.
             land: terrain.and_then(|t| t.land.clone()),
@@ -247,14 +252,16 @@ impl Loader {
                     | AssetKind::Animation
                     | AssetKind::Effect
                     | AssetKind::Screen
+                    | AssetKind::Sequence
                     | AssetKind::SoundBank
             )
         };
-        self.read(&mut loaded, &mut problems, |_, asset| small(asset.kind));
+        let sequences = self.read(&mut loaded, &mut problems, |_, asset| small(asset.kind));
         match LevelSoundBanks::merge(std::mem::take(&mut loaded.banks.banks)) {
             Ok(banks) => loaded.banks = banks,
             Err(error) => problems.push(format!("level `{name}`: {error}")),
         }
+        loaded.make_sequences(&sequences, &mut problems);
         let unknown = heard.iter().filter_map(|sound| loaded.unknown_sound(sound));
         problems.extend(unknown.map(|problem| format!("level `{name}`: {problem}")));
         let used = loaded.used();
@@ -274,13 +281,15 @@ impl Loader {
         Ok(loaded)
     }
 
-    /// Reads the assets that are `wanted`, several at a time.
+    /// Reads the assets that are `wanted`, several at a time. Hands out sequences, which need each
+    /// other.
     fn read(
         &self,
         loaded: &mut LoadedLevel,
         problems: &mut Vec<String>,
         wanted: impl Fn(&str, &Asset) -> bool,
-    ) {
+    ) -> BTreeMap<String, SequenceDef> {
+        let mut sequences = BTreeMap::new();
         let assets = self.document.assets.iter();
         let assets: Vec<_> = assets.filter(|(name, asset)| wanted(name, asset)).collect();
         let files = side_by_side(&assets, |(name, asset)| self.file(name, asset));
@@ -298,6 +307,9 @@ impl Loader {
                 }
                 Ok(Loaded::Screen(screen)) => {
                     loaded.screens.insert(asset_name, Arc::new(screen));
+                }
+                Ok(Loaded::Sequence(sequence)) => {
+                    sequences.insert(asset_name, sequence);
                 }
                 Ok(Loaded::Bank(bank)) => {
                     loaded.banks.banks.insert(asset_name, Arc::new(bank));
@@ -336,6 +348,7 @@ impl Loader {
                 )),
             }
         }
+        sequences
     }
 
     fn file(&self, name: &str, asset: &Asset) -> Result<Loaded, String> {
@@ -369,6 +382,24 @@ impl Loader {
                     Ok(())
                 })?;
                 Loaded::Screen(screen)
+            }
+            AssetKind::Sequence => {
+                let mut sequence = SequenceDef::from_json(&text()?)?;
+                sequence.files_mut(&mut |what, file| {
+                    let (name, found) = neighbour(&self.document, asset, file)?;
+                    let (kind, is) = match what {
+                        SceneFile::Clips => (AssetKind::Model, "model"),
+                        SceneFile::Sound => (AssetKind::Sound, "sound"),
+                        SceneFile::SoundBank => (AssetKind::SoundBank, "sound bank"),
+                        SceneFile::Sequence => (AssetKind::Sequence, "sequence"),
+                    };
+                    if found.kind != kind {
+                        return Err(format!("`{file}` is no {is}"));
+                    }
+                    file.clone_from(name);
+                    Ok(())
+                })?;
+                Loaded::Sequence(sequence)
             }
             AssetKind::Model => Loaded::Model(Arc::new(self.files.model(&self.document, name)?)),
             AssetKind::Texture => Loaded::Texture(bytes()?),
@@ -413,6 +444,9 @@ impl LoadedLevel {
         let files = self.screens.values().flat_map(|screen| screen.files());
         let pictures = files.filter(|(what, _)| *what == FileUse::Picture);
         out.extend(pictures.map(|(_, name)| name));
+        let sequences = self.sequences.values();
+        let files = sequences.flat_map(|sequence| sequence.def().files());
+        out.extend(files.map(|(_, name)| name));
         let effects = self.effects.values();
         out.extend(effects.flat_map(|effect| effect.pictures.values().cloned()));
         for entity in &self.entities {
@@ -429,6 +463,59 @@ impl LoadedLevel {
             }
         }
         out
+    }
+
+    /// Puts sequences together with those that they name, and looks whether everything is there that
+    /// they need.
+    fn make_sequences(
+        &mut self,
+        files: &BTreeMap<String, SequenceDef>,
+        problems: &mut Vec<String>,
+    ) {
+        fn make(
+            name: &str,
+            files: &BTreeMap<String, SequenceDef>,
+            done: &mut BTreeMap<String, Result<Arc<Sequence>, String>>,
+        ) -> Result<Arc<Sequence>, String> {
+            if let Some(known) = done.get(name) {
+                return known.clone();
+            }
+            // What names itself, also by way of others, finds this.
+            done.insert(name.to_owned(), Err("it plays itself".to_owned()));
+            let def = files.get(name).ok_or("it could not be read")?.clone();
+            let made = Sequence::new(def, |other| make(other, files, done)).map(Arc::new);
+            done.insert(name.to_owned(), made.clone());
+            made
+        }
+        let mut done = BTreeMap::new();
+        for (name, def) in files {
+            let mut wrong = Vec::new();
+            match make(name, files, &mut done) {
+                Ok(sequence) => {
+                    self.sequences.insert(name.clone(), sequence);
+                }
+                Err(why) => wrong.push(why),
+            }
+            for role in &def.roles {
+                if let Some(prefab) = role.spawn.as_ref()
+                    && !self.document.prefabs.contains_key(prefab)
+                {
+                    wrong.push(format!(
+                        "role `{}`: the level has no prefab `{prefab}`",
+                        role.name
+                    ));
+                }
+            }
+            for sound in def.sounds.iter().filter(|sound| sound.event.is_some()) {
+                wrong.extend(self.unknown_sound(&(sound.sound.clone(), sound.event.clone())));
+            }
+            let path = (self.document.assets.get(name)).map_or("", |asset| asset.path.as_str());
+            let level = &self.name;
+            let wrong = wrong.into_iter();
+            problems.extend(
+                wrong.map(|why| format!("level `{level}`: asset `{name}` ({path}): {why}")),
+            );
+        }
     }
 
     /// What is wrong with the names in a sound component.

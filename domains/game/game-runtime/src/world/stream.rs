@@ -683,7 +683,7 @@ impl World {
     }
 
     /// Says something that is wrong once.
-    fn complain(&mut self, error: &str) {
+    pub(super) fn complain(&mut self, error: &str) {
         if self.stream.told.insert(error.to_owned()) {
             self.log(LogLevel::Error, error);
         }
@@ -719,6 +719,20 @@ impl World {
                     }
                 }
             }
+            if let Some(joint) = &member.joint {
+                self.restore_joint(*id, joint);
+            }
+            if member.tie.is_some() {
+                let start = self.entities.get(*id).map(|entity| entity.local());
+                let local = member.place.or(start).unwrap_or(Transform::IDENTITY);
+                self.tie_as_told(*id, member.tie.as_ref(), local);
+            }
+            if let Some(limp) = &member.limp {
+                self.restore_limp(*id, limp)?;
+            }
+            if let Some(sequence) = &member.sequence {
+                self.restore_sequence(*id, sequence);
+            }
             if let Some(goal) = &member.walk {
                 self.walk_restore(*id, goal.clone());
             }
@@ -730,6 +744,9 @@ impl World {
             }
             if let Some(velocity) = member.velocity {
                 self.bodies.set_velocity(*id, velocity)?;
+            }
+            if let Some(steps) = member.life {
+                self.lives.leave(*id, steps);
             }
             if let Some(rules) = &member.rules {
                 self.party.rules.insert(*id, rules.clone());
@@ -809,9 +826,12 @@ impl World {
                 kept.at = entity.world().translation;
             }
             // What only frames move is back at its start then.
-            let moved = entity.local() != entity.start() && !entity.placed_by_frame();
+            let local = self.place_next_to(id).unwrap_or_default();
+            let tie = entity.tie().cloned();
+            let moved = tie.is_some() || local != entity.start();
             let velocity = match self.bodies.kind(id) {
                 Some(Body::Kinematic) => Some(self.bodies.drive(id)),
+                _ if self.bodies.is_lifted(id) => None,
                 _ => self.bodies.velocity(id),
             };
             let given = entity.components.properties.iter();
@@ -827,7 +847,7 @@ impl World {
             let values = self.party.graph_values.get(&id).into_iter().flatten();
             let values = values.filter(|(_, given)| given.value != GraphValue::Trigger);
             let member = Member {
-                place: moved.then(|| entity.local()),
+                place: moved.then_some(local),
                 velocity: velocity.filter(|v| v.length() > STILL),
                 properties: (!same).then(|| entity.properties.clone()),
                 script: script(id),
@@ -837,8 +857,16 @@ impl World {
                     .collect(),
                 owner: self.party.owners.get(&id).copied(),
                 rules: self.party.rules.get(&id).cloned(),
+                life: self.lives.left(id),
                 walk: self.walk.goal(id),
                 broken: self.bodies.broken_state(id),
+                joint: self.kept_joint(id),
+                limp: self.kept_limp(id),
+                sequence: {
+                    let starts = entity.components.sequence.as_ref();
+                    self.sequences.kept(id, starts.is_some_and(|s| s.start))
+                },
+                tie,
             };
             if member != Member::default() {
                 kept.members.insert(id, member);
@@ -849,6 +877,10 @@ impl World {
 
     /// Takes a group out of the world until somebody comes near again.
     fn put_away(&mut self, root: EntityId, scripts: &mut ScriptRuntime) {
+        // What it carries goes with it, and finds it again when both are back.
+        for guest in self.guests_of(root) {
+            self.put_away(guest, scripts);
+        }
         let ids = self.entities.subtree(root);
         let mut states = scripts.put_away(&ids);
         let kept = self.keep(root, |id| states.remove(&id));
@@ -887,9 +919,9 @@ impl World {
             }
         }
         if self.party.side.shows
-            && let Some(camera) = self.entities.camera()
+            && let Some(camera) = self.eye()
         {
-            now.insert(None, camera.world().translation);
+            now.insert(None, camera.translation);
         }
         let before = std::mem::replace(&mut self.stream.before, now.clone());
         let mut out: Vec<Source> = now
@@ -1094,6 +1126,10 @@ impl World {
         if stream.pinned.contains(&root) {
             return false;
         }
+        if let Some(base) = entity.base() {
+            // It stays as long as what carries it.
+            return self.is_far(self.entities.outermost(base));
+        }
         let known = known.map(|group| group.home);
         let (start, at) = (entity.start().translation, entity.world().translation);
         let area = match stream.home(known, start, at) {
@@ -1258,6 +1294,13 @@ impl World {
 /// An entity where it was when it was put away.
 fn placed(mut entity: ResolvedEntity, kept: &Kept) -> ResolvedEntity {
     let member = kept.members.get(&entity.id);
+    if member.is_some_and(|member| member.tie.is_some()) {
+        // It gets its place from what it hangs on.
+        if entity.parent.is_none() {
+            entity.transform.translation = kept.at;
+        }
+        return entity;
+    }
     if let Some(place) = member.and_then(|member| member.place) {
         entity.transform = place;
     }

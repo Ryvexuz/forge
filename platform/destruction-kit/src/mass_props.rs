@@ -499,6 +499,74 @@ pub fn merge(a: &MassProps, b: &MassProps) -> MassProps {
     }
 }
 
+/// What any number of disjoint fragments weigh together. As [`merge`] one
+/// after another, but the principal axes are worked out once, so it stays
+/// quick for thousands.
+#[must_use]
+pub fn merge_all<'a>(parts: impl IntoIterator<Item = &'a MassProps>) -> MassProps {
+    let mut parts = parts.into_iter().peekable();
+    let Some(first) = parts.next() else {
+        return merge(&MASSLESS, &MASSLESS);
+    };
+    if parts.peek().is_none() {
+        return *first;
+    }
+    // Moments are taken about the first centre, to keep the numbers small.
+    let reference = first.centroid;
+    let (mut volume, mut mass) = (0.0, 0.0);
+    let mut moment = [0.0; 3];
+    let mut inertia = [[0.0; 3]; 3];
+    for part in std::iter::once(first).chain(parts) {
+        volume += part.volume;
+        if part.mass <= 0.0 {
+            continue;
+        }
+        mass += part.mass;
+        let arm = sub3(part.centroid, reference);
+        moment = add3(moment, scale3(arm, part.mass));
+        let own = symmetrize3(part.inertia_about_centroid);
+        let square = norm_sq3(arm);
+        for i in 0..3 {
+            for j in 0..3 {
+                let shift = if i == j { square } else { 0.0 } - arm[i] * arm[j];
+                inertia[i][j] += own[i][j] + part.mass * shift;
+            }
+        }
+    }
+    if !(mass.is_finite() && mass > 0.0) {
+        let mut none = MASSLESS;
+        none.volume = volume;
+        return none;
+    }
+    // And moved back to the centre of the whole.
+    let arm = scale3(moment, 1.0 / mass);
+    let square = norm_sq3(arm);
+    for i in 0..3 {
+        for j in 0..3 {
+            let shift = if i == j { square } else { 0.0 } - arm[i] * arm[j];
+            inertia[i][j] -= mass * shift;
+        }
+    }
+    let (principal_moments, principal_axes) = jacobi_eigen_symmetric(inertia);
+    MassProps {
+        volume,
+        mass,
+        centroid: add3(reference, arm),
+        inertia_about_centroid: inertia,
+        principal_moments,
+        principal_axes,
+    }
+}
+
+const MASSLESS: MassProps = MassProps {
+    volume: 0.0,
+    mass: 0.0,
+    centroid: [0.0; 3],
+    inertia_about_centroid: [[0.0; 3]; 3],
+    principal_moments: [0.0; 3],
+    principal_axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+};
+
 /// Cyclic Jacobi eigen-decomposition of a `3x3` real symmetric matrix (up to [`MAX_JACOBI_SWEEPS`] sweeps).
 ///
 /// Returns `(eigenvalues, eigenvectors)` where `eigenvalues` are sorted ascending and the
@@ -702,4 +770,42 @@ fn is_finite_vec3(v: [f64; 3]) -> bool {
 #[inline]
 fn is_finite_mat3(m: [[f64; 3]; 3]) -> bool {
     is_finite_vec3(m[0]) && is_finite_vec3(m[1]) && is_finite_vec3(m[2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_merged_at_once_weigh_what_they_do_one_by_one() {
+        let parts: Vec<MassProps> = (0..40)
+            .map(|i| {
+                let t = f64::from(i);
+                MassProps {
+                    volume: 0.1 + 0.01 * t,
+                    mass: 200.0 + 7.0 * t,
+                    centroid: [100.0 + t.sin(), 0.3 * t, -t.cos()],
+                    inertia_about_centroid: [[3.0, 0.2, 0.1], [0.2, 4.0, 0.3], [0.1, 0.3, 5.0]],
+                    principal_moments: [0.0; 3],
+                    principal_axes: identity3(),
+                }
+            })
+            .collect();
+        let at_once = merge_all(&parts);
+        let by_one = parts[1..].iter().fold(parts[0], |sum, p| merge(&sum, p));
+        let near = |a: f64, b: f64| assert!((a - b).abs() <= 1e-9 * b.abs().max(1.0), "{a} {b}");
+        near(at_once.volume, by_one.volume);
+        near(at_once.mass, by_one.mass);
+        for i in 0..3 {
+            near(at_once.centroid[i], by_one.centroid[i]);
+            near(at_once.principal_moments[i], by_one.principal_moments[i]);
+            for j in 0..3 {
+                near(
+                    at_once.inertia_about_centroid[i][j],
+                    by_one.inertia_about_centroid[i][j],
+                );
+            }
+        }
+        assert_eq!(merge_all(&parts[3..4]), parts[3]);
+    }
 }

@@ -7,8 +7,10 @@
 
 use std::sync::Arc;
 
+mod extent;
 mod sheet;
 
+pub use extent::{Extent, Floor, LOOK_STEP, extent};
 pub use sheet::{Sheet, SheetStage};
 
 use game_runtime::world::{self, Model, Show, ShownEffect, ShownModel, ShownPose, lamps_of};
@@ -113,6 +115,12 @@ pub struct Scene<'a> {
 }
 
 const FIGURE: &str = "figure";
+/// In the middle, neither turned nor stretched.
+const HERE: world::Rows = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+];
 
 pub struct PreviewStage {
     renderer: SceneRenderer,
@@ -181,14 +189,8 @@ impl PreviewStage {
                 self.ground = scene.ground.cloned();
             }
             let models = scene.figure.iter().map(|figure| ShownModel {
-                entity: 1,
-                model: FIGURE,
-                place: [
-                    [1.0, 0.0, 0.0, 0.0],
-                    [0.0, 1.0, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                ],
                 pose: figure.pose.clone(),
+                ..ShownModel::new(1, FIGURE, HERE)
             });
             let picture = world::Picture {
                 view: world::View {
@@ -206,6 +208,7 @@ impl PreviewStage {
                 far: Vec::new(),
                 lights: lamps_of(&scene.effects).collect(),
                 effects: scene.effects.clone(),
+                finishing: world::Finishing::default(),
             };
             let target = self.target.view(output, size, "Preview");
             let renderer = &mut self.renderer;

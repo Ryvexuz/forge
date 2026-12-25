@@ -518,8 +518,14 @@ impl ScriptRuntime {
     }
 
     /// Runs one step on a computer that only shows what a server decides, `time` seconds after the
-    /// level started. New scripts load, and the hooks for players' computers run.
-    pub fn client_update(&mut self, host: &mut dyn GameHost, time: f64) {
+    /// level started. New scripts load, and the hooks for players' computers run. What only this
+    /// computer has gets the hooks of a server here, also from `contacts`.
+    pub fn client_update(
+        &mut self,
+        host: &mut dyn GameHost,
+        (time, dt): (f64, f64),
+        contacts: &[Contact],
+    ) {
         let shared = self.shared.clone();
         shared.time.set(time);
         shared.lend(host, || {
@@ -528,11 +534,15 @@ impl ScriptRuntime {
             let age = shared.timers.borrow().age();
             self.adopt_spawned();
             self.start_waiting();
+            self.deliver_contacts(contacts);
             self.show_changes();
             self.run_calls(false);
             self.use_screens();
             self.deliver_events(events);
             self.run_timers(age);
+            for id in self.ids() {
+                self.call_hook(id, Phase::Step, "fixed_update", |_| Ok(dt));
+            }
             self.adopt_spawned();
             self.destroy_doomed();
             shared.close_screens();
@@ -581,14 +591,58 @@ impl ScriptRuntime {
         self.waiting.contains(&entity)
     }
 
+    /// Runs what players do to menus, events and calls while the time of the game stands still or is
+    /// slower than usual. Timers, contacts and `fixed_update` wait for the next step.
+    pub fn stand_still(&mut self, host: &mut dyn GameHost) {
+        let shared = self.shared.clone();
+        shared.lend(host, || {
+            self.renew_work();
+            let events = shared.events.take();
+            self.adopt_spawned();
+            self.start_waiting();
+            self.run_calls(true);
+            self.use_screens();
+            self.deliver_events(events);
+            self.adopt_spawned();
+            self.destroy_doomed();
+            self.show_changes();
+            self.run_calls(false);
+            shared.close_screens();
+        });
+    }
+
+    /// Calls `on_quit` of every script that has it. Returns whether any does, because then it is up
+    /// to the scripts whether the program ends.
+    pub fn asked_to_quit(&mut self, host: &mut dyn GameHost) -> bool {
+        let has = |i: &Instance| i.started && !i.stopped && i.hooks.get("on_quit").is_some();
+        let ids: Vec<EntityId> = self
+            .instances
+            .iter()
+            .filter(|(_, i)| has(i))
+            .map(|(id, _)| *id)
+            .collect();
+        let shared = self.shared.clone();
+        shared.lend(host, || {
+            self.renew_work();
+            for id in &ids {
+                let phase = self.usual_phase(*id);
+                self.call_hook(*id, phase, "on_quit", |_| Ok(()));
+            }
+            shared.close_screens();
+        });
+        !ids.is_empty()
+    }
+
     /// Runs `frame_update` once per drawn frame, after the fixed steps of that frame. Scripts
     /// cannot change the game here, apart from placing entities such as cameras.
-    pub fn frame_update(&mut self, host: &mut dyn GameHost, dt: f64) {
+    ///
+    /// `dt` is how far the time of the game went, and `real` how long the frame took.
+    pub fn frame_update(&mut self, host: &mut dyn GameHost, dt: f64, real: f64) {
         let shared = self.shared.clone();
         shared.lend(host, || {
             self.renew_work();
             for id in self.ids() {
-                self.call_hook(id, Phase::Frame, "frame_update", |_| Ok(dt));
+                self.call_hook(id, Phase::Frame, "frame_update", |_| Ok((dt, real)));
             }
             shared.close_screens();
         });
@@ -699,6 +753,7 @@ impl ScriptRuntime {
         }
         self.deliver_contacts(contacts);
         self.deliver_breaks();
+        self.deliver_joint_breaks();
         self.deliver_walk_events();
         self.run_calls(true);
         self.use_screens();
@@ -718,6 +773,12 @@ impl ScriptRuntime {
     /// has.
     fn serves(&self, id: EntityId) -> bool {
         self.shared.side.get().server && self.instances.get(&id).is_some_and(|i| !i.local)
+    }
+
+    /// Whether the entity gets the hooks that decide what it does: on the server, or on the only
+    /// computer that has it.
+    fn lives(&self, id: EntityId) -> bool {
+        self.serves(id) || self.instances.get(&id).is_some_and(|i| i.local)
     }
 
     /// The phase of hooks that run on every computer.
@@ -843,7 +904,7 @@ impl ScriptRuntime {
             let back = (self.instances.get(&id))
                 .is_some_and(|i| i.returns && i.hooks.get("on_return").is_some());
             let hook = if back { "on_return" } else { "start" };
-            let fine = !self.serves(id) || self.call_hook(id, Phase::Step, hook, |_| Ok(()));
+            let fine = !self.lives(id) || self.call_hook(id, Phase::Step, hook, |_| Ok(()));
             if fine
                 && self.is_running(id)
                 && !self.shared.is_doomed(id)
@@ -898,6 +959,18 @@ impl ScriptRuntime {
         for (id, event) in events.ok().flatten().unwrap_or_default() {
             self.call_hook(id, Phase::Step, "on_break", |lua| {
                 crate::breaking::event(lua, &event)
+            });
+        }
+    }
+
+    /// Tells scripts which joints gave way.
+    fn deliver_joint_breaks(&mut self) {
+        let events = self
+            .shared
+            .host(|host| host.joints().map(|host| host.take_joint_breaks()));
+        for (id, event) in events.ok().flatten().unwrap_or_default() {
+            self.call_hook(id, Phase::Step, "on_joint_break", |lua| {
+                crate::joints::event(lua, &event)
             });
         }
     }
@@ -1091,7 +1164,7 @@ impl ScriptRuntime {
                 })
                 .unwrap_or_default();
             for &id in &all {
-                if self.serves(id) {
+                if self.lives(id) {
                     self.run_hook(id, Phase::Step, "on_destroy", |_| Ok(()));
                 }
                 gone.insert(id);
@@ -1144,10 +1217,12 @@ impl ScriptRuntime {
         hook: &'static str,
         run: impl FnOnce(&Hooks, &Lua) -> mlua::Result<()>,
     ) -> bool {
-        // What decides the game does not run for things that only this computer has.
-        if phase == Phase::Step && !self.serves(id) {
-            return false;
-        }
+        let phase = match phase {
+            Phase::Step if !self.lives(id) => return false,
+            // Things that only this computer has decide about themselves and nothing else.
+            Phase::Step => self.usual_phase(id),
+            _ => phase,
+        };
         match self.run(id, phase, hook, run) {
             Ran::Skipped => false,
             Ran::Fine => true,

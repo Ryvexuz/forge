@@ -60,6 +60,12 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
         walker: _,
         nav_link: _,
         nav_volume: _,
+        joint: _,
+        vehicle: _,
+        wheel: _,
+        ragdoll: _,
+        parent_joint: _,
+        sequence,
         tags: _,
         properties,
     } = components;
@@ -80,6 +86,7 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
     }
     out.extend(effect.iter().map(|effect| effect.asset.as_str()));
     out.extend(sound.iter().map(|sound| sound.asset.as_str()));
+    out.extend(sequence.iter().map(|sequence| sequence.asset.as_str()));
     if let Some(script) = script {
         out.insert(&script.asset);
         in_values(&script.params, out);

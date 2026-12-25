@@ -290,12 +290,12 @@ impl Shared {
 }
 
 /// Angles in degrees around x, then y, then z.
-fn to_degrees(q: Quat) -> Vector {
+pub(crate) fn to_degrees(q: Quat) -> Vector {
     let (x, y, z) = q.to_euler_xyz();
     Vector::new(x.to_degrees(), y.to_degrees(), z.to_degrees())
 }
 
-fn from_degrees(v: Vec3) -> Quat {
+pub(crate) fn from_degrees(v: Vec3) -> Quat {
     Quat::from_euler_xyz(v.x.to_radians(), v.y.to_radians(), v.z.to_radians())
 }
 
@@ -361,9 +361,19 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
             s.change_transform(this.0, "scale", |t| t.scale = v)
         });
         crate::nav::entity_fields(r, shared);
+        crate::look::entity_fields(r, shared);
         crate::breaking::entity_fields(r, shared);
+        crate::joints::entity_fields(r, shared);
+        crate::limp::entity_fields(r, shared);
+        crate::carry::entity_fields(r, shared);
+        crate::sequence::entity_fields(r, shared);
         crate::nav::entity_methods(r, shared);
+        crate::look::entity_methods(r, shared);
         crate::breaking::entity_methods(r, shared);
+        crate::joints::entity_methods(r, shared);
+        crate::limp::entity_methods(r, shared);
+        crate::carry::entity_methods(r, shared);
+        crate::sequence::entity_methods(r, shared);
         let s = shared.clone();
         r.add_field_method_get("forward", move |_, this| {
             let t = s.transform_of(this.0)?;
@@ -422,7 +432,9 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         });
         let s = shared.clone();
         r.add_method("destroy", move |_, this, ()| {
-            if s.phase.get() != Phase::Client || !s.host(|host| host.is_local(this.0))? {
+            // What is only here may go at any time.
+            let anytime = matches!(s.phase.get(), Phase::Client | Phase::Frame);
+            if !anytime || !s.host(|host| host.is_local(this.0))? {
                 s.need_step("entity:destroy")?;
             }
             // Its children stop acting at once as well.
@@ -628,7 +640,9 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     ui(&Library::new(lua, shared, "ui")?)?;
     save(&Library::new(lua, shared, "save")?)?;
     game(&Library::new(lua, shared, "game")?)?;
-    net::library(&Library::new(lua, shared, "net")?)?;
+    let together = Library::new(lua, shared, "net")?;
+    net::library(&together)?;
+    crate::meet::library(&together)?;
     crate::nav::library(&Library::new(lua, shared, "nav")?)?;
     let tasks = Library::new(lua, shared, "task")?;
     task(&tasks)?;
@@ -658,7 +672,7 @@ fn world(lib: &Library<'_>) -> Result<()> {
                 s.need_step("world.spawn")?;
             }
             s.charge(lua, 500)?;
-            let options = Options::new(options, &["rotation", "scale", "properties"])?;
+            let options = Options::new(options, &["rotation", "scale", "properties", "lifetime"])?;
             let mut transform = Transform::IDENTITY;
             transform.translation = vec3("position", position)?;
             if let Some(rotation) = options.get("rotation")? {
@@ -666,6 +680,10 @@ fn world(lib: &Library<'_>) -> Result<()> {
             }
             if let Some(scale) = options.get("scale")? {
                 transform.scale = vec3("scale", scale)?;
+            }
+            let lifetime: Option<f64> = options.get("lifetime")?;
+            if lifetime.is_some_and(|seconds| !(seconds.is_finite() && seconds > 0.0)) {
+                return fail("option `lifetime` must be more than 0 seconds");
             }
             let properties = match options.get::<Value>("properties")? {
                 None => BTreeMap::new(),
@@ -678,6 +696,9 @@ fn world(lib: &Library<'_>) -> Result<()> {
                 .host(|host| host.spawn(&prefab, transform, properties, s.is_for_everyone()))?
                 .map_err(Error::runtime)?;
             s.spawned.borrow_mut().extend(spawned.scripts);
+            if let Some(seconds) = lifetime {
+                s.host(|host| host.set_lifetime(spawned.root, seconds as f32))?;
+            }
             entity(lua, spawned.root)
         },
     )?;
@@ -736,7 +757,8 @@ fn world(lib: &Library<'_>) -> Result<()> {
         s.need_step("world.set_layer")?;
         s.host(|host| host.set_layer(&name, on))?
             .map_err(Error::runtime)
-    })
+    })?;
+    crate::sight::world(lib)
 }
 
 /// Checks what a script wants to shoot at.
@@ -1063,7 +1085,8 @@ fn effects(lib: &Library<'_>) -> Result<()> {
     )?;
     lib.add("stop", |_, s, handle: f64| {
         s.host(|host| host.stop_effect(handle as u64))
-    })
+    })?;
+    crate::look::effects(lib)
 }
 
 fn input(lib: &Library<'_>) -> Result<()> {
@@ -1091,7 +1114,8 @@ fn input(lib: &Library<'_>) -> Result<()> {
             return Ok(());
         }
         s.host(|host| host.hold_mouse(held))
-    })
+    })?;
+    crate::sight::input(lib)
 }
 
 fn ui(lib: &Library<'_>) -> Result<()> {
@@ -1196,7 +1220,8 @@ fn game(lib: &Library<'_>) -> Result<()> {
         }
         s.host(|host| host.set_gpu_time(ms))?
             .map_err(Error::runtime)
-    })
+    })?;
+    crate::clock::library(lib)
 }
 
 fn task(lib: &Library<'_>) -> Result<()> {

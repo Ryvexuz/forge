@@ -15,6 +15,7 @@ use window_input::events::MouseButton;
 
 use super::input::{ActionState, Input};
 use super::project::{Files, LoadedLevel};
+use super::sequences::Cover;
 
 /// Units from the top to the bottom of a screen.
 const UNITS: f32 = 1080.0;
@@ -23,6 +24,8 @@ const OWN: char = '\u{1}';
 const TEXTS: &str = "\u{1}texts";
 const NOTICE: &str = "\u{1}notice";
 const STATS: &str = "\u{1}stats";
+const SCENE: &str = "\u{1}scene";
+const LINES: &str = "\u{1}lines";
 /// Layers of what is no screen of a script.
 const BELOW: i32 = -1_000_000;
 const ABOVE: i32 = 1_000_000;
@@ -75,8 +78,12 @@ pub struct Screen {
     /// Hashes of the pictures whose size is known.
     pictures: BTreeMap<String, String>,
     notice: Option<String>,
+    /// What a cutscene covers the picture with.
+    cover: Cover,
     /// Whether the game wants the mouse for itself.
     mouse: bool,
+    /// Where the pointer was last, in pixels.
+    pointer: Option<[f32; 2]>,
     size: [f32; 2],
     paint: Paint,
 }
@@ -101,7 +108,9 @@ impl Default for Screen {
             fonts: BTreeMap::new(),
             pictures: BTreeMap::new(),
             notice: None,
+            cover: Cover::default(),
             mouse: false,
+            pointer: None,
             size: USUAL,
             paint: Paint::default(),
         }
@@ -117,6 +126,7 @@ impl Screen {
         self.places.clear();
         self.new_texts = false;
         self.notice = None;
+        self.cover = Cover::default();
         self.mouse = false;
         self.paint = Paint::default();
         for (name, bytes) in &level.fonts {
@@ -137,6 +147,13 @@ impl Screen {
     /// Whether the mouse is to be hidden and kept in the window now.
     pub(super) fn holds_mouse(&self) -> bool {
         self.mouse && !self.has_input()
+    }
+
+    /// Where the pointer is, in shares of the picture, while there is one.
+    pub(super) fn pointer(&self) -> Option<[f32; 2]> {
+        let [x, y] = self.pointer.filter(|_| !self.holds_mouse())?;
+        let at = [x / self.size[0], y / self.size[1]];
+        at.iter().all(|v| (0.0..=1.0).contains(v)).then_some(at)
     }
 
     pub(super) fn show_text(&mut self, id: &str, text: ScreenText) {
@@ -281,6 +298,13 @@ impl Screen {
 
     /// Takes an event of the window. Returns whether it was for the screen and not for the game.
     pub(super) fn event(&mut self, event: &DesktopEvent) -> bool {
+        match *event {
+            DesktopEvent::MouseMove { x, y, .. } | DesktopEvent::MouseButton { x, y, .. } => {
+                self.pointer = Some([x as f32, y as f32]);
+            }
+            DesktopEvent::MouseMotion { .. } | DesktopEvent::KillFocus => self.pointer = None,
+            _ => {}
+        }
         let of_mouse = matches!(
             event,
             DesktopEvent::MouseMove { .. }
@@ -375,7 +399,7 @@ impl Screen {
             return false;
         }
         self.ui.frame(0.0, self.size);
-        let state = |action: &str| input.state(action).unwrap_or_default();
+        let state = |action: &str| input.menu_state(action).unwrap_or_default();
         for (action, go) in [
             ("menu_left", Go::Left),
             ("menu_up", Go::Up),
@@ -442,6 +466,72 @@ impl Screen {
             None => self.ui.close(NOTICE),
         }
         self.notice = notice;
+    }
+
+    /// Black bars, a colour over everything, and what somebody says in a cutscene. The first two are
+    /// behind what scripts show, and the lines are in front of it.
+    pub(super) fn set_cover(&mut self, cover: Option<Cover>) {
+        let cover = cover.unwrap_or_default();
+        let old = std::mem::replace(&mut self.cover, cover);
+        let Cover { fade, bars, lines } = &self.cover;
+        if (&old.fade, old.bars) != (fade, *bars) {
+            let mut parts = Vec::new();
+            let edges = |edges: [usize; 3]| edges.map(|edge| Prop::Edge(edge, Size::Units(0.0)));
+            let filled = |color: [f32; 4]| Prop::Background(Fill::plain(color));
+            if *bars > 0.0 {
+                for edge in [1, 3] {
+                    let bar = Node::new(Kind::Stack).with(edges([0, 2, edge]));
+                    let high = Prop::Height(Size::Share(bars / 2.0));
+                    parts.push(bar.with([high, filled([0.0, 0.0, 0.0, 1.0])]));
+                }
+            }
+            if fade.1 > 0.0 {
+                let all = Node::new(Kind::Stack).with(edges([0, 1, 2]));
+                let [r, g, b] = fade.0;
+                let color = filled([r, g, b, fade.1]);
+                parts.push(all.with([Prop::Edge(3, Size::Units(0.0)), color]));
+            }
+            match parts.is_empty() {
+                true => self.ui.close(SCENE),
+                false => {
+                    let node = Node::new(Kind::Stack).with([Prop::Through(true)]);
+                    self.ui.show(SCENE, node.holding(parts), layer(BELOW - 1));
+                }
+            }
+        }
+        if old.lines != *lines {
+            if lines.is_empty() {
+                self.ui.close(LINES);
+                return;
+            }
+            let rows = lines.iter().map(|(who, text)| {
+                let text = match who {
+                    Some(who) => format!("{who}: {text}"),
+                    None => text.clone(),
+                };
+                Node::text(&text).with([
+                    Prop::TextSize(0.04 * UNITS),
+                    Prop::TextAlign(TextAlign::Center),
+                    SHADOW,
+                ])
+            });
+            let column = Node::new(Kind::Column).with([
+                Prop::Edge(0, Size::Share(0.15)),
+                Prop::Edge(2, Size::Share(0.15)),
+                // In the middle of a usual black bar.
+                Prop::Edge(3, Size::Share(0.035)),
+                Prop::Align(Align::Center),
+                Prop::Gap([8.0; 2]),
+            ]);
+            let node = Node::new(Kind::Stack).with([Prop::Through(true)]);
+            let node = node.holding([column.holding(rows)]);
+            self.ui.show(LINES, node, layer(ABOVE - 1));
+        }
+    }
+
+    /// How a cutscene covers the picture.
+    pub fn cover(&self) -> &Cover {
+        &self.cover
     }
 
     /// Numbers for whoever makes the game, in the corner and in front of everything.

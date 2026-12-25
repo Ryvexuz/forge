@@ -10,6 +10,7 @@
 //! script 21 812736418273
 //! state 21 "visits" 3
 //! broken 21 90af31bc 4253…
+//! limp 22 4253…
 //! ```
 //!
 //! Lines after `world` belong to that level, those after `group` to that group. Numbers are ids of
@@ -26,9 +27,15 @@ use game_script::{
     AnimationRequest, EntityId, GraphValue, KeptScript, ScriptValue, WalkOptions, WalkTarget,
 };
 
+use live_link::level_document::Joint;
+
 use super::breaking::BrokenState;
+use super::entities::Tie;
+use super::joints::KeptJoint;
 use super::kept::{Kept, Member};
+use super::limp::{KeptLimp, LimpState};
 use super::saves::{line, read_line};
+use super::sequences::{KeptPlay, KeptSequence};
 use super::walk::{GoalTo, WalkGoal};
 
 /// Ids in a line, which keeps the lines readable.
@@ -75,6 +82,13 @@ impl Memory {
                 }
                 if let Some(broken) = &one.broken {
                     *out += &format!("broken {id} {} {}\n", broken.recipe, hex(&broken.parts));
+                }
+                match &one.limp {
+                    Some(KeptLimp::Up) => *out += &format!("limp {id} up\n"),
+                    Some(KeptLimp::Lying(limbs)) => {
+                        *out += &format!("limp {id} {}\n", hex(&limbs.0));
+                    }
+                    None => {}
                 }
             }
         }
@@ -160,7 +174,7 @@ impl Reader {
                 let one = read_member(ScriptValue::from_json(text)?)?;
                 kept.members.insert(number, one);
             }
-            "property" | "state" | "script" | "broken" => {
+            "property" | "state" | "script" | "broken" | "limp" => {
                 let one = kept.members.get_mut(&number);
                 let one = one.ok_or("it belongs to no entity")?;
                 if word == "script" {
@@ -174,6 +188,16 @@ impl Reader {
                     one.broken = Some(BrokenState {
                         recipe: recipe.to_owned(),
                         parts: bytes(parts).ok_or("its parts are damaged")?.into(),
+                    });
+                    return Ok(());
+                }
+                if word == "limp" {
+                    one.limp = Some(match text {
+                        "up" => KeptLimp::Up,
+                        limbs => {
+                            let limbs = bytes(limbs).ok_or("its limbs are damaged")?;
+                            KeptLimp::Lying(LimpState(limbs.into()))
+                        }
                     });
                     return Ok(());
                 }
@@ -230,14 +254,22 @@ fn numbers(values: &[f32]) -> ScriptValue {
     ScriptValue::List(values.iter().map(number).collect())
 }
 
+fn of_place(at: Transform) -> [f32; 10] {
+    let ([x, y, z], turn, [i, j, k]) =
+        (at.translation.to_array(), at.rotation, at.scale.to_array());
+    [x, y, z, turn.w, turn.x, turn.y, turn.z, i, j, k]
+}
+
+fn to_place([x, y, z, a, b, c, d, i, j, k]: [f32; 10]) -> Transform {
+    Transform::new(
+        Vec3::new(x, y, z),
+        Quat::new(a, b, c, d),
+        Vec3::new(i, j, k),
+    )
+}
+
 fn member(one: &Member) -> ScriptValue {
-    let place = one.place.map(|at| {
-        let mut all = at.translation.to_array().to_vec();
-        let turn = at.rotation;
-        all.extend([turn.w, turn.x, turn.y, turn.z]);
-        all.extend(at.scale.to_array());
-        numbers(&all)
-    });
+    let place = one.place.map(|at| numbers(&of_place(at)));
     let clip = one.clip.as_ref().map(|clip| {
         map([
             ("clip", clip.clip.clone().map(ScriptValue::Text)),
@@ -263,13 +295,145 @@ fn member(one: &Member) -> ScriptValue {
             "graph",
             (!values.is_empty()).then_some(ScriptValue::Map(values)),
         ),
+        (
+            "life",
+            one.life.map(|steps| ScriptValue::Number(f64::from(steps))),
+        ),
         // They follow, and they are all there are.
         (
             "properties",
             one.properties.as_ref().map(|_| ScriptValue::Bool(true)),
         ),
         ("walk", one.walk.as_ref().map(walk)),
+        ("joint", one.joint.as_ref().map(joint)),
+        ("tie", one.tie.as_ref().map(tie)),
+        ("sequence", one.sequence.as_ref().map(sequence)),
     ])
+}
+
+/// An empty one is over.
+fn sequence(kept: &KeptSequence) -> ScriptValue {
+    let KeptSequence::Playing(kept) = kept else {
+        return map([]);
+    };
+    let roles = kept.roles.iter();
+    let roles = roles.map(|(role, id)| (role.clone(), ScriptValue::Entity(*id)));
+    let places = kept.places.iter().map(|(id, (at, usual))| {
+        map([
+            ("of", Some(ScriptValue::Entity(*id))),
+            ("at", Some(numbers(&of_place(*at)))),
+            ("tie", usual.as_ref().map(tie)),
+        ])
+    });
+    let made = kept.made.iter().map(|id| ScriptValue::Entity(*id));
+    let values = kept.values.iter().map(|((id, name), value)| {
+        map([
+            ("of", Some(ScriptValue::Entity(*id))),
+            ("name", Some(ScriptValue::Text(name.clone()))),
+            ("was", value.as_deref().map(numbers)),
+        ])
+    });
+    map([
+        ("name", Some(ScriptValue::Text(kept.sequence.clone()))),
+        ("time", Some(ScriptValue::Number(kept.time))),
+        ("speed", Some(ScriptValue::Number(kept.speed))),
+        ("over", Some(ScriptValue::Bool(kept.over))),
+        ("roles", Some(ScriptValue::Map(roles.collect()))),
+        ("made", Some(ScriptValue::List(made.collect()))),
+        ("places", Some(ScriptValue::List(places.collect()))),
+        ("values", Some(ScriptValue::List(values.collect()))),
+    ])
+}
+
+fn read_sequence(value: ScriptValue) -> Option<KeptSequence> {
+    let fields = table(value)?;
+    if fields.is_empty() {
+        return Some(KeptSequence::Ended);
+    }
+    let mut fields = Fields(fields);
+    let number = |value| match value {
+        ScriptValue::Number(number) if number.is_finite() => Some(number),
+        _ => None,
+    };
+    let entity = |value| match value {
+        ScriptValue::Entity(id) => Some(id),
+        _ => None,
+    };
+    let list = |value| match value {
+        ScriptValue::List(list) => Some(list.into_iter()),
+        _ => None,
+    };
+    let roles = table(fields.take("roles")?)?.into_iter();
+    let places = list(fields.take("places")?)?.map(|one| {
+        let mut one = Fields(table(one)?);
+        let at = place(one.take("at")?)?;
+        let usual = one.read("tie", read_tie).ok()?;
+        Some((entity(one.take("of")?)?, (at, usual)))
+    });
+    let values = list(fields.take("values")?)?.map(|one| {
+        let mut one = Fields(table(one)?);
+        let was = |value| list(value)?.map(|v| Some(number(v)? as f32)).collect();
+        let was: Option<Vec<f32>> = one.read("was", was).ok()?;
+        Some(((entity(one.take("of")?)?, text_of(one.take("name")?)?), was))
+    });
+    Some(KeptSequence::Playing(Box::new(KeptPlay {
+        sequence: text_of(fields.take("name")?)?,
+        time: number(fields.take("time")?)?,
+        speed: number(fields.take("speed")?)?,
+        over: fields.take("over")? == ScriptValue::Bool(true),
+        roles: (roles.map(|(role, id)| Some((role, entity(id)?)))).collect::<Option<_>>()?,
+        made: (list(fields.take("made")?)?.map(entity)).collect::<Option<_>>()?,
+        places: places.collect::<Option<_>>()?,
+        values: values.collect::<Option<_>>()?,
+    })))
+}
+
+/// Without `to` it hangs on nothing.
+fn tie(tie: &Tie) -> ScriptValue {
+    map([
+        ("to", tie.to.map(ScriptValue::Entity)),
+        ("joint", tie.joint.clone().map(ScriptValue::Text)),
+    ])
+}
+
+fn read_tie(value: ScriptValue) -> Option<Tie> {
+    let mut fields = Fields(table(value)?);
+    let entity = |value| match value {
+        ScriptValue::Entity(id) => Some(id),
+        _ => None,
+    };
+    Some(Tie {
+        to: fields.read("to", entity).ok()?,
+        joint: fields.read("joint", text_of).ok()?,
+    })
+}
+
+/// As in a level, with the places where it is at rest. An empty one is gone.
+fn joint(kept: &KeptJoint) -> ScriptValue {
+    let KeptJoint::Other(made) = kept else {
+        return map([]);
+    };
+    let (joint, rest) = &**made;
+    let rest = rest.map(|rest| numbers(rest.map(of_place).as_flattened()));
+    map([
+        ("is", Some(ScriptValue::Text(joint.write()))),
+        ("rest", rest),
+    ])
+}
+
+fn read_joint(value: ScriptValue) -> Option<KeptJoint> {
+    let mut fields = Fields(table(value)?);
+    let Some(text) = fields.read("is", text_of).ok()? else {
+        return Some(KeptJoint::Gone);
+    };
+    let joint = Joint::from_text(&text).ok()?;
+    let rest = fields.read("rest", |value| {
+        let all = floats::<30>(value)?;
+        let (rest, _) = all.as_chunks::<10>();
+        let rest: Vec<_> = rest.iter().map(|at| to_place(*at)).collect();
+        rest.try_into().ok()
+    });
+    Some(KeptJoint::Other(Box::new((joint, rest.ok()?))))
 }
 
 fn walk(goal: &WalkGoal) -> ScriptValue {
@@ -392,16 +556,28 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
         graph_values: values.unwrap_or_default(),
         owner: None,
         rules: None,
+        life: fields.read("life", |value| match value {
+            ScriptValue::Number(steps) => Some(steps as u32),
+            _ => None,
+        })?,
         walk: fields.read("walk", goal)?,
         broken: None,
+        limp: None,
+        joint: fields.read("joint", read_joint)?,
+        tie: fields.read("tie", read_tie)?,
+        sequence: fields.read("sequence", read_sequence)?,
     })
 }
 
 fn place(value: ScriptValue) -> Option<Transform> {
+    floats(value).map(to_place)
+}
+
+fn floats<const N: usize>(value: ScriptValue) -> Option<[f32; N]> {
     let ScriptValue::List(list) = value else {
         return None;
     };
-    let mut all = [0.0; 10];
+    let mut all = [0.0; N];
     if list.len() != all.len() {
         return None;
     }
@@ -411,12 +587,7 @@ fn place(value: ScriptValue) -> Option<Transform> {
             _ => return None,
         }
     }
-    let [x, y, z, a, b, c, d, i, j, k] = all;
-    Some(Transform::new(
-        Vec3::new(x, y, z),
-        Quat::new(a, b, c, d),
-        Vec3::new(i, j, k),
-    ))
+    Some(all)
 }
 
 #[cfg(test)]
@@ -425,7 +596,10 @@ mod tests {
 
     #[test]
     fn a_world_comes_back_from_its_lines() {
+        let at = Transform::new(Vec3::X, Quat::new(0.6, 0.0, 0.8, 0.0), Vec3::ONE);
+        let made = Joint::from_text("hinge to 5 axis 0 1 0 motor 30 5").unwrap();
         let member = Member {
+            joint: Some(KeptJoint::Other(Box::new((made, Some([at; 3]))))),
             place: Some(Transform::new(
                 Vec3::new(0.1, -2.0, 1e-7),
                 Quat::new(0.0, 0.6, 0.0, 0.8),
@@ -453,6 +627,7 @@ mod tests {
             ]),
             owner: None,
             rules: None,
+            life: Some(90),
             walk: Some(WalkGoal {
                 to: GoalTo::Follow(9, 2.5),
                 options: WalkOptions {
@@ -465,11 +640,35 @@ mod tests {
                 recipe: "90af".to_owned(),
                 parts: (0..=255).collect(),
             }),
+            limp: Some(KeptLimp::Lying(LimpState([7, 0, 255].into()))),
+            tie: Some(Tie {
+                to: Some(9),
+                joint: Some("hand \"r\"".to_owned()),
+            }),
+            sequence: Some(KeptSequence::Playing(Box::new(KeptPlay {
+                sequence: "arrival".to_owned(),
+                time: 2.1,
+                speed: 0.5,
+                over: false,
+                roles: BTreeMap::from([("Guard 1".to_owned(), 7), ("Boat".to_owned(), 1 << 50)]),
+                made: BTreeSet::from([1 << 50]),
+                places: BTreeMap::from([(7, (at, Some(Tie::default()))), (8, (at, None))]),
+                values: BTreeMap::from([
+                    ((7, "property.heat".to_owned()), Some(vec![0.1])),
+                    ((8, "property.new".to_owned()), None),
+                ]),
+            }))),
+        };
+        let up = Member {
+            limp: Some(KeptLimp::Up),
+            tie: Some(Tie::default()),
+            sequence: Some(KeptSequence::Ended),
+            ..Member::default()
         };
         let kept = Kept {
             prefab: Some("sack".to_owned()),
             at: Vec3::new(1.0, 0.0, -9000.5),
-            members: BTreeMap::from([(1 << 50, member), (2, Member::default())]),
+            members: BTreeMap::from([(1 << 50, member), (2, up)]),
             missing: BTreeSet::from([5, 6]),
         };
         let memory = Memory {
@@ -504,6 +703,8 @@ mod tests {
             "broken 3 90af",
             "broken 3 90af 4",
             "broken 3 90af 4x",
+            "limp 3 4",
+            "limp 3 down",
             "other 3",
         ] {
             let fine = ["group 3 {}", "entity 3 {}"].contains(&line);

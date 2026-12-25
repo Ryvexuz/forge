@@ -12,7 +12,7 @@ use super::costs::Meter;
 use super::game::{Game, GameOptions};
 use super::input::INPUT_FILE;
 use super::looks::{Looks, keep_to};
-use super::online::{Company, Online, announce};
+use super::online::{Online, announce};
 use super::overlay::Overlay;
 use super::run::{Source, print_log};
 use super::saves::{Saves, user_folder};
@@ -27,8 +27,8 @@ const HIDDEN: Duration = Duration::from_millis(50);
 const RELAPSE: Duration = Duration::from_secs(30);
 
 /// Plays until the player quits. The saved game is the file `slot` in the user's folder for this
-/// game, where the player's own `input.toml` can be, too. In the game of somebody else, only the
-/// server saves.
+/// game, where the player's own `input.toml` can be, too. In the game of somebody else it gets what
+/// scripts keep for this player, such as settings.
 pub fn play(source: Source<'_>, slot: &str, online: &Online, looks: &Looks) -> Result<(), String> {
     let (mut project, name) = source.open(false)?;
     let folder = user_folder(|key| std::env::var_os(key), &name)?;
@@ -41,13 +41,12 @@ pub fn play(source: Source<'_>, slot: &str, online: &Online, looks: &Looks) -> R
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("{}: {error}", own.display())),
     }
+    let mut ways = online.ways(&name, Some(&folder));
     let options = GameOptions {
-        saves: match online.company {
-            Company::Join(_) => Saves::in_memory(),
-            _ => Saves::open(&folder, slot)?,
-        },
+        saves: Saves::open(&folder, slot)?,
         seed: seed(),
-        role: online.role(&folder)?,
+        role: online.role(&mut ways)?,
+        doors: Some(Box::new(ways)),
         smooth: true,
         ..GameOptions::default()
     };

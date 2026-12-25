@@ -44,7 +44,7 @@ pub fn cube(body: Body) -> Collider {
 }
 
 impl Builder {
-    /// Adds the script `name.luau`.
+    /// Adds the script `name.luau`. The asset has the same name, with `-` for each folder.
     pub fn script(mut self, name: &str, source: &str) -> Self {
         let asset = Asset {
             kind: AssetKind::Script,
@@ -52,7 +52,7 @@ impl Builder {
             sha256: "0".repeat(64),
             bytes: source.len() as u64,
         };
-        self.level.assets.insert(name.to_owned(), asset);
+        self.level.assets.insert(name.replace('/', "-"), asset);
         self.scripts
             .insert(format!("{name}.luau"), source.to_owned());
         self

@@ -251,6 +251,26 @@ fn destroying_takes_every_piece_away() {
 }
 
 #[test]
+fn something_shattered_comes_apart_by_itself() {
+    let hand = "function start() world.find('Wall'):shatter() end";
+    let wall = "entity 1 \"Wall\"\n  position 0 1.5 0\n  scale 4 3 0.3\n  model cube\n  \
+        collider box 1 1 1 dynamic 900\n  breakable chunks 40\n  script tells\n";
+    let body = format!("{wall}\nentity 2 \"Hand\"\n  script hand\n");
+    let play = |name: &str| {
+        let (_folder, mut game) = game(name, &[("hand", hand)], &body);
+        wait(&mut game, 60);
+        pieces(&game, "Wall").unwrap()
+    };
+    let places = play("shatter-1");
+    // It has bulged to the front and lies there.
+    let front = places.iter().filter(|at| at.z > 0.3).count();
+    assert!(front * 2 > places.len(), "{places:?}");
+    let highest = places.iter().map(|at| at.y).fold(0.0, f32::max);
+    assert!(highest < 2.6, "{highest}");
+    assert_eq!(play("shatter-2"), places);
+}
+
+#[test]
 fn the_same_game_breaks_the_same_way() {
     let play = |name: &str| {
         let ball = "entity 2 \"Ball\"\n  position 0.4 2 6\n  collider sphere 0.3 dynamic 30\n  script throw";
@@ -305,6 +325,54 @@ fn walkers_go_through_a_hole_and_around_what_lies_there() {
         let hit = hits(&game, pair[0] + up, pair[1] + up);
         assert_eq!(hit, None, "{pair:?}");
     }
+}
+
+#[test]
+fn walkers_know_of_a_new_hole_in_what_was_broken_before() {
+    let hand = "
+        function on_event(name)
+            if name == 'chip' then
+                world.find('Wall'):strike(4000, vector.create(-2, 2.2, 0), 1)
+            else
+                world.find('Wall'):strike(4000, vector.create(0, 1, 0), 1.3)
+            end
+        end";
+    let body = "world\n  size 60 20 60\n  navigation radius 0.3 height 1.8 climb 0.35 slope 50\n\
+        entity 1 \"Wall\"\n  position 0 1.5 0\n  scale 5 3 0.06\n  model cube\n  \
+        collider box 1 1 1 static\n  breakable shards 60 strength 200 held top\n\
+        entity 2 \"Strip\"\n  position 0 0.01 0\n  collider box 5 0.02 30 static\n\
+        entity 3 \"Hand\"\n  script hand\n";
+    let folder = Folder::new("again");
+    folder.write("cube.glb", &cube(6));
+    folder.write("hand.luau", hand.as_bytes());
+    let level = folder.level(
+        "again",
+        &[("cube", "cube.glb"), ("hand", "hand.luau")],
+        body,
+    );
+    let mut game = start(&level);
+    wait(&mut game, 30);
+    let (from, to) = (Vec3::new(0.0, 0.0, 9.0), Vec3::new(0.0, 0.0, -9.0));
+    let way = |game: &Game| game.world().path(from, to, None).unwrap();
+    let tell = |game: &mut Game, name: &str| {
+        let event = game_script::Event {
+            name: name.to_owned(),
+            data: None,
+            sender: None,
+            everywhere: false,
+        };
+        game.send_event(Some(3), event);
+    };
+    // A corner comes off and lies still. What stands is one thing, before and after.
+    tell(&mut game, "chip");
+    wait(&mut game, 240);
+    assert!(pieces(&game, "Wall").is_some());
+    assert!(!way(&game).complete);
+    // Before anything else has come to rest there is a way.
+    tell(&mut game, "now");
+    wait(&mut game, 25);
+    let through = way(&game);
+    assert!(through.complete, "{through:?}");
 }
 
 /// Loads a level with its saved game.

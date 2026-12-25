@@ -19,7 +19,7 @@ use crate::shared::Shared;
 pub(crate) type Sources = Rc<RefCell<BTreeMap<String, Rc<str>>>>;
 
 /// Hooks the runtime calls, in the order the documentation lists them.
-pub(crate) const HOOKS: [&str; 19] = [
+pub(crate) const HOOKS: [&str; 21] = [
     "start",
     "fixed_update",
     "frame_update",
@@ -27,6 +27,7 @@ pub(crate) const HOOKS: [&str; 19] = [
     "on_trigger_exit",
     "on_collision",
     "on_break",
+    "on_joint_break",
     "on_event",
     "on_reload",
     "on_return",
@@ -39,10 +40,12 @@ pub(crate) const HOOKS: [&str; 19] = [
     "on_arrived",
     "on_unreachable",
     "on_link",
+    "on_quit",
 ];
 
 /// Built-in functions that reach outside the sandbox, or whose results differ from run to run.
-const REMOVED: [&str; 8] = [
+const REMOVED: [&str; 9] = [
+    "require", // The one that comes with the interpreter. Each file gets ours.
     "collectgarbage",
     "gcinfo",
     "getfenv",
@@ -67,6 +70,7 @@ pub(crate) struct ScriptVm {
     pub lua: Lua,
     main: Function,
     env_meta: Table,
+    require: Function,
     asked: Asked,
 }
 
@@ -126,7 +130,10 @@ impl ScriptVm {
             asked: asked.clone(),
             env_meta: env_meta.clone(),
         };
-        globals.raw_set("require", loader.function(&lua, path)?)?;
+        // Every file has its own, because `./` starts at its folder. It must not be among the
+        // globals: the interpreter looks names up there once while it loads a file, and a module
+        // would get the `require` of the script.
+        let require = loader.function(&lua, path)?;
         // From here on every library and the globals are read-only.
         lua.sandbox(true)?;
 
@@ -140,6 +147,7 @@ impl ScriptVm {
             lua,
             main,
             env_meta,
+            require,
             asked,
         })
     }
@@ -148,6 +156,7 @@ impl ScriptVm {
     pub fn load(&self, entity: EntityId) -> mlua::Result<Table> {
         let env = new_env(&self.lua, &self.env_meta)?;
         env.raw_set("entity", api::entity(&self.lua, entity)?)?;
+        env.raw_set("require", &self.require)?;
         // The globals cannot change, so the interpreter may take its fast paths.
         env.set_safeenv(true);
         let body = self.main.deep_clone()?;

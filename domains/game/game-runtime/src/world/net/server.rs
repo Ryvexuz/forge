@@ -14,6 +14,7 @@ use game_script::{
 };
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID};
 
+use super::super::effects::change_request;
 use super::super::input::InputMap;
 use super::super::map::{Area, Cell, Home, cell_of};
 use super::super::project::LoadedLevel;
@@ -22,6 +23,7 @@ use super::apart::Apart;
 use super::party::{Acting, FIRST_PLAYER, NewMusic, Party, Sleep};
 use super::past::{Past, Sight};
 use super::settings::NetSettings;
+use super::slack::Slack;
 use super::state::{
     Clip, EntityState, GraphKey, NameBook, NameWriter, Place, Prop, Seen, Step, write_id,
     write_motion, write_state,
@@ -384,8 +386,8 @@ pub struct Server {
     /// Global sound parameters & switch states set by the server, for late joiners.
     global_params: BTreeMap<String, f32>,
     global_states: BTreeMap<String, String>,
-    /// Effects that go on in the same way.
-    effects: BTreeMap<u64, EffectLine>,
+    /// Effects that go on in the same way, and who sees one of their own instead.
+    effects: BTreeMap<u64, (EffectLine, Option<PlayerId>)>,
     outcome: Option<LevelRequest>,
     /// Properties that are too long to be sent were reported once.
     too_long: BTreeSet<(EntityId, String)>,
@@ -465,6 +467,10 @@ impl Server {
 
     pub fn address(&self) -> std::net::SocketAddr {
         self.endpoint.address()
+    }
+
+    pub fn most_players(&self) -> usize {
+        self.settings.max_players
     }
 
     pub fn key(&self) -> PublicKey {
@@ -761,7 +767,8 @@ impl Server {
                 if let Some(music) = self.music.clone() {
                     self.tell(peer, &FromServer::Music(music));
                 }
-                for line in self.effects.values().cloned().collect::<Vec<_>>() {
+                let effects = self.effects.values().map(|(line, _)| line.clone());
+                for line in effects.collect::<Vec<_>>() {
                     self.tell(peer, &FromServer::Effect(line));
                 }
                 if let Some(outcome) = self.outcome_message() {
@@ -1172,7 +1179,7 @@ impl Server {
             }
         }
         // What an effect hangs on may be gone, and the effect with it.
-        for (handle, line) in &self.effects {
+        for (handle, (line, _)) in &self.effects {
             let entity = line.request.entity;
             if entity.is_some_and(|id| !world.exists(id)) {
                 world.party.news.ended.push(*handle);
@@ -1187,7 +1194,7 @@ impl Server {
                 request: new.request,
             };
             if new.goes_on {
-                self.effects.insert(new.handle, line.clone());
+                self.effects.insert(new.handle, (line.clone(), new.except));
             }
             let message = FromServer::Effect(line);
             for (peer, player) in &ready {
@@ -1198,6 +1205,26 @@ impl Server {
                     self.tell(*peer, &message);
                 } else {
                     self.tell_loosely(*peer, &message);
+                }
+            }
+        }
+        let mut tuned = BTreeSet::new();
+        for (handle, change) in std::mem::take(&mut world.party.news.tuned) {
+            if let Some((line, _)) = self.effects.get_mut(&handle) {
+                change_request(&mut line.request, &change);
+                line.step = self.step;
+                tuned.insert(handle);
+            }
+        }
+        // The same handle again says how it goes on.
+        for handle in tuned {
+            let Some((line, except)) = self.effects.get(&handle).cloned() else {
+                continue;
+            };
+            let message = FromServer::Effect(line);
+            for (peer, player) in &ready {
+                if except != Some(*player) {
+                    self.tell(*peer, &message);
                 }
             }
         }
@@ -1434,11 +1461,8 @@ impl Server {
         let is_root = entity.parent.is_none();
         let start = start_of(id, is_root, entity.start());
         let root = world.entities.outermost(id);
-        let place = match &old {
-            // What a frame moved is only for the eyes of the player here.
-            _ if entity.placed_by_frame() => old.as_ref().map_or(start.place, |old| old.place),
-            _ => Place::new(entity.local()),
-        };
+        // What a frame moved is only for the eyes of the player here.
+        let place = Place::new(world.place_next_to(id).unwrap_or_else(|| entity.stepped()));
         let mut state = EntityState {
             place,
             owner: world.party.owners.get(&id).copied(),
@@ -1455,13 +1479,37 @@ impl Server {
             props: BTreeMap::new(),
             missing: BTreeSet::new(),
             apart: None,
+            slack: None,
+            tie: None,
+            scene: None,
         };
+        if let Some(told) = world.sequences.told(id) {
+            let before = old.as_ref().and_then(|old| old.scene.as_ref());
+            let same = before.filter(|before| ***before == told).cloned();
+            state.scene = Some(same.unwrap_or_else(|| Rc::new(told)));
+        }
         if let Some(outline) = world.bodies.outline(id) {
             let before = old.as_ref().and_then(|old| old.apart.as_ref());
             let apart = Apart::new(outline, before.map(|b| &**b), self.step);
             // The same allocation for the same thing, which makes it quick to compare.
             let same = before.filter(|before| ***before == apart).cloned();
             state.apart = Some(same.unwrap_or_else(|| Rc::new(apart)));
+        }
+        if let Some(tie) = entity.tie() {
+            let before = old.as_ref().and_then(|old| old.tie.as_ref());
+            let same = before.filter(|before| ***before == *tie).cloned();
+            state.tie = Some(same.unwrap_or_else(|| Rc::new(tie.clone())));
+        }
+        let limbs = world.bodies.limps.limbs(id);
+        let risen = world.party.risen.get(&id);
+        if limbs.is_some() || risen.is_some() {
+            let before = old.as_ref().and_then(|old| old.slack.as_ref());
+            let blend = risen.copied().unwrap_or(0.0);
+            // What is new lay there when the level began, or in a saved game.
+            let step = if old.is_some() { self.step } else { 0 };
+            let slack = Slack::new(limbs.unwrap_or(&[]), blend, before.map(|b| &**b), step);
+            let same = before.filter(|before| ***before == slack).cloned();
+            state.slack = Some(same.unwrap_or_else(|| Rc::new(slack)));
         }
         if is_root && let Some(group) = self.groups.get(&id) {
             state.missing.clone_from(&group.missing);
@@ -1735,6 +1783,10 @@ impl Server {
         let nobody = BTreeSet::new();
         let mut ids: BTreeSet<EntityId> = guest.groups.keys().copied().collect();
         ids.extend(&self.special);
+        // Whoever is far away sees the same picture then.
+        let shown = world.sequences.shown();
+        let shown: BTreeSet<EntityId> = shown.map(|id| world.entities.outermost(id)).collect();
+        ids.extend(&shown);
         match eye {
             Some(eye) if self.reach.is_finite() => {
                 ids.extend(self.near.within(self.reach, eye));
@@ -1760,7 +1812,7 @@ impl Server {
                 let tracked = self.tracked.get(&root);
                 let home = self.groups.get(&root).and_then(|group| group.home);
                 let own = tracked.is_some_and(|tracked| tracked.owner == Some(player));
-                let shown = rules
+                let seen = rules
                     .and_then(|rules| rules.visible_to.as_ref())
                     .is_none_or(|players| players.contains(&player));
                 let reach = rules
@@ -1778,7 +1830,8 @@ impl Server {
                 // See above.
                 let lost = eye.is_none() && self.near.of.contains_key(&root);
                 let away = away.or(lost.then_some(f32::INFINITY).filter(|_| in_parts));
-                own || (shown && away.is_none_or(|away| away <= reach))
+                let in_scene = shown.contains(&root);
+                own || in_scene || (seen && away.is_none_or(|away| away <= reach))
             };
             if wanted == there {
                 continue;

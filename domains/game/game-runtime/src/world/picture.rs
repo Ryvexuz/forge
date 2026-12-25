@@ -1,15 +1,18 @@
 //! What one frame shows, as plain data. Nothing here knows how it is drawn.
 
+use foundation::mat::Mat3;
+use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::EntityId;
-use live_link::level_document::{Fog, LightKind, Sky, Sun};
+use live_link::level_document::{Camera, Fog, LightKind, Sky, Sun};
 use vfx::Running;
 
 use super::effects::LoadedEffect;
 use super::game::Game;
+use super::look::lit;
 use super::models::{Rows, ShownPose};
-use super::state::forward;
+use super::state::{World, forward};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
@@ -32,6 +35,24 @@ pub struct ShownModel<'a> {
     /// For models that play a clip: one matrix per joint of the skin, from the model at rest to
     /// the model as posed.
     pub pose: Option<ShownPose>,
+    /// Factors for the colours of its materials.
+    pub tint: [f32; 3],
+    /// Linear light that its surface gives off besides that of its materials.
+    pub glow: [f32; 3],
+}
+
+impl<'a> ShownModel<'a> {
+    /// One in its own colours that does not move.
+    pub fn new(entity: EntityId, model: &'a str, place: Rows) -> Self {
+        Self {
+            entity,
+            model,
+            place,
+            pose: None,
+            tint: [1.0; 3],
+            glow: [0.0; 3],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,6 +66,28 @@ pub struct ShownLight {
     /// Colour times intensity.
     pub color: Vec3,
     pub shadows: bool,
+}
+
+/// What is done to a picture at the end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Finishing {
+    pub exposure: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub bloom: f32,
+    pub vignette: f32,
+}
+
+impl Default for Finishing {
+    fn default() -> Self {
+        Self {
+            exposure: 1.0,
+            saturation: 1.0,
+            contrast: 1.0,
+            bloom: 0.05,
+            vignette: 0.0,
+        }
+    }
 }
 
 /// A particle effect at the moment of the picture.
@@ -69,9 +112,60 @@ pub struct Picture<'a> {
     pub lights: Vec<ShownLight>,
     /// Particles light their surroundings with `lights`.
     pub effects: Vec<ShownEffect<'a>>,
+    pub finishing: Finishing,
+}
+
+/// From a place, along the way it faces.
+fn looking(at: Transform) -> View {
+    View {
+        eye: at.translation,
+        forward: forward(at.rotation),
+        up: at.rotation.rotate_vec(Vec3::Y),
+        fov_y: 1.0,
+        near: 0.1,
+        far: 1000.0,
+    }
+}
+
+fn seen_by(camera: &Camera, at: Transform) -> View {
+    View {
+        fov_y: camera.fov.to_radians(),
+        near: camera.near,
+        far: camera.far,
+        ..looking(at)
+    }
 }
 
 impl View {
+    /// The view this part of the way to another one.
+    fn mixed(&self, to: &Self, part: f32) -> Self {
+        let turn = |view: &Self| {
+            let right = view.forward.cross(view.up).normalize();
+            Quat::from_mat3(Mat3::from_cols(right, view.up, view.forward * -1.0))
+        };
+        let turned = turn(self).slerp(turn(to), part).normalize();
+        let between = |a: f32, b: f32| a + (b - a) * part;
+        let at = Transform::new(self.eye.lerp(to.eye, part), turned, Vec3::ONE);
+        Self {
+            fov_y: between(self.fov_y, to.fov_y),
+            near: between(self.near, to.near),
+            far: between(self.far, to.far),
+            ..looking(at)
+        }
+    }
+
+    /// The way to what is at a place in the picture, which is the other way round of
+    /// [`Self::project`].
+    pub fn toward(&self, [x, y]: [f32; 2], aspect: f32) -> Vec3 {
+        let right = self.forward.cross(self.up).normalize();
+        let up = right.cross(self.forward);
+        let reach = (self.fov_y / 2.0).tan();
+        let way = self.forward
+            + right * ((x - 0.5) * 2.0 * reach * aspect)
+            + up * ((0.5 - y) * 2.0 * reach);
+        way.normalize()
+    }
+
     /// Where a point is in a picture that is `aspect` times as wide as high, as shares of its
     /// width and height. `None` behind the camera.
     pub fn project(&self, point: Vec3, aspect: f32) -> Option<[f32; 2]> {
@@ -89,29 +183,62 @@ impl View {
     }
 }
 
-impl Game {
-    /// Where the picture is taken from: the camera that is marked active, else the first one.
-    pub fn view(&self) -> View {
-        let part = self.part();
+impl World {
+    /// Where the picture is taken from: the camera of a cutscene, or that of the game.
+    /// `part` is how far it is on the way from the step before to the last one.
+    pub(super) fn view(&self, part: f32) -> View {
+        let own = self.own_view(part);
+        let Some(scene) = self.sequences.view(part) else {
+            return own;
+        };
+        let of = |camera: Option<EntityId>| {
+            let shown = camera.and_then(|id| self.view_of(id, part, &own));
+            shown.unwrap_or(own)
+        };
+        let now = of(scene.camera);
+        match scene.from {
+            Some((before, share)) => of(before).mixed(&now, share),
+            None => now,
+        }
+    }
+
+    /// What the camera on an entity or below it sees. Without one it looks the way the entity
+    /// faces, with the lens of `usual`.
+    fn view_of(&self, id: EntityId, part: f32, usual: &View) -> Option<View> {
+        let entities = &self.entities;
+        let parts = entities.subtree(id).into_iter();
+        let mut parts = parts.filter_map(|id| entities.get(id));
+        let camera = parts.find_map(|thing| Some((thing, thing.components.camera.as_ref()?)));
+        Some(match camera {
+            Some((thing, camera)) => seen_by(camera, thing.drawn(part)),
+            None => View {
+                fov_y: usual.fov_y,
+                near: usual.near,
+                far: usual.far,
+                ..looking(entities.get(id)?.drawn(part))
+            },
+        })
+    }
+
+    /// The camera that is marked active, else the first one.
+    fn own_view(&self, part: f32) -> View {
         let mut view: Option<(bool, View)> = None;
-        for (_, thing) in self.world().entities().iter() {
+        for (_, thing) in self.entities.iter() {
             if let Some(camera) = &thing.components.camera
                 && view.is_none_or(|(active, _)| camera.active && !active)
             {
-                let at = thing.drawn(part);
-                let shown = View {
-                    eye: at.translation,
-                    forward: forward(at.rotation),
-                    up: at.rotation.rotate_vec(Vec3::Y),
-                    fov_y: camera.fov.to_radians(),
-                    near: camera.near,
-                    far: camera.far,
-                };
-                view = Some((camera.active, shown));
+                view = Some((camera.active, seen_by(camera, thing.drawn(part))));
             }
         }
-        let size = self.world().level.document.world.size;
+        let size = self.level.document.world.size;
         view.map_or_else(|| overview(size), |(_, view)| view)
+    }
+}
+
+impl Game {
+    /// Where the picture is taken from.
+    pub fn view(&self) -> View {
+        self.world().view(self.part())
     }
 
     /// What to draw now, after [`Game::frame`].
@@ -127,8 +254,13 @@ impl Game {
             if parts.model.is_none() && parts.light.is_none() {
                 continue;
             }
+            let pieces = broken.remove(&entity);
+            if world.is_hidden(entity) {
+                continue;
+            }
             let at = thing.drawn(part);
-            if let Some((model, joints)) = broken.remove(&entity) {
+            let (tint, glow) = world.looks.colors(entity);
+            if let Some((model, joints)) = pieces {
                 models.push(ShownModel {
                     entity,
                     model,
@@ -137,16 +269,21 @@ impl Game {
                         joints,
                         shapes: Vec::new(),
                     }),
+                    tint,
+                    glow,
                 });
             } else if let Some(model) = &parts.model {
                 models.push(ShownModel {
                     entity,
                     model: &model.asset,
-                    place: rows(at),
+                    place: rows(thing.drawn_model(part)),
                     pose: world.animation(entity).map(|moves| moves.shown(part)),
+                    tint,
+                    glow,
                 });
             }
-            if let Some(light) = &parts.light {
+            let light = parts.light.as_ref();
+            if let Some(light) = light.and_then(|light| lit(world.looks.get(entity), light)) {
                 lights.push(ShownLight {
                     entity: Some(entity),
                     kind: light.kind,
@@ -157,7 +294,9 @@ impl Game {
                 });
             }
         }
-        let effects = world.effects.iter().map(|(effect, running)| ShownEffect {
+        let effects = world.effects.iter();
+        let seen = effects.filter(|(on, ..)| !on.is_some_and(|entity| world.is_hidden(entity)));
+        let effects = seen.map(|(_, effect, running)| ShownEffect {
             effect,
             running,
             part,
@@ -173,6 +312,7 @@ impl Game {
             far: world.far.shown().collect(),
             lights,
             effects,
+            finishing: world.sight.now(),
         }
     }
 }

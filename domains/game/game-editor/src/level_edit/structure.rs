@@ -8,6 +8,7 @@ use live_link::level_document::{
     Components, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID, prefab_child_id,
 };
 
+use super::hanging::let_go;
 use super::{EditError, LevelEditor, Tx, narrow, refused, unplace};
 
 /// `roots` and every entity below them.
@@ -119,6 +120,14 @@ impl LevelEditor {
                 entity.parent = entity
                     .parent
                     .map(|above| *new_ids.get(&above).unwrap_or(&above));
+                let joints = super::moving::joints_mut(entity).into_iter().flatten();
+                for id in joints.flat_map(|joint| joint.links_mut()) {
+                    *id = moved(*id, &new_ids);
+                }
+                let scenes = super::moving::sequences_mut(entity).into_iter();
+                for id in scenes.flat_map(|scene| scene.roles.values_mut()) {
+                    *id = moved(*id, &new_ids);
+                }
                 for map in Tx::values_mut(entity) {
                     for value in map.values_mut() {
                         if let live_link::level_document::Value::Entity(id) = value {
@@ -171,6 +180,7 @@ impl LevelEditor {
             for (id, to) in placed {
                 let entity = tx.entity(id)?;
                 entity.parent = Some(group);
+                let_go(entity);
                 entity.transform = to;
             }
             tx.select([group]);
@@ -203,6 +213,7 @@ impl LevelEditor {
             for (id, to) in placed {
                 let entity = tx.entity(id)?;
                 entity.parent = parent;
+                let_go(entity);
                 entity.transform = to;
             }
             Ok(())
@@ -211,7 +222,7 @@ impl LevelEditor {
 }
 
 /// In the numbers that a level stores.
-fn short(at: DTransform) -> Transform {
+pub(super) fn short(at: DTransform) -> Transform {
     Transform::new(at.translation.into(), narrow(at.rotation), at.scale.into())
 }
 

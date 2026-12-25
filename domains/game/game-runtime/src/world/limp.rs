@@ -1,0 +1,695 @@
+//! Figures without any strength: what is hit too hard falls down as a few limbs that hang together.
+//!
+//! While an entity is limp, physics has a body for each limb of its figure in place of its own. The
+//! entity stays on the ground under the hips, upright, and the figure is posed after its limbs. In
+//! a game of several players the server lets things fall, and the others move the limbs where it
+//! says.
+
+mod host;
+
+pub use host::KeptLimp;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use animation_core::figure::limbs::{Bend, LimbShape, Limbs, Placed};
+use animation_core::math::{Quat as WideQuat, Vec3 as WideVec3};
+use animation_core::skeleton::Pose;
+use foundation::quat::Quat;
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+use game_physics::{
+    BodySpec, BodyState, BodyType, ContactEvent, Id, Joining, JointSettings, JointSpec,
+    QueryFilter, RagdollSpec, Shape as Solid, World as Physics, shape_gap,
+};
+use game_script::EntityId;
+use scene::gltf::GlbDocument;
+
+use super::breaking::{CHARACTERS, CRUMBS};
+use super::models::Rig;
+use super::state::STEP;
+
+/// The bodies of limbs have ids from here on. No entity and no part of something broken has one.
+const FIRST_LIMB: Id = 1 << 62;
+/// More limbs than any figure has.
+pub const MOST_LIMBS: usize = 64;
+/// Kilograms of a cubic metre of a body.
+const DENSITY: f64 = 985.0;
+/// Limbs this close together at rest do not collide with each other, in parts of the figure.
+const CLOSE: f32 = 0.004;
+/// Air and stiff joints brake the limbs by so much in a second.
+const DAMPING: f32 = 0.05;
+const SPIN_DAMPING: f32 = 1.2;
+/// Slower than this for a while, a figure lies still, in metres per second.
+const STILL: f32 = 0.12;
+/// Joints and the ground push limbs to and fro by less than can be seen, for as long as they are awake.
+/// So a figure of which nothing has got any farther than `NOWHERE` metres in so many steps can sleep
+/// although its limbs are as fast as `TREMBLING`, in metres per second.
+const LOOK_EVERY: u32 = 30;
+const NOWHERE: f32 = 0.012;
+const TREMBLING: f32 = 1.0;
+/// Seconds before a figure sleeps that is slow, and one that has got nowhere for some time. In a heap
+/// all of them have to be slow at once.
+const SLEEPS_AFTER: [f32; 2] = [0.5, 0.05];
+/// A limb can be stuck and struggle for ever. So a figure of which the hips stay where they are, within
+/// this many metres, gets stiffer every time that it is looked at, up to so many times, until a limb is
+/// `STRUCK` that fast, in metres per second. And it can sleep when its limbs get a little farther than that.
+const IN_PLACE: f32 = 0.05;
+const STIFFEST: u32 = 8;
+const STIFFER: [f32; 2] = [0.4, 1.6];
+const STRUCK: f32 = 2.0;
+/// An animation does not throw limbs any faster, in metres and radians per second.
+const FASTEST: f32 = 12.0;
+const FASTEST_SPIN: f32 = 20.0;
+
+/// How a model falls down.
+#[derive(Debug)]
+pub struct Doll {
+    rig: Arc<Rig>,
+    limbs: Limbs,
+    /// Pairs of limbs that touch at rest, besides those with a joint between them.
+    through: Vec<(usize, usize)>,
+    /// Cubic metres.
+    volume: f64,
+}
+
+/// Limbs in the space of the model.
+pub type Shapes = Vec<Placed>;
+
+fn single(v: WideVec3) -> Vec3 {
+    Vec3::from_array(v.to_array().map(|x| x as f32))
+}
+
+fn wide(v: Vec3) -> WideVec3 {
+    WideVec3::from_array(v.to_array().map(f64::from))
+}
+
+fn turn_of(turn: WideQuat) -> Quat {
+    let (x, y, z, w) = (turn.x, turn.y, turn.z, turn.w);
+    Quat::from_xyzw([x as f32, y as f32, z as f32, w as f32]).normalize()
+}
+
+fn wide_turn(turn: Quat) -> WideQuat {
+    let [x, y, z, w] = turn.to_xyzw().map(f64::from);
+    WideQuat::new(x, y, z, w)
+}
+
+fn solid(shape: LimbShape, size: f32) -> Solid {
+    match shape {
+        LimbShape::Capsule { radius, half } => Solid::Capsule {
+            radius: radius as f32 * size,
+            height: 2.0 * half as f32 * size,
+        },
+        LimbShape::Box(half) => Solid::Box(single(half) * (2.0 * size)),
+    }
+}
+
+/// One size for something that may be stretched: limbs cannot be.
+fn size_of(scale: Vec3) -> f32 {
+    (scale.x * scale.y * scale.z).abs().cbrt().max(1e-3)
+}
+
+/// From the space of a figure to the world.
+fn into_world(figure: Transform, (turn, at): Placed) -> Transform {
+    let at = figure.translation + figure.rotation.rotate_vec(single(at) * figure.scale);
+    let turn = (figure.rotation * turn_of(turn)).normalize();
+    Transform::new(at, turn, Vec3::ONE)
+}
+
+fn out_of_world(figure: Transform, limb: Transform) -> Placed {
+    let back = figure.rotation.conjugate();
+    let at = back.rotate_vec(limb.translation - figure.translation);
+    let part = |x: f32, scale: f32| if scale == 0.0 { 0.0 } else { x / scale };
+    let scale = figure.scale;
+    let at = Vec3::new(
+        part(at.x, scale.x),
+        part(at.y, scale.y),
+        part(at.z, scale.z),
+    );
+    let turn = (back * limb.rotation).normalize();
+    (wide_turn(turn), wide(at))
+}
+
+impl Doll {
+    /// `Err` says why the model cannot fall.
+    pub fn of(rig: &Arc<Rig>, document: &GlbDocument) -> Result<Self, String> {
+        let limbs = rig.figure().limbs(document).map_err(|e| e.to_string())?;
+        let limbs = limbs.filter(|limbs| (2..=MOST_LIMBS).contains(&limbs.all.len()));
+        let limbs = limbs.ok_or("it is not made of limbs that hang together")?;
+        let shapes: Vec<_> = (limbs.all.iter().zip(&limbs.rest))
+            .map(|(limb, (turn, at))| (solid(limb.shape, 1.0), (single(*at), turn_of(*turn))))
+            .collect();
+        let ends = shapes.iter().map(|(_, (at, _))| at.y);
+        let tall = ends.clone().fold(f32::MIN, f32::max) - ends.fold(f32::MAX, f32::min);
+        let mut through = Vec::new();
+        for (b, (shape, at)) in shapes.iter().enumerate() {
+            for (a, (other, there)) in shapes.iter().enumerate().take(b) {
+                if limbs.all[b].parent == Some(a) {
+                    continue;
+                }
+                let gap = shape_gap((other, *there), (shape, *at)).map_err(|e| e.to_string())?;
+                if gap <= CLOSE * tall {
+                    through.push((a, b));
+                }
+            }
+        }
+        let volume = limbs.all.iter().map(|limb| limb.shape.volume()).sum();
+        Ok(Self {
+            rig: rig.clone(),
+            limbs,
+            through,
+            volume,
+        })
+    }
+
+    /// Which way the model faces.
+    fn front(&self) -> Vec3 {
+        single(self.limbs.front)
+    }
+
+    /// Where the limbs are in a pose.
+    fn shapes(&self, pose: &Pose) -> Result<Shapes, String> {
+        let placed = self.limbs.placed(self.rig.figure(), pose);
+        placed.map_err(|e| e.to_string())
+    }
+
+    /// Poses a figure after its limbs.
+    fn pose(&self, shapes: &[Placed], pose: &mut Pose) -> Result<(), String> {
+        let posed = self.limbs.pose(self.rig.figure(), shapes, pose);
+        posed.map_err(|e| e.to_string())
+    }
+}
+
+/// How something falls.
+struct Fall {
+    doll: Arc<Doll>,
+    /// The entity with the model, and where it is.
+    figure: EntityId,
+    at: Transform,
+    /// Where the limbs are, and were a step ago, next to the figure.
+    shapes: [Shapes; 2],
+    velocity: Vec3,
+    /// Kilograms. `None` goes by the size.
+    mass: Option<f32>,
+    /// Where the entity is, upright.
+    height: f32,
+    /// How far that is above the ground that it stands on. `None` goes by the figure.
+    lift: Option<f32>,
+    /// A server moves the limbs.
+    led: bool,
+}
+
+pub struct Limp {
+    doll: Arc<Doll>,
+    figure: EntityId,
+    first: Id,
+    size: f32,
+    mass: f32,
+    lift: f32,
+    /// How far the hips are above the ground when it stands.
+    hips: f32,
+    led: bool,
+    /// Where the limbs are.
+    limbs: Vec<Transform>,
+    /// They did not go there: the figure lay like that before anybody saw it.
+    jumped: bool,
+    /// Where they were some steps ago, and how many.
+    earlier: (Vec<Transform>, u32),
+    /// They get nowhere.
+    calm: bool,
+    /// How stiff it has become.
+    stiff: u32,
+}
+
+/// Everything that lies about without strength.
+#[derive(Default)]
+pub struct Limps {
+    all: BTreeMap<EntityId, Limp>,
+    /// Entities by the ids of their first limbs.
+    owners: BTreeMap<Id, EntityId>,
+    made: u64,
+    /// The hips of what got up or went since the last step, which physics still says has left
+    /// places.
+    gone: Vec<(Id, EntityId)>,
+}
+
+/// How a limp entity was when it was put away.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LimpState(pub Arc<[u8]>);
+
+impl Limp {
+    fn ids(&self) -> impl Iterator<Item = Id> + use<> {
+        self.first..self.first + self.limbs.len() as Id
+    }
+
+    /// Whether any limb is somewhere else than some steps ago.
+    fn gets_anywhere(&self) -> bool {
+        let nowhere = NOWHERE * (1.0 + 0.5 * self.stiff as f32);
+        let limbs = self.limbs.iter().zip(&self.earlier.0);
+        let mut limbs = limbs.zip(&self.doll.limbs.all);
+        limbs.any(|((now, was), limb)| {
+            let moved = (now.translation - was.translation).length();
+            let turned = now.rotation.angular_distance(was.rotation);
+            moved + turned * reach(limb.shape) * self.size > nowhere
+        })
+    }
+
+    /// Lets it come to rest. `struck` says that a limb is fast.
+    fn settle(&mut self, struck: bool, physics: &mut Physics) {
+        self.earlier.1 += 1;
+        let (mut calm, mut stiff) = (self.calm, self.stiff);
+        if struck {
+            (calm, stiff) = (false, 0);
+        } else if self.earlier.1 >= LOOK_EVERY {
+            calm = !self.gets_anywhere();
+            let hips = [&self.limbs, &self.earlier.0].map(|limbs| limbs[0].translation);
+            stiff = match (hips[0] - hips[1]).length() < IN_PLACE {
+                true => (stiff + 1).min(STIFFEST),
+                false => 0,
+            };
+            self.earlier = (self.limbs.clone(), 0);
+        }
+        // The limbs are there and can sleep: they were made like that.
+        if calm != self.calm {
+            self.calm = calm;
+            let speed = if calm { TREMBLING } else { STILL };
+            let after = SLEEPS_AFTER[usize::from(calm)];
+            for limb in self.ids() {
+                let _ = physics.set_sleep(limb, speed, after);
+            }
+        }
+        if stiff != self.stiff {
+            self.stiff = stiff;
+            let [linear, angular] = STIFFER.map(|more| more * stiff as f32);
+            for limb in self.ids() {
+                let _ = physics.set_damping(limb, DAMPING + linear, SPIN_DAMPING + angular);
+            }
+        }
+    }
+
+    /// Where the limbs are next to their figure.
+    fn shapes(&self, figure: Transform) -> Shapes {
+        let limbs = self.limbs.iter();
+        limbs.map(|limb| out_of_world(figure, *limb)).collect()
+    }
+
+    fn is_awake(&self, physics: &Physics) -> bool {
+        // They hang together, so they fall asleep together.
+        physics.body(self.first).is_some_and(|body| !body.sleeping)
+    }
+}
+
+impl Limps {
+    pub fn is_limp(&self, id: EntityId) -> bool {
+        self.all.contains_key(&id)
+    }
+
+    /// The body that stands for a limp entity: its hips.
+    pub fn body(&self, id: EntityId) -> Option<Id> {
+        self.all.get(&id).map(|limp| limp.first)
+    }
+
+    /// The entity that a limb belongs to, or `None` for the bodies of other things.
+    pub fn owner(&self, body: Id) -> Option<EntityId> {
+        if body < FIRST_LIMB {
+            return None;
+        }
+        let (first, id) = self.owners.range(..=body).next_back()?;
+        let limp = self.all.get(id)?;
+        (body - first < limp.limbs.len() as Id).then_some(*id)
+    }
+
+    /// The entities that a touch is reported for. Limbs do not touch each other, and only the hips
+    /// enter and leave places, so that something limp does so once.
+    pub fn touched(&self, a: Id, b: Id, event: &ContactEvent) -> Option<(EntityId, EntityId)> {
+        let (ContactEvent::Begin { sensor, .. } | ContactEvent::End { sensor, .. }) = event;
+        let one = |body: Id| match self.owner(body) {
+            Some(id) => (!sensor || self.body(id) == Some(body)).then_some(id),
+            None if body < FIRST_LIMB => Some(body),
+            None => {
+                let hips = self.gone.iter().find(|(first, _)| *first == body);
+                hips.map(|(_, id)| *id)
+            }
+        };
+        let (a, b) = (one(a)?, one(b)?);
+        (a != b).then_some((a, b))
+    }
+
+    /// Adds the limbs of limp entities among `ids`.
+    pub fn with_limbs(&self, ids: &[EntityId], out: &mut Vec<Id>) {
+        for limp in ids.iter().filter_map(|id| self.all.get(id)) {
+            out.extend(limp.ids());
+        }
+    }
+
+    /// Those that have not come to rest.
+    pub fn awake(&self, physics: &Physics) -> BTreeSet<EntityId> {
+        let awake = |(_, limp): &(&EntityId, &Limp)| !limp.led && limp.is_awake(physics);
+        self.all.iter().filter(awake).map(|(id, _)| *id).collect()
+    }
+
+    /// The hips of those that need ground.
+    pub fn falling<'a>(&'a self, physics: &'a Physics) -> impl Iterator<Item = BodyState> + 'a {
+        let own = self.all.values().filter(|limp| !limp.led);
+        own.filter_map(|limp| physics.body(limp.first))
+    }
+
+    fn add(&mut self, id: EntityId, fall: Fall, physics: &mut Physics) -> Result<(), String> {
+        let count = fall.doll.limbs.all.len();
+        let first = FIRST_LIMB + self.made;
+        let size = size_of(fall.at.scale);
+        let mass = f64::from(size).powi(3) * fall.doll.volume * DENSITY;
+        let mass = fall.mass.unwrap_or(mass as f32).max(0.01);
+        let spec = spec_of(&fall, first, mass, size);
+        physics.add_ragdoll(&spec).map_err(|e| e.to_string())?;
+        self.made += count as u64;
+        let rest = fall.doll.limbs.rest.iter();
+        let rest: Vec<Transform> = rest.map(|limb| into_world(fall.at, *limb)).collect();
+        let low = fall.doll.limbs.all.iter().zip(&rest);
+        let low = low.map(|(limb, at)| at.translation.y - below(limb.shape, at.rotation) * size);
+        let low = low.fold(f32::MAX, f32::min);
+        let lift = fall.lift.unwrap_or(fall.height - low);
+        // Next to the ground that the entity stands on, whatever the feet are in.
+        let hips = (rest[0].translation.y - (fall.height - lift)).max(0.1 * size);
+        let limbs: Vec<_> = (spec.bones.iter())
+            .map(|(_, bone)| bone.transform)
+            .collect();
+        let limp = Limp {
+            doll: fall.doll,
+            figure: fall.figure,
+            first,
+            size,
+            mass,
+            lift,
+            hips,
+            led: fall.led,
+            earlier: (limbs.clone(), 0),
+            limbs,
+            jumped: false,
+            calm: false,
+            stiff: 0,
+        };
+        self.owners.insert(first, id);
+        self.all.insert(id, limp);
+        Ok(())
+    }
+
+    /// Takes the limbs away, if there are any.
+    pub fn remove(&mut self, id: EntityId, physics: &mut Physics) -> Option<Limp> {
+        let limp = self.all.remove(&id)?;
+        self.owners.remove(&limp.first);
+        self.gone.push((limp.first, id));
+        for limb in limp.ids() {
+            // They are there: both lists change together.
+            let _ = physics.remove(limb);
+        }
+        Some(limp)
+    }
+
+    /// After a step: looks where the limbs are now.
+    pub fn after_step(&mut self, physics: &mut Physics) {
+        self.gone.clear();
+        for limp in self.all.values_mut() {
+            if limp.led || !limp.is_awake(physics) {
+                continue;
+            }
+            let mut struck = false;
+            for (limb, id) in limp.limbs.iter_mut().zip(limp.first..) {
+                if let Some(body) = physics.body(id) {
+                    *limb = body.transform;
+                    struck |= body.velocity.length() > STRUCK;
+                }
+            }
+            limp.settle(struck, physics);
+        }
+    }
+
+    /// Where a limp entity is: on the ground under its hips, or else as far below them as if it
+    /// stood.
+    pub fn stand(&self, id: EntityId, physics: &Physics) -> Option<Vec3> {
+        let limp = self.all.get(&id)?;
+        let hips = limp.limbs.first()?.translation;
+        let filter = QueryFilter {
+            layers: !(1 << CRUMBS.0 | 1 << CHARACTERS.0),
+            ..QueryFilter::default()
+        };
+        let ground = physics.raycast(hips, Vec3::Y * -1.0, limp.hips, &filter);
+        let ground = ground.map_or(hips.y - limp.hips, |hit| hit.point.y);
+        Some(Vec3::new(hips.x, ground + limp.lift, hips.z))
+    }
+
+    /// Moves everything without the way in between.
+    pub fn shift(&mut self, id: EntityId, by: Vec3, physics: &mut Physics) -> Result<(), String> {
+        let Some(limp) = self.all.get_mut(&id).filter(|limp| !limp.led) else {
+            return Ok(());
+        };
+        for (limb, id) in limp.limbs.iter_mut().zip(limp.first..) {
+            limb.translation += by;
+            let moved = physics.teleport(id, limb.translation, limb.rotation);
+            moved.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Hits a limp entity with some newton seconds: the limb next to `at`, or else all of it.
+    fn push(
+        &mut self,
+        id: EntityId,
+        impulse: Vec3,
+        at: Option<Vec3>,
+        physics: &mut Physics,
+    ) -> Result<(), String> {
+        let Some(limp) = self.all.get(&id).filter(|limp| !limp.led) else {
+            return Ok(());
+        };
+        let shares = limp.doll.limbs.all.iter().map(|limb| limb.share as f32);
+        let away = |(_, limb): &(Id, &Transform)| at.map(|at| (limb.translation - at).length());
+        let nearest = (limp.first..).zip(&limp.limbs);
+        let nearest = nearest.min_by(|a, b| {
+            let [a, b] = [a, b].map(|limb| away(limb).unwrap_or(0.0));
+            a.total_cmp(&b)
+        });
+        let hit = nearest.filter(|_| at.is_some()).map(|(limb, _)| limb);
+        for (limb, share) in (limp.first..).zip(shares) {
+            // A blow on a hand also takes some of the rest along, as muscles and skin do.
+            let share = match hit {
+                Some(hit) if hit == limb => 0.5 + 0.5 * share,
+                Some(_) => 0.5 * share,
+                None => share,
+            };
+            let pushed = physics.apply_impulse(limb, impulse * share);
+            pushed.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// An explosion that reached a limb.
+    pub fn throw(
+        &self,
+        body: Id,
+        (at, radius): (Vec3, f32),
+        (impulse, speed): (f32, f32),
+        physics: &mut Physics,
+    ) -> Result<(), String> {
+        let limp = self.owner(body).and_then(|id| self.all.get(&id));
+        let (Some(limp), Some(state)) = (limp.filter(|limp| !limp.led), physics.body(body)) else {
+            return Ok(());
+        };
+        let away = state.transform.translation - at;
+        let weight = (1.0 - away.length() / radius).max(0.1);
+        let way = away.try_normalize_scaled().unwrap_or(Vec3::Y);
+        let gained = (impulse / limp.mass).min(speed) * weight;
+        let thrown = physics.set_velocity(body, state.velocity + way * gained);
+        thrown.map_err(|e| e.to_string())
+    }
+
+    /// Where the limbs are, for others.
+    pub fn limbs(&self, id: EntityId) -> Option<&[Transform]> {
+        self.all.get(&id).map(|limp| limp.limbs.as_slice())
+    }
+
+    /// Sends the limbs that the server moves on their way. The first time they jump.
+    pub fn guide(
+        &mut self,
+        id: EntityId,
+        limbs: &[Transform],
+        physics: &mut Physics,
+    ) -> Result<(), String> {
+        let Some(limp) = self.all.get_mut(&id).filter(|limp| limp.led) else {
+            return Ok(());
+        };
+        for ((limb, to), id) in limp.limbs.iter_mut().zip(limbs).zip(limp.first..) {
+            *limb = *to;
+            let moved = physics.set_transform(id, to.translation, to.rotation);
+            moved.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// To put it back later, with everything that moves.
+    pub fn state(&self, id: EntityId, physics: &Physics) -> Option<LimpState> {
+        let mut out = Vec::new();
+        for limb in self.all.get(&id)?.ids() {
+            let body = physics.body(limb)?;
+            let at = body.transform;
+            let numbers = at.translation.to_array().into_iter();
+            let numbers = numbers
+                .chain(at.rotation.to_xyzw())
+                .chain(body.velocity.to_array())
+                .chain(body.angular_velocity.to_array());
+            out.extend(numbers.flat_map(f32::to_le_bytes));
+            out.push(u8::from(body.sleeping));
+        }
+        Some(LimpState(out.into()))
+    }
+
+    fn restore(
+        &mut self,
+        id: EntityId,
+        state: &LimpState,
+        physics: &mut Physics,
+    ) -> Result<(), String> {
+        let Some(limp) = self.all.get_mut(&id) else {
+            return Ok(());
+        };
+        let bodies = read_state(&state.0).filter(|bodies| bodies.len() == limp.limbs.len());
+        let bodies = bodies.ok_or("it had other limbs")?;
+        for ((limb, body), id) in limp.limbs.iter_mut().zip(bodies).zip(limp.first..) {
+            let at = body.transform;
+            *limb = at;
+            let put = physics
+                .teleport(id, at.translation, at.rotation)
+                .and_then(|()| physics.set_velocity(id, body.velocity))
+                .and_then(|()| physics.set_angular_velocity(id, body.angular_velocity));
+            put.map_err(|e| e.to_string())?;
+        }
+        limp.jumped = true;
+        Ok(())
+    }
+}
+
+/// Numbers of one limb in a [`LimpState`]: place, turn, velocity and spin.
+const NUMBERS: usize = 13;
+
+fn read_state(bytes: &[u8]) -> Option<Vec<BodyState>> {
+    let (limbs, rest) = bytes.as_chunks::<{ NUMBERS * 4 + 1 }>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let limb = |bytes: &[u8; NUMBERS * 4 + 1]| {
+        let (numbers, asleep) = bytes.as_chunks::<4>();
+        let mut n = [0.0; NUMBERS];
+        for (n, bytes) in n.iter_mut().zip(numbers) {
+            *n = f32::from_le_bytes(*bytes);
+        }
+        let turn = Quat::from_xyzw([n[3], n[4], n[5], n[6]]);
+        let right = n.iter().all(|x| x.is_finite()) && (turn.norm() - 1.0).abs() < 1e-3;
+        right.then(|| BodyState {
+            transform: Transform::new(Vec3::new(n[0], n[1], n[2]), turn, Vec3::ONE),
+            velocity: Vec3::new(n[7], n[8], n[9]),
+            angular_velocity: Vec3::new(n[10], n[11], n[12]),
+            sleeping: asleep == [1],
+        })
+    };
+    limbs.iter().map(limb).collect()
+}
+
+/// How far a shape reaches down from its middle.
+fn below(shape: LimbShape, turn: Quat) -> f32 {
+    match shape {
+        LimbShape::Capsule { radius, half } => {
+            let up = turn.rotate_vec(Vec3::Y).y.abs();
+            radius as f32 + (half - radius) as f32 * up
+        }
+        LimbShape::Box(half) => {
+            let half = single(half);
+            let up = turn.conjugate().rotate_vec(Vec3::Y);
+            half.x * up.x.abs() + half.y * up.y.abs() + half.z * up.z.abs()
+        }
+    }
+}
+
+/// How far a shape goes from its middle.
+fn reach(shape: LimbShape) -> f32 {
+    match shape {
+        LimbShape::Capsule { radius, half } => (radius + half) as f32,
+        LimbShape::Box(half) => single(half).length(),
+    }
+}
+
+fn at_most(v: Vec3, most: f32) -> Vec3 {
+    let length = v.length();
+    if length > most {
+        v * (most / length)
+    } else {
+        v
+    }
+}
+
+fn spec_of(fall: &Fall, first: Id, mass: f32, size: f32) -> RagdollSpec {
+    let limbs = &fall.doll.limbs;
+    let [before, now] = &fall.shapes;
+    let mut out = RagdollSpec::default();
+    for (index, limb) in limbs.all.iter().enumerate() {
+        let id = first + index as Id;
+        let at = into_world(fall.at, now[index]);
+        let was = into_world(fall.at, before[index]);
+        let body = if fall.led {
+            BodyType::Kinematic
+        } else {
+            let mass = (mass * limb.share as f32).max(0.001);
+            BodyType::Dynamic { mass }
+        };
+        let (axis, angle) = (at.rotation * was.rotation.conjugate()).to_axis_angle(1e-12);
+        let per_second = 1.0 / STEP as f32;
+        let own = (at.translation - was.translation) * per_second;
+        out.bones.push((
+            id,
+            BodySpec {
+                transform: at,
+                friction: 0.8,
+                layer: CRUMBS,
+                velocity: fall.velocity + at_most(own, FASTEST),
+                angular_velocity: at_most(axis * (angle * per_second), FASTEST_SPIN),
+                sleep_speed: STILL,
+                sleep_after: SLEEPS_AFTER[0],
+                continuous: true,
+                linear_damping: DAMPING,
+                angular_damping: SPIN_DAMPING,
+                ..BodySpec::new(solid(limb.shape, size), body, at.translation)
+            },
+        ));
+        let Some(parent) = limb.parent.filter(|_| !fall.led) else {
+            continue;
+        };
+        let anchor = into_world(fall.at, (WideQuat::IDENTITY, limb.at)).translation;
+        let turned = |axis: WideVec3| fall.at.rotation.rotate_vec(single(axis));
+        let spec = match limb.bend {
+            Bend::Hinge { axis, limits } => JointSpec::Hinge {
+                anchor,
+                axis: turned(axis),
+                limits: Some(limits.map(|limit| limit as f32)),
+            },
+            Bend::Cone { axis, swing, twist } => JointSpec::SwingTwist {
+                anchor,
+                axis: turned(axis),
+                swing: swing as f32,
+                twist: [-twist as f32, twist as f32],
+            },
+        };
+        out.joints.push(Joining {
+            a: Some(first + parent as Id),
+            b: id,
+            spec,
+            settings: JointSettings::default(),
+            rest: Some([parent, index].map(|limb| into_world(fall.at, limbs.rest[limb]))),
+        });
+    }
+    if !fall.led {
+        let pairs = fall.doll.through.iter();
+        out.through = pairs
+            .map(|(a, b)| (first + *a as Id, first + *b as Id))
+            .collect();
+    }
+    out
+}

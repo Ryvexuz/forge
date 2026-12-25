@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use animation_core::animator::Animator;
-use animation_core::clip::blend_poses;
+use animation_core::clip::{SampledClip, blend_poses};
 use animation_core::feet::{Feet, Footing};
 use animation_core::figure::Figure;
 use animation_core::graph::AnimGraph;
@@ -15,12 +15,20 @@ use animation_core::graph_def::GraphDef;
 use animation_core::math::Mat4;
 use animation_core::skeleton::Pose;
 use foundation::json::{JsonValue, parse_json};
-use foundation::vec::Vec3;
+use foundation::mat::Mat3;
+use foundation::quat::Quat;
+use foundation::transform::Transform;
+use foundation::vec::{DVec3, Vec3};
 use game_physics::Mesh;
 use game_script::GraphValue;
 use scene::gltf::{GlbDocument, import_gltf_file};
 
 use super::breaking::Pieces;
+use super::limp::Doll;
+use super::state::STEP;
+
+/// So many joints are named when one is not there.
+const NAMES: usize = 12;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Triangles {
@@ -41,6 +49,8 @@ pub struct Model {
     pub rig: Option<Arc<Rig>>,
     /// For a model that was cut: what its joints are.
     pub pieces: Option<Pieces>,
+    /// How it falls down, or why it cannot.
+    pub doll: Result<Arc<Doll>, String>,
 }
 
 impl Model {
@@ -81,11 +91,17 @@ impl Model {
         let Triangles { vertices, indices } = triangles;
         document.skin_moving_parts();
         let rig = Figure::from_gltf(&document).map_err(|e| e.to_string())?;
+        let rig = rig.map(|figure| Arc::new(Rig(figure)));
+        let doll = match &rig {
+            Some(rig) => Doll::of(rig, &document).map(Arc::new),
+            None => Err("nothing in it can move".to_owned()),
+        };
         Ok(Self {
             document,
             solid: Arc::new(Mesh::new(vertices, indices)),
-            rig: rig.map(|figure| Arc::new(Rig(figure))),
+            rig,
             pieces: None,
+            doll,
         })
     }
 
@@ -96,6 +112,7 @@ impl Model {
             solid: Arc::new(Mesh::new(Vec::new(), Vec::new())),
             rig: None,
             pieces: None,
+            doll: Err("it is only to look at".to_owned()),
         }
     }
 
@@ -219,7 +236,10 @@ pub struct ShownPose {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Playing {
     clip: usize,
+    /// Where it is after the last step.
     time: f64,
+    /// For how many seconds it has played.
+    played: f64,
     looping: bool,
     speed: f64,
     /// Seconds in which it came in, and goes out over a graph.
@@ -234,6 +254,17 @@ enum Motion {
     Graph,
     /// What was on screen when something new came in the middle of a blend.
     Pose(Pose),
+    /// It lies about without strength, see [`Animation::fall`].
+    Limp,
+}
+
+/// The pose of something limp.
+#[derive(Clone, Debug)]
+struct Hanging {
+    /// After the step before and now.
+    poses: [Pose; 2],
+    /// What it goes on with when it gets up.
+    then: Motion,
 }
 
 /// An animation graph that runs on one entity. It moves in steps, so that what it tells scripts
@@ -263,9 +294,24 @@ pub struct Animation {
     /// What it takes over from, seconds since then, and how long that takes.
     from: Option<(Motion, f64, f64)>,
     graph: Option<Box<Running>>,
+    limp: Option<Box<Hanging>>,
     /// Shapes that scripts have taken over from the clips, by their place in the figure: how much
     /// of each there was after the step before, and is now.
     shapes: BTreeMap<usize, [f32; 2]>,
+    /// Clips that a cutscene plays over everything else, after the step before and now.
+    told: [Vec<ToldClip>; 2],
+}
+
+/// A clip at some time that is not up to the figure.
+#[derive(Clone, Debug)]
+pub struct ToldClip {
+    /// Made for this figure.
+    pub clip: Arc<SampledClip>,
+    /// Seconds into the clip. For one that loops this goes on over its end.
+    pub time: f64,
+    pub looping: bool,
+    /// What is left to 1 belongs to what the figure does otherwise.
+    pub weight: f32,
 }
 
 impl std::fmt::Debug for Animation {
@@ -282,6 +328,7 @@ impl Animation {
         let now = Playing {
             clip: rig.find(clip)?,
             time: 0.0,
+            played: 0.0,
             looping,
             speed: f64::from(speed),
             blend: 0.0,
@@ -291,7 +338,9 @@ impl Animation {
             now: Motion::Clip(now),
             from: None,
             graph: None,
+            limp: None,
             shapes: BTreeMap::new(),
+            told: Default::default(),
         })
     }
 
@@ -302,7 +351,9 @@ impl Animation {
             now: Motion::Graph,
             from: None,
             graph: None,
+            limp: None,
             shapes: BTreeMap::new(),
+            told: Default::default(),
         }
     }
 
@@ -324,7 +375,9 @@ impl Animation {
             now: Motion::Graph,
             from: None,
             graph: Some(running),
+            limp: None,
             shapes: BTreeMap::new(),
+            told: Default::default(),
         })
     }
 
@@ -340,10 +393,15 @@ impl Animation {
         let next = Playing {
             clip: self.rig.find(clip)?,
             time: 0.0,
+            played: 0.0,
             looping,
             speed: f64::from(speed),
             blend: f64::from(blend.max(0.0)),
         };
+        if let Some(limp) = &mut self.limp {
+            limp.then = Motion::Clip(next);
+            return Ok(());
+        }
         // Scripts may change the speed of the same clip in every step. It goes on then.
         if let Motion::Clip(now) = &mut self.now
             && looping
@@ -359,14 +417,83 @@ impl Animation {
 
     /// Whether nothing plays over the graph.
     pub fn follows_graph(&self) -> bool {
-        matches!(self.now, Motion::Graph)
+        let now = self.limp.as_ref().map_or(&self.now, |limp| &limp.then);
+        matches!(now, Motion::Graph)
     }
 
     /// Goes back to the graph in `blend` seconds.
     pub fn resume(&mut self, blend: f32) {
-        if self.graph.is_some() && !matches!(self.now, Motion::Graph) {
+        if let Some(limp) = &mut self.limp {
+            limp.then = Motion::Graph;
+        } else if self.graph.is_some() && !matches!(self.now, Motion::Graph) {
             self.change(Motion::Graph, f64::from(blend.max(0.0)));
         }
+    }
+
+    /// What it does before a step and after it, for limbs that go on moving like that.
+    pub fn swing(&self, seconds: f64) -> [Pose; 2] {
+        let now = self.pose(1.0);
+        let before = match (&self.now, &self.from) {
+            (Motion::Clip(playing), None) => {
+                let mut before = *playing;
+                before.time -= seconds * before.speed;
+                self.pose_of(&Motion::Clip(before), 1.0)
+            }
+            (Motion::Graph, None) => self.pose(0.0),
+            _ => now.clone(),
+        };
+        [before, now]
+    }
+
+    pub fn is_limp(&self) -> bool {
+        self.limp.is_some()
+    }
+
+    /// From now on it is posed by [`Self::hang`] alone.
+    pub fn fall(&mut self, pose: Pose, blend: f64) {
+        if self.limp.is_some() {
+            return;
+        }
+        let then = self.now.clone();
+        self.change(Motion::Limp, blend);
+        let poses = [pose.clone(), pose];
+        self.limp = Some(Box::new(Hanging { poses, then }));
+        for foot in self.graph.iter_mut().flat_map(|graph| &mut graph.ground) {
+            *foot = [Footing::LEVEL; 2];
+        }
+    }
+
+    /// Follows the limbs by a step. `follow` turns the last pose into the next.
+    pub fn hang(
+        &mut self,
+        follow: impl FnOnce(&mut Pose) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(limp) = &mut self.limp else {
+            return Ok(());
+        };
+        let [before, now] = &mut limp.poses;
+        before.locals.clone_from(&now.locals);
+        follow(now)
+    }
+
+    /// Goes back to what it did, or to what it was told since, in `blend` seconds. The way there
+    /// begins at the last pose, which `follow` may change.
+    pub fn rise(
+        &mut self,
+        blend: f32,
+        follow: impl FnOnce(&mut Pose) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(limp) = self.limp.take() else {
+            return Ok(());
+        };
+        let Hanging {
+            poses: [_, mut pose],
+            then,
+        } = *limp;
+        let followed = follow(&mut pose);
+        self.now = then;
+        self.from = (blend > 0.0).then(|| (Motion::Pose(pose), 0.0, blend.into()));
+        followed
     }
 
     fn change(&mut self, next: Motion, blend: f64) {
@@ -380,10 +507,11 @@ impl Animation {
         self.now = next;
     }
 
-    /// Lets time pass between pictures, for clips.
+    /// Lets time pass for clips.
     pub fn advance(&mut self, seconds: f64) {
         if let Motion::Clip(now) = &mut self.now {
             now.time += seconds * now.speed;
+            now.played += seconds;
             let length = self.rig.0.clips[now.clip].duration;
             // It has faded out when the last movement is over.
             let left = (length - now.time.abs()) / now.speed.abs().max(1e-6);
@@ -396,6 +524,7 @@ impl Animation {
         if let Some((old, since, blend)) = &mut self.from {
             if let Motion::Clip(old) = old {
                 old.time += seconds * old.speed;
+                old.played += seconds;
             }
             *since += seconds;
             if *since >= *blend {
@@ -409,6 +538,9 @@ impl Animation {
         let Some(graph) = &mut self.graph else {
             return Ok(());
         };
+        if self.limp.is_some() {
+            return Ok(());
+        }
         graph
             .before
             .locals
@@ -474,8 +606,53 @@ impl Animation {
         out
     }
 
+    /// Lets a cutscene play these clips over everything else, until it says something else. With
+    /// `jump` they do not go on from what it said before.
+    pub fn tell(&mut self, clips: Vec<ToldClip>, jump: bool) {
+        if jump {
+            self.told[0].clone_from(&clips);
+        }
+        self.told[1] = clips;
+    }
+
+    /// Whether a cutscene has a say in how the figure moves.
+    pub fn is_told(&self) -> bool {
+        !self.told[1].is_empty()
+    }
+
+    /// The pose with the clips of a cutscene over it.
+    fn follow_told(&self, mut pose: Pose, part: f32) -> Pose {
+        let [before, now] = &self.told;
+        let at_part = |told: &ToldClip| {
+            let same = |old: &&ToldClip| Arc::ptr_eq(&old.clip, &told.clip);
+            match before.iter().find(same) {
+                Some(old) => (
+                    old.time + (told.time - old.time) * f64::from(part),
+                    old.weight + (told.weight - old.weight) * part,
+                ),
+                None => (told.time, told.weight),
+            }
+        };
+        let all: f32 = now.iter().map(|told| at_part(told).1).sum();
+        // What the figure does otherwise has what they leave.
+        let mut share = (1.0 - all).max(0.0);
+        for told in now {
+            let (time, weight) = at_part(told);
+            if weight <= 0.0 {
+                continue;
+            }
+            share += weight;
+            let over = f64::from(weight / share);
+            let next = told.clip.sample(&self.rig.0.skeleton, time, told.looping);
+            pose = blend_poses(&pose, &next, over).unwrap_or(next);
+        }
+        pose
+    }
+
     /// What scripts set from now on belongs to the next step.
     pub fn begin_step(&mut self) {
+        let [before, now] = &mut self.told;
+        before.clone_from(now);
         for weight in self.shapes.values_mut() {
             weight[0] = weight[1];
         }
@@ -539,11 +716,21 @@ impl Animation {
 
     /// `part` is how far the picture is on the way from the last step but one to the last.
     pub fn pose(&self, part: f32) -> Pose {
+        let pose = self.own_pose(part);
+        match self.told[1].is_empty() || self.limp.is_some() {
+            true => pose,
+            false => self.follow_told(pose, part),
+        }
+    }
+
+    /// Without what a cutscene says.
+    fn own_pose(&self, part: f32) -> Pose {
         let now = self.pose_of(&self.now, part);
         let Some((old, since, blend)) = &self.from else {
             return now;
         };
         let old = self.pose_of(old, part);
+        let since = since - (1.0 - f64::from(part)) * STEP;
         let share = (since / blend).clamp(0.0, 1.0);
         let share = share * share * (3.0 - 2.0 * share);
         // Both have the joints of the same skeleton.
@@ -551,10 +738,15 @@ impl Animation {
     }
 
     fn pose_of(&self, motion: &Motion, part: f32) -> Pose {
+        if let (Motion::Limp, Some(limp)) = (motion, &self.limp) {
+            let [before, now] = &limp.poses;
+            return blend_poses(before, now, part.into()).unwrap_or_else(|_| now.clone());
+        }
         match (motion, &self.graph) {
             (Motion::Clip(playing), _) => {
                 let clip = &self.rig.0.clips[playing.clip];
-                let mut time = playing.time;
+                let back = ((1.0 - f64::from(part)) * STEP).min(playing.played);
+                let mut time = playing.time - back * playing.speed;
                 if playing.speed < 0.0 && !playing.looping {
                     // Backwards means from the end.
                     time += clip.duration;
@@ -566,16 +758,15 @@ impl Animation {
                 let now = graph.animator.pose();
                 blend_poses(&graph.before, now, part.into()).unwrap_or_else(|_| now.clone())
             }
-            (Motion::Graph, None) => Pose {
+            (Motion::Graph, None) | (Motion::Limp, _) => Pose {
                 locals: self.rig.0.skeleton.joints.iter().map(|j| j.rest).collect(),
             },
         }
     }
 
     pub fn has_feet(&self) -> bool {
-        self.graph
-            .as_ref()
-            .is_some_and(|graph| !graph.ground.is_empty())
+        let graph = self.graph.as_ref().filter(|_| self.limp.is_none());
+        graph.is_some_and(|graph| !graph.ground.is_empty())
     }
 
     /// Where the feet are on level ground, in the space of the figure, and how far up and down
@@ -608,10 +799,10 @@ impl Animation {
         }
     }
 
-    /// What the renderer needs to know. `part` is as in [`Self::pose`].
-    pub fn shown(&self, part: f32) -> ShownPose {
+    /// The pose as it is drawn, with the feet on the ground.
+    fn drawn(&self, part: f32) -> Pose {
         let mut pose = self.pose(part);
-        if let Some(graph) = &self.graph
+        if let Some(graph) = self.graph.as_ref().filter(|_| self.limp.is_none())
             && let Some(feet) = graph.animator.graph().feet()
         {
             let ground = graph.ground.iter();
@@ -620,6 +811,22 @@ impl Animation {
             let above = self.rig.0.above(feet.hips());
             let _ = feet.place(&self.rig.0.skeleton, above, &mut pose, &ground);
         }
+        pose
+    }
+
+    /// Where the joints are after the last step, for what is fastened to them.
+    pub fn joints(&self) -> Joints<'_> {
+        Joints::new(&self.rig, &self.pose(1.0))
+    }
+
+    /// Where the joints are in a picture. `part` is as in [`Self::pose`].
+    pub fn drawn_joints(&self, part: f32) -> Joints<'_> {
+        Joints::new(&self.rig, &self.drawn(part))
+    }
+
+    /// What the renderer needs to know. `part` is as in [`Self::pose`].
+    pub fn shown(&self, part: f32) -> ShownPose {
+        let pose = self.drawn(part);
         // A pose always has the joints of its skeleton.
         let all = self.rig.0.skin_matrices(&pose);
         let rows = |m: Mat4| {
@@ -629,6 +836,49 @@ impl Animation {
             joints: all.unwrap_or_default().into_iter().map(rows).collect(),
             shapes: self.weights(&pose, part),
         }
+    }
+}
+
+/// Where the joints of a figure are in its own space.
+pub struct Joints<'a> {
+    rig: &'a Rig,
+    all: Vec<Mat4>,
+}
+
+impl<'a> Joints<'a> {
+    fn new(rig: &'a Rig, pose: &Pose) -> Self {
+        // A pose always has the joints of its skeleton.
+        let all = rig.0.skeleton.compute_world_transforms(pose);
+        Self {
+            rig,
+            all: all.unwrap_or_default(),
+        }
+    }
+
+    /// Where a joint is and how it is turned. Its size is left out: skeletons are often made in
+    /// centimetres.
+    pub fn get(&self, joint: usize) -> Transform {
+        let Some(at) = self.all.get(joint) else {
+            return Transform::IDENTITY;
+        };
+        let at = self.rig.0.above(joint).mul_mat(*at);
+        let column = |i: usize| {
+            let [x, y, z, _] = at.cols[i];
+            DVec3::new(x, y, z)
+        };
+        let spot = column(3).to_array().map(|v| v as f32);
+        let x = column(0) * (1.0 / column(0).length().max(1e-12));
+        // At a right angle to each other, also if something is squeezed.
+        let z = x.cross(column(1));
+        let turn = if z.length() > 1e-12 {
+            let z = z * (1.0 / z.length());
+            let single = |v: DVec3| Vec3::from_array(v.to_array().map(|v| v as f32));
+            Quat::from_mat3(Mat3::from_cols(single(x), single(z.cross(x)), single(z)))
+        } else {
+            // It is squeezed to nothing.
+            Quat::IDENTITY
+        };
+        Transform::new(Vec3::from_array(spot), turn, Vec3::ONE)
     }
 }
 
@@ -645,6 +895,10 @@ impl Running {
 }
 
 impl Rig {
+    pub fn figure(&self) -> &Figure {
+        &self.0
+    }
+
     /// The same figure with the clips that a graph takes from other files, which `other` reads by
     /// their path as written there.
     pub fn with_clips_of(
@@ -682,6 +936,19 @@ impl Rig {
         self.0.clips.iter().map(|clip| clip.name.clone()).collect()
     }
 
+    /// A clip for this figure, from another one if that is said.
+    pub fn take_clip(&self, from: Option<&Self>, clip: &str) -> Result<SampledClip, String> {
+        let owner = from.unwrap_or(self);
+        let found = &owner.0.clips[owner.find(clip)?];
+        match from {
+            Some(from) => {
+                let adopted = self.0.adopt(found, &from.0, &BTreeMap::new());
+                adopted.map_err(|e| e.to_string())
+            }
+            None => Ok(found.clone()),
+        }
+    }
+
     /// Seconds.
     pub fn clip_length(&self, clip: &str) -> Option<f64> {
         let clip = self.0.clips.iter().find(|known| known.name == clip)?;
@@ -692,6 +959,24 @@ impl Rig {
     pub fn joint_names(&self) -> impl Iterator<Item = &str> {
         let joints = self.0.skeleton.joints.iter();
         joints.map(|joint| joint.name.as_str())
+    }
+
+    /// A joint by its name in the file.
+    pub fn joint(&self, name: &str) -> Result<usize, String> {
+        self.0.skeleton.joint_index(name).ok_or_else(|| {
+            let all = self.0.skeleton.joints.len();
+            let names = self.joint_names().take(NAMES);
+            let mut names = names.map(|n| format!("`{n}`")).collect::<Vec<_>>();
+            if all > NAMES {
+                names.push(format!("{} more", all - NAMES));
+            }
+            format!("there is no joint `{name}`, only {}", names.join(", "))
+        })
+    }
+
+    /// Where the joints are in the model as it is in its file.
+    pub fn at_rest(&self) -> Joints<'_> {
+        Joints::new(self, &self.0.skeleton.rest_pose())
     }
 
     fn find(&self, clip: &str) -> Result<usize, String> {

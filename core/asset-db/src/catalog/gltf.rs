@@ -4,10 +4,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 
-use foundation::json::{
-    JsonOptions, JsonValue, MAX_JSON_DEPTH, escape_json_string, parse_json_with_options,
-};
+use foundation::json::{JsonOptions, JsonValue, MAX_JSON_DEPTH, parse_json_with_options};
 
+use super::json::{Rewriter, items, members, next, skip};
 use super::{Details, Format, NewFile, folder_of};
 
 const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
@@ -67,8 +66,7 @@ impl Format for Gltf {
             std::str::from_utf8(&data[range.clone()]).map_err(|_| "the glTF JSON is not UTF-8")?;
         let needed = uris(&parse(text.as_bytes())?).count();
         let mut found = 0;
-        let mut out = String::with_capacity(text.len());
-        let mut done = 0;
+        let mut change = Rewriter::new(text);
         // Only the names are replaced, so numbers and layout stay exactly as they were.
         for at in uri_ranges(text).ok_or("the glTF JSON is broken")? {
             let JsonValue::String(uri) = parse(text[at.clone()].as_bytes())? else {
@@ -82,23 +80,15 @@ impl Format for Gltf {
                 .ok_or_else(|| format!("the model points outside the project: `{uri}`"))?;
             let new = files(&old).map_or_else(|| old.clone(), |file| file.path);
             if new != old || folder_of(from) != folder_of(to) {
-                out.push_str(&text[done..at.start]);
-                out.push('"');
-                out.push_str(&escape_json_string(&relative_uri(folder_of(to), &new)));
-                out.push('"');
-                done = at.end;
+                change.put(at, &relative_uri(folder_of(to), &new));
             }
         }
         if found != needed {
             return Err("the glTF JSON is written in an unusual way".to_owned());
         }
-        if done == 0 {
+        let Some(out) = change.finish() else {
             return Ok(None);
-        }
-        out.push_str(&text[done..]);
-        if out == text {
-            return Ok(None);
-        }
+        };
         parse(out.as_bytes())?;
         if !is_binary(from) {
             return Ok(Some(out.into_bytes()));
@@ -289,87 +279,4 @@ fn uri_ranges(text: &str) -> Option<Vec<Range<usize>>> {
         })
     })?;
     Some(found)
-}
-
-/// Moves to the next sign that is not white space and returns it.
-fn next(text: &str, at: &mut usize) -> Option<u8> {
-    while text.as_bytes().get(*at)?.is_ascii_whitespace() {
-        *at += 1;
-    }
-    Some(text.as_bytes()[*at])
-}
-
-fn members(
-    text: &str,
-    at: &mut usize,
-    mut each: impl FnMut(&str, &mut usize, &str) -> Option<()>,
-) -> Option<()> {
-    items(text, at, |text, at| {
-        next(text, at)?;
-        let start = *at;
-        skip(text, at)?;
-        let key = &text[start + 1..*at - 1];
-        (next(text, at)? == b':').then_some(())?;
-        *at += 1;
-        each(text, at, key)
-    })
-}
-
-/// Calls `each` at the start of every item of the array or object at `at`.
-fn items(
-    text: &str,
-    at: &mut usize,
-    mut each: impl FnMut(&str, &mut usize) -> Option<()>,
-) -> Option<()> {
-    next(text, at)?;
-    *at += 1;
-    loop {
-        match next(text, at)? {
-            b']' | b'}' => {
-                *at += 1;
-                return Some(());
-            }
-            b',' => *at += 1,
-            _ => each(text, at)?,
-        }
-    }
-}
-
-/// Moves behind the value at `at`.
-fn skip(text: &str, at: &mut usize) -> Option<()> {
-    let bytes = text.as_bytes();
-    let mut depth = 0_u32;
-    next(text, at)?;
-    loop {
-        match *bytes.get(*at)? {
-            b'"' => {
-                *at += 1;
-                while *bytes.get(*at)? != b'"' {
-                    *at += if bytes[*at] == b'\\' { 2 } else { 1 };
-                }
-                *at += 1;
-            }
-            b'[' | b'{' => {
-                depth += 1;
-                *at += 1;
-            }
-            b']' | b'}' => {
-                depth = depth.checked_sub(1)?;
-                *at += 1;
-            }
-            _ if depth > 0 => {
-                *at += 1;
-                continue;
-            }
-            _ => {
-                let len = bytes[*at..]
-                    .iter()
-                    .position(|b| b.is_ascii_whitespace() || matches!(b, b',' | b']' | b'}'))?;
-                *at += len;
-            }
-        }
-        if depth == 0 {
-            return Some(());
-        }
-    }
 }

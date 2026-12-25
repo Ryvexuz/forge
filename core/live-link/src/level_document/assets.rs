@@ -29,6 +29,8 @@ pub enum AssetKind {
     Animation,
     /// A particle effect, such as fire or smoke.
     Effect,
+    /// A cutscene: who moves how, with sounds, cameras and lines.
+    Sequence,
     /// A menu or display that scripts open.
     Screen,
     /// A TrueType or OpenType font for texts in the game.
@@ -40,7 +42,7 @@ pub enum AssetKind {
 }
 
 impl AssetKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Model,
         Self::Texture,
         Self::Sound,
@@ -48,6 +50,7 @@ impl AssetKind {
         Self::Script,
         Self::Animation,
         Self::Effect,
+        Self::Sequence,
         Self::Screen,
         Self::Font,
         Self::Ground,
@@ -63,6 +66,7 @@ impl AssetKind {
             Self::Script => "script",
             Self::Animation => "animation",
             Self::Effect => "effect",
+            Self::Sequence => "sequence",
             Self::Screen => "screen",
             Self::Font => "font",
             Self::Ground => "ground",
@@ -80,6 +84,7 @@ impl AssetKind {
             Self::Script => &["luau"],
             Self::Animation => &["bsanim"],
             Self::Effect => &["bsfx"],
+            Self::Sequence => &["bsseq"],
             Self::Screen => &["bsui"],
             Self::Font => &["ttf", "otf"],
             Self::Ground => &["land"],
@@ -92,7 +97,7 @@ impl AssetKind {
             Self::Model | Self::Data => 1024 * MIB,
             Self::Texture | Self::Sound => 256 * MIB,
             Self::Script | Self::Effect | Self::Screen => MIB,
-            Self::SoundBank | Self::Animation => 16 * MIB,
+            Self::SoundBank | Self::Animation | Self::Sequence => 16 * MIB,
             // Fonts for Chinese and Japanese are the largest.
             Self::Font => 64 * MIB,
             // 32 by 32 km with a point for every metre has about half of it.

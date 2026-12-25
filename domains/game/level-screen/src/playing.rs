@@ -78,7 +78,12 @@ impl Playing {
         sound: bool,
         messages: &mut Messages,
     ) -> Result<Self, String> {
-        let game = session.play(GameOptions::default())?;
+        // As a player's computer runs it: files are read and surfaces built
+        // beside the game's steps, which wait for neither.
+        let game = session.play(GameOptions {
+            smooth: true,
+            ..GameOptions::default()
+        })?;
         let speaker = match sound.then(Speaker::live) {
             Some(Ok(speaker)) => Some(speaker),
             Some(Err(error)) => {

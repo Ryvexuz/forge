@@ -459,6 +459,11 @@ pub(crate) fn classify_extension(ext: &str) -> AssetKind {
         "bslevel" | "bsscene" | "scene" | "usd" | "usda" | "usdc" | "usdz" => AssetKind::Scene,
         "lua" | "luau" | "py" | "rs" | "wgsl" | "glsl" | "hlsl" => AssetKind::Script,
         "wav" | "ogg" | "flac" | "mp3" => AssetKind::Audio,
+        "bsbank" => AssetKind::SoundBank,
+        "bsanim" => AssetKind::Animation,
+        "bsfx" => AssetKind::Effect,
+        "bsseq" => AssetKind::Sequence,
+        "bsui" => AssetKind::Screen,
         _ => AssetKind::Generic,
     }
 }

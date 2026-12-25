@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, NavKind, Shapes};
-use game_editor::session::Session;
+use game_editor::session::{Cast, Session};
 use live_link::level_document::{
     Animation, AssetKind, Body, Camera, Collider, Components, Effect, LevelDocument, Light,
     LightKind, MAX_AUTHORED_ENTITY_ID, Model, ReverbShape, ReverbZone, Script, Shape, Sound, Value,
@@ -25,7 +25,9 @@ use studio_ui::{CommandSet, Edit, Icon, Palette, RichText, ScrollArea, Ui};
 
 mod breakable;
 mod level;
+mod moving;
 mod navigation;
+mod sequence;
 mod shape;
 mod values;
 
@@ -85,6 +87,7 @@ pub struct Inspector {
     new_property: String,
     seen: Seen,
     events: BankEvents,
+    casts: Casts,
 }
 
 /// The events of sound bank files, by path, as they were when the file was
@@ -101,6 +104,31 @@ impl BankEvents {
         if !known {
             let events = session.events_of(path).unwrap_or_default();
             self.0.insert(path.to_owned(), (now, events));
+        }
+        &self.0[path].1
+    }
+}
+
+/// Who takes part in cutscenes, by the path of the file, and when their files were changed.
+#[derive(Default)]
+pub struct Casts(BTreeMap<String, (Vec<Option<SystemTime>>, Cast)>);
+
+impl Casts {
+    /// Nobody if a file is missing or wrong, which shows elsewhere.
+    fn of(&mut self, session: &Session, path: &str) -> &Cast {
+        let times = |cast: &Cast| -> Vec<_> {
+            // At least the file itself, which has to be read again once it is right.
+            let shots = cast.files.iter().map(String::as_str).skip(1);
+            let changed = |path: &str| {
+                let file = session.root().join(path).metadata();
+                file.and_then(|file| file.modified()).ok()
+            };
+            std::iter::once(path).chain(shots).map(changed).collect()
+        };
+        let known = self.0.get(path);
+        if !known.is_some_and(|(then, cast)| *then == times(cast)) {
+            let cast = session.cast_of(path).unwrap_or_default();
+            self.0.insert(path.to_owned(), (times(&cast), cast));
         }
         &self.0[path].1
     }
@@ -139,6 +167,7 @@ struct Work<'a> {
     parts: &'a [Components],
     files: &'a Files,
     events: &'a mut BankEvents,
+    casts: &'a mut Casts,
 }
 
 impl Work<'_> {
@@ -360,6 +389,7 @@ pub fn file_icon(kind: AssetKind) -> Icon {
         AssetKind::Script => Icon::Script,
         AssetKind::Animation => Icon::Curve,
         AssetKind::Effect => Icon::Sparks,
+        AssetKind::Sequence => Icon::Camera,
         AssetKind::Screen => Icon::Select,
         AssetKind::Font => Icon::Letter,
         AssetKind::Ground | AssetKind::Data => Icon::File,
@@ -447,6 +477,7 @@ impl Inspector {
             new_property,
             seen,
             events,
+            casts,
         } = self;
         let mut work = Work {
             session,
@@ -455,6 +486,7 @@ impl Inspector {
             parts: &seen.parts,
             files,
             events,
+            casts,
         };
         // Drafts and open menus belong to the objects they were made for.
         ui.push_id(&seen.ids, |ui| {
@@ -594,14 +626,65 @@ fn place(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, turns: &mut HashMap<u64, 
             place.scale = Vec3::from_array(to);
         })
     });
+    on_joint(rows, work);
 }
+
+/// Which joint of the figure above them objects hang on.
+fn on_joint(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    let ids = work.ids;
+    let editor = &work.session.editor;
+    let mut above = ids.iter().map(|&id| editor.joints_above(id));
+    let Some(mut names) = above.next() else {
+        return;
+    };
+    if !above.all(|other| other == names) {
+        return;
+    }
+    // One that the model does not have any more shows, too.
+    for name in ids.iter().filter_map(|&id| editor.parent_joint(id)) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let names: Vec<String> = names.into_iter().map(str::to_owned).collect();
+    let options: Vec<&str> = std::iter::once("None")
+        .chain(names.iter().map(String::as_str))
+        .collect();
+    let now = |&id: &u64| {
+        let joint = editor.parent_joint(id);
+        joint.map_or(0, |joint| {
+            let at = names.iter().position(|name| name == joint);
+            at.map_or(0, |at| at + 1)
+        })
+    };
+    let before: Vec<usize> = ids.iter().map(now).collect();
+    let mut after = before.clone();
+    let edit = rows.choice("On joint", &mut after, &options, None);
+    work.steps.apply(work.session, edit, |session, token| {
+        let changed = ids.iter().zip(before.iter().zip(&after));
+        let changed = changed.filter(|(_, (before, after))| before != after);
+        let changed: Vec<(u64, usize)> = changed.map(|(id, (_, after))| (*id, *after)).collect();
+        // A choice is the same for all that it changes.
+        let Some(&(_, choice)) = changed.first() else {
+            return Ok(());
+        };
+        let ids: Vec<u64> = changed.into_iter().map(|(id, _)| id).collect();
+        let joint = choice.checked_sub(1).map(|at| names[at].as_str());
+        session.editor.hang(&ids, joint, Some(token))
+    });
+}
+
+const VEHICLE: &str = "Vehicle";
 
 /// The sections of all parts that every selected object has.
 fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 13] = [
+    let sections: [(&str, Has, Take, Show); 18] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -614,6 +697,30 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.breakable.is_some(),
             |c| c.breakable = None,
             breakable::breakable,
+        ),
+        (
+            "Joint",
+            |c| c.joint.is_some(),
+            |c| c.joint = None,
+            moving::joint,
+        ),
+        (
+            VEHICLE,
+            |c| c.vehicle.is_some(),
+            |c| c.vehicle = None,
+            moving::vehicle,
+        ),
+        (
+            "Wheel",
+            |c| c.wheel.is_some(),
+            |c| c.wheel = None,
+            moving::wheel,
+        ),
+        (
+            "Ragdoll",
+            |c| c.ragdoll.is_some(),
+            |c| c.ragdoll = None,
+            moving::ragdoll,
         ),
         ("Light", |c| c.light.is_some(), |c| c.light = None, light),
         (
@@ -634,6 +741,12 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.camera.is_some(),
             |c| c.camera = None,
             camera,
+        ),
+        (
+            "Cutscene",
+            |c| c.sequence.is_some(),
+            |c| c.sequence = None,
+            sequence::sequence,
         ),
         (
             "Start Place",
@@ -668,6 +781,12 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     ];
     for (title, has, take, show) in sections {
         if work.all(has) && rows.removable_section(title, |rows| show(rows, work)) {
+            if title == VEHICLE {
+                // Its wheels are nothing without it.
+                let done = work.session.editor.remove_vehicles();
+                work.steps.problem = done.err().map(|e| e.to_string());
+                continue;
+            }
             let label = format!("Remove {title}");
             work.apply(&label, Edit::INSTANT, |_, parts| take(parts));
         }
@@ -1118,15 +1237,34 @@ fn missing(
         sound_file(rows, work, "Sound");
         sound_bank(rows, work, "Sound bank");
     }
+    if !work.all(|c| c.sequence.is_some()) {
+        sequence::file(rows, work, "Cutscene");
+    }
     if !work.all(|c| c.script.is_some()) {
         script_file(rows, work, "Script");
     }
-    let kinds: [(&'static str, bool); 9] = [
+    let kinds: [(&'static str, bool); 13] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
-        // Only a model can break.
+        // Only a model can break, and what breaks has no limbs.
         (
             "part_breakable",
-            work.all(|c| c.breakable.is_some()) || !work.all(|c| c.model.is_some()),
+            !work.all(|c| c.model.is_some() && c.breakable.is_none() && c.ragdoll.is_none()),
+        ),
+        (
+            "part_ragdoll",
+            !work.all(|c| c.breakable.is_none() && c.ragdoll.is_none()),
+        ),
+        ("part_joint", work.all(|c| c.joint.is_some())),
+        ("part_vehicle", work.all(|c| c.vehicle.is_some())),
+        // A wheel hangs on a vehicle.
+        (
+            "part_wheel",
+            work.all(|c| c.wheel.is_some())
+                || !work.ids.iter().all(|&id| {
+                    let editor = &work.session.editor;
+                    let above = editor.parent(id);
+                    above.is_some_and(|above| editor.vehicle(above).is_some())
+                }),
         ),
         ("part_light", work.all(|c| c.light.is_some())),
         ("part_reverb", work.all(|c| c.reverb.is_some())),
@@ -1164,6 +1302,12 @@ pub fn add_part(
     if let Some(kind) = navigation {
         return editor.add_navigation_part(kind);
     }
+    match part {
+        "part_joint" => return editor.join_selected(shapes),
+        "part_vehicle" => return editor.make_vehicles(shapes),
+        "part_wheel" => return editor.make_wheels(shapes),
+        _ => {}
+    }
     let ids: Vec<u64> = editor.selection().iter().copied().collect();
     editor.change_components("Add Part", None, &ids, |_, parts| match part {
         "part_collider" => {
@@ -1175,6 +1319,9 @@ pub fn add_part(
             parts.collider.get_or_insert_with(new);
         }
         "part_breakable" => breakable::add(parts, shapes),
+        "part_ragdoll" => {
+            parts.ragdoll.get_or_insert_default();
+        }
         "part_light" => {
             parts.light.get_or_insert_with(lamp);
         }

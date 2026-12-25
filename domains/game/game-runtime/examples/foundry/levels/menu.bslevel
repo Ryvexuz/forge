@@ -121,6 +121,10 @@ asset column model "models/column.glb"
   sha256 793bd9be0b2b13687e5b10b28007561a410d29a3521202cf22f7f2eff18e535a
   bytes 41520
 
+asset company_script script "scripts/lib/company.luau"
+  sha256 f9e84b0e996ffb3ab2bfde601ccbbd49cb24bed09e0d79b3ee4158c62e51c1a7
+  bytes 3623
+
 asset crane model "models/crane.glb"
   sha256 f609c1d4d63008de971b2c83aefc15c6bf6fd0fa7923a9ba5c052598f44ddaf3
   bytes 199644
@@ -166,8 +170,8 @@ asset furnace_low_1 sound "sounds/furnace_low_1.wav"
   bytes 120044
 
 asset furnace_script script "scripts/furnace.luau"
-  sha256 a455c4e6ccf24310020f697afca35a86ff7f733c9847c5c3547758b172d471e1
-  bytes 1963
+  sha256 1639270e0034541af839cfcf5e7a0f9d9e920ea1733b799f6ea39f0559eeaa34
+  bytes 2144
 
 asset furnace_solid model "models/furnace_solid.glb"
   sha256 61d47cec65f7cd61551d39b0145d78b372744e35672598801561a4709719af56
@@ -310,8 +314,8 @@ asset lost_1 sound "sounds/lost_1.wav"
   bytes 150138
 
 asset mates_script script "scripts/lib/mates.luau"
-  sha256 64ec7721e3a528a2e2e0cf0fd463a8f972dd6c05cae33311e779f2e5a0cbb2ab
-  bytes 2247
+  sha256 411661ebb83f424c1a0be6f3a684dbf769d072be2f78ddf2dd62cd70ec000f8e
+  bytes 2215
 
 asset melt_color_texture texture "textures/melt_color.jpg"
   sha256 892f0637746de0e392e3d558a63f5f4c453411a1dcbf12b006edbc59d97d5a3b
@@ -386,8 +390,8 @@ asset paint_rough_texture texture "textures/paint_rough.jpg"
   bytes 107439
 
 asset panels_script script "scripts/lib/panels.luau"
-  sha256 053663b933aa904c518cc5652e891f91d7c9e0fdd72c63643e4610a53d3221a3
-  bytes 6027
+  sha256 86f7d68d2b6758f3b4e1762fa52f156f75ef4a5d05df3bbaf9a9c5b23e7d322c
+  bytes 6026
 
 asset plan_script script "scripts/lib/plan.luau"
   sha256 7c2c5354ebbceb52aa4021145262e55aeaf4bfdcc0ac9545443a5e1c24f7bb6b
@@ -590,8 +594,8 @@ asset tick_1 sound "sounds/tick_1.wav"
   bytes 10124
 
 asset title_script script "scripts/title.luau"
-  sha256 dc0dd7a924d80632f4403394c318972308402fcb4d2c1039d8cd0bd038e3d9f4
-  bytes 4215
+  sha256 2eb17d6a72ece5bf73a74828b166d30f9060e4fb067ec72be30aa6b3d5af33e1
+  bytes 4825
 
 asset tower model "models/tower.glb"
   sha256 9180766dfac7194496f0be12ec07c87ceb33eac75a1d714892d98e8966acf4a4
@@ -1302,3 +1306,13 @@ entity 126 "Worker"
   position -2.6 0 6.6
   rotation-degrees 0 60 0
   model worker_3 animation "loaded"
+
+entity 127 "Fire light"
+  position 0 1.3 -3.6
+  light point 9 color 1 0.42 0.12 intensity 14
+  tags fire_light
+
+entity 128 "Fire light"
+  position 0 1.3 3.6
+  light point 9 color 1 0.42 0.12 intensity 14
+  tags fire_light

@@ -5,7 +5,6 @@
 //! A step is made of passes in which every agent is worked out from what was
 //! there before the pass, so the number of threads changes nothing.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 use foundation::vec::{Vec2, Vec3};
@@ -25,8 +24,22 @@ const ARRIVAL_TIME: f32 = 0.2;
 /// Turning right by 20 degrees, to pass someone who comes the other way.
 const ASIDE: (f32, f32) = (0.939_692_6, 0.342_020_14);
 
-thread_local! {
-    static SEARCH: RefCell<Search> = RefCell::new(Search::default());
+/// Searches that run beside each other. It does not depend on the threads, so
+/// that the result does not either.
+const SEARCHES_AT_ONCE: usize = 8;
+/// A search whose goal has since moved further than this starts again.
+const GOAL_DRIFT: f32 = 4.0;
+
+/// A path search of an agent that did not end in the step it began in.
+struct Begun {
+    search: Search,
+    surface: usize,
+    revision: u64,
+    filter: Filter,
+    start: NavPoint,
+    /// Where the agent wanted to go, and the point of the surface for it.
+    wanted: Vec3,
+    goal: NavPoint,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,8 +50,14 @@ pub struct CrowdSettings {
     pub time_horizon: f32,
     /// Seconds ahead that walls are.
     pub wall_horizon: f32,
-    /// Most path searches in one step; the others wait their turn.
+    /// Most path searches begun or gone on with in one step; the others wait
+    /// their turn.
     pub paths_per_step: usize,
+    /// Most polygons the searches of one step look at, together. A search that
+    /// needs more goes on in the next step, so no step waits for a long one.
+    /// Counted rather than timed, so that the result does not depend on how
+    /// fast the computer is.
+    pub search_nodes_per_step: usize,
     /// The result does not depend on it.
     pub threads: usize,
 }
@@ -50,6 +69,7 @@ impl Default for CrowdSettings {
             time_horizon: 1.5,
             wall_horizon: 0.25,
             paths_per_step: 64,
+            search_nodes_per_step: 2048,
             threads: 1,
         }
     }
@@ -270,6 +290,10 @@ pub struct Crowd {
     agents: Vec<Agent>,
     obstacles: BTreeMap<u64, Obstacle>,
     steps: u64,
+    /// By agent id. Looked at only for agents that still wait.
+    begun: BTreeMap<u64, Begun>,
+    /// Memory of finished searches.
+    spare: Vec<Search>,
     workers: Workers,
 }
 
@@ -280,6 +304,8 @@ impl Crowd {
             agents: Vec::new(),
             obstacles: BTreeMap::new(),
             steps: 0,
+            begun: BTreeMap::new(),
+            spare: Vec::new(),
             workers: Workers::new(settings.threads),
         }
     }
@@ -617,8 +643,15 @@ impl Crowd {
         }
     }
 
-    /// Runs the path searches whose turn it is, longest waiting first.
+    /// Runs the path searches whose turn it is, longest waiting first, until
+    /// they have looked at as much as one step allows.
     fn plan(&mut self, surfaces: &[NavMesh]) {
+        let agents = &self.agents;
+        self.begun.retain(|id, _| {
+            agents
+                .binary_search_by_key(id, |agent| agent.id)
+                .is_ok_and(|index| agents[index].wants_path.is_some())
+        });
         let mut waiting: Vec<(u64, usize)> = self
             .agents
             .iter()
@@ -628,44 +661,125 @@ impl Crowd {
             .collect();
         waiting.sort_unstable();
         waiting.truncate(self.settings.paths_per_step.max(1));
-        let jobs: Vec<(usize, NavPoint, Vec3, &AgentParams)> = waiting
-            .iter()
-            .filter_map(|&(_, index)| {
-                let agent = &self.agents[index];
-                Some((index, agent.ground?, agent.goal?, &agent.params))
-            })
-            .collect();
-        let found: Vec<(usize, Option<Path>)> =
-            self.workers.map(&jobs, 1, |&(index, start, goal, params)| {
-                let path = surfaces.get(params.surface).and_then(|mesh| {
-                    let goal = mesh.nearest(goal, mesh.default_extent(), &params.filter)?;
-                    Some(SEARCH.with(|search| {
-                        mesh.path_between(&mut search.borrow_mut(), start, goal, &params.filter)
-                    }))
+        let mut left = self.settings.search_nodes_per_step.max(1);
+        for group in waiting.chunks(SEARCHES_AT_ONCE) {
+            if left == 0 {
+                break;
+            }
+            let share = left.div_ceil(group.len());
+            let jobs: Vec<(usize, Option<Begun>)> = group
+                .iter()
+                .map(|&(_, index)| (index, self.take_search(index, surfaces)))
+                .collect();
+            let done = self.workers.map_owned(jobs, |(index, begun)| {
+                let Some(mut begun) = begun else {
+                    return (index, None, 0, None);
+                };
+                // Its surface was there when it was taken.
+                let Some(mesh) = surfaces.get(begun.surface) else {
+                    return (index, None, 0, None);
+                };
+                let (used, found) = mesh.advance_search(&mut begun.search, &begun.filter, share);
+                let path = found.map(|(corridor, complete)| {
+                    mesh.path_along(begun.start, begun.goal, corridor, complete)
                 });
-                (index, path)
+                // Finding the goal and drawing the line cost something too.
+                let used = used + 8 + path.as_ref().map_or(0, |path| path.corridor.len());
+                (index, Some(begun), used, path)
             });
-        for (index, path) in found {
-            let agent = &mut self.agents[index];
-            agent.wants_path = None;
-            agent.goal_moved = false;
-            match path {
-                Some(path) => {
-                    agent.end = path.end();
-                    agent.complete = path.complete;
-                    agent.remaining = path.length();
-                    agent.mark = agent.remaining;
-                    agent.mark_age = 0.0;
-                    agent.corridor = path.corridor;
-                    if agent.link.is_none() {
-                        agent.status = Status::Moving;
+            for (index, begun, used, path) in done {
+                left = left.saturating_sub(used);
+                match (begun, path) {
+                    (None, _) => self.unreachable(index),
+                    (Some(begun), None) => {
+                        self.begun.insert(self.agents[index].id, begun);
+                    }
+                    (Some(begun), Some(path)) => {
+                        self.take_path(index, &begun, path, surfaces);
+                        self.spare.push(begun.search);
                     }
                 }
-                None => {
-                    agent.give_up_path();
-                    agent.status = Status::Unreachable;
-                }
             }
+        }
+    }
+
+    /// The search of a waiting agent: the one it began earlier, or a new one.
+    /// `None` if there is nothing to search for.
+    fn take_search(&mut self, index: usize, surfaces: &[NavMesh]) -> Option<Begun> {
+        let agent = &self.agents[index];
+        let (start, wanted) = (agent.ground?, agent.goal?);
+        let params = &agent.params;
+        let begun = self.begun.remove(&agent.id);
+        let spare = match begun {
+            Some(begun)
+                if begun.surface == params.surface
+                    && begun.filter == params.filter
+                    && begun.wanted.distance(wanted) <= GOAL_DRIFT =>
+            {
+                return Some(begun);
+            }
+            begun => begun.map(|begun| begun.search),
+        };
+        let mesh = surfaces.get(params.surface)?;
+        let goal = mesh.nearest(wanted, mesh.default_extent(), &params.filter)?;
+        let mut search = spare.or_else(|| self.spare.pop()).unwrap_or_default();
+        mesh.begin_search(&mut search, start, goal, &params.filter);
+        Some(Begun {
+            search,
+            surface: params.surface,
+            revision: mesh.revision(),
+            filter: params.filter.clone(),
+            start,
+            wanted,
+            goal,
+        })
+    }
+
+    fn unreachable(&mut self, index: usize) {
+        let agent = &mut self.agents[index];
+        agent.wants_path = None;
+        agent.goal_moved = false;
+        agent.give_up_path();
+        agent.status = Status::Unreachable;
+    }
+
+    /// Sends the agent along the path its search ended with.
+    fn take_path(&mut self, index: usize, begun: &Begun, path: Path, surfaces: &[NavMesh]) {
+        let step = self.steps;
+        let agent = &mut self.agents[index];
+        agent.wants_path = None;
+        agent.goal_moved = false;
+        let Some(mesh) = surfaces.get(begun.surface) else {
+            return;
+        };
+        if begun.revision != mesh.revision() {
+            // Parts of the way may be gone, and a way that fell short may no
+            // longer do so.
+            let broken = path.corridor.iter().any(|s| {
+                !mesh.is_valid(s.poly)
+                    || s.hop
+                        .is_some_and(|hop| mesh.links.get(&hop.link).is_none_or(|l| !l.enabled))
+            });
+            if broken {
+                agent.ask(step);
+                return;
+            }
+            if !path.complete {
+                agent.ask(step);
+            }
+        }
+        // The goal moved while the search ran.
+        agent.goal_moved = agent
+            .goal
+            .is_some_and(|goal| goal.distance(begun.wanted) >= 0.01);
+        agent.end = path.end();
+        agent.complete = path.complete;
+        agent.remaining = path.length();
+        agent.mark = agent.remaining;
+        agent.mark_age = 0.0;
+        agent.corridor = path.corridor;
+        if agent.link.is_none() {
+            agent.status = Status::Moving;
         }
     }
 
@@ -951,6 +1065,24 @@ fn locate(agent: &mut Agent, mesh: &NavMesh, step: u64) {
             position,
         });
         return;
+    }
+
+    // One without a way, as while it waits for its search, mostly stays where
+    // it was: that is far cheaper to see than to look for the ground again.
+    if agent.corridor.is_empty()
+        && let Some(ground) = agent.ground
+        && let Some((tile, poly)) = mesh.poly(ground.poly)
+        && agent.params.filter.allows(tile.data.polys[poly].area)
+        && tile.covers(poly, at)
+    {
+        let height = tile.height(poly, at);
+        if (height - agent.position.y).abs() <= level {
+            agent.ground = Some(NavPoint {
+                poly: ground.poly,
+                position: Vec3::new(at.x, height, at.y),
+            });
+            return;
+        }
     }
 
     let found = mesh.nearest(agent.position, mesh.default_extent(), &agent.params.filter);

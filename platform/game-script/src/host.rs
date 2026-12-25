@@ -272,6 +272,9 @@ pub trait GameHost {
         properties: BTreeMap<String, ScriptValue>,
         everyone: bool,
     ) -> Result<Spawned, String>;
+    /// Something that was just spawned is to end after so many seconds of steps. The host has
+    /// [`ScriptRuntime::destroy`](crate::ScriptRuntime::destroy) do it then.
+    fn set_lifetime(&mut self, entity: EntityId, seconds: f32);
     /// Called at the end of a fixed step, after `on_destroy` ran.
     fn destroy(&mut self, entity: EntityId);
 
@@ -521,6 +524,51 @@ pub trait GameHost {
     /// Things that come apart, for `entity:strike`, `world.blast` and `on_break`. A game without
     /// them answers `None`.
     fn breaking(&mut self) -> Option<&mut dyn crate::BreakHost> {
+        None
+    }
+
+    /// Joints and vehicles, for `entity:join`, `entity:drive` and `on_joint_break`. A game without
+    /// them answers `None`.
+    fn joints(&mut self) -> Option<&mut dyn crate::JointHost> {
+        None
+    }
+
+    /// What moves along with something else, for `entity:attach_to`. A game without it answers
+    /// `None`.
+    fn carrying(&mut self) -> Option<&mut dyn crate::CarryHost> {
+        None
+    }
+
+    /// Cutscenes, for `entity:play_sequence`. A game without them answers `None`.
+    fn sequences(&mut self) -> Option<&mut dyn crate::SequenceHost> {
+        None
+    }
+
+    /// Figures that fall down, for `entity:go_limp`. A game without them answers `None`.
+    fn limp(&mut self) -> Option<&mut dyn crate::LimpHost> {
+        None
+    }
+
+    /// Hosting and joining, for `net.host`, `net.join` and `net.state`. A game that is always played
+    /// alone answers `None`.
+    fn meeting(&mut self) -> Option<&mut dyn crate::MeetHost> {
+        None
+    }
+
+    /// Lights, colours and what is seen, for `entity:set_light`, `entity.visible` and the like. A game
+    /// that shows nothing answers `None`.
+    fn looks(&mut self) -> Option<&mut dyn crate::LookHost> {
+        None
+    }
+
+    /// Pausing, the speed of time and the end of the program. Without it time always goes on.
+    fn clock(&mut self) -> Option<&mut dyn crate::ClockHost> {
+        None
+    }
+
+    /// The mouse, the devices and the picture of the player here. A game that nobody sees answers
+    /// `None`.
+    fn sight(&mut self) -> Option<&mut dyn crate::SightHost> {
         None
     }
 

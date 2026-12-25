@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::Arc;
 
 use foundation::mat::DMat4;
 use foundation::quat::{DQuat, Quat};
@@ -20,8 +21,10 @@ use live_link::level_document::{
 };
 use viewport_tools::Change;
 
+mod hanging;
 mod land;
 mod marks;
+mod moving;
 mod navigation;
 mod paint;
 mod parts;
@@ -32,6 +35,7 @@ mod structure;
 mod terrain;
 mod viewport;
 
+pub use hanging::Joints;
 pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
 pub use navigation::{NavKind, NavShape, WALKER_SIZE};
 pub use paint::ShapeRule;
@@ -269,8 +273,8 @@ impl Tx<'_> {
         }
     }
 
-    /// Change what every entity value of the level points at. `None` removes
-    /// the value. Returns how many were removed.
+    /// Change what every entity value and joint of the level points at. `None`
+    /// removes the value or joint. Returns how many were removed.
     fn retarget(&mut self, to: &dyn Fn(u64) -> Option<u64>) -> usize {
         fn wants(value: &Value, to: &dyn Fn(u64) -> Option<u64>) -> bool {
             matches!(value, Value::Entity(id) if to(*id) != Some(*id))
@@ -298,10 +302,16 @@ impl Tx<'_> {
             let Some(entity) = self.level.entities.get_mut(&id) else {
                 continue;
             };
-            if Self::values_mut(entity)
-                .iter()
-                .any(|map| map.values().any(|value| wants(value, to)))
-            {
+            let values = Self::values_mut(entity);
+            let mut values = values.iter().flat_map(|map| map.values());
+            let mut changes = values.any(|value| wants(value, to));
+            let joints = moving::joints_mut(entity);
+            let mut links = joints.iter().flat_map(|joint| joint.iter());
+            changes |= links.any(|joint| joint.links().any(|id| to(id) != Some(id)));
+            let scenes = moving::sequences_mut(entity);
+            let mut roles = scenes.iter().flat_map(|scene| scene.roles.values());
+            changes |= roles.any(|&id| to(id) != Some(id));
+            if changes {
                 self.keep_entity(id);
                 let Some(entity) = self.level.entities.get_mut(&id) else {
                     continue;
@@ -310,6 +320,20 @@ impl Tx<'_> {
                     .into_iter()
                     .map(|map| change(map, to))
                     .sum::<usize>();
+                for joint in moving::joints_mut(entity) {
+                    let follows = |id: &mut u64| to(*id).map(|new| *id = new).is_some();
+                    let links = joint.as_mut().map(|joint| joint.links_mut().all(follows));
+                    if links == Some(false) {
+                        // Half a joint holds nothing.
+                        *joint = None;
+                        removed += 1;
+                    }
+                }
+                for scene in moving::sequences_mut(entity) {
+                    let before = scene.roles.len();
+                    (scene.roles).retain(|_, id| to(*id).map(|new| *id = new).is_some());
+                    removed += before - scene.roles.len();
+                }
                 if let Content::Instance(instance) = &mut entity.content {
                     instance
                         .overrides
@@ -356,6 +380,7 @@ pub struct LevelEditor {
     drag: Option<Vec<Dragged>>,
     stroke: Option<terrain::Stroke>,
     revision: u64,
+    figures: BTreeMap<String, Arc<Joints>>,
 }
 
 impl LevelEditor {
@@ -372,6 +397,7 @@ impl LevelEditor {
             drag: None,
             stroke: None,
             revision: 0,
+            figures: BTreeMap::new(),
         })
     }
 
@@ -441,16 +467,20 @@ impl LevelEditor {
 
     /// Every entity, and every part that a prefab adds.
     pub fn objects(&self) -> impl Iterator<Item = u64> + '_ {
-        self.level.entities.iter().flat_map(|(&id, entity)| {
-            let nodes = match &entity.content {
-                Content::Instance(instance) => self.level.prefabs.get(&instance.prefab),
-                Content::Own(_) => None,
-            };
-            let parts = (nodes.into_iter().flat_map(|prefab| &prefab.nodes))
-                .filter(|(_, node)| node.parent.is_some())
-                .map(move |(&node, _)| prefab_child_id(id, node));
-            std::iter::once(id).chain(parts)
-        })
+        let entities = self.level.entities.keys();
+        entities.flat_map(|&id| self.with_parts(id))
+    }
+
+    /// An entity and the parts that its prefab adds.
+    fn with_parts(&self, id: u64) -> impl Iterator<Item = u64> + use<'_> {
+        let nodes = match self.level.entities.get(&id).map(|entity| &entity.content) {
+            Some(Content::Instance(instance)) => self.level.prefabs.get(&instance.prefab),
+            _ => None,
+        };
+        let parts = (nodes.into_iter().flat_map(|prefab| &prefab.nodes))
+            .filter(|(_, node)| node.parent.is_some())
+            .map(move |(&node, _)| prefab_child_id(id, node));
+        std::iter::once(id).chain(parts)
     }
 
     /// The prefab copy that `id` is a part of.
@@ -517,18 +547,10 @@ impl LevelEditor {
         Some(at)
     }
 
-    /// Everything above `id` and itself, outermost first.
-    fn chain(&self, id: u64) -> Vec<Transform> {
-        let mut chain: Vec<_> = std::iter::successors(Some(id), |&at| self.parent(at))
-            .filter_map(|at| self.local(at))
-            .collect();
-        chain.reverse();
-        chain
-    }
-
     /// Where `id` stands in the world.
     fn world(&self, id: u64) -> DTransform {
-        (self.chain(id).into_iter()).fold(DTransform::IDENTITY, |above, at| place(above, wide(at)))
+        let space = self.space(id);
+        self.local(id).map_or(space, |at| place(space, wide(at)))
     }
 
     /// Where `id` stands in the world, as the game has it.
@@ -617,19 +639,14 @@ impl LevelEditor {
             let (Some(local), Some(world)) = (self.local(id), self.handle(id)) else {
                 continue;
             };
-            let (above, parent_turn) =
-                self.parent(id)
-                    .map_or((DMat4::IDENTITY, DQuat::IDENTITY), |above| {
-                        let turn = self.handle(above).map_or(DQuat::IDENTITY, |at| at.rotation);
-                        (self.world_matrix(above), turn)
-                    });
-            if let Some(into_parent) = above.inverse() {
+            let space = self.space(id);
+            if let Some(into_parent) = space.to_mat4().inverse() {
                 dragged.push(Dragged {
                     id,
                     local,
                     world,
                     into_parent,
-                    parent_turn,
+                    parent_turn: space.rotation,
                 });
             }
         }
@@ -855,6 +872,60 @@ impl LevelEditor {
             // Only the ground is written by the editor itself, and maybe to another place.
             if known.path == asset.path || asset.kind == AssetKind::Ground {
                 *known = asset;
+            }
+        }
+    }
+
+    /// Goes on after files were moved. `new_path` says where to, and `now` is the level as it is
+    /// on the disk since then. All steps know the files under their new paths afterwards. This
+    /// is no step either, and moving the files back is another call.
+    ///
+    /// `false` if anything else in the level is different, or something is just being dragged.
+    /// Nothing has changed then.
+    pub(crate) fn follow(
+        &mut self,
+        now: &LevelDocument,
+        new_path: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        if self.drag.is_some() || self.stroke.is_some() {
+            return false;
+        }
+        // The file at this path, if it changed because it names one that was moved.
+        let on_disk: BTreeMap<&str, &Asset> = (now.assets.values())
+            .map(|asset| (asset.path.as_str(), asset))
+            .collect();
+        let follow = |asset: &mut Asset| {
+            if let Some(new) = new_path(&asset.path) {
+                asset.path = new;
+            }
+            if let Some(known) = on_disk.get(asset.path.as_str())
+                && known.kind == asset.kind
+            {
+                asset.clone_from(known);
+            }
+        };
+        let mut assets = self.level.assets.clone();
+        assets.values_mut().for_each(follow);
+        let before = std::mem::replace(&mut self.level.assets, assets);
+        if self.level != *now {
+            self.level.assets = before;
+            return false;
+        }
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            step.parts.assets.values_mut().flatten().for_each(follow);
+        }
+        self.revision += 1;
+        true
+    }
+
+    /// Tells the steps where files are that were moved, and that the level itself does not use
+    /// now. A step can bring them back.
+    pub fn steps_follow(&mut self, new_path: &dyn Fn(&str) -> Option<String>) {
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            for asset in step.parts.assets.values_mut().flatten() {
+                if let Some(new) = new_path(&asset.path) {
+                    asset.path = new;
+                }
             }
         }
     }

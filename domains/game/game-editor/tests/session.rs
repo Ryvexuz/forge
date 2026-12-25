@@ -520,3 +520,72 @@ fn files_for_scripts_are_listed_renamed_and_removed_with_their_parts() {
     session.editor.undo();
     assert_eq!(names(&mut session).len(), there.len() + 1);
 }
+
+#[test]
+fn a_sword_hangs_in_the_hand_of_a_figure() {
+    let folder = Folder::new("joint");
+    let mut session = folder.open();
+    until(&mut session, "the figure", |session| {
+        loaded(session) && session.model("player_model").is_some()
+    });
+    let editor = &mut session.editor;
+    let mut sword = Entity::new("Sword", Components::default());
+    sword.parent = Some(3);
+    sword.transform.translation = Vec3::new(0.5, 0.2, -0.3);
+    let sword = editor.add(sword).unwrap();
+    let first = editor.level().clone();
+    let place = |editor: &game_editor::level_edit::LevelEditor| editor.stands(sword).translation;
+    let near = |a: Vec3, b: Vec3| assert!((a - b).length() < 1e-5, "{a:?} {b:?}");
+    let before = place(editor);
+
+    // On another joint it stays where it is, and its place is next to that joint.
+    let names = editor.joints_above(sword);
+    assert_eq!(names.len(), 7, "{names:?}");
+    assert!(names.contains(&"arm.r"));
+    assert!(editor.joints_above(3).is_empty());
+    editor.hang(&[sword], Some("arm.r"), Some(1)).unwrap();
+    near(place(editor), before);
+    let arm = Vec3::new(0.29, 0.42, 0.0);
+    let local = editor.local(sword).unwrap().translation;
+    near(local, Vec3::new(0.5, 0.2, -0.3) - arm);
+
+    // It is there in the picture, moves along with the figure, and handles move it in the world.
+    let nothing = |_: u64, at: &mut Transform| at.translation = Vec3::ZERO;
+    editor
+        .change_places("Move", None, &[sword], nothing)
+        .unwrap();
+    near(place(editor), Vec3::new(0.29, 0.91 + 0.42, 9.0));
+    editor.select([3]);
+    let turn = Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2);
+    editor
+        .change_places("Rotate", None, &[3], |_, at| at.rotation = turn)
+        .unwrap();
+    near(place(editor), Vec3::new(0.0, 1.33, 9.0 - 0.29));
+    editor.select([sword]);
+    let from = place(editor);
+    assert!(editor.begin_drag());
+    let by = DVec3::new(0.3, 0.1, -0.2);
+    editor.drag_to(&viewport_tools::Change::Move(by));
+    editor.finish_drag("Move").unwrap();
+    near(place(editor), from + Vec3::from(by));
+
+    // A prefab does not know what it hangs on, but its copy does.
+    let there = place(editor);
+    editor.make_prefab(sword, "sword").unwrap();
+    assert_eq!(editor.parent_joint(sword), Some("arm.r"));
+    near(place(editor), there);
+    let text = editor.level().to_text().unwrap();
+    assert_eq!(&LevelDocument::from_text(&text).unwrap(), editor.level());
+
+    // Next to something else there is no such joint.
+    editor.reparent_selected(None).unwrap();
+    assert_eq!(editor.parent_joint(sword), None);
+    near(place(editor), there);
+    assert!(editor.hang(&[sword], Some("arm.r"), None).is_err());
+
+    // Hanging was one step.
+    for _ in 0..6 {
+        assert!(editor.undo());
+    }
+    assert_eq!(editor.level(), &first);
+}

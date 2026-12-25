@@ -5,9 +5,11 @@
 //! Until something hits it hard enough, a breakable entity is an ordinary body. After that
 //! [`Breaking`] has a body for every part that still holds together.
 
+mod burst;
 mod preview;
 mod shared;
 
+use burst::Burst;
 pub use preview::{CutLine, CutPreview, Cuts};
 pub use shared::{Blast, News, Outline};
 
@@ -752,6 +754,12 @@ struct Broken {
     main: Option<Id>,
 }
 
+impl Whole {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 /// What can break in a level, and what has.
 pub struct Breaking {
     whole: BTreeMap<EntityId, Whole>,
@@ -762,6 +770,8 @@ pub struct Breaking {
     broke: Vec<Broke>,
     /// The last explosion that reached each broken entity.
     blasts: BTreeMap<EntityId, Blast>,
+    /// Pushes for what scripts shattered, once it is in pieces.
+    bursts: BTreeMap<EntityId, Burst>,
     /// Where something gave way or was thrown, until others are told.
     fresh: BTreeSet<EntityId>,
 }
@@ -777,6 +787,7 @@ impl Default for Breaking {
             before: BTreeMap::new(),
             broke: Vec::new(),
             blasts: BTreeMap::new(),
+            bursts: BTreeMap::new(),
             fresh: BTreeSet::new(),
         }
     }
@@ -807,6 +818,7 @@ impl Breaking {
     pub fn remove(&mut self, id: EntityId, physics: &mut Physics) -> bool {
         self.whole.remove(&id);
         self.blasts.remove(&id);
+        self.bursts.remove(&id);
         self.fresh.remove(&id);
         // It is there: both lists change together.
         self.broken.remove(&id).is_some() && self.destruction.remove(physics, id).is_ok()
@@ -929,6 +941,7 @@ impl Breaking {
         }
         let updated = self.destruction.update(physics, seconds);
         updated.map_err(|e| format!("something that breaks: {e}"))?;
+        self.burst(physics)?;
         self.report();
         if !self.destruction.breaks().is_empty() || !self.destruction.removed().is_empty() {
             self.choose_main(physics);
@@ -1016,6 +1029,11 @@ impl Breaking {
         }
     }
 
+    /// What came apart since it was last taken.
+    pub fn broke(&self) -> &[Broke] {
+        &self.broke
+    }
+
     /// What came apart since the last call.
     pub fn take_broke(&mut self) -> Vec<Broke> {
         std::mem::take(&mut self.broke)
@@ -1039,7 +1057,12 @@ impl Breaking {
                 self.destruction.strike(id, at, impulse, reach, cause);
                 Ok(())
             }
-            None => (self.destruction.shatter(id)).map_err(|e| e.to_string()),
+            None => {
+                let shattered = self.destruction.shatter(id);
+                shattered.map_err(|e| e.to_string())?;
+                self.plan_burst(id, physics);
+                Ok(())
+            }
         }
     }
 
@@ -1065,15 +1088,7 @@ impl Breaking {
         let reached: BTreeSet<EntityId> = near.iter().map(|&body| self.owner(body)).collect();
         for id in reached {
             if self.is_broken(id) && !self.is_led(id) {
-                let count = self.blasts.get(&id).map_or(0, |last| last.count) + 1;
-                let blast = Blast {
-                    count,
-                    at,
-                    radius,
-                    speed,
-                };
-                self.blasts.insert(id, blast);
-                self.fresh.insert(id);
+                self.thrown(id, at, radius, speed);
             }
         }
         Ok(())
@@ -1085,8 +1100,10 @@ impl Breaking {
         broken.or_else(|| self.whole.contains_key(&id).then_some(0.0))
     }
 
-    /// The parts of a broken entity that lie or stand still, and are more than crumbs.
-    pub fn resting(&self, id: EntityId, physics: &Physics) -> Vec<Id> {
+    /// The parts of a broken entity that lie or stand still, and are more than crumbs. What stands
+    /// keeps its body while pieces come off, so each part says how many are left of it, too: they
+    /// only get fewer.
+    pub fn resting(&self, id: EntityId, physics: &Physics) -> Vec<(Id, usize)> {
         let parts = self.destruction.clusters(physics);
         let still = |body: Id| physics.body(body).is_some_and(|state| state.sleeping);
         let large = |body: Id| {
@@ -1095,19 +1112,25 @@ impl Breaking {
         };
         parts
             .filter(|p| p.object == id && (p.anchored || still(p.body)) && large(p.body))
-            .map(|p| p.body)
+            .map(|p| (p.body, p.chunks))
             .collect()
     }
 
     /// The convex shapes in the world that some parts of a broken entity are made of.
-    pub fn hulls(&self, id: EntityId, bodies: &[Id], physics: &Physics) -> Vec<Vec<Vec3>> {
+    pub fn hulls(
+        &self,
+        id: EntityId,
+        parts_at_rest: &[(Id, usize)],
+        physics: &Physics,
+    ) -> Vec<Vec<Vec3>> {
         let Some(pieces) = (self.broken.get(&id)).and_then(|b| b.whole.model.pieces.as_ref())
         else {
             return Vec::new();
         };
         let parts = self.destruction.clusters(physics);
         let mut out = Vec::new();
-        for part in parts.filter(|p| bodies.contains(&p.body)) {
+        let wanted = |body: Id| parts_at_rest.iter().any(|(there, _)| *there == body);
+        for part in parts.filter(|p| wanted(p.body)) {
             let at = part.transform;
             let hulls = part.pieces.iter();
             for hull in hulls.flat_map(|&piece| &pieces.cut.shape.pieces[piece].hulls) {

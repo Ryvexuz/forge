@@ -120,10 +120,15 @@ fn elastic_and_inelastic_collisions_keep_momentum() {
 }
 
 fn car(w: &mut World) {
+    car_facing(w, false);
+}
+
+fn car_facing(w: &mut World, backwards: bool) {
+    let side: f32 = if backwards { -1.0 } else { 1.0 };
     let chassis = dynamic(cube(v(1.8, 0.6, 4.0)), 1200.0, v(0.0, 0.9, 0.0));
     w.add(10, &chassis).unwrap();
-    let wheel = |x, z, steered, driven| WheelSpec {
-        attach: v(x, -0.1, z),
+    let wheel = |x: f32, z: f32, steered, driven| WheelSpec {
+        attach: v(x * side, -0.1, z * side),
         radius: 0.35,
         rest_length: 0.3,
         travel: 0.2,
@@ -146,8 +151,35 @@ fn car(w: &mut World) {
         max_steer: 0.3,
         grip: 1.2,
         drag: 1.0,
+        backwards,
     };
     w.add_vehicle(10, &spec).unwrap();
+}
+
+#[test]
+fn a_vehicle_that_faces_the_other_way_drives_the_same() {
+    let trip = |backwards| {
+        let mut w = world();
+        floor(&mut w, 1);
+        car_facing(&mut w, backwards);
+        let input = VehicleInput {
+            throttle: 0.5,
+            steer: 0.5,
+            brake: 0.0,
+        };
+        w.drive(10, input).unwrap();
+        run(&mut w, 2.5);
+        let state = w.vehicle(10).unwrap();
+        assert!(state.wheels.iter().all(|w| w.on_ground && w.spin > 5.0));
+        close(state.wheels[0].steer, 0.15, 1.0e-6);
+        (at(&w, 10), state.speed)
+    };
+    let (there, speed) = trip(false);
+    let (back, same) = trip(true);
+    assert!(speed > 5.0 && there.z > 5.0 && there.x < -0.5, "{there:?}");
+    close(same, speed, 0.01);
+    close(back.x, -there.x, 0.02);
+    close(back.z, -there.z, 0.02);
 }
 
 #[test]
@@ -560,6 +592,16 @@ fn casts_and_overlaps_find_what_is_there() {
     assert!(found(3.0).is_empty());
 }
 
+fn joined(a: u64, b: u64, spec: JointSpec) -> Joining {
+    Joining {
+        a: Some(a),
+        b,
+        spec,
+        settings: JointSettings::default(),
+        rest: None,
+    }
+}
+
 #[test]
 fn a_ragdoll_knee_bends_within_its_limits_and_stays_joined() {
     let mut w = World::new(Config {
@@ -576,7 +618,7 @@ fn a_ragdoll_knee_bends_within_its_limits_and_stays_joined() {
             (1, dynamic(bone(), 8.0, v(0.0, 2.0, 0.0))),
             (2, dynamic(bone(), 4.0, v(0.0, 1.5, 0.0))),
         ],
-        joints: vec![(
+        joints: vec![joined(
             1,
             2,
             JointSpec::Hinge {
@@ -585,6 +627,7 @@ fn a_ragdoll_knee_bends_within_its_limits_and_stays_joined() {
                 limits: Some([0.0, 2.0]),
             },
         )],
+        ..RagdollSpec::default()
     };
     assert_eq!(w.add_ragdoll(&ragdoll).unwrap().len(), 1);
     w.set_velocity(2, v(0.0, 0.0, 8.0)).unwrap();
@@ -614,10 +657,44 @@ fn a_refused_ragdoll_leaves_nothing_behind() {
     let mut w = world();
     let ragdoll = RagdollSpec {
         bones: vec![(1, dynamic(ball(0.1), 1.0, Vec3::ZERO))],
-        joints: vec![(1, 7, JointSpec::Ball { anchor: Vec3::ZERO })],
+        joints: vec![joined(1, 7, JointSpec::Ball { anchor: Vec3::ZERO })],
+        ..RagdollSpec::default()
+    };
+    assert!(w.add_ragdoll(&ragdoll).is_err());
+    let ragdoll = RagdollSpec {
+        joints: Vec::new(),
+        through: vec![(1, 7)],
+        ..ragdoll
     };
     assert!(w.add_ragdoll(&ragdoll).is_err());
     assert_eq!(w.ids().count(), 0);
+}
+
+#[test]
+fn bones_that_touch_at_rest_are_not_pushed_apart() {
+    let apart = |through: Vec<(u64, u64)>| {
+        let mut w = World::new(Config {
+            gravity: Vec3::ZERO,
+            ..Config::default()
+        })
+        .unwrap();
+        let ragdoll = RagdollSpec {
+            bones: vec![
+                (1, dynamic(ball(0.2), 1.0, Vec3::ZERO)),
+                (2, dynamic(ball(0.2), 1.0, v(0.3, 0.0, 0.0))),
+            ],
+            joints: Vec::new(),
+            through,
+        };
+        w.add_ragdoll(&ragdoll).unwrap();
+        for _ in 0..60 {
+            w.step(DT).unwrap();
+        }
+        assert!(w.broken_joints().is_empty());
+        w.body(2).unwrap().transform.translation.x - w.body(1).unwrap().transform.translation.x
+    };
+    assert!(apart(Vec::new()) > 0.35);
+    close(apart(vec![(1, 2)]), 0.3, 1e-6);
 }
 
 #[test]
@@ -778,5 +855,206 @@ fn turns_go_back_into_a_world_bit_for_bit() {
         let twice = w.body(1000 + i).unwrap().transform.rotation;
         let bits = |q: Quat| q.to_xyzw().map(f32::to_bits);
         assert_eq!(bits(once), bits(twice), "{i}");
+        // One rounding step over unit length.
+        let long = Quat::from_xyzw(once.to_xyzw().map(|x| x * (1.0 + f32::EPSILON)));
+        w.teleport(1000 + i, spec.transform.translation, long)
+            .unwrap();
+        let read = w.body(1000 + i).unwrap().transform.rotation;
+        assert_eq!(bits(long), bits(read), "{i}");
     }
+}
+
+/// A static wall of four blocks in a row, a metre each, its top at 1 m.
+fn row() -> BodySpec {
+    let parts = (0..4)
+        .map(|i| {
+            let block = Shape::Box(v(1.0, 1.0, 1.0));
+            (v(i as f32, 0.0, 0.0), Quat::IDENTITY, block)
+        })
+        .collect();
+    BodySpec::new(Shape::Compound(parts), BodyType::Static, v(0.0, 0.5, 0.0))
+}
+
+#[test]
+fn parts_of_a_body_can_be_taken_away_and_it_stays_one_body() {
+    let mut w = World::new(Config::default()).unwrap();
+    w.add_parts(1, &row()).unwrap();
+    assert_eq!(w.ids().count(), 1);
+    // A plank across the second and third blocks.
+    let plank = BodySpec::new(
+        Shape::Box(v(1.6, 0.2, 0.5)),
+        BodyType::Dynamic { mass: 10.0 },
+        v(1.5, 1.1, 0.0),
+    );
+    w.add(2, &plank).unwrap();
+    let mut events = Vec::new();
+    let mut run = |w: &mut World, steps: usize| {
+        events.clear();
+        for _ in 0..steps {
+            w.step(1.0 / 60.0).unwrap();
+            events.extend_from_slice(w.events());
+        }
+        events.clone()
+    };
+    let met = run(&mut w, 120);
+    assert!(
+        matches!(met[..], [ContactEvent::Begin { a: 1, b: 2, .. }]),
+        "{met:?}"
+    );
+    assert!(w.body(2).unwrap().sleeping);
+    let filter = QueryFilter::default();
+    assert_eq!(
+        w.overlap(
+            &Shape::Box(v(3.0, 0.5, 0.5)),
+            v(1.5, 0.5, 0.0),
+            Quat::IDENTITY,
+            &filter
+        ),
+        Ok(vec![1])
+    );
+    // Under one end: it still rests on the other block, and is woken.
+    w.remove_parts(1, &[2]).unwrap();
+    assert!(!w.body(2).unwrap().sleeping);
+    assert_eq!(run(&mut w, 2), []);
+    // What is gone is passed over, what never was is not.
+    w.remove_parts(1, &[2]).unwrap();
+    assert_eq!(w.remove_parts(1, &[4]), Err(Error::Invalid("part")));
+    let down = v(0.0, -1.0, 0.0);
+    let hit = w.raycast(v(3.0, 3.0, 0.0), down, 10.0, &filter).unwrap();
+    assert_eq!(hit.id, 1);
+    // The last block it rests on goes: the contact ends and the plank falls.
+    w.remove_parts(1, &[1]).unwrap();
+    let parted = run(&mut w, 1);
+    assert!(
+        matches!(parted[..], [ContactEvent::End { a: 1, b: 2, .. }]),
+        "{parted:?}"
+    );
+    run(&mut w, 60);
+    assert!(w.body(2).unwrap().transform.translation.y < 0.5);
+    assert_eq!(
+        w.remove_parts(1, &[0, 3]),
+        Err(Error::Invalid("the last part"))
+    );
+    assert_eq!(
+        w.set_scale(1, v(2.0, 2.0, 2.0)),
+        Err(Error::Invalid("scale of a body of parts"))
+    );
+    w.remove(1).unwrap();
+    assert_eq!(
+        w.raycast(v(3.0, 3.0, 0.0), down, 10.0, &filter)
+            .map(|h| h.id),
+        None
+    );
+}
+
+#[test]
+fn a_blow_on_a_body_of_parts_is_the_whole_blow() {
+    // A plank dropped flat across two blocks hits as hard as on one long one.
+    let hit = |whole: bool| {
+        let mut w = World::new(Config::default()).unwrap();
+        if whole {
+            let long = Shape::Box(v(4.0, 1.0, 1.0));
+            let spec = BodySpec::new(long, BodyType::Static, v(1.5, 0.5, 0.0));
+            w.add(1, &spec).unwrap();
+        } else {
+            w.add_parts(1, &row()).unwrap();
+        }
+        let plank = BodySpec::new(
+            Shape::Box(v(1.6, 0.2, 0.5)),
+            BodyType::Dynamic { mass: 10.0 },
+            v(1.5, 2.0, 0.0),
+        );
+        w.add(2, &plank).unwrap();
+        for _ in 0..120 {
+            w.step(1.0 / 60.0).unwrap();
+            if let Some(&ContactEvent::Begin {
+                impulse, closing, ..
+            }) = w.events().first()
+            {
+                return (impulse, closing);
+            }
+        }
+        panic!("the plank never landed");
+    };
+    let (one, parts) = (hit(true), hit(false));
+    assert!(one.0 > 0.0 && one.1 > 1.0, "{one:?}");
+    assert!((parts.0 - one.0).abs() < 0.2 * one.0, "{parts:?} {one:?}");
+    assert!((parts.1 - one.1).abs() < 0.2, "{parts:?} {one:?}");
+}
+
+#[test]
+fn a_character_stands_on_a_body_of_parts_and_is_stopped_by_it() {
+    let mut w = World::new(Config::default()).unwrap();
+    // A floor of blocks with two more stacked at its far end, all one body.
+    let block = |x: f32, y: f32| {
+        let cube = Shape::Box(v(1.0, 1.0, 1.0));
+        (v(x, y, 0.0), Quat::IDENTITY, cube)
+    };
+    let mut parts: Vec<_> = (0..4).map(|i| block(i as f32, 0.0)).collect();
+    parts.extend([block(3.0, 1.0), block(3.0, 2.0)]);
+    let shape = Shape::Compound(parts);
+    let spec = BodySpec::new(shape, BodyType::Static, v(0.0, -0.5, 0.0));
+    w.add_parts(1, &spec).unwrap();
+    w.add_character(2, &CharacterSpec::default(), v(0.0, 0.95, 0.0))
+        .unwrap();
+    w.walk(2, v(3.0, 0.0, 0.0)).unwrap();
+    let mut events = Vec::new();
+    for n in 0..90 {
+        w.step(1.0 / 60.0).unwrap();
+        let at = w.body(2).unwrap().transform.translation;
+        events.extend(w.events().iter().map(|&e| (n, at, e)));
+    }
+    assert!(
+        matches!(events[..], [(_, _, ContactEvent::Begin { a: 1, b: 2, .. })]),
+        "{events:#?}"
+    );
+    assert!(w.character(2).unwrap().grounded);
+    let at = w.body(2).unwrap().transform.translation;
+    assert!(at.x > 1.8 && at.x < 2.3 && at.y < 1.0, "{at:?}");
+    // It moves as one.
+    w.teleport(1, v(0.0, -0.5, 10.0), Quat::IDENTITY).unwrap();
+    let down = v(0.0, -1.0, 0.0);
+    let filter = QueryFilter::default();
+    let hit = w.raycast(v(3.0, 5.0, 10.0), down, 10.0, &filter).unwrap();
+    assert_eq!(hit.id, 1);
+    // The top of the second block stacked on the floor is at 2 m.
+    assert!((hit.distance - 3.0).abs() < 1e-3, "{}", hit.distance);
+    w.remove(1).unwrap();
+    assert!(w.raycast(v(3.0, 5.0, 10.0), down, 10.0, &filter).is_none());
+}
+
+#[test]
+fn a_ready_shape_collides_as_the_shape_it_was_made_from() {
+    let points: Vec<Vec3> = (0..8)
+        .map(|i| {
+            let side = |bit: i32| if i & bit == 0 { -0.5 } else { 0.5 };
+            v(side(1), side(2), side(4))
+        })
+        .collect();
+    let ready = Shape::Ready(ReadyShape::new(&Shape::ConvexHull(points.clone())).unwrap());
+    let fall = |shape: &Shape| {
+        let mut w = World::new(Config::default()).unwrap();
+        let ground = Shape::Box(v(20.0, 1.0, 20.0));
+        w.add(
+            1,
+            &BodySpec::new(ground, BodyType::Static, v(0.0, -0.5, 0.0)),
+        )
+        .unwrap();
+        let body = BodySpec::new(
+            shape.clone(),
+            BodyType::Dynamic { mass: 5.0 },
+            v(0.1, 2.0, 0.0),
+        );
+        w.add(2, &body).unwrap();
+        for _ in 0..90 {
+            w.step(1.0 / 60.0).unwrap();
+        }
+        w.state_hash()
+    };
+    assert_eq!(fall(&ready), fall(&Shape::ConvexHull(points)));
+    assert!(ReadyShape::new(&row().shape).is_err());
+    let mut scaled = BodySpec::new(ready, BodyType::Static, v(0.0, 0.0, 0.0));
+    scaled.transform.scale = v(2.0, 2.0, 2.0);
+    let mut w = World::new(Config::default()).unwrap();
+    assert!(w.add(1, &scaled).is_err());
 }

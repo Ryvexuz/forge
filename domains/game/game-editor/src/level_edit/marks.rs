@@ -1,5 +1,5 @@
 //! Icons and lines that show in the 3D view what has no surface: lights,
-//! cameras, sounds, spawns and the shapes that physics uses. Sizes follow the
+//! cameras, sounds, cutscenes, spawns and the shapes that physics uses. Sizes follow the
 //! rules of the game, which differ from those for models.
 
 use std::collections::BTreeSet;
@@ -25,10 +25,14 @@ pub enum Icon {
     Camera,
     Effect,
     Sound,
+    Cutscene,
     Spawn,
     Walker,
     NavLink,
     NavVolume,
+    Vehicle,
+    Wheel,
+    Joint,
     Trigger,
     Collider,
     /// Something without parts, such as the parent of a group.
@@ -62,6 +66,8 @@ pub enum Role {
     Facing,
     /// A link or a volume of navigation.
     Navigation,
+    /// A joint, or the wheels and the front of a vehicle.
+    Moving,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -166,6 +172,7 @@ impl LevelEditor {
                 line(Role::Facing, arrow(at, ARROW));
             }
             line(Role::Navigation, self.navigation_lines(id));
+            line(Role::Moving, self.moving_lines(id, shapes));
         }
         marks
     }
@@ -185,6 +192,8 @@ impl LevelEditor {
             Icon::Effect
         } else if self.sound(id).is_some() || self.reverb(id).is_some() {
             Icon::Sound
+        } else if self.sequence(id).is_some() {
+            Icon::Cutscene
         } else if self.spawn(id).is_some() {
             Icon::Spawn
         } else if self.walker(id).is_some() {
@@ -193,6 +202,12 @@ impl LevelEditor {
             Icon::NavLink
         } else if self.nav_volume(id).is_some() {
             Icon::NavVolume
+        } else if self.vehicle(id).is_some() {
+            Icon::Vehicle
+        } else if self.wheel(id).is_some() {
+            Icon::Wheel
+        } else if self.joint(id).is_some() {
+            Icon::Joint
         } else {
             match self.collider(id).map(|collider| collider.body) {
                 Some(Body::Sensor) => Icon::Trigger,
@@ -368,7 +383,7 @@ fn arrow(at: DTransform, length: f64) -> Vec<[DVec3; 2]> {
 }
 
 /// Part of a circle around `middle`, from `from` towards `to`.
-fn arc(middle: DVec3, from: DVec3, to: DVec3, turn: f64) -> Vec<[DVec3; 2]> {
+pub(super) fn arc(middle: DVec3, from: DVec3, to: DVec3, turn: f64) -> Vec<[DVec3; 2]> {
     let steps = (f64::from(CIRCLE) * turn / TAU).ceil() as u32;
     let point = |i: u32| {
         let (sin, cos) = (turn * f64::from(i) / f64::from(steps)).sin_cos();
@@ -377,7 +392,7 @@ fn arc(middle: DVec3, from: DVec3, to: DVec3, turn: f64) -> Vec<[DVec3; 2]> {
     (0..steps).map(|i| [point(i), point(i + 1)]).collect()
 }
 
-fn ball(middle: DVec3, radius: f64) -> Vec<[DVec3; 2]> {
+pub(super) fn ball(middle: DVec3, radius: f64) -> Vec<[DVec3; 2]> {
     let [x, y, z] = [DVec3::X, DVec3::Y, DVec3::Z].map(|axis| axis * radius);
     [(x, y), (y, z), (z, x)]
         .into_iter()

@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use game_script::{
-    AnimationRequest, Call, CallTarget, EffectRequest, EntityId, GraphValue, MusicRequest,
-    NetRules, PlayerId, PlayerInfo, Side, SoundRequest, StingerRequest,
+    AnimationRequest, Call, CallTarget, EffectChange, EffectRequest, EntityId, GraphValue,
+    MusicRequest, NetRules, PlayerId, PlayerInfo, Side, SoundRequest, StingerRequest,
 };
 
 use super::past::{Past, Sight};
@@ -118,6 +118,8 @@ pub struct News {
     pub music: Vec<NewMusic>,
     pub stingers: Vec<StingerRequest>,
     pub effects: Vec<NewEffect>,
+    /// Changes to effects that go on, by handle.
+    pub tuned: Vec<(u64, EffectChange)>,
     /// Effects that were stopped.
     pub ended: Vec<u64>,
     pub calls: Vec<NewCall>,
@@ -145,6 +147,8 @@ pub struct Party {
     pub clips: BTreeMap<EntityId, PlayedClip>,
     /// Values of animation graphs, by name.
     pub graph_values: BTreeMap<EntityId, BTreeMap<String, GivenValue>>,
+    /// What was limp and got up, with the seconds in which its figure did.
+    pub risen: BTreeMap<EntityId, f32>,
     pub past: Past,
     pub sights: BTreeMap<PlayerId, Sight>,
     /// Entities of players who left for good. They are nobody's once scripts have heard of it.
@@ -188,6 +192,7 @@ impl Party {
             news: News::default(),
             clips: BTreeMap::new(),
             graph_values: BTreeMap::new(),
+            risen: BTreeMap::new(),
             past: Past::default(),
             sights: BTreeMap::new(),
             leaving: Vec::new(),
@@ -206,6 +211,7 @@ impl Party {
         self.predicted.clear();
         self.clips.clear();
         self.graph_values.clear();
+        self.risen.clear();
         self.news = News::default();
         self.past = past;
         self.acting = Acting::Here;
@@ -227,6 +233,7 @@ impl Party {
         self.predicted.remove(&id);
         self.clips.remove(&id);
         self.graph_values.remove(&id);
+        self.risen.remove(&id);
         self.news.changed.remove(&id);
         self.past.forget(id);
     }
