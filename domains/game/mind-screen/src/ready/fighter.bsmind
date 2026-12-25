@@ -1,0 +1,21 @@
+{"format":"mind","version":1,"root":{"do":"first","name":"Fighter","children":[
+{"do":"go","name":"Flee","when":["target","health < 20"],"to":"target","speed":5,"away":25},
+{"do":"best","name":"Fight","when":["target"],"scores":[
+ [{"of":"distance target","from":6,"to":1.5}],
+ [{"of":"health","from":100,"to":20},{"of":"distance target","from":2,"to":8,"shape":"early"}],
+ [{"of":"distance target","from":2,"to":15}]],"children":[
+ {"do":"all","name":"Strike","children":[
+  {"do":"go","to":"target","near":1.6,"speed":5},
+  {"do":"face","to":"target"},
+  {"do":"task","cooldown":0.8,"task":"strike"}]},
+ {"do":"all","name":"Into cover","children":[
+  {"do":"find","key":"cover","within":[2,15],"hidden_from":"target","apart":2},
+  {"do":"go","to":"cover","speed":5},
+  {"do":"wait","seconds":2,"spread":1}]},
+ {"do":"all","name":"Go round","limit":6,"children":[
+  {"do":"find","key":"flank","around":"target","within":[3,8],"seeing":"target","apart":3},
+  {"do":"go","to":"flank","speed":4}]}]},
+{"do":"all","name":"Wander","children":[
+ {"do":"find","key":"spot","within":[3,10]},
+ {"do":"go","to":"spot"},
+ {"do":"wait","seconds":2,"spread":1}]}]}}

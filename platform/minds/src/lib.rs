@@ -9,6 +9,7 @@
 
 mod check;
 mod def;
+mod edit;
 mod file;
 mod run;
 mod senses;
@@ -16,6 +17,7 @@ mod spots;
 mod test;
 
 pub use def::{Again, Does, Goal, Join, MindDef, NodeDef, Score, Service, Shape, Turns, Value};
+pub use edit::Taken;
 pub use file::{MAX_FILE_BYTES, MIND_FORMAT, MIND_VERSION};
 pub use run::{Body, Mind, Plan, Shown, Status};
 pub use senses::{Hearing, Known, News, Noise, Seen, Senses, SensesDef, Sight};

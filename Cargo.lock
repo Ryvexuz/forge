@@ -2424,6 +2424,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mind-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "foundation",
+ "live-link",
+ "minds",
+ "studio-ui",
+]
+
+[[package]]
 name = "minds"
 version = "0.1.0"
 dependencies = [

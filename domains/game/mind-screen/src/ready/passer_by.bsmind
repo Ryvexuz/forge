@@ -1,0 +1,6 @@
+{"format":"mind","version":1,"root":{"do":"all","name":"Passer-By","children":[
+{"do":"find","key":"spot","within":[8,40],"apart":2},
+{"do":"go","to":"spot","limit":60,"counts":"success"},
+{"do":"random","children":[
+ {"do":"nothing","name":"Go on"},
+ {"do":"wait","name":"Stand around","seconds":6,"spread":4}]}]}}

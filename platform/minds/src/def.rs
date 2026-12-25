@@ -32,6 +32,9 @@ pub struct MindDef {
 /// One thing to do, or several in some order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeDef {
+    /// For editors: another number for each node of a mind. It is not in files, where the nodes are
+    /// counted in their order from 1.
+    pub id: u32,
     /// For people. Empty for one that is called after what it does.
     pub name: String,
     /// It only begins while all of these hold, and stops when one no longer does.
@@ -55,6 +58,7 @@ pub struct NodeDef {
 impl NodeDef {
     pub fn new(does: Does) -> Self {
         Self {
+            id: 0,
             name: String::new(),
             when: Vec::new(),
             keep: false,

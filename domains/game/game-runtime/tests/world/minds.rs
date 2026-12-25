@@ -327,11 +327,11 @@ fn who_has_little_health_flees_into_cover() {
         let (from, to) = (from + Vec3::Y * up, to + Vec3::Y * up);
         let ray = game_script::Ray {
             origin: from,
-            direction: (to - from).normalize_or_zero(),
+            direction: (to - from).normalize(),
             max_distance: from.distance(to),
             ignore: Some(coward),
         };
-        let hit = game.world().raycast(ray).unwrap();
+        let hit = game.world().raycast(ray);
         hit.is_some_and(|hit| hit.entity == id(&game, "Wolf"))
     };
     assert!(!sees(0.9) && !sees(1.6), "seen at {from:?}");

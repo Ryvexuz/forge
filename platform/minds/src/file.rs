@@ -273,7 +273,8 @@ impl MindDef {
         if version != Some(MIND_VERSION) {
             return Err(format!("`version`: needs {MIND_VERSION}"));
         }
-        let def = Self::read(&value)?;
+        let mut def = Self::read(&value)?;
+        def.give_ids();
         def.check()?;
         Ok(def)
     }

@@ -5,7 +5,7 @@ use std::fmt;
 use foundation::json::{JsonValue, parse_json, to_json_canonical};
 use foundation::json_form::Form;
 
-use crate::def::Value;
+use crate::def::{Goal, Value};
 
 /// Something with a value of its own at every moment.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -208,6 +208,66 @@ impl fmt::Display for Test {
     }
 }
 
+impl Value {
+    /// Reads what people type: `true`, a number, `[1, 2, 3]`, or else text, with or without marks.
+    pub fn parse(text: &str) -> Self {
+        let text = text.trim();
+        let read = parse_json(text).ok().and_then(|v| Self::read(&v).ok());
+        read.unwrap_or_else(|| Self::Text(text.to_owned()))
+    }
+}
+
+impl fmt::Display for Value {
+    /// So that [`Self::parse`] reads the same again.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(text) if Self::parse(text) == *self => f.write_str(text),
+            Self::Entity(id) => write!(f, "entity {id}"),
+            _ => f.write_str(&to_json_canonical(&self.write()).unwrap_or_default()),
+        }
+    }
+}
+
+impl Goal {
+    /// A name, or a point such as `[1, 2, 3]`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        match Value::parse(text) {
+            Value::Point(at) => Ok(Self::Point(at)),
+            _ if is_name(text) => Ok(Self::Key(text.to_owned())),
+            _ => Err(format!(
+                "`{text}`: needs a name such as `target`, or [x, y, z]"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for Goal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Key(key) => f.write_str(key),
+            Self::Point(at) => Value::Point(*at).fmt(f),
+        }
+    }
+}
+
+impl Measure {
+    /// A name, or something like `distance target`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let test = Test::parse(text)?;
+        match test.op {
+            Op::Is => Ok(test.of),
+            _ => Err("needs a name, or something like `distance target`".into()),
+        }
+    }
+}
+
+impl fmt::Display for Measure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.word(), self.key())
+    }
+}
+
 impl Form for Test {
     fn read(value: &JsonValue) -> Result<Self, String> {
         Self::parse(value.as_str().ok_or("needs text")?)
@@ -219,14 +279,10 @@ impl Form for Test {
 
 impl Form for Measure {
     fn read(value: &JsonValue) -> Result<Self, String> {
-        let test = Test::parse(value.as_str().ok_or("needs text")?)?;
-        match test.op {
-            Op::Is => Ok(test.of),
-            _ => Err("needs a name, or something like `distance target`".into()),
-        }
+        Self::parse(value.as_str().ok_or("needs text")?)
     }
     fn write(&self) -> JsonValue {
-        JsonValue::String(format!("{}{}", self.word(), self.key()))
+        JsonValue::String(self.to_string())
     }
 }
 
@@ -291,5 +347,29 @@ mod tests {
         assert!(holds("mode = \"calm\"", Some(Value::Text("calm".into()))));
         assert!(holds("target", Some(Value::Entity(0))));
         assert!(!holds("ready", Some(Value::Bool(false))));
+    }
+
+    #[test]
+    fn values_and_goals_are_what_people_type() {
+        let point = |x| foundation::vec::Vec3::new(x, 0.0, 2.5);
+        for (text, value) in [
+            ("true", Value::Bool(true)),
+            ("12", Value::Number(12.0)),
+            ("angry", Value::Text("angry".into())),
+            ("very angry", Value::Text("very angry".into())),
+            ("[1,0,2.5]", Value::Point(point(1.0))),
+            ("\"12\"", Value::Text("12".into())),
+        ] {
+            assert_eq!(Value::parse(text), value, "{text}");
+            assert_eq!(value.to_string(), text);
+        }
+        assert_eq!(Goal::parse(" target "), Ok(Goal::Key("target".into())));
+        assert_eq!(Goal::parse("[1, 0, 2.5]"), Ok(Goal::Point(point(1.0))));
+        assert!(Goal::parse("12").is_err() && Goal::parse("").is_err());
+        assert_eq!(
+            Measure::parse("age target").unwrap().to_string(),
+            "age target"
+        );
+        assert!(Measure::parse("health < 3").is_err());
     }
 }
