@@ -1278,6 +1278,9 @@ fn a_decal_is_made_given_to_an_object_and_shows_unsaved() {
         };
         screen.is_dirty()
     };
+    // Tall enough for all of what the panel has.
+    h.resize([1440.0, 1300.0]);
+    h.settle();
     fill(&mut h, Role::SpinButton, "Width", "3");
     assert!(dirty(&mut h));
     h.click(Role::Tab, "The gate");
