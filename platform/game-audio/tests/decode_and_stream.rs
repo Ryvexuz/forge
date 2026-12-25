@@ -197,6 +197,59 @@ fn disk_streaming_worker_plays_and_loops_wav_flac_vorbis_opus() {
 }
 
 #[test]
+fn streams_begin_where_they_are_told() {
+    let dir = temp_test_dir("stream-start");
+    let path = dir.join("stream_440.wav");
+    let bytes = make_wav_bytes(48_000, 2, 12_000, AudioSampleFormat::I16);
+    fs::write(&path, bytes).unwrap();
+    let heard = |path: &Path, start: u64, region: Option<LoopRegion>| {
+        let mut cfg = EngineConfig::default();
+        cfg.mixer.sample_rate = 48_000;
+        cfg.mixer.reverb.wet_level = 0.0;
+        cfg.mixer.limiter.enabled = false;
+        let mut engine = AudioEngine::new_offline(cfg);
+        let mut params = PlayParams::new(engine.alloc_voice_id());
+        params.start_offset_frames = start;
+        let limits = AudioLimits::for_stream();
+        let done = engine.play_stream(path, &limits, region, params);
+        done.unwrap_or_else(|e| panic!("{} from {start}: {e}", path.display()));
+        let mut left = Vec::new();
+        for _ in 0..20 {
+            engine.sync_streams();
+            let part = engine.render_frames(1_000).unwrap();
+            left.extend(part.iter().step_by(2).copied());
+        }
+        left
+    };
+    let all = |samples: &[f32]| samples.iter().fold(0.0_f32, |most, v| most.max(v.abs()));
+    for path in [
+        path,
+        fixture_path("sine_440_stereo.flac"),
+        fixture_path("sine_440_stereo_vorbis.ogg"),
+        fixture_path("sine_440_stereo_opus.ogg"),
+    ] {
+        let name = path.display();
+        let (whole, rest) = (heard(&path, 0, None), heard(&path, 5_000, None));
+        // The same sound, just earlier. Decoders of lossy files need a moment to find it.
+        let far = |(a, b): (&f32, &f32)| (a - b).abs();
+        let (later, now) = (&whole[6_000..11_000], &rest[1_000..6_000]);
+        let most = later.iter().zip(now).map(far).fold(0.0, f32::max);
+        assert!(all(later) > 0.05 && most < 0.02, "{name}: {most}");
+        assert!(all(&rest[8_000..]) < 1e-3, "{name} ends that much earlier");
+        // After the end there is nothing, and that is no mistake.
+        assert!(all(&heard(&path, 1_000_000, None)) < 1e-3, "{name}");
+        // A loop goes on in the round that it would be in.
+        let round = LoopRegion::new(0, 7_200);
+        let (first, late) = (
+            heard(&path, 2_000, round),
+            heard(&path, 2_000 + 7_200 * 3, round),
+        );
+        assert_eq!(first, late, "{name}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn damaged_files_and_limit_violations_are_refused_cleanly() {
     let dir = temp_test_dir("damaged");
     let limits = AudioLimits::for_memory();

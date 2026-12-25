@@ -19,7 +19,7 @@ use super::state::{
 };
 
 /// Both sides have to be built from the same version of all this.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 pub const MAX_NAME: usize = 32;
 /// Commands in one packet, a third of a second.
@@ -309,6 +309,10 @@ impl FromServer {
                 out.f32(request.volume);
                 out.f32(request.pitch);
                 out.flag(request.looping);
+                out.flag(request.start != 0.0);
+                if request.start != 0.0 {
+                    out.f64(request.start);
+                }
                 out.bits(request.seed, 64);
                 out.varint(request.params.len() as u64, 4);
                 for (k, v) in &request.params {
@@ -487,6 +491,12 @@ impl FromServer {
                     volume: finite(input.f32()?)?,
                     pitch: finite(input.f32()?)?,
                     looping: input.flag()?,
+                    start: match input.flag()? {
+                        true => Some(input.f64()?)
+                            .filter(|start| start.is_finite() && *start >= 0.0)
+                            .ok_or(OutOfBits)?,
+                        false => 0.0,
+                    },
                     seed: input.bits(64)?,
                     params: {
                         let n = input.varint(4)? as usize;
@@ -1017,6 +1027,7 @@ mod tests {
                     volume: 0.5,
                     pitch: 1.0,
                     looping: true,
+                    start: 1.25,
                     params: vec![("heat".to_owned(), 0.75)],
                     states: vec![("surface".to_owned(), "metal".to_owned())],
                     seed: 0x1234_5678_9abc_def0,

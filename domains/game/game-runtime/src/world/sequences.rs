@@ -20,7 +20,7 @@ use game_script::{
     SequenceHost, SequenceNow, SequenceRequest, SoundRequest,
 };
 use live_link::level_document::{self, Body};
-use sequence::{Ends, Happening, PartNow, Playhead, Sequence};
+use sequence::{Ends, Happening, PartNow, Playhead, Sequence, SoundDef};
 
 use super::carry::pace;
 use super::entities::{Entity, Tie};
@@ -73,6 +73,8 @@ struct Play {
     begun: bool,
     /// It was put to another time, so there is no way there.
     jumps: bool,
+    /// What is heard at its time has to begin in the middle, as soon as it goes on.
+    misses: bool,
     /// It is at its end and only says how things are.
     over: bool,
     /// Its place in the order in which they began.
@@ -224,6 +226,7 @@ impl Play {
             made: BTreeSet::new(),
             begun: false,
             jumps: true,
+            misses: true,
             over: false,
             number,
             fixed: None,
@@ -454,6 +457,7 @@ impl World {
                 play.begun = true;
             }
             play.before = play.head.time;
+            self.catch_up(&mut play);
             let (length, ends) = (play.sequence.length(), play.sequence.def().ends);
             let was_over = play.over;
             let (ways, over) = match was_over {
@@ -524,39 +528,60 @@ impl World {
         let sequence = play.sequence.clone();
         for (time, what) in sequence.between(from, to, first) {
             match what {
-                Happening::Sound(sound) => {
-                    let on = sound.from.as_deref().and_then(|role| play.role(role));
-                    let on = on.filter(|on| self.exists(*on));
-                    if sound.from.is_some() && on.is_none() {
-                        continue;
-                    }
-                    let name = sound.event.as_ref().unwrap_or(&sound.sound);
-                    let request = SoundRequest {
-                        sound: name.clone(),
-                        at: None,
-                        on,
-                        volume: sound.volume,
-                        pitch: 1.0,
-                        looping: false,
-                        params: Vec::new(),
-                        states: Vec::new(),
-                        seed: 0,
-                        // The others play this too.
-                        everyone: false,
-                    };
-                    match self.play_sound(request) {
-                        Ok(handle) => {
-                            let until = sound.length.map_or(f64::INFINITY, |l| time + f64::from(l));
-                            play.sounds.push((handle, until, sound.fade));
-                        }
-                        Err(why) => self.wrong_in(play, &why),
-                    }
-                }
+                Happening::Sound(sound) => self.sound(play, sound, time, 0.0),
                 Happening::Mark(mark) => {
                     let to = mark.to.as_deref().and_then(|role| play.role(role));
                     self.mark(id, to, &mark.name);
                 }
             }
+        }
+    }
+
+    /// Lets a sound be heard that began at the time `began`, `gone` seconds ago.
+    fn sound(&mut self, play: &mut Play, sound: &SoundDef, began: f64, gone: f64) {
+        let on = sound.from.as_deref().and_then(|role| play.role(role));
+        let on = on.filter(|on| self.exists(*on));
+        if sound.from.is_some() && on.is_none() {
+            return;
+        }
+        let name = sound.event.as_ref().unwrap_or(&sound.sound);
+        let request = SoundRequest {
+            sound: name.clone(),
+            at: None,
+            on,
+            volume: sound.volume,
+            pitch: 1.0,
+            looping: false,
+            start: f64::from(sound.start) + gone,
+            params: Vec::new(),
+            states: Vec::new(),
+            seed: 0,
+            // The others play this too.
+            everyone: false,
+        };
+        match self.play_sound(request) {
+            Ok(handle) => {
+                let until = sound.length.map_or(f64::INFINITY, |l| began + f64::from(l));
+                play.sounds.push((handle, until, sound.fade));
+            }
+            Err(why) => self.wrong_in(play, &why),
+        }
+    }
+
+    /// After a jump, what was heard elsewhere ends, and what is heard here begins in the middle.
+    fn catch_up(&mut self, play: &mut Play) {
+        if play.jumps {
+            self.hush(play, true);
+            play.misses = true;
+        }
+        // Nothing is heard while it stands still, and nothing plays backwards.
+        if play.head.speed <= 0.0 || play.over || !std::mem::take(&mut play.misses) {
+            return;
+        }
+        let sequence = play.sequence.clone();
+        let time = play.head.time;
+        for now in sequence.under_way(time, play.head.fresh) {
+            self.sound(play, now.sound, now.began, (time - now.began).max(0.0));
         }
     }
 

@@ -534,6 +534,7 @@ impl Speaker {
                 local_states: &voice.states,
                 seed_override: Some(voice.seed),
                 direction: voice.facing.to_array(),
+                start: voice.start,
             };
             let pos = voice.at.map(Vec3::to_array);
             let base_reverb_send = sys
@@ -543,6 +544,10 @@ impl Speaker {
                 .map_or(0.0, |e| e.reverb_send);
             let inst_id =
                 sys.play_with_options(&voice.sound, now_frame, pos, &opts, &mut self.engine)?;
+            if sys.instance_voices(inst_id).is_empty() {
+                // It is over by the time that it begins with.
+                return Ok(());
+            }
             self.active.insert(
                 handle,
                 ActiveHandle::Event {
@@ -568,16 +573,20 @@ impl Speaker {
             },
             ..Source3D::default()
         };
+        let looping = LoopRegion::new(0, clip.frames() as u64).filter(|_| voice.looping);
+        let start = clip.frame_at(voice.start, looping);
+        if start >= clip.frames() as u64 {
+            // It is over by then.
+            return Ok(());
+        }
         let vid = self.engine.alloc_voice_id();
         let mut params = PlayParams::new(vid);
         params.bus = BUS;
         params.gain = voice.volume;
         params.pitch = voice.pitch;
         params.spatial = voice.at.map(place);
-        params.loop_region = voice
-            .looping
-            .then(|| LoopRegion::new(0, clip.frames() as u64))
-            .flatten();
+        params.loop_region = looping;
+        params.start_offset_frames = start;
         self.active.insert(
             handle,
             ActiveHandle::Plain {

@@ -138,6 +138,17 @@ impl SoundData {
         self.frames as f64 / f64::from(self.sample_rate)
     }
 
+    /// The frame that is heard after this many seconds, for
+    /// [`crate::PlayParams::start_offset_frames`].
+    #[must_use]
+    pub fn frame_at(&self, seconds: f64, looping: Option<LoopRegion>) -> u64 {
+        // Less than nothing and no number at all are the beginning.
+        let frame = (seconds * f64::from(self.sample_rate)).round() as u64;
+        let end = |region: LoopRegion| region.end_frame.min(self.frames as u64);
+        let region = looping.and_then(|region| LoopRegion::new(region.start_frame, end(region)));
+        region.map_or(frame, |region| region.wrap(frame))
+    }
+
     #[must_use]
     pub fn markers(&self) -> &[MarkerDef] {
         &self.markers

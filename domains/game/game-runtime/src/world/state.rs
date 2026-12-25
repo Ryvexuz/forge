@@ -740,6 +740,7 @@ impl World {
                     volume: (0.2 + broke.area.sqrt()).min(1.0),
                     pitch: 1.0,
                     looping: false,
+                    start: 0.0,
                     params: Vec::new(),
                     states: Vec::new(),
                     seed: 0,

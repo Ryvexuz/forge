@@ -456,15 +456,11 @@ impl BackendStreamDecoder {
                 current_frame,
                 ..
             } => {
-                if frame == 0 {
-                    reader
-                        .rewind()
-                        .map_err(|e| AudioError::DamagedFile(e.to_string()))?;
-                } else {
-                    reader
-                        .seek_to_sample(i64::try_from(frame).unwrap_or(i64::MAX))
-                        .map_err(|e| AudioError::DamagedFile(e.to_string()))?;
-                }
+                let done = match frame {
+                    0 => reader.rewind(),
+                    _ => reader.seek_to_frame(frame),
+                };
+                done.map_err(|e| AudioError::DamagedFile(e.to_string()))?;
                 *current_frame = frame;
                 Ok(())
             }
@@ -638,6 +634,11 @@ impl Default for StreamWorker {
     }
 }
 
+/// How many frames a second of a file has.
+pub(crate) fn rate_of(path: &Path, limits: &AudioLimits) -> Result<u32, AudioError> {
+    BackendStreamDecoder::open(path, limits).map(|decoder| decoder.sample_rate())
+}
+
 impl StreamWorker {
     /// Spawns the background disk-streaming thread.
     #[must_use]
@@ -655,13 +656,19 @@ impl StreamWorker {
 
     /// Opens an audio file for disk streaming, validates header/limits synchronously, pre-fills
     /// the lock-free ring buffer, and registers the stream with the background worker thread.
+    /// It begins with the frame `start` of the file.
     pub fn open_stream(
         &self,
         path: &Path,
         limits: &AudioLimits,
         loop_region: Option<LoopRegion>,
+        start: u64,
     ) -> Result<StreamVoiceSource, AudioError> {
-        let decoder = BackendStreamDecoder::open(path, limits)?;
+        let mut decoder = BackendStreamDecoder::open(path, limits)?;
+        let start = loop_region.map_or(start, |region| region.wrap(start));
+        if start > 0 {
+            decoder.seek_frame(start)?;
+        }
         let sample_rate = decoder.sample_rate();
         let channels = decoder.channels();
         let ch = usize::from(channels);
@@ -707,7 +714,7 @@ impl StreamWorker {
             staging: vec![0.0_f32; STREAM_STAGING_FRAMES * ch].into_boxed_slice(),
             valid_frames: 0,
             read_pos: 0.0,
-            stream_frame_cursor: 0.0,
+            stream_frame_cursor: start as f64,
         };
         source.refill_window();
         Ok(source)

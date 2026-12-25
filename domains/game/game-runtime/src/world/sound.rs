@@ -26,6 +26,8 @@ pub struct Voice {
     pub volume: f32,
     pub pitch: f32,
     pub looping: bool,
+    /// How many seconds into the sound it begins.
+    pub start: f64,
     /// Initial per-instance numeric parameter overrides.
     pub params: Vec<(String, f32)>,
     /// Initial per-instance switch state overrides.
@@ -152,6 +154,7 @@ impl Sounds {
             volume: request.volume,
             pitch: request.pitch,
             looping: request.looping,
+            start: request.start,
             params: request.params,
             states: request.states,
             seed: request.seed,
@@ -176,6 +179,7 @@ impl Sounds {
             volume: sound.volume,
             pitch: sound.pitch,
             looping: sound.looping,
+            start: 0.0,
             params: Vec::new(),
             states: Vec::new(),
             seed: 0,
