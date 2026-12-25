@@ -19,8 +19,8 @@ asset arrow_texture texture "decals/arrow.png"
   bytes 405690
 
 asset body model "models/body.glb"
-  sha256 76790296c0709e92f8a2c656c62fa933d28d229685ba5e67f04b6c7ca840e3fb
-  bytes 36252
+  sha256 0587c19b61da40c217f23136a4c8b89d8898fb20f21e24d45a0cdd5c3b7ce7bf
+  bytes 36268
 
 asset bullet_hole decal "decals/bullet_hole.bsdecal"
   sha256 e2663fa2ad65beb80a0d2fe43790c64cfe9a1919882e505a987fa8bd50fd6ec4

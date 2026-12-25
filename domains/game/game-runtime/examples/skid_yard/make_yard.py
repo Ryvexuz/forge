@@ -77,8 +77,8 @@ def body():
     lower = [(-2.05, -0.30), (-2.05, 0.02), (-1.95, 0.12), (-0.85, 0.24), (1.55, 0.26), (2.0, 0.2), (2.05, -0.05), (2.0, -0.30)]
     cabin = [(-0.85, 0.22), (-0.15, 0.66), (0.85, 0.68), (1.5, 0.24)]
     along, up = (0, 0, 1), (0, 1, 0)
-    m.prism([(z, y) for z, y in lower][::-1], (-0.88, 0, 0), along, up, 1.76, PAINT)
-    m.prism([(z, y) for z, y in cabin][::-1], (-0.72, 0, 0), along, up, 1.44, GLASS)
+    m.prism([(z, y) for z, y in lower][::-1], (0, 0, 0), along, up, 1.76, PAINT)
+    m.prism([(z, y) for z, y in cabin][::-1], (0, 0, 0), along, up, 1.44, GLASS)
     m.box((0, 0.675, 0.36), (1.4, 0.05, 1.0), PAINT, 0.02)
     m.box((0, -0.30, 0), (1.70, 0.12, 4.0), TRIM, 0.02)
     for side in (-1, 1):

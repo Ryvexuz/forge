@@ -46,7 +46,7 @@ function frame_update(_dt: number)
 	local name = `sign {entity.id}`
 	local sign = entity:get("sign")
 	local x, y = world.on_screen(entity.position + vector.create(0, 1.4, 0))
-	if sign and x then
+	if sign and x and y then
 		ui.text(name, sign, { x = x - 0.005, y = y - 0.03, size = 0.05, color = vector.create(1, 0.85, 0.3) })
 	else
 		ui.clear(name)

@@ -36,7 +36,7 @@ pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
 pub use moving::{BallLimits, Drive, Falling, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
-pub use plants::{MAX_PLANTS, Plant, Trunk};
+pub use plants::{LEAST_SOLID_SPACING, LEAST_SPACING, MAX_PLANT_ROWS, MAX_PLANTS, Plant, Trunk};
 pub use refresh::Refreshed;
 pub use scene::Sequence;
 pub use thinking::Senses;
@@ -277,6 +277,19 @@ impl Terrain {
             plants: Vec::new(),
             file: None,
             land: None,
+        }
+    }
+
+    /// Gives a layer another name, also where plants say that they grow on it.
+    pub fn rename_layer(&mut self, index: usize, name: &str) {
+        let Some(layer) = self.layers.get_mut(index) else {
+            return;
+        };
+        let old = std::mem::replace(&mut layer.name, name.to_owned());
+        for on in self.plants.iter_mut().filter_map(|plant| plant.on.as_mut()) {
+            if *on == old {
+                name.clone_into(on);
+            }
         }
     }
 

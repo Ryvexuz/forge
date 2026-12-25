@@ -182,8 +182,17 @@ impl PreviewStage {
             let models = scene.figure.iter().map(|figure| (FIGURE, figure.model));
             let failed = self.show.set_models(models, &mut self.renderer);
             self.problems.extend(failed.into_iter().map(|(_, e)| e));
-            let pictures = scene.pictures.iter().copied();
-            let failed = self.show.set_pictures(pictures, &mut self.renderer);
+            let decals = scene.decals.iter().map(|shown| shown.decal);
+            let decals = decals.chain(scene.tracks.iter().map(|shown| shown.decal));
+            let picture = |name: &str| {
+                let mut all = scene.pictures.iter();
+                all.find(|(known, _)| *known == name)
+                    .map(|(_, picture)| *picture)
+            };
+            let mut failed = self.show.set_decals(decals, picture, &mut self.renderer);
+            let puffs = !scene.effects.is_empty();
+            let pictures = scene.pictures.iter().copied().filter(|_| puffs);
+            failed.extend(self.show.set_pictures(pictures, &mut self.renderer));
             let failed = failed.into_iter().map(|(name, e)| format!("{name}: {e}"));
             self.problems.extend(failed);
             if self.ground.as_ref() != scene.ground {

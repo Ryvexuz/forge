@@ -239,7 +239,7 @@ fn a_brush_moves_only_the_plants_under_it() {
         heights: heights.to_vec(),
     };
     terrain.heightfield = Some(flat(&heights));
-    let mut set = |seen: &mut Seen, terrain: &Terrain| {
+    let set = |seen: &mut Seen, terrain: &Terrain| {
         let renderer = seen.capture.renderer_mut();
         (seen.show)
             .set_ground(Some(terrain), |_| None, renderer)
