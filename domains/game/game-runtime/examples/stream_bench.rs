@@ -7,7 +7,7 @@
 //! - `--whole` loads the level without parts, for comparison
 //! - `--far 2000` draws stand-ins up to so many metres
 //! - `--ground` adds hills
-//! - `--gpu` draws every frame, 1280 by 720
+//! - `--gpu` draws every frame, 1280 by 720; `--picture FILE` writes the last one as PPM
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -45,6 +45,7 @@ struct Options {
     whole: bool,
     ground: bool,
     gpu: bool,
+    picture: Option<PathBuf>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -58,6 +59,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         whole: false,
         ground: false,
         gpu: false,
+        picture: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -72,6 +74,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--whole" => options.whole = true,
             "--ground" => options.ground = true,
             "--gpu" => options.gpu = true,
+            "--picture" => options.picture = Some(value()?.into()),
             _ => return Err(format!("`{arg}` is not known").into()),
         }
     }
@@ -132,7 +135,14 @@ fn cross(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
         if let Some(painter) = &mut painter {
             let frame = Instant::now();
             painter.draw(&game)?;
-            drawing.push(frame.elapsed().as_secs_f64() * 1000.0);
+            let time = frame.elapsed().as_secs_f64() * 1000.0;
+            if time > 16.7 {
+                println!(
+                    "drawing frame {n} took {time:.1} ms, {:.1} of them for models",
+                    painter.models
+                );
+            }
+            drawing.push(time);
         } else {
             std::hint::black_box(game.picture());
         }
@@ -160,6 +170,9 @@ fn cross(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     tell("frame", &mut times);
     if !drawing.is_empty() {
         tell("drawing", &mut drawing);
+    }
+    if let (Some(painter), Some(file)) = (&mut painter, &options.picture) {
+        painter.write(&game, file)?;
     }
     println!("frames without a step: {still}");
     println!(
@@ -414,12 +427,17 @@ fn rock(random: &mut Random) -> Result<Vec<u8>, String> {
 mod painter {
     //! Draws without a window, on the adapter that `WGPU_ADAPTER_NAME` names.
 
+    use std::path::Path;
+    use std::time::Instant;
+
     use game_runtime::world::{Game, Show};
     use gpu::scene::SceneCapture;
 
     pub struct Painter {
         capture: SceneCapture,
         show: Show,
+        /// Milliseconds for new models in the last frame.
+        pub models: f64,
     }
 
     impl Painter {
@@ -431,17 +449,33 @@ mod painter {
             Ok(Self {
                 capture,
                 show: Show::default(),
+                models: 0.0,
             })
         }
 
         pub fn draw(&mut self, game: &Game) -> Result<(), String> {
+            let start = Instant::now();
             self.show.sync(game, self.capture.renderer_mut())?;
+            self.models = start.elapsed().as_secs_f64() * 1000.0;
             let capture = &mut self.capture;
             let size = (1280, 720);
             let shown = self.show.frame(&game.picture(), size, 0.0, |frame| {
                 capture.draw(frame, size.0, size.1)
             });
             shown.map_err(|e| e.to_string())
+        }
+
+        pub fn write(&mut self, game: &Game, file: &Path) -> Result<(), String> {
+            let capture = &mut self.capture;
+            let size = (1280, 720);
+            let image = self.show.frame(&game.picture(), size, 0.0, |frame| {
+                capture.capture(frame, size.0, size.1)
+            });
+            let image = image.map_err(|e| e.to_string())?;
+            let mut data = format!("P6 {} {} 255\n", size.0, size.1).into_bytes();
+            let pixels = image.rgba.chunks_exact(4);
+            data.extend(pixels.flat_map(|pixel| &pixel[..3]));
+            std::fs::write(file, data).map_err(|e| e.to_string())
         }
     }
 }
