@@ -45,6 +45,7 @@
 
 mod build;
 mod crowd;
+mod erode;
 mod geom;
 mod mesh;
 mod orca;
