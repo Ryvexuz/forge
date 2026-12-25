@@ -300,24 +300,25 @@ step is 1/60 s.
 | Instruction | What it does |
 |---|---|
 | `wait 60` | Plays 60 steps, which also pass in a pause of the game |
-| `until 600 CHECK` | Plays until the check is true, for 600 steps at most |
+| `until 600 CHECK` | Plays until the check is true, for 600 steps at most. If the game is lost meanwhile, it gives up 300 steps later |
 | `expect CHECK` | Ends the rehearsal unless the check is true |
 | `tap space` | Presses a control for a step |
-| `hold w`, `hold pad:left_x -0.5`, `let go w` | Holds a control until it is let go |
+| `hold w`, `hold pad:left_x -0.5`, `let go w` | Holds a control until it is let go. When it is used again right away, a step passes in between |
 | `go Player 3 -4` | Walks an entity to x and z with the left stick, straight ahead. `by camera` after it is for games in which the stick goes the way that the camera looks |
-| `aim 3 1 -4` | Turns the camera towards a place with the mouse |
+| `aim 3 1 -4`, `aim Guard`, `aim Guard 1.5` | Turns the camera with the mouse towards a place, an entity, or so many metres above one |
 | `look 40 -5` | Moves the mouse by pixels while the window holds it |
-| `press "Try again"` | Clicks on the part of a menu that has this text or key |
+| `press "Try again"` | Clicks on the part of a menu that has this text or key, and waits up to 60 steps for it to appear |
 | `point 640 360`, `click 640 360` | The mouse at a pixel |
 | `type "Ada"` | Letters, for the text fields of menus |
-| `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given |
+| `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given. Takes a step |
+| `listen` | Forgets all sounds until now, for `heard` |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
-| `show Player` | Prints where an entity is, and its properties |
+| `show Player` | Prints where an entity is, and its properties. If there are several of that name, all of them |
 | `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, and the hooks of each script |
 | `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it, without menus |
 
-Controls have the names that `input.toml` uses. `me` as the name of an entity is the one that belongs to
-the player.
+Controls have the [names that `input.toml` uses](#input). `me` as the name of an entity is the one that belongs to
+the player. If several have the same name, `Crate` is the oldest of them and `Crate#2` the second oldest.
 
 | Check | True when |
 |---|---|
@@ -325,10 +326,11 @@ the player.
 | `quit` | The program would end now. The rehearsal goes on |
 | `level vault` | That level is being played |
 | `there "Red key"`, `gone "Red key"` | There is an entity of that name, or none |
-| `heard door_open` | That sound began since the last such check |
+| `heard door_open` | That sound began since the last check for it, or since `listen` |
 | `open pause`, `closed pause` | A menu or display of that name is open, or not |
 | `reads locked` | The word is somewhere on the screen |
 | `Player health > 20` | A property of an entity compares like that: `=`, `!=`, `>` or `<`. `x`, `y`, `z`, `speed` and `broken` (from 0 to 1) work for every entity |
+| `won or lost`, `gone Door or Door open = true` | One of several is true |
 
 A rehearsal can have several players, each with a computer, a screen and a line of their own. All of it
 is in memory and in step, so it is fast and the same every time.
