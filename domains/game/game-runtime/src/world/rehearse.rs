@@ -11,7 +11,7 @@ use foundation::vec::Vec3;
 use game_net::{Conditions, ServerKey, SimNet};
 use game_script::{EntityId, GameHost as _, ScriptValue};
 use game_ui::Shown;
-use gpu::scene::{CapturedImage, Detail, GpuTimes, SceneCapture};
+use gpu::scene::{CapturedImage, Detail, GpuTimes, Quality, SceneCapture};
 use window_input::desktop::DesktopEvent;
 use window_input::events::{GamepadAxis, MouseButton};
 
@@ -68,6 +68,7 @@ enum Act {
     /// Turns the camera towards a place with the mouse.
     Aim([f32; 3]),
     Size(u32, u32),
+    Quality(Quality),
     Picture(PathBuf),
     Show(String),
     /// Steps whose cost is printed. With `true` each is drawn, too.
@@ -336,6 +337,8 @@ impl Act {
                 }
                 Self::Size(width, height)
             }
+            ["quality", level] => Self::Quality(quality(level, &[])?),
+            ["quality", level, "without", ref parts @ ..] => Self::Quality(quality(level, parts)?),
             ["picture", path] => Self::Picture(path.into()),
             ["show", name] => Self::Show(name.to_owned()),
             ["serve"] => Self::Serve,
@@ -347,6 +350,28 @@ impl Act {
             [first, ..] => return Err(format!("`{first}` is not an instruction, or lacks words")),
         }))
     }
+}
+
+/// A level of quality without some of its parts, to see what they cost.
+fn quality(level: &str, without: &[&str]) -> Result<Quality, String> {
+    let mut quality = Quality::named(level).ok_or_else(|| {
+        let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
+        format!("`{level}` is not one of {known}")
+    })?;
+    for part in without {
+        match *part {
+            "soft-shadows" => quality.soft_shadows = false,
+            "occlusion" => quality.occlusion = false,
+            "bloom" => quality.bloom = false,
+            "lamp-shadows" => quality.lamp_shadows = 0,
+            _ => {
+                return Err(format!(
+                    "`{part}` is not one of soft-shadows, occlusion, bloom, lamp-shadows"
+                ));
+            }
+        }
+    }
+    Ok(quality)
 }
 
 /// A control that can be held.
@@ -665,6 +690,7 @@ impl Rehearsal<'_> {
             } => self.go(&name, to, by_camera)?,
             Act::Aim(at) => self.aim(Vec3::from_array(at))?,
             Act::Size(width, height) => self.seats[self.at].resize((width, height)),
+            Act::Quality(quality) => self.game_mut().set_quality(quality),
             Act::Serve => {}
             Act::Join(name) => self.join(&name)?,
             Act::Leave(name) => self.leave(&name)?,

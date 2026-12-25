@@ -11,6 +11,7 @@ use game_script::{
     EntityId, Event, Fault, GameHost as _, LevelRequest, LogLevel, ScriptLimits, ScriptRuntime,
     ScriptValue,
 };
+use gpu::scene::Quality;
 use window_input::desktop::DesktopEvent;
 
 use super::costs::{CostReport, Costs, Lap};
@@ -712,6 +713,15 @@ impl Game {
 
     pub fn world_mut(&mut self) -> &mut World {
         &mut self.world
+    }
+
+    /// How much work a picture is, as `game.set_quality` in a script says.
+    pub fn quality(&self) -> Quality {
+        self.world.quality
+    }
+
+    pub fn set_quality(&mut self, quality: Quality) {
+        self.world.quality = quality;
     }
 
     /// What went wrong in scripts since the last call. The world's log has it too.

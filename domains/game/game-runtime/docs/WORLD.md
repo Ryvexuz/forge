@@ -279,6 +279,7 @@ step is 1/60 s.
 | `point 640 360`, `click 640 360` | The mouse at a pixel |
 | `type "Ada"` | Letters, for the text fields of menus |
 | `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given |
+| `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows` |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
 | `show Player` | Prints where an entity is, and its properties |
 | `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, and the hooks of each script |

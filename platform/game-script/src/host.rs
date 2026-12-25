@@ -326,6 +326,10 @@ pub trait GameHost {
     fn apply_snapshot(&mut self, _name: &str, _fade: Option<f32>) -> Result<(), String> {
         Ok(())
     }
+    /// Chooses how much work a picture is on this computer: `low`, `medium`, `high` or `best`.
+    fn set_quality(&mut self, _level: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Returns a handle for [`GameHost::stop_effect`].
     fn play_effect(&mut self, request: EffectRequest) -> Result<u64, String>;
     /// Lets no new particles appear. Those that are there live on.

@@ -338,6 +338,67 @@ fn hundreds_of_lamps_each_light_their_own_place() {
 }
 
 #[test]
+fn quality_decides_what_lamps_and_corners_cost() {
+    let _gpu = serial();
+    let (world, lights) = hall(3);
+    let mut scene = capture(&world);
+    let mut env = uniform(0.4);
+    env.post.occlusion = 1.0;
+    env.post.bloom = 0.2;
+    let mut shot = |quality: Quality, height: f32| {
+        scene.renderer_mut().set_quality(quality);
+        // One thing below each lamp.
+        let below = |l: &PointLight| [l.position[0], height, l.position[2]];
+        let moving: Vec<_> = lights
+            .iter()
+            .map(|l| Instance::at(1, 0, below(l)))
+            .collect();
+        let frame = Frame {
+            lights: &lights,
+            instances: &moving,
+            ..Frame::new(overhead(0.0, 0.0, 9.0), env)
+        };
+        let image = scene.capture(&frame, 128, 128).unwrap();
+        (image, scene.renderer().stats().lamp_maps)
+    };
+    let (best, first) = shot(Quality::BEST, 0.5);
+    assert_eq!(first, 54);
+    let (_, moved) = shot(Quality::BEST, 0.6);
+    assert!(moved >= 9, "{moved}");
+    // Few at a time, until all are up to date again.
+    let low = Quality {
+        lamp_shadows: Quality::BEST.lamp_shadows,
+        ..Quality::LOW
+    };
+    let mut frames = Vec::new();
+    while frames.last() != Some(&0) {
+        frames.push(shot(low, 0.5).1);
+    }
+    assert_eq!(frames[0], low.lamp_updates);
+    assert_eq!(frames.iter().sum::<u32>(), moved);
+    // Then only the parts that were left out differ.
+    let (again, _) = shot(Quality::BEST, 0.5);
+    assert_eq!(again.rgba, best.rgba);
+
+    let none = Quality {
+        lamp_shadows: 0,
+        ..Quality::BEST
+    };
+    let ((open, maps), (dark, _)) = (shot(none, 0.5), shot(Quality::BEST, 0.5));
+    assert_eq!(maps, 0);
+    let light = |image: &CapturedImage| mean(image, 0..128, 0..128)[1];
+    assert!(light(&open) > light(&dark) + 2.0);
+}
+
+#[test]
+fn quality_levels_have_names() {
+    for (name, level) in Quality::LEVELS {
+        assert_eq!(Quality::named(name), Some(level));
+    }
+    assert_eq!(Quality::named("ultra"), None);
+}
+
+#[test]
 fn shadows_of_lamps_stay_until_something_in_them_moves() {
     let _gpu = serial();
     let (world, lights) = hall(3);

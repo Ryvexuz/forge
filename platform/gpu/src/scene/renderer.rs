@@ -1143,12 +1143,13 @@ impl SceneRenderer {
         });
         nearest.truncate(MAX_LIGHTS);
         let pixel = 2.0 * view.tan[1] / inner.1 as f32;
-        let casting = nearest.iter().filter(|l| l.shadow);
+        let largest = self.quality.lamp_shadows.min(1024);
+        let casting = nearest.iter().filter(|l| l.shadow && largest > 0);
         let mut casting: Vec<(&PointLight, f32)> = casting
             .map(|l| (*l, lamps::wanted_size(l, &view, pixel)))
             .collect();
         casting.sort_by(|(_, a), (_, b)| b.total_cmp(a));
-        let shadowed = self.lamp_shadows.assign(&casting, 1024);
+        let shadowed = self.lamp_shadows.assign(&casting, largest);
         // For each light where its shadow maps start in the list of the shader, if it has any.
         let mut tiles: Vec<PackedTile> = Vec::new();
         let mut packed: Vec<PackedLight> = Vec::new();
@@ -1209,7 +1210,9 @@ impl SceneRenderer {
                 names.push(((own, m), hash.finish()));
             }
         }
-        let renewed = self.lamp_shadows.refresh(&names, usize::MAX);
+        let renewed = self
+            .lamp_shadows
+            .refresh(&names, self.quality.lamp_updates as usize);
 
         let mut stream = Vec::new();
         let mut rows = Vec::new();
@@ -1394,6 +1397,12 @@ impl SceneRenderer {
         globals.finish[2] = f32::from(u8::from(self.encodes_srgb));
         globals.finish[3] = f32::from(u8::from(inner != size));
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
+        if !self.quality.occlusion {
+            globals.finish[1] = 0.0;
+        }
+        if !self.quality.bloom {
+            globals.post[1] = 0.0;
+        }
         if self.quality.soft_shadows {
             // At zero shadows are not soft.
             globals.tint[2] = frame.environment.sun.size.clamp(1e-4, 0.2).tan();
@@ -1546,7 +1555,7 @@ impl SceneRenderer {
             draw_ground(&mut pass, Stage::Shadow, &casters.ground);
         }
 
-        let shades = lit && frame.environment.post.occlusion > 0.0;
+        let shades = lit && globals.finish[1] > 0.0;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("depth"),
@@ -1761,7 +1770,7 @@ impl SceneRenderer {
                 self.particles.resolve(&mut pass, layer, clouds);
             }
         }
-        let blooms = frame.environment.post.bloom > 0.0;
+        let blooms = globals.post[1] > 0.0;
         let levels = if blooms { targets.bloom.len() } else { 0 };
         let steps = targets.bloom_from.iter().zip(&targets.bloom);
         for (i, (from, to)) in steps.take(levels).enumerate() {

@@ -297,6 +297,8 @@ declare game: {
 	lose: (message: string?) -> (),
 	load_level: (name: string) -> (),
 	restart: () -> (),
+	-- How much work a picture is on this computer, for a menu with settings. "high" at first.
+	set_quality: (level: "low" | "medium" | "high" | "best") -> (),
 }
 
 -- Playing together. A player is a number from 1 on.
