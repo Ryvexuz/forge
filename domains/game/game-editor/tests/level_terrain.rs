@@ -26,6 +26,8 @@ fn ground(columns: usize, rows: usize, height: impl Fn(f64, f64) -> f64) -> Leve
         stamps: Vec::new(),
         layers: Vec::new(),
         mix: None,
+        file: None,
+        land: None,
     });
     LevelEditor::new(level).unwrap()
 }

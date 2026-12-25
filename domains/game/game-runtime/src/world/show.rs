@@ -600,6 +600,8 @@ mod tests {
             mix: None,
             heightfield: None,
             stamps: Vec::new(),
+            file: None,
+            land: None,
         });
         let meshes = tiles_of(&flat).1;
         assert!(meshes.iter().all(|mesh| mesh.indices.len() == 6));

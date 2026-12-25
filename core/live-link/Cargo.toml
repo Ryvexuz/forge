@@ -9,6 +9,7 @@ description = "Shared cross-mode LiveDocument preserving CAD, FEM, and Game Engi
 [dependencies]
 asset-db = { path = "../asset-db" }
 foundation = { path = "../foundation" }
+lz4_flex = { workspace = true }
 
 [dev-dependencies]
 

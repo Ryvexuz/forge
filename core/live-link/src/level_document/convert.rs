@@ -35,6 +35,8 @@ impl LevelDocument {
             stamps: level.sculpt_stamps.clone(),
             layers: Vec::new(),
             mix: None,
+            file: None,
+            land: None,
         });
 
         let taken: BTreeSet<u64> = level.entities.iter().map(|e| e.id).collect();
