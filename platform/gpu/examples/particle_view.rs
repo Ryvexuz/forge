@@ -283,18 +283,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             scene.draw(&frame, SIZE.0, SIZE.1)?;
             cpu.push(start.elapsed().as_secs_f64() * 1e3);
             if let (Some(times), true) = (scene.renderer_mut().take_gpu_times(), step > 20) {
-                parts.push(times.scene_ms);
+                parts.push(times.total_ms);
             }
             next += Duration::from_nanos(16_666_667);
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
-        let (cpu, scene_ms) = (middle(&mut cpu), middle(&mut parts));
+        let (cpu, gpu_ms) = (middle(&mut cpu), middle(&mut parts));
         if look.is_none() {
-            bare = scene_ms;
+            bare = gpu_ms;
         }
         println!(
-            "{name}: scene {scene_ms:.2} ms on the GPU, {:.2} more than without; CPU {cpu:.2} ms",
-            scene_ms - bare
+            "{name}: {gpu_ms:.2} ms on the GPU, {:.2} more than without; CPU {cpu:.2} ms",
+            gpu_ms - bare
         );
         let mut frame = Frame::new(camera, env);
         let batches = look.map(|look| batch(look, particles, ([0.0, 2.4, 0.0], 6.0)));

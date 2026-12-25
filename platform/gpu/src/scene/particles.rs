@@ -2,7 +2,7 @@
 use super::light::View;
 use super::marks::covered;
 use super::model::Picture;
-use super::pipelines::{Layouts, ModelPipelines, PuffPipelines, VEIL};
+use super::pipelines::{DEPTH, Layouts, ModelPipelines, PuffPipelines, VEIL};
 use super::renderer::{Stream, bind, color_target, extent, texture};
 use super::{Blend, Facing, ParticleBatch, ParticleLook, RibbonBatch, Vec3, dot, sub};
 use crate::GpuContext;
@@ -46,53 +46,79 @@ const TURNS: usize = 8;
 
 /// Where particles add up before they go over the scene.
 pub(super) struct Layer {
-    view: wgpu::TextureView,
-    from: wgpu::BindGroup,
+    color: wgpu::TextureView,
+    /// Of the scene, with one sample.
+    depth: wgpu::TextureView,
+    /// What the depth comes from.
+    lower: wgpu::BindGroup,
+    over: wgpu::BindGroup,
+    /// The same with the samples of the scene.
+    resolve: wgpu::BindGroup,
 }
 
 impl Layer {
-    /// Takes the depth of the scene, and its distance at half size.
-    pub(super) fn new(
-        device: &wgpu::Device,
-        layouts: &Layouts,
-        globals: &wgpu::Buffer,
-        [depth, distance]: [&wgpu::TextureView; 2],
-        (width, height): (u32, u32),
-        half: bool,
-    ) -> Self {
+    fn new(device: &wgpu::Device, layouts: &Layouts, scene: &Scene, half: bool) -> Self {
+        let (width, height) = scene.size;
         let size = if half {
             extent(width.div_ceil(2), height.div_ceil(2), 1)
         } else {
             extent(width, height, 1)
         };
-        let made = device.create_texture(&wgpu::TextureDescriptor {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            ..texture("particle layer", size, VEIL, 1)
+        let [color, depth] = [VEIL, DEPTH].map(|format| {
+            let made = device.create_texture(&wgpu::TextureDescriptor {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                ..texture("particle layer", size, format, 1)
+            });
+            made.create_view(&Default::default())
         });
-        let view = made.create_view(&Default::default());
         use wgpu::BindingResource::TextureView;
-        let from = bind(
-            device,
-            "veil",
-            &layouts.veil,
-            &[
-                globals.as_entire_binding(),
-                TextureView(&view),
-                TextureView(distance),
-                TextureView(depth),
-            ],
-        );
-        Self { view, from }
+        let globals = scene.globals.as_entire_binding();
+        let all = [
+            globals.clone(),
+            TextureView(&color),
+            TextureView(&depth),
+            TextureView(scene.depth),
+            TextureView(scene.color),
+        ];
+        let from = [globals, TextureView(scene.depth)];
+        Self {
+            lower: bind(device, "layer depth", &layouts.distance, &from),
+            over: bind(device, "veil", &layouts.veil, &all[..4]),
+            resolve: bind(device, "veiled", &layouts.veiled, &all),
+            color,
+            depth,
+        }
+    }
+
+    fn against(&self, clear: Option<f32>) -> wgpu::RenderPassDepthStencilAttachment<'_> {
+        wgpu::RenderPassDepthStencilAttachment {
+            view: &self.depth,
+            depth_ops: clear.map(|depth| wgpu::Operations {
+                load: wgpu::LoadOp::Clear(depth),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }
     }
 }
 
-/// What particles are drawn against.
+/// What particles are drawn against. Color and depth have several samples.
 pub(super) struct Scene<'a> {
     pub view: &'a View,
     pub size: (u32, u32),
+    pub globals: &'a wgpu::Buffer,
+    pub color: &'a wgpu::TextureView,
     pub depth: &'a wgpu::TextureView,
-    pub distance: &'a wgpu::TextureView,
     pub nothing: &'a wgpu::TextureView,
+}
+
+/// Left, top, width and height of the pixels that hold all of these.
+fn area<'a>(clouds: impl Iterator<Item = &'a Cloud> + Clone) -> [u32; 4] {
+    let all = clouds.map(|c| c.area);
+    let from = [0, 1].map(|k| all.clone().map(|a| a[k]).min().unwrap_or(0));
+    let to = [0, 1].map(|k| all.clone().map(|a| a[k] + a[k + 2]).max().unwrap_or(0));
+    [from[0], from[1], to[0] - from[0], to[1] - from[1]]
 }
 
 /// Everything of one look, ready to draw.
@@ -197,13 +223,14 @@ impl Particles {
         ctx: &GpuContext,
         layouts: &Layouts,
         scene: &Scene,
+        layers: &mut [Option<Layer>; 2],
         particles: &[ParticleBatch],
         ribbons: &[RibbonBatch],
     ) -> Vec<Cloud> {
         let view = scene.view;
         let along = |p: Vec3| dot(sub(p, view.eye), view.forward);
         let seen = |ball: (Vec3, f32), count: usize| {
-            let area = covered(view, scene.size, 2.0, std::iter::once(ball));
+            let area = covered(view, scene.size, 4.0, std::iter::once(ball));
             area.filter(|_| count > 0)
         };
         let pixels = 0.5 * scene.size.1 as f32 / view.tan[1];
@@ -307,6 +334,8 @@ impl Particles {
                 contents: bytes_of(&packed),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+            let layer = layers[usize::from(part.half)]
+                .get_or_insert_with(|| Layer::new(device, layouts, scene, part.half));
             use wgpu::BindingResource::TextureView;
             let group = bind(
                 device,
@@ -317,8 +346,7 @@ impl Particles {
                     points.as_entire_binding(),
                     order.as_entire_binding(),
                     TextureView(picture.map_or(scene.nothing, |p| &p.0)),
-                    TextureView(scene.depth),
-                    TextureView(scene.distance),
+                    TextureView(&layer.depth),
                 ],
             );
             out.push(Cloud {
@@ -333,6 +361,35 @@ impl Particles {
         out
     }
 
+    /// Gives the layers that are in use the depth of the scene.
+    pub(super) fn prepare(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        layers: &[Option<Layer>; 2],
+        clouds: &[Cloud],
+    ) {
+        for (half, layer) in layers.iter().enumerate() {
+            let on = clouds.iter().filter(|c| usize::from(c.half) == half);
+            let (Some(layer), Some(pipelines), true) =
+                (layer, &self.pipelines, on.clone().next().is_some())
+            else {
+                continue;
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("layer depth"),
+                depth_stencil_attachment: Some(layer.against(Some(0.0))),
+                ..Default::default()
+            });
+            let [x, y, width, height] = area(on);
+            let [right, bottom] = [x + width, y + height].map(|v| v.div_ceil(1 << half));
+            let [x, y] = [x, y].map(|v| v >> half);
+            pass.set_scissor_rect(x, y, right - x, bottom - y);
+            pass.set_pipeline(&pipelines.depths[half]);
+            pass.set_bind_group(0, &layer.lower, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
     /// Draws neighbours in depth into a layer. `world` is the frame and the world.
     pub(super) fn fill(
         &self,
@@ -340,19 +397,22 @@ impl Particles {
         layer: &Layer,
         world: [&wgpu::BindGroup; 2],
         clouds: &[&Cloud],
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites>,
     ) {
-        let Some(pipelines) = &self.pipelines else {
-            return;
-        };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("particles"),
-            color_attachments: &[Some(color_target(&layer.view, clear))],
+            color_attachments: &[Some(color_target(&layer.color, clear))],
+            depth_stencil_attachment: Some(layer.against(None)),
+            timestamp_writes,
             ..Default::default()
         });
         for (i, group) in (0..).zip(world) {
             pass.set_bind_group(i, group, &[]);
         }
+        let Some(pipelines) = &self.pipelines else {
+            return;
+        };
         for cloud in clouds {
             pass.set_pipeline(if cloud.ribbon {
                 &pipelines.ribbons
@@ -366,17 +426,24 @@ impl Particles {
 
     /// Lays a filled layer over the scene. Changes bind group 0 and the scissors.
     pub(super) fn lay(&self, pass: &mut wgpu::RenderPass, layer: &Layer, clouds: &[&Cloud]) {
-        let Some(pipelines) = &self.pipelines else {
-            return;
-        };
-        let half = clouds.first().is_some_and(|c| c.half);
-        let areas = clouds.iter().map(|c| c.area);
-        let from = [0, 1].map(|k| areas.clone().map(|a| a[k]).min().unwrap_or(0));
-        let to = [0, 1].map(|k| areas.clone().map(|a| a[k] + a[k + 2]).max().unwrap_or(0));
-        pass.set_scissor_rect(from[0], from[1], to[0] - from[0], to[1] - from[1]);
-        pass.set_bind_group(0, &layer.from, &[]);
-        for pipeline in &pipelines.veils[usize::from(half)] {
-            pass.set_pipeline(pipeline);
+        if let (Some(pipelines), Some(first)) = (&self.pipelines, clouds.first()) {
+            let [x, y, width, height] = area(clouds.iter().copied());
+            pass.set_scissor_rect(x, y, width, height);
+            pass.set_bind_group(0, &layer.over, &[]);
+            for pipeline in &pipelines.veils[usize::from(first.half)] {
+                pass.set_pipeline(pipeline);
+                pass.draw(0..3, 0..1);
+            }
+        }
+    }
+
+    /// Resolves the part of the scene that a filled layer covers, together with the layer.
+    pub(super) fn resolve(&self, pass: &mut wgpu::RenderPass, layer: &Layer, clouds: &[&Cloud]) {
+        if let (Some(pipelines), Some(first)) = (&self.pipelines, clouds.first()) {
+            let [x, y, width, height] = area(clouds.iter().copied());
+            pass.set_scissor_rect(x, y, width, height);
+            pass.set_bind_group(0, &layer.resolve, &[]);
+            pass.set_pipeline(&pipelines.veiled[usize::from(first.half)]);
             pass.draw(0..3, 0..1);
         }
     }

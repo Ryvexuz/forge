@@ -47,6 +47,8 @@ pub(super) struct Layouts {
     pub puffs: wgpu::BindGroupLayout,
     /// A layer of particles, and what tells which surface each of its pixels lies in front of.
     pub veil: wgpu::BindGroupLayout,
+    /// The same with the samples of the scene.
+    pub veiled: wgpu::BindGroupLayout,
 }
 
 pub(super) fn layout(
@@ -103,6 +105,14 @@ impl Layouts {
         finish.extend([filtering; 17]);
         let mut land = vec![uniform, texture(float(false), D2, false)];
         land.extend([image(D2); 3 + 2 * MAX_GROUND_LAYERS]);
+        let plain = |multisampled| texture(float(false), D2, multisampled);
+        let veiled = [
+            uniform,
+            plain(false),
+            depth(D2, false),
+            depth(D2, true),
+            plain(true),
+        ];
         Self {
             caster: layout("light", &[uniform]),
             frame: layout(
@@ -146,24 +156,10 @@ impl Layouts {
             ),
             puffs: layout(
                 "particles",
-                &[
-                    uniform,
-                    storage,
-                    storage,
-                    image(D2),
-                    depth(D2, true),
-                    texture(float(false), D2, false),
-                ],
+                &[uniform, storage, storage, image(D2), depth(D2, false)],
             ),
-            veil: layout(
-                "veil",
-                &[
-                    uniform,
-                    texture(float(false), D2, false),
-                    texture(float(false), D2, false),
-                    depth(D2, true),
-                ],
-            ),
+            veil: layout("veil", &veiled[..4]),
+            veiled: layout("veiled", &veiled),
         }
     }
 }
@@ -305,7 +301,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 17] = [
+pub(super) const SHADERS: [(&str, &str); 19] = [
     (
         "scene",
         wgsl!(
@@ -353,6 +349,22 @@ pub(super) const SHADERS: [(&str, &str); 17] = [
         ),
     ),
     (
+        "veiled",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "lens.wgsl",
+            "fullscreen.wgsl",
+            "average.wgsl",
+            "veil.wgsl",
+            "veiled.wgsl"
+        ),
+    ),
+    (
+        "veil depth",
+        wgsl!("globals.wgsl", "fullscreen.wgsl", "veil_depth.wgsl"),
+    ),
+    (
         "marks",
         wgsl!("globals.wgsl", "lens.wgsl", "fullscreen.wgsl", "marks.wgsl"),
     ),
@@ -386,6 +398,7 @@ pub(super) const SHADERS: [(&str, &str); 17] = [
             "globals.wgsl",
             "stored.wgsl",
             "fullscreen.wgsl",
+            "average.wgsl",
             "resolve.wgsl"
         ),
     ),
@@ -1110,6 +1123,10 @@ pub(super) struct PuffPipelines {
     pub ribbons: wgpu::RenderPipeline,
     /// Lay a layer of full and of half size over the scene: inside surfaces, and at their edges.
     pub veils: [[wgpu::RenderPipeline; 2]; 2],
+    /// Resolve the scene together with a layer.
+    pub veiled: [wgpu::RenderPipeline; 2],
+    /// Give a layer the depth of the scene.
+    pub depths: [wgpu::RenderPipeline; 2],
 }
 
 impl PuffPipelines {
@@ -1120,25 +1137,41 @@ impl PuffPipelines {
     ) -> Self {
         let puffs = module(device, "puffs");
         let veil = module(device, "veil");
-        let over = |features, fragment| {
-            Recipe {
-                label: "veil",
-                layouts: &[&layouts.veil],
-                module: &veil,
-                vertex: "vs_full",
-                fragment: Some(fragment),
-                buffers: &[],
-                strip: false,
-                format: light,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                depth: depth_state(false, wgpu::CompareFunction::Always),
-                samples: SAMPLES,
-                cull: None,
-                front: wgpu::FrontFace::Ccw,
-                features: Some(features),
-                wire: false,
-            }
-            .build(device)
+        let (veiled, depths) = (module(device, "veiled"), module(device, "veil depth"));
+        let over = Recipe {
+            label: "veil",
+            layouts: &[&layouts.veil],
+            module: &veil,
+            vertex: "vs_full",
+            fragment: None,
+            buffers: &[],
+            strip: false,
+            format: light,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            depth: depth_state(false, wgpu::CompareFunction::Always),
+            samples: SAMPLES,
+            cull: None,
+            front: wgpu::FrontFace::Ccw,
+            features: None,
+            wire: false,
+        };
+        let sizes = |recipe: Recipe| {
+            [0, 1].map(|half| {
+                Recipe {
+                    features: Some(half),
+                    ..recipe.clone()
+                }
+                .build(device)
+            })
+        };
+        let lay = |fragment| Recipe {
+            fragment: Some(fragment),
+            ..over.clone()
+        };
+        let [plain, edges] = ["fs_veil", "fs_veil_edges"].map(|f| sizes(lay(f)));
+        let [[full, full_edges], [half, half_edges]] = {
+            let ([a, b], [c, d]) = (plain, edges);
+            [[a, c], [b, d]]
         };
         let make = |label, vertex| {
             Recipe {
@@ -1151,7 +1184,7 @@ impl PuffPipelines {
                 strip: true,
                 format: VEIL,
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                depth: None,
+                depth: depth_state(false, wgpu::CompareFunction::Greater),
                 samples: 1,
                 cull: None,
                 front: wgpu::FrontFace::Ccw,
@@ -1163,7 +1196,27 @@ impl PuffPipelines {
         Self {
             particles: make("particles", "vs_particle"),
             ribbons: make("ribbons", "vs_ribbon"),
-            veils: [0, 1].map(|half| ["fs_veil", "fs_veil_edges"].map(|f| over(half, f))),
+            veils: [[full, full_edges], [half, half_edges]],
+            veiled: sizes(Recipe {
+                label: "veiled",
+                layouts: &[&layouts.veiled],
+                module: &veiled,
+                fragment: Some("fs_veiled"),
+                blend: None,
+                depth: None,
+                samples: 1,
+                ..over.clone()
+            }),
+            depths: sizes(Recipe {
+                label: "layer depth",
+                layouts: &[&layouts.distance],
+                module: &depths,
+                fragment: Some("fs_cut_to_layer"),
+                blend: None,
+                depth: depth_state(true, wgpu::CompareFunction::Always),
+                samples: 1,
+                ..over.clone()
+            }),
         }
     }
 }
