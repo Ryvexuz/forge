@@ -167,6 +167,15 @@ builds nothing and pays nothing.
 `menu_down`, `menu_left`, `menu_right`, `menu_accept`, `menu_back` and `quit`. A player's own `input.toml` in the folder of the saved games
 goes before the one of the game.
 
+| Control | Names |
+|---|---|
+| Keys | `a` to `z`, `0` to `9`, `f1` to `f12`, `space`, `enter`, `escape`, `tab`, `backspace`, `delete`, `shift`, `ctrl`, `alt`, `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `minus`, `equals`, `left_bracket`, `right_bracket`, `keypad_plus`, `keypad_minus`, and only on Windows `comma` and `period` |
+| Mouse | `mouse:left`, `mouse:right`, `mouse:middle`, and as movement `mouse:x`, `mouse:y`, `mouse:wheel` |
+| Gamepad buttons | `pad:south` (A on an Xbox controller), `pad:east` (B), `pad:west` (X), `pad:north` (Y), `pad:left_shoulder`, `pad:right_shoulder`, `pad:left_stick`, `pad:right_stick`, `pad:dpad_up`, `pad:dpad_down`, `pad:dpad_left`, `pad:dpad_right`, `pad:start`, `pad:back`, `pad:guide` |
+| Gamepad sticks and triggers | `pad:left_x`, `pad:left_y`, `pad:right_x`, `pad:right_y` from -1 to 1, where 1 is right and down, `pad:left_trigger`, `pad:right_trigger` from 0 to 1 |
+
+A `-` before the name turns a control around: `move_x = ["d", "-a", "pad:left_x"]`. Rehearsals use the same names.
+
 `input.hold_mouse(true)` hides the mouse and keeps it in the window, so that `look_x` and `look_y` never
 stop at the edge of the screen. Menus and modal screens have it for as long as they are open. In
 Studio, Escape gives it back until the next click into the game.
@@ -223,7 +232,8 @@ per level.
 
 ## Sound banks, music, reverb zones and occlusion
 
-A level can list JSON sound banks (`asset main sound-bank "audio/main.bsbank"`). Every sound file
+A level can list JSON sound banks (`asset main sound-bank "audio/main.bsbank"`).
+[SOUND_BANKS.md](SOUND_BANKS.md) describes the format and has an example. Every sound file
 referenced by a bank (in events, containers, music layers, stingers or bridges) must also be a
 `sound` asset of the level; missing or mismatched files are refused when the level loads. A bank
 names a sound by its asset name, its path in the project or its path from the folder of the bank.
@@ -303,7 +313,7 @@ step is 1/60 s.
 | `until 600 CHECK` | Plays until the check is true, for 600 steps at most. If the game is lost meanwhile, it gives up 300 steps later |
 | `expect CHECK` | Ends the rehearsal unless the check is true |
 | `tap space` | Presses a control for a step |
-| `hold w`, `hold pad:left_x -0.5`, `let go w` | Holds a control until it is let go. When it is used again right away, a step passes in between |
+| `hold w`, `hold pad:left_x -0.5`, `let go w` | Holds a control until it is let go. Between two uses of the same control at least one step passes |
 | `go Player 3 -4` | Walks an entity to x and z with the left stick, straight ahead. `by camera` after it is for games in which the stick goes the way that the camera looks |
 | `aim 3 1 -4`, `aim Guard`, `aim Guard 1.5` | Turns the camera with the mouse towards a place, an entity, or so many metres above one |
 | `look 40 -5` | Moves the mouse by pixels while the window holds it |

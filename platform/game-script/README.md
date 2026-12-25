@@ -108,6 +108,27 @@ was made in the editor and fills in its parts by name; [SCREENS.md](../game-ui/d
 A game should do this in every fixed step: record input, call `control`, move physics, call
 `fixed_update` with the contacts, then carry out the level request, if any.
 
+## What scripts do not have
+
+A game must play the same way again from the same input, on every computer, and a level from somebody else must
+not touch the player's files. So `os`, `io`, `debug`, `package`, `load`, `loadstring`, `dofile`, `getfenv`, `setfenv`,
+`collectgarbage`, `newproxy`, `_G` and `math.randomseed` are `nil`. Using one says `attempt to index nil with 'clock'`
+or `attempt to call a nil value`.
+
+| Instead of | Use |
+|---|---|
+| `os.clock()`, `os.time()`, `tick()` | `world.time()`, seconds of the level's steps. For what is only seen, add up `dt` or `real` in `frame_update`. The time of day is not to be had |
+| `wait(2)`, `spawn(f)`, `delay(2, f)` | `task.wait(2)`, `task.spawn(f)`, `task.delay(2, f)`, `task.every(2, f)` |
+| `math.randomseed(n)` | Nothing. Each entity has random numbers of its own, which come from the seed of the game |
+| `io.open(...)`, a file with settings or scores | `save.set` and `save.get` |
+| a table of numbers in a file | A module that returns a table, with `require`. Or `param` lines in the level |
+| `_G.score = 1`, something that all scripts share | A property, `world.find("Rules"):set("score", 1)`, or an event. Scripts of other files have variables of their own. Modules are shared by the entities of one script file, not by all scripts |
+| `loadstring(text)` | A function in a table |
+| `game.Workspace`, `Instance.new`, `script.Parent` | `world.find`, `world.spawn` with a prefab, `entity.parent`. This is Luau, not Roblox |
+| pausing by hand | `game.pause()`, see below |
+
+What is there of the language: `math`, `string`, `table`, `utf8`, `bit32`, `buffer`, `coroutine` and `vector`.
+
 ## Time, the program and the picture
 
 These concern one computer and whoever plays there. They work in steps, in the handlers of screens and
@@ -243,10 +264,10 @@ server walks them; players see them move.
 
 ```lua
 local posts = { world.find("north"), world.find("south") }
-persist.next = persist.next or 1
+local state = persist({ next = 1 })
 
 local function go()
-    entity:walk_to(posts[persist.next])
+    entity:walk_to(posts[state.next])
 end
 
 function start()
@@ -254,7 +275,7 @@ function start()
 end
 
 function on_arrived()
-    persist.next = persist.next % #posts + 1
+    state.next = state.next % #posts + 1
     task.delay(2, go)
 end
 ```
@@ -384,8 +405,8 @@ A script that fails or goes over a limit is stopped for that entity, even if it 
 itself. The game goes on. `take_faults` and the host's log give file, line, message and stack. When
 three copies of a script run out of work in one step, all copies stop.
 
-Scripts have no files, network, processes, native modules or compiled code. `loadstring`, `getfenv` and
-`collectgarbage` are missing.
+Scripts have no files, network, processes, native modules or compiled code. [What scripts do not
+have](#what-scripts-do-not-have) says what to use instead.
 
 ## Hot reload
 

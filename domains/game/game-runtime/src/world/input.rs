@@ -1039,4 +1039,24 @@ mod tests {
             assert_eq!(map, InputMap::default());
         }
     }
+
+    #[test]
+    fn the_document_lists_every_control() {
+        let document = include_str!("../../docs/WORLD.md");
+        let input = document.split("\n## Input\n").nth(1).unwrap();
+        let input = input.split("\n## ").next().unwrap();
+        let of = |start: &str, names: Vec<&str>| -> Vec<String> {
+            names
+                .iter()
+                .map(|name| format!("`{start}{name}`"))
+                .collect()
+        };
+        let mut names = of("", KEYS.iter().map(|(name, _)| *name).collect());
+        names.extend(of("pad:", PAD_BUTTONS.iter().map(|b| b.0).collect()));
+        names.extend(of("pad:", PAD_AXES.iter().map(|a| a.0).collect()));
+        names.extend(of("mouse:", MOUSE.iter().map(|m| m.0).collect()));
+        for name in names {
+            assert!(input.contains(&name), "{name} is not in WORLD.md");
+        }
+    }
 }
