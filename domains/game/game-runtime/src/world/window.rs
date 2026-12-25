@@ -55,6 +55,7 @@ pub fn play(source: Source<'_>, slot: &str, online: &Online, looks: &Looks) -> R
     if let Some(quality) = looks.quality {
         game.set_quality(quality);
     }
+    game.set_smoothing(looks.smoothing);
     if let Some(ms) = looks.gpu_ms {
         game.set_gpu_ms(ms)?;
     }

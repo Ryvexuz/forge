@@ -1239,6 +1239,14 @@ fn game(lib: &Library<'_>) -> Result<()> {
         s.host(|host| host.set_quality(&level))?
             .map_err(Error::runtime)
     })?;
+    lib.add("set_smoothing", |_, s, way: Option<String>| {
+        s.need_running("game.set_smoothing")?;
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.set_smoothing(way.as_deref()))?
+            .map_err(Error::runtime)
+    })?;
     lib.add("set_gpu_time", |_, s, ms: Option<f64>| {
         s.need_running("game.set_gpu_time")?;
         if s.is_replay() {

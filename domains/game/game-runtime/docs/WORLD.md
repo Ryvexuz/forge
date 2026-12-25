@@ -484,8 +484,10 @@ step is 1/60 s.
 | `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given. Takes a step |
 | `listen` | Forgets all sounds until now, for `heard` |
 | `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows` |
+| `smoothing samples` | How edges get smooth from now on: `temporal` or `samples`. `smoothing normal` is what the quality says |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
+| `picture gate.png after 30` | Plays 30 steps with a picture of each, as in a window, and saves the last. With `temporal` smoothing they add up, while a plain `picture` stands alone |
 | `picture gate.png navigation` | The same with the walking surface drawn over it, its links and the ways of the walkers, as the editor shows them. The name of a navigation size may follow |
 | `show Player` | Prints where an entity is, and its properties. If there are several of that name, all of them |
 | `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, the hooks of each script, and what the longest steps spent their time on |
@@ -558,6 +560,7 @@ of a game sets both, and so does the command line:
 | Script | Command line | |
 |---|---|---|
 | `game.set_quality("medium")` | `--quality medium` | `low`, `medium`, `high` or `best`. `high` at first |
+| `game.set_smoothing("samples")` | `--smoothing samples` | `temporal` or `samples`, see [below](#smooth-edges). At first, and after `nil`, the quality says it |
 | `game.set_gpu_time(12)` | `--gpu-time 12` | Milliseconds from 1 to 1000. 8 at first, which is half of the time at 60 Hz |
 | `game.set_gpu_time(nil)` | `--gpu-time unlimited` | Every picture has all its pixels |
 

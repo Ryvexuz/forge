@@ -20,7 +20,7 @@ use game_script::{
     RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost,
     Shove, Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo,
 };
-use gpu::scene::Quality;
+use gpu::scene::{Quality, Smoothing};
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
 };
@@ -96,6 +96,8 @@ pub struct World {
     pub(super) sounds: Sounds,
     /// What the player has chosen, for all levels.
     pub(super) quality: Quality,
+    /// When a player has chosen one. Otherwise the quality says it.
+    pub(super) smoothing: Option<Smoothing>,
     pub(super) gpu_ms: Option<f64>,
     pub(super) effects: Effects,
     pub(super) decals: Decals,
@@ -192,6 +194,7 @@ impl World {
             saves,
             sounds: Sounds::new(seed),
             quality: Quality::default(),
+            smoothing: None,
             gpu_ms: Some(looks::GPU_MS),
             effects: Effects::default(),
             decals: Decals::default(),
@@ -1515,6 +1518,11 @@ impl GameHost for World {
             let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
             format!("unknown quality `{level}` (expected {known})")
         })?;
+        Ok(())
+    }
+
+    fn set_smoothing(&mut self, way: Option<&str>) -> Result<(), String> {
+        self.smoothing = way.map(looks::smoothing).transpose()?;
         Ok(())
     }
 

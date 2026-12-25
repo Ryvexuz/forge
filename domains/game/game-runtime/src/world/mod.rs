@@ -79,7 +79,7 @@ pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimN
 pub use game_physics::Mesh;
 pub use ground::Ground;
 pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
-pub use looks::{GpuTime, Looks};
+pub use looks::{GpuTime, Looks, smoothing};
 pub use meet::Doors;
 pub use minds::MindReport;
 pub use models::{Animation, GraphEvent, Model, ReadyGraph, Rig, Rows, ShownPose, Triangles};
