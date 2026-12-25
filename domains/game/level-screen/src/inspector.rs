@@ -4,6 +4,7 @@
 //! a change goes to all of them in one undo step.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::SystemTime;
 
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
@@ -81,6 +82,26 @@ pub struct Inspector {
     /// A value being typed, such as `speed = 5`.
     new_property: String,
     seen: Seen,
+    events: BankEvents,
+}
+
+/// The events of sound bank files, by path, as they were when the file was
+/// last read.
+#[derive(Default)]
+pub struct BankEvents(BTreeMap<String, (Option<SystemTime>, Vec<String>)>);
+
+impl BankEvents {
+    /// Nothing if the file is missing or wrong, which shows elsewhere.
+    fn of(&mut self, session: &Session, path: &str) -> &[String] {
+        let file = session.root().join(path).metadata();
+        let now = file.and_then(|file| file.modified()).ok();
+        let known = self.0.get(path).is_some_and(|(then, _)| *then == now);
+        if !known {
+            let events = session.events_of(path).unwrap_or_default();
+            self.0.insert(path.to_owned(), (now, events));
+        }
+        &self.0[path].1
+    }
 }
 
 /// The parts of the selected objects as they were read last.
@@ -115,6 +136,7 @@ struct Work<'a> {
     ids: &'a [u64],
     parts: &'a [Components],
     files: &'a Files,
+    events: &'a mut BankEvents,
 }
 
 impl Work<'_> {
@@ -421,6 +443,7 @@ impl Inspector {
             turns,
             new_property,
             seen,
+            events,
         } = self;
         let mut work = Work {
             session,
@@ -428,6 +451,7 @@ impl Inspector {
             ids: &seen.ids,
             parts: &seen.parts,
             files,
+            events,
         };
         // Drafts and open menus belong to the objects they were made for.
         ui.push_id(&seen.ids, |ui| {
@@ -441,10 +465,16 @@ impl Inspector {
                     let mut picked = None;
                     let graph = [("edit_graph", "Edit Graph"), ("new_graph", "Make Graph…")];
                     let offered = |id: &str| commands.get(id).is_some_and(|c| c.enabled);
+                    if offered("edit_bank") {
+                        rows.section("Sound bank file", |rows| {
+                            let button = Button::new("Edit Bank").icon(Icon::Sound);
+                            picked = rows.ui().add(button).clicked().then_some("edit_bank");
+                        });
+                    }
                     if let Some((id, name)) = graph.into_iter().find(|(id, _)| offered(id)) {
                         rows.section("Animation graph", |rows| {
                             let button = Button::new(name).icon(Icon::Curve);
-                            picked = rows.ui().add(button).clicked().then_some(id);
+                            picked = picked.or(rows.ui().add(button).clicked().then_some(id));
                         });
                     }
                     rows.section("Add Part", |rows| {
@@ -797,26 +827,7 @@ fn effect_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
 fn sound(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     sound_file(rows, work, "Sound file");
     sound_bank(rows, work, "Sound bank");
-    if work.all(|c| c.sound.as_ref().is_some_and(|s| s.event.is_some())) {
-        work.text(
-            rows,
-            "Event",
-            |parts| {
-                parts
-                    .sound
-                    .as_ref()
-                    .and_then(|s| s.event.clone())
-                    .unwrap_or_default()
-            },
-            |parts, name| {
-                if let Some(sound) = &mut parts.sound
-                    && !name.is_empty()
-                {
-                    sound.event = Some(name.to_owned());
-                }
-            },
-        );
-    }
+    event(rows, work);
     let loud = NumberSpec::percent().range(0.0, 4.0);
     work.number(rows, "Volume", loud, Some(1.0), |c| {
         Some(&mut c.sound.as_mut()?.volume)
@@ -872,34 +883,85 @@ fn sound_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
 }
 
 fn sound_bank(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
-    work.file(
+    let level = work.session.editor.level();
+    let bank = |parts: &Components| {
+        let sound = parts.sound.as_ref().filter(|sound| sound.event.is_some())?;
+        Some(asset_path(level, &sound.asset))
+    };
+    let mut after: Vec<Option<String>> = work.parts.iter().map(bank).collect();
+    let edit = file_row(rows, name, AssetKind::SoundBank, work.files, &mut after);
+    let ids = work.ids;
+    work.steps.apply(work.session, edit, |session, token| {
+        let Some(Some(path)) = after.first() else {
+            let take = |_, parts: &mut Components| parts.sound = None;
+            return (session.editor).change_components(name, Some(token), ids, take);
+        };
+        let events = session.events_of(path)?;
+        let Some(first) = events.first() else {
+            let why = format!("`{path}` has no events yet. Edit it first.");
+            return Err(EditError::Refused(why));
+        };
+        let asset = session.use_file(path, name, token)?;
+        let change = |_, parts: &mut Components| {
+            let new = || Sound {
+                asset: asset.clone(),
+                event: None,
+                volume: 1.0,
+                pitch: 1.0,
+                range: 20.0,
+                looping: true,
+                autoplay: true,
+            };
+            let sound = parts.sound.get_or_insert_with(new);
+            sound.asset.clone_from(&asset);
+            let old = sound.event.take().filter(|event| events.contains(event));
+            sound.event = old.or_else(|| Some(first.clone()));
+        };
+        (session.editor).change_components(name, Some(token), ids, change)
+    });
+}
+
+/// Which event of a bank an object plays, if all play from the same bank.
+fn event(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    let banks = work.values(|c| {
+        let sound = c.sound.as_ref().filter(|sound| sound.event.is_some())?;
+        Some(sound.asset.clone())
+    });
+    let Some(bank) = banks.first() else {
+        return;
+    };
+    if banks.len() != work.ids.len() || banks.iter().any(|other| other != bank) {
+        return;
+    }
+    let path = asset_path(work.session.editor.level(), bank);
+    let mut names = work.events.of(work.session, &path).to_vec();
+    let known = names.len();
+    let event = |c: &Components| c.sound.as_ref()?.event.clone();
+    for name in work.values(event) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let gone = |(at, name): (usize, &String)| match at < known {
+        true => name.clone(),
+        false => format!("{name} (not in the bank)"),
+    };
+    let shown: Vec<String> = names.iter().enumerate().map(gone).collect();
+    let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+    work.choice(
         rows,
-        name,
-        AssetKind::SoundBank,
-        |parts| {
-            parts
-                .sound
-                .as_ref()
-                .filter(|sound| sound.event.is_some())
-                .map(|sound| &sound.asset)
+        "Event",
+        &shown,
+        |c| {
+            (names
+                .iter()
+                .position(|name| event(c).as_ref() == Some(name)))
+            .unwrap_or(0)
         },
-        |parts, asset| {
-            parts.sound = asset.map(|asset| match parts.sound.take() {
-                Some(sound) => Sound {
-                    asset,
-                    event: sound.event.or_else(|| Some("event".to_owned())),
-                    ..sound
-                },
-                None => Sound {
-                    asset,
-                    event: Some("event".to_owned()),
-                    volume: 1.0,
-                    pitch: 1.0,
-                    range: 20.0,
-                    looping: true,
-                    autoplay: true,
-                },
-            });
+        |c, at| {
+            if let Some(sound) = &mut c.sound {
+                sound.event = Some(names[at].clone());
+            }
         },
     );
 }

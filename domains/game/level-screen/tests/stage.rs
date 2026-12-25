@@ -11,7 +11,7 @@ use std::time::Duration;
 use foundation::vec::Vec3;
 use game_editor::session::Session;
 use gpu::{GpuContext, pollster, shared_context, wgpu};
-use level_screen::{LevelScreen, ScreenOutput, Stage};
+use level_screen::{Editor, LevelScreen, ScreenOutput, Stage};
 use studio_ui::egui::{Event, RawInput};
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::output::Tessellated;
@@ -324,13 +324,12 @@ fn a_figure_tries_the_animation_graph() {
     let folder = Folder::new("figure");
     std::fs::write(folder.0.join("models/guard.bsanim"), GRAPH).unwrap();
     let mut window = Window::open(&folder);
-    window.screen.open_graph("models/guard.bsanim");
+    window.screen.open_file("models/guard.bsanim");
     let guard = Some("models/guard.glb".to_owned());
-    window
-        .screen
-        .graph_mut("models/guard.bsanim")
-        .unwrap()
-        .try_on(guard);
+    let Some(Editor::Graph(graph)) = window.screen.editor_of("models/guard.bsanim") else {
+        panic!("the graph is not open");
+    };
+    graph.try_on(guard);
     while {
         window.frame();
         let trial = window.screen.graph().unwrap().trial();

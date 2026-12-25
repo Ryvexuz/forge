@@ -16,6 +16,7 @@ game-script = { path = "../../../platform/game-script" }
 graph-screen = { path = "../graph-screen" }
 gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
+sound-screen = { path = "../sound-screen" }
 studio-ui = { path = "../../../platform/ui" }
 viewport-tools = { path = "../../../platform/viewport-tools" }
 window-input = { path = "../../../platform/window-input" }

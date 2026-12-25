@@ -2150,6 +2150,7 @@ dependencies = [
  "gpu",
  "graph-screen",
  "live-link",
+ "sound-screen",
  "studio-ui",
  "viewport-tools",
  "window-input",

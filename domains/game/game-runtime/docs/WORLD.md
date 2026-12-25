@@ -161,7 +161,13 @@ a GPU.
 
 A level can list JSON sound banks (`asset main sound-bank "audio/main.bsbank"`). Every sound file
 referenced by a bank (in events, containers, music layers, stingers or bridges) must also be a
-`sound` asset of the level; missing or mismatched files are refused when the level loads.
+`sound` asset of the level; missing or mismatched files are refused when the level loads. A bank
+names a sound by its asset name, its path in the project or its path from the folder of the bank.
+
+Studio makes and edits banks ([sound-screen](../../sound-screen/src/lib.rs)): *Create, Sound Bank…*
+in the level editor, or a double click on the file. Events, music and mixer states can be heard while
+they are changed. The level gets the sound files that a bank needs when the bank is given to an
+object, and later ones when the level is saved or played.
 
 - **Level components:** `sound ASSET ...` plays a plain sound asset; `sound BANK event "name" ...`
   (or `sound event_name ...` when the level has a sound bank) plays an event from a bank.
