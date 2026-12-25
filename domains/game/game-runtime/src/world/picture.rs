@@ -41,6 +41,20 @@ pub struct ShownModel<'a> {
     pub glow: [f32; 3],
 }
 
+impl<'a> ShownModel<'a> {
+    /// One in its own colours that does not move.
+    pub fn new(entity: EntityId, model: &'a str, place: Rows) -> Self {
+        Self {
+            entity,
+            model,
+            place,
+            pose: None,
+            tint: [1.0; 3],
+            glow: [0.0; 3],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShownLight {
     /// `None` for the light of particles.
