@@ -300,6 +300,11 @@ impl Animation {
 }
 
 impl Rig {
+    /// The names of the clips, in the order of the file.
+    pub fn clip_names(&self) -> Vec<String> {
+        self.clips.iter().map(|clip| clip.name.clone()).collect()
+    }
+
     fn find(&self, clip: &str) -> Result<usize, String> {
         self.clips
             .iter()

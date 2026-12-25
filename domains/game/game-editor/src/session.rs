@@ -33,7 +33,7 @@ fn refuse<T>(why: impl Into<String>) -> Result<T, EditError> {
 }
 
 /// The kind of asset that a file is by its ending.
-fn kind_of(path: &str) -> Option<AssetKind> {
+pub fn kind_of(path: &str) -> Option<AssetKind> {
     let (_, ending) = path.rsplit_once('.')?;
     AssetKind::ALL
         .into_iter()
@@ -198,6 +198,22 @@ impl Session {
             }
         }
         Ok(parts)
+    }
+
+    /// The name in the asset table for a file of the project, for a part that
+    /// is about to use it. A file that is new to the level is added in a step
+    /// called `label`, which later steps with the same `token` join.
+    pub fn use_file(&mut self, path: &str, label: &str, token: u64) -> Result<String, EditError> {
+        let (name, new) = self.wanted(path)?;
+        if !new.is_empty() {
+            self.editor.edit_live(label, token, |tx| {
+                for (name, asset) in new {
+                    tx.put_asset(&name, Some(asset));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(name)
     }
 
     /// Place a model or a sound of the project folder as a new object, and

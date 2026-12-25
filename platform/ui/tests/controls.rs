@@ -161,6 +161,43 @@ fn a_mistake_is_explained_and_can_be_put_right() {
 }
 
 #[test]
+fn shortcuts_work_again_once_a_number_is_typed() {
+    let undo = Command::new("undo", "Edit", "Undo").shortcut(Shortcut::ctrl(Key::Z));
+    let state = (CommandSet::new([undo]), [2.0], 0);
+    let mut h = Harness::new([400.0, 200.0], state, |ui, (commands, value, undone)| {
+        *undone += commands.take_shortcuts(ui.ctx()).len();
+        let field = NumberField::new("Width", NumberSpec::default());
+        let _ = field.show(ui, value);
+    });
+    h.click(NUMBER.0, NUMBER.1);
+    h.type_text("5");
+    h.key_with(Modifiers::COMMAND, Key::Z);
+    assert_eq!(h.state.2, 0, "belongs to the text while typing");
+    h.type_text("5");
+    h.key(Key::Enter);
+    assert!(h.find(NUMBER.0, NUMBER.1).focused);
+    h.key_with(Modifiers::COMMAND, Key::Z);
+    assert_eq!(h.state.2, 1);
+}
+
+#[test]
+fn a_property_grid_survives_a_panel_without_room() {
+    let state = [[1.0, 2.0, 3.0]];
+    let mut h = Harness::new([300.0, 200.0], state, |ui, value| {
+        PropertyGrid::new("Place").show(ui, |rows| {
+            let _ = rows.vector("Position", value, NumberSpec::length(), None);
+            rows.removable_section("Light", |rows| {
+                let _ = rows.slider("Reach", &mut [0.5], NumberSpec::percent(), None);
+            });
+        });
+    });
+    for width in [40.0, 1.0, 300.0] {
+        h.resize([width, 200.0]);
+    }
+    assert!(h.try_find(Role::Button, "Remove Light").is_some());
+}
+
+#[test]
 fn escape_leaves_a_typed_number_as_it_was() {
     let mut h = number(&[2.0], NumberSpec::default());
     h.click(NUMBER.0, NUMBER.1);

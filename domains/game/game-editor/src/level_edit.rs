@@ -14,8 +14,8 @@ use foundation::transform::{DTransform, Transform};
 use foundation::vec::{DVec3, Vec3};
 use live_link::level::LevelError;
 use live_link::level_document::{
-    Asset, ComponentKind, Components, Content, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID, Model, Override,
-    Prefab, PrefabNode, Terrain, Value, WorldSettings, prefab_child_id,
+    Asset, ComponentKind, Components, Content, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID,
+    Model, Override, Prefab, PrefabNode, Terrain, Value, WorldSettings, prefab_child_id,
 };
 use viewport_tools::Change;
 
@@ -781,6 +781,17 @@ impl LevelEditor {
         };
         let step = self.swap_step(step);
         self.undo.push(step);
+        true
+    }
+
+    /// Forget the steps made with `token`, as if they had never happened. For
+    /// a slider that is let go with Escape. `false` if the last step has
+    /// another token.
+    pub fn take_back(&mut self, token: u64) -> bool {
+        let Some(step) = self.undo.pop_if(|last| last.token == Some(token)) else {
+            return false;
+        };
+        self.swap_step(step);
         true
     }
 

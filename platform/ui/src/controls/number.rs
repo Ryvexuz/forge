@@ -9,6 +9,7 @@
 //! differ it says so, and a drag moves them all by the same amount.
 
 use egui::accesskit::{Action, ActionData, Role};
+use egui::text_edit::TextEditState;
 use egui::{
     Color32, CursorIcon, Event, Id, Key, Modifiers, Response, Sense, Stroke, StrokeKind, TextEdit,
     Ui, WidgetInfo, vec2,
@@ -458,6 +459,11 @@ impl<'a> NumberField<'a> {
             }
         } else {
             state.typing = Some(text);
+        }
+        if state.typing.is_none() {
+            // egui takes a control with this state for a text field. Then the
+            // field would keep Ctrl+Z and Delete to itself from now on.
+            ui.data_mut(|data| data.remove::<TextEditState>(id));
         }
 
         if state.problem.is_some() {

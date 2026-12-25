@@ -75,13 +75,13 @@ impl LevelEditor {
         mut change: impl FnMut(u64, &mut Components),
     ) -> Result<(), EditError> {
         self.cancel_live();
-        // The node of a prefab, and the components it has there.
-        let mut changes: Vec<(u64, Option<(u32, Components)>, Components)> = Vec::new();
+        let mut changes = Vec::new();
         for &id in ids {
             let Some(mut wanted) = self.components(id).map(Cow::into_owned) else {
                 return refused(format!("there is no object {id}"));
             };
             change(id, &mut wanted);
+            // The node of a prefab, and the components it has there.
             let node = match self.part(id) {
                 Some((_, node, ..)) => Some(node),
                 None => (self.prefab_of(id)).and_then(|name| self.level.prefabs.get(name)?.root()),
