@@ -67,6 +67,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..Default::default()
     })?;
     let info = context.adapter.get_info();
+    gpu::require_named_adapter(&info.name)?;
     eprintln!(
         "adapter={:?} backend={:?} driver={} version={} flags={:?}",
         info.name,

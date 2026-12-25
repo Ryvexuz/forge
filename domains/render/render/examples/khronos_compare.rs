@@ -187,6 +187,7 @@ fn main() {
     }
 
     let gpu = GpuPbrRenderer::new().expect("GpuPbrRenderer::new");
+    gpu::require_named_adapter(gpu.adapter_summary()).expect("the adapter named in WGPU_ADAPTER_NAME");
 
     let box_prims = load_gltf(&khronos_fixture(&["Box", "Box.glb"])).expect("Box.glb");
     let box_cam = Camera {

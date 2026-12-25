@@ -103,6 +103,7 @@ fn main() {
     log::set_max_level(log::LevelFilter::Debug);
     let mut pt = GpuPathTracer::with_backend(BackendKind::Vulkan).unwrap();
     let info = pt.context().adapter.get_info();
+    gpu::require_named_adapter(&info.name).unwrap();
     println!(
         "adapter={:?} backend={:?} software_fallback={} driver={} version={}",
         info.name,

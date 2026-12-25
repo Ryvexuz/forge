@@ -20,6 +20,7 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&dir)?;
     let mut scene = SceneCapture::new()?;
     let adapter = &scene.renderer().context().adapter_info;
+    gpu::require_named_adapter(&adapter.name)?;
     let mut notes = format!(
         "Rendered by platform/gpu/examples/scene_materials.rs through gpu::scene.\n\
          Adapter: {} ({})\n\
