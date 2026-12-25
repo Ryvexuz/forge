@@ -13,6 +13,7 @@ use game_script::{
 };
 use window_input::desktop::DesktopEvent;
 
+use super::costs::{CostReport, Costs, Lap};
 use super::crew::Task;
 use super::input::{ActionState, Input};
 use super::models::GraphEvent;
@@ -101,6 +102,7 @@ pub struct Game {
     /// A screen used the button that would end the game otherwise.
     back: bool,
     quit: bool,
+    costs: Option<Costs>,
     /// The next level while it is being read, in a game that goes on meanwhile.
     loading: Option<Task<Result<LoadedLevel, String>>>,
 }
@@ -167,6 +169,7 @@ impl Game {
             since_save: 0,
             back: false,
             quit: false,
+            costs: None,
             loading: None,
         };
         game.add_scripts(&level)?;
@@ -387,28 +390,40 @@ impl Game {
 
     /// Returns whether there was a step. There is none while something near is still being read.
     fn try_step(&mut self) -> Result<bool, String> {
+        let mut lap = None;
+        self.lap(&mut lap, "");
         self.world.walk_observe();
         if let Line::Client(client) = &mut self.line {
             let rest = self.rest;
             client.step(&mut self.world, &mut self.scripts, rest)?;
+            self.lap(&mut lap, "network, with the scripts that it calls");
             self.step_graphs()?;
+            self.lap(&mut lap, "animation");
             // Only for walkers that this computer alone has.
             self.world.walk_step(&self.scripts)?;
+            self.lap(&mut lap, "navigation");
             self.world.step_feet();
+            self.lap(&mut lap, "animation");
             self.world.step_effects();
+            self.lap(&mut lap, "effects");
             self.use_screens();
+            self.lap(&mut lap, "menus");
+            Costs::end(&mut self.costs, lap);
             return Ok(true);
         }
         if !self.world.stream(&mut self.scripts) {
             return Ok(false);
         }
         self.world.deliver_kept(&mut self.scripts);
+        self.lap(&mut lap, "loading of parts");
         self.world.begin_step();
+        self.lap(&mut lap, "bookkeeping");
         let mut time = self.scripts.time() + STEP;
         if let Line::Server(server) = &mut self.line {
             server.begin_step(&mut self.world, &mut self.scripts);
             time = server.time();
         }
+        self.lap(&mut lap, "network");
         self.world.party.steering = true;
         for id in self.scripts.steered() {
             if let Line::Server(server) = &self.line {
@@ -420,18 +435,27 @@ impl Game {
         }
         self.world.party.steering = false;
         self.world.party.acting = Acting::Here;
+        self.lap(&mut lap, "scripts");
         let contacts = self.world.simulate()?;
+        self.lap(&mut lap, "physics");
         self.step_graphs()?;
+        self.lap(&mut lap, "animation");
         // After the graphs, so that what scripts say in this step goes before what walkers do.
         self.world.walk_step(&self.scripts)?;
+        self.lap(&mut lap, "navigation");
         self.world.step_feet();
+        self.lap(&mut lap, "animation");
         self.world.step_effects();
+        self.lap(&mut lap, "effects");
         self.use_screens();
+        self.lap(&mut lap, "menus");
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
+        self.lap(&mut lap, "scripts");
         self.world.party.give_up_entities();
         if let Line::Server(server) = &mut self.line {
             server.end_step(&mut self.world, &self.scripts);
         }
+        self.lap(&mut lap, "network");
         let change = self.world.change.take();
         self.since_save += 1;
         let moves_on = change.is_some();
@@ -447,7 +471,25 @@ impl Game {
             // The values are still in memory. Later attempts may work, so the game goes on.
             self.world.log(LogLevel::Error, &error);
         }
+        self.lap(&mut lap, "saves and changes of the level");
+        Costs::end(&mut self.costs, lap);
         Ok(true)
+    }
+
+    fn lap(&mut self, lap: &mut Option<Lap>, part: &'static str) {
+        Costs::lap(&mut self.costs, lap, part);
+    }
+
+    /// Begins or ends to count what steps cost.
+    pub fn count_costs(&mut self, on: bool) {
+        self.costs = on.then(Costs::default);
+        self.scripts.count_costs(on);
+    }
+
+    /// What steps cost since the last call. Empty unless [`Self::count_costs`] is on.
+    pub fn take_costs(&mut self) -> CostReport {
+        let costs = self.costs.as_mut().map(std::mem::take);
+        costs.unwrap_or_default().report(self.scripts.take_costs())
     }
 
     /// Writes the saved game if it is time to.

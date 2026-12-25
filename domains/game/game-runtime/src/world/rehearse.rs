@@ -6,13 +6,12 @@
 use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use foundation::vec::Vec3;
 use game_net::{Conditions, ServerKey, SimNet};
 use game_script::{EntityId, GameHost as _, ScriptValue};
 use game_ui::Shown;
-use gpu::scene::SceneCapture;
+use gpu::scene::{CapturedImage, GpuTimes, SceneCapture};
 use window_input::desktop::DesktopEvent;
 use window_input::events::{GamepadAxis, MouseButton};
 
@@ -71,8 +70,8 @@ enum Act {
     Size(u32, u32),
     Picture(PathBuf),
     Show(String),
-    /// Steps whose cost is printed.
-    Measure(u32),
+    /// Steps whose cost is printed. With `true` each is drawn, too.
+    Measure(u32, bool),
     /// Nobody plays at the computer that decides. Only as the first instruction.
     Serve,
     /// Somebody comes in from another computer.
@@ -343,7 +342,8 @@ impl Act {
             ["join", name] => Self::Join(name.to_owned()),
             ["leave", name] => Self::Leave(name.to_owned()),
             ["network", conditions] => Self::Network(conditions.parse()?),
-            ["measure", count] => Self::Measure(steps(count)?.max(1)),
+            ["measure", count] => Self::Measure(steps(count)?.max(1), false),
+            ["measure", count, "drawn"] => Self::Measure(steps(count)?.max(1), true),
             [first, ..] => return Err(format!("`{first}` is not an instruction, or lacks words")),
         }))
     }
@@ -675,22 +675,7 @@ impl Rehearsal<'_> {
             }
             Act::Picture(path) => self.picture(&path)?,
             Act::Show(name) => println!("{}", self.describe(&name)),
-            Act::Measure(count) => {
-                let mut times = Vec::new();
-                for _ in 0..count {
-                    let start = Instant::now();
-                    self.step()?;
-                    times.push(start.elapsed().as_secs_f64() * 1e3);
-                }
-                times.sort_by(f64::total_cmp);
-                let at = |part: f64| times[((times.len() - 1) as f64 * part) as usize];
-                println!(
-                    "{count} steps: median {:.2} ms, 95 % below {:.2} ms, longest {:.2} ms",
-                    at(0.5),
-                    at(0.95),
-                    at(1.0)
-                );
-            }
+            Act::Measure(count, drawn) => self.measure(count, drawn)?,
         }
         Ok(())
     }
@@ -888,40 +873,12 @@ impl Rehearsal<'_> {
     }
 
     fn picture(&mut self, path: &Path) -> Result<(), String> {
-        let wrong = |e: gpu::GpuError| format!("the picture: {e}");
-        let seconds = self.steps as f32 * STEP as f32;
-        let seat = &mut self.seats[self.at];
-        if seat.stage.is_none() {
-            seat.stage = Some(Stage {
-                capture: SceneCapture::new().map_err(wrong)?,
-                show: Show::default(),
-                overlay: Overlay::default(),
-            });
-        }
-        let Some(stage) = &mut seat.stage else {
-            return Ok(());
-        };
-        let (width, height) = seat.size;
-        let game = &seat.game;
-        let ctx = stage.capture.renderer().context().clone();
-        let format = stage.capture.format();
-        let picture = game.picture();
         let mut image = None;
         for _ in 0..WARM_UP {
-            stage.show.sync(game, stage.capture.renderer_mut())?;
-            let (capture, overlay) = (&mut stage.capture, &mut stage.overlay);
-            let drawn = stage.show.frame(&picture, seconds, |frame| {
-                capture.capture_with(frame, width, height, |image, size| {
-                    overlay.draw(game, &ctx, format, image, size)
-                })
-            });
-            image = Some(drawn.map_err(wrong)?);
-        }
-        let notes = stage.show.take_notes().into_iter();
-        for note in notes.chain(stage.overlay.take_notes()) {
-            eprintln!("warning: {note}");
+            image = Some(self.draw()?);
         }
         if let Some(image) = image {
+            let (width, height) = self.seats[self.at].size;
             let mut rgba = image.rgba;
             for pixel in rgba.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
@@ -934,6 +891,102 @@ impl Rehearsal<'_> {
             std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()))?;
             self.pictures += 1;
         }
+        Ok(())
+    }
+
+    fn draw(&mut self) -> Result<CapturedImage, String> {
+        let wrong = |e: gpu::GpuError| format!("the picture: {e}");
+        let seconds = self.steps as f32 * STEP as f32;
+        let seat = &mut self.seats[self.at];
+        let stage = match &mut seat.stage {
+            Some(stage) => stage,
+            empty => empty.insert(Stage {
+                capture: SceneCapture::new().map_err(wrong)?,
+                show: Show::default(),
+                overlay: Overlay::default(),
+            }),
+        };
+        let (width, height) = seat.size;
+        let game = &seat.game;
+        let ctx = stage.capture.renderer().context().clone();
+        let format = stage.capture.format();
+        stage.show.sync(game, stage.capture.renderer_mut())?;
+        let (capture, overlay) = (&mut stage.capture, &mut stage.overlay);
+        let drawn = stage.show.frame(&game.picture(), seconds, |frame| {
+            capture.capture_with(frame, width, height, |image, size| {
+                overlay.draw(game, &ctx, format, image, size)
+            })
+        });
+        let notes = stage.show.take_notes().into_iter();
+        for note in notes.chain(stage.overlay.take_notes()) {
+            eprintln!("warning: {note}");
+        }
+        drawn.map_err(wrong)
+    }
+
+    /// Draws without menus and without waiting for the pixels, so that the GPU is as busy as in a
+    /// window. Otherwise it saves power and says that everything takes three times as long.
+    fn draw_unread(&mut self) -> Result<Option<GpuTimes>, String> {
+        let seconds = self.steps as f32 * STEP as f32;
+        let seat = &mut self.seats[self.at];
+        let Some(stage) = &mut seat.stage else {
+            return Ok(None);
+        };
+        let (width, height) = seat.size;
+        stage.show.sync(&seat.game, stage.capture.renderer_mut())?;
+        let capture = &mut stage.capture;
+        let picture = seat.game.picture();
+        let drawn = stage.show.frame(&picture, seconds, |frame| {
+            capture.draw(frame, width, height)
+        });
+        drawn.map_err(|e| format!("the picture: {e}"))?;
+        gpu::wait_idle(&capture.renderer().context().device);
+        Ok(capture.renderer_mut().take_gpu_times())
+    }
+
+    fn measure(&mut self, count: u32, drawn: bool) -> Result<(), String> {
+        let mut pictures = Vec::new();
+        if drawn {
+            // Loading is not what a player sees over and over.
+            for _ in 0..WARM_UP {
+                self.draw()?;
+            }
+        }
+        self.game_mut().count_costs(true);
+        for _ in 0..count {
+            self.step()?;
+            if drawn {
+                pictures.extend(self.draw_unread()?);
+            }
+        }
+        let report = self.game_mut().take_costs();
+        self.game_mut().count_costs(false);
+        println!("{report}");
+        let seat = &self.seats[self.at];
+        let Some(stage) = seat.stage.as_ref().filter(|_| drawn) else {
+            return Ok(());
+        };
+        let middle = |of: fn(&GpuTimes) -> f64| {
+            let mut all: Vec<f64> = pictures.iter().map(of).collect();
+            all.sort_by(f64::total_cmp);
+            let at = |share: f64| all.get(((all.len() as f64 - 1.0) * share) as usize);
+            [at(0.5), at(0.95)].map(|ms| ms.copied().unwrap_or(f64::NAN))
+        };
+        let (width, height) = seat.size;
+        let stats = stage.capture.renderer().stats();
+        let [median, most] = middle(|t| t.total_ms);
+        println!(
+            "{} pictures of {width} x {height}: the GPU took {median:.2} ms, 95 % below {most:.2} ms",
+            pictures.len()
+        );
+        let print = |name: &str, of: fn(&GpuTimes) -> f64| {
+            println!("  {:6.3} ms  {name}", middle(of)[0]);
+        };
+        print("shadows", |t| t.shadow_ms);
+        print("depth and ambient occlusion", |t| t.depth_ms);
+        print("scene", |t| t.scene_ms);
+        print("everything after", |t| t.post_ms);
+        println!("  {} triangles, {} draws", stats.triangles, stats.draws);
         Ok(())
     }
 }

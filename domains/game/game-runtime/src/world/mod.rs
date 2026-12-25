@@ -11,6 +11,7 @@ mod assets;
 mod bank;
 mod bodies;
 mod breaking;
+mod costs;
 mod crew;
 mod effects;
 mod entities;
@@ -47,6 +48,7 @@ pub use bank::{
     MusicSegmentDef, MusicStart, MusicStateDef, MusicTransitionDef, SnapshotDef, SoundBank,
 };
 pub use breaking::{CutLine, CutPreview, Cuts};
+pub use costs::CostReport;
 pub use effects::{LoadedEffect, Surroundings, air, place_of, tuning_of};
 pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};

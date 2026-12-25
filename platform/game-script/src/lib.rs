@@ -30,7 +30,9 @@ pub use host::{
 };
 pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
-pub use runtime::{Contact, ContactKind, Event, KeptScript, ReloadReport, ScriptRuntime};
+pub use runtime::{
+    Contact, ContactKind, Event, KeptScript, ReloadReport, ScriptCost, ScriptRuntime,
+};
 pub use shared::ScriptLimits;
 pub use value::ScriptValue;
 

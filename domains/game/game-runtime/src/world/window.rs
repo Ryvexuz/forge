@@ -8,6 +8,7 @@ use window_input::desktop::{
     DesktopEvent, DesktopPlacement, DesktopWindow, DesktopWindowOptions, NativeWindowHandle,
 };
 
+use super::costs::Meter;
 use super::game::{Game, GameOptions};
 use super::input::INPUT_FILE;
 use super::online::{Company, Online, announce};
@@ -29,8 +30,8 @@ const RELAPSE: Duration = Duration::from_secs(30);
 
 /// Plays until the player quits. The saved game is the file `slot` in the user's folder for this
 /// game, where the player's own `input.toml` can be, too. In the game of somebody else, only the
-/// server saves.
-pub fn play(source: Source<'_>, slot: &str, online: &Online) -> Result<(), String> {
+/// server saves. `stats` shows in a corner what the game costs.
+pub fn play(source: Source<'_>, slot: &str, online: &Online, stats: bool) -> Result<(), String> {
     let (mut project, name) = source.open(false)?;
     let folder = user_folder(|key| std::env::var_os(key), &name)?;
     let own = folder.join(INPUT_FILE);
@@ -63,7 +64,7 @@ pub fn play(source: Source<'_>, slot: &str, online: &Online) -> Result<(), Strin
         }
     };
     let mut display = Display::open(&title)?;
-    let result = turn(&mut game, &mut display, speaker.as_mut());
+    let result = turn(&mut game, &mut display, speaker.as_mut(), stats);
     // Also after an error, so that nothing the player did is lost.
     let saved = game.save();
     game.leave_and_wait();
@@ -80,9 +81,12 @@ fn turn(
     game: &mut Game,
     display: &mut Display,
     mut speaker: Option<&mut Speaker>,
+    stats: bool,
 ) -> Result<(), String> {
     let start = Instant::now();
     let mut last = start;
+    let mut meter = stats.then(|| Meter::new(start));
+    game.count_costs(stats);
     loop {
         for event in display.window.pump_events() {
             game.event(&event);
@@ -99,6 +103,12 @@ fn turn(
         }
         let now = Instant::now();
         game.frame((now - last).as_secs_f64())?;
+        if let Some(meter) = &mut meter {
+            let gpu = display.take_gpu_ms();
+            if let Some(text) = meter.frame(now, now - last, gpu, || game.take_costs()) {
+                game.world_mut().screen_mut().show_stats(&text);
+            }
+        }
         last = now;
         print_log(game, "");
         // They are in the log already.
@@ -183,6 +193,12 @@ impl Display {
         self.show.forget();
         self.overlay.forget();
         Ok(())
+    }
+
+    /// What the last measured picture cost on the GPU.
+    fn take_gpu_ms(&mut self) -> Option<f64> {
+        let times = self.scene.as_mut()?.renderer_mut().take_gpu_times()?;
+        Some(times.total_ms)
     }
 
     fn draw(&mut self, game: &Game, size: (u32, u32), seconds: f32) -> Result<(), String> {

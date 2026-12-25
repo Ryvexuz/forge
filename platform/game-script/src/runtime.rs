@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::time::Duration;
 
 use foundation::hash::Fnv1a64Hasher;
 use foundation::native::validate_relative_path;
@@ -151,6 +152,19 @@ enum Ran {
     Failed(Box<Fault>),
 }
 
+/// Calls and time by script and hook.
+type Costs = BTreeMap<(Rc<str>, &'static str), (u32, Duration)>;
+
+/// What one hook of one script cost, all entities together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptCost {
+    pub script: String,
+    /// Such as `fixed_update`, `event`, `timer` or `call`.
+    pub hook: &'static str,
+    pub calls: u32,
+    pub time: Duration,
+}
+
 /// Runs scripts for one game world.
 ///
 /// It is not `Send`: create and use it on the thread that runs the game.
@@ -172,6 +186,8 @@ pub struct ScriptRuntime {
     call_work: BTreeMap<PlayerId, u32>,
     /// Warnings already logged, so that a thousand copies of a script log each one once.
     warned: BTreeSet<String>,
+    /// By script and hook, while somebody wants to know.
+    costs: Option<Costs>,
     /// Compiles files without running them.
     checker: Lua,
     seed: u64,
@@ -192,6 +208,7 @@ impl ScriptRuntime {
             arrivals: Vec::new(),
             call_work: BTreeMap::new(),
             warned: BTreeSet::new(),
+            costs: None,
             checker: Lua::new(),
             seed,
         }
@@ -599,6 +616,25 @@ impl ScriptRuntime {
     /// property panel of an editor.
     pub fn declared_parameters(&self, script: &str) -> Option<&BTreeMap<String, ScriptValue>> {
         self.declared.get(script)
+    }
+
+    /// Begins or ends to count what scripts cost.
+    pub fn count_costs(&mut self, on: bool) {
+        self.costs = on.then(BTreeMap::new);
+    }
+
+    /// What scripts cost since the last call.
+    pub fn take_costs(&mut self) -> Vec<ScriptCost> {
+        let costs = self.costs.as_mut().map(std::mem::take).into_iter();
+        let costs = costs
+            .flatten()
+            .map(|((script, hook), (calls, time))| ScriptCost {
+                script: script.to_string(),
+                hook,
+                calls,
+                time,
+            });
+        costs.collect()
     }
 
     /// Bytes the interpreter of a script uses now.
@@ -1148,6 +1184,11 @@ impl ScriptRuntime {
         let result = run(&instance.hooks, &vm.lua);
         std::mem::swap(&mut *shared.rng.borrow_mut(), rng);
         instance.work = shared.work.get();
+        if let Some(costs) = &mut self.costs {
+            let cost = costs.entry((instance.script.clone(), hook)).or_default();
+            cost.0 += 1;
+            cost.1 += shared.call_time();
+        }
         let Some((kind, error)) = shared.verdict(result) else {
             return Ran::Fine;
         };
