@@ -27,6 +27,8 @@ pub struct View {
 
 /// Nearer than this, a point cannot be placed on screen.
 const NEAR: f64 = 1e-6;
+/// Lines are cut off this close to the camera.
+const CLOSE: f64 = 1e-3;
 
 impl View {
     /// `None` if the camera has no direction, `up` runs along it, or the size
@@ -100,6 +102,24 @@ impl View {
             self.size[0] * 0.5 + offset.dot(self.right) / pixel,
             self.size[1] * 0.5 - offset.dot(self.up) / pixel,
         ])
+    }
+
+    /// Where the straight line from `a` to `b` appears, without the part
+    /// behind the camera. `None` if nothing of it is in front.
+    pub fn project_line(&self, a: DVec3, b: DVec3) -> Option<[[f64; 2]; 2]> {
+        let depth = |p: DVec3| (p - self.eye).dot(self.forward);
+        let (from, to) = (depth(a), depth(b));
+        if matches!(self.lens, Lens::Orthographic { .. }) || from.min(to) >= CLOSE {
+            return Some([self.project(a)?, self.project(b)?]);
+        }
+        if from.max(to) <= CLOSE {
+            return None;
+        }
+        // Go from the end in front to where the line passes the camera.
+        let cut = a + (b - a) * ((CLOSE - from) / (to - from));
+        let cut = cut + self.forward * (CLOSE - depth(cut));
+        let line = if from < to { [cut, b] } else { [a, cut] };
+        Some([self.project(line[0])?, self.project(line[1])?])
     }
 
     /// The ray under `cursor`, with a direction of length one.

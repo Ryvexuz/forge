@@ -14,11 +14,12 @@ use foundation::transform::{DTransform, Transform};
 use foundation::vec::{DVec3, Vec3};
 use live_link::level::LevelError;
 use live_link::level_document::{
-    Asset, ComponentKind, Content, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID, Model, Override,
+    Asset, ComponentKind, Components, Content, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID, Model, Override,
     Prefab, PrefabNode, Terrain, Value, WorldSettings, prefab_child_id,
 };
 use viewport_tools::Change;
 
+mod marks;
 mod paint;
 mod prefabs;
 mod shapes;
@@ -26,6 +27,7 @@ mod structure;
 mod terrain;
 mod viewport;
 
+pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
 pub use paint::ShapeRule;
 pub use shapes::{ModelShape, ModelShapes};
 pub use terrain::{Brush, Falloff, Tool};
@@ -452,6 +454,17 @@ impl LevelEditor {
 
     /// The model that `id` shows, if any.
     pub fn model(&self, id: u64) -> Option<&Model> {
+        self.component(id, ComponentKind::Model, |c| c.model.as_ref())
+    }
+
+    /// One part of an object, as the prefab and the changes of its copy make
+    /// it. `get` must read the same part that `kind` names.
+    fn component<T>(
+        &self,
+        id: u64,
+        kind: ComponentKind,
+        get: impl Fn(&Components) -> Option<&T>,
+    ) -> Option<&T> {
         let (components, change) = match self.level.entities.get(&id).map(|e| &e.content) {
             Some(Content::Own(components)) => (components.as_ref(), None),
             Some(Content::Instance(instance)) => {
@@ -464,9 +477,8 @@ impl LevelEditor {
                 (&part.components, change)
             }
         };
-        let kept = change.is_none_or(|change| !change.remove.contains(&ComponentKind::Model));
-        (change.and_then(|change| change.set.model.as_ref()))
-            .or_else(|| components.model.as_ref().filter(|_| kept))
+        let kept = change.is_none_or(|change| !change.remove.contains(&kind));
+        (change.and_then(|change| get(&change.set))).or_else(|| get(components).filter(|_| kept))
     }
 
     /// Placement relative to the parent.

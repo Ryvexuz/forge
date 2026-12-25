@@ -27,6 +27,12 @@ pub trait Shapes {
     fn hit(&self, editor: &LevelEditor, id: u64, ray: DRay) -> Option<f64> {
         dray_aabb(ray, self.bounds(editor, id)?, f64::INFINITY)
     }
+
+    /// The box around a model of the asset table in its own space, for
+    /// objects that collide like a model without showing it.
+    fn model_bounds(&self, _asset: &str) -> Option<DAabb3> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

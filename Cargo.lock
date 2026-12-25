@@ -920,6 +920,7 @@ dependencies = [
  "asset-db",
  "foundation",
  "game-runtime",
+ "game-script",
  "live-link",
  "viewport-tools",
 ]

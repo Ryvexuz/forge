@@ -75,8 +75,11 @@ const UNKNOWN: DAabb3 = DAabb3 {
 
 impl Shapes for ModelShapes {
     fn bounds(&self, editor: &LevelEditor, id: u64) -> Option<DAabb3> {
-        let model = editor.model(id)?;
-        Some(self.0.get(&model.asset).map_or(UNKNOWN, |s| s.bounds()))
+        self.model_bounds(&editor.model(id)?.asset)
+    }
+
+    fn model_bounds(&self, asset: &str) -> Option<DAabb3> {
+        Some(self.0.get(asset).map_or(UNKNOWN, |s| s.bounds()))
     }
 
     fn hit(&self, editor: &LevelEditor, id: u64, ray: DRay) -> Option<f64> {
