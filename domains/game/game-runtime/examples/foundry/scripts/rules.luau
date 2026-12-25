@@ -37,6 +37,9 @@ replicate({
 	hits = "all",
 })
 
+-- Bits of machines that lie around at this computer.
+local bits = {}
+
 local function grade()
 	return plan.grades[state.grade]
 end
@@ -281,13 +284,23 @@ calls({
 		args = { "vector", "number" },
 		reliable = false,
 		run = function(at, count)
+			-- `frame_update` cannot destroy anything, and players have no timers. So the old bits go when
+			-- new ones come: by then they have sunk into the ground.
+			local now = world.time()
+			while bits[1] and (now > bits[1].till or #bits > 60) do
+				local old = table.remove(bits, 1).entity
+				if old.valid then
+					old:destroy()
+				end
+			end
 			local names = { "wreck_a", "wreck_b", "wreck_c", "wreck_d" }
 			for index = 1, count do
 				local out = vector.create(math.random() * 2 - 1, 0.7 + math.random(), math.random() * 2 - 1)
-				world.spawn(names[(index - 1) % 4 + 1], at + out * 0.3, {
+				local bit = world.spawn(names[(index - 1) % 4 + 1], at + out * 0.3, {
 					rotation = vector.create(math.random(360), math.random(360), 0),
 					properties = { way = out * (2.4 + 1.6 * math.random()) },
 				})
+				table.insert(bits, { entity = bit, till = now + 8 })
 			end
 		end,
 	},
@@ -336,6 +349,8 @@ function on_event(name, data)
 		add("score", 2)
 	elseif name == "scrap" then
 		add("scrap", data)
+	elseif name == "mend" then
+		add("iron", plan.iron_mended, entity:get("iron_most"))
 	elseif name == "ring" and entity:get("phase") == "rest" then
 		-- Whoever does not need the break gets something for it.
 		add("scrap", math.floor(entity:get("clock") / 2))

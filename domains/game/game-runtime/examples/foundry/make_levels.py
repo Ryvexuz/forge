@@ -21,8 +21,8 @@ def looks(level, night):
         level.world += ["sky-top 0.03 0.05 0.12", "sky-horizon 0.16 0.12 0.16", "sky-ambient 0.55", "sky-texture @textures/sky_night.jpg",
                         "sun -0.45 -0.75 0.50 color 0.50 0.62 1 intensity 1.1 shadows", "fog 0.05 0.05 0.08 density 0.006 start 25"]
     else:
-        level.world += ["sky-top 0.05 0.09 0.22", "sky-horizon 0.9 0.45 0.2", "sky-ambient 0.42", "sky-texture @textures/sky_dusk.jpg",
-                        "sun -0.62 -0.36 0.70 color 1 0.70 0.45 intensity 3.6 shadows", "fog 0.42 0.24 0.16 density 0.0035 start 30"]
+        level.world += ["sky-top 0.05 0.09 0.22", "sky-horizon 0.9 0.45 0.2", "sky-ambient 0.62", "sky-texture @textures/sky_dusk.jpg",
+                        "sun -0.62 -0.36 0.70 color 1 0.70 0.45 intensity 4.2 shadows", "fog 0.42 0.24 0.16 density 0.0035 start 30"]
 
 
 def solid(x, y, z, side=0.0, up=None):
@@ -35,8 +35,8 @@ def scenery(level):
     level.prefab("column", ("Column", ["model @models/column.glb", solid(0.8, 3.6, 0.8)]))
     level.prefab("solid_wall", ("Wall", ["model @models/solid_wall.glb", solid(4, 2.6, 0.5)]))
     level.prefab("lamp_post", ("Lamp post", ["model @models/lamp_post.glb", solid(0.4, 4, 0.4)]),
-                 ("Light", 1, ["position 0 3.85 -0.95", f"light point 11 {WARM} intensity 14"]))
-    level.prefab("column_light", ("Light", [f"light point 8 {WARM} intensity 7"]))
+                 ("Light", 1, ["position 0 3.6 -0.95", f"light point 12 {WARM} intensity 13"]))
+    level.prefab("column_light", ("Light", [f"light point 10 {WARM} intensity 12"]))
     for kind in "abc":
         level.prefab(f"yard_wall_{kind}", ("Yard wall", [f"model @models/yard_wall_{kind}.glb", solid(8, 5.5, 1.1)]))
     level.prefab("yard_gate", ("Yard gate", ["model @models/yard_gate.glb", solid(1.7, 5.8, 1.5, -3.2)]),
@@ -80,7 +80,7 @@ def scenery(level):
         for x in (-HALF_X, HALF_X):
             if (x, z) not in SOFT:
                 e("Wall", (x, 0, z), 90, copy="solid_wall")
-    for x, z in ((-10, -11.3), (10, -11.3), (-10, 11.3), (10, 11.3), (-13.3, 0), (13.3, 0)):
+    for x, z in ((-10, -11.2), (10, -11.2), (-10, 11.2), (10, 11.2)):
         e("Column light", (x, 3.3, z), 0, copy="column_light")
 
     e("Crane", (0, 0, -7.4), 0, 'model @models/crane.glb animation "work"', "collider box 0.7 6 3.2 static offset -11.4 3 0")
@@ -89,7 +89,7 @@ def scenery(level):
     e("Cart", (15, 0, 20), 0, "model @models/cart.glb", solid(7, 1.7, 1.4))
     for x, z, turn in ((20.5, 20.2, 8), (21, 17.3, 85), (-22.5, -19.5, 20), (-9.5, 2.2, 90), (9.6, -2.4, 95), (22.5, -19, 0)):
         e("Ingots", (x, 0, z), turn, "model @models/ingots.glb", solid(1.9, 0.6, 1.4))
-    for x, z, turn in ((-8, -17.5, 180), (8, -17.5, 180), (-8, 16.2, 0), (8, 16.2, 0), (-21, 5, 90), (21, 4, -90), (21, -5.5, -90), (-21, -9, 90)):
+    for x, z, turn in ((-8, -17.5, 180), (8, -17.5, 180), (-8, 16.2, 0), (8, 16.2, 0), (-21, 5, 90), (21, 4, -90), (-21, -9, 90)):
         e("Lamp post", (x, 0, z), turn, copy="lamp_post")
 
     # Beyond the wall.

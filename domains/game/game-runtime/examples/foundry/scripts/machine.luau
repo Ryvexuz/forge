@@ -307,9 +307,18 @@ local function spitter(dt)
 	local at, centre = entity.position, furnace()
 	local prey, far = mates.nearest("worker", at, reach.spitter, mates.standing)
 	local to_fire = vector.magnitude(mates.flat(centre - at))
-	if prey and far > 3 then
+	-- Two lumps over a wall are enough, then it comes closer until it sees somebody.
+	local mouth = at + vector.create(0, 2, 0)
+	local seen = false
+	if prey then
+		local hit = world.raycast(mouth, prey.position + vector.create(0, 1.2, 0) - mouth, far + 3, entity)
+		seen = hit ~= nil and hit.entity == prey
+	end
+	state.blind = if seen then 0 else (state.blind or 0)
+	if prey and far > 3 and state.blind < 2 then
+		state.blind += if seen then 0 else 1
 		state.aim, state.goal = prey, prey.position
-	elseif to_fire < 12 then
+	elseif to_fire < 11 then
 		state.aim, state.goal = nil, centre + vector.create(0, 1.5, 0)
 	else
 		if entity.walking ~= "walking" and entity.walking ~= "planning" then

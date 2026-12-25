@@ -5,7 +5,7 @@ local panels = require("./lib/panels")
 
 local seen = {
 	look = 0, says = {}, hurt = 0, hp = 100, danger = 0, wave = 0, cards = false, ended = false, strike = 0, strikes = 0,
-	phase = "", tick = 99, warned = {}, marks = "",
+	phase = "", tick = 99, warned = {}, jams = 0,
 }
 
 local function mine()
@@ -174,7 +174,7 @@ local function hud(rules, worker, now)
 	end
 	local cold, low = heat < plan.cold, iron < most * 0.35
 	local blink = now % 0.8 < 0.4
-	local says = { gap = 6, align = "center", top = 150, left = 0, right = 0 }
+	local says = { gap = 6, align = "center", top = if boss then 190 else 150, left = 0, right = 0 }
 	for _, one in seen.says do
 		table.insert(says, ui.label { one.text, key = one.text, text_size = 28, weight = 700, color = panels.cream, outline = 3, outline_color = "#000000a0", enter = { opacity = 0, offset = { 0, -14 } }, leave = { opacity = 0 }, transition = 0.25 })
 	end
@@ -308,7 +308,13 @@ function frame_update(dt)
 	end
 	warn("cold", rules:get("heat") < plan.cold, "The fire is dying! Bring coal", "warn")
 	warn("iron", rules:get("iron") < 0.35 * rules:get("iron_most"), "The furnace is breaking!", "warn")
-	warn("jammed", worker:get("jammed") == true, "Too hot: let the gun cool", "ui_back")
+	if worker:get("jammed") and not seen.warned.jammed then
+		seen.jams += 1
+		if seen.jams <= 2 then
+			say("Too hot: let the gun cool")
+		end
+	end
+	seen.warned.jammed = worker:get("jammed")
 	if input.pressed("pause") then
 		pause()
 	elseif input.pressed("cards") and rules:get("phase") == "rest" and rules:get("cards") and (worker:get("chosen") or 0) < rules:get("wave") then

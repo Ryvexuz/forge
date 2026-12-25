@@ -8,9 +8,9 @@ world
   wind 0.8 0 0.3
   sky-top 0.05 0.09 0.22
   sky-horizon 0.9 0.45 0.2
-  sky-ambient 0.42
+  sky-ambient 0.62
   sky-texture sky_dusk_texture
-  sun -0.62 -0.36 0.70 color 1 0.70 0.45 intensity 3.6 shadows
+  sun -0.62 -0.36 0.70 color 1 0.70 0.45 intensity 4.2 shadows
   fog 0.42 0.24 0.16 density 0.0035 start 30
   navigation small radius 0.55 height 2.2 climb 0.45 slope 40 cell 0.2
   navigation big radius 1 height 2.4 climb 0.45 slope 40 cell 0.25
@@ -77,8 +77,8 @@ asset boom_2 sound "sounds/boom_2.wav"
   bytes 88344
 
 asset breaker model "models/breaker.glb"
-  sha256 3f8024b2c1cf98866583c3711f3880d8bf7073c731e05fb3e74ae1d36361d60a
-  bytes 260920
+  sha256 07e183a95e182770891370d5e35c920389220857b6eea5972369d53058f78a3c
+  bytes 381920
 
 asset brick_color_texture texture "textures/brick_color.jpg"
   sha256 b23eede9647e3fb166650e84e17c4a5f6a98036bfc8544aa5ffe4a6ddd88c9e2
@@ -161,8 +161,8 @@ asset coal_heap model "models/coal_heap.glb"
   bytes 424484
 
 asset colossus model "models/colossus.glb"
-  sha256 443728b497c3a1600106574d2d59ac3d8b3e98ac86ba82cf34bf4a81bc647f82
-  bytes 256420
+  sha256 cbae5e1337cb02a22d0aef162d147376847ac998af46d36e857321828e76df3b
+  bytes 346348
 
 asset colossus_1 sound "sounds/colossus_1.wav"
   sha256 848d4f1a26ba4413cb87699958563ba774619dc1eec52701cfb9eea17ec0c0b3
@@ -185,8 +185,8 @@ asset crate_script script "scripts/crate.luau"
   bytes 553
 
 asset display_script script "scripts/display.luau"
-  sha256 8b9b5e42178c831871aca1459b49d305dd700fae864a4c8666ad1a93f16d30d0
-  bytes 16669
+  sha256 88acd746804ecaa0cb5eabf34ee42cd9197d74bd4ec095c137b05f7f198da03e
+  bytes 16792
 
 asset done effect "effects/done.bsfx"
   sha256 87a5a38a42215743741956d3ba03539fce3942e0a53fe392248edbe48c398651
@@ -389,8 +389,8 @@ asset lost_1 sound "sounds/lost_1.wav"
   bytes 150138
 
 asset machine_script script "scripts/machine.luau"
-  sha256 1566822cf1b9ad08f26e56d30d7710647c775a777042459d6ffa2bcb79053631
-  bytes 14225
+  sha256 d2cdf551cd72d70dd7eb6af9cf8da31255d2519898f08c4d6b4872485cd24f97
+  bytes 14648
 
 asset mates_script script "scripts/lib/mates.luau"
   sha256 64ec7721e3a528a2e2e0cf0fd463a8f972dd6c05cae33311e779f2e5a0cbb2ab
@@ -473,8 +473,8 @@ asset paint_rough_texture texture "textures/paint_rough.jpg"
   bytes 107439
 
 asset panels_script script "scripts/lib/panels.luau"
-  sha256 b5877a8d4988232172c0187eaffa0129d89daac52e692c5b26860f3fd4f44f68
-  bytes 6033
+  sha256 053663b933aa904c518cc5652e891f91d7c9e0fdd72c63643e4610a53d3221a3
+  bytes 6027
 
 asset pick effect "effects/pick.bsfx"
   sha256 9d2f37a7b881a751f3eec6d9bd232ef01fe66d43e7f8958b86f31aa6b318bde5
@@ -485,8 +485,8 @@ asset place_script script "scripts/place.luau"
   bytes 2249
 
 asset plan_script script "scripts/lib/plan.luau"
-  sha256 7c1215a219c8dfbc32b6a138dab662d25b872e2f3b7f997fdef0bc55cc54f082
-  bytes 3635
+  sha256 754d1c85a120a4f3e58a5bff019c186450e28c11790e763d3cb8b515124efb66
+  bytes 3677
 
 asset plate_color_texture texture "textures/plate_color.jpg"
   sha256 4102e56d0bb4b8ab008005f5f8350ffc4098df360d304b27fa9a2a34bbf3f675
@@ -529,8 +529,8 @@ asset rivet_4 sound "sounds/rivet_4.wav"
   bytes 36940
 
 asset rules_script script "scripts/rules.luau"
-  sha256 d6bbaad1fbd9a543cd6bb286be4796c53a8b07d7c68c6d6aaaca05cbdece03e3
-  bytes 8973
+  sha256 2aefcde46042894aaa5bcbc5f37e03f8489d85496bbf7a736d6c644ad0965170
+  bytes 9545
 
 asset saw_1 sound "sounds/saw_1.wav"
   sha256 3e606173cdc146de2a9de704df8da0ad944f74a863ac806ce61d74720eeab8ce
@@ -561,8 +561,8 @@ asset scrap_script script "scripts/scrap.luau"
   bytes 790
 
 asset scrapper model "models/scrapper.glb"
-  sha256 6428950c4b4053f0ed986bfb2c20a237c44eb26c7b1e1188f4b5debe69f7e4cd
-  bytes 117624
+  sha256 88203a41368b55519bca7a691eb63441783c593d4ecdff308b29ea5b0f738034
+  bytes 149968
 
 asset setts_color_texture texture "textures/setts_color.jpg"
   sha256 9eed6ef6ed704df97c5facd6cf1896decef66a8d399b8b868ffb252733106acc
@@ -657,8 +657,8 @@ asset spit_1 sound "sounds/spit_1.wav"
   bytes 33640
 
 asset spitter model "models/spitter.glb"
-  sha256 42e860f439d89b6ce1a6065162a399aa7b262a78f12e7371dbb2ca446df503d0
-  bytes 129712
+  sha256 8497e0a3a21a2cb8f2710f4981ee28808af1e47fa1bcf64cf5b6b0c20c68e38d
+  bytes 175044
 
 asset splash_1 sound "sounds/splash_1.wav"
   sha256 3ae9f69c23b564ffe12ee9ffe1d0f8c948ece798bacf924d525bf5b472cbe32b
@@ -845,8 +845,8 @@ asset worker_4 model "models/worker_4.glb"
   bytes 427796
 
 asset worker_script script "scripts/worker.luau"
-  sha256 8a93c1cc1fde2649a5715834c3b1e663f38962a62b4cfe6e1dfadf66bbd29d1c
-  bytes 12183
+  sha256 dcbb9ad90dea32e8a6a14c037a84b1b0dcb8e160c2a9a45fad73900812106d38
+  bytes 12505
 
 asset wreck_a model "models/wreck_a.glb"
   sha256 b703e301bcadf2f30787038190eb7a19c22f76734152367aafd2c68e280672a1
@@ -865,8 +865,8 @@ asset wreck_d model "models/wreck_d.glb"
   bytes 6808
 
 asset wreck_script script "scripts/wreck.luau"
-  sha256 be5318420a7a4c3f54627d4a95a6a582e41d8fabd1899db3c51313e1422e1fec
-  bytes 1078
+  sha256 fa94b71734d6b39f3376186e64384fd708066568ab8b8a3df962dc0a9438e365
+  bytes 1003
 
 asset yard_air_1 sound "sounds/yard_air_1.wav"
   sha256 fd3256863971e68e72a423b1e173bdf8074007c66ede65523fc0f298aad95ab2
@@ -904,12 +904,12 @@ prefab lamp_post
     collider box 0.4 4 0.4 static friction 0.6 offset 0 2 0
   node 2 "Light"
     parent 1
-    position 0 3.85 -0.95
-    light point 11 color 1 0.62 0.30 intensity 14
+    position 0 3.6 -0.95
+    light point 12 color 1 0.62 0.30 intensity 13
 
 prefab column_light
   node 1 "Light"
-    light point 8 color 1 0.62 0.30 intensity 7
+    light point 10 color 1 0.62 0.30 intensity 12
 
 prefab yard_wall_a
   node 1 "Yard wall"
@@ -1390,220 +1390,207 @@ entity 73 "Wall"
   copy-of solid_wall
 
 entity 74 "Column light"
-  position -10 3.3 -11.3
+  position -10 3.3 -11.2
   copy-of column_light
 
 entity 75 "Column light"
-  position 10 3.3 -11.3
+  position 10 3.3 -11.2
   copy-of column_light
 
 entity 76 "Column light"
-  position -10 3.3 11.3
+  position -10 3.3 11.2
   copy-of column_light
 
 entity 77 "Column light"
-  position 10 3.3 11.3
+  position 10 3.3 11.2
   copy-of column_light
 
-entity 78 "Column light"
-  position -13.3 3.3 0
-  copy-of column_light
-
-entity 79 "Column light"
-  position 13.3 3.3 0
-  copy-of column_light
-
-entity 80 "Crane"
+entity 78 "Crane"
   position 0 0 -7.4
   model crane animation "work"
   collider box 0.7 6 3.2 static offset -11.4 3 0
 
-entity 81 "Crane foot"
+entity 79 "Crane foot"
   position 11.4 0 -7.4
   collider box 0.7 6 3.2 static friction 0.6 offset 0 3 0
 
-entity 82 "Coal heap"
+entity 80 "Coal heap"
   position -20 0 -1
   rotation-degrees 0 90 0
   model coal_heap
   collider box 4 1.5 2.4 static offset 0 0.75 -0.2
   tags coal
 
-entity 83 "Cart"
+entity 81 "Cart"
   position 15 0 20
   model cart
   collider box 7 1.7 1.4 static friction 0.6 offset 0 0.85 0
 
-entity 84 "Ingots"
+entity 82 "Ingots"
   position 20.5 0 20.2
   rotation-degrees 0 8 0
   model ingots
   collider box 1.9 0.6 1.4 static friction 0.6 offset 0 0.3 0
 
-entity 85 "Ingots"
+entity 83 "Ingots"
   position 21 0 17.3
   rotation-degrees 0 85 0
   model ingots
   collider box 1.9 0.6 1.4 static friction 0.6 offset 0 0.3 0
 
-entity 86 "Ingots"
+entity 84 "Ingots"
   position -22.5 0 -19.5
   rotation-degrees 0 20 0
   model ingots
   collider box 1.9 0.6 1.4 static friction 0.6 offset 0 0.3 0
 
-entity 87 "Ingots"
+entity 85 "Ingots"
   position -9.5 0 2.2
   rotation-degrees 0 90 0
   model ingots
   collider box 1.9 0.6 1.4 static friction 0.6 offset 0 0.3 0
 
-entity 88 "Ingots"
+entity 86 "Ingots"
   position 9.6 0 -2.4
   rotation-degrees 0 95 0
   model ingots
   collider box 1.9 0.6 1.4 static friction 0.6 offset 0 0.3 0
 
-entity 89 "Ingots"
+entity 87 "Ingots"
   position 22.5 0 -19
   model ingots
   collider box 1.9 0.6 1.4 static friction 0.6 offset 0 0.3 0
 
-entity 90 "Lamp post"
+entity 88 "Lamp post"
   position -8 0 -17.5
   rotation-degrees 0 180 0
   copy-of lamp_post
 
-entity 91 "Lamp post"
+entity 89 "Lamp post"
   position 8 0 -17.5
   rotation-degrees 0 180 0
   copy-of lamp_post
 
-entity 92 "Lamp post"
+entity 90 "Lamp post"
   position -8 0 16.2
   copy-of lamp_post
 
-entity 93 "Lamp post"
+entity 91 "Lamp post"
   position 8 0 16.2
   copy-of lamp_post
 
-entity 94 "Lamp post"
+entity 92 "Lamp post"
   position -21 0 5
   rotation-degrees 0 90 0
   copy-of lamp_post
 
-entity 95 "Lamp post"
+entity 93 "Lamp post"
   position 21 0 4
   rotation-degrees 0 -90 0
   copy-of lamp_post
 
-entity 96 "Lamp post"
-  position 21 0 -5.5
-  rotation-degrees 0 -90 0
-  copy-of lamp_post
-
-entity 97 "Lamp post"
+entity 94 "Lamp post"
   position -21 0 -9
   rotation-degrees 0 90 0
   copy-of lamp_post
 
-entity 98 "Hall"
+entity 95 "Hall"
   position -17 0 -38
   model hall
 
-entity 99 "Hall"
+entity 96 "Hall"
   position 14 0 -41
   model hall
 
-entity 100 "Hall"
+entity 97 "Hall"
   position 45 0 -8
   rotation-degrees 0 90 0
   model hall
 
-entity 101 "Hall"
+entity 98 "Hall"
   position -45 0 8
   rotation-degrees 0 90 0
   model hall
 
-entity 102 "Hall"
+entity 99 "Hall"
   position 20 0 39
   model hall
 
-entity 103 "Chimney"
+entity 100 "Chimney"
   position -29 0 -46
   model stack
 
-entity 104 "Chimney smoke"
+entity 101 "Chimney smoke"
   position -29 21.8 -46
   effect chimney
 
-entity 105 "Chimney"
+entity 102 "Chimney"
   position 2 0 -52
   model stack
 
-entity 106 "Chimney smoke"
+entity 103 "Chimney smoke"
   position 2 21.8 -52
   effect chimney
 
-entity 107 "Chimney"
+entity 104 "Chimney"
   position 33 0 -40
   model stack
 
-entity 108 "Chimney smoke"
+entity 105 "Chimney smoke"
   position 33 21.8 -40
   effect chimney
 
-entity 109 "Chimney"
+entity 106 "Chimney"
   position 52 0 14
   model stack
 
-entity 110 "Chimney smoke"
+entity 107 "Chimney smoke"
   position 52 21.8 14
   effect chimney
 
-entity 111 "Chimney"
+entity 108 "Chimney"
   position -52 0 -14
   model stack
 
-entity 112 "Chimney smoke"
+entity 109 "Chimney smoke"
   position -52 21.8 -14
   effect chimney
 
-entity 113 "Tank"
+entity 110 "Tank"
   position 36 0 -24
   model tank
 
-entity 114 "Tank"
+entity 111 "Tank"
   position -38 0 -28
   model tank
 
-entity 115 "Tank"
+entity 112 "Tank"
   position -16 0 40
   model tank
 
-entity 116 "Tower"
+entity 113 "Tower"
   position -4 0 -34
   model tower animation "work"
 
-entity 117 "Tower"
+entity 114 "Tower"
   position 38 0 22
   model tower animation "work"
 
-entity 118 "Rules"
+entity 115 "Rules"
   position 0 0 0
   script rules_script
   param shift text "day"
 
-entity 119 "Display"
+entity 116 "Display"
   position 0 0 0
   script display_script
 
-entity 120 "Camera"
+entity 117 "Camera"
   position 0 4 14
   camera fov 62 near 0.1 far 400 active
   script camera_script
 
-entity 121 "Bell"
+entity 118 "Bell"
   position 4.6 0 7.4
   rotation-degrees 0 -30 0
   model bell animation "idle"
@@ -1611,100 +1598,100 @@ entity 121 "Bell"
   script bell_script
   tags bell
 
-entity 122 "Start"
+entity 119 "Start"
   position -1.2 0 7.6
   tags start
 
-entity 123 "Start"
+entity 120 "Start"
   position 1.2 0 7.6
   tags start
 
-entity 124 "Start"
+entity 121 "Start"
   position -3.4 0 7
   tags start
 
-entity 125 "Start"
+entity 122 "Start"
   position 3 0 8.2
   tags start
 
-entity 126 "Gate"
+entity 123 "Gate"
   position 0 0.05 -25.3
   rotation-degrees 0 180 0
   tags gate
 
-entity 127 "Gate"
+entity 124 "Gate"
   position 0 0.05 25.3
   tags gate
 
-entity 128 "Gate"
+entity 125 "Gate"
   position -29.3 0.05 20
   rotation-degrees 0 -90 0
   tags gate
 
-entity 129 "Gate"
+entity 126 "Gate"
   position 29.3 0.05 -12
   rotation-degrees 0 90 0
   tags gate
 
-entity 130 "Brick place"
+entity 127 "Brick place"
   position -8 0 -12
   script place_script
   tags place
 
-entity 131 "Brick place"
+entity 128 "Brick place"
   position 8 0 -12
   script place_script
   tags place
 
-entity 132 "Brick place"
+entity 129 "Brick place"
   position -8 0 12
   script place_script
   tags place
 
-entity 133 "Brick place"
+entity 130 "Brick place"
   position 8 0 12
   script place_script
   tags place
 
-entity 134 "Brick place"
+entity 131 "Brick place"
   position -14 0 -2
   rotation-degrees 0 90 0
   script place_script
   tags place
 
-entity 135 "Brick place"
+entity 132 "Brick place"
   position -14 0 6
   rotation-degrees 0 90 0
   script place_script
   tags place
 
-entity 136 "Brick place"
+entity 133 "Brick place"
   position 14 0 2
   rotation-degrees 0 90 0
   script place_script
   tags place
 
-entity 137 "Brick place"
+entity 134 "Brick place"
   position 14 0 -6
   rotation-degrees 0 90 0
   script place_script
   tags place
 
-entity 138 "Gateway place"
+entity 135 "Gateway place"
   position 0 0 -12
   script place_script
   param prefab text "barricade"
   param filled bool false
   tags place
 
-entity 139 "Gateway place"
+entity 136 "Gateway place"
   position 0 0 12
   script place_script
   param prefab text "barricade"
   param filled bool false
   tags place
 
-entity 140 "Site"
+entity 137 "Site"
   position 5.5 0 -8.6
   model turret_site
   collider box 1.2 0.35 1.2 static friction 0.6 offset 0 0.175 0
@@ -1712,7 +1699,7 @@ entity 140 "Site"
   param ready bool true
   tags site
 
-entity 141 "Site"
+entity 138 "Site"
   position -5.5 0 8.6
   rotation-degrees 0 180 0
   model turret_site
@@ -1721,7 +1708,7 @@ entity 141 "Site"
   param ready bool false
   tags site
 
-entity 142 "Site"
+entity 139 "Site"
   position -10.6 0 -4.6
   rotation-degrees 0 90 0
   model turret_site
@@ -1730,7 +1717,7 @@ entity 142 "Site"
   param ready bool false
   tags site
 
-entity 143 "Site"
+entity 140 "Site"
   position 10.6 0 4.6
   rotation-degrees 0 -90 0
   model turret_site
@@ -1739,7 +1726,7 @@ entity 143 "Site"
   param ready bool false
   tags site
 
-entity 144 "Crate"
+entity 141 "Crate"
   position -17.5 0 -14.5
   rotation-degrees 0 10 0
   model crate
@@ -1748,7 +1735,7 @@ entity 144 "Crate"
   script crate_script
   tags crate
 
-entity 145 "Crate"
+entity 142 "Crate"
   position -18.8 0 -14.2
   rotation-degrees 0 35 0
   model crate
@@ -1757,7 +1744,7 @@ entity 145 "Crate"
   script crate_script
   tags crate
 
-entity 146 "Crate"
+entity 143 "Crate"
   position 17.5 0 12.6
   rotation-degrees 0 5 0
   model crate
@@ -1766,7 +1753,7 @@ entity 146 "Crate"
   script crate_script
   tags crate
 
-entity 147 "Crate"
+entity 144 "Crate"
   position 17.2 0 14
   rotation-degrees 0 50 0
   model crate
@@ -1775,7 +1762,7 @@ entity 147 "Crate"
   script crate_script
   tags crate
 
-entity 148 "Crate"
+entity 145 "Crate"
   position 24.5 0 8
   model crate
   collider box 1 1 1 static friction 0.6 offset 0 0.5 0
@@ -1783,7 +1770,7 @@ entity 148 "Crate"
   script crate_script
   tags crate
 
-entity 149 "Crate"
+entity 146 "Crate"
   position -24.4 0 10
   rotation-degrees 0 15 0
   model crate
@@ -1792,7 +1779,7 @@ entity 149 "Crate"
   script crate_script
   tags crate
 
-entity 150 "Crate"
+entity 147 "Crate"
   position -3.8 0 -19.6
   rotation-degrees 0 25 0
   model crate
@@ -1801,7 +1788,7 @@ entity 150 "Crate"
   script crate_script
   tags crate
 
-entity 151 "Crate"
+entity 148 "Crate"
   position 4.6 0 18.9
   rotation-degrees 0 70 0
   model crate
@@ -1810,7 +1797,7 @@ entity 151 "Crate"
   script crate_script
   tags crate
 
-entity 152 "Crate"
+entity 149 "Crate"
   position 11.8 0 9.8
   model crate
   collider box 1 1 1 static friction 0.6 offset 0 0.5 0
@@ -1818,7 +1805,7 @@ entity 152 "Crate"
   script crate_script
   tags crate
 
-entity 153 "Crate"
+entity 150 "Crate"
   position -12 0 -9.9
   model crate
   collider box 1 1 1 static friction 0.6 offset 0 0.5 0
@@ -1826,56 +1813,56 @@ entity 153 "Crate"
   script crate_script
   tags crate
 
-entity 154 "Barrel"
+entity 151 "Barrel"
   position -5 0 -18.6
   model barrel
   collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
   script barrel_script
   tags barrel
 
-entity 155 "Barrel"
+entity 152 "Barrel"
   position 5.6 0 -20
   model barrel
   collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
   script barrel_script
   tags barrel
 
-entity 156 "Barrel"
+entity 153 "Barrel"
   position 5.2 0 17
   model barrel
   collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
   script barrel_script
   tags barrel
 
-entity 157 "Barrel"
+entity 154 "Barrel"
   position -6 0 19.2
   model barrel
   collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
   script barrel_script
   tags barrel
 
-entity 158 "Barrel"
+entity 155 "Barrel"
   position -23.6 0 15.4
   model barrel
   collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
   script barrel_script
   tags barrel
 
-entity 159 "Barrel"
+entity 156 "Barrel"
   position 23.8 0 -7.4
   model barrel
   collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
   script barrel_script
   tags barrel
 
-entity 160 "Barrel"
+entity 157 "Barrel"
   position 23.2 0 -16.4
   model barrel
   collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
   script barrel_script
   tags barrel
 
-entity 161 "Barrel"
+entity 158 "Barrel"
   position -17.2 0 4.4
   model barrel
   collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0

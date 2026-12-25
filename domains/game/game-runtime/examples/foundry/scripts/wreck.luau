@@ -28,9 +28,3 @@ function frame_update(dt)
 	entity.position = at
 	entity.rotation += state.spin * dt
 end
-
-function start()
-	task.delay(8.5, function()
-		entity:destroy()
-	end)
-end

@@ -977,7 +977,7 @@ def swing(degrees, shift=0.0, rest=0.0):
 
 def scrapper():
     """Small and quick, with a saw in front."""
-    m = Model()
+    m = Model(skinned=True)
     m.node("body", at=(0, 0.52, 0))
     hull = [(-0.62, 0.42), (-0.50, 0.30), (0.45, 0.32), (0.58, 0.50), (0.42, 0.80), (-0.10, 0.90), (-0.48, 0.66)]
     m.prism(hull, (0, 0, 0), (0, 0, 1), (0, 1, 0), 0.56, RUST)
@@ -1037,7 +1037,7 @@ def scrapper():
 
 def breaker():
     """Slow and heavy. Its head goes through walls, its fire is open at the back."""
-    m = Model()
+    m = Model(skinned=True)
     m.node("body", at=(0, 0.9, 0))
     m.box((0, 0.86, 0.05), (1.10, 0.62, 2.1), RUST, 0.06)
     m.box((0, 1.10, -0.70), (1.24, 0.72, 0.70), DARK, 0.08)
@@ -1106,7 +1106,7 @@ def breaker():
 
 def spitter():
     """Keeps its distance and throws liquid slag."""
-    m = Model()
+    m = Model(skinned=True)
     m.node("body", at=(0, 1.1, 0))
     pot = [(0, 0.78), (0.26, 0.80), (0.48, 1.0), (0.56, 1.28), (0.52, 1.50), (0.58, 1.52), (0.58, 1.60), (0.46, 1.60), (0.42, 1.46)]
     m.lathe(pot, IRON, 20, smooth=35)
@@ -1160,10 +1160,11 @@ def spitter():
 
 def colossus():
     """The last one: a crucible that walks."""
-    m = Model()
+    m = Model(skinned=True)
     m.node("hips", at=(0, 2.0, 0))
     m.box((0, 2.0, 0), (1.15, 0.42, 0.75), DARK, 0.08)
     m.cylinder((-0.75, 1.95, 0), (0.75, 1.95, 0), 0.22, BRASS, 14, bevel=0.03)
+    m.cylinder((0, 2.1, 0), (0, 2.75, 0), 0.40, BLACK, 16)
     m.node("chest", "hips", (0, 2.25, 0))
     m.lathe([(0.45, 2.2), (0.72, 2.35), (0.98, 2.85), (1.02, 3.3), (0.85, 3.7), (0.6, 3.85), (0, 3.9)], RUST, 20, smooth=35)
     for y, r in ((2.42, 0.80), (2.92, 1.02), (3.52, 0.98)):

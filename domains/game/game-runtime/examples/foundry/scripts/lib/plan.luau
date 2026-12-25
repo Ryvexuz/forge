@@ -3,7 +3,7 @@ local plan = {}
 
 -- hp, metres per second, damage to people and to the furnace, scrap that is left behind.
 plan.machines = {
-	scrapper = { title = "Scrapper", hp = 42, speed = 3.7, bite = 8, burn = 1.6, every = 1.0, scrap = 4, score = 10 },
+	scrapper = { title = "Scrapper", hp = 42, speed = 3.7, bite = 8, burn = 1.1, every = 1.0, scrap = 4, score = 10 },
 	breaker = { title = "Breaker", hp = 300, speed = 1.9, bite = 30, burn = 7, every = 2.4, scrap = 12, score = 50 },
 	spitter = { title = "Spitter", hp = 115, speed = 2.3, bite = 20, burn = 3.5, every = 3.6, scrap = 8, score = 30 },
 	colossus = { title = "Colossus", hp = 2100, speed = 1.5, bite = 42, burn = 14, every = 3.4, scrap = 60, score = 400 },
@@ -49,6 +49,7 @@ plan.scrap = 40
 plan.wall_cost = 10
 plan.barricade_cost = 15
 plan.gun_cost = 70
+plan.iron_cost, plan.iron_mended = 10, 12
 
 -- Below `cold`, steam guns stand still and rivets are weak. Above `hot` both are at their best.
 plan.cold, plan.hot = 25, 60

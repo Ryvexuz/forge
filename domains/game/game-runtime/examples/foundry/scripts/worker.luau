@@ -231,6 +231,14 @@ local function chance()
 			place:send("build")
 		end, scrap < cost
 	end
+	if rules:get("iron") <= rules:get("iron_most") - 5 and vector.magnitude(mates.flat(furnace.position - at)) < 5.2 then
+		local cost = plan.iron_cost
+		return `Mend the furnace: {cost} scrap`, 1.2, function()
+			rules:send("scrap", -cost)
+			rules:send("mend")
+			effects.play("done", { at = at })
+		end, scrap < cost
+	end
 	if rules:get("phase") == "rest" and mates.nearest("bell", at, 2.4) then
 		return `Ring for wave {rules:get("wave") + 1}`, 0.6, function()
 			rules:send("ring")
