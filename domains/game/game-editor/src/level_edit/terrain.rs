@@ -10,6 +10,7 @@ use foundation::vec::DVec3;
 use live_link::level::TerrainHeightfield;
 use live_link::level_document::{MAX_HEIGHTFIELD_SIDE, Terrain};
 
+use super::land::{Window, meet_land};
 use super::paint::Painting;
 use super::shapes::without_cracks;
 use super::{EditError, LevelEditor, refused};
@@ -90,6 +91,8 @@ pub enum Tool {
     /// Loose ground slides until no slope is steeper than `angle`, in
     /// radians.
     Slide { rate: f64, angle: f64 },
+    /// Takes the ground away, or puts it back with `open` false. Only large ground can have holes.
+    Hole { open: bool },
 }
 
 impl Tool {
@@ -105,6 +108,8 @@ impl Tool {
             Self::Slide { .. } => "Settle Ground",
             Self::Paint { .. } => "Paint Ground",
             Self::Blend { .. } => "Blend Ground",
+            Self::Hole { open: true } => "Cut Hole",
+            Self::Hole { open: false } => "Fill Hole",
         }
     }
 
@@ -118,12 +123,13 @@ impl Tool {
             Self::Flatten { rate, height } => [rate, height.unwrap_or(0.0)],
             Self::Noise { rate, size } => [rate, size],
             Self::Slide { rate, angle } => [rate, angle],
+            Self::Hole { .. } => [0.0; 2],
         };
         if !numbers.iter().all(|n| n.is_finite()) {
             return refused("the brush settings are not numbers");
         }
         let fits = match *self {
-            Self::Raise { .. } | Self::Noise { size: 0.01.., .. } => true,
+            Self::Raise { .. } | Self::Noise { size: 0.01.., .. } | Self::Hole { .. } => true,
             Self::Noise { .. } => false,
             Self::Slide { rate, angle } => rate >= 0.0 && (0.0..1.55).contains(&angle),
             Self::Paint { rate, amount, .. } => rate >= 0.0 && (0.0..=1.0).contains(&amount),
@@ -144,16 +150,48 @@ impl Tool {
 const MAX_DROPS: f64 = 20_000.0;
 /// No ground is higher or lower than this, in metres.
 const HIGHEST: f64 = 100_000.0;
+pub(super) const NOT_OPEN: &str = "the file of the ground could not be opened";
+pub(super) const FIXED: &str = "the number of points of large ground cannot be changed";
+
+fn check_land_tool(terrain: &Terrain, tool: &Tool) -> Result<(), EditError> {
+    let layers = terrain.layers.len();
+    match tool {
+        _ if terrain.land.is_none() => refused(NOT_OPEN),
+        Tool::Paint { .. } | Tool::Blend { .. } if layers == 0 => {
+            refused("the ground has no layers to paint with")
+        }
+        Tool::Paint { layer, .. } if *layer >= layers => refused("the ground has no such layer"),
+        _ => Ok(()),
+    }
+}
 
 pub(super) struct Stroke {
     before: Terrain,
-    brush: Brush,
-    tool: Tool,
+    pub brush: Brush,
+    pub tool: Tool,
     last: Option<[f64; 2]>,
     rng: SplitMix64,
     seed: u64,
     /// Set for tools that paint and do not shape.
     painting: Option<Painting>,
+    /// The part of large ground that the brush works on.
+    pub window: Option<Window>,
+    /// Why the stroke cannot go on.
+    problem: Option<String>,
+}
+
+/// The places between two others where a brush touches the ground.
+fn dabs(from: [f64; 2], at: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
+    let way = [at[0] - from[0], at[1] - from[1]];
+    let count = (way[0].hypot(way[1]) / (radius * 0.25))
+        .ceil()
+        .clamp(1.0, 256.0);
+    (1..=count as u32)
+        .map(|dab| {
+            let part = f64::from(dab) / count;
+            [from[0] + way[0] * part, from[1] + way[1] * part]
+        })
+        .collect()
 }
 
 impl LevelEditor {
@@ -170,6 +208,11 @@ impl LevelEditor {
         };
         let before = terrain.clone();
         let painting = match tool {
+            _ if terrain.file.is_some() => {
+                check_land_tool(terrain, &tool)?;
+                None
+            }
+            Tool::Hole { .. } => return refused("only large ground can have holes"),
             Tool::Paint { .. } | Tool::Blend { .. } => Some(Painting::new(terrain, &tool)?),
             _ => {
                 terrain.settle();
@@ -187,6 +230,8 @@ impl LevelEditor {
             rng: SplitMix64::new(seed),
             seed,
             painting,
+            window: None,
+            problem: None,
         });
         Ok(())
     }
@@ -205,42 +250,31 @@ impl LevelEditor {
             return None;
         }
         let size = f64::from(terrain.size);
-        let mut grid = match stroke.painting {
-            Some(_) => None,
-            None => Some(Grid::new(terrain.heightfield.as_mut()?, size)),
-        };
-        if stroke.last.is_none()
-            && let Tool::Flatten { height, .. } = &mut stroke.tool
-            && let Some(grid) = &grid
-        {
-            height.get_or_insert(grid.height(at));
-        }
         let from = stroke.last.replace(at).unwrap_or(at);
-        let way = [at[0] - from[0], at[1] - from[1]];
         let radius = stroke.brush.radius;
-        let dabs = (way[0].hypot(way[1]) / (radius * 0.25))
-            .ceil()
-            .clamp(1.0, 256.0);
-        for dab in 1..=dabs as u32 {
-            let part = f64::from(dab) / dabs;
-            let place = [from[0] + way[0] * part, from[1] + way[1] * part];
-            match (&mut grid, &mut stroke.painting) {
-                (Some(grid), _) => grid.dab(stroke, place, seconds / dabs),
-                (None, Some(painting)) => {
-                    painting.dab(&stroke.brush, &stroke.tool, place, seconds / dabs);
-                }
-                (None, None) => {}
+        let dabs = dabs(from, at, radius);
+        let seconds = seconds / dabs.len() as f64;
+        let cell = if let Some(land) = &mut terrain.land {
+            if stroke.problem.is_some() {
+                return None;
             }
-        }
-        // Rain and slides move ground between neighbours.
-        let cell = match (&grid, &stroke.painting) {
-            (Some(grid), _) => grid.points.cell,
-            (None, Some(painting)) => {
-                painting.write(terrain.mix.as_mut()?, from, at, radius);
-                painting.points.cell
+            let cell = size / land.cells() as f64;
+            stroke.problem = Window::stroke(stroke, land, cell, &dabs, seconds).err();
+            [cell; 2]
+        } else if let Some(mut painting) = stroke.painting.take() {
+            for place in dabs {
+                painting.dab(&stroke.brush, &stroke.tool, place, seconds);
             }
-            (None, None) => return None,
+            painting.write(terrain.mix.as_mut()?, from, at, radius);
+            stroke.painting.insert(painting).points.cell
+        } else {
+            let mut grid = Grid::new(terrain.heightfield.as_mut()?, size);
+            for place in dabs {
+                grid.dab(stroke, place, seconds);
+            }
+            grid.points.cell
         };
+        // Rain and slides move ground between neighbours.
         let reach = radius + 2.0 * cell[0].max(cell[1]);
         Some([
             [from[0].min(at[0]) - reach, from[1].min(at[1]) - reach],
@@ -263,6 +297,9 @@ impl LevelEditor {
         // A stroke that never touched the ground is no step.
         let touched = stroke.last.is_some();
         let after = self.level.terrain.replace(stroke.before);
+        if let Some(problem) = stroke.problem {
+            return refused(problem);
+        }
         if !touched {
             return Ok(());
         }
@@ -287,34 +324,24 @@ impl LevelEditor {
         if !(from.is_finite() && to.is_finite() && length > 1e-6 && sizes_ok) {
             return refused("a ramp needs two places and a width");
         }
+        let ramp = Ramp {
+            from,
+            to,
+            width,
+            blend,
+        };
         self.edit("Ramp", |tx| {
             let Some(terrain) = tx.terrain() else {
                 return refused("the level has no terrain");
             };
             let size = f64::from(terrain.size);
-            let field = terrain.settle();
-            let mut grid = Grid::new(field, size);
-            for row in 0..grid.rows() {
-                for column in 0..grid.columns() {
-                    let at = grid.place(column, row);
-                    let off = [at[0] - from.x, at[1] - from.z];
-                    let along = (off[0] * way[0] + off[1] * way[1]) / (length * length);
-                    let part = along.clamp(0.0, 1.0);
-                    let aside =
-                        (off[0] - way[0] * part).hypot(off[1] - way[1] * part) - width * 0.5;
-                    let weight = if aside <= 0.0 {
-                        1.0
-                    } else if aside < blend {
-                        let near = 1.0 - aside / blend;
-                        near * near * (3.0 - 2.0 * near)
-                    } else {
-                        continue;
-                    };
-                    let height = from.y + (to.y - from.y) * part;
-                    let old = grid.get(column, row);
-                    grid.set(column, row, old + (height - old) * weight);
-                }
+            if terrain.file.is_some() {
+                let Some(land) = &mut terrain.land else {
+                    return refused(NOT_OPEN);
+                };
+                return ramp.lay_on_land(land, size).map_err(EditError::Refused);
             }
+            ramp.lay(&mut Grid::new(terrain.settle(), size));
             Ok(())
         })
     }
@@ -331,6 +358,9 @@ impl LevelEditor {
             let Some(terrain) = tx.terrain() else {
                 return refused("the level has no terrain");
             };
+            if terrain.file.is_some() {
+                return refused(FIXED);
+            }
             let field = terrain.settle();
             let part = |i: usize| i as f32 / (side - 1) as f32;
             let heights = (0..side * side)
@@ -345,21 +375,35 @@ impl LevelEditor {
         })
     }
 
-    /// The ground as the brushes see it, with old strokes worked in.
+    /// The ground as the brushes see it, with old strokes worked in. Not for large ground.
     pub(super) fn ground<R>(
         &self,
         look: impl FnOnce(&mut TerrainHeightfield, f64) -> R,
     ) -> Option<R> {
         let mut terrain = self.level.terrain.clone()?;
+        if terrain.file.is_some() {
+            return None;
+        }
         let size = terrain.size.into();
         Some(look(terrain.settle(), size))
     }
 
-    /// Where `ray` first meets the ground, from above or below.
+    /// Where `ray` first meets the ground, from above or below. Holes let it through.
     pub fn ground_under(&self, ray: DRay) -> Option<DVec3> {
+        self.meet_ground(ray, false)
+    }
+
+    /// As [`Self::ground_under`] with every hole closed, so that a brush can fill one.
+    pub fn brush_under(&self, ray: DRay) -> Option<DVec3> {
+        self.meet_ground(ray, true)
+    }
+
+    fn meet_ground(&self, ray: DRay, closed: bool) -> Option<DVec3> {
         let terrain = self.level.terrain.as_ref()?;
-        match &terrain.heightfield {
-            Some(field) if terrain.stamps.is_empty() => meet(field, terrain.size.into(), ray),
+        let size = terrain.size.into();
+        match (&terrain.land, &terrain.heightfield) {
+            (Some(land), _) => meet_land(land, size, ray, closed),
+            (None, Some(field)) if terrain.stamps.is_empty() => meet(field, size, ray),
             _ => self.ground(|field, size| meet(field, size, ray))?,
         }
     }
@@ -367,9 +411,32 @@ impl LevelEditor {
     /// Points on the ground at these `x` and `z`. Outside the terrain they get
     /// the height of its edge.
     pub fn ground_at(&self, places: impl IntoIterator<Item = [f64; 2]>) -> Vec<DVec3> {
+        self.ground_on(0, places)
+    }
+
+    /// As [`Self::ground_at`] for places all over the ground. The heights are rough if it is large.
+    pub fn rough_ground_at(&self, places: impl IntoIterator<Item = [f64; 2]>) -> Vec<DVec3> {
+        self.ground_on(usize::MAX, places)
+    }
+
+    fn ground_on(&self, level: usize, places: impl IntoIterator<Item = [f64; 2]>) -> Vec<DVec3> {
+        let places = places.into_iter();
+        let terrain = self.level.terrain.as_ref();
+        if let Some((terrain, land)) = terrain.and_then(|t| Some((t, t.land.as_ref()?))) {
+            let size = f64::from(terrain.size);
+            let point = |v: f64| (v / size + 0.5) * land.cells() as f64;
+            let level = level.min(land.levels() - 1);
+            return places
+                .map(|[x, z]| {
+                    // A file that cannot be read is said where the ground is drawn.
+                    let height = land.height_on(level, [point(x), point(z)]);
+                    DVec3::new(x, height.unwrap_or(0.0), z)
+                })
+                .collect();
+        }
         self.ground(|field, size| {
             let grid = Grid::new(field, size);
-            (places.into_iter())
+            places
                 .map(|[x, z]| DVec3::new(x, grid.height([x, z]), z))
                 .collect()
         })
@@ -377,17 +444,58 @@ impl LevelEditor {
     }
 }
 
+/// A straight slope between two places.
+pub(super) struct Ramp {
+    pub from: DVec3,
+    pub to: DVec3,
+    pub width: f64,
+    pub blend: f64,
+}
+
+impl Ramp {
+    /// How far along the ramp a place is, from 0 to 1, and how far beside the middle of it.
+    pub fn along(&self, at: [f64; 2]) -> (f64, f64) {
+        let way = [self.to.x - self.from.x, self.to.z - self.from.z];
+        let off = [at[0] - self.from.x, at[1] - self.from.z];
+        let along = off[0] * way[0] + off[1] * way[1];
+        let part = (along / (way[0] * way[0] + way[1] * way[1])).clamp(0.0, 1.0);
+        let aside = (off[0] - way[0] * part).hypot(off[1] - way[1] * part);
+        (part, aside)
+    }
+
+    pub fn lay(&self, grid: &mut Grid) {
+        for row in 0..grid.rows() {
+            for column in 0..grid.columns() {
+                let (part, aside) = self.along(grid.place(column, row));
+                let aside = aside - self.width * 0.5;
+                let weight = if aside <= 0.0 {
+                    1.0
+                } else if aside < self.blend {
+                    let near = 1.0 - aside / self.blend;
+                    near * near * (3.0 - 2.0 * near)
+                } else {
+                    continue;
+                };
+                let height = self.from.y + (self.to.y - self.from.y) * part;
+                let old = grid.get(column, row);
+                grid.set(column, row, old + (height - old) * weight);
+            }
+        }
+    }
+}
+
 /// The heights with their places in the world.
 pub(super) struct Grid<'a> {
     field: &'a mut TerrainHeightfield,
-    points: Points,
+    pub points: Points,
 }
 
-/// Where the points of a grid over the whole terrain are.
+/// Where the points of a grid over the terrain, or over a part of it, are.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Points {
     pub counts: [usize; 2],
-    half: f64,
+    /// The first point.
+    pub start: [f64; 2],
     /// Metres between two points along `x` and `z`.
     pub cell: [f64; 2],
 }
@@ -396,22 +504,22 @@ impl Points {
     pub fn new(counts: [usize; 2], size: f64) -> Self {
         Self {
             counts,
-            half: size * 0.5,
+            start: [size * -0.5; 2],
             cell: counts.map(|n| size / (n - 1) as f64),
         }
     }
 
     pub fn place(&self, column: usize, row: usize) -> [f64; 2] {
         [
-            column as f64 * self.cell[0] - self.half,
-            row as f64 * self.cell[1] - self.half,
+            column as f64 * self.cell[0] + self.start[0],
+            row as f64 * self.cell[1] + self.start[1],
         ]
     }
 
     /// The columns and rows within `radius` of `centre`, as ranges.
     pub fn near(&self, centre: [f64; 2], radius: f64) -> [std::ops::Range<usize>; 2] {
         std::array::from_fn(|axis| {
-            let along = |v: f64| (v + self.half) / self.cell[axis];
+            let along = |v: f64| (v - self.start[axis]) / self.cell[axis];
             let from = along(centre[axis] - radius).ceil().max(0.0) as usize;
             let to = (along(centre[axis] + radius).floor() + 1.0).max(0.0) as usize;
             let to = to.min(self.counts[axis]);
@@ -426,17 +534,109 @@ impl Points {
         let mut part = [0.0; 2];
         for axis in 0..2 {
             let last = (self.counts[axis] - 1) as f64;
-            let along = ((at[axis] + self.half) / self.cell[axis]).clamp(0.0, last);
+            let along = ((at[axis] - self.start[axis]) / self.cell[axis]).clamp(0.0, last);
             cell[axis] = (along as usize).min(self.counts[axis] - 2);
             part[axis] = along - cell[axis] as f64;
         }
         (cell, part)
+    }
+
+    /// The last point.
+    pub fn end(&self) -> [f64; 2] {
+        self.place(self.counts[0] - 1, self.counts[1] - 1)
+    }
+
+    pub fn holds(&self, at: [f64; 2]) -> bool {
+        let end = self.end();
+        (0..2).all(|axis| (self.start[axis]..=end[axis]).contains(&at[axis]))
+    }
+
+    /// Follows `ray` from cell to cell and returns the first answer of `look`, which gets the
+    /// column and the row of the cell and between which distances the ray is above or below it.
+    pub fn walk<R>(
+        &self,
+        ray: DRay,
+        mut look: impl FnMut([usize; 2], [f64; 2]) -> Option<R>,
+    ) -> Option<R> {
+        let origin = [ray.origin.x, ray.origin.z];
+        let dir = [ray.dir.x, ray.dir.z];
+        let ends = [self.start, self.end()];
+
+        // The part of the ray above the square.
+        let (mut enter, mut leave) = (0.0f64, f64::INFINITY);
+        for axis in 0..2 {
+            if dir[axis].abs() < 1e-15 {
+                if !(ends[0][axis]..=ends[1][axis]).contains(&origin[axis]) {
+                    return None;
+                }
+                continue;
+            }
+            let [a, b] = ends.map(|side| (side[axis] - origin[axis]) / dir[axis]);
+            enter = enter.max(a.min(b));
+            leave = leave.min(a.max(b));
+        }
+        if enter > leave || !enter.is_finite() {
+            return None;
+        }
+
+        let last = self.counts.map(|n| n as isize - 2);
+        let mut index: [isize; 2] = std::array::from_fn(|axis| {
+            let there = origin[axis] + dir[axis] * enter;
+            let along = (there - self.start[axis]) / self.cell[axis];
+            (along.floor() as isize).clamp(0, last[axis])
+        });
+        loop {
+            // Behind which side the ray leaves the cell.
+            let exit: [f64; 2] = std::array::from_fn(|axis| {
+                if dir[axis].abs() < 1e-15 {
+                    return f64::INFINITY;
+                }
+                let side = index[axis] + isize::from(dir[axis] > 0.0);
+                (side as f64 * self.cell[axis] + self.start[axis] - origin[axis]) / dir[axis]
+            });
+            let axis = usize::from(exit[1] < exit[0]);
+            let found = look(index.map(|i| i as usize), [enter, exit[axis].min(leave)]);
+            if found.is_some() {
+                return found;
+            }
+            enter = exit[axis];
+            index[axis] += if dir[axis] > 0.0 { 1 } else { -1 };
+            if enter >= leave || !(0..=last[axis]).contains(&index[axis]) {
+                return None;
+            }
+        }
+    }
+
+    /// How far along the ray one of the two triangles of a cell is, the same ones that the game
+    /// draws and collides with.
+    pub fn hit(
+        &self,
+        ray: DRay,
+        [x, z]: [usize; 2],
+        height: impl Fn(usize, usize) -> f32,
+    ) -> Option<f64> {
+        let corner = |x: usize, z: usize| {
+            let at = self.place(x, z);
+            DVec3::new(at[0], height(x, z).into(), at[1])
+        };
+        let [a, b] = [corner(x, z), corner(x + 1, z)];
+        let [c, d] = [corner(x, z + 1), corner(x + 1, z + 1)];
+        [[a, c, b], [b, c, d]]
+            .into_iter()
+            .filter_map(|[a, b, c]| dray_triangle(ray, DTriangle { a, b, c }))
+            .map(|(t, ..)| t)
+            .min_by(f64::total_cmp)
     }
 }
 
 impl<'a> Grid<'a> {
     pub fn new(field: &'a mut TerrainHeightfield, size: f64) -> Self {
         let points = Points::new([field.ncols, field.nrows], size);
+        Self { field, points }
+    }
+
+    /// For heights whose points are somewhere else.
+    pub const fn at(field: &'a mut TerrainHeightfield, points: Points) -> Self {
         Self { field, points }
     }
 
@@ -519,8 +719,11 @@ impl<'a> Grid<'a> {
         }
     }
 
-    fn dab(&mut self, stroke: &mut Stroke, at: [f64; 2], seconds: f64) {
+    pub fn dab(&mut self, stroke: &mut Stroke, at: [f64; 2], seconds: f64) {
         let brush = stroke.brush;
+        if let Tool::Flatten { height, .. } = &mut stroke.tool {
+            height.get_or_insert_with(|| self.height(at));
+        }
         // How much of the way to the goal a brush gets, whatever the frame
         // rate.
         let blend = |rate: f64| 1.0 - (-rate * seconds).exp();
@@ -563,8 +766,8 @@ impl<'a> Grid<'a> {
                 }
             }
             Tool::Slide { rate, angle } => self.slide(&brush, at, blend(rate), angle.tan()),
-            // These have a grid of their own.
-            Tool::Paint { .. } | Tool::Blend { .. } => {}
+            // These do not change heights.
+            Tool::Paint { .. } | Tool::Blend { .. } | Tool::Hole { .. } => {}
         }
     }
 
@@ -624,9 +827,8 @@ impl<'a> Grid<'a> {
         const STEPS: usize = 64;
 
         let step = self.points.cell[0].min(self.points.cell[1]);
-        let inside = |at: [f64; 2]| at.iter().all(|v| v.abs() <= self.points.half);
-        let half = self.points.half;
-        if !inside(start) {
+        let points = self.points;
+        if !points.holds(start) {
             return;
         }
         let mut at = start;
@@ -644,7 +846,7 @@ impl<'a> Grid<'a> {
             way = way.map(|v| v / length);
             let next = [at[0] + way[0] * step, at[1] + way[1] * step];
             let weight = brush.weight((next[0] - centre[0]).hypot(next[1] - centre[1]));
-            if weight <= 0.0 || next.iter().any(|v| v.abs() > half) {
+            if weight <= 0.0 || !points.holds(next) {
                 break;
             }
             let fall = self.height(at) - self.height(next);
@@ -765,73 +967,10 @@ fn bumps(at: [f64; 2], seed: u64) -> f64 {
 }
 
 fn meet(field: &TerrainHeightfield, size: f64, ray: DRay) -> Option<DVec3> {
-    without_cracks(ray, |ray| cross(field, size, ray)).map(|t| ray.at(t))
-}
-
-/// Follow `ray` from cell to cell over the ground and test the two triangles
-/// of each, the same ones the game draws and collides with. Returns how far
-/// along the ray the ground is.
-fn cross(field: &TerrainHeightfield, size: f64, ray: DRay) -> Option<f64> {
-    let counts = [field.ncols, field.nrows];
-    let half = size * 0.5;
-    let cell = counts.map(|n| size / (n - 1) as f64);
-    let origin = [ray.origin.x, ray.origin.z];
-    let dir = [ray.dir.x, ray.dir.z];
-
-    // The part of the ray above the square.
-    let (mut enter, mut leave) = (0.0f64, f64::INFINITY);
-    for axis in 0..2 {
-        if dir[axis].abs() < 1e-15 {
-            if origin[axis].abs() > half {
-                return None;
-            }
-            continue;
-        }
-        let [a, b] = [-half, half].map(|side| (side - origin[axis]) / dir[axis]);
-        enter = enter.max(a.min(b));
-        leave = leave.min(a.max(b));
-    }
-    if enter > leave || !enter.is_finite() {
-        return None;
-    }
-
-    let last = counts.map(|n| n as isize - 2);
-    let mut index: [isize; 2] = std::array::from_fn(|axis| {
-        let along = (origin[axis] + dir[axis] * enter + half) / cell[axis];
-        (along.floor() as isize).clamp(0, last[axis])
-    });
-    let corner = |x: isize, z: isize| {
-        let (x, z) = (x as usize, z as usize);
-        DVec3::new(
-            x as f64 * cell[0] - half,
-            field.heights[z * field.ncols + x].into(),
-            z as f64 * cell[1] - half,
-        )
-    };
-    loop {
-        let [x, z] = index;
-        let [a, b] = [corner(x, z), corner(x + 1, z)];
-        let [c, d] = [corner(x, z + 1), corner(x + 1, z + 1)];
-        let nearest = [[a, c, b], [b, c, d]]
-            .into_iter()
-            .filter_map(|[a, b, c]| dray_triangle(ray, DTriangle { a, b, c }))
-            .map(|(t, ..)| t)
-            .min_by(f64::total_cmp);
-        if nearest.is_some() {
-            return nearest;
-        }
-        // On to the neighbour behind the side the ray leaves through.
-        let exit: [f64; 2] = std::array::from_fn(|axis| {
-            if dir[axis].abs() < 1e-15 {
-                return f64::INFINITY;
-            }
-            let side = index[axis] + isize::from(dir[axis] > 0.0);
-            (side as f64 * cell[axis] - half - origin[axis]) / dir[axis]
-        });
-        let axis = usize::from(exit[1] < exit[0]);
-        index[axis] += if dir[axis] > 0.0 { 1 } else { -1 };
-        if exit[axis] >= leave || !(0..=last[axis]).contains(&index[axis]) {
-            return None;
-        }
-    }
+    let points = Points::new([field.ncols, field.nrows], size);
+    let height = |x: usize, z: usize| field.heights[z * field.ncols + x];
+    without_cracks(ray, |ray| {
+        points.walk(ray, |cell, _| points.hit(ray, cell, height))
+    })
+    .map(|t| ray.at(t))
 }

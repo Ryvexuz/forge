@@ -350,7 +350,9 @@ impl Burning {
         let terrain = &editor.level().terrain;
         if self.ground.as_ref().map(|(known, _)| known) != terrain.as_ref() {
             let make = |terrain: &Terrain| (terrain.clone(), Ground::new(terrain));
-            self.ground = terrain.as_ref().map(make);
+            // Particles fall through large ground here. In a game they hit it.
+            let small = terrain.as_ref().filter(|terrain| terrain.file.is_none());
+            self.ground = small.map(make);
         }
         let things = editor.objects().filter_map(|id| {
             let collider = editor.collider(id)?;

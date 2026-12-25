@@ -35,7 +35,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, Weak};
+use std::sync::{Arc, Mutex, Once, RwLock, Weak};
 
 pub(crate) static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
 static GPU_CONTEXTS_CREATED: AtomicU64 = AtomicU64::new(0);
@@ -425,6 +425,31 @@ impl AdapterSummary {
             format!("gpu:{}:{}", self.backend, self.name)
         }
     }
+}
+
+/// wgpu cannot reconfigure a surface while another thread submits: the configure
+/// fails, and it drops the buffer map callbacks it has collected, which leaves the
+/// other thread's buffer mapped. Submits share this gate; a configure takes it alone.
+static SURFACE_GATE: RwLock<()> = RwLock::new(());
+
+/// [`wgpu::Queue::submit`] that a surface can be reconfigured next to. Every
+/// submit on a device that may present goes through this.
+pub fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+    queue: &wgpu::Queue,
+    buffers: I,
+) -> wgpu::SubmissionIndex {
+    let _gate = SURFACE_GATE.read().unwrap_or_else(|e| e.into_inner());
+    queue.submit(buffers)
+}
+
+/// The only way this crate configures a surface.
+pub(crate) fn configure_surface(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+) {
+    let _gate = SURFACE_GATE.write().unwrap_or_else(|e| e.into_inner());
+    surface.configure(device, config);
 }
 
 /// Blocks until the GPU has finished everything submitted to `device`.
@@ -1195,7 +1220,7 @@ impl GpuDevice {
                 label: Some("roundtrip-enc"),
             });
         encoder.copy_buffer_to_buffer(&src_buf, 0, &readback, 0, aligned_len);
-        self.ctx.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.ctx.queue, Some(encoder.finish()));
 
         let mut out = self.map_readback(&readback, aligned_len as usize)?;
         out.truncate(bytes.len());
@@ -1296,7 +1321,7 @@ impl GpuDevice {
         }
         encoder.copy_buffer_to_buffer(&out_buf, 0, &out_readback, 0, out_bytes);
         encoder.copy_buffer_to_buffer(&hist_buf, 0, &hist_readback, 0, hist_bytes);
-        self.ctx.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.ctx.queue, Some(encoder.finish()));
 
         let out_raw = self.map_readback(&out_readback, out_bytes as usize)?;
         let hist_raw = self.map_readback(&hist_readback, hist_bytes as usize)?;
@@ -1418,7 +1443,7 @@ impl GpuDevice {
             pass.dispatch_workgroups(wg, wg, 1);
         }
         encoder.copy_buffer_to_buffer(&c_buf, 0, &c_readback, 0, bytes);
-        self.ctx.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.ctx.queue, Some(encoder.finish()));
 
         let raw = self.map_readback(&c_readback, bytes as usize)?;
         Ok(cast_slice(&raw).to_vec())
@@ -1602,7 +1627,7 @@ impl GpuDevice {
             },
             extent,
         );
-        self.ctx.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.ctx.queue, Some(encoder.finish()));
 
         let padded = self.map_readback(&readback, readback_bytes as usize)?;
         if padded_bpr == unpadded_bpr {

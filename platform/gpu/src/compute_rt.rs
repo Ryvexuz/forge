@@ -595,7 +595,7 @@ impl GpuPathTracer {
                     );
                     blases.push(b);
                 }
-                state.queue.submit(std::iter::empty());
+                crate::submit(&state.queue, std::iter::empty());
                 crate::wait_idle(&state.device);
                 let t_b0 = Instant::now();
                 let mut enc_b = state
@@ -626,7 +626,7 @@ impl GpuPathTracer {
                     })
                     .collect();
                 enc_b.build_acceleration_structures(entries.iter(), std::iter::empty());
-                state.queue.submit(Some(enc_b.finish()));
+                crate::submit(&state.queue, Some(enc_b.finish()));
                 crate::wait_idle(&state.device);
                 blas_build_ms = t_b0.elapsed().as_secs_f64() * 1e3;
             } else {
@@ -642,7 +642,7 @@ impl GpuPathTracer {
                     },
                 );
 
-                state.queue.submit(std::iter::empty());
+                crate::submit(&state.queue, std::iter::empty());
                 crate::wait_idle(&state.device);
                 let t_b0 = Instant::now();
                 let mut enc_b = state
@@ -666,7 +666,7 @@ impl GpuPathTracer {
                     ]),
                 };
                 enc_b.build_acceleration_structures(std::iter::once(&entry), std::iter::empty());
-                state.queue.submit(Some(enc_b.finish()));
+                crate::submit(&state.queue, Some(enc_b.finish()));
                 crate::wait_idle(&state.device);
                 blas_build_ms = t_b0.elapsed().as_secs_f64() * 1e3;
 
@@ -1153,7 +1153,7 @@ impl GpuPathTracer {
         } else {
             None
         };
-        state.queue.submit(Some(encoder.finish()));
+        crate::submit(&state.queue, Some(encoder.finish()));
 
         let display_rgba8 = if options.readback_display {
             map_read(&state.device, &targets.rgba8_readback, rgba8_bytes as usize)?
@@ -1400,7 +1400,7 @@ fn build_tlas(
         label: Some("rt-hw-tlas-enc"),
     });
     encoder.build_acceleration_structures([], [&*pkg]);
-    queue.submit([encoder.finish()]);
+    crate::submit(queue, [encoder.finish()]);
     crate::wait_idle(device);
     Ok(())
 }

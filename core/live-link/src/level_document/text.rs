@@ -383,6 +383,9 @@ impl Writer {
         self.line(&format!("size {}", number(terrain.size)));
         self.line(&format!("height-scale {}", number(terrain.height_scale)));
         self.line(&format!("surface {}", terrain.surface));
+        if let Some(file) = &terrain.file {
+            self.line(&format!("file {file}"));
+        }
         for stamp in &terrain.stamps {
             self.line(&format!(
                 "stamp {} radius {} raise {}",
@@ -631,7 +634,7 @@ enum Block {
     /// Only at the top of the file, before the first block.
     None,
     World,
-    Terrain(Terrain, Option<Rows>, Option<MixRows>),
+    Terrain(Box<Terrain>, Option<Rows>, Option<MixRows>),
     Asset(String, Asset),
     Prefab(String),
     Node(String, u32, Box<PrefabNode>),
@@ -1154,7 +1157,9 @@ impl Reader {
                 self.doc.world.sun = None;
                 Block::World
             }
-            "terrain" => Block::Terrain(Terrain::flat(self.doc.world.size[0]), None, None),
+            "terrain" => {
+                Block::Terrain(Box::new(Terrain::flat(self.doc.world.size[0])), None, None)
+            },
             "asset" => {
                 let (name, asset) = asset_line(line)?;
                 Block::Asset(name, asset)
@@ -1230,7 +1235,7 @@ impl Reader {
                         shares: mix.shares,
                     });
                 }
-                if self.doc.terrain.replace(terrain).is_some() {
+                if self.doc.terrain.replace(*terrain).is_some() {
                     return twice("terrain".to_owned());
                 }
             }
@@ -1368,6 +1373,7 @@ fn terrain_line(
         "size" => terrain.size = line.parse("a size")?,
         "height-scale" => terrain.height_scale = line.parse("a height scale")?,
         "surface" => terrain.surface = line.name("a surface name")?,
+        "file" => terrain.file = Some(line.name("a ground asset")?),
         "stamp" => {
             let center = line.floats("a centre")?;
             if !line.take("radius") {

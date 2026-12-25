@@ -520,6 +520,9 @@ pub struct Config {
     pub threads: usize,
     /// Solver substeps: more is stiffer and slower.
     pub solver_iterations: usize,
+    /// Bodies that there is room for from the start. There can be more, but making room for them
+    /// copies all that are there, which takes milliseconds with thousands of them.
+    pub room: usize,
 }
 
 impl Default for Config {
@@ -529,6 +532,7 @@ impl Default for Config {
             layers: LayerMatrix::default(),
             threads: 1,
             solver_iterations: 4,
+            room: 0,
         }
     }
 }

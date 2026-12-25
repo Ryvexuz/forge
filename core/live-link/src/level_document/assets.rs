@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use asset_db::catalog::{check_path, gltf_json, resolve_uri};
 use foundation::json::JsonValue;
@@ -33,12 +33,14 @@ pub enum AssetKind {
     Screen,
     /// A TrueType or OpenType font for texts in the game.
     Font,
+    /// Large ground: tiles of heights and what covers them. See [`crate::land`].
+    Ground,
     /// Files that only other assets read, such as the buffers of a `.gltf`.
     Data,
 }
 
 impl AssetKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Model,
         Self::Texture,
         Self::Sound,
@@ -48,6 +50,7 @@ impl AssetKind {
         Self::Effect,
         Self::Screen,
         Self::Font,
+        Self::Ground,
         Self::Data,
     ];
 
@@ -62,6 +65,7 @@ impl AssetKind {
             Self::Effect => "effect",
             Self::Screen => "screen",
             Self::Font => "font",
+            Self::Ground => "ground",
             Self::Data => "data",
         }
     }
@@ -77,6 +81,7 @@ impl AssetKind {
             Self::Effect => &["bsfx"],
             Self::Screen => &["bsui"],
             Self::Font => &["ttf", "otf"],
+            Self::Ground => &["land"],
             Self::Data => &["bin"],
         }
     }
@@ -89,6 +94,8 @@ impl AssetKind {
             Self::SoundBank | Self::Animation => 16 * MIB,
             // Fonts for Chinese and Japanese are the largest.
             Self::Font => 64 * MIB,
+            // 32 by 32 km with a point for every metre has about half of it.
+            Self::Ground => 4096 * MIB,
         }
     }
 }
@@ -172,6 +179,19 @@ impl Asset {
         self.check_size(data.len() as u64)?;
         self.check_hash(&sha256_hex(&data))?;
         Ok(data)
+    }
+
+    /// Refuses a file unless size and hash match the table, without having all of it in memory.
+    /// Returns where it is.
+    pub fn verify(&self, root: &Path) -> Result<PathBuf, LevelError> {
+        self.check().map_err(refuse)?;
+        let (file, len) = open(root, &self.path)?;
+        self.check_size(len)?;
+        let (read, sha256) = sha256_reader(&mut file.take(self.bytes + 1))
+            .map_err(|e| LevelError::Io(format!("{}: {e}", self.path)))?;
+        self.check_size(read)?;
+        self.check_hash(&sha256)?;
+        resolve_under_root(root, "asset table", &self.path).map_err(|e| refuse(e.to_string()))
     }
 
     fn check_size(&self, found: u64) -> Result<(), LevelError> {
@@ -284,13 +304,7 @@ impl LevelDocument {
             let data = asset.read(root)?;
             return self.check_model_files(asset, &data).map_err(refuse);
         }
-        asset.check().map_err(refuse)?;
-        let (file, len) = open(root, &asset.path)?;
-        asset.check_size(len)?;
-        let (read, sha256) = sha256_reader(&mut file.take(asset.bytes + 1))
-            .map_err(|e| LevelError::Io(format!("{}: {e}", asset.path)))?;
-        asset.check_size(read)?;
-        asset.check_hash(&sha256)
+        asset.verify(root).map(drop)
     }
 
     fn check_model_files(&self, asset: &Asset, data: &[u8]) -> Result<(), String> {

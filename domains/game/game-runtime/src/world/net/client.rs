@@ -18,6 +18,7 @@ use game_script::{
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, entity_in_file};
 
 use super::super::assets::Need;
+use super::super::solid::Wait;
 use super::super::state::{STEP, World};
 use super::super::stream::{copy_of, needs_of, start_scripts};
 use super::clock::Clock;
@@ -877,6 +878,9 @@ impl Client {
             now: command.clone(),
             before: std::mem::replace(&mut self.last, command),
         };
+        // The server does not wait, so this computer cannot either.
+        let looks = world.stream.is_time_to_look();
+        world.follow_ground(scripts, looks, Wait::Needed);
         self.control(world, scripts, step, &steering, false);
         self.collect_calls(world, step);
 

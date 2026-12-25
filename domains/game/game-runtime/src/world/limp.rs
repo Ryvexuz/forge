@@ -348,6 +348,12 @@ impl Limps {
         self.all.iter().filter(awake).map(|(id, _)| *id).collect()
     }
 
+    /// The hips of those that need ground.
+    pub fn falling<'a>(&'a self, physics: &'a Physics) -> impl Iterator<Item = BodyState> + 'a {
+        let own = self.all.values().filter(|limp| !limp.led);
+        own.filter_map(|limp| physics.body(limp.first))
+    }
+
     fn add(&mut self, id: EntityId, fall: Fall, physics: &mut Physics) -> Result<(), String> {
         let count = fall.doll.limbs.all.len();
         let first = FIRST_LIMB + self.made;

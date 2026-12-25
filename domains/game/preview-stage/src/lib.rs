@@ -13,11 +13,9 @@ mod sheet;
 pub use extent::{Extent, Floor, LOOK_STEP, extent};
 pub use sheet::{Sheet, SheetStage};
 
-use game_runtime::world::{
-    self, Ground, Model, Show, ShownEffect, ShownModel, ShownPose, lamps_of,
-};
+use game_runtime::world::{self, Model, Show, ShownEffect, ShownModel, ShownPose, lamps_of};
 use gpu::scene::{Detail, SceneRenderer};
-use live_link::level_document::{Sky, Sun};
+use live_link::level_document::{Sky, Sun, Terrain};
 use studio_ui::egui::WidgetInfo;
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::picture::Picture;
@@ -109,7 +107,7 @@ pub struct Scene<'a> {
     pub view: &'a View,
     pub sky: Sky,
     pub sun: Option<Sun>,
-    pub ground: Option<&'a Ground>,
+    pub ground: Option<&'a Terrain>,
     pub figure: Option<Figure<'a>>,
     pub effects: Vec<ShownEffect<'a>>,
     /// For the effects, by the names that they give them.
@@ -125,7 +123,7 @@ pub struct PreviewStage {
     current: bool,
     /// Which moment it was, and how large.
     drawn: Option<(u64, [u32; 2])>,
-    ground: Option<Ground>,
+    ground: Option<Terrain>,
     problems: Vec<String>,
 }
 
@@ -179,7 +177,9 @@ impl PreviewStage {
             let failed = failed.into_iter().map(|(name, e)| format!("{name}: {e}"));
             self.problems.extend(failed);
             if self.ground.as_ref() != scene.ground {
-                self.show.set_ground(scene.ground, &mut self.renderer)?;
+                // Such ground has no pictures of its own.
+                self.show
+                    .set_ground(scene.ground, |_| None, &mut self.renderer)?;
                 self.ground = scene.ground.cloned();
             }
             let models = scene.figure.iter().map(|figure| ShownModel {

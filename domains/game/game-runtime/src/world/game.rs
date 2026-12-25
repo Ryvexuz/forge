@@ -41,6 +41,10 @@ const SILENT: Duration = Duration::from_secs(2);
 const SAVE_EVERY: u32 = 60;
 /// The same with a level that is remembered, which is more work.
 const REMEMBER_EVERY: u32 = 600;
+/// Parts of a step whose share for the ground is known by itself.
+const NETWORK: &str = "network, with the scripts that it calls";
+const LOADING: &str = "loading of parts";
+const GROUND: &str = "ground to stand on";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -396,7 +400,9 @@ impl Game {
         if let Line::Client(client) = &mut self.line {
             let rest = self.rest;
             client.step(&mut self.world, &mut self.scripts, rest)?;
-            self.lap(&mut lap, "network, with the scripts that it calls");
+            self.lap(&mut lap, NETWORK);
+            let ground = self.world.stream.take_ground_time();
+            Costs::split(&mut self.costs, NETWORK, GROUND, ground);
             self.step_graphs()?;
             self.lap(&mut lap, "animation");
             // Only for walkers that this computer alone has.
@@ -411,11 +417,14 @@ impl Game {
             Costs::end(&mut self.costs, lap);
             return Ok(true);
         }
-        if !self.world.stream(&mut self.scripts) {
+        let goes_on = self.world.stream(&mut self.scripts);
+        let ground = self.world.stream.take_ground_time();
+        if !goes_on {
             return Ok(false);
         }
         self.world.deliver_kept(&mut self.scripts);
-        self.lap(&mut lap, "loading of parts");
+        self.lap(&mut lap, LOADING);
+        Costs::split(&mut self.costs, LOADING, GROUND, ground);
         self.world.begin_step();
         self.lap(&mut lap, "bookkeeping");
         let mut time = self.scripts.time() + STEP;

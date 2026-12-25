@@ -75,6 +75,8 @@ pub struct World {
     pub(crate) entities: BTreeMap<Id, Entity>,
     /// Which entity a collider belongs to. Only ever looked up.
     pub(crate) owners: HashMap<ColliderHandle, Id>,
+    /// The tiles of ground that comes in tiles.
+    pub(crate) grounds: BTreeMap<Id, BTreeMap<[u32; 2], ColliderHandle>>,
     pub(crate) characters: BTreeMap<Id, Character>,
     pub(crate) vehicles: BTreeMap<Id, Vehicle>,
     pub(crate) joints: BTreeMap<u64, Joint>,
@@ -94,6 +96,15 @@ pub struct World {
     pub(crate) events: Vec<ContactEvent>,
 }
 
+/// What never moves needs no mass. Rapier would add it up from all triangles of a mesh in the step
+/// after it was added, which takes longer than all the rest of that step.
+fn weightless(kind: Kind, collider: ColliderBuilder) -> ColliderBuilder {
+    match kind {
+        Kind::Static | Kind::Sensor => collider.density(0.0),
+        _ => collider,
+    }
+}
+
 impl World {
     pub fn new(config: Config) -> Result<Self, Error> {
         if !finite(config.gravity) {
@@ -102,7 +113,11 @@ impl World {
         if config.solver_iterations == 0 {
             return Err(Error::Invalid("solver iterations"));
         }
-        let mut rapier = PhysicsWorld::new();
+        let mut rapier = PhysicsWorld {
+            bodies: RigidBodySet::with_capacity(config.room),
+            colliders: ColliderSet::with_capacity(config.room),
+            ..PhysicsWorld::new()
+        };
         rapier.gravity = vector(config.gravity);
         rapier.integration_parameters.num_solver_iterations = config.solver_iterations;
         // Without its own pool Rapier would use every core through Rayon's
@@ -116,6 +131,7 @@ impl World {
             rapier,
             entities: BTreeMap::new(),
             owners: HashMap::new(),
+            grounds: BTreeMap::new(),
             characters: BTreeMap::new(),
             vehicles: BTreeMap::new(),
             joints: BTreeMap::new(),
@@ -227,7 +243,7 @@ impl World {
             types |=
                 ActiveCollisionTypes::KINEMATIC_FIXED | ActiveCollisionTypes::KINEMATIC_KINEMATIC;
         }
-        let collider = collider
+        let collider = weightless(kind, collider)
             .sensor(kind == Kind::Sensor)
             .active_events(ActiveEvents::COLLISION_EVENTS)
             .active_collision_types(types)
@@ -251,6 +267,33 @@ impl World {
         self.refresh(collider);
     }
 
+    /// A fixed body for ground, without a collider.
+    pub(crate) fn insert_ground(&mut self, id: Id) {
+        let body = self.rapier.bodies.insert(RigidBodyBuilder::fixed());
+        self.entities.insert(
+            id,
+            Entity {
+                body,
+                collider: ColliderHandle::invalid(),
+                kind: Kind::Static,
+                scale: Vec3::ONE,
+                source: None,
+                weighed: false,
+                target: None,
+                drive: None,
+                spin: None,
+            },
+        );
+    }
+
+    pub(crate) fn ground_body(&self, id: Id) -> Result<RigidBodyHandle, Error> {
+        let entity = self.entities.get(&id);
+        entity
+            .filter(|_| self.grounds.contains_key(&id))
+            .map(|entity| entity.body)
+            .ok_or(Error::Unknown(id))
+    }
+
     pub(crate) fn groups(&self, layer: Layer) -> InteractionGroups {
         InteractionGroups::new(
             Group::from_bits_truncate(layer.bit()),
@@ -260,7 +303,7 @@ impl World {
     }
 
     /// Lets queries see a collider that was added or moved since the last step.
-    fn refresh(&mut self, collider: ColliderHandle) {
+    pub(crate) fn refresh(&mut self, collider: ColliderHandle) {
         // Only this one: Rapier's own way goes over every body moved since the
         // last step, which makes adding many cost the square of their number.
         let Some(c) = self.rapier.colliders.get_mut(collider) else {
@@ -278,7 +321,7 @@ impl World {
     }
 
     /// Wakes whatever rests against a collider that is about to move or vanish.
-    fn wake_neighbours(&mut self, collider: ColliderHandle) {
+    pub(crate) fn wake_neighbours(&mut self, collider: ColliderHandle) {
         let bodies: Vec<RigidBodyHandle> = self
             .rapier
             .narrow_phase
@@ -303,8 +346,26 @@ impl World {
         let entity = self.entities.remove(&id).ok_or(Error::Unknown(id))?;
         self.wake_neighbours(entity.collider);
         self.part(id);
+        let tiles: Vec<_> = self
+            .grounds
+            .get(&id)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .copied()
+            .collect();
+        for tile in tiles {
+            self.wake_neighbours(tile);
+        }
         self.rapier.remove_body(entity.body);
         self.owners.remove(&entity.collider);
+        for collider in self
+            .grounds
+            .remove(&id)
+            .into_iter()
+            .flat_map(BTreeMap::into_values)
+        {
+            self.owners.remove(&collider);
+        }
         self.characters.remove(&id);
         for character in self.characters.values_mut() {
             character.lose_ground(id);
@@ -535,7 +596,7 @@ impl World {
             .colliders
             .get(collider)
             .ok_or(Error::Unknown(id))?;
-        let mut replacement = ColliderBuilder::new(geometry)
+        let mut replacement = weightless(kind, ColliderBuilder::new(geometry))
             .translation(vector(offset))
             .friction(old.friction())
             .restitution(old.restitution())
@@ -690,6 +751,17 @@ impl World {
         self.characters.contains_key(&a) || self.characters.contains_key(&b)
     }
 
+    /// Two that touched are looked at again in the next step. What they touched with is gone.
+    pub(crate) fn look_again(&mut self, (a, b): (Id, Id)) {
+        let pair = (a.min(b), a.max(b));
+        // Characters find out by their distance.
+        if !self.of_a_character(pair)
+            && let Some(sensor) = self.touching.remove(&pair)
+        {
+            self.recheck.insert(pair, sensor);
+        }
+    }
+
     fn began(&mut self, first: ColliderHandle, second: ColliderHandle) {
         let Some((pair, sensor)) = self.key(first, second) else {
             return;
@@ -777,6 +849,13 @@ impl World {
         if !sensor && self.of_a_character(pair) {
             return;
         }
+        let other_tile = |ground: ColliderHandle, other| {
+            let id = self.owners.get(&ground);
+            id.is_some_and(|id| self.touches_ground(*id, other, ground))
+        };
+        if other_tile(first, second) || other_tile(second, first) {
+            return;
+        }
         if let Some(sensor) = self.touching.remove(&pair) {
             let (a, b) = pair;
             self.events.push(ContactEvent::End { a, b, sensor });
@@ -806,5 +885,48 @@ impl World {
             }
         }
         hash
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{QueryFilter, Shape};
+
+    /// The mass itself is of no use to anybody, but adding it up made every step slow in which
+    /// meshes came into the world.
+    #[test]
+    fn nobody_weighs_what_never_moves() {
+        let mut world = World::new(Config::default()).unwrap();
+        let shape = Shape::Box(Vec3::new(1.0, 1.0, 1.0));
+        let bodies = [
+            (BodyType::Static, 0.0),
+            (BodyType::Sensor, 0.0),
+            (BodyType::Dynamic { mass: 3.0 }, 3.0),
+        ];
+        for (id, (body, _)) in (0..).zip(bodies) {
+            let at = Vec3::new(id as f32 * 9.0, 0.0, 0.0);
+            let spec = BodySpec::new(shape.clone(), body, at);
+            world.add(id, &spec).unwrap();
+        }
+        for round in 0..2 {
+            world.step(1.0 / 60.0).unwrap();
+            for (id, (_, mass)) in (0..).zip(bodies) {
+                let body = world.rapier.bodies.get(world.entities[&id].body).unwrap();
+                assert!((body.mass() - mass).abs() < 1e-3, "{id} in round {round}");
+            }
+            for id in 0..3 {
+                world.set_scale(id, Vec3::new(2.0, 2.0, 2.0)).unwrap();
+            }
+        }
+        // They are there all the same.
+        let hit = world.raycast(
+            Vec3::new(0.0, 5.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            10.0,
+            &QueryFilter::default(),
+        );
+        assert_eq!(hit.map(|hit| hit.id), Some(0));
+        assert!(world.set_transform(0, Vec3::ZERO, Quat::IDENTITY).is_ok());
     }
 }

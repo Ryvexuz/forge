@@ -1711,7 +1711,7 @@ impl AdaptiveVisRenderer {
             &mips,
         );
 
-        self.queue.submit(Some(encoder.finish()));
+        gpu::submit(&self.queue, Some(encoder.finish()));
         gpu::wait_idle(&self.device);
         self.hiz_mips = mips;
         self.hiz_valid = true;
@@ -1831,7 +1831,7 @@ impl AdaptiveVisRenderer {
         let vis_bytes = (cluster_ids.len() * 4) as u64;
         encoder.copy_buffer_to_buffer(&self.cull_vis_buf, 0, &self.cull_readback_buf, 0, vis_bytes);
         encoder.copy_buffer_to_buffer(&self.cull_stats_buf, 0, &self.cull_stats_readback_buf, 0, 16);
-        self.queue.submit(Some(encoder.finish()));
+        gpu::submit(&self.queue, Some(encoder.finish()));
 
         let vis_mask = readback_u32_vec(&self.device, &self.cull_readback_buf, cluster_ids.len())?;
         let stats_raw = readback_u32_vec(&self.device, &self.cull_stats_readback_buf, 4)?;
@@ -2002,7 +2002,7 @@ impl AdaptiveVisRenderer {
             0,
             32,
         );
-        self.queue.submit(Some(encoder.finish()));
+        gpu::submit(&self.queue, Some(encoder.finish()));
 
         let routes = readback_u32_vec(&self.device, &self.dag_route_readback_buf, cluster_count)?;
         let raw_stats = readback_u32_vec(&self.device, &self.dag_stats_readback_buf, 8)?;
@@ -2741,7 +2741,7 @@ impl AdaptiveVisRenderer {
         encoder.copy_buffer_to_buffer(&self.out_pixels_buf, 0, &self.readback_buf, 0, byte_len);
         encoder.copy_buffer_to_buffer(&self.dag_stats_buf, 0, &self.dag_stats_readback_buf, 0, 36);
 
-        self.queue.submit(Some(encoder.finish()));
+        gpu::submit(&self.queue, Some(encoder.finish()));
 
         let pixels = readback_bytes(&self.device, &self.readback_buf, pixel_count * 4)?;
         let raw_stats = readback_u32_vec(&self.device, &self.dag_stats_readback_buf, 9)?;
@@ -3092,7 +3092,7 @@ impl AdaptiveVisRenderer {
         let byte_len = (pixel_count * 4) as u64;
         encoder.copy_buffer_to_buffer(&self.out_pixels_buf, 0, &self.readback_buf, 0, byte_len);
 
-        self.queue.submit(Some(encoder.finish()));
+        gpu::submit(&self.queue, Some(encoder.finish()));
 
         let slice = self.readback_buf.slice(0..byte_len);
         let (tx, rx) = std::sync::mpsc::channel();

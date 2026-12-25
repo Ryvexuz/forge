@@ -439,6 +439,11 @@ impl World {
         let Surfaces::Collecting(changes) = std::mem::take(&mut self.walk.surfaces) else {
             return Ok(());
         };
+        if self.level.land.is_some() {
+            let text =
+                "navigation: large ground is not among the surfaces yet, only what stands on it";
+            self.log(game_script::LogLevel::Warning, text);
+        }
         let (sizes, threads) = (self.walk.sizes.clone(), self.walk.threads);
         if self.walk.cell.is_some() {
             self.walk.terrain = self.level.ground.clone().map(Arc::new);

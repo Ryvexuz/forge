@@ -123,6 +123,10 @@ impl World {
         }
         self.stop_walking(id)?;
         self.note(id);
+        if self.solid.is_some() {
+            // There may be no ground under it yet.
+            self.stream.look_soon();
+        }
         Ok(())
     }
 

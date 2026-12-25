@@ -121,6 +121,9 @@ impl LevelDocument {
         self.check_world(&self.world)?;
         if let Some(terrain) = &self.terrain {
             check_terrain(terrain)?;
+            if let Some(file) = &terrain.file {
+                self.check_asset("terrain", file, AssetKind::Ground)?;
+            }
             for layer in &terrain.layers {
                 for asset in [&layer.texture, &layer.normal].into_iter().flatten() {
                     let at = format!("terrain layer `{}`", layer.name);
@@ -860,6 +863,21 @@ fn check_terrain(terrain: &Terrain) -> Checked {
         finite("terrain stamp", &stamp.center)?;
         finite("terrain stamp", &[stamp.delta_y])?;
         positive("terrain stamp radius", &[stamp.radius])?;
+    }
+    let own = terrain.heightfield.is_some() || terrain.mix.is_some() || !terrain.stamps.is_empty();
+    if terrain.file.is_some() && own {
+        return Err(malformed(
+            "a terrain has either a `file` or `heights`, `mix` and `stamp` of its own",
+        ));
+    }
+    if let Some(land) = &terrain.land
+        && land.layers() != terrain.layers.len()
+    {
+        return Err(malformed(format!(
+            "the terrain has {} layers and its file {}",
+            terrain.layers.len(),
+            land.layers()
+        )));
     }
     if let Some(field) = &terrain.heightfield {
         let sides = 2..=MAX_HEIGHTFIELD_SIDE;

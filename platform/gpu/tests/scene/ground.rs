@@ -1,6 +1,9 @@
 //! Height fields: their shape, their layers and changing them while they are shown.
 use super::*;
-use gpu::scene::{Backdrop, Ground, GroundLayer, GroundMix, Picture, Region};
+use gpu::scene::{
+    Backdrop, Ground, GroundId, GroundLayer, GroundMix, Picture, Region, SceneCapture, WIDE_TILE,
+    WIDE_TILE_POINTS, WideGround, WideTile, WideTileData,
+};
 
 fn hills(columns: u32, rows: u32, spacing: f32) -> Vec<f32> {
     let height = |i: u32| {
@@ -66,7 +69,7 @@ fn ground_looks_like_the_same_shape_as_a_mesh() {
         indices: cells
             .flat_map(|a| {
                 let (b, c, d) = (a + 1, a + side, a + side + 1);
-                [a, c, d, a, d, b]
+                [a, c, b, b, c, d]
             })
             .collect(),
     };
@@ -343,4 +346,217 @@ fn pictures_do_not_stretch_on_cliffs() {
         across > 1000 && (0.7..1.5).contains(&ratio),
         "{across} {down}"
     );
+}
+
+/// Ground of `tiles` by `tiles` tiles with one metre between its points, from formulas.
+struct Wide<'a> {
+    tiles: u32,
+    height: &'a dyn Fn(f32, f32) -> f32,
+    shares: Option<&'a dyn Fn(f32, f32) -> [u8; 2]>,
+    /// Whether the cell that begins at a point is missing.
+    hole: &'a dyn Fn(u32, u32) -> bool,
+}
+
+impl Wide<'_> {
+    fn add(&self, scene: &mut SceneCapture, layers: &[GroundLayer]) -> GroundId {
+        let ground = WideGround {
+            center: [0.0; 3],
+            size: [(self.tiles * WIDE_TILE) as f32; 2],
+            tiles: self.tiles,
+            layers,
+            spans: &vec![[-20.0, 20.0]; (self.tiles * self.tiles) as usize],
+        };
+        scene.renderer_mut().add_wide_ground(&ground).unwrap()
+    }
+
+    /// Takes the first `most` tiles that are missing around `eye`.
+    fn bring(&self, scene: &mut SceneCapture, id: GroundId, eye: [f32; 2], most: usize) -> usize {
+        let renderer = scene.renderer_mut();
+        let loader = renderer.tile_loader(id).unwrap();
+        let wanted = renderer.wanted_tiles(id, eye).unwrap();
+        for tile in wanted.iter().take(most) {
+            let WideTile { level, column, row } = *tile;
+            let ends = (self.tiles * WIDE_TILE) >> level;
+            let (mut heights, mut shares, mut holes) = (Vec::new(), Vec::new(), Vec::new());
+            for i in 0..WIDE_TILE_POINTS * WIDE_TILE_POINTS {
+                let place =
+                    |tile: u32, i: u32| (tile * WIDE_TILE + i).saturating_sub(1).min(ends) << level;
+                let x = place(column, i % WIDE_TILE_POINTS);
+                let z = place(row, i / WIDE_TILE_POINTS);
+                let half = (self.tiles * WIDE_TILE / 2) as f32;
+                let at = [x as f32 - half, z as f32 - half];
+                heights.push((self.height)(at[0], at[1]));
+                shares.extend(self.shares.map(|f| f(at[0], at[1])).into_iter().flatten());
+                let side = 1 << level;
+                let cells = (0..side * side).filter(|k| (self.hole)(x + k % side, z + k / side));
+                holes.push((cells.count() as u32 * 255 / (side * side)) as u8);
+            }
+            let data = WideTileData {
+                heights: &heights,
+                shares: &shares,
+                holes: if holes.iter().any(|h| *h > 0) {
+                    &holes
+                } else {
+                    &[]
+                },
+            };
+            // As a game does it.
+            let loaded = std::thread::scope(|s| {
+                let work = s.spawn(|| loader.load(*tile, &data).unwrap());
+                work.join().unwrap()
+            });
+            let mut budget = u64::MAX;
+            assert!(renderer.take_tile(loaded, &mut budget).unwrap());
+            assert!(budget < u64::MAX);
+        }
+        wanted.len().saturating_sub(most)
+    }
+}
+
+fn rolling(x: f32, z: f32) -> f32 {
+    // In steps that the tiles can hold.
+    ((8.0 * (x * 0.021).sin() * (z * 0.017).cos() + (x * 0.09 + z * 0.06).sin()) * 512.0).round()
+        / 512.0
+}
+
+#[test]
+fn ground_in_tiles_looks_like_the_same_ground_in_one() {
+    let _gpu = serial();
+    let layers = [flat([0.6, 0.2, 0.1]), flat([0.1, 0.4, 0.7])];
+    let share = |x: f32, z: f32| {
+        let first = (127.5 + 127.5 * (x * 0.05).sin() * (z * 0.04).sin()) as u8;
+        [first, 255 - first]
+    };
+    let tiles = 4;
+    let side = tiles * WIDE_TILE + 1;
+    let place = |i: u32| {
+        let half = (side / 2) as f32;
+        ((i % side) as f32 - half, (i / side) as f32 - half)
+    };
+    let points = (0..side * side).map(place);
+    let heights: Vec<f32> = points.clone().map(|(x, z)| rolling(x, z)).collect();
+    let shares: Vec<u8> = points.flat_map(|(x, z)| share(x, z)).collect();
+    let mut scene = capture(&World::default());
+    let one = scene
+        .renderer_mut()
+        .add_ground(&Ground {
+            layers: &layers,
+            mix: Some(GroundMix {
+                columns: side,
+                rows: side,
+                shares: &shares,
+            }),
+            ..ground(side, side, 1.0, &heights)
+        })
+        .unwrap();
+    let wide = Wide {
+        tiles,
+        height: &rolling,
+        shares: Some(&share),
+        hole: &|_, _| false,
+    };
+    let other = wide.add(&mut scene, &layers);
+    assert!(!scene.renderer().is_ground_ready(other));
+    assert_eq!(wide.bring(&mut scene, other, [0.0; 2], usize::MAX), 0);
+    assert!(scene.renderer().is_ground_ready(other));
+    for (eye, to) in [
+        ([3.0, 14.0, 20.0], [-10.0, 0.0, -12.0]),
+        ([-60.0, 40.0, 90.0], [20.0, 0.0, -30.0]),
+    ] {
+        let mut env = sunny(unit([0.7, 0.5, 0.2]), 3.0);
+        env.sky.ambient = 1.0;
+        let mut frame = Frame::new(Camera::look_at(eye, to, 0.9), env);
+        let ids = [one];
+        frame.grounds = &ids;
+        let expected = scene.capture(&frame, 320, 240).unwrap();
+        let ids = [other];
+        frame.grounds = &ids;
+        let seen = scene.capture(&frame, 320, 240).unwrap();
+        let (mean, most) = gap(&seen, &expected);
+        assert!(mean < 0.35, "{mean} {most}");
+        frame.grounds = &[];
+        let empty = scene.capture(&frame, 320, 240).unwrap();
+        assert!(gap(&empty, &expected).0 > 10.0);
+    }
+}
+
+#[test]
+fn ground_in_tiles_has_no_cracks_whatever_is_there() {
+    let _gpu = serial();
+    // Steep and rough, so that levels differ a lot between the points they share.
+    let rough = |x: f32, z: f32| {
+        let n = (x * 12.9898 + z * 78.233).sin() * 43_758.547;
+        rolling(x, z) + ((n - n.floor()) * 1024.0).round() / 512.0
+    };
+    let wide = Wide {
+        tiles: 40,
+        height: &rough,
+        shares: None,
+        hole: &|_, _| false,
+    };
+    let mut scene = capture(&World::default());
+    let id = wide.add(&mut scene, &[]);
+    let ids = [id];
+    // The coarsest level has 5 by 5 tiles and the others 8 by 8.
+    let look = |scene: &mut SceneCapture, eye: [f32; 3], what: &str| {
+        for turn in 0..4 {
+            let t = turn as f32 * 1.57 + 0.4;
+            let to = [eye[0] + 30.0 * t.cos(), 0.0, eye[2] + 30.0 * t.sin()];
+            let mut frame = Frame::new(Camera::look_at(eye, to, 0.6), sunny([0.3, 0.8, 0.2], 3.0));
+            frame.environment.sky.ambient = 1.0;
+            frame.backdrop = Backdrop::Clear;
+            frame.grounds = &ids;
+            let image = scene.capture(&frame, 480, 360).unwrap();
+            let gaps = image.rgba.iter().skip(3).step_by(4).filter(|a| **a < 255);
+            assert_eq!(gaps.count(), 0, "{what}, {turn}");
+        }
+    };
+    let at = [40.0, 60.0, -30.0];
+    let mut left = usize::MAX;
+    for step in [100, 1, 13, 20, 30, 17] {
+        let now = wide.bring(&mut scene, id, [at[0], at[2]], step);
+        assert!(now < left);
+        left = now;
+        look(&mut scene, at, &format!("{left} missing"));
+    }
+    // Far away from where the tiles are, and back with only some of them.
+    look(&mut scene, [900.0, 60.0, 700.0], "elsewhere");
+    wide.bring(&mut scene, id, [500.0, 300.0], 9);
+    look(&mut scene, [500.0, 60.0, 300.0], "on the way");
+    look(&mut scene, at, "looking back");
+}
+
+#[test]
+fn holes_in_ground_show_what_is_below() {
+    let _gpu = serial();
+    // Twenty by twenty cells in the middle, with one of them filled again.
+    let hole =
+        |x: u32, z: u32| (502..522).contains(&x) && (502..522).contains(&z) && (x, z) != (505, 505);
+    let wide = Wide {
+        tiles: 8,
+        height: &|_, _| 0.0,
+        shares: None,
+        hole: &hole,
+    };
+    let mut scene = capture(&World::default());
+    let id = wide.add(&mut scene, &[]);
+    wide.bring(&mut scene, id, [0.0; 2], usize::MAX);
+    let ids = [id];
+    let camera = Camera::look_at([0.0, 40.0, 0.01], [0.0; 3], 0.9);
+    let mut frame = Frame::new(camera, sunny([0.0, 1.0, 0.0], 3.0));
+    frame.backdrop = Backdrop::Clear;
+    frame.grounds = &ids;
+    let image = scene.capture(&frame, 400, 400).unwrap();
+    let solid = |x: f32, z: f32| {
+        let scale = 200.0 / (40.0 * 0.45_f32.tan());
+        let [px, py] = [x, z].map(|v| (200.0 + v * scale) as usize);
+        image.rgba[(py * 400 + px) * 4 + 3]
+    };
+    // The middle of the ground is the point 512.
+    assert_eq!(solid(0.5, 0.5), 0);
+    assert_eq!(solid(-9.5, 9.5), 0);
+    assert_eq!(solid(-6.5, -6.5), 255);
+    assert_eq!(solid(-11.0, 0.0), 255);
+    assert_eq!(solid(0.0, 11.0), 255);
+    assert_eq!(solid(10.5, 0.0), 255);
 }

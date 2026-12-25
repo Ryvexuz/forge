@@ -460,7 +460,7 @@ impl Pen<'_> {
             let size = f64::from(ground.size);
             let at = |step: u32| (f64::from(step) / f64::from(SIDE) - 0.5) * size;
             let places = (0..=SIDE).flat_map(|row| (0..=SIDE).map(move |c| [at(c), at(row)]));
-            let heights = editor.ground_at(places);
+            let heights = editor.rough_ground_at(places);
             let side = SIDE as usize + 1;
             let mut lines = Vec::new();
             for (index, &here) in heights.iter().enumerate() {

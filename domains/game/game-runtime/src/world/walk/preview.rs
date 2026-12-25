@@ -84,6 +84,8 @@ impl NavPreview {
             let change = level
                 .terrain
                 .as_ref()
+                // The game does not walk on large ground either.
+                .filter(|terrain| terrain.file.is_none())
                 .map(|terrain| Arc::new(ground::terrain(&Ground::new(terrain), None)));
             apply(&mut self.meshes, &Change::Source(TERRAIN_ENTITY, change))?;
             self.terrain.clone_from(&level.terrain);

@@ -16,6 +16,7 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
+use crate::land::Land;
 use crate::level::{LevelError, SculptStamp, TerrainHeightfield};
 
 mod assets;
@@ -248,6 +249,10 @@ pub struct Terrain {
     pub layers: Vec<GroundLayer>,
     /// How the layers are mixed. Without it, the first layer covers everything.
     pub mix: Option<LayerMix>,
+    /// An asset with the heights, the mix and the holes, for ground that is too large to be here.
+    pub file: Option<String>,
+    /// What is in that file, once somebody has opened it, and what an editor has made of it.
+    pub land: Option<Land>,
 }
 
 impl Terrain {
@@ -261,6 +266,8 @@ impl Terrain {
             stamps: Vec::new(),
             layers: Vec::new(),
             mix: None,
+            file: None,
+            land: None,
         }
     }
 

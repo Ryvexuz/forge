@@ -552,7 +552,7 @@ impl GpuSculptRenderer {
                 label: Some("sculpt-frame-enc"),
             });
         self.encode_render_pass(&mut encoder);
-        self.queue.submit(Some(encoder.finish()));
+        gpu::submit(&self.queue, Some(encoder.finish()));
         if sync {
             gpu::wait_idle(&self.device);
         }
@@ -589,7 +589,7 @@ impl GpuSculptRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit(Some(encoder.finish()));
+        gpu::submit(&self.queue, Some(encoder.finish()));
 
         let slice = self.readback_buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();

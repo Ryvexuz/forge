@@ -18,6 +18,7 @@ use super::ground::Ground;
 use super::joints::Joints;
 use super::limp::{LimpState, Limps};
 use super::models::{Model, Rows};
+use super::solid::{Arrived, Key, could_fall};
 use super::vehicles::Vehicles;
 
 pub struct Bodies {
@@ -40,9 +41,11 @@ impl std::fmt::Debug for Bodies {
 }
 
 impl Bodies {
-    pub fn new(gravity: Vec3) -> Result<Self, String> {
+    /// `room` is how many there will be, as far as anybody knows.
+    pub fn new(gravity: Vec3, room: usize) -> Result<Self, String> {
         let mut config = Config {
             gravity,
+            room,
             ..Config::default()
         };
         config.layers.set(CRUMBS, CHARACTERS, false);
@@ -69,6 +72,42 @@ impl Bodies {
         self.physics.add(id, &spec).map_err(|e| e.to_string())?;
         self.kinds.insert(id, Body::Static);
         Ok(())
+    }
+
+    /// The same for ground that comes in tiles.
+    pub fn add_wide_ground(&mut self, id: EntityId) -> Result<(), String> {
+        self.physics.add_ground(id).map_err(|e| e.to_string())?;
+        self.kinds.insert(id, Body::Static);
+        Ok(())
+    }
+
+    /// Changes the tiles of such ground.
+    pub fn change_ground(
+        &mut self,
+        id: EntityId,
+        gone: &[Key],
+        new: &Arrived,
+    ) -> Result<(), String> {
+        let shown = |e: game_physics::Error| e.to_string();
+        for key in gone {
+            self.physics.take_ground_tile(id, *key).map_err(shown)?;
+        }
+        for (key, tile, at) in new {
+            let put = self.physics.put_ground_tile(id, *key, tile, *at);
+            put.map_err(shown)?;
+        }
+        Ok(())
+    }
+
+    /// Place and velocity of everything that would fall without ground, also pieces of broken things
+    /// and limp figures.
+    pub fn standers(&self) -> impl Iterator<Item = (Vec3, Vec3)> {
+        let kinds = self.kinds.iter().filter(|(_, kind)| could_fall(**kind));
+        let whole = kinds.filter_map(|(id, _)| self.physics.body(*id));
+        whole
+            .chain(self.breaking.falling(&self.physics))
+            .chain(self.limps.falling(&self.physics))
+            .map(|state| (state.transform.translation, state.velocity))
     }
 
     /// `mesh` finds the shape of a model.
