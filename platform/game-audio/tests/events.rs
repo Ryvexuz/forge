@@ -502,3 +502,43 @@ event drone {
         "custom attenuation curve + cone at 5m expected amp ~0.07071, got {amp:.5}"
     );
 }
+
+#[test]
+fn what_plays_follows_a_bank_that_an_editor_changes() {
+    let bank = |volume: &str, curve: &str, clip: &str| {
+        let text = format!(
+            "version 1\nparam near default 1 min 0 max 1\nevent hum {{\n  volume_db {volume}\n  \
+             mod near -> volume_db {curve}\n  clip \"{clip}\"\n}}\n"
+        );
+        EventBank::from_text(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+    };
+    let mut engine = offline_engine();
+    let first = bank("0", "(0:-20, 1:0)", "hum.wav");
+    let mut events = EventSystem::new(first, 1, &mut engine).unwrap();
+    let whole = make_sine_mono(480.0, SR as usize * 4, 0.4);
+    events.register_memory("hum.wav", whole.clone());
+    events.register_memory("other.wav", whole);
+    events.play("hum", 0, None, &mut engine).unwrap();
+    let full = {
+        engine.render_frames(4_800).unwrap();
+        let block = engine.render_frames(4_800).unwrap();
+        let left: Vec<f32> = block.iter().step_by(2).copied().collect();
+        goertzel_amp(&left, 480.0)
+    };
+
+    let mut step = |events: &mut EventSystem, next: EventBank| {
+        events.swap_bank(next, &mut engine).unwrap();
+        events.follow_bank(&mut engine).unwrap();
+        engine.render_frames(4_800).unwrap();
+        let block = engine.render_frames(4_800).unwrap();
+        let left: Vec<f32> = block.iter().step_by(2).copied().collect();
+        goertzel_amp(&left, 480.0) / full
+    };
+    let quiet = step(&mut events, bank("-6.0206", "(0:-20, 1:0)", "hum.wav"));
+    assert!((quiet - 0.5).abs() < 0.01, "volume: {quiet}");
+    let curve = step(&mut events, bank("0", "(0:-20, 1:-12.0412)", "hum.wav"));
+    assert!((curve - 0.25).abs() < 0.01, "curve: {curve}");
+    // Another sound is for the next time.
+    let other = step(&mut events, bank("0", "(0:-20, 1:0)", "other.wav"));
+    assert!((other - 0.25).abs() < 0.01, "other sound: {other}");
+}

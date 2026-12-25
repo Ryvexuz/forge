@@ -218,6 +218,16 @@ pub struct EventDef {
     pub root: ContainerNode,
 }
 
+impl EventDef {
+    /// Every file that the event may play, sorted.
+    #[must_use]
+    pub fn required_paths(&self) -> BTreeSet<String> {
+        let mut set = BTreeSet::new();
+        collect_paths(&self.root, &mut set);
+        set
+    }
+}
+
 /// Asset path and loading mode required by an [`EventBank`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AssetRequirement {
@@ -1701,6 +1711,41 @@ impl EventSystem {
         Ok(())
     }
 
+    /// Lets what plays follow a bank that was swapped in, for editors: volume, pitch, distance,
+    /// direction and curves change at once. An event whose sounds are others now goes on as it
+    /// was, and so does one that is gone.
+    pub fn follow_bank(&mut self, engine: &mut AudioEngine) -> Result<(), AudioError> {
+        let middle = |(low, high): (f32, f32)| (low + high) / 2.0;
+        let mut followed = Vec::new();
+        for (&id, inst) in &mut self.instances {
+            let Some(new) = self.bank.events.get(&inst.def.name) else {
+                continue;
+            };
+            if new.root != inst.def.root {
+                continue;
+            }
+            let louder = db_to_linear(middle(new.volume_db) - middle(inst.def.volume_db));
+            let higher = 2.0_f32.powf((middle(new.pitch_st) - middle(inst.def.pitch_st)) / 12.0);
+            for voice in &mut inst.voices {
+                voice.base_gain_linear *= louder;
+                voice.base_pitch *= higher;
+                if let Some(source) = &mut voice.spatial {
+                    source.distance_model = new.attenuation.unwrap_or_default();
+                    source.cone = new.cone.unwrap_or_default();
+                    engine.set_voice_spatial(voice.voice_id, *source)?;
+                }
+                engine.set_voice_reverb_send(voice.voice_id, new.reverb_send)?;
+            }
+            inst.def = Arc::clone(new);
+            inst.bank_params = Arc::clone(&self.bank_params);
+            followed.push(id);
+        }
+        for id in followed {
+            self.apply_instance_params(id, engine)?;
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn bank(&self) -> &EventBank {
         &self.bank
@@ -1709,6 +1754,11 @@ impl EventSystem {
     /// Supplies a decoded in-memory clip for `path`.
     pub fn register_memory(&mut self, path: impl Into<String>, clip: Arc<SoundData>) {
         self.assets.insert(path.into(), EventAsset::Memory(clip));
+    }
+
+    /// Forgets the clip of `path`. What plays goes on.
+    pub fn unregister(&mut self, path: &str) {
+        self.assets.remove(path);
     }
 
     /// Supplies a disk-streamed file path for `path`.

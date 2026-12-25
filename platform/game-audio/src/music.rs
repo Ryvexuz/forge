@@ -547,6 +547,22 @@ impl MusicSystem {
         self.segments.insert(segment.id.clone(), segment);
     }
 
+    /// Forgets a segment that is not [in use](Self::in_use).
+    pub fn remove_segment(&mut self, id: &str) {
+        if !self.in_use().any(|used| used == id) {
+            self.segments.remove(id);
+        }
+    }
+
+    /// The segments that play, that come next, and all of the playlist.
+    pub fn in_use(&self) -> impl Iterator<Item = &str> {
+        let active = self.active.iter().map(|active| &active.id);
+        let pending = self.pending.iter().map(|pending| &pending.to_id);
+        let lists = self.playlist.iter();
+        let listed = lists.flat_map(|list| &list.playlist.entries);
+        active.chain(pending).chain(listed).map(String::as_str)
+    }
+
     pub fn add_transition_rule(&mut self, rule: TransitionRule) {
         self.rules.push(rule);
     }
