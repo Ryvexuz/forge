@@ -42,7 +42,7 @@ mod time;
 
 pub use film::{Chosen, CurveId, Film, Item, Keys, Kind};
 pub use rows::RowId;
-pub use stage::{Moved, Now, Place, Rehearsal, Stage, Thing, ValueKind};
+pub use stage::{Ear, Moved, Now, Place, Rehearsal, Stage, Thing, ValueKind};
 pub use time::{Shown, Snap};
 
 use curves::CurvePane;
@@ -459,7 +459,7 @@ impl SequenceScreen {
         self.record(around.stage);
         self.make();
         self.stage(around.stage);
-        self.sound(&ctx, around.files);
+        self.sound(&ctx, around);
         if self.run.is_some() {
             ctx.request_repaint();
         }
@@ -711,7 +711,8 @@ impl SequenceScreen {
     }
 
     /// Lets it be heard while it plays.
-    fn sound(&mut self, ctx: &Context, files: Files<'_>) {
+    fn sound(&mut self, ctx: &Context, around: &mut Around<'_>) {
+        let files = around.files;
         let Some(sequence) = &self.made else {
             return;
         };
@@ -728,6 +729,7 @@ impl SequenceScreen {
             scrubs: self.list.grab == Some(ruler::Grab::Playhead),
             library: &mut self.library,
             sounds,
+            stage: around.stage,
         });
         if let Some(problem) = self.heard.problem.take() {
             self.document.problem = Some(problem);

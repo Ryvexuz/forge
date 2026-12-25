@@ -440,3 +440,34 @@ fn unrest_is_softened_and_turns_go_the_short_way() {
     unwind(&mut film, &keys(X, &[0, 1]).keys);
     assert_eq!(values(&film, X), [170.0, -170.0]);
 }
+
+#[test]
+fn what_is_on_or_off_holds() {
+    let mut film = film();
+    let role = film.role_mut(0).unwrap();
+    role.values = ["visible", "glow"]
+        .map(|of| ValueDef {
+            of: of.to_owned(),
+            parts: vec![Curve::default(); if of == "glow" { 3 } else { 1 }],
+            ..ValueDef::default()
+        })
+        .to_vec();
+    let of = |value| CurveId::Value {
+        role: 0,
+        value,
+        part: 0,
+    };
+    let eases = |film: &Film, id| -> Vec<Ease> {
+        let keys = film.curve(id).unwrap().0.iter();
+        keys.map(|key| key.ease).collect()
+    };
+    for (value, usual) in [(0, Ease::Hold), (1, Ease::Smooth)] {
+        assert_eq!(set_key(&mut film, of(value), 2.0, 0.0), Some(0));
+        assert_eq!(set_key(&mut film, of(value), 1.0, 1.0), Some(0));
+        assert_eq!(eases(&film, of(value)), [usual; 2]);
+        // One that somebody made another way stays that way.
+        film.curve_mut(of(value)).unwrap().0[1].ease = Ease::Linear;
+        assert_eq!(set_key(&mut film, of(value), 2.0, 1.0), Some(1));
+        assert_eq!(eases(&film, of(value)), [usual, Ease::Linear]);
+    }
+}

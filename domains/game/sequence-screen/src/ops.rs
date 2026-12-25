@@ -5,11 +5,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use sequence::{
-    ClipDef, Curve, CutDef, Ease, Handle, HoldDef, Key, LineDef, MarkDef, NoteDef, Past, RoleDef,
-    ShotDef, SoundDef,
+    ClipDef, Curve, CutDef, Ease, Fill, Handle, HoldDef, Key, LineDef, MarkDef, NoteDef, Past,
+    RoleDef, ShotDef, SoundDef,
 };
 
-use crate::film::{Chosen, CurveId, Film, Item, Keys, Kind, Timed, list, list_mut};
+use crate::film::{Chosen, CurveId, Film, Item, Keys, Kind, Timed, is_switch, list, list_mut};
 use crate::time::Clock;
 
 /// Nothing gets shorter than this many frames.
@@ -375,8 +375,8 @@ pub(crate) trait Cut {
 impl Cut for ClipDef {
     fn cut(&mut self, side: Side) {
         match side {
-            Side::Start => self.blend_in = 0.0,
-            Side::End => self.blend_out = 0.0,
+            Side::Start => (self.blend_in, self.before) = (0.0, Fill::Nothing),
+            Side::End => (self.blend_out, self.after) = (0.0, Fill::Nothing),
         }
     }
 }
@@ -674,11 +674,18 @@ fn paste_keys(
     chosen.set(to, places);
 }
 
-/// A key at this time with this value. One that is there keeps how it goes on.
+/// A key at this time with this value. One that is there keeps how it goes on. New ones of what is
+/// only on or off hold, for there is nothing in between.
 pub fn set_key(film: &mut Film, id: CurveId, at: f32, value: f32) -> Option<usize> {
+    let holds = film.value_of(id).is_some_and(|value| is_switch(&value.of));
     let curve = film.curve_mut(id)?;
+    let place = curve.0.partition_point(|key| key.at < at);
+    let known = curve.0.get(place).is_some_and(|key| key.at == at);
     curve.set(at, value);
-    Some(curve.0.partition_point(|key| key.at < at))
+    if holds && !known {
+        curve.0[place].ease = Ease::Hold;
+    }
+    Some(place)
 }
 
 /// The way to say a turn that is nearest to another one. Each turn can be said

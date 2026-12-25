@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use foundation::quat::Quat;
+use foundation::vec::Vec3;
 use sequence::{Happening, PartNow, Sequence};
 
 /// Where something is, next to what the sequence belongs to, or next to what it
@@ -121,6 +123,20 @@ pub trait Stage {
 
     /// From where somebody looks at the level now, for a camera to be there.
     fn eye(&mut self) -> Option<Place>;
+
+    /// From where the sounds are heard now. `None` hears all of them from everywhere.
+    fn ear(&mut self) -> Option<Ear>;
+
+    /// Where in the world a role is that a sound comes from, next to nothing.
+    fn sounds_at(&mut self, role: &str) -> Option<[f32; 3]>;
+}
+
+/// Somebody who hears, in the world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ear {
+    pub at: [f32; 3],
+    pub forward: [f32; 3],
+    pub up: [f32; 3],
 }
 
 /// Shows nothing, but knows where everybody is, because the sequence says so.
@@ -246,6 +262,23 @@ impl Stage for Rehearsal {
                 Happening::Mark(mark) => mark.name.clone(),
             }));
         }
+    }
+
+    fn ear(&mut self) -> Option<Ear> {
+        let eye = self.eye?;
+        let turned = {
+            let [x, y, z] = eye.turn.map(f32::to_radians);
+            Quat::from_euler_xyz(x, y, z)
+        };
+        Some(Ear {
+            at: eye.position,
+            forward: turned.rotate_vec(Vec3::Z * -1.0).to_array(),
+            up: turned.rotate_vec(Vec3::Y).to_array(),
+        })
+    }
+
+    fn sounds_at(&mut self, role: &str) -> Option<[f32; 3]> {
+        self.now(role).map(|thing| thing.place.position)
     }
 
     fn place(&mut self, role: &str) -> Option<Place> {

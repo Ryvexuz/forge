@@ -18,7 +18,7 @@ use studio_ui::{
     Response, Sense, Shape, Stroke, Ui, Vec2, accesskit, pos2, theme, vec2,
 };
 
-use crate::film::{CurveId, Film, Kind};
+use crate::film::{CurveId, Film, Kind, is_color, is_switch};
 use crate::lanes::{color_of, keep_arrows};
 use crate::ops;
 use crate::rows::{HEIGHT, Row, RowId, roles_in};
@@ -117,11 +117,13 @@ pub(crate) fn spec_of(film: &Film, id: CurveId) -> NumberSpec {
         CurveId::Move { which: 3..6, .. } => spec.unit(Unit::DEGREES).speed(0.5),
         CurveId::Move { .. } => spec.speed(0.01),
         CurveId::Fade | CurveId::Bars => NumberSpec::percent().range(0.0, 1.0),
-        CurveId::Value { role, value, .. } => {
-            let role = film.roles.get(role).and_then(|r| r.values.get(value));
-            let small = role.is_some_and(|value| value.of.contains("color"));
-            spec.speed(if small { 0.005 } else { 0.02 })
-        }
+        CurveId::Value { .. } => match film.value_of(id) {
+            Some(value) if is_switch(&value.of) => {
+                NumberSpec::default().decimals(0, 0).range(0.0, 1.0)
+            }
+            Some(value) if is_color(&value.of, value.parts.len()) => spec.speed(0.005),
+            _ => spec.speed(0.02),
+        },
     }
 }
 

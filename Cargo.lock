@@ -3934,6 +3934,7 @@ dependencies = [
 name = "sequence-screen"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "game-audio",
  "game-runtime",
  "live-link",

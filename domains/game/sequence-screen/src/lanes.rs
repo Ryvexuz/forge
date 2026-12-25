@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use live_link::level_document::AssetKind;
-use sequence::{Ease, RoleTrack, Track};
+use sequence::{Blend, ClipDef, Ease, Fill, RoleTrack, Track};
 use studio_ui::controls::drag;
 use studio_ui::controls::menu::context_menu;
 use studio_ui::controls::property::AssetDrag;
@@ -1089,6 +1089,11 @@ impl SequenceScreen {
         hover: Option<&Hit>,
     ) {
         let p = Palette::of(ui);
+        if let RowId::Clips(role) = row.id {
+            let own = self.film().roles.get(role).and_then(|role| role.color);
+            let ink = own.map_or(ink(p, Kind::Clip), color_of);
+            self.paint_fills(painter, area, row, role, ink.gamma_multiply(strength));
+        }
         let items: Vec<Item> = row.id.items(self.film()).collect();
         for item in items {
             let Some(block) = self.block(area, row, item) else {
@@ -1136,7 +1141,7 @@ impl SequenceScreen {
                         rect,
                         rect.left(),
                         to,
-                        false,
+                        |t| Blend::Soft.at(t),
                         p.window.gamma_multiply(0.7),
                     );
                 }
@@ -1212,6 +1217,51 @@ impl SequenceScreen {
         inside.text(at, Align2::LEFT_CENTER, words, theme::small(), text);
     }
 
+    /// What clips fill around themselves: a line while the figure stands still, dashes while the
+    /// clip goes on.
+    fn paint_fills(&self, painter: &Painter, area: Rect, row: &Row, role: usize, ink: Color32) {
+        let Some(role) = self.film().roles.get(role) else {
+            return;
+        };
+        let clock = self.times();
+        let x = |time: f32| self.view.x_of(area, clock.frame(time.into()));
+        let y = area.top() + row.top - self.lanes.scroll + HEIGHT / 2.0;
+        let y = painter.round_to_pixel_center(y);
+        let fill = |how: Fill, from: f32, to: f32| {
+            let line = [
+                pos2(from.max(area.left()), y),
+                pos2(to.min(area.right()), y),
+            ];
+            if line[0].x >= line[1].x {
+                return;
+            }
+            let stroke = Stroke::new(1.5, ink.gamma_multiply(0.7));
+            match how {
+                Fill::Nothing => {}
+                Fill::Stay => {
+                    painter.line_segment(line, stroke);
+                }
+                Fill::On => {
+                    painter.extend(Shape::dashed_line(&line, stroke, 5.0, 3.0));
+                }
+            }
+        };
+        let mut before: Option<&ClipDef> = None;
+        for (at, clip) in role.clips.iter().enumerate() {
+            // The one before counts more.
+            if before.is_none_or(|before| before.after == Fill::Nothing) {
+                fill(clip.before, x(before.map_or(0.0, ClipDef::end)), x(clip.at));
+            }
+            let next = role.clips.get(at + 1);
+            fill(
+                clip.after,
+                x(clip.end()),
+                next.map_or(area.right(), |next| x(next.at)),
+            );
+            before = Some(clip);
+        }
+    }
+
     /// Ramps, the places where it begins again, and how it goes over into the
     /// next one.
     fn paint_clip(
@@ -1247,11 +1297,14 @@ impl SequenceScreen {
         let dark = p.window.gamma_multiply(0.7);
         if comes > 0.0 {
             let to = x((block.from + comes).min(block.to));
-            slope(painter, rect, rect.left(), to, false, dark);
+            slope(painter, rect, rect.left(), to, |t| clip.blend.at(t), dark);
         }
         if goes > 0.0 {
             let from = x((block.to - goes).max(block.from));
-            slope(painter, rect, from, rect.right(), true, dark);
+            let taken = role.clips.get(block.item.at + 1);
+            let taken = taken.filter(|next| f64::from(next.at) < block.to);
+            let how = taken.map_or(clip.blend, |next| next.blend);
+            slope(painter, rect, from, rect.right(), |t| 1.0 - how.at(t), dark);
         }
         if clip.looping
             && let Some(length) = self.clip_length(&role.name, clip)
@@ -1347,7 +1400,8 @@ impl SequenceScreen {
                 .view
                 .x_of(area, clock.frame(block.to - f64::from(fade)));
             let dark = Palette::of(ui).window.gamma_multiply(0.7);
-            slope(painter, block.rect, from, block.rect.right(), true, dark);
+            let there = |share| 1.0 - share;
+            slope(painter, block.rect, from, block.rect.right(), there, dark);
         }
     }
 
@@ -1503,26 +1557,36 @@ fn paint_key(
     }
 }
 
-/// Darkens a corner: how much of something is not there yet, or not any more.
-fn slope(painter: &Painter, rect: Rect, from: f32, to: f32, falls: bool, color: Color32) {
+/// Darkens how much of something is not there yet, or not any more.
+fn slope(
+    painter: &Painter,
+    rect: Rect,
+    from: f32,
+    to: f32,
+    there: impl Fn(f64) -> f64,
+    color: Color32,
+) {
+    const PARTS: u8 = 12;
     if to - from < 1.0 {
         return;
     }
-    let (first, last) = (pos2(from, rect.top()), pos2(to, rect.top()));
-    let corner = match falls {
-        true => pos2(to, rect.bottom()),
-        false => pos2(from, rect.bottom()),
-    };
-    painter.add(Shape::convex_polygon(
-        vec![first, last, corner],
-        color,
-        Stroke::NONE,
-    ));
-    let line = match falls {
-        true => [first, corner],
-        false => [corner, last],
-    };
-    painter.line_segment(line, Stroke::new(1.0, color));
+    let mut dark = studio_ui::egui::Mesh::default();
+    let mut line = Vec::new();
+    for part in 0..=PARTS {
+        let share = f32::from(part) / f32::from(PARTS);
+        let x = from + (to - from) * share;
+        let y = rect.bottom() - rect.height() * there(share.into()) as f32;
+        dark.colored_vertex(pos2(x, rect.top()), color);
+        dark.colored_vertex(pos2(x, y), color);
+        line.push(pos2(x, y));
+    }
+    for part in 0..u32::from(PARTS) {
+        let corner = part * 2;
+        dark.add_triangle(corner, corner + 1, corner + 2);
+        dark.add_triangle(corner + 1, corner + 2, corner + 3);
+    }
+    painter.add(Shape::mesh(dark));
+    painter.add(Shape::line(line, Stroke::new(1.0, color)));
 }
 
 fn paint_speed(painter: &Painter, shown: Rect, speed: f32, ink: Color32) {

@@ -6,11 +6,11 @@ use std::path::PathBuf;
 
 use game_audio::{AudioEngine, EngineConfig};
 use sequence::{
-    ClipDef, Curve, CutDef, Ease, HoldDef, Key as CurveKey, LineDef, MarkDef, NoteDef, RoleDef,
-    SequenceDef, ShotDef, SoundDef, ValueDef,
+    Blend, ClipDef, Curve, CutDef, Ease, Fill, HoldDef, Key as CurveKey, LineDef, MarkDef, NoteDef,
+    RoleDef, SequenceDef, ShotDef, SoundDef, ValueDef,
 };
 use sequence_screen::{Around, Files, Place, Rehearsal, SequenceScreen, Thing};
-use studio_ui::accesskit::{Action, Role};
+use studio_ui::accesskit::{Action, Role, Toggled};
 use studio_ui::egui::Event;
 use studio_ui::harness::{Harness, Node};
 use studio_ui::{Key, Modifiers, PointerButton, Pos2, Theme, pos2, vec2};
@@ -171,7 +171,11 @@ fn stage() -> Rehearsal {
                 "Lamp".to_owned(),
                 thing(
                     &[],
-                    &[("light.color", &[1.0; 3]), ("light.intensity", &[2.0])],
+                    &[
+                        ("light.color", &[1.0; 3]),
+                        ("light.intensity", &[2.0]),
+                        ("visible", &[1.0]),
+                    ],
                 ),
             ),
             ("Camera".to_owned(), thing(&[], &[("camera.fov", &[60.0])])),
@@ -1033,4 +1037,120 @@ fn curves_can_be_compared_with_how_they_were() {
     assert_eq!(film(&h).roles[0].moves.position[0], after);
     undo(&mut h);
     assert_eq!(film(&h).roles[0].moves.position[0], before, "it is a step");
+}
+
+#[test]
+fn colours_and_switches_are_changed_as_such() {
+    let mut def = scene();
+    let lamp = def
+        .roles
+        .iter_mut()
+        .find(|role| role.name == "Lamp")
+        .unwrap();
+    lamp.values = ["light.color", "visible"]
+        .map(|of| ValueDef {
+            of: of.to_owned(),
+            parts: vec![Curve::default(); if of == "visible" { 1 } else { 3 }],
+            ..ValueDef::default()
+        })
+        .to_vec();
+    let folder = folder("switches", &def);
+    let mut h = open(&folder);
+    let of = |h: &Screen, of: &str| -> Vec<Vec<(f32, f32, Ease)>> {
+        let def = film(h);
+        let lamp = def.roles.iter().find(|role| role.name == "Lamp").unwrap();
+        let value = lamp.values.iter().find(|value| value.of == of).unwrap();
+        let keys = |curve: &Curve| curve.0.iter().map(|k| (k.at, k.value, k.ease)).collect();
+        value.parts.iter().map(keys).collect()
+    };
+    if h.try_find(Role::TreeItem, "Lamp visible").is_none() {
+        h.click(Role::TreeItem, "Lamp");
+        h.key(Key::ArrowRight);
+        h.settle();
+    }
+    go(&mut h, "1s");
+    h.click(Role::TreeItem, "Lamp visible");
+    h.settle();
+    let switch = h.find(Role::CheckBox, "Lamp visible");
+    assert_eq!(switch.toggled, Some(Toggled::True), "as the level has it");
+    h.click(Role::CheckBox, "Lamp visible");
+    h.settle();
+    assert_eq!(of(&h, "visible"), [[(1.0, 0.0, Ease::Hold)]]);
+    undo(&mut h);
+    assert_eq!(of(&h, "visible"), [[]]);
+
+    h.click(Role::TreeItem, "Lamp light.color");
+    h.settle();
+    h.click(Role::ColorWell, "Lamp light.color");
+    h.settle();
+    h.click(Role::TextInput, "Hex code");
+    h.key_with(Modifiers::CTRL, Key::A);
+    h.type_text("#ff0000");
+    h.key(Key::Enter);
+    h.settle();
+    let now = of(&h, "light.color");
+    assert_eq!(now, [1.0, 0.0, 0.0].map(|v| vec![(1.0, v, Ease::Smooth)]));
+    h.key(Key::Escape);
+    h.settle();
+    undo(&mut h);
+    assert_eq!(
+        of(&h, "light.color"),
+        [[], [], []],
+        "one step for all three"
+    );
+}
+
+#[test]
+fn a_clip_says_what_is_around_it() {
+    let folder = folder("fills", &scene());
+    let mut h = open(&folder);
+    h.click(Role::ListBoxOption, "Guard Clip walk");
+    h.settle();
+    let clip = |h: &Screen| film(h).roles[0].clips[0].clone();
+    for (name, word) in [
+        ("After It", "Stands Still"),
+        ("Before It", "Goes On"),
+        ("Shape of the Blend", "Late"),
+    ] {
+        h.click(Role::ComboBox, name);
+        h.settle();
+        h.click(Role::ListBoxOption, word);
+        h.settle();
+    }
+    let now = clip(&h);
+    assert_eq!((now.after, now.before), (Fill::Stay, Fill::On));
+    assert_eq!(now.blend, Blend::Late);
+    // The two halves have nothing between them to fill.
+    go(&mut h, "1s");
+    h.click(Role::ListBoxOption, "Guard Clip walk");
+    h.key_with(Modifiers::CTRL, Key::Slash);
+    h.settle();
+    let clips = film(&h).roles[0].clips.clone();
+    let fills: Vec<_> = clips.iter().map(|c| (c.before, c.after)).collect();
+    let none = Fill::Nothing;
+    assert_eq!(fills, [(Fill::On, none), (none, Fill::Stay), (none, none)]);
+    for _ in 0..4 {
+        undo(&mut h);
+    }
+    assert_eq!(film(&h), scene());
+}
+
+#[test]
+fn sounds_come_from_their_roles() {
+    let heard = |name: &str, away: f32| {
+        let mut def = scene();
+        def.sounds[0].from = Some("Guard".to_owned());
+        def.roles[0].moves.position = [away, 2.0, 3.0].map(Curve::constant);
+        let folder = folder(name, &def);
+        let mut h = open(&folder);
+        go(&mut h, "1.2s");
+        h.click(Role::Button, "Play");
+        loudness(&mut h, 0.3)
+    };
+    let (near, far, gone) = (heard("near", 2.0), heard("far", 20.0), heard("gone", 60.0));
+    assert!(
+        near > 0.05 && far < near * 0.7 && far > 0.0,
+        "{near}, {far}"
+    );
+    assert!(gone < near * 0.01, "{gone}");
 }

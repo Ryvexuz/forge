@@ -2,7 +2,7 @@
 //! else the sequence itself. Several things of a kind change together.
 
 use live_link::level_document::AssetKind;
-use sequence::{Ease, Ends, Past};
+use sequence::{Blend, ClipDef, Ease, Ends, Fill, Past};
 use studio_ui::controls::button::Button;
 use studio_ui::controls::color::{ColorSpec, to_linear, to_srgb};
 use studio_ui::controls::number::NumberSpec;
@@ -10,7 +10,7 @@ use studio_ui::controls::property::{AssetSpec, PropertyGrid, Rows};
 use studio_ui::units::Unit;
 use studio_ui::{Edit, Icon, Palette, RichText, ScrollArea, Ui};
 
-use crate::film::{Chosen, CurveId, Film, Item, Kind};
+use crate::film::{Chosen, CurveId, Film, Item, Kind, is_color, is_switch};
 use crate::list::spec_of;
 use crate::ops::{self, Side, Way};
 use crate::rows::RowId;
@@ -26,6 +26,17 @@ const PASTS: [(Past, &str); 5] = [
     (Past::Again, "Again and Again"),
     (Past::Further, "Again, From Where It Was"),
     (Past::Mirror, "There and Back"),
+];
+const FILLS: [(Fill, &str); 3] = [
+    (Fill::Nothing, "Nothing of It"),
+    (Fill::Stay, "Stands Still"),
+    (Fill::On, "Goes On"),
+];
+const BLENDS: [(Blend, &str); 4] = [
+    (Blend::Soft, "Soft"),
+    (Blend::Even, "Even"),
+    (Blend::Early, "Early"),
+    (Blend::Late, "Late"),
 ];
 const WAYS: [Way; 4] = [Way::Smooth, Way::Linear, Way::Hold, Way::Hand];
 const GAME_CAMERA: &str = "The Game's Camera";
@@ -67,6 +78,10 @@ macro_rules! with {
             $body
         }
     };
+}
+
+fn clip(film: &mut Film, item: Item) -> Option<&mut ClipDef> {
+    film.role_mut(item.role)?.clips.get_mut(item.at)
 }
 
 impl SequenceScreen {
@@ -120,6 +135,12 @@ impl SequenceScreen {
                 count => format!("{count} Roles"),
             };
             rows.section(&title, |rows| self.role_rows(rows, &roles, around));
+        }
+        let values = self.said_values();
+        if !values.is_empty() {
+            rows.section("At the Playhead", |rows| {
+                self.value_rows(rows, &values, around);
+            });
         }
         if !curves.is_empty() {
             rows.section("Outside the Keys", |rows| self.past_rows(rows, &curves));
@@ -219,6 +240,77 @@ impl SequenceScreen {
             self.document.apply(name, edit, |film| {
                 if let Some(at) = values.first() {
                     ops::set_past(film, curves, side, PASTS[*at].0);
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// The tracks of colours and switches that are chosen, by role and value. All others are
+    /// numbers, which the list has fields for.
+    fn said_values(&self) -> Vec<(usize, usize)> {
+        let film = self.document.now();
+        let chosen = self.tracks.iter().filter_map(|track| match *track {
+            RowId::Value(role, value) | RowId::Curve(CurveId::Value { role, value, .. }) => {
+                Some((role, value))
+            }
+            _ => None,
+        });
+        let mut found: Vec<(usize, usize)> = chosen.collect();
+        found.sort_unstable();
+        found.dedup();
+        found.retain(|&(role, value)| {
+            let id = CurveId::Value {
+                role,
+                value,
+                part: 0,
+            };
+            let def = film.value_of(id).filter(|_| !film.is_curve_locked(id));
+            def.is_some_and(|def| is_switch(&def.of) || is_color(&def.of, def.parts.len()))
+        });
+        found
+    }
+
+    /// Colours and switches as they are at the playhead. Changing one makes keys there.
+    fn value_rows(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        values: &[(usize, usize)],
+        around: &mut Around<'_>,
+    ) {
+        let at = self.times().tidy(self.time);
+        for &(role, value) in values {
+            let ids = |part| CurveId::Value { role, value, part };
+            let film = self.document.now();
+            let Some(def) = film.value_of(ids(0)) else {
+                continue;
+            };
+            let name = format!("{} {}", film.roles[role].name, def.of);
+            let switch = is_switch(&def.of);
+            let mut now = Vec::new();
+            for part in 0..def.parts.len() {
+                let said = film.curve(ids(part)).and_then(|curve| curve.at(self.time));
+                now.push(
+                    said.or_else(|| self.value_now(around.stage, ids(part)))
+                        .unwrap_or(1.0),
+                );
+            }
+            let (edit, now) = if switch {
+                let mut on = [now[0] >= 0.5];
+                let edit = rows.toggle(&name, &mut on, None);
+                (edit, vec![f32::from(u8::from(on[0]))])
+            } else {
+                let mut color = [[now[0], now[1], now[2], 1.0]];
+                let spec = ColorSpec {
+                    alpha: false,
+                    hdr: true,
+                };
+                let edit = rows.color(&name, &mut color, spec, None);
+                (edit, color[0][..3].to_vec())
+            };
+            self.document.apply("Key", edit, |film| {
+                for (part, now) in now.iter().enumerate() {
+                    ops::set_key(film, ids(part), at, *now);
                 }
                 Ok(())
             });
@@ -359,6 +451,34 @@ impl SequenceScreen {
                 self.add_value(roles, kind);
             }
         }
+    }
+
+    /// One of a few words for each of the clips.
+    fn words<T: Copy + PartialEq>(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        name: &str,
+        known: &[(T, &str)],
+        items: &[Item],
+        of: impl Fn(&mut ClipDef) -> &mut T,
+    ) {
+        let film = self.document.now();
+        let word = |item: &Item| {
+            let mut clip = film.roles.get(item.role)?.clips.get(item.at)?.clone();
+            let now = *of(&mut clip);
+            known.iter().position(|(word, _)| *word == now)
+        };
+        let mut values: Vec<usize> = items.iter().filter_map(word).collect();
+        let names: Vec<&str> = known.iter().map(|(_, name)| *name).collect();
+        let edit = rows.choice(name, &mut values, &names, Some(0));
+        self.document.apply(name, edit, |film| {
+            for (&item, at) in items.iter().zip(values) {
+                if let Some(clip) = clip(film, item) {
+                    *of(clip) = known[at].0;
+                }
+            }
+            Ok(())
+        });
     }
 
     pub(crate) fn add_value(&mut self, roles: &[usize], kind: &ValueKind) {
@@ -618,9 +738,6 @@ impl SequenceScreen {
     }
 
     fn clip_rows(&mut self, rows: &mut Rows<'_, '_>, items: &[Item], around: &mut Around<'_>) {
-        fn clip(film: &mut Film, item: Item) -> Option<&mut sequence::ClipDef> {
-            film.role_mut(item.role)?.clips.get_mut(item.at)
-        }
         let get = |film: &Film, item: Item| film.roles.get(item.role)?.clips.get(item.at).cloned();
         let film = self.document.now();
         // Clips of the first figure. Others with the same skeleton have them too.
@@ -737,6 +854,11 @@ impl SequenceScreen {
             blend,
             set,
         );
+        self.words(rows, "Shape of the Blend", &BLENDS, items, |clip| {
+            &mut clip.blend
+        });
+        self.words(rows, "Before It", &FILLS, items, |clip| &mut clip.before);
+        self.words(rows, "After It", &FILLS, items, |clip| &mut clip.after);
         let film = self.document.now();
         let lengths: Vec<(Item, f32)> = (items.iter())
             .filter_map(|&item| {

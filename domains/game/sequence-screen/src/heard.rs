@@ -5,16 +5,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 use game_audio::{
-    AudioEngine, AudioEvent, BusId, EngineConfig, EventInstanceId, EventPlayOptions, EventSystem,
-    PlayParams, SoundData, VoiceId,
+    AudioEngine, AudioEvent, BusId, DistanceModel, EngineConfig, EventInstanceId, EventPlayOptions,
+    EventSystem, Listener, PlayParams, SoundData, Source3D, VoiceId,
 };
-use game_runtime::world::SoundBank;
-use sequence::{Sequence, SoundNow};
+use game_runtime::world::{SCRIPT_RANGE, SoundBank};
+use sequence::{Sequence, SoundDef, SoundNow};
 use sound_screen::{Library, Sounds};
 use studio_ui::Context;
 use studio_ui::loading;
 
 use crate::paths;
+use crate::stage::Stage;
 
 /// Seconds in which sounds end that somebody stops.
 const HUSH: f32 = 0.02;
@@ -76,6 +77,28 @@ pub struct Now<'a> {
     pub scrubs: bool,
     pub library: &'a mut Library,
     pub sounds: Sounds<'a>,
+    /// Knows who hears it and where sounds come from.
+    pub stage: &'a mut dyn Stage,
+}
+
+impl Now<'_> {
+    /// Where a sound comes from. `None` for one that is everywhere.
+    fn place_of(&mut self, sound: &SoundDef) -> Option<[f32; 3]> {
+        self.stage.ear()?;
+        self.stage.sounds_at(sound.from.as_deref()?)
+    }
+}
+
+/// As the game places the sounds of a cutscene.
+fn source(at: [f32; 3]) -> Source3D {
+    Source3D {
+        position: at,
+        distance_model: DistanceModel::Linear {
+            ref_distance: 1.0,
+            max_distance: SCRIPT_RANGE,
+        },
+        ..Source3D::default()
+    }
 }
 
 impl Heard {
@@ -154,6 +177,7 @@ impl Heard {
             return;
         }
         self.scrubbed = None;
+        self.listen(&mut now);
         if !self
             .of
             .as_ref()
@@ -182,6 +206,37 @@ impl Heard {
         }
     }
 
+    /// Whoever hears it goes along with the view.
+    fn listen(&mut self, now: &mut Now<'_>) {
+        if let (Some(engine), Some(ear)) = (&mut self.engine, now.stage.ear()) {
+            let listener = Listener {
+                position: ear.at,
+                forward: ear.forward,
+                up: ear.up,
+                ..Listener::default()
+            };
+            if let Err(problem) = engine.set_listener(listener) {
+                self.problem = Some(problem.to_string());
+            }
+        }
+    }
+
+    /// Takes a sound along with the role that it comes from.
+    fn carry(&mut self, which: &[usize], at: [f32; 3]) -> Result<(), String> {
+        let (Some(engine), Some((voice, _))) = (&mut self.engine, self.voices.get(which)) else {
+            return Ok(());
+        };
+        let done = match voice {
+            Voice::Plain(id) => engine.set_voice_spatial(*id, source(at)),
+            Voice::Event(bank, id) => match self.systems.get_mut(bank) {
+                Some((_, system)) => system.set_instance_place(*id, at, [0.0, 0.0, -1.0], engine),
+                None => Ok(()),
+            },
+            Voice::Silent => Ok(()),
+        };
+        done.map_err(|e| e.to_string())
+    }
+
     /// Lets a moment of what is at the playhead be heard, so that somebody who drags it finds a
     /// word or a beat. Events of banks are left out, because they only begin at their beginning.
     fn scrub(&mut self, now: &mut Now<'_>) {
@@ -193,6 +248,7 @@ impl Heard {
             return;
         }
         self.scrubbed = Some((now.time, clock + GRAIN));
+        self.listen(now);
         let sequence = now.sequence.clone();
         for sound in sequence.heard_at(now.time) {
             if sound.sound.event.is_some() {
@@ -213,12 +269,19 @@ impl Heard {
         if from >= clip.duration_secs() {
             return Ok(());
         }
+        let at = now.place_of(def);
+        let begins = self.engine.is_none();
+        self.running()?;
+        if begins {
+            self.listen(now);
+        }
         let engine = self.running()?;
         let rate = f64::from(engine.sample_rate());
         let frames = |seconds: f64| (seconds * rate) as u32;
         let mut params = PlayParams::new(engine.alloc_voice_id());
         params.bus = BusId::Effects;
         params.gain = def.volume;
+        params.spatial = at.map(source);
         params.start_offset_frames = (from * f64::from(clip.sample_rate())) as u64;
         params.fade_in_frames = frames(0.005);
         let id = params.voice_id;
@@ -239,13 +302,21 @@ impl Heard {
             let clock = self.engine.as_ref().map_or(0.0, seconds);
             // The playhead may have gone back, or somebody changed when it begins.
             if ((clock - began) * now.speed - gone).abs() <= OFF {
-                return Ok(());
+                return match now.place_of(sound.sound) {
+                    Some(at) => self.carry(&sound.which, at),
+                    None => Ok(()),
+                };
             }
             if let Some((voice, _)) = self.voices.remove(&sound.which) {
                 self.end(voice, HUSH);
             }
         }
         let def = sound.sound;
+        let at = now.place_of(def);
+        if self.engine.is_none() {
+            self.running()?;
+            self.listen(now);
+        }
         let voice = match &def.event {
             None => match self.clip(now, &def.sound)? {
                 None => return Ok(()),
@@ -259,6 +330,7 @@ impl Heard {
                         let mut params = PlayParams::new(id);
                         params.bus = BusId::Effects;
                         params.gain = def.volume;
+                        params.spatial = at.map(source);
                         // Faster is higher, as on a tape.
                         params.pitch = now.speed as f32;
                         params.start_offset_frames = (from * f64::from(clip.sample_rate())) as u64;
@@ -272,7 +344,7 @@ impl Heard {
                 }
             },
             Some(_) if gone > LATE => Voice::Silent,
-            Some(event) => match self.event(now, &def.sound, event, def.volume)? {
+            Some(event) => match self.event(now, def, event, at)? {
                 None => return Ok(()),
                 Some(id) => Voice::Event(def.sound.clone(), id),
             },
@@ -311,10 +383,11 @@ impl Heard {
     fn event(
         &mut self,
         now: &mut Now<'_>,
-        path: &str,
+        def: &SoundDef,
         event: &str,
-        volume: f32,
+        at: Option<[f32; 3]>,
     ) -> Result<Option<EventInstanceId>, String> {
+        let (path, volume) = (def.sound.as_str(), def.volume);
         let bank = match self.banks.get(now.ctx, path) {
             None => return Ok(None),
             Some(bank) => bank.map_err(|error| format!("`{path}`: {error}"))?,
@@ -351,10 +424,11 @@ impl Heard {
         }
         let options = EventPlayOptions {
             volume_scale: volume,
+            range_override: Some(SCRIPT_RANGE),
             ..EventPlayOptions::default()
         };
         let start = engine.frame();
-        let id = system.play_with_options(event, start, None, &options, engine);
+        let id = system.play_with_options(event, start, at, &options, engine);
         id.map(Some).map_err(shown)
     }
 

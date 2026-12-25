@@ -481,6 +481,14 @@ impl Film {
         }
     }
 
+    /// The value that a curve is a part of.
+    pub fn value_of(&self, id: CurveId) -> Option<&sequence::ValueDef> {
+        match id {
+            CurveId::Value { role, value, .. } => self.roles.get(role)?.values.get(value),
+            _ => None,
+        }
+    }
+
     /// Whether what this curve says counts when the sequence plays.
     pub fn is_curve_off(&self, id: CurveId) -> bool {
         let off = |role: usize, track| {
@@ -533,9 +541,19 @@ pub fn stem(path: &str) -> &str {
         .map_or(name, |(stem, _)| if stem.is_empty() { name } else { stem })
 }
 
+/// Whether the numbers of a value are a colour.
+pub fn is_color(of: &str, count: usize) -> bool {
+    count == 3 && (of.contains("color") || matches!(of, "tint" | "glow"))
+}
+
+/// Whether a value is only on or off. It is on from the middle between 0 and 1.
+pub fn is_switch(of: &str) -> bool {
+    matches!(of, "visible" | "light" | "effect")
+}
+
 /// What a part of a value with several is called.
 pub fn part_name(of: &str, count: usize, part: usize) -> &'static str {
-    let letters = if of.contains("color") && count >= 3 {
+    let letters = if is_color(of, count) {
         ["R", "G", "B", "A"]
     } else {
         ["X", "Y", "Z", "W"]

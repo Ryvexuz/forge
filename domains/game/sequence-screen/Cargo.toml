@@ -8,6 +8,7 @@ publish = false
 description = "The editor for cutscenes as a panel of Studio: tracks on a timeline, keys, curves and a preview in the level"
 
 [dependencies]
+foundation = { path = "../../../core/foundation" }
 game-audio = { path = "../../../platform/game-audio" }
 game-runtime = { path = "../game-runtime" }
 live-link = { path = "../../../core/live-link" }

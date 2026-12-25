@@ -56,6 +56,10 @@ the frame around several keys to scale them in time or in value.
 
 Things snap to frames, keys, edges and the playhead. N turns that off.
 
+**Before It** and **After It** in the properties of a clip say what the figure does up to the next clip: nothing of it,
+stand still as at the edge, or go on with the clip. A line on the track shows it. **Shape of the Blend** says how a clip
+comes in while the one before it goes out.
+
 ## When things meet
 
 Under **More › When Things Meet**, one of three ways is on:
@@ -107,11 +111,19 @@ Every command is also in a menu, and everything that can be seen on the timeline
 - Places are next to the object that has the cutscene. Move that object, and the scene moves with it.
 - Something with no keys for an axis stays as the level has it.
 - Who holds on to a joint goes with it, as in the game.
-- Values that can have a track are those that the game can change: `light.intensity`, `light.range`, `light.color`,
-  `camera.fov`, `shape.NAME`, `graph.NAME` and `property.NAME`. Properties and marks are for scripts, so they show nothing
-  here.
+- Values that can have a track are those that the game can change:
+  - `visible` hides an object and everything below it
+  - `light`, `light.color`, `light.intensity`, `light.range` for a lamp
+  - `tint` and `glow` for a model
+  - `effect`, `effect.amount`, `effect.size`, `effect.speed`, `effect.color`, `effect.opacity` for particles
+  - `camera.fov` for a camera, `shape.NAME` and `graph.NAME` for a figure
+  - `property.NAME` for scripts, which shows nothing here
+
+  Colours have a colour field in the properties, and `visible`, `light` and `effect` a switch. Both make keys at the
+  playhead. The keys of a switch hold until the next one.
 - Fade, bars and lines show while you look through the camera of the cutscene.
-- Sounds are heard, but from everywhere: not from where they are in the level.
+- Sounds that come from a role are heard from there, by whoever looks at the level or by the camera of the cutscene.
+  Echoes and walls in between are left to the game.
 
 ## How fast it is
 
