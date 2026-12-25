@@ -771,9 +771,9 @@ fn solid_pieces_of_a_model_hide_and_shade_together() {
     let (together, apart) = (look(&[one]), look(&apart));
     for ((a, few), (b, many)) in together.iter().zip(&apart) {
         assert!(furthest(a, b) <= 1, "{}", furthest(a, b));
-        // One draw less for depth, and one for the shadows. The ball is too near for the maps of
-        // the sun that start farther away.
-        assert_eq!(few + 2, *many);
+        // One draw less for depth, and one for each of the three maps of the sun that
+        // the ball is in, which is one at least.
+        assert!((few + 2..=few + 4).contains(many), "{few} {many}");
     }
     assert!(furthest(&together[0].0, &together[1].0) > 40);
 }

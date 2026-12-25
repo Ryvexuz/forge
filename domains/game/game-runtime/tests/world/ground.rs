@@ -4,7 +4,7 @@ use game_runtime::world::Show;
 use gpu::scene::SceneCapture;
 
 /// Pixels in the middle of the left and the right half, seen from above.
-fn halves(capture: &mut SceneCapture, folder: &Folder, layers: &str) -> [[f32; 3]; 2] {
+fn halves(capture: &mut SceneCapture, folder: &Folder, light: &str, layers: &str) -> [[f32; 3]; 2] {
     let files = [
         ("paint", "paint.png"),
         ("leaning", "leaning.png"),
@@ -14,7 +14,7 @@ fn halves(capture: &mut SceneCapture, folder: &Folder, layers: &str) -> [[f32; 3
         "ground",
         &files,
         &format!(
-            "world\n  sky-ambient 0.3\nterrain\n  size 40\n{layers}  mix 2 2\n  \
+            "world\n  {light}\nterrain\n  size 40\n{layers}  mix 2 2\n  \
              mix-row 0 ff0000ff\n  mix-row 1 ff0000ff\n  heights 2 2\n  row 0 0 0\n  row 1 0 0\n\
              entity 1 \"Camera\"\n  position 0 10 0\n  rotation-degrees -90 0 0\n  \
              camera fov 90 near 0.1 far 100\n"
@@ -41,10 +41,17 @@ fn layers_of_ground_show_their_own_pictures_and_colours() {
     picture("leaning.png", [215, 128, 215, 255]);
     picture("even.png", [128, 128, 255, 255]);
     let mut capture = SceneCapture::new().unwrap();
-    let mut look = |layers: &str| halves(&mut capture, &folder, layers);
+    let mut look = |light: &str, layers: &str| halves(&mut capture, &folder, light, layers);
+    let sky = "sky-ambient 0.3";
 
     let blue = "  layer Sand tile 3 color 0.05 0.05 0.7\n";
-    let [left, right] = look(&format!("  layer Clay tile 2 texture paint\n{blue}"));
+    let plain = format!("  layer Clay tile 2 texture paint\n{blue}");
+    let [left, right] = look(sky, &plain);
+    assert_eq!(
+        look(sky, &plain),
+        [left, right],
+        "the first picture is like the next"
+    );
     // The mix goes evenly from one side of the level to the other. Here one side has 4.5 times as
     // much red as the other and the other 5.7 times as much blue, which is about twice in the
     // numbers of a picture. The sky is blue, so red and blue of one place say less.
@@ -52,10 +59,15 @@ fn layers_of_ground_show_their_own_pictures_and_colours() {
     assert!(left[0] > 1.7 * right[0], "{both}");
     assert!(right[2] > 1.7 * left[2], "{both}");
 
-    // Relief that leans to one side catches another share of the sun.
+    // Relief that is even changes nothing. One that leans by 45 degrees to the right turns away from
+    // a sun that stands on the left, 53 degrees high: 0.14 of its light arrives, not 0.8.
     let relief =
         |normal: &str| format!("  layer Clay tile 2 texture paint normal {normal}\n{blue}");
-    let [even, leaning] = ["even", "leaning"].map(|normal| look(&relief(normal))[0]);
-    assert!((even[0] - left[0]).abs() < 2.0, "{even:?} {left:?}");
-    assert!((leaning[0] - even[0]).abs() > 8.0, "{leaning:?} {even:?}");
+    let sun = "sky-ambient 0.02\n  sun 0.6 -0.8 0 color 1 1 1 intensity 2";
+    let [plain, even, leaning] =
+        [plain, relief("even"), relief("leaning")].map(|layers| look(sun, &layers)[0]);
+    let gap = |k: usize| (even[k] - plain[k]).abs();
+    assert!((0..3).all(|k| gap(k) <= 1.0), "{even:?} {plain:?}");
+    // The share of light is 5.7 times as large, which is about twice in the numbers of a picture.
+    assert!(even[0] > 1.7 * leaning[0], "{even:?} {leaning:?}");
 }
