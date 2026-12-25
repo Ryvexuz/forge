@@ -16,7 +16,7 @@ function frame_update(dt)
 			worker = one
 		end
 	end
-	if not worker or not worker:get("yaw") then
+	if not worker or not worker:get("yaw") or not worker:get("pitch") then
 		return
 	end
 	local yaw, pitch = worker:get("yaw"), worker:get("pitch")

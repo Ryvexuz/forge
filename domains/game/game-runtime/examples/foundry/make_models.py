@@ -300,9 +300,9 @@ def ground():
             m.box((x, 0.014, z), (6, 0.036, 0.12), DARK, 0.01)
     for x in (-8, 8):
         m.box((x, 0.014, 0), (0.12, 0.036, 8), DARK, 0.01)
-    # Rails from the gate in the west to the one in the east.
-    for z in (17.58, 18.42):
-        m.box((0, 0.03, z), (54, 0.10, 0.08), STEEL, 0.01)
+    # Rails from the gate in the west to where carts are emptied.
+    for z in (19.58, 20.42):
+        m.box((-3, 0.03, z), (50, 0.10, 0.08), STEEL, 0.01)
     return m
 
 

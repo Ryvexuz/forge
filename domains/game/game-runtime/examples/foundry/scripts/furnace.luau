@@ -24,12 +24,13 @@ end
 function frame_update(dt)
 	shown.look -= dt
 	local rules = mates.rules()
-	if shown.look > 0 or not rules then
+	if shown.look > 0 then
 		return
 	end
 	shown.look = 0.4
-	local heat = rules:get("heat") or 70
-	local share = (rules:get("iron") or 100) / (rules:get("iron_most") or 100)
+	-- The menu has no rules, but a fire.
+	local heat = rules and rules:get("heat") or 70
+	local share = if rules then (rules:get("iron") or 100) / (rules:get("iron_most") or 100) else 1
 	audio.set_param("heat", heat / 100)
 	-- Fire in five steps: effects cannot be changed while they go on.
 	local step = math.ceil(heat / 25)
