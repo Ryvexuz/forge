@@ -1,5 +1,7 @@
+use crate::breaks::is_invisible;
 use crate::font::FontFace;
 use crate::shape::ScriptTag;
+use unicode_script::Script;
 
 /// An ordered fallback chain of font faces.
 #[derive(Debug, Clone, Default)]
@@ -48,7 +50,7 @@ pub fn select_font_for_run(
         return None;
     }
 
-    let chars: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
+    let chars: Vec<char> = text.chars().filter(|c| !is_invisible(*c)).collect();
     if chars.is_empty() {
         return Some(0);
     }
@@ -106,7 +108,7 @@ pub fn split_run_by_fallback(
     if let Some(primary) = select_font_for_run(fonts, text, script, prefer_bold, prefer_italic) {
         let all_ok = text
             .chars()
-            .filter(|c| !c.is_control())
+            .filter(|c| !is_invisible(*c))
             .all(|ch| fonts[primary].glyph_index(ch).is_some());
         if all_ok {
             return vec![(base_offset, base_offset + text.len(), primary)];
@@ -122,7 +124,7 @@ pub fn split_run_by_fallback(
         let abs_start = base_offset + rel;
         let abs_end = abs_start + ch.len_utf8();
 
-        let chosen = if ch.is_control() {
+        let chosen = if is_invisible(ch) {
             cur_font.unwrap_or(0)
         } else if let Some(prev) = cur_font {
             if fonts[prev].glyph_index(ch).is_some() {
@@ -191,9 +193,18 @@ fn find_char_font(
 fn font_matches_script(font: &FontFace, script: ScriptTag) -> bool {
     let fam = font.family().to_ascii_lowercase();
     match script {
-        ScriptTag::Latin | ScriptTag::Common => fam.contains("latin") || fam.contains("sans") || fam.contains("serif"),
+        ScriptTag::Latin
+        | ScriptTag::Common
+        | ScriptTag::Other(Script::Cyrillic | Script::Greek) => {
+            fam.contains("latin") || fam.contains("sans") || fam.contains("serif")
+        }
         ScriptTag::Arabic => fam.contains("arabic"),
         ScriptTag::Hebrew => fam.contains("hebrew"),
         ScriptTag::Devanagari => fam.contains("devanagari") || fam.contains("deva"),
+        ScriptTag::Other(Script::Han | Script::Hiragana | Script::Katakana | Script::Bopomofo) => {
+            fam.contains("cjk")
+        }
+        ScriptTag::Other(Script::Hangul) => fam.contains("cjk") || fam.contains("korean"),
+        ScriptTag::Other(other) => fam.contains(&other.full_name().to_ascii_lowercase()),
     }
 }
