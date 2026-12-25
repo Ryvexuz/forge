@@ -13,6 +13,9 @@ example.
 A game calls, in every fixed step: move the sources that changed, `rebuild_some`, `set_state` for
 every agent, `Crowd::step`, then gives each body its `state(id).wanted`.
 
+To build beside the game, `take_jobs` takes waiting tiles out as `TileJob`s that any thread can
+`build`, and `install_built` puts them in. Until a tile is back, another change to it waits.
+
 ## What to know
 
 - Triangles count counter-clockwise seen from their front. Only fronts that face up are walked on.
@@ -27,8 +30,8 @@ every agent, `Crowd::step`, then gives each body its `state(id).wanted`.
 ## What it does not do
 
 Jump and drop links are placed by hand, and a link is a point, with no width. There is no drawing
-of the surface in an editor, no building in the background, no flying or swimming agents and no
-surface that moves with a platform. Avoidance is ORCA only, without quality levels or formations.
+of the surface in an editor, no flying or swimming agents and no surface that moves with a
+platform. Avoidance is ORCA only, without quality levels or formations.
 
 ## Measured
 

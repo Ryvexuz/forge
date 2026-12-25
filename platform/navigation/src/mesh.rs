@@ -62,6 +62,52 @@ pub struct BuildReport {
     pub failed: Vec<((i32, i32), String)>,
 }
 
+impl BuildReport {
+    fn add(&mut self, other: Self) {
+        self.built += other.built;
+        self.unchanged += other.unchanged;
+        self.removed += other.removed;
+        self.failed.extend(other.failed);
+    }
+}
+
+/// One tile to build away from its mesh, with everything it is built from. See
+/// [`NavMesh::take_jobs`].
+pub struct TileJob {
+    coord: (i32, i32),
+    hash: u64,
+    grid: Grid,
+    settings: BuildSettings,
+    triangles: Vec<Triangle>,
+    volumes: Vec<Volume>,
+}
+
+impl TileJob {
+    /// The slow part, on whatever thread has time.
+    pub fn build(self) -> BuiltTile {
+        let volumes: Vec<&Volume> = self.volumes.iter().collect();
+        let data = build_tile(
+            self.coord,
+            &self.grid,
+            &self.settings,
+            &self.triangles,
+            &volumes,
+        );
+        BuiltTile {
+            coord: self.coord,
+            hash: self.hash,
+            data,
+        }
+    }
+}
+
+/// A tile that waits to be put into its mesh with [`NavMesh::install_built`].
+pub struct BuiltTile {
+    coord: (i32, i32),
+    hash: u64,
+    data: Result<TileData, String>,
+}
+
 /// The walkable surface for one [`AgentShape`].
 ///
 /// Hand it geometry under ids of your choice, call [`NavMesh::rebuild`], then
@@ -75,6 +121,8 @@ pub struct NavMesh {
     tile_sources: BTreeMap<(i32, i32), BTreeSet<u64>>,
     volumes: BTreeMap<u64, Volume>,
     dirty: BTreeSet<(i32, i32)>,
+    /// Tiles whose jobs were taken and are not installed yet.
+    building: BTreeSet<(i32, i32)>,
     pub(crate) slots: Vec<Slot>,
     pub(crate) coords: BTreeMap<(i32, i32), u32>,
     free: Vec<u32>,
@@ -96,6 +144,7 @@ impl NavMesh {
             tile_sources: BTreeMap::new(),
             volumes: BTreeMap::new(),
             dirty: BTreeSet::new(),
+            building: BTreeSet::new(),
             slots: Vec::new(),
             coords: BTreeMap::new(),
             free: Vec::new(),
@@ -306,9 +355,9 @@ impl NavMesh {
         self.dirty.extend(self.coords.keys().copied());
     }
 
-    /// Tiles that wait to be built.
+    /// Tiles that wait to be built, or are being built.
     pub fn pending_tiles(&self) -> usize {
-        self.dirty.len()
+        self.dirty.len() + self.building.len()
     }
 
     /// Builds every tile that a change touched.
@@ -320,17 +369,56 @@ impl NavMesh {
     /// large change can be spread over several steps of a game.
     pub fn rebuild_some(&mut self, limit: usize) -> BuildReport {
         let mut report = BuildReport::default();
-        let batch: Vec<_> = self.dirty.iter().copied().take(limit).collect();
-        for coord in &batch {
-            self.dirty.remove(coord);
+        let mut left = limit;
+        // Built in blocks, so that the input of a large world is not all held at once.
+        let block = 64 * self.workers.threads();
+        while left > 0 && self.dirty.iter().any(|at| !self.building.contains(at)) {
+            let take = left.min(block);
+            left -= take;
+            let (jobs, checked) = self.take_jobs(take, &[]);
+            report.add(checked);
+            let built = self.workers.map_owned(jobs, TileJob::build);
+            report.add(self.install_built(built));
         }
+        report
+    }
+
+    /// Takes at most `limit` of the waiting tiles out to be built elsewhere,
+    /// those closest to one of the points `near` first. The report says which
+    /// ones needed no building after all. Until a tile has come back through
+    /// [`NavMesh::install_built`], another change to it waits, so tiles never
+    /// arrive out of order.
+    pub fn take_jobs(&mut self, limit: usize, near: &[Vec3]) -> (Vec<TileJob>, BuildReport) {
+        let mut report = BuildReport::default();
+        let free = self
+            .dirty
+            .iter()
+            .filter(|coord| !self.building.contains(coord));
+        let batch: Vec<(i32, i32)> = if near.is_empty() {
+            free.copied().take(limit).collect()
+        } else {
+            let size = self.grid.tile_size();
+            let away = |(x, z): (i32, i32)| {
+                let middle = ((x as f32 + 0.5) * size, (z as f32 + 0.5) * size);
+                near.iter()
+                    .map(|at| (at.x - middle.0).hypot(at.z - middle.1))
+                    .fold(f32::MAX, f32::min)
+            };
+            let mut all: Vec<(f32, (i32, i32))> = free.map(|&coord| (away(coord), coord)).collect();
+            all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            all.into_iter()
+                .take(limit)
+                .map(|(_, coord)| coord)
+                .collect()
+        };
         let mut jobs = Vec::new();
-        let mut changed = BTreeSet::new();
+        let mut removed = BTreeSet::new();
         for coord in batch {
+            self.dirty.remove(&coord);
             if !self.tile_sources.contains_key(&coord) {
                 if self.remove_tile(coord) {
                     report.removed += 1;
-                    changed.insert(coord);
+                    removed.insert(coord);
                 }
                 continue;
             }
@@ -339,56 +427,69 @@ impl NavMesh {
                 report.unchanged += 1;
                 continue;
             }
-            jobs.push((coord, hash));
+            let volumes = self
+                .volumes
+                .values()
+                .filter(|volume| self.overlaps(volume, coord))
+                .cloned()
+                .collect();
+            self.building.insert(coord);
+            jobs.push(TileJob {
+                coord,
+                hash,
+                grid: self.grid,
+                settings: self.settings,
+                triangles: self.triangles(coord),
+                volumes,
+            });
         }
+        self.tiles_changed(&removed);
+        (jobs, report)
+    }
 
-        // Built in blocks, so that the input of a large world is not all held at once.
-        for block in jobs.chunks(64 * self.workers.threads()) {
-            let built = {
-                let this = &*self;
-                let ids: Vec<((i32, i32), Vec<&Volume>)> = block
-                    .iter()
-                    .map(|&(coord, _)| {
-                        let volumes = this
-                            .volumes
-                            .values()
-                            .filter(|volume| this.overlaps(volume, coord))
-                            .collect();
-                        (coord, volumes)
-                    })
-                    .collect();
-                let (grid, settings) = (this.grid, this.settings);
-                let inputs: Vec<_> = ids
-                    .into_iter()
-                    .map(|(coord, volumes)| (coord, this.triangles(coord), volumes))
-                    .collect();
-                this.workers.map(&inputs, 1, |(coord, triangles, volumes)| {
-                    build_tile(*coord, &grid, &settings, triangles, volumes)
-                })
-            };
-            for (&(coord, hash), result) in block.iter().zip(built) {
-                match result {
-                    Ok(data) => {
-                        self.install(coord, hash, data);
-                        report.built += 1;
+    /// Builds jobs on the mesh's own threads, for when waiting is fine.
+    pub fn build_jobs(&self, jobs: Vec<TileJob>) -> Vec<BuiltTile> {
+        self.workers.map_owned(jobs, TileJob::build)
+    }
+
+    /// Puts built tiles into the mesh.
+    pub fn install_built(&mut self, built: Vec<BuiltTile>) -> BuildReport {
+        let mut report = BuildReport::default();
+        let mut changed = BTreeSet::new();
+        for BuiltTile { coord, hash, data } in built {
+            self.building.remove(&coord);
+            // What lay over it may have been taken away meanwhile.
+            let data = self.tile_sources.contains_key(&coord).then_some(data);
+            match data {
+                Some(Ok(data)) => {
+                    self.install(coord, hash, data);
+                    report.built += 1;
+                    changed.insert(coord);
+                }
+                Some(Err(why)) => {
+                    if self.remove_tile(coord) {
                         changed.insert(coord);
                     }
-                    Err(why) => {
-                        if self.remove_tile(coord) {
-                            changed.insert(coord);
-                        }
-                        report.failed.push((coord, why));
+                    report.failed.push((coord, why));
+                }
+                None => {
+                    if self.remove_tile(coord) {
+                        report.removed += 1;
+                        changed.insert(coord);
                     }
                 }
             }
         }
+        self.tiles_changed(&changed);
+        report
+    }
 
+    fn tiles_changed(&mut self, changed: &BTreeSet<(i32, i32)>) {
         if !changed.is_empty() {
-            self.reconnect(&changed);
+            self.reconnect(changed);
             self.attach_links();
             self.revision += 1;
         }
-        report
     }
 
     fn triangles(&self, coord: (i32, i32)) -> Vec<Triangle> {
