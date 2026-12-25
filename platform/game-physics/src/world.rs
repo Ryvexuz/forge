@@ -37,6 +37,8 @@ pub(crate) struct Entity {
     target: Option<Pose>,
     /// The velocity a kinematic body was given, which carries it every step.
     drive: Option<Vec3>,
+    /// The turn rate a kinematic body was given, which turns it every step.
+    spin: Option<Vec3>,
 }
 
 /// A turn rate without its parts about locked axes, which Rapier would keep
@@ -159,8 +161,10 @@ impl World {
         self.insert(id, kind, spec.layer, spec.transform.scale, body, collider);
         self.entities.get_mut(&id).ok_or(Error::Unknown(id))?.source =
             Some((spec.shape.clone(), spec.offset));
-        if kind == Kind::Kinematic && spec.velocity != Vec3::ZERO {
-            self.entities.get_mut(&id).ok_or(Error::Unknown(id))?.drive = Some(spec.velocity);
+        if kind == Kind::Kinematic {
+            let entity = self.entities.get_mut(&id).ok_or(Error::Unknown(id))?;
+            entity.drive = Some(spec.velocity).filter(|&v| v != Vec3::ZERO);
+            entity.spin = Some(spec.angular_velocity).filter(|&v| v != Vec3::ZERO);
         }
         Ok(())
     }
@@ -196,6 +200,7 @@ impl World {
                 source: None,
                 target: None,
                 drive: None,
+                spin: None,
             },
         );
         self.owners.insert(collider, id);
@@ -300,7 +305,7 @@ impl World {
                 entity.scale,
             ),
             velocity: entity.drive.unwrap_or_else(|| vec3(body.linvel())),
-            angular_velocity: vec3(body.angvel()),
+            angular_velocity: entity.spin.unwrap_or_else(|| vec3(body.angvel())),
             sleeping: body.is_sleeping(),
         })
     }
@@ -344,9 +349,18 @@ impl World {
         Ok(())
     }
 
+    /// Sets the turn rate of a dynamic body, or the rate at which a kinematic
+    /// body turns about its origin from now on, in radians per second about
+    /// the world axes.
     pub fn set_angular_velocity(&mut self, id: Id, velocity: Vec3) -> Result<(), Error> {
         if !finite(velocity) {
             return Err(Error::Invalid("velocity"));
+        }
+        if self.entity(id)?.kind == Kind::Kinematic {
+            if let Some(entity) = self.entities.get_mut(&id) {
+                entity.spin = Some(velocity);
+            }
+            return Ok(());
         }
         let body = self.dynamic(id)?;
         let locked = [
@@ -536,9 +550,13 @@ impl World {
             };
             if let Some(target) = entity.target.take() {
                 body.set_next_kinematic_position(target);
-            } else if let Some(velocity) = entity.drive {
+            } else if entity.drive.is_some() || entity.spin.is_some() {
                 let mut next = *body.position();
-                next.translation += vector(velocity) * dt;
+                next.translation += vector(entity.drive.unwrap_or(Vec3::ZERO)) * dt;
+                if let Some(spin) = entity.spin {
+                    let turn = Rotation::from_scaled_axis(vector(spin) * dt);
+                    next.rotation = (turn * next.rotation).normalize();
+                }
                 body.set_next_kinematic_position(next);
             }
         }
