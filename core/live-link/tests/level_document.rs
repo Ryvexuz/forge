@@ -569,6 +569,22 @@ fn saving_replaces_the_file_and_leaves_nothing_behind() {
 }
 
 #[test]
+fn only_the_sky_can_be_an_hdr_file() {
+    let start = format!(
+        "BSLEVEL 2\nlevel \"a\"\nasset noon texture \"noon.hdr\"\nsha256 {}\nbytes 1\n",
+        "0".repeat(64)
+    );
+    let level = LevelDocument::from_text(&format!("{start}world\nsky-texture noon\n")).unwrap();
+    assert_eq!(level.world.sky.texture.as_deref(), Some("noon"));
+    for tail in ["texture noon", "normal noon"] {
+        let error = LevelDocument::from_text(&format!("{start}terrain\nlayer a {tail}\n"));
+        let error = error.unwrap_err().to_string();
+        let reason = "terrain layer `a` uses `noon.hdr`, but only the sky can be an .hdr file";
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
 fn broken_levels_are_refused_with_the_line_or_the_reason() {
     let zero = "0".repeat(64);
     let start = format!(

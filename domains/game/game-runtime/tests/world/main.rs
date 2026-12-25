@@ -15,6 +15,7 @@ mod rehearsals;
 mod screens;
 mod shapes;
 mod show;
+mod sky;
 mod sound;
 mod support;
 mod walk;

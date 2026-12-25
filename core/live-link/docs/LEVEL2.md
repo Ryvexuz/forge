@@ -182,6 +182,13 @@ fast. With `shadows` a lamp casts shadows, which takes six shadow maps for a `po
 moves. There is room for 42 point lamps with shadows at once, and beyond that the least important
 ones go without.
 
+## Sky
+
+`sky-texture ASSET` surrounds the level with a picture that is twice as wide as high, and lights it.
+A Radiance `.hdr` file can be brighter than white, so its sun or lamps give as much light as they did
+where it was taken. In a `.png` or `.jpg` nothing is brighter than 1. Without a picture the sky is
+painted from `sky-top` and `sky-horizon`.
+
 ## Ground
 
 Heights are a grid of points over the whole terrain, `row` by row along z, each from low to high x.
