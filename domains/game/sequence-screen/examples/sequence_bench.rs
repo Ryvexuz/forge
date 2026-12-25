@@ -226,6 +226,8 @@ fn main() {
     bench.screen.command("run");
     report("playing", bench.frames(180, |_| Vec::new()));
     bench.screen.command("run");
+    // The wheel may have left it far away from the cutscene.
+    bench.screen.command("everything");
     bench.frames(2, |_| Vec::new());
     let ruler = pos2(900.0, 62.0);
     bench.frames(2, |_| vec![Event::PointerMoved(ruler)]);
