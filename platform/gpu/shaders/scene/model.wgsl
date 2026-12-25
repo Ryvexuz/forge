@@ -59,7 +59,8 @@ struct ModelIn {
     @location(4) row_x: vec4<f32>,
     @location(5) row_y: vec4<f32>,
     @location(6) row_z: vec4<f32>,
-    @location(7) finish: vec4<f32>,     // tint, glow
+    @location(7) tint: vec4<f32>,
+    @location(8) glow: vec4<f32>,
 };
 
 struct ModelOut {
@@ -71,7 +72,7 @@ struct ModelOut {
     @location(3) uv: vec4<f32>,
     @location(4) color: vec4<f32>,
     @location(5) @interpolate(flat) scale: f32,
-    @location(6) @interpolate(flat) glow: f32,
+    @location(6) @interpolate(flat) glow: vec3<f32>,
 };
 
 fn place(pos: vec3<f32>, x: vec4<f32>, y: vec4<f32>, z: vec4<f32>) -> vec3<f32> {
@@ -97,9 +98,9 @@ fn vs_model(in: ModelIn) -> ModelOut {
     out.tangent = vec4<f32>(normalize(vec3<f32>(dot(x, t.xyz), dot(y, t.xyz), dot(z, t.xyz))),
         t.w * sign(size));
     out.uv = in.uv;
-    out.color = vec4<f32>(in.color.rgb * in.color.rgb * in.finish.rgb, in.color.a);
+    out.color = vec4<f32>(in.color.rgb * in.color.rgb * in.tint.rgb, in.color.a);
     out.scale = pow(abs(size), 1.0 / 3.0);
-    out.glow = in.finish.a;
+    out.glow = in.glow.rgb;
     return out;
 }
 
@@ -242,12 +243,12 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     let alpha = select(1.0, clamp(base.a, 0.0, 1.0), has(BLENDED));
     if (is_flat()) {
-        let own = base.rgb + finish.emissive.rgb * in.glow * textureSample(emissive_map, emissive_way,
+        let own = base.rgb + in.glow + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
             map_at(finish.maps[4], in.uv)).rgb;
         return vec4<f32>(stored(own * alpha, in.clip.xy), alpha);
     }
     if (has(UNLIT)) {
-        return vec4<f32>(stored(hazed(base.rgb, in.world) * alpha, in.clip.xy), alpha);
+        return vec4<f32>(stored(hazed(base.rgb + in.glow, in.world) * alpha, in.clip.xy), alpha);
     }
 
     let smooth_normal = normalize(in.normal) * select(-1.0, 1.0, front);
@@ -452,7 +453,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let passed = exp(-finish.through.rgb * thickness);
         color = color + beyond.rgb * passed * matte * (share_through * left);
     }
-    color = color + finish.emissive.rgb * in.glow * textureSample(emissive_map, emissive_way,
+    color = color + in.glow + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
         map_at(finish.maps[4], in.uv)).rgb;
 
     if (has(SHEEN)) {

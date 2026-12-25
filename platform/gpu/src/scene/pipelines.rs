@@ -952,7 +952,8 @@ impl ModelPipelines {
         let frame = wgpu::vertex_attr_array![1 => Uint32x2];
         let look = wgpu::vertex_attr_array![2 => Float32x4, 3 => Unorm8x4];
         let placed = wgpu::vertex_attr_array![
-            4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float16x4
+            4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
+            7 => Float16x4, 8 => Float16x4
         ];
         let buffers = [
             buffer(12, Vertex, &position),

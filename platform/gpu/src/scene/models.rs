@@ -114,8 +114,9 @@ struct Posed {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Placement {
     transform: Rows,
-    /// Tint and glow in half floats.
-    finish: [u16; 4],
+    /// In half floats, the last of each unused.
+    tint: [u16; 4],
+    glow: [u16; 4],
 }
 
 /// One part of one placed model, ready to draw.
@@ -153,6 +154,10 @@ pub(super) struct Models {
     loader: ModelLoader,
     bend: wgpu::ComputePipeline,
     bend_layout: wgpu::BindGroupLayout,
+}
+
+fn halves([r, g, b]: Vec3) -> [u16; 4] {
+    [r, g, b, 0.0].map(|v| half(v.max(0.0)))
 }
 
 impl Drawn {
@@ -318,7 +323,8 @@ impl Models {
                     version: if bends { version } else { 0 },
                     placement: Placement {
                         transform,
-                        finish: [p.tint[0], p.tint[1], p.tint[2], p.glow].map(|v| half(v.max(0.0))),
+                        tint: halves(p.tint),
+                        glow: halves(p.glow),
                     },
                     center,
                     radius,

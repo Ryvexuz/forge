@@ -895,16 +895,16 @@ fn each_placement_has_its_own_tint_and_glow_and_can_be_hidden() {
     };
     let renderer = scene.renderer_mut();
     let plain = renderer
-        .add_model(&paint([0.8; 3], [0.4, 0.2, 0.0]))
+        .add_model(&paint([0.8; 3], [0.1, 0.05, 0.0]))
         .unwrap();
     let red = renderer
-        .add_model(&paint([0.8, 0.2, 0.4], [0.1, 0.05, 0.0]))
+        .add_model(&paint([0.8, 0.2, 0.4], [0.2, 0.1, 0.3]))
         .unwrap();
     // Two of one model, and only one of them is changed.
     let [left, right] = [-1.2, 1.2].map(|x| at([x, 0.0, 0.0]));
     let changed = Placed {
         tint: [1.0, 0.25, 0.5],
-        glow: 0.25,
+        glow: [0.1, 0.05, 0.3],
         ..Placed::new(plain, left)
     };
     let one = shot(
@@ -923,6 +923,29 @@ fn each_placement_has_its_own_tint_and_glow_and_can_be_hidden() {
         &[left, right].map(|p| Placed::new(plain, p)),
     );
     assert!(furthest(&one, &untouched) > 40);
+
+    // Without light, and with something behind showing through.
+    let flat = |base: [f32; 4]| {
+        let [r, g, b, a] = base;
+        let paint = format!(
+            r#"{{"extensions":{{"KHR_materials_unlit":{{}}}},"alphaMode":"BLEND",
+            "pbrMetallicRoughness":{{"baseColorFactor":[{r},{g},{b},{a}]}}}}"#
+        );
+        File::new(&mesh, &paint).read()
+    };
+    let renderer = scene.renderer_mut();
+    let grey = renderer.add_model(&flat([0.4, 0.4, 0.4, 0.5])).unwrap();
+    let mixed = renderer.add_model(&flat([0.3, 0.1, 0.4, 0.5])).unwrap();
+    let changed = Placed {
+        tint: [0.5, 0.25, 0.0],
+        glow: [0.1, 0.0, 0.4],
+        ..Placed::new(grey, HERE)
+    };
+    let [got, want] = [changed, Placed::new(mixed, HERE)]
+        .map(|front_one| shot(&mut scene, camera, &env, &[front_one]));
+    assert!(furthest(&got, &want) <= 1, "{}", furthest(&got, &want));
+    let [red, green, blue] = got.pixel(64, 64);
+    assert!(blue > red && red > green + 20, "{red} {green} {blue}");
 
     let hidden = Placed {
         visible: false,
