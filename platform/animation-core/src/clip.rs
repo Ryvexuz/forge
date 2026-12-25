@@ -359,10 +359,15 @@ impl SampledClip {
         };
         let t = if t.is_finite() { t } else { 0.0 };
 
+        // Tracks mostly come in the order of the joints, so the search goes on where the last one
+        // ended.
+        let (joints, mut from) = (&skeleton.joints, 0);
         for track in &self.tracks {
-            let Some(joint_idx) = skeleton.joint_index(&track.joint_name) else {
+            let named = |joint: &usize| joints[*joint].name == track.joint_name;
+            let Some(joint_idx) = (from..joints.len()).chain(0..from).find(named) else {
                 continue;
             };
+            from = joint_idx + 1;
             let Some(local) = pose.locals.get_mut(joint_idx) else {
                 continue;
             };
