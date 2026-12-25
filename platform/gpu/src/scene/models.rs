@@ -117,6 +117,8 @@ struct Posed {
     /// Frames since it was last drawn.
     idle: u32,
     changed: bool,
+    /// Never the same for two poses.
+    version: u64,
 }
 
 /// One part of one placed model, ready to draw.
@@ -127,6 +129,8 @@ pub(super) struct Drawn {
     slot: u32,
     part: u32,
     posed: Option<u32>,
+    /// Of the pose, if it has one.
+    version: u64,
     transform: Rows,
     pub center: Vec3,
     pub radius: f32,
@@ -148,6 +152,7 @@ pub(super) struct ModelBatch {
 pub(super) struct Models {
     slots: Vec<Slot>,
     posed: Vec<Posed>,
+    poses: u64,
     pipelines: ModelPipelines,
     bend: wgpu::ComputePipeline,
     bend_layout: wgpu::BindGroupLayout,
@@ -156,6 +161,15 @@ pub(super) struct Models {
     /// Textures that models share, for as long as one of them is there.
     pictures: BTreeMap<Content, Weak<wgpu::TextureView>>,
     anisotropy: u16,
+}
+
+impl Drawn {
+    /// Names what its shadow looks like. `placed` is the list it came from.
+    pub(super) fn sign(&self, placed: &[Placed], hash: &mut impl Hasher) {
+        placed[self.of as usize].model.hash(hash);
+        (self.part, self.version).hash(hash);
+        hash.write(cast_slice(self.transform.as_flattened()));
+    }
 }
 
 impl Models {
@@ -207,6 +221,7 @@ impl Models {
         Self {
             slots: Vec::new(),
             posed: Vec::new(),
+            poses: 0,
             pipelines,
             bend,
             bend_layout,
@@ -513,6 +528,7 @@ impl Models {
         let mut out = Vec::new();
         for (of, p) in (0..).zip(placed) {
             let posed = self.pose(ctx, p);
+            let version = posed.map_or(0, |i| self.posed[i as usize].version);
             let Some(model) = self.get(p.model) else {
                 continue;
             };
@@ -540,6 +556,7 @@ impl Models {
                     slot: p.model.slot,
                     part: i as u32,
                     posed: posed.filter(|_| bends),
+                    version: if bends { version } else { 0 },
                     transform,
                     center,
                     radius,
@@ -588,6 +605,8 @@ impl Models {
             let slot = &mut self.posed[i];
             ctx.queue.write_buffer(&slot.data, 0, cast_slice(&pose));
             (slot.pose, slot.idle, slot.changed) = (pose, 0, true);
+            self.poses += 1;
+            slot.version = self.poses;
             return Some(i as u32);
         }
 
@@ -628,7 +647,9 @@ impl Models {
                 frames.as_entire_binding(),
             ],
         );
+        self.poses += 1;
         self.posed.push(Posed {
+            version: self.poses,
             model: placed.model,
             pose,
             data,

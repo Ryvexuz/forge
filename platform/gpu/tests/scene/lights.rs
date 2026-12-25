@@ -1,6 +1,6 @@
 //! The size of lights, and the shadows of lamps.
 use super::*;
-use gpu::scene::{Panel, Quality};
+use gpu::scene::{MAX_LIGHTS, Panel, Quality};
 
 /// Ground with a square of `half` metres at height `y` above it.
 fn sheet_over_ground(half: f32, y: f32) -> World {
@@ -271,4 +271,106 @@ fn a_panel_lights_like_all_of_its_points_and_shows_its_shape() {
     assert!((deep - 0.8 / 3.6 * 256.0).abs() < 12.0, "{wide} {deep}");
     let corner = (128 + (wide * 0.42) as u32, 128 + (deep * 0.42) as u32);
     assert!(bright(corner.0, corner.1), "corners are square");
+}
+
+/// A floor under a grid of lamps, each with a small shelf below it.
+fn hall(lamps: i32) -> (World, Vec<PointLight>) {
+    let mut world = World {
+        meshes: vec![plane(3.0 * lamps as f32), plane(0.4)],
+        materials: vec![grey(0.6, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    };
+    let mut lights = Vec::new();
+    for (x, z) in (0..lamps * lamps).map(|i| (i % lamps, i / lamps)) {
+        let [x, z] = [x, z].map(|v| (v as f32 - 0.5 * (lamps - 1) as f32) * 4.0);
+        world.instances.push(Instance::at(1, 0, [x, 1.0, z]));
+        lights.push(PointLight {
+            position: [x, 2.0, z],
+            color: [6.0; 3],
+            range: 3.0,
+            shadow: true,
+            ..PointLight::default()
+        });
+    }
+    (world, lights)
+}
+
+#[test]
+fn hundreds_of_lamps_each_light_their_own_place() {
+    let _gpu = serial();
+    let (mut world, mut lights) = hall(20);
+    // Only the floor.
+    world.instances.truncate(1);
+    assert!(lights.len() == 400 && lights.len() <= MAX_LIGHTS);
+    for light in &mut lights {
+        light.shadow = false;
+    }
+    let mut scene = capture(&world);
+    let mut shot = |lights: &[PointLight], [x, z]: [f32; 2]| {
+        let frame = Frame {
+            lights,
+            ..Frame::new(overhead(x, z, 12.0), dark())
+        };
+        scene.capture(&frame, 256, 256).unwrap()
+    };
+    // Each place looks the same with all lamps as with only those that reach it.
+    for at in [[0.0, 0.0], [-28.0, 24.0], [30.0, 30.0]] {
+        let near: Vec<PointLight> = lights
+            .iter()
+            .filter(|l| {
+                (l.position[0] - at[0]).abs() < 16.0 && (l.position[2] - at[1]).abs() < 16.0
+            })
+            .copied()
+            .collect();
+        assert!(near.len() < 80);
+        let [all, few] = [shot(&lights, at), shot(&near, at)];
+        let gap = (0..256 * 256).map(|i| {
+            let [a, b] = [&all, &few].map(|image| image.pixel(i % 256, i / 256)[1]);
+            a.abs_diff(b)
+        });
+        assert!(gap.max().unwrap() <= 1);
+        // The light of one lamp on the floor, summed up by hand and spread over its 16 square
+        // metres, is a radiance of 0.0496, which the Neutral curve shows as 33.
+        let light = mean(&all, 0..256, 0..256)[1];
+        assert!((light - 33.2).abs() < 1.0, "{light} at {at:?}");
+    }
+}
+
+#[test]
+fn shadows_of_lamps_stay_until_something_in_them_moves() {
+    let _gpu = serial();
+    let (world, lights) = hall(3);
+    let mut scene = capture(&world);
+    let mut shot = |x: f32, lights: &[PointLight]| {
+        let moving = [Instance::at(1, 0, [x, 0.6, 0.0])];
+        let frame = Frame {
+            lights,
+            instances: &moving,
+            ..Frame::new(overhead(0.0, 0.0, 9.0), dark())
+        };
+        let image = scene.capture(&frame, 256, 256).unwrap();
+        (image, scene.renderer().stats().lamp_maps)
+    };
+    let (first, drawn) = shot(1.0, &lights);
+    assert_eq!(drawn, 9 * 6);
+    let (same, drawn) = shot(1.0, &lights);
+    assert_eq!(drawn, 0);
+    assert!(first.rgba == same.rgba);
+    // Only maps that look at the shelf that moves.
+    let (moved, drawn) = shot(1.6, &lights);
+    assert!((1..=8).contains(&drawn), "{drawn}");
+    assert!(moved.rgba != first.rgba);
+    // What was kept is as good as new.
+    let (world, _) = hall(3);
+    scene.renderer_mut().load(&world).unwrap();
+    let moving = [Instance::at(1, 0, [1.6, 0.6, 0.0])];
+    let frame = Frame {
+        lights: &lights,
+        instances: &moving,
+        ..Frame::new(overhead(0.0, 0.0, 9.0), dark())
+    };
+    let fresh = scene.capture(&frame, 256, 256).unwrap();
+    assert_eq!(scene.renderer().stats().lamp_maps, 9 * 6);
+    assert!(fresh.rgba == moved.rgba);
 }

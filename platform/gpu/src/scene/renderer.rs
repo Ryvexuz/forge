@@ -6,9 +6,11 @@ use super::describe::{
 use super::governor::Governor;
 use super::grass::{self, Patch};
 use super::ground::{Ground, GroundBatch, GroundId, Grounds, Region};
+use super::lamps::{
+    self, CELL_BYTES, Cells, LAMP_LAYERS, LampShadows, MAX_TILES, PackedLight, PackedTile,
+};
 use super::light::{
-    CASCADES, Cascade, LAMP_LAYERS, MAP_SIZE, MAX_LAMP_TILES, PARALLEL_REACH_M, Tile, View,
-    cascades, depth_range, one_cascade,
+    CASCADES, Cascade, MAP_SIZE, PARALLEL_REACH_M, View, cascades, depth_range, one_cascade,
 };
 use super::marks::{Canvas, Marks, Mask, covered};
 use super::model::{Model, Picture, half_box, pack_direction, sphere, stretch, turned_box};
@@ -22,12 +24,13 @@ use super::surroundings::{Blurrer, Panorama, Surroundings};
 use super::texture::{Texture, half, noise};
 use super::timing::{GpuTimes, Part, Timer};
 use super::{
-    Backdrop, Display, MAX_COVERS, MAX_LIGHTS, Panel, PointLight, Quality, Rows, Sky, Vec3, cross,
-    dot, sub, unit,
+    Backdrop, Display, MAX_COVERS, MAX_LIGHTS, PointLight, Quality, Rows, Sky, Vec3, dot,
+    sub, unit,
 };
 use crate::{GpuContext, GpuError};
 use bytemuck::{Pod, Zeroable, cast_slice};
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 use wgpu::util::{DeviceExt, TextureDataOrder};
@@ -66,9 +69,7 @@ struct Globals {
     finish: Vec4,
     lens: Vec4,
     surround: Vec4,
-    /// Position and range, colour and outer cosine, axis and cone slope, radius.
-    lights: [[Vec4; 6]; MAX_LIGHTS],
-    lamps: [[f32; 16]; MAX_LAMP_TILES],
+    cells: Vec4,
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -180,7 +181,7 @@ struct Outlined {
 }
 
 /// Triangles in one of the two vertex buffers.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Hash)]
 enum Shape {
     Mesh { first: u32, count: u32, base: i32 },
     Soup { first: u32, count: u32 },
@@ -439,6 +440,8 @@ pub struct SceneStats {
     pub draws: u32,
     /// Grass blades in view.
     pub blades: u32,
+    /// Shadow maps of local lights that were drawn. The others stayed as they were.
+    pub lamp_maps: u32,
     /// How often [`SceneRenderer::load`] has uploaded a world.
     pub loads: u64,
 }
@@ -449,7 +452,11 @@ pub struct SceneRenderer {
     layouts: Layouts,
     globals: wgpu::Buffer,
     globals_only: wgpu::BindGroup,
+    /// The matrix of each shadow map that is drawn. There are more when more had to be drawn.
     casters: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
+    /// All lights, which of them each cell of the view needs, and their shadow maps.
+    lights: [wgpu::Buffer; 3],
+    lamp_shadows: LampShadows,
     shadow_all: wgpu::TextureView,
     shadow_layers: Vec<wgpu::TextureView>,
     clamped: wgpu::Sampler,
@@ -482,6 +489,8 @@ pub struct SceneRenderer {
     far_grounds: Vec<(GroundId, u64)>,
     timer: Option<Timer>,
     governor: Governor,
+    /// How many there were.
+    frames: u64,
     stats: SceneStats,
     encodes_srgb: bool,
     /// Format of the scene before tone mapping.
@@ -515,18 +524,19 @@ impl SceneRenderer {
             })
         };
         let globals = uniform("globals", size_of::<Globals>() as u64);
-        let casters = (0..CASCADES + MAX_LAMP_TILES)
-            .map(|_| {
-                let buffer = uniform("cascade", 64);
-                let group = bind(
-                    device,
-                    "cascade",
-                    &layouts.caster,
-                    &[buffer.as_entire_binding()],
-                );
-                (buffer, group)
+        let lights = [
+            (MAX_LIGHTS * size_of::<PackedLight>()) as u64,
+            CELL_BYTES,
+            (MAX_TILES * size_of::<PackedTile>()) as u64,
+        ];
+        let lights = lights.map(|size| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lights"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             })
-            .collect();
+        });
         let shadow = device.create_texture(&wgpu::TextureDescriptor {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             ..texture(
@@ -604,7 +614,9 @@ impl SceneRenderer {
                 &[globals.as_entire_binding()],
             ),
             globals,
-            casters,
+            casters: Vec::new(),
+            lights,
+            lamp_shadows: LampShadows::default(),
             shadow_all: shadow.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 ..Default::default()
@@ -637,6 +649,7 @@ impl SceneRenderer {
             far_grounds: Vec::new(),
             timer: Timer::new(&ctx),
             governor: Governor::default(),
+            frames: 0,
             stats: SceneStats::default(),
             encodes_srgb: format.is_srgb(),
             light,
@@ -702,6 +715,7 @@ impl SceneRenderer {
         validate(world).map_err(GpuError::InvalidInput)?;
         self.loaded = guarded(&self.ctx, || upload_world(&self.ctx, &self.layouts, world))?;
         self.far_shadow = None;
+        self.lamp_shadows.forget();
         self.stats.loads += 1;
         Ok(())
     }
@@ -726,6 +740,7 @@ impl SceneRenderer {
         let ctx = self.ctx.clone();
         let shelved = guarded(&ctx, || self.models.shelve(&ctx, &self.layouts, model))?;
         self.far_shadow = None;
+        self.lamp_shadows.forget();
         self.models.replace(id, shelved);
         Ok(())
     }
@@ -935,6 +950,7 @@ impl SceneRenderer {
         if let Some(times) = self.timer.as_mut().and_then(Timer::fresh) {
             self.governor.observe(times);
         }
+        self.frames += 1;
         let share = f64::from(self.governor.scale());
         let inner = [size.0, size.1].map(|v| ((f64::from(v) * share).round() as u32).max(1));
         let inner = (inner[0], inner[1]);
@@ -1033,13 +1049,17 @@ impl SceneRenderer {
         if self.far_models != still_models || self.far_grounds != still_grounds {
             self.far_shadow = None;
             self.far_models = still_models;
-            self.far_grounds = still_grounds;
+            self.far_grounds = still_grounds.clone();
         }
 
         let mut nearest: Vec<_> = frame
             .lights
             .iter()
-            .filter(|l| lit && l.range > 0.0)
+            .filter(|l| lit && l.range > 0.0 && l.color.iter().any(|c| *c > 0.0))
+            .filter(|l| {
+                let (center, radius) = lamps::reach(l);
+                view.sees(center, radius)
+            })
             .collect();
         nearest.sort_by(|a, b| {
             let gap = |l: &PointLight| {
@@ -1053,23 +1073,77 @@ impl SceneRenderer {
             gap(a).total_cmp(&gap(b))
         });
         nearest.truncate(MAX_LIGHTS);
-        // For each light where its shadow maps start, if it has any.
-        let mut tiles: Vec<Tile> = Vec::new();
-        let lamps: Vec<(&PointLight, Option<usize>)> = nearest
-            .into_iter()
-            .map(|light| {
-                if !light.shadow {
-                    return (light, None);
-                }
-                let own = Tile::all(light);
-                let first = tiles.len();
-                if first + own.len() > MAX_LAMP_TILES {
-                    return (light, None);
-                }
-                tiles.extend(own);
-                (light, Some(first))
-            })
+        let pixel = 2.0 * view.tan[1] / inner.1 as f32;
+        let casting = nearest.iter().filter(|l| l.shadow);
+        let mut casting: Vec<(&PointLight, f32)> = casting
+            .map(|l| (*l, lamps::wanted_size(l, &view, pixel)))
             .collect();
+        casting.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+        let shadowed = self.lamp_shadows.assign(&casting, 1024);
+        // For each light where its shadow maps start in the list of the shader, if it has any.
+        let mut tiles: Vec<PackedTile> = Vec::new();
+        let mut packed: Vec<PackedLight> = Vec::new();
+        for light in &nearest {
+            let own = casting
+                .iter()
+                .position(|(other, _)| std::ptr::eq(*other, *light));
+            let own = own.and_then(|at| shadowed[at]);
+            let shadow = own.map(|own| {
+                let (first, maps) = (tiles.len(), self.lamp_shadows.maps(own));
+                tiles.extend(maps.iter().map(lamps::Map::packed));
+                (first, maps[0].view.texel)
+            });
+            packed.push(lamps::pack(light, shadow));
+        }
+        let reaches: Vec<_> = nearest.iter().map(|l| lamps::reach(l)).collect();
+        let cells = Cells::new(&view, &reaches);
+        let [all, bits, maps_of] = &self.lights;
+        queue.write_buffer(all, 0, cast_slice(&packed));
+        queue.write_buffer(bits, 0, cast_slice(&cells.bits));
+        queue.write_buffer(maps_of, 0, cast_slice(&tiles));
+
+        // What is in each of those maps, to see which have to be drawn again.
+        let mut names: Vec<((usize, usize), u64)> = Vec::new();
+        for ((light, _), own) in casting.iter().zip(&shadowed) {
+            let Some(own) = *own else { continue };
+            if names.iter().any(|((other, _), _)| *other == own) {
+                continue;
+            }
+            let near = |center: Vec3, radius: f32| {
+                let gap = sub(center, light.position);
+                dot(gap, gap) < (light.range + radius).powi(2)
+            };
+            let world: Vec<&Item> = (loaded.items.iter().chain(&moving))
+                .filter(casts)
+                .filter(|i| near(i.center, i.radius))
+                .collect();
+            let models: Vec<&Drawn> = placed
+                .iter()
+                .filter(|d| stands(d) && near(d.center, d.radius))
+                .collect();
+            for (m, map) in self.lamp_shadows.maps(own).iter().enumerate() {
+                let mut hash = DefaultHasher::new();
+                for item in world.iter().filter(|i| map.view.holds(i.center, i.radius)) {
+                    if let Shape::Soup { .. } = item.shape {
+                        // Different in every frame.
+                        self.frames.hash(&mut hash);
+                    }
+                    item.shape.hash(&mut hash);
+                    hash.write(cast_slice(item.packed.transform.as_flattened()));
+                }
+                for model in models.iter().filter(|d| map.view.holds(d.center, d.radius)) {
+                    model.sign(frame.models, &mut hash);
+                }
+                for spread in &spreads {
+                    let mut pieces = spread.pieces.iter();
+                    if pieces.any(|p| map.view.holds(p.center, p.radius)) {
+                        still_grounds.hash(&mut hash);
+                    }
+                }
+                names.push(((own, m), hash.finish()));
+            }
+        }
+        let renewed = self.lamp_shadows.refresh(&names, usize::MAX);
 
         let mut stream = Vec::new();
         let mut rows = Vec::new();
@@ -1113,9 +1187,10 @@ impl SceneRenderer {
         if lit {
             self.far_shadow = Some(maps[last]);
         }
-        let tile_draws: Vec<Casters> = tiles
+        let tile_draws: Vec<Casters> = renewed
             .iter()
-            .map(|tile| {
+            .map(|&(own, m)| {
+                let tile = &self.lamp_shadows.maps(own)[m].view;
                 let items = loaded.items.iter().chain(&moving).filter(casts);
                 let inside = items.filter(|i| tile.holds(i.center, i.radius));
                 let models = (0..).zip(&placed);
@@ -1248,15 +1323,7 @@ impl SceneRenderer {
             })
             .collect();
         self.sprites.write(&self.ctx, &sprites);
-        let mut globals = pack_globals(
-            frame,
-            &view,
-            sun,
-            &maps,
-            (&lamps, &tiles),
-            &loaded.volume,
-            inner,
-        );
+        let mut globals = pack_globals(frame, &view, sun, &maps, cells.rule, &loaded.volume, inner);
         globals.finish[2] = f32::from(u8::from(self.encodes_srgb));
         globals.finish[3] = f32::from(u8::from(inner != size));
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
@@ -1278,7 +1345,24 @@ impl SceneRenderer {
             self.painted_as = Some((sky, sun));
         }
         let matrices = maps.iter().map(|m| &m.matrix);
-        let matrices = matrices.chain(tiles.iter().map(|t| &t.matrix));
+        let renewed_maps = || {
+            let maps = renewed
+                .iter()
+                .map(|&(own, m)| &self.lamp_shadows.maps(own)[m]);
+            maps.zip(&tile_draws).enumerate()
+        };
+        let matrices = matrices.chain(renewed_maps().map(|(_, (map, _))| &map.view.matrix));
+        while self.casters.len() < CASCADES + renewed.len() {
+            let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cascade"),
+                size: 64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let matrix = [buffer.as_entire_binding()];
+            let group = bind(&ctx.device, "cascade", &self.layouts.caster, &matrix);
+            self.casters.push((buffer, group));
+        }
         for ((buffer, _), matrix) in self.casters.iter().zip(matrices) {
             queue.write_buffer(buffer, 0, cast_slice(matrix));
         }
@@ -1335,13 +1419,18 @@ impl SceneRenderer {
         };
 
         let mut opens = true;
-        for (layer, draws) in tile_draws.chunks(4).enumerate() {
+        for layer in 0..LAMP_LAYERS as u32 {
+            let mut here = renewed_maps().filter(|(_, (map, _))| map.place.layer == layer);
+            let Some(first) = here.next() else {
+                continue;
+            };
+            let empty = self.lamp_shadows.only_holds(layer, &renewed);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lamp shadows"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(depth_target(
-                    &self.shadow_layers[CASCADES + layer],
-                    Some(1.0),
+                    &self.shadow_layers[CASCADES + layer as usize],
+                    empty.then_some(1.0),
                     true,
                 )),
                 timestamp_writes: stamps.pass(Part::Shadow, opens, false),
@@ -1349,14 +1438,16 @@ impl SceneRenderer {
                 multiview_mask: None,
             });
             opens = false;
-            for (i, casters) in draws.iter().enumerate() {
-                let half = MAP_SIZE / 2;
-                let [x, y] = [i as u32 & 1, i as u32 >> 1].map(|v| v * half);
-                let side = half as f32;
-                pass.set_viewport(x as f32, y as f32, side, side, 0.0, 1.0);
-                pass.set_scissor_rect(x, y, half, half);
+            for (i, (map, casters)) in std::iter::once(first).chain(here) {
+                let lamps::Place { x, y, size, .. } = map.place;
+                pass.set_viewport(x as f32, y as f32, size as f32, size as f32, 0.0, 1.0);
+                pass.set_scissor_rect(x, y, size, size);
+                pass.set_bind_group(0, &self.casters[CASCADES + i].1, &[]);
+                if !empty {
+                    pass.set_pipeline(&p.wipe);
+                    pass.draw(0..3, 0..1);
+                }
                 pass.set_pipeline(&p.shadow);
-                pass.set_bind_group(0, &self.casters[CASCADES + layer * 4 + i].1, &[]);
                 draw_all(&mut pass, &casters.world);
                 draw_models(&mut pass, Stage::Shadow, &casters.models);
                 draw_ground(&mut pass, Stage::Shadow, &casters.ground);
@@ -1696,6 +1787,7 @@ impl SceneRenderer {
                 + ground.iter().map(GroundBatch::triangles).sum::<u64>(),
             draws: draws.get(),
             blades,
+            lamp_maps: renewed.len() as u32,
             loads: self.stats.loads,
         };
     }
@@ -1844,6 +1936,9 @@ impl SceneRenderer {
                 TextureView(&around.matte_view),
                 TextureView(behind),
                 TextureView(&around.picture),
+                self.lights[0].as_entire_binding(),
+                self.lights[1].as_entire_binding(),
+                self.lights[2].as_entire_binding(),
             ],
         )
     }
@@ -2284,7 +2379,7 @@ fn pack_globals(
     view: &View,
     sun: Vec3,
     maps: &[Cascade; CASCADES],
-    (nearest, tiles): (&[(&PointLight, Option<usize>)], &[Tile]),
+    cells: Vec4,
     volume: &[Vec4; 2],
     size: (u32, u32),
 ) -> Globals {
@@ -2328,44 +2423,6 @@ fn pack_globals(
         view_proj[15] = 1.0;
     }
 
-    let mut lamps = [[0.0; 16]; MAX_LAMP_TILES];
-    for (slot, tile) in lamps.iter_mut().zip(tiles) {
-        *slot = tile.matrix;
-    }
-    let mut lights = [[[0.0; 4]; 6]; MAX_LIGHTS];
-    for (slot, (l, first)) in lights.iter_mut().zip(nearest) {
-        let shadow = first.map(|first| (first as f32, tiles[first].texel));
-        let (first, texel) = shadow.unwrap_or((-1.0, 0.0));
-        // Without a cone the bound is out of reach, so every direction is inside.
-        let (axis, outer, slope) = l.cone.map_or(([0.0; 3], -2.0, 1.0), |c| {
-            let (inner, outer) = (c.inner.cos(), c.outer.cos());
-            (
-                unit(c.direction, [0.0, -1.0, 0.0]),
-                outer,
-                1.0 / (inner - outer).max(1e-3),
-            )
-        });
-        let around = l.panel.is_none() && l.cone.is_none_or(|c| c.outer >= 1.2);
-        let size = |radius: f32| [radius, first, f32::from(u8::from(around)), texel];
-        *slot = [
-            with(l.position, l.range),
-            with(l.color, outer),
-            with(axis, slope),
-            size(l.radius.max(0.01)),
-            [0.0; 4],
-            [0.0; 4],
-        ];
-        if let Some(Panel { across, along }) = l.panel {
-            let face = cross(across, along);
-            let area = 4.0 * dot(face, face).sqrt();
-            slot[2] = with(unit(face, [0.0, -1.0, 0.0]), 1.0);
-            // The disc of the same area.
-            slot[3] = size((area / std::f32::consts::PI).sqrt().max(0.01));
-            slot[4] = with(across, 1.0);
-            slot[5] = with(along, 0.0);
-        }
-    }
-
     let clouds = sky.clouds.unwrap_or(super::Clouds {
         color: [0.0; 3],
         cover: 0.0,
@@ -2404,7 +2461,7 @@ fn pack_globals(
             fog.limit.clamp(0.0, 1.0),
             fog.falloff.max(0.0),
         ],
-        air: [fog.floor, env.wind[0], env.wind[1], nearest.len() as f32],
+        air: [fog.floor, env.wind[0], env.wind[1], 0.0],
         volume_origin: volume[0],
         volume_size: volume[1],
         post: [post.exposure, post.bloom, post.saturation, post.contrast],
@@ -2419,8 +2476,7 @@ fn pack_globals(
             let (sin, cos) = p.turn.sin_cos();
             [cos, sin, p.strength, 1.0]
         }),
-        lights,
-        lamps,
+        cells,
     }
 }
 

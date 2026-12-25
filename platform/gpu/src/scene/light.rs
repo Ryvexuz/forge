@@ -124,11 +124,6 @@ impl Cascade {
     }
 }
 
-/// How many shadow maps local lights share.
-pub const MAX_LAMP_TILES: usize = 8;
-/// Four of them make one layer of the shadow texture.
-pub(super) const LAMP_LAYERS: usize = MAX_LAMP_TILES / 4;
-
 /// The view of one shadow map of a local light.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Tile {
@@ -143,7 +138,7 @@ pub(super) struct Tile {
 }
 
 impl Tile {
-    fn new(light: &super::PointLight, forward: Vec3, up: Vec3, tan: f32) -> Self {
+    fn new(light: &super::PointLight, [forward, up]: [Vec3; 2], tan: f32, size: u32) -> Self {
         let right = unit(cross(forward, up), [1.0, 0.0, 0.0]);
         let up = cross(right, forward);
         let far = light.range.max(0.01);
@@ -165,7 +160,7 @@ impl Tile {
         m[14] -= b;
         Self {
             matrix: m,
-            texel: 2.0 * tan / (MAP_SIZE / 2) as f32,
+            texel: 2.0 * tan / size as f32,
             eye: light.position,
             axes: [right, up, forward],
             tan,
@@ -173,8 +168,18 @@ impl Tile {
         }
     }
 
-    /// The maps that a light needs: one for each side it shines to.
-    pub(super) fn all(light: &super::PointLight) -> Vec<Self> {
+    /// How many maps a light needs: one for each side it shines to.
+    pub(super) fn count(light: &super::PointLight) -> usize {
+        let narrow = light.cone.is_some_and(|cone| cone.outer < 1.2);
+        if light.panel.is_some() || narrow {
+            1
+        } else {
+            6
+        }
+    }
+
+    /// Those maps, `size` texels wide.
+    pub(super) fn all(light: &super::PointLight, size: u32) -> Vec<Self> {
         let upright = |v: Vec3| {
             if v[1].abs() > 0.99 {
                 [0.0, 0.0, 1.0]
@@ -185,13 +190,13 @@ impl Tile {
         if let Some(panel) = light.panel {
             let forward = unit(cross(panel.across, panel.along), [0.0, -1.0, 0.0]);
             // What it lights at more grazing angles than 72 degrees gets hardly any light.
-            return vec![Self::new(light, forward, upright(forward), 3.0)];
+            return vec![Self::new(light, [forward, upright(forward)], 3.0, size)];
         }
         match light.cone {
-            Some(cone) if cone.outer < 1.2 => {
+            Some(cone) if Self::count(light) == 1 => {
                 let forward = unit(cone.direction, [0.0, -1.0, 0.0]);
                 let tan = cone.outer.max(0.01).tan() * 1.03;
-                vec![Self::new(light, forward, upright(forward), tan)]
+                vec![Self::new(light, [forward, upright(forward)], tan, size)]
             }
             // A little overlap leaves room for soft edges.
             _ => [0, 1, 2]
@@ -200,7 +205,7 @@ impl Tile {
                 .map(|(axis, side)| {
                     let mut forward = [0.0; 3];
                     forward[axis] = side;
-                    Self::new(light, forward, upright(forward), 1.03)
+                    Self::new(light, [forward, upright(forward)], 1.03, size)
                 })
                 .collect(),
         }

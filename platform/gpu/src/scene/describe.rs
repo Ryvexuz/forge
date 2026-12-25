@@ -545,8 +545,10 @@ pub struct PointLight {
     pub radius: f32,
     pub cone: Option<Cone>,
     pub panel: Option<Panel>,
-    /// Up to [`super::MAX_LAMP_TILES`] shadow maps go to the nearest lights that ask for them:
-    /// one for a cone or a panel, six for a light that shines all around.
+    /// Things in the way of it cast shadows. That takes a shadow map, or six for a light that
+    /// shines all around. They stay from frame to frame, and only those that something moves in
+    /// are drawn again. There is room for 256 small ones, or fewer for lights that are large in
+    /// the picture. When there are more, the least important lights go without.
     pub shadow: bool,
 }
 

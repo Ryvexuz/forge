@@ -130,6 +130,9 @@ impl Layouts {
                     image(Cube),
                     image(D2),
                     image(D2),
+                    storage,
+                    storage,
+                    storage,
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -275,6 +278,8 @@ impl Recipe<'_> {
 }
 
 pub(super) struct Pipelines {
+    /// Empties one of several shadow maps in a texture.
+    pub wipe: wgpu::RenderPipeline,
     pub shadow: wgpu::RenderPipeline,
     pub depth: wgpu::RenderPipeline,
     pub distance: wgpu::RenderPipeline,
@@ -580,6 +585,23 @@ impl Pipelines {
             .build(device)
         };
         Self {
+            wipe: Recipe {
+                label: "shadow wipe",
+                layouts: &[&layouts.caster],
+                module: &shadow,
+                vertex: "vs_wipe",
+                fragment: None,
+                buffers: &[],
+                depth: depth_state(true, wgpu::CompareFunction::Always).map(|state| {
+                    wgpu::DepthStencilState {
+                        format: SHADOW,
+                        ..state
+                    }
+                }),
+                samples: 1,
+                ..mesh.clone()
+            }
+            .build(device),
             shadow: Recipe {
                 label: "shadow",
                 layouts: &[&layouts.caster],

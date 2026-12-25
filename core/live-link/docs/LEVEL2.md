@@ -173,6 +173,15 @@ What broke stays broken when its part of the level sleeps, and in saved games. W
 holes and around the pieces that lie still. Characters walk over loose pieces that are smaller than a
 cube of 25 cm, and those vanish after ten seconds.
 
+## Lamps
+
+A picture shows up to 512 lamps, those that can reach something in view, nearest first. Each part of
+the picture only pays for the lamps that reach it, so a `range` no longer than needed keeps a level
+fast. With `shadows` a lamp casts shadows, which takes six shadow maps for a `point` and one for a
+`spot` whose outer angle is below 68 degrees. The maps stay until something in reach of the lamp
+moves. There is room for 42 point lamps with shadows at once, and beyond that the least important
+ones go without.
+
 ## Ground
 
 Heights are a grid of points over the whole terrain, `row` by row along z, each from low to high x.

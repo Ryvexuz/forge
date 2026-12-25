@@ -331,6 +331,7 @@ impl Show {
                 color,
                 range,
                 radius: LAMP,
+                shadow: light.shadows,
                 cone,
                 ..PointLight::default()
             };

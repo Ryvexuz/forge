@@ -47,11 +47,13 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let behind = clamp(0.35 - 0.65 * dot(s.normal, g.sun_dir.xyz), 0.0, 1.0);
     color = color + sun * s.albedo * sqrt(max(b.base, vec3<f32>(0.0))) * (b.thin * behind / PI);
     let mirror_dir = reflect(-s.view, s.normal);
-    for (var i = 0; i < i32(g.air.w); i = i + 1) {
-        let ray = local_light(g.lights[i], pos, mirror_dir, s.alpha);
+    var walk = lamps_at(pos);
+    for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
+        let light = lights[i];
+        let ray = local_light(light, pos, mirror_dir, s.alpha);
         if (ray.power > 0.0 && faces(s.normal, ray)) {
-            let reach = ray.power * lamplight(g.lights[i], pos, b.face, turn);
-            color = color + g.lights[i].color.rgb * reach * reflect_light(s, ray, boost);
+            let reach = ray.power * lamplight(light, pos, b.face, turn);
+            color = color + light.color.rgb * reach * reflect_light(s, ray, boost);
         }
     }
 

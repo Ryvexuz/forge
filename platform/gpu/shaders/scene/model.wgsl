@@ -363,7 +363,10 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var color = vec3<f32>(0.0);
     var fuzz_light = vec3<f32>(0.0);
     var coat_light = vec3<f32>(0.0);
-    for (var i = -1; i < i32(g.air.w); i = i + 1) {
+    // The sun first, and then lamps.
+    var walk = lamps_at(in.world);
+    var i = -1;
+    loop {
         var ray = sun_ray();
         var light = g.sun_color.rgb;
         if (i < 0) {
@@ -375,12 +378,12 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
             light = light * sunlight(in.world, smooth_normal * select(1.0, -1.0, facing < 0.0),
                 turn);
         } else {
-            ray = local_light(g.lights[i], in.world, mirror_dir, sqrt(s.alpha * along));
+            ray = local_light(lights[i], in.world, mirror_dir, sqrt(s.alpha * along));
             if (ray.power <= 0.0 || !(faces(s.normal, ray) || has(COAT))) {
                 continue;
             }
-            light = g.lights[i].color.rgb
-                * (ray.power * lamplight(g.lights[i], in.world, smooth_normal, turn));
+            light = lights[i].color.rgb
+                * (ray.power * lamplight(lights[i], in.world, smooth_normal, turn));
         }
         if (has(GRAIN)) {
             let h = normalize(ray.shine + s.view);
@@ -404,9 +407,13 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
         if (has(COAT)) {
             if (i >= 0) {
-                ray = local_light(g.lights[i], in.world, reflect(-c.view, c.normal), c.alpha);
+                ray = local_light(lights[i], in.world, reflect(-c.view, c.normal), c.alpha);
             }
             coat_light = coat_light + light * reflect_light(c, ray, vec3<f32>(1.0));
+        }
+        continuing {
+            i = next_lamp(&walk);
+            break if i < 0;
         }
     }
 
