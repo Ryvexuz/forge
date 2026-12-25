@@ -5,10 +5,12 @@
 //! Call [`Destruction::update`] after every [`World::step`]. Everything is
 //! walked in id order, so the same calls give the same result.
 
+mod state;
+
 use crate::fracture::Bond;
 use crate::mass_props::{MassProps, merge};
 use crate::material::Breakable;
-use crate::stress::{Joint, Node, Six, loading};
+use crate::stress::{Check, Joint, Node, Six};
 use crate::support_graph::SupportGraph;
 use foundation::mat::Mat3;
 use foundation::quat::Quat;
@@ -17,6 +19,17 @@ use foundation::vec::{DVec3, Vec3};
 use game_physics::{BodySpec, BodyType, ContactEvent, Error, Id, Layer, MassFrame, Shape, World};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+/// A contact closing slower than this, in metres per second, is a push, not a
+/// blow. Without it the weight of what rests on a new break counts as an impact
+/// every time the pieces are rebuilt, and one chip brings a whole wall down.
+const IMPACT_SPEED: f32 = 0.5;
+
+/// How still small debris must be to sleep, and for how long. A pile of ten
+/// thousand did not fall asleep in ten seconds at the physics world's own
+/// values.
+const SMALL_SLEEP_SPEED: f32 = 0.2;
+const SMALL_SLEEP_AFTER: f32 = 0.3;
 
 /// How much debris to keep.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -31,10 +44,22 @@ pub struct Limits {
     pub distance: f32,
     /// How long fading takes, in seconds.
     pub fade: f32,
+    /// A broken-off cluster whose volume is under that of a cube this wide,
+    /// in metres, is small debris. A single small piece collides as a box of
+    /// its own volume and small debris comes to rest sooner, which is what
+    /// lets a large pile fall asleep. 0 turns all of this off.
+    pub small_size: f32,
+    /// Small debris older than this fades out, in seconds. Infinite keeps it.
+    pub small_lifetime: f32,
     /// Puts debris on this layer instead of its material's. A layer matrix
     /// that keeps the layer from colliding with itself makes rubble far
     /// cheaper: small pieces then meet only the world and large chunks.
     pub debris_layer: Option<Layer>,
+    /// The most work one update spends on whether standing objects can carry
+    /// their weight, counted in joints and pieces passed over. A larger
+    /// structure is worked out over several updates. Counted, not timed, so
+    /// that every machine breaks the same thing in the same update.
+    pub load_work: usize,
 }
 
 impl Default for Limits {
@@ -45,7 +70,11 @@ impl Default for Limits {
             lifetime: 30.0,
             distance: 150.0,
             fade: 1.0,
+            small_size: 0.25,
+            small_lifetime: 10.0,
             debris_layer: None,
+            // 3 to 5 ms on a laptop core of the 2020s.
+            load_work: 60_000,
         }
     }
 }
@@ -114,6 +143,13 @@ struct Object {
     give: Vec<Six>,
 }
 
+/// A load check under way.
+struct Pending {
+    check: Check,
+    /// The bond behind each of its joints.
+    bonds: Vec<usize>,
+}
+
 struct Cluster {
     object: u64,
     /// Chunks, ascending.
@@ -165,6 +201,7 @@ pub struct Destruction {
     cuts: Vec<(u64, usize)>,
     /// Anchored bodies whose joints should be checked against their weight.
     unchecked: BTreeSet<Id>,
+    checks: BTreeMap<Id, Pending>,
     breaks: Vec<BreakEvent>,
     sounds: Vec<SoundEvent>,
     removed: Vec<(u64, Id)>,
@@ -176,6 +213,35 @@ fn single(v: DVec3) -> Vec3 {
 
 fn wide(v: Vec3) -> DVec3 {
     DVec3::new(v.x.into(), v.y.into(), v.z.into())
+}
+
+impl Limits {
+    /// Whether these loose chunks are small debris. An object that is still
+    /// whole is not debris, however small.
+    fn is_small(&self, object: &Object, chunks: &[usize], mass: &MassProps) -> bool {
+        chunks.len() < object.chunks.len()
+            && mass.volume < f64::from(self.small_size.max(0.0)).powi(3)
+    }
+}
+
+/// The size and middle of a box standing for a piece: the box around its hull,
+/// shrunk to the piece's own volume so that neighbours do not start inside each
+/// other. None if physics would not take so thin a box.
+fn box_of(hull: &[Vec3], volume: f64) -> Option<(Vec3, Vec3)> {
+    let first = *hull.first()?;
+    let (mut low, mut high) = (first, first);
+    for p in hull {
+        low = Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z));
+        high = Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z));
+    }
+    let around = sub(high, low);
+    let shrink = (volume as f32 / (around.x * around.y * around.z))
+        .cbrt()
+        .min(1.0);
+    let size = scale(around, shrink);
+    Shape::Box(size)
+        .is_usable()
+        .then(|| (size, scale(add(low, high), 0.5)))
 }
 
 fn add(a: Vec3, b: Vec3) -> Vec3 {
@@ -322,6 +388,7 @@ impl Destruction {
             pushes: Vec::new(),
             cuts: Vec::new(),
             unchecked: BTreeSet::new(),
+            checks: BTreeMap::new(),
             breaks: Vec::new(),
             sounds: Vec::new(),
             removed: Vec::new(),
@@ -345,6 +412,24 @@ impl Destruction {
         if self.objects.contains_key(&object) {
             return Err(Error::Exists(object));
         }
+        let entry = Self::prepare(asset)?;
+        let all: Vec<usize> = (0..entry.chunks.len()).collect();
+        let groups = entry.groups(&all);
+        self.objects.insert(object, entry);
+        let motion = Motion {
+            transform: Transform::new(position, turn, Vec3::ONE),
+            velocity: Vec3::ZERO,
+            spin: Vec3::ZERO,
+            centre: position,
+        };
+        for group in groups {
+            self.spawn(world, object, group, motion)?;
+        }
+        Ok(())
+    }
+
+    /// An object with all its bonds whole.
+    fn prepare(asset: Arc<Breakable>) -> Result<Object, Error> {
         let chunks: Vec<usize> = asset.shape.leaves().collect();
         let mut chunk_of = BTreeMap::new();
         for (c, &piece) in chunks.iter().enumerate() {
@@ -384,7 +469,7 @@ impl Destruction {
                 leaves[parent] += leaves[i];
             }
         }
-        let entry = Object {
+        Ok(Object {
             leaves,
             give: vec![Six::default(); chunks.len()],
             asset,
@@ -393,20 +478,7 @@ impl Destruction {
             bonds,
             links,
             volume,
-        };
-        let all: Vec<usize> = (0..entry.chunks.len()).collect();
-        let groups = entry.groups(&all);
-        self.objects.insert(object, entry);
-        let motion = Motion {
-            transform: Transform::new(position, turn, Vec3::ONE),
-            velocity: Vec3::ZERO,
-            spin: Vec3::ZERO,
-            centre: position,
-        };
-        for group in groups {
-            self.spawn(world, object, group, motion)?;
-        }
-        Ok(())
+        })
     }
 
     /// Takes an object and all its debris out of the world.
@@ -516,6 +588,12 @@ impl Destruction {
         &self.removed
     }
 
+    /// How many standing clusters are still to be worked out: whether each can
+    /// carry its own weight. See [`Limits::load_work`].
+    pub fn checking(&self) -> usize {
+        self.unchecked.len()
+    }
+
     /// Takes in the blows of the last step, breaks what they and gravity
     /// break, and clears away old debris.
     pub fn update(&mut self, world: &mut World, dt: f32) -> Result<(), Error> {
@@ -545,6 +623,7 @@ impl Destruction {
                 sensor: false,
                 point,
                 impulse,
+                closing,
                 ..
             } = *event
             else {
@@ -555,7 +634,7 @@ impl Destruction {
                     continue;
                 };
                 let material = &self.objects[&cluster.object].asset.material;
-                if impulse >= material.threshold {
+                if impulse >= material.threshold && closing >= IMPACT_SPEED {
                     self.blows.push(Blow {
                         body: Some(body),
                         object: Some(cluster.object),
@@ -664,8 +743,84 @@ impl Destruction {
         }
     }
 
+    /// Forgets a check of a body that has changed, keeping how far it got.
+    fn drop_check(&mut self, body: Id) {
+        let Some(pending) = self.checks.remove(&body) else {
+            return;
+        };
+        let Some(cluster) = self.clusters.get(&body) else {
+            return;
+        };
+        if let Some(object) = self.objects.get_mut(&cluster.object) {
+            for (&c, &give) in cluster.chunks.iter().zip(pending.check.give()) {
+                object.give[c] = give;
+            }
+        }
+    }
+
+    /// Sets up the check of an anchored cluster, or says that it needs none.
+    fn begin_check(&self, world: &World, body: Id, work: &mut usize) -> Option<Pending> {
+        let cluster = self.clusters.get(&body)?;
+        let object = self.objects.get(&cluster.object)?;
+        let state = world.body(body)?;
+        let material = &object.asset.material;
+        if !(material.tension.is_finite() || material.shear.is_finite()) || !cluster.anchored {
+            return None;
+        }
+        let gravity = world.config().gravity;
+        let down = wide(state.transform.rotation.conjugate().rotate_vec(gravity));
+        let mut node_of = BTreeMap::new();
+        let nodes: Vec<Node> = cluster
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(n, &c)| {
+                node_of.insert(c, n);
+                let piece = object.chunks[c];
+                let mass = &object.asset.shape.pieces[piece].mass;
+                Node {
+                    at: DVec3::from_array(mass.centroid),
+                    load: down * mass.mass,
+                    fixed: object.asset.is_anchored(piece),
+                }
+            })
+            .collect();
+        let mut joints = Vec::new();
+        let mut bonds = Vec::new();
+        for (n, &c) in cluster.chunks.iter().enumerate() {
+            for &(bond, other) in &object.links[c] {
+                if other < c || object.graph.is_broken(bond) {
+                    continue;
+                }
+                let Some(&m) = node_of.get(&other) else {
+                    continue;
+                };
+                let shared = &object.bonds[bond];
+                let forward = shared.a == object.chunks[c];
+                joints.push(Joint {
+                    a: n,
+                    b: m,
+                    at: shared.centre,
+                    normal: if forward {
+                        shared.normal
+                    } else {
+                        -shared.normal
+                    },
+                    area: shared.area,
+                });
+                bonds.push(bond);
+            }
+        }
+        let give = cluster.chunks.iter().map(|&c| object.give[c]).collect();
+        Some(Pending {
+            check: Check::new(nodes, joints, give, work),
+            bonds,
+        })
+    }
+
     /// Breaks the worst overloaded joints of each anchored cluster that has
-    /// changed. What that overloads in turn breaks in the next step.
+    /// changed, as far as this update's work reaches. What that overloads in
+    /// turn breaks in a later one.
     fn check_loads(
         &mut self,
         world: &World,
@@ -673,92 +828,64 @@ impl Destruction {
         broken: &mut Vec<Broken>,
         shaken: &mut BTreeSet<Id>,
     ) {
-        let gravity = world.config().gravity;
-        for body in std::mem::take(&mut self.unchecked) {
+        // Something broke these this step: check what is left next time.
+        for &body in shaken.iter() {
+            self.drop_check(body);
+        }
+        let mut work = self.limits.load_work.max(1);
+        let waiting: Vec<Id> = self
+            .unchecked
+            .iter()
+            .copied()
+            .filter(|body| !shaken.contains(body))
+            .collect();
+        for body in waiting {
+            if work == 0 {
+                break;
+            }
+            let pending = self
+                .checks
+                .remove(&body)
+                .or_else(|| self.begin_check(world, body, &mut work));
+            let Some(mut pending) = pending else {
+                self.unchecked.remove(&body);
+                continue;
+            };
+            if !pending.check.run(&mut work) {
+                self.checks.insert(body, pending);
+                break;
+            }
             let Some(cluster) = self.clusters.get(&body) else {
                 continue;
             };
-            let (Some(object), Some(state)) =
-                (self.objects.get_mut(&cluster.object), world.body(body))
-            else {
+            let Some(object) = self.objects.get_mut(&cluster.object) else {
                 continue;
             };
-            let material = &object.asset.material;
-            let (tension, shear) = (f64::from(material.tension), f64::from(material.shear));
-            if !(tension.is_finite() || shear.is_finite()) || !cluster.anchored {
-                continue;
-            }
-            // Something broke it this step: check what is left next time.
-            if shaken.contains(&body) {
-                self.unchecked.insert(body);
-                continue;
-            }
-            let down = wide(state.transform.rotation.conjugate().rotate_vec(gravity));
-            let mut node_of = BTreeMap::new();
-            let nodes: Vec<Node> = cluster
-                .chunks
-                .iter()
-                .enumerate()
-                .map(|(n, &c)| {
-                    node_of.insert(c, n);
-                    let piece = object.chunks[c];
-                    let mass = &object.asset.shape.pieces[piece].mass;
-                    Node {
-                        at: DVec3::from_array(mass.centroid),
-                        load: down * mass.mass,
-                        fixed: object.asset.is_anchored(piece),
-                    }
-                })
-                .collect();
-            let mut joints = Vec::new();
-            let mut which = Vec::new();
-            for (n, &c) in cluster.chunks.iter().enumerate() {
-                for &(bond, other) in &object.links[c] {
-                    if other < c || object.graph.is_broken(bond) {
-                        continue;
-                    }
-                    let Some(&m) = node_of.get(&other) else {
-                        continue;
-                    };
-                    let shared = &object.bonds[bond];
-                    let forward = shared.a == object.chunks[c];
-                    joints.push(Joint {
-                        a: n,
-                        b: m,
-                        at: shared.centre,
-                        normal: if forward {
-                            shared.normal
-                        } else {
-                            -shared.normal
-                        },
-                        area: shared.area,
-                    });
-                    which.push(bond);
-                }
-            }
-            let mut give: Vec<Six> = cluster.chunks.iter().map(|&c| object.give[c]).collect();
-            let loads = loading(&nodes, &joints, &mut give, tension, shear);
-            for (&c, give) in cluster.chunks.iter().zip(give) {
+            for (&c, &give) in cluster.chunks.iter().zip(pending.check.give()) {
                 object.give[c] = give;
             }
+            let material = &object.asset.material;
+            let loads = pending
+                .check
+                .loading(material.tension.into(), material.shear.into());
             let worst = loads.iter().copied().fold(0.0, f64::max);
             if worst <= 1.0 {
+                self.unchecked.remove(&body);
                 continue;
             }
-            let weight: f64 = nodes.iter().map(|n| n.load.length()).sum();
-            for (i, &load) in loads.iter().enumerate() {
-                if load > 1.0 && load >= 0.75 * worst && object.graph.break_bond(which[i]).is_ok() {
+            let impulse = pending.check.weight() * f64::from(dt);
+            for (&bond, &load) in pending.bonds.iter().zip(&loads) {
+                if load > 1.0 && load >= 0.75 * worst && object.graph.break_bond(bond).is_ok() {
                     broken.push(Broken {
                         object: cluster.object,
-                        bond: which[i],
-                        impulse: weight * f64::from(dt),
+                        bond,
+                        impulse,
                         speed: 0.0,
                         cause: Cause::Load,
                     });
                     shaken.insert(body);
                 }
             }
-            self.unchecked.insert(body);
         }
     }
 
@@ -842,6 +969,7 @@ impl Destruction {
         world.remove(body)?;
         self.clusters.remove(&body);
         self.unchecked.remove(&body);
+        self.checks.remove(&body);
         for group in groups {
             let spawned = self.spawn(world, id, group, motion)?;
             if let Some(cluster) = self.clusters.get_mut(&spawned) {
@@ -868,7 +996,16 @@ impl Destruction {
             .iter()
             .flat_map(|&p| &entry.asset.shape.pieces[p].hulls)
             .collect();
-        let shape = if hulls.len() == 1 {
+        let small = !anchored && self.limits.is_small(entry, &chunks, &mass);
+        let boxed = match hulls[..] {
+            [hull] if small => box_of(hull, mass.volume),
+            _ => None,
+        };
+        let mut offset = Vec3::ZERO;
+        let shape = if let Some((size, middle)) = boxed {
+            offset = middle;
+            Shape::Box(size)
+        } else if hulls.len() == 1 {
             Shape::ConvexHull(hulls.remove(0).clone())
         } else {
             Shape::Compound(
@@ -889,6 +1026,11 @@ impl Destruction {
         let debris = !anchored && mass.volume < entry.volume * f64::from(self.limits.debris_share);
         let mut spec = BodySpec::new(shape, body_type, from.transform.translation);
         spec.transform = from.transform;
+        spec.offset = offset;
+        if small {
+            spec.sleep_speed = SMALL_SLEEP_SPEED;
+            spec.sleep_after = SMALL_SLEEP_AFTER;
+        }
         spec.friction = material.friction;
         spec.bounce = material.bounce;
         spec.layer = self
@@ -951,6 +1093,7 @@ impl Destruction {
         if let Some(cluster) = self.clusters.remove(&body) {
             world.remove(body)?;
             self.unchecked.remove(&body);
+            self.checks.remove(&body);
             self.removed.push((cluster.object, body));
         }
         Ok(())
@@ -973,8 +1116,11 @@ impl Destruction {
                 }
                 continue;
             }
-            let whole = self.objects.get(&cluster.object).map_or(0.0, |o| o.volume);
-            let debris = cluster.mass.volume < whole * f64::from(limits.debris_share);
+            let Some(object) = self.objects.get(&cluster.object) else {
+                continue;
+            };
+            let debris = cluster.mass.volume < object.volume * f64::from(limits.debris_share);
+            let small = limits.is_small(object, &cluster.chunks, &cluster.mass);
             let far = self.viewer.is_some_and(|viewer| {
                 world.body(body).is_some_and(|state| {
                     let centre =
@@ -982,7 +1128,9 @@ impl Destruction {
                     length(sub(centre, viewer)) > limits.distance
                 })
             });
-            if debris && (cluster.age > limits.lifetime || far) {
+            let old = debris && cluster.age > limits.lifetime
+                || small && cluster.age > limits.small_lifetime;
+            if old || (debris || small) && far {
                 cluster.fading = Some(1.0);
             } else {
                 loose.push((cluster.mass.volume, cluster.age, body));
