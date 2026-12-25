@@ -90,10 +90,12 @@ impl Session {
     }
 
     /// Call this once for each frame. It never waits for a file. `true` if
-    /// models or problems changed.
+    /// models, the sky or problems changed.
     pub fn update(&mut self) -> bool {
-        let assets = &self.editor.level().assets;
-        let changed = self.files.update(assets);
+        let LevelDocument { assets, world, .. } = self.editor.level();
+        let sky = world.sky.texture.as_ref();
+        let sky = sky.and_then(|name| Some(assets.get(name)?.path.as_str()));
+        let changed = self.files.update(assets, sky);
         let models = assets.iter().filter(|(_, a)| a.kind == AssetKind::Model);
         let shapes: BTreeMap<_, _> = models
             .filter_map(|(name, asset)| {
@@ -120,6 +122,22 @@ impl Session {
     pub fn model(&self, asset: &str) -> Option<&Arc<Model>> {
         let asset = self.editor.level().assets.get(asset)?;
         Some(&self.files.model(&asset.path)?.model)
+    }
+
+    /// The models that are read, by asset name.
+    pub fn models(&self) -> impl Iterator<Item = (&str, &Arc<Model>)> + Clone {
+        let models = self.editor.level().assets.iter();
+        models
+            .filter(|(_, asset)| asset.kind == AssetKind::Model)
+            .filter_map(|(name, asset)| {
+                Some((name.as_str(), &self.files.model(&asset.path)?.model))
+            })
+    }
+
+    /// The file with the picture of the sky, if the level has one and it is
+    /// read.
+    pub fn sky(&self) -> Option<&Arc<[u8]>> {
+        self.files.sky()
     }
 
     /// Files of the level that are missing or unusable, by asset name.

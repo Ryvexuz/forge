@@ -797,7 +797,13 @@ impl Behavior<String> for Inside<'_> {
         let icon = self.content.icon(&panel);
         let galley = elided(ui.painter(), title.as_str(), body(), p.text, 220.0);
         let icon_width = icon.map_or(0.0, |_| size::ICON + space::S);
-        let close = if state.closable { 18.0 } else { 0.0 };
+        // For the button to close it, or the dot of work that is not saved.
+        let modified = self.content.is_modified(&panel);
+        let close = if state.closable || modified {
+            18.0
+        } else {
+            0.0
+        };
         let width = (10.0 + icon_width + galley.size().x.ceil() + 6.0 + close + 4.0).max(48.0);
         let (_, rect) = ui.allocate_space(vec2(width, ui.available_height()));
 
@@ -835,7 +841,6 @@ impl Behavior<String> for Inside<'_> {
         if response.clicked() || response.drag_started() {
             self.now_active = Some(panel.clone());
         }
-        let modified = self.content.is_modified(&panel);
         if modified {
             ui.ctx()
                 .accesskit_node_builder(id, |node| node.set_description("Not saved"));

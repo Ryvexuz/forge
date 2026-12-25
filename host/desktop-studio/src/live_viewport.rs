@@ -769,7 +769,9 @@ impl LiveViewportEngine {
     #[must_use]
     pub fn max_user_triangles(&self) -> usize {
         let limits = &self.path_tracer.context().limits;
-        let bytes = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         let fit = bytes / std::mem::size_of::<GpuRtTriangle>() as u64;
         usize::try_from(fit)
             .unwrap_or(usize::MAX)
@@ -1197,8 +1199,9 @@ impl LiveViewportEngine {
         hdri: &GpuHdriEnvMap,
     ) -> Result<(), String> {
         let limits = &self.path_tracer.context().limits;
-        let max_bytes =
-            u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let max_bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         let lut_bytes = (self.aces_lut.entries.len() as u64).saturating_mul(16);
         let atlas_bytes = atlas_gpu_bytes(atlas);
         let hdri_bytes = hdri_gpu_bytes(hdri);

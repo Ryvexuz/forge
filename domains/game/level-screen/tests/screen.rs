@@ -1,7 +1,6 @@
 //! The level editor, used through mouse and keyboard only.
 
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use foundation::vec::DVec3;
@@ -13,43 +12,9 @@ use studio_ui::harness::Harness;
 use studio_ui::{Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use viewport_tools::Mode;
 
-/// A copy of the example game that is gone when the test is over.
-struct Folder(PathBuf);
+mod common;
 
-impl Folder {
-    fn new(name: &str) -> Self {
-        let id = std::process::id();
-        let to = std::env::temp_dir().join(format!("forge-level-screen-{name}-{id}"));
-        let _ = fs::remove_dir_all(&to);
-        let from = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../platform/game-script/examples/key_and_door");
-        copy(&from, &to);
-        Self(to.canonicalize().unwrap())
-    }
-
-    fn level(&self) -> PathBuf {
-        self.0.join("levels/gate.bslevel")
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn copy(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
+use common::Folder;
 
 struct State {
     screen: LevelScreen,

@@ -95,6 +95,18 @@ fn play_to_the_win() -> (Game, Vec<u64>) {
 }
 
 #[test]
+fn the_player_can_leave() {
+    let mut game = new_game();
+    step(&mut game);
+    assert!(!game.quits());
+    // Pressed and let go between two frames, on a slow computer.
+    game.event(&key(0x1B, true));
+    game.event(&key(0x1B, false));
+    game.frame(4.0 * game_runtime::world::STEP).unwrap();
+    assert!(game.quits());
+}
+
+#[test]
 fn a_careful_player_wins_and_the_same_input_plays_the_same_game() {
     let (game, sums) = play_to_the_win();
     let Outcome::Won(message) = game.outcome() else {

@@ -57,11 +57,14 @@ struct Read {
 
 enum Job {
     Read(String),
+    /// A file whose bytes are wanted as they are.
+    Bytes(AssetKind, String),
     Look(BTreeSet<String>),
 }
 
 enum Done {
     Read(String, Read),
+    Bytes(String, Option<Stamp>, Result<Arc<[u8]>, String>),
     Looked(Stamps),
 }
 
@@ -74,12 +77,24 @@ struct Slot {
     problem: Option<String>,
 }
 
+/// A file that is kept as it is.
+#[derive(Default)]
+struct Plain {
+    reading: bool,
+    /// Whether it was read at all, and which version of it.
+    read: Option<Option<Stamp>>,
+    bytes: Option<Arc<[u8]>>,
+    problem: Option<String>,
+}
+
 /// What is known about the files of one project folder.
 pub(super) struct Files {
     root: PathBuf,
     jobs: Sender<Job>,
     done: Receiver<Done>,
     models: BTreeMap<String, Slot>,
+    /// The picture of the sky. Others are dropped, because they can be large.
+    sky: Option<(String, Plain)>,
     /// All files of the level as they were at the last look.
     seen: Stamps,
     looking: bool,
@@ -112,6 +127,7 @@ impl Files {
             jobs,
             done,
             models: BTreeMap::new(),
+            sky: None,
             seen: Stamps::new(),
             looking: false,
             next_look: Instant::now(),
@@ -128,12 +144,23 @@ impl Files {
         if let Some(problem) = self.models.get(path).and_then(|slot| slot.problem.as_ref()) {
             return Some(problem);
         }
+        if let Some((sky, plain)) = &self.sky
+            && sky == path
+            && let Some(problem) = &plain.problem
+        {
+            return Some(problem);
+        }
         (self.seen.get(path) == Some(&None)).then_some("the file is missing")
     }
 
     /// Models that are still being read.
     pub fn loading(&self) -> usize {
         self.models.values().filter(|slot| slot.reading).count()
+    }
+
+    /// The bytes of the sky's file, once they are read.
+    pub fn sky(&self) -> Option<&Arc<[u8]>> {
+        self.sky.as_ref()?.1.bytes.as_ref()
     }
 
     pub fn known(&self) -> BTreeMap<String, Arc<Model>> {
@@ -143,9 +170,9 @@ impl Files {
             .collect()
     }
 
-    /// Take what is finished and start what is needed for `assets`. `true` if
-    /// a model or a problem changed.
-    pub fn update(&mut self, assets: &BTreeMap<String, Asset>) -> bool {
+    /// Take what is finished and start what is needed for `assets` and the
+    /// file `sky`. `true` if a model, the sky or a problem changed.
+    pub fn update(&mut self, assets: &BTreeMap<String, Asset>, sky: Option<&str>) -> bool {
         let mut changed = false;
         loop {
             match self.done.try_recv() {
@@ -164,6 +191,21 @@ impl Files {
                     }
                     changed = true;
                 }
+                Ok(Done::Bytes(path, stamp, result)) => {
+                    // Another one may be wanted by now.
+                    if let Some((_, plain)) = self.sky.as_mut().filter(|(sky, _)| *sky == path) {
+                        plain.reading = false;
+                        plain.read = Some(stamp);
+                        plain.problem = match result {
+                            Ok(bytes) => {
+                                plain.bytes = Some(bytes);
+                                None
+                            }
+                            Err(problem) => Some(problem),
+                        };
+                        changed = true;
+                    }
+                }
                 Ok(Done::Looked(stamps)) => {
                     self.looking = false;
                     changed |= stamps != self.seen;
@@ -179,6 +221,20 @@ impl Files {
                     .any(|(path, was)| self.seen.get(path).is_some_and(|now| now != was));
             if stale && !slot.reading {
                 slot.reading = self.jobs.send(Job::Read(asset.path.clone())).is_ok();
+            }
+        }
+        if self.sky.as_ref().map(|(path, _)| path.as_str()) != sky {
+            self.sky = sky.map(|path| (path.to_owned(), Plain::default()));
+            changed = true;
+        }
+        if let Some((path, plain)) = &mut self.sky {
+            let stale = match plain.read {
+                Some(was) => self.seen.get(path).is_some_and(|now| *now != was),
+                None => true,
+            };
+            if stale && !plain.reading {
+                let job = Job::Bytes(AssetKind::Texture, path.clone());
+                plain.reading = self.jobs.send(job).is_ok();
             }
         }
         if !self.looking && Instant::now() >= self.next_look {
@@ -217,6 +273,10 @@ fn run(root: &Path, job: Job) -> Done {
             let read = read(root, &path);
             Done::Read(path, read)
         }
+        Job::Bytes(kind, path) => {
+            let (stamp, bytes) = bytes(root, &path, kind);
+            Done::Bytes(path, stamp, bytes.map(Arc::from))
+        }
         Job::Look(paths) => {
             let look = |path: String| {
                 let full = resolve_under_root(root, "level", &path).ok();
@@ -227,17 +287,29 @@ fn run(root: &Path, job: Job) -> Done {
     }
 }
 
+/// A file of the project, and which version of it was read.
+fn bytes(root: &Path, path: &str, kind: AssetKind) -> (Option<Stamp>, Result<Vec<u8>, String>) {
+    let full = match resolve_under_root(root, "level", path) {
+        Ok(full) => full,
+        Err(error) => return (None, Err(error.to_string())),
+    };
+    let stamp = Stamp::of(&full);
+    let result = match stamp {
+        None => Err(format!("`{path}` is missing")),
+        Some(Stamp { bytes, .. }) if bytes > kind.max_bytes() => {
+            Err(format!("`{path}` has {bytes} bytes, which is too much"))
+        }
+        Some(_) => fs::read(&full).map_err(|e| format!("`{path}`: {e}")),
+    };
+    (stamp, result)
+}
+
 fn read(root: &Path, path: &str) -> Read {
     let stamps = std::cell::RefCell::new(Stamps::new());
-    let bytes = |path: &str, kind: AssetKind| -> Result<Vec<u8>, String> {
-        let full = resolve_under_root(root, "level", path).map_err(|e| e.to_string())?;
-        let stamp = Stamp::of(&full);
+    let bytes = |path: &str, kind: AssetKind| {
+        let (stamp, result) = bytes(root, path, kind);
         stamps.borrow_mut().insert(path.to_owned(), stamp);
-        let size = stamp.ok_or_else(|| format!("`{path}` is missing"))?.bytes;
-        if size > kind.max_bytes() {
-            return Err(format!("`{path}` has {size} bytes, which is too much"));
-        }
-        fs::read(&full).map_err(|e| format!("`{path}`: {e}"))
+        result
     };
     let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
     // A broken file may surprise the code that reads it. That must not take

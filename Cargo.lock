@@ -2058,9 +2058,13 @@ dependencies = [
  "asset-db",
  "foundation",
  "game-editor",
+ "game-runtime",
+ "game-script",
+ "gpu",
  "live-link",
  "studio-ui",
  "viewport-tools",
+ "window-input",
 ]
 
 [[package]]

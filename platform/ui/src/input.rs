@@ -137,6 +137,22 @@ fn pen_id(window: ViewportId) -> Id {
     Id::unique(("studio pen points", window))
 }
 
+/// What the window reported since the last frame, as it came, oldest first. A
+/// game in a panel reads this: it has every key by its code, and gamepads,
+/// which the interface itself has no use for. Places are in pixels.
+pub fn window_events(ctx: &Context) -> Arc<Vec<EventKind>> {
+    let id = window_events_id(ctx.viewport_id());
+    ctx.data(|data| data.get_temp(id)).unwrap_or_default()
+}
+
+pub(crate) fn put_window_events(ctx: &Context, window: ViewportId, events: Vec<EventKind>) {
+    ctx.data_mut(|data| data.insert_temp(window_events_id(window), Arc::new(events)));
+}
+
+fn window_events_id(window: ViewportId) -> Id {
+    Id::unique(("studio window events", window))
+}
+
 /// A file that was dragged in from a file manager.
 #[derive(Debug)]
 struct FileOnDisk(PathBuf);
@@ -169,6 +185,8 @@ pub struct InputTranslator {
     dropped: Vec<PathBuf>,
     pen: Vec<PenPoint>,
     events: Vec<Event>,
+    /// The same events before they were translated.
+    window_events: Vec<EventKind>,
     close_requested: bool,
     /// Something came in since the last frame, even if egui needs no event.
     news: bool,
@@ -193,6 +211,7 @@ impl InputTranslator {
             dropped: Vec::new(),
             pen: Vec::new(),
             events: Vec::new(),
+            window_events: Vec::new(),
             close_requested: false,
             news: false,
             viewport: ViewportId::ROOT,
@@ -248,6 +267,7 @@ impl InputTranslator {
     /// Adds one event. The clipboard is read only when something is pasted.
     pub fn event(&mut self, kind: &EventKind, clipboard: &mut dyn Clipboard) {
         self.news = true;
+        self.window_events.push(kind.clone());
         match kind {
             &EventKind::Modifiers(held) => self.set_modifiers(held),
             &EventKind::Key { code, down } => self.key(code, down, clipboard),
@@ -324,7 +344,7 @@ impl InputTranslator {
                 self.dropped.push(PathBuf::from(path));
             }
             EventKind::FileLeave => self.dragging_files = false,
-            // Gamepads steer games, not the interface.
+            // Gamepads steer games, not the interface. See `window_events`.
             EventKind::GamepadAxis { .. } | EventKind::GamepadButton { .. } => {}
         }
     }
@@ -425,7 +445,9 @@ impl InputTranslator {
         self.zoom = ctx.zoom_factor();
         self.news = false;
         let points = std::mem::take(&mut self.pen);
+        let window_events = std::mem::take(&mut self.window_events);
         ctx.data_mut(|data| data.insert_temp(pen_id(self.viewport), Arc::new(points)));
+        put_window_events(ctx, self.viewport, window_events);
         let size = vec2(self.size.0 as f32, self.size.1 as f32) / self.pixels_per_point();
         let mut raw = RawInput {
             viewport_id: self.viewport,

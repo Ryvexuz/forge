@@ -1,0 +1,237 @@
+//! Draws the picture for the 3D view with the renderer of the game, so that a
+//! level looks the same here as it does when it is played.
+
+use std::sync::Arc;
+
+use game_runtime::world::{Ground, Show};
+use gpu::scene::{Detail, SceneRenderer};
+use gpu::wgpu;
+use live_link::level_document::Terrain;
+use studio_ui::TextureId;
+use studio_ui::gpu_output::GpuOutput;
+use viewport_tools::View;
+
+use crate::LevelScreen;
+
+/// GPU time for one image. The renderer lowers its resolution to stay below, so
+/// that half of the graphics card stays free.
+const BUDGET_MS: f64 = 8.0;
+
+struct Target {
+    view: wgpu::TextureView,
+    size: [u32; 2],
+    id: TextureId,
+}
+
+/// What a picture of the level depends on. The same again is not drawn again.
+#[derive(PartialEq)]
+struct Drawn {
+    view: View,
+    size: [u32; 2],
+    changes: u64,
+    revision: u64,
+}
+
+pub struct Stage {
+    renderer: SceneRenderer,
+    show: Show,
+    target: Option<Target>,
+    /// Whether the picture is of what the screen shows now.
+    current: bool,
+    drawn: Option<Drawn>,
+    /// What the renderer has of the level, outside of a game.
+    level: Option<Level>,
+    problems: Vec<String>,
+}
+
+struct Level {
+    terrain: Option<Terrain>,
+    sky: Option<Arc<[u8]>>,
+    changes: u64,
+    revision: u64,
+}
+
+impl Stage {
+    /// Uses the device of the interface.
+    pub fn new(output: &GpuOutput) -> Result<Self, String> {
+        let ctx = output.context().clone();
+        let detail = Detail::suited_to(&ctx);
+        let renderer = SceneRenderer::new(ctx, output.format(), detail);
+        let mut renderer = renderer.map_err(|e| e.to_string())?;
+        renderer.set_budget(BUDGET_MS);
+        Ok(Self {
+            renderer,
+            show: Show::default(),
+            target: None,
+            current: false,
+            drawn: None,
+            level: None,
+            problems: Vec::new(),
+        })
+    }
+
+    /// The picture for [`LevelScreen::show`]. `None` until there is one, and
+    /// for views that the renderer cannot draw.
+    pub fn picture(&self) -> Option<TextureId> {
+        let target = self.target.as_ref().filter(|_| self.current)?;
+        Some(target.id)
+    }
+
+    /// What is wrong with files that the renderer was given.
+    pub fn take_problems(&mut self) -> Vec<String> {
+        self.problems.extend(self.show.take_notes());
+        std::mem::take(&mut self.problems)
+    }
+
+    /// Bring the picture up to date with `screen`, at the `size` it asked for.
+    /// Do this after [`LevelScreen::show`] and before the interface is drawn:
+    /// then the picture and the handles over it belong to the same moment.
+    ///
+    /// `true` if [`Self::picture`] changed, so that the screen has to be shown
+    /// again. After an error make another stage.
+    pub fn draw(
+        &mut self,
+        output: &mut GpuOutput,
+        screen: &LevelScreen,
+        size: [u32; 2],
+    ) -> Result<bool, String> {
+        let before = self.picture();
+        self.current = false;
+        if size.contains(&0) {
+            return Ok(self.picture() != before);
+        }
+        let drew = if let Some((game, seconds)) = screen.game() {
+            self.level = None;
+            self.drawn = None;
+            self.show.sync(game, &mut self.renderer)?;
+            let view = target(&mut self.target, output, size);
+            let renderer = &mut self.renderer;
+            self.show
+                .frame(&game.picture(), size.into(), seconds, |frame| {
+                    renderer.render(frame, view, size.into())
+                })
+                .map(|()| true)
+        } else if let Some(view) = screen.viewport().view() {
+            self.update(screen);
+            let editor = &screen.session().editor;
+            let Some(picture) = editor.picture(&view) else {
+                return Ok(before.is_some());
+            };
+            let now = Drawn {
+                view,
+                size,
+                changes: screen.changes(),
+                revision: editor.revision(),
+            };
+            if self.drawn.as_ref() == Some(&now) {
+                Ok(true)
+            } else {
+                let view = target(&mut self.target, output, size);
+                let renderer = &mut self.renderer;
+                let done = self.show.frame(&picture, size.into(), 0.0, |frame| {
+                    renderer.render(frame, view, size.into())
+                });
+                self.drawn = Some(now);
+                done.map(|()| true)
+            }
+        } else {
+            Ok(false)
+        };
+        self.current = drew.map_err(|e| e.to_string())?;
+        Ok(self.picture() != before)
+    }
+
+    /// Give the renderer what changed in the level since the last picture.
+    fn update(&mut self, screen: &LevelScreen) {
+        let session = screen.session();
+        let (changes, revision) = (screen.changes(), session.editor.revision());
+        if let Some(level) = &self.level
+            && (level.changes, level.revision) == (changes, revision)
+        {
+            return;
+        }
+        let failed = self.show.set_models(session.models(), &mut self.renderer);
+        let failed = failed
+            .into_iter()
+            .map(|(name, error)| format!("Model “{name}”: {error}"));
+        self.problems.extend(failed);
+        let old = self.level.take();
+
+        let terrain = &session.editor.level().terrain;
+        let known = old.as_ref().map(|old| &old.terrain);
+        let terrain = if known == Some(terrain) {
+            old.as_ref().and_then(|old| old.terrain.clone())
+        } else {
+            let ground = terrain.as_ref().map(Ground::new);
+            let done = self.show.set_ground(ground.as_ref(), &mut self.renderer);
+            self.problems.extend(done.err());
+            terrain.clone()
+        };
+
+        let sky = session.sky();
+        let known = old.as_ref().map(|old| old.sky.as_ref());
+        let same = known.is_some_and(|known| match (known, sky) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        });
+        if !same {
+            let done = self.show.set_sky(sky.map(|sky| &**sky), &mut self.renderer);
+            self.problems
+                .extend(done.err().map(|error| format!("The sky: {error}")));
+        }
+        self.level = Some(Level {
+            terrain,
+            sky: sky.cloned(),
+            changes,
+            revision,
+        });
+    }
+
+    /// Let go of the picture. Call this before the stage is dropped, unless
+    /// the output goes, too.
+    pub fn close(&mut self, output: &mut GpuOutput) {
+        if let Some(target) = self.target.take() {
+            output.remove_view(target.id);
+        }
+        self.current = false;
+        self.drawn = None;
+    }
+}
+
+/// The texture for a picture of `size`, made anew if the size changed.
+fn target<'a>(
+    slot: &'a mut Option<Target>,
+    output: &mut GpuOutput,
+    size: [u32; 2],
+) -> &'a wgpu::TextureView {
+    let old = slot.take();
+    let id = old.as_ref().map(|old| old.id);
+    if let Some(old) = old.filter(|old| old.size == size) {
+        return &slot.insert(old).view;
+    }
+    let device = &output.context().device;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("3D view"),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: output.format(),
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let id = match id {
+        Some(id) => {
+            output.replace_view(id, &view);
+            id
+        }
+        None => output.add_view(&view),
+    };
+    &slot.insert(Target { view, size, id }).view
+}

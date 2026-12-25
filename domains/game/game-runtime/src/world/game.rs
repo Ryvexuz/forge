@@ -60,6 +60,8 @@ pub struct Game {
     /// Size of the window in pixels, for the pointer.
     window: (f32, f32),
     click: Option<Choice>,
+    /// The player pressed `quit` in one of the steps.
+    quit: bool,
 }
 
 impl std::fmt::Debug for Game {
@@ -93,6 +95,7 @@ impl Game {
             since_save: 0,
             window: (1.0, 1.0),
             click: None,
+            quit: false,
         };
         game.add_scripts(&level)?;
         for (id, binding) in scripts {
@@ -193,6 +196,7 @@ impl Game {
     /// Plays one step: input, physics, scripts, and then the level change they asked for, if any.
     pub fn step(&mut self) -> Result<(), String> {
         let contacts = self.world.simulate()?;
+        self.quit |= self.world.input.pressed("quit");
         self.use_menu();
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
         let change = self.world.change.take();
@@ -209,6 +213,11 @@ impl Game {
             Some(LevelRequest::Load(name)) => self.start_level(&name),
             _ => Ok(()),
         }
+    }
+
+    /// Whether the player asked to leave the game, with the action `quit`.
+    pub fn quits(&self) -> bool {
+        self.quit
     }
 
     fn use_menu(&mut self) {

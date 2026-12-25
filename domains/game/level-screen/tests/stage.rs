@@ -1,0 +1,258 @@
+//! The screen with the real picture in it, drawn with the graphics card. No
+//! window is opened.
+//!
+//! With `LEVEL_SCREEN_PICTURES` set to a folder, the pictures are kept there.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use foundation::vec::Vec3;
+use game_editor::session::Session;
+use gpu::{GpuContext, pollster, shared_context, wgpu};
+use level_screen::{LevelScreen, ScreenOutput, Stage};
+use studio_ui::egui::{Event, RawInput};
+use studio_ui::gpu_output::GpuOutput;
+use studio_ui::output::Tessellated;
+use studio_ui::software::Image;
+use studio_ui::{Color32, Context, Key, Modifiers, Rect, Theme, Ui, pos2, vec2};
+
+mod common;
+
+use common::Folder;
+
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const SIZE: [u32; 2] = [1440, 860];
+
+/// One GPU job at a time.
+fn serial() -> MutexGuard<'static, ()> {
+    static GPU: Mutex<()> = Mutex::new(());
+    GPU.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The screen as an application shows it, but into a texture.
+struct Window {
+    ctx: Context,
+    output: Rc<RefCell<GpuOutput>>,
+    stage: Stage,
+    screen: LevelScreen,
+    time: f64,
+    /// Pressed in the next frame.
+    keys: Vec<Key>,
+}
+
+impl Window {
+    fn open(folder: &Folder) -> Self {
+        let gpu = shared_context().expect("a Vulkan or DX12 adapter");
+        let ctx = Context::default();
+        studio_ui::install(&ctx, Theme::Dark);
+        let output = GpuOutput::new(gpu, FORMAT);
+        let stage = Stage::new(&output).expect("a renderer");
+        let mut screen = LevelScreen::new(Session::open(&folder.level()).unwrap());
+        screen.sound = false;
+        let mut window = Self {
+            ctx,
+            output: Rc::new(RefCell::new(output)),
+            stage,
+            screen,
+            time: 0.0,
+            keys: Vec::new(),
+        };
+        window.frame();
+        while window.screen.session().loading() > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+            window.frame();
+        }
+        window
+    }
+
+    fn frame(&mut self) -> Image {
+        self.time += 1.0 / 60.0;
+        let [width, height] = SIZE.map(|side| side as f32);
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height))),
+            time: Some(self.time),
+            events: keys(&mut self.keys),
+            ..RawInput::default()
+        };
+        let Self {
+            ctx,
+            output,
+            stage,
+            screen,
+            ..
+        } = self;
+        let gpu = output.borrow().context().clone();
+        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut app = |ui: &mut Ui| {
+            let ScreenOutput { picture, .. } = screen.show(ui, stage.picture());
+            stage
+                .draw(&mut output.borrow_mut(), screen, picture)
+                .expect("the renderer works");
+        };
+        let mut out = ctx.run_ui(raw, |ui| app(ui));
+        let frame = Tessellated::from_output(ctx, &mut out);
+        let image = draw(&mut output.borrow_mut(), frame);
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(stage.take_problems(), Vec::<String>::new());
+        image
+    }
+
+    fn settled(&mut self) -> Image {
+        for _ in 0..12 {
+            self.frame();
+        }
+        self.frame()
+    }
+}
+
+fn keys(pressed: &mut Vec<Key>) -> Vec<Event> {
+    let event = |key, pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let all = std::mem::take(pressed).into_iter();
+    all.flat_map(|key| [event(key, true), event(key, false)])
+        .collect()
+}
+
+fn draw(output: &mut GpuOutput, frame: Tessellated) -> Image {
+    let ctx = output.context().clone();
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("window"),
+        size: wgpu::Extent3d {
+            width: SIZE[0],
+            height: SIZE[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+    let view = target.create_view(&Default::default());
+    let first = output.draw(frame, &mut encoder, &view, SIZE, Some(Color32::BLACK));
+    (ctx.queue).submit(first.into_iter().chain([encoder.finish()]));
+    let [width, height] = SIZE.map(|side| side as usize);
+    Image {
+        width,
+        height,
+        pixels: read(&ctx, &target),
+    }
+}
+
+fn read(ctx: &GpuContext, texture: &wgpu::Texture) -> Vec<Color32> {
+    let row = (SIZE[0] * 4).next_multiple_of(256);
+    let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(row * SIZE[1]),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        texture.size(),
+    );
+    ctx.queue.submit([encoder.finish()]);
+    buffer.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
+    (ctx.device)
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let data = buffer.get_mapped_range(..).unwrap();
+    data.chunks(row as usize)
+        .flat_map(|line| line[..SIZE[0] as usize * 4].as_chunks::<4>().0)
+        .map(|&[r, g, b, a]| Color32::from_rgba_premultiplied(r, g, b, a))
+        .collect()
+}
+
+fn keep(image: &Image, name: &str) {
+    if let Some(folder) = std::env::var_os("LEVEL_SCREEN_PICTURES") {
+        let path = std::path::Path::new(&folder).join(format!("{name}.png"));
+        std::fs::write(path, image.encode_png().unwrap()).unwrap();
+    }
+}
+
+/// Pixels that clearly differ.
+fn changed(a: &Image, b: &Image) -> usize {
+    let far = |(a, b): (&Color32, &Color32)| {
+        let (a, b) = (a.to_array(), b.to_array());
+        (0..3).any(|c| a[c].abs_diff(b[c]) > 12)
+    };
+    a.pixels
+        .iter()
+        .zip(&b.pixels)
+        .filter(|&pair| far(pair))
+        .count()
+}
+
+#[test]
+fn the_view_shows_the_level_as_it_is_edited_and_played() {
+    let _gpu = serial();
+    let folder = Folder::new("stage");
+    let mut window = Window::open(&folder);
+    let first = window.settled();
+    keep(&first, "edit");
+    assert!(window.stage.picture().is_some());
+    assert_eq!(changed(&first, &window.settled()), 0, "nothing moves");
+
+    // An edit shows at once, and undoing it brings the same picture back.
+    let editor = &mut window.screen.session_mut().editor;
+    let door = 20;
+    let mut to = editor.local(door).unwrap();
+    to.translation += Vec3::new(0.0, 0.0, 6.0);
+    editor.set_local(door, to).unwrap();
+    let moved = window.frame();
+    keep(&moved, "moved");
+    assert!(changed(&first, &moved) > 500);
+    window.screen.session_mut().editor.undo();
+    let back = window.settled();
+    assert!(changed(&first, &back) < 200, "only the menus differ");
+
+    // A second press on F5 stops the game.
+    let press = |window: &mut Window| {
+        window.keys = vec![Key::F5];
+        window.settled()
+    };
+    let game = press(&mut window);
+    keep(&game, "game");
+    let (running, _) = window.screen.game().expect("it runs");
+    assert!(running.picture().models.len() > 10);
+    assert!(
+        changed(&back, &game) > 100_000,
+        "the game has its own camera"
+    );
+    let after = press(&mut window);
+    assert!(window.screen.game().is_none());
+    assert!(changed(&back, &after) < 200, "the level is back");
+}
+
+#[test]
+fn a_view_without_perspective_shows_as_lines_and_comes_back() {
+    let _gpu = serial();
+    let folder = Folder::new("stage-flat");
+    let mut window = Window::open(&folder);
+    window.settled();
+    window.screen.viewport_mut().camera.orthographic = true;
+    window.settled();
+    assert!(window.stage.picture().is_none());
+    window.screen.viewport_mut().camera.orthographic = false;
+    window.settled();
+    assert!(window.stage.picture().is_some());
+}

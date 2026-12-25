@@ -1,0 +1,266 @@
+//! The level as a running game, in the place of the 3D view.
+//!
+//! The game works on a copy. Whatever it does, the level in the editor stays.
+
+use game_editor::session::Session;
+use game_runtime::world::{Game, GameOptions, STEP, Speaker};
+use game_script::LogLevel;
+use studio_ui::egui::{EventFilter, StrokeKind};
+use studio_ui::input::window_events;
+use studio_ui::{Align2, Id, Palette, Pos2, Rect, Sense, Stroke, TextureId, Ui};
+use studio_ui::{accesskit, theme};
+use window_input::desktop::DesktopEvent;
+use window_input::events::EventKind;
+
+use crate::messages::Messages;
+use crate::view::whole;
+
+/// What the wheel reports for one notch.
+const NOTCH: f32 = 120.0;
+
+pub struct Playing {
+    game: Game,
+    speaker: Option<Speaker>,
+    pub paused: bool,
+    /// Take one step although the game is paused.
+    pub one_step: bool,
+    /// How long the game has run.
+    seconds: f64,
+    /// When the last frame was.
+    last: Option<f64>,
+    /// Whether keys go to the game.
+    pub focused: bool,
+    shift: bool,
+    ctrl: bool,
+}
+
+impl Playing {
+    pub fn start(
+        session: &mut Session,
+        sound: bool,
+        messages: &mut Messages,
+    ) -> Result<Self, String> {
+        let game = session.play(GameOptions::default())?;
+        let speaker = match sound.then(Speaker::live) {
+            Some(Ok(speaker)) => Some(speaker),
+            Some(Err(error)) => {
+                messages.add(LogLevel::Warning, format!("There is no sound: {error}"));
+                None
+            }
+            None => None,
+        };
+        Ok(Self {
+            game,
+            speaker,
+            paused: false,
+            one_step: false,
+            seconds: 0.0,
+            last: None,
+            focused: false,
+            shift: false,
+            ctrl: false,
+        })
+    }
+
+    /// The game, and for how many seconds it has run.
+    pub fn game(&self) -> (&Game, f32) {
+        (&self.game, self.seconds as f32)
+    }
+
+    /// Show the picture of the game and let time pass. `false` once the player
+    /// quits. An error means that the game cannot go on.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        picture: Option<TextureId>,
+        messages: &mut Messages,
+    ) -> Result<bool, String> {
+        let rect = ui.available_rect_before_wrap();
+        let response = ui.interact(rect, id, Sense::click_and_drag());
+        response.widget_info(|| {
+            studio_ui::egui::WidgetInfo::labeled(accesskit::Role::Canvas, true, "Game")
+        });
+        let begins = self.last.is_none();
+        if begins || response.is_pointer_button_down_on() {
+            response.request_focus();
+        }
+        let focused = begins || response.has_focus();
+        if focused {
+            // Tab, the arrows and Escape are the game's.
+            let all = EventFilter {
+                tab: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: true,
+            };
+            ui.memory_mut(|memory| memory.set_focus_lock_filter(id, all));
+        }
+        let over = response.contains_pointer();
+        let going = self.pass(ui, rect, (focused, over), messages)?;
+        self.paint(ui, rect, picture, focused);
+        Ok(going)
+    }
+
+    fn pass(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        (focused, over): (bool, bool),
+        messages: &mut Messages,
+    ) -> Result<bool, String> {
+        let scale = ui.pixels_per_point();
+        let corner = (rect.min.to_vec2() * scale).round();
+        let size = (rect.size() * scale).round();
+        self.game.set_window(size.x as usize, size.y as usize);
+        for event in window_events(ui.ctx()).iter() {
+            if let Some(event) = self.translate(event, (corner.x as i32, corner.y as i32), over)
+                && (focused || !steers(&event))
+            {
+                self.game.event(&event);
+            }
+        }
+        if std::mem::replace(&mut self.focused, focused) && !focused {
+            // Nobody tells the game that a key was let go from now on.
+            self.game.event(&DesktopEvent::KillFocus);
+        }
+
+        let now = ui.input(|input| input.time);
+        let passed = self.last.replace(now).map_or(0.0, |last| now - last);
+        if std::mem::take(&mut self.one_step) {
+            self.game.step()?;
+            self.seconds += STEP;
+        } else if !self.paused {
+            self.game.frame(passed)?;
+            self.seconds += passed;
+        }
+        if !self.paused {
+            ui.ctx().request_repaint();
+        }
+        if let Some(speaker) = &mut self.speaker {
+            let view = self.game.picture().view;
+            for problem in speaker.play(&mut self.game, &view) {
+                messages.add(LogLevel::Warning, problem);
+            }
+        }
+        for (level, text) in self.game.world_mut().take_log() {
+            messages.add(level, text);
+        }
+        // They are in the log already.
+        self.game.take_faults();
+        Ok(!self.game.quits())
+    }
+
+    /// An event of the window as the game knows it, with places measured from
+    /// `corner`. `over` tells whether the pointer is above the game.
+    fn translate(
+        &mut self,
+        event: &EventKind,
+        corner: (i32, i32),
+        over: bool,
+    ) -> Option<DesktopEvent> {
+        let (ctrl, shift, t0_us) = (self.ctrl, self.shift, 0);
+        let inside = |x: i32, y: i32| (x - corner.0, y - corner.1);
+        Some(match *event {
+            EventKind::Modifiers(held) => {
+                (self.shift, self.ctrl) = (held.shift, held.ctrl);
+                return None;
+            }
+            EventKind::Key { code, down: true } => DesktopEvent::KeyDown {
+                vk: code as usize,
+                is_repeat: false,
+                ctrl,
+                shift,
+                t0_us,
+            },
+            EventKind::Key { code, down: false } => DesktopEvent::KeyUp { vk: code as usize },
+            EventKind::MouseMove { x, y } => {
+                let (x, y) = inside(x, y);
+                DesktopEvent::MouseMove {
+                    x,
+                    y,
+                    lbutton: false,
+                    rbutton: false,
+                    mbutton: false,
+                    shift,
+                    t0_us,
+                }
+            }
+            EventKind::MouseButton { button, down, x, y } if over || !down => {
+                let (x, y) = inside(x, y);
+                DesktopEvent::MouseButton {
+                    button,
+                    down,
+                    x,
+                    y,
+                    shift,
+                    t0_us,
+                }
+            }
+            EventKind::Wheel { y, .. } if over => DesktopEvent::MouseWheel {
+                delta: (y * NOTCH).round() as i16,
+            },
+            EventKind::GamepadAxis {
+                gamepad,
+                axis,
+                value,
+            } => DesktopEvent::GamepadAxis {
+                gamepad,
+                axis,
+                value,
+                normalized: axis.normalize(value),
+                t0_us,
+            },
+            EventKind::GamepadButton {
+                gamepad,
+                button,
+                down,
+            } => DesktopEvent::GamepadButton {
+                gamepad,
+                button,
+                down,
+                t0_us,
+            },
+            EventKind::Focus { gained: false } => DesktopEvent::KillFocus,
+            _ => return None,
+        })
+    }
+
+    fn paint(&self, ui: &Ui, rect: Rect, picture: Option<TextureId>, focused: bool) {
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let p = Palette::of(ui);
+        let painter = ui.painter().with_clip_rect(rect);
+        match picture {
+            Some(picture) => whole(&painter, picture, rect),
+            None => {
+                painter.rect_filled(rect, 0.0, p.window);
+                let text = "The game runs, but there is no graphics card to show it";
+                let at = rect.center();
+                painter.text(at, Align2::CENTER_CENTER, text, theme::body(), p.text_weak);
+            }
+        }
+        // So that nobody takes the game for the level.
+        let color = if focused { p.success } else { p.text_weak };
+        painter.rect_stroke(rect, 0.0, Stroke::new(2.0, color), StrokeKind::Inside);
+        if self.paused {
+            let at = Pos2::new(rect.center().x, rect.top() + 12.0);
+            let text = painter.layout_no_wrap("Paused".to_owned(), theme::body(), p.on_selection);
+            let place = Align2::CENTER_TOP.anchor_size(at, text.size());
+            painter.rect_filled(place.expand2([8.0, 4.0].into()), theme::RADIUS, p.selection);
+            painter.galley(place.min, text, p.on_selection);
+        }
+    }
+}
+
+/// Whether an event may only come to the game while it is in use.
+fn steers(event: &DesktopEvent) -> bool {
+    !matches!(
+        event,
+        DesktopEvent::KeyUp { .. }
+            | DesktopEvent::KillFocus
+            | DesktopEvent::MouseButton { down: false, .. }
+            | DesktopEvent::GamepadButton { down: false, .. }
+    )
+}

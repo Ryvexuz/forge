@@ -92,6 +92,7 @@ pub fn all() -> CommandSet {
         new("panel_files", "View", "Project Files"),
         new("panel_properties", "View", "Properties"),
         new("panel_ground", "View", "Ground"),
+        new("panel_messages", "View", "Messages"),
         new("rescan", "View", "Look for New Files"),
         new("palette", "View", "Find Command…")
             .icon(Icon::Search)
@@ -99,6 +100,13 @@ pub fn all() -> CommandSet {
         new("play", "Play", "Play")
             .icon(Icon::Play)
             .shortcut(plain(Key::F5)),
+        new("pause", "Play", "Pause")
+            .icon(Icon::Pause)
+            .shortcut(plain(Key::F6))
+            .checked(false),
+        new("step", "Play", "One Step")
+            .icon(Icon::StepForward)
+            .shortcut(plain(Key::F7)),
         new("part_collider", "Add Part", "Physics Shape").icon(Icon::Zone),
         new("part_light", "Add Part", "Light").icon(Icon::Light),
         new("part_camera", "Add Part", "Camera").icon(Icon::Camera),
@@ -186,6 +194,7 @@ pub fn menus() -> Vec<Menu> {
                         "panel_files",
                         "panel_properties",
                         "panel_ground",
+                        "panel_messages",
                         "panels",
                     ]),
                 )),
@@ -193,11 +202,14 @@ pub fn menus() -> Vec<Menu> {
                 Command("palette"),
             ],
         ),
-        Menu::new("Play", [Command("play")]),
+        Menu::new("Play", list(&PLAY)),
     ]
 }
 
-pub const TOOLBAR: [ToolbarItem; 19] = {
+/// What also works while the keyboard belongs to the game.
+pub const PLAY: [&str; 3] = ["play", "pause", "step"];
+
+pub const TOOLBAR: [ToolbarItem; 21] = {
     use ToolbarItem::{Icon, Separator, Text};
     [
         Icon("save"),
@@ -219,6 +231,8 @@ pub const TOOLBAR: [ToolbarItem; 19] = {
         Icon("palette"),
         Separator,
         Text("play"),
+        Icon("pause"),
+        Icon("step"),
     ]
 };
 

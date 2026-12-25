@@ -22,6 +22,7 @@ use viewport_tools::Change;
 mod marks;
 mod paint;
 mod parts;
+mod picture;
 mod prefabs;
 mod shapes;
 mod structure;
