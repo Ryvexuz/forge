@@ -16,7 +16,8 @@ broadsword-game --level game/levels/gate.bslevel --server              let other
 broadsword-game --level game/levels/gate.bslevel --join <address>      play in the game of another
 ```
 
-[NETWORK.md](NETWORK.md) explains playing together.
+[NETWORK.md](NETWORK.md) explains playing together, [STREAMING.md](STREAMING.md) levels that are
+loaded in parts.
 
 [key_and_door](../../../../platform/game-script/examples/key_and_door) is a complete example.
 
