@@ -16,6 +16,8 @@ pub mod commands;
 pub mod controls;
 pub mod edit;
 pub mod fonts;
+pub mod gpu_output;
+pub mod gpu_screens;
 pub mod harness;
 pub mod icons;
 pub mod input;

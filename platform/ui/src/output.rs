@@ -70,6 +70,23 @@ impl Tessellated {
         result
     }
 
+    /// Takes over the textures without drawing, for a window that shows nothing
+    /// at the moment. Later frames need them.
+    pub fn textures_only<O: Output>(mut self, output: &mut O) -> Result<(), O::Error> {
+        self.primitives.clear();
+        let textures = std::mem::take(&mut self.textures);
+        let result = textures
+            .set
+            .iter()
+            .flat_map(|(id, deltas)| deltas.iter().map(move |delta| (*id, delta)))
+            .try_for_each(|(id, delta)| output.set_texture(id, delta));
+        for id in &textures.free {
+            output.free_texture(*id);
+        }
+        discard(textures);
+        result
+    }
+
     /// The triangles and the texture changes, for drawing them later.
     pub(crate) fn into_parts(mut self) -> (Vec<ClippedPrimitive>, TexturesDelta) {
         (

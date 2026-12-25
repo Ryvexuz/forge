@@ -41,17 +41,26 @@ use crate::theme::Theme;
 /// Draws frames into windows. All windows share the textures, so frames have
 /// to be drawn in the order they come.
 pub trait Screens {
+    /// A window was opened. It is not visible yet.
+    fn open(&mut self, _: ViewportId, _: &UiWindow) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Draws a frame and shows it. The first frame of a window comes before the
-    /// window is visible.
+    /// window is visible. `false` means the window had nowhere to draw to; the
+    /// runner tries again soon.
     fn show(
         &mut self,
         id: ViewportId,
         window: &UiWindow,
         size: [u32; 2],
         frame: Tessellated,
-    ) -> Result<(), String>;
+    ) -> Result<bool, String>;
 
-    /// A window is about to go away.
+    /// Takes over a frame's textures. The window has no size at the moment.
+    fn skip(&mut self, frame: Tessellated);
+
+    /// A window is about to go away. Nothing may use it after this.
     fn close(&mut self, id: ViewportId);
 }
 
@@ -75,6 +84,8 @@ impl Default for Options {
         }
     }
 }
+
+const FRAME: Duration = Duration::from_millis(16);
 
 /// When each window wants its next frame. egui sets it from any thread.
 #[derive(Default)]
@@ -113,8 +124,9 @@ struct OpenWindow {
 }
 
 struct Shared<S> {
-    windows: HashMap<ViewportId, OpenWindow>,
+    // Before the windows, which it draws into: fields go away in this order.
     screens: S,
+    windows: HashMap<ViewportId, OpenWindow>,
     options: Options,
     alarms: Arc<Alarms>,
     start: Instant,
@@ -318,6 +330,7 @@ impl<S: Screens> Shared<S> {
             ..options
         };
         let window = UiWindow::open(&title, hidden)?;
+        self.screens.open(id, &window)?;
         let reader = self
             .options
             .screen_reader
@@ -453,19 +466,24 @@ impl<S: Screens> Shared<S> {
             return Ok(true);
         };
         let (width, height) = open.input.size();
+        let mut again = false;
         if width == 0 || height == 0 {
-            // Nothing to see, but the next frame needs the textures. Their
-            // changes come with a frame of one pixel.
-            self.screens.show(id, &open.window, [1, 1], frame)?;
+            self.screens.skip(frame);
         } else {
-            self.screens
+            again = !self
+                .screens
                 .show(id, &open.window, [width, height], frame)?;
         }
         if !open.shown {
             open.shown = true;
             if open.visible {
                 open.window.show();
+                // Some systems drop what was drawn before a window showed.
+                again = true;
             }
+        }
+        if again {
+            self.alarms.set(id, Instant::now() + FRAME);
         }
         let inside = !open.input.pointer_outside();
         let scale = open.input.pixels_per_point();

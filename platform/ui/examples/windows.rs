@@ -1,19 +1,20 @@
 //! Two real windows, to try by hand and to check with a screen reader.
 //!
 //! ```text
-//! windows [seconds]
+//! windows [seconds] [gpu]
 //! ```
 //!
 //! It closes by itself after the given time, 60 seconds if none is given, and
-//! draws at most 60 frames a second.
+//! draws at most 60 frames a second. With `gpu` it uses the graphics card.
 
 use std::time::{Duration, Instant};
 
-use studio_ui::app::{Options, Runner};
+use studio_ui::app::{Options, Runner, Screens};
 use studio_ui::controls::button::{Button, checkbox};
 use studio_ui::controls::number::{NumberField, NumberSpec};
 use studio_ui::controls::text::TextField;
 use studio_ui::egui::{ViewportBuilder, ViewportId};
+use studio_ui::gpu_screens::GpuScreens;
 use studio_ui::software_screens::SoftwareScreens;
 use studio_ui::{CentralPanel, theme};
 
@@ -22,12 +23,19 @@ fn main() -> Result<(), String> {
         .nth(1)
         .map_or(Ok(60.0), |text| text.parse::<f64>())
         .map_err(|e| format!("seconds: {e}"))?;
+    match std::env::args().nth(2).as_deref() {
+        Some("gpu") => show(seconds, GpuScreens::default()),
+        _ => show(seconds, SoftwareScreens::default()),
+    }
+}
+
+fn show<S: Screens + 'static>(seconds: f64, screens: S) -> Result<(), String> {
     let end = Instant::now() + Duration::from_secs_f64(seconds);
     let options = Options {
         most_frames_per_second: 60.0,
         ..Options::default()
     };
-    let mut runner = Runner::new("Studio windows", options, SoftwareScreens::default())?;
+    let mut runner = Runner::new("Studio windows", options, screens)?;
     let mut name = String::from("Lamp");
     let mut power = [60.0];
     let mut on = [true];

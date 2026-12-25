@@ -48,7 +48,7 @@ impl Screens for SoftwareScreens {
         window: &UiWindow,
         size: [u32; 2],
         frame: Tessellated,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Ok(()) = frame.draw(&mut self.renderer, size);
         let image = &self.renderer.image;
         let bgra: Vec<u8> = image
@@ -60,7 +60,11 @@ impl Screens for SoftwareScreens {
         if self.keep {
             self.pictures.insert(id, image.clone());
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn skip(&mut self, frame: Tessellated) {
+        let Ok(()) = frame.textures_only(&mut self.renderer);
     }
 
     fn close(&mut self, id: ViewportId) {
