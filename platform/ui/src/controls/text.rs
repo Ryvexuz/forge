@@ -1,7 +1,7 @@
 //! One-line text entry.
 
 use egui::TextBuffer as _;
-use egui::text::{CCursorRange, CharIndex};
+use egui::text::{CCursor, CCursorRange, CharIndex};
 use egui::{
     FontId, Id, Key, Margin, PointerButton, Response, Stroke, StrokeKind, TextEdit, Ui, vec2,
 };
@@ -227,6 +227,14 @@ pub(crate) fn select_all(ui: &Ui, id: Id, text: &str) {
     state
         .cursor
         .set_char_range(Some(CCursorRange::select_all_str(text)));
+    state.store(ui.ctx(), id);
+}
+
+/// Selects this many characters at the start, with the caret behind them.
+pub(crate) fn select_first(ui: &Ui, id: Id, characters: usize) {
+    let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    let range = CCursorRange::two(CCursor::new(0), CCursor::new(characters));
+    state.cursor.set_char_range(Some(range));
     state.store(ui.ctx(), id);
 }
 
