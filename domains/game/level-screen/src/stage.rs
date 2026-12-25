@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use game_runtime::world::{Ground, Overlay, Show};
+use game_runtime::world::{Ground, Overlay, Show, lamps_of};
 use gpu::scene::{Detail, SceneRenderer};
 use live_link::level_document::Terrain;
 use preview_stage::PreviewStage;
@@ -28,6 +28,8 @@ struct Drawn {
     size: [u32; 2],
     changes: u64,
     revision: u64,
+    /// Particles that moved.
+    burning: u64,
 }
 
 pub struct Stage {
@@ -51,6 +53,8 @@ pub struct Stage {
 struct Level {
     terrain: Option<Terrain>,
     sky: Option<Arc<[u8]>>,
+    /// The state of the pictures of particles.
+    pictured: u64,
     changes: u64,
     revision: u64,
 }
@@ -186,14 +190,17 @@ impl Stage {
         } else if let Some(view) = screen.viewport().view() {
             self.update(screen);
             let editor = &screen.session().editor;
-            let Some(picture) = editor.picture(&view) else {
+            let Some(mut picture) = editor.picture(&view) else {
                 return Ok(before.is_some());
             };
+            picture.effects = screen.burning().shown();
+            picture.lights.extend(lamps_of(&picture.effects));
             let now = Drawn {
                 view,
                 size,
                 changes: screen.changes(),
                 revision: editor.revision(),
+                burning: screen.burning().changes(),
             };
             if self.drawn.as_ref() == Some(&now) {
                 Ok(true)
@@ -221,11 +228,17 @@ impl Stage {
     fn update(&mut self, screen: &LevelScreen) {
         let session = screen.session();
         let (changes, revision) = (screen.changes(), session.editor.revision());
+        let (pictured, _) = screen.burning().pictures();
         if let Some(level) = &self.level
-            && (level.changes, level.revision) == (changes, revision)
+            && (level.changes, level.revision, level.pictured) == (changes, revision, pictured)
         {
             return;
         }
+        let (_, pictures) = screen.burning().pictures();
+        let failed = self.show.set_pictures(pictures, &mut self.renderer);
+        let failed = failed.into_iter();
+        self.problems
+            .extend(failed.map(|(name, error)| format!("Picture “{name}”: {error}")));
         let failed = self.show.set_models(session.models(), &mut self.renderer);
         let failed = failed
             .into_iter()
@@ -259,6 +272,7 @@ impl Stage {
         self.level = Some(Level {
             terrain,
             sky: sky.cloned(),
+            pictured,
             changes,
             revision,
         });

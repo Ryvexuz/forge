@@ -21,6 +21,23 @@ pub fn read(root: &Path, path: &str) -> Result<gpu::scene::Picture, String> {
     gpu::scene::Picture::from_file(&bytes)
 }
 
+/// The paths in the project of the pictures that the effect at `path` names,
+/// and what is wrong with one of them.
+pub fn picture_paths(path: &str, def: &EffectDef) -> (BTreeMap<String, String>, Option<String>) {
+    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let mut paths = BTreeMap::new();
+    let mut problem = None;
+    for file in def.pictures() {
+        match resolve_uri(folder, file) {
+            Some(path) => {
+                paths.insert(file.to_owned(), path);
+            }
+            None => problem = Some(format!("`{file}` points outside the project")),
+        }
+    }
+    (paths, problem)
+}
+
 /// How the effect moves while it is tried.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Moves {
@@ -270,24 +287,18 @@ impl Trial {
             return;
         }
         self.looked = Some(looked);
-        self.problem = None;
         self.waiting = false;
         self.pictures.clear();
-        let folder = now.path.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let mut paths = BTreeMap::new();
-        for file in def.pictures() {
-            let Some(path) = resolve_uri(folder, file) else {
-                self.problem = Some(format!("`{file}` points outside the project"));
-                continue;
-            };
-            match library.get(ctx, &path) {
+        let (paths, problem) = picture_paths(now.path, def);
+        self.problem = problem;
+        for path in paths.values() {
+            match library.get(ctx, path) {
                 Some(Ok(picture)) => {
                     self.pictures.insert(path.clone(), picture);
                 }
                 Some(Err(error)) => self.problem = Some(format!("`{path}`: {error}")),
                 None => self.waiting = true,
             }
-            paths.insert(file.to_owned(), path);
         }
         let made = match Effect::new(without(def, &self.hidden)) {
             Ok(effect) => Arc::new(effect),

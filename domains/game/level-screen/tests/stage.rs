@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use foundation::vec::Vec3;
+use foundation::vec::{DVec3, Vec3};
 use game_editor::session::Session;
 use gpu::{GpuContext, pollster, shared_context, wgpu};
 use level_screen::{Editor, LevelScreen, ScreenOutput, Stage};
@@ -405,4 +405,43 @@ fn a_particle_effect_burns_in_its_panel() {
     let again = window.settled();
     keep(&again, "effect after graph");
     assert!(bright(&again) > 200, "{} pixels burn", bright(&again));
+}
+
+/// A fire in the level burns while the level is edited, and lights it.
+#[test]
+fn effects_burn_in_the_level_while_it_is_edited() {
+    let _gpu = serial();
+    let folder = Folder::new("burning-level");
+    std::fs::write(folder.0.join("fire.bsfx"), vfx::READY_MADE[0].1).unwrap();
+    let mut window = Window::open(&folder);
+    let at = DVec3::new(0.0, 0.1, 2.0);
+    let camera = &mut window.screen.viewport_mut().camera;
+    camera.frame(at + DVec3::Y * 0.8, 1.2, [800.0, 750.0]);
+    let cold = window.settled();
+    let session = window.screen.session_mut();
+    let fire = session.place("fire.bsfx", at).unwrap();
+    session.editor.select([]);
+    while window.screen.burning().count() < 20 {
+        std::thread::sleep(Duration::from_millis(1));
+        window.frame();
+    }
+    let first = window.settled();
+    keep(&first, "level burns");
+    let moved = changed(&cold, &first);
+    assert!(moved > 2000, "it burns, but only {moved} pixels differ");
+    let second = window.settled();
+    let moved = changed(&first, &second);
+    assert!(moved > 50, "it goes on, but only {moved} pixels differ");
+
+    // Time can stand still. The particles stay, and nothing is drawn again.
+    window.keys = vec![Key::P];
+    let still = window.settled();
+    assert_eq!(changed(&still, &window.settled()), 0);
+    assert!(window.screen.burning().count() > 20);
+    let session = window.screen.session_mut();
+    session.editor.select([fire]);
+    session.editor.delete_selected().unwrap();
+    let after = window.settled();
+    assert_eq!(window.screen.burning().count(), 0);
+    assert!(changed(&cold, &after) < 200, "it is as cold as before");
 }

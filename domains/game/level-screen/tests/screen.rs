@@ -7,7 +7,7 @@ use foundation::vec::DVec3;
 use game_editor::session::Session;
 use level_screen::{Editor, LevelScreen, Request, ScreenOutput};
 use live_link::level_document::{
-    Animation, Effect, Entity, LevelDocument, LightKind, Shape, Terrain,
+    Animation, Body, Collider, Components, Effect, Entity, LevelDocument, LightKind, Shape, Terrain,
 };
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
@@ -849,4 +849,62 @@ fn a_particle_effect_is_made_and_given_to_an_object() {
     });
     let game = game_runtime::world::Project::open(&folder.level());
     assert!(game.is_ok(), "{:?}", game.err());
+}
+
+#[test]
+fn effects_go_on_in_the_level_and_hit_what_is_there() {
+    let folder = Folder::new("effect-level");
+    let drops = r#"{"format":"particle-effect","version":1,"emitters":[{"name":"drops",
+        "rate":100,"life":3,"speed":0,"gravity":1,"size":0.1,"hits":{"bounce":0,"radius":0}}]}"#;
+    std::fs::write(folder.0.join("drops.bsfx"), drops).unwrap();
+    // A table, one metre high.
+    let mut level = LevelDocument::new("Table");
+    let shape = Shape::Box([4.0, 1.0, 4.0]);
+    let table = Components {
+        collider: Some(Collider::new(shape, Body::Static)),
+        ..Components::default()
+    };
+    level
+        .entities
+        .insert(1, Entity::new("Table", table).at([0.0, 0.5, 0.0]));
+    let mut h = new(&folder, level);
+    let session = h.state.screen.session_mut();
+    let at = DVec3::new(0.0, 3.0, 0.0);
+    let id = session.place("drops.bsfx", at).unwrap();
+    until(&mut h, "drops", |h| h.state.screen.burning().count() > 150);
+    // How low the lowest one is.
+    let lowest = |h: &Screen| {
+        let mut heights = Vec::new();
+        for shown in h.state.screen.burning().shown() {
+            for batch in shown.running.batches() {
+                batch.draw(1.0, &mut heights, |drawn| drawn.position.y);
+            }
+        }
+        heights.into_iter().fold(f32::INFINITY, f32::min)
+    };
+    assert!((0.9..1.1).contains(&lowest(&h)), "{}", lowest(&h));
+
+    // Without the table they fall on.
+    let editor = &mut h.state.screen.session_mut().editor;
+    editor.select([1]);
+    editor.delete_selected().unwrap();
+    until(&mut h, "deep drops", |h| lowest(h) < -5.0);
+
+    // What its panel says counts before it is saved.
+    h.state.screen.open_file("drops.bsfx");
+    h.settle();
+    let Some(Editor::Effect(panel)) = h.state.screen.editor_of("drops.bsfx") else {
+        panic!("the effect is open");
+    };
+    assert_eq!(panel.effect().emitters[0].rate, 100.0);
+    fill(&mut h, Role::SpinButton, "Per second", "0");
+    h.click(Role::Tab, "Table");
+    until(&mut h, "the last drop", |h| {
+        h.state.screen.burning().count() == 0
+    });
+    let editor = &mut h.state.screen.session_mut().editor;
+    editor.select([id]);
+    editor.delete_selected().unwrap();
+    h.settle();
+    assert!(h.state.screen.burning().shown().is_empty());
 }

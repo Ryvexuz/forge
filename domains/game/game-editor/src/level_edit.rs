@@ -520,6 +520,16 @@ impl LevelEditor {
         (self.chain(id).into_iter()).fold(DTransform::IDENTITY, |above, at| place(above, wide(at)))
     }
 
+    /// Where `id` stands in the world, as the game has it.
+    pub fn stands(&self, id: u64) -> Transform {
+        let at = self.world(id);
+        Transform {
+            translation: at.translation.into(),
+            rotation: narrow(at.rotation),
+            scale: at.scale.into(),
+        }
+    }
+
     /// From the object's own space into the world.
     pub fn world_matrix(&self, id: u64) -> DMat4 {
         self.world(id).to_mat4()

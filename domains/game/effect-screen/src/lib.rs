@@ -23,7 +23,9 @@ mod inspector;
 mod outline;
 mod trial;
 
-pub use trial::{Light, Moves, Setting, Trial};
+pub use trial::{
+    Library as Pictures, Light, Moves, Setting, Trial, picture_paths, read as read_picture,
+};
 
 use document::{Document, EffectFormat};
 use inspector::Work;
@@ -145,6 +147,11 @@ impl EffectScreen {
 
     pub fn effect(&self) -> &EffectDef {
         self.document.now()
+    }
+
+    /// Changes with every change of [`Self::effect`].
+    pub fn revision(&self) -> u64 {
+        self.document.revision()
     }
 
     pub fn chosen(&self) -> &Chosen {

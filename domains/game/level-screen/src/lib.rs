@@ -28,6 +28,7 @@ use studio_ui::{
 use viewport_tools::{Mode, Side, Space};
 
 mod beside;
+mod burning;
 mod commands;
 mod files;
 mod graphs;
@@ -43,6 +44,7 @@ pub use stage::Stage;
 
 use beside::Beside;
 pub use beside::Editor;
+pub use burning::Burning;
 use files::{Pick, ProjectFiles};
 use ground::Ground;
 use inspector::Inspector;
@@ -161,6 +163,7 @@ pub struct LevelScreen {
     playing: Option<Playing>,
     messages: Messages,
     beside: Beside,
+    burning: Burning,
     /// Whether games may be heard.
     pub sound: bool,
     /// Counts what [`Stage`] has to know besides the editor's revision.
@@ -291,6 +294,7 @@ impl DockContent for Panels<'_> {
 impl LevelScreen {
     pub fn new(session: Session) -> Self {
         Self {
+            burning: Burning::new(session.root()),
             session,
             viewport: Viewport::default(),
             commands: commands::all(),
@@ -342,6 +346,11 @@ impl LevelScreen {
     /// seconds it has.
     pub fn game(&self) -> Option<(&Game, f32)> {
         self.playing.as_ref().map(Playing::game)
+    }
+
+    /// The particle effects of the level as they go on in the 3D view.
+    pub fn burning(&self) -> &Burning {
+        &self.burning
     }
 
     fn changes(&self) -> u64 {
@@ -480,6 +489,7 @@ impl LevelScreen {
                 self.question = Some(Question::UnsavedFile(path.to_owned()));
             } else {
                 self.beside.close(path);
+                self.burning.refresh();
             }
         }
         if let Some(first) = self.messages.take_errors().first() {
@@ -499,6 +509,14 @@ impl LevelScreen {
             ..ScreenOutput::default()
         };
         if let Some(seen) = seen {
+            // Nobody sees them while a game runs or the view is behind others.
+            if self.playing.is_none() {
+                let changes = self.changes;
+                (self.burning).update(&ctx, &self.session, &self.beside, changes);
+                for problem in self.burning.take_problems() {
+                    self.messages.add(LogLevel::Error, problem);
+                }
+            }
             picked.extend(seen.picked);
             for problem in &seen.problems {
                 self.complain(problem);
@@ -560,6 +578,7 @@ impl LevelScreen {
         }
         if focused && (came_back || time - self.looked > LOOK) {
             self.looked = time;
+            self.burning.refresh();
             if !self.told && self.question.is_none() && self.session.changed_outside() {
                 self.told = true;
                 self.question = Some(Question::Changed);
@@ -577,6 +596,7 @@ impl LevelScreen {
             view,
             playing,
             beside,
+            burning,
             ..
         } = self;
         let editor = &session.editor;
@@ -619,6 +639,7 @@ impl LevelScreen {
             ("flat", Some(viewport.camera.orthographic)),
             ("grid", Some(view.grid)),
             ("colliders", Some(view.all_colliders)),
+            ("effects", Some(burning.moves)),
         ] {
             set(id, true, checked);
         }
@@ -883,6 +904,7 @@ impl LevelScreen {
             "snap" => self.viewport.snapping ^= true,
             "grid" => self.view.grid ^= true,
             "colliders" => self.view.all_colliders ^= true,
+            "effects" => self.burning.moves ^= true,
             "flat" => self.viewport.camera.orthographic ^= true,
             "frame" => {
                 let shapes = self.session.shapes();

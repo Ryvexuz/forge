@@ -199,7 +199,8 @@ Studio makes and edits effects ([effect-screen](../../effect-screen/src/lib.rs))
 Effect…* in the level editor, or a double click on the file. New emitters can come from ready-made
 effects. The effect goes on in its panel while it is changed, standing still or moving, in wind and at
 day or night. An effect file dragged into the level becomes an object, and *Effect* in the properties
-of an object gives it one.
+of an object gives it one. In the 3D view of the level, effects go on as they do in the game, with its
+wind and gravity, and hit its physics shapes. *View, Moving Effects* (P) lets their time stand still.
 
 Effects decide nothing. Every computer moves its own particles, a dedicated server has none, and
 whoever joins later sees those that go on.

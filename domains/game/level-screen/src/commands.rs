@@ -95,6 +95,10 @@ pub fn all() -> CommandSet {
             .icon(Icon::Zone)
             .shortcut(plain(Key::C))
             .checked(false),
+        new("effects", "View", "Moving Effects")
+            .icon(Icon::Sparks)
+            .shortcut(plain(Key::P))
+            .checked(true),
         new("panels", "View", "Reset Panels"),
         new("panel_objects", "View", "Objects"),
         new("panel_files", "View", "Project Files"),
@@ -204,6 +208,7 @@ pub fn menus() -> Vec<Menu> {
                 Separator,
                 Command("grid"),
                 Command("colliders"),
+                Command("effects"),
                 Separator,
                 Submenu(Menu::new(
                     "Panels",

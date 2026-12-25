@@ -20,11 +20,9 @@ live-link = { path = "../../../core/live-link" }
 preview-stage = { path = "../preview-stage" }
 sound-screen = { path = "../sound-screen" }
 studio-ui = { path = "../../../platform/ui" }
+vfx = { path = "../../../platform/vfx" }
 viewport-tools = { path = "../../../platform/viewport-tools" }
 window-input = { path = "../../../platform/window-input" }
-
-[dev-dependencies]
-vfx = { path = "../../../platform/vfx" }
 
 [lints]
 workspace = true
