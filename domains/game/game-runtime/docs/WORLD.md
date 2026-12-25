@@ -432,6 +432,7 @@ step is 1/60 s.
 |---|---|
 | `wait 60` | Plays 60 steps, which also pass in a pause of the game |
 | `until 600 CHECK` | Plays until the check is true, for 600 steps at most. If the game is lost meanwhile, it gives up 300 steps later |
+| `repeat 3000 until CHECK` … `end` | Does the lines between them over and over, for 3000 steps at most. See below |
 | `expect CHECK` | Ends the rehearsal unless the check is true |
 | `tap space` | Presses a control for a step |
 | `hold w`, `hold pad:left_x -0.5`, `let go w` | Holds a control until it is let go. Between two uses of the same control at least one step passes |
@@ -451,6 +452,26 @@ step is 1/60 s.
 | `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, the hooks of each script, and what the longest steps spent their time on |
 | `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it, without menus |
 | `measure 100 still` | Draws the same moment again and again, to compare one quality or place with another |
+
+A game that is changed a little takes a little longer or shorter, and then a fixed list of instructions
+meets it at the wrong moment. `repeat` does not mind:
+
+```text
+# Walks around the furnace and shoots until no machine is left.
+hold mouse:left
+repeat 3000 until Rules left = 0
+    go me 7.6 4.5 by camera
+    go me 7.6 -4.5 by camera
+    go me -7.4 -4.5 by camera
+    go me -7.4 4.5 by camera
+end
+let go mouse:left
+```
+
+It looks at the check after every step and stops at once when it is true, also in the middle of a `go`
+or `wait`, and before the first round. What `hold` holds stays held. If the check does not come true in
+time, or the game is lost for 300 steps, the rehearsal ends there. Blocks can be in each other. Players
+cannot come or go in one, and `measure` cannot be in one.
 
 Controls have the [names that `input.toml` uses](#input). `me` as the name of an entity is the one that belongs to
 the player. If several have the same name, `Crate` is the oldest of them and `Crate#2` the second oldest.
