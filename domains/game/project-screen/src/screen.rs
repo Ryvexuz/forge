@@ -251,7 +251,7 @@ impl ProjectScreen {
                 .collect();
             let place = |kind| FileKind::ALL.iter().position(|it| *it == kind);
             let mut at = [wanted.kind.and_then(place).map_or(0, |at| at + 1)];
-            let _ = choice(ui, "Kind", &kinds, &mut at, 100.0);
+            let _ = choice(ui, "Kind of file", &kinds, &mut at, 100.0);
             wanted.kind = (at[0].checked_sub(1)).map(|at| FileKind::ALL[at]);
 
             let known = self.project.as_ref().map_or(&[][..], |it| &it.labels);

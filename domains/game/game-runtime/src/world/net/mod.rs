@@ -12,6 +12,7 @@ pub(super) mod party;
 pub(super) mod past;
 pub(super) mod server;
 mod settings;
+mod slack;
 pub(super) mod state;
 pub(super) mod wire;
 

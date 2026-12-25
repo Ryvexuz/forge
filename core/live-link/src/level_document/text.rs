@@ -14,8 +14,8 @@ use super::{
     Components, Content, Effect, Entity, Fog, GroundLayer, Held, Joint, LEVEL_DOCUMENT_HEADER,
     LayerMix, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS,
     MAX_HEIGHTFIELD_SIDE, Model, NavLink, NavSize, NavVolume, Override, Parts, Prefab,
-    PrefabInstance, PrefabNode, ReverbShape, ReverbZone, Script, Shape, Sound, Sun, Terrain, Value,
-    Vehicle, Walker, Wheel, WorldSettings,
+    PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone, Script, Shape, Sound, Sun,
+    Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -231,6 +231,9 @@ impl Writer {
         }
         if let Some(wheel) = c.wheel {
             self.line(&wheel.write());
+        }
+        if let Some(ragdoll) = c.ragdoll {
+            self.line(&ragdoll.write());
         }
         if let Some(group) = &c.spawn {
             self.line(&format!("spawn {group}"));
@@ -906,6 +909,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "joint" => c.joint = Some(Joint::read(line)?),
         "vehicle" => c.vehicle = Some(Vehicle::read(line)?),
         "wheel" => c.wheel = Some(Wheel::read(line)?),
+        "ragdoll" => c.ragdoll = Some(Ragdoll::read(line)?),
         "spawn" => c.spawn = Some(line.name("a spawn group")?),
         "script" => {
             c.script = Some(Script {

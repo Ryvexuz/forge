@@ -131,7 +131,7 @@ impl World {
             drag: vehicle.drag,
             backwards: true,
         };
-        let here = self.moves_here(id) && !self.bodies.is_broken(id);
+        let here = self.moves_here(id) && self.bodies.is_whole(id);
         let physics = &mut self.bodies.physics;
         // It may have gone with its body.
         let _ = physics.remove_vehicle(id);
@@ -204,7 +204,8 @@ impl World {
         if (now.translation - to.translation).length() < STILL && turned < STILL * STILL {
             return;
         }
-        self.entities.place(wheel, to, |_| false, &mut Vec::new());
+        self.entities
+            .place(wheel, to, |_, _| false, &mut Vec::new());
         self.note(wheel);
     }
 

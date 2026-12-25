@@ -10,6 +10,7 @@
 //! script 21 812736418273
 //! state 21 "visits" 3
 //! broken 21 90af31bc 4253…
+//! limp 22 4253…
 //! ```
 //!
 //! Lines after `world` belong to that level, those after `group` to that group. Numbers are ids of
@@ -31,6 +32,7 @@ use live_link::level_document::Joint;
 use super::breaking::BrokenState;
 use super::joints::KeptJoint;
 use super::kept::{Kept, Member};
+use super::limp::{KeptLimp, LimpState};
 use super::saves::{line, read_line};
 use super::walk::{GoalTo, WalkGoal};
 
@@ -78,6 +80,13 @@ impl Memory {
                 }
                 if let Some(broken) = &one.broken {
                     *out += &format!("broken {id} {} {}\n", broken.recipe, hex(&broken.parts));
+                }
+                match &one.limp {
+                    Some(KeptLimp::Up) => *out += &format!("limp {id} up\n"),
+                    Some(KeptLimp::Lying(limbs)) => {
+                        *out += &format!("limp {id} {}\n", hex(&limbs.0));
+                    }
+                    None => {}
                 }
             }
         }
@@ -163,7 +172,7 @@ impl Reader {
                 let one = read_member(ScriptValue::from_json(text)?)?;
                 kept.members.insert(number, one);
             }
-            "property" | "state" | "script" | "broken" => {
+            "property" | "state" | "script" | "broken" | "limp" => {
                 let one = kept.members.get_mut(&number);
                 let one = one.ok_or("it belongs to no entity")?;
                 if word == "script" {
@@ -177,6 +186,16 @@ impl Reader {
                     one.broken = Some(BrokenState {
                         recipe: recipe.to_owned(),
                         parts: bytes(parts).ok_or("its parts are damaged")?.into(),
+                    });
+                    return Ok(());
+                }
+                if word == "limp" {
+                    one.limp = Some(match text {
+                        "up" => KeptLimp::Up,
+                        limbs => {
+                            let limbs = bytes(limbs).ok_or("its limbs are damaged")?;
+                            KeptLimp::Lying(LimpState(limbs.into()))
+                        }
                     });
                     return Ok(());
                 }
@@ -434,6 +453,7 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
         rules: None,
         walk: fields.read("walk", goal)?,
         broken: None,
+        limp: None,
         joint: fields.read("joint", read_joint)?,
     })
 }
@@ -508,11 +528,16 @@ mod tests {
                 recipe: "90af".to_owned(),
                 parts: (0..=255).collect(),
             }),
+            limp: Some(KeptLimp::Lying(LimpState([7, 0, 255].into()))),
+        };
+        let up = Member {
+            limp: Some(KeptLimp::Up),
+            ..Member::default()
         };
         let kept = Kept {
             prefab: Some("sack".to_owned()),
             at: Vec3::new(1.0, 0.0, -9000.5),
-            members: BTreeMap::from([(1 << 50, member), (2, Member::default())]),
+            members: BTreeMap::from([(1 << 50, member), (2, up)]),
             missing: BTreeSet::from([5, 6]),
         };
         let memory = Memory {
@@ -547,6 +572,8 @@ mod tests {
             "broken 3 90af",
             "broken 3 90af 4",
             "broken 3 90af 4x",
+            "limp 3 4",
+            "limp 3 down",
             "other 3",
         ] {
             let fine = ["group 3 {}", "entity 3 {}"].contains(&line);

@@ -248,6 +248,36 @@ end
 
 `headless::HeadlessGame` has no joints and no vehicles.
 
+## Falling down
+
+Whatever has a model with bones can fall without strength, and get up again:
+
+```lua
+function on_event(name, data)
+    if name == "shot" then
+        entity:go_limp({ push = data.way * 60, at = data.point })
+        task.spawn(function()
+            task.wait(3)
+            while entity.limp and not entity:get_up() do
+                task.wait(0.5)          -- something lies on top of it
+            end
+        end)
+    end
+end
+```
+
+- `entity:go_limp({ push = ..., at = ... })` lets it fall from the pose it is in, with the speed it has.
+  `push` is a blow in newton seconds on the limb nearest to `at`, or on the whole body. On somebody who lies there
+  it is another blow. The model can also be on an entity below.
+- The entity goes along and is on the ground below the hips. It has no collider meanwhile: the limbs are what
+  others hit. `entity.velocity` and walking do nothing. Rays, explosions and touches name the entity.
+- `entity:get_up(seconds)` puts it on its feet near to where it lies, facing the way it will stand, and goes
+  back to its animation in that time, 0.5 unless said otherwise. It returns `"back"` or `"front"` for the
+  side it lay on, for the right clip, or `nil` if it did not lie there or has no room to stand.
+- Clips and graphs that are told to play meanwhile begin when it is up.
+
+In `headless::HeadlessGame` nobody falls.
+
 ## Worlds that are loaded in parts
 
 A large level is not in memory as a whole. Entities far from every player sleep: they are not in the

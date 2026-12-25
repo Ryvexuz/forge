@@ -77,8 +77,8 @@ MASS|kinematic|character MASS|sensor [friction] [bounce] [offset]`, `breakable .
 [Breaking](#breaking)), `light directional|point|spot ...`, `effect ASSET [amount A] [size S] [speed S] [tint R G B OPACITY]`,
 `sound ASSET [event "name"] ...`, `reverb sphere R | box X Y Z [decay] [damping] [wet] [send] [fade]
 [priority]`, `camera ...`, `walker ...`, `nav-link ...`, `nav-volume ...` (see
-[Navigation](#navigation)), `joint ...`, `vehicle ...`, `wheel ...` (see [Joints](#joints) and
-[Vehicles](#vehicles)), `spawn GROUP`, `script ASSET` followed
+[Navigation](#navigation)), `joint ...`, `vehicle ...`, `wheel ...`, `ragdoll ...` (see [Joints](#joints),
+[Vehicles](#vehicles) and [Ragdolls](#ragdolls)), `spawn GROUP`, `script ASSET` followed
 by `param` lines, `tags ...`, `property`. A `character` has to be a capsule. It stays upright, and
 its game moves it.
 
@@ -235,6 +235,19 @@ entity 9 "Front left"
   on the wheel does not, such as the brakes.
 
 Numbers that are not there are those of the example.
+
+## Ragdolls
+
+`ragdoll [mass KILOGRAMS] [limp]` is about how an entity falls that has a model with bones, or one on an
+entity below it. Every such entity can fall when a script says `entity:go_limp()`, also without the
+line. It is there for two things:
+
+- `mass` is the weight of the whole body. Without it the weight is that of the collider, or goes by the
+  size of the body.
+- `limp` lets it lie there from the start: it falls when the level begins.
+
+The limbs come from the model by themselves: a capsule or a box for each part of the body, as large as the
+skin around it. Knees and elbows bend one way only. What is `breakable` cannot fall like this.
 
 ## Ground
 

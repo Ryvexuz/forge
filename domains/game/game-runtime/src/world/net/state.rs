@@ -17,6 +17,7 @@ use game_script::{EntityId, PlayerId, ScriptValue};
 use live_link::level_document::FIRST_RUNTIME_ENTITY_ID;
 
 use super::apart::Apart;
+use super::slack::Slack;
 
 /// Counts fixed steps of the server, over all levels.
 pub type Step = u32;
@@ -202,6 +203,8 @@ pub struct EntityState {
     pub missing: BTreeSet<EntityId>,
     /// How it is broken, if it is.
     pub apart: Option<Rc<Apart>>,
+    /// Where its limbs are, if it is or was limp.
+    pub slack: Option<Rc<Slack>>,
 }
 
 impl EntityState {
@@ -214,6 +217,7 @@ impl EntityState {
             props: BTreeMap::new(),
             missing: BTreeSet::new(),
             apart: None,
+            slack: None,
         }
     }
 }
@@ -333,6 +337,7 @@ pub fn write_state(out: &mut BitWriter, now: Seen<'_>, base: Seen<'_>, names: &m
         || state.clip != old.clip
         || state.missing != old.missing
         || state.apart != old.apart
+        || state.slack != old.slack
         || !changed.is_empty()
         || !back.is_empty();
     out.flag(rest);
@@ -378,6 +383,13 @@ pub fn write_state(out: &mut BitWriter, now: Seen<'_>, base: Seen<'_>, names: &m
         out.flag(state.apart.is_some());
         if let Some(apart) = &state.apart {
             apart.write(out, old.apart.as_deref());
+        }
+    }
+    out.flag(state.slack != old.slack);
+    if state.slack != old.slack {
+        out.flag(state.slack.is_some());
+        if let Some(slack) = &state.slack {
+            slack.write(out, old.slack.as_deref());
         }
     }
     for name in changed {
@@ -452,6 +464,12 @@ pub fn read_state(
     if input.flag()? {
         out.apart = match input.flag()? {
             true => Some(Rc::new(Apart::read(input, base.apart.as_deref())?)),
+            false => None,
+        };
+    }
+    if input.flag()? {
+        out.slack = match input.flag()? {
+            true => Some(Rc::new(Slack::read(input, base.slack.as_deref())?)),
             false => None,
         };
     }

@@ -331,6 +331,11 @@ impl LevelScreen {
         }
     }
 
+    /// The files of the project, as their panel shows them.
+    pub fn files(&self) -> &ProjectScreen {
+        &self.files
+    }
+
     pub fn session(&self) -> &Session {
         &self.session
     }

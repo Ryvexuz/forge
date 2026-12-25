@@ -426,6 +426,9 @@ impl LevelDocument {
         if let Some(wheel) = &c.wheel {
             wheel.check(at)?;
         }
+        if let Some(ragdoll) = &c.ragdoll {
+            ragdoll.check(at)?;
+        }
         if let Some(group) = &c.spawn {
             identifier("spawn group", group)?;
         }
@@ -691,6 +694,7 @@ impl LevelDocument {
                     || parts.joint.is_some()
                     || parts.vehicle.is_some()
                     || parts.wheel.is_some()
+                    || parts.ragdoll.is_some()
             };
             if !depends(&node.components) && change.is_none_or(|change| !depends(&change.set)) {
                 continue;

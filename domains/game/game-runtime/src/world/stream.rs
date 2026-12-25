@@ -596,6 +596,9 @@ impl World {
             if let Some(joint) = &member.joint {
                 self.restore_joint(*id, joint);
             }
+            if let Some(limp) = &member.limp {
+                self.restore_limp(*id, limp)?;
+            }
             if let Some(goal) = &member.walk {
                 self.walk_restore(*id, goal.clone());
             }
@@ -717,6 +720,7 @@ impl World {
                 walk: self.walk.goal(id),
                 broken: self.bodies.broken_state(id),
                 joint: self.kept_joint(id),
+                limp: self.kept_limp(id),
             };
             if member != Member::default() {
                 kept.members.insert(id, member);

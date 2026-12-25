@@ -1,7 +1,8 @@
-//! Convex hulls outside of any world: their faces, and how far they are from each other.
+//! Shapes outside of any world: the faces of convex hulls, and how far shapes are from each other.
 
 use crate::shape;
-use crate::types::Shape;
+use crate::types::{Error, Shape};
+use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use rapier3d::parry::query;
 use rapier3d::parry::shape::SharedShape;
@@ -28,6 +29,19 @@ pub fn hull_gaps(hulls: &[&[Vec3]], pairs: &[(usize, usize)]) -> Vec<f32> {
         gaps.push(gap.map_or(f32::INFINITY, |gap| gap.distance));
     }
     gaps
+}
+
+/// How far two shapes are from each other, to about a thousandth of their size. 0 where they touch
+/// or overlap.
+pub fn shape_gap(
+    (a, a_at): (&Shape, (Vec3, Quat)),
+    (b, b_at): (&Shape, (Vec3, Quat)),
+) -> Result<f32, Error> {
+    let [a, b] = [a, b].map(|shape| shape::build(shape, Vec3::ONE, false));
+    let [a_at, b_at] = [a_at, b_at].map(|(at, turn)| shape::pose(at, turn));
+    let gap = query::distance(&a_at, &*a?, &b_at, &*b?);
+    gap.map(|gap| gap.distance)
+        .map_err(|_| Error::Invalid("pair of shapes"))
 }
 
 /// The faces of the convex hull around some points, seen from outside counter-clockwise. `None`
@@ -65,5 +79,24 @@ mod tests {
             assert!((b - a).cross(c - a).dot(a) > 0.0);
         }
         assert_eq!(hull_faces(hulls[3]), None);
+    }
+
+    #[test]
+    fn gaps_between_shapes() {
+        let limb = Shape::Capsule {
+            radius: 0.25,
+            height: 2.0,
+        };
+        let lying = Quat::from_axis_angle(Vec3::Z, std::f32::consts::FRAC_PI_2);
+        let head = Shape::Box(Vec3::ONE * 0.5);
+        let gap = |x: f32| {
+            let there = (Vec3::new(x, 0.0, 0.0), Quat::IDENTITY);
+            shape_gap((&limb, (Vec3::ZERO, lying)), (&head, there)).unwrap()
+        };
+        assert!((gap(1.75) - 0.5).abs() < 1e-3, "{}", gap(1.75));
+        assert_eq!(gap(1.0), 0.0);
+        let flat = Shape::ConvexHull(vec![Vec3::ZERO]);
+        let here = (Vec3::ZERO, Quat::IDENTITY);
+        assert!(shape_gap((&flat, here), (&head, here)).is_err());
     }
 }

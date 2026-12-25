@@ -107,6 +107,11 @@ impl Window {
         for _ in 0..12 {
             self.frame();
         }
+        // The small pictures in the list of files are made on another thread.
+        while self.screen.files().scanning() || self.screen.files().drawing() {
+            std::thread::sleep(Duration::from_millis(5));
+            self.frame();
+        }
         self.frame()
     }
 }

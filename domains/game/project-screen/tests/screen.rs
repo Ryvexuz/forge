@@ -21,7 +21,14 @@ fn folders_and_files_show_and_every_control_has_a_name() {
     let mut h = open(&folder);
     assert_eq!(
         files(&h),
-        ["levels", "models", "scripts", "sounds", "make_models.py"]
+        [
+            "levels",
+            "models",
+            "rehearsals",
+            "scripts",
+            "sounds",
+            "make_models.py"
+        ]
     );
     assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
 
@@ -69,7 +76,7 @@ fn searching_filtering_and_sorting() {
     let found = files(&h);
     assert_eq!(found.len(), 3, "{found:?}");
     assert!(found.contains(&"door_open.wav".to_owned()));
-    choose(&mut h, "Kind", "Script");
+    choose(&mut h, "Kind of file", "Script");
     assert_eq!(files(&h), ["door.luau"]);
     search(&mut h, "");
     assert_eq!(files(&h).len(), 8, "all scripts, in all folders");
@@ -89,7 +96,7 @@ fn searching_filtering_and_sorting() {
     ready(&mut h);
     assert_eq!(files(&h).len(), 8);
     assert!(h.state.files.wanted().descending);
-    choose(&mut h, "Kind", "Any kind");
+    choose(&mut h, "Kind of file", "Any kind");
     // Only the files that nothing needs.
     choose(&mut h, "Show", "Unused");
     assert!(
@@ -838,7 +845,7 @@ fn searches_are_saved_and_found_at_the_next_start() {
     );
 
     go(&mut h, "scripts");
-    choose(&mut h, "Kind", "Script");
+    choose(&mut h, "Kind of file", "Script");
     choose(&mut h, "Sort by", "Size");
     search(&mut h, "door");
     assert_eq!(files(&h), ["door.luau"]);

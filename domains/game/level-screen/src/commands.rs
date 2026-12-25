@@ -131,6 +131,7 @@ pub fn all() -> CommandSet {
         new("part_joint", "Add Part", "Joint").icon(Icon::Link),
         new("part_vehicle", "Add Part", "Vehicle").icon(Icon::Wheel),
         new("part_wheel", "Add Part", "Wheel").icon(Icon::Wheel),
+        new("part_ragdoll", "Add Part", "Ragdoll").icon(Icon::Object),
         new("part_light", "Add Part", "Light").icon(Icon::Light),
         new("part_reverb", "Add Part", "Reverb Zone").icon(Icon::Sound),
         new("part_camera", "Add Part", "Camera").icon(Icon::Camera),

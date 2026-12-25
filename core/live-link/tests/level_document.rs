@@ -995,6 +995,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         // What drives does not walk.
         vehicle: None,
         wheel: None,
+        ragdoll: None,
         spawn: Some("player".into()),
         script: Some(Script {
             asset: "door.luau".into(),

@@ -31,7 +31,7 @@ mod validate;
 pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
-pub use moving::{BallLimits, Drive, Guide, Joint, JointKind, Vehicle, Wheel};
+pub use moving::{BallLimits, Drive, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
 pub use refresh::Refreshed;
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
@@ -426,6 +426,7 @@ pub enum ComponentKind {
     Joint,
     Vehicle,
     Wheel,
+    Ragdoll,
     Spawn,
     Script,
     Tags,
@@ -433,7 +434,7 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Model,
         Self::Collider,
         Self::Breakable,
@@ -448,6 +449,7 @@ impl ComponentKind {
         Self::Joint,
         Self::Vehicle,
         Self::Wheel,
+        Self::Ragdoll,
         Self::Spawn,
         Self::Script,
         Self::Tags,
@@ -470,6 +472,7 @@ impl ComponentKind {
             Self::Joint => "joint",
             Self::Vehicle => "vehicle",
             Self::Wheel => "wheel",
+            Self::Ragdoll => "ragdoll",
             Self::Spawn => "spawn",
             Self::Script => "script",
             Self::Tags => "tags",
@@ -494,6 +497,7 @@ pub struct Components {
     pub joint: Option<Joint>,
     pub vehicle: Option<Vehicle>,
     pub wheel: Option<Wheel>,
+    pub ragdoll: Option<Ragdoll>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,
     pub script: Option<Script>,

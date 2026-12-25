@@ -10,6 +10,7 @@ use game_script::{
 
 use super::breaking::BrokenState;
 use super::joints::KeptJoint;
+use super::limp::KeptLimp;
 use super::walk::WalkGoal;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -41,6 +42,8 @@ pub struct Member {
     /// The parts of what came apart.
     pub broken: Option<BrokenState>,
     pub joint: Option<KeptJoint>,
+    /// How it lies on the ground, or that it got up.
+    pub limp: Option<KeptLimp>,
 }
 
 impl Kept {

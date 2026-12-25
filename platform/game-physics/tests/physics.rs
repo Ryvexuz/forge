@@ -592,6 +592,16 @@ fn casts_and_overlaps_find_what_is_there() {
     assert!(found(3.0).is_empty());
 }
 
+fn joined(a: u64, b: u64, spec: JointSpec) -> Joining {
+    Joining {
+        a: Some(a),
+        b,
+        spec,
+        settings: JointSettings::default(),
+        rest: None,
+    }
+}
+
 #[test]
 fn a_ragdoll_knee_bends_within_its_limits_and_stays_joined() {
     let mut w = World::new(Config {
@@ -608,7 +618,7 @@ fn a_ragdoll_knee_bends_within_its_limits_and_stays_joined() {
             (1, dynamic(bone(), 8.0, v(0.0, 2.0, 0.0))),
             (2, dynamic(bone(), 4.0, v(0.0, 1.5, 0.0))),
         ],
-        joints: vec![(
+        joints: vec![joined(
             1,
             2,
             JointSpec::Hinge {
@@ -617,6 +627,7 @@ fn a_ragdoll_knee_bends_within_its_limits_and_stays_joined() {
                 limits: Some([0.0, 2.0]),
             },
         )],
+        ..RagdollSpec::default()
     };
     assert_eq!(w.add_ragdoll(&ragdoll).unwrap().len(), 1);
     w.set_velocity(2, v(0.0, 0.0, 8.0)).unwrap();
@@ -646,10 +657,44 @@ fn a_refused_ragdoll_leaves_nothing_behind() {
     let mut w = world();
     let ragdoll = RagdollSpec {
         bones: vec![(1, dynamic(ball(0.1), 1.0, Vec3::ZERO))],
-        joints: vec![(1, 7, JointSpec::Ball { anchor: Vec3::ZERO })],
+        joints: vec![joined(1, 7, JointSpec::Ball { anchor: Vec3::ZERO })],
+        ..RagdollSpec::default()
+    };
+    assert!(w.add_ragdoll(&ragdoll).is_err());
+    let ragdoll = RagdollSpec {
+        joints: Vec::new(),
+        through: vec![(1, 7)],
+        ..ragdoll
     };
     assert!(w.add_ragdoll(&ragdoll).is_err());
     assert_eq!(w.ids().count(), 0);
+}
+
+#[test]
+fn bones_that_touch_at_rest_are_not_pushed_apart() {
+    let apart = |through: Vec<(u64, u64)>| {
+        let mut w = World::new(Config {
+            gravity: Vec3::ZERO,
+            ..Config::default()
+        })
+        .unwrap();
+        let ragdoll = RagdollSpec {
+            bones: vec![
+                (1, dynamic(ball(0.2), 1.0, Vec3::ZERO)),
+                (2, dynamic(ball(0.2), 1.0, v(0.3, 0.0, 0.0))),
+            ],
+            joints: Vec::new(),
+            through,
+        };
+        w.add_ragdoll(&ragdoll).unwrap();
+        for _ in 0..60 {
+            w.step(DT).unwrap();
+        }
+        assert!(w.broken_joints().is_empty());
+        w.body(2).unwrap().transform.translation.x - w.body(1).unwrap().transform.translation.x
+    };
+    assert!(apart(Vec::new()) > 0.35);
+    close(apart(vec![(1, 2)]), 0.3, 1e-6);
 }
 
 #[test]

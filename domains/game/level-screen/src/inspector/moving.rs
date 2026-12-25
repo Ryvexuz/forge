@@ -1,4 +1,4 @@
-//! Properties of joints, vehicles and wheels.
+//! Properties of joints, vehicles, wheels and ragdolls.
 
 use live_link::level_document::{BallLimits, Components, Drive, Guide, Joint, JointKind};
 use studio_ui::controls::number::NumberSpec;
@@ -22,6 +22,8 @@ const DAMPING: f32 = 0.5;
 const FORCE: f32 = 1000.0;
 /// What a new joint bears that can break, in newtons or newton metres.
 const BEARS: f32 = 2000.0;
+/// What a figure weighs that gets a weight of its own, in kilograms.
+const WEIGHT: f32 = 75.0;
 
 fn number_of(kind: &JointKind) -> usize {
     match kind {
@@ -388,4 +390,25 @@ pub(super) fn wheel(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     work.toggle(rows, "Steers", |c| Some(&mut c.wheel.as_mut()?.steered));
     work.toggle(rows, "Drives", |c| Some(&mut c.wheel.as_mut()?.driven));
     work.toggle(rows, "Brakes", |c| Some(&mut c.wheel.as_mut()?.braked));
+}
+
+pub(super) fn ragdoll(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    work.toggle(rows, "Lies there from the start", |c| {
+        Some(&mut c.ragdoll.as_mut()?.limp)
+    });
+    let own = |c: &Components| c.ragdoll.is_some_and(|ragdoll| ragdoll.mass.is_some());
+    let before: Vec<bool> = work.values(|c| Some(own(c)));
+    let mut on = before.clone();
+    let edit = rows.toggle("Has its own weight", &mut on, None);
+    work.apply("Has its own weight", edit, |at, parts| {
+        if on[at] != before[at]
+            && let Some(ragdoll) = &mut parts.ragdoll
+        {
+            ragdoll.mass = on[at].then_some(WEIGHT);
+        }
+    });
+    let weight = NumberSpec::default().range(0.1, 100_000.0);
+    work.number(rows, "Weight", weight, None, |c| {
+        c.ragdoll.as_mut()?.mass.as_mut()
+    });
 }

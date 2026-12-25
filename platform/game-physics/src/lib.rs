@@ -36,7 +36,7 @@ mod types;
 mod vehicle;
 mod world;
 
-pub use gap::{hull_faces, hull_gaps};
+pub use gap::{hull_faces, hull_gaps, shape_gap};
 pub use mesh::{Mesh, Prepared};
 pub use types::*;
 pub use world::World;

@@ -521,6 +521,11 @@ pub trait GameHost {
         None
     }
 
+    /// Figures that fall down, for `entity:go_limp`. A game without them answers `None`.
+    fn limp(&mut self) -> Option<&mut dyn crate::LimpHost> {
+        None
+    }
+
     /// Walkers and the ground they walk on, for `entity:walk_to`, `nav.path` and the hooks of
     /// walkers. A game without them answers `None`.
     fn navigation(&mut self) -> Option<&mut dyn crate::NavHost> {

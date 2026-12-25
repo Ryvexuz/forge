@@ -330,7 +330,7 @@ impl Entities {
         &mut self,
         id: EntityId,
         world: Transform,
-        stays: impl Fn(&Entity) -> bool,
+        stays: impl Fn(EntityId, &Entity) -> bool,
         changed: &mut Vec<EntityId>,
     ) {
         let parent = self.all.get(&id).and_then(|entity| entity.parent);
@@ -357,7 +357,7 @@ impl Entities {
                 let Some(entity) = self.all.get_mut(&child) else {
                     continue;
                 };
-                if stays(entity) {
+                if stays(child, entity) {
                     entity.local = unplace(world, entity.world);
                 } else {
                     open.push((child, place(world, entity.local)));
@@ -376,7 +376,7 @@ impl Entities {
         let parent = self.all.get(&id).and_then(|entity| entity.parent);
         let parent = parent.and_then(|parent| self.all.get(&parent));
         let world = parent.map_or(local, |parent| place(parent.world, local));
-        self.place(id, world, |_| false, changed);
+        self.place(id, world, |_, _| false, changed);
         // Exactly, and not by way of the place in the world.
         if let Some(entity) = self.all.get_mut(&id) {
             entity.local = local;
@@ -494,7 +494,7 @@ mod tests {
             Vec3::ONE * 2.0,
         );
         let mut changed = Vec::new();
-        all.place(1, turned, |_| false, &mut changed);
+        all.place(1, turned, |_, _| false, &mut changed);
         changed.sort_unstable();
         assert_eq!(changed, [1, 3, 5]);
         let end = all.get(3).unwrap().world();
@@ -506,10 +506,10 @@ mod tests {
 
         // Moving a child leaves the parent alone and is remembered relative to it.
         let away = moved_to(Vec3::new(7.0, 7.0, 7.0));
-        all.place(3, away, |_| false, &mut changed);
+        all.place(3, away, |_, _| false, &mut changed);
         assert!(all.get(3).unwrap().world().approx_eq(away, 1e-5));
-        all.place(1, Transform::IDENTITY, |_| false, &mut changed);
-        all.place(1, turned, |_| false, &mut changed);
+        all.place(1, Transform::IDENTITY, |_, _| false, &mut changed);
+        all.place(1, turned, |_, _| false, &mut changed);
         assert!(all.get(3).unwrap().world().approx_eq(away, 1e-4));
 
         assert_eq!(all.remove(5), [3, 5]);
@@ -523,11 +523,11 @@ mod tests {
         let mut all = family();
         let mut changed = Vec::new();
         let to = moved_to(Vec3::new(5.0, 0.0, 0.0));
-        all.place(1, to, |entity| entity.name == "e5", &mut changed);
+        all.place(1, to, |_, entity| entity.name == "e5", &mut changed);
         assert_eq!(changed, [1]);
         assert_eq!(at(&all, 5), [1.0, 1.0, 0.0]);
         assert_eq!(at(&all, 3), [1.0, 1.0, 1.0]);
-        all.place(1, Transform::IDENTITY, |_| false, &mut changed);
+        all.place(1, Transform::IDENTITY, |_, _| false, &mut changed);
         assert_eq!(at(&all, 5), [-4.0, 1.0, 0.0]);
     }
 
@@ -537,7 +537,7 @@ mod tests {
         let mut changed = Vec::new();
         let x = |x: f32| moved_to(Vec3::new(x, 0.0, 0.0));
         all.begin_step();
-        all.place(1, x(3.0), |_| false, &mut changed);
+        all.place(1, x(3.0), |_, _| false, &mut changed);
         let drawn = |all: &Entities, id, part| all.get(id).unwrap().drawn(part).translation.x;
         assert_eq!(drawn(&all, 1, 0.25), 1.5);
         assert_eq!(drawn(&all, 3, 0.5), 2.0);

@@ -63,6 +63,7 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
         joint: _,
         vehicle: _,
         wheel: _,
+        ragdoll: _,
         tags: _,
         properties,
     } = components;

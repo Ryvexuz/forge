@@ -145,6 +145,8 @@ pub struct Party {
     pub clips: BTreeMap<EntityId, PlayedClip>,
     /// Values of animation graphs, by name.
     pub graph_values: BTreeMap<EntityId, BTreeMap<String, GivenValue>>,
+    /// What was limp and got up, with the seconds in which its figure did.
+    pub risen: BTreeMap<EntityId, f32>,
     pub past: Past,
     pub sights: BTreeMap<PlayerId, Sight>,
     /// Entities of players who left for good. They are nobody's once scripts have heard of it.
@@ -188,6 +190,7 @@ impl Party {
             news: News::default(),
             clips: BTreeMap::new(),
             graph_values: BTreeMap::new(),
+            risen: BTreeMap::new(),
             past: Past::default(),
             sights: BTreeMap::new(),
             leaving: Vec::new(),
@@ -206,6 +209,7 @@ impl Party {
         self.predicted.clear();
         self.clips.clear();
         self.graph_values.clear();
+        self.risen.clear();
         self.news = News::default();
         self.past = past;
         self.acting = Acting::Here;
@@ -227,6 +231,7 @@ impl Party {
         self.predicted.remove(&id);
         self.clips.remove(&id);
         self.graph_values.remove(&id);
+        self.risen.remove(&id);
         self.news.changed.remove(&id);
         self.past.forget(id);
     }

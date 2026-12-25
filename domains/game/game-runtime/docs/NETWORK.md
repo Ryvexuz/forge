@@ -122,6 +122,9 @@ they differ, the player hears it. Levels are not sent over the line.
   Crumbs, which are smaller than a cube of 25 cm, fall on each computer by themselves. Characters walk
   over them, so that nobody stumbles over something that others do not have. Whoever comes later finds
   the holes and the large parts, but no crumbs.
+- The server lets [figures fall](../../../../platform/game-script/README.md#falling-down) and sends where
+  their limbs are while they move, so that a body lies in the same place for everybody. The own figure of a
+  player falls when the server says so, and does not follow the controls until it is up again.
 
 ### Time
 

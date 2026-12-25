@@ -16,6 +16,7 @@ use live_link::level_document::{Body, Collider, Shape};
 use super::breaking::{Breaking, Broke, BrokenState, CHARACTERS, CRUMBS, News, Outline};
 use super::ground::Ground;
 use super::joints::Joints;
+use super::limp::{LimpState, Limps};
 use super::models::{Model, Rows};
 use super::vehicles::Vehicles;
 
@@ -27,6 +28,7 @@ pub struct Bodies {
     /// Where kinematic bodies were put since the last step.
     puts: BTreeMap<EntityId, Transform>,
     breaking: Breaking,
+    pub(super) limps: Limps,
     pub(super) joints: Joints,
     pub(super) vehicles: Vehicles,
 }
@@ -50,6 +52,7 @@ impl Bodies {
             drives: BTreeMap::new(),
             puts: BTreeMap::new(),
             breaking: Breaking::default(),
+            limps: Limps::default(),
             joints: Joints::default(),
             vehicles: Vehicles::default(),
         })
@@ -134,8 +137,13 @@ impl Bodies {
     }
 
     pub fn remove(&mut self, id: EntityId) {
+        if !self.kinds.contains_key(&id) {
+            // A figure without a body of its own may lie about, too.
+            self.limps.remove(id, &mut self.physics);
+        }
         if self.kinds.remove(&id).is_some() {
-            if !self.breaking.remove(id, &mut self.physics) {
+            let gone = self.breaking.remove(id, &mut self.physics);
+            if self.limps.remove(id, &mut self.physics).is_none() && !gone {
                 // It is there: both lists change together.
                 let _ = self.physics.remove(id);
             }
@@ -154,6 +162,45 @@ impl Bodies {
         self.breaking.is_broken(id)
     }
 
+    /// Whether there is a body that is the entity as a whole.
+    pub fn is_whole(&self, id: EntityId) -> bool {
+        !self.breaking.is_broken(id) && !self.limps.is_limp(id)
+    }
+
+    /// The body that counts as an entity.
+    fn body(&self, id: EntityId) -> Option<u64> {
+        self.limps.body(id).or_else(|| self.breaking.body(id))
+    }
+
+    /// The bodies of some entities, and of all their parts and limbs.
+    pub(super) fn bodies_of(&self, ids: &[EntityId]) -> Vec<u64> {
+        let mut out = self.breaking.with_parts(ids, &self.physics);
+        self.limps.with_limbs(ids, &mut out);
+        out
+    }
+
+    /// The entity that a body belongs to.
+    fn owner(&self, body: u64) -> EntityId {
+        let limp = self.limps.owner(body);
+        limp.unwrap_or_else(|| self.breaking.owner(body))
+    }
+
+    /// Takes the body of an entity away, which has limbs instead from now on.
+    pub fn fell(&mut self, id: EntityId) {
+        if self.kinds.contains_key(&id) {
+            // It is there: both lists change together.
+            let _ = self.physics.remove(id);
+            self.drives.remove(&id);
+            self.puts.remove(&id);
+            self.touched(id);
+        }
+    }
+
+    /// How a limp entity lies, to put it back later.
+    pub fn limp_state(&self, id: EntityId) -> Option<LimpState> {
+        self.limps.state(id, &self.physics)
+    }
+
     /// Lets an entity come apart into the pieces of `model`, which has this name. `led` says that a
     /// server decides when.
     pub fn add_pieces(&mut self, id: EntityId, name: &str, model: Arc<Model>, led: bool) {
@@ -169,6 +216,11 @@ impl Bodies {
         mesh: impl Fn(&str) -> Option<&'a Arc<Mesh>>,
     ) -> Result<(), String> {
         if self.breaking.is_broken(id) {
+            return Ok(());
+        }
+        if self.limps.is_limp(id) {
+            // It gets the other body when it stands up.
+            self.kinds.insert(id, collider.body);
             return Ok(());
         }
         let pieces = self.breaking.take(id);
@@ -189,9 +241,11 @@ impl Bodies {
         self.breaking.outline(id, carried, &self.physics)
     }
 
-    /// Broken entities with parts that move or vanish.
+    /// Broken entities with parts that move or vanish, and limp ones that do not lie still.
     pub fn stirring(&self) -> BTreeSet<EntityId> {
-        self.breaking.stirring(&self.physics)
+        let mut out = self.breaking.stirring(&self.physics);
+        out.extend(self.limps.awake(&self.physics));
+        out
     }
 
     /// Breaks an entity like the server did, see [`Breaking::follow`].
@@ -206,6 +260,11 @@ impl Bodies {
         parts: &BTreeMap<usize, (Transform, bool)>,
     ) -> Result<(), String> {
         self.breaking.guide(id, parts, &mut self.physics)
+    }
+
+    /// Moves limbs like the server did, see [`Limps::guide`].
+    pub fn guide_limbs(&mut self, id: EntityId, limbs: &[Transform]) -> Result<(), String> {
+        self.limps.guide(id, limbs, &mut self.physics)
     }
 
     /// The name of the pieces that an entity can break into.
@@ -265,6 +324,7 @@ impl Bodies {
         let near = self.physics.overlap(&reach, at, Quat::IDENTITY, &all);
         let near = near.map_err(|e| e.to_string())?;
         for id in &near {
+            (self.limps).throw(*id, (at, radius), (impulse, speed), &mut self.physics)?;
             let (Some(Body::Dynamic { mass }), false) =
                 (self.kinds.get(id), self.breaking.is_broken(*id))
             else {
@@ -299,6 +359,9 @@ impl Bodies {
             Some(_) => at.rotation,
         };
         self.puts.remove(&id);
+        if self.limps.is_limp(id) {
+            return self.shift(id, at.translation);
+        }
         let Some(id) = self.breaking.body(id) else {
             return Ok(());
         };
@@ -306,10 +369,18 @@ impl Bodies {
         placed.map_err(|e| e.to_string())
     }
 
+    /// Brings something limp to another place, as it lies.
+    fn shift(&mut self, id: EntityId, to: Vec3) -> Result<(), String> {
+        let Some(from) = self.limps.stand(id, &self.physics) else {
+            return Ok(());
+        };
+        self.limps.shift(id, to - from, &mut self.physics)
+    }
+
     /// Where a body is. A script may have sent its entity on already, to arrive after the next
     /// step.
     pub fn stand(&self, id: EntityId) -> Option<Transform> {
-        let body = self.physics.body(self.breaking.body(id)?);
+        let body = self.physics.body(self.body(id)?);
         body.map(|body| body.transform)
     }
 
@@ -332,9 +403,7 @@ impl Bodies {
     pub fn loose(&self) -> Vec<(EntityId, BodyState)> {
         let kinds = self.kinds.iter();
         kinds
-            .filter(|(id, kind)| {
-                matches!(kind, Body::Dynamic { .. }) && !self.breaking.is_broken(**id)
-            })
+            .filter(|(id, kind)| matches!(kind, Body::Dynamic { .. }) && self.is_whole(**id))
             .filter_map(|(id, _)| Some((*id, self.physics.body(*id)?)))
             .chain(self.breaking.loose(&self.physics))
             .collect()
@@ -364,8 +433,8 @@ impl Bodies {
         ignore: &[EntityId],
         moved: &[(EntityId, (Vec3, Quat))],
     ) -> Option<RayHit> {
-        // The parts of something broken are only known where they are now.
-        let moved = moved.iter().filter(|(id, _)| !self.breaking.is_broken(*id));
+        // Parts and limbs are only known where they are now.
+        let moved = moved.iter().filter(|(id, _)| self.is_whole(*id));
         let mut others = ignore.to_vec();
         others.extend(moved.clone().map(|(id, _)| *id));
         let mut nearest = self.raycast(ray, &others);
@@ -391,6 +460,9 @@ impl Bodies {
     /// Follows an entity that the game or its parent moved. Kinematic bodies travel there in the
     /// next step and push what is in the way, the others jump.
     pub fn place(&mut self, id: EntityId, at: Transform) -> Result<(), String> {
+        if self.limps.is_limp(id) {
+            return self.shift(id, at.translation);
+        }
         match self.kinds.get(&id) {
             None => return Ok(()),
             Some(Body::Kinematic) => {
@@ -422,6 +494,9 @@ impl Bodies {
         if self.breaking.name(id).is_some() {
             return Err("what is breakable keeps the size that it was cut in".to_owned());
         }
+        if self.limps.is_limp(id) {
+            return Err("what is limp keeps its size until it gets up".to_owned());
+        }
         let resized = self.physics.set_scale(id, scale);
         resized.map_err(|e| e.to_string())?;
         let state = matches!(kind, Body::Character { .. }).then(|| self.physics.character(id));
@@ -430,10 +505,14 @@ impl Bodies {
 
     /// `None` for things that physics does not move.
     pub fn velocity(&self, id: EntityId) -> Option<Vec3> {
-        self.physics.velocity(self.breaking.body(id)?)
+        self.physics.velocity(self.body(id)?)
     }
 
     pub fn set_velocity(&mut self, id: EntityId, velocity: Vec3) -> Result<(), String> {
+        if self.limps.is_limp(id) {
+            // Whoever steers it has no strength to.
+            return Ok(());
+        }
         if let Some(body) = self.breaking.body(id) {
             let set = self.physics.set_velocity(body, velocity);
             set.map_err(|e| e.to_string())?;
@@ -446,6 +525,9 @@ impl Bodies {
 
     /// Walks a character along the ground. Falling and jumping go on as before.
     pub fn walk(&mut self, id: EntityId, velocity: Vec3) -> Result<(), String> {
+        if self.limps.is_limp(id) {
+            return Ok(());
+        }
         self.physics.walk(id, velocity).map_err(|e| e.to_string())
     }
 
@@ -453,12 +535,12 @@ impl Bodies {
     pub fn raycast(&self, ray: Ray, ignore: &[EntityId]) -> Option<RayHit> {
         let physics = &self.physics;
         let filter = QueryFilter {
-            ignore: &self.breaking.with_parts(ignore, physics),
+            ignore: &self.bodies_of(ignore),
             ..QueryFilter::default()
         };
         let hit = physics.raycast(ray.origin, ray.direction, ray.max_distance, &filter);
         hit.map(found).map(|hit| RayHit {
-            entity: self.breaking.owner(hit.entity),
+            entity: self.owner(hit.entity),
             ..hit
         })
     }
@@ -477,8 +559,11 @@ impl Bodies {
         }
         self.breaking.begin_step(&self.physics);
         self.physics.step(seconds).map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
+        let mut out: Vec<Contact> = Vec::new();
         for (event, a, b) in self.breaking.touches(&self.physics) {
+            let Some((a, b)) = self.limps.touched(a, b, &event) else {
+                continue;
+            };
             let kind = match event {
                 ContactEvent::Begin { sensor: true, .. } => ContactKind::TriggerEnter,
                 ContactEvent::End { sensor: true, .. } => ContactKind::TriggerExit,
@@ -494,18 +579,33 @@ impl Bodies {
                 },
                 ContactEvent::End { .. } => continue,
             };
+            // Several limbs may hit something at once.
+            if let ContactKind::Collision { impulse, .. } = kind
+                && (self.limps.is_limp(a) || self.limps.is_limp(b))
+                && let Some(known) = out.iter_mut().find(|c| {
+                    c.a == a && c.b == b && matches!(c.kind, ContactKind::Collision { .. })
+                })
+            {
+                let harder = matches!(known.kind, ContactKind::Collision { impulse: known, .. } if known >= impulse);
+                if !harder {
+                    known.kind = kind;
+                }
+                continue;
+            }
             out.push(Contact { a, b, kind });
         }
+        self.limps.after_step(&mut self.physics);
         self.breaking.step(&mut self.physics, seconds)?;
         let broke = self.breaking.broke().iter().map(|broke| broke.entity);
         self.joints.after_step(&self.physics, broke);
         Ok(out)
     }
 
-    /// Where physics took the things it moves, in ascending id order.
+    /// Where physics took the things it moves, in ascending id order. [`Limps`] knows about limp
+    /// ones.
     pub fn moved(&self) -> impl Iterator<Item = (EntityId, Transform)> {
         self.kinds.iter().filter_map(|(id, kind)| {
-            if matches!(kind, Body::Static | Body::Sensor) {
+            if matches!(kind, Body::Static | Body::Sensor) || self.limps.is_limp(*id) {
                 return None;
             }
             let state = self.physics.body(self.breaking.body(*id)?)?;

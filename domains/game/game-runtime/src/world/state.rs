@@ -14,9 +14,9 @@ use game_script::space::{place, unplace};
 use game_script::{
     AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, Contact, EffectRequest,
     EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, JointBreak, JointHost,
-    LevelRequest, LoadPoint, LogLevel, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo,
-    Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, Side,
-    SoundRequest, Spawned, StingerRequest,
+    LevelRequest, LimpHost, LoadPoint, LogLevel, Menu, MusicRequest, NavHost, NetRules, PlayerId,
+    PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue,
+    Side, SoundRequest, Spawned, StingerRequest,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -280,6 +280,7 @@ impl World {
             }
         }
         self.walk_added(&ids);
+        self.fall_at_start(&ids)?;
         Ok(scripts)
     }
 
@@ -364,7 +365,7 @@ impl World {
 
     /// What the server moves is only shown by the computers of players, where it pushes others but
     /// does not fall or walk by itself.
-    fn role<'a>(&self, id: EntityId, collider: &'a Collider) -> Cow<'a, Collider> {
+    pub(super) fn role<'a>(&self, id: EntityId, collider: &'a Collider) -> Cow<'a, Collider> {
         if self.moves_here(id)
             || matches!(collider.body, Body::Static | Body::Sensor | Body::Kinematic)
         {
@@ -508,6 +509,7 @@ impl World {
 
     /// Plays one step of all animation graphs, and returns what their clips mark.
     pub(super) fn step_graphs(&mut self) -> Result<Vec<(EntityId, GraphEvent)>, String> {
+        self.pose_limp()?;
         let mut events = Vec::new();
         for (&id, animation) in &mut self.animations {
             let wrong = |e| format!("the animation graph of entity {id}: {e}");
@@ -548,6 +550,16 @@ impl World {
                 moved.push((self.depth(id), id, new));
             }
         }
+        for (id, to) in self.lying() {
+            let Some(entity) = self.entities.get(id) else {
+                continue;
+            };
+            let old = entity.world();
+            let new = Transform::new(to, old.rotation, old.scale);
+            if new != old {
+                moved.push((self.depth(id), id, new));
+            }
+        }
         // What hangs on something else comes first, so that its own way is not lost when it is
         // carried along.
         moved.sort_by_key(|(depth, id, _)| (std::cmp::Reverse(*depth), *id));
@@ -555,7 +567,10 @@ impl World {
         for (_, id, new) in moved {
             changed.clear();
             // Falling things do not hang on anything.
-            let free = |entity: &Entity| matches!(body(entity), Some(Body::Dynamic { .. }));
+            let limps = &self.bodies.limps;
+            let free = |id: EntityId, entity: &Entity| {
+                matches!(body(entity), Some(Body::Dynamic { .. })) || limps.is_limp(id)
+            };
             self.entities.place(id, new, free, &mut changed);
             self.note(id);
             for child in changed.iter().filter(|child| **child != id) {
@@ -860,6 +875,10 @@ impl GameHost for World {
         Some(self)
     }
 
+    fn limp(&mut self) -> Option<&mut dyn LimpHost> {
+        Some(self)
+    }
+
     fn joints(&mut self) -> Option<&mut dyn JointHost> {
         Some(self)
     }
@@ -913,7 +932,7 @@ impl GameHost for World {
         let mut changed = Vec::new();
         let mut raised = Vec::new();
         self.entities
-            .place(entity, transform, |_| false, &mut changed);
+            .place(entity, transform, |_, _| false, &mut changed);
         self.stream.moved(old.translation, transform.translation);
         self.note(entity);
         for id in changed {
@@ -931,7 +950,7 @@ impl GameHost for World {
         }
         for (id, at) in raised {
             let mut above = Vec::new();
-            self.entities.place(id, at, |_| false, &mut above);
+            self.entities.place(id, at, |_, _| false, &mut above);
             self.note(id);
             for child in above.into_iter().filter(|child| *child != id) {
                 if let Some(child_at) = self.entities.get(child).map(Entity::world) {

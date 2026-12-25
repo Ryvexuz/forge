@@ -65,6 +65,14 @@ declare extern type Entity with
 	-- Metres per second the way a vehicle faces, or nil for what is none. Read only.
 	vehicle_speed: number?
 	wheels_on_ground: number?
+	-- Lets a figure with bones fall without strength. `push` is a blow in newton seconds on the limb
+	-- nearest to `at`, or on all of it. One that lies there already is only pushed.
+	function go_limp(self, options: { push: vector?, at: vector? }?): ()
+	-- Stands up near to where it lies, and goes back to its animation in some seconds, usually 0.5.
+	-- Returns the side it lay on, or nil if it did not lie there or has no room.
+	function get_up(self, seconds: number?): ("back" | "front")?
+	-- Whether it lies or falls without strength. Read only.
+	limp: boolean
 	function has_tag(self, tag: string): boolean
 	-- Reads a free property from the level or an earlier set.
 	function get(self, key: string): any

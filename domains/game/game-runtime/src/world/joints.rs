@@ -293,6 +293,7 @@ impl World {
                 }
                 None | Some(Body::Sensor) => Err(format!("`{}` has no solid collider", name())),
                 Some(_) if self.bodies.is_broken(id) => Err(format!("`{}` is broken", name())),
+                Some(_) if self.is_limp(id) => Err(format!("`{}` is limp", name())),
                 Some(body) => Ok(body),
             }
         };

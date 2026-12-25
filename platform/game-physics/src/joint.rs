@@ -463,35 +463,49 @@ impl World {
     /// Adds every bone and joint of a ragdoll, or nothing if one is refused.
     pub fn add_ragdoll(&mut self, ragdoll: &RagdollSpec) -> Result<Vec<JointId>, Error> {
         let mut added = Vec::new();
-        let mut result = Ok(Vec::new());
-        for (id, bone) in &ragdoll.bones {
-            if let Err(error) = self.add(*id, bone) {
-                result = Err(error);
-                break;
-            }
-            added.push(*id);
-        }
-        if let Ok(joints) = &mut result {
-            for (a, b, spec) in &ragdoll.joints {
-                let joined = if added.contains(a) && added.contains(b) {
-                    self.add_joint(*a, *b, spec)
-                } else {
-                    Err(Error::Invalid("ragdoll joint between other bodies"))
-                };
-                match joined {
-                    Ok(joint) => joints.push(joint),
-                    Err(error) => {
-                        result = Err(error);
-                        break;
-                    }
-                }
-            }
-        }
+        let result = self.build_ragdoll(ragdoll, &mut added);
         if result.is_err() {
             for id in added {
                 self.remove(id)?;
             }
         }
         result
+    }
+
+    fn build_ragdoll(
+        &mut self,
+        ragdoll: &RagdollSpec,
+        added: &mut Vec<Id>,
+    ) -> Result<Vec<JointId>, Error> {
+        for (id, bone) in &ragdoll.bones {
+            self.add(*id, bone)?;
+            added.push(*id);
+        }
+        let mine = |id: Id| added.contains(&id);
+        let mut joints = Vec::with_capacity(ragdoll.joints.len());
+        for joining in &ragdoll.joints {
+            if !joining.a.is_some_and(mine) || !mine(joining.b) {
+                return Err(Error::Invalid("ragdoll joint between other bodies"));
+            }
+            joints.push(self.join(joining)?);
+        }
+        for (a, b) in &ragdoll.through {
+            self.let_through(*a, *b)?;
+        }
+        Ok(joints)
+    }
+
+    /// Two bodies do not collide with each other from now on, for as long as both exist.
+    pub fn let_through(&mut self, a: Id, b: Id) -> Result<(), Error> {
+        let body = |id: Id| Ok(self.entities.get(&id).ok_or(Error::Unknown(id))?.body);
+        let (first, second) = (body(a)?, body(b)?);
+        if a == b {
+            return Err(Error::Invalid("joint between a body and itself"));
+        }
+        // It holds nothing.
+        let mut data = GenericJoint::default();
+        data.set_contacts_enabled(false);
+        self.rapier.insert_impulse_joint(first, second, data);
+        Ok(())
     }
 }

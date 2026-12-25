@@ -398,6 +398,32 @@ impl World {
         Ok(())
     }
 
+    /// Sets [`BodySpec::sleep_speed`] and [`BodySpec::sleep_after`] of a dynamic body that can sleep.
+    /// It does not wake it.
+    pub fn set_sleep(&mut self, id: Id, speed: f32, after: f32) -> Result<(), Error> {
+        if ![speed, after].iter().all(|x| x.is_finite() && *x >= 0.0) {
+            return Err(Error::Invalid("sleep"));
+        }
+        let activation = self.dynamic(id)?.activation_mut();
+        // Below zero is how one is told never to sleep.
+        if activation.normalized_linear_threshold >= 0.0 {
+            activation.normalized_linear_threshold = speed;
+            activation.time_until_sleep = after;
+        }
+        Ok(())
+    }
+
+    /// Sets how much air brakes a dynamic body, as in [`BodySpec`]. It does not wake it.
+    pub fn set_damping(&mut self, id: Id, linear: f32, angular: f32) -> Result<(), Error> {
+        if ![linear, angular].iter().all(|d| d.is_finite() && *d >= 0.0) {
+            return Err(Error::Invalid("damping"));
+        }
+        let body = self.dynamic(id)?;
+        body.set_linear_damping(linear);
+        body.set_angular_damping(angular);
+        Ok(())
+    }
+
     /// Sets the turn rate of a dynamic body, or the rate at which a kinematic
     /// body turns about its origin from now on, in radians per second about
     /// the world axes.

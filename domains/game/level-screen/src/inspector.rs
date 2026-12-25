@@ -604,7 +604,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 16] = [
+    let sections: [(&str, Has, Take, Show); 17] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -635,6 +635,12 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.wheel.is_some(),
             |c| c.wheel = None,
             moving::wheel,
+        ),
+        (
+            "Ragdoll",
+            |c| c.ragdoll.is_some(),
+            |c| c.ragdoll = None,
+            moving::ragdoll,
         ),
         ("Light", |c| c.light.is_some(), |c| c.light = None, light),
         (
@@ -1148,12 +1154,16 @@ fn missing(
     if !work.all(|c| c.script.is_some()) {
         script_file(rows, work, "Script");
     }
-    let kinds: [(&'static str, bool); 12] = [
+    let kinds: [(&'static str, bool); 13] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
-        // Only a model can break.
+        // Only a model can break, and what breaks has no limbs.
         (
             "part_breakable",
-            work.all(|c| c.breakable.is_some()) || !work.all(|c| c.model.is_some()),
+            !work.all(|c| c.model.is_some() && c.breakable.is_none() && c.ragdoll.is_none()),
+        ),
+        (
+            "part_ragdoll",
+            !work.all(|c| c.breakable.is_none() && c.ragdoll.is_none()),
         ),
         ("part_joint", work.all(|c| c.joint.is_some())),
         ("part_vehicle", work.all(|c| c.vehicle.is_some())),
@@ -1220,6 +1230,9 @@ pub fn add_part(
             parts.collider.get_or_insert_with(new);
         }
         "part_breakable" => breakable::add(parts, shapes),
+        "part_ragdoll" => {
+            parts.ragdoll.get_or_insert_default();
+        }
         "part_light" => {
             parts.light.get_or_insert_with(lamp);
         }

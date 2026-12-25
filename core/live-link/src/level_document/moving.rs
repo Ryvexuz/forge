@@ -159,6 +159,15 @@ impl Default for Wheel {
     }
 }
 
+/// A figure that can fall down without strength, as far as it differs from any other one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ragdoll {
+    /// Kilograms. Without it the weight is that of the collider, or goes by the size.
+    pub mass: Option<f32>,
+    /// It lies there from the start.
+    pub limp: bool,
+}
+
 impl Joint {
     pub const fn new(kind: JointKind) -> Self {
         Self {
@@ -556,7 +565,31 @@ impl Wheel {
     }
 }
 
-/// What a joint, vehicle or wheel needs of the entity it belongs to, which is a whole one.
+impl Ragdoll {
+    pub(super) fn write(self) -> String {
+        let mut line = "ragdoll".to_owned();
+        if let Some(mass) = self.mass {
+            let _ = write!(line, " mass {}", number(mass));
+        }
+        if self.limp {
+            line.push_str(" limp");
+        }
+        line
+    }
+
+    pub(super) fn read(line: &mut Line<'_>) -> Read<Self> {
+        let mass = line.take("mass").then(|| line.parse("mass")).transpose()?;
+        let limp = line.take("limp");
+        Ok(Self { mass, limp })
+    }
+
+    pub(super) fn check(&self, at: &str) -> Checked {
+        let mass = self.mass.unwrap_or(1.0);
+        positive(format_args!("{at} ragdoll mass"), &[mass])
+    }
+}
+
+/// What a joint, vehicle, wheel or ragdoll needs of the entity it belongs to, which is a whole one.
 pub(super) fn check_whole(at: &str, c: &Components) -> Checked {
     let body = c.collider.as_ref().map(|collider| collider.body);
     if let Some(joint) = &c.joint
@@ -575,6 +608,11 @@ pub(super) fn check_whole(at: &str, c: &Components) -> Checked {
     if c.wheel.is_some() && c.collider.is_some() {
         return Err(malformed(format!(
             "{at} is a wheel, which finds the ground by itself and must not have a collider"
+        )));
+    }
+    if c.ragdoll.is_some() && c.breakable.is_some() {
+        return Err(malformed(format!(
+            "{at} has a ragdoll and is breakable; it can only be one of the two"
         )));
     }
     Ok(())

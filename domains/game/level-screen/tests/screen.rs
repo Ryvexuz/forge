@@ -9,7 +9,7 @@ use game_editor::session::Session;
 use level_screen::{Editor, LevelScreen, Request, ScreenOutput};
 use live_link::level_document::{
     Animation, Body, BreakPattern, Collider, Components, Content, Drive, Effect, Entity, Guide,
-    Held, JointKind, LevelDocument, LightKind, Shape, Terrain,
+    Held, JointKind, LevelDocument, LightKind, Ragdoll, Shape, Terrain,
 };
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
@@ -1345,9 +1345,9 @@ fn a_model_is_made_to_break() {
     let folder = Folder::new("breaking");
     let mut h = new(&folder, LevelDocument::new("Empty"));
     fill(&mut h, Role::TextInput, "Find a file", "wall.glb");
-    let row = h.find(Role::TreeItem, "wall.glb").rect.center();
+    let file = tile(&mut h, "wall.glb");
     let to = spot(&h, DVec3::new(0.0, 0.0, 0.0));
-    h.drag(row, to);
+    h.drag(file, to);
     let id = chosen(&h)[0];
     until(&mut h, "the model", |h| {
         h.state.screen.session().loading() == 0
@@ -1491,4 +1491,24 @@ fn a_door_and_a_car_are_made_and_set() {
     filter(&mut h, "");
     h.click(Role::Button, "Remove Vehicle");
     assert_eq!(wheels(&h), 0);
+
+    let ragdoll = |h: &Screen| {
+        let editor = &h.state.screen.session().editor;
+        editor.components(2).unwrap().ragdoll
+    };
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Ragdoll");
+    assert_eq!(ragdoll(&h), Some(Ragdoll::default()));
+    filter(&mut h, "ragdoll");
+    h.click(Role::CheckBox, "Lies there from the start");
+    h.click(Role::CheckBox, "Has its own weight");
+    fill(&mut h, Role::SpinButton, "Weight", "95");
+    let heavy = Ragdoll {
+        mass: Some(95.0),
+        limp: true,
+    };
+    assert_eq!(ragdoll(&h), Some(heavy));
+    filter(&mut h, "");
+    h.click(Role::Button, "Remove Ragdoll");
+    assert_eq!(ragdoll(&h), None);
 }

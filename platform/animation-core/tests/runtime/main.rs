@@ -3,11 +3,12 @@
 
 mod blend;
 mod data;
-mod events;
 mod edit;
+mod events;
 mod feet;
 mod figure;
 mod layers;
+mod limbs;
 mod machine;
 mod retarget;
 mod root;

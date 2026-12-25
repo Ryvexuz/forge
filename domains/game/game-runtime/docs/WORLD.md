@@ -122,6 +122,11 @@ end
   it changes, and `"at": [x, y]` in a state is where it is drawn.
 - Graphs move in steps, and pictures lie between two of them. Events come to `on_event` in the next
   step.
+- `entity:go_limp()` lets a figure fall. Its limbs are made when the model loads: joints that hold
+  hardly any skin, such as fingers, belong to the limb above them. Up to 24 limbs are bodies with joints between
+  them; the pose follows the limbs, and joints without one keep the angle they had. A body that lies still
+  sleeps and costs next to nothing. Characters walk through bodies, and everything else hits them.
+  Bodies stay as they lie in saved games and in parts of the level that sleep.
 - With several players each computer plays the graphs by itself, from the values the server sends.
   Events therefore happen on every computer, and a sound that one starts is heard there only.
 

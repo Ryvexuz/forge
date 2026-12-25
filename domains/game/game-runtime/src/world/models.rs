@@ -21,6 +21,7 @@ use game_script::GraphValue;
 use scene::gltf::{GlbDocument, import_gltf_file};
 
 use super::breaking::Pieces;
+use super::limp::Doll;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Triangles {
@@ -41,6 +42,8 @@ pub struct Model {
     pub rig: Option<Arc<Rig>>,
     /// For a model that was cut: what its joints are.
     pub pieces: Option<Pieces>,
+    /// How it falls down, or why it cannot.
+    pub doll: Result<Arc<Doll>, String>,
 }
 
 impl Model {
@@ -81,11 +84,17 @@ impl Model {
         let Triangles { vertices, indices } = triangles;
         document.skin_moving_parts();
         let rig = Figure::from_gltf(&document).map_err(|e| e.to_string())?;
+        let rig = rig.map(|figure| Arc::new(Rig(figure)));
+        let doll = match &rig {
+            Some(rig) => Doll::of(rig, &document).map(Arc::new),
+            None => Err("nothing in it can move".to_owned()),
+        };
         Ok(Self {
             document,
             solid: Arc::new(Mesh::new(vertices, indices)),
-            rig: rig.map(|figure| Arc::new(Rig(figure))),
+            rig,
             pieces: None,
+            doll,
         })
     }
 
@@ -96,6 +105,7 @@ impl Model {
             solid: Arc::new(Mesh::new(Vec::new(), Vec::new())),
             rig: None,
             pieces: None,
+            doll: Err("it is only to look at".to_owned()),
         }
     }
 
@@ -234,6 +244,17 @@ enum Motion {
     Graph,
     /// What was on screen when something new came in the middle of a blend.
     Pose(Pose),
+    /// It lies about without strength, see [`Animation::fall`].
+    Limp,
+}
+
+/// The pose of something limp.
+#[derive(Clone, Debug)]
+struct Hanging {
+    /// After the step before and now.
+    poses: [Pose; 2],
+    /// What it goes on with when it gets up.
+    then: Motion,
 }
 
 /// An animation graph that runs on one entity. It moves in steps, so that what it tells scripts
@@ -263,6 +284,7 @@ pub struct Animation {
     /// What it takes over from, seconds since then, and how long that takes.
     from: Option<(Motion, f64, f64)>,
     graph: Option<Box<Running>>,
+    limp: Option<Box<Hanging>>,
     /// Shapes that scripts have taken over from the clips, by their place in the figure: how much
     /// of each there was after the step before, and is now.
     shapes: BTreeMap<usize, [f32; 2]>,
@@ -291,6 +313,7 @@ impl Animation {
             now: Motion::Clip(now),
             from: None,
             graph: None,
+            limp: None,
             shapes: BTreeMap::new(),
         })
     }
@@ -302,6 +325,7 @@ impl Animation {
             now: Motion::Graph,
             from: None,
             graph: None,
+            limp: None,
             shapes: BTreeMap::new(),
         }
     }
@@ -324,6 +348,7 @@ impl Animation {
             now: Motion::Graph,
             from: None,
             graph: Some(running),
+            limp: None,
             shapes: BTreeMap::new(),
         })
     }
@@ -344,6 +369,10 @@ impl Animation {
             speed: f64::from(speed),
             blend: f64::from(blend.max(0.0)),
         };
+        if let Some(limp) = &mut self.limp {
+            limp.then = Motion::Clip(next);
+            return Ok(());
+        }
         // Scripts may change the speed of the same clip in every step. It goes on then.
         if let Motion::Clip(now) = &mut self.now
             && looping
@@ -359,14 +388,83 @@ impl Animation {
 
     /// Whether nothing plays over the graph.
     pub fn follows_graph(&self) -> bool {
-        matches!(self.now, Motion::Graph)
+        let now = self.limp.as_ref().map_or(&self.now, |limp| &limp.then);
+        matches!(now, Motion::Graph)
     }
 
     /// Goes back to the graph in `blend` seconds.
     pub fn resume(&mut self, blend: f32) {
-        if self.graph.is_some() && !matches!(self.now, Motion::Graph) {
+        if let Some(limp) = &mut self.limp {
+            limp.then = Motion::Graph;
+        } else if self.graph.is_some() && !matches!(self.now, Motion::Graph) {
             self.change(Motion::Graph, f64::from(blend.max(0.0)));
         }
+    }
+
+    /// What it does before a step and after it, for limbs that go on moving like that.
+    pub fn swing(&self, seconds: f64) -> [Pose; 2] {
+        let now = self.pose(1.0);
+        let before = match (&self.now, &self.from) {
+            (Motion::Clip(playing), None) => {
+                let mut before = *playing;
+                before.time -= seconds * before.speed;
+                self.pose_of(&Motion::Clip(before), 1.0)
+            }
+            (Motion::Graph, None) => self.pose(0.0),
+            _ => now.clone(),
+        };
+        [before, now]
+    }
+
+    pub fn is_limp(&self) -> bool {
+        self.limp.is_some()
+    }
+
+    /// From now on it is posed by [`Self::hang`] alone.
+    pub fn fall(&mut self, pose: Pose, blend: f64) {
+        if self.limp.is_some() {
+            return;
+        }
+        let then = self.now.clone();
+        self.change(Motion::Limp, blend);
+        let poses = [pose.clone(), pose];
+        self.limp = Some(Box::new(Hanging { poses, then }));
+        for foot in self.graph.iter_mut().flat_map(|graph| &mut graph.ground) {
+            *foot = [Footing::LEVEL; 2];
+        }
+    }
+
+    /// Follows the limbs by a step. `follow` turns the last pose into the next.
+    pub fn hang(
+        &mut self,
+        follow: impl FnOnce(&mut Pose) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(limp) = &mut self.limp else {
+            return Ok(());
+        };
+        let [before, now] = &mut limp.poses;
+        before.locals.clone_from(&now.locals);
+        follow(now)
+    }
+
+    /// Goes back to what it did, or to what it was told since, in `blend` seconds. The way there
+    /// begins at the last pose, which `follow` may change.
+    pub fn rise(
+        &mut self,
+        blend: f32,
+        follow: impl FnOnce(&mut Pose) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(limp) = self.limp.take() else {
+            return Ok(());
+        };
+        let Hanging {
+            poses: [_, mut pose],
+            then,
+        } = *limp;
+        let followed = follow(&mut pose);
+        self.now = then;
+        self.from = (blend > 0.0).then(|| (Motion::Pose(pose), 0.0, blend.into()));
+        followed
     }
 
     fn change(&mut self, next: Motion, blend: f64) {
@@ -409,6 +507,9 @@ impl Animation {
         let Some(graph) = &mut self.graph else {
             return Ok(());
         };
+        if self.limp.is_some() {
+            return Ok(());
+        }
         graph
             .before
             .locals
@@ -551,6 +652,10 @@ impl Animation {
     }
 
     fn pose_of(&self, motion: &Motion, part: f32) -> Pose {
+        if let (Motion::Limp, Some(limp)) = (motion, &self.limp) {
+            let [before, now] = &limp.poses;
+            return blend_poses(before, now, part.into()).unwrap_or_else(|_| now.clone());
+        }
         match (motion, &self.graph) {
             (Motion::Clip(playing), _) => {
                 let clip = &self.rig.0.clips[playing.clip];
@@ -566,16 +671,15 @@ impl Animation {
                 let now = graph.animator.pose();
                 blend_poses(&graph.before, now, part.into()).unwrap_or_else(|_| now.clone())
             }
-            (Motion::Graph, None) => Pose {
+            (Motion::Graph, None) | (Motion::Limp, _) => Pose {
                 locals: self.rig.0.skeleton.joints.iter().map(|j| j.rest).collect(),
             },
         }
     }
 
     pub fn has_feet(&self) -> bool {
-        self.graph
-            .as_ref()
-            .is_some_and(|graph| !graph.ground.is_empty())
+        let graph = self.graph.as_ref().filter(|_| self.limp.is_none());
+        graph.is_some_and(|graph| !graph.ground.is_empty())
     }
 
     /// Where the feet are on level ground, in the space of the figure, and how far up and down
@@ -611,7 +715,7 @@ impl Animation {
     /// What the renderer needs to know. `part` is as in [`Self::pose`].
     pub fn shown(&self, part: f32) -> ShownPose {
         let mut pose = self.pose(part);
-        if let Some(graph) = &self.graph
+        if let Some(graph) = self.graph.as_ref().filter(|_| self.limp.is_none())
             && let Some(feet) = graph.animator.graph().feet()
         {
             let ground = graph.ground.iter();
@@ -645,6 +749,10 @@ impl Running {
 }
 
 impl Rig {
+    pub fn figure(&self) -> &Figure {
+        &self.0
+    }
+
     /// The same figure with the clips that a graph takes from other files, which `other` reads by
     /// their path as written there.
     pub fn with_clips_of(

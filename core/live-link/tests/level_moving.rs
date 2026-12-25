@@ -1,4 +1,4 @@
-//! The lines for joints, vehicles and wheels: round trips, prefabs and clear errors.
+//! The lines for joints, vehicles, wheels and ragdolls: round trips, prefabs and clear errors.
 
 use live_link::level_document::*;
 
@@ -53,6 +53,15 @@ entity 9 \"Front left\"
 entity 10 \"Rear left\"
   parent 8
   wheel radius 0.35 travel 0.2 hertz 1.6 damping 0.5 braked
+
+entity 11 \"Guard\"
+  ragdoll mass 95
+
+entity 12 \"Body\"
+  ragdoll limp
+
+entity 13 \"Both\"
+  ragdoll mass 40.5 limp
 "
     )
     // Links of a change to a copy name entities of the level.
@@ -159,6 +168,11 @@ fn mistakes_are_explained() {
                 "{BODY}  vehicle\n\nentity 2 \"Wheel\"\n  parent 1\n  collider sphere 1 dynamic 1\n  wheel\n"
             )),
             "must not have a collider",
+        ),
+        (one("  ragdoll mass 0\n"), "ragdoll mass"),
+        (
+            one(&format!("{BODY}  breakable chunks 4\n  ragdoll\n")),
+            "only be one of the two",
         ),
     ] {
         let error = read(&text).expect_err(&text);

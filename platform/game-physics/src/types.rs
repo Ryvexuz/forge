@@ -501,11 +501,15 @@ pub struct BrokenJoint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct JointId(pub(crate) u64);
 
-#[derive(Debug, Clone, PartialEq)]
+/// Limbs held together by joints.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RagdollSpec {
     pub bones: Vec<(Id, BodySpec)>,
-    /// Two bone ids and the joint between them.
-    pub joints: Vec<(Id, Id, JointSpec)>,
+    /// Joints between two bones.
+    pub joints: Vec<Joining>,
+    /// Pairs of bones without a joint that do not collide with each other either, such as thighs
+    /// that touch already.
+    pub through: Vec<(Id, Id)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
