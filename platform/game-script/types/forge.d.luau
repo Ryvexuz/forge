@@ -80,8 +80,9 @@ declare extern type Entity with
 	-- Whether it lies or falls without strength. Read only.
 	limp: boolean
 	-- Moves along with another entity from now on, or with a joint of its figure. `position` and
-	-- `rotation` are next to that. With `keep` it stays where it is. It is not a child of it.
-	function attach_to(self, to: Entity, options: { joint: string?, position: vector?, rotation: vector?, keep: boolean? }?): ()
+	-- `rotation` are next to that, and it gets there in some `seconds`, usually at once. With `keep` it
+	-- stays where it is. It is not a child of it.
+	function attach_to(self, to: Entity, options: { joint: string?, position: vector?, rotation: vector?, keep: boolean?, seconds: number? }?): ()
 	-- Lets go. What falls goes on as fast as it was carried.
 	function detach(self): ()
 	-- What it moves along with. Read only.

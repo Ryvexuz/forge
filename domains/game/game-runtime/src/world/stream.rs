@@ -826,7 +826,7 @@ impl World {
                 kept.at = entity.world().translation;
             }
             // What only frames move is back at its start then.
-            let local = self.place_next_to(id).unwrap_or_default();
+            let local = self.place_at_last(id).unwrap_or_default();
             let tie = entity.tie().cloned();
             let moved = tie.is_some() || local != entity.start();
             let velocity = match self.bodies.kind(id) {

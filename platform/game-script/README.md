@@ -432,10 +432,11 @@ function on_event(name, data)
 end
 ```
 
-- `entity:attach_to(other, { joint, position, rotation, keep })` lets an entity move along with another one, or
+- `entity:attach_to(other, { joint, position, rotation, keep, seconds })` lets an entity move along with another one, or
   with a joint of its figure. `position` and `rotation` in degrees are next to that, and nothing unless they are
   given. With `keep = true` it stays where it is and is carried from there. The model with the joint can also be
-  on an entity below the other one.
+  on an entity below the other one. With `seconds = 0.2` it goes there from where it is instead of jumping, while the
+  hand moves on.
 - What falls or walks by itself has no body while it is carried: it weighs nothing, is in nobody's way and no ray
   hits it. `entity.velocity` says how fast it is carried, and setting it does nothing. Other colliders, such as a
   `sensor` on a blade, go along and touch what they meet. A solid one pushes, also whoever carries it.

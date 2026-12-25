@@ -27,6 +27,7 @@ use super::assets::Assets;
 use super::bank::MAX_PARAMS;
 use super::bodies::Bodies;
 use super::breaking::{News, Recipe};
+use super::carry::Reach;
 use super::clock::Clock;
 use super::crew::Crew;
 use super::effects::{self, Effects};
@@ -112,6 +113,8 @@ pub struct World {
     pub(super) joint_breaks: Vec<(EntityId, JointBreak)>,
     /// What moves along with something that is not here, and where it will be next to that.
     pub(super) waiting: BTreeMap<EntityId, (EntityId, Transform)>,
+    /// What is on its way to its place next to what carries it.
+    pub(super) reaching: BTreeMap<EntityId, Reach>,
     /// Broken things whose parts moved in the last step.
     stirred: BTreeSet<EntityId>,
     log: Vec<(LogLevel, String)>,
@@ -187,6 +190,7 @@ impl World {
             breaks: Vec::new(),
             joint_breaks: Vec::new(),
             waiting: BTreeMap::new(),
+            reaching: BTreeMap::new(),
             stirred: BTreeSet::new(),
             log: Vec::new(),
             meet,
