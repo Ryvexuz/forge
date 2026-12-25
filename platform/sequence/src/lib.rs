@@ -15,8 +15,8 @@ mod run;
 
 pub use curve::{Curve, Ease, Handle, Key, Past};
 pub use def::{
-    ClipDef, CutDef, Ends, FileUse, HoldDef, LineDef, MAX_KEYS, MAX_SECONDS, MarkDef, Moves,
-    NoteDef, RoleDef, RoleTrack, SequenceDef, ShotDef, SoundDef, Track, ValueDef,
+    Blend, ClipDef, CutDef, Ends, FileUse, Fill, HoldDef, LineDef, MAX_KEYS, MAX_SECONDS, MarkDef,
+    Moves, NoteDef, RoleDef, RoleTrack, SequenceDef, ShotDef, SoundDef, Track, ValueDef,
 };
 pub use file::{MAX_FILE_BYTES, SEQUENCE_FORMAT, SEQUENCE_VERSION};
 pub use run::{ClipNow, Happening, Held, PartNow, Playhead, Sequence, SoundNow, View};

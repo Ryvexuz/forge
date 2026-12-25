@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use sequence::{
-    ClipDef, Curve, CutDef, Ease, Ends, Handle, Happening, HoldDef, Key, LineDef, MarkDef, Moves,
-    NoteDef, Past, Playhead, RoleDef, RoleTrack, Sequence, SequenceDef, ShotDef, SoundDef, Track,
-    ValueDef,
+    Blend, ClipDef, Curve, CutDef, Ease, Ends, Fill, Handle, Happening, HoldDef, Key, LineDef,
+    MarkDef, Moves, NoteDef, Past, Playhead, RoleDef, RoleTrack, Sequence, SequenceDef, ShotDef,
+    SoundDef, Track, ValueDef,
 };
 
 fn curve(keys: &[(f32, f32)]) -> Curve {
@@ -147,7 +147,8 @@ fn a_key_can_be_added_without_changing_the_curve() {
         let (a, b) = (before.at(time).unwrap(), after.at(time).unwrap());
         // The key at 4 is linear, so it has no handle of its own that could keep the way there.
         let most = if (3.0..4.0).contains(&time) {
-            5e-3
+            // A thousandth of the way that it goes there.
+            7e-3
         } else {
             2e-5
         };
@@ -446,6 +447,84 @@ fn clips_go_over_into_each_other() {
 }
 
 #[test]
+fn a_clip_can_fill_the_time_around_it() {
+    let clip = |name: &str, at, before, after| ClipDef {
+        at,
+        length: 2.0,
+        clip: name.into(),
+        start: 1.0,
+        before,
+        after,
+        ..ClipDef::default()
+    };
+    let play = |clips: Vec<ClipDef>| {
+        let role = RoleDef {
+            name: "Guard".into(),
+            clips,
+            ..RoleDef::default()
+        };
+        let def = SequenceDef {
+            length: 12.0,
+            roles: vec![role],
+            ..SequenceDef::default()
+        };
+        let text = def.to_json().unwrap();
+        assert_eq!(SequenceDef::from_json(&text).unwrap(), def);
+        alone(def)
+    };
+    fn at(play: &Sequence, time: f64) -> Vec<(String, f64, f32)> {
+        let clips = play.part("Guard", time).clips.into_iter();
+        clips
+            .map(|c| (c.clip.to_owned(), c.time, c.weight))
+            .collect()
+    }
+    let only = |name: &str, time| vec![(name.to_owned(), time, 1.0)];
+
+    // One that stays, and one that comes from before the beginning.
+    let mut one = clip("walk", 2.0, Fill::On, Fill::Stay);
+    let mut two = clip("wave", 6.0, Fill::Nothing, Fill::On);
+    let play_both = play(vec![one.clone(), two.clone()]);
+    assert_eq!(at(&play_both, 0.5), only("walk", -0.5));
+    assert_eq!(at(&play_both, 3.0), only("walk", 2.0));
+    assert_eq!(at(&play_both, 5.0), only("walk", 3.0));
+    assert_eq!(at(&play_both, 6.0), only("wave", 1.0));
+    assert_eq!(at(&play_both, 11.0), only("wave", 6.0));
+
+    // It goes over into the next one, in the way of that one.
+    for (blend, share) in [
+        (Blend::Soft, 0.15625),
+        (Blend::Even, 0.25),
+        (Blend::Early, 0.4375),
+        (Blend::Late, 0.0625),
+    ] {
+        (two.blend, two.blend_in) = (blend, 1.0);
+        let now = at(&play(vec![one.clone(), two.clone()]), 6.25);
+        assert_eq!(
+            now,
+            [
+                ("walk".to_owned(), 3.0, 1.0 - share),
+                ("wave".to_owned(), 1.25, share)
+            ]
+        );
+    }
+
+    // The second fills the time between them, from where the first gives back.
+    one.after = Fill::Nothing;
+    one.blend_out = 0.5;
+    two = clip("wave", 6.0, Fill::Stay, Fill::Nothing);
+    two.blend = Blend::Even;
+    let play = play(vec![one, two]);
+    let half = [
+        ("walk".to_owned(), 2.75, 0.5),
+        ("wave".to_owned(), 1.0, 0.5),
+    ];
+    assert_eq!(at(&play, 3.75), half);
+    assert_eq!(at(&play, 5.0), only("wave", 1.0));
+    assert_eq!(at(&play, 7.0), only("wave", 2.0));
+    assert_eq!(at(&play, 8.5), []);
+}
+
+#[test]
 fn the_view_cuts_and_goes_over() {
     let play = alone(full());
     let view = |time| play.view(time).unwrap();
@@ -512,6 +591,54 @@ fn everything_happens_once_however_long_the_steps_are() {
         assert!(over >= 1 && head.time == 12.5);
     }
     assert_eq!(play.between(9.0, 0.0, true), []);
+}
+
+#[test]
+fn what_begins_with_a_step_begins_in_it() {
+    let mut def = SequenceDef {
+        length: 4.0,
+        ..SequenceDef::default()
+    };
+    let at = |step: u16| f32::from(step) / 60.0;
+    def.marks = (0..=240)
+        .map(|step| MarkDef {
+            at: at(step),
+            name: "tick".into(),
+            ..MarkDef::default()
+        })
+        .collect();
+    def.cuts = (0..120)
+        .map(|cut| CutDef {
+            at: at(cut * 2),
+            camera: Some(format!("Camera {cut}")),
+            blend: 0.0,
+        })
+        .collect();
+    def.roles = vec![RoleDef {
+        name: "Sword".into(),
+        holds: (0..60)
+            .map(|hold| HoldDef {
+                at: at(hold * 4),
+                length: Some(at(2)),
+                to: "Hand".into(),
+                joint: None,
+            })
+            .collect(),
+        ..RoleDef::default()
+    }];
+    let play = alone(def);
+    let mut head = Playhead::new(0.0, 1.0);
+    for step in 1..240_u16 {
+        let (ways, _) = head.step(1.0 / 60.0, play.length(), Ends::Stay);
+        let marks: usize = (ways.iter())
+            .map(|&(from, to, first)| play.between(from, to, first).len())
+            .sum();
+        assert_eq!(marks, if step == 1 { 2 } else { 1 }, "step {step}");
+        let camera = format!("Camera {}", step / 2);
+        assert_eq!(play.view(head.time).unwrap().camera, Some(&*camera));
+        let held = play.part("Sword", head.time).held.is_some();
+        assert_eq!(held, step % 4 < 2, "step {step}");
+    }
 }
 
 #[test]

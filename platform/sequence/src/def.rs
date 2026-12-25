@@ -35,6 +35,44 @@ pub enum Ends {
     Again,
 }
 
+/// What a figure does before or after a clip, for as long as no other one has a say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fill {
+    /// What it does without the cutscene.
+    #[default]
+    Nothing,
+    /// It stands as at the edge of the clip.
+    Stay,
+    /// The clip goes on over its edge.
+    On,
+}
+
+/// How a clip comes in while another one goes out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Blend {
+    /// Slow at both ends.
+    #[default]
+    Soft,
+    Even,
+    /// Most of it at the beginning.
+    Early,
+    /// Most of it at the end.
+    Late,
+}
+
+impl Blend {
+    /// How much of the new one there is after this share of the time.
+    pub fn at(self, share: f64) -> f64 {
+        let t = share.clamp(0.0, 1.0);
+        match self {
+            Self::Soft => t * t * (3.0 - 2.0 * t),
+            Self::Even => t,
+            Self::Early => t * (2.0 - t),
+            Self::Late => t * t,
+        }
+    }
+}
+
 /// Tracks of a role, to turn off or lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RoleTrack {
@@ -173,6 +211,12 @@ pub struct ClipDef {
     /// Seconds in which it takes over from what the figure does otherwise, and gives back.
     pub blend_in: f32,
     pub blend_out: f32,
+    /// How it comes in, also when it takes over from another clip.
+    pub blend: Blend,
+    /// From the clip before it, or from the beginning.
+    pub before: Fill,
+    /// Up to the next clip, or for good.
+    pub after: Fill,
 }
 
 impl Default for ClipDef {
@@ -187,6 +231,9 @@ impl Default for ClipDef {
             looping: false,
             blend_in: 0.0,
             blend_out: 0.0,
+            blend: Blend::Soft,
+            before: Fill::Nothing,
+            after: Fill::Nothing,
         }
     }
 }

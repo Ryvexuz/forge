@@ -35,6 +35,9 @@ json_words!(Track, "cuts" => Track::Cuts, "shots" => Track::Shots, "sounds" => T
     "bars" => Track::Bars);
 json_words!(Past, "stay" => Past::Stay, "on" => Past::On, "again" => Past::Again,
     "further" => Past::Further, "mirror" => Past::Mirror);
+json_words!(Fill, "nothing" => Fill::Nothing, "stay" => Fill::Stay, "on" => Fill::On);
+json_words!(Blend, "soft" => Blend::Soft, "even" => Blend::Even, "early" => Blend::Early,
+    "late" => Blend::Late);
 json_words!(Ends, "back" => Ends::Back, "stay" => Ends::Stay, "again" => Ends::Again);
 
 /// `[seconds, value]`, and how it goes on from there if that is not smooth: `"linear"`, `"hold"`,
@@ -125,7 +128,8 @@ impl Form for Curve {
 }
 
 record!(HoldDef, needs { at to }, may { length joint });
-record!(ClipDef, needs { at length clip }, may { file start speed looping blend_in blend_out });
+record!(ClipDef, needs { at length clip }, may { file start speed looping blend_in blend_out
+    blend before after });
 record!(ValueDef, needs { of parts }, may { off locked });
 record!(CutDef, needs { at }, may { camera blend });
 record!(SoundDef, needs { at sound }, may { event from start volume length fade });
