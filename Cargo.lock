@@ -910,6 +910,7 @@ version = "0.1.0"
 dependencies = [
  "audio-device",
  "mediaio",
+ "rustfft",
 ]
 
 [[package]]

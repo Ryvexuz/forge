@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use crate::concurrency::{ConcurrencyGroupConfig, ConcurrencyGroupId};
+use crate::convolver::PreparedIr;
 use crate::decode::SoundData;
 use crate::effects::{BusId, DuckingConfig, LimiterConfig, ReverbParams};
 use crate::spatial::{DopplerConfig, Listener, OcclusionResult, Source3D};
@@ -89,6 +90,20 @@ pub enum Command {
     SetDucking(DuckingConfig),
     /// Update shared algorithmic reverb parameters (e.g. from Reverb Zones).
     SetReverbParams(ReverbParams),
+    /// Transition the dual-zone partitioned convolution reverb smoothly to a new zone IR.
+    SetConvolutionIr {
+        ir: Option<Arc<PreparedIr>>,
+        blend_frames: Option<u32>,
+    },
+    /// Assign a prepared IR directly to convolution zone slot `0` (A) or `1` (B).
+    SetConvolutionSlotIr {
+        slot: usize,
+        ir: Option<Arc<PreparedIr>>,
+    },
+    /// Smoothly blend between convolution zone slot A (`0.0`) and slot B (`1.0`).
+    SetConvolutionBlend { mix: f32, fade_frames: Option<u32> },
+    /// Smoothly update the master wet return level of the convolution reverb.
+    SetConvolutionWetLevel { wet: f32, fade_frames: Option<u32> },
     /// Update master brick-wall limiter parameters.
     SetLimiter(LimiterConfig),
 }
@@ -99,17 +114,25 @@ impl Command {
     #[inline]
     #[must_use]
     pub const fn carries_resource(&self) -> bool {
-        matches!(self, Self::PlayMemory { .. } | Self::PlayStream { .. })
+        matches!(
+            self,
+            Self::PlayMemory { .. }
+                | Self::PlayStream { .. }
+                | Self::SetConvolutionIr { .. }
+                | Self::SetConvolutionSlotIr { .. }
+        )
     }
 }
 
 /// Owned audio resources handed back from the audio thread to the game thread for deallocation.
 ///
-/// The audio thread NEVER drops an `Arc<SoundData>` or `Box<StreamVoiceSource>` directly;
-/// instead it moves them into the lock-free retirement queue so `dealloc` runs off the RT thread.
+/// The audio thread NEVER drops an `Arc<SoundData>`, `Box<StreamVoiceSource>`, or
+/// `Arc<PreparedIr>` directly; instead it moves them into the lock-free retirement queue so
+/// `dealloc` runs off the RT thread.
 pub enum RetiredResource {
     Memory(Arc<SoundData>),
     Stream(Box<StreamVoiceSource>),
+    ConvolutionIr(Arc<PreparedIr>),
 }
 
 /// Real-time telemetry and gameplay events emitted lock-free by the mixer (`Copy`, zero alloc).

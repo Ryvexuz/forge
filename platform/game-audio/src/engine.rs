@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::command::{AudioEvent, Command, RetiredResource};
 use crate::concurrency::{ConcurrencyGroupConfig, ConcurrencyGroupId};
+use crate::convolver::PreparedIr;
 use crate::cue::{DeterministicRng, ResolvedCue, SoundCue};
 use crate::decode::{SoundData, load_file, load_wav_bytes};
 use crate::effects::{BusId, DuckingConfig, LimiterConfig, ReverbParams, db_to_linear};
@@ -437,6 +438,43 @@ impl AudioEngine {
 
     pub fn set_reverb_params(&mut self, params: ReverbParams) -> Result<(), AudioError> {
         self.send(Command::SetReverbParams(params))
+    }
+
+    /// Smoothly crossfades the partitioned convolution reverb to a new prepared zone IR.
+    pub fn set_convolution_ir(
+        &mut self,
+        ir: Option<Arc<PreparedIr>>,
+        blend_frames: Option<u32>,
+    ) -> Result<(), AudioError> {
+        self.send(Command::SetConvolutionIr { ir, blend_frames })
+    }
+
+    /// Loads a prepared IR directly into convolution zone slot `0` (A) or `1` (B) for continuous
+    /// two-zone blending via [`Self::set_convolution_blend`].
+    pub fn set_convolution_slot_ir(
+        &mut self,
+        slot: usize,
+        ir: Option<Arc<PreparedIr>>,
+    ) -> Result<(), AudioError> {
+        self.send(Command::SetConvolutionSlotIr { slot, ir })
+    }
+
+    /// Smoothly blends between convolution zone slot A (`0.0`) and slot B (`1.0`).
+    pub fn set_convolution_blend(
+        &mut self,
+        mix: f32,
+        fade_frames: Option<u32>,
+    ) -> Result<(), AudioError> {
+        self.send(Command::SetConvolutionBlend { mix, fade_frames })
+    }
+
+    /// Smoothly updates the master wet return level of the convolution reverb.
+    pub fn set_convolution_wet_level(
+        &mut self,
+        wet: f32,
+        fade_frames: Option<u32>,
+    ) -> Result<(), AudioError> {
+        self.send(Command::SetConvolutionWetLevel { wet, fade_frames })
     }
 
     pub fn set_limiter(&mut self, cfg: LimiterConfig) -> Result<(), AudioError> {

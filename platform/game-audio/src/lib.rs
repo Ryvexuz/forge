@@ -23,6 +23,7 @@
 
 pub mod command;
 pub mod concurrency;
+pub mod convolver;
 pub mod cue;
 pub mod decode;
 pub mod effects;
@@ -43,6 +44,10 @@ pub mod voice;
 pub use command::{AudioEvent, Command, RetiredResource};
 pub use concurrency::{
     ConcurrencyGroupConfig, ConcurrencyGroupId, ConcurrencyRule, MAX_CONCURRENCY_GROUPS,
+};
+pub use convolver::{
+    CONVOLVER_BLOCK_FRAMES, ConvolutionReverbConfig, DEFAULT_MAX_CONVOLVER_FRAMES,
+    DualZoneConvolver, PartitionedConvolver, PreparedIr,
 };
 pub use cue::{DeterministicRng, ResolvedCue, SoundCue, SoundVariation};
 pub use decode::{

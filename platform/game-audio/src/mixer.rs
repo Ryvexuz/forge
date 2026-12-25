@@ -11,6 +11,7 @@
 
 use crate::command::{AudioEvent, Command, RetiredResource};
 use crate::concurrency::{ConcurrencyRule, ConcurrencyTable};
+use crate::convolver::{ConvolutionReverbConfig, DualZoneConvolver};
 use crate::effects::{
     BusId, DEFAULT_SMOOTH_MS, DuckingConfig, FdnReverb, LimiterConfig, LookaheadLimiter,
     ReverbParams, SidechainDucker,
@@ -72,6 +73,9 @@ pub struct MixerConfig {
     pub ducking: DuckingConfig,
     /// Shared algorithmic reverb settings.
     pub reverb: ReverbParams,
+    /// Optional dual-zone partitioned FFT convolution reverb pre-allocated upfront (`None` leaves
+    /// only the lightweight FDN reverb enabled).
+    pub convolution_reverb: Option<ConvolutionReverbConfig>,
     /// Master brick-wall limiter settings.
     pub limiter: LimiterConfig,
     /// Optional override for default click-free gain/stop smoothing ramp length in frames.
@@ -95,6 +99,7 @@ impl Default for MixerConfig {
             doppler: DopplerConfig::default(),
             ducking: DuckingConfig::default(),
             reverb: ReverbParams::default(),
+            convolution_reverb: None,
             limiter: LimiterConfig::default(),
             smooth_frames: None,
             force_scalar_resampler: false,
@@ -123,10 +128,11 @@ pub struct Mixer {
     reverb_send_buf: Box<[f32]>,
     ducker: SidechainDucker,
     reverb: FdnReverb,
+    convolver: Option<DualZoneConvolver>,
     limiter: LookaheadLimiter,
     cmd_rx: QueueConsumer<Command>,
     retire_tx: QueueProducer<RetiredResource>,
-    retire_hold: Box<[VoiceSource]>,
+    retire_hold: Box<[Option<RetiredResource>]>,
     retire_hold_count: usize,
     event_tx: QueueProducer<AudioEvent>,
 }
@@ -176,10 +182,13 @@ impl Mixer {
             .map(|_| VirtualVoiceSlot::empty(config.sample_rate))
             .collect();
         let reverb_send_buf = vec![0.0_f32; config.max_block_frames * 2].into_boxed_slice();
-        let retire_hold: Vec<VoiceSource> =
-            (0..RETIRE_HOLD_CAP).map(|_| VoiceSource::Empty).collect();
+        let retire_hold: Vec<Option<RetiredResource>> =
+            (0..RETIRE_HOLD_CAP).map(|_| None).collect();
         let sinc_table = SincTable::new_with_simd(!config.force_scalar_resampler);
         let hrtf_dataset = HrtfDataset::default_sadie2_kemar(config.sample_rate);
+        let convolver = config
+            .convolution_reverb
+            .map(|c| DualZoneConvolver::new(config.sample_rate, config.max_block_frames, c));
 
         Ok(Self {
             channels,
@@ -199,6 +208,7 @@ impl Mixer {
             reverb_send_buf,
             ducker: SidechainDucker::new(config.sample_rate, config.ducking),
             reverb: FdnReverb::new(config.sample_rate, config.reverb),
+            convolver,
             limiter: LookaheadLimiter::new(config.sample_rate, channels, config.limiter),
             cmd_rx,
             retire_tx,
@@ -431,13 +441,22 @@ impl Mixer {
 
         for &idx in topo_order.iter() {
             if idx == BusId::MASTER.index() {
-                // Sum shared FDN reverb return into Master before Master strip/effects/limiter.
+                // Sum shared FDN reverb and optional partitioned FFT convolution reverb into Master
+                // before Master strip/effects/limiter.
                 self.reverb.process_add(
                     &self.reverb_send_buf[..frames * 2],
                     &mut nodes[idx].buffer[..sample_count],
                     ch,
                     frames,
                 );
+                if let Some(ref mut conv) = self.convolver {
+                    conv.process_add(
+                        &self.reverb_send_buf[..frames * 2],
+                        &mut nodes[idx].buffer[..sample_count],
+                        ch,
+                        frames,
+                    );
+                }
                 let node = &mut nodes[idx];
                 node.strip
                     .process_in_place(&mut node.buffer[..sample_count], ch, frames, None);
@@ -523,16 +542,20 @@ impl Mixer {
     fn flush_pending_retirements(&mut self) {
         if self.retire_hold_count > 0 {
             for slot in self.retire_hold.iter_mut() {
-                if matches!(slot, VoiceSource::Empty) {
+                let Some(item) = slot.take() else {
                     continue;
-                }
-                if Self::try_retire_source(&mut self.retire_tx, slot) {
-                    self.retire_hold_count -= 1;
-                    if self.retire_hold_count == 0 {
+                };
+                match self.retire_tx.try_push(item) {
+                    Ok(()) => {
+                        self.retire_hold_count -= 1;
+                        if self.retire_hold_count == 0 {
+                            break;
+                        }
+                    }
+                    Err(item) => {
+                        *slot = Some(item);
                         break;
                     }
-                } else {
-                    break;
                 }
             }
         }
@@ -555,6 +578,25 @@ impl Mixer {
         }
     }
 
+    /// Moves `item` into `retire_tx`, falling back to `retire_hold` if `retire_tx` is full.
+    fn retire_resource_or_hold(&mut self, item: RetiredResource) -> Result<(), RetiredResource> {
+        let item = match self.retire_tx.try_push(item) {
+            Ok(()) => return Ok(()),
+            Err(returned) => returned,
+        };
+        if self.retire_hold_count >= self.retire_hold.len() {
+            return Err(item);
+        }
+        for slot in self.retire_hold.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(item);
+                self.retire_hold_count += 1;
+                return Ok(());
+            }
+        }
+        Err(item)
+    }
+
     /// Moves `source` into `retire_tx`, falling back to the fixed pre-allocated `retire_hold`
     /// array if `retire_tx` is full. Returns `false` only if both are full, leaving `source`
     /// intact (never drops on the audio thread).
@@ -562,20 +604,27 @@ impl Mixer {
         if Self::try_retire_source(&mut self.retire_tx, source) {
             return true;
         }
-        if self.retire_hold_count >= self.retire_hold.len() {
-            return false;
-        }
-        if let VoiceSource::Stream(stream) = source {
-            stream.signal_stop();
-        }
-        for slot in self.retire_hold.iter_mut() {
-            if matches!(slot, VoiceSource::Empty) {
-                *slot = std::mem::replace(source, VoiceSource::Empty);
-                self.retire_hold_count += 1;
-                return true;
+        let taken = std::mem::replace(source, VoiceSource::Empty);
+        let item = match taken {
+            VoiceSource::Empty => return true,
+            VoiceSource::Memory(arc) => RetiredResource::Memory(arc),
+            VoiceSource::Stream(stream) => {
+                stream.signal_stop();
+                RetiredResource::Stream(stream)
             }
+        };
+        match self.retire_resource_or_hold(item) {
+            Ok(()) => true,
+            Err(RetiredResource::Memory(arc)) => {
+                *source = VoiceSource::Memory(arc);
+                false
+            }
+            Err(RetiredResource::Stream(stream)) => {
+                *source = VoiceSource::Stream(stream);
+                false
+            }
+            Err(RetiredResource::ConvolutionIr(_)) => unreachable!(),
         }
-        false
     }
 
     fn try_retire_source(
@@ -783,6 +832,44 @@ impl Mixer {
             }
             Command::SetReverbParams(params) => {
                 self.reverb.set_params(params);
+            }
+            Command::SetConvolutionIr { ir, blend_frames } => {
+                let to_retire = if let Some(ref mut conv) = self.convolver {
+                    conv.transition_to_ir(ir, blend_frames)
+                } else {
+                    ir
+                };
+                if let Some(old_ir) = to_retire {
+                    let res = self.retire_resource_or_hold(RetiredResource::ConvolutionIr(old_ir));
+                    debug_assert!(
+                        res.is_ok(),
+                        "retire capacity was reserved before popping SetConvolutionIr"
+                    );
+                }
+            }
+            Command::SetConvolutionSlotIr { slot, ir } => {
+                let to_retire = if let Some(ref mut conv) = self.convolver {
+                    conv.set_slot_ir(slot, ir)
+                } else {
+                    ir
+                };
+                if let Some(old_ir) = to_retire {
+                    let res = self.retire_resource_or_hold(RetiredResource::ConvolutionIr(old_ir));
+                    debug_assert!(
+                        res.is_ok(),
+                        "retire capacity was reserved before popping SetConvolutionSlotIr"
+                    );
+                }
+            }
+            Command::SetConvolutionBlend { mix, fade_frames } => {
+                if let Some(ref mut conv) = self.convolver {
+                    conv.set_zone_mix(mix, fade_frames);
+                }
+            }
+            Command::SetConvolutionWetLevel { wet, fade_frames } => {
+                if let Some(ref mut conv) = self.convolver {
+                    conv.set_wet_level(wet, fade_frames);
+                }
             }
             Command::SetLimiter(cfg) => {
                 self.limiter.set_config(cfg);
