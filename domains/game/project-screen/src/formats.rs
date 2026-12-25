@@ -22,6 +22,7 @@ pub fn formats(root: &Path) -> Vec<Arc<dyn Format>> {
         Arc::new(LevelFormat),
         json(&["bsanim"], &["file"], None),
         json(&["bsfx"], &["picture"], None),
+        json(&["bsui"], &["picture", "font"], None),
         json(
             &["bsbank"],
             &["sound", "path", "stinger"],

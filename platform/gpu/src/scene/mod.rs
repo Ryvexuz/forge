@@ -37,6 +37,7 @@ mod light;
 mod marks;
 mod model;
 mod models;
+mod particles;
 mod pipelines;
 mod renderer;
 mod surroundings;
@@ -46,14 +47,16 @@ mod window;
 
 pub use capture::{CapturedImage, SceneCapture};
 pub use describe::{
-    Backdrop, Blade, Camera, Clouds, Cone, Cover, Display, Environment, Fog, Frame, Grid, Instance,
-    LightVolume, Line, Material, Mesh, Outline, Panel, Placed, PointLight, Post, Projection,
-    Quality, Sky, Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
+    Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing, Fog, Frame,
+    Grid, Instance, LightVolume, Line, Material, Mesh, Outline, Panel, Particle, ParticleBatch,
+    ParticleLook, Placed, PointLight, Post, Projection, Quality, RibbonBatch, RibbonPoint, Sky,
+    Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
 };
 pub use ground::{Ground, GroundId, GroundLayer, GroundMix, MAX_GROUND_LAYERS, Region};
 pub use light::MAX_LAMP_TILES;
 pub use model::{Model, Picture};
 pub use models::ModelId;
+pub use particles::PictureId;
 pub use renderer::{Detail, SceneRenderer, SceneStats};
 pub use surroundings::Panorama;
 pub use texture::{Texture, noise};

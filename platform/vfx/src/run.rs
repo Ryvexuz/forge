@@ -225,6 +225,28 @@ impl Parts {
         self.past.resize(past, [new.at.x, new.at.y, new.at.z]);
     }
 
+    /// Has what a changed emitter needs of each particle, and nothing else. There were `points` for
+    /// each trail.
+    fn suit(&mut self, emitter: &EmitterDef, before: usize) {
+        let hits = if emitter.hits.is_some() {
+            self.len()
+        } else {
+            0
+        };
+        self.surface.resize(hits, [0.0; 4]);
+        self.look.resize(hits, 0.0);
+        let points = points(emitter);
+        if points != before {
+            // Trails begin again where the particles are.
+            self.past.clear();
+            for i in 0..self.len() {
+                let Vec3 { x, y, z } = self.at(i);
+                let past = self.past.len() + points;
+                self.past.resize(past, [x, y, z]);
+            }
+        }
+    }
+
     /// Puts the last particle in the place of this one.
     fn remove(&mut self, i: usize, points: usize) {
         for all in self.at.iter_mut().chain(&mut self.speed).chain([
@@ -271,6 +293,25 @@ struct Group {
     hit: Vec<(Vec3, Vec3)>,
 }
 
+impl Group {
+    fn new(seed: u32, index: u32, place: Place) -> Self {
+        Self {
+            seed: seed.wrapping_add(index.wrapping_mul(0x9e37_79b9)),
+            parts: Parts::default(),
+            born: 0,
+            bursts: 0,
+            due: [0.0; 2],
+            since: 0.0,
+            low: place.position,
+            high: place.position,
+            largest: 0.0,
+            fastest: 0.0,
+            ended: Vec::new(),
+            hit: Vec::new(),
+        }
+    }
+}
+
 /// Points kept for the trail of a particle: two more than it has, so that its end is always
 /// between two of them.
 fn points(emitter: &EmitterDef) -> usize {
@@ -302,6 +343,7 @@ impl Forces {
 #[derive(Clone)]
 pub struct Running {
     effect: Arc<Effect>,
+    seed: u32,
     groups: Vec<Group>,
     /// Seconds since it began.
     time: f64,
@@ -326,22 +368,10 @@ impl std::fmt::Debug for Running {
 impl Running {
     /// Starts an effect. Another `seed` gives other particles.
     pub fn new(effect: Arc<Effect>, seed: u32, place: Place, tuning: Tuning, air: &Air) -> Self {
-        let groups = (0..effect.ready.len() as u32).map(|index| Group {
-            seed: seed.wrapping_add(index.wrapping_mul(0x9e37_79b9)),
-            parts: Parts::default(),
-            born: 0,
-            bursts: 0,
-            due: [0.0; 2],
-            since: 0.0,
-            low: place.position,
-            high: place.position,
-            largest: 0.0,
-            fastest: 0.0,
-            ended: Vec::new(),
-            hit: Vec::new(),
-        });
+        let groups = 0..effect.ready.len() as u32;
         let mut new = Self {
-            groups: groups.collect(),
+            groups: (groups.map(|index| Group::new(seed, index, place))).collect(),
+            seed,
             effect,
             time: 0.0,
             step: 0.0,
@@ -360,6 +390,43 @@ impl Running {
 
     pub fn effect(&self) -> &Arc<Effect> {
         &self.effect
+    }
+
+    /// Goes on as another version of the effect, for editors. Particles that are there stay, with
+    /// the size and speed they began with, and follow everything else. Emitters are the same if
+    /// they have the same name, or else the same place in an effect with as many.
+    pub fn change(&mut self, effect: Arc<Effect>) {
+        let before = std::mem::replace(&mut self.effect, effect);
+        let (old, new) = (&before.def.emitters, &self.effect.def.emitters);
+        let mut groups: Vec<Option<Group>> = self.groups.drain(..).map(Some).collect();
+        let known = |name: &str| old.iter().position(|e| e.name == name);
+        let from: Vec<Option<usize>> = (new.iter().enumerate())
+            .map(|(index, emitter)| {
+                known(&emitter.name).or_else(|| {
+                    let there = old.len() == new.len();
+                    (there && !new.iter().any(|e| e.name == old[index].name)).then_some(index)
+                })
+            })
+            .collect();
+        for (index, (emitter, from)) in new.iter().zip(from).enumerate() {
+            let kept = from.and_then(|from| Some((groups[from].take()?, &old[from])));
+            let group = match kept {
+                // Its particles are in another space now.
+                Some((group, was)) if was.local != emitter.local => Group {
+                    parts: Parts::default(),
+                    ..group
+                },
+                Some((mut group, was)) => {
+                    group.parts.suit(emitter, points(was));
+                    group
+                }
+                None => Group::new(self.seed, index as u32, self.place),
+            };
+            self.groups.push(group);
+        }
+        for (group, ready) in self.groups.iter_mut().zip(&self.effect.ready) {
+            group.measure(ready.reach);
+        }
     }
 
     /// No new particles appear. Those that are there live on.
@@ -928,6 +995,7 @@ impl<'a> Batch<'a> {
         let group = self.group();
         let stretch = match self.emitter().look.facing {
             Facing::Velocity { stretch } => stretch * group.fastest,
+            Facing::Upright { .. } => group.largest,
             _ => 0.0,
         };
         let radius = (group.high - group.low).length() * 0.5
@@ -976,6 +1044,8 @@ impl<'a> Batch<'a> {
             position = place.position + place.rotation.rotate_vec(position);
             velocity = place.rotation.rotate_vec(velocity);
         }
+        let size = parts.size[i] * look.ready.size.at(age);
+        position.y += look.raised * size;
         let frame = match look.frames {
             Frames::Life => age * look.images,
             Frames::Rate(rate) => {
@@ -985,7 +1055,7 @@ impl<'a> Batch<'a> {
         };
         Some(Drawn {
             position,
-            size: parts.size[i] * look.ready.size.at(age),
+            size,
             velocity,
             angle: parts.angle[i] - parts.spin[i] * look.back,
             color: [
@@ -1019,6 +1089,10 @@ impl<'a> Batch<'a> {
                 _ => grid[0] * grid[1],
             },
             aspect: e.aspect,
+            raised: match e.look.facing {
+                Facing::Upright { foot } => (0.5 - foot) * e.aspect,
+                _ => 0.0,
+            },
         }
     }
 
@@ -1136,4 +1210,6 @@ struct Drawing<'a> {
     frames: Frames,
     images: f32,
     aspect: f32,
+    /// How far the middle is above its place, for a size of 1.
+    raised: f32,
 }

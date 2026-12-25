@@ -76,6 +76,35 @@ pub enum Change {
     Text(String),
 }
 
+/// A part as it is on the picture, for editors and tests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen {
+    pub key: Option<String>,
+    /// Left, top, width and height in pixels, before `place`.
+    pub rect: [f32; 4],
+    /// From `rect` to the picture: how it is moved, sized and turned.
+    pub place: Affine,
+}
+
+impl Seen {
+    /// Whether a point of the picture is on it.
+    pub fn holds(&self, point: [f32; 2]) -> bool {
+        let Some(back) = self.place.inverse() else {
+            return false;
+        };
+        let [x, y] = back.at(point);
+        let [left, top, width, height] = self.rect;
+        (left..left + width).contains(&x) && (top..top + height).contains(&y)
+    }
+
+    /// From the top left one clockwise.
+    pub fn corners(&self) -> [[f32; 2]; 4] {
+        let [left, top, width, height] = self.rect;
+        let (right, bottom) = (left + width, top + height);
+        [[left, top], [right, top], [right, bottom], [left, bottom]].map(|at| self.place.at(at))
+    }
+}
+
 /// Something a game wants to know.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
@@ -301,6 +330,26 @@ impl Ui {
         let [x, y] = forth.at([left + width / 2.0, top + height / 2.0]);
         let (width, height) = (width * forth.scale(), height * forth.scale());
         Some([x - width / 2.0, y - height / 2.0, width, height])
+    }
+
+    /// Every part of a screen, from the back to the front.
+    pub fn seen(&self, name: &str) -> Vec<Seen> {
+        fn go(item: &Item, out: &mut Vec<Seen>) {
+            if item.leaving.is_some() {
+                return;
+            }
+            out.push(Seen {
+                key: item.node.key.clone(),
+                rect: item.rect,
+                place: item.forth,
+            });
+            item.children.iter().for_each(|child| go(child, out));
+        }
+        let mut out = Vec::new();
+        if let Some(screen) = self.screens.iter().find(|s| s.name == name && !s.closed) {
+            go(&screen.root, &mut out);
+        }
+        out
     }
 
     fn item(&self, name: &str, key: &str) -> Option<&Item> {

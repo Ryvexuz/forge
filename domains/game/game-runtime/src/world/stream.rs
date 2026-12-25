@@ -164,6 +164,12 @@ impl Stream {
         self.hurry |= (to - from).length() > JUMP;
     }
 
+    /// The places that keep their surroundings loaded, and how far.
+    pub fn seen_from(&self) -> impl Iterator<Item = (Vec3, f32)> + '_ {
+        let sources = self.sources.iter();
+        sources.flat_map(|source| [source.at, source.ahead].map(|at| (at, source.reach)))
+    }
+
     pub fn is_smooth(&self) -> bool {
         self.smooth
     }
@@ -577,6 +583,9 @@ impl World {
             }
         }
         for (id, member) in &kept.members {
+            if let Some(goal) = &member.walk {
+                self.walk_restore(*id, goal.clone());
+            }
             let Some(entity) = self.entities.get_mut(*id) else {
                 continue;
             };
@@ -692,6 +701,7 @@ impl World {
                     .collect(),
                 owner: self.party.owners.get(&id).copied(),
                 rules: self.party.rules.get(&id).cloned(),
+                walk: self.walk.goal(id),
             };
             if member != Member::default() {
                 kept.members.insert(id, member);
@@ -800,7 +810,7 @@ impl World {
     }
 
     /// Where an entity is, also if it sleeps.
-    fn place_of(&self, id: EntityId) -> Option<Vec3> {
+    pub(super) fn place_of(&self, id: EntityId) -> Option<Vec3> {
         if let Some(entity) = self.entities.get(id) {
             return Some(entity.world().translation);
         }

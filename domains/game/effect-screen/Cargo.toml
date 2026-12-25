@@ -1,0 +1,21 @@
+[package]
+name = "effect-screen"
+version = "0.1.0"
+edition.workspace = true
+# studio-ui needs it.
+rust-version = "1.95"
+publish = false
+description = "The editor for particle effects as a panel of Studio: emitters, curves and colours that burn while they are made"
+
+[dependencies]
+asset-db = { path = "../../../core/asset-db" }
+foundation = { path = "../../../core/foundation" }
+game-runtime = { path = "../game-runtime" }
+gpu = { path = "../../../platform/gpu" }
+live-link = { path = "../../../core/live-link" }
+preview-stage = { path = "../preview-stage" }
+studio-ui = { path = "../../../platform/ui" }
+vfx = { path = "../../../platform/vfx" }
+
+[lints]
+workspace = true

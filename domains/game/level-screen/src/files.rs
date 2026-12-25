@@ -117,6 +117,12 @@ impl LevelScreen {
                     .map(|written| sounds.place(folder, written))
                     .collect()
             }
+            Editor::Effect(effect) => (effect.effect().pictures().into_iter())
+                .filter_map(|picture| resolve_uri(folder, picture))
+                .collect(),
+            Editor::Menu(menu) => (menu.screen().files().into_iter())
+                .filter_map(|(_, file)| resolve_uri(folder, &file))
+                .collect(),
         }
     }
 

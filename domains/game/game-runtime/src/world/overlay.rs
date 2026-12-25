@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use game_ui::Source;
+use game_ui::{Atlas, Paint, Source};
 use gpu::flat::{FlatClip, FlatFrame, FlatQuad, FlatRenderer, FlatSource, Letters};
 use gpu::scene::Picture;
 use gpu::{GpuContext, GpuError, wgpu};
@@ -89,41 +89,7 @@ impl Overlay {
             id
         });
         let pictures: Vec<Option<u32>> = pictures.collect();
-        let quads = paint.quads.iter().filter_map(|quad| {
-            let source = match quad.source {
-                Source::Plain => FlatSource::Plain,
-                Source::Letters => FlatSource::Letters,
-                Source::Image(at) => FlatSource::Picture((*pictures.get(at)?)?),
-            };
-            Some(FlatQuad {
-                place: quad.place.0,
-                rect: quad.rect,
-                source,
-                part: quad.part,
-                radius: quad.radius,
-                colors: quad.colors,
-                along: quad.along,
-                border: quad.border,
-                border_color: quad.border_color,
-                blur: quad.blur,
-                clip: quad.clip,
-            })
-        });
-        let clips = paint.clips.iter().map(|clip| FlatClip {
-            back: clip.back.0,
-            rect: clip.rect,
-            radius: clip.radius,
-        });
-        let frame = FlatFrame {
-            quads: &quads.collect::<Vec<_>>(),
-            clips: &clips.collect::<Vec<_>>(),
-            letters: Some(Letters {
-                side: atlas.side(),
-                pixels: atlas.pixels(),
-                revision: atlas.revision(),
-            }),
-        };
-        flat.render(&frame, target, size)
+        draw_paint(flat, (paint, atlas), &pictures, target, size)
     }
 
     /// Pictures that could not be shown.
@@ -135,4 +101,50 @@ impl Overlay {
     pub fn forget(&mut self) {
         *self = Self::default();
     }
+}
+
+/// Draws what an interface shows over `target`. `pictures` has the numbers of [`Paint::images`]
+/// in `flat`, and those without one are left out.
+pub fn draw_paint(
+    flat: &mut FlatRenderer,
+    (paint, atlas): (&Paint, &Atlas),
+    pictures: &[Option<u32>],
+    target: &wgpu::TextureView,
+    size: (u32, u32),
+) -> Result<(), GpuError> {
+    let quads = paint.quads.iter().filter_map(|quad| {
+        let source = match quad.source {
+            Source::Plain => FlatSource::Plain,
+            Source::Letters => FlatSource::Letters,
+            Source::Image(at) => FlatSource::Picture((*pictures.get(at)?)?),
+        };
+        Some(FlatQuad {
+            place: quad.place.0,
+            rect: quad.rect,
+            source,
+            part: quad.part,
+            radius: quad.radius,
+            colors: quad.colors,
+            along: quad.along,
+            border: quad.border,
+            border_color: quad.border_color,
+            blur: quad.blur,
+            clip: quad.clip,
+        })
+    });
+    let clips = paint.clips.iter().map(|clip| FlatClip {
+        back: clip.back.0,
+        rect: clip.rect,
+        radius: clip.radius,
+    });
+    let frame = FlatFrame {
+        quads: &quads.collect::<Vec<_>>(),
+        clips: &clips.collect::<Vec<_>>(),
+        letters: Some(Letters {
+            side: atlas.side(),
+            pixels: atlas.pixels(),
+            revision: atlas.revision(),
+        }),
+    };
+    flat.render(&frame, target, size)
 }

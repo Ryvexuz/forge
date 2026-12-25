@@ -12,6 +12,7 @@ pub mod curve;
 pub mod dialog;
 pub mod dock;
 pub mod drag;
+pub mod gradient;
 pub mod grid;
 pub mod menu;
 pub mod number;

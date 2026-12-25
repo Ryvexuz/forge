@@ -290,14 +290,8 @@ impl Crowd {
 
     /// Adds an agent, or gives the one of `id` new parameters and a new place.
     pub fn add(&mut self, id: u64, params: AgentParams, position: Vec3) -> Result<(), Error> {
-        let within = |value: f32, low: f32, high: f32| value >= low && value <= high;
-        let usable = usable_point(position)
-            && within(params.radius, 0.01, 100.0)
-            && within(params.height, 0.01, 1000.0)
-            && within(params.max_speed, 0.0, 1000.0)
-            && within(params.max_acceleration, 0.0, 100_000.0)
-            && within(params.arrive_distance, 0.001, 1000.0);
-        if !usable {
+        check_params(&params)?;
+        if !usable_point(position) {
             return Err(Error::Invalid("agent"));
         }
         let agent = Agent {
@@ -362,6 +356,24 @@ impl Crowd {
         self.agents[index].position = position;
         self.agents[index].velocity = flat(velocity);
         true
+    }
+
+    /// Changes how an agent goes, such as its speed, and keeps where it goes.
+    pub fn set_params(&mut self, id: u64, params: AgentParams) -> Result<(), Error> {
+        check_params(&params)?;
+        let Some(index) = self.find(id) else {
+            return Err(Error::Invalid("agent"));
+        };
+        let agent = &mut self.agents[index];
+        if agent.params.surface != params.surface {
+            agent.ground = None;
+            agent.give_up_path();
+            if agent.goal.is_some() {
+                agent.ask(self.steps);
+            }
+        }
+        agent.params = params;
+        Ok(())
     }
 
     /// Sends the agent to `goal`. Calling it again with a goal that moved is
@@ -851,6 +863,20 @@ impl Crowd {
                 agent.mark = agent.remaining;
             }
         }
+    }
+}
+
+fn check_params(params: &AgentParams) -> Result<(), Error> {
+    let within = |value: f32, low: f32, high: f32| value >= low && value <= high;
+    let usable = within(params.radius, 0.01, 100.0)
+        && within(params.height, 0.01, 1000.0)
+        && within(params.max_speed, 0.0, 1000.0)
+        && within(params.max_acceleration, 0.0, 100_000.0)
+        && within(params.arrive_distance, 0.001, 1000.0);
+    if usable {
+        Ok(())
+    } else {
+        Err(Error::Invalid("agent"))
     }
 }
 

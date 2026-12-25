@@ -389,3 +389,61 @@ fn the_editor_shows_objects_where_the_game_puts_them() {
         }
     }
 }
+
+/// Menus and the like that no object names are in the level for its scripts.
+#[test]
+fn files_for_scripts_are_listed_renamed_and_removed_with_their_parts() {
+    let folder = Folder::new("others");
+    let root = &folder.0;
+    let fire = vfx::ReadyMade::named("Campfire").unwrap();
+    fire.bring(root).unwrap();
+    let fire = vfx::EffectDef::from_json(fire.text).unwrap();
+    let picture = *fire.pictures().first().unwrap();
+    for name in ["pause", "score"] {
+        let image = game_ui::PartDef::new(game_ui::Part::Image).with("picture", picture);
+        let screen = game_ui::ScreenDef {
+            root: image,
+            ..Default::default()
+        };
+        let to = root.join(format!("{name}.bsui"));
+        fs::write(to, screen.to_json().unwrap()).unwrap();
+    }
+    let mut session = folder.open();
+    let before = session.editor.level().clone();
+    let names = |session: &mut Session| {
+        let names = session.other_files().iter().map(|file| file.name.clone());
+        names.collect::<Vec<_>>()
+    };
+    let there = names(&mut session);
+    let used = before.used_assets();
+    assert!(there.iter().all(|name| !used.contains(name.as_str())));
+    assert_eq!(there.len() + used.len(), before.assets.len());
+
+    let pause = session.use_file("pause.bsui", "Add File", 1).unwrap();
+    session.use_file("score.bsui", "Add File", 2).unwrap();
+    let assets = &session.editor.level().assets;
+    assert_eq!(assets.len(), before.assets.len() + 3);
+    assert!(assets.values().any(|asset| asset.path == picture));
+    let mut wanted = there.clone();
+    wanted.extend(["pause".to_owned(), "score".to_owned()]);
+    wanted.sort();
+    assert_eq!(names(&mut session), wanted, "the picture is part of them");
+
+    session.rename_file(&pause, "stop", 3).unwrap();
+    assert_eq!(session.editor.level().assets["stop"].path, "pause.bsui");
+    session.play(GameOptions::default()).unwrap();
+    let error = session.rename_file("stop", "score", 4).unwrap_err();
+    assert!(error.to_string().contains("already"), "{error}");
+    assert!(session.rename_file("stop", "no name", 5).is_err());
+    let door = session.remove_file("door", 6).unwrap_err();
+    assert!(door.to_string().contains("uses `door`"), "{door}");
+
+    // The other one still needs the picture.
+    session.remove_file("stop", 7).unwrap();
+    let assets = &session.editor.level().assets;
+    assert_eq!(assets.len(), before.assets.len() + 2);
+    session.remove_file("score", 8).unwrap();
+    assert_eq!(*session.editor.level(), before);
+    session.editor.undo();
+    assert_eq!(names(&mut session).len(), there.len() + 1);
+}

@@ -222,7 +222,7 @@ fn field(
 }
 
 /// Selects everything in a text field that is about to get the focus.
-pub(crate) fn select_all(ui: &Ui, id: Id, text: &str) {
+pub fn select_all(ui: &Ui, id: Id, text: &str) {
     let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
     state
         .cursor

@@ -863,6 +863,10 @@ fn kinds_match_the_project_files_people_have() {
         "a.ogg",
         "a.step",
         "a.txt",
+        "b.bsanim",
+        "b.bsbank",
+        "b.bsfx",
+        "b.bsui",
         "none",
     ] {
         project.write(path, "");
@@ -883,9 +887,20 @@ fn kinds_match_the_project_files_people_have() {
             ("a.ogg", AssetKind::Audio),
             ("a.step", AssetKind::BrepPart),
             ("a.txt", AssetKind::Generic),
+            ("b.bsanim", AssetKind::Animation),
+            ("b.bsbank", AssetKind::SoundBank),
+            ("b.bsfx", AssetKind::Effect),
+            ("b.bsui", AssetKind::Screen),
             ("none", AssetKind::Generic),
         ]
     );
+    // People can look for each of them, and see which ones nothing uses.
+    assert_eq!(find(&catalog, "type:effect"), ["b.bsfx"]);
+    assert_eq!(find(&catalog, "type:menu is:unused"), ["b.bsui"]);
+    assert_eq!(find(&catalog, "type:bank"), ["b.bsbank"]);
+    for kind in catalog.entries().iter().map(|e| e.kind) {
+        assert_eq!(kind.as_str().parse::<AssetKind>().unwrap(), kind);
+    }
 }
 
 #[test]

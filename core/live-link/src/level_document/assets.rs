@@ -29,6 +29,8 @@ pub enum AssetKind {
     Animation,
     /// A particle effect, such as fire or smoke.
     Effect,
+    /// A menu or display that scripts open.
+    Screen,
     /// A TrueType or OpenType font for texts in the game.
     Font,
     /// Files that only other assets read, such as the buffers of a `.gltf`.
@@ -36,7 +38,7 @@ pub enum AssetKind {
 }
 
 impl AssetKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Model,
         Self::Texture,
         Self::Sound,
@@ -44,6 +46,7 @@ impl AssetKind {
         Self::Script,
         Self::Animation,
         Self::Effect,
+        Self::Screen,
         Self::Font,
         Self::Data,
     ];
@@ -57,6 +60,7 @@ impl AssetKind {
             Self::Script => "script",
             Self::Animation => "animation",
             Self::Effect => "effect",
+            Self::Screen => "screen",
             Self::Font => "font",
             Self::Data => "data",
         }
@@ -71,6 +75,7 @@ impl AssetKind {
             Self::Script => &["luau"],
             Self::Animation => &["bsanim"],
             Self::Effect => &["bsfx"],
+            Self::Screen => &["bsui"],
             Self::Font => &["ttf", "otf"],
             Self::Data => &["bin"],
         }
@@ -80,7 +85,7 @@ impl AssetKind {
         match self {
             Self::Model | Self::Data => 1024 * MIB,
             Self::Texture | Self::Sound => 256 * MIB,
-            Self::Script | Self::Effect => MIB,
+            Self::Script | Self::Effect | Self::Screen => MIB,
             Self::SoundBank | Self::Animation => 16 * MIB,
             // Fonts for Chinese and Japanese are the largest.
             Self::Font => 64 * MIB,

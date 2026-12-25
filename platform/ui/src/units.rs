@@ -61,6 +61,29 @@ impl Unit {
             ("turn", std::f64::consts::TAU),
         ],
     };
+    /// Stored and shown in degrees.
+    pub const DEGREES: Self = Self {
+        shown: "°",
+        scale: 1.0,
+        accepts: &[
+            ("°", 1.0),
+            ("deg", 1.0),
+            ("rad", 1.0 / RADIANS_PER_DEGREE),
+            ("turn", 360.0),
+        ],
+    };
+    /// Stored in metres per second.
+    pub const SPEED: Self = Self {
+        shown: "m/s",
+        scale: 1.0,
+        accepts: &[("m/s", 1.0), ("km/h", 1.0 / 3.6), ("mph", 0.447_04)],
+    };
+    /// Stored in metres per second squared.
+    pub const ACCELERATION: Self = Self {
+        shown: "m/s²",
+        scale: 1.0,
+        accepts: &[("m/s²", 1.0), ("m/s2", 1.0)],
+    };
     /// Stored in seconds.
     pub const TIME: Self = Self {
         shown: "s",
@@ -399,6 +422,16 @@ impl Parser<'_> {
     }
 
     fn unit_name(&mut self) -> Result<Option<f64>, ExpressionError> {
+        // Such as `km/h`, which would be a division otherwise.
+        let whole = self.unit.accepts.iter().find_map(|&(name, scale)| {
+            let rest = self.rest.strip_prefix(name)?;
+            (name.contains('/') && !rest.starts_with(|c: char| c.is_alphanumeric() || c == '²'))
+                .then_some((rest, scale))
+        });
+        if let Some((rest, scale)) = whole {
+            self.rest = rest.trim_start();
+            return Ok(Some(scale));
+        }
         let end = self
             .rest
             .find(|c: char| !(c.is_alphabetic() || matches!(c, '%' | '°' | '"' | '\'')))
@@ -505,6 +538,19 @@ mod tests {
             panic!()
         };
         assert!((shown - 0.005).abs() < 1e-15);
+    }
+
+    #[test]
+    fn units_may_be_shares_of_others() {
+        let speed = |text| parse(text, &Unit::SPEED);
+        assert_eq!(speed("3 m/s"), Ok(Entry::Set(3.0)));
+        assert_eq!(speed("36km/h + 1"), Ok(Entry::Set(11.0)));
+        assert_eq!(speed("(4 m/s) / 2"), Ok(Entry::Set(2.0)));
+        assert!(speed("3 m/st").is_err());
+        let pull = |text| parse(text, &Unit::ACCELERATION);
+        assert_eq!(pull("9.81 m/s²"), Ok(Entry::Set(9.81)));
+        assert_eq!(pull("9.81 m/s2"), Ok(Entry::Set(9.81)));
+        assert_eq!(parse("0.5 turn", &Unit::DEGREES), Ok(Entry::Set(180.0)));
     }
 
     #[test]

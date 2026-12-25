@@ -23,8 +23,10 @@
 
 #![forbid(unsafe_code)]
 
+mod bytes;
 mod clip;
 pub mod convex;
+mod cook;
 mod fracture;
 pub mod mass_props;
 mod material;
@@ -36,6 +38,7 @@ mod stress;
 pub mod support_graph;
 mod triangulate;
 
+pub use bytes::LoadError;
 pub use fracture::{Bond, FractureError, Fractured, Piece, Settings};
 pub use material::{Anchor, Breakable, Material};
 pub use mesh::{Mesh, MeshError, RepairReport};

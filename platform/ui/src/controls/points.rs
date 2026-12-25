@@ -25,6 +25,10 @@ pub struct Axis<'a> {
     /// Every doubling takes the same room. For pitch and the like, whose
     /// limits are above zero.
     pub doubles: bool,
+    /// See [`Self::fits`].
+    fits: Option<f64>,
+    /// The highest value there is room for, if that is not the highest there may be.
+    top: Option<f64>,
 }
 
 impl<'a> Axis<'a> {
@@ -34,6 +38,8 @@ impl<'a> Axis<'a> {
             name,
             spec,
             doubles: false,
+            fits: None,
+            top: None,
         }
     }
 
@@ -42,14 +48,26 @@ impl<'a> Axis<'a> {
         self
     }
 
+    /// Shows only as far up as the points need, with some room above them, and
+    /// at least up to `least`. For values that may be very large but seldom
+    /// are. Larger ones than there is room for can be typed.
+    pub fn fits(mut self, least: f64) -> Self {
+        self.fits = Some(least);
+        self
+    }
+
+    fn top(&self) -> f64 {
+        self.top.unwrap_or(self.spec.max)
+    }
+
     fn span(&self) -> f64 {
-        (self.spec.max - self.spec.min).max(1e-9)
+        (self.top() - self.spec.min).max(1e-9)
     }
 
     /// From 0 at the lowest value to 1 at the highest.
     fn share(&self, value: f64) -> f64 {
         if self.doubles {
-            (value.max(1e-9) / self.spec.min).ln() / (self.spec.max / self.spec.min).ln()
+            (value.max(1e-9) / self.spec.min).ln() / (self.top() / self.spec.min).ln()
         } else {
             (value - self.spec.min) / self.span()
         }
@@ -58,7 +76,7 @@ impl<'a> Axis<'a> {
     fn value(&self, share: f64) -> f64 {
         let share = share.clamp(0.0, 1.0);
         if self.doubles {
-            self.spec.min * (self.spec.max / self.spec.min).powf(share)
+            self.spec.min * (self.top() / self.spec.min).powf(share)
         } else {
             self.spec.min + share * self.span()
         }
@@ -78,6 +96,16 @@ struct Held {
     /// The point under way, and all of them as they were.
     drag: Option<Vec<[f64; 2]>>,
     moved: bool,
+    /// The highest value there is room for. It stays during a drag.
+    top: Option<f64>,
+}
+
+/// 1, 2 or 5 times a power of ten that leaves some room above a value.
+fn roomy(value: f64) -> f64 {
+    let ten = 10_f64.powf((value * 1.05).max(1e-9).log10().floor());
+    let steps = [1.0, 2.0, 5.0, 10.0].map(|step| step * ten);
+    let enough = steps.into_iter().find(|step| *step >= value * 1.05);
+    enough.unwrap_or(value * 2.0)
 }
 
 /// Shows points and lets people change them. There is always at least one,
@@ -161,7 +189,7 @@ impl<'a> Points<'a> {
         Some(index)
     }
 
-    pub fn show(self, ui: &mut Ui, points: &mut Vec<[f64; 2]>) -> Outcome {
+    pub fn show(mut self, ui: &mut Ui, points: &mut Vec<[f64; 2]>) -> Outcome {
         let id = ui.make_persistent_id(self.name);
         let (_, rect) = ui.allocate_space(vec2(ui.available_width(), self.height));
         // Points at the limits stay whole.
@@ -171,6 +199,13 @@ impl<'a> Points<'a> {
         }
         let mut held: Held = load(ui, id);
         held.chosen = held.chosen.min(points.len() - 1);
+        if let Some(least) = self.up.fits {
+            if held.drag.is_none() || held.top.is_none() {
+                let highest = points.iter().map(|point| point[1]).fold(0.0, f64::max);
+                held.top = Some(roomy(highest).max(least).min(self.up.spec.max));
+            }
+            self.up.top = held.top;
+        }
         let focused = ui.memory(|memory| memory.has_focus(id));
         let mut edit = Edit::NONE;
         if focused && ui.is_enabled() && held.drag.is_none() {
@@ -406,7 +441,8 @@ impl<'a> Points<'a> {
         };
         let up = &self.up.spec;
         let inside = rect.shrink2(vec2(5.0, 3.0));
-        corner(inside.left_top(), egui::Align2::LEFT_TOP, up.text(up.max));
+        let top = up.text(self.up.top());
+        corner(inside.left_top(), egui::Align2::LEFT_TOP, top);
         corner(
             inside.left_bottom(),
             egui::Align2::LEFT_BOTTOM,

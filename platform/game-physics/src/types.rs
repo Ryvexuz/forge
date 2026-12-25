@@ -140,6 +140,12 @@ pub struct BodySpec {
     pub angular_velocity: Vec3,
     /// Let a resting body stop being simulated until something touches it.
     pub can_sleep: bool,
+    /// How still a dynamic body must be to sleep: the speed of its farthest
+    /// point, in metres per second. Higher sleeps sooner and can stop a body
+    /// that was still creeping.
+    pub sleep_speed: f32,
+    /// How long it must stay that still, in seconds.
+    pub sleep_after: f32,
     /// Sweep the body each step so it cannot pass through thin geometry.
     pub continuous: bool,
     /// World axes (x, y, z) a dynamic body may not turn about.
@@ -164,6 +170,8 @@ impl BodySpec {
             velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
             can_sleep: true,
+            sleep_speed: 0.05,
+            sleep_after: 0.5,
             continuous: false,
             locked_rotation: [false; 3],
             mass_frame: None,
@@ -197,6 +205,10 @@ pub enum ContactEvent {
         normal: Vec3,
         /// Newton seconds along the normal during the step it began.
         impulse: f32,
+        /// How fast the two were closing along the normal before the step, in
+        /// metres per second. Zero for things that were only resting on each
+        /// other, and for sensors.
+        closing: f32,
     },
     End {
         a: Id,

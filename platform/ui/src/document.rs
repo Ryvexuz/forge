@@ -89,6 +89,11 @@ impl<F: Format> Document<F> {
         &self.path
     }
 
+    /// The folder that the file is in.
+    pub fn folder(&self) -> &Path {
+        self.file.parent().unwrap_or(&self.file)
+    }
+
     pub fn now(&self) -> &F::Content {
         &self.now
     }

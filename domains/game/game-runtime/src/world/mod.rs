@@ -28,6 +28,7 @@ mod overlay;
 mod package;
 mod picture;
 mod project;
+mod puffs;
 mod run;
 mod saves;
 mod screen;
@@ -36,13 +37,14 @@ mod sound;
 mod speaker;
 mod state;
 mod stream;
+mod walk;
 mod window;
 
 pub use bank::{
     BUSES, BankPart, BusSnapshot, LevelSoundBanks, MusicBank, MusicLayerDef, MusicPlaylistDef,
     MusicSegmentDef, MusicStart, MusicStateDef, MusicTransitionDef, SnapshotDef, SoundBank,
 };
-pub use effects::LoadedEffect;
+pub use effects::{LoadedEffect, Surroundings, air, place_of, tuning_of};
 pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};
 pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimNet, UdpLink};
@@ -52,9 +54,9 @@ pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
 pub use models::{Animation, GraphEvent, Model, Rig, Rows, ShownPose, Triangles};
 pub use net::{Connection, HostOptions, JoinOptions, NETWORK_FILE, NetReport, NetSettings, Role};
 pub use online::{Company, Online, USUAL_PORT, invitation, serve};
-pub use overlay::Overlay;
+pub use overlay::{Overlay, draw_paint};
 pub use package::{PACKAGE_MANIFEST, Package, Player, export, is_package};
-pub use picture::{Picture, ShownEffect, ShownLight, ShownModel, View};
+pub use picture::{Picture, ShownEffect, ShownLight, ShownModel, View, lamps_of};
 pub use project::{LoadedLevel, Project, is_level};
 pub use run::{SmokeReport, Source, smoke};
 pub use saves::{Saves, user_folder};
@@ -64,4 +66,5 @@ pub use sound::{SoundCommand, Voice};
 pub use speaker::Speaker;
 pub use state::{STEP, TERRAIN_ENTITY, World};
 pub use stream::PartsReport;
+pub use walk::{GoalTo, NavDrawing, NavPreview, WalkGoal};
 pub use window::play;

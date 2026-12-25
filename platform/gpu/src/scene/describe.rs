@@ -1,5 +1,5 @@
 //! Plain data that describes a scene. Nothing here touches the GPU.
-use super::{GroundId, ModelId, Rows, Texture, Vec3, unit};
+use super::{GroundId, ModelId, PictureId, Rows, Texture, Vec3, unit};
 
 /// One corner of a mesh.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -575,6 +575,132 @@ pub struct Sprite {
     pub cover: f32,
 }
 
+/// One of many small things such as smoke, sparks, dust or leaves.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Particle {
+    pub position: [f32; 3],
+    /// Metres across.
+    pub size: f32,
+    /// Metres per second. Only [`Facing::Velocity`] looks at it.
+    pub velocity: [f32; 3],
+    /// Radians that it is turned in its own plane, against the clock.
+    pub angle: f32,
+    /// Linear colour, above one for things that glow, and opacity. The colour is not multiplied by
+    /// the opacity.
+    pub color: [f32; 4],
+    /// Place in the flipbook, counted by rows from the top left. It blends between pictures and
+    /// starts again after the last.
+    pub frame: f32,
+    /// Height over width.
+    pub aspect: f32,
+}
+
+impl Default for Particle {
+    fn default() -> Self {
+        Self {
+            position: [0.0; 3],
+            size: 1.0,
+            velocity: [0.0; 3],
+            angle: 0.0,
+            color: [1.0; 4],
+            frame: 0.0,
+            aspect: 1.0,
+        }
+    }
+}
+
+/// How particles cover what is behind them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Blend {
+    /// Smoke, leaves.
+    #[default]
+    Alpha,
+    /// Only adds light: sparks, flames. Needs no sorting, so it is the cheapest.
+    Add,
+    /// Like `Alpha`, for pictures whose colour has been multiplied by their opacity. Where they
+    /// have colour without opacity they add light, so one picture can hold fire and smoke.
+    Premultiplied,
+}
+
+/// The plane a particle lies in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Facing {
+    #[default]
+    Camera,
+    /// Stands up straight and turns towards the camera: grass, flames, distant trees.
+    Upright,
+    /// Its height lies along the way it moves, and grows by the way of this many seconds.
+    Velocity { stretch: f32 },
+    /// On the ground, with its top towards -Z.
+    Flat,
+}
+
+/// What the particles of one [`ParticleBatch`] or the trails of one [`RibbonBatch`] have in common.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleLook {
+    /// From [`super::SceneRenderer::add_picture`]. Without one particles are soft round dots.
+    pub picture: Option<PictureId>,
+    /// Columns and rows of the flipbook in the picture.
+    pub grid: [u8; 2],
+    pub blend: Blend,
+    pub facing: Facing,
+    /// 0 shows the colour as it is. At 1 it is lit by the sun, the sky and lamps like a round puff
+    /// that lets some light through.
+    pub lit: f32,
+    /// Metres over which it fades out in front of a surface that it runs into.
+    pub soft: f32,
+}
+
+impl Default for ParticleLook {
+    fn default() -> Self {
+        Self {
+            picture: None,
+            grid: [1; 2],
+            blend: Blend::Alpha,
+            facing: Facing::Camera,
+            lit: 0.0,
+            soft: 0.0,
+        }
+    }
+}
+
+/// Particles that look alike. Drawn from back to front, among other batches and glass by the
+/// middle of its bounds.
+#[derive(Clone, Copy, Debug)]
+pub struct ParticleBatch<'a> {
+    pub look: ParticleLook,
+    pub particles: &'a [Particle],
+    /// Middle and radius of a sphere that holds all of them. Nothing is drawn when it is out of
+    /// view.
+    pub bounds: ([f32; 3], f32),
+}
+
+/// A point of a trail.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RibbonPoint {
+    pub position: [f32; 3],
+    /// Metres.
+    pub width: f32,
+    /// As in [`Particle`].
+    pub color: [f32; 4],
+    /// Place along the picture, which repeats after one.
+    pub along: f32,
+}
+
+/// Trails that look alike and turn towards the camera. The left side of their picture is where
+/// they start. They have no flipbook and do not follow [`ParticleLook::facing`].
+#[derive(Clone, Copy, Debug)]
+pub struct RibbonBatch<'a> {
+    pub look: ParticleLook,
+    pub points: &'a [RibbonPoint],
+    /// The points of each trail.
+    pub strips: &'a [std::ops::Range<u32>],
+    /// As in [`ParticleBatch`].
+    pub bounds: ([f32; 3], f32),
+}
+
 /// A straight line in the world that is as wide everywhere in the picture. Shows exactly its colour,
 /// without light, fog or tone curve. Tens of thousands of them in a frame are fine.
 #[repr(C)]
@@ -725,6 +851,8 @@ pub struct Frame<'a> {
     pub soups: &'a [Soup],
     pub lights: &'a [PointLight],
     pub sprites: &'a [Sprite],
+    pub particles: &'a [ParticleBatch<'a>],
+    pub ribbons: &'a [RibbonBatch<'a>],
     /// Premultiplied BGRA8 pixels in display space at the target's size, drawn over the scene.
     pub overlay: Option<&'a [u8]>,
     /// Marks for editors, drawn over all of the above at the full size of the target.
@@ -749,6 +877,8 @@ impl Frame<'_> {
             soups: &[],
             lights: &[],
             sprites: &[],
+            particles: &[],
+            ribbons: &[],
             overlay: None,
             grid: None,
             lines: &[],

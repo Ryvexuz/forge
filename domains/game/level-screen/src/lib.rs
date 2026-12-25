@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use foundation::vec::{DVec3, Vec3};
 use game_editor::level_edit::{EditError, Viewport};
-use game_editor::session::Session;
+use game_editor::session::{NavShown, Session};
 use game_runtime::world::Game;
 use game_script::LogLevel;
 use live_link::level_document::{
@@ -28,12 +28,14 @@ use studio_ui::{
 use viewport_tools::{Mode, Side, Space};
 
 mod beside;
+mod burning;
 mod commands;
 mod files;
 mod graphs;
 mod ground;
 mod inspector;
 mod messages;
+mod navigation;
 mod outline;
 mod playing;
 mod stage;
@@ -43,6 +45,7 @@ pub use stage::Stage;
 
 use beside::Beside;
 pub use beside::Editor;
+pub use burning::Burning;
 use ground::Ground;
 use inspector::Inspector;
 use messages::Messages;
@@ -122,7 +125,8 @@ enum Question {
         name: String,
         problem: Option<String>,
     },
-    NewBank {
+    New {
+        new: NewFile,
         name: String,
         problem: Option<String>,
     },
@@ -161,6 +165,7 @@ pub struct LevelScreen {
     playing: Option<Playing>,
     messages: Messages,
     beside: Beside,
+    burning: Burning,
     /// Whether games may be heard.
     pub sound: bool,
     /// Counts what [`Stage`] has to know besides the editor's revision.
@@ -291,6 +296,7 @@ impl DockContent for Panels<'_> {
 impl LevelScreen {
     pub fn new(session: Session) -> Self {
         Self {
+            burning: Burning::new(session.root()),
             session,
             viewport: Viewport::default(),
             commands: commands::all(),
@@ -345,16 +351,29 @@ impl LevelScreen {
         self.playing.as_ref().map(Playing::game)
     }
 
+    /// The particle effects of the level as they go on in the 3D view.
+    pub fn burning(&self) -> &Burning {
+        &self.burning
+    }
+
     fn changes(&self) -> u64 {
         self.changes
     }
 
-    /// The animation graph that shows, for making the picture of its figure.
+    /// The walkable surfaces that show over the 3D view, and whether they are older than the
+    /// level.
+    pub fn navigation(&self) -> Option<(&NavShown, bool)> {
+        self.view.navigation.shown()
+    }
+
+    /// The animation graph that shows.
     pub fn graph(&self) -> Option<&graph_screen::GraphScreen> {
-        match self.beside.get(self.beside.showing.as_deref()?)? {
-            Editor::Graph(graph) => Some(graph),
-            Editor::Bank(_) => None,
-        }
+        self.beside.showing.iter().find_map(|path| {
+            let Editor::Graph(graph) = self.beside.get(path)? else {
+                return None;
+            };
+            Some(&**graph)
+        })
     }
 
     /// The editor of an open file, for work on it that does not come from the
@@ -363,7 +382,8 @@ impl LevelScreen {
         self.beside.get_mut(path)
     }
 
-    /// Open an animation graph or a sound bank of the project in a panel.
+    /// Open an animation graph, a sound bank or a particle effect of the
+    /// project in a panel.
     pub fn open_file(&mut self, path: &str) {
         match self.beside.open(&self.session, path) {
             Ok(()) => {
@@ -450,7 +470,7 @@ impl LevelScreen {
             beside: &mut self.beside,
             game: Ok(true),
         };
-        panels.beside.showing = None;
+        panels.beside.showing.clear();
         let closed = CentralPanel::default()
             .frame(Frame::new().fill(p.window))
             .show(ui, |ui| self.dock.show(ui, &mut panels).closed)
@@ -478,6 +498,7 @@ impl LevelScreen {
                 self.question = Some(Question::UnsavedFile(path.to_owned()));
             } else {
                 self.beside.close(path);
+                self.burning.refresh();
             }
         }
         if let Some(first) = self.messages.take_errors().first() {
@@ -497,6 +518,14 @@ impl LevelScreen {
             ..ScreenOutput::default()
         };
         if let Some(seen) = seen {
+            // Nobody sees them while a game runs or the view is behind others.
+            if self.playing.is_none() {
+                let changes = self.changes;
+                (self.burning).update(&ctx, &self.session, &self.beside, changes);
+                for problem in self.burning.take_problems() {
+                    self.messages.add(LogLevel::Error, problem);
+                }
+            }
             picked.extend(seen.picked);
             for problem in &seen.problems {
                 self.complain(problem);
@@ -553,6 +582,7 @@ impl LevelScreen {
         let moving = self.files.busy() || self.request.is_some();
         if focused && !moving && (came_back || time - self.looked > LOOK) {
             self.looked = time;
+            self.burning.refresh();
             if !self.told && self.question.is_none() && self.session.changed_outside() {
                 self.told = true;
                 self.question = Some(Question::Changed);
@@ -570,6 +600,7 @@ impl LevelScreen {
             view,
             playing,
             beside,
+            burning,
             ..
         } = self;
         let editor = &session.editor;
@@ -595,6 +626,7 @@ impl LevelScreen {
             ("edit_graph", graphs::of_selection(session).is_some()),
             ("new_graph", graphs::figure_of_selection(session).is_some()),
             ("edit_bank", bank_of_selection(session).is_some()),
+            ("edit_effect", effect_of_selection(session).is_some()),
             ("step", playing.as_ref().is_some_and(|game| game.paused)),
         ] {
             set(id, enabled, None);
@@ -611,6 +643,8 @@ impl LevelScreen {
             ("flat", Some(viewport.camera.orthographic)),
             ("grid", Some(view.grid)),
             ("colliders", Some(view.all_colliders)),
+            ("effects", Some(burning.moves)),
+            ("navigation", Some(view.navigation.on)),
         ] {
             set(id, true, checked);
         }
@@ -819,17 +853,39 @@ impl LevelScreen {
                     self.open_file(&path);
                 }
             }
-            "new_bank" => {
-                let sounds = self.files.by_kind().get(&AssetKind::Sound);
-                let first = sounds.and_then(|sounds| sounds.first()?.rsplit_once('/'));
-                let stem = first.map_or("sounds".to_owned(), |(folder, _)| {
-                    format!("{folder}/sounds")
+            "edit_effect" => {
+                if let Some(path) = effect_of_selection(&self.session) {
+                    self.open_file(&path);
+                }
+            }
+            "new_bank" | "new_effect" | "new_menu" => {
+                let new = match id {
+                    "new_bank" => NEW_BANK,
+                    "new_effect" => NEW_EFFECT,
+                    _ => NEW_MENU,
+                };
+                // Beside others of its kind, or what it is made of.
+                let mut others = new
+                    .near
+                    .iter()
+                    .filter_map(|kind| self.files.by_kind().get(kind));
+                let folder = others.find_map(|files| files.first()?.rsplit_once('/'));
+                let stem = folder.map_or(new.stem.to_owned(), |(folder, _)| {
+                    format!("{folder}/{}", new.stem)
                 });
-                let ending = sound_screen::ENDING;
-                self.question = Some(Question::NewBank {
-                    name: beside::free_path(self.session.root(), &stem, ending),
+                self.question = Some(Question::New {
+                    name: beside::free_path(self.session.root(), &stem, new.ending),
+                    new,
                     problem: None,
                 });
+            }
+            "add_nav_link" | "add_nav_volume" => {
+                let at = Vec3::from(self.viewport.camera.pivot);
+                if id == "add_nav_link" {
+                    editor.add_link(at)?;
+                } else {
+                    editor.add_volume(at)?;
+                }
             }
             _ if id.starts_with("add_") => {
                 let mut entity = new_object(id);
@@ -861,6 +917,8 @@ impl LevelScreen {
             "snap" => self.viewport.snapping ^= true,
             "grid" => self.view.grid ^= true,
             "colliders" => self.view.all_colliders ^= true,
+            "effects" => self.burning.moves ^= true,
+            "navigation" => self.view.navigation.on ^= true,
             "flat" => self.viewport.camera.orthographic ^= true,
             "frame" => {
                 let shapes = self.session.shapes();
@@ -987,6 +1045,7 @@ impl LevelScreen {
                 self.told = false;
                 self.outline.reset();
                 self.inspector.reset();
+                self.view.navigation.reset();
                 self.report(done);
             }
         }
@@ -1093,22 +1152,17 @@ impl LevelScreen {
                     Named::Cancelled => {}
                 }
             }
-            Question::NewBank { name, problem } => {
-                let about = "It holds sound events, music and mixer settings. Objects play \
-                             its events, and scripts play all of it.";
-                let what = ("New Sound Bank", "Make Bank", about);
-                let ending = sound_screen::ENDING;
-                match new_file(ctx, what, ending, name, problem.as_deref()) {
-                    Named::Open(name) => self.question = Some(Question::NewBank { name, problem }),
-                    Named::Done(name, path) => {
-                        match sound_screen::create(self.session.root(), &path) {
-                            Ok(()) => self.open_new(ctx, &path),
-                            Err(error) => {
-                                let problem = Some(error);
-                                self.question = Some(Question::NewBank { name, problem });
-                            }
+            Question::New { new, name, problem } => {
+                let words = (new.title, new.button, new.about);
+                match new_file(ctx, words, new.ending, name, problem.as_deref()) {
+                    Named::Open(name) => self.question = Some(Question::New { new, name, problem }),
+                    Named::Done(name, path) => match (new.create)(self.session.root(), &path) {
+                        Ok(()) => self.open_new(ctx, &path),
+                        Err(error) => {
+                            let problem = Some(error);
+                            self.question = Some(Question::New { new, name, problem });
                         }
-                    }
+                    },
                     Named::Cancelled => {}
                 }
             }
@@ -1264,6 +1318,60 @@ fn bank_of_selection(session: &Session) -> Option<String> {
     let sound = parts.sound.as_ref().filter(|sound| sound.event.is_some())?;
     Some(inspector::asset_path(editor.level(), &sound.asset))
 }
+
+/// The particle effect of the selected object.
+fn effect_of_selection(session: &Session) -> Option<String> {
+    let editor = &session.editor;
+    let parts = editor.components(*editor.selection().first()?)?;
+    let effect = parts.effect.as_ref()?;
+    Some(inspector::asset_path(editor.level(), &effect.asset))
+}
+
+/// A kind of file that can be made here.
+#[derive(Clone, Copy)]
+struct NewFile {
+    title: &'static str,
+    button: &'static str,
+    about: &'static str,
+    ending: &'static str,
+    /// What it is called if nobody says otherwise.
+    stem: &'static str,
+    /// It goes into the folder of the first file of these kinds.
+    near: &'static [AssetKind],
+    create: fn(&Path, &str) -> Result<(), String>,
+}
+
+const NEW_BANK: NewFile = NewFile {
+    title: "New Sound Bank",
+    button: "Make Bank",
+    about: "It holds sound events, music and mixer settings. Objects play its events, and \
+            scripts play all of it.",
+    ending: sound_screen::ENDING,
+    stem: "sounds",
+    near: &[AssetKind::Sound],
+    create: sound_screen::create,
+};
+
+const NEW_EFFECT: NewFile = NewFile {
+    title: "New Particle Effect",
+    button: "Make Effect",
+    about: "Fire, smoke, sparks, rain and the like. Objects have effects, and scripts start them.",
+    ending: effect_screen::ENDING,
+    stem: "effect",
+    near: &[AssetKind::Effect],
+    create: effect_screen::create,
+};
+
+const NEW_MENU: NewFile = NewFile {
+    title: "New Menu or Display",
+    button: "Make Screen",
+    about: "What players see over the game: menus, health bars, conversations. Scripts open it \
+            with ui.open and fill in its parts by their names.",
+    ending: menu_screen::ENDING,
+    stem: "menu",
+    near: &[AssetKind::Screen],
+    create: menu_screen::create,
+};
 
 /// What came of the question for the name of a new file.
 enum Named {

@@ -4,10 +4,12 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use foundation::vec::DVec3;
+use foundation::vec::Vec3;
 use game_editor::session::Session;
 use level_screen::{Editor, LevelScreen, Request, ScreenOutput};
 use live_link::level_document::{
-    Animation, Effect, Entity, LevelDocument, LightKind, Shape, Terrain,
+    Animation, Body, Collider, Components, Content, Effect, Entity, LevelDocument, LightKind,
+    Shape, Terrain,
 };
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
@@ -468,7 +470,8 @@ fn an_effect_is_placed_with_its_picture_and_tuned() {
     let row = h.find(Role::TreeItem, "effects");
     h.double_click_at(row.rect.center());
     let row = tile(&mut h, "fire.bsfx");
-    h.double_click_at(row);
+    let to = view(&h).center();
+    h.drag(row, to);
     let id = *h.state.screen.session().editor.selection().first().unwrap();
     let effect = |h: &Screen| h.state.screen.session().editor.effect(id).cloned();
     let now = effect(&h).expect("an effect");
@@ -480,6 +483,9 @@ fn an_effect_is_placed_with_its_picture_and_tuned() {
         let there = h.nodes().iter().any(|node| node.name.contains(row));
         assert!(there, "no {row}\n{}", text(&h));
     }
+    let row = tile(&mut h, "fire.bsfx");
+    h.double_click_at(row);
+    assert!(h.state.screen.editor_of("effects/fire.bsfx").is_some());
 }
 
 #[test]
@@ -959,4 +965,295 @@ fn a_sound_bank_is_made_filled_and_used_by_an_object() {
     assert!(h.state.screen.editor_of("sounds/sounds.bsbank").is_none());
     h.click(Role::Button, "Edit Bank");
     assert_eq!(bank(&mut h).0.len(), 2);
+}
+
+#[test]
+fn a_particle_effect_is_made_and_given_to_an_object() {
+    let folder = Folder::new("effect-panel");
+    let mut h = open(&folder);
+    pick_menu(&mut h, "Create", "Particle Effect…");
+    h.click(Role::Button, "Make Effect");
+    let path = folder.0.join("effect.bsfx");
+    assert!(path.exists(), "{}", text(&h));
+    until(&mut h, "the new file", |h| {
+        !text(h).contains("looking for files")
+    });
+    let key = (h.state.screen.session().editor.objects())
+        .find(|&id| h.state.screen.session().editor.name(id) == Some("Key"))
+        .expect("there is a key");
+    h.state.screen.session_mut().editor.select([key]);
+    h.settle();
+    fill(&mut h, Role::TextInput, "Filter properties", "effect");
+    h.click(Role::ComboBox, "Effect");
+    h.type_text("bsfx");
+    h.key(Key::Enter);
+    let editor = &h.state.screen.session().editor;
+    let effect = editor.components(key).unwrap().into_owned().effect;
+    let effect = effect.unwrap_or_else(|| panic!("no effect\n{}", text(&h)));
+    assert_eq!(level(&h).assets[&effect.asset].path, "effect.bsfx");
+
+    // A change is saved, and the level knows what is in the file now.
+    let hash = level(&h).assets[&effect.asset].sha256.clone();
+    h.state.screen.session_mut().save(false).unwrap();
+    h.settle();
+    h.click(Role::Button, "Close effect.bsfx");
+    assert!(h.state.screen.editor_of("effect.bsfx").is_none());
+    h.click(Role::Button, "Edit Effect");
+    let rate = |h: &mut Screen| {
+        let Some(Editor::Effect(screen)) = h.state.screen.editor_of("effect.bsfx") else {
+            panic!("the effect is open");
+        };
+        (screen.effect().emitters[0].rate, screen.is_dirty())
+    };
+    fill(&mut h, Role::SpinButton, "Per second", "33");
+    assert_eq!(rate(&mut h), (33.0, true));
+    h.key_with(ctrl(), Key::S);
+    h.settle();
+    assert_eq!(rate(&mut h), (33.0, false));
+    until(&mut h, "the level to know the file", |h| {
+        level(h).assets[&effect.asset].sha256 != hash
+    });
+    let game = game_runtime::world::Project::open(&folder.level());
+    assert!(game.is_ok(), "{:?}", game.err());
+}
+
+#[test]
+fn effects_go_on_in_the_level_and_hit_what_is_there() {
+    let folder = Folder::new("effect-level");
+    let drops = r#"{"format":"particle-effect","version":1,"emitters":[{"name":"drops",
+        "rate":100,"life":3,"speed":0,"gravity":1,"size":0.1,"hits":{"bounce":0,"radius":0}}]}"#;
+    std::fs::write(folder.0.join("drops.bsfx"), drops).unwrap();
+    // A table, one metre high.
+    let mut level = LevelDocument::new("Table");
+    let shape = Shape::Box([4.0, 1.0, 4.0]);
+    let table = Components {
+        collider: Some(Collider::new(shape, Body::Static)),
+        ..Components::default()
+    };
+    level
+        .entities
+        .insert(1, Entity::new("Table", table).at([0.0, 0.5, 0.0]));
+    let mut h = new(&folder, level);
+    let session = h.state.screen.session_mut();
+    let at = DVec3::new(0.0, 3.0, 0.0);
+    let id = session.place("drops.bsfx", at).unwrap();
+    until(&mut h, "drops", |h| h.state.screen.burning().count() > 150);
+    // How low the lowest one is.
+    let lowest = |h: &Screen| {
+        let mut heights = Vec::new();
+        for shown in h.state.screen.burning().shown() {
+            for batch in shown.running.batches() {
+                batch.draw(1.0, &mut heights, |drawn| drawn.position.y);
+            }
+        }
+        heights.into_iter().fold(f32::INFINITY, f32::min)
+    };
+    assert!((0.9..1.1).contains(&lowest(&h)), "{}", lowest(&h));
+
+    // Without the table they fall on.
+    let editor = &mut h.state.screen.session_mut().editor;
+    editor.select([1]);
+    editor.delete_selected().unwrap();
+    until(&mut h, "deep drops", |h| lowest(h) < -5.0);
+
+    // What its panel says counts before it is saved.
+    h.state.screen.open_file("drops.bsfx");
+    h.settle();
+    let Some(Editor::Effect(panel)) = h.state.screen.editor_of("drops.bsfx") else {
+        panic!("the effect is open");
+    };
+    assert_eq!(panel.effect().emitters[0].rate, 100.0);
+    fill(&mut h, Role::SpinButton, "Per second", "0");
+    h.click(Role::Tab, "Table");
+    until(&mut h, "the last drop", |h| {
+        h.state.screen.burning().count() == 0
+    });
+    let editor = &mut h.state.screen.session_mut().editor;
+    editor.select([id]);
+    editor.delete_selected().unwrap();
+    h.settle();
+    assert!(h.state.screen.burning().shown().is_empty());
+}
+
+#[test]
+fn a_menu_is_made_and_put_into_the_level_for_scripts() {
+    let folder = Folder::new("menu-panel");
+    let mut h = open(&folder);
+    pick_menu(&mut h, "Create", "Menu or Display…");
+    h.click(Role::Button, "Make Screen");
+    let path = folder.0.join("menu.bsui");
+    assert!(path.exists(), "{}", text(&h));
+    until(&mut h, "the new file", |h| {
+        !text(h).contains("looking for files")
+    });
+    h.state.screen.session_mut().editor.select([]);
+    h.settle();
+    fill(
+        &mut h,
+        Role::TextInput,
+        "Filter properties",
+        "files for scripts",
+    );
+    let files = level(&h).assets.len();
+    h.click(Role::ComboBox, "Add");
+    h.type_text("bsui");
+    h.key(Key::Enter);
+    assert_eq!(level(&h).assets["menu"].path, "menu.bsui", "{}", text(&h));
+    fill(&mut h, Role::TextInput, "menu.bsui", "start");
+    assert_eq!(level(&h).assets["start"].path, "menu.bsui");
+    assert_eq!(level(&h).assets.len(), files + 1);
+
+    // Its own steps, and saving it tells the level.
+    let hash = level(&h).assets["start"].sha256.clone();
+    h.state.screen.open_file("menu.bsui");
+    h.settle();
+    h.click(Role::Button, "Add Part");
+    h.click(Role::Button, "Text");
+    let Some(Editor::Menu(menu)) = h.state.screen.editor_of("menu.bsui") else {
+        panic!("the menu is open");
+    };
+    assert_eq!(menu.screen().root.children.len(), 1);
+    assert!(menu.is_dirty());
+    h.key_with(ctrl(), Key::S);
+    h.settle();
+    h.state.screen.session_mut().save(false).unwrap();
+    assert_ne!(level(&h).assets["start"].sha256, hash);
+
+    h.click(Role::Button, "Remove menu.bsui");
+    assert_eq!(level(&h).assets.len(), files);
+}
+
+/// Turns the surfaces on or off, as from the menu.
+fn navigation(h: &mut Screen) {
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItemCheckBox, "Navigation");
+}
+
+/// Shows the properties that match, or all for nothing.
+fn filter(h: &mut Screen, words: &str) {
+    let at = h.find(Role::TextInput, "Filter properties").rect.center();
+    h.double_click_at(at);
+    h.key_with(ctrl(), Key::A);
+    h.key(Key::Backspace);
+    h.type_text(words);
+    h.settle();
+}
+
+/// Lets frames pass until the surfaces that show are as new as the level.
+fn surfaces(h: &mut Screen) {
+    h.frame();
+    until(h, "the surfaces", |h| {
+        matches!(h.state.screen.navigation(), Some((_, false)))
+    });
+}
+
+/// Whether there is floor to walk on over a place, as the view shows it.
+fn floor(h: &Screen, x: f32, z: f32) -> bool {
+    let (shown, _) = h.state.screen.navigation().expect("surfaces show");
+    shown.drawing.triangles.iter().any(|&([a, b, c], _)| {
+        let side = |p: Vec3, q: Vec3| (q.x - p.x) * (z - p.z) - (q.z - p.z) * (x - p.x);
+        let sides = [side(a, b), side(b, c), side(c, a)];
+        let inside = sides.iter().all(|&s| s >= 0.0) || sides.iter().all(|&s| s <= 0.0);
+        inside && a.y < 0.5
+    })
+}
+
+fn yard() -> LevelDocument {
+    let mut level = LevelDocument::new("Yard");
+    level.terrain = Some(Terrain::flat(20.0));
+    let guard = Entity::new("Guard", Default::default());
+    level.entities.insert(1, guard.at([-3.0, 0.9, 0.0]));
+    let mut wall = Entity::new("Wall", Default::default()).at([3.0, 1.5, 0.0]);
+    let Content::Own(parts) = &mut wall.content else {
+        unreachable!()
+    };
+    parts.collider = Some(Collider::new(Shape::Box([2.0, 3.0, 2.0]), Body::Static));
+    level.entities.insert(2, wall);
+    level
+}
+
+#[test]
+fn a_walker_is_made_and_set_and_its_surface_follows_the_walls() {
+    let folder = Folder::new("navigation");
+    let mut h = new(&folder, yard());
+    h.click(Role::TreeItem, "Guard");
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Walker");
+    let editor = &h.state.screen.session().editor;
+    assert_eq!(editor.walker(1).unwrap().speed, 3.5);
+    assert_eq!(level(&h).world.navigation.len(), 1);
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+
+    fill(&mut h, Role::SpinButton, "Speed", "5");
+    assert_eq!(
+        h.state.screen.session().editor.walker(1).unwrap().speed,
+        5.0
+    );
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(
+        h.state.screen.session().editor.walker(1).unwrap().speed,
+        3.5
+    );
+    // Adding it was one step, the level's navigation with it.
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(h.state.screen.session().editor.walker(1), None);
+    assert!(level(&h).world.navigation.is_empty());
+    h.key_with(ctrl() | Modifiers::SHIFT, Key::Z);
+    assert!(h.state.screen.session().editor.walker(1).is_some());
+
+    assert!(h.state.screen.navigation().is_none());
+    navigation(&mut h);
+    surfaces(&mut h);
+    assert!(floor(&h, 0.0, 0.0));
+    assert!(!floor(&h, 3.0, 0.0), "no floor inside the wall");
+
+    h.click(Role::TreeItem, "Wall");
+    fill(&mut h, Role::SpinButton, "Position X", "-6");
+    surfaces(&mut h);
+    assert!(floor(&h, 3.0, 0.0) && !floor(&h, -6.0, 0.0));
+    h.key_with(ctrl(), Key::Z);
+    surfaces(&mut h);
+    assert!(!floor(&h, 3.0, 0.0) && floor(&h, -6.0, 0.0));
+    navigation(&mut h);
+    assert!(h.state.screen.navigation().is_none());
+}
+
+#[test]
+fn links_volumes_and_area_types_are_made_and_set() {
+    let folder = Folder::new("links");
+    let mut h = new(&folder, yard());
+    pick_menu(&mut h, "Create", "Nav Volume");
+    let id = chosen(&h)[0];
+    assert_eq!(level(&h).world.navigation.len(), 1);
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+
+    // An area type of the level, then the volume is of it.
+    h.state.screen.session_mut().editor.select([]);
+    h.settle();
+    // The settings of the level's navigation are below its sky and fog.
+    filter(&mut h, "area");
+    fill(&mut h, Role::TextInput, "New area type", "mud");
+    assert_eq!(level(&h).world.nav_areas.get("mud"), Some(&1.0));
+    fill(&mut h, Role::SpinButton, "Cost of mud", "4");
+    assert_eq!(level(&h).world.nav_areas.get("mud"), Some(&4.0));
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+    filter(&mut h, "radius");
+    fill(&mut h, Role::SpinButton, "Radius", "0.3");
+    assert_eq!(level(&h).world.navigation[0].radius, 0.3);
+    filter(&mut h, "");
+    h.click(Role::TreeItem, "Nav Volume");
+    h.click(Role::ComboBox, "Ground inside");
+    h.click(Role::ListBoxOption, "mud");
+    let editor = &h.state.screen.session().editor;
+    assert_eq!(editor.nav_volume(id).unwrap().area.as_deref(), Some("mud"));
+
+    pick_menu(&mut h, "Create", "Nav Link");
+    let link = chosen(&h)[0];
+    fill(&mut h, Role::SpinButton, "Leads to X", "3");
+    let editor = &h.state.screen.session().editor;
+    assert_eq!(editor.nav_link(link).unwrap().end, [3.0, 0.0, 0.0]);
+    h.click(Role::CheckBox, "One way");
+    let editor = &h.state.screen.session().editor;
+    assert!(editor.nav_link(link).unwrap().one_way);
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
 }

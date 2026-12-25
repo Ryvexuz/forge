@@ -37,6 +37,10 @@ enum Named {
 
 impl JsonReferences {
     fn meaning(&self, folder: &str, text: &str) -> Result<Named, String> {
+        // A place for a file where none is chosen.
+        if text.is_empty() {
+            return Ok(Named::Other);
+        }
         let beside = || {
             resolve_uri(folder, text)
                 .map(Named::Beside)

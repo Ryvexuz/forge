@@ -1,6 +1,7 @@
 //! What a game provides to its scripts.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use foundation::quat::Quat;
 use foundation::transform::Transform;
@@ -378,6 +379,9 @@ pub trait GameHost {
         options: ScreenOptions,
     ) -> Result<(), String>;
     fn close_screen(&mut self, name: &str);
+    /// A screen of the level that was made in an editor. The files in it are named as the level
+    /// names them.
+    fn screen_file(&self, asset: &str) -> Result<Arc<game_ui::ScreenDef>, String>;
 
     /// Hides the mouse and keeps it in the window while the game has the input, so that turning a
     /// view never ends at the edge of the screen.
@@ -503,5 +507,11 @@ pub trait GameHost {
         _max_bytes: usize,
     ) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Walkers and the ground they walk on, for `entity:walk_to`, `nav.path` and the hooks of
+    /// walkers. A game without them answers `None`.
+    fn navigation(&mut self) -> Option<&mut dyn crate::NavHost> {
+        None
     }
 }

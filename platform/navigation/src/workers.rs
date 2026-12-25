@@ -47,6 +47,20 @@ impl Workers {
         }
     }
 
+    /// Like [`Self::map`], for items that the work uses up.
+    pub(crate) fn map_owned<T: Send, R: Send>(
+        &self,
+        items: Vec<T>,
+        work: impl Fn(T) -> R + Sync + Send,
+    ) -> Vec<R> {
+        match &self.pool {
+            Some(pool) if items.len() > 1 => {
+                pool.install(|| items.into_par_iter().map(&work).collect())
+            }
+            _ => items.into_iter().map(work).collect(),
+        }
+    }
+
     pub(crate) fn for_each<T: Send>(
         &self,
         items: &mut [T],

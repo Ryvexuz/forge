@@ -14,13 +14,14 @@ pub enum FileKind {
     Script,
     Animation,
     Effect,
+    Menu,
     Font,
     Part,
     Other,
 }
 
 impl FileKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Picture,
         Self::Model,
         Self::Material,
@@ -30,6 +31,7 @@ impl FileKind {
         Self::Script,
         Self::Animation,
         Self::Effect,
+        Self::Menu,
         Self::Font,
         Self::Part,
         Self::Other,
@@ -58,6 +60,7 @@ impl FileKind {
             Self::Script => "Script",
             Self::Animation => "Animation",
             Self::Effect => "Effect",
+            Self::Menu => "Menu",
             Self::Font => "Font",
             Self::Part => "CAD part",
             Self::Other => "Other",
@@ -74,6 +77,7 @@ impl FileKind {
             Self::Script => Icon::Script,
             Self::Animation => Icon::Curve,
             Self::Effect => Icon::Sparks,
+            Self::Menu => Icon::Select,
             Self::Font => Icon::Letter,
             Self::Part => Icon::Object,
             Self::Other => Icon::File,
@@ -96,6 +100,7 @@ impl FileKind {
             Self::Script => &["luau", "lua"],
             Self::Animation => &["bsanim"],
             Self::Effect => &["bsfx"],
+            Self::Menu => &["bsui"],
             Self::Font => &["ttf", "otf", "ttc", "woff2"],
             Self::Part => &["step", "stp", "iges", "igs", "brep"],
             Self::Other => &[],

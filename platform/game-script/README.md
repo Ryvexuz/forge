@@ -50,7 +50,8 @@ One fixed step, `ScriptRuntime::fixed_update`. Entities always go by ascending i
 2. New scripts load, all of them. Then `start` runs for each, or `on_return` for one that was there
    before, and then `client_start`.
 3. `on_player_left` and `on_player_joined`, in the order it happened.
-4. Contacts from physics: exits, then enters, then collisions, by ids. Both sides are told.
+4. Contacts from physics: exits, then enters, then collisions, by ids. Both sides are told. Then
+   `on_arrived`, `on_unreachable` and `on_link` of walkers.
 5. Calls from players, then functions of screens that the player used, then events sent before this step, oldest first. Events sent during the step
    wait for the next.
 6. Timers and waiting tasks that are due, by due time and then by age.
@@ -83,7 +84,8 @@ the entity is gone, and `effects.play("sparks", { at = hit.point, direction = hi
 cannot ask about them.
 
 `ui.show("pause", ui.column { ... }, { modal = true })` opens a menu or display made of parts, whose
-functions run when the player uses it; [SCREENS.md](../game-ui/docs/SCREENS.md) lists the parts.
+functions run when the player uses it. `ui.open("pause", { resume = { on_press = go_on } })` opens one that
+was made in the editor and fills in its parts by name; [SCREENS.md](../game-ui/docs/SCREENS.md) lists the parts.
 
 A game should do this in every fixed step: record input, call `control`, move physics, call
 `fixed_update` with the contacts, then carry out the level request, if any.
@@ -138,6 +140,47 @@ end
   have, such as sparks, and move those.
 - **Hits.** `net.raycast` on the server finds things where the player saw them who called or whose
   entity is controlled.
+
+## Walking
+
+A level with a `navigation` line has walkable ground, and an entity with a `walker` component can
+be sent across it (see [the level format](../../core/live-link/docs/LEVEL2.md#navigation)). The
+server walks them; players see them move.
+
+```lua
+local posts = { world.find("north"), world.find("south") }
+persist.next = persist.next or 1
+
+local function go()
+    entity:walk_to(posts[persist.next])
+end
+
+function start()
+    go()
+end
+
+function on_arrived()
+    persist.next = persist.next % #posts + 1
+    task.delay(2, go)
+end
+```
+
+- `entity:walk_to(point or entity, {speed, arrive, size})` returns whether it could set off.
+  `entity:follow(other, distance)` keeps going after `other`. `entity:stop_walking()` ends both.
+- `entity.walking` is `"idle"`, `"planning"`, `"walking"`, `"arrived"`, `"unreachable"` or
+  `"on_link"`, and `entity.path_left` the metres still to go.
+- `on_arrived()` and `on_unreachable()` tell how a walk went. What cannot be reached now, such as
+  behind a closed door, is tried again when the ground changes, until `stop_walking`.
+- At a `nav-link` the game carries the walker across. A script with `on_link(from, to)` does that
+  itself, for a jump with its animation or a door it opens first.
+- A walker faces where it goes, until its script turns it. If its animation graph has a number
+  `speed`, the walker sets it.
+- `nav.path(from, to)` gives the corners of a way and whether it gets there, `nav.nearest(point,
+  reach)` the closest ground, `nav.random_point(around, radius)` a place to wander to,
+  `nav.raycast(from, to)` how far one can walk straight, and `nav.group(walkers, point)` sends
+  several to places around a point.
+
+`headless::HeadlessGame` has no ground: its walkers go straight to where they are sent.
 
 ## Worlds that are loaded in parts
 

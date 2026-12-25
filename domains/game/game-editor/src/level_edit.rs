@@ -20,6 +20,7 @@ use live_link::level_document::{
 use viewport_tools::Change;
 
 mod marks;
+mod navigation;
 mod paint;
 mod parts;
 mod picture;
@@ -30,6 +31,7 @@ mod terrain;
 mod viewport;
 
 pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
+pub use navigation::{NavKind, NavShape, WALKER_SIZE};
 pub use paint::ShapeRule;
 pub use shapes::{ModelShape, ModelShapes};
 pub use terrain::{Brush, Falloff, Tool};
@@ -518,6 +520,16 @@ impl LevelEditor {
     /// Where `id` stands in the world.
     fn world(&self, id: u64) -> DTransform {
         (self.chain(id).into_iter()).fold(DTransform::IDENTITY, |above, at| place(above, wide(at)))
+    }
+
+    /// Where `id` stands in the world, as the game has it.
+    pub fn stands(&self, id: u64) -> Transform {
+        let at = self.world(id);
+        Transform {
+            translation: at.translation.into(),
+            rotation: narrow(at.rotation),
+            scale: at.scale.into(),
+        }
     }
 
     /// From the object's own space into the world.

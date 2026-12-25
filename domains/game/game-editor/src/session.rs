@@ -1,7 +1,7 @@
 //! A level file that is open in the editor: the level, what its files look
 //! like, and playing it without saving. It draws nothing and knows no toolkit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,6 +11,7 @@ use foundation::json::JsonValue;
 use foundation::native::resolve_under_root;
 use foundation::vec::{DVec3, Vec3};
 use game_runtime::world::{Game, GameOptions, Model, Project, SoundBank};
+use game_ui::{FileUse, ScreenDef};
 use live_link::level_document::{
     Asset, AssetKind, Components, Effect, Entity, LevelDocument, Sound,
 };
@@ -19,6 +20,9 @@ use vfx::EffectDef;
 use crate::level_edit::{EditError, LevelEditor, ModelShapes, Viewport};
 
 mod files;
+mod navigation;
+
+pub use navigation::{NavShown, SurfaceView};
 
 use files::{Files, Stamp};
 
@@ -31,6 +35,25 @@ pub struct Session {
     shapes: ModelShapes,
     /// The level file as it was when it was last read or written here.
     file: Option<Stamp>,
+    others: Others,
+}
+
+/// A file in the table that nothing in the level names. Scripts can use it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherFile {
+    pub name: String,
+    pub kind: AssetKind,
+    pub path: String,
+}
+
+/// What [`Session::other_files`] found, until something changes.
+#[derive(Default)]
+struct Others {
+    /// The level that it is of.
+    revision: Option<u64>,
+    files: Vec<OtherFile>,
+    /// The files that others name, as they were when they were read.
+    needs: BTreeMap<String, (Option<Stamp>, Vec<String>)>,
 }
 
 fn refuse<T>(why: impl Into<String>) -> Result<T, EditError> {
@@ -97,6 +120,7 @@ impl Session {
             path,
             root,
             file,
+            others: Others::default(),
         })
     }
 
@@ -116,6 +140,9 @@ impl Session {
         let sky = world.sky.texture.as_ref();
         let sky = sky.and_then(|name| Some(assets.get(name)?.path.as_str()));
         let changed = self.files.update(assets, sky);
+        if changed {
+            self.others.revision = None;
+        }
         let models = assets.iter().filter(|(_, a)| a.kind == AssetKind::Model);
         let shapes: BTreeMap<_, _> = models
             .filter_map(|(name, asset)| {
@@ -183,7 +210,7 @@ impl Session {
         };
         let mut paths = vec![(kind, path.to_owned())];
         paths.extend(self.needs(kind, path)?);
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         paths.retain(|(_, path)| seen.insert(path.clone()));
         let table = &self.editor.level().assets;
         let mut new: Vec<(String, Asset)> = Vec::new();
@@ -227,6 +254,18 @@ impl Session {
                 let picture =
                     |file| Ok((AssetKind::Texture, part(path, file, AssetKind::Texture)?));
                 effect.pictures().into_iter().map(picture).collect()
+            }
+            AssetKind::Screen => {
+                let screen = ScreenDef::from_json(&self.text_of(kind, path)?);
+                let screen = screen.map_err(|e| wrong(path, &e))?;
+                let files = screen.files().into_iter().map(|(what, file)| {
+                    let kind = match what {
+                        FileUse::Picture => AssetKind::Texture,
+                        FileUse::Font => AssetKind::Font,
+                    };
+                    Ok((kind, part(path, &file, kind)?))
+                });
+                files.collect()
             }
             AssetKind::SoundBank => {
                 let sounds = self.sounds_of_bank(path)?.into_iter();
@@ -333,6 +372,101 @@ impl Session {
             })?;
         }
         Ok(name)
+    }
+
+    /// The files that nothing in the level and no other file of its table names, by name. They are
+    /// there for scripts, which use them by these names.
+    pub fn other_files(&mut self) -> &[OtherFile] {
+        let revision = self.editor.revision();
+        if self.others.revision != Some(revision) {
+            self.others.files = self.find_others();
+            self.others.revision = Some(revision);
+        }
+        &self.others.files
+    }
+
+    fn find_others(&mut self) -> Vec<OtherFile> {
+        let mut known = std::mem::take(&mut self.others.needs);
+        let level = self.editor.level();
+        known.retain(|path, _| level.assets.values().any(|asset| asset.path == *path));
+        let mut parts = BTreeSet::new();
+        for asset in level.assets.values() {
+            let now = Stamp::of(&self.root.join(&asset.path));
+            if known.get(&asset.path).is_none_or(|(then, _)| *then != now) {
+                // A file that cannot be read is a problem that shows elsewhere.
+                let needs = self.needs(asset.kind, &asset.path).unwrap_or_default();
+                let needs = needs.into_iter().map(|(_, path)| path).collect();
+                known.insert(asset.path.clone(), (now, needs));
+            }
+            let (_, needs) = &known[&asset.path];
+            parts.extend(needs.iter().map(|path| path.to_ascii_lowercase()));
+        }
+        let used = level.used_assets();
+        let others = level.assets.iter().filter(|(name, asset)| {
+            !used.contains(name.as_str()) && !parts.contains(&asset.path.to_ascii_lowercase())
+        });
+        let others = others.map(|(name, asset)| OtherFile {
+            name: name.clone(),
+            kind: asset.kind,
+            path: asset.path.clone(),
+        });
+        let others = others.collect();
+        self.others.needs = known;
+        others
+    }
+
+    /// Takes one of [`Self::other_files`] out of the level, with the files that only it needed.
+    pub fn remove_file(&mut self, name: &str, token: u64) -> Result<(), EditError> {
+        if !self.other_files().iter().any(|file| file.name == name) {
+            return refuse(format!("something in the level uses `{name}`"));
+        }
+        let level = self.editor.level();
+        let needs = |path: &str| self.others.needs.get(path).map_or(&[][..], |(_, all)| all);
+        let mut gone = vec![name.to_owned()];
+        let used = level.used_assets();
+        // A part may need more parts, so this goes on until nothing is added.
+        let mut at = 0;
+        while let Some(asset) = gone.get(at).and_then(|name| level.assets.get(name)) {
+            at += 1;
+            for part in needs(&asset.path) {
+                let same = |path: &str| path.eq_ignore_ascii_case(part);
+                let Some((part, _)) = level.assets.iter().find(|(_, a)| same(&a.path)) else {
+                    continue;
+                };
+                let still = level.assets.iter().any(|(name, asset)| {
+                    !gone.contains(name) && needs(&asset.path).iter().any(|path| same(path))
+                });
+                if !still && !used.contains(part.as_str()) && !gone.contains(part) {
+                    gone.push(part.clone());
+                }
+            }
+        }
+        self.editor.edit_live("Remove File", token, |tx| {
+            for name in &gone {
+                tx.put_asset(name, None);
+            }
+            Ok(())
+        })
+    }
+
+    /// Gives one of [`Self::other_files`] another name. Scripts have to use that one then.
+    pub fn rename_file(&mut self, name: &str, to: &str, token: u64) -> Result<(), EditError> {
+        if name == to {
+            return Ok(());
+        }
+        if !self.other_files().iter().any(|file| file.name == name) {
+            return refuse(format!("something in the level uses `{name}`"));
+        }
+        let table = &self.editor.level().assets;
+        if table.contains_key(to) {
+            return refuse(format!("there is a file `{to}` in the level already"));
+        }
+        let asset = table[name].clone();
+        self.editor.edit_live("Rename File", token, |tx| {
+            tx.put_asset(name, None);
+            tx.put_asset(to, Some(asset));
+            Ok(())
+        })
     }
 
     /// Place a model, an effect or a sound of the project folder as a new object, and

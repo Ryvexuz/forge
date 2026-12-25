@@ -125,6 +125,9 @@ They have no picture of their own, change without a fade, and cast shadows like 
 detail. All of it is in memory. Its grid ends at 1,025 by 1,025 points, which is one point every 9.8 m
 on 10 km. Finer ground on large worlds needs height files for each tile. That does not exist yet.
 
+The navigation surfaces of walkers come and go with what is loaded, see
+[WORLD](WORLD.md#walking).
+
 ### Several players
 
 The server loads around every player, a client gets what is around its own. Nothing is sent about what

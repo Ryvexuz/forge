@@ -62,7 +62,8 @@ pub enum Pick {
     Place(String),
     /// A level to open.
     Level(String),
-    /// A file with an editor of its own to open: an animation graph or a sound bank.
+    /// A file with an editor of its own to open: an animation graph, a sound bank, a
+    /// particle effect or a menu.
     Edit(String),
 }
 

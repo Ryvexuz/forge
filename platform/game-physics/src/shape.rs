@@ -188,6 +188,10 @@ pub(crate) fn validate(spec: &BodySpec) -> Result<(), Error> {
     {
         return Err(Error::Invalid("mass"));
     }
+    let still = [spec.sleep_speed, spec.sleep_after];
+    if still.iter().any(|v| !(v.is_finite() && *v >= 0.0)) {
+        return Err(Error::Invalid("sleep"));
+    }
     if let Some(frame) = spec.mass_frame {
         let m = frame.moments;
         let spread = finite(frame.centre) && finite(m) && m.x > 0.0 && m.y > 0.0 && m.z > 0.0;
