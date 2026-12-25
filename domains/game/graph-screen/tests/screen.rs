@@ -404,3 +404,21 @@ fn a_problem_says_where_it_is_and_goes_away() {
     h.settle();
     assert_eq!(h.state.trial().problem, None);
 }
+
+#[test]
+fn a_name_that_is_being_typed_stays_with_its_owner() {
+    let folder = folder("typing");
+    let mut h = open(&folder);
+    h.click(Role::Button, "Parameter speed");
+    h.settle();
+    let name = h.find(Role::TextInput, "Name").rect.center();
+    h.double_click_at(name);
+    h.key_with(Modifiers::CTRL, Key::A);
+    h.type_text("pace");
+    h.click(Role::Button, "Parameter hit");
+    h.settle();
+    let parameters = &h.state.graph().parameters;
+    let names: Vec<_> = parameters.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["pace", "hit"]);
+    assert_eq!(*h.state.chosen(), Chosen::Parameter("hit".to_owned()));
+}

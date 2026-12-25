@@ -211,6 +211,38 @@ fn typed_numbers_go_to_all_selected_objects_in_one_step() {
     assert_eq!(h.state.screen.session().editor.undo_label(), None);
 }
 
+/// The click that ends the typing chooses something else, in the list or in the
+/// view. What was typed belongs to the object it was typed for.
+#[test]
+fn what_was_typed_goes_to_the_object_it_was_typed_for() {
+    let folder = Folder::new("typed-for");
+    let mut h = new(&folder, boxes());
+    let start = |h: &mut Screen, role, name: &str, value: &str| {
+        let at = h.find(role, name).rect.center();
+        h.double_click_at(at);
+        h.key_with(ctrl(), Key::A);
+        h.type_text(value);
+    };
+    h.click(Role::TreeItem, "Post 1");
+    start(&mut h, Role::TextInput, "Name", "Gate");
+    h.click(Role::TreeItem, "Post 2");
+    assert_eq!(chosen(&h), [2]);
+    let names: Vec<_> = level(&h).entities.values().map(|e| &*e.name).collect();
+    assert_eq!(names, ["Gate", "Post 2", "Post 3"]);
+
+    start(&mut h, Role::SpinButton, "Position Y", "2.5");
+    h.click(Role::TreeItem, "Post 3");
+    assert_eq!(chosen(&h), [3]);
+    assert_eq!([1, 2, 3].map(|id| place(&h, id).y), [0.0, 2.5, 0.0]);
+
+    // Beside everything in the view, which chooses nothing.
+    start(&mut h, Role::SpinButton, "Position Y", "1.5");
+    let at = pos2(view(&h).left() + 5.0, view(&h).top() + 5.0);
+    h.slow_click_at(at);
+    assert!(chosen(&h).is_empty());
+    assert_eq!([1, 2, 3].map(|id| place(&h, id).y), [0.0, 2.5, 1.5]);
+}
+
 #[test]
 fn a_typed_turn_stays_as_it_was_typed() {
     let folder = Folder::new("turn");
