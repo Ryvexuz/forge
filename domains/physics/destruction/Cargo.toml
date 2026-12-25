@@ -9,6 +9,7 @@ name = "destruction"
 path = "src/lib.rs"
 
 [dependencies]
+destruction-kit = { path = "../../../platform/destruction-kit" }
 foundation = { path = "../../../core/foundation" }
 
 [dev-dependencies]

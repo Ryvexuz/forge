@@ -608,7 +608,17 @@ dependencies = [
 name = "destruction"
 version = "0.1.0"
 dependencies = [
+ "destruction-kit",
  "foundation",
+]
+
+[[package]]
+name = "destruction-kit"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+ "game-physics",
+ "mesh-kernel",
 ]
 
 [[package]]

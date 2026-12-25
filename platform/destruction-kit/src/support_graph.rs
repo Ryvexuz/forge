@@ -258,6 +258,12 @@ impl SupportGraph {
         detached
     }
 
+    /// Whether the bond at `idx` has broken. False for one that is not there.
+    #[must_use]
+    pub fn is_broken(&self, idx: usize) -> bool {
+        self.broken.get(idx).copied().unwrap_or(false)
+    }
+
     /// Returns the number of unbroken bonds currently in the graph.
     #[must_use]
     pub fn bond_count_alive(&self) -> usize {
