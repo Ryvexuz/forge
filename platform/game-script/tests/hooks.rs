@@ -3,8 +3,9 @@
 mod common;
 
 use common::{build, cube, fault, no_faults, printed, script, single, steps, warnings};
+use foundation::vec::Vec3;
 use game_script::ScriptValue;
-use live_link::level_document::{Body, Components, Value};
+use live_link::level_document::{Asset, AssetKind, Body, Components, Value};
 
 #[test]
 fn a_step_runs_in_the_documented_order() {
@@ -264,6 +265,43 @@ fn parameters_have_types_and_defaults() {
 }
 
 #[test]
+fn effects_start_at_a_place_or_on_an_entity_and_can_be_stopped() {
+    let code = r#"
+function start()
+    effects.play("dust", {
+        at = vector.create(1, 2, 3), direction = vector.create(0, 0, -4),
+        amount = 2, tint = vector.create(1, 0.5, 0), opacity = 0.25,
+    })
+    local fire = effects.play("dust", { on = entity })
+    effects.play("dust", { on = entity, at = vector.create(0, 1, 0), direction = vector.create(0, -1, 0) })
+    effects.stop(fire)
+end"#;
+    let mut builder = build().script("a", code).entity(1, "a");
+    let dust = Asset {
+        kind: AssetKind::Effect,
+        path: "dust.bsfx".to_owned(),
+        sha256: "0".repeat(64),
+        bytes: 1,
+    };
+    builder.level.assets.insert("dust".to_owned(), dust);
+    let mut game = builder.start();
+    steps(&mut game, 1);
+    no_faults(&mut game);
+    let playing: Vec<_> = game.world().effects.values().collect();
+    let [free, on] = playing[..] else {
+        panic!("{playing:?}");
+    };
+    assert_eq!((free.entity, free.at), (None, Vec3::new(1.0, 2.0, 3.0)));
+    assert_eq!((free.amount, free.size), (2.0, 1.0));
+    assert_eq!(free.tint, [1.0, 0.5, 0.0, 0.25]);
+    let up = free.rotation.rotate_vec(Vec3::Y);
+    assert!((up - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-6, "{up:?}");
+    assert_eq!((on.entity, on.at), (Some(1), Vec3::Y));
+    let up = on.rotation.rotate_vec(Vec3::Y);
+    assert!((up + Vec3::Y).length() < 1e-6, "{up:?}");
+}
+
+#[test]
 fn mistakes_in_names_are_reported() {
     let mut game = single("function on_colision() end\nfunction update() end\nstart = 5");
     steps(&mut game, 1);
@@ -279,6 +317,15 @@ fn mistakes_in_names_are_reported() {
             "there is no option `volum`",
         ),
         ("audio.play('ding')", "the level has no sound `ding`"),
+        (
+            "effects.play('dust', { on = entity })",
+            "the level has no effect `dust`",
+        ),
+        ("effects.play('dust')", "say where with `at`"),
+        (
+            "effects.play('dust', { at = vector.zero, direction = vector.zero })",
+            "the direction must not be zero",
+        ),
         ("input.down('jmup')", "there is no input action `jmup`"),
         ("game.load_level('nowhere')", "there is no level `nowhere`"),
         (

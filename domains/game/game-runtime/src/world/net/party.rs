@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use game_script::{
-    AnimationRequest, Call, CallTarget, EntityId, GraphValue, MusicRequest, NetRules, PlayerId,
-    PlayerInfo, Side, SoundRequest, StingerRequest,
+    AnimationRequest, Call, CallTarget, EffectRequest, EntityId, GraphValue, MusicRequest,
+    NetRules, PlayerId, PlayerInfo, Side, SoundRequest, StingerRequest,
 };
 
 use super::past::{Past, Sight};
@@ -34,6 +34,17 @@ pub struct NewSound {
     /// True if the sound or bank event loops and must be sent to late joiners.
     pub is_loop: bool,
     /// Whoever hears it already, because their own computer played it.
+    pub except: Option<PlayerId>,
+}
+
+/// Particles that others should see.
+#[derive(Clone, Debug)]
+pub struct NewEffect {
+    pub handle: u64,
+    pub request: EffectRequest,
+    /// Whether it goes on until it is stopped.
+    pub goes_on: bool,
+    /// As in [`NewSound`].
     pub except: Option<PlayerId>,
 }
 
@@ -96,6 +107,9 @@ pub struct News {
     pub sound_states: Vec<NewSoundState>,
     pub music: Vec<NewMusic>,
     pub stingers: Vec<StingerRequest>,
+    pub effects: Vec<NewEffect>,
+    /// Effects that were stopped.
+    pub ended: Vec<u64>,
     pub calls: Vec<NewCall>,
 }
 

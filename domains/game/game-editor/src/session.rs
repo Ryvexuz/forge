@@ -5,11 +5,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use animation_core::graph_def::GraphDef;
 use asset_db::catalog::{gltf_json, resolve_uri};
 use foundation::json::JsonValue;
 use foundation::vec::{DVec3, Vec3};
 use game_runtime::world::{Game, GameOptions, Model, Project};
-use live_link::level_document::{Asset, AssetKind, Components, Entity, LevelDocument, Sound};
+use live_link::level_document::{
+    Asset, AssetKind, Components, Effect, Entity, LevelDocument, Sound,
+};
+use vfx::EffectDef;
 
 use crate::level_edit::{EditError, LevelEditor, ModelShapes, Viewport};
 
@@ -30,6 +34,21 @@ pub struct Session {
 
 fn refuse<T>(why: impl Into<String>) -> Result<T, EditError> {
     Err(EditError::Refused(why.into()))
+}
+
+fn wrong(path: &str, why: &dyn std::fmt::Display) -> EditError {
+    EditError::Refused(format!("`{path}`: {why}"))
+}
+
+/// The path of a file that another one names from its own folder.
+fn part(path: &str, file: &str, kind: AssetKind) -> Result<String, EditError> {
+    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let part = resolve_uri(folder, file)
+        .ok_or_else(|| wrong(path, &format!("it points outside the project: `{file}`")))?;
+    if kind_of(&part) == Some(kind) {
+        return Ok(part);
+    }
+    Err(wrong(path, &format!("`{file}` is no {}", kind.as_str())))
 }
 
 /// The kind of asset that a file is by its ending.
@@ -162,9 +181,27 @@ impl Session {
             return refuse(format!("`{path}` is no file that a level can use"));
         };
         let mut paths = vec![(kind, path.to_owned())];
-        if kind == AssetKind::Model {
-            paths.extend(self.parts_of(path)?);
+        match kind {
+            AssetKind::Model => paths.extend(self.parts_of(path)?),
+            AssetKind::Animation => {
+                for file in self.files_of_graph(path)? {
+                    let parts = self.parts_of(&file)?;
+                    paths.push((AssetKind::Model, file));
+                    paths.extend(parts);
+                }
+            }
+            AssetKind::Effect => {
+                let effect = self.text_of(kind, path)?;
+                let effect = EffectDef::from_json(&effect);
+                let effect = effect.map_err(|e| wrong(path, &e))?;
+                for file in effect.pictures() {
+                    paths.push((AssetKind::Texture, part(path, file, AssetKind::Texture)?));
+                }
+            }
+            _ => {}
         }
+        let mut seen = std::collections::BTreeSet::new();
+        paths.retain(|(_, path)| seen.insert(path.clone()));
         let table = &self.editor.level().assets;
         let mut new: Vec<(String, Asset)> = Vec::new();
         for (kind, path) in paths {
@@ -186,6 +223,20 @@ impl Session {
             Some(name) => Ok((name, new)),
             None => refuse(format!("`{path}` is not in the level")),
         }
+    }
+
+    /// The models that an animation graph takes clips from.
+    fn files_of_graph(&self, path: &str) -> Result<Vec<String>, EditError> {
+        let text = self.text_of(AssetKind::Animation, path)?;
+        let graph = GraphDef::from_json(&text).map_err(|e| wrong(path, &e))?;
+        let files = graph.clips.iter().filter_map(|clip| clip.file.as_ref());
+        let files = files.map(|file| part(path, file, AssetKind::Model));
+        files.collect()
+    }
+
+    fn text_of(&self, kind: AssetKind, path: &str) -> Result<String, EditError> {
+        let bytes = Asset::from_file(&self.root, kind, path)?.read(&self.root)?;
+        String::from_utf8(bytes).map_err(|e| wrong(path, &e))
     }
 
     /// The buffers and pictures of a glTF file.
@@ -234,7 +285,7 @@ impl Session {
         Ok(name)
     }
 
-    /// Place a model or a sound of the project folder as a new object, and
+    /// Place a model, an effect or a sound of the project folder as a new object, and
     /// select it. This is what happens when a file is dropped into the view.
     pub fn place(&mut self, path: &str, at: DVec3) -> Result<u64, EditError> {
         let (asset, new) = self.wanted(path)?;
@@ -257,6 +308,7 @@ impl Session {
                     autoplay: true,
                 });
             }
+            Some(AssetKind::Effect) => components.effect = Some(Effect::new(asset)),
             _ => return refuse(format!("`{path}` cannot stand in a level by itself")),
         }
         let mut entity = Entity::new(title(path), components);

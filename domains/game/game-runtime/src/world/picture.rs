@@ -4,7 +4,9 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use live_link::level_document::{Fog, LightKind, Sky, Sun};
+use vfx::Running;
 
+use super::effects::LoadedEffect;
 use super::game::Game;
 use super::models::Rows;
 use super::screen::Line;
@@ -35,7 +37,8 @@ pub struct ShownModel<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShownLight {
-    pub entity: EntityId,
+    /// `None` for the light of particles.
+    pub entity: Option<EntityId>,
     pub kind: LightKind,
     pub position: Vec3,
     /// The way the light travels.
@@ -43,6 +46,15 @@ pub struct ShownLight {
     /// Colour times intensity.
     pub color: Vec3,
     pub shadows: bool,
+}
+
+/// A particle effect at the moment of the picture.
+#[derive(Clone, Copy, Debug)]
+pub struct ShownEffect<'a> {
+    pub effect: &'a LoadedEffect,
+    pub running: &'a Running,
+    /// Where to draw it between its last two steps, for [`vfx::Batch::draw`].
+    pub part: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +66,8 @@ pub struct Picture<'a> {
     /// In ascending entity order.
     pub models: Vec<ShownModel<'a>>,
     pub lights: Vec<ShownLight>,
+    /// Particles light their surroundings with `lights`.
+    pub effects: Vec<ShownEffect<'a>>,
     /// Texts and the open menu, back to front.
     pub lines: Vec<Line>,
 }
@@ -86,7 +100,7 @@ impl Game {
             }
             if let Some(light) = &parts.light {
                 lights.push(ShownLight {
-                    entity,
+                    entity: Some(entity),
                     kind: light.kind,
                     position: at.translation,
                     direction: forward(at.rotation),
@@ -108,6 +122,26 @@ impl Game {
                 view = Some((camera.active, shown));
             }
         }
+        let mut effects = Vec::new();
+        let mut lamps = Vec::new();
+        for (effect, running) in world.effects.iter() {
+            effects.push(ShownEffect {
+                effect,
+                running,
+                part,
+            });
+            for batch in running.batches() {
+                batch.lamps(part, &mut lamps);
+            }
+        }
+        lights.extend(lamps.iter().map(|lamp| ShownLight {
+            entity: None,
+            kind: LightKind::Point { range: lamp.range },
+            position: lamp.position,
+            direction: Vec3::Y * -1.0,
+            color: Vec3::from_array(lamp.color),
+            shadows: false,
+        }));
         let lines = world.screen().lines().into_iter();
         Picture {
             view: view.map_or_else(|| overview(settings.size), |(_, view)| view),
@@ -116,6 +150,7 @@ impl Game {
             fog: settings.fog.as_ref(),
             models,
             lights,
+            effects,
             lines: lines.chain(self.notice().map(notice)).collect(),
         }
     }

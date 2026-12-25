@@ -191,6 +191,7 @@ fn things() -> LevelEditor {
         parts(|c| c.spawn = Some("player".into())),
         parts(|c| c.collider = Some(Collider::new(Shape::Box([1.0; 3]), Body::Sensor))),
         Components::default(),
+        parts(|c| c.effect = Some(live_link::level_document::Effect::new("fire"))),
     ];
     let mut level = LevelDocument::new("things");
     level.assets.insert(
@@ -198,6 +199,15 @@ fn things() -> LevelEditor {
         live_link::level_document::Asset {
             kind: live_link::level_document::AssetKind::Sound,
             path: "sounds/hum.wav".into(),
+            bytes: 1,
+            sha256: "0".repeat(64),
+        },
+    );
+    level.assets.insert(
+        "fire".into(),
+        live_link::level_document::Asset {
+            kind: live_link::level_document::AssetKind::Effect,
+            path: "effects/fire.bsfx".into(),
             bytes: 1,
             sha256: "0".repeat(64),
         },
@@ -221,7 +231,9 @@ fn everything_without_a_model_has_an_icon() {
     use Icon::*;
     assert_eq!(
         icons,
-        [Sun, Lamp, Spot, Camera, Sound, Sound, Spawn, Trigger, Empty]
+        [
+            Sun, Lamp, Spot, Camera, Sound, Sound, Spawn, Trigger, Empty, Effect
+        ]
     );
     assert!(shown.icons.iter().all(|mark| !mark.selected));
     // Only the trigger draws a line while nothing is selected.

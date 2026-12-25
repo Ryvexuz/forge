@@ -1,4 +1,4 @@
-//! Properties of the level itself: gravity, sky, sun and fog.
+//! Properties of the level itself: gravity, wind, sky, sun and fog.
 
 use std::f64::consts::FRAC_PI_2;
 
@@ -108,6 +108,9 @@ pub fn show(ui: &mut Ui, session: &mut Session, steps: &mut Steps, filter: &str,
             let now = world.now().gravity;
             let pull = NumberSpec::default();
             world.vector(rows, "Gravity", pull, now, |world, to| world.gravity = to);
+            let now = world.now().wind;
+            let blow = NumberSpec::default();
+            world.vector(rows, "Wind", blow, now, |world, to| world.wind = to);
         });
         rows.section("Sky", |rows| sky(rows, &mut world, files));
         rows.section("Sun", |rows| sun(rows, &mut world));

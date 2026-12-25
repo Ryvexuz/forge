@@ -26,8 +26,8 @@ use super::state::{
     read_name, read_state,
 };
 use super::wire::{
-    Command, Commands, FromPlayer, FromServer, Loose, MAX_COMMANDS, SnapshotHead, SoundLine,
-    Steering, VERSION, clean_name, read_loose, start_loose,
+    Command, Commands, EffectLine, FromPlayer, FromServer, Loose, MAX_COMMANDS, SnapshotHead,
+    SoundLine, Steering, VERSION, clean_name, read_loose, start_loose,
 };
 use super::{JoinOptions, NetReport, fingerprint, identity, take_first};
 
@@ -234,8 +234,11 @@ pub struct Client {
     last: Rc<Command>,
     calls: Vec<(f64, Call)>,
     sounds: Vec<SoundLine>,
+    effects: Vec<EffectLine>,
     /// Handles of the server and of the world here.
     loops: BTreeMap<u64, u64>,
+    /// The same for effects that go on.
+    fires: BTreeMap<u64, u64>,
     report: NetReport,
 }
 
@@ -287,6 +290,8 @@ impl Client {
             last: Rc::default(),
             calls: Vec::new(),
             sounds: Vec::new(),
+            effects: Vec::new(),
+            fires: BTreeMap::new(),
             loops: BTreeMap::new(),
             report: NetReport::default(),
         };
@@ -529,6 +534,19 @@ impl Client {
                     let _ = world.play_stinger(request);
                 }
             }
+            FromServer::Effect(line) => {
+                if line.round == self.round && self.effects.len() < MOST_WAITING {
+                    self.effects.push(line);
+                }
+            }
+            FromServer::StopEffect { round, handle } => {
+                if round == self.round {
+                    self.effects.retain(|line| line.handle != handle);
+                    if let Some(here) = self.fires.remove(&handle) {
+                        world.stop_effect(here);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -581,6 +599,8 @@ impl Client {
         self.calls.clear();
         self.sounds.clear();
         self.loops.clear();
+        self.effects.clear();
+        self.fires.clear();
         self.stage = Stage::Playing;
         self.tell(&FromPlayer::Ready { round: next.round });
     }
@@ -1263,7 +1283,7 @@ impl Client {
         Ok(())
     }
 
-    /// Hands over calls whose entity is here and sounds whose time has come.
+    /// Hands over calls whose entity is here, and sounds and effects whose time has come.
     fn deliver(&mut self, world: &mut World, scripts: &mut ScriptRuntime) {
         let now = self.steps();
         let me = world.party.me;
@@ -1295,6 +1315,21 @@ impl Client {
                 && line.is_loop
             {
                 self.loops.insert(line.handle, here);
+            }
+        }
+        for line in std::mem::take(&mut self.effects) {
+            let here = (line.request.entity).is_none_or(|entity| world.exists(entity));
+            if f64::from(line.step) > view || !here {
+                // The entity may be on its way, but not for long.
+                if f64::from(line.step) + CALL_WAITS > view {
+                    self.effects.push(line);
+                }
+                continue;
+            }
+            if let Ok(here) = world.play_effect(line.request)
+                && line.goes_on
+            {
+                self.fires.insert(line.handle, here);
             }
         }
     }

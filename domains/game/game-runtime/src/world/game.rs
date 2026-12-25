@@ -309,6 +309,7 @@ impl Game {
             let rest = self.rest;
             client.step(&mut self.world, &mut self.scripts, rest)?;
             self.step_graphs()?;
+            self.world.step_effects();
             self.use_menu();
             return Ok(());
         }
@@ -331,6 +332,7 @@ impl Game {
         self.world.party.acting = Acting::Here;
         let contacts = self.world.simulate()?;
         self.step_graphs()?;
+        self.world.step_effects();
         self.use_menu();
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
         self.world.party.give_up_entities();

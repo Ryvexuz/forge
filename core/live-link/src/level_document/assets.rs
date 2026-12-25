@@ -27,18 +27,21 @@ pub enum AssetKind {
     Script,
     /// An animation graph: how a figure goes from one movement to another.
     Animation,
+    /// A particle effect, such as fire or smoke.
+    Effect,
     /// Files that only other assets read, such as the buffers of a `.gltf`.
     Data,
 }
 
 impl AssetKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Model,
         Self::Texture,
         Self::Sound,
         Self::SoundBank,
         Self::Script,
         Self::Animation,
+        Self::Effect,
         Self::Data,
     ];
 
@@ -50,6 +53,7 @@ impl AssetKind {
             Self::SoundBank => "sound-bank",
             Self::Script => "script",
             Self::Animation => "animation",
+            Self::Effect => "effect",
             Self::Data => "data",
         }
     }
@@ -62,6 +66,7 @@ impl AssetKind {
             Self::SoundBank => &["bsbank"],
             Self::Script => &["luau"],
             Self::Animation => &["bsanim"],
+            Self::Effect => &["bsfx"],
             Self::Data => &["bin"],
         }
     }
@@ -70,7 +75,7 @@ impl AssetKind {
         match self {
             Self::Model | Self::Data => 1024 * MIB,
             Self::Texture | Self::Sound => 256 * MIB,
-            Self::Script => MIB,
+            Self::Script | Self::Effect => MIB,
             Self::SoundBank | Self::Animation => 16 * MIB,
         }
     }

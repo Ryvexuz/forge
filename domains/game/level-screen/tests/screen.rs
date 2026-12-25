@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use foundation::vec::DVec3;
 use game_editor::session::Session;
 use level_screen::{LevelScreen, Request, ScreenOutput};
-use live_link::level_document::{Animation, Entity, LevelDocument, LightKind, Shape, Terrain};
+use live_link::level_document::{
+    Animation, Effect, Entity, LevelDocument, LightKind, Shape, Terrain,
+};
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
 use studio_ui::{Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
@@ -322,7 +324,9 @@ fn a_model_is_chosen_from_the_files_of_the_project() {
 #[test]
 fn an_animation_graph_is_a_file_of_the_project_too() {
     let folder = Folder::new("graph");
-    std::fs::write(folder.0.join("models/moves.bsanim"), "{}").unwrap();
+    let graph = r#"{"format":"animation-graph","version":1,
+        "clips":[{"name":"watch","file":"guard.glb","clip":"idle"}]}"#;
+    std::fs::write(folder.0.join("models/moves.bsanim"), graph).unwrap();
     let mut h = new(&folder, boxes());
     h.click(Role::TreeItem, "Post 1");
     let file = h.find(Role::TreeItem, "models");
@@ -347,6 +351,9 @@ fn an_animation_graph_is_a_file_of_the_project_too() {
         panic!("{:?}", animation(&h));
     };
     assert_eq!(level(&h).assets[&graph].path, "models/moves.bsanim");
+    // The file it takes a clip from comes along.
+    let has = |h: &Screen, path: &str| level(h).assets.values().any(|asset| asset.path == path);
+    assert!(has(&h, "models/guard.glb"));
     // It stays when another figure takes over.
     give(&mut h, "guard.glb", "Model file");
     assert_eq!(animation(&h), Some(Animation::Graph(graph)));
@@ -402,6 +409,32 @@ fn a_sound_bank_and_reverb_zone_can_be_edited_in_the_inspector() {
     );
     h.click(Role::Button, "Remove Reverb Zone");
     assert_eq!(h.state.screen.session().editor.reverb(1), None);
+}
+
+#[test]
+fn an_effect_is_placed_with_its_picture_and_tuned() {
+    let folder = Folder::new("effect");
+    std::fs::create_dir_all(folder.0.join("effects")).unwrap();
+    let fire = r#"{"format":"particle-effect","version":1,
+        "emitters":[{"name":"flame","look":{"picture":"flame.png"}}]}"#;
+    std::fs::write(folder.0.join("effects/fire.bsfx"), fire).unwrap();
+    std::fs::write(folder.0.join("effects/flame.png"), "a picture").unwrap();
+    let mut h = new(&folder, boxes());
+    let row = h.find(Role::TreeItem, "effects");
+    h.double_click_at(row.rect.center());
+    let row = h.find(Role::TreeItem, "fire.bsfx").rect.center();
+    h.double_click_at(row);
+    let id = *h.state.screen.session().editor.selection().first().unwrap();
+    let effect = |h: &Screen| h.state.screen.session().editor.effect(id).cloned();
+    let now = effect(&h).expect("an effect");
+    assert_eq!(level(&h).assets[&now.asset].path, "effects/fire.bsfx");
+    let paths: Vec<_> = level(&h).assets.values().map(|a| a.path.clone()).collect();
+    assert!(paths.contains(&"effects/flame.png".to_owned()), "{paths:?}");
+    assert_eq!(now, Effect::new(now.asset.clone()));
+    for row in ["Amount", "Size", "Speed", "Tint", "Opacity"] {
+        let there = h.nodes().iter().any(|node| node.name.contains(row));
+        assert!(there, "no {row}\n{}", text(&h));
+    }
 }
 
 #[test]

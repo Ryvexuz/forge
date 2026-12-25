@@ -147,6 +147,26 @@ declare audio: {
 	snapshot: (name: string, fade: number?) -> (),
 }
 
+declare effects: {
+	-- Particles from an effect of the level. With `on` they go along with an entity, and `at` and
+	-- `direction` are in its space. The effect's up points along `direction`.
+	play: (
+		effect: string,
+		options: {
+			at: vector?,
+			on: Entity?,
+			direction: vector?,
+			amount: number?,
+			size: number?,
+			speed: number?,
+			tint: vector?,
+			opacity: number?,
+		}
+	) -> number,
+	-- No new particles appear. Those that are there live on.
+	stop: (effect: number) -> (),
+}
+
 declare input: {
 	value: (action: string) -> number,
 	down: (action: string) -> boolean,

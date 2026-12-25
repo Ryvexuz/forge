@@ -3,7 +3,9 @@
 use std::fs;
 
 use foundation::json::{JsonValue, parse_json};
-use game_runtime::world::{Conditions, Game, GameOptions, NetSettings, Project, SoundCommand};
+use game_runtime::world::{
+    Conditions, Game, GameOptions, Model, NetSettings, Project, SoundCommand,
+};
 use game_script::{EntityId, GameHost as _, GraphValue, ScriptValue};
 use window_input::events::GamepadButton;
 
@@ -244,6 +246,112 @@ end
 }
 
 #[test]
+fn a_graph_takes_clips_from_other_files() {
+    let graph = GRAPH
+        .replace(
+            "\"walk\", \"events\"",
+            "\"walk\", \"file\": \"others/guard.glb\", \"events\"",
+        )
+        .replace(
+            "{ \"name\": \"idle\" }",
+            "{ \"name\": \"idle\", \"clip\": \"walk\" }",
+        );
+    let folder = Folder::new("graph-files");
+    files(&folder, &graph, &player(), &[]);
+    let guard = fs::read(key_and_door().join("models/guard.glb")).unwrap();
+    folder.write("others/guard.glb", &guard);
+    let hero = "entity 1 \"Hero\"\n  model figure graph moves\n";
+    let level = folder.level("walk", &[MODEL, MOVES, ("guard", "others/guard.glb")], hero);
+    let mut game = start(&level);
+    let speed = GraphValue::Number(2.0);
+    let world = game.world_mut();
+    world.set_graph_value(1, "speed", speed, true).unwrap();
+    wait(&mut game, 30);
+    assert_eq!(state(&game, 1).as_deref(), Some("go"));
+
+    let level = folder.level("lost", &[MODEL, MOVES], hero);
+    let project = Project::open(&level).unwrap();
+    let error = Game::new(project, GameOptions::default()).unwrap_err();
+    assert!(
+        error.contains("clip `walk`: it needs `others/guard.glb`, which is no asset of the level"),
+        "{error}"
+    );
+}
+
+/// A door on a hinge that opens by a quarter turn within a second. It has no skin.
+fn hinged_door() -> Vec<u8> {
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let numbers: [&[f32]; 3] = [
+        &[0.0, 1.0],
+        &[0.0, 0.0, 0.0, 1.0, 0.0, half, 0.0, half],
+        &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0],
+    ];
+    let data: Vec<u8> = numbers
+        .concat()
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+        "buffers":[{"byteLength":76}],
+        "bufferViews":[{"buffer":0,"byteLength":8},{"buffer":0,"byteOffset":8,"byteLength":32},
+                       {"buffer":0,"byteOffset":40,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR"},
+                     {"bufferView":1,"componentType":5126,"count":2,"type":"VEC4"},
+                     {"bufferView":2,"componentType":5126,"count":3,"type":"VEC3"}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":2}}]}],
+        "nodes":[{"name":"frame","translation":[0,0,3],"children":[1]},{"name":"wing","mesh":0}],
+        "animations":[{"name":"open","samplers":[{"input":0,"output":1}],
+                       "channels":[{"sampler":0,"target":{"node":1,"path":"rotation"}}]}]}"#
+        .to_owned();
+    while !json.len().is_multiple_of(4) {
+        json.push(' ');
+    }
+    let word = |value: usize| (value as u32).to_le_bytes();
+    let mut out = b"glTF".to_vec();
+    out.extend(
+        [
+            word(2),
+            word(28 + json.len() + data.len()),
+            word(json.len()),
+        ]
+        .concat(),
+    );
+    out.extend(b"JSON");
+    out.extend(json.as_bytes());
+    out.extend(word(data.len()));
+    out.extend(b"BIN\0");
+    out.extend(data);
+    out
+}
+
+#[test]
+fn a_door_without_a_skeleton_opens_too() {
+    let opens = "function start() entity:play_animation(\"open\", { blend = 0 }) end";
+    let folder = Folder::new("graph-hinge");
+    folder.write("door.glb", &hinged_door());
+    folder.write("opens.luau", opens.as_bytes());
+    let level = folder.level(
+        "hinge",
+        &[("door", "door.glb"), ("opens", "opens.luau")],
+        "entity 1 \"Door\"\n  model door\n  script opens\n",
+    );
+    let mut game = start(&level);
+    wait(&mut game, 90);
+    let picture = game.picture();
+    let joints = picture.models[0].joints.as_ref().unwrap();
+    assert_eq!(joints.len(), 1);
+    // The far edge at x = 1 now points away along -z, from the frame at z = 3.
+    let [x, y, z] = joints[0].map(|row| row[0] + row[3]);
+    assert!(
+        x.abs() < 1e-5 && y.abs() < 1e-5 && (z - 2.0).abs() < 1e-5,
+        "{x} {y} {z}"
+    );
+    // What it collides with stays where the file has it.
+    let model = Model::new(hinged_door(), |_| unreachable!()).unwrap();
+    assert_eq!(model.triangles.vertices[1].to_array(), [1.0, 0.0, 3.0]);
+}
+
+#[test]
 fn mistakes_in_a_graph_are_told_before_the_game_starts() {
     let load = |name: &str, graph: &str, model: &[u8], body: &str| {
         let folder = Folder::new(name);
@@ -265,11 +373,11 @@ fn mistakes_in_a_graph_are_told_before_the_game_starts() {
     );
     let door = fs::read(key_and_door().join("models/door.glb")).unwrap();
     let error = load("graph-door", GRAPH, &door, hero);
-    assert!(error.contains("no skeleton"), "{error}");
+    assert!(error.contains("nothing in the model can move"), "{error}");
     // In a prefab that nobody has used yet.
     let prefab = "prefab hero\n  node 1 \"Hero\"\n    model figure graph moves\n";
     let error = load("graph-prefab", GRAPH, &door, prefab);
-    assert!(error.contains("no skeleton"), "{error}");
+    assert!(error.contains("nothing in the model can move"), "{error}");
     let error = load("graph-json", "{", &player(), hero);
     assert!(error.contains("asset `moves` (moves.bsanim)"), "{error}");
 }

@@ -95,6 +95,8 @@ pub struct WorldSettings {
     pub size: [f32; 3],
     /// Metres per second squared.
     pub gravity: [f32; 3],
+    /// Metres per second. It carries smoke and other particles along.
+    pub wind: [f32; 3],
     pub sky: Sky,
     pub sun: Option<Sun>,
     pub fog: Option<Fog>,
@@ -106,6 +108,7 @@ impl Default for WorldSettings {
         Self {
             size: [100.0, 100.0, 100.0],
             gravity: [0.0, -9.81, 0.0],
+            wind: [0.0; 3],
             sky: Sky::default(),
             sun: Some(Sun::default()),
             fog: None,
@@ -338,6 +341,7 @@ pub enum ComponentKind {
     Model,
     Collider,
     Light,
+    Effect,
     Sound,
     Reverb,
     Camera,
@@ -348,10 +352,11 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Model,
         Self::Collider,
         Self::Light,
+        Self::Effect,
         Self::Sound,
         Self::Reverb,
         Self::Camera,
@@ -366,6 +371,7 @@ impl ComponentKind {
             Self::Model => "model",
             Self::Collider => "collider",
             Self::Light => "light",
+            Self::Effect => "effect",
             Self::Sound => "sound",
             Self::Reverb => "reverb",
             Self::Camera => "camera",
@@ -382,6 +388,7 @@ pub struct Components {
     pub model: Option<Model>,
     pub collider: Option<Collider>,
     pub light: Option<Light>,
+    pub effect: Option<Effect>,
     pub sound: Option<Sound>,
     pub reverb: Option<ReverbZone>,
     pub camera: Option<Camera>,
@@ -486,6 +493,30 @@ pub enum LightKind {
         inner: f32,
         outer: f32,
     },
+}
+
+/// Particles that come from here from the start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Effect {
+    pub asset: String,
+    /// Changes to the effect in this place. 1 leaves everything as it is.
+    pub amount: f32,
+    pub size: f32,
+    pub speed: f32,
+    /// Linear red, green and blue, and opacity.
+    pub tint: [f32; 4],
+}
+
+impl Effect {
+    pub fn new(asset: impl Into<String>) -> Self {
+        Self {
+            asset: asset.into(),
+            amount: 1.0,
+            size: 1.0,
+            speed: 1.0,
+            tint: [1.0; 4],
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

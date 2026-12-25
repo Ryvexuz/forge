@@ -18,9 +18,9 @@ use live_link::level_document::{
 };
 
 use crate::host::{
-    AnimationRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, LevelRequest,
-    LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenText, ScriptBinding, SoundRequest, Spawned,
-    StingerRequest,
+    AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
+    LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenText, ScriptBinding,
+    SoundRequest, Spawned, StingerRequest,
 };
 use crate::net::{Call, CallTarget, PlayerId, Side};
 use crate::runtime::{Contact, ContactKind, Event, ScriptRuntime};
@@ -75,6 +75,7 @@ pub struct World {
     things: BTreeMap<EntityId, Thing>,
     next_id: EntityId,
     next_sound: u64,
+    next_effect: u64,
     /// Now and at the step before.
     actions: BTreeMap<String, (f32, f32)>,
     contacts: BTreeSet<(EntityId, EntityId)>,
@@ -96,6 +97,8 @@ pub struct World {
     pub bus_volumes: BTreeMap<String, f32>,
     /// Last applied mixer snapshot.
     pub snapshot: Option<String>,
+    /// Effects that were started and not stopped, by handle.
+    pub effects: BTreeMap<u64, EffectRequest>,
     /// The last animation each entity was told to play.
     pub animations: BTreeMap<EntityId, AnimationRequest>,
     /// The last value of each kind that each entity gave its animation graph.
@@ -354,6 +357,7 @@ impl World {
             things: BTreeMap::new(),
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_sound: 0,
+            next_effect: 0,
             actions: BTreeMap::new(),
             contacts: BTreeSet::new(),
             outcome: None,
@@ -367,6 +371,7 @@ impl World {
             stingers: Vec::new(),
             bus_volumes: BTreeMap::new(),
             snapshot: None,
+            effects: BTreeMap::new(),
             animations: BTreeMap::new(),
             graph_values: BTreeMap::new(),
             saved: BTreeMap::new(),
@@ -890,6 +895,23 @@ impl GameHost for World {
     fn apply_snapshot(&mut self, name: &str, _fade: Option<f32>) -> Result<(), String> {
         self.snapshot = Some(name.to_owned());
         Ok(())
+    }
+
+    fn play_effect(&mut self, request: EffectRequest) -> Result<u64, String> {
+        let asset = self.level.assets.get(&request.effect);
+        if asset.is_none_or(|asset| asset.kind != AssetKind::Effect) {
+            return Err(format!("the level has no effect `{}`", request.effect));
+        }
+        if let Some(entity) = request.entity {
+            self.thing(entity)?;
+        }
+        self.next_effect += 1;
+        self.effects.insert(self.next_effect, request);
+        Ok(self.next_effect)
+    }
+
+    fn stop_effect(&mut self, handle: u64) {
+        self.effects.remove(&handle);
     }
 
     fn play_animation(

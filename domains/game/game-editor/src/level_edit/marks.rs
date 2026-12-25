@@ -23,6 +23,7 @@ pub enum Icon {
     Spot,
     Lamp,
     Camera,
+    Effect,
     Sound,
     Spawn,
     Trigger,
@@ -174,6 +175,8 @@ impl LevelEditor {
         }
         if self.camera(id).is_some() {
             Icon::Camera
+        } else if self.effect(id).is_some() {
+            Icon::Effect
         } else if self.sound(id).is_some() || self.reverb(id).is_some() {
             Icon::Sound
         } else if self.spawn(id).is_some() {
@@ -197,6 +200,10 @@ impl LevelEditor {
 
     pub fn camera(&self, id: u64) -> Option<&Camera> {
         self.component(id, ComponentKind::Camera, |c| c.camera.as_ref())
+    }
+
+    pub fn effect(&self, id: u64) -> Option<&live_link::level_document::Effect> {
+        self.component(id, ComponentKind::Effect, |c| c.effect.as_ref())
     }
 
     pub fn sound(&self, id: u64) -> Option<&live_link::level_document::Sound> {

@@ -235,6 +235,7 @@ impl Override {
         replace(&mut components.model, &set.model);
         replace(&mut components.collider, &set.collider);
         replace(&mut components.light, &set.light);
+        replace(&mut components.effect, &set.effect);
         replace(&mut components.sound, &set.sound);
         replace(&mut components.reverb, &set.reverb);
         replace(&mut components.camera, &set.camera);
@@ -254,6 +255,7 @@ impl Components {
             ComponentKind::Model => self.model = None,
             ComponentKind::Collider => self.collider = None,
             ComponentKind::Light => self.light = None,
+            ComponentKind::Effect => self.effect = None,
             ComponentKind::Sound => self.sound = None,
             ComponentKind::Reverb => self.reverb = None,
             ComponentKind::Camera => self.camera = None,

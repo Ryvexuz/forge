@@ -6,9 +6,11 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use foundation::quat::Quat;
 use game_net::{BitReader, BitWriter, OutOfBits};
 use game_script::{
-    Call, EntityId, MusicRequest, MusicSync, PlayerId, ScriptValue, SoundRequest, StingerRequest,
+    Call, EffectRequest, EntityId, MusicRequest, MusicSync, PlayerId, ScriptValue, SoundRequest,
+    StingerRequest,
 };
 
 use super::state::{
@@ -75,6 +77,18 @@ pub struct MusicLine {
     pub request: MusicRequest,
 }
 
+/// Particles that the server started.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectLine {
+    pub round: u32,
+    /// Of the server, to stop it.
+    pub handle: u64,
+    pub step: Step,
+    /// Whether it goes on until it is stopped.
+    pub goes_on: bool,
+    pub request: EffectRequest,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum FromServer {
     Welcome {
@@ -128,6 +142,11 @@ pub enum FromServer {
     Stinger {
         round: u32,
         request: StingerRequest,
+    },
+    Effect(EffectLine),
+    StopEffect {
+        round: u32,
+        handle: u64,
     },
 }
 
@@ -333,6 +352,30 @@ impl FromServer {
                 write_music_sync(&mut out, request.sync);
                 out.f32(request.volume);
             }
+            Self::Effect(line) => {
+                out = head(12);
+                out.varint(u64::from(line.round), 6);
+                out.varint(line.handle, 8);
+                out.varint(u64::from(line.step), 8);
+                out.flag(line.goes_on);
+                let request = &line.request;
+                out.text(&request.effect);
+                out.flag(request.entity.is_some());
+                if let Some(entity) = request.entity {
+                    out.varint(entity, 8);
+                }
+                write_vec(&mut out, request.at);
+                let changes = [request.amount, request.size, request.speed];
+                let rotation = request.rotation.to_xyzw();
+                for value in (rotation.into_iter().chain(changes)).chain(request.tint) {
+                    out.f32(value);
+                }
+            }
+            Self::StopEffect { round, handle } => {
+                out = head(13);
+                out.varint(u64::from(*round), 6);
+                out.varint(*handle, 8);
+            }
         }
         out.into_bytes()
     }
@@ -465,6 +508,46 @@ impl FromServer {
                     volume: finite(input.f32()?)?,
                     everyone: true,
                 },
+            },
+            12 => {
+                let round = read_round(input)?;
+                let handle = input.varint(8)?;
+                let step = read_step(input)?;
+                let goes_on = input.flag()?;
+                let effect = input.text()?;
+                let entity = match input.flag()? {
+                    true => Some(input.varint(8)?),
+                    false => None,
+                };
+                let at = read_vec(input)?;
+                let mut values = [0.0; 11];
+                for value in &mut values {
+                    *value = finite(input.f32()?)?;
+                }
+                let [x, y, z, w, amount, size, speed, r, g, b, a] = values;
+                Self::Effect(EffectLine {
+                    round,
+                    handle,
+                    step,
+                    goes_on,
+                    request: EffectRequest {
+                        effect,
+                        entity,
+                        at,
+                        rotation: Quat::from_xyzw([x, y, z, w])
+                            .try_normalize(1e-6)
+                            .ok_or(OutOfBits)?,
+                        amount: amount.max(0.0),
+                        size: size.max(0.0),
+                        speed: speed.max(0.0),
+                        tint: [r, g, b, a].map(|v| v.max(0.0)),
+                        everyone: true,
+                    },
+                })
+            }
+            13 => Self::StopEffect {
+                round: read_round(input)?,
+                handle: input.varint(8)?,
             },
             _ => return Err(OutOfBits),
         })
@@ -903,6 +986,27 @@ mod tests {
                     volume: 0.8,
                     everyone: true,
                 },
+            },
+            FromServer::Effect(EffectLine {
+                round: 1,
+                handle: 78,
+                step: 99,
+                goes_on: true,
+                request: EffectRequest {
+                    effect: "fire".to_owned(),
+                    entity: Some(12),
+                    at: Vec3::new(1.0, 2.0, 3.0),
+                    rotation: Quat::IDENTITY,
+                    amount: 0.5,
+                    size: 1.0,
+                    speed: 2.0,
+                    tint: [1.0, 0.5, 0.0, 0.75],
+                    everyone: true,
+                },
+            }),
+            FromServer::StopEffect {
+                round: 1,
+                handle: 78,
             },
         ]
     }

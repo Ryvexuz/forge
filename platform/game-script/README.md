@@ -75,6 +75,11 @@ at a place (`at = vec`) or following an entity (`on = entity`), with determinist
 with a fade, `audio.music` / `audio.stinger` / `audio.stop_music` drive interactive music (per computer
 unless the server passes `everyone = true`), and `audio.bus` / `audio.snapshot` control mixer buses.
 
+`effects.play("fire", { on = entity })` lets particles come from an entity until `effects.stop` or until
+the entity is gone, and `effects.play("sparks", { at = hit.point, direction = hit.normal })` from a place.
+`amount`, `size`, `speed`, `tint` and `opacity` change them. Effects only show something, so scripts
+cannot ask about them.
+
 A game should do this in every fixed step: record input, call `control`, move physics, call
 `fixed_update` with the contacts, then carry out the level request, if any.
 
@@ -91,8 +96,8 @@ most mistakes already show up alone.
 | on the server, and earlier on the computer of the owner | `control` |
 | where the event was sent | `on_event`; menus send theirs on the computer that shows them, and animation graphs on every computer |
 
-Places, turns, sizes, owners and animations of entities, and sounds that server code plays, reach the
-players by themselves. The rest is for scripts to say:
+Places, turns, sizes, owners and animations of entities, and sounds and effects that server code plays,
+reach the players by themselves. The rest is for scripts to say:
 
 ```lua
 replicate({ health = "all", ammo = "owner" })      -- entity:get("health") works for every player

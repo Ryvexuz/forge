@@ -117,7 +117,7 @@ fn text_models_are_the_same_as_binary_ones() {
     );
     assert!(whole.triangles.indices.len() > 500);
     assert_eq!(model.triangles, whole.triangles);
-    assert!(matches!(model.rig, Ok(Some(_))));
+    assert!(model.rig.is_some());
 
     // A buffer inside the text.
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))

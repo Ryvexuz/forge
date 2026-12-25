@@ -11,7 +11,7 @@ use crate::json::{self, Value};
 use crate::math::{Quat, Vec3};
 use crate::scene::{Mesh, Scene};
 use crate::transform::Transform;
-use reflect::base64_codec::{self, Alphabet, Padding};
+use foundation::base64_codec::{self, Alphabet, Padding};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -850,8 +850,51 @@ pub struct GlbNode {
     pub skin: Option<usize>,
     /// Replaces the mesh's own [`GlbMesh::morph_weights`].
     pub morph_weights: Option<Vec<f32>>,
+    /// The parts of [`Self::local_matrix`], which animations replace one by one.
+    pub place: GlbPlace,
     pub local_matrix: [[f64; 4]; 4],
     pub world_matrix: [[f64; 4]; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlbPlace {
+    pub translation: [f32; 3],
+    /// A quaternion, x to w.
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbAnimation {
+    pub name: Option<String>,
+    pub tracks: Vec<GlbTrack>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlbInterpolation {
+    Linear,
+    Step,
+    /// Each key has three values: the tangent before it, its own and the tangent after it.
+    CubicSpline,
+}
+
+/// How one part of a node changes over time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbTrack {
+    pub node: usize,
+    pub interpolation: GlbInterpolation,
+    /// In seconds, never going back.
+    pub times: Vec<f32>,
+    pub values: GlbTrackValues,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum GlbTrackValues {
+    Translation(Vec<[f32; 3]>),
+    Rotation(Vec<[f32; 4]>),
+    Scale(Vec<[f32; 3]>),
+    /// The weights of all morph targets for the first key, then for the second, and so on.
+    MorphWeights(Vec<f32>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -882,9 +925,70 @@ pub struct GlbDocument {
     pub samplers: Vec<GlbSampler>,
     pub images: Vec<GlbImage>,
     pub skins: Vec<GlbSkin>,
+    pub animations: Vec<GlbAnimation>,
     /// Whether each node belongs to the scene the file opens with.
     pub shown: Vec<bool>,
     pub vrm: Option<GlbVrmMetadata>,
+}
+
+impl GlbDocument {
+    /// For each node, whether an animation or a skin may move it, or something above it.
+    pub fn moving(&self) -> Vec<bool> {
+        let mut out = vec![false; self.nodes.len()];
+        for joint in self.skins.iter().flat_map(|skin| &skin.joints) {
+            out[*joint] = true;
+        }
+        for track in self.animations.iter().flat_map(|animation| &animation.tracks) {
+            out[track.node] |= !matches!(track.values, GlbTrackValues::MorphWeights(_));
+        }
+        for start in 0..out.len() {
+            let mut above = std::iter::successors(Some(start), |&n| self.nodes[n].parent);
+            // Marking more nodes below marked ones does not change the answer for others.
+            out[start] = above.any(|n| out[n]);
+        }
+        out
+    }
+
+    /// Hangs meshes without a skin that move on a skin of their own with one joint, their node.
+    /// Whoever draws the file then needs no other way to move parts than skins. The new skins come
+    /// after those of the file.
+    pub fn skin_moving_parts(&mut self) {
+        let moving = self.moving();
+        let rigid: Vec<usize> = (0..self.nodes.len())
+            .filter(|&n| moving[n] && self.nodes[n].mesh.is_some() && self.nodes[n].skin.is_none())
+            .collect();
+        let mut stays = vec![false; self.meshes.len()];
+        for (n, node) in self.nodes.iter().enumerate() {
+            if let Some(mesh) = node.mesh.filter(|_| !moving[n] || node.skin.is_some()) {
+                stays[mesh] = true;
+            }
+        }
+        let mut hung = BTreeMap::new();
+        for node in rigid {
+            let Some(mesh) = self.nodes[node].mesh else {
+                continue;
+            };
+            let mesh = *hung.entry(mesh).or_insert_with(|| {
+                let mut at = mesh;
+                if stays[mesh] {
+                    at = self.meshes.len();
+                    self.meshes.push(self.meshes[mesh].clone());
+                }
+                for primitive in &mut self.meshes[at].primitives {
+                    primitive.joints = vec![[0; 4]; primitive.positions.len()];
+                    primitive.weights = vec![[1.0, 0.0, 0.0, 0.0]; primitive.positions.len()];
+                }
+                at
+            });
+            self.nodes[node].mesh = Some(mesh);
+            self.nodes[node].skin = Some(self.skins.len());
+            self.skins.push(GlbSkin {
+                name: None,
+                joints: vec![node],
+                inverse_bind: vec![glb_trs_to_mat4([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])],
+            });
+        }
+    }
 }
 
 fn glb_field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
@@ -1267,6 +1371,43 @@ fn glb_trs_to_mat4(t: [f32; 3], r: [f32; 4], s: [f32; 3]) -> [[f64; 4]; 4] {
         [(2.0 * (xz - wy)) * sx, (2.0 * (yz + wx)) * sy, (1.0 - 2.0 * (xx + yy)) * sz, f64::from(t[2])],
         [0.0, 0.0, 0.0, 1.0],
     ]
+}
+
+/// The parts of a matrix without skew.
+fn glb_place(rows: &[[f64; 4]; 4]) -> GlbPlace {
+    let column = |c: usize| [rows[0][c], rows[1][c], rows[2][c]];
+    let [x, y, z] = [column(0), column(1), column(2)];
+    let length = |v: [f64; 3]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let mut scale = [length(x), length(y), length(z)];
+    let cross = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    if cross.iter().zip(z).map(|(a, b)| a * b).sum::<f64>() < 0.0 {
+        // A mirrored part has one scale below zero.
+        scale[0] = -scale[0];
+    }
+    // `m[row][column]` of the rotation alone.
+    let m: [[f64; 3]; 3] =
+        std::array::from_fn(|r| std::array::from_fn(|c| if scale[c] == 0.0 { 0.0 } else { rows[r][c] / scale[c] }));
+    let trace = m[0][0] + m[1][1] + m[2][2];
+    let mut q = [0.0, 0.0, 0.0, 1.0];
+    if trace > 0.0 {
+        let s = 2.0 * (trace + 1.0).sqrt();
+        q = [(m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s, s / 4.0];
+    } else {
+        let i = (0..3).max_by(|a, b| m[*a][*a].total_cmp(&m[*b][*b])).unwrap_or(0);
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        let s = 2.0 * (1.0 + m[i][i] - m[j][j] - m[k][k]).max(0.0).sqrt();
+        if s > 0.0 {
+            q[i] = s / 4.0;
+            q[j] = (m[j][i] + m[i][j]) / s;
+            q[k] = (m[k][i] + m[i][k]) / s;
+            q[3] = (m[k][j] - m[j][k]) / s;
+        }
+    }
+    GlbPlace {
+        translation: [rows[0][3] as f32, rows[1][3] as f32, rows[2][3] as f32],
+        rotation: q.map(|x| x as f32),
+        scale: scale.map(|x| x as f32),
+    }
 }
 
 fn glb_mat4_mul(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
@@ -1843,13 +1984,14 @@ fn import_glb_parts(
                 return Err(invalid(&format!("nodes[{child}] has two parents")));
             }
         }
-        let local_matrix = if let Some(m) = glb_f32_array::<16>(glb_field(nv, "matrix"), &member(&np, "matrix"))? {
-            [
+        let (place, local_matrix) = if let Some(m) = glb_f32_array::<16>(glb_field(nv, "matrix"), &member(&np, "matrix"))? {
+            let rows = [
                 [f64::from(m[0]), f64::from(m[4]), f64::from(m[8]), f64::from(m[12])],
                 [f64::from(m[1]), f64::from(m[5]), f64::from(m[9]), f64::from(m[13])],
                 [f64::from(m[2]), f64::from(m[6]), f64::from(m[10]), f64::from(m[14])],
                 [f64::from(m[3]), f64::from(m[7]), f64::from(m[11]), f64::from(m[15])],
-            ]
+            ];
+            (glb_place(&rows), rows)
         } else {
             let t = glb_f32_array::<3>(glb_field(nv, "translation"), &member(&np, "translation"))?
                 .unwrap_or([0.0, 0.0, 0.0]);
@@ -1857,7 +1999,7 @@ fn import_glb_parts(
                 .unwrap_or([0.0, 0.0, 0.0, 1.0]);
             let s = glb_f32_array::<3>(glb_field(nv, "scale"), &member(&np, "scale"))?
                 .unwrap_or([1.0, 1.0, 1.0]);
-            glb_trs_to_mat4(t, r, s)
+            (GlbPlace { translation: t, rotation: r, scale: s }, glb_trs_to_mat4(t, r, s))
         };
         nodes_out.push(GlbNode {
             name: glb_str(glb_field(nv, "name")).map(str::to_owned),
@@ -1865,6 +2007,7 @@ fn import_glb_parts(
             mesh,
             skin,
             morph_weights: glb_weights(glb_field(nv, "weights"), &member(&np, "weights"))?,
+            place,
             local_matrix,
             world_matrix: local_matrix,
         });
@@ -1923,6 +2066,70 @@ fn import_glb_parts(
     }
     if let Some(skin) = nodes_out.iter().filter_map(|n| n.skin).find(|&s| s >= skins.len()) {
         return Err(GltfError::BadIndex { kind: "skin", index: skin });
+    }
+
+    let mut animations = Vec::new();
+    for (ai, v) in array(glb_field(&root, "animations"), "animations")?.iter().enumerate() {
+        let p = format!("animations[{ai}]");
+        let samplers = array(glb_field(v, "samplers"), &member(&p, "samplers"))?;
+        let mut tracks = Vec::new();
+        for (ci, channel) in array(glb_field(v, "channels"), &member(&p, "channels"))?.iter().enumerate() {
+            let p = format!("{p}.channels[{ci}]");
+            let target = glb_field(channel, "target").ok_or_else(|| invalid(&member(&p, "target")))?;
+            // Extensions animate other things than nodes.
+            let Some(node) = glb_usize(glb_field(target, "node"), &member(&p, "target.node"))? else {
+                continue;
+            };
+            let moved = nodes_out.get(node).ok_or(GltfError::BadIndex { kind: "node", index: node })?;
+            let sampler = glb_usize(glb_field(channel, "sampler"), &member(&p, "sampler"))?
+                .ok_or_else(|| invalid(&member(&p, "sampler")))?;
+            let sampler = samplers
+                .get(sampler)
+                .ok_or(GltfError::BadIndex { kind: "animation sampler", index: sampler })?;
+            let accessor = |key: &str| {
+                glb_usize(glb_field(sampler, key), &member(&p, key))?.ok_or_else(|| invalid(&member(&p, key)))
+            };
+            let interpolation = match glb_str(glb_field(sampler, "interpolation")) {
+                None | Some("LINEAR") => GlbInterpolation::Linear,
+                Some("STEP") => GlbInterpolation::Step,
+                Some("CUBICSPLINE") => GlbInterpolation::CubicSpline,
+                Some(_) => return Err(invalid(&member(&p, "interpolation"))),
+            };
+            let times = glb_read_f32_vec::<1>(accessor("input")?, &accessors, &views, bin_slice)?;
+            let times: Vec<f32> = times.into_iter().flatten().collect();
+            if times.is_empty() || times[0] < 0.0 || times.windows(2).any(|pair| pair[1] < pair[0]) {
+                return Err(invalid(&member(&p, "input")));
+            }
+            let output = accessor("output")?;
+            let path = glb_str(glb_field(target, "path")).ok_or_else(|| invalid(&member(&p, "target.path")))?;
+            let (values, per_key) = match path {
+                "translation" | "scale" => {
+                    let values = glb_read_f32_vec::<3>(output, &accessors, &views, bin_slice)?;
+                    let count = values.len();
+                    let kind = if path == "scale" { GlbTrackValues::Scale } else { GlbTrackValues::Translation };
+                    (kind(values), (count, 1))
+                }
+                "rotation" => {
+                    let values = glb_read_f32_vec::<4>(output, &accessors, &views, bin_slice)?;
+                    let count = values.len();
+                    (GlbTrackValues::Rotation(values), (count, 1))
+                }
+                "weights" => {
+                    let values = glb_read_f32_vec::<1>(output, &accessors, &views, bin_slice)?;
+                    let mesh = moved.mesh.map(|mesh| &meshes_out[mesh].primitives);
+                    let parts = mesh.and_then(|parts| parts.first()).map_or(0, |part| part.morph_targets.len());
+                    let count = values.len();
+                    (GlbTrackValues::MorphWeights(values.into_iter().flatten().collect()), (count, parts))
+                }
+                _ => continue,
+            };
+            let keys = times.len() * if interpolation == GlbInterpolation::CubicSpline { 3 } else { 1 };
+            if per_key.0 != keys * per_key.1 {
+                return Err(invalid(&member(&p, "output")));
+            }
+            tracks.push(GlbTrack { node, interpolation, times, values });
+        }
+        animations.push(GlbAnimation { name: glb_str(glb_field(v, "name")).map(str::to_owned), tracks });
     }
 
     // The scene the file opens with. A file without scenes shows everything.
@@ -1996,6 +2203,7 @@ fn import_glb_parts(
         samplers,
         images,
         skins,
+        animations,
         shown,
         vrm,
     })

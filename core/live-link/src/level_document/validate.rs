@@ -221,6 +221,7 @@ impl LevelDocument {
     fn check_world(&self, world: &WorldSettings) -> Checked {
         positive("world size", &world.size)?;
         finite("world gravity", &world.gravity)?;
+        finite("world wind", &world.wind)?;
         at_least_zero("sky colour", &world.sky.top)?;
         at_least_zero("sky colour", &world.sky.horizon)?;
         at_least_zero("sky ambient", &[world.sky.ambient])?;
@@ -281,6 +282,14 @@ impl LevelDocument {
                     }
                 }
             }
+        }
+        if let Some(effect) = &c.effect {
+            self.check_asset(at, &effect.asset, AssetKind::Effect)?;
+            at_least_zero(
+                format_args!("{at} effect amount, size and speed"),
+                &[effect.amount, effect.size, effect.speed],
+            )?;
+            at_least_zero(format_args!("{at} effect tint"), &effect.tint)?;
         }
         if let Some(sound) = &c.sound {
             if let Some(event) = &sound.event {
