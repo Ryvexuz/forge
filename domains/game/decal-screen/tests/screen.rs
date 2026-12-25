@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use decal_screen::{DecalScreen, Lies};
-use decals::DecalDef;
+use decals::{DecalDef, READY_MADE};
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
 use studio_ui::{Key, Modifiers};
@@ -203,4 +203,31 @@ fn marks_and_a_track_can_be_tried() {
         edits + 1,
         "only the width is in the file"
     );
+}
+
+#[test]
+fn a_ready_made_decal_is_one_step_and_brings_its_pictures() {
+    let folder = folder("ready");
+    let mut h = open(&folder);
+    for ready in READY_MADE {
+        h.click(Role::Button, ready.name);
+        let end = Instant::now() + Duration::from_secs(30);
+        h.frame();
+        while h.state.trial().waiting() {
+            assert!(Instant::now() < end, "waited too long for the pictures");
+            std::thread::sleep(Duration::from_millis(5));
+            h.frame();
+        }
+        assert_eq!(h.state.trial().problem, None, "{}", ready.name);
+        let made = DecalDef::from_json(ready.text).unwrap();
+        assert_eq!(*h.state.decal(), made, "{}", ready.name);
+        for (file, _) in ready.pictures {
+            assert!(folder.0.join("decals").join(file).exists(), "{file}");
+        }
+        assert_eq!(h.state.undo_label(), Some(ready.name));
+        h.state.command("undo");
+        h.frame();
+        assert_eq!(*h.state.decal(), DecalDef::default());
+    }
+    assert!(!h.state.is_dirty());
 }

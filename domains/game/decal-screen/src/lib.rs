@@ -6,8 +6,10 @@
 
 use std::path::Path;
 
-use decals::DecalDef;
+use decals::{DecalDef, READY_MADE};
+use studio_ui::controls::button::Button;
 use studio_ui::controls::property::PropertyGrid;
+use studio_ui::controls::property::section_heading;
 use studio_ui::controls::sides::{Side, Sides};
 use studio_ui::document::Format;
 use studio_ui::{
@@ -66,6 +68,8 @@ pub struct DecalScreen {
     commands: CommandSet,
     /// The keyboard is on the picture.
     listens: bool,
+    /// The list of ready-made decals is open.
+    starts: bool,
 }
 
 impl DecalScreen {
@@ -81,6 +85,7 @@ impl DecalScreen {
                 new("another", "Another One").shortcut(Shortcut::plain(Key::R)),
             ]),
             listens: false,
+            starts: true,
         })
     }
 
@@ -223,5 +228,23 @@ impl DecalScreen {
         });
         ui.add_space(theme::space::S);
         self.trial.set(setting);
+        // They take the place of what is there, in one step.
+        self.starts = section_heading(ui, "Start From", self.starts);
+        for ready in READY_MADE.iter().filter(|_| self.starts) {
+            if ui.add(Button::new(ready.name)).clicked() {
+                // Its pictures go into the folder of the decal.
+                match ready.bring(self.document.folder()) {
+                    Ok(def) => {
+                        self.document.edit(ready.name, |decal| {
+                            *decal = def;
+                            Ok(())
+                        });
+                        self.library.refresh();
+                        self.trial.look_again();
+                    }
+                    Err(problem) => self.document.problem = Some(problem),
+                }
+            }
+        }
     }
 }

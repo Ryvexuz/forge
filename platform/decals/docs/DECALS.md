@@ -43,3 +43,10 @@ wall pictures stand upright, on the ground their top points to -Z.
 A track is a band of points that grows. It is cut into pieces of about 20 metres where its picture
 starts again, so that the oldest piece can go on its own and nobody sees where one ends. Points are
 closer in bends. Its ends are soft.
+
+## Ready-made decals
+
+`READY_MADE` has bullet holes, scorch marks, tyre tracks, boot prints, cracks, a puddle and a painted
+arrow, and `ReadyMade::bring` puts one into a project with its pictures. In the editor they are under
+**Start From**. [make_pictures.py](../examples/make_pictures.py) draws all of their pictures, so they are
+free to use.

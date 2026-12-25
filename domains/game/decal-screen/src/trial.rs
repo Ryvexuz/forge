@@ -136,11 +136,27 @@ impl Trial {
         revision: u64,
     ) {
         library.update();
+        self.follow(ctx, library, path, def, revision);
         // How large the picture is shows after the first frame.
         if !self.framed && self.loaded.is_some() && self.view.pixels() != [1, 1] {
             self.framed = true;
             self.look_at_all();
         }
+    }
+
+    /// The next picture is of all of it, whatever its size will be.
+    pub fn look_again(&mut self) {
+        self.framed = false;
+    }
+
+    fn follow(
+        &mut self,
+        ctx: &Context,
+        library: &mut Pictures,
+        path: &str,
+        def: &DecalDef,
+        revision: u64,
+    ) {
         let looked = (revision, library.version());
         if self.looked == Some(looked) {
             return;

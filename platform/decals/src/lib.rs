@@ -8,8 +8,10 @@
 
 mod def;
 mod mark;
+mod ready;
 mod track;
 
 pub use def::{DECAL_FORMAT, DECAL_VERSION, DecalDef, MAX_FILE_BYTES, MAX_MARKS, On};
 pub use mark::{Mark, Spot, left};
+pub use ready::{READY_MADE, ReadyMade};
 pub use track::{Piece, Track, TrackPoint};
