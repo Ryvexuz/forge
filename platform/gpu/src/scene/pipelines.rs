@@ -1,6 +1,12 @@
 //! Bind group layouts and pipelines. All of them are built once, with the renderer.
+use super::Rows;
 use super::grass::PackedBlade;
-use super::renderer::{PackedInstance, PackedSprite, PackedVertex};
+use super::model::PackedLook;
+use super::renderer::{
+    PackedInstance, PackedSprite, PackedVertex, bind, color_target, extent, texture,
+};
+use crate::GpuContext;
+use std::collections::BTreeMap;
 
 pub(super) const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The same at half the size, without alpha. Steps are 1/64 of the value, 1/32 for blue.
@@ -26,11 +32,35 @@ pub(super) struct Layouts {
     pub resolve: wgpu::BindGroupLayout,
     pub bloom: wgpu::BindGroupLayout,
     pub present: wgpu::BindGroupLayout,
+    /// The material of a model part, and as much of it as a depth pass needs.
+    pub finish: wgpu::BindGroupLayout,
+    pub holes: wgpu::BindGroupLayout,
+}
+
+pub(super) fn layout(
+    device: &wgpu::Device,
+    label: &str,
+    visibility: wgpu::ShaderStages,
+    types: &[wgpu::BindingType],
+) -> wgpu::BindGroupLayout {
+    let entries: Vec<_> = (0..)
+        .zip(types)
+        .map(|(binding, &ty)| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty,
+            count: None,
+        })
+        .collect();
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    })
 }
 
 impl Layouts {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        use wgpu::TextureViewDimension::{D2, D2Array, D3};
+        use wgpu::TextureViewDimension::{Cube, D2, D2Array, D3};
         let uniform = wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: false,
@@ -54,20 +84,11 @@ impl Layouts {
         let filtering = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
         let comparison = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison);
         let layout = |label, types: &[wgpu::BindingType]| {
-            let entries: Vec<_> = (0..)
-                .zip(types)
-                .map(|(binding, &ty)| wgpu::BindGroupLayoutEntry {
-                    binding,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty,
-                    count: None,
-                })
-                .collect();
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(label),
-                entries: &entries,
-            })
+            layout(device, label, wgpu::ShaderStages::VERTEX_FRAGMENT, types)
         };
+        let mut finish = vec![uniform];
+        finish.extend([image(D2); 17]);
+        finish.extend([filtering; 17]);
         Self {
             caster: layout("light", &[uniform]),
             frame: layout(
@@ -79,6 +100,10 @@ impl Layouts {
                     comparison,
                     depth(D2Array, false),
                     image(D2),
+                    image(D2),
+                    image(D2),
+                    image(Cube),
+                    image(Cube),
                     image(D2),
                     image(D2),
                 ],
@@ -97,6 +122,8 @@ impl Layouts {
                 "present",
                 &[uniform, image(D2), image(D2), image(D2), filtering],
             ),
+            finish: layout("finish", &finish),
+            holes: layout("holes", &[uniform, image(D2), filtering]),
         }
     }
 }
@@ -124,6 +151,11 @@ struct Recipe<'a> {
     blend: Option<wgpu::BlendState>,
     depth: Option<wgpu::DepthStencilState>,
     samples: u32,
+    /// Triangles seen from this side are left out.
+    cull: Option<wgpu::Face>,
+    front: wgpu::FrontFace,
+    /// Switches in the shader, for those that have any.
+    features: Option<u32>,
 }
 
 impl Recipe<'_> {
@@ -140,13 +172,24 @@ impl Recipe<'_> {
             blend: self.blend,
             write_mask: wgpu::ColorWrites::ALL,
         })];
+        let features = self.features.map(|f| [("features", f64::from(f))]);
+        let options = || wgpu::PipelineCompilationOptions {
+            constants: features.as_ref().map_or(&[], |f| &f[..]),
+            ..Default::default()
+        };
+        // A pass without colour can still have a fragment stage, to cut holes.
+        let targets = if self.fragment.is_some_and(|f| f.starts_with("fs_cut")) {
+            &[]
+        } else {
+            &targets[..]
+        };
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(self.label),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: self.module,
                 entry_point: Some(self.vertex),
-                compilation_options: Default::default(),
+                compilation_options: options(),
                 buffers: &buffers,
             },
             primitive: wgpu::PrimitiveState {
@@ -155,6 +198,8 @@ impl Recipe<'_> {
                 } else {
                     wgpu::PrimitiveTopology::TriangleList
                 },
+                cull_mode: self.cull,
+                front_face: self.front,
                 ..Default::default()
             },
             depth_stencil: self.depth.clone(),
@@ -165,8 +210,8 @@ impl Recipe<'_> {
             fragment: self.fragment.map(|entry| wgpu::FragmentState {
                 module: self.module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
-                targets: &targets,
+                compilation_options: options(),
+                targets,
             }),
             multiview_mask: None,
             cache: None,
@@ -197,8 +242,17 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 8] = [
-    ("scene", wgsl!("globals.wgsl", "stored.wgsl", "scene.wgsl")),
+pub(super) const SHADERS: [(&str, &str); 12] = [
+    (
+        "scene",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "air.wgsl",
+            "light.wgsl",
+            "scene.wgsl"
+        ),
+    ),
     ("shadow", wgsl!("shadow.wgsl")),
     (
         "distance",
@@ -223,7 +277,66 @@ pub(super) const SHADERS: [(&str, &str); 8] = [
         "present",
         wgsl!("globals.wgsl", "fullscreen.wgsl", "present.wgsl"),
     ),
+    (
+        "model",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "air.wgsl",
+            "light.wgsl",
+            "packed.wgsl",
+            "material.wgsl",
+            "model.wgsl"
+        ),
+    ),
+    (
+        "cutout",
+        wgsl!("globals.wgsl", "material.wgsl", "cutout.wgsl"),
+    ),
+    ("pose", wgsl!("packed.wgsl", "pose.wgsl")),
+    (
+        "surroundings",
+        wgsl!("globals.wgsl", "air.wgsl", "surroundings.wgsl"),
+    ),
 ];
+
+fn module(device: &wgpu::Device, name: &str) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(name),
+        source: wgpu::ShaderSource::Wgsl(source(name).into()),
+    })
+}
+
+/// The text of a module in [`SHADERS`].
+pub(super) fn source(name: &str) -> &'static str {
+    let found = SHADERS.iter().find(|(label, _)| *label == name);
+    found.unwrap_or_else(|| panic!("no shader {name}")).1
+}
+
+// Depth is reversed: one at the near plane, zero at infinity.
+fn depth_state(write: bool, compare: wgpu::CompareFunction) -> Option<wgpu::DepthStencilState> {
+    Some(wgpu::DepthStencilState {
+        format: DEPTH,
+        depth_write_enabled: Some(write),
+        depth_compare: Some(compare),
+        stencil: Default::default(),
+        bias: Default::default(),
+    })
+}
+
+fn shadow_state() -> Option<wgpu::DepthStencilState> {
+    Some(wgpu::DepthStencilState {
+        format: SHADOW,
+        depth_write_enabled: Some(true),
+        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+        stencil: Default::default(),
+        bias: wgpu::DepthBiasState {
+            constant: 2,
+            slope_scale: 1.6,
+            clamp: 0.0,
+        },
+    })
+}
 
 impl Pipelines {
     pub(super) fn new(
@@ -241,12 +354,17 @@ impl Pipelines {
             resolve,
             bloom,
             present,
-        ] = SHADERS.map(|(label, source)| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            })
-        });
+        ] = [
+            "scene",
+            "shadow",
+            "distance",
+            "occlusion",
+            "blur",
+            "resolve",
+            "bloom",
+            "present",
+        ]
+        .map(|name| module(device, name));
 
         use wgpu::VertexStepMode::{Instance, Vertex};
         const fn stride<T>() -> u64 {
@@ -274,16 +392,7 @@ impl Pipelines {
         let blades = [buffer(stride::<PackedBlade>(), Instance, &blade)];
         let sprites = [buffer(stride::<PackedSprite>(), Instance, &sprite)];
 
-        // Depth is reversed: one at the near plane, zero at infinity.
-        let depth = |write, compare| {
-            Some(wgpu::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(write),
-                depth_compare: Some(compare),
-                stencil: Default::default(),
-                bias: Default::default(),
-            })
-        };
+        let depth = depth_state;
         let mesh = Recipe {
             label: "meshes",
             layouts: &[&layouts.frame, &layouts.world],
@@ -297,6 +406,9 @@ impl Pipelines {
             // The depth pass has already kept the nearest surface.
             depth: depth(false, wgpu::CompareFunction::GreaterEqual),
             samples: SAMPLES,
+            cull: None,
+            front: wgpu::FrontFace::Ccw,
+            features: None,
         };
         let full = |label, layout, module, fragment, format, blend| {
             Recipe {
@@ -311,6 +423,9 @@ impl Pipelines {
                 blend,
                 depth: None,
                 samples: 1,
+                cull: None,
+                front: wgpu::FrontFace::Ccw,
+                features: None,
             }
             .build(device)
         };
@@ -322,17 +437,7 @@ impl Pipelines {
                 vertex: "vs_shadow",
                 fragment: None,
                 buffers: &positions,
-                depth: Some(wgpu::DepthStencilState {
-                    format: SHADOW,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: Default::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: 2,
-                        slope_scale: 1.6,
-                        clamp: 0.0,
-                    },
-                }),
+                depth: shadow_state(),
                 samples: 1,
                 ..mesh.clone()
             }
@@ -447,5 +552,300 @@ impl Pipelines {
                 None,
             ),
         }
+    }
+}
+
+/// Which sides of a triangle show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Faces {
+    pub both: bool,
+    /// The transform turns triangles inside out.
+    pub mirrored: bool,
+}
+
+/// What sets the pipelines of one model part apart from those of another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ModelKey {
+    /// The bits of `features` in model.wgsl.
+    pub features: u32,
+    /// Its texture has holes.
+    pub cut: bool,
+    pub faces: Faces,
+}
+
+/// The passes that draw models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Stage {
+    Shadow,
+    Depth,
+    Scene,
+}
+
+/// Pipelines for models, made when a model first needs them, and what turns pictures into
+/// textures.
+pub(super) struct ModelPipelines {
+    model: wgpu::ShaderModule,
+    cutout: wgpu::ShaderModule,
+    bloom: wgpu::ShaderModule,
+    light: wgpu::TextureFormat,
+    made: BTreeMap<(Stage, ModelKey), wgpu::RenderPipeline>,
+    /// Average a texture into the next level, in linear light, sRGB and that of the scene.
+    halve: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    smooth: wgpu::Sampler,
+}
+
+/// The bits of model.wgsl that change more than the shader.
+const BLENDED: u32 = 4;
+const THROUGH: u32 = 256;
+
+impl ModelPipelines {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        light: wgpu::TextureFormat,
+    ) -> Self {
+        let mut out = Self {
+            model: module(device, "model"),
+            cutout: module(device, "cutout"),
+            bloom: module(device, "bloom"),
+            light,
+            made: BTreeMap::new(),
+            halve: Vec::new(),
+            smooth: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("halve"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
+        };
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            light,
+        ] {
+            let pipeline = Recipe {
+                label: "halve",
+                layouts: &[&layouts.bloom],
+                module: &out.bloom,
+                vertex: "vs_full",
+                fragment: Some("fs_halve"),
+                buffers: &[],
+                strip: false,
+                format,
+                blend: None,
+                depth: None,
+                samples: 1,
+                cull: None,
+                front: wgpu::FrontFace::Ccw,
+                features: None,
+            }
+            .build(device);
+            out.halve.push((format, pipeline));
+        }
+        out
+    }
+
+    /// Makes what a part needs before it is first drawn.
+    pub(super) fn prepare(&mut self, device: &wgpu::Device, layouts: &Layouts, key: ModelKey) {
+        self.need(device, layouts, Stage::Scene, key);
+        if key.features & (BLENDED | THROUGH) == 0 {
+            self.need(device, layouts, Stage::Depth, key);
+            self.need(device, layouts, Stage::Shadow, key);
+        }
+    }
+
+    /// Leaves out of a key what makes no difference to a stage.
+    const fn relevant(stage: Stage, key: ModelKey) -> ModelKey {
+        let features = match stage {
+            Stage::Scene => key.features,
+            Stage::Shadow | Stage::Depth => 0,
+        };
+        let faces = match stage {
+            // Shadows fall from both sides.
+            Stage::Shadow => Faces {
+                both: true,
+                mirrored: false,
+            },
+            Stage::Depth | Stage::Scene => key.faces,
+        };
+        ModelKey {
+            features,
+            cut: key.cut,
+            faces,
+        }
+    }
+
+    pub(super) fn get(&self, stage: Stage, key: ModelKey) -> Option<&wgpu::RenderPipeline> {
+        self.made.get(&(stage, Self::relevant(stage, key)))
+    }
+
+    pub(super) fn need(
+        &mut self,
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        stage: Stage,
+        key: ModelKey,
+    ) {
+        let key = Self::relevant(stage, key);
+        if self.made.contains_key(&(stage, key)) {
+            return;
+        }
+        use wgpu::VertexStepMode::{Instance, Vertex};
+        let buffer = |array_stride, step_mode, attributes| wgpu::VertexBufferLayout {
+            array_stride,
+            step_mode,
+            attributes,
+        };
+        let position = wgpu::vertex_attr_array![0 => Float32x3];
+        let frame = wgpu::vertex_attr_array![1 => Uint32x2];
+        let look = wgpu::vertex_attr_array![2 => Float32x4, 3 => Unorm8x4];
+        let placed = wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
+        let buffers = [
+            buffer(12, Vertex, &position),
+            buffer(8, Vertex, &frame),
+            buffer(size_of::<PackedLook>() as u64, Vertex, &look),
+            buffer(size_of::<Rows>() as u64, Instance, &placed),
+        ];
+        use wgpu::CompareFunction::{Equal, Greater, GreaterEqual};
+        let front = if key.faces.mirrored {
+            wgpu::FrontFace::Cw
+        } else {
+            wgpu::FrontFace::Ccw
+        };
+        let blended = key.features & (BLENDED | THROUGH) != 0;
+        let scene = Recipe {
+            label: "models",
+            layouts: &[&layouts.frame, &layouts.world, &layouts.finish],
+            module: &self.model,
+            vertex: "vs_model",
+            fragment: Some("fs_model"),
+            buffers: &buffers,
+            strip: false,
+            format: self.light,
+            blend: blended.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            depth: if key.features & THROUGH != 0 {
+                depth_state(true, Greater)
+            } else if key.cut {
+                // Only where the depth pass has not cut a hole.
+                depth_state(false, Equal)
+            } else {
+                depth_state(false, GreaterEqual)
+            },
+            samples: SAMPLES,
+            cull: (!key.faces.both).then_some(wgpu::Face::Back),
+            front,
+            features: Some(key.features),
+        };
+        let first = match stage {
+            Stage::Shadow => &layouts.caster,
+            Stage::Depth | Stage::Scene => &layouts.globals,
+        };
+        let holed = [first, &layouts.holes];
+        let recipe = match stage {
+            Stage::Scene => scene,
+            Stage::Depth | Stage::Shadow => Recipe {
+                label: if stage == Stage::Depth {
+                    "model depth"
+                } else {
+                    "model shadows"
+                },
+                layouts: &holed[..1 + usize::from(key.cut)],
+                module: &self.cutout,
+                vertex: match (stage, key.cut) {
+                    (Stage::Shadow, false) => "vs_shadow",
+                    (Stage::Shadow, true) => "vs_cut_shadow",
+                    (_, false) => "vs_depth",
+                    (_, true) => "vs_cut_depth",
+                },
+                fragment: match (stage, key.cut) {
+                    (_, false) => None,
+                    (Stage::Shadow, true) => Some("fs_cut_shadow"),
+                    (_, true) => Some("fs_cut_depth"),
+                },
+                depth: if stage == Stage::Depth {
+                    depth_state(true, Greater)
+                } else {
+                    shadow_state()
+                },
+                samples: if stage == Stage::Depth { SAMPLES } else { 1 },
+                features: None,
+                ..scene
+            },
+        };
+        self.made.insert((stage, key), recipe.build(device));
+    }
+
+    /// Fills all levels of a texture below the first by averaging the one above.
+    pub(super) fn halve(
+        &self,
+        ctx: &GpuContext,
+        layouts: &Layouts,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+    ) {
+        let format = target.format();
+        let Some((_, pipeline)) = self.halve.iter().find(|(f, _)| *f == format) else {
+            return;
+        };
+        let view = |level| {
+            target.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        };
+        use wgpu::BindingResource::{Sampler, TextureView};
+        for level in 1..target.mip_level_count() {
+            let from = bind(
+                &ctx.device,
+                "halve",
+                &layouts.bloom,
+                &[TextureView(&view(level - 1)), Sampler(&self.smooth)],
+            );
+            let to = view(level);
+            let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("halve"),
+                color_attachments: &[Some(color_target(&to, clear))],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &from, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
+    /// Makes a texture with all its levels from RGBA pixels.
+    pub(super) fn upload(
+        &self,
+        ctx: &GpuContext,
+        layouts: &Layouts,
+        (width, height): (u32, u32),
+        format: wgpu::TextureFormat,
+        rgba: &[u8],
+    ) -> wgpu::TextureView {
+        use wgpu::TextureUsages as Usage;
+        let levels = width.max(height).ilog2() + 1;
+        let made = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            usage: Usage::TEXTURE_BINDING | Usage::COPY_DST | Usage::RENDER_ATTACHMENT,
+            ..texture("model picture", extent(width, height, 1), format, levels)
+        });
+        ctx.queue.write_texture(
+            made.as_image_copy(),
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: None,
+            },
+            extent(width, height, 1),
+        );
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        self.halve(ctx, layouts, &mut encoder, &made);
+        ctx.queue.submit(Some(encoder.finish()));
+        made.create_view(&Default::default())
     }
 }

@@ -172,8 +172,10 @@ fn the_gpu_draws_the_example() {
         assert!(notes.is_empty(), "{notes:?}");
         let (width, height) = (960, 540);
         let picture = game.picture();
-        let image = capture
-            .capture(&show.frame(&picture, (width, height), 0.0), width, height)
+        let image = show
+            .frame(&picture, (width, height), 0.0, |frame| {
+                capture.capture(frame, width, height)
+            })
             .unwrap();
         if let Some(folder) = std::env::var_os("FORGE_WORLD_PICTURE") {
             let mut data = format!("P6 {width} {height} 255\n").into_bytes();

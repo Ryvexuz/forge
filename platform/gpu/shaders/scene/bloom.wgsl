@@ -16,6 +16,11 @@ fn shrink(uv: vec2<f32>) -> vec3<f32> {
     return inner * 0.125 + tap(uv) * 0.125 + cross * 0.0625 + corner * 0.03125;
 }
 
+@fragment
+fn fs_halve(in: Quad) -> @location(0) vec4<f32> {
+    return textureSampleLevel(source, linear_clamp, in.uv, 0.0);
+}
+
 // Only what is brighter than sunlit ground feeds the bloom.
 @fragment
 fn fs_bright(in: Quad) -> @location(0) vec4<f32> {

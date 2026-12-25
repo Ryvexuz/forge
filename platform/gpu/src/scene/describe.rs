@@ -1,5 +1,5 @@
 //! Plain data that describes a scene. Nothing here touches the GPU.
-use super::{Texture, Vec3, unit};
+use super::{ModelId, Rows, Texture, Vec3, unit};
 
 /// One corner of a mesh.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -234,6 +234,36 @@ impl Instance {
     }
 }
 
+/// One appearance of a model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placed<'a> {
+    pub model: ModelId,
+    /// From the model to the world.
+    pub transform: Rows,
+    /// For each joint of the model, the matrix from the model at rest to its pose. When empty the
+    /// model keeps the pose of its file.
+    pub joints: &'a [Rows],
+    /// How much of each morph target to add. When empty the weights of the file apply.
+    pub weights: &'a [f32],
+    /// Expected to stay where it is. Its far shadow is then kept from frame to frame and only
+    /// drawn again when something that is still changes. What moves has no shadow beyond a third
+    /// of [`Sun::shadow_distance`].
+    pub still: bool,
+}
+
+impl Placed<'_> {
+    #[must_use]
+    pub const fn new(model: ModelId, transform: Rows) -> Self {
+        Self {
+            model,
+            transform,
+            joints: &[],
+            weights: &[],
+            still: false,
+        }
+    }
+}
+
 /// World-space triangles that are rebuilt every frame, three vertices each.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Soup {
@@ -321,6 +351,24 @@ pub struct Clouds {
     pub cover: f32,
 }
 
+/// How the panorama of [`super::SceneRenderer::set_panorama`] surrounds the scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Surrounded {
+    /// Turns the picture about the vertical, in radians. Positive takes +X towards -Z.
+    pub turn: f32,
+    /// Scales its light.
+    pub strength: f32,
+}
+
+impl Default for Surrounded {
+    fn default() -> Self {
+        Self {
+            turn: 0.0,
+            strength: 1.0,
+        }
+    }
+}
+
 /// A painted sky that also lights the scene and colours the distance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sky {
@@ -340,6 +388,11 @@ pub struct Sky {
     pub ground: [f32; 3],
     /// Scales all light from the sky and the ground.
     pub ambient: f32,
+    /// How much of its colour the light from the painted sky keeps, 0 to 1. Eyes and cameras
+    /// adapt to blue shade, and a painted sky is often deeper in colour than a real one.
+    pub tint: f32,
+    /// Shows a panorama and takes light from it in place of the colours above.
+    pub panorama: Option<Surrounded>,
 }
 
 /// Distance fades into the sky behind it.
@@ -355,9 +408,21 @@ pub struct Fog {
     pub falloff: f32,
 }
 
+/// How light of any strength becomes a colour that a screen can show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tone {
+    /// Khronos PBR Neutral, which keeps base colours as they are.
+    #[default]
+    Neutral,
+    /// The ACES film curve in the fit of Stephen Hill, with middle grey kept in place. Softer in
+    /// highlights and paler in deep colours.
+    Film,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Post {
     pub exposure: f32,
+    pub tone: Tone,
     pub bloom: f32,
     pub saturation: f32,
     pub contrast: f32,
@@ -401,6 +466,8 @@ impl Default for Environment {
                 }),
                 ground: [0.13, 0.13, 0.12],
                 ambient: 1.0,
+                tint: 1.0,
+                panorama: None,
             },
             fog: Fog {
                 start: 40.0,
@@ -411,6 +478,7 @@ impl Default for Environment {
             },
             post: Post {
                 exposure: 1.0,
+                tone: Tone::Neutral,
                 bloom: 0.05,
                 saturation: 1.0,
                 contrast: 1.0,
@@ -468,6 +536,16 @@ pub struct Sprite {
     pub cover: f32,
 }
 
+/// What shows where there is nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Backdrop {
+    #[default]
+    Sky,
+    /// Nothing, for pictures that go on top of something else. The image has an alpha channel
+    /// then, with [`super::Detail::Full`]. The sky still lights the scene.
+    Clear,
+}
+
 /// Everything that may differ between two images of one [`World`].
 #[derive(Clone, Copy, Debug)]
 pub struct Frame<'a> {
@@ -475,6 +553,8 @@ pub struct Frame<'a> {
     pub environment: Environment,
     /// Seconds. Drives wind and clouds. The same time gives the same image.
     pub time: f32,
+    pub backdrop: Backdrop,
+    pub models: &'a [Placed<'a>],
     pub instances: &'a [Instance],
     pub soups: &'a [Soup],
     pub lights: &'a [PointLight],
@@ -490,6 +570,8 @@ impl Frame<'_> {
             camera,
             environment,
             time: 0.0,
+            backdrop: Backdrop::Sky,
+            models: &[],
             instances: &[],
             soups: &[],
             lights: &[],

@@ -24,11 +24,13 @@ struct Globals {
     glow: vec4<f32>,        // w: strength
     cloud: vec4<f32>,       // w: cover
     ground: vec4<f32>,      // linear; w: ambient scale
+    tint: vec4<f32>,        // how much of its colour the light of the painted sky keeps, 1 for the film curve
     fog: vec4<f32>,         // start, 1 / range, limit, falloff
     air: vec4<f32>,         // fog floor, wind x, wind z, light count
     volume_origin: vec4<f32>,   // w: 1 / spacing
     volume_size: vec4<f32>, // w: 1 when there is a volume
     post: vec4<f32>,        // exposure, bloom, saturation, contrast
     finish: vec4<f32>,      // vignette, occlusion, 1 when the target encodes sRGB, 1 when enlarged
+    surround: vec4<f32>,    // cosine and sine of the panorama's turn, strength, 1 when it is shown
     lights: array<Light, 16>,
 };
