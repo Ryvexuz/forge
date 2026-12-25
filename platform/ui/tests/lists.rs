@@ -573,8 +573,7 @@ fn sorting_keeps_the_same_things_selected() {
     h.state.clips.frames[3] = 5000;
     h.state.clips.revision += 1;
     h.click(Role::Button, "Before");
-    // To the button, then to the table.
-    h.key(Key::Tab);
+    // From the button to the table.
     h.key(Key::Tab);
     h.key(Key::ArrowUp);
     // Clip 3 is last now, so this is the one before it.
@@ -632,8 +631,8 @@ fn columns_change_their_width() {
     assert!((70.0..120.0).contains(&fitted), "{fitted}");
     // And with the keyboard.
     h.click(Role::Button, "Before");
-    // The button, the table, then its two columns.
-    for _ in 0..4 {
+    // From the button to the table, then its two columns.
+    for _ in 0..3 {
         h.key(Key::Tab);
     }
     let focused = h.focused().expect("a header");

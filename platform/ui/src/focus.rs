@@ -11,10 +11,18 @@ use egui::{Context, Event, Id, Key, Modifiers, Plugin, Ui, ViewportIdMap};
 /// More than one, because the last control can be gone, such as a menu entry.
 const REMEMBERED: usize = 8;
 
+struct Place {
+    id: Id,
+    /// The controls in front of it, the closest one first. They stand in for a
+    /// control that goes away when it is clicked, such as one that resets a
+    /// value.
+    before: Vec<Id>,
+}
+
 #[derive(Default)]
 struct KeepPlace {
     /// Per window, the latest place last.
-    places: ViewportIdMap<Vec<Id>>,
+    places: ViewportIdMap<Vec<Place>>,
 }
 
 impl Plugin for KeepPlace {
@@ -41,9 +49,11 @@ impl Plugin for KeepPlace {
             .into_iter()
             .flatten()
             .rev()
-            .find(|&&id| takes_keyboard(ctx, id));
+            .flat_map(|place| std::iter::once(&place.id).chain(&place.before))
+            .copied()
+            .find(|&id| takes_keyboard(ctx, id));
         // egui moves on from what has the keyboard when it meets it.
-        if let Some(&id) = place {
+        if let Some(id) = place {
             ctx.memory_mut(|memory| memory.request_focus(id));
         }
     }
@@ -56,11 +66,14 @@ impl Plugin for KeepPlace {
         for id in used.into_iter().chain(focused) {
             if self.last(ctx) != Some(id) && takes_keyboard(ctx, id) {
                 let places = self.places.entry(ctx.viewport_id()).or_default();
-                places.retain(|&known| known != id);
+                places.retain(|known| known.id != id);
                 if places.len() == REMEMBERED {
                     places.remove(0);
                 }
-                places.push(id);
+                places.push(Place {
+                    id,
+                    before: in_front_of(ctx, id),
+                });
             }
         }
         if self.places.len() > 1 {
@@ -74,8 +87,29 @@ impl Plugin for KeepPlace {
 
 impl KeepPlace {
     fn last(&self, ctx: &Context) -> Option<Id> {
-        self.places.get(&ctx.viewport_id())?.last().copied()
+        Some(self.places.get(&ctx.viewport_id())?.last()?.id)
     }
+}
+
+/// The controls Tab would have met before this one.
+fn in_front_of(ctx: &Context, id: Id) -> Vec<Id> {
+    ctx.viewport(|viewport| {
+        [&viewport.this_pass.widgets, &viewport.prev_pass.widgets]
+            .into_iter()
+            .find_map(|widgets| {
+                let (layer, _) = widgets.order(id)?;
+                let mut before: Vec<Id> = widgets
+                    .get_layer(layer)
+                    .take_while(|widget| widget.id != id)
+                    .filter(|widget| widget.enabled && widget.sense.is_focusable())
+                    .map(|widget| widget.id)
+                    .collect();
+                before.reverse();
+                before.truncate(REMEMBERED);
+                Some(before)
+            })
+            .unwrap_or_default()
+    })
 }
 
 /// Whether a control is there, switched on, and not behind a dialog.

@@ -915,6 +915,28 @@ impl Behavior<String> for Inside<'_> {
             .show(ui, |ui| ui.label(title));
     }
 
+    /// Only tabs. The tiles would make the empty part of a bar draggable too,
+    /// but as a stop for Tab without a name. [`Self::tab_bar_left_ui`] does it.
+    fn is_tile_draggable(&self, tiles: &Tiles<String>, id: TileId) -> bool {
+        tiles.get_pane(&id).is_some()
+    }
+
+    /// Moves a whole group by the empty part of its bar. This comes before the
+    /// tabs, so they stay on top.
+    fn tab_bar_left_ui(&mut self, tiles: &Tiles<String>, ui: &mut Ui, id: TileId, _: &Tabs) {
+        if tiles.parent_of(id).is_none() {
+            return;
+        }
+        let bar = self.tree_id.with((id, "bar"));
+        // With clicks, so that a press alone is not a drag yet.
+        let response = ui
+            .interact(ui.max_rect(), bar, Sense::CLICK | Sense::DRAG)
+            .on_hover_cursor(CursorIcon::Grab);
+        if response.drag_started() {
+            ui.set_dragged_id(id.egui_id(self.tree_id));
+        }
+    }
+
     fn tab_hover_cursor_icon(&self) -> CursorIcon {
         CursorIcon::Default
     }

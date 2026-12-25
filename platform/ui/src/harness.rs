@@ -365,8 +365,13 @@ impl<S> Harness<S> {
         found[0].clone()
     }
 
+    /// The control that has the keyboard. Without one, screen readers are told
+    /// about the window itself, which does not count.
     pub fn focused(&self) -> Option<Node> {
-        self.nodes.iter().find(|node| node.focused).cloned()
+        let mut nodes = self.nodes.iter();
+        nodes
+            .find(|node| node.focused && node.role != Role::Window)
+            .cloned()
     }
 
     pub fn click(&mut self, role: Role, name: &str) {
