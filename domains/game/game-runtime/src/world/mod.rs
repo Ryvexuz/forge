@@ -87,6 +87,7 @@ pub use saves::{Saves, user_folder};
 pub use screen::{Choice, Screen};
 pub use sequences::Cover;
 pub use show::Show;
+pub use solid::GroundAround;
 pub use sound::{SoundCommand, Voice};
 pub use speaker::Speaker;
 pub use state::{STEP, TERRAIN_ENTITY, World};

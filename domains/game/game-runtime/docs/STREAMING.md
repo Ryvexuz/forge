@@ -172,7 +172,6 @@ What the two have and this does not:
 - A physical material for each layer, for sounds and friction.
 - Slopes at full precision on far tiles: here they are as coarse as the tile, so far mountains look
   smoother.
-- Particles that fall on it in the level editor. In a game they do.
 - Rays and bodies far away from everybody: what is not loaded cannot be hit.
 - Changing the number of points of ground that exists, or ground that is not a square.
 - Painting by rule, such as rock on slopes, over more than 1,024 tiles at once.
