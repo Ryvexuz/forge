@@ -1,0 +1,20 @@
+[package]
+name = "navigation"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Navigation for computer-controlled characters: walkable surfaces from triangles in tiles, paths, links and crowds with local avoidance."
+
+[dependencies]
+foundation = { path = "../../core/foundation" }
+# Builds the polygons of a tile; a Rust port of Recast. Pinned, because a change in
+# it changes saved surfaces and replays.
+rerecast = { version = "=1.0.0", default-features = false, features = ["std", "libm"] }
+# The vector types rerecast takes.
+glam = "0.33"
+libm = { workspace = true }
+rayon = "1.12"
+
+[lints]
+workspace = true
