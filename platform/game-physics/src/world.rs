@@ -11,7 +11,7 @@ use crate::vehicle::Vehicle;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use rapier3d::parry::bounding_volume::BoundingVolume;
+use rapier3d::parry::partitioning::{Bvh, BvhBuildStrategy};
 use rapier3d::parry::shape::SharedShape;
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -941,7 +941,7 @@ impl World {
     /// can come out. A compound that is not swept also has the middle of every
     /// part kept from crossing anything fixed.
     fn hold_back(&mut self) {
-        let surfaces: Vec<(Aabb, &Collider)> = self
+        let surfaces: Vec<&Collider> = self
             .rapier
             .colliders
             .iter()
@@ -952,8 +952,11 @@ impl World {
                         .and_then(|body| self.rapier.bodies.get(body))
                         .is_none_or(RigidBody::is_fixed)
             })
-            .map(|(_, c)| (c.compute_aabb(), c))
+            .map(|(_, c)| c)
             .collect();
+        // A level's ground can be hundreds of tiles: too many to try each on every body.
+        let bounds: Vec<Aabb> = surfaces.iter().map(|c| c.compute_aabb()).collect();
+        let index = Bvh::from_leaves(BvhBuildStrategy::Binned, &bounds);
         let mut moves = Vec::new();
         for (handle, body) in self.rapier.bodies.iter() {
             if !body.is_dynamic() || body.is_sleeping() {
@@ -977,10 +980,10 @@ impl World {
             if travel > 0.0 {
                 let path = Aabb::new(from.min(to), from.max(to));
                 let ray = Ray::new(from, (to - from) / travel);
-                for (bounds, surface) in &surfaces {
+                for near in index.intersect_aabb(&path) {
+                    let surface = surfaces[near as usize];
                     let groups = collider.collision_groups();
-                    if !bounds.intersects(&path)
-                        || !groups.test(surface.collision_groups())
+                    if !groups.test(surface.collision_groups())
                         || (surface.shape().as_heightfield().is_some()
                             && ray.dir.dot(surface.rotation() * Vector::Y) > 0.0)
                     {
