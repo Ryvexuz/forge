@@ -21,6 +21,7 @@ use viewport_tools::Change;
 
 mod marks;
 mod paint;
+mod parts;
 mod prefabs;
 mod shapes;
 mod structure;
@@ -342,6 +343,7 @@ pub struct LevelEditor {
     saved: Option<u64>,
     drag: Option<Vec<Dragged>>,
     stroke: Option<terrain::Stroke>,
+    revision: u64,
 }
 
 impl LevelEditor {
@@ -357,12 +359,19 @@ impl LevelEditor {
             saved: Some(0),
             drag: None,
             stroke: None,
+            revision: 0,
         })
     }
 
     /// The level as it is now. During a drag it shows the dragged positions.
     pub fn level(&self) -> &LevelDocument {
         &self.level
+    }
+
+    /// A number that changes with every edit, undo and redo. Drags and brush
+    /// strokes count once they are finished.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     // --- Selection ---------------------------------------------------------
@@ -711,6 +720,7 @@ impl LevelEditor {
             return Ok(value);
         }
         self.redo.clear();
+        self.revision += 1;
         let id = self.next_step;
         self.next_step += 1;
         let mut step = Step {
@@ -777,6 +787,7 @@ impl LevelEditor {
     fn swap_step(&mut self, mut step: Step) -> Step {
         step.parts.swap(&mut self.level);
         std::mem::swap(&mut step.selection, &mut self.selection);
+        self.revision += 1;
         // The step is over once it was undone. Later edits start a new one.
         step.token = None;
         step
