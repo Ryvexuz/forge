@@ -409,8 +409,11 @@ declare net: {
 
 -- The ground that walkers walk on. `size` names a navigation size of the level.
 declare nav: {
-	-- Corners of the way, and whether it reaches `to`.
+	-- Corners of the way, and whether it reaches `to`. The step waits for it.
 	path: (from: vector, to: vector, options: { size: string? }?) -> ({ vector }, boolean),
+	-- The same, looked for a piece in each step while the task waits, so that a long way holds up
+	-- nothing. Only inside task.spawn, task.delay or task.every.
+	path_async: (from: vector, to: vector, options: { size: string? }?) -> ({ vector }, boolean),
 	-- The closest point on the ground within `reach` metres, usually 4.
 	nearest: (point: vector, reach: number?, options: { size: string? }?) -> vector?,
 	-- A point that can be walked to, from the seeded random numbers of the script.

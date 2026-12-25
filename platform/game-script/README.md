@@ -179,6 +179,14 @@ end
   reach)` the closest ground, `nav.random_point(around, radius)` a place to wander to,
   `nav.raycast(from, to)` how far one can walk straight, and `nav.group(walkers, point)` sends
   several to places around a point.
+- A step waits for `nav.path`, which a long way through a large level makes it feel. In a task,
+  `nav.path_async(from, to)` gives the same a step or more later and holds up nothing:
+
+  ```lua
+  task.spawn(function()
+      local corners, reaches = nav.path_async(entity.position, far_away)
+  end)
+  ```
 
 `headless::HeadlessGame` has no ground: its walkers go straight to where they are sent.
 

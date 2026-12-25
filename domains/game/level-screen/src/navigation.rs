@@ -6,6 +6,7 @@ use std::time::Duration;
 use foundation::vec::DVec3;
 use game_editor::level_edit::{LevelEditor, Viewport};
 use game_editor::session::{NavShown, Session, SurfaceView};
+use game_runtime::world::nav_area_color;
 use studio_ui::egui::epaint::Mesh;
 use studio_ui::egui::{Painter, Shape as Drawn};
 use studio_ui::{Align2, Color32, Palette, Pos2, Rect, Stroke, Ui, theme, vec2};
@@ -15,23 +16,12 @@ use viewport_tools::View;
 const NEAR: f64 = 0.05;
 /// How often to look whether the surfaces are built.
 const LOOK: Duration = Duration::from_millis(30);
-/// Ordinary ground, the other area types in turn, and where nobody can walk.
-const GROUND: Color32 = Color32::from_rgb(60, 150, 255);
-const OTHERS: [Color32; 6] = [
-    Color32::from_rgb(255, 170, 40),
-    Color32::from_rgb(170, 100, 255),
-    Color32::from_rgb(90, 210, 110),
-    Color32::from_rgb(255, 110, 180),
-    Color32::from_rgb(240, 225, 70),
-    Color32::from_rgb(50, 215, 215),
-];
+/// Where nobody can walk. The other colours are those of rehearsal pictures, too.
 const BLOCKED: Color32 = Color32::from_rgb(235, 70, 60);
 
 fn color_of(area: u8) -> Color32 {
-    match area {
-        0 => GROUND,
-        more => OTHERS[usize::from(more - 1) % OTHERS.len()],
-    }
+    let [r, g, b] = nav_area_color(area);
+    Color32::from_rgb(r, g, b)
 }
 
 /// The surfaces over the view, while they are asked for.

@@ -637,12 +637,13 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     save(&Library::new(lua, shared, "save")?)?;
     game(&Library::new(lua, shared, "game")?)?;
     net::library(&Library::new(lua, shared, "net")?)?;
-    crate::nav::library(&Library::new(lua, shared, "nav")?)?;
+    let nav = Library::new(lua, shared, "nav")?;
+    crate::nav::library(&nav)?;
     let tasks = Library::new(lua, shared, "task")?;
     task(&tasks)?;
     lua.load(include_str!("prelude.luau"))
         .set_name("=engine")
-        .call::<()>(tasks.table)
+        .call::<()>((tasks.table, nav.table))
 }
 
 fn world(lib: &Library<'_>) -> Result<()> {

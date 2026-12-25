@@ -11,7 +11,7 @@ mod preview;
 
 pub use preview::NavPreview;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use foundation::hash::Fnv1a64Hasher;
@@ -28,7 +28,7 @@ use live_link::level_document::{
 };
 use navigation::{
     AgentParams, AgentShape, BuildSettings, BuiltTile, Crowd, CrowdSettings, Filter, Geometry,
-    Link, NavMesh, Status, Volume,
+    Link, NavMesh, Path, PathError, PathQuery, Status, Volume,
 };
 
 use self::ground::Bounds;
@@ -37,6 +37,13 @@ use super::entities::Entity;
 use super::ground::Ground;
 use super::map::{Area, Cell, cell_of};
 use super::state::{STEP, TERRAIN_ENTITY, World};
+
+/// The polygons that the ways scripts wait for may look at in one step, all together.
+const ASKED_PER_STEP: usize = 2048;
+/// More ways than this are not waited for at once, and no more are kept to be fetched.
+const MOST_ASKED: usize = 1024;
+/// A goal that moves less than this from one time to the next is the same walk, in metres.
+const A_LITTLE_WAY: f32 = 1.0;
 
 /// Tiles of each size built per step for what changes while the game runs.
 const TILES_PER_STEP: usize = 8;
@@ -167,6 +174,68 @@ struct Walker {
     speed_given: f32,
 }
 
+/// Ways that scripts asked for without waiting.
+#[derive(Default)]
+struct Asked {
+    /// Looked for one after the other: the number to fetch it with, its navigation size.
+    waiting: VecDeque<(u64, usize, PathQuery)>,
+    found: BTreeMap<u64, NavPath>,
+    /// The number given out last.
+    tickets: u64,
+}
+
+impl Asked {
+    fn answer(&mut self, ticket: u64, path: NavPath) {
+        self.found.insert(ticket, path);
+        // Whoever asked for the oldest is not coming back for it.
+        while self.found.len() > MOST_ASKED {
+            self.found.pop_first();
+        }
+    }
+
+    fn look(&mut self, meshes: &[NavMesh]) {
+        let mut left = ASKED_PER_STEP;
+        while left > 0 {
+            let Some((ticket, size, query)) = self.waiting.front_mut() else {
+                break;
+            };
+            let ticket = *ticket;
+            let (used, found) = match meshes.get(*size) {
+                Some(mesh) => mesh.advance_path(query, left),
+                None => (1, Some(Err(PathError::StartOffMesh))),
+            };
+            left = left.saturating_sub(used.max(1));
+            if let Some(found) = found {
+                self.waiting.pop_front();
+                self.answer(ticket, nav_path(found));
+            }
+        }
+    }
+}
+
+/// A way as scripts get it. Without ground at an end there is none.
+fn nav_path(found: Result<Path, PathError>) -> NavPath {
+    match found {
+        Ok(path) => NavPath {
+            points: path.points.iter().map(|point| point.position).collect(),
+            complete: path.complete,
+        },
+        Err(_) => NavPath::default(),
+    }
+}
+
+/// Whether a new goal is the old one again, or a place that is a little way off it.
+fn goes_on(old: GoalTo, new: GoalTo) -> bool {
+    match (old, new) {
+        (GoalTo::Target(WalkTarget::Point(old)), GoalTo::Target(WalkTarget::Point(new))) => {
+            old.distance(new) < A_LITTLE_WAY
+        }
+        (GoalTo::Target(WalkTarget::Entity(old)), GoalTo::Target(WalkTarget::Entity(new)))
+        | (GoalTo::Follow(old, _), GoalTo::Follow(new, _)) => old == new,
+        _ => false,
+    }
+}
+
 /// The walking of one level.
 #[derive(Default)]
 pub(super) struct Walk {
@@ -189,6 +258,7 @@ pub(super) struct Walk {
     terrain: Option<Arc<Ground>>,
     cutting: Option<(Cell, Task<Geometry>)>,
     events: Vec<(EntityId, WalkEvent)>,
+    asked: Asked,
     steps: u32,
     threads: usize,
 }
@@ -420,11 +490,25 @@ impl Walk {
     }
 
     fn set_goal(&mut self, id: EntityId, goal: WalkGoal, group: bool) {
-        self.halt(id);
+        // A script may say where to go in every step, to what moves. The walker then goes on as
+        // it was, and what it knows about the way stays: whether there is one, too.
+        let goes_on = !group
+            && self.walkers.get(&id).is_some_and(|walker| {
+                !walker.group
+                    && walker
+                        .goal
+                        .as_ref()
+                        .is_some_and(|old| goes_on(old.to, goal.to))
+            });
+        if !goes_on {
+            self.halt(id);
+        }
         if let Some(walker) = self.walkers.get_mut(&id) {
             walker.goal = Some(goal);
             walker.group = group;
-            walker.state = Walking::Planning;
+            if !goes_on {
+                walker.state = Walking::Planning;
+            }
             walker.driving = true;
             walker.faced = None;
             walker.turned = false;
@@ -688,7 +772,12 @@ impl World {
     }
 
     /// One step of walking. What scripts say in this step comes after it and wins.
-    pub(super) fn walk_step(&mut self, scripts: &ScriptRuntime) -> Result<(), String> {
+    /// `done` is told what each part of the work was, for a count of what a step costs.
+    pub(super) fn walk_step(
+        &mut self,
+        scripts: &ScriptRuntime,
+        done: &mut dyn FnMut(&'static str),
+    ) -> Result<(), String> {
         if self.walk.off() {
             return Ok(());
         }
@@ -696,6 +785,7 @@ impl World {
         self.walk_rubble();
         self.walk_load()?;
         self.walk_build()?;
+        done("navigation: surfaces");
         self.walk_obstacles();
         let ids: Vec<EntityId> = self.walk.walkers.keys().copied().collect();
         for &id in &ids {
@@ -706,10 +796,16 @@ impl World {
         {
             crowd.step(meshes, STEP as f32);
         }
+        done("navigation: ways and steering");
+        if let Surfaces::Ready(meshes, _) = &self.walk.surfaces {
+            self.walk.asked.look(meshes);
+        }
+        done("navigation: ways scripts asked for");
         for &id in &ids {
             self.walk_apply(id, scripts)?;
         }
         self.walk.steps = self.walk.steps.wrapping_add(1);
+        done("navigation: walkers");
         Ok(())
     }
 
@@ -1424,6 +1520,11 @@ impl World {
         }))
     }
 
+    /// The number of a navigation size. Without a name, the first.
+    pub(super) fn navigation_size(&self, name: Option<&str>) -> Result<usize, String> {
+        self.walk.size_index(name)
+    }
+
     /// The surfaces of one navigation size, their links, and the ways of the walkers on them.
     pub fn navigation_drawing(&self, size: usize) -> Option<NavDrawing> {
         let mesh = self.walk.meshes().get(size)?;
@@ -1447,16 +1548,14 @@ impl World {
             }
         }
         for (&id, walker) in &self.walk.walkers {
-            let (Some(to), Some(entity)) = (walker.sent, self.entities.get(id)) else {
-                continue;
-            };
             let used = walker.params.as_ref().map_or(0, |params| params.surface);
             if used != size || walker.goal.is_none() {
                 continue;
             }
-            let feet = self.feet_of(walker, entity);
-            if let Ok(path) = mesh.find_path(feet, to, &self.walk.filter) {
-                let points = path.points.iter().map(|point| point.position).collect();
+            // The way it is going, which a new search would not always find again.
+            let crowd = self.walk.crowd.as_ref();
+            if let Some(way) = crowd.and_then(|crowd| crowd.way(id, self.walk.meshes())) {
+                let points = way.iter().map(|point| point.position).collect();
                 drawing.paths.push((id, points));
             }
         }
@@ -1566,13 +1665,42 @@ impl NavHost for World {
         let Some((mesh, _)) = self.ground_near(from, size)? else {
             return Ok(NavPath::default());
         };
-        Ok(match mesh.find_path(from, to, &self.walk.filter) {
-            Ok(path) => NavPath {
-                points: path.points.iter().map(|point| point.position).collect(),
-                complete: path.complete,
-            },
-            Err(_) => NavPath::default(),
-        })
+        Ok(nav_path(mesh.find_path(from, to, &self.walk.filter)))
+    }
+
+    fn request_path(&mut self, from: Vec3, to: Vec3, size: Option<&str>) -> Result<u64, String> {
+        let size = match self.walk.off() {
+            true => None,
+            false => Some(self.walk.size_index(size)?),
+        };
+        let filter = self.walk.filter.clone();
+        let asked = &mut self.walk.asked;
+        if asked.waiting.len() >= MOST_ASKED {
+            return Err(format!("{MOST_ASKED} paths are being looked for already"));
+        }
+        asked.tickets += 1;
+        let ticket = asked.tickets;
+        match size {
+            Some(size) => {
+                let query = PathQuery::new(from, to, filter);
+                asked.waiting.push_back((ticket, size, query));
+            }
+            None => asked.answer(ticket, NavPath::default()),
+        }
+        Ok(ticket)
+    }
+
+    fn take_path(&mut self, ticket: u64) -> Result<Option<NavPath>, String> {
+        let asked = &mut self.walk.asked;
+        if let Some(path) = asked.found.remove(&ticket) {
+            return Ok(Some(path));
+        }
+        // They are looked for in the order of their numbers.
+        let first = asked.waiting.front().map(|(first, ..)| *first);
+        if first.is_some_and(|first| (first..=asked.tickets).contains(&ticket)) {
+            return Ok(None);
+        }
+        Err("this path was fetched before, or was left lying for too long".to_owned())
     }
 
     fn nearest(&self, point: Vec3, reach: f32, size: Option<&str>) -> Result<Option<Vec3>, String> {

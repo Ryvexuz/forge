@@ -168,7 +168,10 @@ builds nothing and pays nothing.
   walker that is sent beyond what is loaded goes to the nearest loaded place on the way, and on from
   there.
 - A step spends a fixed amount of work on path searches. Walkers that are all sent at once get their
-  ways over the next steps, the longest waiting first, and stand until then.
+  ways over the next steps, the longest waiting first, and stand until then. The ways that scripts
+  wait for with `nav.path_async` have as much again.
+- A walker that cannot get where it is sent goes as close as it can and stands there. While its goal
+  moves about out of reach, it only moves on once that brings it half a metre closer.
 - Walking runs after the graphs and before `fixed_update`, so what a script says in a step wins.
   Walkers turn where they go, unless their script has turned them, and set the number `speed` of
   their graph if it has one.
@@ -309,8 +312,9 @@ step is 1/60 s.
 | `type "Ada"` | Letters, for the text fields of menus |
 | `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
+| `picture gate.png navigation` | The same with the walking surface drawn over it, its links and the ways of the walkers, as the editor shows them. The name of a navigation size may follow |
 | `show Player` | Prints where an entity is, and its properties |
-| `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, and the hooks of each script |
+| `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, the hooks of each script, and what the longest steps spent their time on |
 | `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it, without menus |
 
 Controls have the names that `input.toml` uses. `me` as the name of an entity is the one that belongs to
@@ -352,10 +356,13 @@ drawing needs. `measure` in a rehearsal prints all of it:
    0.140 ms  scripts
    0.109 ms  physics
    0.055 ms  scripts/guard.luau fixed_update, 1.0 calls
+the longest steps:
+  step 412: 0.75 ms = physics 0.31, scripts 0.24, navigation: ways and steering 0.12
 ```
 
 The first lines are parts of the engine and add up to the step. Those with the name of a script belong to
-`scripts`, except `frame_update`, which runs between the steps. What the engine does when a script asks for
+`scripts`, except `frame_update`, which runs between the steps. The longest steps are numbered from
+the first step that was measured; parts under 0.05 ms are left out of them. What the engine does when a script asks for
 it, such as a ray, counts as time of the script. In a window the picture gets smaller by itself when the GPU
 needs more than 8 ms.
 
