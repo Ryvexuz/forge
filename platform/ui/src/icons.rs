@@ -401,8 +401,8 @@ impl Icon {
             }
             Self::Sparks => {
                 // One large and one small star with four points.
-                for (x, y, long) in [(6.0, 9.0, 5.0), (12.5, 3.5, 2.5)] {
-                    let short = long * 0.28;
+                for (x, y, long) in [(6.5, 9.5, 4.0), (11.5, 4.5, 2.0)] {
+                    let short = long * 0.36;
                     let points = [
                         (x, y - long),
                         (x + short, y - short),
