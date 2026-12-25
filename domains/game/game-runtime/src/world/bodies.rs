@@ -1,12 +1,13 @@
 //! The colliders of a level in the physics world, under the ids of their entities.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_physics::{
-    BodySpec, BodyState, BodyType, CharacterMotion, CharacterSpec, Config, ContactEvent, Hit,
+    BodySpec, BodyState, BodyType, CharacterMotion, CharacterSpec, Config, ContactEvent, Hit, Mesh,
     QueryFilter, Shape as Solid, World as Physics,
 };
 use game_script::{Contact, ContactKind, EntityId, Ray, RayHit};
@@ -53,13 +54,13 @@ impl Bodies {
         Ok(())
     }
 
-    /// `mesh` finds the triangles of a model.
+    /// `mesh` finds the shape of a model.
     pub fn add<'a>(
         &mut self,
         id: EntityId,
         collider: &Collider,
         at: Transform,
-        mesh: impl Fn(&str) -> Option<&'a Triangles>,
+        mesh: impl Fn(&str) -> Option<&'a Arc<Mesh>>,
     ) -> Result<(), String> {
         let offset = Vec3::from_array(collider.offset);
         if let (Body::Character { mass }, Shape::Capsule { radius, height }) =
@@ -90,10 +91,9 @@ impl Bodies {
                     height: *height,
                 },
                 Shape::Mesh(asset) => {
-                    let Triangles { vertices, indices } = mesh(asset)
-                        .ok_or_else(|| format!("there is no model `{asset}`"))?
-                        .clone();
-                    Solid::TriMesh { vertices, indices }
+                    let mesh = mesh(asset);
+                    let mesh = mesh.ok_or_else(|| format!("there is no model `{asset}`"))?;
+                    Solid::Mesh(mesh.clone())
                 }
             };
             let body = match collider.body {

@@ -1,0 +1,321 @@
+//! The models that are in memory. Entities share them. In a world that is loaded in parts they are
+//! read when somebody comes near what needs them, and freed when nothing has needed them for a while
+//! and room is short.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use foundation::vec::Vec3;
+use game_physics::Prepared;
+use live_link::level_document::{LevelDocument, ResolvedEntity, Shape};
+
+use super::crew::{Crew, Task};
+use super::models::Model;
+use super::project::Files;
+
+/// Steps for which something stays that was asked for but is not used.
+const RECENT: u64 = 120;
+
+/// What an entity needs from files: a model, and the shape that others collide with, if this one
+/// has the shape of the model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Need {
+    pub model: String,
+    pub solid: Option<Vec3>,
+}
+
+/// What a group of entities needs. `scale` is the size of an entity in the world.
+pub fn needs(group: &[ResolvedEntity], scale: impl Fn(&ResolvedEntity) -> Vec3) -> Vec<Need> {
+    let mut out: Vec<Need> = Vec::new();
+    for entity in group {
+        let model = entity.components.model.iter().map(|model| Need {
+            model: model.asset.clone(),
+            solid: None,
+        });
+        let solid = entity.components.collider.iter();
+        let solid = solid.filter_map(|collider| match &collider.shape {
+            Shape::Mesh(asset) => Some(Need {
+                model: asset.clone(),
+                solid: Some(scale(entity)),
+            }),
+            _ => None,
+        });
+        for need in model.chain(solid) {
+            if !out.contains(&need) {
+                out.push(need);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug)]
+enum State {
+    Loading(Task<Result<Model, String>>),
+    Ready(Arc<Model>),
+    Failed(String),
+}
+
+#[derive(Debug)]
+struct Slot {
+    state: State,
+    /// Entities that have it.
+    users: u32,
+    bytes: usize,
+    /// When somebody last asked for it.
+    asked: u64,
+    /// Never freed.
+    stays: bool,
+}
+
+/// By model and the bits of the scale.
+type Size = (String, [u32; 3]);
+
+#[derive(Debug)]
+enum Solid {
+    Building(Task<Result<Prepared, String>>),
+    /// With when somebody last asked for it. It is only kept, so that bodies find it.
+    Ready(#[expect(dead_code, reason = "it is dropped, not read")] Prepared, u64),
+    Failed(String),
+}
+
+#[derive(Debug)]
+pub struct Assets {
+    files: Arc<Files>,
+    document: Arc<LevelDocument>,
+    crew: Arc<Crew>,
+    models: BTreeMap<String, Slot>,
+    solids: BTreeMap<Size, Solid>,
+    /// Bytes that may be in memory before what is idle goes.
+    limit: usize,
+    step: u64,
+    /// What is on its way.
+    busy: usize,
+}
+
+impl Assets {
+    /// Starts with models that are there already and stay.
+    pub fn new(
+        files: Arc<Files>,
+        document: Arc<LevelDocument>,
+        crew: Arc<Crew>,
+        models: &BTreeMap<String, Arc<Model>>,
+    ) -> Self {
+        let limit = document.world.parts.map_or(usize::MAX, |parts| {
+            (parts.memory as usize).saturating_mul(1024 * 1024)
+        });
+        let slot = |model: &Arc<Model>| Slot {
+            bytes: model.bytes(),
+            state: State::Ready(model.clone()),
+            users: 0,
+            asked: 0,
+            stays: true,
+        };
+        let models = models
+            .iter()
+            .map(|(name, model)| (name.clone(), slot(model)));
+        Self {
+            files,
+            document,
+            crew,
+            models: models.collect(),
+            solids: BTreeMap::new(),
+            limit,
+            step: 0,
+            busy: 0,
+        }
+    }
+
+    pub fn model(&self, name: &str) -> Option<&Arc<Model>> {
+        match &self.models.get(name)?.state {
+            State::Ready(model) => Some(model),
+            _ => None,
+        }
+    }
+
+    /// All models that are there, in the order of their names.
+    pub fn models(&self) -> impl Iterator<Item = (&str, &Arc<Model>)> + Clone {
+        self.models
+            .iter()
+            .filter_map(|(name, slot)| match &slot.state {
+                State::Ready(model) => Some((name.as_str(), model)),
+                _ => None,
+            })
+    }
+
+    /// Whether something is there. If not, it is read, unless too much is on its way already. The
+    /// first to ask are the first to get theirs.
+    pub fn ready(&mut self, need: &Need) -> Result<bool, String> {
+        let busy = self.busy >= 2 * self.crew.size();
+        let named = |error: &String| format!("model `{}`: {error}", need.model);
+        let Some(slot) = self.models.get_mut(&need.model) else {
+            if !busy {
+                self.read(&need.model);
+            }
+            return Ok(false);
+        };
+        slot.asked = self.step;
+        let model = match &slot.state {
+            State::Loading(_) => return Ok(false),
+            State::Failed(error) => return Err(named(error)),
+            State::Ready(model) => model,
+        };
+        let Some(scale) = need.solid else {
+            return Ok(true);
+        };
+        let size = (need.model.clone(), scale.to_array().map(f32::to_bits));
+        match self.solids.get_mut(&size) {
+            Some(Solid::Ready(_, asked)) => {
+                *asked = self.step;
+                Ok(true)
+            }
+            Some(Solid::Building(_)) => Ok(false),
+            Some(Solid::Failed(error)) => Err(named(error)),
+            None => {
+                if !busy {
+                    let solid = model.solid.clone();
+                    let prepare = move || solid.prepare(scale).map_err(|e| e.to_string());
+                    let task = self.crew.run(prepare);
+                    self.solids.insert(size, Solid::Building(task));
+                    self.busy += 1;
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Like [`Self::ready`], but waits for it.
+    pub fn fetch(&mut self, need: &Need) -> Result<(), String> {
+        while !self.ready(need)? {
+            self.wait();
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, name: &str) {
+        let (files, document) = (self.files.clone(), self.document.clone());
+        let wanted = name.to_owned();
+        let task = self.crew.run(move || files.model(&document, &wanted));
+        let slot = Slot {
+            state: State::Loading(task),
+            users: 0,
+            bytes: 0,
+            asked: self.step,
+            stays: false,
+        };
+        self.models.insert(name.to_owned(), slot);
+        self.busy += 1;
+    }
+
+    /// Takes in what the crew has finished.
+    pub fn collect(&mut self) {
+        if self.busy == 0 {
+            return;
+        }
+        for slot in self.models.values_mut() {
+            if let State::Loading(task) = &slot.state
+                && let Some(result) = task.poll()
+            {
+                slot.arrive(result.and_then(|result| result));
+                self.busy -= 1;
+            }
+        }
+        for solid in self.solids.values_mut() {
+            if let Solid::Building(task) = solid
+                && let Some(result) = task.poll()
+            {
+                solid.arrive(result.and_then(|result| result), self.step);
+                self.busy -= 1;
+            }
+        }
+    }
+
+    /// Waits until everything has arrived that is on its way.
+    pub fn wait(&mut self) {
+        for slot in self.models.values_mut() {
+            let nothing = State::Failed(String::new());
+            match std::mem::replace(&mut slot.state, nothing) {
+                State::Loading(task) => slot.arrive(task.wait().and_then(|result| result)),
+                other => slot.state = other,
+            }
+        }
+        for solid in self.solids.values_mut() {
+            let nothing = Solid::Failed(String::new());
+            match std::mem::replace(solid, nothing) {
+                Solid::Building(task) => {
+                    solid.arrive(task.wait().and_then(|result| result), self.step);
+                }
+                other => *solid = other,
+            }
+        }
+        self.busy = 0;
+    }
+
+    /// Keeps a model for as long as the level runs.
+    pub fn stay(&mut self, name: &str) {
+        if let Some(slot) = self.models.get_mut(name) {
+            slot.stays = true;
+        }
+    }
+
+    pub fn hold(&mut self, name: &str) {
+        if let Some(slot) = self.models.get_mut(name) {
+            slot.users += 1;
+        }
+    }
+
+    pub fn release(&mut self, name: &str) {
+        if let Some(slot) = self.models.get_mut(name) {
+            slot.users = slot.users.saturating_sub(1);
+            slot.asked = self.step;
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.models.values().map(|slot| slot.bytes).sum()
+    }
+
+    /// A step is over. Frees what nobody uses if there is too much, the longest unused first.
+    pub fn end_step(&mut self) {
+        self.step += 1;
+        let step = self.step;
+        // A body keeps its shape itself.
+        self.solids.retain(|_, solid| match solid {
+            Solid::Ready(_, asked) => *asked + RECENT > step,
+            _ => true,
+        });
+        let mut bytes = self.bytes();
+        while bytes > self.limit {
+            let idle = self.models.iter().filter(|(_, slot)| {
+                let ready = matches!(slot.state, State::Ready(_));
+                ready && !slot.stays && slot.users == 0 && slot.asked + RECENT <= step
+            });
+            let oldest = idle.min_by_key(|(_, slot)| slot.asked);
+            let Some(name) = oldest.map(|(name, _)| name.clone()) else {
+                break;
+            };
+            bytes -= self.models.remove(&name).map_or(0, |slot| slot.bytes);
+        }
+    }
+}
+
+impl Slot {
+    fn arrive(&mut self, result: Result<Model, String>) {
+        self.state = match result {
+            Ok(model) => {
+                self.bytes = model.bytes();
+                State::Ready(Arc::new(model))
+            }
+            Err(error) => State::Failed(error),
+        };
+    }
+}
+
+impl Solid {
+    fn arrive(&mut self, result: Result<Prepared, String>, step: u64) {
+        *self = match result {
+            Ok(prepared) => Self::Ready(prepared, step),
+            Err(error) => Self::Failed(error),
+        };
+    }
+}

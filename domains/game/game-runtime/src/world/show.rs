@@ -51,19 +51,16 @@ impl Show {
     /// Uploads the level the game is in, if it is not there yet.
     pub fn sync(&mut self, game: &Game, renderer: &mut SceneRenderer) -> Result<(), String> {
         let level = &game.world().level;
-        if self
-            .level
-            .as_ref()
-            .is_some_and(|loaded| Rc::ptr_eq(loaded, level))
-        {
-            return Ok(());
-        }
-        let models = level.models.iter();
-        let failed = self.set_models(models.map(|(name, model)| (name.as_str(), model)), renderer);
+        let known = self.level.take();
+        let failed = self.set_models(game.world().assets.models(), renderer);
         if let Some((name, error)) = failed.first() {
             // So that another try fails with the same words.
             self.forget_models(renderer);
             return Err(format!("model `{name}`: {error}"));
+        }
+        if known.is_some_and(|known| Rc::ptr_eq(&known, level)) {
+            self.level = Some(level.clone());
+            return Ok(());
         }
         self.set_ground(level.ground.as_ref(), renderer)?;
         let sky = match &level.document.world.sky.texture {

@@ -56,6 +56,10 @@ pub struct News {
     pub changed: BTreeSet<EntityId>,
     /// Copies of prefabs, by their outermost entity.
     pub spawned: Vec<(EntityId, String)>,
+    /// Groups that came into the world from their sleep, with the prefab if they were spawned.
+    pub woken: Vec<(EntityId, Option<String>)>,
+    /// Groups that were put away.
+    pub put_away: Vec<EntityId>,
     /// What was destroyed, together with the outermost entity it belonged to.
     pub gone: Vec<(EntityId, EntityId)>,
     pub sounds: Vec<NewSound>,
@@ -81,6 +85,7 @@ pub struct Party {
     /// The last step of the server.
     pub step: Step,
     pub news: News,
+    /// The last clip that the game chose for each entity.
     pub clips: BTreeMap<EntityId, PlayedClip>,
     pub past: Past,
     pub sights: BTreeMap<PlayerId, Sight>,

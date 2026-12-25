@@ -164,7 +164,7 @@ fn models_follow_their_files() {
     let door = folder.0.join("models/door.glb");
     let mut session = folder.open();
     until(&mut session, "the models", loaded);
-    let corners = |s: &Session| s.model("door_model").unwrap().triangles.vertices.len();
+    let corners = |s: &Session| s.model("door_model").unwrap().solid.vertices().len();
     let old = corners(&session);
 
     // Another program writes a new version, first only a part of it.

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use foundation::hash::Fnv1a64Hasher;
@@ -23,7 +24,8 @@ use super::project::{LoadedLevel, Project};
 use super::saves::Saves;
 use super::screen::Choice;
 use super::sound::SoundCommand;
-use super::state::{Moment, STEP, World};
+use super::state::{Moment, STEP, Setup, World};
+use super::stream::start_scripts;
 
 /// Steps one frame may catch up on. A computer that is slower than that plays in slow motion.
 const MAX_STEPS: u32 = 8;
@@ -48,6 +50,10 @@ pub struct GameOptions {
     pub saves: Saves,
     /// Whether others take part.
     pub role: Role,
+    /// For a level that is loaded in parts: whether the game goes on while files far away are
+    /// still being read, as somebody who plays wants it. Without it the game waits for them, so
+    /// that it does not depend on how fast the computer is.
+    pub smooth: bool,
 }
 
 impl Default for GameOptions {
@@ -57,6 +63,7 @@ impl Default for GameOptions {
             seed: 1,
             saves: Saves::in_memory(),
             role: Role::Alone,
+            smooth: false,
         }
     }
 }
@@ -103,8 +110,12 @@ impl Game {
             seed,
             saves,
             role,
+            smooth,
         } = options;
-        let level = Rc::new(project.load(&project.first)?);
+        let files = Arc::new(project.files());
+        let linked = !matches!(role, Role::Alone);
+        let level = project.loader(&project.first, files.clone(), linked)?;
+        let level = Rc::new(level.run()?);
         let levels = project.levels.iter();
         let levels = levels.map(|(name, level)| (name.clone(), level.as_ref().err().cloned()));
         let input = Input::new(project.input.clone());
@@ -120,7 +131,16 @@ impl Game {
                 (Line::Client(Box::new(client)), party)
             }
         };
-        let (world, scripts) = World::new(level.clone(), levels.collect(), input, saves, party)?;
+        let setup = Setup {
+            levels: levels.collect(),
+            input,
+            saves,
+            party,
+            files,
+            crew: Arc::default(),
+            smooth,
+        };
+        let (world, scripts) = World::new(level.clone(), setup)?;
         let mut game = Self {
             scripts: ScriptRuntime::new(limits, seed),
             script_files: BTreeMap::new(),
@@ -136,9 +156,7 @@ impl Game {
             quit: false,
         };
         game.add_scripts(&level)?;
-        for (id, binding) in scripts {
-            game.scripts.attach(id, binding);
-        }
+        start_scripts(&mut game.scripts, scripts);
         game.begin_level()?;
         Ok(game)
     }
@@ -173,9 +191,8 @@ impl Game {
         self.scripts.restart(self.seed);
         self.add_scripts(&level)?;
         self.click = None;
-        for (id, binding) in self.world.enter(level, Past::default())? {
-            self.scripts.attach(id, binding);
-        }
+        let scripts = self.world.enter(level, Past::default())?;
+        start_scripts(&mut self.scripts, scripts);
         self.begin_level()
     }
 
@@ -192,7 +209,9 @@ impl Game {
         let level = if name == self.level_name() {
             self.world.level.clone()
         } else {
-            Rc::new(self.project.load(name)?)
+            let linked = !matches!(self.line, Line::None);
+            let files = self.world.files.clone();
+            Rc::new(self.project.loader(name, files, linked)?.run()?)
         };
         self.enter(level)
     }
@@ -230,6 +249,7 @@ impl Game {
     /// Lets `seconds` pass and gets everything ready to be drawn. Returns how many steps it took.
     pub fn frame(&mut self, seconds: f64) -> Result<u32, String> {
         self.clock += Duration::try_from_secs_f64(seconds).unwrap_or_default();
+        self.world.stream.new_frame();
         self.receive()?;
         let passed = seconds.clamp(0.0, f64::from(MAX_STEPS) * STEP);
         let (passed, most) = match &mut self.line {
@@ -242,7 +262,11 @@ impl Game {
         while self.rest >= STEP {
             self.rest -= STEP;
             if steps < most {
-                self.step()?;
+                if !self.try_step()? {
+                    // Time stands still until what is near has been read.
+                    self.rest = 0.0;
+                    break;
+                }
                 steps += 1;
             }
         }
@@ -302,12 +326,22 @@ impl Game {
     ///
     /// With other computers it takes [`Self::frame`], which also receives and sends.
     pub fn step(&mut self) -> Result<(), String> {
+        self.world.stream.new_frame();
+        self.try_step().map(|_| ())
+    }
+
+    /// Returns whether there was a step. There is none while something near is still being read.
+    fn try_step(&mut self) -> Result<bool, String> {
         if let Line::Client(client) = &mut self.line {
             let rest = self.rest;
             client.step(&mut self.world, &mut self.scripts, rest)?;
             self.use_menu();
-            return Ok(());
+            return Ok(true);
         }
+        if !self.world.stream(&mut self.scripts) {
+            return Ok(false);
+        }
+        self.world.deliver_kept(&mut self.scripts);
         self.world.begin_step();
         let mut time = self.scripts.time() + STEP;
         if let Line::Server(server) = &mut self.line {
@@ -342,10 +376,11 @@ impl Game {
             self.world.log(LogLevel::Error, &error);
         }
         match change {
-            Some(LevelRequest::Restart) => self.enter(self.world.level.clone()),
-            Some(LevelRequest::Load(name)) => self.start_level(&name),
-            _ => Ok(()),
+            Some(LevelRequest::Restart) => self.enter(self.world.level.clone())?,
+            Some(LevelRequest::Load(name)) => self.start_level(&name)?,
+            _ => {}
         }
+        Ok(true)
     }
 
     fn use_menu(&mut self) {

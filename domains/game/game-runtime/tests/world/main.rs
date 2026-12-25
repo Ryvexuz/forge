@@ -5,5 +5,6 @@ mod levels;
 mod moving;
 mod net;
 mod package;
+mod parts;
 mod show;
 mod support;

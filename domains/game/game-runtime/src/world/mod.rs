@@ -7,12 +7,16 @@
 //!
 //! Steps have a fixed length, frames do not. What is drawn lies between the last two steps.
 
+mod assets;
 mod bodies;
+mod crew;
 mod entities;
 mod game;
 mod ground;
 mod input;
+mod kept;
 mod letters;
+mod map;
 mod models;
 mod net;
 mod online;
@@ -26,11 +30,13 @@ mod show;
 mod sound;
 mod speaker;
 mod state;
+mod stream;
 mod window;
 
 pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};
 pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimNet, UdpLink};
+pub use game_physics::Mesh;
 pub use ground::Ground;
 pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
 pub use models::{Animation, Model, Rig, Rows, Triangles};
@@ -46,4 +52,5 @@ pub use show::Show;
 pub use sound::{SoundCommand, Voice};
 pub use speaker::Speaker;
 pub use state::{STEP, TERRAIN_ENTITY, World};
+pub use stream::PartsReport;
 pub use window::play;

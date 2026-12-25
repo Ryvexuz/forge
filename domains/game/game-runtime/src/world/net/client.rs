@@ -15,9 +15,10 @@ use game_script::{
     AnimationRequest, Call, EntityId, GameHost as _, LevelRequest, PlayerInfo, ScriptRuntime,
     ScriptValue, Side,
 };
-use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, PrefabInstance, ResolvedEntity};
+use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, entity_in_file};
 
 use super::super::state::{STEP, World};
+use super::super::stream::{copy_of, start_scripts};
 use super::clock::Clock;
 use super::party::{Acting, NewCall, Party};
 use super::server::start_of;
@@ -609,10 +610,9 @@ impl Client {
         if !self.known.contains_key(&id)
             && id < FIRST_RUNTIME_ENTITY_ID
             && self.group(id).1
-            && let Some(entity) = in_level(world, id)
+            && let Some((root, transform)) = in_level(world, id)
         {
-            let start = start_of(id, entity.parent.is_none(), entity.transform);
-            let root = world.entities.outermost(id);
+            let start = start_of(id, root == id, transform);
             self.known.insert(id, Known::new(root, start));
         }
 
@@ -1046,13 +1046,15 @@ impl Client {
                         remove(world, scripts, root);
                     }
                     made.extend(entities.iter().map(|entity| entity.id));
-                    for (id, binding) in world.add(entities)? {
-                        scripts.attach(id, binding);
-                    }
+                    start_scripts(scripts, world.add(entities)?);
+                    world.stream.pick_up(root);
                 }
                 Change::Remove(root) => {
                     // It may be on its way back already.
                     remove(world, scripts, root);
+                    if let Some(group) = world.level.map.group(root) {
+                        world.stream.lay_down(root, group.home);
+                    }
                 }
             }
         }
@@ -1321,50 +1323,24 @@ fn remove(world: &mut World, scripts: &mut ScriptRuntime, id: EntityId) {
     }
 }
 
-fn in_level(world: &World, id: EntityId) -> Option<&ResolvedEntity> {
-    let entities = &world.level.entities;
-    let index = entities
-        .binary_search_by_key(&id, |entity| entity.id)
-        .ok()?;
-    entities.get(index)
+/// The outermost entity that something of the level belongs to, and where the level has it next to
+/// its parent.
+fn in_level(world: &World, id: EntityId) -> Option<(EntityId, Transform)> {
+    let level = &world.level;
+    let root = level.map.root_of(&level.document, id)?;
+    let inside = level.document.resolve_one(entity_in_file(id)?).ok()?;
+    let entity = inside.iter().find(|entity| entity.id == id)?;
+    Some((root, entity.transform))
 }
 
 /// The entities of a group as they start.
 fn make_group(world: &World, root: EntityId, prefab: Option<&str>) -> Option<Vec<ResolvedEntity>> {
     let level = &world.level;
-    if let Some(prefab) = prefab {
-        let instance = PrefabInstance {
-            prefab: prefab.to_owned(),
-            overrides: BTreeMap::new(),
-        };
-        let mut next = root + 1;
-        let mut child_id = |_| {
-            next += 1;
-            next - 1
-        };
-        let document = &level.document;
-        return document
-            .instantiate(&instance, root, &mut child_id, Transform::IDENTITY)
-            .ok();
-    }
-    let mut ids = BTreeSet::from([root]);
-    in_level(world, root)?;
-    // Parents may come after their children.
-    loop {
-        let before = ids.len();
-        for entity in &level.entities {
-            if entity.parent.is_some_and(|parent| ids.contains(&parent)) {
-                ids.insert(entity.id);
-            }
-        }
-        if ids.len() == before {
-            break;
+    match prefab {
+        Some(prefab) => copy_of(&level.document, root, prefab).ok(),
+        None => {
+            level.map.group(root)?;
+            level.map.resolve(&level.document, root).ok()
         }
     }
-    let all = level.entities.iter();
-    Some(
-        all.filter(|entity| ids.contains(&entity.id))
-            .cloned()
-            .collect(),
-    )
 }
