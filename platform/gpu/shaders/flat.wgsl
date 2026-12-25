@@ -48,13 +48,17 @@ struct Corner {
     @location(1) @interpolate(flat) index: u32,
 }
 
+// How large a pixel is in the space of the box.
+fn pixel_of(turn: vec4f) -> f32 {
+    return 1.0 / max(sqrt(abs(turn.x * turn.w - turn.y * turn.z)), 1e-4);
+}
+
 @vertex
 fn vertex(@builtin(vertex_index) corner: u32, @builtin(instance_index) index: u32) -> Corner {
     let quad = quads[index];
     let side = vec2f(f32(corner & 1u), f32(corner >> 1u));
-    // Room for the soft edge. A pixel is this large in the space of the box.
-    let pixel = 1.0 / max(sqrt(abs(quad.turn.x * quad.turn.w - quad.turn.y * quad.turn.z)), 1e-4);
-    var more = quad.blur + pixel;
+    // Room for the soft edge.
+    var more = quad.blur + pixel_of(quad.turn);
     if quad.source == 1u {
         // The picture of a letter has its own edge.
         more = 0.0;
@@ -90,7 +94,7 @@ fn fragment(corner: Corner) -> @location(0) vec4f {
     let letter = textureSampleLevel(letters, smooth_sampler, place, 0.0).r;
     let seen = textureSample(picture, smooth_sampler, place);
     let distance = edge(corner.at, quad.rect, quad.radius);
-    let pixel = max(fwidth(distance), 1e-5);
+    let pixel = pixel_of(quad.turn);
 
     let run = dot(corner.at - quad.rect.xy - quad.rect.zw * 0.5, quad.along)
         / max(dot(abs(quad.along), quad.rect.zw), 1e-5) + 0.5;

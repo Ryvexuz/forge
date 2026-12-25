@@ -336,6 +336,21 @@ pub enum Prop {
 const FAR: f32 = 1e6;
 
 impl Prop {
+    /// Whether it counts for a [`crate::Span`].
+    pub const fn is_about_text(&self) -> bool {
+        matches!(
+            self,
+            Self::Color(_)
+                | Self::TextSize(_)
+                | Self::Weight(_)
+                | Self::Italic(_)
+                | Self::Font(_)
+                | Self::Outline(_)
+                | Self::OutlineColor(_)
+                | Self::TextShadow(_)
+        )
+    }
+
     /// Reads a property as a script writes it. `None` if there is none of that name.
     pub fn parse(name: &str, value: &Value) -> Option<Result<Self, String>> {
         let near = |v: Result<f32, String>| {

@@ -12,6 +12,7 @@ use mlua::{Error, Function, Lua, MultiValue, Table, Thread, Value, VmState};
 
 use crate::fault::FaultKind;
 use crate::host::{EntityId, GameHost, ScriptBinding};
+use crate::interface::Screens;
 use crate::net::{Allowance, Call, NetDeclaration, PlayerId, Side};
 use crate::runtime::Event;
 use crate::value::ScriptValue;
@@ -198,6 +199,7 @@ pub(crate) struct Shared {
     pub calls: RefCell<Vec<Call>>,
     /// Replicated values that changed, with the old value.
     pub changes: RefCell<Vec<(EntityId, String, Option<ScriptValue>)>>,
+    pub screens: RefCell<Screens>,
 }
 
 impl Shared {
@@ -230,6 +232,7 @@ impl Shared {
             allowances: RefCell::new(BTreeMap::new()),
             calls: RefCell::new(Vec::new()),
             changes: RefCell::new(Vec::new()),
+            screens: RefCell::new(Screens::default()),
         }
     }
 

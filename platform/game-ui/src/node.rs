@@ -236,6 +236,30 @@ impl Node {
         self
     }
 
+    /// The pictures and fonts it asks for, with everything in it.
+    pub fn assets(&self, picture: &mut dyn FnMut(&str), font: &mut dyn FnMut(&str)) {
+        if let Kind::Image { asset, .. } = &self.kind {
+            picture(asset);
+        }
+        let mut spans: &[Span] = &[];
+        if let Kind::Text(all) = &self.kind {
+            spans = all;
+        }
+        let props = [&self.props, &self.enter, &self.leave].into_iter();
+        let props = (props.chain(self.states.iter().map(|(_, props)| props)))
+            .chain(spans.iter().map(|span| &span.props));
+        for prop in props.flatten() {
+            if let Prop::Font(name) = prop
+                && !name.is_empty()
+            {
+                font(name);
+            }
+        }
+        for child in &self.children {
+            child.assets(picture, font);
+        }
+    }
+
     /// Whether the player can do something with it.
     pub(crate) fn reacts(&self) -> bool {
         let control = matches!(

@@ -270,6 +270,11 @@ impl Ui {
         self.focused_field().is_some()
     }
 
+    /// Whether keys and gamepad go to a screen, and not to the game.
+    pub fn is_driven(&self) -> bool {
+        self.driven().is_some()
+    }
+
     /// Puts a `placed` screen at a point in pixels, or hides it.
     pub fn place(&mut self, name: &str, at: Option<[f32; 2]>) {
         for screen in self.screens.iter_mut().filter(|s| s.name == name) {
@@ -503,7 +508,7 @@ impl Ui {
                 modal
             }
             Input::Accept(down) => self.accept(*down) || modal,
-            Input::Back => self.back() || modal,
+            Input::Back => self.back(),
             Input::Text(text) => self.typed(text) || modal,
             Input::Key(key) => self.key(*key) || modal,
         }
@@ -638,6 +643,7 @@ impl Ui {
         true
     }
 
+    /// Without a node that listens, the way back is up to the game, even from a modal screen.
     fn back(&mut self) -> bool {
         let Some(at) = self.driven() else {
             return false;
@@ -649,8 +655,14 @@ impl Ui {
         let id = path.iter().rev().find(listens).map(|item| item.id);
         if let Some(id) = id {
             self.tell(at, id, When::Back, None);
+            return true;
         }
-        true
+        // It ends typing.
+        let typing = self.focused_field().is_some() && !self.screens[at].options.modal;
+        if typing {
+            self.screens[at].busy.focus = None;
+        }
+        typing
     }
 
     /// Moves the focus, or the slider that has it.

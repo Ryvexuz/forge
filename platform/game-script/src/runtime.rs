@@ -12,6 +12,7 @@ use mlua::{Function, IntoLuaMulti, Lua, Table, Value};
 use crate::api::{entity, entity_or_nil, from_lua, kind, to_lua, vector};
 use crate::fault::{Fault, FaultKind};
 use crate::host::{EntityId, GameHost, LogLevel, ScriptBinding};
+use crate::interface::Handler;
 use crate::net::{self, Audience, Call, NetDeclaration, PlayerId};
 use crate::shared::{Action, Loading, Phase, ScriptLimits, Shared, Timer};
 use crate::value::ScriptValue;
@@ -210,8 +211,8 @@ impl ScriptRuntime {
 
     /// Replaces a script or module while the game runs.
     ///
-    /// Entities keep the entries of their `persist` table and their random numbers. Timers and
-    /// waiting tasks of the old version end, so scripts start theirs again in `on_reload`; `start`
+    /// Entities keep the entries of their `persist` table and their random numbers. Timers, waiting
+    /// tasks and screens of the old version end, so scripts start theirs again in `on_reload`; `start`
     /// does not run a second time. Entities that an error had stopped run again.
     ///
     /// If the new version does not compile, or fails while it loads for any entity, everything
@@ -295,6 +296,7 @@ impl ScriptRuntime {
             for (id, loaded) in entities {
                 report.dropped_state.extend(loaded.dropped.iter().cloned());
                 self.shared.timers.borrow_mut().remove_entity(id);
+                self.shared.screens.borrow_mut().leave(id);
                 self.install(id, loaded);
                 reloaded.insert(id);
             }
@@ -312,6 +314,7 @@ impl ScriptRuntime {
             let phase = self.usual_phase(id);
             self.call_hook(id, phase, "on_reload", |_| Ok(()));
         }
+        self.shared.close_screens();
         report
     }
 
@@ -350,6 +353,7 @@ impl ScriptRuntime {
     /// Drops what the interpreters share about an entity.
     fn forget(&self, entity: EntityId) {
         self.shared.timers.borrow_mut().remove_entity(entity);
+        self.shared.screens.borrow_mut().leave(entity);
         self.shared.nets.borrow_mut().remove(&entity);
         let mut allowances = self.shared.allowances.borrow_mut();
         allowances.retain(|(id, _, _), _| *id != entity);
@@ -366,9 +370,15 @@ impl ScriptRuntime {
         self.shared.events.borrow_mut().push((target, event));
     }
 
+    /// Has the function of a script called that belongs to a handler of [`GameHost::show_screen`].
+    /// `value` is the new value of a control.
+    pub fn screen_used(&mut self, handler: u64, value: Option<ScriptValue>) {
+        self.shared.screens.borrow_mut().used.push((handler, value));
+    }
+
     /// Runs one fixed step. `contacts` are those physics found since the last one, in any order.
     ///
-    /// Order: new scripts load and start, contacts, events, timers, `fixed_update`, and last
+    /// Order: new scripts load and start, contacts, screens, events, timers, `fixed_update`, and last
     /// `on_destroy`. Within each part entities go by ascending id.
     pub fn fixed_update(&mut self, host: &mut dyn GameHost, dt: f64, contacts: &[Contact]) {
         let shared = self.shared.clone();
@@ -434,10 +444,12 @@ impl ScriptRuntime {
             self.start_waiting();
             self.show_changes();
             self.run_calls(false);
+            self.use_screens();
             self.deliver_events(events);
             self.run_timers(age);
             self.adopt_spawned();
             self.destroy_doomed();
+            shared.close_screens();
         });
     }
 
@@ -492,6 +504,7 @@ impl ScriptRuntime {
             for id in self.ids() {
                 self.call_hook(id, Phase::Frame, "frame_update", |_| Ok(dt));
             }
+            shared.close_screens();
         });
     }
 
@@ -581,6 +594,7 @@ impl ScriptRuntime {
         }
         self.deliver_contacts(contacts);
         self.run_calls(true);
+        self.use_screens();
         self.deliver_events(events);
         self.run_timers(age);
         for id in self.ids() {
@@ -590,6 +604,7 @@ impl ScriptRuntime {
         self.destroy_doomed();
         self.show_changes();
         self.run_calls(false);
+        self.shared.close_screens();
     }
 
     /// The hooks that decide the game run on the server, and not for things that only one computer
@@ -795,6 +810,30 @@ impl ScriptRuntime {
                 }
             }
         }
+    }
+
+    /// Runs what belongs to the buttons and controls that the player has used.
+    fn use_screens(&mut self) {
+        let used = std::mem::take(&mut self.shared.screens.borrow_mut().used);
+        for (number, value) in used {
+            let handler = self.shared.screens.borrow().handler(number);
+            let Some(Handler { entity, run, .. }) = handler else {
+                continue;
+            };
+            if self.shared.is_doomed(entity) {
+                continue;
+            }
+            let shared = self.shared.clone();
+            let phase = self.usual_phase(entity);
+            self.call(entity, phase, "ui", |_, lua| {
+                let args = value.map(|value| to_lua(lua, &value)).transpose()?;
+                let id = shared.timers.borrow_mut().new_id();
+                let thread = lua.create_thread(run)?;
+                let args = args.into_iter().collect();
+                shared.run_task(id, thread, args).map(|_| ())
+            });
+        }
+        self.shared.screens.borrow_mut().forget_old();
     }
 
     fn deliver_events(&mut self, events: Vec<(Option<EntityId>, Event)>) {
@@ -1012,6 +1051,7 @@ impl ScriptRuntime {
         instance.hooks = Hooks::default();
         instance.persisted = None;
         self.shared.timers.borrow_mut().remove_entity(id);
+        self.shared.screens.borrow_mut().leave(id);
         let Some(fault) = fault else {
             return;
         };

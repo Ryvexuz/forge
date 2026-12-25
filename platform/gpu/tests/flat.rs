@@ -262,8 +262,10 @@ fn letters_and_pictures_keep_their_order() {
         ..FlatFrame::default()
     };
     let image = paper.draw(&frame);
-    assert_eq!(at(&image, 2, 2), [255, 255, 0]);
-    assert_eq!(at(&image, 6, 2), [0; 3]);
+    // Enlarged four times it is smooth. These pixels are an eighth of a square off the middle of
+    // theirs both ways, so they have 7/8 * 7/8 + 1/8 * 1/8 of the yellow, and the rest.
+    assert!(near(at(&image, 2, 2), [199, 199, 0]));
+    assert!(near(at(&image, 6, 2), [56, 56, 0]));
     assert_eq!(at(&image, 31, 2), [0, 0, 255]);
     assert_eq!(at(&image, 40, 8), [255, 0, 0]);
     assert_eq!(at(&image, 42, 8), [0, 0, 255]);

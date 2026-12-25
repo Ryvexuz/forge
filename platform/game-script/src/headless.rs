@@ -12,6 +12,7 @@ use foundation::hash::Fnv1a64Hasher;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
+use game_ui::{Node, When};
 use live_link::level_document::{
     AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, LevelDocument, PrefabInstance,
     ResolvedEntity, Shape,
@@ -19,8 +20,8 @@ use live_link::level_document::{
 
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
-    LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenText, ScriptBinding,
-    SoundRequest, Spawned, StingerRequest,
+    LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
+    ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
 use crate::net::{Call, CallTarget, PlayerId, Side};
 use crate::runtime::{Contact, ContactKind, Event, ScriptRuntime};
@@ -83,6 +84,7 @@ pub struct World {
     change: Option<LevelRequest>,
     pub texts: BTreeMap<String, ScreenText>,
     pub menus: BTreeMap<String, Menu>,
+    pub screens: BTreeMap<String, (Node, ScreenOptions)>,
     /// Sounds that were started and not stopped, by handle.
     pub sounds: BTreeMap<u64, SoundRequest>,
     /// Global sound parameters set by scripts.
@@ -278,6 +280,30 @@ impl HeadlessGame {
         Ok(())
     }
 
+    /// Uses the part `key` of a screen, as a player does. `value` is for controls.
+    pub fn use_screen(
+        &mut self,
+        screen: &str,
+        key: &str,
+        when: When,
+        value: Option<ScriptValue>,
+    ) -> Result<(), String> {
+        fn find<'a>(node: &'a Node, key: &str) -> Option<&'a Node> {
+            if node.key.as_deref() == Some(key) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| find(child, key))
+        }
+        let shown = self.world.screens.get(screen);
+        let (root, _) = shown.ok_or_else(|| format!("no screen `{screen}` is open"))?;
+        let node = find(root, key).ok_or_else(|| format!("`{screen}` has no part `{key}`"))?;
+        let handler = node.handlers.iter().find(|(known, _)| *known == when);
+        let (_, handler) =
+            handler.ok_or_else(|| format!("`{key}` in `{screen}` does not listen to that"))?;
+        self.scripts.screen_used(*handler, value);
+        Ok(())
+    }
+
     /// The first win or loss since the level started.
     pub fn outcome(&self) -> Outcome {
         match &self.world.outcome {
@@ -364,6 +390,7 @@ impl World {
             change: None,
             texts: BTreeMap::new(),
             menus: BTreeMap::new(),
+            screens: BTreeMap::new(),
             sounds: BTreeMap::new(),
             sound_params: BTreeMap::new(),
             sound_states: BTreeMap::new(),
@@ -984,6 +1011,20 @@ impl GameHost for World {
 
     fn close_menu(&mut self, id: &str) {
         self.menus.remove(id);
+    }
+
+    fn show_screen(
+        &mut self,
+        name: &str,
+        node: Node,
+        options: ScreenOptions,
+    ) -> Result<(), String> {
+        self.screens.insert(name.to_owned(), (node, options));
+        Ok(())
+    }
+
+    fn close_screen(&mut self, name: &str) {
+        self.screens.remove(name);
     }
 
     fn save_value(&mut self, key: &str, value: Option<ScriptValue>) -> Result<(), String> {
