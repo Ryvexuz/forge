@@ -42,6 +42,7 @@ mod navigation;
 mod outline;
 mod playing;
 mod stage;
+mod thinking;
 mod view;
 
 pub use stage::Stage;
@@ -266,7 +267,8 @@ impl DockContent for Panels<'_> {
         }
         if let Some(path) = beside::path_of(panel) {
             let files = self.files.by_kind();
-            self.beside.show(ui, path, self.session, files);
+            let game = self.playing.as_ref().map(|playing| playing.game().0);
+            self.beside.show(ui, path, self.session, files, game);
             return;
         }
         Frame::new().inner_margin(Margin::same(4)).show(ui, |ui| {
@@ -406,8 +408,8 @@ impl LevelScreen {
         self.beside.get_mut(path)
     }
 
-    /// Open an animation graph, a sound bank or a particle effect of the
-    /// project in a panel.
+    /// Open an animation graph, a sound bank, a mind or another file of the project that has an
+    /// editor in a panel.
     pub fn open_file(&mut self, path: &str) {
         match self.beside.open(&self.session, path) {
             Ok(()) => {
@@ -662,6 +664,7 @@ impl LevelScreen {
             ("edit_bank", bank_of_selection(session).is_some()),
             ("edit_effect", effect_of_selection(session).is_some()),
             ("edit_decal", decal_of_selection(session).is_some()),
+            ("edit_mind", thinking::of_selection(session).is_some()),
             ("step", playing.as_ref().is_some_and(|game| game.paused)),
         ] {
             set(id, enabled, None);
@@ -899,11 +902,17 @@ impl LevelScreen {
                     self.open_file(&path);
                 }
             }
-            "new_bank" | "new_effect" | "new_decal" | "new_menu" => {
+            "edit_mind" => {
+                if let Some(path) = thinking::of_selection(&self.session) {
+                    self.open_file(&path);
+                }
+            }
+            "new_bank" | "new_effect" | "new_decal" | "new_mind" | "new_menu" => {
                 let new = match id {
                     "new_bank" => NEW_BANK,
                     "new_effect" => NEW_EFFECT,
                     "new_decal" => NEW_DECAL,
+                    "new_mind" => NEW_MIND,
                     _ => NEW_MENU,
                 };
                 // Beside others of its kind, or what it is made of.
@@ -1425,6 +1434,17 @@ const NEW_DECAL: NewFile = NewFile {
     stem: "decal",
     near: &[AssetKind::Decal],
     create: decal_screen::create,
+};
+
+const NEW_MIND: NewFile = NewFile {
+    title: "New Mind",
+    button: "Make Mind",
+    about: "What a character does and when: guards on patrol, enemies that chase and take cover, \
+            shy animals. Objects have minds, and senses to see and hear with.",
+    ending: mind_screen::ENDING,
+    stem: "mind",
+    near: &[AssetKind::Mind],
+    create: mind_screen::create,
 };
 
 const NEW_MENU: NewFile = NewFile {

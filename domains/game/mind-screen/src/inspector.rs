@@ -183,17 +183,26 @@ impl Work<'_> {
     }
 }
 
-/// Changes one of a list, or takes it away. `add` is what a new one is.
-fn list<T: Clone>(
-    rows: &mut Rows<'_, '_>,
-    work: &mut Work<'_>,
-    [name, add]: [&str; 2],
-    all: &[T],
+/// How a list of something is changed as text.
+struct Lines<T> {
+    /// Of one, and of the button for another one.
+    names: [&'static str; 2],
     shown: fn(&T) -> String,
+    /// Takes over the rest from the one that was there.
     read: fn(&T, &str) -> Result<T>,
-    get: impl Fn(&mut NodeDef) -> &mut Vec<T>,
+    get: fn(&mut NodeDef) -> &mut Vec<T>,
     new: T,
-) {
+}
+
+/// Changes one of a list, takes it away or adds another.
+fn list<T: Clone>(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, all: &[T], lines: Lines<T>) {
+    let Lines {
+        names: [name, add],
+        shown,
+        read,
+        get,
+        new,
+    } = lines;
     for (at, one) in all.iter().enumerate() {
         let mut text = shown(one);
         let (edit, gone) = rows.removable_text(&numbered(name, at), &mut text);
@@ -279,16 +288,14 @@ fn all(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, node: &NodeDef) {
         rows.section("A Good Place", |rows| place(rows, work, spots));
     }
     rows.section("Only While", |rows| {
-        list(
-            rows,
-            work,
-            ["Test", "Add Test"],
-            &node.when,
-            Test::to_string,
-            |_, text| Test::parse(text),
-            |node| &mut node.when,
-            Test::is("target"),
-        );
+        let tests = Lines {
+            names: ["Test", "Add Test"],
+            shown: Test::to_string,
+            read: |_, text| Test::parse(text),
+            get: |node| &mut node.when,
+            new: Test::is("target"),
+        };
+        list(rows, work, &node.when, tests);
         if node.when.is_empty() {
             note(
                 rows,
@@ -320,24 +327,22 @@ fn all(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, node: &NodeDef) {
                     }
                 });
         }
-        list(
-            rows,
-            work,
-            ["Task", "Add Task"],
-            &node.during,
-            |one| one.task.clone(),
-            |one, text| {
+        let tasks = Lines {
+            names: ["Task", "Add Task"],
+            shown: |one: &Service| one.task.clone(),
+            read: |one, text| {
                 Ok(Service {
                     task: text.trim().to_owned(),
                     ..one.clone()
                 })
             },
-            |node| &mut node.during,
-            Service {
+            get: |node| &mut node.during,
+            new: Service {
                 every: 0.5,
                 task: "look".into(),
             },
-        );
+        };
+        list(rows, work, &node.during, tasks);
     });
 }
 
@@ -464,7 +469,8 @@ fn score(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, child: usize, all: &[Scor
             });
         }
         let spec = || NumberSpec::default().range(-1e6, 1e6).decimals(0, 3);
-        let ends: [(&str, f32, f32, fn(&mut Score) -> &mut f32); 2] = [
+        type End = fn(&mut Score) -> &mut f32;
+        let ends: [(&str, f32, f32, End); 2] = [
             ("Bad at", 0.0, one.from, |one| &mut one.from),
             ("Good at", 1.0, one.to, |one| &mut one.to),
         ];
@@ -755,12 +761,12 @@ fn place(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, spots: &minds::SpotsDef) 
         note(rows, "Nothing is around the character itself.");
     }
     let id = work.id;
-    let mut values = [Some(spots.within.map(tidy))];
+    let mut values = [spots.within.map(tidy)];
     let spec = metres().range(0.0, 10_000.0);
     let edit = rows.between("Within", &mut values, spec, Some([0.0, 10.0]));
     work.document.apply("Within", edit, |mind| {
         let spots = mind.get_mut(id).and_then(of);
-        if let (Some(spots), [Some(within)]) = (spots, values) {
+        if let (Some(spots), [within]) = (spots, values) {
             spots.within = within.map(|value| value as f32);
         }
         Ok(())
@@ -794,7 +800,7 @@ fn place(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, spots: &minds::SpotsDef) 
     );
     let spec = NumberSpec::whole().range(1.0, 256.0);
     let tries = spots.tries as f32;
-    work.number(rows, "Places looked at", spec, 24.0, tries, |node, to| {
+    work.number(rows, "Places looked at", spec, 64.0, tries, |node, to| {
         if let Some(spots) = of(node) {
             spots.tries = to.round() as u32;
         }

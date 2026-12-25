@@ -1,5 +1,5 @@
 //! Files with an editor of their own that are open beside the level, each in a
-//! panel: animation graphs, sound banks, particle effects, decals and menus.
+//! panel: animation graphs, sound banks, particle effects, decals, minds and menus.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -7,15 +7,18 @@ use std::path::Path;
 use decal_screen::DecalScreen;
 use effect_screen::EffectScreen;
 use game_editor::session::Session;
+use game_runtime::world::Game;
 use graph_screen::GraphScreen;
 use live_link::level_document::AssetKind;
 use menu_screen::{Available, MenuScreen};
+use mind_screen::MindScreen;
 use preview_stage::{Scene, Sheet};
 use sound_screen::{SoundScreen, Sounds};
 use studio_ui::{Icon, TextureId, Ui};
 
 use crate::graphs;
 use crate::inspector::Files;
+use crate::thinking::Thinking;
 
 const PANEL: &str = "file:";
 
@@ -25,6 +28,7 @@ pub enum Editor {
     Bank(Box<SoundScreen>),
     Effect(Box<EffectScreen>),
     Decal(Box<DecalScreen>),
+    Mind(Box<MindScreen>),
     Menu(Box<MenuScreen>),
 }
 
@@ -36,6 +40,7 @@ macro_rules! each {
             Editor::Bank($screen) => $call,
             Editor::Effect($screen) => $call,
             Editor::Decal($screen) => $call,
+            Editor::Mind($screen) => $call,
             Editor::Menu($screen) => $call,
         }
     };
@@ -58,6 +63,7 @@ impl Editor {
             Some(AssetKind::Decal) => {
                 Self::Decal(Box::new(DecalScreen::open(session.root(), path)?))
             }
+            Some(AssetKind::Mind) => Self::Mind(Box::new(MindScreen::open(session.root(), path)?)),
             Some(AssetKind::Screen) => {
                 Self::Menu(Box::new(MenuScreen::open(session.root(), path)?))
             }
@@ -93,7 +99,7 @@ impl Editor {
     fn scene(&self) -> Option<Scene<'_>> {
         match self {
             Self::Graph(graph) => graph.trial().scene(),
-            Self::Bank(_) | Self::Menu(_) => None,
+            Self::Bank(_) | Self::Menu(_) | Self::Mind(_) => None,
             Self::Effect(effect) => effect.trial().scene(),
             Self::Decal(decal) => decal.trial().scene(),
         }
@@ -150,6 +156,8 @@ pub struct Beside {
     pub pictures: BTreeMap<String, TextureId>,
     /// The files that were shown in this frame.
     pub showing: BTreeSet<String>,
+    /// What the minds can name.
+    thinking: Thinking,
 }
 
 impl Beside {
@@ -221,7 +229,15 @@ impl Beside {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, path: &str, session: &Session, files: &Files) {
+    /// `game` is the one that plays now.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        path: &str,
+        session: &Session,
+        files: &Files,
+        game: Option<&Game>,
+    ) {
         let Some(editor) = self.open.get_mut(path) else {
             return;
         };
@@ -232,6 +248,10 @@ impl Beside {
             Editor::Graph(graph) => graph.show(ui, of(AssetKind::Model), picture),
             Editor::Effect(effect) => effect.show(ui, of(AssetKind::Texture), picture),
             Editor::Decal(decal) => decal.show(ui, of(AssetKind::Texture), picture),
+            Editor::Mind(mind) => {
+                self.thinking
+                    .show(ui, mind, session, of(AssetKind::Mind), game);
+            }
             Editor::Menu(menu) => {
                 let available = Available {
                     pictures: of(AssetKind::Texture),

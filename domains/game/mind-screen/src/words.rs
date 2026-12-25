@@ -3,8 +3,11 @@
 use minds::{Again, Does, NodeDef, Test, Turns};
 use studio_ui::Icon;
 
-/// The kinds of nodes as menus show them, in groups: the word in files, the name, and what it does.
-pub const GROUPS: [(&str, &[(&str, &str, &str)]); 3] = [
+/// The word in files, the name, and what it does.
+type Kind = (&'static str, &'static str, &'static str);
+
+/// The kinds of nodes as menus show them, in groups.
+pub const GROUPS: [(&str, &[Kind]); 3] = [
     (
         "Goes Through Others",
         &[

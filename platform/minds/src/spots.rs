@@ -36,7 +36,7 @@ impl Default for SpotsDef {
             near: None,
             away_from: None,
             apart: 0.0,
-            tries: 24,
+            tries: 64,
         }
     }
 }

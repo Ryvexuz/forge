@@ -133,10 +133,16 @@ pub enum News {
     Forgets(u64),
 }
 
+/// How many a character makes sure of at one look. In a crowd half of them are the nearest, and the
+/// others take turns.
+const MOST_LOOKS: usize = 8;
+
 /// The senses of one character.
 #[derive(Clone, Debug, Default)]
 pub struct Senses {
     known: BTreeMap<u64, Known>,
+    /// Who was the last to have a turn.
+    turn: u64,
 }
 
 impl Senses {
@@ -181,8 +187,9 @@ impl Senses {
         let narrow = def
             .sight
             .map_or(1.0, |sight| (sight.angle / 2.0).to_radians().cos());
-        for other in others {
-            let Some(sight) = def.sight else { break };
+        let mut near: Vec<(f32, Seen)> = Vec::new();
+        let sight = def.sight.unwrap_or_default();
+        for other in others.into_iter().filter(|_| def.sight.is_some()) {
             let way = other.at - eyes;
             let far = way.length();
             // Whoever is seen already is not lost at the very end of the range.
@@ -192,9 +199,20 @@ impl Senses {
                 .is_some_and(|known| known.seen);
             let range = sight.range * if before { 1.1 } else { 1.0 };
             let inside = sight.angle >= 360.0 || way.dot(ahead) >= narrow * far;
-            if far > range || (far > sight.near && !inside) {
-                continue;
+            if far <= range && (far <= sight.near || inside) {
+                near.push((far, other));
             }
+        }
+        for (_, later) in self.take_turns(&mut near) {
+            // Nobody looked, so it goes on as before.
+            if let Some(known) = self.known.get_mut(&later.entity)
+                && (known.seen || !known.noticed())
+            {
+                (known.at, known.when) = (later.at, now);
+            }
+            unseen.retain(|id| *id != later.entity);
+        }
+        for (far, other) in near {
             let head = other.at + Vec3::Y * other.up;
             if !clear(eyes, other.at, other.entity) && !clear(eyes, head, other.entity) {
                 continue;
@@ -239,6 +257,22 @@ impl Senses {
             stays
         });
         news
+    }
+
+    /// Leaves those that are looked at now, and returns the others.
+    fn take_turns(&mut self, near: &mut Vec<(f32, Seen)>) -> Vec<(f32, Seen)> {
+        if near.len() <= MOST_LOOKS {
+            return Vec::new();
+        }
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut rest = near.split_off(MOST_LOOKS / 2);
+        rest.sort_by_key(|(_, seen)| seen.entity);
+        let next = rest.partition_point(|(_, seen)| seen.entity <= self.turn);
+        let turn = next % rest.len();
+        rest.rotate_left(turn);
+        near.extend(rest.drain(..MOST_LOOKS / 2));
+        self.turn = near.last().map_or(0, |(_, seen)| seen.entity);
+        rest
     }
 
     /// Whether it hears a noise. Something in between makes that half as loud.
@@ -312,6 +346,47 @@ mod tests {
         senses.look(&SensesDef::default(), eyes, (now, 0.1), all, |_, _, _| {
             !wall
         })
+    }
+
+    #[test]
+    fn a_crowd_is_looked_at_in_turns() {
+        let def = SensesDef::default();
+        let mut senses = Senses::default();
+        let crowd: Vec<Seen> = (0..60)
+            .map(|n| Seen {
+                entity: n + 1,
+                at: Vec3::new((n % 6) as f32 - 2.5, 0.0, -5.0 - (n / 6) as f32),
+                up: 0.8,
+            })
+            .collect();
+        let mut asked = 0;
+        let mut look = |senses: &mut Senses, step: u32, hidden: u64| {
+            let mut most = 0;
+            let time = (f64::from(step) * 0.1, 0.1);
+            let news = senses.look(
+                &def,
+                (Vec3::ZERO, AHEAD),
+                time,
+                crowd.iter().copied(),
+                |_, _, who| {
+                    most += 1;
+                    who != hidden
+                },
+            );
+            asked = asked.max(most);
+            news
+        };
+        for step in 0..80 {
+            look(&mut senses, step, 0);
+        }
+        assert_eq!(senses.known().filter(|(_, known)| known.seen).count(), 60);
+        // One of those at the back is missed as soon as it has its turn.
+        let mut lost = Vec::new();
+        for step in 80..95 {
+            lost.extend(look(&mut senses, step, 57));
+        }
+        assert_eq!(lost, [News::Lost(57)]);
+        assert!(asked <= 2 * MOST_LOOKS, "{asked}");
     }
 
     #[test]

@@ -20,6 +20,8 @@ graph-screen = { path = "../graph-screen" }
 gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 menu-screen = { path = "../menu-screen" }
+mind-screen = { path = "../mind-screen" }
+minds = { path = "../../../platform/minds" }
 preview-stage = { path = "../preview-stage" }
 project-screen = { path = "../project-screen" }
 sound-screen = { path = "../sound-screen" }

@@ -29,6 +29,7 @@ mod moving;
 mod navigation;
 mod sequence;
 mod shape;
+mod thinking;
 mod values;
 
 use shape::collider;
@@ -414,6 +415,7 @@ pub fn file_icon(kind: AssetKind) -> Icon {
         AssetKind::Animation => Icon::Curve,
         AssetKind::Effect => Icon::Sparks,
         AssetKind::Decal => Icon::Image,
+        AssetKind::Mind => Icon::Tree,
         AssetKind::Sequence => Icon::Camera,
         AssetKind::Screen => Icon::Select,
         AssetKind::Font => Icon::Letter,
@@ -534,6 +536,7 @@ impl Inspector {
                             Icon::Sparks,
                         ),
                         ("edit_decal", "Decal", "Edit Decal", Icon::Image),
+                        ("edit_mind", "Mind file", "Edit Mind", Icon::Tree),
                     ] {
                         if offered(id) {
                             rows.section(title, |rows| {
@@ -710,7 +713,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 20] = [
+    let sections: [(&str, Has, Take, Show); 22] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -792,6 +795,18 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.walker.is_some(),
             |c| c.walker = None,
             navigation::walker,
+        ),
+        (
+            "Mind",
+            |c| c.mind.is_some(),
+            |c| c.mind = None,
+            |rows, work| thinking::file(rows, work, "What it does"),
+        ),
+        (
+            "Senses",
+            |c| c.senses.is_some(),
+            |c| c.senses = None,
+            thinking::senses,
         ),
         (
             "Nav Link",
@@ -1296,7 +1311,7 @@ fn missing(
     work: &mut Work<'_>,
     commands: &mut CommandSet,
 ) -> Option<&'static str> {
-    let kinds: [(&'static str, bool); 14] = [
+    let kinds: [(&'static str, bool); 15] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
         // What breaks falls as its material says.
         (
@@ -1333,6 +1348,7 @@ fn missing(
         ("part_camera", work.all(|c| c.camera.is_some())),
         ("part_start", work.all(|c| c.spawn.is_some())),
         ("part_walker", work.all(|c| c.walker.is_some())),
+        ("part_senses", work.all(|c| c.senses.is_some())),
         ("part_nav_link", work.all(|c| c.nav_link.is_some())),
         ("part_nav_volume", work.all(|c| c.nav_volume.is_some())),
     ];
@@ -1361,6 +1377,9 @@ fn missing(
     }
     if !work.all(|c| c.sequence.is_some()) {
         sequence::file(rows, work, "Cutscene");
+    }
+    if !work.all(|c| c.mind.is_some()) {
+        thinking::file(rows, work, "Mind");
     }
     if !work.all(|c| c.script.is_some()) {
         script_file(rows, work, "Script");
@@ -1414,6 +1433,9 @@ pub fn add_part(
         }
         "part_camera" => {
             parts.camera.get_or_insert(CAMERA);
+        }
+        "part_senses" => {
+            parts.senses.get_or_insert_default();
         }
         "part_start" => {
             parts.spawn.get_or_insert_with(|| "player".to_owned());

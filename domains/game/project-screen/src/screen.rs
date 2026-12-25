@@ -765,6 +765,7 @@ impl ProjectScreen {
                     | AssetKind::SoundBank
                     | AssetKind::Effect
                     | AssetKind::Decal
+                    | AssetKind::Mind
                     | AssetKind::Screen,
                 ),
             ) => Some(Pick::Edit(path)),

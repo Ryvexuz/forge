@@ -45,21 +45,23 @@ const WORKER: &str = r#"
 const NOISY: &str = r#"
     local P = parameters({ far = 10 })
     function start()
-        task.wait(0.1)
-        entity:make_noise(P.far)
+        task.delay(0.1, function() entity:make_noise(P.far) end)
     end
 "#;
 /// Goes over to another mind after a while.
 const TURNCOAT: &str = r#"
+    local function says() print(table.concat(entity:doing(), " ")) end
     function start()
-        task.wait(0.5)
-        print(table.concat(entity:doing(), " "))
-        entity:use_mind("rest")
-        task.wait(0.1)
-        print(table.concat(entity:doing(), " "))
-        entity:use_mind(nil)
-        task.wait(0.1)
-        print(table.concat(entity:doing(), " "))
+        task.spawn(function()
+            task.wait(0.5)
+            says()
+            entity:use_mind("rest")
+            task.wait(0.1)
+            says()
+            entity:use_mind(nil)
+            task.wait(0.1)
+            says()
+        end)
     end
 "#;
 const SCRIPTS: [(&str, &str); 4] = [
@@ -98,7 +100,7 @@ fn floor() -> String {
 
 fn body(entities: &str) -> String {
     format!(
-        "world\n  size 400 60 400\n  navigation radius 0.4 height 1.8 climb 0.35 slope 50\n{}{entities}",
+        "world\n  remember\n  size 400 60 400\n  navigation radius 0.4 height 1.8 climb 0.35 slope 50\n{}{entities}",
         floor()
     )
 }
@@ -309,12 +311,9 @@ fn who_has_little_health_flees_into_cover() {
     game.world_mut()
         .set_property(coward, "health", health)
         .unwrap();
-    step(&mut game);
-    assert!(
-        doing(&game, "Coward").contains("Hide"),
-        "{}",
-        doing(&game, "Coward")
-    );
+    until(&mut game, 30, "goes to hide", |game| {
+        doing(game, "Coward") == "Hide"
+    });
     until(&mut game, 600, "is there", |game| {
         let Some(ScriptValue::Vec3(cover)) = known(game, "Coward", "cover") else {
             return false;
@@ -397,8 +396,8 @@ fn a_mind_has_the_script_do_things() {
     let aims = said.iter().filter(|line| *line == "aims").count();
     assert!((2..=4).contains(&aims), "{said:?}");
     let rest: Vec<&String> = said.iter().filter(|line| *line != "aims").collect();
-    assert_eq!(rest, ["struck 3", "done 7 true", "long"]);
-    // The last one waits, and the long one was stopped by its limit.
+    assert_eq!(rest, ["struck 3", "long", "done 7 true"]);
+    // What is told is heard in the next step. The last one waits, and the long one was stopped by its limit.
     assert_eq!(doing(&game, "Worker"), "Rest");
 }
 
@@ -520,14 +519,16 @@ fn only_the_server_thinks_and_guests_see_it() {
     table.until(900, "the guest plays", |table| {
         table.guests[0].world().find_by_name("Guard").is_some()
     });
+    table.until(300, "runs", |table| {
+        assert_eq!(doing(&table.guests[0], "Guard"), "");
+        doing(&table.server, "Guard") == "Chase"
+    });
     table.until(900, "is there", |table| {
         distance(&table.server, "Guard", "Thief") < 1.6
     });
     table.wait(60);
     let (server, guest) = (&table.server, &table.guests[0]);
     assert!(position(server, "Guard").distance(position(guest, "Guard")) < 0.1);
-    assert!(doing(server, "Guard").contains("Chase"));
-    assert_eq!(doing(guest, "Guard"), "");
     assert_eq!(guest.world().walking(id(guest, "Guard")), Walking::Idle);
 }
 

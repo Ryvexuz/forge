@@ -257,7 +257,87 @@ impl Stature {
     }
 }
 
+/// What goes on in a character, for the people who make it. See [`World::watch_mind`].
+#[derive(Clone, Debug, Default)]
+pub struct MindReport {
+    /// The nodes of one file, in its order.
+    pub nodes: Vec<minds::Shown>,
+    /// Everything that it knows, by name.
+    pub known: Vec<(String, String)>,
+}
+
 impl World {
+    /// Those who have a mind with nodes from an asset, and what people call them. No two are
+    /// called the same.
+    pub fn who_thinks(&self, asset: &str) -> Vec<(EntityId, String)> {
+        let has = |thinker: &Thinker| {
+            let plan = thinker.mind.as_ref().map(Mind::plan);
+            plan.is_some_and(|plan| {
+                (0..plan.len()).any(|at| plan.origin(at).is_some_and(|(file, _)| file == asset))
+            })
+        };
+        let all = self.minds.all.iter().filter(|(_, thinker)| has(thinker));
+        let named: Vec<(EntityId, &str)> = all
+            .filter_map(|(id, _)| Some((*id, self.entities.get(*id)?.name.as_str())))
+            .collect();
+        let mut times: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, name) in &named {
+            *times.entry(name).or_default() += 1;
+        }
+        let called = |(id, name): &(EntityId, &str)| {
+            let name = match times[name] {
+                1 if !name.is_empty() => (*name).to_owned(),
+                _ => format!("{name} #{id}").trim_start().to_owned(),
+            };
+            (*id, name)
+        };
+        named.iter().map(called).collect()
+    }
+
+    /// What goes on in the nodes that a character has from an asset, and what it knows.
+    pub fn watch_mind(&self, id: EntityId, asset: &str) -> Option<MindReport> {
+        let mind = self.minds.all.get(&id)?.mind.as_ref()?;
+        let mut nodes: BTreeMap<usize, minds::Shown> = BTreeMap::new();
+        for at in 0..mind.plan().len() {
+            let (Some((file, place)), Some(new)) = (mind.plan().origin(at), mind.shown(at)) else {
+                continue;
+            };
+            if file != asset {
+                continue;
+            }
+            // A file can be there twice, and then the one shows with which more goes on.
+            let known = nodes.entry(place).or_insert(new);
+            if (new.running, -new.ago) > (known.running, -known.ago) {
+                *known = new;
+            }
+        }
+        let known = self.entities.get(id)?.properties.iter();
+        Some(MindReport {
+            nodes: nodes.into_values().collect(),
+            known: known
+                .map(|(name, value)| (name.clone(), self.in_words(value)))
+                .collect(),
+        })
+    }
+
+    /// A value for people.
+    fn in_words(&self, value: &ScriptValue) -> String {
+        match value {
+            ScriptValue::Bool(true) => "yes".to_owned(),
+            ScriptValue::Bool(false) => "no".to_owned(),
+            ScriptValue::Number(value) => format!("{}", (value * 100.0).round() / 100.0),
+            ScriptValue::Text(value) => value.clone(),
+            ScriptValue::Vec3([x, y, z]) => format!("{x:.1}, {y:.1}, {z:.1}"),
+            ScriptValue::Entity(id) => match self.entities.get(*id) {
+                Some(entity) if !entity.name.is_empty() => entity.name.clone(),
+                Some(_) => format!("#{id}"),
+                None => format!("#{id}, which is gone"),
+            },
+            ScriptValue::List(all) => format!("list of {}", all.len()),
+            ScriptValue::Map(all) => format!("table of {}", all.len()),
+        }
+    }
+
     fn stature(&self, id: EntityId) -> Option<Stature> {
         self.entities.get(id)?;
         let (feet, up) = self.footing(id)?;

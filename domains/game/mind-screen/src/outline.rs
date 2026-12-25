@@ -176,11 +176,11 @@ impl Outline {
                 return;
             };
             let mut rest = rect;
-            if let Some((mark, ink, says)) = watched.and_then(|watched| watched.mark(key, &p)) {
+            if let Some((mark, ink, says)) = watched.and_then(|watched| watched.mark(key, p)) {
                 let place = rect.left_center() + vec2(8.0, 0.0);
                 let place = Rect::from_center_size(place, vec2(12.0, 12.0));
                 mark.paint(ui.painter(), place, ink);
-                let id = ui.id().with(("state", key));
+                let id = ui.scope_id().with(("state", key));
                 ui.interact(place, id, Sense::hover()).on_hover_text(says);
             }
             rest.min.x += 20.0;

@@ -95,7 +95,7 @@ entries of a child are multiplied, so one that is 0 rules it out. A child with a
 | `seeing` | none | From there that one is in sight |
 | `near`, `away_from` | none | Better the nearer to it, and the further from it |
 | `apart` | 0 | Metres to where others of this kind are or go |
-| `tries` | 24 | How many places are looked at |
+| `tries` | 64 | How many places are looked at. The best come first, and it ends with the first that will do |
 
 ## Tests
 
@@ -118,7 +118,8 @@ second.
 `SensesDef` says whom a character can see and hear. Somebody in sight is noticed after `notice` seconds
 at the end of the range, and sooner the nearer they are. A glimpse is not enough and fades. Whoever is
 out of sight is remembered for `remember` seconds, with the place where they were last. A noise that
-something is in the way of only carries half as far.
+something is in the way of only carries half as far. In a crowd a character looks at the nearest four
+each time and at four of the others in turn.
 
 In a game a level has them as `senses`, and what they find out is known under `target`, `target_seen`,
 `target_at` and `heard_at`. The scripts of the character get the events `sees`, `loses`, `forgets` and

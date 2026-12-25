@@ -36,7 +36,7 @@ icons! {
     Select, Move, Rotate, Scale, Keyframe, Curve,
     Info, Warning, Error, Success,
     SortUp, SortDown, Dock, Grid,
-    Flag, Zone, Sparks, Letter, Wheel,
+    Flag, Zone, Sparks, Letter, Wheel, Tree,
 }
 
 /// Maps the 16 by 16 grid onto the screen.
@@ -402,6 +402,14 @@ impl Icon {
                     for (y, dy) in [(2.0, 1.0), (14.0, -1.0)] {
                         p.line(&[(x + 4.0 * dx, y), (x, y), (x, y + 4.0 * dy)]);
                     }
+                }
+            }
+            Self::Tree => {
+                // One thing, and what it is made of.
+                p.line(&[(8.0, 5.0), (8.0, 8.0)]);
+                p.line(&[(3.5, 11.0), (3.5, 8.0), (12.5, 8.0), (12.5, 11.0)]);
+                for (x, y) in [(8.0, 3.5), (3.5, 12.0), (12.5, 12.0)] {
+                    p.dot(x, y, 1.8);
                 }
             }
             Self::Letter => {

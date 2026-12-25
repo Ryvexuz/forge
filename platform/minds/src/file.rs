@@ -230,7 +230,7 @@ impl Form for NodeDef {
         let word = value.as_object().ok_or("needs { }")?.get("do");
         let word = word.ok_or("`do` is missing")?.as_str().unwrap_or("");
         let does = Does::usual(word)
-            .ok_or_else(|| format!("`do`: needs one of {}", Does::WORDS.join(" ")))?;
+            .ok_or_else(|| format!("`do`: `{word}` is none of {}", Does::WORDS.join(" ")))?;
         read_record(value, Self::new(does))
     }
     fn write(&self) -> JsonValue {

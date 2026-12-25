@@ -1,16 +1,112 @@
-{"format":"mind","version":1,"root":{"do":"first","name":"Guard","children":[
-{"do":"task","name":"Strike","when":["target_seen","distance target < 1.8"],"cooldown":1,"task":"strike"},
-{"do":"go","name":"Chase","when":["target_seen"],"to":"target","near":1.5,"speed":4},
-{"do":"all","name":"Search","when":["target"],"children":[
- {"do":"go","name":"Go where it was","to":"target_at"},
- {"do":"all","name":"Look around","again":3,"children":[
-  {"do":"find","key":"spot","around":"target_at","within":[2,6]},
-  {"do":"go","to":"spot"},
-  {"do":"wait","seconds":1.5,"spread":0.5}]}]},
-{"do":"all","name":"Go to a noise","when":["heard_at","age heard_at < 10"],"cooldown":3,"children":[
- {"do":"go","to":"heard_at"},
- {"do":"wait","seconds":3,"spread":1}]},
-{"do":"all","name":"Patrol","children":[
- {"do":"find","key":"spot","within":[4,12]},
- {"do":"go","to":"spot"},
- {"do":"wait","seconds":2,"spread":1}]}]}}
+{
+  "format": "mind",
+  "root": {
+    "children": [
+      {
+        "cooldown": 1,
+        "do": "task",
+        "name": "Strike",
+        "task": "strike",
+        "when": [
+          "target_seen",
+          "distance target < 1.8"
+        ]
+      },
+      {
+        "do": "go",
+        "name": "Chase",
+        "near": 1.5,
+        "speed": 4,
+        "to": "target",
+        "when": [
+          "target_seen"
+        ]
+      },
+      {
+        "children": [
+          {
+            "do": "go",
+            "name": "Go where it was",
+            "to": "target_at"
+          },
+          {
+            "again": 3,
+            "children": [
+              {
+                "around": "target_at",
+                "do": "find",
+                "key": "spot",
+                "within": [
+                  2,
+                  6
+                ]
+              },
+              {
+                "do": "go",
+                "to": "spot"
+              },
+              {
+                "do": "wait",
+                "seconds": 1.5,
+                "spread": 0.5
+              }
+            ],
+            "do": "all",
+            "name": "Look around"
+          }
+        ],
+        "do": "all",
+        "name": "Search",
+        "when": [
+          "target"
+        ]
+      },
+      {
+        "children": [
+          {
+            "do": "go",
+            "to": "heard_at"
+          },
+          {
+            "do": "wait",
+            "seconds": 3,
+            "spread": 1
+          }
+        ],
+        "cooldown": 3,
+        "do": "all",
+        "name": "Go to a noise",
+        "when": [
+          "heard_at",
+          "age heard_at < 10"
+        ]
+      },
+      {
+        "children": [
+          {
+            "do": "find",
+            "key": "spot",
+            "within": [
+              4,
+              12
+            ]
+          },
+          {
+            "do": "go",
+            "to": "spot"
+          },
+          {
+            "do": "wait",
+            "seconds": 2,
+            "spread": 1
+          }
+        ],
+        "do": "all",
+        "name": "Patrol"
+      }
+    ],
+    "do": "first",
+    "name": "Guard"
+  },
+  "version": 1
+}

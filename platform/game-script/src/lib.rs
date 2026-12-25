@@ -60,5 +60,10 @@ pub use shared::ScriptLimits;
 pub use sight::{ControlName, Device, Finish, SightHost};
 pub use value::ScriptValue;
 
+/// Whether the game calls the function of a script with this name by itself.
+pub fn is_hook(name: &str) -> bool {
+    vm::HOOKS.contains(&name)
+}
+
 /// Type definitions of the script API for editors, in the format `luau-lsp` reads.
 pub const TYPE_DEFINITIONS: &str = include_str!("../types/forge.d.luau");

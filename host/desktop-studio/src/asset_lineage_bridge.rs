@@ -1009,6 +1009,7 @@ pub fn classify_studio(record: &AssetRecord) -> String {
         AssetKind::Animation
         | AssetKind::Effect
         | AssetKind::Decal
+        | AssetKind::Mind
         | AssetKind::Sequence
         | AssetKind::Screen => "game",
         AssetKind::Script => "dev",

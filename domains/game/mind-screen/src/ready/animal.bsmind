@@ -1,8 +1,68 @@
-{"format":"mind","version":1,"root":{"do":"first","name":"Shy Animal","children":[
-{"do":"go","name":"Run away","when":["target","distance target < 8"],"keep":true,"to":"target","speed":7,"away":18},
-{"do":"face","name":"Listen","when":["heard_at","age heard_at < 2"],"cooldown":2,"to":"heard_at"},
-{"do":"random","name":"Live","weights":[3,1],"children":[
- {"do":"wait","name":"Graze","seconds":5,"spread":3},
- {"do":"all","name":"Wander","children":[
-  {"do":"find","key":"spot","within":[3,9],"away_from":"target","apart":1},
-  {"do":"go","to":"spot"}]}]}]}}
+{
+  "format": "mind",
+  "root": {
+    "children": [
+      {
+        "away": 18,
+        "do": "go",
+        "keep": true,
+        "name": "Run away",
+        "speed": 7,
+        "to": "target",
+        "when": [
+          "target",
+          "distance target < 8"
+        ]
+      },
+      {
+        "cooldown": 2,
+        "do": "face",
+        "name": "Listen",
+        "to": "heard_at",
+        "when": [
+          "heard_at",
+          "age heard_at < 2"
+        ]
+      },
+      {
+        "children": [
+          {
+            "do": "wait",
+            "name": "Graze",
+            "seconds": 5,
+            "spread": 3
+          },
+          {
+            "children": [
+              {
+                "apart": 1,
+                "away_from": "target",
+                "do": "find",
+                "key": "spot",
+                "within": [
+                  3,
+                  9
+                ]
+              },
+              {
+                "do": "go",
+                "to": "spot"
+              }
+            ],
+            "do": "all",
+            "name": "Wander"
+          }
+        ],
+        "do": "random",
+        "name": "Live",
+        "weights": [
+          3,
+          1
+        ]
+      }
+    ],
+    "do": "first",
+    "name": "Shy Animal"
+  },
+  "version": 1
+}

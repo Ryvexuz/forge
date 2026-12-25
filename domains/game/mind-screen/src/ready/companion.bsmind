@@ -1,7 +1,58 @@
-{"format":"mind","version":1,"root":{"do":"first","name":"Companion","children":[
-{"do":"go","name":"Catch up","when":["friend","distance friend > 5"],"keep":true,"to":"friend","near":2.5,"speed":5},
-{"do":"face","name":"See what is there","when":["target"],"cooldown":4,"to":"target"},
-{"do":"all","name":"Make room","when":["friend","distance friend < 1"],"children":[
- {"do":"find","key":"spot","around":"friend","within":[1.5,3]},
- {"do":"go","to":"spot"}]},
-{"do":"wait","name":"Wait","seconds":1}]}}
+{
+  "format": "mind",
+  "root": {
+    "children": [
+      {
+        "do": "go",
+        "keep": true,
+        "name": "Catch up",
+        "near": 2.5,
+        "speed": 5,
+        "to": "friend",
+        "when": [
+          "friend",
+          "distance friend > 5"
+        ]
+      },
+      {
+        "cooldown": 4,
+        "do": "face",
+        "name": "See what is there",
+        "to": "target",
+        "when": [
+          "target"
+        ]
+      },
+      {
+        "children": [
+          {
+            "around": "friend",
+            "do": "find",
+            "key": "spot",
+            "within": [
+              1.5,
+              3
+            ]
+          },
+          {
+            "do": "go",
+            "to": "spot"
+          }
+        ],
+        "do": "all",
+        "name": "Make room",
+        "when": [
+          "friend",
+          "distance friend < 1"
+        ]
+      },
+      {
+        "do": "wait",
+        "name": "Wait"
+      }
+    ],
+    "do": "first",
+    "name": "Companion"
+  },
+  "version": 1
+}

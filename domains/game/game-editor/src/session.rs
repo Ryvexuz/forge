@@ -17,6 +17,7 @@ use live_link::land::{Land, TILE};
 use live_link::level_document::{
     Asset, AssetKind, Components, Decal, Effect, Entity, LevelDocument, Sequence, Sound, Terrain,
 };
+use minds::MindDef;
 use sequence::SequenceDef;
 use vfx::EffectDef;
 
@@ -341,6 +342,23 @@ impl Session {
                 let picture =
                     |file| Ok((AssetKind::Texture, part(path, file, AssetKind::Texture)?));
                 decal.pictures().map(picture).collect()
+            }
+            AssetKind::Mind => {
+                // Those that it goes on in, and those of theirs. One of them may name it again.
+                let mut found: Vec<(AssetKind, String)> = Vec::new();
+                let mut open = vec![path.to_owned()];
+                while let Some(path) = open.pop() {
+                    let mind = MindDef::from_json(&self.text_of(kind, &path)?);
+                    let mind = mind.map_err(|e| wrong(&path, &e))?;
+                    for file in mind.files() {
+                        let file = (kind, part(&path, file, kind)?);
+                        if !found.contains(&file) {
+                            open.push(file.1.clone());
+                            found.push(file);
+                        }
+                    }
+                }
+                Ok(found)
             }
             AssetKind::Screen => {
                 let screen = ScreenDef::from_json(&self.text_of(kind, path)?);

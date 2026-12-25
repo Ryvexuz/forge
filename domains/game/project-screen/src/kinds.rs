@@ -16,6 +16,7 @@ pub enum FileKind {
     Animation,
     Effect,
     Decal,
+    Mind,
     Sequence,
     Menu,
     Font,
@@ -24,7 +25,7 @@ pub enum FileKind {
 }
 
 impl FileKind {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Picture,
         Self::Model,
         Self::Material,
@@ -36,6 +37,7 @@ impl FileKind {
         Self::Animation,
         Self::Effect,
         Self::Decal,
+        Self::Mind,
         Self::Sequence,
         Self::Menu,
         Self::Font,
@@ -68,6 +70,7 @@ impl FileKind {
             Self::Animation => "Animation",
             Self::Effect => "Effect",
             Self::Decal => "Decal",
+            Self::Mind => "Mind",
             Self::Sequence => "Cutscene",
             Self::Menu => "Menu",
             Self::Font => "Font",
@@ -88,6 +91,7 @@ impl FileKind {
             Self::Animation => Icon::Curve,
             Self::Effect => Icon::Sparks,
             Self::Decal => Icon::Image,
+            Self::Mind => Icon::Tree,
             Self::Sequence => Icon::Camera,
             Self::Menu => Icon::Select,
             Self::Font => Icon::Letter,
@@ -114,6 +118,7 @@ impl FileKind {
             Self::Animation => &["bsanim"],
             Self::Effect => &["bsfx"],
             Self::Decal => &["bsdecal"],
+            Self::Mind => &["bsmind"],
             Self::Sequence => &["bsseq"],
             Self::Menu => &["bsui"],
             Self::Font => &["ttf", "otf", "ttc", "woff2"],

@@ -1683,3 +1683,56 @@ fn a_child_of_a_figure_is_hung_on_one_of_its_joints() {
     let shows = h.nodes().iter().any(|node| node.name == "On joint");
     assert!(!shows, "the floor hangs on nothing");
 }
+
+#[test]
+fn a_mind_is_made_and_given_to_an_object_with_senses() {
+    let folder = Folder::new("mind-panel");
+    let mut h = open(&folder);
+    pick_menu(&mut h, "Create", "Mind…");
+    h.click(Role::Button, "Make Mind");
+    assert!(folder.0.join("mind.bsmind").exists(), "{}", text(&h));
+    until(&mut h, "the new file", |h| {
+        !text(h).contains("looking for files")
+    });
+    let key = (h.state.screen.session().editor.objects())
+        .find(|&id| h.state.screen.session().editor.name(id) == Some("Key"))
+        .expect("there is a key");
+    h.state.screen.session_mut().editor.select([key]);
+    h.settle();
+    fill(&mut h, Role::TextInput, "Filter properties", "mind");
+    h.click(Role::ComboBox, "Mind");
+    h.type_text("bsmind");
+    h.key(Key::Enter);
+    let parts = |h: &Screen| {
+        let editor = &h.state.screen.session().editor;
+        editor.components(key).unwrap().into_owned()
+    };
+    let asset = parts(&h).mind;
+    let asset = asset.unwrap_or_else(|| panic!("no mind\n{}", text(&h)));
+    assert_eq!(level(&h).assets[&asset].path, "mind.bsmind");
+
+    fill(&mut h, Role::TextInput, "Filter properties", "");
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Senses");
+    assert_eq!(parts(&h).senses, Some(Default::default()), "{}", text(&h));
+    fill(&mut h, Role::TextInput, "Filter properties", "senses");
+    fill(&mut h, Role::SpinButton, "Sees as far as", "35");
+    fill(&mut h, Role::TextInput, "Looks out for", "player, friend");
+    let senses = parts(&h).senses.unwrap();
+    assert_eq!((senses.sight, senses.of.len()), (35.0, 2));
+    // It has to look out for somebody.
+    fill(&mut h, Role::TextInput, "Looks out for", " ");
+    assert_eq!(parts(&h).senses.unwrap(), senses);
+
+    h.state.screen.session_mut().save(false).unwrap();
+    h.settle();
+    h.click(Role::Button, "Close mind.bsmind");
+    fill(&mut h, Role::TextInput, "Filter properties", "mind");
+    h.click(Role::Button, "Edit Mind");
+    assert!(matches!(
+        h.state.screen.editor_of("mind.bsmind"),
+        Some(Editor::Mind(_))
+    ));
+    let game = game_runtime::world::Project::open(&folder.level());
+    assert!(game.is_ok(), "{:?}", game.err());
+}
