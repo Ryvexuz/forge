@@ -233,9 +233,6 @@ fn main() {
     report("scrolling through the tracks", bench.frames(120, scroll));
     let zoom = |at: usize| wheel(if at < 60 { 0.5 } else { -0.5 }, Modifiers::CTRL);
     report("zooming in and out", bench.frames(120, zoom));
-    // The wheel stops at the closest view, so it is now far away from the cutscene.
-    bench.screen.command("everything");
-    bench.frames(2, |_| Vec::new());
 
     // With everything open, and later all keys chosen.
     bench.screen.command("open_all");
@@ -250,13 +247,12 @@ fn main() {
     bench.frames(2, |_| vec![Event::PointerMoved(ruler)]);
     bench.frames(1, |_| vec![button(ruler, true)]);
     let before = bench.screen.time();
+    let on_way = |at: usize| ruler + vec2(at as f32 * 4.0, 0.0);
     report(
         "dragging the playhead",
-        bench.frames(120, |at| {
-            vec![Event::PointerMoved(ruler + vec2(at as f32 * 4.0, 0.0))]
-        }),
+        bench.frames(120, |at| vec![Event::PointerMoved(on_way(at))]),
     );
-    bench.frames(1, |_| vec![button(ruler, false)]);
+    bench.frames(1, |_| vec![button(on_way(119), false)]);
     let after = bench.screen.time();
     assert!(
         (after - before).abs() > 1.0,
