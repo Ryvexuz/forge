@@ -51,9 +51,47 @@ fn local_disk(path: &Path) -> &Path {
 
 /// The folder every studio tool path must stay in.
 #[derive(Debug, Clone)]
-pub(crate) struct FilePolicy(PathBuf);
+pub(crate) struct FilePolicy {
+    /// The grant as the file system spells it.
+    root: PathBuf,
+    /// The grant as the caller wrote it. It can be another name for the same
+    /// folder, for example with a short Windows name such as `RUNNER~1`.
+    given: PathBuf,
+}
+
+/// The file system's spelling of `grant`, which the caller trusts. `None` keeps
+/// it as written: when a part of it is a link, which every later check must
+/// still see and refuse, or when it cannot be looked up.
+fn spelled_on_disk(grant: &Path) -> Option<PathBuf> {
+    let link = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| is_link(&meta));
+    let existing = grant
+        .ancestors()
+        .find(|path| fs::symlink_metadata(path).is_ok())?;
+    if existing.ancestors().any(link) {
+        return None;
+    }
+    let rest = grant.strip_prefix(existing).ok()?;
+    let mut spelled = foundation::path::canonicalize(existing).ok()?;
+    spelled.extend(rest);
+    Some(spelled)
+}
 
 impl FilePolicy {
+    /// `grant` is absolute. Only the grant is looked up on disk, once; the
+    /// paths checked against it are compared as written.
+    fn new(grant: PathBuf) -> Self {
+        let root = spelled_on_disk(&grant).unwrap_or_else(|| grant.clone());
+        Self { root, given: grant }
+    }
+
+    /// `path` below the granted folder, under either of its names.
+    fn below<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        let path = local_disk(path);
+        path.strip_prefix(local_disk(&self.root))
+            .or_else(|_| path.strip_prefix(local_disk(&self.given)))
+            .ok()
+    }
+
     /// `raw` as an absolute path below `--out`. Accepts a relative path, or an absolute one
     /// that already starts with `--out`.
     pub(super) fn resolve(&self, raw: &str, project_save_as: bool) -> Result<PathBuf, StudioError> {
@@ -76,8 +114,11 @@ impl FilePolicy {
         } else {
             Path::new(raw)
         };
-        let relative = given.strip_prefix(&self.0).unwrap_or(given);
-        let mut path = self.0.clone();
+        let relative = given
+            .strip_prefix(&self.root)
+            .or_else(|_| given.strip_prefix(&self.given))
+            .unwrap_or(given);
+        let mut path = self.root.clone();
         for part in relative.components() {
             let name = match part {
                 Component::CurDir => continue,
@@ -91,7 +132,7 @@ impl FilePolicy {
             }
             path.push(name);
         }
-        if path == self.0 {
+        if path == self.root {
             return Err(denied(format!("path '{shown}' names --out itself")));
         }
         self.refuse_links(&path)?;
@@ -101,7 +142,10 @@ impl FilePolicy {
     /// Recheck the absolute path the caller will actually open. A relative
     /// spelling could be reopened against a different working directory.
     pub(crate) fn check(&self, path: &Path) -> Result<(), String> {
-        if local_disk(path) == local_disk(&self.0) {
+        if self
+            .below(path)
+            .is_some_and(|rest| rest.as_os_str().is_empty())
+        {
             return Err("path names --out itself".into());
         }
         self.check_folder(path)
@@ -135,9 +179,9 @@ impl FilePolicy {
 
     /// Fails when `path` is not below `--out` or reaches it through a link.
     fn refuse_links(&self, path: &Path) -> Result<(), StudioError> {
-        let relative = local_disk(path)
-            .strip_prefix(local_disk(&self.0))
-            .map_err(|_| denied(format!("{} is outside --out", path.display())))?;
+        let relative = self
+            .below(path)
+            .ok_or_else(|| denied(format!("{} is outside --out", path.display())))?;
         for part in relative.components() {
             if !matches!(part, Component::Normal(name) if name.to_str().is_some_and(|s| !unsafe_name(s)))
             {
@@ -202,7 +246,7 @@ impl StudioTools {
             .as_ref()
             .ok_or_else(|| denied("no output directory granted (start with --out <dir>)"))?;
         std::path::absolute(out)
-            .map(FilePolicy)
+            .map(FilePolicy::new)
             .map_err(|e| denied(format!("--out {}: {e}", out.display())))
     }
 
@@ -233,7 +277,7 @@ impl StudioTools {
         let media = sandbox.clone();
         app.media_import.access = crate::media_import::MediaAccess::new(move |p| media.check(p));
         if app.material_panel.folder().is_none() {
-            let initial = sandbox.0.join(LIBRARY_DIR);
+            let initial = sandbox.root.join(LIBRARY_DIR);
             sandbox.refuse_links(&initial)?;
             app.set_material_library_dir(&initial);
         }
@@ -266,9 +310,148 @@ impl StudioTools {
             None => {}
         }
         if writes {
-            fs::create_dir_all(&sandbox.0)
-                .map_err(|e| StudioError::Failed(format!("{}: {e}", sandbox.0.display())))?;
+            fs::create_dir_all(&sandbox.root)
+                .map_err(|e| StudioError::Failed(format!("{}: {e}", sandbox.root.display())))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            // As the system writes it: on Windows this can hold a short name.
+            Self(crate::scratch::create_dir(std::env::temp_dir(), "grant"))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        // A junction needs no privilege, unlike a symbolic link.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([link, target])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    fn refused(policy: &FilePolicy, path: &Path) {
+        assert!(policy.check(path).is_err(), "{} passed", path.display());
+    }
+
+    #[test]
+    fn both_names_of_the_grant_are_inside_and_nothing_else_is() {
+        let scratch = Scratch::new();
+        let out = scratch.0.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::create_dir(scratch.0.join("out2")).unwrap();
+        let policy = FilePolicy::new(out.clone());
+        let spelled = foundation::path::canonicalize(&out).unwrap();
+        for root in [&out, &spelled] {
+            policy.check(&root.join("demo.bssession")).unwrap();
+            refused(&policy, root);
+            refused(&policy, &root.join("..").join("out2").join("x"));
+            refused(&policy, &root.join("a").join("..").join("..").join("x"));
+        }
+        refused(&policy, &scratch.0.join("out2").join("x"));
+        refused(&policy, &scratch.0.join("x"));
+        for outside in [
+            r"\\server\share\x",
+            r"\\?\UNC\server\share\x",
+            r"\\.\C:\x",
+            r"\\.\PhysicalDrive0",
+        ] {
+            refused(&policy, Path::new(outside));
+            assert!(policy.resolve(outside, false).is_err(), "{outside} passed");
+        }
+        for outside in ["../x", "a/../../x", "."] {
+            assert!(policy.resolve(outside, false).is_err(), "{outside} passed");
+        }
+        assert_eq!(
+            policy.resolve("a.txt", false).unwrap(),
+            spelled.join("a.txt")
+        );
+        assert_eq!(
+            policy
+                .resolve(out.join("a.txt").to_str().unwrap(), false)
+                .unwrap(),
+            spelled.join("a.txt")
+        );
+    }
+
+    #[test]
+    fn a_grant_that_does_not_exist_yet_is_spelled_from_its_parent() {
+        let scratch = Scratch::new();
+        let out = scratch.0.join("later").join("out");
+        let policy = FilePolicy::new(out.clone());
+        let spelled = foundation::path::canonicalize(&scratch.0)
+            .unwrap()
+            .join("later")
+            .join("out");
+        policy.check(&out.join("x")).unwrap();
+        policy.check(&spelled.join("x")).unwrap();
+        refused(&policy, &scratch.0.join("later").join("x"));
+    }
+
+    #[test]
+    fn links_are_refused_in_the_grant_and_below_it() {
+        let scratch = Scratch::new();
+        let real = scratch.0.join("real");
+        fs::create_dir(&real).unwrap();
+        let link = scratch.0.join("link");
+        link_dir(&real, &link);
+
+        let through = FilePolicy::new(link.clone());
+        refused(&through, &link.join("x"));
+        assert!(through.resolve("x", false).is_err());
+        // Its target was not granted under that name.
+        refused(&through, &real.join("x"));
+
+        let parent = FilePolicy::new(scratch.0.clone());
+        parent.check(&real.join("x")).unwrap();
+        refused(&parent, &link.join("x"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_short_grant_name_admits_the_long_one() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
+        }
+
+        let scratch = Scratch::new();
+        let out = scratch.0.join("a folder with a long name");
+        fs::create_dir(&out).unwrap();
+        let wide: Vec<u16> = out.as_os_str().encode_wide().chain([0]).collect();
+        let mut buffer = [0u16; 1024];
+        // SAFETY: `wide` is NUL terminated and `buffer` has the length passed.
+        let len = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), 1024) };
+        assert!(len > 0 && len < 1024);
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len as usize]));
+
+        let policy = FilePolicy::new(short.clone());
+        let long = foundation::path::canonicalize(&out).unwrap();
+        policy.check(&long.join("x")).unwrap();
+        policy.check(&short.join("x")).unwrap();
+        refused(&policy, &scratch.0.join("x"));
     }
 }
