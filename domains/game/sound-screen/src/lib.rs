@@ -11,10 +11,11 @@ use std::sync::Arc;
 
 use game_audio::{EventBank, EventDef, VirtualizeMode};
 use game_runtime::world::{BankPart, MusicBank, SoundBank};
+use studio_ui::controls::sides::{Side, Sides};
 use studio_ui::document::Format as _;
 use studio_ui::{
     CentralPanel, Command, CommandSet, Context, Frame, Icon, Key, Margin, Modifiers, Palette,
-    Panel, RichText, Shortcut, Ui, theme,
+    RichText, Shortcut, Ui, theme,
 };
 
 mod document;
@@ -383,41 +384,37 @@ impl SoundScreen {
         });
 
         // What is chosen here shows in the next frame. A name that is still
-        // being typed on the right belongs to what was chosen before.
-        let mut next = self.chosen.clone();
+        // being typed among the properties belongs to what was chosen before.
+        let before = self.chosen.clone();
+        let mut next = before.clone();
         let p = Palette::of(ui);
-        let side = || Frame::new().fill(p.panel).inner_margin(Margin::same(4));
-        Panel::left("bank parts")
-            .frame(side())
-            .default_size(250.0)
-            .size_range(190.0..=460.0)
-            .show(ui, |ui| {
-                if listen::show(ui, &self.document, &mut self.trial, &self.chosen) {
-                    self.play_or_stop();
+        Sides::new("bank")
+            .parts(250.0, 190.0..=460.0)
+            .properties(290.0, 230.0..=560.0)
+            .show(ui, |ui, side| match side {
+                Side::Parts => {
+                    if listen::show(ui, &self.document, &mut self.trial, &self.chosen) {
+                        self.play_or_stop();
+                    }
+                    ui.add_space(theme::space::S);
+                    let Self {
+                        document,
+                        trial,
+                        query,
+                        ..
+                    } = self;
+                    self.listens = outline::show(ui, document, trial, &mut next, query, sounds);
                 }
-                ui.add_space(theme::space::S);
-                let Self {
-                    document,
-                    trial,
-                    query,
-                    ..
-                } = self;
-                self.listens = outline::show(ui, document, trial, &mut next, query, sounds);
-            });
-        let next = (next != self.chosen).then_some(next);
-        Panel::right("bank inspector")
-            .frame(side())
-            .default_size(290.0)
-            .size_range(230.0..=560.0)
-            .show(ui, |ui| {
-                let mut work = Work {
-                    document: &mut self.document,
-                    chosen: &mut self.chosen,
-                    trial: &mut self.trial,
-                    selected: self.sounds.selected(),
-                    sounds,
-                };
-                inspector::show(ui, &mut work);
+                Side::Properties => {
+                    let mut work = Work {
+                        document: &mut self.document,
+                        chosen: &mut self.chosen,
+                        trial: &mut self.trial,
+                        selected: self.sounds.selected(),
+                        sounds,
+                    };
+                    inspector::show(ui, &mut work);
+                }
             });
         self.check();
         let mut picked = None;
@@ -445,7 +442,7 @@ impl SoundScreen {
             Chosen::Segment(_) => self.timeline.focused,
             _ => false,
         };
-        if let Some(next) = next {
+        if next != before {
             self.chosen = next;
             ctx.request_repaint();
         }

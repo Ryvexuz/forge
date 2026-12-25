@@ -556,3 +556,26 @@ fn curves_are_added_and_drawn() {
     h.state.command("undo");
     assert_eq!(door(&h).bindings[0].target, ParamTarget::VolumeDb);
 }
+
+#[test]
+fn little_room_is_enough() {
+    let folder = folder("narrow");
+    let mut h = open(&folder);
+    for (width, least) in [(1000.0, 400.0), (800.0, 480.0), (640.0, 320.0)] {
+        h.resize([width, 760.0]);
+        for (part, view) in [
+            ("Event wind", None),
+            ("Music calm", Some("Timeline of calm")),
+        ] {
+            h.click(Role::Button, part);
+            h.wait(0.3);
+            picture(&h, &format!("{part}-{width}"));
+            assert!(h.unnamed_controls().is_empty(), "{width}: {part}");
+            let Some(view) = view else { continue };
+            let area = h.find(Role::Canvas, view).rect;
+            assert!(area.width() >= least, "{width}: {area}");
+            assert!(area.right() <= width, "{width}: {area}");
+        }
+    }
+    assert!(!h.state.is_dirty(), "looking changes nothing");
+}

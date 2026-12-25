@@ -385,3 +385,40 @@ fn a_new_effect_is_saved_and_read_again() {
     assert_eq!(EffectDef::from_json(&text).unwrap(), *h.state.effect());
     assert_eq!(h.state.effect().warm_up, 2.5);
 }
+
+/// Writes the window to a folder, for people to look at.
+fn picture(h: &Screen, name: &str) {
+    if let Some(folder) = std::env::var_os("EFFECT_SCREEN_PICTURES") {
+        let path = PathBuf::from(folder).join(format!("{name}.png"));
+        fs::write(path, h.image().encode_png().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn little_room_is_enough() {
+    let folder = folder("narrow", FIRE);
+    let mut h = open(&folder);
+    for (width, least) in [(1000.0, 400.0), (800.0, 480.0), (640.0, 320.0)] {
+        h.resize([width, 760.0]);
+        h.wait(0.5);
+        picture(&h, &format!("effect-{width}"));
+        let view = h.find(Role::Canvas, "Effect").rect;
+        assert!(view.width() >= least, "{width}: {view}");
+        assert!(view.height() > 400.0, "{width}: {view}");
+        assert!(view.right() <= width, "{width}: {view}");
+        for button in ["Pause", "One Step", "Let It End"] {
+            let rect = h.find(Role::Button, button).rect;
+            assert!(
+                view.left() <= rect.left() && rect.right() <= view.right(),
+                "{width}: {button} {rect}"
+            );
+        }
+        for name in ["embers", "flames"] {
+            h.click(Role::Button, &format!("Emitter {name}"));
+            assert_eq!(h.state.chosen(), &Chosen::Emitter(name.to_owned()));
+        }
+        assert!(h.try_find(Role::SpinButton, "Per second").is_some());
+        assert!(h.unnamed_controls().is_empty());
+    }
+    assert!(!h.state.is_dirty(), "looking changes nothing");
+}

@@ -18,9 +18,10 @@ use live_link::level_document::AssetKind;
 use studio_ui::controls::button::{Button, checkbox_with};
 use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::{AssetSpec, PropertyGrid};
+use studio_ui::controls::sides::{Side, Sides};
 use studio_ui::{
-    Align2, CentralPanel, Command, CommandSet, Frame, Icon, Key, Margin, Palette, Panel, Pos2,
-    Rect, RichText, Shortcut, TextureId, Ui, theme, vec2,
+    Align2, CentralPanel, Command, CommandSet, Frame, Icon, Key, Margin, Palette, Pos2, Rect,
+    RichText, Shortcut, TextureId, Ui, theme, vec2,
 };
 
 mod canvas;
@@ -521,36 +522,31 @@ impl GraphScreen {
         self.trial.advance(&ctx, passed);
 
         let p = Palette::of(ui);
-        let side = || Frame::new().fill(p.panel).inner_margin(Margin::same(4));
-        Panel::left("graph parts")
-            .frame(side())
-            .default_size(236.0)
-            .size_range(180.0..=420.0)
-            .show(ui, |ui| {
-                self.figure(ui, models, picture);
-                ui.add_space(theme::space::S);
-                let Self {
-                    document,
-                    trial,
-                    machine,
-                    chosen,
-                    ..
-                } = self;
-                outline::show(ui, document, trial, machine, chosen);
-            });
-        Panel::right("graph inspector")
-            .frame(side())
-            .default_size(270.0)
-            .size_range(220.0..=560.0)
-            .show(ui, |ui| {
-                let mut work = Work {
-                    document: &mut self.document,
-                    chosen: &mut self.chosen,
-                    trial: &mut self.trial,
-                    machine: &self.machine,
-                    models,
-                };
-                inspector::show(ui, &mut work);
+        Sides::new("graph")
+            .properties(270.0, 220.0..=560.0)
+            .show(ui, |ui, side| match side {
+                Side::Parts => {
+                    self.figure(ui, models, picture);
+                    ui.add_space(theme::space::S);
+                    let Self {
+                        document,
+                        trial,
+                        machine,
+                        chosen,
+                        ..
+                    } = self;
+                    outline::show(ui, document, trial, machine, chosen);
+                }
+                Side::Properties => {
+                    let mut work = Work {
+                        document: &mut self.document,
+                        chosen: &mut self.chosen,
+                        trial: &mut self.trial,
+                        machine: &self.machine,
+                        models,
+                    };
+                    inspector::show(ui, &mut work);
+                }
             });
         self.check();
         let mut picked = None;
@@ -634,9 +630,11 @@ impl GraphScreen {
                 self.trial.choose(figure);
             }
         });
+        // The list below needs some room as well.
+        let height = (ui.available_height() * 0.4).clamp(90.0, 300.0);
         let size = vec2(
             ui.available_width(),
-            (ui.available_width() * 0.85).min(300.0),
+            (ui.available_width() * 0.85).min(height),
         );
         let trial = &mut self.trial;
         let picture = picture.filter(|_| trial.model().is_some());
