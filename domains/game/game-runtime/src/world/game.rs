@@ -190,8 +190,15 @@ impl Game {
         (self.rest / STEP) as f32
     }
 
-    /// Plays one step: input, physics, scripts, and then the level change they asked for, if any.
+    /// Plays one step: input, `control`, physics, the other hooks, and then the level change they
+    /// asked for, if any.
     pub fn step(&mut self) -> Result<(), String> {
+        self.world.begin_step();
+        let time = self.scripts.time() + STEP;
+        for id in self.scripts.steered() {
+            let step = (time, STEP);
+            self.scripts.control(&mut self.world, id, step, false);
+        }
         let contacts = self.world.simulate()?;
         self.use_menu();
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);

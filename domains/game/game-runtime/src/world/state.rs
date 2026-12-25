@@ -8,8 +8,8 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::{
-    AnimationRequest, Contact, EntityId, GameHost, LevelRequest, LogLevel, Menu, RayHit,
-    ScreenText, ScriptBinding, ScriptValue, SoundRequest, Spawned,
+    AnimationRequest, Contact, EntityId, FIRST_LOCAL_ID, GameHost, LevelRequest, LogLevel, Menu,
+    Ray, RayHit, ScreenText, ScriptBinding, ScriptValue, SoundRequest, Spawned,
 };
 use live_link::level_document::{
     Body, Components, FIRST_RUNTIME_ENTITY_ID, PrefabInstance, ResolvedEntity,
@@ -60,6 +60,7 @@ pub struct World {
     pub(super) levels: BTreeMap<String, Option<String>>,
     log: Vec<(LogLevel, String)>,
     next_id: EntityId,
+    next_local: EntityId,
 }
 
 type Scripts = Vec<(EntityId, ScriptBinding)>;
@@ -87,6 +88,7 @@ impl World {
             levels,
             log: Vec::new(),
             next_id: FIRST_RUNTIME_ENTITY_ID,
+            next_local: FIRST_LOCAL_ID,
         };
         let scripts = world.fill()?;
         Ok((world, scripts))
@@ -103,6 +105,7 @@ impl World {
         self.outcome = None;
         self.change = None;
         self.next_id = FIRST_RUNTIME_ENTITY_ID;
+        self.next_local = FIRST_LOCAL_ID;
         self.fill()
     }
 
@@ -177,10 +180,14 @@ impl World {
         Ok(())
     }
 
-    /// Moves everything by one step and returns what began or stopped touching.
-    pub(super) fn simulate(&mut self) -> Result<Vec<Contact>, String> {
+    /// Everything counts as having arrived, and the controls are read.
+    pub(super) fn begin_step(&mut self) {
         self.entities.begin_step();
         self.input.begin_step();
+    }
+
+    /// Moves everything by one step and returns what began or stopped touching.
+    pub(super) fn simulate(&mut self) -> Result<Vec<Contact>, String> {
         let contacts = self.bodies.step(STEP as f32)?;
         let mut moved: Vec<(usize, EntityId, Transform)> = Vec::new();
         for (id, at) in self.bodies.moved() {
@@ -432,8 +439,13 @@ impl GameHost for World {
         prefab: &str,
         transform: Transform,
         properties: BTreeMap<String, ScriptValue>,
+        everyone: bool,
     ) -> Result<Spawned, String> {
-        let root = self.next_id;
+        let next_id = match everyone {
+            true => &mut self.next_id,
+            false => &mut self.next_local,
+        };
+        let root = *next_id;
         let mut next = root + 1;
         let instance = PrefabInstance {
             prefab: prefab.to_owned(),
@@ -448,7 +460,7 @@ impl GameHost for World {
             .document
             .instantiate(&instance, root, &mut child_id, transform);
         let group = group.map_err(|e| e.to_string())?;
-        self.next_id = next;
+        *next_id = next;
         let scripts = self.add(group)?;
         if let Some(root) = self.entities.get_mut(root) {
             root.properties.extend(properties);
@@ -464,18 +476,9 @@ impl GameHost for World {
         }
     }
 
-    fn raycast(
-        &self,
-        origin: Vec3,
-        direction: Vec3,
-        max_distance: f32,
-        ignore: Option<EntityId>,
-    ) -> Option<RayHit> {
-        let ignored = ignore
-            .map(|id| self.entities.subtree(id))
-            .unwrap_or_default();
-        self.bodies
-            .raycast(origin, direction, max_distance, &ignored)
+    fn raycast(&self, ray: Ray) -> Option<RayHit> {
+        let ignored = ray.ignore.map(|id| self.entities.subtree(id));
+        self.bodies.raycast(ray, &ignored.unwrap_or_default())
     }
 
     fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String> {
@@ -499,6 +502,7 @@ impl GameHost for World {
             looping,
             speed,
             blend,
+            ..
         } = &request;
         if let Some(animation) = self.animations.get_mut(&entity) {
             return animation.play(clip, *looping, *speed, *blend);

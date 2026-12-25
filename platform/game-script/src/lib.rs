@@ -11,6 +11,7 @@ mod api;
 mod fault;
 pub mod headless;
 mod host;
+mod net;
 mod runtime;
 mod shared;
 pub mod space;
@@ -19,9 +20,10 @@ mod vm;
 
 pub use fault::{Fault, FaultKind};
 pub use host::{
-    AnimationRequest, EntityId, GameHost, LevelRequest, LogLevel, Menu, RayHit, ScreenText,
-    ScriptBinding, SoundRequest, Spawned,
+    AnimationRequest, EntityId, FIRST_LOCAL_ID, GameHost, LevelRequest, LogLevel, Menu, Ray,
+    RayHit, ScreenText, ScriptBinding, SoundRequest, Spawned,
 };
+pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
 pub use runtime::{Contact, ContactKind, Event, ReloadReport, ScriptRuntime};
 pub use shared::ScriptLimits;
 pub use value::ScriptValue;

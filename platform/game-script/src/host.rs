@@ -5,11 +5,15 @@ use std::collections::BTreeMap;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
+use crate::net::{Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
 use crate::value::ScriptValue;
 
 /// Stable id of an entity. Ids must stay below 2^53, which every id of a level file and
 /// [`live_link::level_document::FIRST_RUNTIME_ENTITY_ID`] upwards does.
 pub type EntityId = u64;
+
+/// Entities that only one computer has, such as sparks, get ids from here on.
+pub const FIRST_LOCAL_ID: EntityId = 1 << 52;
 
 /// The script of an entity and the parameters its level gives it.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -24,6 +28,16 @@ pub struct Spawned {
     pub root: EntityId,
     /// Every new entity that has a script, the root included if it has one.
     pub scripts: Vec<(EntityId, ScriptBinding)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ray {
+    pub origin: Vec3,
+    /// Has length one.
+    pub direction: Vec3,
+    pub max_distance: f32,
+    /// Not hit, and neither are its children.
+    pub ignore: Option<EntityId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +57,8 @@ pub struct SoundRequest {
     pub volume: f32,
     pub pitch: f32,
     pub looping: bool,
+    /// Asked for by what decides the game, so every player hears it. Otherwise only the one here.
+    pub everyone: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -52,6 +68,8 @@ pub struct AnimationRequest {
     pub speed: f32,
     /// Seconds to blend from the clip that plays now.
     pub blend: f32,
+    /// As in [`SoundRequest`].
+    pub everyone: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -124,24 +142,20 @@ pub trait GameHost {
     ) -> Result<(), String>;
 
     /// Creates a copy of a prefab at once, so that the script can go on with it. New ids must rise
-    /// from one spawn to the next. The scripts it brings start at the next fixed step.
+    /// from one spawn to the next. The scripts it brings start at the next fixed step. Copies that
+    /// are not for `everyone` exist on this computer only, with ids from [`FIRST_LOCAL_ID`] on.
     fn spawn(
         &mut self,
         prefab: &str,
         transform: Transform,
         properties: BTreeMap<String, ScriptValue>,
+        everyone: bool,
     ) -> Result<Spawned, String>;
     /// Called at the end of a fixed step, after `on_destroy` ran.
     fn destroy(&mut self, entity: EntityId);
 
-    /// The nearest hit. `direction` has length one. `ignore` and its children are not hit.
-    fn raycast(
-        &self,
-        origin: Vec3,
-        direction: Vec3,
-        max_distance: f32,
-        ignore: Option<EntityId>,
-    ) -> Option<RayHit>;
+    /// The nearest hit.
+    fn raycast(&self, ray: Ray) -> Option<RayHit>;
 
     /// Returns a handle for [`GameHost::stop_sound`].
     fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String>;
@@ -171,4 +185,65 @@ pub trait GameHost {
 
     /// Output of `print` and `warn`, and every fault.
     fn log(&mut self, level: LogLevel, text: &str);
+
+    // What follows is for games that several people play. Without it one player plays alone.
+
+    fn side(&self) -> Side {
+        Side {
+            server: true,
+            shows: true,
+        }
+    }
+
+    /// Who plays at this computer.
+    fn local_player(&self) -> Option<PlayerId> {
+        self.side().shows.then_some(1)
+    }
+
+    /// In ascending order.
+    fn players(&self) -> Vec<PlayerId> {
+        self.local_player().into_iter().collect()
+    }
+
+    fn player(&self, player: PlayerId) -> Option<PlayerInfo> {
+        (self.local_player() == Some(player)).then(|| PlayerInfo {
+            name: "Player".to_owned(),
+            connected: true,
+            ping: 0.0,
+        })
+    }
+
+    /// Whose entity it is. Children belong to the owner of what they hang on.
+    fn owner(&self, _entity: EntityId) -> Option<PlayerId> {
+        None
+    }
+
+    fn set_owner(&mut self, _entity: EntityId, _player: Option<PlayerId>) -> Result<(), String> {
+        Err("this game does not know owners".to_owned())
+    }
+
+    fn set_net_rules(&mut self, _entity: EntityId, _rules: NetRules) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Whether only this computer has the entity.
+    fn is_local(&self, entity: EntityId) -> bool {
+        entity >= FIRST_LOCAL_ID
+    }
+
+    /// Like [`GameHost::raycast`], with other things where a player saw them.
+    fn raycast_seen_by(&self, _player: Option<PlayerId>, ray: Ray) -> Option<RayHit> {
+        self.raycast(ray)
+    }
+
+    /// Sends a call to other computers. The runtime itself runs those for this one.
+    fn send_call(
+        &mut self,
+        _call: &Call,
+        _to: CallTarget,
+        _reliable: bool,
+        _max_bytes: usize,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }

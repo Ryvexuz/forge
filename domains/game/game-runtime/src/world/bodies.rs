@@ -9,7 +9,7 @@ use game_physics::{
     BodySpec, BodyType, CharacterSpec, Config, ContactEvent, QueryFilter, Shape as Solid,
     World as Physics,
 };
-use game_script::{Contact, ContactKind, EntityId, RayHit};
+use game_script::{Contact, ContactKind, EntityId, Ray, RayHit};
 use live_link::level_document::{Body, Collider, Shape};
 
 use super::models::Triangles;
@@ -176,20 +176,14 @@ impl Bodies {
     }
 
     /// The nearest solid thing.
-    pub fn raycast(
-        &self,
-        origin: Vec3,
-        direction: Vec3,
-        max_distance: f32,
-        ignore: &[EntityId],
-    ) -> Option<RayHit> {
+    pub fn raycast(&self, ray: Ray, ignore: &[EntityId]) -> Option<RayHit> {
         let filter = QueryFilter {
             ignore,
             ..QueryFilter::default()
         };
         let hit = self
             .physics
-            .raycast(origin, direction, max_distance, &filter)?;
+            .raycast(ray.origin, ray.direction, ray.max_distance, &filter)?;
         Some(RayHit {
             entity: hit.id,
             point: hit.point,
