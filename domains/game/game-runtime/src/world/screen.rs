@@ -22,6 +22,7 @@ const UNITS: f32 = 1080.0;
 const OWN: char = '\u{1}';
 const TEXTS: &str = "\u{1}texts";
 const NOTICE: &str = "\u{1}notice";
+const STATS: &str = "\u{1}stats";
 /// Layers of what is no screen of a script.
 const BELOW: i32 = -1_000_000;
 const ABOVE: i32 = 1_000_000;
@@ -441,6 +442,20 @@ impl Screen {
             None => self.ui.close(NOTICE),
         }
         self.notice = notice;
+    }
+
+    /// Numbers for whoever makes the game, in the corner and in front of everything.
+    pub(super) fn show_stats(&mut self, text: &str) {
+        let corner = [
+            Prop::Edge(0, Size::Units(12.0)),
+            Prop::Edge(1, Size::Units(12.0)),
+            Prop::TextSize(20.0),
+            Prop::Background(Fill::plain([0.0, 0.0, 0.0, 0.6])),
+            Prop::Padding([10.0; 4]),
+        ];
+        let node = Node::new(Kind::Stack).with([Prop::Through(true)]);
+        let node = node.holding([Node::text(text).with(corner)]);
+        self.ui.show(STATS, node, layer(ABOVE + 2));
     }
 
     pub(super) fn set_size(&mut self, size: [f32; 2]) {

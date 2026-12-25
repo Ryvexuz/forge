@@ -26,7 +26,10 @@ loaded in parts.
 Asset paths start at the project folder. That is the one around `levels`, or the level's own folder
 if it is not called `levels`. The other version 2 levels in the same folder are the ones that
 `game.load_level("name")` can open. A level loads only if every asset is there with the size and hash
-that the level lists.
+that the level lists. After changing files without the level editor, this brings all levels of the
+folder up to date:
+
+    broadsword-game --level levels/gate.bslevel --refresh
 
 ## Steps and frames
 
@@ -278,7 +281,8 @@ step is 1/60 s.
 | `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
 | `show Player` | Prints where an entity is, and its properties |
-| `measure 600` | Plays 600 steps and prints what one costs without drawing |
+| `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, and the hooks of each script |
+| `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it, without menus |
 
 Controls have the names that `input.toml` uses. `me` as the name of an entity is the one that belongs to
 the player.
@@ -305,6 +309,26 @@ is in memory and in step, so it is fast and the same every time.
 | `serve` | As the first instruction: nobody plays at the computer that decides |
 
 Lines without a name are for the first computer, which decides what happens.
+
+## What a game costs
+
+    broadsword-game --level levels/gate.bslevel --stats
+
+shows in a corner of the window how many pictures a second there are, what the GPU takes for one, and
+what a step costs, with the most expensive parts and script hooks. A step has 16.7 ms, minus what
+drawing needs. `measure` in a rehearsal prints all of it:
+
+```text
+600 steps: median 0.37 ms, 95 % below 0.48 ms, longest 0.75 ms
+   0.140 ms  scripts
+   0.109 ms  physics
+   0.055 ms  scripts/guard.luau fixed_update, 1.0 calls
+```
+
+The first lines are parts of the engine and add up to the step. Those with the name of a script belong to
+`scripts`, except `frame_update`, which runs between the steps. What the engine does when a script asks for
+it, such as a ray, counts as time of the script. In a window the picture gets smaller by itself when the GPU
+needs more than 8 ms.
 
 ## Packages
 

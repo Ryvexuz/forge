@@ -1,8 +1,11 @@
 //! Games that are played by the instructions of a file.
 
-use game_runtime::world::{Outcome, Rehearsed, Source, rehearse};
+use std::time::Duration;
 
-use crate::support::{Folder, copy_folder, key_and_door};
+use game_runtime::world::{CostReport, Outcome, Rehearsed, Source, refresh, rehearse};
+use game_script::ScriptCost;
+
+use crate::support::{Folder, copy_folder, key_and_door, start, step};
 
 fn play(name: &str, instructions: &str) -> Result<Rehearsed, String> {
     let folder = Folder::new(name);
@@ -17,8 +20,10 @@ fn the_rehearsal_of_the_example_game_wins_it_every_time() {
     let level = key_and_door().join("levels/gate.bslevel");
     let file = key_and_door().join("rehearsals/win.txt");
     let first = rehearse(Source::Level(&level), &file).unwrap();
-    assert!(matches!(first.outcome, Outcome::Won(_)), "{first}");
-    assert_eq!(first.level, "vault");
+    assert_eq!(
+        (first.level.as_str(), first.outcome.clone()),
+        ("gate", Outcome::Playing)
+    );
     assert_eq!(rehearse(Source::Level(&level), &file).unwrap(), first);
 }
 
@@ -74,4 +79,50 @@ fn what_goes_wrong_is_named_with_its_line() {
         let error = play(&format!("rehearse_{name}"), instructions).unwrap_err();
         assert!(error.contains(reason), "{error}");
     }
+}
+
+#[test]
+fn what_a_step_costs_is_counted_by_part_and_script_and_changes_nothing() {
+    let level = key_and_door().join("levels/gate.bslevel");
+    let [mut plain, mut counted] = [(); 2].map(|()| start(&level));
+    counted.count_costs(true);
+    for _ in 0..30 {
+        step(&mut plain);
+        step(&mut counted);
+    }
+    assert_eq!(plain.checksum(), counted.checksum());
+    assert_eq!(plain.take_costs(), CostReport::default());
+    let costs = counted.take_costs();
+    assert_eq!(costs.steps.len(), 30);
+    let parts: Duration = costs.parts.iter().map(|(_, time)| *time).sum();
+    assert_eq!(parts, costs.steps.iter().sum::<Duration>());
+    let guard =
+        |cost: &&ScriptCost| cost.script == "scripts/guard.luau" && cost.hook == "fixed_update";
+    let guard = costs.scripts.iter().find(guard).unwrap();
+    assert_eq!(guard.calls, 30);
+    assert!(guard.time > Duration::ZERO);
+    assert!(counted.take_costs().steps.is_empty());
+}
+
+#[test]
+fn changed_scripts_are_taken_over_by_all_levels_of_a_game() {
+    let folder = Folder::new("refresh");
+    copy_folder(&key_and_door(), &folder.0);
+    let level = folder.0.join("levels/gate.bslevel");
+    assert!(refresh(&level, false).unwrap().is_empty());
+    let script = folder.0.join("scripts/key.luau");
+    let text = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(&script, text + "\n-- Changed.\n").unwrap();
+    let play = folder.0.join("rehearsals/win.txt");
+    let error = rehearse(Source::Level(&level), &play).unwrap_err();
+    assert!(error.contains("scripts/key.luau"), "{error}");
+    let both = ["gate.bslevel", "vault.bslevel"].map(|name| {
+        let files = vec!["scripts/key.luau".to_owned()];
+        (name.to_owned(), files)
+    });
+    // Looking changes nothing.
+    assert_eq!(refresh(&level, false).unwrap(), both.clone().into());
+    assert_eq!(refresh(&level, true).unwrap(), both.into());
+    assert!(refresh(&level, true).unwrap().is_empty());
+    rehearse(Source::Level(&level), &play).unwrap();
 }

@@ -665,6 +665,10 @@ impl World {
         &self.entities
     }
 
+    pub(super) fn screen_mut(&mut self) -> &mut Screen {
+        &mut self.screen
+    }
+
     pub fn screen(&self) -> &Screen {
         &self.screen
     }

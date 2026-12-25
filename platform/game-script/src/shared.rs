@@ -305,6 +305,11 @@ impl Shared {
         }
     }
 
+    /// How long the call has been running.
+    pub fn call_time(&self) -> Duration {
+        self.call_started.get().elapsed()
+    }
+
     /// The interpreter calls this at every function call and loop pass.
     pub fn safepoint(&self, lua: &Lua) -> mlua::Result<VmState> {
         self.charge(lua, 1)?;
@@ -319,7 +324,7 @@ impl Shared {
             }
         }
         if self.work.get().is_multiple_of(CLOCK_INTERVAL)
-            && self.call_started.get().elapsed() > self.limits.max_call_time
+            && self.call_time() > self.limits.max_call_time
         {
             return Err(self.stop(lua, FaultKind::Stalled));
         }

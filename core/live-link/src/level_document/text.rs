@@ -456,15 +456,15 @@ enum Token<'a> {
     Text(String),
 }
 
-struct Line<'a> {
+pub(super) struct Line<'a> {
     number: usize,
     tokens: std::iter::Peekable<std::vec::IntoIter<Token<'a>>>,
 }
 
-type Read<T> = Result<T, LevelError>;
+pub(super) type Read<T> = Result<T, LevelError>;
 
 impl<'a> Line<'a> {
-    fn new(number: usize, raw: &'a str) -> Read<Self> {
+    pub(super) fn new(number: usize, raw: &'a str) -> Read<Self> {
         let mut tokens = Vec::new();
         let mut rest = raw;
         loop {
@@ -507,7 +507,7 @@ impl<'a> Line<'a> {
         LevelError::Malformed(format!("line {}: {message}", self.number))
     }
 
-    fn word(&mut self, what: &str) -> Read<&'a str> {
+    pub(super) fn word(&mut self, what: &str) -> Read<&'a str> {
         match self.tokens.next() {
             Some(Token::Word(word)) => Ok(word),
             Some(Token::Text(_)) => {
@@ -529,7 +529,7 @@ impl<'a> Line<'a> {
         }
     }
 
-    fn parse<T: FromStr>(&mut self, what: &str) -> Read<T> {
+    pub(super) fn parse<T: FromStr>(&mut self, what: &str) -> Read<T> {
         let word = self.word(what)?;
         word.parse()
             .map_err(|_| self.error(format!("{what} cannot be `{}`", word.escape_debug())))
@@ -1041,6 +1041,24 @@ fn repeats(key: &str) -> bool {
     )
 }
 
+/// The rest of an `asset` line: its name, and the entry without size and hash.
+pub(super) fn asset_line(line: &mut Line<'_>) -> Read<(String, Asset)> {
+    let name = line.name("an asset name")?;
+    let word = line.word("an asset kind")?;
+    let kind = AssetKind::ALL
+        .into_iter()
+        .find(|kind| kind.as_str() == word)
+        .ok_or_else(|| line.error(format!("`{}` is no asset kind", word.escape_debug())))?;
+    let path = line.text("the asset path")?;
+    let asset = Asset {
+        kind,
+        path,
+        sha256: String::new(),
+        bytes: 0,
+    };
+    Ok((name, asset))
+}
+
 impl Reader {
     fn line(&mut self, mut line: Line<'_>) -> Read<()> {
         if line.tokens.peek().is_none() {
@@ -1121,24 +1139,8 @@ impl Reader {
             }
             "terrain" => Block::Terrain(Terrain::flat(self.doc.world.size[0]), None, None),
             "asset" => {
-                let name = line.name("an asset name")?;
-                let word = line.word("an asset kind")?;
-                let kind = AssetKind::ALL
-                    .into_iter()
-                    .find(|kind| kind.as_str() == word)
-                    .ok_or_else(|| {
-                        line.error(format!("`{}` is no asset kind", word.escape_debug()))
-                    })?;
-                let path = line.text("the asset path")?;
-                Block::Asset(
-                    name,
-                    Asset {
-                        kind,
-                        path,
-                        sha256: String::new(),
-                        bytes: 0,
-                    },
-                )
+                let (name, asset) = asset_line(line)?;
+                Block::Asset(name, asset)
             }
             "prefab" => {
                 let name = line.name("a prefab name")?;

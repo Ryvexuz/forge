@@ -22,6 +22,7 @@ mod assets;
 mod catalog;
 mod convert;
 mod expand;
+mod refresh;
 mod text;
 mod uses;
 mod validate;
@@ -29,6 +30,7 @@ mod validate;
 pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
+pub use refresh::Refreshed;
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
@@ -859,27 +861,7 @@ impl LevelDocument {
     /// Writes the level next to `path` first and then renames it, so that a crash or a full disk
     /// never leaves half a level.
     pub fn save_to_path(&self, path: &Path) -> Result<(), LevelError> {
-        let text = self.to_text()?;
-        let io = |e: std::io::Error| LevelError::Io(format!("{}: {e}", path.display()));
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(io)?;
-        }
-        let mut staged = path.as_os_str().to_owned();
-        staged.push(format!(".{}.tmp", std::process::id()));
-        let staged = Path::new(&staged);
-        let written = fs::File::create(staged)
-            .and_then(|mut file| {
-                file.write_all(text.as_bytes())?;
-                file.sync_all()
-            })
-            .and_then(|()| fs::rename(staged, path));
-        if written.is_err() {
-            // The first error is the one to report; the staged file may not exist at all.
-            let _ = fs::remove_file(staged);
-        }
-        written.map_err(io)
+        write_level(path, &self.to_text()?)
     }
 
     /// Reads a version 1 or version 2 level.
@@ -890,4 +872,28 @@ impl LevelDocument {
             .map_err(|e| io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
         Self::from_text(&text)
     }
+}
+
+/// Replaces a level in one go, so that nobody ever sees half of it.
+pub fn write_level(path: &Path, text: &str) -> Result<(), LevelError> {
+    let io = |e: std::io::Error| LevelError::Io(format!("{}: {e}", path.display()));
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(io)?;
+    }
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(format!(".{}.tmp", std::process::id()));
+    let staged = Path::new(&staged);
+    let written = fs::File::create(staged)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(staged, path));
+    if written.is_err() {
+        // The first error is the one to report; the staged file may not exist at all.
+        let _ = fs::remove_file(staged);
+    }
+    written.map_err(io)
 }
