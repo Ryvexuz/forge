@@ -39,8 +39,8 @@ asset camera_script script "scripts/camera.luau"
   bytes 774
 
 asset car_script script "scripts/car.luau"
-  sha256 31e9a8e1a42362fb787028d966236245207d31faeeb032aeae4c10111ec712aa
-  bytes 2539
+  sha256 bc2b692bc8ea4a32d23d0ae0c5fec27e5a14dd23d81059e280189c8def63e6ba
+  bytes 2529
 
 asset cracks decal "decals/cracks.bsdecal"
   sha256 bf7ceec0723d6c1fb98826f7881a5626284b6f3f7be2e10610448214ebbb362b

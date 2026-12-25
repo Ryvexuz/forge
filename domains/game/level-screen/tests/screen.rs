@@ -1230,6 +1230,8 @@ fn a_decal_is_made_given_to_an_object_and_shows_unsaved() {
         let shown = h.state.screen.hanging().shown();
         shown.iter().map(|decal| decal.place.scale.x).collect()
     };
+    // Its panel lies over the view, which draws nothing while nobody sees it.
+    h.click(Role::Tab, "The gate");
     until(&mut h, "the decal", |h| sizes(h).len() == 1);
     let before = sizes(&h)[0];
 
@@ -1248,8 +1250,10 @@ fn a_decal_is_made_given_to_an_object_and_shows_unsaved() {
     };
     fill(&mut h, Role::SpinButton, "Width", "3");
     assert!(dirty(&mut h));
+    h.click(Role::Tab, "The gate");
     until(&mut h, "the wider decal", |h| sizes(h)[0] > before * 1.5);
     let wide = sizes(&h)[0];
+    h.click(Role::Tab, "decal.bsdecal");
     h.key_with(ctrl(), Key::S);
     h.settle();
     assert!(!dirty(&mut h));
