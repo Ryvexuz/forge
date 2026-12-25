@@ -28,6 +28,7 @@ use super::project::Project;
 use super::run::{Source, print_log};
 use super::show::Show;
 use super::sound::SoundCommand;
+use super::speaker::is_mute;
 use super::state::STEP;
 
 /// Images drawn before one that is kept, for what builds up over several.
@@ -286,8 +287,10 @@ impl Check {
                 found.is_some().then(|| format!("`{name}` is there"))
             }
             Self::Heard(sound) => {
-                let found = heard.contains(sound);
-                (!found).then(|| format!("no `{sound}` was heard, only {heard:?}"))
+                if !heard.contains(sound) {
+                    return Some(format!("no `{sound}` was heard, only {heard:?}"));
+                }
+                is_mute(game, sound)
             }
             Self::Open(name) => (!is_open(name)).then(|| format!("`{name}` is not open")),
             Self::Closed(name) => is_open(name).then(|| format!("`{name}` is open")),
@@ -987,9 +990,11 @@ impl Rehearsal<'_> {
                 return Err(format!("{who}{fault}").into());
             }
             for command in seat.game.take_sounds() {
-                if let SoundCommand::Start(_, voice) = command {
-                    seat.heard.insert(voice.sound);
-                }
+                match command {
+                    SoundCommand::Start(_, voice) => seat.heard.insert(voice.sound),
+                    SoundCommand::Music(music) => seat.heard.insert(music.name),
+                    _ => false,
+                };
             }
         }
         self.look_at_rounds()

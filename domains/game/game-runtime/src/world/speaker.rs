@@ -44,6 +44,9 @@ enum Clip {
     Failed,
 }
 
+/// A sample below this is no sound: -80 dB.
+const SILENT: f32 = 1.0e-4;
+
 /// What goes on in the music system, which may have to wait for files.
 enum Score {
     Music(MusicRequest),
@@ -807,6 +810,45 @@ fn decode(bytes: &[u8], path: &Path, rate: Option<u32>) -> Result<Arc<SoundData>
     Ok(match rate {
         Some(rate) => clip.at_rate(rate, true),
         None => clip,
+    })
+}
+
+/// Why nobody could hear a sound, an event or music of the level that is played now.
+pub(super) fn is_mute(game: &Game, name: &str) -> Option<String> {
+    let level = &game.world().level;
+    let banks = &level.banks;
+    let events = banks.merged_events.iter().flat_map(|bank| &bank.events);
+    let mut files: BTreeSet<String> = events
+        .filter(|(event, _)| *event == name)
+        .flat_map(|(_, event)| event.required_paths())
+        .collect();
+    let segments = banks.music.segments_of(name);
+    let segments = segments
+        .iter()
+        .filter_map(|id| banks.music.segments.get(id));
+    files.extend(
+        segments
+            .flat_map(|segment| &segment.layers)
+            .map(|l| l.sound.clone()),
+    );
+    if files.is_empty() {
+        files.insert(name.to_owned());
+    }
+    // It may be from the level before.
+    let mut known = files
+        .iter()
+        .filter_map(|file| Some((file, level.document.assets.get(file)?)));
+    known.find_map(|(file, asset)| {
+        let path = game.project().root.join(&asset.path);
+        let bytes = game.world().files.bytes(&level.document, file);
+        let clip = bytes.and_then(|bytes| decode(&bytes, &path, None));
+        match clip {
+            Ok(clip) => {
+                let loud = clip.samples().iter().any(|sample| sample.abs() > SILENT);
+                (!loud).then(|| format!("there is nothing in the sound `{file}`"))
+            }
+            Err(error) => Some(unplayable(file, &error)),
+        }
     })
 }
 

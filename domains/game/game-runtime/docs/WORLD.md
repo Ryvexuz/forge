@@ -500,7 +500,7 @@ the player. If several have the same name, `Crate` is the oldest of them and `Cr
 | `quit` | The program would end now. The rehearsal goes on |
 | `level vault` | That level is being played |
 | `there "Red key"`, `gone "Red key"` | There is an entity of that name, or none |
-| `heard door_open` | That sound began since the last check for it, or since `listen` |
+| `heard door_open` | That sound, event or music began since the last check for it, or since `listen`, and its files can be decoded and are not silent |
 | `open pause`, `closed pause` | A menu or display of that name is open, or not |
 | `reads locked` | The word is somewhere on the screen |
 | `Player health > 20` | A property of an entity compares like that: `=`, `!=`, `>` or `<`. `x`, `y`, `z`, `speed` and `broken` (from 0 to 1) work for every entity |

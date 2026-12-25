@@ -102,6 +102,10 @@ const ROOM: &str = r#"
             entity:set("used", entity:get("used") + 1)
             audio.play("one")
             audio.play("two")
+            if input.down("bad") then
+                audio.play("quiet")
+                audio.play("damaged")
+            end
             if entity:get("used") == 4 then game.lose("Too often") end
         end
     end
@@ -116,21 +120,30 @@ const ROOM: &str = r#"
     end
 "#;
 
+const TUNE: &[u8] =
+    include_bytes!("../../../../../platform/game-audio/tests/fixtures/tune_vorbis.ogg");
+const DAMAGED: &[u8] =
+    include_bytes!("../../../../../platform/game-audio/tests/fixtures/broken_vorbis.ogg");
+
 fn play_room(name: &str, instructions: &str) -> Result<Rehearsed, String> {
     let folder = Folder::new(name);
     folder.write("room.luau", ROOM.as_bytes());
-    folder.write("one.wav", &wav());
-    folder.write("two.wav", &wav());
+    folder.write("one.ogg", TUNE);
+    folder.write("two.ogg", TUNE);
+    folder.write("quiet.wav", &wav());
+    folder.write("damaged.ogg", DAMAGED);
     folder.write(
         "levels/input.toml",
-        b"[actions]\nuse = [\"e\"]\nhelp = [\"h\"]\nfixed = [\"f\"]\nlook_x = [\"mouse:x\"]\nlook_y = [\"mouse:y\"]\n",
+        b"[actions]\nuse = [\"e\"]\nhelp = [\"h\"]\nfixed = [\"f\"]\nbad = [\"b\"]\nlook_x = [\"mouse:x\"]\nlook_y = [\"mouse:y\"]\n",
     );
     let level = folder.level(
         "room",
         &[
             ("room", "room.luau"),
-            ("one", "one.wav"),
-            ("two", "two.wav"),
+            ("one", "one.ogg"),
+            ("two", "two.ogg"),
+            ("quiet", "quiet.wav"),
+            ("damaged", "damaged.ogg"),
         ],
         "entity 1 \"Room\"\n  script room\n\
          entity 2 \"Eye\"\n  position 0 1 0\n  camera fov 60 near 0.1 far 100\n\
@@ -184,6 +197,16 @@ fn instructions_do_what_somebody_would_do() {
             "again",
             "tap e\nexpect heard one\nexpect heard one",
             "only {\"two\"}",
+        ),
+        (
+            "quiet",
+            "hold b\ntap e\nexpect heard quiet",
+            "nothing in the sound `quiet`",
+        ),
+        (
+            "damaged",
+            "hold b\ntap e\nexpect heard damaged",
+            "sound `damaged` cannot be played",
         ),
         ("missing", "press Middle", "it has `Left`, `Right`"),
         ("aim", "aim Lamp#3", "there is no `Lamp#3`"),
