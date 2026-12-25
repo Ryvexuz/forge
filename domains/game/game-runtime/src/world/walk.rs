@@ -39,6 +39,7 @@ use super::crew::Task;
 use super::entities::Entity;
 use super::ground::Ground;
 use super::map::{Area, Cell, cell_of};
+use super::plants::Grove;
 use super::state::{STEP, TERRAIN_ENTITY, World};
 
 /// The polygons that the ways scripts wait for may look at in one step, all together.
@@ -554,7 +555,11 @@ impl World {
             return Ok(());
         };
         if let (Some(land), Some(terrain)) = (&self.level.land, &self.level.document.terrain) {
-            self.walk.wide = Some(Wide::new(land.clone(), terrain.size));
+            self.walk.wide = Some(Wide::new(
+                land.clone(),
+                terrain.size,
+                Grove::new(terrain, Some(land)),
+            ));
         }
         let (sizes, threads) = (self.walk.sizes.clone(), self.walk.threads);
         if self.walk.cell.is_some() {

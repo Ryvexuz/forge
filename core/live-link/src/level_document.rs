@@ -24,6 +24,7 @@ mod catalog;
 mod convert;
 mod expand;
 mod moving;
+mod plants;
 mod refresh;
 mod scene;
 mod text;
@@ -35,6 +36,7 @@ pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
 pub use moving::{BallLimits, Drive, Falling, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
+pub use plants::{MAX_PLANTS, Plant, Trunk};
 pub use refresh::Refreshed;
 pub use scene::Sequence;
 pub use thinking::Senses;
@@ -253,6 +255,8 @@ pub struct Terrain {
     pub layers: Vec<GroundLayer>,
     /// How the layers are mixed. Without it, the first layer covers everything.
     pub mix: Option<LayerMix>,
+    /// What grows on it by itself.
+    pub plants: Vec<Plant>,
     /// An asset with the heights, the mix and the holes, for ground that is too large to be here.
     pub file: Option<String>,
     /// What is in that file, once somebody has opened it, and what an editor has made of it.
@@ -270,6 +274,7 @@ impl Terrain {
             stamps: Vec::new(),
             layers: Vec::new(),
             mix: None,
+            plants: Vec::new(),
             file: None,
             land: None,
         }

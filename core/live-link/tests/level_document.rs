@@ -166,6 +166,57 @@ fn text_round_trips_without_loss_and_is_stable() {
 }
 
 #[test]
+fn plants_are_kept_exactly_and_checked() {
+    let text = "BSLEVEL 2\n\nlevel \"Wood\"\n\nterrain\n  size 300\n  layer grass\n  plant Blades on grass\n  plant Pine model pine on grass every 7 size 0.7 1.4 slope 5 30 heights -10 400 groups 60 0.4 leans 0.2 sink 0.1 color 1 0.9 0.8 varied 0.4 sway 0.5 reach 900 no-shadows solid 0.25 4\n\nasset pine model \"pine.glb\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n";
+    let doc = LevelDocument::from_text(text).unwrap();
+    let plants = &doc.terrain.as_ref().unwrap().plants;
+    let blades = Plant {
+        on: Some("grass".into()),
+        ..Plant::blades("Blades")
+    };
+    assert_eq!(plants[0], blades);
+    let pine = Plant {
+        on: Some("grass".into()),
+        every: 7.0,
+        size: [0.7, 1.4],
+        slope: [5.0, 30.0],
+        heights: Some([-10.0, 400.0]),
+        groups: 60.0,
+        gaps: 0.4,
+        leans: 0.2,
+        sink: 0.1,
+        color: [1.0, 0.9, 0.8],
+        varied: 0.4,
+        sway: 0.5,
+        reach: 900.0,
+        shadows: false,
+        solid: Some(Trunk {
+            radius: 0.25,
+            height: 4.0,
+        }),
+        ..Plant::of("Pine", "pine")
+    };
+    assert_eq!(plants[1], pine);
+    let saved = doc.to_text().unwrap();
+    assert_eq!(LevelDocument::from_text(&saved).unwrap(), doc);
+    assert!(doc.used_assets().contains("pine"));
+    for (change, problem) in [
+        ("plant Pine on grass", "given twice"),
+        ("plant Fern on moss", "no layer of the ground"),
+        ("plant Fern model fern", "not listed"),
+        ("plant Fern every 0.01", "at least 0.05 m apart"),
+        ("plant Fern every 0.1 reach 101", "reach at most"),
+        ("plant Fern every 0.2 solid 0.1 1", "at least 0.5 m apart"),
+        ("plant Fern size 2 1", "smaller than the smallest"),
+        ("plant Fern leans 1.5", "must be 0 to 1"),
+    ] {
+        let text = text.replace("\n\nasset", &format!("\n  {change}\n\nasset"));
+        let error = LevelDocument::from_text(&text).unwrap_err().to_string();
+        assert!(error.contains(problem), "{change}: {error}");
+    }
+}
+
+#[test]
 fn ground_layers_and_their_mix_are_kept_exactly() {
     let text = "BSLEVEL 2\n\nlevel \"Ground\"\n\nterrain\n  size 30\n  layer grass\n  layer rock tile 2.5 color 0.5 0.4 0.3 roughness 0.7 texture rock normal rock_n\n  mix 3 2\n  mix-row 0 ff0000FF807f\n  mix-row 1 ff00ff00ff00\n\nasset rock texture \"rock.png\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n\nasset rock_n texture \"rock_n.png\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n";
     let doc = LevelDocument::from_text(text).unwrap();

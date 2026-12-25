@@ -8,7 +8,8 @@ use common::*;
 use foundation::rng::Rng;
 use foundation::vec::Vec3;
 use navigation::{
-    AgentShape, BuildSettings, Error, Filter, Geometry, Link, NavMesh, PathError, PathQuery, Volume,
+    AgentShape, BuildSettings, Error, Filter, Geometry, LOOSE, Link, NavMesh, PathError, PathQuery,
+    Volume,
 };
 
 #[test]
@@ -590,6 +591,48 @@ fn contents_that_lie_are_refused_even_with_a_right_checksum() {
         }
     }
     assert!(refused > 20, "{refused}");
+}
+
+/// Ground and a solid box on it in one geometry are the same as in two.
+#[test]
+fn bodies_can_stand_on_loose_ground_of_the_same_geometry() {
+    let side = 20.0;
+    let mut both = Geometry {
+        solid: true,
+        ..Geometry::default()
+    };
+    // A box much wider than an agent, whose inside would be ground without `solid`.
+    let (low, high) = (v(-3.0, -1.0, -3.0), v(3.0, 4.0, 3.0));
+    for y in [low.y, high.y] {
+        both.vertices.extend([
+            v(low.x, y, low.z),
+            v(low.x, y, high.z),
+            v(high.x, y, high.z),
+            v(high.x, y, low.z),
+        ]);
+    }
+    both.triangles = vec![[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7]];
+    for n in 0..4_u32 {
+        let m = (n + 1) % 4;
+        both.triangles.extend([[n, m, m + 4], [n, m + 4, n + 4]]);
+    }
+    both.bodies = vec![0; both.triangles.len()];
+    let first = both.vertices.len() as u32;
+    both.vertices.extend([
+        v(-side, 0.0, -side),
+        v(-side, 0.0, side),
+        v(side, 0.0, side),
+        v(side, 0.0, -side),
+    ]);
+    both.triangles
+        .extend([[first, first + 1, first + 2], [first, first + 2, first + 3]]);
+    both.bodies.extend([LOOSE; 2]);
+    let mut mesh = NavMesh::new(AgentShape::default(), BuildSettings::default()).unwrap();
+    mesh.set_source(1, Arc::new(both)).unwrap();
+    mesh.rebuild();
+    let near = |x: f32| mesh.nearest(v(x, 0.0, 0.0), v(0.3, 0.5, 0.3), &Filter::default());
+    assert!(near(10.0).is_some(), "ground beside the box");
+    assert!(near(0.0).is_none(), "none within it");
 }
 
 #[test]

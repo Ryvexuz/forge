@@ -9,7 +9,9 @@ use live_link::land::{Land, LandTile, TILE, TILE_POINTS, TileId};
 use navigation::{Geometry, Sorter};
 
 use super::super::crew::Task;
+use super::super::plants::{Area, Grove};
 use super::super::solid::Key;
+use super::ground::planted;
 use super::{Laid, sort};
 
 /// Pieces along a side of a tile. Sorting a piece into the surfaces is work of the game's own
@@ -110,6 +112,30 @@ impl Raster {
         geometry
     }
 
+    /// The same with what stands in the way there.
+    pub fn grown(
+        self,
+        tile: &LandTile,
+        piece: Piece,
+        grove: Option<&Grove>,
+    ) -> Result<Geometry, String> {
+        let ground = self.cut(tile, piece);
+        let Some(grove) = grove else {
+            return Ok(ground);
+        };
+        let edges = |n: i32| {
+            [n, n + 1].map(|n| {
+                let cells = (self.tiles * TILE) as f64;
+                (f64::from(n) * CELLS as f64 / cells - 0.5) * f64::from(self.size)
+            })
+        };
+        let posts = grove.posts(&Area {
+            x: edges(piece[0]),
+            z: edges(piece[1]),
+        })?;
+        Ok(planted(ground, posts.iter()))
+    }
+
     /// Height of a tile's ground at a place on it.
     fn height(self, tile: &LandTile, [column, row]: Key, at: Vec3) -> f32 {
         let along = |v: f32, tile: u32| {
@@ -146,17 +172,24 @@ fn pieces_of([column, row]: Key) -> impl Iterator<Item = Piece> {
 }
 
 /// Reads a tile, cuts it and sorts the pieces for all surfaces, on any thread.
-fn cut(land: &Land, raster: Raster, key: Key, sorters: &[Sorter]) -> Result<Cut, String> {
+fn cut(
+    land: &Land,
+    grove: Option<&Grove>,
+    raster: Raster,
+    key: Key,
+    sorters: &[Sorter],
+) -> Result<Cut, String> {
     let [column, row] = key.map(|n| n as usize);
     let level = 0;
     let tile = land.tile(TileId { level, column, row })?;
-    let pieces = pieces_of(key).map(|piece| (piece, raster.cut(&tile, piece)));
-    let pieces = pieces.filter(|(_, geometry)| !geometry.triangles.is_empty());
-    let pieces = pieces.map(|(piece, geometry)| Ok((piece, sort(sorters, geometry)?)));
-    Ok(Cut {
-        pieces: pieces.collect::<Result<_, String>>()?,
-        tile,
-    })
+    let mut pieces = VecDeque::new();
+    for piece in pieces_of(key) {
+        let geometry = raster.grown(&tile, piece, grove)?;
+        if !geometry.triangles.is_empty() {
+            pieces.push_back((piece, sort(sorters, geometry)?));
+        }
+    }
+    Ok(Cut { pieces, tile })
 }
 
 /// What to do next about large ground.
@@ -170,6 +203,7 @@ pub struct Next {
 /// The large ground of a level that is played.
 pub struct Wide {
     land: Land,
+    grove: Option<Grove>,
     raster: Raster,
     /// The tiles that are in the surfaces. `None` for one that cannot be read.
     there: BTreeMap<Key, Option<Arc<LandTile>>>,
@@ -179,10 +213,11 @@ pub struct Wide {
 }
 
 impl Wide {
-    pub fn new(land: Land, size: f32) -> Self {
+    pub fn new(land: Land, size: f32, grove: Option<Grove>) -> Self {
         Self {
             raster: Raster::new(&land, size),
             land,
+            grove,
             there: BTreeMap::new(),
             cutting: None,
             going: None,
@@ -233,8 +268,9 @@ impl Wide {
                     .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                 if let Some((_, key)) = first {
                     let (land, raster) = (self.land.clone(), self.raster);
+                    let grove = self.grove.clone();
                     let sorters = sorters.to_vec();
-                    let work = move || cut(&land, raster, key, &sorters);
+                    let work = move || cut(&land, grove.as_ref(), raster, key, &sorters);
                     match run {
                         Some(run) => self.cutting = Some((key, run(Box::new(work)))),
                         None => done = Some((key, work())),
@@ -338,7 +374,7 @@ mod tests {
 
     #[test]
     fn tiles_go_in_piece_by_piece_the_nearest_first_and_go_again() {
-        let mut wide = Wide::new(hilly(), 512.0);
+        let mut wide = Wide::new(hilly(), 512.0, None);
         let mut solid = BTreeSet::from([[0, 0], [1, 1]]);
         let here = Vec3::new(30.0, 0.0, 30.0);
         let away = |key: Key| if key == [1, 1] { 0.0 } else { 80.0 };

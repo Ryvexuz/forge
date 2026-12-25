@@ -51,6 +51,7 @@ use super::net::party::{
 };
 use super::net::past::Past;
 use super::net::state::{Motion, MotionBody};
+use super::plants::Grove;
 use super::project::{Files, LoadedLevel};
 use super::saves::Saves;
 use super::screen::Screen;
@@ -321,8 +322,10 @@ impl World {
             let added = match (&level.ground, &level.land) {
                 (Some(ground), _) => self.bodies.add_ground(TERRAIN_ENTITY, ground),
                 (None, Some(land)) => {
-                    let size = level.document.terrain.as_ref().map_or(1.0, |t| t.size);
-                    self.solid = Some(SolidGround::new(land.clone(), size));
+                    let terrain = level.document.terrain.as_ref();
+                    let size = terrain.map_or(1.0, |t| t.size);
+                    let grove = terrain.and_then(|t| Grove::new(t, Some(land)));
+                    self.solid = Some(SolidGround::new(land.clone(), size, grove));
                     self.bodies.add_wide_ground(TERRAIN_ENTITY)
                 }
                 (None, None) => Ok(()),

@@ -124,6 +124,12 @@ impl LevelDocument {
             if let Some(file) = &terrain.file {
                 self.check_asset("terrain", file, AssetKind::Ground)?;
             }
+            for plant in &terrain.plants {
+                if let Some(model) = &plant.model {
+                    let at = format!("plant `{}`", plant.name);
+                    self.check_asset(&at, model, AssetKind::Model)?;
+                }
+            }
             for layer in &terrain.layers {
                 for asset in [&layer.texture, &layer.normal].into_iter().flatten() {
                     let at = format!("terrain layer `{}`", layer.name);
@@ -959,6 +965,7 @@ fn check_terrain(terrain: &Terrain) -> Checked {
             return Err(range("terrain layer roughness must be 0 to 1"));
         }
     }
+    super::plants::check(terrain)?;
     if let Some(mix) = &terrain.mix {
         let sides = 2..=MAX_HEIGHTFIELD_SIDE;
         if !sides.contains(&mix.ncols) || !sides.contains(&mix.nrows) {

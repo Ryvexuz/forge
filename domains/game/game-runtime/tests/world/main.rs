@@ -22,6 +22,7 @@ mod moving;
 mod net;
 mod package;
 mod parts;
+mod plants;
 mod pushes;
 mod quality;
 mod rehearsals;

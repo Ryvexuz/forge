@@ -15,6 +15,7 @@ use live_link::level_document::{
 use navigation::NavMesh;
 
 use super::super::ground::Ground;
+use super::super::plants::Grove;
 use super::super::state::TERRAIN_ENTITY;
 use super::wide::{Piece, Raster};
 use super::{Change, NavDrawing, apply, areas_of, ground, meshes, square_source};
@@ -98,8 +99,14 @@ impl NavPreview {
                 .terrain
                 .as_ref()
                 .filter(|terrain| terrain.file.is_none())
-                .map(|terrain| Arc::new(ground::terrain(&Ground::new(terrain), None)));
+                .map(|terrain| Arc::new(ground::terrain(&Ground::planted(terrain), None)));
             apply(&mut self.meshes, &Change::Source(TERRAIN_ENTITY, change))?;
+            let grows =
+                |t: &Option<Terrain>| t.as_ref().map(|t| (t.plants.clone(), t.layers.clone()));
+            if grows(&level.terrain) != grows(&self.terrain) {
+                // Everything has to be cut again.
+                self.raster = None;
+            }
             self.terrain.clone_from(&level.terrain);
         }
         self.follow_land(level.terrain.as_ref(), near)?;
@@ -196,6 +203,7 @@ impl NavPreview {
         let (Some(raster), Some((land, _))) = (raster, land) else {
             return Ok(());
         };
+        let grove = terrain.and_then(|t| Grove::new(t, None));
         for piece in raster.pieces_around(near, AROUND) {
             let tile = land.tile(raster.tile_of(piece));
             let tile = tile.map_err(|why| format!("navigation: {why}"))?;
@@ -203,7 +211,8 @@ impl NavPreview {
             if old.is_some_and(|old| Arc::ptr_eq(old, &tile)) {
                 continue;
             }
-            let geometry = Some(raster.cut(&tile, piece)).filter(|g| !g.triangles.is_empty());
+            let geometry = raster.grown(&tile, piece, grove.as_ref())?;
+            let geometry = Some(geometry).filter(|g| !g.triangles.is_empty());
             let change = Change::Source(square_source(piece), geometry.map(Arc::new));
             apply(&mut self.meshes, &change)?;
             self.pieces.insert(piece, tile);

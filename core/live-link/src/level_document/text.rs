@@ -14,9 +14,10 @@ use super::{
     Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Collider, ComponentKind,
     Components, Content, Decal, Effect, Entity, Falling, Fog, GroundLayer, Held, Joint,
     LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES,
-    MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, NavLink, NavSize, NavVolume, Override, Parts,
-    Prefab, PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone, Script, Senses, Sequence,
-    Shape, Sound, Sun, Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
+    MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PLANTS, Model, NavLink, NavSize, NavVolume,
+    Override, Parts, Plant, Prefab, PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone,
+    Script, Senses, Sequence, Shape, Sound, Sun, Terrain, Value, Vehicle, Walker, Wheel,
+    WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -446,6 +447,9 @@ impl Writer {
                 }
             }
             self.line(&line);
+        }
+        for plant in &terrain.plants {
+            self.line(&plant.write());
         }
         if let Some(mix) = &terrain.mix {
             self.line(&format!("mix {} {}", mix.ncols, mix.nrows));
@@ -1170,6 +1174,7 @@ fn repeats(key: &str) -> bool {
             | "stamp"
             | "row"
             | "layer"
+            | "plant"
             | "mix-row"
             | "without"
             | "navigation"
@@ -1579,6 +1584,12 @@ fn ground_line(
                 layer.normal = Some(line.name("a texture asset")?);
             }
             terrain.layers.push(layer);
+        }
+        "plant" => {
+            if terrain.plants.len() == MAX_PLANTS {
+                return Err(line.error(format!("a level has at most {MAX_PLANTS} kinds of plants")));
+            }
+            terrain.plants.push(Plant::read(line)?);
         }
         "mix" => {
             let columns: usize = line.parse("a column count")?;

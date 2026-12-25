@@ -239,7 +239,7 @@ impl Loader {
             minds: BTreeMap::new(),
             screens: BTreeMap::new(),
             sequences: BTreeMap::new(),
-            ground: terrain.filter(|t| t.file.is_none()).map(Ground::new),
+            ground: terrain.filter(|t| t.file.is_none()).map(Ground::planted),
             // What an editor has made of it, or else the file.
             land: terrain.and_then(|t| t.land.clone()),
             graph_files: BTreeMap::new(),

@@ -81,6 +81,9 @@ impl Default for BuildSettings {
     }
 }
 
+/// In [`Geometry::bodies`]: closes no body.
+pub const LOOSE: u32 = u32::MAX;
+
 /// Triangles that shape the surface, in world space. Their front is the side
 /// from which they run counter-clockwise; only fronts that face up are walked on.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -94,7 +97,8 @@ pub struct Geometry {
     /// within it.
     pub solid: bool,
     /// Which body each triangle belongs to, in ascending order, if a `solid` geometry is made of
-    /// several, such as the pieces of a broken wall. Empty for one.
+    /// several, such as the pieces of a broken wall. Empty for one. Those of [`LOOSE`] belong to
+    /// none, such as the ground that the bodies stand on.
     pub bodies: Vec<u32>,
 }
 

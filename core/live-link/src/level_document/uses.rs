@@ -15,6 +15,9 @@ impl LevelDocument {
             out.extend(layer.texture.as_deref());
             out.extend(layer.normal.as_deref());
         }
+        for plant in self.terrain.iter().flat_map(|ground| &ground.plants) {
+            out.extend(plant.model.as_deref());
+        }
         for prefab in self.prefabs.values() {
             for node in prefab.nodes.values() {
                 in_components(&node.components, &mut out);

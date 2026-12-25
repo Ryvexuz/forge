@@ -11,6 +11,7 @@ use live_link::land::{Land, TILE, TILE_POINTS, TileId};
 use live_link::level_document::{Body, Terrain};
 
 use super::crew::{Crew, Task};
+use super::plants::{Area, Grove};
 
 /// Tiles that are nearer to a player than this many metres come before they are needed.
 const AHEAD: f32 = 160.0;
@@ -40,6 +41,8 @@ pub struct Stander {
 pub struct SolidGround {
     land: Land,
     size: f32,
+    /// What stands on it.
+    grove: Option<Grove>,
     there: BTreeSet<Key>,
     coming: BTreeMap<Key, Task<Result<GroundTile, String>>>,
     /// Those that something stands on already.
@@ -69,7 +72,12 @@ pub enum Wait {
 pub type Arrived = Vec<(Key, GroundTile, Vec3)>;
 
 /// Builds the shape of a tile.
-fn build(land: &Land, [column, row]: Key, side: f32) -> Result<GroundTile, String> {
+fn build(
+    land: &Land,
+    grove: Option<&Grove>,
+    [column, row]: Key,
+    side: f32,
+) -> Result<GroundTile, String> {
     let tile = land.tile(TileId {
         level: 0,
         column: column as usize,
@@ -81,14 +89,31 @@ fn build(land: &Land, [column, row]: Key, side: f32) -> Result<GroundTile, Strin
         .copied()
         .collect();
     let shape = GroundTile::new(&heights, TILE + 1, [side; 2], |x, z| tile.is_hole(x, z));
-    shape.map_err(|e| e.to_string())
+    let shape = shape.map_err(|e| e.to_string())?;
+    let Some(grove) = grove else {
+        return Ok(shape);
+    };
+    let half = land.tiles() as f64 * 0.5;
+    let edges = |n: u32| [f64::from(n), f64::from(n + 1)].map(|n| (n - half) * f64::from(side));
+    let (x, z) = (edges(column), edges(row));
+    let middle = Vec3::new(
+        ((x[0] + x[1]) * 0.5) as f32,
+        0.0,
+        ((z[0] + z[1]) * 0.5) as f32,
+    );
+    let mut posts = grove.posts(&Area { x, z })?;
+    for post in &mut posts {
+        post.at = post.at - middle;
+    }
+    shape.with_posts(&posts).map_err(|e| e.to_string())
 }
 
 impl SolidGround {
-    pub fn new(land: Land, size: f32) -> Self {
+    pub fn new(land: Land, size: f32, grove: Option<Grove>) -> Self {
         Self {
             land,
             size,
+            grove,
             there: BTreeSet::new(),
             coming: BTreeMap::new(),
             needed: BTreeSet::new(),
@@ -142,8 +167,8 @@ impl SolidGround {
         if self.there.contains(&key) || self.coming.contains_key(&key) {
             return;
         }
-        let (land, side) = (self.land.clone(), self.side());
-        let task = crew.run(move || build(&land, key, side));
+        let (land, grove, side) = (self.land.clone(), self.grove.clone(), self.side());
+        let task = crew.run(move || build(&land, grove.as_ref(), key, side));
         self.coming.insert(key, task);
     }
 
@@ -281,7 +306,8 @@ impl GroundAround {
         let mut solid = known.unwrap_or_else(|| {
             self.revision += u64::from(!self.tiles.is_empty());
             self.tiles.clear();
-            SolidGround::new(land.clone(), size)
+            // Particles go through what grows there.
+            SolidGround::new(land.clone(), size, None)
         });
         solid.change(land);
         let standers: Vec<Stander> = (places.iter())
@@ -331,7 +357,7 @@ mod tests {
 
     fn ground() -> SolidGround {
         // 16 by 16 tiles of 64 metres.
-        SolidGround::new(Land::flat(16, 0).unwrap(), 1024.0)
+        SolidGround::new(Land::flat(16, 0).unwrap(), 1024.0, None)
     }
 
     fn stander(x: f32, z: f32, near: Option<f32>) -> Stander {
@@ -406,7 +432,7 @@ mod tests {
         // The cell from column 130 and row 11 on.
         patch.holes[21 + 10] = true;
         land.put(&patch).unwrap();
-        let tile = build(&land, [1, 0], 128.0).unwrap();
+        let tile = build(&land, None, [1, 0], 128.0).unwrap();
         let mut world = game_physics::World::new(game_physics::Config::default()).unwrap();
         world.add_ground(1).unwrap();
         world

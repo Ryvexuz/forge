@@ -10,8 +10,8 @@ use crate::build::{Grid, Triangle, build_tile};
 use crate::path::Step;
 use crate::tile::{BORDER, NO_NEIGHBOR, PolyRef, Portal, Tile, TileData};
 use crate::types::{
-    AREA_COUNT, AgentShape, BuildSettings, Error, Filter, Geometry, Link, MAX_COORDINATE, Volume,
-    usable_point,
+    AREA_COUNT, AgentShape, BuildSettings, Error, Filter, Geometry, LOOSE, Link, MAX_COORDINATE,
+    Volume, usable_point,
 };
 use crate::workers::Workers;
 
@@ -545,7 +545,7 @@ impl NavMesh {
             for &index in &source.tiles[&coord].triangles {
                 let body = source.geometry.bodies.get(index as usize).copied();
                 let mut solid = 0;
-                if source.geometry.solid {
+                if source.geometry.solid && body != Some(LOOSE) {
                     if last != Some(body) {
                         last = Some(body);
                         bodies += 1;

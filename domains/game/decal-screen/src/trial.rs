@@ -75,6 +75,7 @@ impl Default for Trial {
                 surface: "grass".to_owned(),
                 layers: Vec::new(),
                 mix: None,
+                plants: Vec::new(),
                 heightfield: None,
                 file: None,
                 land: None,

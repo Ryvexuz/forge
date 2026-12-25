@@ -4,16 +4,29 @@ use crate::shape::{positive, vector};
 use crate::types::{BodySpec, BodyType, Error, Id, Shape};
 use crate::world::World;
 use foundation::vec::Vec3;
-use rapier3d::parry::shape::{HeightField, HeightFieldCellStatus, HeightFieldFlags, SharedShape};
+use rapier3d::parry::shape::{
+    Capsule, HeightField, HeightFieldCellStatus, HeightFieldFlags, SharedShape,
+};
 use rapier3d::parry::utils::Array2;
 use rapier3d::prelude::*;
 use std::collections::BTreeMap;
+
+/// Something upright that stands on a tile, such as the trunk of a tree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Post {
+    /// Where it comes out of the ground.
+    pub at: Vec3,
+    pub radius: f32,
+    /// To its round top.
+    pub height: f32,
+}
 
 /// The shape of one tile. Making it takes a while and works on any thread, putting it into a
 /// [`World`] is quick. Copies share everything.
 #[derive(Clone)]
 pub struct GroundTile {
     shape: SharedShape,
+    posts: Option<SharedShape>,
 }
 
 impl std::fmt::Debug for GroundTile {
@@ -55,7 +68,25 @@ impl GroundTile {
         field.set_flags(HeightFieldFlags::FIX_INTERNAL_EDGES);
         Ok(Self {
             shape: SharedShape::new(field),
+            posts: None,
         })
+    }
+
+    /// Puts these on the tile, at places counted from its middle.
+    pub fn with_posts(mut self, posts: &[Post]) -> Result<Self, Error> {
+        let mut shapes = Vec::with_capacity(posts.len());
+        for post in posts {
+            let (radius, height) = (positive(post.radius)?, positive(post.height)?);
+            if !crate::shape::finite(post.at) {
+                return Err(Error::Invalid("place of a post"));
+            }
+            // It begins below the ground, so that there is no gap around its round end.
+            let top = post.at + Vec3::new(0.0, (height - radius).max(0.0), 0.0);
+            let shape = Capsule::new(vector(post.at).into(), vector(top).into(), radius);
+            shapes.push((Pose::IDENTITY, SharedShape::new(shape)));
+        }
+        self.posts = (!shapes.is_empty()).then(|| SharedShape::compound(shapes));
+        Ok(self)
     }
 }
 
@@ -85,29 +116,42 @@ impl World {
         let body = self.ground_body(id)?;
         self.take_ground_tile(id, key)?;
         let usual = BodySpec::new(Shape::Sphere { radius: 1.0 }, BodyType::Static, Vec3::ZERO);
-        let collider = ColliderBuilder::new(tile.shape.clone())
-            // Nothing moves it, and Rapier would add its mass up.
-            .density(0.0)
-            .translation(vector(at))
-            .friction(usual.friction)
-            .restitution(usual.bounce)
-            .active_events(ActiveEvents::COLLISION_EVENTS)
-            .collision_groups(self.groups(usual.layer));
-        let collider = self.rapier.insert_collider(collider, Some(body));
-        self.owners.insert(collider, id);
+        let shapes = [Some(&tile.shape), tile.posts.as_ref()];
+        let colliders = shapes.map(|shape| {
+            let collider = ColliderBuilder::new(shape?.clone())
+                // Nothing moves it, and Rapier would add its mass up.
+                .density(0.0)
+                .translation(vector(at))
+                .friction(usual.friction)
+                .restitution(usual.bounce)
+                .active_events(ActiveEvents::COLLISION_EVENTS)
+                .collision_groups(self.groups(usual.layer));
+            let collider = self.rapier.insert_collider(collider, Some(body));
+            self.owners.insert(collider, id);
+            Some(collider)
+        });
         if let Some(tiles) = self.grounds.get_mut(&id) {
-            tiles.insert(key, collider);
+            tiles.insert(key, colliders);
         }
-        self.refresh(collider);
+        for collider in colliders.into_iter().flatten() {
+            self.refresh(collider);
+        }
         Ok(())
     }
 
     /// Takes a tile out of the ground. Returns whether there was one.
     pub fn take_ground_tile(&mut self, id: Id, key: [u32; 2]) -> Result<bool, Error> {
         let tiles = self.grounds.get_mut(&id).ok_or(Error::Unknown(id))?;
-        let Some(collider) = tiles.remove(&key) else {
+        let Some(tile) = tiles.remove(&key) else {
             return Ok(false);
         };
+        for collider in tile.into_iter().flatten() {
+            self.take_ground_collider(id, collider);
+        }
+        Ok(true)
+    }
+
+    fn take_ground_collider(&mut self, id: Id, collider: ColliderHandle) {
         self.wake_neighbours(collider);
         // What still touches another tile goes on touching the ground.
         let touched: Vec<Id> = (self.rapier.narrow_phase.contact_pairs_with(collider))
@@ -126,7 +170,6 @@ impl World {
         }
         self.rapier.remove_collider(collider);
         self.owners.remove(&collider);
-        Ok(true)
     }
 
     /// Whether something touches a tile of the ground other than `except`.

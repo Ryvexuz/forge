@@ -35,6 +35,7 @@ impl LevelDocument {
             stamps: level.sculpt_stamps.clone(),
             layers: Vec::new(),
             mix: None,
+            plants: Vec::new(),
             file: None,
             land: None,
         });
