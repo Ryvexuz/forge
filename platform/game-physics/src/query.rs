@@ -66,6 +66,35 @@ impl World {
         })
     }
 
+    /// Where a ray would meet a single body if it were somewhere else, such as where it was a moment
+    /// ago. Nothing else is looked at.
+    pub fn raycast_moved(
+        &self,
+        id: Id,
+        (position, turn): (Vec3, Quat),
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+    ) -> Option<Hit> {
+        let direction = unit(direction)?;
+        if !finite(origin) || !finite(position) || max_distance.is_nan() || max_distance < 0.0 {
+            return None;
+        }
+        let entity = self.entities.get(&id)?;
+        let collider = self.rapier.colliders.get(entity.collider)?;
+        let offset = collider.position_wrt_parent().copied().unwrap_or_default();
+        let place = pose(position, turn) * offset;
+        let ray = Ray::new(vector(origin), vector(direction));
+        let shape = collider.shape();
+        let hit = shape.cast_ray_and_get_normal(&place, &ray, max_distance, true)?;
+        Some(Hit {
+            id,
+            point: vec3(ray.point_at(hit.time_of_impact)),
+            normal: vec3(hit.normal),
+            distance: hit.time_of_impact,
+        })
+    }
+
     /// The first thing a shape meets when swept without turning.
     pub fn shape_cast(
         &self,

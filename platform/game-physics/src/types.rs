@@ -265,6 +265,26 @@ pub struct CharacterState {
     pub ground: Option<Id>,
 }
 
+/// How a character is moving, for saving it and for playing steps again. See
+/// [`crate::World::motion`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterMotion {
+    /// Position of the entity.
+    pub position: Vec3,
+    /// The horizontal velocity it was told to walk at.
+    pub walk: Vec3,
+    /// How it moved in the last step, without the ground.
+    pub own: Vec3,
+    /// Speed up, or down, from jumping and falling.
+    pub rise: f32,
+    /// Vertical speed that it was given for the next step.
+    pub vertical: Option<f32>,
+    /// A jump that is due in the next step.
+    pub jump: Option<f32>,
+    pub grounded: bool,
+    pub ground: Option<Id>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WheelSpec {
     /// Where the suspension is fixed, in chassis space. The chassis faces +z.

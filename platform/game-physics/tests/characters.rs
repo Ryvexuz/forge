@@ -529,3 +529,104 @@ fn a_crowd_does_the_same_on_any_number_of_threads() {
         assert_eq!(seen, events, "{threads} threads");
     }
 }
+
+/// Walks, jumps and falls over a step, on a platform that goes up and down and against a wall.
+fn course(steps: std::ops::Range<usize>, w: &mut World, seen: &mut Vec<Vec3>) {
+    for step in steps {
+        let angle = step as f32 * 0.05;
+        let up = if step % 100 == 50 {
+            4.0
+        } else {
+            w.velocity(HERO).unwrap().y
+        };
+        w.set_velocity(HERO, v(4.0 * angle.cos(), up, 4.0 * angle.sin()))
+            .unwrap();
+        let height = 0.2 * (step as f32 * 0.04).sin() - 0.1;
+        w.set_transform(3, v(1.6, height, 1.3), Quat::IDENTITY)
+            .unwrap();
+        w.step(DT).unwrap();
+        seen.push(position(w, HERO));
+    }
+}
+
+fn course_world() -> World {
+    let mut w = world();
+    floor(&mut w, 1);
+    w.add(2, &fixed(cube(v(1.0, 0.5, 1.0)), v(0.0, 0.25, 3.0)))
+        .unwrap();
+    let lift = BodySpec::new(
+        cube(v(2.0, 0.5, 2.0)),
+        BodyType::Kinematic,
+        v(1.6, -0.1, 1.3),
+    );
+    w.add(3, &lift).unwrap();
+    hero(&mut w, v(0.0, 0.95, 0.0));
+    w
+}
+
+#[test]
+fn a_character_goes_on_exactly_from_a_motion_that_was_kept() {
+    let mut w = course_world();
+    let mut first = Vec::new();
+    let mut kept = Vec::new();
+    for step in 0..300 {
+        kept.push((w.motion(HERO).unwrap(), position(&w, 3)));
+        course(step..step + 1, &mut w, &mut first);
+    }
+    let grounded = kept.iter().filter(|(m, _)| m.grounded).count();
+    let riding = kept.iter().filter(|(m, _)| m.ground == Some(3)).count();
+    assert!(
+        (50..290).contains(&grounded) && riding > 10,
+        "{grounded} {riding}"
+    );
+
+    // From every step the same way again, in the same world and in a new one.
+    for back in (0..280).step_by(7) {
+        let mut other = course_world();
+        for w in [&mut w, &mut other] {
+            let (motion, lift) = kept[back];
+            w.teleport(3, lift, Quat::IDENTITY).unwrap();
+            w.set_motion(HERO, &motion).unwrap();
+            assert_eq!(w.motion(HERO), Some(motion));
+            let mut again = Vec::new();
+            course(back..back + 20, w, &mut again);
+            assert_eq!(again, first[back..back + 20], "from step {back}");
+        }
+    }
+
+    let broken = CharacterMotion {
+        rise: f32::NAN,
+        ..kept[0].0
+    };
+    assert!(w.set_motion(HERO, &broken).is_err());
+    assert_eq!(w.set_motion(99, &kept[0].0), Err(Error::Unknown(99)));
+    assert_eq!(w.motion(1), None);
+}
+
+#[test]
+fn a_ray_can_meet_a_body_where_it_was() {
+    let mut w = world();
+    let spec = CharacterSpec {
+        offset: v(0.0, 0.9, 0.0),
+        ..CharacterSpec::default()
+    };
+    w.add_character(HERO, &spec, v(50.0, 0.0, 0.0)).unwrap();
+    let cast = |at: Vec3, height: f32| {
+        let (from, way) = (v(0.0, height, -5.0), v(0.0, 0.0, 3.0));
+        w.raycast_moved(HERO, (at, Quat::IDENTITY), from, way, 10.0)
+    };
+    let hit = cast(Vec3::ZERO, 0.9).unwrap();
+    assert_eq!(hit.id, HERO);
+    close(hit.distance, 4.7, 1e-4);
+    close(hit.point.z, -0.3, 1e-4);
+    close(hit.normal.z, -1.0, 1e-4);
+    // Over its head, beside it, behind the end of the ray, and nobody at all.
+    assert_eq!(cast(Vec3::ZERO, 1.9), None);
+    assert_eq!(cast(v(0.4, 0.0, 0.0), 0.9), None);
+    assert_eq!(cast(v(0.0, 0.0, 6.0), 0.9), None);
+    let (from, way) = (v(0.0, 0.9, -5.0), v(0.0, 0.0, 1.0));
+    let nobody = w.raycast_moved(7, (Vec3::ZERO, Quat::IDENTITY), from, way, 10.0);
+    assert_eq!(nobody, None);
+    // It is still where it was.
+    assert_eq!(position(&w, HERO), v(50.0, 0.0, 0.0));
+}
