@@ -390,6 +390,16 @@ impl StreamingPngSource {
                     _ => rgba[x * 4..x * 4 + 4].copy_from_slice(&[s(0), s(1), s(2), s(3)]),
                 }
             }
+        } else if self.bit_depth < 8 {
+            // Only grey has several pixels in one byte.
+            let bits = usize::from(self.bit_depth);
+            let most = (1_u16 << bits) - 1;
+            for x in 0..w {
+                let shift = 8 - bits - (x * bits) % 8;
+                let g = u16::from(row_bytes[x * bits / 8]) >> shift & most;
+                let g = f32::from(g) / f32::from(most);
+                rgba[x * 4..x * 4 + 4].copy_from_slice(&[g, g, g, 1.0]);
+            }
         } else {
             let ch = self.channels;
             for x in 0..w {

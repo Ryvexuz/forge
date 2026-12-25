@@ -9,7 +9,7 @@ use live_link::level_document::{
 };
 
 use super::structure::with_children;
-use super::{EditError, LevelEditor, refused};
+use super::{EditError, LevelEditor, moving, refused};
 
 /// Links that leave the prefab, by name.
 type Links = BTreeMap<String, Value>;
@@ -73,10 +73,15 @@ impl LevelEditor {
                 if let Some(script) = &mut components.script {
                     change.params = detach(&mut script.params, &nodes);
                 }
+                change.set.joint = moving::detach(&mut components.joint, &nodes);
+                let root = at == id;
+                if root {
+                    // What it hangs on is not in the prefab.
+                    change.set.parent_joint = components.parent_joint.take();
+                }
                 if change != Override::default() {
                     instance.overrides.insert(node, change);
                 }
-                let root = at == id;
                 prefab.nodes.insert(
                     node,
                     PrefabNode {

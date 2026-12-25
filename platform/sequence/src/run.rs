@@ -1,0 +1,398 @@
+//! How everything is at some time, and what happens on the way there.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use crate::curve::Curve;
+use crate::def::{ClipDef, Ends, HoldDef, LineDef, MarkDef, RoleDef, SequenceDef, SoundDef};
+
+/// How deep sequences can be inside each other.
+const DEEPEST: usize = 8;
+
+/// A sequence that was checked, with the shots in it.
+#[derive(Debug)]
+pub struct Sequence {
+    def: SequenceDef,
+    shots: Vec<Arc<Sequence>>,
+    /// Of this one and its shots.
+    roles: Vec<String>,
+    depth: usize,
+}
+
+/// How a role is at some time. What is `None` or empty is not up to the sequence.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PartNow<'a> {
+    pub position: [Option<f32>; 3],
+    /// Degrees.
+    pub turn: [Option<f32>; 3],
+    pub size: [Option<f32>; 3],
+    pub held: Option<Held<'a>>,
+    pub clips: Vec<ClipNow<'a>>,
+    /// By name, with as many numbers as it has.
+    pub values: Vec<(&'a str, Vec<f32>)>,
+}
+
+/// What a role moves along with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held<'a> {
+    pub to: &'a str,
+    pub joint: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipNow<'a> {
+    pub file: Option<&'a str>,
+    pub clip: &'a str,
+    /// Seconds into the clip. For one that loops this goes on over its end.
+    pub time: f64,
+    pub looping: bool,
+    /// From 0 to 1. What is left to 1 belongs to what the figure does otherwise.
+    pub weight: f32,
+}
+
+/// Whose camera the picture is from. `None` is the camera of the game.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct View<'a> {
+    pub camera: Option<&'a str>,
+    /// The one before while the view goes over, and how much of the way is gone.
+    pub from: Option<(Option<&'a str>, f32)>,
+}
+
+/// Something that begins or happens at one moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Happening<'a> {
+    Sound(&'a SoundDef),
+    Mark(&'a MarkDef),
+}
+
+/// From 0 to 1 without a corner at the ends. Two of them that cross add up to 1.
+fn soft(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn over(at: f32, length: f32, time: f64) -> bool {
+    let at = f64::from(at);
+    time >= at && time < at + f64::from(length)
+}
+
+/// The clips of a role at this time.
+fn clips_at<'a>(clips: &'a [ClipDef], time: f64) -> impl Iterator<Item = ClipNow<'a>> {
+    let playing = move |(i, clip): (usize, &'a ClipDef)| {
+        let last = i + 1 == clips.len();
+        // The last pose stays to the very end, also of the sequence.
+        let stays = last && clip.blend_out == 0.0 && time == f64::from(clip.end());
+        if !over(clip.at, clip.length, time) && !stays {
+            return None;
+        }
+        // Where two overlap, one goes over into the other.
+        let before = i.checked_sub(1).map_or(0.0, |i| clips[i].end() - clip.at);
+        let after = clips.get(i + 1).map_or(0.0, |next| clip.end() - next.at);
+        let ramp = |gone: f64, seconds: f32| match seconds > 0.0 {
+            true => soft(gone / f64::from(seconds)),
+            false => 1.0,
+        };
+        let within = |seconds: f32| seconds.min(clip.length);
+        let comes = ramp(time - f64::from(clip.at), within(clip.blend_in.max(before)));
+        let goes = ramp(
+            f64::from(clip.end()) - time,
+            within(clip.blend_out.max(after)),
+        );
+        Some(ClipNow {
+            file: clip.file.as_deref(),
+            clip: &clip.clip,
+            time: f64::from(clip.start) + (time - f64::from(clip.at)) * f64::from(clip.speed),
+            looping: clip.looping,
+            weight: comes.min(goes) as f32,
+        })
+    };
+    clips.iter().enumerate().filter_map(playing)
+}
+
+fn hold_at(holds: &[HoldDef], time: f64) -> Option<Held<'_>> {
+    let holds_now = |hold: &&HoldDef| over(hold.at, hold.length.unwrap_or(f32::INFINITY), time);
+    let hold = holds.iter().rev().find(holds_now)?;
+    Some(Held {
+        to: &hold.to,
+        joint: hold.joint.as_deref(),
+    })
+}
+
+impl RoleDef {
+    fn at(&self, time: f64) -> PartNow<'_> {
+        let axes = |curves: &[Curve; 3]| std::array::from_fn(|axis| curves[axis].at(time));
+        let values = self.values.iter().filter_map(|value| {
+            let parts: Option<Vec<f32>> = value.parts.iter().map(|curve| curve.at(time)).collect();
+            Some((value.of.as_str(), parts?))
+        });
+        PartNow {
+            position: axes(&self.moves.position),
+            turn: axes(&self.moves.turn),
+            size: axes(&self.moves.size),
+            held: hold_at(&self.holds, time),
+            clips: clips_at(&self.clips, time).collect(),
+            values: values.collect(),
+        }
+    }
+}
+
+impl<'a> PartNow<'a> {
+    /// What this one says nothing about is as `other` says.
+    fn or(mut self, other: Self) -> Self {
+        let both = |own: &mut [Option<f32>; 3], other: [Option<f32>; 3]| {
+            for (own, other) in own.iter_mut().zip(other) {
+                *own = own.or(other);
+            }
+        };
+        both(&mut self.position, other.position);
+        both(&mut self.turn, other.turn);
+        both(&mut self.size, other.size);
+        self.held = self.held.or(other.held);
+        if self.clips.is_empty() {
+            self.clips = other.clips;
+        }
+        for (name, value) in other.values {
+            if self.values.iter().all(|(known, _)| *known != name) {
+                self.values.push((name, value));
+            }
+        }
+        self
+    }
+}
+
+impl Sequence {
+    /// Checks a sequence. `other` hands out those that it names as shots.
+    pub fn new(
+        def: SequenceDef,
+        mut other: impl FnMut(&str) -> Result<Arc<Self>, String>,
+    ) -> Result<Self, String> {
+        def.check()?;
+        let shots = def.shots.iter().map(|shot| {
+            other(&shot.sequence).map_err(|e| format!("the shot `{}`: {e}", shot.sequence))
+        });
+        let shots = shots.collect::<Result<Vec<_>, _>>()?;
+        let depth = shots.iter().map(|shot| shot.depth + 1).max().unwrap_or(0);
+        if depth > DEEPEST {
+            return Err(format!(
+                "sequences are more than {DEEPEST} deep in each other"
+            ));
+        }
+        let mut roles: Vec<String> = def.roles.iter().map(|role| role.name.clone()).collect();
+        let mut known: BTreeSet<String> = roles.iter().cloned().collect();
+        for role in shots.iter().flat_map(|shot| &shot.roles) {
+            if known.insert(role.clone()) {
+                roles.push(role.clone());
+            }
+        }
+        let holds = def.roles.iter().flat_map(|role| &role.holds);
+        let mut named = (def.cuts.iter().filter_map(|cut| cut.camera.as_ref()))
+            .chain(def.sounds.iter().filter_map(|sound| sound.from.as_ref()))
+            .chain(def.marks.iter().filter_map(|mark| mark.to.as_ref()))
+            .chain(holds.map(|hold| &hold.to));
+        if let Some(name) = named.find(|name| !known.contains(*name)) {
+            return Err(format!("there is no role `{name}`, here or in a shot"));
+        }
+        Ok(Self {
+            def,
+            shots,
+            roles,
+            depth,
+        })
+    }
+
+    pub fn def(&self) -> &SequenceDef {
+        &self.def
+    }
+
+    pub fn length(&self) -> f64 {
+        self.def.length.into()
+    }
+
+    /// The names of all roles, also of those that only shots have.
+    pub fn roles(&self) -> &[String] {
+        &self.roles
+    }
+
+    /// The prefab to make for a role that nothing in the game plays.
+    pub fn spawns(&self, role: &str) -> Option<&str> {
+        let own = self.def.role(role).and_then(|role| role.spawn.as_deref());
+        own.or_else(|| self.shots.iter().find_map(|shot| shot.spawns(role)))
+    }
+
+    /// The shot at this time, and what time it is there.
+    fn shot(&self, time: f64) -> Option<(&Self, f64)> {
+        let shots = self.def.shots.iter().enumerate();
+        // At the very end the last one still shows.
+        let last = self.def.shots.len().checked_sub(1);
+        let plays = |&(i, shot): &(usize, &crate::ShotDef)| {
+            let end = f64::from(shot.at) + f64::from(shot.length);
+            over(shot.at, shot.length, time) || Some(i) == last && time == end
+        };
+        let (i, shot) = shots.rev().find(plays)?;
+        let inside = f64::from(shot.start) + (time - f64::from(shot.at)) * f64::from(shot.speed);
+        Some((&self.shots[i], inside))
+    }
+
+    /// How a role is at some time.
+    pub fn part(&self, role: &str, time: f64) -> PartNow<'_> {
+        let own = self.def.role(role).map(|role| role.at(time));
+        let own = own.unwrap_or_default();
+        match self.shot(time) {
+            Some((shot, inside)) => own.or(shot.part(role, inside)),
+            None => own,
+        }
+    }
+
+    /// Whose camera the picture is from. `None` if the sequence does not say.
+    pub fn view(&self, time: f64) -> Option<View<'_>> {
+        let next = (self.def.cuts).partition_point(|cut| f64::from(cut.at) <= time);
+        let Some(now) = next.checked_sub(1) else {
+            let (shot, inside) = self.shot(time)?;
+            return shot.view(inside);
+        };
+        let cut = &self.def.cuts[now];
+        let camera = |cut: usize| self.def.cuts[cut].camera.as_deref();
+        let gone = (time - f64::from(cut.at)) / f64::from(cut.blend);
+        let from = (cut.blend > 0.0 && gone < 1.0).then(|| {
+            let before = now.checked_sub(1).and_then(camera);
+            (before, soft(gone) as f32)
+        });
+        Some(View {
+            camera: camera(now),
+            from,
+        })
+    }
+
+    /// How much of the picture is covered, and by which colour.
+    pub fn fade(&self, time: f64) -> (f32, [f32; 3]) {
+        match (self.def.fade.at(time), self.shot(time)) {
+            (Some(share), _) => (share.clamp(0.0, 1.0), self.def.fade_color),
+            (None, Some((shot, inside))) => shot.fade(inside),
+            (None, None) => (0.0, self.def.fade_color),
+        }
+    }
+
+    /// How much of the picture's height the black bars take.
+    pub fn bars(&self, time: f64) -> f32 {
+        match (self.def.bars.at(time), self.shot(time)) {
+            (Some(share), _) => share.clamp(0.0, 1.0),
+            (None, Some((shot, inside))) => shot.bars(inside),
+            (None, None) => 0.0,
+        }
+    }
+
+    /// What is being said.
+    pub fn lines(&self, time: f64) -> Vec<&LineDef> {
+        let own = self.def.lines.iter();
+        let mut lines: Vec<&LineDef> = own
+            .filter(|line| over(line.at, line.length, time))
+            .collect();
+        if let Some((shot, inside)) = self.shot(time) {
+            lines.extend(shot.lines(inside));
+        }
+        lines
+    }
+
+    /// What happens after `from`, up to and with `to`, in its order and with its time. With `first`
+    /// also what happens right at `from`. Nothing if `to` is before `from`: a sound does not
+    /// play backwards.
+    pub fn between(&self, from: f64, to: f64, first: bool) -> Vec<(f64, Happening<'_>)> {
+        let mut found = Vec::new();
+        self.gather(from, to, first, &mut |time, what| found.push((time, what)));
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found
+    }
+
+    fn gather<'a>(
+        &'a self,
+        from: f64,
+        to: f64,
+        first: bool,
+        found: &mut dyn FnMut(f64, Happening<'a>),
+    ) {
+        let now = |at: f32| {
+            let at = f64::from(at);
+            (at > from || first && at == from) && at <= to
+        };
+        for sound in self.def.sounds.iter().filter(|sound| now(sound.at)) {
+            found(sound.at.into(), Happening::Sound(sound));
+        }
+        for mark in self.def.marks.iter().filter(|mark| now(mark.at)) {
+            found(mark.at.into(), Happening::Mark(mark));
+        }
+        for (shot, inside) in self.def.shots.iter().zip(&self.shots) {
+            let (begin, end) = (
+                f64::from(shot.at),
+                f64::from(shot.at) + f64::from(shot.length),
+            );
+            if to < begin || from >= end {
+                continue;
+            }
+            let there = |time: f64| f64::from(shot.start) + (time - begin) * f64::from(shot.speed);
+            let back = |time: f64| begin + (time - f64::from(shot.start)) / f64::from(shot.speed);
+            let enters = from < begin || first && from == begin;
+            // The end belongs to what comes next.
+            let last = there(to.min(end));
+            inside.gather(there(from.max(begin)), last, enters, &mut |time, what| {
+                let time = back(time);
+                if time < end || to >= end && end == self.length() {
+                    found(time, what);
+                }
+            });
+        }
+    }
+
+    /// Every sound that it can play, with those of its shots.
+    pub fn sounds(&self) -> Vec<&SoundDef> {
+        let below = self.shots.iter().flat_map(|shot| shot.sounds());
+        self.def.sounds.iter().chain(below).collect()
+    }
+}
+
+/// Where a sequence is that plays.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Playhead {
+    pub time: f64,
+    /// Backwards if it is less than 0.
+    pub speed: f64,
+    /// Whether what is right at `time` has not happened yet.
+    pub fresh: bool,
+}
+
+impl Playhead {
+    pub fn new(time: f64, speed: f64) -> Self {
+        Self {
+            time,
+            speed,
+            fresh: true,
+        }
+    }
+
+    /// Goes on by `seconds` and says which ways it went, each with whether its beginning belongs
+    /// to it, and whether it is over.
+    pub fn step(&mut self, seconds: f64, length: f64, ends: Ends) -> (Vec<(f64, f64, bool)>, bool) {
+        let mut ways = Vec::new();
+        let mut left = seconds * self.speed;
+        loop {
+            let to = self.time + left;
+            let end = if left < 0.0 { 0.0 } else { length };
+            let over = if left < 0.0 { to <= end } else { to >= end };
+            let stop = if over { end } else { to };
+            ways.push((self.time, stop, self.fresh));
+            left -= stop - self.time;
+            (self.time, self.fresh) = (stop, false);
+            if !over {
+                return (ways, false);
+            }
+            // Whoever is faster than a whole round in a step gets no more than a few.
+            if ends != Ends::Again || ways.len() > 8 {
+                return (ways, ends != Ends::Again);
+            }
+            self.time = length - end;
+            self.fresh = true;
+            if left == 0.0 {
+                return (ways, false);
+            }
+        }
+    }
+}

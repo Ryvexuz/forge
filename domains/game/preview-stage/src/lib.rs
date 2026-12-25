@@ -7,8 +7,10 @@
 
 use std::sync::Arc;
 
+mod extent;
 mod sheet;
 
+pub use extent::{Extent, Floor, LOOK_STEP, extent};
 pub use sheet::{Sheet, SheetStage};
 
 use game_runtime::world::{self, Model, Show, ShownEffect, ShownModel, ShownPose, lamps_of};

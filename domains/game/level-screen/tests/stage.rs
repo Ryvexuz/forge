@@ -12,7 +12,9 @@ use foundation::vec::{DVec3, Vec3};
 use game_editor::session::Session;
 use gpu::{GpuContext, pollster, shared_context, wgpu};
 use level_screen::{Editor, LevelScreen, ScreenOutput, Stage};
-use live_link::level_document::{BreakPattern, Breakable, Held};
+use live_link::level_document::{
+    BreakPattern, Breakable, Components, Content, Entity, Guide, Held, JointKind, Model,
+};
 use studio_ui::egui::{Event, RawInput};
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::output::Tessellated;
@@ -103,6 +105,11 @@ impl Window {
 
     fn settled(&mut self) -> Image {
         for _ in 0..12 {
+            self.frame();
+        }
+        // The small pictures in the list of files are made on another thread.
+        while self.screen.files().scanning() || self.screen.files().drawing() {
+            std::thread::sleep(Duration::from_millis(5));
             self.frame();
         }
         self.frame()
@@ -565,4 +572,56 @@ fn the_cuts_of_a_wall_show_over_the_picture() {
     let found = window.screen.cuts().unwrap().as_ref().unwrap();
     assert!(found.lines.len() > 100, "{} lines", found.lines.len());
     assert!(changed(&inside(&plain), &inside(&shown)) > 2_000);
+}
+
+#[test]
+fn a_door_shows_how_far_it_opens_and_a_car_its_wheels() {
+    let _gpu = serial();
+    let folder = Folder::new("stage-moving");
+    let mut window = Window::open(&folder);
+    window.keys = vec![Key::F];
+    let shapes = window.screen.session().shapes().clone();
+    let editor = &mut window.screen.session_mut().editor;
+    let door = 20;
+    let mut body = Entity::new("Car", Components::default());
+    // As long, wide and high as a car, whatever the model is.
+    body.transform.translation = Vec3::new(4.0, 0.85, 1.0);
+    body.transform.scale = Vec3::new(0.9, 0.2, 10.0);
+    let Content::Own(parts) = &mut body.content else {
+        unreachable!()
+    };
+    parts.model = Some(Model {
+        asset: "door_model".to_owned(),
+        animation: None,
+    });
+    let car = editor.add(body).unwrap();
+    editor.select([car]);
+    let plain = window.settled();
+    let editor = &mut window.screen.session_mut().editor;
+    editor.make_vehicles(&shapes).unwrap();
+    let shown = window.settled();
+    keep(&shown, "car");
+    assert!(changed(&inside(&plain), &inside(&shown)) > 1_000);
+
+    let editor = &mut window.screen.session_mut().editor;
+    let hinge = Guide {
+        limits: Some([-100.0, 0.0]),
+        ..Guide::new([0.0, 1.0, 0.0])
+    };
+    editor.select([door]);
+    window.keys = vec![Key::F];
+    let plain = window.settled();
+    let editor = &mut window.screen.session_mut().editor;
+    editor.join_selected(&shapes).unwrap();
+    editor
+        .change_components("Hinge", None, &[door], |_, parts| {
+            if let Some(joint) = &mut parts.joint {
+                joint.kind = JointKind::Hinge(hinge);
+                joint.at = [-1.0, 0.0, 0.0];
+            }
+        })
+        .unwrap();
+    let shown = window.settled();
+    keep(&shown, "hinge");
+    assert!(changed(&inside(&plain), &inside(&shown)) > 500);
 }

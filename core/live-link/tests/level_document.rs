@@ -991,6 +991,12 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             size: [2.0; 3],
             area: None,
         }),
+        joint: Some(Joint::new(JointKind::Fixed)),
+        // What drives does not walk.
+        vehicle: None,
+        wheel: None,
+        ragdoll: None,
+        parent_joint: None,
         spawn: Some("player".into()),
         script: Some(Script {
             asset: "door.luau".into(),
@@ -1010,8 +1016,18 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         }),
         ..Components::default()
     };
+    let drives = Components {
+        collider: Some(Collider::new(
+            Shape::Box([1.0; 3]),
+            Body::Dynamic { mass: 9.0 },
+        )),
+        vehicle: Some(Vehicle::default()),
+        ..Components::default()
+    };
     for (original, wanted) in [
         (Components::default(), full.clone()),
+        (Components::default(), drives.clone()),
+        (drives, full.clone()),
         (Components::default(), breaks.clone()),
         (breaks, full.clone()),
         (full, Components::default()),

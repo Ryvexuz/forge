@@ -14,7 +14,7 @@ use foundation::sha256::sha256_hex;
 use game_runtime::world::Model;
 use live_link::level_document::{Asset, AssetKind};
 
-use crate::level_edit::ModelShape;
+use crate::level_edit::{Joints, ModelShape};
 
 /// Time between two looks for changed files.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
@@ -45,6 +45,7 @@ pub(super) struct Ready {
     pub model: Arc<Model>,
     /// `None` if the model has no triangles.
     pub shape: Option<Arc<ModelShape>>,
+    pub joints: Arc<Joints>,
     /// SHA-256 of its file, if it needs no others.
     pub alone: Option<String>,
 }
@@ -327,9 +328,16 @@ fn read(root: &Path, path: &str) -> Read {
             bytes(&part, AssetKind::Data)
         })?;
         let solid = &model.solid;
+        let joints = model.rig.iter().flat_map(|rig| {
+            let places = rig.at_rest();
+            let names = rig.joint_names().map(str::to_owned).enumerate();
+            names.map(move |(at, name)| (name, places.get(at)))
+        });
+        let joints: Joints = joints.collect();
         Ok(Ready {
             shape: ModelShape::new(solid.vertices(), solid.indices()).map(Arc::new),
             alone: (stamps.borrow().len() == 1).then_some(sha256),
+            joints: Arc::new(joints),
             model: Arc::new(model),
         })
     }));

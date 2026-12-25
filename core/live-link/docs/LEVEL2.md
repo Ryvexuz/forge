@@ -65,7 +65,7 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `mix`, `mix-row` |
 | `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
-| `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below |
+| `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below. `parent-joint "NAME"` puts a child [on a joint](#on-a-joint) |
 | `entity` | also `always` and `layer NAME`, see [Parts and layers](#parts-and-layers) |
 | `entity` that is a copy | `copy-of PREFAB`, then `override NODE ...` with any component line, a placement, `param`, or `without COMPONENT` |
 
@@ -77,7 +77,8 @@ MASS|kinematic|character MASS|sensor [friction] [bounce] [offset]`, `breakable .
 [Breaking](#breaking)), `light directional|point|spot ...`, `effect ASSET [amount A] [size S] [speed S] [tint R G B OPACITY]`,
 `sound ASSET [event "name"] ...`, `reverb sphere R | box X Y Z [decay] [damping] [wet] [send] [fade]
 [priority]`, `camera ...`, `walker ...`, `nav-link ...`, `nav-volume ...` (see
-[Navigation](#navigation)), `spawn GROUP`, `script ASSET` followed
+[Navigation](#navigation)), `joint ...`, `vehicle ...`, `wheel ...`, `ragdoll ...` (see [Joints](#joints),
+[Vehicles](#vehicles) and [Ragdolls](#ragdolls)), `spawn GROUP`, `script ASSET` followed
 by `param` lines, `tags ...`, `property`. A `character` has to be a capsule. It stays upright, and
 its game moves it.
 
@@ -172,6 +173,96 @@ The model is cut in the size that the entity has in the level, so scripts cannot
 What broke stays broken when its part of the level sleeps, and in saved games. Walkers go through the
 holes and around the pieces that lie still. Characters walk over loose pieces that are smaller than a
 cube of 25 cm, and those vanish after ten seconds.
+
+## Joints
+
+A `joint` holds two things together. Things stand in the level the way the joint has them at rest: that is
+where its angles and ways are zero.
+
+```text
+joint hinge at -0.5 0 0 axis 0 1 0 limits -110 0 spring 0 1 1 break 2000
+joint slider axis 0 1 0 limits 0 4 motor 1.5 20000
+joint rope to 12 at 0 0.5 0 end 0 3 0
+```
+
+`joint KIND [of ENTITY] [to ENTITY] [at X Y Z] ... [break NEWTONS] [break-torque NEWTON-METRES] [touch]`
+
+| Kind | Leaves open | Own words |
+|---|---|---|
+| `fixed` | nothing | |
+| `ball` | turning | `[axis X Y Z swing DEGREES twist FROM TO]` limits how far the axis leans and turns |
+| `hinge` | turning about an axis | `axis X Y Z [limits FROM TO]` and a drive |
+| `slider` | moving along an axis | the same, in metres |
+| `rope` | everything within a length | `end X Y Z [length METRES]` |
+| `spring` | everything, but it pulls and pushes | `end X Y Z [length METRES] hertz H damping D` |
+
+- It holds the entity it belongs to, or the one that it is `of`. An entity with nothing but a joint `of`
+  another is how something gets a second joint.
+- It holds it to the world, or `to` another entity. At least one of the two has to be `dynamic`.
+- `at`, `axis` and `end` are in the space of the entity that the joint belongs to. `end` is on the other
+  thing. A length that is not there is the one in the level.
+- A drive is `motor SPEED FORCE`, in degrees per second and newton metres, or metres per second and newtons.
+  Or it is `spring TARGET HERTZ DAMPING [force F]`, which goes to an angle or place and holds it. Speeds and
+  angles are those of the held thing as seen from what it is fastened to, turning to the left when the axis
+  points at you.
+- `HERTZ` is how often it would swing in a second, whatever it weighs. With a `DAMPING` of 0 it swings for
+  ever, with 1 it comes to rest without swinging. So the same numbers work for a cupboard and a castle gate.
+- `break` and `break-torque` are what it bears. A joint that breaks is gone, and scripts hear about it.
+- The two do not collide with each other, unless it says `touch`.
+
+## Vehicles
+
+```text
+entity 8 "Car"
+  collider box 1.8 0.6 4 dynamic 1200
+  vehicle force 6000 top 40 brake 12000 steer 32 grip 1.2 drag 0.5
+
+entity 9 "Front left"
+  parent 8
+  position -0.85 -0.4 -1.35
+  model wheel
+  wheel radius 0.35 travel 0.2 hertz 1.6 damping 0.5 steered braked
+```
+
+- `vehicle [force NEWTONS] [top M/S] [brake NEWTONS] [steer DEGREES] [grip FRICTION] [drag D]` drives on the
+  wheels right below it. It faces -Z. The force pushes it from standing still and is gone at `top`. `drag` is
+  the newtons of air at 1 m/s, and grows with the square of the speed.
+- `wheel [radius R] [travel METRES] [hertz H] [damping D] [steered] [driven] [braked]` belongs in the middle of
+  the wheel, where it is while the vehicle stands, and can move up by `travel` from there. It has no collider
+  and finds the ground by itself. `hertz`
+  and `damping` are how the vehicle bounces on its springs: 1 to 2 for a car, more for a racing car.
+- A script drives it with `entity:drive`. The engine moves and turns the wheels. Its model rolls, but what hangs
+  on the wheel does not, such as the brakes.
+
+Numbers that are not there are those of the example.
+
+## Ragdolls
+
+`ragdoll [mass KILOGRAMS] [limp]` is about how an entity falls that has a model with bones, or one on an
+entity below it. Every such entity can fall when a script says `entity:go_limp()`, also without the
+line. It is there for two things:
+
+- `mass` is the weight of the whole body. Without it the weight is that of the collider, or goes by the
+  size of the body.
+- `limp` lets it lie there from the start: it falls when the level begins.
+
+The limbs come from the model by themselves: a capsule or a box for each part of the body, as large as the
+skin around it. Knees and elbows bend one way only. What is `breakable` cannot fall like this.
+
+## On a joint
+
+```text
+entity 9 "Sword"
+  parent 8
+  parent-joint "hand.r"
+  position 0 -0.1 0
+  model sword
+```
+
+The child hangs on that joint of its parent's figure, or of a figure on an entity below the parent, and its
+place is next to the joint. It moves with every pose, also when the figure falls. What is `dynamic` or a
+`character` has no body until a script lets go of it with `entity:detach()`. Vehicles and wheels cannot hang like
+this, and neither can the root of a prefab.
 
 ## Ground
 

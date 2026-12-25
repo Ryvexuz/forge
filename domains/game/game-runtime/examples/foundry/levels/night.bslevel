@@ -1,0 +1,1874 @@
+BSLEVEL 2
+
+level "Night shift"
+
+world
+  size 200 60 200
+  gravity 0 -9.81 0
+  wind 0.8 0 0.3
+  sky-top 0.03 0.05 0.12
+  sky-horizon 0.16 0.12 0.16
+  sky-ambient 0.8
+  sky-texture sky_night_texture
+  sun -0.45 -0.75 0.50 color 0.50 0.62 1 intensity 1.1 shadows
+  fog 0.05 0.05 0.08 density 0.006 start 25
+  navigation small radius 0.55 height 2.2 climb 0.45 slope 40 cell 0.275
+  navigation big radius 1 height 2.4 climb 0.45 slope 40 cell 0.5
+  navigation giant radius 1 height 4.3 climb 0.45 slope 40 cell 0.5
+
+asset alarm_smoke effect "effects/alarm_smoke.bsfx"
+  sha256 c336a0a521b9ed18092ffd16e277b6cb160332234d208cea39449dbe678a672c
+  bytes 1136
+
+asset all_clear_1 sound "sounds/all_clear_1.wav"
+  sha256 6405e93d8841b87df10ed7a9c53e6a281122cd57fee0a595481c0f63af7cd72e
+  bytes 76364
+
+asset arrive effect "effects/arrive.bsfx"
+  sha256 cf3179c1c72892fd0b8cf576b6f70af2db5c883281aae44b75418226125d4173
+  bytes 1214
+
+asset arrive_1 sound "sounds/arrive_1.wav"
+  sha256 2f75792841eeb55e713aa1b0f2621b875d30d85d9be63b19a843c6670322de00
+  bytes 104268
+
+asset barrel model "models/barrel.glb"
+  sha256 f72b5ca9eb30a667cb74ccd681990522681a079507c67d6fa7b9843b400e713a
+  bytes 29292
+
+asset barrel_script script "scripts/barrel.luau"
+  sha256 092b0fbc1544091ec741c4bd93081727f123655d70d7b7600906a868da9e877f
+  bytes 998
+
+asset barricade model "models/barricade.glb"
+  sha256 fdd2049823bd73fab087ebce245f79bad46e47037ff47c13c323f8fc890392ef
+  bytes 2344
+
+asset bell model "models/bell.glb"
+  sha256 6693c0180ad77a72e530a553fee85992c1922a5024a1365835bffd3f6d8c71e0
+  bytes 36260
+
+asset bell_1 sound "sounds/bell_1.wav"
+  sha256 08a591f928bf1add06c8993df8af229cf95c57eeb09550963d35569e29edb980
+  bytes 194318
+
+asset bell_script script "scripts/bell.luau"
+  sha256 86bf3a58f513e8e83701d9ff231c448470b9b98b80cb47236fd44d693bf6afb7
+  bytes 161
+
+asset big_boom effect "effects/big_boom.bsfx"
+  sha256 9162ed3e6d65100b16005ff0bc14de57b0261fa8620a86136f3af5ff02695590
+  bytes 3568
+
+asset big_boom_1 sound "sounds/big_boom_1.wav"
+  sha256 0d7ec3c8cc51a2a193a3a6d000d4d41798d159b6db0a31ac0786380b5471629f
+  bytes 150186
+
+asset boom effect "effects/boom.bsfx"
+  sha256 deeee880391edd1942e7eb07824fa3c28b91ca83dac202447e0b84effb33ba22
+  bytes 3572
+
+asset boom_1 sound "sounds/boom_1.wav"
+  sha256 eb2fbc129162930918f8f2f958aa3d58b9fac7a24ea523901fecc32faaa2a77f
+  bytes 88364
+
+asset boom_2 sound "sounds/boom_2.wav"
+  sha256 f98bb5adf03057f410f3078b1715809ab6931adc0b6b075c8199a470a6c174bb
+  bytes 88344
+
+asset breaker model "models/breaker.glb"
+  sha256 07e183a95e182770891370d5e35c920389220857b6eea5972369d53058f78a3c
+  bytes 381920
+
+asset brick_color_texture texture "textures/brick_color.jpg"
+  sha256 b23eede9647e3fb166650e84e17c4a5f6a98036bfc8544aa5ffe4a6ddd88c9e2
+  bytes 266399
+
+asset brick_dust effect "effects/brick_dust.bsfx"
+  sha256 87fa5feafdb6ff3091ea02574496f4012f35bea595e291197032e66d4ea7e799
+  bytes 2076
+
+asset brick_normal_texture texture "textures/brick_normal.jpg"
+  sha256 c572ccef9847386aedd908fdf9ca6b73c839c4564d7044fdf12c5192b82c5b36
+  bytes 440106
+
+asset brick_rough_texture texture "textures/brick_rough.jpg"
+  sha256 573a6412e937deab43fa0249fc36f9582159157ea29c97a7e044b555c0182248
+  bytes 138195
+
+asset built_1 sound "sounds/built_1.wav"
+  sha256 03ede5c55f79c68af8f3bca9ccc05bc05da51901ae5672d3b05064a86598e581
+  bytes 76688
+
+asset camera_script script "scripts/camera.luau"
+  sha256 0c92550df010b947b3b9e62e0d29b83ea97048c9935b47336fe69db77772491a
+  bytes 2256
+
+asset card_1 sound "sounds/card_1.wav"
+  sha256 c195a4ef21d70ce344426fd86d39964015dd7dad7c35f5fa4437dc926fb79703
+  bytes 42764
+
+asset cart model "models/cart.glb"
+  sha256 34c77b75a4d50c2ab7a9c5aadfa63e6b1de033073c76f0cfe21b79a280593ce6
+  bytes 95744
+
+asset cast_color_texture texture "textures/cast_color.jpg"
+  sha256 f3911e885636a19fa46f12ef1958352b78653f43546d8b1753c9ab82b4b6dd3a
+  bytes 183721
+
+asset cast_normal_texture texture "textures/cast_normal.jpg"
+  sha256 df69a4ca6fd8399d8785075ea63170af744b6473655dcb028e6d6c8a61a15b2a
+  bytes 630842
+
+asset cast_rough_texture texture "textures/cast_rough.jpg"
+  sha256 85644463c0d908697dfd61a84e709287d1fcc7c081d07bce5cfe1a11ff3127b4
+  bytes 263328
+
+asset chimney effect "effects/chimney.bsfx"
+  sha256 e0d32d67ca8d7600843b787754c621b51b8e716d021338651889c6e71fc22806
+  bytes 1117
+
+asset chips effect "effects/chips.bsfx"
+  sha256 32ad509b0218332d1cedaadab8fccf6a6d593258c8acb06355eefe372afb7d4a
+  bytes 2075
+
+asset cloth_color_texture texture "textures/cloth_color.jpg"
+  sha256 7e98290948f81f67fe6cd07b1a0c689afff6bfff0ea8bf3fb3ef244b4a31c5ff
+  bytes 19359
+
+asset cloth_normal_texture texture "textures/cloth_normal.jpg"
+  sha256 d01737dfd8274bb0cf57f8def3bdc2a10d54f05821853b003bd73ee3fd993911
+  bytes 36069
+
+asset cloth_rough_texture texture "textures/cloth_rough.jpg"
+  sha256 2ecdb5d9302a27010341f782de210c5b79131baa9a82ae7d7244142e7d8dc301
+  bytes 22884
+
+asset coal_1 sound "sounds/coal_1.wav"
+  sha256 258febd306259117cebe517d08b0bf4a99a6d1612c7b37da4bd8c007e5b65f50
+  bytes 36026
+
+asset coal_2 sound "sounds/coal_2.wav"
+  sha256 1616d7f7a29514c6f66ba30ff6843c3523b7d095ccee5073e800516be99debfe
+  bytes 36044
+
+asset coal_dust effect "effects/coal_dust.bsfx"
+  sha256 42fd31d5c9a90a5efb1dc80d84bd6c302fa0f42a4d619ec723626d370e942487
+  bytes 1210
+
+asset coal_heap model "models/coal_heap.glb"
+  sha256 835874068f753f492f447f6e48ccc997c8df629f4643f9e5679fa18ba36b809e
+  bytes 424484
+
+asset colossus model "models/colossus.glb"
+  sha256 cbae5e1337cb02a22d0aef162d147376847ac998af46d36e857321828e76df3b
+  bytes 346348
+
+asset colossus_1 sound "sounds/colossus_1.wav"
+  sha256 848d4f1a26ba4413cb87699958563ba774619dc1eec52701cfb9eea17ec0c0b3
+  bytes 140684
+
+asset column model "models/column.glb"
+  sha256 793bd9be0b2b13687e5b10b28007561a410d29a3521202cf22f7f2eff18e535a
+  bytes 41520
+
+asset crane model "models/crane.glb"
+  sha256 f609c1d4d63008de971b2c83aefc15c6bf6fd0fa7923a9ba5c052598f44ddaf3
+  bytes 199644
+
+asset crate model "models/crate.glb"
+  sha256 bbe773c84406f0f02a0c89675cfc4bc75816c188085c2dd86b9a5103c8008300
+  bytes 2264
+
+asset crate_script script "scripts/crate.luau"
+  sha256 8894d92e852082a5e10046df869ce70d8a7dae03a5bd63046c03dc133298996c
+  bytes 553
+
+asset display_script script "scripts/display.luau"
+  sha256 f0089e9fde88ac4b70edbff87e0859a2860d1e6e9016e78b9094d99a57b04b8d
+  bytes 17375
+
+asset done effect "effects/done.bsfx"
+  sha256 87a5a38a42215743741956d3ba03539fce3942e0a53fe392248edbe48c398651
+  bytes 805
+
+asset edges_texture texture "textures/edges.png"
+  sha256 393ac31352a307a39e4a287ece377d298a6bbb7dd0c3082bf6af1395a05bf9ff
+  bytes 6618
+
+asset exhaust effect "effects/exhaust.bsfx"
+  sha256 62706ab735a698d96c8934d28a543bfb64c2b731bc992124a947256e30942abc
+  bytes 1152
+
+asset fallen_1 sound "sounds/fallen_1.wav"
+  sha256 b86f3ded9b5f0da2fc9666f91d2224ee3a731c09d8d6f5ad66caf671ac4c17fe
+  bytes 66048
+
+asset feed effect "effects/feed.bsfx"
+  sha256 3b31a9f2af2c43e90ab8180c8e34f5b6f1728e204f7d8a52d14dc49a0ecfc34e
+  bytes 2400
+
+asset feed_1 sound "sounds/feed_1.wav"
+  sha256 67bacb8b2ecb8498999adc9d10f2becefd33d248068c8ab3b873e8da142e40ca
+  bytes 110406
+
+asset fire_texture texture "textures/fire.png"
+  sha256 b19c89e24cbb9d617461af7894c7f3bca712a0be0cd7844db59aecc0614a5cb6
+  bytes 273286
+
+asset flash_texture texture "textures/flash.png"
+  sha256 82d2655aeaf2b3a6f225bffe9cfac00a9fc20e3325681e9cfd7c3967a1675042
+  bytes 3101
+
+asset foundry sound-bank "audio/foundry.bsbank"
+  sha256 c817b8e58065123cdf5463e954c95b5c090b608fea4961cd38f4c0f9ddf9bf23
+  bytes 17740
+
+asset furnace model "models/furnace.glb"
+  sha256 65167d69be85cbd073be466918e572748f003097712c5fe6c41e381230e5c46b
+  bytes 915300
+
+asset furnace_high_1 sound "sounds/furnace_high_1.wav"
+  sha256 dd5d830a831fcfd0e98c86cf2fa5f4c599ee495bfb9bd463c1b1b5be9d3976c2
+  bytes 240044
+
+asset furnace_hit_1 sound "sounds/furnace_hit_1.wav"
+  sha256 84b8e675123941c128c3fe0223f37ead528e330f7a2b5364b76563a7d54c4722
+  bytes 101324
+
+asset furnace_low_1 sound "sounds/furnace_low_1.wav"
+  sha256 9e5a98eafe4981b32225bf240fc2a5fb24ee408b32175b304073c33d345c1c63
+  bytes 120044
+
+asset furnace_script script "scripts/furnace.luau"
+  sha256 a455c4e6ccf24310020f697afca35a86ff7f733c9847c5c3547758b172d471e1
+  bytes 1963
+
+asset furnace_solid model "models/furnace_solid.glb"
+  sha256 61d47cec65f7cd61551d39b0145d78b372744e35672598801561a4709719af56
+  bytes 4668
+
+asset gateway model "models/gateway.glb"
+  sha256 6b230451300c77767d1d4ab3a46afa6dc1b5cac826e0891ca79b03bc17a3eefb
+  bytes 50052
+
+asset glint effect "effects/glint.bsfx"
+  sha256 8ee6f7179c8c2e732cda7b6cd9215646772a09de93837d10cc3c9d479089893f
+  bytes 644
+
+asset ground model "models/ground.glb"
+  sha256 df04bee035c93eb741479ec76c36b661356b83a3cda25f5400c3964b6bc4c759
+  bytes 342120
+
+asset gun_script script "scripts/gun.luau"
+  sha256 8ace1678a2f45753330152bf41d6d523eb7cd1f25378b3d0f120e1751c32d7cc
+  bytes 2104
+
+asset hall model "models/hall.glb"
+  sha256 653f0ce87ddae66126311d5e7a12330da06684eae8f9118befad01e2648110ce
+  bytes 162916
+
+asset hazard_color_texture texture "textures/hazard_color.jpg"
+  sha256 2f6a6748723e6b9d5f06fb3cd0f382039d76c804177b134f33350f1cb5d443a4
+  bytes 156815
+
+asset hazard_normal_texture texture "textures/hazard_normal.jpg"
+  sha256 a7217ce8f692ed24b5a75961da4c40a99ee340cb185f471ec457830a60ed4999
+  bytes 139164
+
+asset hazard_rough_texture texture "textures/hazard_rough.jpg"
+  sha256 d1e21d090bbd7ba95f520e8657d9881447ed879db7bd581963d0a3ed94a5a4e1
+  bytes 135746
+
+asset hit_iron_1 sound "sounds/hit_iron_1.wav"
+  sha256 f204f63e05405a265ac5e4f4839ac69b202462ba2dcbf180874dced705de8d28
+  bytes 32600
+
+asset hit_iron_2 sound "sounds/hit_iron_2.wav"
+  sha256 d6518cad2fbb31a69afcb1f3a7ad60bd9577eac73b38510134377b66df3a83ba
+  bytes 33050
+
+asset hit_iron_3 sound "sounds/hit_iron_3.wav"
+  sha256 815632a22de5e618bbf9ad0caf3a26fa924ec6a158872bfd580ee76e312ed461
+  bytes 33644
+
+asset hit_iron_4 sound "sounds/hit_iron_4.wav"
+  sha256 75f2bc18dc0bcc5c77ea0f3a9e5be9fc7c56d7292f7a41b6f050162b27b0a561
+  bytes 31576
+
+asset hit_stone_1 sound "sounds/hit_stone_1.wav"
+  sha256 a2a08ced39e85e664d4e12478e37a4b45cf6e77cf5a911f7490cd85ba254e5e9
+  bytes 15394
+
+asset hit_stone_2 sound "sounds/hit_stone_2.wav"
+  sha256 1e90e8541a37b4cc8a5b817646653089b8b0eab65bd9f77d6844a58869c6bdbf
+  bytes 15404
+
+asset hit_stone_3 sound "sounds/hit_stone_3.wav"
+  sha256 359d69bedfc3767515bcea56cb7b52d1cb87ac1f8603a125e9c1acca64a7cc1a
+  bytes 15402
+
+asset hit_stone_4 sound "sounds/hit_stone_4.wav"
+  sha256 07d17a9c8075994ee7a84589cc784a4784680c14f9cf4e42e0a4f30583b82354
+  bytes 15374
+
+asset horn_1 sound "sounds/horn_1.wav"
+  sha256 4eed6378d599a7e3484de885c56f52ec91c5b58d9abcb705491e07cd4f6c9aea
+  bytes 105230
+
+asset hurt_1 sound "sounds/hurt_1.wav"
+  sha256 4f7f3421dd74d27c0485d8e369d70c92c1c0f86048bfc40de4817e5c11a21a70
+  bytes 21644
+
+asset hurt_2 sound "sounds/hurt_2.wav"
+  sha256 586911eaabf6e37caa65647484838d2cfaace9abba666ee26ae61ca702c8fc02
+  bytes 21644
+
+asset hurt_3 sound "sounds/hurt_3.wav"
+  sha256 d0a04e210ec3ae80d190730f73270f7c75dce25a67f07224f32ac3b94ace066b
+  bytes 21644
+
+asset icon_boot_texture texture "textures/icon_boot.png"
+  sha256 9209a5c86739f5e945dd4d045005c0a384d37dadd0a5a184eecae367cfab1678
+  bytes 7383
+
+asset icon_brick_texture texture "textures/icon_brick.png"
+  sha256 1267b2279a322bc50c5ff9bdd285c4160349970f14b0dd81473a75073a8fe8c8
+  bytes 3684
+
+asset icon_drop_texture texture "textures/icon_drop.png"
+  sha256 503f9216549258104be97e4c43a43b540d802e4fa761177e6c325a6c7b98666e
+  bytes 9704
+
+asset icon_flame_texture texture "textures/icon_flame.png"
+  sha256 0be9611bc2d78308218f1ddc180fdeeb52dcddc2de236223b3f251de0ef91c98
+  bytes 9738
+
+asset icon_gun_texture texture "textures/icon_gun.png"
+  sha256 fa189747f05ad0bdc24a749d45aa29b3965b1cab565cc0144043bad0a81b8bde
+  bytes 8737
+
+asset icon_heart_texture texture "textures/icon_heart.png"
+  sha256 fff28f0b066d7e90af01dac7745e0f2f001dcd8b2e16f3738b5ca6da8aeec43e
+  bytes 11938
+
+asset icon_rivet_texture texture "textures/icon_rivet.png"
+  sha256 3c618c286cd1eece0f8866d6c00be55658269309becd930c3ba48869beefe5c9
+  bytes 7945
+
+asset icon_scrap_texture texture "textures/icon_scrap.png"
+  sha256 db2e9a10fffcbe24e1ce68b631f12d3f94bc97e0dee28e32df905b45e6c03982
+  bytes 15420
+
+asset icon_shield_texture texture "textures/icon_shield.png"
+  sha256 4ac540ff6d0cade00bc952c172de29f7ac7169fcaa24fa97d6aa6a8c32f77614
+  bytes 12685
+
+asset ingots model "models/ingots.glb"
+  sha256 7d2a3bacd874baaa012302ae2e52eb9f89ed6cd1d761a220edd979d33751f632
+  bytes 15240
+
+asset iron_color_texture texture "textures/iron_color.jpg"
+  sha256 ce3b788f8123940f28be6dae99cc0588d7012367f0d57cef6225c47f87788a67
+  bytes 72405
+
+asset iron_normal_texture texture "textures/iron_normal.jpg"
+  sha256 2354c38461316cb7ba132fd01bd36a3f52adcc5f30bc03e879bb57bd9bfd8ea2
+  bytes 142692
+
+asset iron_rough_texture texture "textures/iron_rough.jpg"
+  sha256 59ca1d8cc2632c11bfda87c1a57badc4c64027c3cad42ccb2592006614cee90e
+  bytes 115232
+
+asset lamp_post model "models/lamp_post.glb"
+  sha256 c427dbd4b90a4c30fe69e010496e602b5c31edee2bee6df53b8447af92fbeb7e
+  bytes 33212
+
+asset logo_texture texture "textures/logo.png"
+  sha256 8e90f54b7a9ac9a6b1e09e51e4ff042e129255c35679766d1473e9997a9623f4
+  bytes 241644
+
+asset lost_1 sound "sounds/lost_1.wav"
+  sha256 32cd8c24948a628aaf6939c30787cc8fbc14f949472a5a4ef6df5cd29cca26da
+  bytes 150138
+
+asset machine_script script "scripts/machine.luau"
+  sha256 0f798f425d17d42bca3e45f1323026059107ccdd8e106f19103e600c9bc26d84
+  bytes 15101
+
+asset mates_script script "scripts/lib/mates.luau"
+  sha256 64ec7721e3a528a2e2e0cf0fd463a8f972dd6c05cae33311e779f2e5a0cbb2ab
+  bytes 2247
+
+asset melt_color_texture texture "textures/melt_color.jpg"
+  sha256 892f0637746de0e392e3d558a63f5f4c453411a1dcbf12b006edbc59d97d5a3b
+  bytes 23110
+
+asset melt_glow_texture texture "textures/melt_glow.jpg"
+  sha256 99a7c94b41c22a3b707cd468a19e2971d5c7aa820d3e87d3beaf31a767dfe349
+  bytes 69508
+
+asset melt_normal_texture texture "textures/melt_normal.jpg"
+  sha256 b7294f0e3a20b9f3fe343306ff160d0dff7ba4cc968d7298ed57e31409819940
+  bytes 58095
+
+asset melt_rough_texture texture "textures/melt_rough.jpg"
+  sha256 ef88c6458f26b5f7442d0e00dcb54cffd481a2297b0d6b5e5b81c4a7d6683521
+  bytes 20824
+
+asset mend_1 sound "sounds/mend_1.wav"
+  sha256 54a68db9fdce31f2a7f2543d44ea08a16ec0ceae0fd513dd852b80731cd3da1b
+  bytes 28836
+
+asset metal_color_texture texture "textures/metal_color.jpg"
+  sha256 b8b38c1a8857ec285edcf100e8b4289aa5f3804d809857510699e08696ebf8af
+  bytes 22626
+
+asset metal_normal_texture texture "textures/metal_normal.jpg"
+  sha256 8e49891da4962eadb3b564235cc5b423abe3f74e8e81e7b06d7285d7f000eb88
+  bytes 16411
+
+asset metal_rough_texture texture "textures/metal_rough.jpg"
+  sha256 b5d0b35c72d6ff915996dfe94261e38e205961e79b64c035367d0e6122eb8f2c
+  bytes 18216
+
+asset mouth_fire effect "effects/mouth_fire.bsfx"
+  sha256 9addbdc215c5b2612625202aff047b80eab6632960fa4f1de141a86e7112d3c3
+  bytes 1913
+
+asset music_air sound "sounds/music_air.wav"
+  sha256 d11ef46643b334701c8afacdbb381163166bc07e99c8bd1392483a890f2b9aa5
+  bytes 1097186
+
+asset music_bass sound "sounds/music_bass.wav"
+  sha256 1283a677e902def0b43513eb9a04618439950cd1394cbd4c7c5ce7df78958802
+  bytes 822902
+
+asset music_drums sound "sounds/music_drums.wav"
+  sha256 658c544ab822a3090aae22e4e662e9cd9259496088f5efb67faa59a9bc9fff0c
+  bytes 1512044
+
+asset music_horns sound "sounds/music_horns.wav"
+  sha256 a0f0f972500e03ee83af54288e98c32ca5d366a15bc075f5f112b54d3842ac73
+  bytes 1097186
+
+asset music_strings sound "sounds/music_strings.wav"
+  sha256 a6ce2c54e192c9c98afdc99fec9733085bccfe6780af17e548f6b1b6d109a869
+  bytes 1512044
+
+asset muzzle effect "effects/muzzle.bsfx"
+  sha256 2218cf1dde997cdc717a34711c2d49140976e83b795fea1fafc6babe291812b5
+  bytes 2526
+
+asset overheat_1 sound "sounds/overheat_1.wav"
+  sha256 7b951adfc9c74b98d85ed5866708f6a16d4d9a3ee83eea0469ff4a1085c69123
+  bytes 62444
+
+asset paint_color_texture texture "textures/paint_color.jpg"
+  sha256 42cac5d9e279454e1973be0d64aca42ba15d6b66777a376a4c9ba0c1059c5b9b
+  bytes 122578
+
+asset paint_normal_texture texture "textures/paint_normal.jpg"
+  sha256 aa6671430bc3a1a63f030194ad8a43aca40d8270359a5a054f05e4dec9a01fce
+  bytes 128237
+
+asset paint_rough_texture texture "textures/paint_rough.jpg"
+  sha256 910c8ccaa215aee2eca2983c3ba3dbfa08f448b6a42ecddaed541659543e4670
+  bytes 107439
+
+asset panels_script script "scripts/lib/panels.luau"
+  sha256 053663b933aa904c518cc5652e891f91d7c9e0fdd72c63643e4610a53d3221a3
+  bytes 6027
+
+asset pick effect "effects/pick.bsfx"
+  sha256 9d2f37a7b881a751f3eec6d9bd232ef01fe66d43e7f8958b86f31aa6b318bde5
+  bytes 719
+
+asset place_script script "scripts/place.luau"
+  sha256 c2df8e9f1eeb00a791b55c20782000fe69be7b2dc8c09050fd3dd32c9fe4fc25
+  bytes 2249
+
+asset plan_script script "scripts/lib/plan.luau"
+  sha256 7c2c5354ebbceb52aa4021145262e55aeaf4bfdcc0ac9545443a5e1c24f7bb6b
+  bytes 3682
+
+asset plate_color_texture texture "textures/plate_color.jpg"
+  sha256 4102e56d0bb4b8ab008005f5f8350ffc4098df360d304b27fa9a2a34bbf3f675
+  bytes 224903
+
+asset plate_normal_texture texture "textures/plate_normal.jpg"
+  sha256 4498ab333b4cfa34fbc9e61fd585bcfac179bc6198682ce6b9e46d6f488d3d97
+  bytes 250836
+
+asset plate_rough_texture texture "textures/plate_rough.jpg"
+  sha256 b5256dd0db928cdb8945fd1b0cbb5adf65ebfe861568230d8f3945216ceeaab5
+  bytes 209687
+
+asset ram_1 sound "sounds/ram_1.wav"
+  sha256 470c9e29ee6bbb8084b22c9f1eb79348726814c079d6d7b8cef98f4e383ae9c8
+  bytes 38932
+
+asset ram_2 sound "sounds/ram_2.wav"
+  sha256 a183971bcbe6cd19be28d82d579f7a2fe27696ca2528a587b3eaf1e116dcd3fb
+  bytes 38990
+
+asset rise_1 sound "sounds/rise_1.wav"
+  sha256 169e361f0fcfd3e95d08472f6b3f037c749e2f52f7fcce38e9ec2339faca722c
+  bytes 41324
+
+asset rivet_1 sound "sounds/rivet_1.wav"
+  sha256 11b8936810d7ca6fcbcc7361730465c1dbf3579893884b185c9323f0361c49e4
+  bytes 37082
+
+asset rivet_2 sound "sounds/rivet_2.wav"
+  sha256 1786d101531553fe34127149aada11b12f81614a8a48a48a59f2c0c458efe9b2
+  bytes 37332
+
+asset rivet_3 sound "sounds/rivet_3.wav"
+  sha256 de0d2ad0a69e3ad7f4ccf5fc7c45496871ade64ac327d3e2c50856511dac3790
+  bytes 37336
+
+asset rivet_4 sound "sounds/rivet_4.wav"
+  sha256 847bb12b302c3211150238df987456f99c82f67d0e7a167998ffb6c18df31d90
+  bytes 36940
+
+asset rules_script script "scripts/rules.luau"
+  sha256 2aefcde46042894aaa5bcbc5f37e03f8489d85496bbf7a736d6c644ad0965170
+  bytes 9545
+
+asset saw_1 sound "sounds/saw_1.wav"
+  sha256 3e606173cdc146de2a9de704df8da0ad944f74a863ac806ce61d74720eeab8ce
+  bytes 26444
+
+asset saw_sparks effect "effects/saw_sparks.bsfx"
+  sha256 f305235428cc32fa7e1995f45a5e49942ac2d887d490c576bdb69afd0f1799a1
+  bytes 931
+
+asset scrap model "models/scrap.glb"
+  sha256 73f7bea941bcb8486cff5ddcc6a71784860a378cc1b5949cf26ec27882f58a10
+  bytes 37700
+
+asset scrap_1 sound "sounds/scrap_1.wav"
+  sha256 db871557b81948fe9d502e4d27694c0753328168c7dd20d44e5c0b8026f0e3e7
+  bytes 15644
+
+asset scrap_2 sound "sounds/scrap_2.wav"
+  sha256 2ff324d7b859ad8d460d937d3587e3aba96ab6cabb8f221c0f14698d8ecb1a70
+  bytes 15644
+
+asset scrap_3 sound "sounds/scrap_3.wav"
+  sha256 518c8b9ab62b491625b851eeb1500016373794af85bf5b39eca6dfbc898247c8
+  bytes 15644
+
+asset scrap_script script "scripts/scrap.luau"
+  sha256 c8a53ea6769225d9b9ca9f28345cc80050e53c8e399b544f5ca55131e56cc4e7
+  bytes 790
+
+asset scrapper model "models/scrapper.glb"
+  sha256 88203a41368b55519bca7a691eb63441783c593d4ecdff308b29ea5b0f738034
+  bytes 149968
+
+asset setts_color_texture texture "textures/setts_color.jpg"
+  sha256 9eed6ef6ed704df97c5facd6cf1896decef66a8d399b8b868ffb252733106acc
+  bytes 178401
+
+asset setts_normal_texture texture "textures/setts_normal.jpg"
+  sha256 44ee326505f4f0864a14c24598ad16b0f3dc88717cceea8359b73106d05eb886
+  bytes 391675
+
+asset setts_rough_texture texture "textures/setts_rough.jpg"
+  sha256 15911d59f1381fb19733ce3586479ae7d0539af66694f36d7cd73c2ab4397062
+  bytes 114934
+
+asset sheet_color_texture texture "textures/sheet_color.jpg"
+  sha256 8258c61ffb346c997f592f13c41cf8cbebcd4b86c3da143ed3abe969a3a1586d
+  bytes 64810
+
+asset sheet_normal_texture texture "textures/sheet_normal.jpg"
+  sha256 f4490d28caca4f82e4d2b026c09f682f03297e96aa0b74452d14c1717e60d982
+  bytes 47792
+
+asset sheet_rough_texture texture "textures/sheet_rough.jpg"
+  sha256 4577425863392f0754867dca26dea711ad694ed3e3c543cbe90c669aa7ca5ed3
+  bytes 78336
+
+asset site_script script "scripts/site.luau"
+  sha256 f3effa0860869a1fca8c14bd37d6e9236c5ad615ce6439c494944fc462ebaf7d
+  bytes 532
+
+asset sky_night_texture texture "textures/sky_night.jpg"
+  sha256 9b718c69f25df3dbc797671249a6df50be427901e996b2062f1bbfd1dcd1ed73
+  bytes 147200
+
+asset slag_ball model "models/slag_ball.glb"
+  sha256 6580047711e2e57ecf883837bcb1933b40cc4525d83670d898a99b37851dd65c
+  bytes 7272
+
+asset slag_color_texture texture "textures/slag_color.jpg"
+  sha256 858a56fe6bcaf23e32f5587989bd6f802ebb3b81da4fd7f8f0425f400d2cb109
+  bytes 363512
+
+asset slag_normal_texture texture "textures/slag_normal.jpg"
+  sha256 8ba5b7d53dffbb152e80a0c1b0ccff05742b5dd0f92b92ddbc472b0df1593f67
+  bytes 965433
+
+asset slag_rough_texture texture "textures/slag_rough.jpg"
+  sha256 41d62671f49925c47f298119a86ce255905bc5b3ad9a0276ec37aed8ac57846e
+  bytes 345760
+
+asset slag_script script "scripts/slag.luau"
+  sha256 b2730ea85fd47d21d1186e97a17f9a4a3ed7de515ee9e6b93d4db97b03a699a1
+  bytes 1105
+
+asset slag_splash effect "effects/slag_splash.bsfx"
+  sha256 dd825857705979b3d5c782eec46dbe82f0edce06118dd54edc0544ca83c297b3
+  bytes 3565
+
+asset slag_trail effect "effects/slag_trail.bsfx"
+  sha256 fcd7cb330957beb2c2f6e9f8223a54cb1eac7bf3b8e362185402017a12752faa
+  bytes 1726
+
+asset smash_1 sound "sounds/smash_1.wav"
+  sha256 fba6a4b530c444998aa6424e7c17bbd44177599058d5262a57aa36889e4b72d8
+  bytes 67520
+
+asset smash_2 sound "sounds/smash_2.wav"
+  sha256 d6b9997ec10b73ce842ce5f43ef962f8ac38088f02dfa42d1f8ac80577c493b6
+  bytes 62004
+
+asset smash_3 sound "sounds/smash_3.wav"
+  sha256 825e204573cf0ee4d81669cd1f356aedf358817ed020acddf5479a6746ef1315
+  bytes 60538
+
+asset smoke_texture texture "textures/smoke.png"
+  sha256 0982081afeabbf0ce8aa3e232e830a086e0fdc51aaf58d5a9a4c6722fb5cbd3b
+  bytes 437403
+
+asset soft_wall model "models/soft_wall.glb"
+  sha256 8ffc57d2cf24e59037d0b8307b7b381d94f3ee671d432339ceeee35bd9ece93c
+  bytes 2340
+
+asset solid_wall model "models/solid_wall.glb"
+  sha256 b2d4beab553ae2bc5e13a1e419bc552e304733b988fe91557b98e808c0e20d04
+  bytes 34052
+
+asset sparks effect "effects/sparks.bsfx"
+  sha256 15d66cb04d37a86f87a57555435a5f5ed7aeb2d54c3d26d662b5ba69768b9ce4
+  bytes 1384
+
+asset spit_1 sound "sounds/spit_1.wav"
+  sha256 cfffada1b49d691461414bae114d61e71539677d9b1d0230798c2958a04ed5e9
+  bytes 33640
+
+asset spitter model "models/spitter.glb"
+  sha256 8497e0a3a21a2cb8f2710f4981ee28808af1e47fa1bcf64cf5b6b0c20c68e38d
+  bytes 175044
+
+asset splash_1 sound "sounds/splash_1.wav"
+  sha256 3ae9f69c23b564ffe12ee9ffe1d0f8c948ece798bacf924d525bf5b472cbe32b
+  bytes 61456
+
+asset splinters effect "effects/splinters.bsfx"
+  sha256 fc2592baad50fca7f1765d560d3fb2534240a69ec324068b65352ec907ed5d1a
+  bytes 2078
+
+asset stack model "models/stack.glb"
+  sha256 1e0b5b0adc914460a951943c287d46c015ae4aca3483bffa96fe039f0c710024
+  bytes 40824
+
+asset steam effect "effects/steam.bsfx"
+  sha256 57ca6b04ec6dd373f96d7cdac0028a1d9692a6bb8769f89ba33d03da371d502f
+  bytes 1211
+
+asset steam_shot_1 sound "sounds/steam_shot_1.wav"
+  sha256 fb672b4d50dbc0a9c5668a9b2e827e6434f7ec8e9d2e0b02ad91c03991308b65
+  bytes 19238
+
+asset steam_shot_2 sound "sounds/steam_shot_2.wav"
+  sha256 5ed739dfa27fb5a9c3286cd4633694675e6ef82000a2c1bb870a875957a9b8bb
+  bytes 19240
+
+asset steam_shot_3 sound "sounds/steam_shot_3.wav"
+  sha256 91acb8197b4f9ca23ff0691e5561358c6722e97761101a0fbc704bb544f3bb95
+  bytes 19236
+
+asset step_1 sound "sounds/step_1.wav"
+  sha256 603e3ad26d674e767e2d84d530c9902930355316c30c235fa2086260bec1240d
+  bytes 10604
+
+asset step_2 sound "sounds/step_2.wav"
+  sha256 3a5e61044eb9ddc70643aa10c84a9344904ba3a26af22d01f046d08047273d96
+  bytes 10310
+
+asset step_3 sound "sounds/step_3.wav"
+  sha256 b54e677043b36ea8323afe27801f975c5943a87a885ca9d6c18a27719f97ae5b
+  bytes 10160
+
+asset step_4 sound "sounds/step_4.wav"
+  sha256 25922f98d16b11a78510edabd47f4be64ebb9e75bb9cde38de8ea9913dbd49a9
+  bytes 10604
+
+asset step_5 sound "sounds/step_5.wav"
+  sha256 5631cc93500a99a0979529457ea6572edc53a7b2c05401d3d7ed7d98b05ba5c3
+  bytes 10570
+
+asset steps effect "effects/steps.bsfx"
+  sha256 9603fab856bae94cc30f62f58d62129de58e99df57d4eec6785f5bfc3fac0980
+  bytes 1223
+
+asset stomp effect "effects/stomp.bsfx"
+  sha256 04c762991b4226ee97f3ae522aad14ccb6eca62c37975f26d153263b65c01235
+  bytes 921
+
+asset stomp_1 sound "sounds/stomp_1.wav"
+  sha256 ef472eaf1905d05f4badc6762b9c0a7576eb13284b1b1e26d8efa0eaadc439d5
+  bytes 28844
+
+asset stomp_2 sound "sounds/stomp_2.wav"
+  sha256 22f357eb277dcff95110d3fffb1935a8ec090df69ee2ec588ca053c89f828250
+  bytes 28844
+
+asset stomp_3 sound "sounds/stomp_3.wav"
+  sha256 132fe4f656b441c0c3ab1e7171e300ac4bfba0edbb9741bb9bf6560fc4fd5d03
+  bytes 28844
+
+asset strong_sparks effect "effects/strong_sparks.bsfx"
+  sha256 a76a949db15f67ae00c31f67a91c9e449c1beecb9f4c9360a2d468d9f027d24e
+  bytes 2418
+
+asset tank model "models/tank.glb"
+  sha256 24ef1ef66739b0cc678d48a4cf23e61fca0e3f18170bd55577cd78f89acfde0c
+  bytes 90440
+
+asset throat_fire effect "effects/throat_fire.bsfx"
+  sha256 729eddd628f892b6c370ae63fe4596f6fd91448a5bb8e581a34b2d88747711df
+  bytes 1911
+
+asset tick_1 sound "sounds/tick_1.wav"
+  sha256 a767c291aa81aba4f36b7b0898426b77060355fd7f728495bac90721107217d3
+  bytes 10124
+
+asset tower model "models/tower.glb"
+  sha256 9180766dfac7194496f0be12ec07c87ceb33eac75a1d714892d98e8966acf4a4
+  bytes 64104
+
+asset tracer effect "effects/tracer.bsfx"
+  sha256 fcc05dc30cded57f8a583d1bf41003ae89e9a03ab20cb8657f58cbe36ea62e74
+  bytes 663
+
+asset turret_base model "models/turret_base.glb"
+  sha256 2f143c16985ee4fcaae6a4cb79302e97c5b29de751401e82c4297d8b41d690c4
+  bytes 35376
+
+asset turret_gun model "models/turret_gun.glb"
+  sha256 15536ed60599867bf89d387a025a4431a24e33be0002465ea702d0fbf8bc9388
+  bytes 45864
+
+asset turret_site model "models/turret_site.glb"
+  sha256 289713d05eed5cc15fd68b89d6644a067f9957c6bead045d8be38de87af089b1
+  bytes 26192
+
+asset ui_back_1 sound "sounds/ui_back_1.wav"
+  sha256 7e3440ca9e8e88f284c6acc9c4ef9254d3e1cf8e41391daebac342b6edcccaf9
+  bytes 9644
+
+asset ui_move_1 sound "sounds/ui_move_1.wav"
+  sha256 f6a365b6675e01dddf2162f7bea6675ec0912753b842aca65126bceb2e1d84e2
+  bytes 3212
+
+asset ui_press_1 sound "sounds/ui_press_1.wav"
+  sha256 bcd45af4ebaacb66aa9d5500cef31d07475afddf797a26d38c43d794eab90809
+  bytes 9404
+
+asset vent effect "effects/vent.bsfx"
+  sha256 60d5fbf8f7ea7f2cbc8cf0d969a984644f7866b7f85380aa394a2b2b45631e28
+  bytes 1176
+
+asset wall_falls_1 sound "sounds/wall_falls_1.wav"
+  sha256 6e3299c3ba779840321bfa5cf91d644341b4886546755dfdf9c617df76b2d569
+  bytes 61626
+
+asset wall_falls_2 sound "sounds/wall_falls_2.wav"
+  sha256 00eed0cbf72496aa0c55300adb85e1bbe4f6c0859eb9ad9f8bb6181f570b9265
+  bytes 62876
+
+asset warn_1 sound "sounds/warn_1.wav"
+  sha256 402ffda83f9a299c4bc0a0f295f96e9ce0822be58a39b6b87e36d6b8b628c2e8
+  bytes 62818
+
+asset weak_sparks effect "effects/weak_sparks.bsfx"
+  sha256 87adbdf24d871197fe6cf4763948ae7d06be548936ad59a60aa62ec898df615f
+  bytes 1328
+
+asset weld effect "effects/weld.bsfx"
+  sha256 c90a520a7628a17051e707f68ff33bd245499e1edf4e8bc94a5555fbf60e6b12
+  bytes 1339
+
+asset wind_up effect "effects/wind_up.bsfx"
+  sha256 87a28bf9c6fdee01b062cdcb452ff1c09692cdb4e05dec20df17c4b9e4886c92
+  bytes 1977
+
+asset wind_up_1 sound "sounds/wind_up_1.wav"
+  sha256 c9f138f12bd1643104d11fd43bed2623927a342cb7e6fc54e2e8bbb7b675a523
+  bytes 52834
+
+asset won_1 sound "sounds/won_1.wav"
+  sha256 ee7c56dc578bf14f3331670654d34aba18dcd8627b0e754cae80deb31fcf0c9d
+  bytes 129676
+
+asset wood_color_texture texture "textures/wood_color.jpg"
+  sha256 844a6fb164b82fae9abb4cf162d49f80c2dc269f81c5908fec75255772c92ebc
+  bytes 77134
+
+asset wood_normal_texture texture "textures/wood_normal.jpg"
+  sha256 6adff692424dd83714f520e8a146ffdc5eda8845fcc36ef47bada015ba297309
+  bytes 79727
+
+asset wood_rough_texture texture "textures/wood_rough.jpg"
+  sha256 cca19a0164e08fad43711f363f1ea265c189af5ce5e56e112225950b17625565
+  bytes 44038
+
+asset worker animation "models/worker.bsanim"
+  sha256 d37cee8d5c58b30c134ff05d5ff2aa2ae869a68f90192cf003b8e12bf41327f3
+  bytes 4291
+
+asset worker_1 model "models/worker_1.glb"
+  sha256 e5f9d8b08421c31579801e4ffa31421e17c0acbff12d298fa5b52584aa061fd9
+  bytes 427796
+
+asset worker_2 model "models/worker_2.glb"
+  sha256 9c95ae28403053be96d67a0205548a808a8e3d76642f9a4c8190404f9b1b0f2d
+  bytes 427796
+
+asset worker_3 model "models/worker_3.glb"
+  sha256 4c35821eaacb680af4ffda65d29879cc812dc24d62be68d84a790ae13d6ef62d
+  bytes 427796
+
+asset worker_4 model "models/worker_4.glb"
+  sha256 fbfd3f6a431fa7ca6a06bc4fcad8ecd7e132a1d0d1bdb9b392bfdb36b803a0b2
+  bytes 427796
+
+asset worker_script script "scripts/worker.luau"
+  sha256 dcbb9ad90dea32e8a6a14c037a84b1b0dcb8e160c2a9a45fad73900812106d38
+  bytes 12505
+
+asset wreck_a model "models/wreck_a.glb"
+  sha256 b703e301bcadf2f30787038190eb7a19c22f76734152367aafd2c68e280672a1
+  bytes 15856
+
+asset wreck_b model "models/wreck_b.glb"
+  sha256 21689a3af7807b1a3e7ac97691ef2c370e887dc1530054a60e2dd059e5985a7c
+  bytes 9744
+
+asset wreck_c model "models/wreck_c.glb"
+  sha256 a7f2658344214f4a3286aef37389f4219e18b7e3dafc1f4b82c348f679ac8f14
+  bytes 13024
+
+asset wreck_d model "models/wreck_d.glb"
+  sha256 325a79041881da8504ba665efc532ebb6bf58da28b7e3e141fd27873bcf34017
+  bytes 6808
+
+asset wreck_script script "scripts/wreck.luau"
+  sha256 fa94b71734d6b39f3376186e64384fd708066568ab8b8a3df962dc0a9438e365
+  bytes 1003
+
+asset yard_air_1 sound "sounds/yard_air_1.wav"
+  sha256 fd3256863971e68e72a423b1e173bdf8074007c66ede65523fc0f298aad95ab2
+  bytes 192044
+
+asset yard_gate model "models/yard_gate.glb"
+  sha256 bc8ee113973915d15923a3e0a386a1de363bfa0c485a0077ebac72b6a97a26c9
+  bytes 72552
+
+asset yard_wall_a model "models/yard_wall_a.glb"
+  sha256 2898cb08b8669a0639c54afd51805d7be74842198d28d580dbc44ca6faa8aefd
+  bytes 47596
+
+asset yard_wall_b model "models/yard_wall_b.glb"
+  sha256 3f60b49e8afe68ec1b75464b52ff0a59a334afa90e37a723d2d6627924308add
+  bytes 91992
+
+asset yard_wall_c model "models/yard_wall_c.glb"
+  sha256 1781e56c1873f1a187af28af84a7faf1a88db1d6b2a8162d305fedbc34f9d3c0
+  bytes 50968
+
+prefab column
+  node 1 "Column"
+    model column
+    collider box 0.8 3.6 0.8 static friction 0.6 offset 0 1.8 0
+
+prefab solid_wall
+  node 1 "Wall"
+    model solid_wall
+    collider box 4 2.6 0.5 static friction 0.6 offset 0 1.3 0
+
+prefab lamp_post
+  node 1 "Lamp post"
+    model lamp_post
+    collider box 0.4 4 0.4 static friction 0.6 offset 0 2 0
+  node 2 "Light"
+    parent 1
+    position 0 3.3 -0.95
+    light point 12 color 1 0.62 0.30 intensity 13
+
+prefab column_light
+  node 1 "Light"
+    light point 10 color 1 0.62 0.30 intensity 12
+
+prefab yard_wall_a
+  node 1 "Yard wall"
+    model yard_wall_a
+    collider box 8 5.5 1.1 static friction 0.6 offset 0 2.75 0
+
+prefab yard_wall_b
+  node 1 "Yard wall"
+    model yard_wall_b
+    collider box 8 5.5 1.1 static friction 0.6 offset 0 2.75 0
+
+prefab yard_wall_c
+  node 1 "Yard wall"
+    model yard_wall_c
+    collider box 8 5.5 1.1 static friction 0.6 offset 0 2.75 0
+
+prefab yard_gate
+  node 1 "Yard gate"
+    model yard_gate
+    collider box 1.7 5.8 1.5 static friction 0.6 offset -3.2 2.9 0
+  node 2 "Right side"
+    parent 1
+    collider box 1.7 5.8 1.5 static friction 0.6 offset 3.2 2.9 0
+  node 3 "Back"
+    parent 1
+    position 0 0 -3.1
+    collider box 5 5 0.4 static friction 0.6 offset 0 2.5 0
+
+prefab brick_wall
+  node 1 "Brick wall"
+    model soft_wall
+    collider box 3.4 2.3 0.4 static friction 0.6 offset 0 1.15 0
+    breakable bricks 0.4 0.19 0.2 strength 900 density 1700 held bottom seed 3 inside brick_color_texture color 0.8 0.7 0.65 dust chips sound hit_stone
+    tags wall
+
+prefab barricade
+  node 1 "Barricade"
+    model barricade
+    collider box 3.2 1.56 0.22 static friction 0.6 offset 0 0.78 0
+    breakable planks 0.26 0.9 strength 1500 density 700 held bottom seed 5 inside wood_color_texture dust splinters sound hit_stone
+    tags wall
+
+prefab worker_1
+  node 1 "Worker"
+    model worker_1 graph worker
+    collider capsule 0.34 1.8 character 75 friction 0 bounce 0 offset 0 0.9 0
+    script worker_script
+    tags worker
+
+prefab worker_2
+  node 1 "Worker"
+    model worker_2 graph worker
+    collider capsule 0.34 1.8 character 75 friction 0 bounce 0 offset 0 0.9 0
+    script worker_script
+    tags worker
+
+prefab worker_3
+  node 1 "Worker"
+    model worker_3 graph worker
+    collider capsule 0.34 1.8 character 75 friction 0 bounce 0 offset 0 0.9 0
+    script worker_script
+    tags worker
+
+prefab worker_4
+  node 1 "Worker"
+    model worker_4 graph worker
+    collider capsule 0.34 1.8 character 75 friction 0 bounce 0 offset 0 0.9 0
+    script worker_script
+    tags worker
+
+prefab scrapper
+  node 1 "Scrapper"
+    model scrapper animation "walk"
+    collider capsule 0.42 1.3 kinematic friction 0.2 bounce 0 offset 0 0.65 0
+    walker speed 3.7 acceleration 10 priority 40 size small
+    script machine_script
+    param kind text "scrapper"
+    tags machine
+
+prefab breaker
+  node 1 "Breaker"
+    model breaker animation "walk"
+    collider capsule 0.95 2.2 kinematic friction 0.2 bounce 0 offset 0 1.1 0
+    walker speed 1.9 acceleration 5 priority 160 size big
+    script machine_script
+    param kind text "breaker"
+    tags machine
+  node 2 "Smoke"
+    parent 1
+    position 0 1.5 1.2
+    effect exhaust size 1
+
+prefab spitter
+  node 1 "Spitter"
+    model spitter animation "walk"
+    collider capsule 0.52 2.0 kinematic friction 0.2 bounce 0 offset 0 1.0 0
+    walker speed 2.3 acceleration 10 priority 90 size small
+    script machine_script
+    param kind text "spitter"
+    tags machine
+
+prefab colossus
+  node 1 "Colossus"
+    model colossus animation "walk"
+    collider capsule 1.0 4.2 kinematic friction 0.2 bounce 0 offset 0 2.1 0
+    walker speed 1.5 acceleration 5 priority 250 size giant
+    script machine_script
+    param kind text "colossus"
+    tags machine
+  node 2 "Smoke"
+    parent 1
+    position 0 4.0 0.3
+    effect exhaust size 1.8
+
+prefab steam_gun
+  node 1 "Steam gun"
+    model turret_base
+    collider box 1.2 1.8 1.2 static friction 0.6 offset 0 0.9 0
+  node 2 "Gun"
+    parent 1
+    position 0 1.16 0
+    model turret_gun animation "idle"
+    script gun_script
+
+prefab slag
+  node 1 "Slag"
+    model slag_ball
+    light point 4 color 1 0.45 0.12 intensity 5
+    script slag_script
+
+prefab scrap
+  node 1 "Scrap"
+    model scrap
+    effect glint
+    script scrap_script
+
+prefab wreck_a
+  node 1 "Wreck"
+    model wreck_a
+    script wreck_script
+
+prefab wreck_b
+  node 1 "Wreck"
+    model wreck_b
+    script wreck_script
+
+prefab wreck_c
+  node 1 "Wreck"
+    model wreck_c
+    script wreck_script
+
+prefab wreck_d
+  node 1 "Wreck"
+    model wreck_d
+    script wreck_script
+
+entity 1 "Ground"
+  position 0 0 0
+  model ground
+  collider box 66 1 60 static friction 0.8 offset 0 -0.5 0
+
+entity 2 "Furnace"
+  position 0 0 0
+  model furnace animation "work"
+  collider mesh furnace_solid static friction 0.6
+  script furnace_script
+  tags furnace
+
+entity 3 "Hall sound"
+  position 0 2 0
+  reverb box 28 9 24 decay 1.5 damping 0.45 wet 0.32 fade 4
+
+entity 4 "Yard wall"
+  position -24 0 -24
+  copy-of yard_wall_b
+
+entity 5 "Yard wall"
+  position -24 0 24
+  rotation-degrees 0 180 0
+  copy-of yard_wall_b
+
+entity 6 "Yard wall"
+  position -16 0 -24
+  copy-of yard_wall_a
+
+entity 7 "Yard wall"
+  position -16 0 24
+  rotation-degrees 0 180 0
+  copy-of yard_wall_a
+
+entity 8 "Yard wall"
+  position -8 0 -24
+  copy-of yard_wall_c
+
+entity 9 "Yard wall"
+  position -8 0 24
+  rotation-degrees 0 180 0
+  copy-of yard_wall_c
+
+entity 10 "Yard wall"
+  position 8 0 -24
+  copy-of yard_wall_b
+
+entity 11 "Yard wall"
+  position 8 0 24
+  rotation-degrees 0 180 0
+  copy-of yard_wall_a
+
+entity 12 "Yard wall"
+  position 16 0 -24
+  copy-of yard_wall_a
+
+entity 13 "Yard wall"
+  position 16 0 24
+  rotation-degrees 0 180 0
+  copy-of yard_wall_b
+
+entity 14 "Yard wall"
+  position 24 0 -24
+  copy-of yard_wall_c
+
+entity 15 "Yard wall"
+  position 24 0 24
+  rotation-degrees 0 180 0
+  copy-of yard_wall_a
+
+entity 16 "Yard wall"
+  position -28 0 -20
+  rotation-degrees 0 90 0
+  copy-of yard_wall_c
+
+entity 17 "Yard wall"
+  position 28 0 -20
+  rotation-degrees 0 -90 0
+  copy-of yard_wall_c
+
+entity 18 "Yard wall"
+  position -28 0 -12
+  rotation-degrees 0 90 0
+  copy-of yard_wall_a
+
+entity 19 "Yard wall"
+  position -28 0 -4
+  rotation-degrees 0 90 0
+  copy-of yard_wall_a
+
+entity 20 "Yard wall"
+  position 28 0 -4
+  rotation-degrees 0 -90 0
+  copy-of yard_wall_a
+
+entity 21 "Yard wall"
+  position -28 0 4
+  rotation-degrees 0 90 0
+  copy-of yard_wall_b
+
+entity 22 "Yard wall"
+  position 28 0 4
+  rotation-degrees 0 -90 0
+  copy-of yard_wall_b
+
+entity 23 "Yard wall"
+  position -28 0 12
+  rotation-degrees 0 90 0
+  copy-of yard_wall_c
+
+entity 24 "Yard wall"
+  position 28 0 12
+  rotation-degrees 0 -90 0
+  copy-of yard_wall_c
+
+entity 25 "Yard wall"
+  position 28 0 20
+  rotation-degrees 0 -90 0
+  copy-of yard_wall_c
+
+entity 26 "Yard gate"
+  position 0 0 -24
+  copy-of yard_gate
+
+entity 27 "Yard gate"
+  position 0 0 24
+  rotation-degrees 0 180 0
+  copy-of yard_gate
+
+entity 28 "Yard gate"
+  position -28 0 20
+  rotation-degrees 0 90 0
+  copy-of yard_gate
+
+entity 29 "Yard gate"
+  position 28 0 -12
+  rotation-degrees 0 -90 0
+  copy-of yard_gate
+
+entity 30 "Column"
+  position -14 0 -12
+  copy-of column
+
+entity 31 "Column"
+  position -14 0 12
+  copy-of column
+
+entity 32 "Column"
+  position -10 0 -12
+  copy-of column
+
+entity 33 "Column"
+  position -10 0 12
+  copy-of column
+
+entity 34 "Column"
+  position -6 0 -12
+  copy-of column
+
+entity 35 "Column"
+  position -6 0 12
+  copy-of column
+
+entity 36 "Column"
+  position -2 0 -12
+  copy-of column
+
+entity 37 "Column"
+  position -2 0 12
+  copy-of column
+
+entity 38 "Column"
+  position 2 0 -12
+  copy-of column
+
+entity 39 "Column"
+  position 2 0 12
+  copy-of column
+
+entity 40 "Column"
+  position 6 0 -12
+  copy-of column
+
+entity 41 "Column"
+  position 6 0 12
+  copy-of column
+
+entity 42 "Column"
+  position 10 0 -12
+  copy-of column
+
+entity 43 "Column"
+  position 10 0 12
+  copy-of column
+
+entity 44 "Column"
+  position 14 0 -12
+  copy-of column
+
+entity 45 "Column"
+  position 14 0 12
+  copy-of column
+
+entity 46 "Column"
+  position -14 0 -8
+  copy-of column
+
+entity 47 "Column"
+  position 14 0 -8
+  copy-of column
+
+entity 48 "Column"
+  position -14 0 -4
+  copy-of column
+
+entity 49 "Column"
+  position 14 0 -4
+  copy-of column
+
+entity 50 "Column"
+  position -14 0 0
+  copy-of column
+
+entity 51 "Column"
+  position 14 0 0
+  copy-of column
+
+entity 52 "Column"
+  position -14 0 4
+  copy-of column
+
+entity 53 "Column"
+  position 14 0 4
+  copy-of column
+
+entity 54 "Column"
+  position -14 0 8
+  copy-of column
+
+entity 55 "Column"
+  position 14 0 8
+  copy-of column
+
+entity 56 "North gateway"
+  position 0 0 -12
+  model gateway
+
+entity 57 "South gateway"
+  position 0 0 12
+  model gateway
+
+entity 58 "Wall"
+  position -12 0 -12
+  copy-of solid_wall
+
+entity 59 "Wall"
+  position -12 0 12
+  copy-of solid_wall
+
+entity 60 "Wall"
+  position -4 0 -12
+  copy-of solid_wall
+
+entity 61 "Wall"
+  position -4 0 12
+  copy-of solid_wall
+
+entity 62 "Wall"
+  position 4 0 -12
+  copy-of solid_wall
+
+entity 63 "Wall"
+  position 4 0 12
+  copy-of solid_wall
+
+entity 64 "Wall"
+  position 12 0 -12
+  copy-of solid_wall
+
+entity 65 "Wall"
+  position 12 0 12
+  copy-of solid_wall
+
+entity 66 "Wall"
+  position -14 0 -10
+  rotation-degrees 0 90 0
+  copy-of solid_wall
+
+entity 67 "Wall"
+  position 14 0 -10
+  rotation-degrees 0 90 0
+  copy-of solid_wall
+
+entity 68 "Wall"
+  position -14 0 -6
+  rotation-degrees 0 90 0
+  copy-of solid_wall
+
+entity 69 "Wall"
+  position 14 0 -2
+  rotation-degrees 0 90 0
+  copy-of solid_wall
+
+entity 70 "Wall"
+  position -14 0 2
+  rotation-degrees 0 90 0
+  copy-of solid_wall
+
+entity 71 "Wall"
+  position 14 0 6
+  rotation-degrees 0 90 0
+  copy-of solid_wall
+
+entity 72 "Wall"
+  position -14 0 10
+  rotation-degrees 0 90 0
+  copy-of solid_wall
+
+entity 73 "Wall"
+  position 14 0 10
+  rotation-degrees 0 90 0
+  copy-of solid_wall
+
+entity 74 "Column light"
+  position -10 3.3 -11.2
+  copy-of column_light
+
+entity 75 "Column light"
+  position 10 3.3 -11.2
+  copy-of column_light
+
+entity 76 "Column light"
+  position -10 3.3 11.2
+  copy-of column_light
+
+entity 77 "Column light"
+  position 10 3.3 11.2
+  copy-of column_light
+
+entity 78 "Crane"
+  position 0 0 -7.4
+  model crane animation "work"
+  collider box 0.7 6 3.2 static offset -11.4 3 0
+
+entity 79 "Crane foot"
+  position 11.4 0 -7.4
+  collider box 0.7 6 3.2 static friction 0.6 offset 0 3 0
+
+entity 80 "Coal heap"
+  position -20 0 -1
+  rotation-degrees 0 90 0
+  model coal_heap
+  collider box 4 1.5 2.4 static offset 0 0.75 -0.2
+  tags coal
+
+entity 81 "Cart"
+  position 15 0 20
+  model cart
+  collider box 7 1.7 1.4 static friction 0.6 offset 0 0.85 0
+
+entity 82 "Ingots"
+  position 20.5 0 20.2
+  rotation-degrees 0 8 0
+  model ingots
+  collider box 1.9 0.6 1.4 static friction 0.6 offset 0 0.3 0
+
+entity 83 "Ingots"
+  position 21 0 17.3
+  rotation-degrees 0 85 0
+  model ingots
+  collider box 1.9 0.6 1.4 static friction 0.6 offset 0 0.3 0
+
+entity 84 "Ingots"
+  position -22.5 0 -19.5
+  rotation-degrees 0 20 0
+  model ingots
+  collider box 1.9 0.6 1.4 static friction 0.6 offset 0 0.3 0
+
+entity 85 "Ingots"
+  position -9.5 0 2.2
+  rotation-degrees 0 90 0
+  model ingots
+  collider box 1.9 0.6 1.4 static friction 0.6 offset 0 0.3 0
+
+entity 86 "Ingots"
+  position 9.6 0 -2.4
+  rotation-degrees 0 95 0
+  model ingots
+  collider box 1.9 0.6 1.4 static friction 0.6 offset 0 0.3 0
+
+entity 87 "Ingots"
+  position 22.5 0 -19
+  model ingots
+  collider box 1.9 0.6 1.4 static friction 0.6 offset 0 0.3 0
+
+entity 88 "Lamp post"
+  position -8 0 -17.5
+  rotation-degrees 0 180 0
+  copy-of lamp_post
+
+entity 89 "Lamp post"
+  position 8 0 -17.5
+  rotation-degrees 0 180 0
+  copy-of lamp_post
+
+entity 90 "Lamp post"
+  position -8 0 16.2
+  copy-of lamp_post
+
+entity 91 "Lamp post"
+  position 8 0 16.2
+  copy-of lamp_post
+
+entity 92 "Lamp post"
+  position -21 0 5
+  rotation-degrees 0 90 0
+  copy-of lamp_post
+
+entity 93 "Lamp post"
+  position 21 0 4
+  rotation-degrees 0 -90 0
+  copy-of lamp_post
+
+entity 94 "Lamp post"
+  position -21 0 -9
+  rotation-degrees 0 90 0
+  copy-of lamp_post
+
+entity 95 "Hall"
+  position -17 0 -38
+  model hall
+
+entity 96 "Hall"
+  position 14 0 -41
+  model hall
+
+entity 97 "Hall"
+  position 45 0 -8
+  rotation-degrees 0 90 0
+  model hall
+
+entity 98 "Hall"
+  position -45 0 8
+  rotation-degrees 0 90 0
+  model hall
+
+entity 99 "Hall"
+  position 20 0 39
+  model hall
+
+entity 100 "Chimney"
+  position -29 0 -46
+  model stack
+
+entity 101 "Chimney smoke"
+  position -29 21.8 -46
+  effect chimney
+
+entity 102 "Chimney"
+  position 2 0 -52
+  model stack
+
+entity 103 "Chimney smoke"
+  position 2 21.8 -52
+  effect chimney
+
+entity 104 "Chimney"
+  position 33 0 -40
+  model stack
+
+entity 105 "Chimney smoke"
+  position 33 21.8 -40
+  effect chimney
+
+entity 106 "Chimney"
+  position 52 0 14
+  model stack
+
+entity 107 "Chimney smoke"
+  position 52 21.8 14
+  effect chimney
+
+entity 108 "Chimney"
+  position -52 0 -14
+  model stack
+
+entity 109 "Chimney smoke"
+  position -52 21.8 -14
+  effect chimney
+
+entity 110 "Tank"
+  position 36 0 -24
+  model tank
+
+entity 111 "Tank"
+  position -38 0 -28
+  model tank
+
+entity 112 "Tank"
+  position -16 0 40
+  model tank
+
+entity 113 "Tower"
+  position -4 0 -34
+  model tower animation "work"
+
+entity 114 "Tower"
+  position 38 0 22
+  model tower animation "work"
+
+entity 115 "Rules"
+  position 0 0 0
+  script rules_script
+  param shift text "night"
+
+entity 116 "Display"
+  position 0 0 0
+  script display_script
+
+entity 117 "Camera"
+  position 0 4 14
+  camera fov 62 near 0.1 far 400 active
+  script camera_script
+
+entity 118 "Bell"
+  position 4.6 0 7.4
+  rotation-degrees 0 -30 0
+  model bell animation "idle"
+  collider box 0.9 2.3 0.5 static friction 0.6 offset 0 1.15 0
+  script bell_script
+  tags bell
+
+entity 119 "Start"
+  position -1.2 0 7.6
+  tags start
+
+entity 120 "Start"
+  position 1.2 0 7.6
+  tags start
+
+entity 121 "Start"
+  position -3.4 0 7
+  tags start
+
+entity 122 "Start"
+  position 3 0 8.2
+  tags start
+
+entity 123 "Gate"
+  position 0 0.05 -25.3
+  rotation-degrees 0 180 0
+  tags gate
+
+entity 124 "Gate"
+  position 0 0.05 25.3
+  tags gate
+
+entity 125 "Gate"
+  position -29.3 0.05 20
+  rotation-degrees 0 -90 0
+  tags gate
+
+entity 126 "Gate"
+  position 29.3 0.05 -12
+  rotation-degrees 0 90 0
+  tags gate
+
+entity 127 "Brick place"
+  position -8 0 -12
+  script place_script
+  tags place
+
+entity 128 "Brick place"
+  position 8 0 -12
+  script place_script
+  tags place
+
+entity 129 "Brick place"
+  position -8 0 12
+  script place_script
+  tags place
+
+entity 130 "Brick place"
+  position 8 0 12
+  script place_script
+  tags place
+
+entity 131 "Brick place"
+  position -14 0 -2
+  rotation-degrees 0 90 0
+  script place_script
+  tags place
+
+entity 132 "Brick place"
+  position -14 0 6
+  rotation-degrees 0 90 0
+  script place_script
+  tags place
+
+entity 133 "Brick place"
+  position 14 0 2
+  rotation-degrees 0 90 0
+  script place_script
+  tags place
+
+entity 134 "Brick place"
+  position 14 0 -6
+  rotation-degrees 0 90 0
+  script place_script
+  tags place
+
+entity 135 "Gateway place"
+  position 0 0 -12
+  script place_script
+  param prefab text "barricade"
+  param filled bool false
+  tags place
+
+entity 136 "Gateway place"
+  position 0 0 12
+  script place_script
+  param prefab text "barricade"
+  param filled bool false
+  tags place
+
+entity 137 "Site"
+  position 5.5 0 -8.6
+  model turret_site
+  collider box 1.2 0.35 1.2 static friction 0.6 offset 0 0.175 0
+  script site_script
+  param ready bool false
+  tags site
+
+entity 138 "Site"
+  position -5.5 0 8.6
+  rotation-degrees 0 180 0
+  model turret_site
+  collider box 1.2 0.35 1.2 static friction 0.6 offset 0 0.175 0
+  script site_script
+  param ready bool false
+  tags site
+
+entity 139 "Site"
+  position -10.6 0 -4.6
+  rotation-degrees 0 90 0
+  model turret_site
+  collider box 1.2 0.35 1.2 static friction 0.6 offset 0 0.175 0
+  script site_script
+  param ready bool false
+  tags site
+
+entity 140 "Site"
+  position 10.6 0 4.6
+  rotation-degrees 0 -90 0
+  model turret_site
+  collider box 1.2 0.35 1.2 static friction 0.6 offset 0 0.175 0
+  script site_script
+  param ready bool false
+  tags site
+
+entity 141 "Crate"
+  position -17.5 0 -14.5
+  rotation-degrees 0 10 0
+  model crate
+  collider box 1 1 1 static friction 0.6 offset 0 0.5 0
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  script crate_script
+  tags crate
+
+entity 142 "Crate"
+  position -18.8 0 -14.2
+  rotation-degrees 0 35 0
+  model crate
+  collider box 1 1 1 static friction 0.6 offset 0 0.5 0
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  script crate_script
+  tags crate
+
+entity 143 "Crate"
+  position 17.5 0 12.6
+  rotation-degrees 0 5 0
+  model crate
+  collider box 1 1 1 static friction 0.6 offset 0 0.5 0
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  script crate_script
+  tags crate
+
+entity 144 "Crate"
+  position 17.2 0 14
+  rotation-degrees 0 50 0
+  model crate
+  collider box 1 1 1 static friction 0.6 offset 0 0.5 0
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  script crate_script
+  tags crate
+
+entity 145 "Crate"
+  position 24.5 0 8
+  model crate
+  collider box 1 1 1 static friction 0.6 offset 0 0.5 0
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  script crate_script
+  tags crate
+
+entity 146 "Crate"
+  position -24.4 0 10
+  rotation-degrees 0 15 0
+  model crate
+  collider box 1 1 1 static friction 0.6 offset 0 0.5 0
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  script crate_script
+  tags crate
+
+entity 147 "Crate"
+  position -3.8 0 -19.6
+  rotation-degrees 0 25 0
+  model crate
+  collider box 1 1 1 static friction 0.6 offset 0 0.5 0
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  script crate_script
+  tags crate
+
+entity 148 "Crate"
+  position 4.6 0 18.9
+  rotation-degrees 0 70 0
+  model crate
+  collider box 1 1 1 static friction 0.6 offset 0 0.5 0
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  script crate_script
+  tags crate
+
+entity 149 "Crate"
+  position 11.8 0 9.8
+  model crate
+  collider box 1 1 1 static friction 0.6 offset 0 0.5 0
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  script crate_script
+  tags crate
+
+entity 150 "Crate"
+  position -12 0 -9.9
+  model crate
+  collider box 1 1 1 static friction 0.6 offset 0 0.5 0
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  script crate_script
+  tags crate
+
+entity 151 "Barrel"
+  position -5 0 -18.6
+  model barrel
+  collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
+  script barrel_script
+  tags barrel
+
+entity 152 "Barrel"
+  position 5.6 0 -20
+  model barrel
+  collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
+  script barrel_script
+  tags barrel
+
+entity 153 "Barrel"
+  position 5.2 0 17
+  model barrel
+  collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
+  script barrel_script
+  tags barrel
+
+entity 154 "Barrel"
+  position -6 0 19.2
+  model barrel
+  collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
+  script barrel_script
+  tags barrel
+
+entity 155 "Barrel"
+  position -23.6 0 15.4
+  model barrel
+  collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
+  script barrel_script
+  tags barrel
+
+entity 156 "Barrel"
+  position 23.8 0 -7.4
+  model barrel
+  collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
+  script barrel_script
+  tags barrel
+
+entity 157 "Barrel"
+  position 23.2 0 -16.4
+  model barrel
+  collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
+  script barrel_script
+  tags barrel
+
+entity 158 "Barrel"
+  position -17.2 0 4.4
+  model barrel
+  collider box 0.66 1.05 0.66 static friction 0.6 offset 0 0.525 0
+  script barrel_script
+  tags barrel

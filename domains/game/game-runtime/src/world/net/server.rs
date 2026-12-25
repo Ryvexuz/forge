@@ -22,6 +22,7 @@ use super::apart::Apart;
 use super::party::{Acting, FIRST_PLAYER, NewMusic, Party, Sleep};
 use super::past::{Past, Sight};
 use super::settings::NetSettings;
+use super::slack::Slack;
 use super::state::{
     Clip, EntityState, GraphKey, NameBook, NameWriter, Place, Prop, Seen, Step, write_id,
     write_motion, write_state,
@@ -1449,7 +1450,7 @@ impl Server {
         let place = match &old {
             // What a frame moved is only for the eyes of the player here.
             _ if entity.placed_by_frame() => old.as_ref().map_or(start.place, |old| old.place),
-            _ => Place::new(entity.local()),
+            _ => Place::new(world.place_next_to(id).unwrap_or_else(|| entity.local())),
         };
         let mut state = EntityState {
             place,
@@ -1467,6 +1468,8 @@ impl Server {
             props: BTreeMap::new(),
             missing: BTreeSet::new(),
             apart: None,
+            slack: None,
+            tie: None,
         };
         if let Some(outline) = world.bodies.outline(id) {
             let before = old.as_ref().and_then(|old| old.apart.as_ref());
@@ -1474,6 +1477,22 @@ impl Server {
             // The same allocation for the same thing, which makes it quick to compare.
             let same = before.filter(|before| ***before == apart).cloned();
             state.apart = Some(same.unwrap_or_else(|| Rc::new(apart)));
+        }
+        if let Some(tie) = entity.tie() {
+            let before = old.as_ref().and_then(|old| old.tie.as_ref());
+            let same = before.filter(|before| ***before == *tie).cloned();
+            state.tie = Some(same.unwrap_or_else(|| Rc::new(tie.clone())));
+        }
+        let limbs = world.bodies.limps.limbs(id);
+        let risen = world.party.risen.get(&id);
+        if limbs.is_some() || risen.is_some() {
+            let before = old.as_ref().and_then(|old| old.slack.as_ref());
+            let blend = risen.copied().unwrap_or(0.0);
+            // What is new lay there when the level began, or in a saved game.
+            let step = if old.is_some() { self.step } else { 0 };
+            let slack = Slack::new(limbs.unwrap_or(&[]), blend, before.map(|b| &**b), step);
+            let same = before.filter(|before| ***before == slack).cloned();
+            state.slack = Some(same.unwrap_or_else(|| Rc::new(slack)));
         }
         if is_root && let Some(group) = self.groups.get(&id) {
             state.missing.clone_from(&group.missing);
@@ -1532,7 +1551,7 @@ impl Server {
         let owner = world.owner(id);
         let falls = world.falls(id);
         let steered = scripts.has_control(id) && !falls;
-        let loose = falls && world.is_whole(id) && foreseeable(id, scripts);
+        let loose = falls && world.is_free(id) && foreseeable(id, scripts);
         let step = self.step;
         let fixed = world.level.map.is_fixed(root);
         match self.tracked.get_mut(&id) {

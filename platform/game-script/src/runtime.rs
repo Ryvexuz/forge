@@ -702,6 +702,7 @@ impl ScriptRuntime {
         }
         self.deliver_contacts(contacts);
         self.deliver_breaks();
+        self.deliver_joint_breaks();
         self.deliver_walk_events();
         self.run_calls(true);
         self.use_screens();
@@ -901,6 +902,18 @@ impl ScriptRuntime {
         for (id, event) in events.ok().flatten().unwrap_or_default() {
             self.call_hook(id, Phase::Step, "on_break", |lua| {
                 crate::breaking::event(lua, &event)
+            });
+        }
+    }
+
+    /// Tells scripts which joints gave way.
+    fn deliver_joint_breaks(&mut self) {
+        let events = self
+            .shared
+            .host(|host| host.joints().map(|host| host.take_joint_breaks()));
+        for (id, event) in events.ok().flatten().unwrap_or_default() {
+            self.call_hook(id, Phase::Step, "on_joint_break", |lua| {
+                crate::joints::event(lua, &event)
             });
         }
     }

@@ -142,7 +142,7 @@ impl Game {
                 models.push(ShownModel {
                     entity,
                     model: &model.asset,
-                    place: rows(at),
+                    place: rows(thing.drawn_model(part)),
                     pose: world.animation(entity).map(|moves| moves.shown(part)),
                 });
             }

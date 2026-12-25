@@ -1,0 +1,50 @@
+# One wave by hand, a card, the bell, and then a breaker comes through a wall.
+wait 10
+tap escape
+wait 5
+press "Settings"
+wait 5
+press "A lot"
+wait 5
+press "Done"
+wait 5
+press "Go on"
+wait 5
+expect me help = 2
+
+go me 0 8.4 by camera
+go me 3.6 8.8 by camera
+expect reads "Ring for wave 1"
+hold e
+until 60 Rules clock = 0
+let go e
+expect heard horn
+until 5 Rules phase = fight
+expect Rules left = 7
+
+# Rivets fly at whatever comes near.
+go me 0 8 by camera
+hold mouse:left
+until 7000 Rules left = 0
+let go mouse:left
+expect Rules kills = 7
+until 200 open cards
+expect heard all_clear
+expect me chosen = 0
+click 640 330
+until 10 me chosen = 1
+until 10 closed cards
+expect heard card
+
+# The next one, with company from the start.
+go me 0 8.8 by camera
+go me 3.6 8.8 by camera
+hold e
+until 90 Rules phase = fight
+let go e
+expect Rules wave = 2
+until 3000 there "Breaker"
+until 3000 heard wind_up
+until 300 heard wall_falls
+until 60 "Breaker" speed < 0.1
+show "Rules"

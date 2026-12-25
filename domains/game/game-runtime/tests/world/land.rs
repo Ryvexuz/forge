@@ -8,7 +8,8 @@ use game_script::{GameHost as _, Ray, ScriptValue};
 use live_link::land::Land;
 
 use crate::breaking::pieces;
-use crate::support::{Folder, cube, position, start, step, wait};
+use crate::limp::{around, corners};
+use crate::support::{Folder, cube, key_and_door, position, start, step, wait};
 
 const TILES: usize = 16;
 /// Metres and cells along a side.
@@ -23,6 +24,9 @@ end
 
 /// Something that comes apart after a second.
 const FALLS: &str = "function start() task.delay(1, function() entity:shatter() end) end";
+
+/// Somebody who loses all strength after a second.
+const DROPS: &str = "function start() task.delay(1, function() entity:go_limp() end) end";
 
 fn height(x: f32, z: f32) -> f32 {
     8.0 * (x / 60.0).sin() * (z / 45.0).cos() + 0.01 * x
@@ -54,7 +58,12 @@ fn level(folder: &Folder, body: &str) -> PathBuf {
     .unwrap();
     folder.write("falls.luau", FALLS.as_bytes());
     folder.write("cube.glb", &cube(6));
+    folder.write("drops.luau", DROPS.as_bytes());
+    let model = std::fs::read(key_and_door().join("models/player.glb")).unwrap();
+    folder.write("figure.glb", &model);
     let assets = [
+        ("drops", "drops.luau"),
+        ("figure", "figure.glb"),
         ("walker", "walker.luau"),
         ("falls", "falls.luau"),
         ("cube", "cube.glb"),
@@ -136,6 +145,26 @@ fn what_can_fall_has_ground_wherever_it_is() {
         let off = at.y - height(at.x, at.z);
         assert!((0.3..1.0).contains(&off), "crate {n} is {off} m high");
     }
+}
+
+/// So do bodies of which nothing stood on the ground before.
+#[test]
+fn a_figure_has_ground_wherever_it_falls() {
+    let folder = Folder::new("land-limp");
+    let [x, z] = [700.0, 640.0];
+    let ground = height(x, z);
+    let figure = format!(
+        "entity 9 \"Guy\"\n  position {x} {} {z}\n  model figure animation \"idle\"\n  script drops\n",
+        ground + 1.0
+    );
+    let mut game = start(&level(&folder, &(walker(-900.0, -900.0) + &figure)));
+    wait(&mut game, 400);
+    let (low, high) = around(&corners(&game, 9));
+    let ground = height(low.x, low.z).min(height(high.x, high.z));
+    assert!(
+        low.y > ground - 0.5 && high.y < ground + 1.5,
+        "{low:?} {high:?} {ground}"
+    );
 }
 
 /// So do the pieces of what stood there without any ground, because nothing could fall.

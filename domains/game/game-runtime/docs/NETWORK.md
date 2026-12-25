@@ -123,6 +123,13 @@ they differ, the player hears it. Levels are not sent over the line.
   Crumbs, which are smaller than a cube of 25 cm, fall on each computer by themselves. Characters walk
   over them, so that nobody stumbles over something that others do not have. Whoever comes later finds
   the holes and the large parts, but no crumbs.
+- The server lets [figures fall](../../../../platform/game-script/README.md#falling-down) and sends where
+  their limbs are while they move, so that a body lies in the same place for everybody. The own figure of a
+  player falls when the server says so, and does not follow the controls until it is up again.
+
+- What something is [carried](../../../../platform/game-script/README.md#carrying-things) by comes from the server.
+  Each computer then moves it with the figure it shows, so it never leaves the hand, and nothing is
+  sent for it on the way. `attach_to` and `detach` in `control` wait for the server.
 
 ### Time
 
@@ -171,6 +178,20 @@ half of the way in four steps.
   away, or when the server has said nothing about it for three quarters of a second.
 - A body with a script that has `fixed_update` or `control` is left to the server, because nobody else
   knows what the script will do. A script that throws a body now and then is fine: that is corrected.
+- So is what is broken, carried, held by a joint or on wheels.
+
+Measured with 100 ± 20 ms each way and 5 % loss, December 2026, in the tests of
+[pushing](../tests/world/net/pushing.rs), debug build:
+
+| | |
+| --- | --- |
+| The crate moves after the touch, for whoever pushes it | 1 step |
+| The same at the server | 12 steps |
+| Corrections while a crate of 20 kg is pushed for two seconds and slides on | 2 of 59 comparisons, the largest 4.0 cm |
+| The same with three crates in a row | 1 of 485, the largest 1.3 cm |
+| A ball that is kicked and rolls 20 m to a wall | none of 387 |
+| The server throws the crate aside at 4 m/s meanwhile | 1 correction of 9.8 cm |
+| How much more a crate jerks from frame to frame than it does at the server | less than 1 cm |
 
 ### Hits
 

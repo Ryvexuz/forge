@@ -1,0 +1,19 @@
+# Whoever stands before the gate falls, and stands up again at the furnace.
+wait 10
+go me 0 14 by camera
+go me 0 21 by camera
+expect me hp = 100
+until 1600 Rules phase = fight
+until 3000 me down = true
+expect heard fall
+wait 30
+expect reads "You are down"
+hold w
+wait 60
+expect me speed < 0.1
+let go w
+until 460 me down = false
+wait 5
+expect me hp > 50
+expect me z < 9
+expect playing

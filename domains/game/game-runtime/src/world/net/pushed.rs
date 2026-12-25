@@ -85,7 +85,7 @@ pub fn reach_out(
 
     // What the own character touches, what that touches, and so on.
     let falls = |id: EntityId| {
-        world.falls(id) && world.is_whole(id) && !world.is_local(id) && foreseeable(id, scripts)
+        world.falls(id) && world.is_free(id) && !world.is_local(id) && foreseeable(id, scripts)
     };
     let mut touched = BTreeSet::new();
     let pairs: Vec<(EntityId, EntityId)> = world

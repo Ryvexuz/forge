@@ -19,6 +19,7 @@ gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 menu-screen = { path = "../menu-screen" }
 preview-stage = { path = "../preview-stage" }
+project-screen = { path = "../project-screen" }
 sound-screen = { path = "../sound-screen" }
 studio-ui = { path = "../../../platform/ui" }
 vfx = { path = "../../../platform/vfx" }

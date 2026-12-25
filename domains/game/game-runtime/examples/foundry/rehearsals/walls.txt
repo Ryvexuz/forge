@@ -1,0 +1,47 @@
+# Rivets go through brick in the end. Scrap builds a wall again, and a barricade.
+wait 10
+go me -6 5 by camera
+go me -7 -4 by camera
+go me -8 -8 by camera
+aim -8 1.2 -12
+hold mouse:left
+until 120 heard hit_stone
+expect "Brick wall" broken < 0.2
+until 200 me jammed = true
+let go mouse:left
+until 300 me jammed = false
+wait 60
+aim -8.9 0.8 -12
+hold mouse:left
+until 200 me jammed = true
+let go mouse:left
+until 300 me jammed = false
+wait 60
+aim -7.1 0.8 -12
+hold mouse:left
+until 900 "Brick place" standing = false
+let go mouse:left
+expect heard wall_falls
+wait 30
+
+
+# One can walk through where it stood.
+go me -8 -14 by camera
+go me -8 -9.8 by camera
+expect reads "Mend the wall"
+hold e
+until 120 "Brick place" standing = true
+let go e
+expect heard built
+expect Rules scrap = 30
+
+go me 0 -10 by camera
+expect reads "Build a barricade"
+hold e
+until 120 "Gateway place" standing = true
+let go e
+expect Rules scrap = 15
+hold w
+wait 60
+expect me z > -12
+let go w

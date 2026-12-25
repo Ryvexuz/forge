@@ -2172,6 +2172,7 @@ dependencies = [
  "live-link",
  "menu-screen",
  "preview-stage",
+ "project-screen",
  "sound-screen",
  "studio-ui",
  "vfx",
@@ -3208,11 +3209,13 @@ dependencies = [
 name = "preview-stage"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "game-runtime",
  "game-ui",
  "gpu",
  "live-link",
  "studio-ui",
+ "vfx",
  "viewport-tools",
 ]
 
@@ -3276,6 +3279,26 @@ checksum = "4488a4a36b9a4ba6b9334a32a39971f77c1436ec82c38707bce707699cc3bbcb"
 dependencies = [
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "project-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "foundation",
+ "game-audio",
+ "game-runtime",
+ "game-script",
+ "game-ui",
+ "gpu",
+ "image",
+ "live-link",
+ "mediaio",
+ "preview-stage",
+ "studio-ui",
+ "vfx",
+ "viewport-tools",
 ]
 
 [[package]]
@@ -3894,6 +3917,13 @@ name = "seq-macro"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
+
+[[package]]
+name = "sequence"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "serde"

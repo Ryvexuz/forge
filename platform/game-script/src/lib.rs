@@ -9,10 +9,13 @@
 
 mod api;
 mod breaking;
+mod carry;
 mod fault;
 pub mod headless;
 mod host;
 mod interface;
+mod joints;
+mod limp;
 mod nav;
 mod net;
 mod runtime;
@@ -22,12 +25,15 @@ mod value;
 mod vm;
 
 pub use breaking::{BreakCause, BreakEvent, BreakHost};
+pub use carry::CarryHost;
 pub use fault::{Fault, FaultKind};
 pub use host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
     LevelRequest, LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit,
     ScreenOptions, ScreenPlace, ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
+pub use joints::{JointBreak, JointHost, JointReport, Pedals, VehicleReport};
+pub use limp::{LimpHost, LyingOn, Push};
 pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
 pub use runtime::{

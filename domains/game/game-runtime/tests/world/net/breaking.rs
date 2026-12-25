@@ -225,6 +225,10 @@ fn only_the_server_breaks_things_and_players_walk_through_the_hole() {
     let (here, there) = (at(&table.server, hero), at(&table.guests[0], hero));
     assert!(here.z < -2.0, "{here:?}");
     assert!((here - there).length() < 0.01, "{here:?} {there:?}");
+    // On the way are loose shards that move under the feet, here a little later than there. So
+    // while they are walked on nearly every word of the server's differs, but by very little.
+    let corrected = report.corrected - before.corrected;
     let corrections = report.corrections - before.corrections;
-    assert!(corrections < 12, "{corrections}");
+    assert!(corrections < 16, "{corrections}");
+    assert!(corrected < 0.45, "{corrected}");
 }

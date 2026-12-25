@@ -51,7 +51,7 @@ One fixed step, `ScriptRuntime::fixed_update`. Entities always go by ascending i
    before, and then `client_start`.
 3. `on_player_left` and `on_player_joined`, in the order it happened.
 4. Contacts from physics: exits, then enters, then collisions, by ids. Both sides are told. Then
-   `on_break` of what came apart, then `on_arrived`, `on_unreachable` and `on_link` of walkers.
+   `on_break` of what came apart, `on_joint_break` of joints that gave way, then `on_arrived`, `on_unreachable` and `on_link` of walkers.
 5. Calls from players, then functions of screens that the player used, then events sent before this step, oldest first. Events sent during the step
    wait for the next.
 6. Timers and waiting tasks that are due, by due time and then by age.
@@ -215,6 +215,100 @@ end
   `entity:destroy()` takes away all of it at once.
 
 `headless::HeadlessGame` breaks nothing.
+
+## Joints and vehicles
+
+A `joint` line in the level fastens an entity to another one or to the world. Scripts can move it, ask it
+and make new ones:
+
+```lua
+function on_event(name)
+    if name == "open" then
+        entity:set_spring(-100)         -- a door goes to 100 degrees
+    elseif name == "up" then
+        entity:set_motor(1.5)           -- a lift goes up by 1.5 metres per second
+    elseif name == "grab" then
+        hook:join({ kind = "rope", to = entity, end_at = vector.create(0, -2, 0) })
+    end
+end
+
+function on_joint_break(event)
+    print(event.joint.name, "gave way at", event.force, "newtons")
+end
+```
+
+- `entity:join({ kind = ... })` takes `kind`, `of`, `to`, `at`, `axis`, `limits`, `swing`, `twist`,
+  `motor = { speed, force }`, `spring = target` with `hertz`, `damping` and `force`, `end_at`, `length`,
+  `break_force`, `break_torque` and `touch`. They mean what they do in a level. An entity has one joint. A second one
+  belongs to another entity, with `of`.
+- `entity:unjoin()` lets go. `on_joint_break` comes only for joints that were pulled apart.
+- `entity.joint_position` is the angle or way, `entity.joint_force` what it holds.
+- `entity:drive(throttle, steer, brake)` drives a `vehicle`. `entity.vehicle_speed` and
+  `entity.wheels_on_ground` say how it goes.
+
+`headless::HeadlessGame` has no joints and no vehicles.
+
+## Falling down
+
+Whatever has a model with bones can fall without strength, and get up again:
+
+```lua
+function on_event(name, data)
+    if name == "shot" then
+        entity:go_limp({ push = data.way * 60, at = data.point })
+        task.spawn(function()
+            task.wait(3)
+            while entity.limp and not entity:get_up() do
+                task.wait(0.5)          -- something lies on top of it
+            end
+        end)
+    end
+end
+```
+
+- `entity:go_limp({ push = ..., at = ... })` lets it fall from the pose it is in, with the speed it has.
+  `push` is a blow in newton seconds on the limb nearest to `at`, or on the whole body. On somebody who lies there
+  it is another blow. The model can also be on an entity below.
+- The entity goes along and is on the ground below the hips. It has no collider meanwhile: the limbs are what
+  others hit. `entity.velocity` and walking do nothing. Rays, explosions and touches name the entity.
+- `entity:get_up(seconds)` puts it on its feet near to where it lies, facing the way it will stand, and goes
+  back to its animation in that time, 0.5 unless said otherwise. It returns `"back"` or `"front"` for the
+  side it lay on, for the right clip, or `nil` if it did not lie there or has no room to stand.
+- Clips and graphs that are told to play meanwhile begin when it is up.
+
+In `headless::HeadlessGame` nobody falls.
+
+## Carrying things
+
+A sword in a hand, a rider on a horse, a crate that is picked up and thrown:
+
+```lua
+function on_event(name, data)
+    if name == "pick up" then
+        data.thing:attach_to(entity, { joint = "hand.r", position = vector.create(0, -0.1, 0) })
+    elseif name == "throw" then
+        data.thing:detach()
+        data.thing.velocity = entity.velocity + data.way * 10
+    end
+end
+```
+
+- `entity:attach_to(other, { joint, position, rotation, keep })` lets an entity move along with another one, or
+  with a joint of its figure. `position` and `rotation` in degrees are next to that, and nothing unless they are
+  given. With `keep = true` it stays where it is and is carried from there. The model with the joint can also be
+  on an entity below the other one.
+- What falls or walks by itself has no body while it is carried: it weighs nothing, is in nobody's way and no ray
+  hits it. `entity.velocity` says how fast it is carried, and setting it does nothing. Other colliders, such as a
+  `sensor` on a blade, go along and touch what they meet. A solid one pushes, also whoever carries it.
+- `entity:detach()` lets go. What falls goes on as fast as it was carried and turned. When whatever carries it
+  goes away, it is let go by itself.
+- `entity.carrier` is what it moves along with. `parent` and `children` do not change by any of this, so what was
+  picked up is not destroyed with who has it. For something that is a child in the level, `detach` makes
+  it stay behind, and `attach_to` can bring it back.
+- `entity:joint_place("hand.r")` returns where a joint is and how it is turned, such as for a shot from a muzzle.
+- What is broken, limp or part of a vehicle cannot be carried, and nothing can carry what carries it.
+
+In a level, `parent-joint` starts things on a joint. `headless::HeadlessGame` carries nothing.
 
 ## Worlds that are loaded in parts
 

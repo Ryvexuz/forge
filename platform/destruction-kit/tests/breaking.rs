@@ -702,6 +702,114 @@ fn the_same_blows_break_the_same_way_on_any_number_of_threads() {
 }
 
 #[test]
+fn faded_debris_leaves_a_few_at_a_time() {
+    // Two hundred loose pieces that all come of age in the same update.
+    let shape = Fractured::new(
+        &Mesh::cuboid(v(2.0, 2.0, 0.4)),
+        &Settings {
+            levels: vec![Pattern::Voronoi {
+                pieces: 200,
+                seed: 5,
+            }],
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    let asset = Arc::new(Breakable::new(shape, Material::default(), &Anchor::None));
+    let mut world = world(0.0, 1);
+    let mut breaking = Destruction::new(FIRST);
+    breaking.limits.debris_share = 1.0;
+    breaking.limits.small_size = 0.0;
+    breaking.limits.lifetime = 0.5;
+    breaking.limits.fade = 0.1;
+    breaking
+        .add(&mut world, 1, asset, v(0.0, 3.0, 0.0), Quat::IDENTITY)
+        .unwrap();
+    breaking.blast(v(0.0, 3.0, -0.5), 4.0, 1.0e9, 2.0);
+    step(&mut world, &mut breaking, 1);
+    let mut left = breaking.clusters(&world).count();
+    assert!(left > 180, "{left}");
+    let (mut most, mut updates) = (0, 0);
+    for _ in 0..90 {
+        step(&mut world, &mut breaking, 1);
+        let now = breaking.clusters(&world).count();
+        most = most.max(left - now);
+        updates += usize::from(now < left);
+        assert!(breaking.clusters(&world).all(|c| c.opacity >= 0.0));
+        left = now;
+    }
+    assert_eq!(left, 0);
+    assert!(most <= 64 && updates >= 3, "{most} at once, {updates}");
+}
+
+#[test]
+fn a_standing_wall_and_its_rubble_come_out_the_same_on_one_thread_and_four() {
+    // Chips and an undercut in a wall that loses its parts to them, with load
+    // checks spread over many updates and rubble that lands on itself.
+    let shape = Fractured::new(
+        &Mesh::cuboid(v(4.0, 2.0, 0.4)),
+        &Settings {
+            levels: vec![Pattern::Voronoi {
+                pieces: 300,
+                seed: 3,
+            }],
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    let asset = Arc::new(Breakable::new(
+        shape,
+        Material {
+            tension: 3.0e5,
+            shear: 6.0e5,
+            ..Material::default()
+        },
+        &Anchor::Below(-0.99),
+    ));
+    let run = |threads| {
+        let mut world = world(-9.81, threads);
+        floor(&mut world, 0.0);
+        let mut breaking = Destruction::new(FIRST);
+        breaking.limits.load_work = 4000;
+        breaking
+            .add(
+                &mut world,
+                1,
+                asset.clone(),
+                v(0.0, 1.0, 0.0),
+                Quat::IDENTITY,
+            )
+            .unwrap();
+        let mut events = Vec::new();
+        let mut spread = 0;
+        for n in 0..180 {
+            if n == 20 {
+                breaking.damage(v(0.0, 1.0, 0.2), 2000.0, Some(0.6));
+            }
+            if n == 50 {
+                for i in 0..7 {
+                    let at = v(-1.5 + 0.5 * i as f32, 0.35, 0.0);
+                    breaking.damage(at, 2.0e4, Some(0.45));
+                }
+            }
+            step(&mut world, &mut breaking, 1);
+            events.extend_from_slice(breaking.breaks());
+            spread += usize::from(breaking.checking() > 0);
+        }
+        assert!(spread > 10, "{spread}");
+        assert!(breaking.clusters(&world).count() > 30);
+        assert!(breaking.clusters(&world).any(|c| c.anchored));
+        let saved = breaking.save(&world, 1).unwrap();
+        (world.state_hash(), events, saved)
+    };
+    let one = run(1);
+    assert!(run(1) == one, "two runs on one thread differ");
+    let four = run(4);
+    assert!(four == one, "one thread and four differ");
+    assert!(run(4) == four, "two runs on four threads differ");
+}
+
+#[test]
 fn debris_on_its_own_layer_meets_the_ground_but_not_itself() {
     let mut layers = LayerMatrix::default();
     layers.set(Layer(1), Layer(1), false);

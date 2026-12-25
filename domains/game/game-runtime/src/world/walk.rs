@@ -19,7 +19,6 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_physics::Mesh;
-use game_script::space::unplace;
 use game_script::{
     EntityId, GameHost, GraphValue, NavHost, NavPath, ScriptRuntime, WalkEvent, WalkOptions,
     WalkTarget, Walking,
@@ -181,7 +180,7 @@ pub(super) struct Walk {
     /// Kinematic things that moved and have not rested long enough.
     settling: BTreeSet<EntityId>,
     /// What came apart, with its parts that are in the surfaces.
-    broken: BTreeMap<EntityId, Vec<u64>>,
+    broken: BTreeMap<EntityId, Vec<(u64, usize)>>,
     /// Side of a part of the level, for one that is loaded in parts.
     cell: Option<f32>,
     /// The parts whose terrain is in the surfaces.
@@ -1314,13 +1313,8 @@ impl World {
 
     /// Moves a walker to a place in the world, with what hangs on it.
     fn walk_put(&mut self, id: EntityId, world: Transform, jump: bool) -> Result<(), String> {
-        let Some(entity) = self.entities.get(id) else {
-            return Ok(());
-        };
-        let parent = entity.parent.and_then(|parent| self.entities.get(parent));
-        let local = parent.map_or(world, |parent| unplace(parent.world(), world));
         let mut changed = Vec::new();
-        self.entities.place_next_to_parent(id, local, &mut changed);
+        (self.entities).place(id, world, |_, _| false, &mut changed);
         for part in changed {
             let Some(at) = self.entities.get(part).map(Entity::world) else {
                 continue;

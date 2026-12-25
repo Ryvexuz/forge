@@ -248,6 +248,90 @@ fn random_points_can_be_walked_to() {
 }
 
 #[test]
+fn random_points_keep_up_with_the_surface() {
+    // A floor over several tiles, a second floor reached only by a one-way
+    // jump, and a wall that comes and goes.
+    let mut geometry = floor_only(40.0, 40.0);
+    floor(&mut geometry, 44.0, 0.0, 60.0, 40.0, 0.0);
+    let mut mesh = build(geometry);
+    let filter = Filter::default();
+    let (near, far) = (v(36.0, 0.0, 20.0), v(48.0, 0.0, 20.0));
+    let seen = |mesh: &NavMesh, start: Vec3, radius: f32, filter: &Filter| {
+        let from = mesh.nearest(start, mesh.default_extent(), filter).unwrap();
+        let mut rng = Rng::from_seed(11);
+        let points: Vec<Vec3> = (0..600)
+            .map(|_| {
+                mesh.random_reachable_point(from, radius, &mut rng, filter)
+                    .unwrap()
+                    .position
+            })
+            .collect();
+        for &point in &points {
+            let flat = v(point.x - start.x, 0.0, point.z - start.z);
+            assert!(flat.length() <= radius + 0.05, "{point:?}");
+        }
+        points
+    };
+    let count =
+        |points: &[Vec3], over: fn(&Vec3) -> bool| points.iter().filter(|p| over(p)).count();
+
+    assert_eq!(count(&seen(&mesh, near, 30.0, &filter), |p| p.x > 42.0), 0);
+    let jump = Link {
+        bidirectional: false,
+        ..Link::new(v(39.0, 0.0, 20.0), v(45.0, 0.0, 20.0))
+    };
+    mesh.set_link(1, jump).unwrap();
+    assert!(count(&seen(&mesh, near, 30.0, &filter), |p| p.x > 42.0) > 60);
+    assert_eq!(count(&seen(&mesh, far, 30.0, &filter), |p| p.x < 42.0), 0);
+    mesh.set_link_enabled(1, false);
+    assert_eq!(count(&seen(&mesh, near, 30.0, &filter), |p| p.x > 42.0), 0);
+
+    // Half of the near floor is banned, then walled off.
+    let banned_area = Volume::boxed(v(-1.0, -1.0, 24.0), v(41.0, 1.0, 41.0), Some(5));
+    mesh.set_volume(1, banned_area).unwrap();
+    mesh.rebuild();
+    assert!(count(&seen(&mesh, near, 30.0, &filter), |p| p.z > 25.0) > 60);
+    let mut banned = Filter::default();
+    banned.set_allowed(5, false);
+    assert_eq!(count(&seen(&mesh, near, 30.0, &banned), |p| p.z > 24.3), 0);
+    assert!(count(&seen(&mesh, near, 30.0, &filter), |p| p.z > 25.0) > 60);
+
+    // A circle that takes in next to nothing of the tiles around it.
+    let tiny = seen(&mesh, near, 0.2, &filter);
+    assert!(count(&tiny, |p| p.x > 36.05) > 60 && count(&tiny, |p| p.x < 35.95) > 60);
+}
+
+#[test]
+fn tiles_beside_the_walkers_are_built_first() {
+    let mut mesh = NavMesh::new(AgentShape::default(), BuildSettings::default()).unwrap();
+    let side = mesh.tile_size() * 8.0;
+    mesh.set_source(1, Arc::new(floor_only(side, side)))
+        .unwrap();
+    let filter = Filter::default();
+    let built = |mesh: &NavMesh, at: Vec3| mesh.nearest(at, v(0.5, 2.0, 0.5), &filter).is_some();
+    let size = mesh.tile_size();
+    let in_tile = |x: f32, z: f32| v(x, 0.0, z) * size;
+    // Two walkers in opposite corners, one of them many times over.
+    let (one, other) = (in_tile(6.5, 1.5), in_tile(1.5, 6.5));
+    let near = [one, other, one, one];
+    let (jobs, _) = mesh.take_jobs(2, &near);
+    let tiles = mesh.build_jobs(jobs);
+    mesh.install_built(tiles);
+    assert_eq!(mesh.tile_count(), 2);
+    assert!(built(&mesh, one) && built(&mesh, other));
+    // Then their neighbours, and only then what is further off.
+    let (jobs, _) = mesh.take_jobs(8, &near);
+    let tiles = mesh.build_jobs(jobs);
+    mesh.install_built(tiles);
+    for at in [one, other] {
+        for beside in [v(size, 0.0, 0.0), v(0.0, 0.0, size)] {
+            assert!(built(&mesh, at + beside) && built(&mesh, at - beside));
+        }
+    }
+    assert!(!built(&mesh, in_tile(1.5, 1.5)) && !built(&mesh, in_tile(4.5, 4.5)));
+}
+
+#[test]
 fn area_costs_and_bans_change_the_way() {
     let mut mesh = build(floor_only(20.0, 20.0));
     mesh.set_volume(

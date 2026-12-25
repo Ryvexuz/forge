@@ -152,7 +152,9 @@ impl Known {
     pub(super) fn place(&self, view: f64) -> Transform {
         let (now, next) = self.around(view);
         let from = now.place.transform();
-        let Some((next, part)) = next.filter(|(next, _)| next.place != now.place) else {
+        // Next to something else is another place altogether.
+        let goes_on = |next: &EntityState| next.place != now.place && next.tie == now.tie;
+        let Some((next, part)) = next.filter(|(next, _)| goes_on(next)) else {
             return from;
         };
         let to = next.place.transform();
@@ -165,6 +167,12 @@ impl Known {
             from.rotation.slerp(to.rotation, part),
             from.scale.lerp(to.scale, part),
         )
+    }
+
+    /// The same, unless it was next to something else then than it is shown to be now.
+    fn place_here(&self, view: f64) -> Option<Transform> {
+        let same = self.around(view).0.tie == self.shown.tie;
+        same.then(|| self.place(view))
     }
 
     /// Where the parts of something broken are at that time, or `None` if they are where they were
@@ -191,6 +199,30 @@ impl Known {
             (*piece as usize, (at, new))
         };
         Some(now.parts.iter().map(place).collect())
+    }
+
+    /// Where the limbs of something limp are at that time, or `None` if they are where they were
+    /// `shown`.
+    fn limbs(&self, view: f64) -> Option<Vec<Transform>> {
+        let (now, next) = self.around(view);
+        let now = now.slack.as_ref().filter(|slack| slack.is_limp())?;
+        let next = next.and_then(|(next, part)| Some((next.slack.as_ref()?, part)));
+        let next = next.filter(|(next, _)| next.is_limp() && next.moved_from(now));
+        let shown = self.shown.slack.as_ref();
+        if next.is_none() && shown.is_some_and(|shown| !shown.moved_from(now)) {
+            return None;
+        }
+        let far = LEAP * self.gap(view);
+        let mut limbs: Vec<Transform> = now.limbs().collect();
+        if let Some((next, part)) = next {
+            for (limb, to) in limbs.iter_mut().zip(next.limbs()) {
+                if (to.translation - limb.translation).length() <= far {
+                    limb.translation = limb.translation.lerp(to.translation, part);
+                    limb.rotation = limb.rotation.slerp(to.rotation, part);
+                }
+            }
+        }
+        Some(limbs)
     }
 
     /// Steps between the samples around `view`.
@@ -1007,7 +1039,9 @@ impl Client {
         let over: Vec<EntityId> = (self.pushed.iter())
             .filter(|(id, pushed)| {
                 let settled = change.settled.contains(id);
-                (settled && change.far.contains(id)) || (!settled && silent(id, pushed))
+                (settled && change.far.contains(id))
+                    || (!settled && silent(id, pushed))
+                    || !world.is_free(**id)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -1026,14 +1060,13 @@ impl Client {
         let place = match self.known.get_mut(&id) {
             Some(known) => {
                 known.busy = true;
-                known.place(self.clock.view)
+                known.place_here(self.clock.view)
             }
-            None => world
-                .entities
-                .get(id)
-                .map_or_else(Transform::default, Entity::start),
+            None => world.entities.get(id).map(Entity::start),
         };
-        world.put(id, place, true)?;
+        if let Some(place) = place {
+            world.put_as_told(id, place, true);
+        }
         if let Some(drawn) = drawn {
             slide(world, id, drawn);
         }
@@ -1052,7 +1085,8 @@ impl Client {
                 .get(id)
                 .and_then(|e| e.components.collider.as_ref());
             let falls = falls.is_some_and(|c| matches!(c.body, Body::Dynamic { .. }));
-            let ahead = own && !falls;
+            // Something limp or carried only goes where the server says.
+            let ahead = own && !falls && !world.is_limp(id) && !world.is_carried(id);
             let was_ahead = world.party.predicted.contains(&id);
             began |= ahead && !was_ahead;
             world.predict(id, ahead)?;
@@ -1129,7 +1163,7 @@ impl Client {
         let Some(known) = self.known.get(&id) else {
             return Ok(());
         };
-        world.put(id, known.place(self.clock.view), true)?;
+        world.put_as_told(id, known.place(self.clock.view), true);
         let state = known.around(self.clock.view).0;
         let keys = scripts.with_replicated(id, |keys| keys.keys().cloned().collect::<Vec<_>>());
         for key in keys.unwrap_or_default() {
@@ -1199,8 +1233,9 @@ impl Client {
             .map(|frame| frame.view);
         let near = self.near(world, &before, view);
         for id in &near {
-            if let (Some(view), Some(known)) = (view, self.known.get(id)) {
-                world.put(*id, known.place(view), true)?;
+            let known = view.zip(self.known.get(id));
+            if let Some(place) = known.and_then(|(view, known)| known.place_here(view)) {
+                world.put_as_told(*id, place, true);
             }
         }
         let mut waiting = Vec::new();
@@ -1216,7 +1251,9 @@ impl Client {
                     let value = self.value(world, *id, &key, &word.state);
                     world.set_property(*id, &key, value)?;
                 }
-                world.set_motion(*id, &word.motion)?;
+                if let Err(why) = world.set_motion(*id, &word.motion) {
+                    world.complain(&format!("entity {id} cannot move like that: {why}"));
+                }
             } else if let Some(kept) = frame
                 .and_then(|index| self.history.get(index))
                 .and_then(|frame| frame.kept.get(id))
@@ -1249,8 +1286,9 @@ impl Client {
             }
             self.control(world, scripts, frame.step, &frame.steering, true);
             for id in &near {
-                if let Some(known) = self.known.get(id) {
-                    world.put(*id, known.place(frame.view), false)?;
+                let known = self.known.get(id);
+                if let Some(place) = known.and_then(|known| known.place_here(frame.view)) {
+                    world.put_as_told(*id, place, false);
                 }
             }
             for (id, pushed) in &waiting {
@@ -1264,6 +1302,10 @@ impl Client {
         }
         self.history.append(&mut again);
         world.bodies.put_back(&loose)?;
+        for id in &near {
+            // They are where they were before, and nobody sees the way there again.
+            world.entities.arrive(*id);
+        }
 
         for (id, before) in ids.iter().zip(before) {
             // Drawn where it was, and from there it slides to where it should be.
@@ -1377,6 +1419,7 @@ impl Client {
         let mut moved: Vec<(usize, EntityId, Transform, bool)> = Vec::new();
         let mut told: Vec<(EntityId, Rc<EntityState>, Rc<EntityState>)> = Vec::new();
         let mut parts = Vec::new();
+        let mut limbs = Vec::new();
         for (id, known) in &mut self.known {
             let new = made.contains(id);
             if !known.busy && !new || !world.exists(*id) {
@@ -1395,6 +1438,7 @@ impl Client {
                 known.shown = known.start.clone();
             }
             parts.extend(known.parts(view).map(|parts| (*id, parts)));
+            limbs.extend(known.limbs(view).map(|limbs| (*id, limbs)));
             if !world.party.predicted.contains(id) && !self.pushed.contains_key(id) {
                 let place = known.place(view);
                 let old = world.entities.get(*id).map(Entity::local);
@@ -1405,8 +1449,10 @@ impl Client {
                         .around(view)
                         .1
                         .is_none_or(|(next, _)| next.place == state.place);
-                if !same || new {
-                    moved.push((world.depth(*id), *id, place, leap || new));
+                // It is put next to something else then.
+                let tied = known.shown.tie != state.tie;
+                if !same || new || tied {
+                    moved.push((world.depth(*id), *id, place, leap || new || tied));
                 }
             }
             known.shown = state;
@@ -1420,15 +1466,30 @@ impl Client {
                 known.samples.pop_front();
             }
         }
+        let mut up = Vec::new();
         for (id, before, now) in told {
             self.tell_world(world, scripts, id, &before, &now)?;
+            if let Some(slack) = now.slack.as_ref().filter(|_| now.slack != before.slack) {
+                let late = self.clock.view - f64::from(slack.since);
+                match slack.is_limp() {
+                    true => world.fall_as_told(id, late > NEWS_STAYS),
+                    false => up.push((id, slack.blend())),
+                }
+            }
         }
         moved.sort_by_key(|(depth, id, _, _)| (*depth, *id));
         for (_, id, place, jump) in moved {
-            world.put(id, place, jump)?;
+            world.put_as_told(id, place, jump);
         }
         for (id, parts) in parts {
             world.bodies.guide(id, &parts)?;
+        }
+        for (id, limbs) in limbs {
+            world.bodies.guide_limbs(id, &limbs)?;
+        }
+        // Where they stand up is known by now.
+        for (id, blend) in up {
+            world.rise(id, blend)?;
         }
         Ok(())
     }
@@ -1507,6 +1568,12 @@ impl Client {
             if let Some(animation) = world.animations.get_mut(&id) {
                 animation.advance(late);
             }
+        }
+        if now.tie != before.tie {
+            if self.pushed.contains_key(&id) {
+                self.let_go(world, id)?;
+            }
+            world.tie_as_told(id, now.tie.as_deref(), now.place.transform());
         }
         if let Some(apart) = now.apart.as_ref().filter(|_| now.apart != before.apart) {
             if self.pushed.contains_key(&id) {

@@ -4,8 +4,8 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
 use super::{
-    ComponentKind, Components, Content, LevelDocument, MAX_RESOLVED_ENTITIES, Override, Prefab,
-    PrefabInstance, Script, Value,
+    ComponentKind, Components, Content, Joint, LevelDocument, MAX_RESOLVED_ENTITIES, Override,
+    Prefab, PrefabInstance, Script, Value,
 };
 use crate::level::LevelError;
 
@@ -141,6 +141,9 @@ impl LevelDocument {
                     *target = real_id(u32::try_from(*target).unwrap_or(u32::MAX))?;
                 }
             }
+            for target in components.joint.iter_mut().flat_map(Joint::links_mut) {
+                *target = real_id(u32::try_from(*target).unwrap_or(u32::MAX))?;
+            }
             let mut placed = node.transform;
             if let Some(change) = instance.overrides.get(&node_id) {
                 change.apply(&mut placed, &mut components);
@@ -208,6 +211,11 @@ impl Override {
             walker: _,
             nav_link: _,
             nav_volume: _,
+            joint: _,
+            vehicle: _,
+            wheel: _,
+            ragdoll: _,
+            parent_joint: _,
             spawn: _,
             script: _,
             tags: _,
@@ -225,6 +233,11 @@ impl Override {
             walker Walker,
             nav_link NavLink,
             nav_volume NavVolume,
+            joint Joint,
+            vehicle Vehicle,
+            wheel Wheel,
+            ragdoll Ragdoll,
+            parent_joint ParentJoint,
             spawn Spawn
         );
 
@@ -290,6 +303,11 @@ impl Override {
         replace(&mut components.walker, &set.walker);
         replace(&mut components.nav_link, &set.nav_link);
         replace(&mut components.nav_volume, &set.nav_volume);
+        replace(&mut components.joint, &set.joint);
+        replace(&mut components.vehicle, &set.vehicle);
+        replace(&mut components.wheel, &set.wheel);
+        replace(&mut components.ragdoll, &set.ragdoll);
+        replace(&mut components.parent_joint, &set.parent_joint);
         replace(&mut components.spawn, &set.spawn);
         replace(&mut components.script, &set.script);
         components.tags.extend(set.tags.iter().cloned());
@@ -314,6 +332,11 @@ impl Components {
             ComponentKind::Walker => self.walker = None,
             ComponentKind::NavLink => self.nav_link = None,
             ComponentKind::NavVolume => self.nav_volume = None,
+            ComponentKind::Joint => self.joint = None,
+            ComponentKind::Vehicle => self.vehicle = None,
+            ComponentKind::Wheel => self.wheel = None,
+            ComponentKind::Ragdoll => self.ragdoll = None,
+            ComponentKind::ParentJoint => self.parent_joint = None,
             ComponentKind::Spawn => self.spawn = None,
             ComponentKind::Script => self.script = None,
             ComponentKind::Tags => self.tags.clear(),

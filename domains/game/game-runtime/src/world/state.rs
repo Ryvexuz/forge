@@ -12,11 +12,11 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{
-    AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, Contact, EffectRequest,
-    EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, LevelRequest, LoadPoint,
-    LogLevel, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
-    ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, Side, SoundRequest,
-    Spawned, StingerRequest,
+    AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost, Contact,
+    EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, JointBreak,
+    JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel, Menu, MusicRequest, NavHost, NetRules,
+    PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime,
+    ScriptValue, Side, SoundRequest, Spawned, StingerRequest,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -98,6 +98,10 @@ pub struct World {
     pub(super) crew: Arc<Crew>,
     /// What scripts are still to hear about things that broke.
     pub(super) breaks: Vec<(EntityId, BreakEvent)>,
+    /// What they are still to hear about joints that gave way.
+    pub(super) joint_breaks: Vec<(EntityId, JointBreak)>,
+    /// What moves along with something that is not here, and where it will be next to that.
+    pub(super) waiting: BTreeMap<EntityId, (EntityId, Transform)>,
     /// Broken things whose parts moved in the last step.
     stirred: BTreeSet<EntityId>,
     log: Vec<(LogLevel, String)>,
@@ -163,6 +167,8 @@ impl World {
             levels,
             party,
             breaks: Vec::new(),
+            joint_breaks: Vec::new(),
+            waiting: BTreeMap::new(),
             stirred: BTreeSet::new(),
             log: Vec::new(),
             next_id: FIRST_RUNTIME_ENTITY_ID,
@@ -199,6 +205,8 @@ impl World {
         self.sounds.restart();
         self.effects.restart();
         self.breaks.clear();
+        self.joint_breaks.clear();
+        self.waiting.clear();
         self.stirred.clear();
         self.outcome = None;
         self.change = None;
@@ -283,17 +291,20 @@ impl World {
         let ids: Vec<EntityId> = group.iter().map(|entity| entity.id).collect();
         self.entities.add(group);
         let mut scripts = Vec::new();
-        for &id in &ids {
-            if let Err(error) = self.equip(id, &mut scripts) {
-                let name = self.name(id).unwrap_or_default();
-                let error = format!("entity {id} `{name}`: {error}");
-                for id in ids {
-                    self.take_out(id);
-                }
-                return Err(error);
+        let equipped = ids
+            .iter()
+            .try_for_each(|&id| self.equip(id, &mut scripts).map_err(|error| (id, error)));
+        if let Err((id, error)) = equipped.and_then(|()| self.hang_at_start(&ids)) {
+            let name = self.name(id).unwrap_or_default();
+            let error = format!("entity {id} `{name}`: {error}");
+            for id in ids {
+                self.take_out(id);
             }
+            return Err(error);
         }
         self.walk_added(&ids);
+        self.fall_at_start(&ids)?;
+        self.carry_waiting(&ids);
         Ok(scripts)
     }
 
@@ -310,8 +321,12 @@ impl World {
         if let Some(collider) = &parts.collider {
             let assets = &self.assets;
             let mesh = |name: &str| assets.model(name).map(|model| &model.solid);
-            let collider = self.role(id, collider);
-            self.bodies.add(id, &collider, entity.world(), mesh)?;
+            if self.is_lifted(id, collider) {
+                self.bodies.lift(id);
+            } else {
+                let collider = self.role(id, collider);
+                self.bodies.add(id, &collider, entity.world(), mesh)?;
+            }
             if self.solid.is_some() && could_fall(collider.body) {
                 // There may be no ground under it yet.
                 self.stream.look_soon();
@@ -327,6 +342,10 @@ impl World {
             let led = !self.party.side.server && !self.is_local(id);
             self.bodies.add_pieces(id, &name, pieces, led);
         }
+        if parts.vehicle.is_some() {
+            self.bodies.vehicles.add(id);
+        }
+        let joint = parts.joint.clone();
         let model = parts.model.as_ref();
         let animation = match model.and_then(|model| model.animation.as_ref()) {
             Some(level_document::Animation::Clip(clip)) => {
@@ -370,12 +389,15 @@ impl World {
             };
             scripts.push((id, binding, None));
         }
+        if let Some(joint) = joint {
+            self.add_joint(id, joint);
+        }
         Ok(())
     }
 
     /// What the server moves is only shown by the computers of players, where it pushes others but
     /// does not fall or walk by itself.
-    fn role<'a>(&self, id: EntityId, collider: &'a Collider) -> Cow<'a, Collider> {
+    pub(super) fn role<'a>(&self, id: EntityId, collider: &'a Collider) -> Cow<'a, Collider> {
         if self.moves_here(id)
             || matches!(collider.body, Body::Static | Body::Sensor | Body::Kinematic)
         {
@@ -399,10 +421,10 @@ impl World {
         entity.is_some_and(|entity| matches!(body(entity), Some(Body::Dynamic { .. })))
     }
 
-    /// Whether nothing has broken off an entity. Of what is broken, only the server decides where
-    /// the parts go.
-    pub(super) fn is_whole(&self, id: EntityId) -> bool {
-        !self.bodies.is_broken(id)
+    /// Whether an entity is a body of its own that nothing holds. Where the parts of something
+    /// broken or limp go, and what is carried, held by a joint or on wheels, only the server knows.
+    pub(super) fn is_free(&self, id: EntityId) -> bool {
+        self.bodies.is_whole(id) && !self.is_carried(id) && !self.bodies.is_held(id)
     }
 
     /// Lets something of the server fall here as well, or not any more.
@@ -437,6 +459,9 @@ impl World {
         let Some(collider) = &entity.components.collider else {
             return Ok(());
         };
+        if self.is_lifted(id, collider) {
+            return Ok(());
+        }
         let collider = self.role(id, collider);
         if self.bodies.kind(id) == Some(collider.body) {
             return Ok(());
@@ -446,15 +471,27 @@ impl World {
         self.bodies.change(id, &collider, entity.world(), mesh)
     }
 
-    /// Puts an entity next to its parent, for places that come from the server. `jump` leaves out
-    /// the way between.
+    /// Puts an entity next to what it moves along with, for places that come from the server.
+    /// `jump` leaves out the way between.
     pub(super) fn put(&mut self, id: EntityId, local: Transform, jump: bool) -> Result<(), String> {
+        if let Some((_, waits)) = self.waiting.get_mut(&id) {
+            *waits = local;
+            return Ok(());
+        }
         let Some(old) = self.entities.get(id) else {
             return Ok(());
         };
         let resized = old.local().scale != local.scale;
+        let fits = |s: f32| (1e-6..1e6).contains(&s.abs());
+        if resized && !local.scale.to_array().into_iter().all(fits) {
+            // Before anything has changed: a body of no size cannot be made later either.
+            let mut along = self.entities.riders(id).into_iter();
+            if along.any(|id| self.bodies.kind(id).is_some() || self.bodies.is_lifted(id)) {
+                return Err(format!("nothing solid can have the size {:?}", local.scale));
+            }
+        }
         let mut changed = Vec::new();
-        self.entities.place_next_to_parent(id, local, &mut changed);
+        self.entities.place_next(id, local, &mut changed);
         if jump {
             self.entities.arrive(id);
         }
@@ -472,6 +509,13 @@ impl World {
             }
         }
         Ok(())
+    }
+
+    /// The same for what a server says. A size that nothing can have does not end the game.
+    pub(super) fn put_as_told(&mut self, id: EntityId, local: Transform, jump: bool) {
+        if let Err(why) = self.put(id, local, jump) {
+            self.complain(&format!("entity {id} cannot be there: {why}"));
+        }
     }
 
     /// How an entity that a player steers moves.
@@ -561,17 +605,23 @@ impl World {
 
     /// Plays one step of all animation graphs, and returns what their clips mark.
     pub(super) fn step_graphs(&mut self) -> Result<Vec<(EntityId, GraphEvent)>, String> {
+        self.pose_limp()?;
+        for animation in self.animations.values_mut() {
+            animation.advance(STEP);
+        }
         let mut events = Vec::new();
         for (&id, animation) in &mut self.animations {
             let wrong = |e| format!("the animation graph of entity {id}: {e}");
             animation.step(STEP).map_err(wrong)?;
             events.extend(animation.take_events().into_iter().map(|event| (id, event)));
         }
+        self.carry()?;
         Ok(events)
     }
 
     /// Everything counts as having arrived, and the controls are read.
     pub(super) fn begin_step(&mut self) {
+        self.note_pace();
         self.entities.begin_step();
         for animation in self.animations.values_mut() {
             animation.begin_step();
@@ -581,6 +631,8 @@ impl World {
 
     /// Moves everything by one step and returns what began or stopped touching.
     pub(super) fn simulate(&mut self) -> Result<Vec<Contact>, String> {
+        self.mend_joints();
+        self.mend_vehicles();
         let contacts = self.bodies.step(STEP as f32)?;
         let mut moved: Vec<(usize, EntityId, Transform)> = Vec::new();
         for (id, at) in self.bodies.moved() {
@@ -599,6 +651,16 @@ impl World {
                 moved.push((self.depth(id), id, new));
             }
         }
+        for (id, to) in self.lying() {
+            let Some(entity) = self.entities.get(id) else {
+                continue;
+            };
+            let old = entity.world();
+            let new = Transform::new(to, old.rotation, old.scale);
+            if new != old {
+                moved.push((self.depth(id), id, new));
+            }
+        }
         // What hangs on something else comes first, so that its own way is not lost when it is
         // carried along.
         moved.sort_by_key(|(depth, id, _)| (std::cmp::Reverse(*depth), *id));
@@ -606,7 +668,8 @@ impl World {
         for (_, id, new) in moved {
             changed.clear();
             // Falling things do not hang on anything.
-            let free = |entity: &Entity| matches!(body(entity), Some(Body::Dynamic { .. }));
+            let bodies = &self.bodies;
+            let free = |id: EntityId, entity: &Entity| bodies.goes_alone(id, entity);
             self.entities.place(id, new, free, &mut changed);
             self.note(id);
             for child in changed.iter().filter(|child| **child != id) {
@@ -616,6 +679,8 @@ impl World {
             }
         }
         self.come_apart();
+        self.part_joints();
+        self.turn_wheels();
         if self.party.tells() {
             let now = self.bodies.stirring();
             // Whatever has just come to rest moved a little before that.
@@ -721,8 +786,7 @@ impl World {
     }
 
     pub(super) fn depth(&self, id: EntityId) -> usize {
-        let above = |id: &EntityId| self.entities.get(*id).and_then(|entity| entity.parent);
-        std::iter::successors(above(&id), above).count()
+        self.entities.depth(id)
     }
 
     pub fn entities(&self) -> &Entities {
@@ -798,7 +862,7 @@ impl World {
         }
     }
 
-    fn known(&self, id: EntityId) -> Result<&Entity, String> {
+    pub(super) fn known(&self, id: EntityId) -> Result<&Entity, String> {
         let entity = self.entities.get(id);
         entity.ok_or_else(|| self.missing(id))
     }
@@ -818,6 +882,7 @@ impl World {
 
     /// Removes an entity and what hangs on it, without a word to anybody.
     pub(super) fn take_out(&mut self, entity: EntityId) {
+        self.drop_riders(&self.entities.subtree(entity));
         for id in self.entities.subtree(entity) {
             if let Some(entity) = self.entities.get(id) {
                 for model in models_of(&entity.components) {
@@ -828,8 +893,16 @@ impl World {
                 }
             }
         }
+        let above = self.entities.get(entity).and_then(|entity| entity.parent);
+        if let Some(above) = above {
+            // It may have been a wheel.
+            self.bodies.vehicles.touched(above);
+        }
         for id in self.entities.remove(entity) {
             self.party.forget(id);
+            self.remove_joint(id);
+            self.waiting.remove(&id);
+            self.bodies.vehicles.remove(id);
             self.bodies.remove(id);
             self.animations.remove(&id);
             self.sounds.entity_gone(id);
@@ -902,6 +975,18 @@ impl GameHost for World {
         Some(self)
     }
 
+    fn limp(&mut self) -> Option<&mut dyn LimpHost> {
+        Some(self)
+    }
+
+    fn carrying(&mut self) -> Option<&mut dyn CarryHost> {
+        Some(self)
+    }
+
+    fn joints(&mut self) -> Option<&mut dyn JointHost> {
+        Some(self)
+    }
+
     fn exists(&self, entity: EntityId) -> bool {
         self.entities.get(entity).is_some()
     }
@@ -951,7 +1036,7 @@ impl GameHost for World {
         let mut changed = Vec::new();
         let mut raised = Vec::new();
         self.entities
-            .place(entity, transform, |_| false, &mut changed);
+            .place(entity, transform, |_, _| false, &mut changed);
         self.stream.moved(old.translation, transform.translation);
         self.note(entity);
         for id in changed {
@@ -969,7 +1054,7 @@ impl GameHost for World {
         }
         for (id, at) in raised {
             let mut above = Vec::new();
-            self.entities.place(id, at, |_| false, &mut above);
+            self.entities.place(id, at, |_, _| false, &mut above);
             self.note(id);
             for child in above.into_iter().filter(|child| *child != id) {
                 if let Some(child_at) = self.entities.get(child).map(Entity::world) {
@@ -1071,7 +1156,7 @@ impl GameHost for World {
     }
 
     fn raycast(&self, ray: Ray) -> Option<RayHit> {
-        let ignored = ray.ignore.map(|id| self.entities.subtree(id));
+        let ignored = ray.ignore.map(|id| self.own_things(id));
         self.bodies.raycast(ray, &ignored.unwrap_or_default())
     }
 
@@ -1576,7 +1661,7 @@ impl GameHost for World {
         let Some(sight) = player.and_then(|player| self.party.sights.get(&player)) else {
             return self.raycast(ray);
         };
-        let ignored = ray.ignore.map(|id| self.entities.subtree(id));
+        let ignored = ray.ignore.map(|id| self.own_things(id));
         let mut sight = *sight;
         sight.step -= f64::from(late);
         let moved = self.party.past.poses(sight);

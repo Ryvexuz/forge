@@ -1,0 +1,19 @@
+# Controls of this game. A minus sign turns one around. Players can put a file like this in the folder
+# of their saved games.
+[actions]
+move_x = ["d", "-a", "pad:left_x"]
+move_z = ["s", "-w", "pad:left_y"]
+look_x = ["mouse:x"]
+look_y = ["mouse:y"]
+turn_x = ["pad:right_x", "right", "-left"]
+turn_y = ["pad:right_y", "down", "-up"]
+fire = ["mouse:left", "pad:right_trigger"]
+use = ["e", "pad:west"]
+run = ["shift", "pad:left_stick", "pad:left_shoulder"]
+jump = ["space", "pad:south"]
+cards = ["c", "pad:north"]
+pause = ["escape", "p", "pad:start"]
+menu_accept = ["enter", "space", "pad:south"]
+menu_back = ["escape", "pad:east"]
+# Escape opens the pause menu here, so closing the program needs a key of its own.
+quit = ["f10"]

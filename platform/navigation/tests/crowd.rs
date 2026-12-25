@@ -404,3 +404,59 @@ fn many_searches_take_turns() {
         assert_eq!(planning(&crowd), left);
     }
 }
+
+#[test]
+fn a_long_search_goes_on_over_several_steps() {
+    // Pillars, so that the way goes over many polygons.
+    let mut geometry = floor_only(60.0, 60.0);
+    for i in 1..10u8 {
+        for k in 1..10u8 {
+            let (x, z) = (f32::from(i) * 6.0, f32::from(k) * 6.0);
+            solid(&mut geometry, v(x, 0.0, z), v(x + 1.0, 3.0, z + 1.0));
+        }
+    }
+    let goal = v(57.0, 0.0, 57.0);
+    let walk = |nodes: usize, wall: bool| {
+        let mut surfaces = [build(geometry.clone())];
+        let mut crowd = Crowd::new(CrowdSettings {
+            search_nodes_per_step: nodes,
+            ..CrowdSettings::default()
+        });
+        crowd
+            .add(1, AgentParams::default(), v(3.0, 0.0, 3.0))
+            .unwrap();
+        crowd.move_to(1, goal);
+        let mut planning = 0;
+        while status(&crowd, 1) == Status::Planning {
+            // While the search is under way, the surface changes under it.
+            if wall && planning == 3 {
+                let mut across = Geometry::default();
+                solid(&mut across, v(-1.0, 0.0, 28.0), v(50.0, 3.0, 29.0));
+                surfaces[0].set_source(2, Arc::new(across)).unwrap();
+                assert!(surfaces[0].rebuild().built > 0);
+            }
+            tick(&mut crowd, &surfaces);
+            planning += 1;
+            assert!(planning < 1000);
+        }
+        let mut furthest_around = 0.0f32;
+        for _ in 0..3000 {
+            tick(&mut crowd, &surfaces);
+            let at = crowd.state(1).unwrap().position;
+            if (27.0..30.0).contains(&at.z) {
+                furthest_around = furthest_around.max(at.x);
+            }
+        }
+        let state = crowd.state(1).unwrap();
+        assert_eq!(state.status, Status::Arrived, "{state:?}");
+        assert!(state.position.distance(goal) < 0.2, "{state:?}");
+        (planning, furthest_around)
+    };
+    assert_eq!(walk(usize::MAX, false).0, 1);
+    let (planning, _) = walk(4, false);
+    assert!(planning > 3, "{planning}");
+    // Through the gap at the end of the wall, which was not there when the
+    // search began.
+    let (_, furthest_around) = walk(4, true);
+    assert!(furthest_around > 50.0, "{furthest_around}");
+}

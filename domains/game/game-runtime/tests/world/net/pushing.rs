@@ -172,7 +172,8 @@ fn a_crate_answers_whoever_pushes_it_at_once() {
     assert!(there > here + 5, "{here} {there}");
     assert!(watched.jump() < 0.03, "{}", watched.tell());
     assert!(at(&table.server, 1).z < -10.0);
-    assert!(report.pushed_compared > 60, "{report:?}");
+    // It is pushed for two seconds, and every second step brings a snapshot, if none is lost.
+    assert!(report.pushed_compared > 45, "{report:?}");
     assert!(
         report.pushed_corrections * 10 <= report.pushed_compared,
         "{report:?}"

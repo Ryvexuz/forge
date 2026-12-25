@@ -7,6 +7,8 @@
 //! from 0 to 1 along x. So they are blended, masked and faded like everything else. Each hangs on
 //! the joint that holds most of what it moves, which is why a layer for the head has the face too.
 
+pub mod limbs;
+
 use std::collections::BTreeMap;
 
 use scene::gltf::{GlbDocument, GlbInterpolation, GlbMesh, GlbTrack, GlbTrackValues};

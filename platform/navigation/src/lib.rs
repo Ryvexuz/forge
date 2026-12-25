@@ -50,6 +50,7 @@ mod mesh;
 mod orca;
 mod path;
 mod query;
+mod regions;
 mod save;
 mod tile;
 mod types;

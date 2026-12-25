@@ -1,0 +1,70 @@
+{
+ "format": "particle-effect",
+ "version": 1,
+ "emitters": [
+  {
+   "name": "bits",
+   "looping": false,
+   "rate": 0,
+   "bursts": [
+    {
+     "count": 14
+    }
+   ],
+   "life": [
+    0.25,
+    0.5
+   ],
+   "shape": {
+    "kind": "sphere",
+    "radius": 0.1
+   },
+   "speed": [
+    1,
+    2.5
+   ],
+   "drag": 2,
+   "size": [
+    0.03,
+    0.05
+   ],
+   "color": [
+    0.35,
+    0.9,
+    1,
+    1
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.6,
+     1,
+     1,
+     1,
+     0.8
+    ],
+    [
+     1,
+     1,
+     1,
+     1,
+     0
+    ]
+   ],
+   "glow": 8,
+   "look": {
+    "blend": "add",
+    "facing": {
+     "kind": "velocity",
+     "stretch": 0.03
+    }
+   }
+  }
+ ]
+}

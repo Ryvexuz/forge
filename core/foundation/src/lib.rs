@@ -13,6 +13,7 @@ pub mod hash;
 pub mod intersect;
 pub mod jobs;
 pub mod json;
+pub mod json_form;
 pub mod log;
 pub mod mat;
 pub mod native;

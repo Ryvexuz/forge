@@ -1,0 +1,495 @@
+//! Curves, files and whole sequences.
+
+use std::sync::Arc;
+
+use sequence::{
+    ClipDef, Curve, CutDef, Ease, Ends, Handle, Happening, HoldDef, Key, LineDef, MarkDef, Moves,
+    Playhead, RoleDef, Sequence, SequenceDef, ShotDef, SoundDef, ValueDef,
+};
+
+fn curve(keys: &[(f32, f32)]) -> Curve {
+    Curve(
+        keys.iter()
+            .map(|&(at, value)| Key::new(at, value))
+            .collect(),
+    )
+}
+
+fn alone(def: SequenceDef) -> Sequence {
+    Sequence::new(def, |name| Err(format!("no {name}"))).unwrap()
+}
+
+#[test]
+fn smooth_curves_go_through_their_keys_without_corners_or_swings() {
+    let keys = [
+        (0.0, 1.0),
+        (0.5, 1.2),
+        (2.0, 5.0),
+        (2.1, 5.0),
+        (4.0, -3.0),
+        (9.0, -2.0),
+    ];
+    let curve = curve(&keys);
+    for (at, value) in keys {
+        assert_eq!(curve.at(at.into()), Some(value));
+    }
+    assert_eq!((curve.at(-3.0), curve.at(99.0)), (Some(1.0), Some(-2.0)));
+    let step = 1e-4;
+    let mut before: Option<(f64, f64)> = None;
+    for i in 1..90_000 {
+        let time = f64::from(i) * step;
+        let value = f64::from(curve.at(time).unwrap());
+        let next = keys
+            .iter()
+            .position(|(at, _)| f64::from(*at) >= time)
+            .unwrap();
+        let (a, b) = (f64::from(keys[next - 1].1), f64::from(keys[next].1));
+        assert!(
+            value >= a.min(b) - 1e-5 && value <= a.max(b) + 1e-5,
+            "{time}: {value}"
+        );
+        if let Some((old, slope)) = before {
+            let now = (value - old) / step;
+            assert!(
+                (now - slope).abs() < 0.2 || i < 3,
+                "a corner at {time}: {slope} {now}"
+            );
+            before = Some((value, now));
+        } else {
+            before = Some((value, 0.0));
+        }
+    }
+}
+
+#[test]
+fn keys_go_on_as_they_say() {
+    let key = |at, value, ease| Key { at, value, ease };
+    let handle = |slope, reach| Handle { slope, reach };
+    let free = |a, b| Ease::Free {
+        arrive: a,
+        leave: b,
+    };
+    let curve = Curve(vec![
+        key(0.0, 1.0, Ease::Linear),
+        key(1.0, 3.0, Ease::Hold),
+        key(2.0, 0.0, free(handle(0.0, 0.5), handle(4.0, 1.0 / 3.0))),
+        key(3.0, 0.0, free(handle(-4.0, 1.0 / 3.0), handle(0.0, 0.0))),
+        key(4.0, 1.0, free(handle(0.0, 1.0), handle(0.0, 0.0))),
+    ]);
+    let at = |time| curve.at(time).unwrap();
+    assert_eq!((at(0.25), at(1.0), at(1.999)), (1.5, 3.0, 3.0));
+    // A hill of a cubic with these slopes is as high as an eighth of their difference.
+    assert!((at(2.5) - 1.0).abs() < 1e-6, "{}", at(2.5));
+    // Handles that reach further than usual bend the time, too. This one starts at once and
+    // comes in long and flat: x = 3u²(1-u)·0 + ... = u³, y = 3u²(1-u) + u³.
+    let time = 0.125_f64;
+    let u = time.cbrt();
+    let value = 3.0 * u * u * (1.0 - u) + u * u * u;
+    assert!(
+        (f64::from(at(3.0 + time)) - value).abs() < 1e-5,
+        "{} {value}",
+        at(3.0 + time)
+    );
+}
+
+#[test]
+fn a_key_is_set_in_its_place() {
+    let mut line = curve(&[(1.0, 5.0)]);
+    line.0[0].ease = Ease::Linear;
+    line.set(3.0, 7.0);
+    line.set(0.0, 1.0);
+    line.set(1.0, 4.0);
+    let times: Vec<(f32, f32)> = line.0.iter().map(|key| (key.at, key.value)).collect();
+    assert_eq!(times, [(0.0, 1.0), (1.0, 4.0), (3.0, 7.0)]);
+    assert_eq!((line.0[1].ease, line.end()), (Ease::Linear, 3.0));
+}
+
+/// Has something of everything.
+fn full() -> SequenceDef {
+    let guard = RoleDef {
+        name: "Guard".into(),
+        spawn: Some("guard".into()),
+        moves: Moves {
+            position: [
+                curve(&[(0.0, 0.0), (4.0, 8.0)]),
+                Curve::constant(0.9),
+                Curve::default(),
+            ],
+            turn: [
+                Curve::default(),
+                curve(&[(1.0, 0.0), (2.0, 540.0)]),
+                Curve::default(),
+            ],
+            size: Default::default(),
+        },
+        holds: vec![HoldDef {
+            at: 5.0,
+            length: Some(1.5),
+            to: "Camera".into(),
+            joint: Some("hand.r".into()),
+        }],
+        clips: vec![
+            ClipDef {
+                length: 3.0,
+                clip: "walk".into(),
+                looping: true,
+                blend_in: 0.5,
+                ..ClipDef::default()
+            },
+            ClipDef {
+                at: 2.0,
+                length: 4.0,
+                clip: "wave".into(),
+                file: Some("moves".into()),
+                start: 0.25,
+                speed: 1.5,
+                blend_out: 1.0,
+                ..ClipDef::default()
+            },
+        ],
+        values: vec![ValueDef {
+            of: "light.color".into(),
+            parts: vec![
+                Curve::constant(1.0),
+                curve(&[(0.0, 0.0), (10.0, 1.0)]),
+                Curve::constant(0.5),
+            ],
+        }],
+    };
+    let mut camera = RoleDef {
+        name: "Camera".into(),
+        ..RoleDef::default()
+    };
+    let handle = |slope, reach| Handle { slope, reach };
+    camera.moves.position[2] = Curve(vec![
+        Key {
+            at: 0.5,
+            value: -1.25,
+            ease: Ease::Hold,
+        },
+        Key {
+            at: 1.0,
+            value: 2.0,
+            ease: Ease::Linear,
+        },
+        Key {
+            at: 2.0,
+            value: 0.1,
+            ease: Ease::Free {
+                arrive: handle(-0.5, 0.25),
+                leave: handle(3.0, 0.75),
+            },
+        },
+    ]);
+    SequenceDef {
+        length: 12.5,
+        ends: Ends::Stay,
+        roles: vec![guard, camera],
+        cuts: vec![
+            CutDef {
+                at: 0.0,
+                camera: Some("Camera".into()),
+                blend: 0.0,
+            },
+            CutDef {
+                at: 11.0,
+                camera: None,
+                blend: 1.0,
+            },
+        ],
+        sounds: vec![SoundDef {
+            at: 1.0,
+            sound: "steps".into(),
+            event: Some("stone".into()),
+            from: Some("Guard".into()),
+            volume: 0.5,
+            length: Some(2.0),
+            fade: 0.25,
+        }],
+        marks: vec![
+            MarkDef {
+                at: 0.0,
+                name: "begin".into(),
+                ..MarkDef::default()
+            },
+            MarkDef {
+                at: 8.0,
+                name: "open".into(),
+                to: Some("Guard".into()),
+                always: true,
+            },
+        ],
+        lines: vec![LineDef {
+            at: 3.0,
+            length: 2.0,
+            who: Some("Guard".into()),
+            text: "Halt! \"Who\"?".into(),
+        }],
+        shots: Vec::new(),
+        fade: curve(&[(0.0, 1.0), (1.0, 0.0)]),
+        fade_color: [0.1, 0.0, 0.2],
+        bars: Curve::constant(0.24),
+    }
+}
+
+#[test]
+fn a_file_brings_back_the_same_sequence() {
+    let full = full();
+    let text = full.to_json().unwrap();
+    assert_eq!(SequenceDef::from_json(&text).unwrap(), full, "{text}");
+    // The usual is left out.
+    let short = SequenceDef {
+        length: 3.0,
+        ..SequenceDef::default()
+    }
+    .to_json()
+    .unwrap();
+    let words: String = short.split_whitespace().collect();
+    assert_eq!(words, r#"{"format":"sequence","length":3,"version":1}"#);
+}
+
+#[test]
+fn a_wrong_file_says_what_and_where() {
+    let file = |rest: &str| format!(r#"{{"format":"sequence","version":1,"length":10{rest}}}"#);
+    for (text, why) in [
+        (
+            r#"{"format":"particle-effect"}"#.to_owned(),
+            "not a sequence",
+        ),
+        (
+            r#"{"format":"sequence","version":2,"length":1}"#.to_owned(),
+            "version 2",
+        ),
+        (file("").replace("10", "0"), "lasts 0 s"),
+        (file(r#","rolls":[]"#), "no field called `rolls`"),
+        (
+            file(r#","roles":[{"name":"A"},{"name":"A"}]"#),
+            "two roles called `A`",
+        ),
+        (
+            file(r#","roles":[{"name":"A","position":[1,[[0,1],[0,2]],1]}]"#),
+            "role `A`: position y has keys",
+        ),
+        (
+            file(r#","roles":[{"name":"A","turn":[1,[[0,1,"round"]],1]}]"#),
+            "`roles`: number 1: `turn`: number 2",
+        ),
+        (
+            file(r#","roles":[{"name":"A","holds":[{"at":1,"to":"A"}]}]"#),
+            "hold on to itself",
+        ),
+        (
+            file(r#","cuts":[{"at":1,"camera":"B"}]"#),
+            "names the role `B`",
+        ),
+        (
+            file(r#","cuts":[{"at":2},{"at":1}]"#),
+            "order of their times",
+        ),
+        (
+            file(r#","marks":[{"at":-1,"name":"x"}]"#),
+            "mark `x` is at -1 s",
+        ),
+        (
+            file(
+                r#","shots":[{"at":0,"length":2,"sequence":"a"},{"at":1,"length":2,"sequence":"b"}]"#,
+            ),
+            "`b` begins before",
+        ),
+    ] {
+        let error = SequenceDef::from_json(&text).unwrap_err();
+        assert!(error.contains(why), "{error} should say {why}");
+    }
+}
+
+#[test]
+fn everybody_is_where_the_curves_say_at_any_time() {
+    let play = alone(full());
+    assert_eq!(play.roles(), ["Guard", "Camera"]);
+    assert_eq!(
+        (play.spawns("Guard"), play.spawns("Camera")),
+        (Some("guard"), None)
+    );
+    let guard = play.part("Guard", 2.0);
+    assert_eq!(guard.position, [Some(4.0), Some(0.9), None]);
+    // More than a whole turn is no problem.
+    assert_eq!(guard.turn, [None, Some(540.0), None]);
+    // It leaves and arrives softly: 3 · 0.2² - 2 · 0.2³.
+    let [(name, color)] = &*guard.values else {
+        panic!("{:?}", guard.values);
+    };
+    assert_eq!((*name, color[0], color[2]), ("light.color", 1.0, 0.5));
+    assert!((color[1] - 0.104).abs() < 1e-6, "{color:?}");
+    assert_eq!(play.part("Nobody", 2.0), Default::default());
+
+    let held = |time| play.part("Guard", time).held;
+    assert_eq!((held(4.99), held(6.5)), (None, None));
+    let held = held(5.0).unwrap();
+    assert_eq!((held.to, held.joint), ("Camera", Some("hand.r")));
+}
+
+#[test]
+fn clips_go_over_into_each_other() {
+    let play = alone(full());
+    let clips = |time| {
+        let clips = play.part("Guard", time).clips.into_iter();
+        clips
+            .map(|c| (c.clip.to_owned(), c.time, c.weight))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(clips(0.0), [("walk".to_owned(), 0.0, 0.0)]);
+    assert_eq!(clips(1.0), [("walk".to_owned(), 1.0, 1.0)]);
+    for i in 0..10 {
+        let time = 2.0 + f64::from(i) * 0.1;
+        let now = clips(time);
+        assert_eq!(now.len(), 2);
+        assert!((now[0].2 + now[1].2 - 1.0).abs() < 1e-5, "{now:?}");
+        assert!((now[1].1 - (0.25 + (time - 2.0) * 1.5)).abs() < 1e-9);
+    }
+    assert_eq!(clips(5.0)[0].2, 1.0);
+    let half = clips(5.5)[0].2;
+    assert!((half - 0.5).abs() < 1e-6, "{half}");
+    assert_eq!(clips(6.0), []);
+}
+
+#[test]
+fn the_view_cuts_and_goes_over() {
+    let play = alone(full());
+    let view = |time| play.view(time).unwrap();
+    assert_eq!((view(3.0).camera, view(3.0).from), (Some("Camera"), None));
+    let half = view(11.5);
+    assert_eq!(
+        (half.camera, half.from),
+        (None, Some((Some("Camera"), 0.5)))
+    );
+    assert_eq!(view(12.0).from, None);
+    let (cover, color) = play.fade(0.5);
+    assert!((cover - 0.5).abs() < 1e-6 && color == [0.1, 0.0, 0.2]);
+    assert_eq!(
+        (play.bars(1.0), play.lines(3.5).len(), play.lines(5.0).len()),
+        (0.24, 1, 0)
+    );
+    assert_eq!(alone(SequenceDef::default()).view(1.0), None);
+}
+
+fn names(found: &[(f64, Happening<'_>)]) -> Vec<String> {
+    let name = |(time, what): &(f64, Happening<'_>)| match what {
+        Happening::Mark(mark) => format!("{} {time:.2}", mark.name),
+        Happening::Sound(sound) => format!("{} {time:.2}", sound.sound),
+    };
+    found.iter().map(name).collect()
+}
+
+#[test]
+fn everything_happens_once_however_long_the_steps_are() {
+    let play = alone(full());
+    for steps in [1, 7, 750, 5000] {
+        let mut head = Playhead::new(0.0, 1.0);
+        let mut found = Vec::new();
+        let mut over = 0;
+        for _ in 0..steps + 1 {
+            let (ways, end) = head.step(12.5 / f64::from(steps), play.length(), Ends::Stay);
+            for (from, to, first) in ways {
+                found.extend(names(&play.between(from, to, first)));
+            }
+            over += usize::from(end);
+        }
+        assert_eq!(found, ["begin 0.00", "steps 1.00", "open 8.00"], "{steps}");
+        assert!(over >= 1 && head.time == 12.5);
+    }
+    assert_eq!(play.between(9.0, 0.0, true), []);
+}
+
+#[test]
+fn it_goes_round_and_backwards() {
+    let mut head = Playhead::new(0.0, 2.0);
+    let mut rounds = 0;
+    for _ in 0..600 {
+        let (ways, over) = head.step(1.0 / 60.0, 3.0, Ends::Again);
+        rounds += ways.len() - 1;
+        assert!(!over);
+        let mut ways = ways.iter();
+        assert!(ways.all(|(from, to, _)| from <= to && *to <= 3.0));
+    }
+    // 20 seconds in rounds of 3.
+    assert!(
+        rounds == 6 && (head.time - 2.0).abs() < 1e-6,
+        "{rounds} {}",
+        head.time
+    );
+    head.speed = -1.0;
+    let (ways, over) = head.step(5.0, 3.0, Ends::Back);
+    assert!(over && head.time == 0.0 && ways.len() == 1);
+}
+
+#[test]
+fn shots_play_inside_and_the_outer_one_has_the_last_word() {
+    let inner = Arc::new(alone(full()));
+    let mut boss = RoleDef {
+        name: "Guard".into(),
+        ..RoleDef::default()
+    };
+    boss.moves.position[1] = Curve::constant(5.0);
+    let shot = |at, length, start, speed| ShotDef {
+        at,
+        length,
+        sequence: "in".into(),
+        start,
+        speed,
+    };
+    let def = SequenceDef {
+        length: 6.0,
+        roles: vec![boss],
+        shots: vec![shot(1.0, 2.0, 0.0, 2.0), shot(3.0, 3.0, 7.0, 1.0)],
+        ..SequenceDef::default()
+    };
+    let outer = Sequence::new(def.clone(), |name| {
+        assert_eq!(name, "in");
+        Ok(inner.clone())
+    })
+    .unwrap();
+    assert_eq!(outer.roles(), ["Guard", "Camera"]);
+    // Twice as fast, and higher.
+    let guard = outer.part("Guard", 2.0);
+    assert_eq!(guard.position, [Some(4.0), Some(5.0), None]);
+    assert_eq!(outer.part("Guard", 0.5).position, [None, Some(5.0), None]);
+    assert_eq!(
+        (outer.view(0.5), outer.view(2.0).unwrap().camera),
+        (None, Some("Camera"))
+    );
+    assert_eq!(outer.spawns("Guard"), Some("guard"));
+    let all = names(&outer.between(0.0, 6.0, true));
+    assert_eq!(all, ["begin 1.00", "steps 1.50", "open 4.00"]);
+    let mut steps = Vec::new();
+    let mut head = Playhead::new(0.0, 1.0);
+    for _ in 0..361 {
+        for (from, to, first) in head.step(1.0 / 60.0, 6.0, Ends::Stay).0 {
+            steps.extend(names(&outer.between(from, to, first)));
+        }
+    }
+    assert_eq!(steps, all);
+
+    let error = Sequence::new(def.clone(), |_| Err("it is not there".to_owned())).unwrap_err();
+    assert_eq!(error, "the shot `in`: it is not there");
+    let mut wrong = def;
+    wrong.cuts.push(CutDef {
+        at: 0.0,
+        camera: Some("Drone".into()),
+        blend: 0.0,
+    });
+    let error = Sequence::new(wrong, |_| Ok(inner.clone())).unwrap_err();
+    assert!(error.contains("no role `Drone`"), "{error}");
+}
+
+/// The example of the documentation.
+#[test]
+fn the_documented_file_is_a_sequence() {
+    let text = include_str!("../docs/SEQUENCES.md");
+    let (_, example) = text.split_once("```json\n").unwrap();
+    let (example, _) = example.split_once("```").unwrap();
+    let play = alone(SequenceDef::from_json(example).unwrap());
+    let guard = play.part("Guard", 5.0);
+    assert_eq!(guard.position, [Some(0.0), None, Some(-2.0)]);
+    assert_eq!(guard.turn[1], Some(180.0));
+    assert_eq!(guard.clips.len(), 2);
+}

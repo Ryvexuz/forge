@@ -1,0 +1,188 @@
+{
+ "format": "particle-effect",
+ "version": 1,
+ "emitters": [
+  {
+   "name": "steam",
+   "looping": false,
+   "rate": 40,
+   "life": [
+    0.4,
+    0.8
+   ],
+   "speed": [
+    1.5,
+    3
+   ],
+   "shape": {
+    "kind": "cone",
+    "angle": 35,
+    "radius": 0.2
+   },
+   "gravity": -0.05,
+   "drag": 1.8,
+   "turbulence": {
+    "speed": 0.6,
+    "size": 1.4,
+    "drift": 0.4
+   },
+   "size": [
+    0.35,
+    0.6
+   ],
+   "size_over": [
+    [
+     0,
+     0.45
+    ],
+    [
+     0.4,
+     1
+    ],
+    [
+     1,
+     1.7
+    ]
+   ],
+   "angle": [
+    0,
+    360
+   ],
+   "spin": [
+    -25,
+    25
+   ],
+   "color": [
+    [
+     0.45,
+     0.42,
+     0.4,
+     0.4
+    ],
+    [
+     0.765,
+     0.714,
+     0.68,
+     0.4
+    ]
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     0
+    ],
+    [
+     0.1,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.5,
+     1,
+     1,
+     1,
+     0.6
+    ],
+    [
+     1,
+     1,
+     1,
+     1,
+     0
+    ]
+   ],
+   "look": {
+    "picture": "../textures/smoke.png",
+    "grid": [
+     4,
+     4
+    ],
+    "frames": "any",
+    "blend": "alpha",
+    "lit": 1,
+    "soft": 0.4
+   },
+   "seconds": 0.8
+  },
+  {
+   "name": "sparks",
+   "looping": false,
+   "rate": 60,
+   "life": [
+    0.25,
+    0.8
+   ],
+   "shape": {
+    "kind": "cone",
+    "angle": 50
+   },
+   "speed": [
+    2,
+    6
+   ],
+   "gravity": 1,
+   "drag": 0.5,
+   "hits": {
+    "bounce": 0.4,
+    "friction": 0.2,
+    "wear": 0.15,
+    "radius": 0.5
+   },
+   "size": [
+    0.012,
+    0.028
+   ],
+   "color": [
+    [
+     1,
+     0.6,
+     0.2,
+     1
+    ],
+    [
+     1,
+     0.4,
+     0.1,
+     1
+    ]
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.5,
+     1,
+     0.55,
+     0.3,
+     1
+    ],
+    [
+     1,
+     0.45,
+     0.08,
+     0.02,
+     0
+    ]
+   ],
+   "glow": 22,
+   "look": {
+    "blend": "add",
+    "facing": {
+     "kind": "velocity",
+     "stretch": 0.03
+    }
+   },
+   "seconds": 0.8
+  }
+ ]
+}

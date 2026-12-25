@@ -14,6 +14,7 @@ struct Assets {
     count: usize,
     /// The picture of every item, once it is there.
     ready: Option<TextureHandle>,
+    names: std::collections::BTreeMap<usize, String>,
 }
 
 impl GridSource for Assets {
@@ -21,7 +22,20 @@ impl GridSource for Assets {
         self.count
     }
     fn label(&self, item: usize) -> Cow<'_, str> {
-        format!("asset {item:06}").into()
+        match self.names.get(&item) {
+            Some(name) => name.into(),
+            None => format!("asset {item:06}").into(),
+        }
+    }
+    fn can_rename(&self, item: usize) -> bool {
+        item != 4
+    }
+    fn rename_part(&self, item: usize) -> usize {
+        self.label(item).find('.').unwrap_or(usize::MAX).min(12)
+    }
+    fn check_name(&self, _: usize, name: &str) -> Result<(), String> {
+        let taken = name == "taken";
+        (!taken).then_some(()).ok_or("There is one already".into())
     }
     fn picture(&self, item: usize) -> Picture {
         match &self.ready {
@@ -41,16 +55,25 @@ struct Browser {
     grid: GridState,
     activated: Vec<usize>,
     dropped: Vec<usize>,
+    /// What was put onto an item, and which one.
+    taken: Vec<(Vec<usize>, usize)>,
+    renamed: Vec<(usize, String)>,
     wanted: Vec<usize>,
     visible: std::ops::Range<usize>,
 }
 
 fn browser(count: usize) -> Harness<Browser> {
     let state = Browser {
-        assets: Assets { count, ready: None },
+        assets: Assets {
+            count,
+            ready: None,
+            names: Default::default(),
+        },
         grid: GridState::default(),
         activated: Vec::new(),
         dropped: Vec::new(),
+        taken: Vec::new(),
+        renamed: Vec::new(),
         wanted: Vec::new(),
         visible: 0..0,
     };
@@ -59,11 +82,23 @@ fn browser(count: usize) -> Harness<Browser> {
             let _ = state.grid.size_slider(ui, "Picture size", 150.0);
             ui.add(Button::new("After"));
         });
-        let out =
-            Grid::new("Assets")
-                .height(400.0)
-                .drag_items()
-                .show(ui, &mut state.grid, &state.assets);
+        // Only the first one takes others.
+        let accept = |carried: &drag::Carried, item: usize| {
+            item == 0 && !carried.items::<usize>().unwrap_or_default().contains(&0)
+        };
+        let out = Grid::new("Assets")
+            .height(400.0)
+            .drag_items()
+            .accept(&accept)
+            .show(ui, &mut state.grid, &state.assets);
+        if let Some((carried, item)) = out.dropped {
+            let items = carried.items::<usize>().unwrap_or_default().to_vec();
+            state.taken.push((items, item));
+        }
+        if let Some((item, name)) = out.renamed {
+            state.assets.names.insert(item, name.clone());
+            state.renamed.push((item, name));
+        }
         if let Some(items) = out.drag_started {
             let label = format!("{} assets", items.len());
             drag::carry(ui, &out.response, items, label, Some(Icon::Mesh));
@@ -271,4 +306,102 @@ fn items_are_dragged_out() {
     let from = item(&h, 2).center_top() + vec2(0.0, 40.0);
     h.drag(from, view);
     assert_eq!(h.state.dropped, [1, 3, 2]);
+}
+
+#[test]
+fn a_name_is_changed_in_its_place() {
+    let mut h = browser(1000);
+    h.click(Role::ListBoxOption, "asset 000001");
+    h.key(Key::F2);
+    let field = h.find(Role::TextInput, "Name");
+    assert!(field.focused);
+    assert!(item(&h, 1).contains_rect(field.rect.shrink(1.0)));
+    h.type_text("oak");
+    h.key(Key::Enter);
+    assert_eq!(h.state.renamed, [(1, "oak".to_owned())]);
+    assert!(
+        h.find(Role::ListBox, "Assets").focused,
+        "the keyboard is back"
+    );
+    h.key(Key::ArrowRight);
+    assert_eq!(selected(&h), [2]);
+
+    // Only the part in front of the ending is replaced.
+    h.state.assets.names.insert(2, "pine.png".into());
+    h.key(Key::F2);
+    h.type_text("fir");
+    h.key(Key::Enter);
+    assert_eq!(h.state.renamed[1], (2, "fir.png".to_owned()));
+
+    // Escape, the same name and an empty one change nothing.
+    h.key(Key::F2);
+    h.type_text("other");
+    h.key(Key::Escape);
+    h.key(Key::F2);
+    h.key(Key::Enter);
+    h.key(Key::F2);
+    h.key_with(Modifiers::COMMAND, Key::A);
+    h.key(Key::Delete);
+    h.key(Key::Enter);
+    assert_eq!(h.state.renamed.len(), 2);
+    assert!(h.try_find(Role::TextInput, "Name").is_none());
+
+    // A name that is no good stays open with the reason.
+    h.key(Key::F2);
+    h.key_with(Modifiers::COMMAND, Key::A);
+    h.type_text("taken");
+    h.key(Key::Enter);
+    let field = h.find(Role::TextInput, "Name");
+    assert!(field.focused);
+    assert_eq!(field.description.as_deref(), Some("There is one already"));
+    // A click into the field keeps it, one elsewhere gives the bad name up.
+    h.click_at(field.rect.center());
+    assert!(h.find(Role::TextInput, "Name").focused);
+    h.click(Role::ListBoxOption, "asset 000003");
+    assert!(h.try_find(Role::TextInput, "Name").is_none());
+    assert_eq!((h.state.renamed.len(), selected(&h)), (2, vec![3]));
+
+    // A good one counts when it is left with a click or scrolled away.
+    h.key(Key::F2);
+    h.key_with(Modifiers::COMMAND, Key::A);
+    h.type_text("birch");
+    h.click(Role::ListBoxOption, "asset 000005");
+    assert_eq!(h.state.renamed[2], (3, "birch".to_owned()));
+    h.key(Key::F2);
+    h.key_with(Modifiers::COMMAND, Key::A);
+    h.type_text("beech");
+    h.move_to(item(&h, 6).center());
+    for _ in 0..20 {
+        h.wheel(vec2(0.0, -5.0));
+    }
+    assert_eq!(h.state.renamed[3], (5, "beech".to_owned()));
+}
+
+#[test]
+fn one_that_may_not_be_renamed_keeps_its_name() {
+    let mut h = browser(10);
+    h.click(Role::ListBoxOption, "asset 000004");
+    h.key(Key::F2);
+    assert!(h.try_find(Role::TextInput, "Name").is_none());
+}
+
+#[test]
+fn items_are_dropped_onto_one_that_takes_them() {
+    let mut h = browser(1000);
+    let first = item(&h, 0).center_top() + vec2(0.0, 40.0);
+    let third = item(&h, 2).center_top() + vec2(0.0, 40.0);
+    h.drag(third, first);
+    assert_eq!(h.state.taken, [(vec![2], 0)]);
+    // One that does not take them, and the one that is dragged itself.
+    h.drag(third, item(&h, 3).center_top() + vec2(0.0, 40.0));
+    h.drag(first, first + vec2(20.0, 20.0));
+    assert_eq!(h.state.taken.len(), 1);
+    // With the keyboard: pick up, go there, put down.
+    h.click(Role::ListBoxOption, "asset 000002");
+    h.key_with(Modifiers::COMMAND | Modifiers::SHIFT, Key::D);
+    h.key(Key::Home);
+    h.key(Key::Enter);
+    assert_eq!(h.state.taken.last(), Some(&(vec![2], 0)));
+    assert_eq!(h.state.taken.len(), 2);
+    assert!(h.state.activated.is_empty(), "Enter was for the drop");
 }

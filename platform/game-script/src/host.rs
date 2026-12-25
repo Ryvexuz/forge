@@ -515,6 +515,23 @@ pub trait GameHost {
         None
     }
 
+    /// Joints and vehicles, for `entity:join`, `entity:drive` and `on_joint_break`. A game without
+    /// them answers `None`.
+    fn joints(&mut self) -> Option<&mut dyn crate::JointHost> {
+        None
+    }
+
+    /// What moves along with something else, for `entity:attach_to`. A game without it answers
+    /// `None`.
+    fn carrying(&mut self) -> Option<&mut dyn crate::CarryHost> {
+        None
+    }
+
+    /// Figures that fall down, for `entity:go_limp`. A game without them answers `None`.
+    fn limp(&mut self) -> Option<&mut dyn crate::LimpHost> {
+        None
+    }
+
     /// Walkers and the ground they walk on, for `entity:walk_to`, `nav.path` and the hooks of
     /// walkers. A game without them answers `None`.
     fn navigation(&mut self) -> Option<&mut dyn crate::NavHost> {

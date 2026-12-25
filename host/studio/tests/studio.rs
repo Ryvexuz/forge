@@ -42,7 +42,7 @@ impl Drop for Folder {
     }
 }
 
-type Asked = (Question, Option<PathBuf>, Sender<Option<PathBuf>>);
+type Asked = (Question, Option<PathBuf>, Sender<Vec<PathBuf>>);
 
 /// The dialogs that Studio opened, for the test to answer.
 #[derive(Clone, Default)]
@@ -51,7 +51,7 @@ struct Dialogs(Rc<RefCell<Vec<Asked>>>);
 impl Dialogs {
     fn asker(&self) -> Asker {
         let asked = self.0.clone();
-        Box::new(move |question, folder| -> Receiver<Option<PathBuf>> {
+        Box::new(move |question, folder| -> Receiver<Vec<PathBuf>> {
             let (send, receive) = channel();
             asked.borrow_mut().push((question, folder, send));
             receive
@@ -60,7 +60,8 @@ impl Dialogs {
 
     fn answer(&self, path: Option<&Path>) -> Question {
         let (question, _, send) = self.0.borrow_mut().remove(0);
-        send.send(path.map(Path::to_owned)).unwrap();
+        send.send(path.into_iter().map(Path::to_owned).collect())
+            .unwrap();
         question
     }
 }
@@ -416,4 +417,33 @@ fn everything_on_the_start_page_has_a_name_at_every_size() {
             std::fs::write(Path::new(&pictures).join(name), png).unwrap();
         }
     }
+}
+
+#[test]
+fn files_come_into_the_project_through_the_dialog() {
+    let folder = Folder::new("bring");
+    let dialogs = Dialogs::default();
+    let mut h = window(Store::none(), &dialogs);
+    h.settle();
+    h.click(Role::Button, Template::ALL[0].name());
+    let project = folder.0.join("game");
+    dialogs.answer(Some(&project));
+    h.settle();
+    loaded(&mut h);
+    let outside = ["one.txt", "two.txt"].map(|name| folder.0.join(name));
+    for path in &outside {
+        std::fs::write(path, "text").unwrap();
+    }
+    h.click(Role::Button, "More for files");
+    h.click(Role::MenuItem, "Bring In Files…");
+    let (question, _, send) = dialogs.0.borrow_mut().remove(0);
+    assert_eq!(question, Question::BringIn);
+    send.send(outside.to_vec()).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while !project.join("two.txt").exists() {
+        assert!(Instant::now() < end, "{}", h.tree_text());
+        std::thread::sleep(Duration::from_millis(5));
+        h.frame();
+    }
+    assert!(project.join("one.txt").exists() && outside[0].exists());
 }

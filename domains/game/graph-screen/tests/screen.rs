@@ -422,3 +422,33 @@ fn a_name_that_is_being_typed_stays_with_its_owner() {
     assert_eq!(names, ["pace", "hit"]);
     assert_eq!(*h.state.chosen(), Chosen::Parameter("hit".to_owned()));
 }
+
+/// Writes the window to a folder, for people to look at.
+fn picture(h: &Screen, name: &str) {
+    if let Some(folder) = std::env::var_os("GRAPH_SCREEN_PICTURES") {
+        let path = PathBuf::from(folder).join(format!("{name}.png"));
+        fs::write(path, h.image().encode_png().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn little_room_is_enough() {
+    let folder = folder("narrow");
+    let mut h = open(&folder);
+    for (width, least) in [(1000.0, 480.0), (800.0, 480.0), (640.0, 320.0)] {
+        h.resize([width, 760.0]);
+        h.state.command("frame");
+        h.wait(0.3);
+        picture(&h, &format!("graph-{width}"));
+        let canvas = h.find(Role::Canvas, "Machine body").rect;
+        assert!(canvas.width() >= least, "{width}: {canvas}");
+        assert!(canvas.right() <= width, "{width}: {canvas}");
+        for name in ["Clip walk", "Parameter speed", "Layer base"] {
+            h.click(Role::Button, name);
+            assert!(h.unnamed_controls().is_empty(), "{width}: {name}");
+        }
+        h.click(Role::Button, "State go");
+        assert_eq!(h.state.chosen(), &Chosen::States(["go".to_owned()].into()));
+    }
+    assert!(!h.state.is_dirty(), "looking changes nothing");
+}

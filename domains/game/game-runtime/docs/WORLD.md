@@ -122,6 +122,15 @@ end
   it changes, and `"at": [x, y]` in a state is where it is drawn.
 - Graphs move in steps, and pictures lie between two of them. Events come to `on_event` in the next
   step.
+- `entity:go_limp()` lets a figure fall. Its limbs are made when the model loads: joints that hold
+  hardly any skin, such as fingers, belong to the limb above them. Up to 24 limbs are bodies with joints between
+  them; the pose follows the limbs, and joints without one keep the angle they had. A body that lies still
+  sleeps and costs next to nothing. Characters walk through bodies, and everything else hits them.
+  Bodies stay as they lie in saved games and in parts of the level that sleep.
+- [Swords, riders and crates](../../../../platform/game-script/README.md#carrying-things) go along with a joint or
+  with a whole entity. After each step they are where the pose has the joint, and in each picture exactly where
+  the figure is drawn. What is carried is so in saved games and in parts of the level that sleep, and is loaded where
+  its carrier is. Clips go on in steps like graphs do, so a joint is in the same place at any frame rate.
 - With several players each computer plays the graphs by itself, from the values the server sends.
   Events therefore happen on every computer, and a sound that one starts is heard there only.
 
@@ -137,9 +146,12 @@ builds nothing and pays nothing.
   things that move are walked around, as discs.
 - A whole level is built when it is entered, a level in parts where something is loaded: one square
   of terrain and up to 8 tiles of each size at a time. A played game cuts and builds beside the step
-  and takes what is done; otherwise the game waits, so that the same input gives the same game. A
+  and takes what is done; otherwise the game waits, so that the same input gives the same game. The
+  editor's Play is a played game. A
   walker that is sent beyond what is loaded goes to the nearest loaded place on the way, and on from
   there.
+- A step spends a fixed amount of work on path searches. Walkers that are all sent at once get their
+  ways over the next steps, the longest waiting first, and stand until then.
 - Walking runs after the graphs and before `fixed_update`, so what a script says in a step wins.
   Walkers turn where they go, unless their script has turned them, and set the number `speed` of
   their graph if it has one.

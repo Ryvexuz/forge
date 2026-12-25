@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use asset_db::catalog::resolve_uri;
-use foundation::vec::{DVec3, Vec3};
+use foundation::vec::Vec3;
 use game_runtime::world::{LoadedEffect, STEP, ShownEffect};
 use live_link::level_document::{Sky, Sun, Terrain};
-use preview_stage::{Scene, View};
+use preview_stage::{Floor, Scene, View, extent};
 use studio_ui::Context;
 use vfx::{Air, Blend, Effect, EffectDef, Place, Running, Solid, Tuning};
 
@@ -167,16 +167,6 @@ const PATIENCE: Duration = Duration::from_millis(40);
 /// An effect that ended begins again after this many seconds.
 const PAUSE: f64 = 0.5;
 
-/// Flat ground.
-struct Floor;
-
-impl Solid for Floor {
-    fn ray(&self, from: Vec3, way: Vec3, reach: f32) -> Option<(f32, Vec3)> {
-        let away = -from.y / way.y;
-        (way.y < 0.0 && from.y >= 0.0 && away <= reach).then_some((away, Vec3::Y))
-    }
-}
-
 /// The effect without what `hidden` emitters show. They go on, because others
 /// may start where their particles are.
 fn without(def: &EffectDef, hidden: &BTreeSet<String>) -> EffectDef {
@@ -192,24 +182,6 @@ fn without(def: &EffectDef, hidden: &BTreeSet<String>) -> EffectDef {
         }
     }
     def
-}
-
-/// The middle and radius of where most of the points are, given how much each
-/// of them counts.
-fn most(points: &[(DVec3, f64)]) -> Option<(DVec3, f64)> {
-    let all: f64 = points.iter().map(|(_, weight)| weight).sum();
-    if !(all > 0.0 && all.is_finite()) {
-        return None;
-    }
-    let mean = |of: &dyn Fn(DVec3) -> DVec3| {
-        let sum = points.iter().map(|&(at, weight)| of(at) * weight);
-        sum.fold(DVec3::ZERO, |sum, part| sum + part) * (1.0 / all)
-    };
-    let middle = mean(&|at| at);
-    let apart = mean(&|at| (at - middle) * (at - middle));
-    // Twice the usual distance holds nearly all of them.
-    let widest = apart.x.max(apart.y).max(apart.z).sqrt();
-    Some((middle, 2.5 * widest))
 }
 
 /// Where the document that [`Trial::update`] looks at stands.
@@ -404,30 +376,12 @@ impl Trial {
         let Some((loaded, _)) = &self.going else {
             return;
         };
-        let mut trial = self.begin(loaded.effect.clone());
+        let trial = self.begin(loaded.effect.clone());
         let (place, air) = (trial.place(), self.air());
         let floor = self.setting.ground.then_some(&Floor as &dyn Solid);
-        let begin = Instant::now();
-        let mut seen: Vec<(DVec3, f64)> = Vec::new();
-        for step in 0..90 {
-            trial.step(1.0 / 30.0, place, &air, floor);
-            if step % 6 == 0 {
-                for batch in trial.batches() {
-                    batch.draw(1.0, &mut seen, |drawn| {
-                        let [r, g, b, a] = drawn.color.map(f64::from);
-                        let size = f64::from(drawn.size);
-                        let strength = 0.02 + r.max(g).max(b).clamp(0.0, 4.0);
-                        (drawn.position.into(), a * size * size * strength)
-                    });
-                }
-            }
-            if begin.elapsed() > PATIENCE {
-                break;
-            }
-        }
-        let (middle, radius) = most(&seen).unwrap_or((DVec3::ZERO, 1.0));
+        let extent = extent(trial, place, &air, floor, PATIENCE);
         let size = self.view.pixels().map(f64::from);
-        self.view.camera.frame(middle, radius.max(0.2), size);
+        self.view.camera.frame(extent.middle, extent.radius, size);
         self.view.changes += 1;
     }
 
@@ -450,32 +404,5 @@ impl Trial {
                 .map(|(path, picture)| (path.as_str(), picture))
                 .collect(),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn what_hardly_shows_does_not_count() {
-        let fire = |i: i32| (DVec3::new(f64::from(i % 5) * 0.1, 1.0, 0.0), 1.0);
-        let mut points: Vec<_> = (0..100).map(fire).collect();
-        points.push((DVec3::new(0.0, 50.0, 0.0), 1e-4));
-        let (middle, radius) = most(&points).unwrap();
-        assert!((middle - DVec3::new(0.2, 1.0, 0.0)).length() < 0.01);
-        assert!((0.2..0.5).contains(&radius), "{radius}");
-        assert_eq!(most(&[]), None);
-    }
-
-    #[test]
-    fn the_floor_is_only_hit_from_above() {
-        let down = Vec3::new(0.0, -1.0, 0.0);
-        let from = Vec3::new(1.0, 2.0, 0.0);
-        assert_eq!(Floor.ray(from, down, 3.0), Some((2.0, Vec3::Y)));
-        assert_eq!(Floor.ray(from, down, 1.0), None);
-        assert_eq!(Floor.ray(from, Vec3::Y, 9.0), None);
-        assert_eq!(Floor.ray(from, Vec3::X, 9.0), None);
-        assert_eq!(Floor.ray(from * -1.0, down, 9.0), None);
     }
 }
