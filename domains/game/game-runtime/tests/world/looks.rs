@@ -1,5 +1,7 @@
 //! Lights, colours, effects and things that are not seen, as scripts change them.
 
+use std::collections::BTreeSet;
+
 use foundation::vec::Vec3;
 use game_runtime::world::{Game, GameOptions, Project, Saves, ShownLight, ShownModel};
 use game_script::{Event, GameHost as _, LogLevel};
@@ -36,6 +38,8 @@ pub const SCRIPT: &str = r#"
         end
         if name == "hide" then entity.visible = false end
         if name == "show" then entity.visible = true end
+        if name == "hold" then world.find("Box"):attach_to(entity) end
+        if name == "let go" then world.find("Box"):detach() end
         if name == "play" then own = effects.play("fire", { at = vector.create(9, 5, 0), amount = 0.5 }) end
         if name == "more" then effects.change(own, { amount = 1, tint = vector.create(0, 1, 0) }) end
         if name == "say" then
@@ -55,12 +59,17 @@ pub const SCRIPT: &str = r#"
 "#;
 
 pub fn build(folder: &Folder) -> std::path::PathBuf {
+    build_with(folder, "")
+}
+
+/// The post, and `more` of the level.
+fn build_with(folder: &Folder, more: &str) -> std::path::PathBuf {
     files(folder);
     folder.write("cube.glb", &cube(6));
     let mut assets = write_scripts(folder, &[("post", SCRIPT)]);
     assets.extend(FILES.map(|(name, path)| (name.to_owned(), path.to_owned())));
     assets.push(("cube".to_owned(), "cube.glb".to_owned()));
-    let body = format!("world\n  gravity 0 -9.81 0\n  remember\n{POST}");
+    let body = format!("world\n  gravity 0 -9.81 0\n  remember\n{POST}{more}");
     folder.level("post", &pairs(&assets), &body)
 }
 
@@ -174,6 +183,34 @@ fn what_is_hidden_hides_all_that_hangs_on_it() {
     assert_eq!((lamp(&game), colors(&game)), (Some(USUAL), Some(PLAIN)));
     // It went on burning.
     assert!(count(&game, "sparks") > 25);
+}
+
+#[test]
+fn what_is_held_by_something_hidden_is_hidden() {
+    let folder = Folder::new("looks-held");
+    let more = "entity 4 \"Box\"\n  model cube\n  position 5 0 0\n\
+        entity 5 \"Lid\"\n  parent 4\n  model cube\n  position 0 1 0\n";
+    let mut game = start(&build_with(&folder, more));
+    let shown = |game: &Game| -> BTreeSet<u64> {
+        let picture = game.picture();
+        picture.models.iter().map(|model| model.entity).collect()
+    };
+    let these = BTreeSet::from([4, 5]);
+    wait(&mut game, 2);
+    say(&mut game, "hide");
+    wait(&mut game, 2);
+    assert_eq!(shown(&game), these);
+    // With what hangs on it.
+    say(&mut game, "hold");
+    wait(&mut game, 2);
+    assert_eq!(shown(&game), BTreeSet::new());
+    say(&mut game, "let go");
+    wait(&mut game, 2);
+    assert_eq!(shown(&game), these);
+    say(&mut game, "hold");
+    say(&mut game, "show");
+    wait(&mut game, 2);
+    assert_eq!(shown(&game), BTreeSet::from([1, 4, 5]));
 }
 
 #[test]

@@ -72,22 +72,27 @@ pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimN
 pub use game_physics::Mesh;
 pub use ground::Ground;
 pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
+pub use look::{SceneDress, scene_looks};
 pub use meet::Doors;
-pub use models::{Animation, GraphEvent, Model, ReadyGraph, Rig, Rows, ShownPose, Triangles};
+pub use models::{
+    Animation, GraphEvent, Model, ReadyGraph, Rig, Rows, ShownPose, ToldClip, Triangles,
+};
 pub use net::{Connection, HostOptions, JoinOptions, NETWORK_FILE, NetReport, NetSettings, Role};
 pub use online::{Company, Online, USUAL_PORT, attend, invitation, serve};
 pub use overlay::{Overlay, draw_paint};
 pub use package::{PACKAGE_MANIFEST, Package, Player, export, is_package};
-pub use picture::{Finishing, Picture, ShownEffect, ShownLight, ShownModel, View, lamps_of};
+pub use picture::{
+    Finishing, Picture, ShownEffect, ShownLight, ShownModel, View, lamps_of, looking, seen_by,
+};
 pub use project::{LoadedLevel, Project, is_level};
 pub use refresh::refresh;
 pub use rehearse::{Rehearsed, rehearse};
 pub use run::{SmokeReport, Source, smoke};
 pub use saves::{Saves, user_folder};
 pub use screen::{Choice, Screen};
-pub use sequences::Cover;
+pub use sequences::{Cover, Rest, degrees, has_place, next_to};
 pub use show::Show;
-pub use sound::{SoundCommand, Voice};
+pub use sound::{SCRIPT_RANGE, SoundCommand, Voice};
 pub use speaker::Speaker;
 pub use state::{STEP, TERRAIN_ENTITY, World};
 pub use stream::PartsReport;

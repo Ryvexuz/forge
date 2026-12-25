@@ -7,10 +7,11 @@
 use std::collections::BTreeMap;
 
 use game_script::{EffectChange, EntityId, GraphValue, LightNow, Look, LookHost};
-use live_link::level_document::{Light, LightKind};
+use live_link::level_document::{Effect, Light, LightKind};
 use vfx::Tuning;
 
 use super::effects::tuning_of;
+use super::entities::Entity;
 use super::state::World;
 
 /// Names of looks begin with this, and no graph has such names.
@@ -76,6 +77,46 @@ pub(super) struct SceneLook {
     count: usize,
 }
 
+/// The names of the looks that a cutscene can change, and how many numbers each of them has.
+pub fn scene_looks() -> impl Iterator<Item = (&'static str, usize)> {
+    SCENE_NAMES.iter().map(|&(name, _, count)| (name, count))
+}
+
+/// How something looks with what a cutscene says of it, to show a level as one has it while no game
+/// plays.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneDress {
+    pub visible: bool,
+    /// `None` while it is off, and without one.
+    pub light: Option<Light>,
+    pub tint: [f32; 3],
+    pub glow: [f32; 3],
+    pub effect: Option<Tuning>,
+}
+
+impl SceneDress {
+    /// `light` and `effect` are those of the level. Values that are no looks change nothing here.
+    pub fn new<'a>(
+        light: Option<&Light>,
+        effect: Option<&Effect>,
+        values: impl IntoIterator<Item = (&'a str, &'a [f32])>,
+    ) -> Self {
+        let mut worn = Worn::default();
+        for (name, value) in values {
+            if let Some(look) = SceneLook::named(name).filter(|look| look.count == value.len()) {
+                worn.follow(look, Some(value));
+            }
+        }
+        Self {
+            visible: worn.is_on(VISIBLE),
+            light: light.and_then(|light| lit(Some(worn), light)),
+            tint: worn.color(TINT, [1.0; 3]),
+            glow: worn.color(GLOW, [0.0; 3]),
+            effect: effect.map(|effect| worn.tune(tuning_of(effect))),
+        }
+    }
+}
+
 impl SceneLook {
     pub fn named(name: &str) -> Option<Self> {
         let known = SCENE_NAMES.iter().find(|(known, ..)| *known == name);
@@ -88,6 +129,17 @@ impl SceneLook {
 pub(super) struct Worn([Option<f32>; NAMES.len()]);
 
 impl Worn {
+    /// Does what a cutscene says of a look, or with `None` takes it back.
+    fn follow(&mut self, SceneLook { place, count }: SceneLook, value: Option<&[f32]>) {
+        for at in 0..count {
+            self.0[place + at] = value.map(|value| match place {
+                // Between on and off it is what is nearer.
+                VISIBLE | LIGHT | EFFECT => f32::from(u8::from(value[at] >= 0.5)),
+                _ => value[at].max(0.0),
+            });
+        }
+    }
+
     /// This one, and below it another one.
     fn over(&self, other: &Self) -> Self {
         Self(std::array::from_fn(|place| {
@@ -203,7 +255,7 @@ impl World {
             if self.looks.is_hidden(id) {
                 return true;
             }
-            next = self.entities.get(id).and_then(|entity| entity.parent);
+            next = self.entities.get(id).and_then(Entity::base);
         }
         false
     }
@@ -261,13 +313,7 @@ impl World {
             }
         }
         let worn = self.looks.scenes.entry(entity).or_default();
-        for at in 0..count {
-            worn.0[place + at] = value.map(|value| match place {
-                // Between on and off it is what is nearer.
-                VISIBLE | LIGHT | EFFECT => f32::from(u8::from(value[at] >= 0.5)),
-                _ => value[at].max(0.0),
-            });
-        }
+        worn.follow(look, value);
         if worn.0.iter().all(Option::is_none) {
             self.looks.scenes.remove(&entity);
         }

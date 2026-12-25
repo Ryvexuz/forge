@@ -98,8 +98,9 @@ struct Play {
 /// The figure, the file and the name of a clip.
 type ClipKey = (EntityId, Option<String>, String);
 
+/// Where a role is without keys.
 #[derive(Clone, Copy, Debug)]
-struct Rest {
+pub struct Rest {
     position: Vec3,
     /// Degrees.
     turn: [f32; 3],
@@ -161,7 +162,7 @@ pub(super) struct SceneView {
 }
 
 impl Rest {
-    fn new(at: Transform) -> Self {
+    pub fn new(at: Transform) -> Self {
         Self {
             position: at.translation,
             turn: degrees(at.rotation),
@@ -172,7 +173,7 @@ impl Rest {
 
 /// Of the two ways to say a turn in degrees around x, y and z, the one that leans less. Somebody
 /// upright only turns around y then, whichever way they face.
-fn degrees(turn: Quat) -> [f32; 3] {
+pub fn degrees(turn: Quat) -> [f32; 3] {
     let (x, y, z) = turn.to_euler_xyz();
     let one = [x, y, z].map(f32::to_degrees);
     let half = |angle: f32| angle - 180.0_f32.copysign(angle);
@@ -186,7 +187,7 @@ fn degrees(turn: Quat) -> [f32; 3] {
 }
 
 /// Where a role is, next to what its place is given by.
-fn next_to(part: &PartNow<'_>, rest: &Rest) -> Transform {
+pub fn next_to(part: &PartNow<'_>, rest: &Rest) -> Transform {
     let pick = |now: [Option<f32>; 3], rest: [f32; 3]| {
         std::array::from_fn::<_, 3, _>(|axis| now[axis].unwrap_or(rest[axis]))
     };
@@ -198,7 +199,8 @@ fn next_to(part: &PartNow<'_>, rest: &Rest) -> Transform {
     )
 }
 
-fn has_place(part: &PartNow<'_>) -> bool {
+/// Whether a cutscene says where a role is.
+pub fn has_place(part: &PartNow<'_>) -> bool {
     let axes = [part.position, part.turn, part.size];
     part.held.is_some() || axes.into_iter().flatten().any(|axis| axis.is_some())
 }
