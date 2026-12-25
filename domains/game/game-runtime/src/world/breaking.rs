@@ -1090,8 +1090,10 @@ impl Breaking {
         broken.or_else(|| self.whole.contains_key(&id).then_some(0.0))
     }
 
-    /// The parts of a broken entity that lie or stand still, and are more than crumbs.
-    pub fn resting(&self, id: EntityId, physics: &Physics) -> Vec<Id> {
+    /// The parts of a broken entity that lie or stand still, and are more than crumbs. What stands
+    /// keeps its body while pieces come off, so each part says how many are left of it, too: they
+    /// only get fewer.
+    pub fn resting(&self, id: EntityId, physics: &Physics) -> Vec<(Id, usize)> {
         let parts = self.destruction.clusters(physics);
         let still = |body: Id| physics.body(body).is_some_and(|state| state.sleeping);
         let large = |body: Id| {
@@ -1100,19 +1102,25 @@ impl Breaking {
         };
         parts
             .filter(|p| p.object == id && (p.anchored || still(p.body)) && large(p.body))
-            .map(|p| p.body)
+            .map(|p| (p.body, p.chunks))
             .collect()
     }
 
     /// The convex shapes in the world that some parts of a broken entity are made of.
-    pub fn hulls(&self, id: EntityId, bodies: &[Id], physics: &Physics) -> Vec<Vec<Vec3>> {
+    pub fn hulls(
+        &self,
+        id: EntityId,
+        parts_at_rest: &[(Id, usize)],
+        physics: &Physics,
+    ) -> Vec<Vec<Vec3>> {
         let Some(pieces) = (self.broken.get(&id)).and_then(|b| b.whole.model.pieces.as_ref())
         else {
             return Vec::new();
         };
         let parts = self.destruction.clusters(physics);
         let mut out = Vec::new();
-        for part in parts.filter(|p| bodies.contains(&p.body)) {
+        let wanted = |body: Id| parts_at_rest.iter().any(|(there, _)| *there == body);
+        for part in parts.filter(|p| wanted(p.body)) {
             let at = part.transform;
             let hulls = part.pieces.iter();
             for hull in hulls.flat_map(|&piece| &pieces.cut.shape.pieces[piece].hulls) {

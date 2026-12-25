@@ -13,7 +13,7 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use rapier3d::parry::shape::SharedShape;
 use rapier3d::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +41,10 @@ impl Moving {
 
 pub(crate) struct Entity {
     pub(crate) body: RigidBodyHandle,
+    /// The only one, or one of its parts.
     pub(crate) collider: ColliderHandle,
+    /// For a body made of parts, each part's collider until it is taken away.
+    parts: Vec<Option<ColliderHandle>>,
     pub(crate) kind: Kind,
     scale: Vec3,
     /// The shape and offset as given, for scaling again. Characters keep
@@ -55,6 +58,23 @@ pub(crate) struct Entity {
     drive: Option<Vec3>,
     /// The turn rate a kinematic body was given, which turns it every step.
     spin: Option<Vec3>,
+}
+
+impl Entity {
+    fn new(body: RigidBodyHandle, collider: ColliderHandle, kind: Kind, scale: Vec3) -> Self {
+        Self {
+            body,
+            collider,
+            parts: Vec::new(),
+            kind,
+            scale,
+            source: None,
+            weighed: false,
+            target: None,
+            drive: None,
+            spin: None,
+        }
+    }
 }
 
 /// A turn rate without its parts about locked axes, which Rapier would keep
@@ -243,47 +263,195 @@ impl World {
             types |=
                 ActiveCollisionTypes::KINEMATIC_FIXED | ActiveCollisionTypes::KINEMATIC_KINEMATIC;
         }
-        let collider = weightless(kind, collider)
+        let collider = self.collider(kind, layer, collider);
+        let (body, collider) = self.rapier.insert(body, collider);
+        self.entities
+            .insert(id, Entity::new(body, collider, kind, scale));
+        self.owners.insert(collider, id);
+        self.refresh(collider);
+    }
+
+    /// What every collider of an entity of this kind and layer is given.
+    fn collider(&self, kind: Kind, layer: Layer, collider: ColliderBuilder) -> ColliderBuilder {
+        let mut types = ActiveCollisionTypes::default();
+        if kind == Kind::Sensor {
+            // So that characters and platforms are noticed too.
+            types |=
+                ActiveCollisionTypes::KINEMATIC_FIXED | ActiveCollisionTypes::KINEMATIC_KINEMATIC;
+        }
+        weightless(kind, collider)
             .sensor(kind == Kind::Sensor)
             .active_events(ActiveEvents::COLLISION_EVENTS)
             .active_collision_types(types)
-            .collision_groups(self.groups(layer));
-        let (body, collider) = self.rapier.insert(body, collider);
-        self.entities.insert(
-            id,
-            Entity {
-                body,
-                collider,
-                kind,
-                scale,
-                source: None,
-                weighed: false,
-                target: None,
-                drive: None,
-                spin: None,
-            },
-        );
-        self.owners.insert(collider, id);
-        self.refresh(collider);
+            .collision_groups(self.groups(layer))
+    }
+
+    /// Adds a static body with a collider of its own for each part of a
+    /// compound shape, so that parts can be taken away without building the
+    /// rest again. It is one body to everything else: one id, and one begin
+    /// and end of contact with whatever touches any of it.
+    pub fn add_parts(&mut self, id: Id, spec: &BodySpec) -> Result<(), Error> {
+        if self.entities.contains_key(&id) {
+            return Err(Error::Exists(id));
+        }
+        shape::validate(spec)?;
+        let crate::types::Shape::Compound(parts) = &spec.shape else {
+            return Err(Error::Invalid("parts of a shape that is not a compound"));
+        };
+        if spec.body != BodyType::Static || spec.transform.scale != Vec3::ONE || parts.is_empty() {
+            return Err(Error::Invalid("body of parts"));
+        }
+        // All built before anything is added, so that a bad part adds nothing.
+        let mut colliders = Vec::with_capacity(parts.len());
+        for (place, turn, part) in parts {
+            if !finite(*place)
+                || matches!(
+                    part,
+                    crate::types::Shape::Compound(_)
+                        | crate::types::Shape::TriMesh { .. }
+                        | crate::types::Shape::Heightfield { .. }
+                )
+            {
+                return Err(Error::Invalid("compound part"));
+            }
+            let at = Vec3::new(
+                spec.offset.x + place.x,
+                spec.offset.y + place.y,
+                spec.offset.z + place.z,
+            );
+            colliders.push(
+                ColliderBuilder::new(shape::build(part, Vec3::ONE, false)?)
+                    .position(pose(at, *turn))
+                    .friction(spec.friction)
+                    .restitution(spec.bounce),
+            );
+        }
+        let position = pose(spec.transform.translation, spec.transform.rotation);
+        // The parts are not attached to the body: Rapier goes over every
+        // collider of a body that loses one, which for thousands of parts
+        // costs tens of milliseconds a time. Free colliders are fixed too.
+        let body = self
+            .rapier
+            .insert_body(RigidBodyBuilder::fixed().pose(position));
+        let mut handles = Vec::with_capacity(colliders.len());
+        for collider in colliders {
+            let mut collider = self.collider(Kind::Static, spec.layer, collider).build();
+            collider.set_position(position * *collider.position());
+            let handle = self.rapier.insert_collider(collider, None);
+            self.owners.insert(handle, id);
+            self.refresh(handle);
+            handles.push(Some(handle));
+        }
+        let first = handles
+            .first()
+            .copied()
+            .flatten()
+            .ok_or(Error::Invalid("body of parts"))?;
+        self.entities
+            .insert(id, Entity::new(body, first, Kind::Static, Vec3::ONE));
+        if let Some(entity) = self.entities.get_mut(&id) {
+            entity.parts = handles;
+        }
+        Ok(())
+    }
+
+    /// Takes parts away from a body made with [`World::add_parts`], named by
+    /// their places in the compound it was added with. Ones already gone are
+    /// passed over. Taking the last is an error: remove the body instead.
+    pub fn remove_parts(&mut self, id: Id, parts: &[usize]) -> Result<(), Error> {
+        let entity = self.entities.get(&id).ok_or(Error::Unknown(id))?;
+        let gone: BTreeSet<usize> = parts
+            .iter()
+            .copied()
+            .filter(|&p| entity.parts.get(p).is_some_and(Option::is_some))
+            .collect();
+        if parts.iter().any(|&p| p >= entity.parts.len()) {
+            return Err(Error::Invalid("part"));
+        }
+        if gone.len() == entity.parts.iter().flatten().count() {
+            return Err(Error::Invalid("the last part"));
+        }
+        // What touched any of them, to be told if it no longer touches.
+        let mut touched = BTreeSet::new();
+        for &part in &gone {
+            let Some(handle) = self
+                .entities
+                .get_mut(&id)
+                .and_then(|e| e.parts[part].take())
+            else {
+                continue;
+            };
+            touched.extend(self.neighbours(handle));
+            self.wake_neighbours(handle);
+            self.rapier.remove_collider(handle);
+            self.owners.remove(&handle);
+        }
+        let entity = self.entities.get_mut(&id).ok_or(Error::Unknown(id))?;
+        if !entity.parts.contains(&Some(entity.collider)) {
+            entity.collider = entity
+                .parts
+                .iter()
+                .flatten()
+                .next()
+                .copied()
+                .ok_or(Error::Invalid("the last part"))?;
+        }
+        for other in touched {
+            let pair = self.pair(id, other);
+            if self.touching.contains_key(&pair.0) && !self.still_touching(other, id) {
+                self.touching.remove(&pair.0);
+                self.recheck.remove(&pair.0);
+                let (a, b) = pair.0;
+                self.removed.push(ContactEvent::End {
+                    a,
+                    b,
+                    sensor: pair.1,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Entities with a collider in contact or overlap with this one.
+    fn neighbours(&self, collider: ColliderHandle) -> Vec<Id> {
+        let narrow = &self.rapier.narrow_phase;
+        let touched = narrow
+            .contact_pairs_with(collider)
+            .filter(|pair| pair.has_any_active_contact())
+            .map(|pair| (pair.collider1, pair.collider2))
+            .chain(
+                narrow
+                    .intersection_pairs_with(collider)
+                    .filter(|&(_, _, overlaps)| overlaps)
+                    .map(|(a, b, _)| (a, b)),
+            );
+        touched
+            .filter_map(|(a, b)| {
+                let other = if a == collider { b } else { a };
+                self.owners.get(&other).copied()
+            })
+            .collect()
+    }
+
+    /// Whether any collider of `one` still touches any of `other`, looked for
+    /// from the side of `one`.
+    fn still_touching(&self, one: Id, other: Id) -> bool {
+        let Some(entity) = self.entities.get(&one) else {
+            return false;
+        };
+        let has = |handle| self.neighbours(handle).contains(&other);
+        if entity.parts.is_empty() {
+            has(entity.collider)
+        } else {
+            entity.parts.iter().flatten().any(|&h| has(h))
+        }
     }
 
     /// A fixed body for ground, without a collider.
     pub(crate) fn insert_ground(&mut self, id: Id) {
         let body = self.rapier.bodies.insert(RigidBodyBuilder::fixed());
-        self.entities.insert(
-            id,
-            Entity {
-                body,
-                collider: ColliderHandle::invalid(),
-                kind: Kind::Static,
-                scale: Vec3::ONE,
-                source: None,
-                weighed: false,
-                target: None,
-                drive: None,
-                spin: None,
-            },
-        );
+        let ground = Entity::new(body, ColliderHandle::invalid(), Kind::Static, Vec3::ONE);
+        self.entities.insert(id, ground);
     }
 
     pub(crate) fn ground_body(&self, id: Id) -> Result<RigidBodyHandle, Error> {
@@ -344,26 +512,23 @@ impl World {
     /// end at the next step.
     pub fn remove(&mut self, id: Id) -> Result<(), Error> {
         let entity = self.entities.remove(&id).ok_or(Error::Unknown(id))?;
-        self.wake_neighbours(entity.collider);
         self.part(id);
-        let tiles: Vec<_> = self
-            .grounds
-            .get(&id)
-            .into_iter()
-            .flat_map(BTreeMap::values)
-            .copied()
-            .collect();
-        for tile in tiles {
-            self.wake_neighbours(tile);
+        let tiles = self.grounds.remove(&id).unwrap_or_default();
+        let mut colliders: Vec<ColliderHandle> = tiles.into_values().collect();
+        if entity.parts.is_empty() {
+            colliders.push(entity.collider);
+        } else {
+            colliders.extend(entity.parts.iter().flatten());
+        }
+        for &collider in &colliders {
+            self.wake_neighbours(collider);
+        }
+        // Parts hang from no body, and go one by one.
+        for &part in entity.parts.iter().flatten() {
+            self.rapier.remove_collider(part);
         }
         self.rapier.remove_body(entity.body);
-        self.owners.remove(&entity.collider);
-        for collider in self
-            .grounds
-            .remove(&id)
-            .into_iter()
-            .flat_map(BTreeMap::into_values)
-        {
+        for collider in colliders {
             self.owners.remove(&collider);
         }
         self.characters.remove(&id);
@@ -541,15 +706,38 @@ impl World {
         }
         let entity = self.entities.get_mut(&id).ok_or(Error::Unknown(id))?;
         entity.target = None;
-        let (body, collider) = (entity.body, entity.collider);
-        self.wake_neighbours(collider);
+        let body = entity.body;
+        let entity_has_parts = !entity.parts.is_empty();
+        let colliders: Vec<ColliderHandle> = if entity.parts.is_empty() {
+            vec![entity.collider]
+        } else {
+            entity.parts.iter().flatten().copied().collect()
+        };
+        for &collider in &colliders {
+            self.wake_neighbours(collider);
+        }
+        let to = pose(position, turn);
+        let mut moved = None;
         if let Some(body) = self.rapier.bodies.get_mut(body) {
-            body.set_position(pose(position, turn), true);
+            moved = Some(to * body.position().inverse());
+            body.set_position(to, true);
+        }
+        // Parts hang from no body, and are carried by hand.
+        if let Some(moved) = moved
+            && entity_has_parts
+        {
+            for &collider in &colliders {
+                if let Some(c) = self.rapier.colliders.get_mut(collider) {
+                    c.set_position(moved * *c.position());
+                }
+            }
         }
         if let Some(character) = self.characters.get_mut(&id) {
             character.land_afresh();
         }
-        self.refresh(collider);
+        for collider in colliders {
+            self.refresh(collider);
+        }
         Ok(())
     }
 
@@ -574,6 +762,9 @@ impl World {
         let entity = self.entities.get(&id).ok_or(Error::Unknown(id))?;
         if entity.weighed {
             return Err(Error::Invalid("scale of a body with a mass frame"));
+        }
+        if !entity.parts.is_empty() {
+            return Err(Error::Invalid("scale of a body of parts"));
         }
         let (body, collider, kind) = (entity.body, entity.collider, entity.kind);
         let (geometry, offset, lift) = match &entity.source {
@@ -734,17 +925,20 @@ impl World {
     /// The two entities of a pair in the order events report them, and whether
     /// the first is a sensor.
     fn key(&self, a: ColliderHandle, b: ColliderHandle) -> Option<((Id, Id), bool)> {
-        let (a, b) = (*self.owners.get(&a)?, *self.owners.get(&b)?);
+        Some(self.pair(*self.owners.get(&a)?, *self.owners.get(&b)?))
+    }
+
+    fn pair(&self, a: Id, b: Id) -> ((Id, Id), bool) {
         let (low, high) = (a.min(b), a.max(b));
         let sensor = |id| {
             self.entities
                 .get(&id)
                 .is_some_and(|e| e.kind == Kind::Sensor)
         };
-        Some(match (sensor(low), sensor(high)) {
+        match (sensor(low), sensor(high)) {
             (false, true) => ((high, low), true),
             (first, _) => ((low, high), first),
-        })
+        }
     }
 
     fn of_a_character(&self, (a, b): (Id, Id)) -> bool {
@@ -776,7 +970,7 @@ impl World {
         let (point, normal, impulse, closing) = if sensor {
             (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0)
         } else {
-            self.contact(a, first, second)
+            self.contact(pair, first, second)
         };
         self.events.push(ContactEvent::Begin {
             a,
@@ -790,20 +984,65 @@ impl World {
     }
 
     /// Point in the middle of the push, normal from `a`, impulse and closing
-    /// speed of the contact between two colliders.
+    /// speed of the contact between `a` and `b`, which `first` and `second` are
+    /// colliders of. For a body of parts it is everything between the two, at
+    /// the deepest point.
     fn contact(
         &self,
-        a: Id,
+        (a, b): (Id, Id),
         first: ColliderHandle,
         second: ColliderHandle,
     ) -> (Vec3, Vec3, f32, f32) {
         let none = (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0);
-        let Some(pair) = self.rapier.narrow_phase.contact_pair(first, second) else {
+        let parts_of = |id| self.entities.get(&id).map(|e| &e.parts);
+        let (Some(of_a), Some(of_b)) = (parts_of(a), parts_of(b)) else {
             return none;
         };
-        let Some((manifold, deepest)) = pair.find_deepest_contact() else {
+        if of_a.is_empty() && of_b.is_empty() {
+            let pair = self.rapier.narrow_phase.contact_pair(first, second);
+            return pair
+                .and_then(|pair| self.pair_contact(a, pair))
+                .map_or(none, |(_, contact)| contact);
+        }
+        // Looked for from the side that has one collider.
+        let (one, other) = if of_a.is_empty() { (a, b) } else { (b, a) };
+        let Some(entity) = self.entities.get(&one) else {
             return none;
         };
+        let mut all = none;
+        let mut deepest = f32::INFINITY;
+        let colliders = entity.parts.iter().flatten().copied();
+        let single = entity.parts.is_empty().then_some(entity.collider);
+        for collider in colliders.chain(single) {
+            for pair in self.rapier.narrow_phase.contact_pairs_with(collider) {
+                let far = if pair.collider1 == collider {
+                    pair.collider2
+                } else {
+                    pair.collider1
+                };
+                if self.owners.get(&far) != Some(&other) {
+                    continue;
+                }
+                let Some((distance, (point, normal, impulse, closing))) =
+                    self.pair_contact(a, pair)
+                else {
+                    continue;
+                };
+                all.2 += impulse;
+                all.3 = all.3.max(closing);
+                if distance < deepest {
+                    deepest = distance;
+                    (all.0, all.1) = (point, normal);
+                }
+            }
+        }
+        all
+    }
+
+    /// The same for one pair of colliders, with how far apart they are at their
+    /// deepest.
+    fn pair_contact(&self, a: Id, pair: &ContactPair) -> Option<(f32, (Vec3, Vec3, f32, f32))> {
+        let (manifold, contact) = pair.find_deepest_contact()?;
         let place = |collider, sub: Option<&Pose>, local| {
             let at = self.rapier.colliders.get(collider)?.position();
             Some(match sub {
@@ -815,7 +1054,7 @@ impl World {
         // the first of its corners.
         let hits = manifold.points.iter().filter(|p| p.data.impulse > 0.0);
         let total: f32 = hits.clone().map(|p| p.data.impulse).sum();
-        let (mut in_first, mut in_second) = (deepest.local_p1, deepest.local_p2);
+        let (mut in_first, mut in_second) = (contact.local_p1, contact.local_p2);
         if total > 0.0 {
             (in_first, in_second) = (Vector::ZERO, Vector::ZERO);
             for hit in hits {
@@ -823,12 +1062,8 @@ impl World {
                 in_second += hit.local_p2 * (hit.data.impulse / total);
             }
         }
-        let (Some(p1), Some(p2)) = (
-            place(pair.collider1, manifold.subshape_pos1(), in_first),
-            place(pair.collider2, manifold.subshape_pos2(), in_second),
-        ) else {
-            return none;
-        };
+        let p1 = place(pair.collider1, manifold.subshape_pos1(), in_first)?;
+        let p2 = place(pair.collider2, manifold.subshape_pos2(), in_second)?;
         let at = (p1 + p2) * 0.5;
         // Rapier's normal is from its first collider towards its second.
         let towards = manifold.data.normal;
@@ -839,7 +1074,8 @@ impl World {
         if self.owners.get(&pair.collider1) != Some(&a) {
             normal = Vec3::new(-normal.x, -normal.y, -normal.z);
         }
-        (vec3(at), normal, pair.total_impulse_magnitude(), closing)
+        let impulse = pair.total_impulse_magnitude();
+        Some((contact.dist, (vec3(at), normal, impulse, closing)))
     }
 
     fn ended(&mut self, first: ColliderHandle, second: ColliderHandle) {
@@ -853,7 +1089,14 @@ impl World {
             let id = self.owners.get(&ground);
             id.is_some_and(|id| self.touches_ground(*id, other, ground))
         };
-        if other_tile(first, second) || other_tile(second, first) {
+        let in_parts = |id| self.entities.get(&id).is_some_and(|e| !e.parts.is_empty());
+        let (a, b) = pair;
+        // Looked for from the other side, which has the fewer colliders.
+        if other_tile(first, second)
+            || other_tile(second, first)
+            || in_parts(a) && self.still_touching(b, a)
+            || in_parts(b) && self.still_touching(a, b)
+        {
             return;
         }
         if let Some(sensor) = self.touching.remove(&pair) {

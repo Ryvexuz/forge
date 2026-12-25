@@ -181,7 +181,7 @@ pub(super) struct Walk {
     /// Kinematic things that moved and have not rested long enough.
     settling: BTreeSet<EntityId>,
     /// What came apart, with its parts that are in the surfaces.
-    broken: BTreeMap<EntityId, Vec<u64>>,
+    broken: BTreeMap<EntityId, Vec<(u64, usize)>>,
     /// Side of a part of the level, for one that is loaded in parts.
     cell: Option<f32>,
     /// The parts whose terrain is in the surfaces.

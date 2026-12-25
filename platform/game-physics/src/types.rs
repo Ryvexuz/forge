@@ -95,6 +95,8 @@ pub enum Shape {
     },
     /// Several shapes rigidly joined, each placed in the body's space.
     Compound(Vec<(Vec3, Quat, Shape)>),
+    /// A shape built ahead of time. It cannot be scaled.
+    Ready(crate::ReadyShape),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

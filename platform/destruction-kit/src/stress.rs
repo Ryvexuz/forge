@@ -6,9 +6,10 @@
 //! statically determinate, as a cantilever is, those are exact whatever the
 //! stiffness; elsewhere they are shared out by stiffness.
 //!
-//! The solver is conjugate gradients, which a [`Check`] can stop and resume,
-//! so that a large structure is worked out over several steps. It works in
-//! counts of operations, never in time, and so does the same on every machine.
+//! The solver is conjugate gradients. A [`Check`] can stop and resume it, its
+//! setting up and the reading of the stresses alike, so that a large structure
+//! is worked out over several steps. It works in counts of operations, never
+//! in time, and so does the same on every machine.
 
 use foundation::vec::DVec3;
 
@@ -73,17 +74,19 @@ impl Lattice {
         )
     }
 
-    /// The loads that would hold the blocks at `x`.
-    fn apply(&self, x: &[Six], out: &mut [Six]) {
-        out.fill(Six::default());
-        for (i, joint) in self.joints.iter().enumerate() {
-            let (force, moment) = self.carried(x, i);
-            for (n, sign) in [(joint.a, -1.0), (joint.b, 1.0)] {
-                let arm = joint.at - self.nodes[n].at;
-                out[n].u += force * sign;
-                out[n].t += (arm.cross(force) + moment) * sign;
-            }
+    /// Adds to `out` the loads joint `i` takes to hold the blocks at `x`.
+    fn pull(&self, x: &[Six], out: &mut [Six], i: usize) {
+        let joint = &self.joints[i];
+        let (force, moment) = self.carried(x, i);
+        for (n, sign) in [(joint.a, -1.0), (joint.b, 1.0)] {
+            let arm = joint.at - self.nodes[n].at;
+            out[n].u += force * sign;
+            out[n].t += (arm.cross(force) + moment) * sign;
         }
+    }
+
+    /// Fixed blocks take whatever they are given.
+    fn hold(&self, out: &mut [Six]) {
         for (value, node) in out.iter_mut().zip(&self.nodes) {
             if node.fixed {
                 *value = Six::default();
@@ -91,25 +94,32 @@ impl Lattice {
         }
     }
 
-    /// The inverse of each block's own 6 × 6 stiffness, to speed the solver.
-    fn blocks(&self) -> Vec<[[f64; 6]; 6]> {
-        let mut blocks = vec![[[0.0_f64; 6]; 6]; self.nodes.len()];
-        for (joint, &(kt, kr)) in self.joints.iter().zip(&self.stiffness) {
-            for n in [joint.a, joint.b] {
-                let jacobian = lever(joint.at - self.nodes[n].at);
-                for i in 0..6 {
-                    for j in 0..6 {
-                        for row in &jacobian {
-                            blocks[n][i][j] += kt * row[i] * row[j];
-                        }
+    /// The loads that would hold the blocks at `x`.
+    fn apply(&self, x: &[Six], out: &mut [Six]) {
+        out.fill(Six::default());
+        for i in 0..self.joints.len() {
+            self.pull(x, out, i);
+        }
+        self.hold(out);
+    }
+
+    /// Adds joint `i` to the 6 × 6 stiffness of each block it holds.
+    fn weigh_in(&self, blocks: &mut [[[f64; 6]; 6]], i: usize) {
+        let joint = &self.joints[i];
+        let (kt, kr) = self.stiffness[i];
+        for n in [joint.a, joint.b] {
+            let jacobian = lever(joint.at - self.nodes[n].at);
+            for i in 0..6 {
+                for j in 0..6 {
+                    for row in &jacobian {
+                        blocks[n][i][j] += kt * row[i] * row[j];
                     }
                 }
-                for (i, row) in blocks[n].iter_mut().enumerate().skip(3) {
-                    row[i] += kr;
-                }
+            }
+            for (i, row) in blocks[n].iter_mut().enumerate().skip(3) {
+                row[i] += kr;
             }
         }
-        blocks.into_iter().map(invert).collect()
     }
 }
 
@@ -161,7 +171,8 @@ struct Coarse {
 }
 
 impl Coarse {
-    fn new(lattice: &Lattice) -> Self {
+    /// Groups the blocks and finds their middles; the matrix is still empty.
+    fn new(lattice: &Lattice) -> (Self, Vec<DVec3>) {
         let group = groups(lattice);
         let count = group
             .iter()
@@ -186,39 +197,63 @@ impl Coarse {
             .map(|(node, &g)| middle.get(g).map_or(DVec3::ZERO, |&m| node.at - m))
             .collect();
         let size = count * 6;
-        let mut matrix = vec![0.0; size * size];
-        for (joint, &(kt, kr)) in lattice.joints.iter().zip(&lattice.stiffness) {
-            // Within one group a rigid move strains nothing.
-            if group[joint.a] == group[joint.b] {
+        let coarse = Self {
+            group,
+            arm,
+            size,
+            factor: vec![0.0; size * size],
+        };
+        (coarse, middle)
+    }
+
+    /// Adds joint `i` to the matrix, and says what work that was.
+    fn weigh_in(&mut self, lattice: &Lattice, middle: &[DVec3], i: usize) -> usize {
+        let joint = &lattice.joints[i];
+        let (kt, kr) = lattice.stiffness[i];
+        // Within one group a rigid move strains nothing.
+        if self.group[joint.a] == self.group[joint.b] {
+            return 1;
+        }
+        // How the joint moves apart and turns apart per unknown.
+        let mut rows = [[(0, 0.0); 12]; 6];
+        let mut filled = [0; 6];
+        for (n, sign) in [(joint.a, -1.0), (joint.b, 1.0)] {
+            let g = self.group[n];
+            if g == usize::MAX {
                 continue;
             }
-            // How the joint moves apart and turns apart per unknown.
-            let mut rows: [Vec<(usize, f64)>; 6] = Default::default();
-            for (n, sign) in [(joint.a, -1.0), (joint.b, 1.0)] {
-                let g = group[n];
-                if g == usize::MAX {
-                    continue;
-                }
-                let base = g * 6;
-                for (row, values) in rows.iter_mut().zip(lever(joint.at - middle[g])) {
-                    row.extend((0..6).map(|k| (base + k, values[k] * sign)));
-                }
-                for (k, row) in rows.iter_mut().skip(3).enumerate() {
-                    row.push((base + 3 + k, sign));
+            let base = g * 6;
+            let arms = lever(joint.at - middle[g]);
+            for (k, row) in rows.iter_mut().enumerate() {
+                if k < 3 {
+                    for (j, &value) in arms[k].iter().enumerate() {
+                        row[filled[k]] = (base + j, value * sign);
+                        filled[k] += 1;
+                    }
+                } else {
+                    row[filled[k]] = (base + k, sign);
+                    filled[k] += 1;
                 }
             }
-            for (k, row) in rows.iter().enumerate() {
-                let stiffness = if k < 3 { kt } else { kr };
-                for &(i, a) in row {
-                    for &(j, b) in row {
-                        if j <= i {
-                            matrix[i * size + j] += stiffness * a * b;
-                        }
+        }
+        let size = self.size;
+        for (k, (row, &filled)) in rows.iter().zip(&filled).enumerate() {
+            let stiffness = if k < 3 { kt } else { kr };
+            for &(i, a) in &row[..filled] {
+                for &(j, b) in &row[..filled] {
+                    if j <= i {
+                        self.factor[i * size + j] += stiffness * a * b;
                     }
                 }
             }
         }
-        // Cholesky in place. An unknown that nothing holds is left out.
+        COARSE_JOINT
+    }
+
+    /// Cholesky in place. An unknown that nothing holds is left out.
+    fn solve_ready(&mut self) {
+        let size = self.size;
+        let matrix = &mut self.factor;
         for i in 0..size {
             let own = matrix[i * size + i];
             for j in 0..=i {
@@ -234,12 +269,6 @@ impl Coarse {
                     f64::INFINITY
                 };
             }
-        }
-        Self {
-            group,
-            arm,
-            size,
-            factor: matrix,
         }
     }
 
@@ -338,16 +367,36 @@ fn dot(a: &[Six], b: &[Six]) -> f64 {
         .sum()
 }
 
-/// What setting a check up costs, in iterations' worth.
-const SETUP: usize = 4;
+// What one item of setting up costs, in units of one block or joint passed
+// over in an iteration (about 25 ns).
+const BLOCK_JOINT: usize = 6;
+const INVERSE: usize = 8;
+const GROUPING: usize = 3;
+const COARSE_JOINT: usize = 30;
+
+/// How far a check has got. The numbers are how many items are done.
+enum Stage {
+    Stiffness,
+    Blocks(usize),
+    Inverses(usize),
+    Groups,
+    Coarse(usize),
+    Factor,
+    Start(usize),
+    Solve,
+    Read,
+    Done,
+}
 
 /// A load being worked out.
 pub(crate) struct Check {
     lattice: Lattice,
     blocks: Vec<[[f64; 6]; 6]>,
     coarse: Coarse,
+    middle: Vec<DVec3>,
     /// How far each block gives, so far.
     x: Vec<Six>,
+    load: Vec<Six>,
     residual: Vec<Six>,
     direction: Vec<Six>,
     scratch: Vec<Six>,
@@ -356,62 +405,57 @@ pub(crate) struct Check {
     /// The squared residual to stop at.
     small: f64,
     iterations: usize,
+    /// The stresses a joint can bear, in tension and in shear.
+    bears: (f64, f64),
+    loading: Vec<f64>,
+    stage: Stage,
+}
+
+/// The next items from `from` of `len` that `work` pays for at `each`, and at
+/// least one.
+fn take(work: &mut usize, from: usize, len: usize, each: usize) -> std::ops::Range<usize> {
+    let count = (*work / each).max(1).min(len - from);
+    *work = work.saturating_sub(count * each);
+    from..from + count
 }
 
 impl Check {
-    /// Starts from `give`, how far each block gave last time. Takes what the
-    /// setting up costs out of `work`.
-    pub fn new(nodes: Vec<Node>, joints: Vec<Joint>, give: Vec<Six>, work: &mut usize) -> Self {
-        let stiffness = joints
-            .iter()
-            .map(|j| {
-                let length = (nodes[j.b].at - nodes[j.a].at).length().max(j.area.sqrt());
-                // A square face of this area: second moment area² / 12.
-                (j.area / length, j.area * j.area / 12.0 / length)
-            })
-            .collect();
-        let lattice = Lattice {
-            nodes,
-            joints,
-            stiffness,
-        };
-        let load: Vec<Six> = lattice
-            .nodes
-            .iter()
-            .map(|n| Six {
-                u: if n.fixed { DVec3::ZERO } else { n.load },
-                t: DVec3::ZERO,
-            })
-            .collect();
-        let blocks = lattice.blocks();
-        let coarse = Coarse::new(&lattice);
-        let count = lattice.nodes.len();
-        let mut scratch = vec![Six::default(); count];
-        lattice.apply(&give, &mut scratch);
-        let mut residual = load.clone();
-        for (r, q) in residual.iter_mut().zip(&scratch) {
-            r.u -= q.u;
-            r.t -= q.t;
-        }
-        let mut check = Self {
-            // Joint forces then balance the weights to a millionth.
-            small: 1e-12 * dot(&load, &load),
-            lattice,
-            blocks,
-            coarse,
+    /// Starts from `give`, how far each block gave last time. `tension` and
+    /// `shear` are the stresses a joint can bear, in pascals.
+    pub fn new(
+        nodes: Vec<Node>,
+        joints: Vec<Joint>,
+        give: Vec<Six>,
+        tension: f64,
+        shear: f64,
+    ) -> Self {
+        Self {
+            lattice: Lattice {
+                nodes,
+                joints,
+                stiffness: Vec::new(),
+            },
+            blocks: Vec::new(),
+            coarse: Coarse {
+                group: Vec::new(),
+                arm: Vec::new(),
+                size: 0,
+                factor: Vec::new(),
+            },
+            middle: Vec::new(),
             x: give,
-            residual,
+            load: Vec::new(),
+            residual: Vec::new(),
             direction: Vec::new(),
-            scratch,
-            step: vec![Six::default(); count],
+            scratch: Vec::new(),
+            step: Vec::new(),
             product: 0.0,
+            small: 0.0,
             iterations: 0,
-        };
-        check.precondition();
-        check.direction = check.step.clone();
-        check.product = dot(&check.residual, &check.step);
-        *work = work.saturating_sub(SETUP * check.cost());
-        check
+            bears: (tension, shear),
+            loading: Vec::new(),
+            stage: Stage::Stiffness,
+        }
     }
 
     /// The work of one iteration: joints and blocks passed over.
@@ -431,60 +475,181 @@ impl Check {
 
     /// Goes on until solved, which it then says, or until `work` is spent.
     pub fn run(&mut self, work: &mut usize) -> bool {
-        let limit = 24 * self.lattice.nodes.len() + 100;
         loop {
-            if self.iterations >= limit || dot(&self.residual, &self.residual) <= self.small {
+            if matches!(self.stage, Stage::Done) {
                 return true;
             }
             if *work == 0 {
                 return false;
             }
-            *work = work.saturating_sub(self.cost());
-            self.iterations += 1;
-            self.lattice.apply(&self.direction, &mut self.scratch);
-            let curve = dot(&self.direction, &self.scratch);
-            if curve <= 0.0 {
-                return true;
-            }
-            let along = self.product / curve;
-            for i in 0..self.x.len() {
-                self.x[i].u += self.direction[i].u * along;
-                self.x[i].t += self.direction[i].t * along;
-                self.residual[i].u -= self.scratch[i].u * along;
-                self.residual[i].t -= self.scratch[i].t * along;
-            }
-            self.precondition();
-            let product = dot(&self.residual, &self.step);
-            let carry = product / self.product;
-            self.product = product;
-            for i in 0..self.x.len() {
-                self.direction[i].u = self.step[i].u + self.direction[i].u * carry;
-                self.direction[i].t = self.step[i].t + self.direction[i].t * carry;
-            }
+            self.advance(work);
         }
     }
 
-    /// How loaded each joint is: 1 is at its limit. `tension` and `shear` are
-    /// the stresses it can bear, in pascals. Pressing together never breaks it.
-    pub fn loading(&self, tension: f64, shear: f64) -> Vec<f64> {
-        self.lattice
-            .joints
-            .iter()
-            .enumerate()
-            .map(|(i, joint)| {
-                let (force, moment) = self.lattice.carried(&self.x, i);
-                let side = joint.area.sqrt();
-                let along = force.dot(joint.normal);
-                let across = (force - joint.normal * along).length();
-                let twist = moment.dot(joint.normal);
-                let bend = (moment - joint.normal * twist).length();
-                // At the fibre furthest into tension, and the torsion of a
-                // square.
-                let pull = along / joint.area + 6.0 * bend / (side * joint.area);
-                let slide = across / joint.area + 4.8 * twist.abs() / (side * joint.area);
-                (pull / tension).max(slide / shear).max(0.0)
-            })
-            .collect()
+    /// One stretch of the stage it is in.
+    fn advance(&mut self, work: &mut usize) {
+        let joints = self.lattice.joints.len();
+        let count = self.lattice.nodes.len();
+        match self.stage {
+            Stage::Stiffness => {
+                let nodes = &self.lattice.nodes;
+                self.lattice.stiffness = self
+                    .lattice
+                    .joints
+                    .iter()
+                    .map(|j| {
+                        let length = (nodes[j.b].at - nodes[j.a].at).length().max(j.area.sqrt());
+                        // A square face of this area: second moment area² / 12.
+                        (j.area / length, j.area * j.area / 12.0 / length)
+                    })
+                    .collect();
+                self.load = nodes
+                    .iter()
+                    .map(|n| Six {
+                        u: if n.fixed { DVec3::ZERO } else { n.load },
+                        t: DVec3::ZERO,
+                    })
+                    .collect();
+                // Joint forces then balance the weights to a millionth.
+                self.small = 1e-12 * dot(&self.load, &self.load);
+                self.blocks = vec![[[0.0; 6]; 6]; count];
+                *work = work.saturating_sub(joints + count);
+                self.stage = Stage::Blocks(0);
+            }
+            Stage::Blocks(done) => {
+                let next = take(work, done, joints, BLOCK_JOINT);
+                for i in next.clone() {
+                    self.lattice.weigh_in(&mut self.blocks, i);
+                }
+                self.stage = if next.end < joints {
+                    Stage::Blocks(next.end)
+                } else {
+                    Stage::Inverses(0)
+                };
+            }
+            Stage::Inverses(done) => {
+                let next = take(work, done, count, INVERSE);
+                for block in &mut self.blocks[next.clone()] {
+                    *block = invert(*block);
+                }
+                self.stage = if next.end < count {
+                    Stage::Inverses(next.end)
+                } else {
+                    Stage::Groups
+                };
+            }
+            Stage::Groups => {
+                (self.coarse, self.middle) = Coarse::new(&self.lattice);
+                *work = work.saturating_sub((joints + count) * GROUPING);
+                self.stage = Stage::Coarse(0);
+            }
+            Stage::Coarse(mut done) => {
+                while done < joints && *work > 0 {
+                    let spent = self.coarse.weigh_in(&self.lattice, &self.middle, done);
+                    *work = work.saturating_sub(spent);
+                    done += 1;
+                }
+                self.stage = if done < joints {
+                    Stage::Coarse(done)
+                } else {
+                    Stage::Factor
+                };
+            }
+            Stage::Factor => {
+                self.coarse.solve_ready();
+                // A sixth of the cube in multiplications, at some thirty to
+                // the unit.
+                *work = work.saturating_sub(self.coarse.size.pow(3) / 180);
+                self.scratch = vec![Six::default(); count];
+                self.stage = Stage::Start(0);
+            }
+            Stage::Start(done) => {
+                // What the last answer already holds, a joint at a time.
+                if done < joints {
+                    let next = take(work, done, joints, 1);
+                    for i in next.clone() {
+                        self.lattice.pull(&self.x, &mut self.scratch, i);
+                    }
+                    self.stage = Stage::Start(next.end);
+                    return;
+                }
+                self.lattice.hold(&mut self.scratch);
+                self.residual = std::mem::take(&mut self.load);
+                for (r, q) in self.residual.iter_mut().zip(&self.scratch) {
+                    r.u -= q.u;
+                    r.t -= q.t;
+                }
+                self.step = vec![Six::default(); count];
+                self.precondition();
+                self.direction = self.step.clone();
+                self.product = dot(&self.residual, &self.step);
+                *work = work.saturating_sub(2 * count);
+                self.stage = Stage::Solve;
+            }
+            Stage::Solve => {
+                let limit = 24 * count + 100;
+                if self.iterations >= limit || dot(&self.residual, &self.residual) <= self.small {
+                    self.stage = Stage::Read;
+                    return;
+                }
+                self.lattice.apply(&self.direction, &mut self.scratch);
+                let curve = dot(&self.direction, &self.scratch);
+                if curve <= 0.0 {
+                    self.stage = Stage::Read;
+                    return;
+                }
+                *work = work.saturating_sub(self.cost());
+                self.iterations += 1;
+                let along = self.product / curve;
+                for i in 0..self.x.len() {
+                    self.x[i].u += self.direction[i].u * along;
+                    self.x[i].t += self.direction[i].t * along;
+                    self.residual[i].u -= self.scratch[i].u * along;
+                    self.residual[i].t -= self.scratch[i].t * along;
+                }
+                self.precondition();
+                let product = dot(&self.residual, &self.step);
+                let carry = product / self.product;
+                self.product = product;
+                for i in 0..self.x.len() {
+                    self.direction[i].u = self.step[i].u + self.direction[i].u * carry;
+                    self.direction[i].t = self.step[i].t + self.direction[i].t * carry;
+                }
+            }
+            Stage::Read => {
+                let next = take(work, self.loading.len(), joints, 1);
+                for i in next.clone() {
+                    let load = self.read(i);
+                    self.loading.push(load);
+                }
+                if next.end == joints {
+                    self.stage = Stage::Done;
+                }
+            }
+            Stage::Done => {}
+        }
+    }
+
+    /// How loaded joint `i` is: 1 is at its limit. Pressing together never
+    /// breaks it.
+    fn read(&self, i: usize) -> f64 {
+        let joint = &self.lattice.joints[i];
+        let (tension, shear) = self.bears;
+        let (force, moment) = self.lattice.carried(&self.x, i);
+        let side = joint.area.sqrt();
+        let along = force.dot(joint.normal);
+        let across = (force - joint.normal * along).length();
+        let twist = moment.dot(joint.normal);
+        let bend = (moment - joint.normal * twist).length();
+        // At the fibre furthest into tension, and the torsion of a square.
+        let pull = along / joint.area + 6.0 * bend / (side * joint.area);
+        let slide = across / joint.area + 4.8 * twist.abs() / (side * joint.area);
+        (pull / tension).max(slide / shear).max(0.0)
+    }
+
+    /// How loaded each joint is, once [`Check::run`] has said it is done.
+    pub fn loading(&self) -> &[f64] {
+        &self.loading
     }
 
     /// The whole weight it holds, in newtons.
@@ -531,13 +696,13 @@ mod tests {
     fn solved(length: usize, budget: usize) -> (Vec<f64>, usize, usize) {
         let (nodes, joints) = beam(length);
         let mut work = budget;
-        let mut check = Check::new(nodes, joints, vec![Six::default(); length], &mut work);
+        let mut check = Check::new(nodes, joints, vec![Six::default(); length], 1.0, 1.0);
         let mut updates = 1;
         while !check.run(&mut work) {
             work = budget;
             updates += 1;
         }
-        (check.loading(1.0, 1.0), updates, check.iterations())
+        (check.loading().to_vec(), updates, check.iterations())
     }
 
     #[test]

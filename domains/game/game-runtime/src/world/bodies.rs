@@ -312,12 +312,12 @@ impl Bodies {
     }
 
     /// Which parts of a broken entity are at rest, see [`Breaking::resting`].
-    pub fn resting(&self, id: EntityId) -> Vec<u64> {
+    pub fn resting(&self, id: EntityId) -> Vec<(u64, usize)> {
         self.breaking.resting(id, &self.physics)
     }
 
     /// The convex shapes of some parts, see [`Breaking::hulls`].
-    pub fn hulls(&self, id: EntityId, parts: &[u64]) -> Vec<Vec<Vec3>> {
+    pub fn hulls(&self, id: EntityId, parts: &[(u64, usize)]) -> Vec<Vec<Vec3>> {
         self.breaking.hulls(id, parts, &self.physics)
     }
 
