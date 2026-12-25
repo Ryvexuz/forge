@@ -619,6 +619,11 @@ impl Limbs {
         Ok(all.map(|limb| limb.shape_at(joints[limb.joint])).collect())
     }
 
+    /// How the joint of a limb is turned in the model at rest.
+    pub(super) fn turned_at_rest(&self, limb: usize) -> Quat {
+        self.all[limb].joint_at(self.rest[limb]).0
+    }
+
     /// The limb that is closest to a place.
     pub fn nearest(&self, shapes: &[Placed], at: Vec3) -> usize {
         let away = |(limb, (turn, middle)): (&Limb, &Placed)| {

@@ -28,6 +28,8 @@ const LEFT: f32 = 0.5;
 const LETS_GO: f64 = 0.25;
 /// Seconds in which feet follow the animation in how they stand.
 const FOLLOWS: f64 = 0.25;
+/// Seconds in which back and arms follow how the body leans.
+const SWAYS: f64 = 0.09;
 /// Seconds without ground until it is a fall.
 const NO_GROUND: f64 = 0.1;
 /// Seconds until somebody whom the server moves is seen to move after a push.
@@ -47,6 +49,8 @@ pub struct Stagger {
     /// Where the middles of the feet are in the space of the figure when nothing pushes it.
     homes: [Vec3; 2],
     at: Vec3,
+    /// How it leans over the ground, for back and arms.
+    lean: Vec3,
     /// Seconds since the first push.
     since: f64,
     /// Seconds without anything to stand on.
@@ -114,6 +118,7 @@ impl World {
             doll,
             homes,
             at,
+            lean: Vec3::ZERO,
             since: 0.0,
             floats: 0.0,
             ends: None,
@@ -209,13 +214,14 @@ impl World {
             return Ok(false);
         }
         let back = figure.rotation.conjugate();
+        one.lean += (single(one.balance.lean()) - one.lean) * (STEP / SWAYS) as f32;
         let work = Footwork {
             soles: one.balance.feet(1.0).map(|foot| {
                 let over = into_figure(figure, Vec3::new(foot.x as f32, 0.0, foot.z as f32));
                 let up = foot.y as f32 / figure.scale.y;
                 wide(Vec3::new(over.x, up, over.z))
             }),
-            lean: wide(back.rotate_vec(single(one.balance.lean()))),
+            lean: wide(back.rotate_vec(one.lean)),
             part: 1.0,
         };
         // Until the server says that somebody lies, they stand.

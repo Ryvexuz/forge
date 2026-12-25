@@ -249,7 +249,10 @@ impl Doll {
     pub fn stand(&self, work: &Footwork, pose: &mut Pose) {
         if let Some(legs) = self.legs() {
             // Both were made for this figure.
-            let _ = legs.stand(self.rig.figure(), pose, work);
+            let figure = self.rig.figure();
+            let _ = legs.stand(figure, pose, work);
+            let guard = &self.limbs.guard;
+            let _ = guard.throw_out(&self.limbs, figure, pose, work.lean * work.part);
         }
     }
 

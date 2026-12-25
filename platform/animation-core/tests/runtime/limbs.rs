@@ -559,6 +559,58 @@ fn hands_reach_for_the_ground_and_the_head_leans_away() {
 }
 
 #[test]
+fn arms_go_out_for_whoever_leans() {
+    let (figure, limbs) = limbs(&bones(), 1.0);
+    let place = |pose: &Pose, name: &str| {
+        let joint = figure.skeleton.joint_index(name).unwrap();
+        figure.skeleton.compute_world_transforms(pose).unwrap()[joint].translation()
+    };
+    // With the arms down.
+    let mut down = figure.skeleton.rest_pose();
+    for (side, turn) in [("l", -1.4), ("r", 1.4)] {
+        let joint = figure
+            .skeleton
+            .joint_index(&format!("upperarm_{side}"))
+            .unwrap();
+        let sign = place(&down, &format!("upperarm_{side}")).x.signum();
+        let turn = if sign > 0.0 {
+            -f64::abs(turn)
+        } else {
+            f64::abs(turn)
+        };
+        let local = &mut down.locals[joint];
+        local.rotation = (Quat::from_axis_angle(Vec3::Z, turn) * local.rotation).normalized();
+    }
+    let arm = |pose: &Pose, side: &str| {
+        let [shoulder, elbow] =
+            ["upperarm", "forearm"].map(|n| place(pose, &format!("{n}_{side}")));
+        (elbow - shoulder).try_normalize(1e-9).unwrap()
+    };
+    for lean in [Vec3::Z * 0.4, Vec3::Z * -0.4, Vec3::X * 0.4] {
+        let mut pose = down.clone();
+        limbs
+            .guard
+            .throw_out(&limbs, &figure, &mut pose, lean)
+            .unwrap();
+        for side in ["l", "r"] {
+            let (was, now) = (arm(&down, side), arm(&pose, side));
+            assert!(was.y < -0.9 && now.y > was.y + 0.25, "{was:?} {now:?}");
+            assert!(
+                now.dot(lean) < was.dot(lean) + 1e-9 || lean.x != 0.0,
+                "{now:?}"
+            );
+        }
+        assert_eq!(place(&pose, "foot_l"), place(&down, "foot_l"));
+    }
+    let mut pose = down.clone();
+    limbs
+        .guard
+        .throw_out(&limbs, &figure, &mut pose, Vec3::ZERO)
+        .unwrap();
+    assert_eq!(pose, down);
+}
+
+#[test]
 fn feet_go_where_a_step_puts_them() {
     // One is stretched by what is above its joints, and comes out the same.
     for size in [1.0, 0.01] {

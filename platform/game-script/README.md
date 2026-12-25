@@ -428,7 +428,8 @@ entity:flinch({ push = away * 90, at = shoulder, balance = true })
 ```
 
 - A character with two legs, knees and feet then keeps its balance as people do: it leans on its feet, or steps to where
-  it can come to rest, or falls when no step gets there in time. No clip is needed, and feet that stand do not slide.
+  it can come to rest, with its arms thrown out, or falls when no step gets there in time. No clip is needed, and feet that
+  stand do not slide.
 - Somebody of 80 kg and 1.8 m gets over 95 newton seconds whichever way they come, and falls at 130, or at 160 straight
   from behind. Small people stand less. A second push comes on top of the first. Whoever runs takes some of that along.
 - `entity.unsteady` is true for the one or two seconds that it takes. Meanwhile `entity.velocity` and walkers do
