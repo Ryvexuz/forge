@@ -654,12 +654,13 @@ fn two_file_draft_roundtrip_tracks_digest_sorts_deterministically_and_saves() {
     let payload1 = capture(&src).expect("capture drafts 1").expect("payload");
     let payload2 = capture(&src).expect("capture drafts 2").expect("payload");
     assert_eq!(payload1, payload2);
-    let pos_a = payload1
-        .find(&format!("\"path\":\"{}\"", a_path.display()))
-        .expect("a.rs draft present");
-    let pos_z = payload1
-        .find(&format!("\"path\":\"{}\"", z_path.display()))
-        .expect("z.rs draft present");
+    // Windows separators are escaped in the payload.
+    let field = |path: &Path| {
+        let path = foundation::json::escape_json_string(path.to_str().expect("UTF-8 path"));
+        format!("\"path\":\"{path}\"")
+    };
+    let pos_a = payload1.find(&field(&a_path)).expect("a.rs draft present");
+    let pos_z = payload1.find(&field(&z_path)).expect("z.rs draft present");
     assert!(pos_a < pos_z, "drafts must be sorted deterministically by path");
 
     // Round-trip into a fresh app.

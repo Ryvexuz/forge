@@ -79,7 +79,7 @@ impl Folder {
     }
 
     fn settings_file(&self) -> PathBuf {
-        self.path(CONFIG_DIR).join("broadsword/studio.settings")
+        self.path(CONFIG_DIR).join("broadsword").join("studio.settings")
     }
 
     fn write_inputs(&self) {

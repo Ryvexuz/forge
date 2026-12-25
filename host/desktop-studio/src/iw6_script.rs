@@ -170,7 +170,7 @@ fn publication_dir(dir: &Path) -> Result<PathBuf, String> {
             }
         }
     }
-    fs::canonicalize(dir).map_err(|e| format!("failed to resolve {}: {e}", dir.display()))
+    foundation::path::canonicalize(dir).map_err(|e| format!("failed to resolve {}: {e}", dir.display()))
 }
 
 /// Keep the single-file API and refuse non-regular destinations. The bridge writes
@@ -226,7 +226,7 @@ pub(crate) fn publish_workflow_files(
         .parent()
         .ok_or_else(|| format!("missing output root for {}", dir.display()))?;
     let canonical = |p: &Path| {
-        fs::canonicalize(p).map_err(|e| format!("failed to resolve {}: {e}", p.display()))
+        foundation::path::canonicalize(p).map_err(|e| format!("failed to resolve {}: {e}", p.display()))
     };
     if !canonical(&dir)?.starts_with(canonical(root)?) {
         return Err(format!("{} escapes the artifact folder", dir.display()));
@@ -1071,7 +1071,7 @@ mod workflow_publication {
         }
 
         fn catalog(&self) -> PathBuf {
-            self.root.join("job_artifacts/catalog")
+            self.root.join("job_artifacts").join("catalog")
         }
         fn stage(&self) -> PathBuf {
             fs::read_dir(self.catalog())
