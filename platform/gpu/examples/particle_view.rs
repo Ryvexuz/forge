@@ -247,9 +247,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|p| Particle { size: 2.5, ..*p })
         .collect();
+    // What a layer costs before anything is in it.
+    let few = cloud[..100].to_vec();
     let dots = ParticleLook::default();
     let ways = [
         ("nothing", None, &cloud),
+        ("a hundred dots", Some(dots), &few),
         ("dots", Some(dots), &cloud),
         (
             "dots that add light",
@@ -268,6 +271,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             }),
             &cloud,
         ),
+        (
+            "flipbook, lit",
+            Some(ParticleLook { soft: 0.0, ..puffy }),
+            &cloud,
+        ),
+        (
+            "flipbook, soft",
+            Some(ParticleLook { lit: 0.0, ..puffy }),
+            &cloud,
+        ),
         ("flipbook, lit and soft", Some(puffy), &cloud),
         ("large smoke", Some(puffy), &large),
     ];
@@ -279,22 +292,30 @@ fn main() -> Result<(), Box<dyn Error>> {
             let batches = look.map(|look| batch(look, particles, ([0.0, 2.4, 0.0], 6.0)));
             let mut frame = Frame::new(camera, env);
             frame.particles = batches.as_slice();
+            // Two pictures without particles first. Left idle, a graphics card lowers its clock, and
+            // the ways could not be compared.
+            for _ in 0..2 {
+                scene.draw(&Frame::new(camera, env), SIZE.0, SIZE.1)?;
+            }
+            gpu::wait_idle(&scene.renderer().context().device);
+            scene.renderer_mut().take_gpu_times();
             let start = Instant::now();
             scene.draw(&frame, SIZE.0, SIZE.1)?;
             cpu.push(start.elapsed().as_secs_f64() * 1e3);
+            gpu::wait_idle(&scene.renderer().context().device);
             if let (Some(times), true) = (scene.renderer_mut().take_gpu_times(), step > 20) {
-                parts.push(times.scene_ms);
+                parts.push(times.total_ms);
             }
             next += Duration::from_nanos(16_666_667);
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
-        let (cpu, scene_ms) = (middle(&mut cpu), middle(&mut parts));
+        let (cpu, gpu_ms) = (middle(&mut cpu), middle(&mut parts));
         if look.is_none() {
-            bare = scene_ms;
+            bare = gpu_ms;
         }
         println!(
-            "{name}: scene {scene_ms:.2} ms on the GPU, {:.2} more than without; CPU {cpu:.2} ms",
-            scene_ms - bare
+            "{name}: {gpu_ms:.2} ms on the GPU, {:.2} more than without; CPU {cpu:.2} ms",
+            gpu_ms - bare
         );
         let mut frame = Frame::new(camera, env);
         let batches = look.map(|look| batch(look, particles, ([0.0, 2.4, 0.0], 6.0)));

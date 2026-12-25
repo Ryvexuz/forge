@@ -377,8 +377,11 @@ fn trails_are_as_wide_as_their_points_and_fade_along_them() {
     near(image.pixel(60, 40), shown([0.375; 3]), 3.0);
     near(image.pixel(140, 40), shown([0.125; 3]), 3.0);
     assert_eq!(image.pixel(60, 100), [0; 3]);
-    let wide = (0..200).filter(|&x| image.pixel(x, 140)[1] > 20).count();
-    assert!((18..=22).contains(&wide), "{wide}");
+    // As wide right after the corner at row 180 as at its end at row 100.
+    for y in [104, 140, 165] {
+        let wide = (0..200).filter(|&x| image.pixel(x, y)[1] > 20).count();
+        assert!((19..=21).contains(&wide), "{y}: {wide}");
+    }
     assert_eq!(scene.capture(&frame, 200, 200).unwrap().rgba, image.rgba);
 }
 
@@ -409,6 +412,73 @@ fn many_particles_give_the_same_picture_twice_in_both_formats() {
         (0..3).all(|k| (full[k] - compact[k]).abs() < 3.0),
         "{full:?} {compact:?}"
     );
+}
+
+#[test]
+fn many_particles_lie_over_each_other_as_few_do() {
+    // Many are drawn in tiles, which must not show. Few are not.
+    const GROUP: usize = 1000;
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let random = |i: usize, k: u32| {
+        let mixed = (i as u32 * 8 + k + 1).wrapping_mul(2_654_435_761);
+        ((mixed ^ (mixed >> 15)).wrapping_mul(2_246_822_519) >> 8) as f32 / (1 << 24) as f32
+    };
+    let facings = [
+        Facing::Camera,
+        Facing::Upright,
+        Facing::Velocity { stretch: 0.4 },
+        Facing::Flat,
+    ];
+    // Up to 20 pixels wide, and wide enough for the half-size layer.
+    for (width, size) in [(0.05, (400, 300)), (0.3, (1100, 700))] {
+        for facing in facings {
+            let all: Vec<Particle> = (0..3 * GROUP)
+                .map(|i| {
+                    let away = 34.0 - 0.01 * i as f32;
+                    let [x, y] = [0, 1].map(|k| (random(i, k) - 0.5) * away);
+                    let [r, g, b] = [2, 3, 4].map(|k| random(i, k));
+                    Particle {
+                        position: [x * 1.5, y, 10.0 - away],
+                        size: width * away * (0.6 + 0.4 * random(i, 5)),
+                        aspect: 0.5 + random(i, 6),
+                        angle: 6.0 * random(i, 7),
+                        velocity: [r - 0.5, g - 0.5, b - 0.5],
+                        color: [r, g, b, 0.6],
+                        ..Particle::default()
+                    }
+                })
+                .collect();
+            let look = ParticleLook {
+                facing,
+                ..ParticleLook::default()
+            };
+            let apart: Vec<ParticleBatch> = all
+                .chunks(GROUP)
+                .map(|some| ParticleBatch {
+                    bounds: (some[GROUP / 2].position, 60.0),
+                    ..around(look, some)
+                })
+                .collect();
+            let mut mixed = all.clone();
+            for i in 0..mixed.len() {
+                mixed.swap(i, (random(i, 0) * all.len() as f32) as usize);
+            }
+            let one = [ParticleBatch {
+                bounds: ([0.0, 0.0, -10.0], 60.0),
+                ..around(look, &mixed)
+            }];
+            let [few, many] = [&apart[..], &one[..]].map(|batches| {
+                let mut frame = Frame::new(FRONT, night());
+                frame.particles = batches;
+                scene.capture(&frame, size.0, size.1).unwrap()
+            });
+            let lit = few.rgba.chunks(4).filter(|p| p[..3] != [0; 3]).count();
+            assert!(lit * 4 > few.rgba.len() / 4, "{lit}");
+            let other = few.rgba.iter().zip(&many.rgba).filter(|(a, b)| a != b);
+            assert_eq!(other.count(), 0, "{facing:?} {width}");
+        }
+    }
 }
 
 #[test]
@@ -460,12 +530,19 @@ fn large_smoke_at_half_size_keeps_clean_edges() {
         let (a, b) = (half.pixel(x, y)[1], full.pixel(x, y)[1]);
         assert!(a.abs_diff(b) <= 2, "{x} {y}: {a} at half size, {b} at full");
     }
-    // Each pixel of the edge lies between the pole and the smoke.
+    // Each pixel of the edge lies between the pole and the smoke, but for the last bit, which noise
+    // rounds up or down.
     let row: Vec<u8> = (40..90).map(|x| half.pixel(x, 100)[1]).collect();
     let [dark, bright] = [half.pixel(100, 100)[1], half.pixel(56, 100)[1]];
     assert!(bright > dark + 60, "{bright} {dark}");
-    assert!(row.iter().all(|v| (dark..=bright).contains(v)), "{row:?}");
-    assert_eq!(half.pixel(131, 100)[1], dark, "the pole behind is hidden");
+    assert!(
+        row.iter().all(|v| (dark - 1..=bright + 1).contains(v)),
+        "{row:?}"
+    );
+    assert!(
+        half.pixel(131, 100)[1].abs_diff(dark) <= 1,
+        "the pole behind is hidden"
+    );
 }
 
 #[test]

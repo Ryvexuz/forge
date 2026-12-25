@@ -1196,19 +1196,14 @@ impl SceneRenderer {
                 view: &view,
                 size: inner,
                 depth: &targets.depth,
-                distance: &targets.distance,
+                globals: &self.globals,
+                color: &targets.color,
                 nothing: &self.nothing,
             };
+            let (all, trails) = (frame.particles, frame.ribbons);
             self.particles
-                .gather(&ctx, &self.layouts, &seen, frame.particles, frame.ribbons)
+                .gather(&ctx, &self.layouts, &seen, &mut targets.layers, all, trails)
         };
-        for cloud in &clouds {
-            targets.layers[usize::from(cloud.half)].get_or_insert_with(|| {
-                let from = [&targets.depth, &targets.distance];
-                let (device, layouts) = (&ctx.device, &self.layouts);
-                Layer::new(device, layouts, &self.globals, from, inner, cloud.half)
-            });
-        }
         let glass = {
             let depth = |center| dot(sub(center, view.eye), view.forward);
             let mut all: Vec<(f32, Veil)> = items()
@@ -1440,12 +1435,10 @@ impl SceneRenderer {
         };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         let enc = &mut encoder;
-        if shades || clouds.iter().any(|c| c.half) {
-            let (from, to) = (&targets.distance_from, &targets.distance);
-            full(enc, "distance", &p.distance, from, to, None, clear);
-        }
         if shades {
             let [rough, smooth] = &targets.occlusion;
+            let (from, to) = (&targets.distance_from, &targets.distance);
+            full(enc, "distance", &p.distance, from, to, None, clear);
             full(
                 enc,
                 "occlusion",
@@ -1566,25 +1559,34 @@ impl SceneRenderer {
                 last(&mut pass);
             }
         }
+        let mut front = None;
         if apart {
             // Neighbours of the same kind: clouds of one size, and everything else.
             let kind = |run: &VeilBatch| run.cloud.map(|c| c.half);
             let groups: Vec<_> = glass.chunk_by(|a, b| kind(a) == kind(b)).collect();
+            self.particles.prepare(enc, &targets.layers, &clouds);
             let mut at = 0;
             while at < groups.len() {
                 let clouds: Vec<&Cloud> = groups[at].iter().filter_map(|r| r.cloud).collect();
                 let layer = clouds
                     .first()
                     .and_then(|c| targets.layers[usize::from(c.half)].as_ref());
-                if let Some(layer) = layer {
-                    draws.set(draws.get() + clouds.len() as u32);
-                    let world = [&targets.frame, &loaded.bindings];
-                    self.particles.fill(enc, layer, world, &clouds);
-                }
                 at += usize::from(!clouds.is_empty());
                 let next = groups.get(at).filter(|g| kind(&g[0]).is_none());
                 at += usize::from(next.is_some());
                 let ends = at == groups.len();
+                // With nothing in front, the layer can wait until the samples become one.
+                let waits = ends && next.is_none() && sprites.is_empty();
+                if let Some(layer) = layer {
+                    draws.set(draws.get() + clouds.len() as u32);
+                    let world = [&targets.frame, &loaded.bindings];
+                    let closes = stamps.pass(Part::Scene, false, waits);
+                    self.particles.fill(enc, layer, world, &clouds, closes);
+                    if waits {
+                        front = Some((layer, clouds));
+                        break;
+                    }
+                }
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("see-through"),
                     color_attachments: &[Some(color_target(&targets.color, wgpu::LoadOp::Load))],
@@ -1611,15 +1613,20 @@ impl SceneRenderer {
         }
 
         let opens = stamps.pass(Part::Post, true, false);
-        full(
-            enc,
-            "resolve",
-            &p.resolve,
-            &targets.resolve_from,
-            &targets.resolved,
-            opens,
-            clear,
-        );
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("resolve"),
+                color_attachments: &[Some(color_target(&targets.resolved, clear))],
+                timestamp_writes: opens,
+                ..Default::default()
+            });
+            pass.set_pipeline(&p.resolve);
+            pass.set_bind_group(0, &targets.resolve_from, &[]);
+            pass.draw(0..3, 0..1);
+            if let Some((layer, clouds)) = &front {
+                self.particles.resolve(&mut pass, layer, clouds);
+            }
+        }
         for (i, (from, to)) in targets.bloom_from.iter().zip(&targets.bloom).enumerate() {
             let pipeline = if i == 0 { &p.bright } else { &p.shrink };
             full(enc, "bloom down", pipeline, from, to, None, clear);

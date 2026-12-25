@@ -10,21 +10,17 @@ struct Puffs {
 @group(2) @binding(1) var<storage, read> points: array<f32>;
 @group(2) @binding(2) var<storage, read> order: array<u32>;
 @group(2) @binding(3) var picture: texture_2d<f32>;
-@group(2) @binding(4) var depths: texture_depth_multisampled_2d;
-@group(2) @binding(5) var halves: texture_2d<f32>;
+@group(2) @binding(4) var depths: texture_depth_2d;    // of the layer
 
 struct PuffOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec4<f32>,                 // in the picture, for this frame and the next
     @location(1) side: vec2<f32>,               // -1 to 1 across the quad
-    @location(2) color: vec4<f32>,
+    @location(2) base: vec4<f32>,               // colour as lit without the next two, opacity
     @location(3) @interpolate(flat) blend: vec2<f32>,   // share of the next frame, level
-    @location(4) @interpolate(flat) sun: vec3<f32>,
-    @location(5) @interpolate(flat) sun_side: vec4<f32>,// where the sun is seen from the quad, light through
-    @location(6) @interpolate(flat) above: vec3<f32>,   // light from above and from below
-    @location(7) @interpolate(flat) under: vec3<f32>,
-    @location(8) @interpolate(flat) rise: vec3<f32>,    // how much each axis of the quad points up
-    @location(9) @interpolate(flat) air: vec4<f32>,     // colour and share of the fog
+    @location(4) ball: vec3<f32>,               // light on what faces the eye, as on a ball
+    @location(5) through: vec3<f32>,            // light from behind, where the picture is thin
+    @location(6) haze: vec3<f32>,               // fog in front of it
 };
 
 fn vector(at: u32) -> vec3<f32> {
@@ -43,29 +39,42 @@ fn direction(v: vec3<f32>, other: vec3<f32>) -> vec3<f32> {
     return select(other, v / max(size, 1e-6), size > 1e-6);
 }
 
-// Light and fog at a place, for a quad with these sides.
+// Light and fog at a place, for a quad with these sides. The quad is lit as if it were as round as
+// a ball, with light that goes a good way into it. All of that is linear in the direction the ball
+// faces, so the fragment shader has little left to do.
 fn around(out: ptr<function, PuffOut>, pos: vec3<f32>, right: vec3<f32>, up: vec3<f32>) {
     if (is_flat()) {
         return;
     }
     let toward = toward_eye(pos);
-    (*out).air = haze_at(pos);
-    if (puffs.light.x <= 0.0) {
+    let air = haze_at(pos);
+    (*out).haze = air.rgb * air.a;
+    let color = (*out).base.rgb * (1.0 - air.a);
+    let lit = puffs.light.x;
+    if (lit <= 0.0) {
+        (*out).base = vec4<f32>(color, (*out).base.a);
         return;
     }
-    let sun = g.sun_dir.xyz;
-    (*out).sun = g.sun_color.rgb * (sunlight_at(pos) / PI);
-    let through = pow(clamp(-dot(toward, sun), 0.0, 1.0), 6.0);
-    (*out).sun_side = vec4<f32>(dot(sun, right), dot(sun, up), dot(sun, toward), through);
-    (*out).rise = vec3<f32>(right.y, up.y, toward.y);
+    let toward_sun = g.sun_dir.xyz;
+    let sun = g.sun_color.rgb * (sunlight_at(pos) / PI);
     var lamps = vec3<f32>(0.0);
     for (var i = 0; i < i32(g.air.w); i = i + 1) {
         // Half of what a surface that faces it would get.
         lamps = lamps + g.lights[i].color.rgb
             * (local_light(g.lights[i], pos, toward, 1.0).power * 0.5 / PI);
     }
-    (*out).above = hemisphere(vec3<f32>(0.0, 1.0, 0.0), 1.0) + lamps;
-    (*out).under = hemisphere(vec3<f32>(0.0, -1.0, 0.0), 1.0) + lamps;
+    let above = hemisphere(vec3<f32>(0.0, 1.0, 0.0), 1.0);
+    let under = hemisphere(vec3<f32>(0.0, -1.0, 0.0), 1.0);
+    let middle = 0.5 * (above + under) + lamps;
+    let slope = 0.5 * (above - under);
+    let side = (*out).side;
+    let sunward = side.x * dot(toward_sun, right) + side.y * dot(toward_sun, up);
+    let rise = side.x * right.y + side.y * up.y;
+    let light = sun * (0.55 + 0.3 * sunward) + middle + slope * rise;
+    (*out).base = vec4<f32>(color * mix(vec3<f32>(1.0), light, lit), (*out).base.a);
+    (*out).ball = color * lit * (sun * (0.3 * dot(toward_sun, toward)) + slope * toward.y);
+    let behind = pow(clamp(-dot(toward, toward_sun), 0.0, 1.0), 6.0);
+    (*out).through = color * lit * sun * (1.5 * behind);
 }
 
 // The level of the picture at which a texel is about a pixel, for something `size` metres wide.
@@ -130,7 +139,7 @@ fn vs_particle(@builtin(vertex_index) index: u32, @builtin(instance_index) insta
     let corner = pos + right * (side.x * 0.5 * size) + up * (side.y * 0.5 * tall);
     out.clip = g.view_proj * vec4<f32>(corner, 1.0);
     out.side = side;
-    out.color = vec4<f32>(color.rgb, color.a * near);
+    out.base = vec4<f32>(color.rgb, color.a * near);
     let frame = points[at + 12u];
     let level = level_of(size, away);
     let place = vec2<f32>(side.x, -side.y) * 0.5 + 0.5;
@@ -143,6 +152,11 @@ fn vs_particle(@builtin(vertex_index) index: u32, @builtin(instance_index) insta
 const HAS_BEFORE: u32 = 0x40000000u;
 const HAS_AFTER: u32 = 0x80000000u;
 
+// The direction of a way as the eye sees it, across the line of sight.
+fn seen_along(way: vec3<f32>, toward: vec3<f32>, other: vec3<f32>) -> vec3<f32> {
+    return direction(way - toward * dot(way, toward), other);
+}
+
 // A stretch between two points of a trail. Neighbours share the direction of their common side.
 @vertex
 fn vs_ribbon(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> PuffOut {
@@ -152,45 +166,35 @@ fn vs_ribbon(@builtin(vertex_index) index: u32, @builtin(instance_index) instanc
     let end = index & 1u;
     let at = first + end * 9u;
     let pos = ends[end];
-    let step = direction(ends[1] - ends[0], vec3<f32>(0.0));
+    let toward = toward_eye(pos);
+    let step = seen_along(ends[1] - ends[0], toward, normalize(g.right.xyz));
     var way = step;
     if (end == 0u && (entry & HAS_BEFORE) != 0u) {
-        way = way + direction(ends[0] - vector(first - 9u), vec3<f32>(0.0));
+        way = way + seen_along(ends[0] - vector(first - 9u), toward, step);
     }
     if (end == 1u && (entry & HAS_AFTER) != 0u) {
-        way = way + direction(vector(first + 18u) - ends[1], vec3<f32>(0.0));
+        way = way + seen_along(vector(first + 18u) - ends[1], toward, step);
     }
-    let toward = toward_eye(pos);
-    let along = direction(way - toward * dot(way, toward), normalize(g.right.xyz));
-    let up = cross(toward, along);
+    let along = direction(way, step);
+    // A side that cuts a corner at an angle has to be longer to keep the trail as wide. Not without
+    // end where it turns back.
+    let up = cross(toward, along) / max(dot(along, step), 0.5);
     let width = points[at + 3u];
     let across = f32(index >> 1u) * 2.0 - 1.0;
     let away = dot(pos - g.eye.xyz, g.forward.xyz);
     var out: PuffOut;
     out.clip = g.view_proj * vec4<f32>(pos + up * (across * 0.5 * width), 1.0);
     out.side = vec2<f32>(0.0, across);
-    out.color = vec4<f32>(vector(at + 4u), points[at + 7u]);
+    out.base = vec4<f32>(vector(at + 4u), points[at + 7u]);
     let place = vec2<f32>(points[at + 8u], 0.5 - 0.5 * across);
     out.uv = vec4<f32>(place, place);
     out.blend = vec2<f32>(0.0, level_of(max(points[first + 3u], points[first + 12u]), away));
-    around(&out, 0.5 * (ends[0] + ends[1]), direction(step, along), up);
+    around(&out, 0.5 * (ends[0] + ends[1]), step, cross(toward, step));
     return out;
 }
 
 @fragment
 fn fs_puff(in: PuffOut) -> @location(0) vec4<f32> {
-    // The layer has no depth of its own.
-    let pixel = vec2<i32>(in.clip.xy);
-    var behind = 0.0;
-    if (puffs.start.w == 1u) {
-        behind = textureLoad(halves, pixel, 0).r;
-    } else {
-        behind = distance_of(textureLoad(depths, pixel, 0));
-    }
-    let gap = behind - distance_of(in.clip.z);
-    if (gap <= 0.0) {
-        discard;
-    }
     let square = min(dot(in.side, in.side), 1.0);
     var shown = vec4<f32>(1.0);
     if (puffs.shape.w > 0.5) {
@@ -204,20 +208,16 @@ fn fs_puff(in: PuffOut) -> @location(0) vec4<f32> {
     if (puffs.light.w < 0.5 || puffs.shape.w < 0.5) {
         shown = vec4<f32>(shown.rgb * shown.a, shown.a);
     }
-    var opacity = in.color.a;
+    var opacity = in.base.a;
     if (puffs.light.y > 0.0) {
-        opacity = opacity * min(gap / puffs.light.y, 1.0);
+        let behind = distance_of(textureLoad(depths, vec2<i32>(in.clip.xy), 0));
+        opacity = opacity * clamp((behind - distance_of(in.clip.z)) / puffs.light.y, 0.0, 1.0);
     }
     shown = shown * opacity;
-    var color = shown.rgb * in.color.rgb;
-    if (puffs.light.x > 0.0 && !is_flat()) {
-        // As round as a ball, and light goes a good way into it.
-        let normal = vec3<f32>(in.side, sqrt(1.0 - square));
-        let facing = 0.5 + 0.5 * dot(normal, in.sun_side.xyz);
-        let sun = in.sun * (0.25 + 0.6 * facing + 1.5 * in.sun_side.w * (1.0 - shown.a));
-        let sky = mix(in.under, in.above, 0.5 + 0.5 * dot(normal, in.rise));
-        color = color * mix(vec3<f32>(1.0), sun + sky, puffs.light.x);
+    var light = in.base.rgb;
+    if (puffs.light.x > 0.0) {
+        light = light + in.ball * sqrt(1.0 - square) + in.through * (1.0 - shown.a);
     }
     let cover = select(shown.a, 0.0, puffs.light.z > 0.5);
-    return vec4<f32>(mix(color, in.air.rgb * cover, in.air.a), cover);
+    return vec4<f32>(shown.rgb * light + in.haze * cover, cover);
 }
