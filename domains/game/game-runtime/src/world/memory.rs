@@ -21,10 +21,13 @@ use std::sync::Arc;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use game_script::{AnimationRequest, EntityId, GraphValue, KeptScript, ScriptValue};
+use game_script::{
+    AnimationRequest, EntityId, GraphValue, KeptScript, ScriptValue, WalkOptions, WalkTarget,
+};
 
 use super::kept::{Kept, Member};
 use super::saves::{line, read_line};
+use super::walk::{GoalTo, WalkGoal};
 
 /// Ids in a line, which keeps the lines readable.
 const IDS: usize = 1_000;
@@ -236,7 +239,47 @@ fn member(one: &Member) -> ScriptValue {
             "properties",
             one.properties.as_ref().map(|_| ScriptValue::Bool(true)),
         ),
+        ("walk", one.walk.as_ref().map(walk)),
     ])
+}
+
+fn walk(goal: &WalkGoal) -> ScriptValue {
+    let (to, away) = match goal.to {
+        GoalTo::Target(WalkTarget::Point(at)) => (ScriptValue::Vec3(at.to_array()), None),
+        GoalTo::Target(WalkTarget::Entity(id)) => (ScriptValue::Entity(id), None),
+        GoalTo::Follow(id, away) => (ScriptValue::Entity(id), Some(away)),
+    };
+    let number = |value: f32| ScriptValue::Number(f64::from(value));
+    map([
+        ("to", Some(to)),
+        ("follow", away.map(number)),
+        ("speed", goal.options.speed.map(number)),
+        ("arrive", goal.options.arrive.map(number)),
+        ("size", goal.options.size.clone().map(ScriptValue::Text)),
+    ])
+}
+
+fn goal(value: ScriptValue) -> Option<WalkGoal> {
+    let mut fields = Fields(table(value)?);
+    let number = |value| match value {
+        ScriptValue::Number(number) if number.is_finite() => Some(number as f32),
+        _ => None,
+    };
+    let away = fields.read("follow", number).ok()?;
+    let to = match (fields.take("to")?, away) {
+        (ScriptValue::Entity(id), Some(away)) => GoalTo::Follow(id, away),
+        (ScriptValue::Entity(id), None) => GoalTo::Target(WalkTarget::Entity(id)),
+        (value, None) => GoalTo::Target(WalkTarget::Point(vector(value)?)),
+        _ => return None,
+    };
+    Some(WalkGoal {
+        to,
+        options: WalkOptions {
+            speed: fields.read("speed", number).ok()?,
+            arrive: fields.read("arrive", number).ok()?,
+            size: fields.read("size", text_of).ok()?,
+        },
+    })
 }
 
 /// The entries of a map, taken one by one.
@@ -320,6 +363,7 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
         graph_values: values.unwrap_or_default(),
         owner: None,
         rules: None,
+        walk: fields.read("walk", goal)?,
     })
 }
 
@@ -379,6 +423,14 @@ mod tests {
             ]),
             owner: None,
             rules: None,
+            walk: Some(WalkGoal {
+                to: GoalTo::Follow(9, 2.5),
+                options: WalkOptions {
+                    speed: Some(1.5),
+                    arrive: None,
+                    size: Some("giant".to_owned()),
+                },
+            }),
         };
         let kept = Kept {
             prefab: Some("sack".to_owned()),

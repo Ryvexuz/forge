@@ -1512,6 +1512,7 @@ dependencies = [
  "gpu",
  "live-link",
  "mediaio",
+ "navigation",
  "rapier3d",
  "scene",
  "text",

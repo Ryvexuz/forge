@@ -111,6 +111,32 @@ end
 - With several players each computer plays the graphs by itself, from the values the server sends.
   Events therefore happen on every computer, and a sound that one starts is heard there only.
 
+## Walking
+
+A level with a `navigation` line has surfaces for its walkers to walk on; the lines are in
+[LEVEL2](../../../../core/live-link/docs/LEVEL2.md#navigation), what scripts say in the
+[game-script README](../../../../platform/game-script/README.md#walking). A level without the line
+builds nothing and pays nothing.
+
+- Ground is the terrain and every static collider, and a kinematic one once it has stood still for
+  10 steps, so a door that has opened is a way through. Dynamic things, characters and kinematic
+  things that move are walked around, as discs.
+- A whole level is built when it is entered, a level in parts where something is loaded: one square
+  of terrain and up to 8 tiles of each size at a time. A played game cuts and builds beside the step
+  and takes what is done; otherwise the game waits, so that the same input gives the same game. A
+  walker that is sent beyond what is loaded goes to the nearest loaded place on the way, and on from
+  there.
+- Walking runs after the graphs and before `fixed_update`, so what a script says in a step wins.
+  Walkers turn where they go, unless their script has turned them, and set the number `speed` of
+  their graph if it has one.
+- Only the server thinks, or a local-only entity's own computer. Others see the walking as they see
+  everything the server moves. Where a walker was going stays with it while its part of the world
+  sleeps and in saved games.
+- A character walks on the physics of the level. A kinematic walker is moved at the height of the
+  surface, which is as exact as its voxels.
+- `World::navigation_drawing` gives an editor the triangles, links and ways. Nothing draws it yet.
+- Platforms that move carry no walkers, and there is no flying or swimming.
+
 ## Input
 
 `input.toml` beside the levels names the actions of a game and their controls. The top of

@@ -13,7 +13,7 @@ use game_script::space::{place, unplace};
 use game_script::{
     AnimationRequest, Call, CallTarget, Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID,
     GameHost, GraphMotion, GraphValue, LevelRequest, LoadPoint, LogLevel, Menu, MusicRequest,
-    NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenText, ScriptBinding, ScriptRuntime,
+    NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenText, ScriptBinding, ScriptRuntime,
     ScriptValue, Side, SoundRequest, Spawned, StingerRequest,
 };
 use live_link::level_document::{
@@ -41,6 +41,7 @@ use super::saves::Saves;
 use super::screen::Screen;
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
+use super::walk::Walk;
 
 /// Length of a step in seconds.
 pub const STEP: f64 = 1.0 / 60.0;
@@ -81,6 +82,7 @@ pub struct World {
     pub(super) assets: Assets,
     pub(super) stream: Stream,
     pub(super) far: Far,
+    pub(super) walk: Walk,
     pub(super) files: Arc<Files>,
     pub(super) crew: Arc<Crew>,
     log: Vec<(LogLevel, String)>,
@@ -102,6 +104,8 @@ pub(super) struct Setup {
     pub smooth: bool,
     /// For what a sound leaves to chance.
     pub seed: u64,
+    /// Threads that work on navigation. The game is the same with any number.
+    pub walk_threads: usize,
 }
 
 impl World {
@@ -116,12 +120,14 @@ impl World {
             crew,
             smooth,
             seed,
+            walk_threads,
         } = setup;
         let mut world = Self {
             bodies: Bodies::new(Vec3::from_array(level.document.world.gravity))?,
             assets: Assets::new(files.clone(), crew.clone(), &level),
             stream: Stream::new(&level.document, smooth),
             far: Far::new(level.document.world.parts, &level.map),
+            walk: Walk::new(&level.document, walk_threads),
             files,
             crew,
             level,
@@ -143,6 +149,7 @@ impl World {
         };
         world.recall();
         let scripts = world.fill()?;
+        world.walk_begin()?;
         Ok((world, scripts))
     }
 
@@ -157,6 +164,7 @@ impl World {
         self.party.forget_entities(past);
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
         self.far = Far::new(level.document.world.parts, &level.map);
+        self.walk = Walk::new(&level.document, self.walk.threads());
         self.assets = Assets::new(self.files.clone(), self.crew.clone(), &level);
         self.bodies = Bodies::new(Vec3::from_array(level.document.world.gravity))?;
         self.level = level;
@@ -170,7 +178,9 @@ impl World {
         self.next_id = FIRST_RUNTIME_ENTITY_ID;
         self.next_local = FIRST_LOCAL_ID;
         self.recall();
-        self.fill()
+        let scripts = self.fill()?;
+        self.walk_begin()?;
+        Ok(scripts)
     }
 
     /// Whether the saved game keeps what this level is like.
@@ -248,6 +258,7 @@ impl World {
                 return Err(error);
             }
         }
+        self.walk_added(&ids);
         Ok(scripts)
     }
 
@@ -452,7 +463,7 @@ impl World {
     }
 
     /// Notes that others may have to hear about an entity.
-    fn note(&mut self, id: EntityId) {
+    pub(super) fn note(&mut self, id: EntityId) {
         if self.party.tells() && !self.is_local(id) {
             self.party.news.changed.insert(id);
         }
@@ -577,6 +588,7 @@ impl World {
                 value.add_to_hash(hash);
             }
         }
+        self.walk.hash(hash);
     }
 
     fn known(&self, id: EntityId) -> Result<&Entity, String> {
@@ -584,7 +596,7 @@ impl World {
         entity.ok_or_else(|| self.missing(id))
     }
 
-    fn missing(&self, id: EntityId) -> String {
+    pub(super) fn missing(&self, id: EntityId) -> String {
         if self.sleeps(id) {
             format!("entity {id} is in a part of the world that is not loaded")
         } else {
@@ -612,6 +624,7 @@ impl World {
             self.animations.remove(&id);
             self.sounds.entity_gone(id);
             self.effects.entity_gone(id);
+            self.walk_removed(id);
         }
     }
 }
@@ -671,6 +684,10 @@ fn start_graph(assets: &Assets, entity: &Entity, graph: &str) -> Result<Animatio
 }
 
 impl GameHost for World {
+    fn navigation(&mut self) -> Option<&mut dyn NavHost> {
+        Some(self)
+    }
+
     fn exists(&self, entity: EntityId) -> bool {
         self.entities.get(entity).is_some()
     }
