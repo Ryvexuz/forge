@@ -2162,6 +2162,7 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 name = "level-screen"
 version = "0.1.0"
 dependencies = [
+ "animation-core",
  "asset-db",
  "effect-screen",
  "foundation",
@@ -2175,6 +2176,8 @@ dependencies = [
  "menu-screen",
  "preview-stage",
  "project-screen",
+ "sequence",
+ "sequence-screen",
  "sound-screen",
  "studio-ui",
  "vfx",
@@ -3925,6 +3928,18 @@ name = "sequence"
 version = "0.1.0"
 dependencies = [
  "foundation",
+]
+
+[[package]]
+name = "sequence-screen"
+version = "0.1.0"
+dependencies = [
+ "game-audio",
+ "game-runtime",
+ "live-link",
+ "sequence",
+ "sound-screen",
+ "studio-ui",
 ]
 
 [[package]]

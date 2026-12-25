@@ -1,0 +1,118 @@
+# Making cutscenes
+
+A cutscene is a file that ends in `.bsseq`. It says who moves where, what the camera sees, what is heard and what is
+said, over time. [SEQUENCES.md](../../../../platform/sequence/docs/SEQUENCES.md) describes the file, and
+[PROFESSIONALS.md](PROFESSIONALS.md) compares this editor to Unreal's Sequencer and Unity's Timeline.
+
+## From nothing to a scene
+
+1. In the level editor, **Create › Cutscene…** makes the file and opens it below the 3D view.
+2. Select objects in the level and pick **Add › Roles for What Is Selected**. A role is a name in the cutscene; the level
+   says which object plays it. So the same cutscene can be used in another level with others.
+3. Put the playhead somewhere, turn on **Key What Is Moved** (R) and move something in the 3D view. A red edge around the
+   view says that this becomes a key and not a change of the level.
+4. **Add › Camera From This View** puts a camera where you look from now. **Add › Camera Cut** shows it from the playhead
+   on. With **Look Through the Camera** (Ctrl+Shift+C) you see what players will see, and while keys are made you fly the
+   camera itself.
+5. Drag sounds from the project onto the timeline. Add clips to roles with a figure, lines for what is said, and marks
+   for what scripts are to do.
+6. Space plays it. Ctrl+S saves it.
+
+To let a game play it, drag the file from the project into the level. The object that this makes has the cutscene: it can
+start by itself, or a script starts it.
+
+The level shows the time under the playhead, but does not change. Close the panel, or press **Stop and Put Everything
+Back**, and everything is where it was. When a game is played in the editor, it begins with the level as it is.
+
+## The parts of the window
+
+**The list** on the left has one row for each track: those of the cutscene itself, then the roles. A click selects a
+track, a double click renames a role. The number beside a curve is its value at the playhead; type or drag another one to
+make a key. The three buttons at the end set a key or add something, turn the track off, and lock it. Drag roles to put
+them in another order or into a folder.
+
+**The timeline** shows clips, holds, cuts, shots, sounds, lines, marks and keys. The wheel scrolls the tracks, with Shift
+it scrolls in time, and with Ctrl it zooms at the pointer. The middle button moves everything. A click on the ruler moves
+the playhead; Shift and a drag there set the part to loop.
+
+**The curves** (C) show the tracks that are selected, on top of each other. Pull keys and handles, or drag the edges of
+the frame around several keys to scale them in time or in value.
+
+**The properties** on the right show what is selected with all its numbers.
+
+## With the mouse on the timeline
+
+| What | How |
+|---|---|
+| Choose more, or take away | Shift, Ctrl, or a box from an empty place |
+| Move | drag; with Alt, a copy |
+| Trim | drag an edge |
+| Change the speed of a clip or shot | Ctrl and drag an edge |
+| Blend a clip in or out | drag the small handles at its upper corners |
+| Give a clip to another role | drag it to the track of that role |
+| Add a key or an item | double click on an empty place of its track |
+| Open a shot | double click |
+| Take back a drag | Escape before letting go |
+
+Things snap to frames, keys, edges and the playhead. N turns that off.
+
+## When things meet
+
+Under **More › When Things Meet**, one of three ways is on:
+
+- **Overlap and Blend** (Ctrl+1): clips that overlap go over into each other. Everything else stays where it is.
+- **Push What Follows Along** (Ctrl+2): everything after on the same track goes along when something is moved, trimmed or
+  made faster, and what is pasted gets room.
+- **Replace What Is Covered** (Ctrl+3): what is covered by something else is cut away.
+
+**Delete and Close the Gap** (Ctrl+Delete) takes something out and moves what follows to where it was.
+
+## Keys on the keyboard
+
+| Time | |
+|---|---|
+| Space | play and pause |
+| J, K, L | backwards, stand still, forwards; again for faster |
+| ← → | one frame; with Shift ten |
+| Home, End | the start and the end |
+| , and . | the key or edge before and after; with Shift the marks |
+| Page Up, Page Down | loop the shot before and after |
+| I, O | loop from here, loop to here; / loops what is selected, Shift+/ everything |
+| Ctrl+T | type a time |
+| Ctrl+Shift+T | time code, frames or seconds |
+
+| Keys and items | |
+|---|---|
+| S | key everything of the selected role; Shift+W, E, R only position, turn, size |
+| R | key what is moved |
+| 1 2 3 4 | smooth, linear, hold, by hand; 5 levels handles, 6 joins them |
+| Ctrl+/ | split |
+| Ctrl+, and Ctrl+. | begin here, end here |
+| Alt+← → | move by a frame; with Shift by ten |
+| Ctrl+M | move by an amount that is typed |
+| [ and ] | select the one before and after; with Ctrl everything before and after |
+| M, Shift+M | a mark for scripts, a note for people |
+
+| View | |
+|---|---|
+| F, A | show what is selected, show everything |
+| + and − | closer, farther |
+| C | curves |
+| Shift+H, L, S | turn a track off, lock it, show only this role |
+
+Every command is also in a menu, and everything that can be seen on the timeline has a name for screen readers.
+
+## What the level shows
+
+- Places are next to the object that has the cutscene. Move that object, and the scene moves with it.
+- Something with no keys for an axis stays as the level has it.
+- Who holds on to a joint goes with it, as in the game.
+- Values that can have a track are those that the game can change: `light.intensity`, `light.range`, `light.color`,
+  `camera.fov`, `shape.NAME`, `graph.NAME` and `property.NAME`. Properties and marks are for scripts, so they show nothing
+  here.
+- Fade, bars and lines show while you look through the camera of the cutscene.
+- Sounds are heard, but from everywhere: not from where they are in the level.
+
+## How fast it is
+
+Measured with `examples/sequence_bench.rs`; the numbers are at the end of this file.
