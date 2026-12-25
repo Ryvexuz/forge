@@ -23,6 +23,8 @@ pub struct GraphDef {
     pub root_motion: Option<RootMotionDef>,
     /// Joints that are to stand on the ground where it is not level, see [`crate::feet`].
     pub feet: Vec<FootDef>,
+    /// Hair, tails and capes that swing by themselves, see [`crate::dangle`].
+    pub dangle: Vec<DangleDef>,
     /// For clips from other files: names of their joints and the joints of the
     /// figure that move like them. Names that differ only in capitals, spaces,
     /// `_`, `-`, `.` or a part before `:` need no entry.
@@ -35,6 +37,37 @@ pub struct FootDef {
     pub joint: String,
     /// How far up and down it goes, in metres of the figure.
     pub reach: f64,
+}
+
+/// A strand: a joint and all that hang on it, which nobody moves on purpose.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DangleDef {
+    pub joint: String,
+    /// How often in a second it would swing about its place without gravity. 0 is loose like a
+    /// rope, and higher is stiffer.
+    pub hertz: f64,
+    /// How quickly that calms down. At 1 it does not swing at all.
+    pub damping: f64,
+    /// How much it feels its weight. 1 is as in the world.
+    pub gravity: f64,
+    /// How much the air holds it: the part of the wind, or of its own speed, per second.
+    pub air: f64,
+    /// How thick it is, in metres. It stays that far out of the body.
+    pub radius: f64,
+}
+
+impl DangleDef {
+    /// As usual hair and cloth hang.
+    pub fn new(joint: &str) -> Self {
+        Self {
+            joint: joint.to_owned(),
+            hertz: 1.0,
+            damping: 0.2,
+            gravity: 1.0,
+            air: 1.0,
+            radius: 0.02,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -643,6 +676,20 @@ fn parse_foot(path: String, value: &JsonValue) -> Result<FootDef, AnimError> {
     })
 }
 
+fn parse_dangle(path: String, value: &JsonValue) -> Result<DangleDef, AnimError> {
+    let known = ["joint", "hertz", "damping", "gravity", "air", "radius"];
+    let o = Object::new(value, path, &known)?;
+    let usual = DangleDef::new(&o.string("joint")?);
+    Ok(DangleDef {
+        hertz: o.number_or("hertz", usual.hertz)?,
+        damping: o.number_or("damping", usual.damping)?,
+        gravity: o.number_or("gravity", usual.gravity)?,
+        air: o.number_or("air", usual.air)?,
+        radius: o.number_or("radius", usual.radius)?,
+        ..usual
+    })
+}
+
 fn object<const N: usize>(entries: [(&str, JsonValue); N]) -> BTreeMap<String, JsonValue> {
     entries
         .into_iter()
@@ -853,6 +900,7 @@ impl GraphDef {
                 "layers",
                 "root_motion",
                 "feet",
+                "dangle",
                 "joints",
             ],
         )?;
@@ -900,6 +948,7 @@ impl GraphDef {
             layers: items!("layers", parse_layer),
             root_motion,
             feet: items!("feet", parse_foot),
+            dangle: items!("dangle", parse_dangle),
             joints,
         })
     }
@@ -928,6 +977,19 @@ impl GraphDef {
                 JsonValue::Object(object([("joint", text(&f.joint)), ("reach", num(f.reach))]))
             };
             o.insert("feet".into(), array(&self.feet, foot));
+        }
+        if !self.dangle.is_empty() {
+            let strand = |d: &DangleDef| {
+                JsonValue::Object(object([
+                    ("joint", text(&d.joint)),
+                    ("hertz", num(d.hertz)),
+                    ("damping", num(d.damping)),
+                    ("gravity", num(d.gravity)),
+                    ("air", num(d.air)),
+                    ("radius", num(d.radius)),
+                ]))
+            };
+            o.insert("dangle".into(), array(&self.dangle, strand));
         }
         if !self.joints.is_empty() {
             let names = self.joints.iter().map(|(k, v)| (k.clone(), text(v)));

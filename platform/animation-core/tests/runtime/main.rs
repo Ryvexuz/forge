@@ -3,6 +3,7 @@
 
 mod aim;
 mod blend;
+mod dangle;
 mod data;
 mod edit;
 mod events;

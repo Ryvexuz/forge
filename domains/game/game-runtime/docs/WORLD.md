@@ -118,6 +118,13 @@ end
   the two joints above it bend, and the hips sink. A figure stands on the lower end of the
   character that it belongs to, or else on its own place. In the air the clips alone count. It changes the
   picture only, not where the figure is.
+- `"dangle": [{ "joint": "cape" }, { "joint": "ponytail", "hertz": 2 }]` lets a joint and all that hang on it swing by
+  themselves: capes, hair, tails, straps. They lag behind, fly in the wind of the level with its gusts, and slide off the
+  limbs of the figure, which are those that it falls with. Somebody who stands still looks as in the file. `"hertz"` is how
+  often in a second it would swing back to where the clip has it (1, and 0 is as loose as a rope), `"damping"` how
+  quickly that calms down (0.2), `"gravity"` how much it feels its weight (1), `"air"` how much the air takes it along
+  (1), and `"radius"` how thick it is in metres (0.02). This too is only in the picture: things fastened to such a joint
+  are drawn with it, and in the game they are where the clip has it. 20 such joints cost about 0.02 ms per figure.
 - Studio edits these files: open one from Project Files, or press Make Graph… in the properties of an
   object with an animated model. States and transitions are drawn, a figure follows the graph while
   it changes, and `"at": [x, y]` in a state is where it is drawn.

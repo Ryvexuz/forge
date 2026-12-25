@@ -976,9 +976,8 @@ fn start_clip(
 fn start_graph(assets: &Assets, entity: &Entity, graph: &str) -> Result<Animation, String> {
     let (asset, _) = rig_of(assets, entity)?;
     let ready = assets.graph(graph, asset);
-    let (rig, ready) = ready.ok_or_else(|| format!("there is no animation graph `{graph}`"))?;
-    Animation::with_graph(rig.clone(), ready.clone())
-        .map_err(|e| format!("animation graph `{graph}`: {e}"))
+    let ready = ready.ok_or_else(|| format!("there is no animation graph `{graph}`"))?;
+    Animation::with_graph(ready).map_err(|e| format!("animation graph `{graph}`: {e}"))
 }
 
 impl GameHost for World {
