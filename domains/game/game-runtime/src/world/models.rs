@@ -6,7 +6,7 @@ use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use animation_core::animator::Animator;
+use animation_core::animator::{Animator, Said};
 use animation_core::clip::{SampledClip, blend_poses};
 use animation_core::feet::{Feet, Footing};
 use animation_core::figure::Figure;
@@ -283,6 +283,63 @@ struct Running {
     events: Vec<GraphEvent>,
     /// The ground under each foot of the graph, after the step before the last and after the last.
     ground: Vec<[Footing; 2]>,
+    /// Where stretches of clips are to end, by the names that the graph has for them.
+    marks: BTreeMap<String, Mark>,
+}
+
+/// Where a figure or a joint of it is to arrive, in world space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mark {
+    pub place: Vec3,
+    /// Which way the figure is to look then, in radians about the upright axis.
+    pub facing: Option<f32>,
+}
+
+/// What an animation graph said after a step.
+#[derive(Clone, Debug)]
+pub struct GraphSaid {
+    said: Said,
+    /// Where the stretch of a clip ends that it went through then.
+    mark: Option<Mark>,
+}
+
+impl GraphSaid {
+    /// The state that a machine was in or going to.
+    pub fn state(&self, machine: &str) -> Option<&str> {
+        self.said.state(machine)
+    }
+
+    /// How far it moved the figure in that step, in metres in the figure's own space, and how far
+    /// it turned it, in radians about the upright axis. `at` is where the figure was before.
+    pub fn motion(&self, at: Transform) -> (Vec3, f32) {
+        let bent = self.said.warping().zip(self.mark).map(|(warping, mark)| {
+            let away = at
+                .rotation
+                .conjugate()
+                .rotate_vec(mark.place - at.translation);
+            let part = |way: f32, size: f32| {
+                if size == 0.0 {
+                    0.0
+                } else {
+                    f64::from(way / size)
+                }
+            };
+            let place = DVec3::new(
+                part(away.x, at.scale.x),
+                part(away.y, at.scale.y),
+                part(away.z, at.scale.z),
+            );
+            let ahead = at.rotation.rotate_vec(Vec3::Z);
+            let facing = mark
+                .facing
+                .map(|facing| f64::from(facing - ahead.x.atan2(ahead.z)));
+            warping.toward(place, facing)
+        });
+        let motion = bent.unwrap_or_else(|| self.said.root_motion());
+        let v = motion.translation;
+        let way = Vec3::new(v.x as f32, v.y as f32, v.z as f32);
+        (way, motion.yaw as f32)
+    }
 }
 
 /// Something that a clip of an animation graph marks, such as a foot on the ground.
@@ -411,6 +468,7 @@ impl Animation {
             ground: vec![[Footing::LEVEL; 2]; feet],
             animator,
             events: Vec::new(),
+            marks: BTreeMap::new(),
         });
         running.collect();
         Ok(Self {
@@ -663,6 +721,11 @@ impl Animation {
             .before
             .locals
             .clone_from(&graph.animator.pose().locals);
+        if !graph.marks.is_empty()
+            && let Some(over) = graph.animator.warping().filter(|warping| warping.ends())
+        {
+            graph.marks.remove(over.name());
+        }
         let done = graph.animator.update(seconds).map_err(|e| e.to_string());
         graph.collect();
         done
@@ -686,6 +749,33 @@ impl Animation {
             GraphValue::Trigger => animator.set_trigger(id),
         }
         .map_err(|e| e.to_string())
+    }
+
+    /// Lets the stretches of clips that the graph calls `name` end at a mark, once, or with `None`
+    /// where the clips end.
+    pub fn warp(&mut self, name: &str, mark: Option<Mark>) -> Result<(), String> {
+        let graph = self.graph.as_mut().ok_or("it has no animation graph")?;
+        let all = graph.animator.graph();
+        if !all.warps().any(|known| known == name) {
+            let mut names: Vec<_> = all.warps().map(|name| format!("`{name}`")).collect();
+            names.dedup();
+            return Err(match names.len() {
+                0 => "its animation graph has no `warps`".to_owned(),
+                _ => format!(
+                    "its animation graph has no warp `{name}`, only {}",
+                    names.join(", ")
+                ),
+            });
+        }
+        match mark {
+            Some(mark) => {
+                graph.marks.insert(name.to_owned(), mark);
+            }
+            None => {
+                graph.marks.remove(name);
+            }
+        }
+        Ok(())
     }
 
     /// Sets how much there is of a shape, whatever is played, or gives it back with `None`.
@@ -791,13 +881,15 @@ impl Animation {
         (self.graph.as_mut()).map_or_else(Vec::new, |graph| std::mem::take(&mut graph.events))
     }
 
-    /// How far the graph moved the figure in the last step, in metres in the figure's own space,
-    /// and how far it turned it, in radians about the upright axis. `None` without a graph.
-    pub fn motion(&self) -> Option<(Vec3, f32)> {
-        let motion = self.graph.as_ref()?.animator.root_motion();
-        let v = motion.translation;
-        let way = Vec3::new(v.x as f32, v.y as f32, v.z as f32);
-        Some((way, motion.yaw as f32))
+    /// What its graph says after the last step. `None` without a graph.
+    pub fn said(&self) -> Option<GraphSaid> {
+        let graph = self.graph.as_ref()?;
+        let said = graph.animator.said();
+        let mark = said
+            .warping()
+            .and_then(|warping| graph.marks.get(warping.name()));
+        let mark = mark.copied();
+        Some(GraphSaid { said, mark })
     }
 
     /// Whether an animation graph belongs to it.

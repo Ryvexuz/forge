@@ -19,6 +19,7 @@ use crate::motion::{BoundClip, RootMotion};
 use crate::seek::{Going, Now, Room};
 use crate::skeleton::Pose;
 use crate::spring_damper;
+use crate::warp::Warping;
 use std::sync::Arc;
 
 /// Cross-fades that can be in flight in one machine. A further transition waits
@@ -152,6 +153,35 @@ pub struct Animator {
     pose: Pose,
     root: RootMotion,
     events: Vec<AnimEvent>,
+}
+
+/// What an [`Animator`] said after an update, for a game that plays a step again later.
+#[derive(Debug, Clone)]
+pub struct Said {
+    graph: Arc<AnimGraph>,
+    /// The state of each machine.
+    states: Box<[usize]>,
+    root: RootMotion,
+    warping: Option<Warping>,
+}
+
+impl Said {
+    /// As [`Animator::state`].
+    pub fn state(&self, machine: &str) -> Option<&str> {
+        let machines = self.graph.machines.iter().zip(&self.states);
+        let (machine, state) = machines.into_iter().find(|(m, _)| m.name == machine)?;
+        Some(&machine.states[*state].name)
+    }
+
+    /// As [`Animator::root_motion`].
+    pub fn root_motion(&self) -> RootMotion {
+        self.root
+    }
+
+    /// As [`Animator::warping`].
+    pub fn warping(&self) -> Option<&Warping> {
+        self.warping.as_ref()
+    }
 }
 
 fn reset_machine(graph: &AnimGraph, runs: &mut [Run], m: usize) {
@@ -1028,6 +1058,45 @@ impl Animator {
     /// Movement of the character during the last update, in its own frame.
     pub fn root_motion(&self) -> RootMotion {
         self.root
+    }
+
+    /// What it says now, to keep.
+    pub fn said(&self) -> Said {
+        let now = |run: &Run| run.entries[run.len - 1].state;
+        Said {
+            graph: self.graph.clone(),
+            states: self.runs.iter().map(now).collect(),
+            root: self.root,
+            warping: self.warping(),
+        }
+    }
+
+    /// The stretch of a clip that the first layer went through in the last update, if the graph says
+    /// that it can end where the game wants. While one state fades into another the new one counts.
+    pub fn warping(&self) -> Option<Warping> {
+        let graph = &*self.graph;
+        let mut machine = graph.layers.first()?.machine;
+        let head = loop {
+            let run = &self.runs[machine];
+            let entry = &run.entries[run.len - 1];
+            match graph.machines[machine].states[entry.state].motion {
+                Motion::Machine(child) => machine = child,
+                _ => break &run.heads[entry.head],
+            }
+        };
+        let leader = head.leader?;
+        let clip = &graph.clips[leader];
+        let step = [head.from, head.to].map(|phase| clip.map.time(phase));
+        let warp = graph
+            .warps
+            .iter()
+            .position(|warp| warp.clip == leader && warp.is_between(step[0], step[1]))?;
+        Some(Warping {
+            graph: self.graph.clone(),
+            warp,
+            step,
+            root: self.root,
+        })
     }
 
     /// Events of the last update in the order they happened.

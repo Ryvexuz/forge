@@ -166,6 +166,15 @@ pub enum GraphValue {
     Trigger,
 }
 
+/// Where a movement is to end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WarpTo {
+    /// In world space.
+    pub place: Vec3,
+    /// Degrees about the upright axis, as in rotations.
+    pub facing: Option<f32>,
+}
+
 /// How an animation graph moves its entity.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GraphMotion {
@@ -357,6 +366,9 @@ pub trait GameHost {
     fn shapes(&self, entity: EntityId) -> Result<BTreeMap<String, f32>, String>;
     /// The state that a machine of the entity's animation graph is in or going to.
     fn graph_state(&self, entity: EntityId, machine: &str) -> Result<Option<String>, String>;
+    /// Says where the figure is to be at the end of a stretch of a clip that its animation graph has
+    /// a name for. It counts once, in [`Self::graph_motion`]. `None` takes it back.
+    fn warp(&mut self, entity: EntityId, name: &str, to: Option<WarpTo>) -> Result<(), String>;
     /// `None` if the entity has no animation graph.
     fn graph_motion(&self, entity: EntityId) -> Option<GraphMotion>;
 

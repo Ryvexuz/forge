@@ -191,6 +191,7 @@ fn graph() -> GraphDef {
         }),
         feet: Vec::new(),
         searches: Vec::new(),
+        warps: Vec::new(),
         dangle: Vec::new(),
         joints: Default::default(),
     }

@@ -20,6 +20,7 @@ use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, e
 use super::super::assets::Need;
 use super::super::effects::change_to;
 use super::super::goals;
+use super::super::models::GraphSaid;
 use super::super::solid::Wait;
 use super::super::state::{STEP, World};
 use super::super::stream::{copy_of, needs_of, start_scripts};
@@ -235,6 +236,8 @@ struct Frame {
     /// The time in which the others were.
     view: f64,
     kept: BTreeMap<EntityId, Kept>,
+    /// What the animation graphs of own entities said when `control` ran.
+    said: BTreeMap<EntityId, GraphSaid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -901,6 +904,7 @@ impl Client {
         let looks = world.stream.is_time_to_look();
         world.follow_ground(scripts, looks, Wait::Needed);
         self.control(world, scripts, step, &steering, false);
+        let said = world.predicted_graphs();
         self.collect_calls(world, step);
 
         let due = self.steps() - rest / STEP;
@@ -918,6 +922,7 @@ impl Client {
             steering,
             view,
             kept,
+            said,
         });
         if self.history.len() > HISTORY {
             self.history.pop_front();
@@ -1166,6 +1171,7 @@ impl Client {
             if frame.step <= step {
                 continue;
             }
+            world.party.said.clone_from(&frame.said);
             self.control(world, scripts, frame.step, &frame.steering, true);
             for id in &near {
                 let known = self.known.get(id);
@@ -1177,6 +1183,7 @@ impl Client {
             frame.kept = self.keep(world, scripts);
             self.report.replayed += 1;
         }
+        world.party.said.clear();
         self.history.append(&mut again);
         world.bodies.put_back(&loose)?;
         for id in &near {

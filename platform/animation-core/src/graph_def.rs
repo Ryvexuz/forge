@@ -18,6 +18,7 @@ pub struct GraphDef {
     pub clips: Vec<ClipDef>,
     pub blend_spaces: Vec<BlendSpaceDef>,
     pub searches: Vec<SearchDef>,
+    pub warps: Vec<WarpDef>,
     pub machines: Vec<MachineDef>,
     /// The first layer is the base; later layers go on top of it in order.
     pub layers: Vec<LayerDef>,
@@ -153,6 +154,19 @@ pub struct SearchDef {
     /// No clip turns by exactly what is wanted. So many degrees in a second are added at most while
     /// it moves.
     pub steer: f64,
+}
+
+/// A stretch of a clip at whose end the figure is to be where the game says. It needs root motion.
+/// Stretches of several clips can have the same name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WarpDef {
+    pub name: String,
+    pub clip: String,
+    /// Seconds into the clip.
+    pub from: f64,
+    pub to: f64,
+    /// What is to be there, such as a hand. Without one it is the figure itself.
+    pub joint: Option<String>,
 }
 
 impl SearchDef {
@@ -753,6 +767,17 @@ fn parse_search(path: String, value: &JsonValue) -> Result<SearchDef, AnimError>
     })
 }
 
+fn parse_warp(path: String, value: &JsonValue) -> Result<WarpDef, AnimError> {
+    let o = Object::new(value, path, &["name", "clip", "from", "to", "joint"])?;
+    Ok(WarpDef {
+        name: o.string("name")?,
+        clip: o.string("clip")?,
+        from: number(o.required("from")?, &o.at("from"))?,
+        to: number(o.required("to")?, &o.at("to"))?,
+        joint: o.optional_string("joint")?,
+    })
+}
+
 fn parse_foot(path: String, value: &JsonValue) -> Result<FootDef, AnimError> {
     let o = Object::new(value, path, &["joint", "reach"])?;
     Ok(FootDef {
@@ -867,6 +892,19 @@ fn write_search(s: &SearchDef) -> JsonValue {
     ]);
     if let Some(turn) = &s.turn {
         o.insert("turn".into(), text(turn));
+    }
+    JsonValue::Object(o)
+}
+
+fn write_warp(w: &WarpDef) -> JsonValue {
+    let mut o = object([
+        ("name", text(&w.name)),
+        ("clip", text(&w.clip)),
+        ("from", num(w.from)),
+        ("to", num(w.to)),
+    ]);
+    if let Some(joint) = &w.joint {
+        o.insert("joint".into(), text(joint));
     }
     JsonValue::Object(o)
 }
@@ -1001,6 +1039,7 @@ impl GraphDef {
                 "clips",
                 "blend_spaces",
                 "searches",
+                "warps",
                 "machines",
                 "layers",
                 "root_motion",
@@ -1050,6 +1089,7 @@ impl GraphDef {
             clips: items!("clips", parse_clip_def),
             blend_spaces: items!("blend_spaces", parse_blend_space),
             searches: items!("searches", parse_search),
+            warps: items!("warps", parse_warp),
             machines: items!("machines", parse_machine),
             layers: items!("layers", parse_layer),
             root_motion,
@@ -1080,6 +1120,9 @@ impl GraphDef {
         }
         if !self.searches.is_empty() {
             o.insert("searches".into(), array(&self.searches, write_search));
+        }
+        if !self.warps.is_empty() {
+            o.insert("warps".into(), array(&self.warps, write_warp));
         }
         if !self.feet.is_empty() {
             let foot = |f: &FootDef| {

@@ -15,7 +15,7 @@ use mlua::{
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, GameHost, GraphMotion, GraphValue, LevelRequest,
     LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit, ScreenText,
-    SoundRequest, StingerRequest,
+    SoundRequest, StingerRequest, WarpTo,
 };
 use crate::interface;
 use crate::net;
@@ -543,6 +543,24 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
             s.host(|host| host.graph_state(this.0, &machine))?
                 .map_err(Error::runtime)
         });
+        let s = shared.clone();
+        r.add_method(
+            "warp",
+            move |_, this, (name, place, facing): (String, Option<Vector>, Option<f64>)| {
+                s.need_running("entity:warp")?;
+                let place = place.map(|place| vec3("the place", place)).transpose()?;
+                let facing = facing.map(|facing| finite("facing", facing)).transpose()?;
+                if place.is_none() && facing.is_some() {
+                    return fail("entity:warp needs a place to face from");
+                }
+                if s.is_replay() {
+                    return Ok(());
+                }
+                let to = place.map(|place| WarpTo { place, facing });
+                s.host(|host| host.warp(this.0, &name, to))?
+                    .map_err(Error::runtime)
+            },
+        );
         let s = shared.clone();
         r.add_method("animation_motion", move |_, this, ()| {
             let motion = s.host(|host| host.graph_motion(this.0))?;

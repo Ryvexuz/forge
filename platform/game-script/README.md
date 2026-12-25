@@ -213,6 +213,7 @@ end
   the script are not. Sounds, texts, prints and animations come only once. `math.random` gives the
   same numbers on both sides. What only the server may do, such as spawning or taking health, goes
   behind `if net.is_server() then`.
+  `animation_state` and `animation_motion` answer as they did in that step.
 - **Calls** are refused before they reach the script if the entity has no such call, the caller is not
   the owner (unless `from = "anyone"`), an argument has another type or is not finite, or they are too
   long or too many. The values themselves are for the script to judge: a player can send any number

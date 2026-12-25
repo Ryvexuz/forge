@@ -39,6 +39,7 @@ pub use host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
     LevelRequest, LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit,
     ScreenOptions, ScreenPlace, ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
+    WarpTo,
 };
 pub use joints::{JointBreak, JointHost, JointReport, Pedals, VehicleReport};
 pub use limp::{Fall, LimbHit, LimpHost, LyingOn, Push};

@@ -8,6 +8,7 @@ use game_script::{
     MusicRequest, NetRules, PlayerId, PlayerInfo, Push, Side, SoundRequest, StingerRequest,
 };
 
+use super::super::models::GraphSaid;
 use super::past::{Past, Sight};
 use super::state::Step;
 use super::wire::Steering;
@@ -142,6 +143,8 @@ pub struct Party {
     pub steering: bool,
     /// Entities that this computer moves ahead of the server.
     pub predicted: BTreeSet<EntityId>,
+    /// While a step is played again: what the animation graphs said when it was played first.
+    pub said: BTreeMap<EntityId, GraphSaid>,
     /// The last step of the server.
     pub step: Step,
     pub news: News,
@@ -189,6 +192,7 @@ impl Party {
             players,
             owners: BTreeMap::new(),
             rules: BTreeMap::new(),
+            said: BTreeMap::new(),
             acting: Acting::Here,
             steering: false,
             predicted: BTreeSet::new(),

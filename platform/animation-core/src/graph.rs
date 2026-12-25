@@ -15,6 +15,7 @@ use crate::motion::{BoundClip, ClipEvent, RootMotion};
 use crate::seek::{Moments, Weights, Wish};
 use crate::skeleton::Skeleton;
 use crate::spring_damper::SpringParams;
+use crate::warp::Warp;
 use std::sync::Arc;
 
 /// Handle to a parameter of one graph.
@@ -161,6 +162,7 @@ pub struct AnimGraph {
     pub(crate) clips: Vec<BoundClip>,
     pub(crate) spaces: Vec<Space>,
     pub(crate) searches: Vec<Search>,
+    pub(crate) warps: Vec<Warp>,
     pub(crate) machines: Vec<Machine>,
     pub(crate) layers: Vec<Layer>,
     pub(crate) events: Vec<String>,
@@ -256,6 +258,7 @@ impl AnimGraph {
             def.clips.len(),
             def.blend_spaces.len(),
             def.searches.len(),
+            def.warps.len(),
             def.machines.len(),
         ]
         .iter()
@@ -282,6 +285,7 @@ impl AnimGraph {
         };
         let spaces = compile_spaces(def, &clips, &float)?;
         let searches = compile_searches(def, skeleton, &clips, &float)?;
+        let warps = compile_warps(def, skeleton, &clips)?;
         let machines = compile_machines(def, &clips, &spaces, &float)?;
         let layers = compile_layers(def, skeleton, &float)?;
         check_tree(&machines, &layers)?;
@@ -292,6 +296,7 @@ impl AnimGraph {
             clips,
             spaces,
             searches,
+            warps,
             machines,
             layers,
             events,
@@ -317,6 +322,11 @@ impl AnimGraph {
             .iter()
             .position(|e| e == name)
             .map(|i| EventId(i as u16))
+    }
+
+    /// The stretches of clips that can end where the game wants, by name.
+    pub fn warps(&self) -> impl Iterator<Item = &str> {
+        self.warps.iter().map(|warp| warp.name.as_str())
     }
 
     /// The feet that are to stand on uneven ground, if there are any.
@@ -588,6 +598,53 @@ fn compile_searches(
             blend: s.blend,
             steer: s.steer.to_radians(),
         });
+    }
+    Ok(out)
+}
+
+fn compile_warps(
+    def: &GraphDef,
+    skeleton: &Skeleton,
+    clips: &[BoundClip],
+) -> Result<Vec<Warp>, AnimError> {
+    let mut out: Vec<Warp> = Vec::new();
+    for w in &def.warps {
+        let path = format!("warps.{}", w.name);
+        if w.name.is_empty() {
+            return Err(invalid("warps", "a name is empty"));
+        }
+        if def.root_motion.is_none() {
+            return Err(invalid(
+                &path,
+                "needs \"root_motion\" to know where the clip goes",
+            ));
+        }
+        let clip = find(
+            clips.iter().map(|c| c.name.as_str()),
+            &w.clip,
+            &path,
+            "clip",
+        )?;
+        let joint = w.joint.as_ref().map(|name| {
+            let joint = skeleton.joint_index(name);
+            joint.ok_or_else(|| invalid(&path, format!("unknown joint \"{name}\"")))
+        });
+        let warp = Warp::new(
+            &w.name,
+            (clip, &clips[clip]),
+            [w.from, w.to],
+            joint.transpose()?,
+            skeleton,
+        );
+        let warp = warp.map_err(|e| invalid(&path, e))?;
+        let same = |other: &&Warp| other.clip == clip && other.meets(&warp);
+        if let Some(other) = out.iter().find(same) {
+            return Err(invalid(
+                &path,
+                format!("overlaps \"{}\" in the same clip", other.name),
+            ));
+        }
+        out.push(warp);
     }
     Ok(out)
 }

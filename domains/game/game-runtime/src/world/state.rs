@@ -17,7 +17,7 @@ use game_script::{
     GraphValue, JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel, LookHost,
     MeetHost, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
     ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost, Side,
-    SightHost, SoundRequest, Spawned, StingerRequest,
+    SightHost, SoundRequest, Spawned, StingerRequest, WarpTo,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -38,7 +38,7 @@ use super::lives::Lives;
 use super::look::{LOOK, Looks};
 use super::meet::Meet;
 use super::memory::Memory;
-use super::models::{Animation, Animations, GraphEvent, Rig};
+use super::models::{Animation, Animations, GraphEvent, GraphSaid, Mark, Rig};
 use super::net::apart::Apart;
 use super::net::party::{
     GivenValue, NewCall, NewEffect, NewMusic, NewSound, NewSoundParam, NewSoundState, Party,
@@ -595,6 +595,12 @@ impl World {
         let solid = moved.filter(|(id, _)| self.bodies.kind(*id).is_some());
         let ways = solid.map(|(id, entity)| (id, entity.before(), entity.world()));
         self.party.past.record(step, ways);
+    }
+
+    /// What the animation graphs say of all that this computer moves ahead of the server.
+    pub(super) fn predicted_graphs(&self) -> BTreeMap<EntityId, GraphSaid> {
+        let said = |id: &EntityId| Some((*id, self.animations.get(id)?.said()?));
+        self.party.predicted.iter().filter_map(said).collect()
     }
 
     /// Notes that others may have to hear about an entity.
@@ -1518,12 +1524,33 @@ impl GameHost for World {
         let animation = self.animations.get(&entity);
         let animation = animation.filter(|animation| animation.has_graph());
         let animation = animation.ok_or_else(|| format!("`{known}` has no animation graph"))?;
-        Ok(animation.state(machine).map(str::to_owned))
+        let state = match self.party.said.get(&entity) {
+            Some(said) => said.state(machine),
+            None => animation.state(machine),
+        };
+        Ok(state.map(str::to_owned))
+    }
+
+    fn warp(&mut self, entity: EntityId, name: &str, to: Option<WarpTo>) -> Result<(), String> {
+        let known = self.known(entity)?.name.clone();
+        let mark = to.map(|WarpTo { place, facing }| Mark {
+            place,
+            facing: facing.map(f32::to_radians),
+        });
+        let animation = self.animations.get_mut(&entity);
+        let done = match animation {
+            Some(animation) => animation.warp(name, mark),
+            None => Err("it has no animation graph".to_owned()),
+        };
+        done.map_err(|e| format!("`{known}`: {e}"))
     }
 
     fn graph_motion(&self, entity: EntityId) -> Option<GraphMotion> {
-        let (way, turn) = self.animations.get(&entity)?.motion()?;
         let at = self.entities.get(entity)?.world();
+        let (way, turn) = match self.party.said.get(&entity) {
+            Some(said) => said.motion(at),
+            None => self.animations.get(&entity)?.said()?.motion(at),
+        };
         let way = Vec3::new(way.x * at.scale.x, way.y * at.scale.y, way.z * at.scale.z);
         Some(GraphMotion {
             velocity: at.rotation.rotate_vec(way) * (1.0 / STEP as f32),

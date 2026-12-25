@@ -124,7 +124,23 @@ end
   from where it looks, and move the entity as `entity:animation_motion()` says. `"path"` is how much the way counts against
   the pose (1), `"half_life"` in how many seconds it is half way to a new speed (0.15), `"every"` how often it looks
   (0.1 s), `"blend"` how long the old movement fades (0.25 s), and `"steer"` by how many degrees a second its turns are
-  corrected (25). A look through an hour of recordings takes about 0.1 ms, and a step of a figure with 65 joints about 0.01 ms.
+  corrected (25). A look through an hour of recordings takes about 0.1 ms, and a step of a figure with 65 joints about 0.03 ms.
+- A clip in which somebody climbs a wall fits one height. A graph can name a stretch of it, and a script says where that ends:
+
+  ```json
+  "root_motion": { "joint": "hips", "vertical": true },
+  "warps": [{ "name": "ledge", "clip": "climb", "from": 0.3, "to": 0.9, "joint": "hand_r" }]
+  ```
+
+  ```lua
+  entity:warp("ledge", hit.point, 90)  -- the hand is there after 0.9 s, and the figure looks along -x
+  entity.velocity = entity:animation_motion()
+  ```
+
+  This is known as motion warping. `animation_motion` then leads there: more height comes while the clip rises, more width
+  while it goes along, and more turn while it turns. Without `joint` the figure itself arrives, which is where its entity
+  is. The place counts once, and a script can say it anew in every step for something that moves. A stretch should end
+  before the state fades into another one, and its clip cannot loop.
 - A shape counts as a joint called `shape NAME` that hangs on the joint that holds most of what it
   moves. So a layer with a `mask` for the head has the face too, and one for `shape smile` nothing
   else. Clips for another figure bring along the shapes that both have. `entity:set_shape("smile", 0.8)`

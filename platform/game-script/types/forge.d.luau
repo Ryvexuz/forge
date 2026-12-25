@@ -150,6 +150,10 @@ declare extern type Entity with
 	function set_effect(self, change: OwnEffectChange?): ()
 	-- The state that a machine of the animation graph is in or going to.
 	function animation_state(self, machine: string): string?
+	-- Lets the next stretch of a clip that the animation graph calls `name` under "warps" end at a
+	-- place, looking `facing` degrees about y. `animation_motion` leads there. Without a place it is
+	-- as the clip has it again.
+	function warp(self, name: string, place: vector?, facing: number?): ()
 	-- How the animation graph moves the entity: metres per second in world space, and degrees per
 	-- second around the upright axis. For graphs with root motion.
 	function animation_motion(self): (vector, number)

@@ -163,6 +163,9 @@ impl GraphDef {
                 searches
                     .flat_map(|search| &mut search.clips)
                     .for_each(|clip| swap(clip, from, to));
+                for warp in &mut self.warps {
+                    swap(&mut warp.clip, from, to);
+                }
                 states(self, &mut |motion| {
                     if let MotionDef::Clip(name) = motion {
                         swap(name, from, to);
@@ -293,7 +296,11 @@ impl GraphDef {
                     gone(&mut layer.weight_param);
                 }
             }
-            Part::Clip(_) => self.clips.retain(|clip| clip.name != name),
+            Part::Clip(_) => {
+                self.clips.retain(|clip| clip.name != name);
+                // It is a mark on the clip and goes with it.
+                self.warps.retain(|warp| warp.clip != name);
+            }
             Part::BlendSpace(_) => self.blend_spaces.retain(|space| space.name != name),
             Part::Search(_) => self.searches.retain(|search| search.name != name),
             Part::Machine(_) => self.machines.retain(|machine| machine.name != name),
