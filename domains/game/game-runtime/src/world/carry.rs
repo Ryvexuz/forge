@@ -40,7 +40,7 @@ impl World {
 
     /// The joint of this name in the figure of an entity: in its own model, or in one that hangs on
     /// it.
-    fn find_joint(&self, id: EntityId, joint: &str) -> Result<Spot, String> {
+    pub(super) fn find_joint(&self, id: EntityId, joint: &str) -> Result<Spot, String> {
         let entity = self.known(id)?;
         let mut why = None;
         let below = self.entities.subtree(id);
@@ -69,6 +69,16 @@ impl World {
             Some(animation) => animation.joints().get(*joint),
             None => rig.at_rest().get(*joint),
         }
+    }
+
+    /// The figure that a joint of an entity belongs to, and where the joint is in the space of that.
+    pub(super) fn place_of_joint(
+        &self,
+        id: EntityId,
+        joint: &str,
+    ) -> Result<(EntityId, Transform), String> {
+        let spot = self.find_joint(id, joint)?;
+        Ok((spot.0, self.joint_now(&spot)))
     }
 
     /// Things that are at the beginning of their level hang where it says.
@@ -278,7 +288,13 @@ impl World {
     /// What hangs on joints goes where these are after this step.
     pub(super) fn carry(&mut self) -> Result<(), String> {
         self.reach()?;
-        let seated = self.entities.seated();
+        self.carry_with(None)
+    }
+
+    /// The same for what hangs on one figure, or on any.
+    pub(super) fn carry_with(&mut self, only: Option<EntityId>) -> Result<(), String> {
+        let mut seated = self.entities.seated();
+        seated.retain(|(_, figure, _)| only.is_none_or(|only| *figure == only));
         let mut changed = Vec::new();
         for group in seated.chunk_by(|a, b| a.1 == b.1) {
             let Some((_, figure, _)) = group.first().copied() else {

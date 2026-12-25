@@ -158,7 +158,7 @@ impl Feet {
             let turn = |joint: usize| world[joint].to_rotation_quat();
             let (hip, knee, foot) = (at(leg.hip), at(leg.knee), at(leg.foot));
             let target = foot + Vec3::new(0.0, under.lift - lowest, 0.0);
-            let Some((new_knee, new_foot)) = bend(hip, knee, foot, target) else {
+            let Some((new_knee, new_foot)) = bend(hip, knee, foot, target, Vec3::Z) else {
                 continue;
             };
             let upper = Quat::from_rotation_arc(knee - hip, new_knee - hip);
@@ -179,8 +179,14 @@ impl Feet {
 }
 
 /// Where a knee and a foot go for the foot to come to `target`, or as close as it gets. The knee
-/// keeps to the side it is bent to.
-fn bend(hip: Vec3, knee: Vec3, foot: Vec3, target: Vec3) -> Option<(Vec3, Vec3)> {
+/// keeps to the side it is bent to, and a straight leg bends to the `front`.
+pub(crate) fn bend(
+    hip: Vec3,
+    knee: Vec3,
+    foot: Vec3,
+    target: Vec3,
+    front: Vec3,
+) -> Option<(Vec3, Vec3)> {
     let (thigh, shin) = ((knee - hip).length(), (foot - knee).length());
     let old = (foot - hip).try_normalize(1e-9)?;
     let new = (target - hip).try_normalize(1e-9)?;
@@ -193,10 +199,9 @@ fn bend(hip: Vec3, knee: Vec3, foot: Vec3, target: Vec3) -> Option<(Vec3, Vec3)>
     let far = (target - hip).length().clamp(least.min(most), most);
     let side = knee - hip;
     let side = side - old * side.dot(old);
-    // Straight legs bend to the front.
     let side = side
         .try_normalize(1e-4 * thigh)
-        .unwrap_or_else(|| Vec3::Z - old * old.z);
+        .unwrap_or_else(|| front - old * old.dot(front));
     let side = Quat::from_rotation_arc(old, new).rotate_vec3(side);
     let side = (side - new * side.dot(new)).try_normalize(1e-9)?;
     let cos = ((thigh * thigh + far * far - shin * shin) / (2.0 * thigh * far)).clamp(-1.0, 1.0);

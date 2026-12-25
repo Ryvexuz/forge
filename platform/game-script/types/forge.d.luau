@@ -87,6 +87,13 @@ declare extern type Entity with
 	function detach(self): ()
 	-- What it moves along with. Read only.
 	carrier: Entity?
+	-- Turns joints, from the trunk outwards, until the last one points at an entity or a place, by up to
+	-- `limit` degrees, usually 75. `front` is what points in the figure at rest, usually -z. `joint` and
+	-- `position` are next to the entity. nil lets the last joint go again.
+	function aim(self, joints: string | {string}, target: (Entity | vector)?, options: { joint: string?, position: vector?, limit: number?, front: vector?, seconds: number? }?): ()
+	-- Brings a hand or a foot to an entity or a place, and turns it by `rotation` next to that if it is
+	-- given. nil lets go. It gets there and back in some `seconds`, usually 0.25.
+	function reach(self, joint: string, target: (Entity | vector)?, options: { joint: string?, position: vector?, rotation: vector?, seconds: number? }?): ()
 	-- Where a joint of the figure is in the world, and how it is turned in degrees.
 	function joint_place(self, joint: string): (vector, vector)
 	-- Plays the cutscene of the level's `sequence` line, or another asset. `from` is seconds from its

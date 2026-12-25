@@ -4,6 +4,7 @@
 //! [`graph::AnimGraph`], and each character drives it with an
 //! [`animator::Animator`].
 
+pub mod aim;
 pub mod animator;
 pub mod arc_length_table;
 pub mod bezier_fit;
@@ -11,6 +12,7 @@ pub mod blend_space;
 pub mod catmull_rom;
 pub mod clip;
 pub mod curve;
+pub mod dangle;
 pub mod dual_quat;
 pub mod easing;
 pub mod feet;

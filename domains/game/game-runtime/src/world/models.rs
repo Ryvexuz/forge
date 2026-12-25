@@ -21,11 +21,14 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
 use game_physics::Mesh;
-use game_script::GraphValue;
+use game_script::{Goal, GraphValue};
 use scene::gltf::{GlbDocument, import_gltf_file};
+use vfx::Air;
 
 use super::breaking::Pieces;
+use super::goals::Followers;
 use super::limp::Doll;
+use super::loose::Loose;
 use super::state::STEP;
 
 /// So many joints are named when one is not there.
@@ -290,6 +293,30 @@ pub struct GraphEvent {
     pub weight: f32,
 }
 
+/// An animation graph that is ready for a figure.
+#[derive(Clone, Debug)]
+pub struct ReadyGraph {
+    /// With the clips of the graph.
+    pub rig: Arc<Rig>,
+    pub graph: Arc<AnimGraph>,
+    /// Its hair, tails and capes, before they swing.
+    loose: Option<Loose>,
+}
+
+impl ReadyGraph {
+    /// `document` is the model that the figure was made of.
+    pub fn new(rig: Arc<Rig>, graph: &GraphDef, document: &GlbDocument) -> Result<Self, String> {
+        let graph = AnimGraph::compile(graph, &rig.0.skeleton, &rig.0.clips);
+        let graph = graph.map_err(|e| e.to_string())?;
+        let loose = graph.dangles().map(|d| Loose::new(d, &rig, document));
+        Ok(Self {
+            loose: loose.transpose()?,
+            graph,
+            rig,
+        })
+    }
+}
+
 /// How a figure moves.
 pub struct Animation {
     rig: Arc<Rig>,
@@ -298,8 +325,12 @@ pub struct Animation {
     from: Option<(Motion, f64, f64)>,
     graph: Option<Box<Running>>,
     limp: Option<Box<Hanging>>,
+    /// Its hair, tails and capes.
+    loose: Option<Box<Loose>>,
     /// Blows that it has not got over yet.
     hit: Option<(Arc<Doll>, Flinch)>,
+    /// What its head and hands follow.
+    goals: Followers,
     /// Shapes that scripts have taken over from the clips, by their place in the figure: how much
     /// of each there was after the step before, and is now.
     shapes: BTreeMap<usize, [f32; 2]>,
@@ -344,7 +375,9 @@ impl Animation {
             from: None,
             graph: None,
             limp: None,
+            loose: None,
             hit: None,
+            goals: Followers::default(),
             shapes: BTreeMap::new(),
             told: Default::default(),
         })
@@ -358,14 +391,17 @@ impl Animation {
             from: None,
             graph: None,
             limp: None,
+            loose: None,
             hit: None,
+            goals: Followers::default(),
             shapes: BTreeMap::new(),
             told: Default::default(),
         }
     }
 
-    /// Follows an animation graph that was made for the same skeleton.
-    pub fn with_graph(rig: Arc<Rig>, graph: Arc<AnimGraph>) -> Result<Self, String> {
+    /// Follows an animation graph.
+    pub fn with_graph(ready: &ReadyGraph) -> Result<Self, String> {
+        let ReadyGraph { rig, graph, loose } = ready.clone();
         let feet = graph.feet().map_or(0, Feet::len);
         let mut animator = Animator::new(graph);
         // The first picture shows the beginning and not the skeleton at rest.
@@ -383,7 +419,9 @@ impl Animation {
             from: None,
             graph: Some(running),
             limp: None,
+            loose: loose.map(Box::new),
             hit: None,
+            goals: Followers::default(),
             shapes: BTreeMap::new(),
             told: Default::default(),
         })
@@ -445,7 +483,11 @@ impl Animation {
             (Motion::Clip(playing), None) => {
                 let mut before = *playing;
                 before.time -= seconds * before.speed;
-                self.shaken(self.pose_of(&Motion::Clip(before), 1.0), 0.0)
+                let mut pose = self.pose_of(&Motion::Clip(before), 1.0);
+                self.goals.apply(&self.rig, &mut pose, true, 0.0);
+                pose = self.shaken(pose, 0.0);
+                self.goals.apply(&self.rig, &mut pose, false, 0.0);
+                pose
             }
             (Motion::Graph, None) => self.pose(0.0),
             _ => now.clone(),
@@ -457,15 +499,19 @@ impl Animation {
         self.limp.is_some()
     }
 
-    /// From now on it is posed by [`Self::hang`] alone.
-    pub fn fall(&mut self, pose: Pose, blend: f64) {
+    /// From now on it is posed by [`Self::hang`] alone, as `doll` falls.
+    pub fn fall(&mut self, doll: &Doll, pose: Pose, blend: f64) {
         if self.limp.is_some() {
             return;
+        }
+        if let Some(loose) = &mut self.loose {
+            loose.leave(doll.joints().collect());
         }
         let then = self.now.clone();
         self.change(Motion::Limp, blend);
         let poses = [pose.clone(), pose];
         self.hit = None;
+        self.goals.rest();
         self.limp = Some(Box::new(Hanging {
             poses,
             then,
@@ -544,6 +590,9 @@ impl Animation {
             ..
         } = *limp;
         let followed = follow(&mut pose);
+        if let Some(loose) = &mut self.loose {
+            loose.leave(Vec::new());
+        }
         self.now = then;
         self.from = (blend > 0.0).then(|| (Motion::Pose(pose), 0.0, blend.into()));
         followed
@@ -785,12 +834,69 @@ impl Animation {
 
     /// `part` is how far the picture is on the way from the last step but one to the last.
     pub fn pose(&self, part: f32) -> Pose {
+        let mut pose = self.pose_without_hands(part);
+        if self.limp.is_none() {
+            self.goals.apply(&self.rig, &mut pose, false, part);
+        }
+        pose
+    }
+
+    /// Before the hands go to what they hold on to.
+    fn pose_without_hands(&self, part: f32) -> Pose {
+        let mut pose = self.played(part);
+        if self.limp.is_none() {
+            self.goals.apply(&self.rig, &mut pose, true, part);
+        }
+        self.shaken(pose, part)
+    }
+
+    /// What clips, graphs and cutscenes make of it.
+    fn played(&self, part: f32) -> Pose {
         let pose = self.own_pose(part);
-        let pose = match self.told[1].is_empty() || self.limp.is_some() {
+        match self.told[1].is_empty() || self.limp.is_some() {
             true => pose,
             false => self.follow_told(pose, part),
+        }
+    }
+
+    /// Whether something of it follows a goal. Nothing does while it is limp.
+    pub fn has_goals(&self) -> bool {
+        self.limp.is_none() && !self.goals.is_empty()
+    }
+
+    /// Whether a hand of it reaches for something.
+    pub fn reaches(&self) -> bool {
+        self.limp.is_none() && self.goals.reach()
+    }
+
+    pub fn followers(&self) -> &Followers {
+        &self.goals
+    }
+
+    /// Gives it a goal instead of the one with the same key. With `there` it has been at it for a
+    /// while.
+    pub fn set_goal(&mut self, goal: &Goal, there: bool) -> Result<(), String> {
+        self.goals.set(&self.rig, goal, there)
+    }
+
+    pub fn end_goal(&mut self, key: &str) {
+        self.goals.end(key);
+    }
+
+    /// Lets the head, or else the hands, follow their goals by a step. `marks` says where these are
+    /// in the space of the figure.
+    pub fn follow(
+        &mut self,
+        aims: bool,
+        marks: &BTreeMap<String, Transform>,
+    ) -> Result<(), String> {
+        let pose = if aims {
+            self.played(1.0)
+        } else {
+            self.pose_without_hands(1.0)
         };
-        self.shaken(pose, part)
+        let done = self.goals.step(&self.rig, pose, aims, marks);
+        done.map_err(|e| e.to_string())
     }
 
     /// Without what a cutscene says.
@@ -869,9 +975,32 @@ impl Animation {
         }
     }
 
-    /// The pose as it is drawn, with the feet on the ground.
+    /// Whether it has hair, a tail or a cape that swings.
+    pub fn has_loose(&self) -> bool {
+        self.loose.is_some()
+    }
+
+    /// Lets hair, tails and capes swing by a step. `at` is where the figure is before and after it.
+    pub fn swing_loose(&mut self, at: [Transform; 2], air: Air, seconds: f64) {
+        if let Some(mut loose) = self.loose.take() {
+            loose.step(&self.rig, &self.held(1.0), at, air, seconds);
+            self.loose = Some(loose);
+        }
+    }
+
+    /// The pose as it is drawn.
     fn drawn(&self, part: f32) -> Pose {
-        let mut pose = self.pose(part);
+        let mut pose = self.held(part);
+        if let Some(loose) = &self.loose {
+            loose.apply(&self.rig, &mut pose, part);
+        }
+        pose
+    }
+
+    /// With the feet on the ground and the hands where they belong, but hair and capes as the clips
+    /// have them.
+    fn held(&self, part: f32) -> Pose {
+        let mut pose = self.pose_without_hands(part);
         if let Some(graph) = self.graph.as_ref().filter(|_| self.limp.is_none())
             && let Some(feet) = graph.animator.graph().feet()
         {
@@ -880,6 +1009,9 @@ impl Animation {
             // They were counted when the graph began.
             let above = self.rig.0.above(feet.hips());
             let _ = feet.place(&self.rig.0.skeleton, above, &mut pose, &ground);
+        }
+        if self.limp.is_none() {
+            self.goals.apply(&self.rig, &mut pose, false, part);
         }
         pose
     }
@@ -994,11 +1126,6 @@ impl Rig {
             out.0.clips.push(clip);
         }
         Ok(out)
-    }
-
-    /// Makes an animation graph ready for figures with this skeleton.
-    pub fn compile(&self, graph: &GraphDef) -> Result<Arc<AnimGraph>, String> {
-        AnimGraph::compile(graph, &self.0.skeleton, &self.0.clips).map_err(|e| e.to_string())
     }
 
     /// The names of the clips, in the order of the file.
