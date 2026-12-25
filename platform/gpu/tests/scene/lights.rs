@@ -67,6 +67,26 @@ fn shadows_of_the_sun_soften_with_distance() {
 }
 
 #[test]
+fn light_through_a_narrow_gap_has_no_dark_specks() {
+    let _gpu = serial();
+    // Ten centimetres between two sheets, half a metre up.
+    let mut world = sheet_over_ground(2.0, 0.5);
+    world.instances[1] = Instance::at(1, 0, [-2.05, 0.5, 0.0]);
+    world.instances.push(Instance::at(1, 0, [2.05, 0.5, 0.0]));
+    let mut scene = capture(&world);
+    let mut env = sunny([0.0, 1.0, 0.0], 4.0);
+    env.sun.size = 0.03;
+    env.sun.shadow_distance = 120.0;
+    let frame = Frame::new(overhead(0.0, 0.0, 0.45), env);
+    let image = scene.capture(&frame, 256, 256).unwrap();
+    let middle = (20..236).flat_map(|y| (122..134).map(move |x| (x, y)));
+    let light: Vec<u8> = middle.map(|(x, y)| image.pixel(x, y)[1]).collect();
+    let (low, high) = (light.iter().min().unwrap(), light.iter().max().unwrap());
+    assert!(*high > 100 && high - low < 40, "{low} to {high}");
+    assert!(image.pixel(10, 128)[1] < 20);
+}
+
+#[test]
 fn lamps_cast_shadows_all_around() {
     let _gpu = serial();
     // A lamp in the middle of a room, and a small tile halfway to each of its six sides.
@@ -115,6 +135,7 @@ fn lamps_cast_shadows_all_around() {
             up,
             fov_y: 2.0 * 0.9_f32.atan(),
             near: 0.05,
+            parallel: None,
         };
         let [dark, lit] = [true, false].map(|shadow| {
             let lights = lamp(shadow);

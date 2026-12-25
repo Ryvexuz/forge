@@ -13,7 +13,8 @@ fn position(pixel: vec2<i32>) -> vec3<f32> {
     let at = clamp(pixel, vec2<i32>(0), limit());
     let z = textureLoad(distances, at, 0).r;
     let ndc = (vec2<f32>(at) + 0.5) / vec2<f32>(limit() + 1) * 2.0 - 1.0;
-    return vec3<f32>(ndc.x * length(g.right.xyz), -ndc.y * length(g.up.xyz), 1.0) * z;
+    let wide = vec2<f32>(length(g.right.xyz), -length(g.up.xyz)) * widened(z);
+    return vec3<f32>(ndc * wide, z);
 }
 
 fn nearer(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
@@ -26,19 +27,20 @@ fn nearer(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
 fn fs_occlusion(in: Quad) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(in.clip.xy);
     let p = position(pixel);
-    if (p.z > 150.0) {
+    let far = looks_away(p.z);
+    if (far > 150.0) {
         return vec4<f32>(1.0, p.z, 0.0, 1.0);
     }
     // The flatter of the two neighbours on each axis lies on the same surface.
     let dx = nearer(position(pixel + vec2<i32>(1, 0)) - p, p - position(pixel - vec2<i32>(1, 0)));
     let dy = nearer(position(pixel + vec2<i32>(0, 1)) - p, p - position(pixel - vec2<i32>(0, 1)));
     var n = normalize(cross(dx, dy));
-    n = n * select(1.0, -1.0, dot(n, p) > 0.0);
+    n = n * select(1.0, -1.0, dot(n, select(p, vec3<f32>(0.0, 0.0, 1.0), is_parallel())) > 0.0);
 
     // Sixteen rotations in a tile of four by four. The blur averages exactly one tile.
     let cell = vec2<i32>(in.clip.xy) & vec2<i32>(3);
     let turn = f32((cell.x * 5 + cell.y * 3 + (cell.x ^ cell.y) * 6) & 15) / 16.0;
-    let reach = min(0.5 * RADIUS / (p.z * g.right.w), 0.12 * f32(limit().y + 1));
+    let reach = min(0.5 * RADIUS / (widened(p.z) * g.right.w), 0.12 * f32(limit().y + 1));
     var shut = 0.0;
     for (var i = 0; i < TAPS; i = i + 1) {
         let r = (f32(i) + 0.3 + 0.7 * fract(turn * 7.0)) / f32(TAPS);
@@ -47,7 +49,7 @@ fn fs_occlusion(in: Quad) -> @location(0) vec4<f32> {
         let v = position(pixel + vec2<i32>(step)) - p;
         let vv = dot(v, v);
         let near = max(1.0 - vv / (RADIUS * RADIUS), 0.0);
-        shut = shut + near * near * max(dot(v, n) - 0.004 * p.z - 0.01, 0.0) / (sqrt(vv) + 0.05);
+        shut = shut + near * near * max(dot(v, n) - 0.004 * far - 0.01, 0.0) / (sqrt(vv) + 0.05);
     }
     let open = clamp(1.0 - shut * 2.6 / f32(TAPS), 0.0, 1.0);
     return vec4<f32>(open, p.z, 0.0, 1.0);

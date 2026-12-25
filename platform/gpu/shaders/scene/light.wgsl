@@ -35,6 +35,10 @@ fn mirrored(dir: vec3<f32>, roughness: f32) -> vec4<f32> {
 
 // Fades a lit colour into the sky behind it, so far ground meets the horizon without an edge.
 fn hazed(color: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
+    // A parallel view has no distance.
+    if (is_parallel() || is_flat()) {
+        return color;
+    }
     let ray = pos - g.eye.xyz;
     let dist = length(ray);
     let x = max(dist - g.fog.x, 0.0) * g.fog.y;
@@ -162,9 +166,6 @@ fn sun_soft(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, turn: f32) -> 
     let search = g.tint.z * 12.0;
     var f = cascade_field(pos, normal, lift, select(i, 1, wider && search > 24.0 * g.texels[i]));
     let found = casters_near(f, clamp(search / g.texels[f.layer], 3.0, 24.0), turn);
-    if (found.y > 0.99) {
-        return 0.0;
-    }
     let m = g.shadow[f.layer];
     let depth_per_metre = length(vec3<f32>(m[0].z, m[1].z, m[2].z));
     let width = 2.0 * g.tint.z * (f.at.z - found.x) / depth_per_metre;
@@ -257,9 +258,6 @@ fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 
     f.slope = slope_of(vec3<f32>(dot(normal, right), dot(normal, down), -dot(normal, forward)),
         vec2<f32>(flat_texel / g.texels.w), b / (depth * depth));
     let found = casters_near(f, clamp(light.size.x / flat_texel, 3.0, 24.0), turn);
-    if (found.y > 0.99) {
-        return 0.0;
-    }
     let caster = b / max(a - found.x, 1e-5);
     let width = 2.0 * light.size.x * (depth - caster) / max(caster, near) / flat_texel;
     if (found.y <= 0.0 || width < 5.0) {
@@ -314,10 +312,12 @@ fn reflected(dir: vec3<f32>, roughness: f32, open: f32) -> vec3<f32> {
 
 // Screen-space occlusion was found at half size. Taking only the texels at this depth keeps it
 // from bleeding across edges.
-fn crevices(clip: vec4<f32>, view_z: f32) -> f32 {
+fn crevices(clip: vec4<f32>, pos: vec3<f32>) -> f32 {
     if (g.finish.y <= 0.0) {
         return 1.0;
     }
+    let view_z = dot(pos - g.eye.xyz, g.forward.xyz);
+    let far = looks_away(view_z);
     let limit = vec2<i32>(textureDimensions(occlusion)) - 1;
     let at = clip.xy * 0.5 - 0.5;
     let base = vec2<i32>(floor(at));
@@ -328,7 +328,7 @@ fn crevices(clip: vec4<f32>, view_z: f32) -> f32 {
         let step = vec2<i32>(i & 1, i >> 1u);
         let texel = textureLoad(occlusion, clamp(base + step, vec2<i32>(0), limit), 0).rg;
         let near = select(1.0 - f, f, step == vec2<i32>(1));
-        let gap = abs(texel.g - view_z) / (0.02 * view_z + 0.02);
+        let gap = abs(texel.g - view_z) / (0.02 * far + 0.02);
         let weight = (near.x * near.y + 0.01) / (1.0 + gap * gap * gap);
         sum = sum + texel.r * weight;
         total = total + weight;

@@ -238,11 +238,15 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         discard;
     }
     let alpha = select(1.0, clamp(base.a, 0.0, 1.0), has(BLENDED));
+    if (is_flat()) {
+        let own = base.rgb + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
+            map_at(finish.maps[4], in.uv)).rgb;
+        return vec4<f32>(stored(own * alpha, in.clip.xy), alpha);
+    }
     if (has(UNLIT)) {
         return vec4<f32>(stored(hazed(base.rgb, in.world) * alpha, in.clip.xy), alpha);
     }
 
-    let to_eye = g.eye.xyz - in.world;
     let smooth_normal = normalize(in.normal) * select(-1.0, 1.0, front);
     let normal_uv = map_at(finish.maps[2], in.uv);
     var grid: Grid;
@@ -254,7 +258,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         grid = grid_from(in.world, normal_uv, smooth_normal);
     }
     var s: Lit;
-    s.view = normalize(to_eye);
+    s.view = toward_eye(in.world);
     s.normal = smooth_normal;
     if (has(RELIEF)) {
         s.normal = bent(smooth_normal, grid,
@@ -407,7 +411,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // ---- Surroundings ----
     let indirect = baked(in.world, smooth_normal);
-    let open = min(baked_open, crevices(in.clip, dot(-to_eye, g.forward.xyz)));
+    let open = min(baked_open, crevices(in.clip, in.world));
     let around = (hemisphere(s.normal, indirect.open) + indirect.bounce) * open;
     let shut = narrowed(s.n_dot_v, open, roughness);
     let mirror = reflected(mirror_dir, roughness, indirect.open) * shut;

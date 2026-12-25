@@ -5,10 +5,13 @@ use super::describe::{
 };
 use super::governor::Governor;
 use super::grass::{self, Patch};
+use super::ground::{Ground, GroundBatch, GroundId, Grounds, Region};
 use super::light::{
-    CASCADES, Cascade, LAMP_LAYERS, MAP_SIZE, MAX_LAMP_TILES, Tile, View, cascades, depth_range,
+    CASCADES, Cascade, LAMP_LAYERS, MAP_SIZE, MAX_LAMP_TILES, PARALLEL_REACH_M, Tile, View,
+    cascades, depth_range, one_cascade,
 };
-use super::model::{Model, pack_direction, sphere, stretch};
+use super::marks::{Canvas, Marks, Mask, covered};
+use super::model::{Model, half_box, pack_direction, sphere, stretch, turned_box};
 use super::models::{Drawn, ModelBatch, ModelId, Models};
 use super::pipelines::{
     COMPACT, DEPTH, DISTANCE, HDR, Layouts, ModelPipelines, OCCLUSION, Pipelines, SAMPLES, SHADOW,
@@ -18,8 +21,8 @@ use super::surroundings::{Blurrer, Panorama, Surroundings};
 use super::texture::{Texture, half, noise};
 use super::timing::{GpuTimes, Part, Timer};
 use super::{
-    Backdrop, MAX_COVERS, MAX_LIGHTS, Panel, PointLight, Quality, Rows, Sky, Vec3, cross, dot, sub,
-    unit,
+    Backdrop, Display, MAX_COVERS, MAX_LIGHTS, Panel, PointLight, Quality, Rows, Sky, Vec3, cross,
+    dot, sub, unit,
 };
 use crate::{GpuContext, GpuError};
 use bytemuck::{Pod, Zeroable, cast_slice};
@@ -60,6 +63,7 @@ struct Globals {
     volume_size: Vec4,
     post: Vec4,
     finish: Vec4,
+    lens: Vec4,
     surround: Vec4,
     /// Position and range, colour and outer cosine, axis and cone slope, radius.
     lights: [[Vec4; 6]; MAX_LIGHTS],
@@ -157,6 +161,23 @@ fn pack_material(m: &Material) -> PackedMaterial {
     out
 }
 
+/// What casts a shadow in one shadow map.
+#[derive(Default)]
+struct Casters {
+    world: Vec<Batch>,
+    models: Vec<ModelBatch>,
+    ground: Vec<GroundBatch>,
+}
+
+/// The shape that gets one outline.
+struct Outlined {
+    /// All parts, and the same again for those that are seen.
+    models: [Vec<ModelBatch>; 2],
+    world: Vec<Batch>,
+    /// Pixels that it can touch.
+    area: [u32; 4],
+}
+
 /// Triangles in one of the two vertex buffers.
 #[derive(Clone, Copy, PartialEq)]
 enum Shape {
@@ -179,6 +200,8 @@ struct Item {
     packed: PackedInstance,
     center: Vec3,
     radius: f32,
+    /// Half the size of a box around the center.
+    half: Vec3,
     /// Blended over the rest.
     glass: bool,
 }
@@ -244,7 +267,7 @@ struct Loaded {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     /// Shape and bounding sphere of every chunk of every mesh.
-    meshes: Vec<Vec<(Shape, Vec3, f32)>>,
+    meshes: Vec<Vec<(Shape, Vec3, f32, Vec3)>>,
     glass: Vec<bool>,
     items: Vec<Item>,
     grass: Option<wgpu::Buffer>,
@@ -266,6 +289,8 @@ struct Targets {
     bloom: Vec<wgpu::TextureView>,
     /// The scene without what lets light through, once something does.
     behind: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// Once there is an outline.
+    mask: Option<Mask>,
     /// Whether `frame` reads the panorama or the painted sky.
     surrounded: bool,
     frame: wgpu::BindGroup,
@@ -337,13 +362,20 @@ impl Overlay {
 }
 
 /// A vertex buffer that is rewritten every frame and grows when it has to.
-struct Stream {
+pub(super) struct Stream {
     label: &'static str,
-    buffer: Option<wgpu::Buffer>,
+    pub buffer: Option<wgpu::Buffer>,
 }
 
 impl Stream {
-    fn write<T: Pod>(&mut self, ctx: &GpuContext, items: &[T]) {
+    pub(super) const fn new(label: &'static str) -> Self {
+        Self {
+            label,
+            buffer: None,
+        }
+    }
+
+    pub(super) fn write<T: Pod>(&mut self, ctx: &GpuContext, items: &[T]) {
         let bytes: &[u8] = cast_slice(items);
         let size = bytes.len() as u64;
         if size == 0 {
@@ -414,6 +446,8 @@ pub struct SceneRenderer {
     split_sum: wgpu::TextureView,
     loaded: Loaded,
     models: Models,
+    grounds: Grounds,
+    marks: Marks,
     quality: Quality,
     blurrer: Blurrer,
     painted: Surroundings,
@@ -425,11 +459,13 @@ pub struct SceneRenderer {
     targets: Option<Targets>,
     instances: Stream,
     placements: Stream,
+    pieces: Stream,
     soups: Stream,
     sprites: Stream,
-    /// The far cascade as it was last drawn, and the still models in it.
+    /// The far cascade as it was last drawn, and the still models and the ground in it.
     far_shadow: Option<Cascade>,
     far_models: Vec<(ModelId, Rows)>,
+    far_grounds: Vec<(GroundId, u64)>,
     timer: Option<Timer>,
     governor: Governor,
     stats: SceneStats,
@@ -582,6 +618,8 @@ impl SceneRenderer {
             split_sum,
             loaded,
             models: Models::new(&ctx, models, source("pose"), anisotropy),
+            grounds: Grounds::default(),
+            marks: Marks::new(format),
             painted: blurrer.blank(&ctx),
             painted_as: None,
             panorama: None,
@@ -589,24 +627,14 @@ impl SceneRenderer {
             quality: Quality::HIGH,
             nothing,
             targets: None,
-            instances: Stream {
-                label: "instances",
-                buffer: None,
-            },
-            placements: Stream {
-                label: "placements",
-                buffer: None,
-            },
-            soups: Stream {
-                label: "soups",
-                buffer: None,
-            },
-            sprites: Stream {
-                label: "sprites",
-                buffer: None,
-            },
+            instances: Stream::new("instances"),
+            placements: Stream::new("placements"),
+            pieces: Stream::new("ground pieces"),
+            soups: Stream::new("soups"),
+            sprites: Stream::new("sprites"),
             far_shadow: None,
             far_models: Vec::new(),
+            far_grounds: Vec::new(),
             timer: Timer::new(&ctx),
             governor: Governor::default(),
             stats: SceneStats::default(),
@@ -707,6 +735,63 @@ impl SceneRenderer {
         self.models.remove(id);
     }
 
+    /// Uploads a ground. Show it with [`Frame::grounds`].
+    pub fn add_ground(&mut self, ground: &Ground) -> Result<GroundId, GpuError> {
+        self.check()?;
+        let limit = self.ctx.limits.max_texture_dimension_2d;
+        ground.check(limit).map_err(GpuError::InvalidInput)?;
+        let (ctx, layouts) = (self.ctx.clone(), &self.layouts);
+        let pictures = self.models.pipelines();
+        guarded(&ctx, || self.grounds.add(&ctx, layouts, pictures, ground))
+    }
+
+    /// Puts another ground in the place of one. Its id stays the same.
+    pub fn replace_ground(&mut self, id: GroundId, ground: &Ground) -> Result<(), GpuError> {
+        self.check()?;
+        let limit = self.ctx.limits.max_texture_dimension_2d;
+        let fits = self.grounds.check(id).and_then(|()| ground.check(limit));
+        fits.map_err(GpuError::InvalidInput)?;
+        let (ctx, layouts) = (self.ctx.clone(), &self.layouts);
+        let pictures = self.models.pipelines();
+        guarded(&ctx, || {
+            self.grounds.replace(&ctx, layouts, pictures, id, ground);
+        })
+    }
+
+    /// Frees a ground. Its id is never used again, and removing it twice does nothing.
+    pub fn remove_ground(&mut self, id: GroundId) {
+        self.grounds.remove(id);
+    }
+
+    /// Changes the heights of a rectangle of points, given row by row. Meant to be called on every
+    /// frame while a brush is drawn over the ground: it takes time for the points that change and
+    /// not for the size of the ground.
+    pub fn set_heights(
+        &mut self,
+        id: GroundId,
+        region: Region,
+        heights: &[f32],
+    ) -> Result<(), GpuError> {
+        self.check()?;
+        let ctx = self.ctx.clone();
+        let done = guarded(&ctx, || self.grounds.set_heights(&ctx, id, region, heights))?;
+        done.map_err(GpuError::InvalidInput)
+    }
+
+    /// Changes the shares of the layers in a rectangle of points of [`super::GroundMix`], one byte
+    /// for every layer at each point.
+    pub fn set_ground_mix(
+        &mut self,
+        id: GroundId,
+        region: Region,
+        shares: &[u8],
+    ) -> Result<(), GpuError> {
+        self.check()?;
+        let ctx = self.ctx.clone();
+        let done = guarded(&ctx, || self.grounds.set_mix(&ctx, id, region, shares))?;
+        done.map_err(GpuError::InvalidInput)
+    }
+
     fn check_model(&self, model: &Model) -> Result<(), GpuError> {
         let limits = &self.ctx.limits;
         let largest = model.largest_picture();
@@ -768,6 +853,11 @@ impl SceneRenderer {
         if !is_finite(frame.camera.eye) || !is_finite(frame.camera.forward) {
             return invalid("camera is not finite".into());
         }
+        if let Some(height) = frame.camera.parallel
+            && !(height.is_finite() && height > 0.0)
+        {
+            return invalid(format!("a parallel view {height} m high"));
+        }
         if frame
             .overlay
             .is_some_and(|o| o.len() != width as usize * height as usize * 4)
@@ -779,6 +869,24 @@ impl SceneRenderer {
         }
         for placed in frame.models {
             self.models.check(placed).map_err(GpuError::InvalidInput)?;
+        }
+        if let Some(grid) = &frame.grid {
+            let square = dot(grid.across, grid.along).abs() < 1e-3;
+            let one = |v| (dot(v, v) - 1.0).abs() < 1e-3;
+            if !(square && one(grid.across) && one(grid.along) && grid.cell > 0.0) {
+                return invalid(format!("a grid that is not square: {grid:?}"));
+            }
+        }
+        for outline in frame.outlines {
+            let missing = |list: &[usize], count| list.iter().any(|i| *i >= count);
+            if missing(outline.models, frame.models.len())
+                || missing(outline.instances, frame.instances.len())
+            {
+                return invalid("an outline around something that is not in the frame".into());
+            }
+        }
+        for id in frame.grounds {
+            self.grounds.check(*id).map_err(GpuError::InvalidInput)?;
         }
         for i in frame.instances {
             if i.mesh as usize >= self.loaded.meshes.len()
@@ -827,6 +935,9 @@ impl SceneRenderer {
         let Some(targets) = &mut self.targets else {
             return;
         };
+        if !frame.outlines.is_empty() && targets.mask.is_none() {
+            targets.mask = Some(Mask::new(&ctx.device, inner));
+        }
         let loaded = &self.loaded;
         targets.overlay.update(queue, frame.overlay);
 
@@ -839,7 +950,8 @@ impl SceneRenderer {
             .collect();
         let mut soup_vertices: Vec<PackedVertex> = Vec::new();
         for soup in frame.soups.iter().filter(|s| !s.vertices.is_empty()) {
-            let (center, radius) = sphere(soup.vertices.iter().map(|v| v.position));
+            let points = soup.vertices.iter().map(|v| v.position);
+            let (center, radius) = sphere(points.clone());
             moving.push(Item {
                 shape: Shape::Soup {
                     first: soup_vertices.len() as u32,
@@ -848,24 +960,40 @@ impl SceneRenderer {
                 packed: pack_instance(&Instance::at(0, soup.material, [0.0; 3])),
                 center,
                 radius,
+                half: half_box(points, center),
                 glass: loaded.glass[soup.material as usize],
             });
             soup_vertices.extend(soup.vertices.iter().map(pack_vertex));
         }
 
+        let lit = frame.display == Display::Lit;
+        let wire = frame.display == Display::Wire && self.pipelines.wire.is_some();
         let sun = unit(frame.environment.sun.direction, [0.0, 1.0, 0.0]);
+        let spreads = self.grounds.gather(queue, frame.grounds, &view);
+        let shadow_distance = frame.environment.sun.shadow_distance;
+        let land = || self.grounds.corners(&spreads, view.eye, shadow_distance);
         let casts = |item: &&Item| !item.glass;
         let sphere = |item: &Item| (item.center, item.radius);
         let stands = |d: &&Drawn| !d.blended && !d.through;
         let ball = |d: &Drawn| (d.center, d.radius);
         let steady = placed.iter().filter(stands).filter(|d| d.still);
         let still = loaded.items.iter().filter(casts).map(sphere);
-        let still = depth_range(still.chain(steady.map(ball)), sun);
+        let still = depth_range(still.chain(steady.map(ball)).chain(land()), sun);
         let moved = moving.iter().filter(casts).map(sphere);
         let moved = depth_range(moved.chain(placed.iter().filter(stands).map(ball)), sun);
         let all = [still[0].min(moved[0]), still[1].max(moved[1])];
-        let shadow_distance = frame.environment.sun.shadow_distance;
-        let maps = cascades(&view, sun, shadow_distance, still, all);
+        let maps = if view.parallel {
+            let world = loaded.items.iter().chain(&moving);
+            let world = world.filter(casts).map(|i| (i.center, i.radius, i.half));
+            let models = placed.iter().filter(stands);
+            let models = models.map(|d| (d.center, d.radius, d.half));
+            let pieces = spreads.iter().flat_map(|s| &s.pieces);
+            let ground = pieces.map(|p| (p.center, p.radius, p.half));
+            let all: Vec<_> = world.chain(models).chain(ground).collect();
+            one_cascade(&view, sun, &all)
+        } else {
+            cascades(&view, sun, shadow_distance, still, all)
+        };
 
         let still_models: Vec<_> = frame
             .models
@@ -873,15 +1001,25 @@ impl SceneRenderer {
             .filter(|p| p.still)
             .map(|p| (p.model, p.transform))
             .collect();
-        if self.far_models != still_models {
+        let still_grounds = self.grounds.revisions(frame.grounds);
+        if self.far_models != still_models || self.far_grounds != still_grounds {
             self.far_shadow = None;
             self.far_models = still_models;
+            self.far_grounds = still_grounds;
         }
 
-        let mut nearest: Vec<_> = frame.lights.iter().filter(|l| l.range > 0.0).collect();
+        let mut nearest: Vec<_> = frame
+            .lights
+            .iter()
+            .filter(|l| lit && l.range > 0.0)
+            .collect();
         nearest.sort_by(|a, b| {
             let gap = |l: &PointLight| {
-                let d = sub(l.position, view.eye);
+                let mut d = sub(l.position, view.eye);
+                if view.parallel {
+                    let deep = dot(d, view.forward);
+                    d = std::array::from_fn(|k| d[k] - view.forward[k] * deep);
+                }
                 dot(d, d).sqrt() - l.range
             };
             gap(a).total_cmp(&gap(b))
@@ -907,12 +1045,16 @@ impl SceneRenderer {
 
         let mut stream = Vec::new();
         let mut rows = Vec::new();
+        let mut pieces = Vec::new();
         let gpu = (&ctx.device, &self.layouts);
         let last = CASCADES - 1;
-        let shadow_draws: Vec<Option<(Vec<Batch>, Vec<ModelBatch>)>> = maps
+        let shadow_draws: Vec<Option<Casters>> = maps
             .iter()
             .enumerate()
             .map(|(i, map)| {
+                if !lit {
+                    return (i == 0).then(Casters::default);
+                }
                 if i == last && self.far_shadow == Some(*map) {
                     return None;
                 }
@@ -926,24 +1068,33 @@ impl SceneRenderer {
                     stands(d) && (i != last || d.still) && map.holds(d.center, d.radius)
                 });
                 let models = models.map(|(at, _)| at);
-                Some((
-                    batch(inside, &mut stream),
-                    self.models
-                        .batch(gpu, Stage::Shadow, &placed, models, false, &mut rows),
-                ))
+                Some(Casters {
+                    world: batch(inside, &mut stream),
+                    models: self.models.batch(
+                        gpu,
+                        Stage::Shadow,
+                        &placed,
+                        models,
+                        false,
+                        &mut rows,
+                    ),
+                    ground: Grounds::batch(&spreads, |c, r| map.holds(c, r), &mut pieces),
+                })
             })
             .collect();
-        self.far_shadow = Some(maps[last]);
-        let tile_draws: Vec<(Vec<Batch>, Vec<ModelBatch>)> = tiles
+        if lit {
+            self.far_shadow = Some(maps[last]);
+        }
+        let tile_draws: Vec<Casters> = tiles
             .iter()
             .map(|tile| {
                 let items = loaded.items.iter().chain(&moving).filter(casts);
                 let inside = items.filter(|i| tile.holds(i.center, i.radius));
                 let models = (0..).zip(&placed);
                 let models = models.filter(|(_, d)| stands(d) && tile.holds(d.center, d.radius));
-                (
-                    batch(inside, &mut stream),
-                    self.models.batch(
+                Casters {
+                    world: batch(inside, &mut stream),
+                    models: self.models.batch(
                         gpu,
                         Stage::Shadow,
                         &placed,
@@ -951,34 +1102,56 @@ impl SceneRenderer {
                         false,
                         &mut rows,
                     ),
-                )
+                    ground: Grounds::batch(&spreads, |c, r| tile.holds(c, r), &mut pieces),
+                }
             })
             .collect();
         let visible = |item: &&Item| view.sees(item.center, item.radius);
         let items = || loaded.items.iter().chain(&moving).filter(visible);
         let solid = batch(items().filter(casts), &mut stream);
-        let seen = |wanted: fn(&Drawn) -> bool| {
-            (0..)
-                .zip(&placed)
-                .filter(move |(_, d)| wanted(d) && view.sees(d.center, d.radius))
-                .map(|(at, _)| at)
-        };
+        let ground = Grounds::batch(&spreads, |c, r| view.sees(c, r), &mut pieces);
+        let seen = |wanted: fn(&Drawn) -> bool| seen_by(&placed, &view, wanted);
         let upright = |d: &Drawn| !d.blended && !d.through;
+        let (scene_stage, mesh_pipeline) = match &self.pipelines.wire {
+            Some(pipeline) if wire => (Stage::Wire, pipeline),
+            _ => (Stage::Scene, &self.pipelines.mesh),
+        };
         let solid_models =
             self.models
-                .batch(gpu, Stage::Scene, &placed, seen(upright), false, &mut rows);
+                .batch(gpu, scene_stage, &placed, seen(upright), false, &mut rows);
         // The same draws in the same order, so this only makes sure of the pipelines.
         let deep_models =
             self.models
                 .batch(gpu, Stage::Depth, &placed, seen(upright), false, &mut rows);
         let clear_models = self.models.batch(
             gpu,
-            Stage::Scene,
+            scene_stage,
             &placed,
             seen(|d| d.through),
             false,
             &mut rows,
         );
+        let mut outlined: Vec<Option<Outlined>> = Vec::new();
+        for outline in frame.outlines {
+            let of = |d: &Drawn| outline.models.contains(&(d.of as usize));
+            let chosen: Vec<u32> = seen_by(&placed, &view, of).collect();
+            let instances = outline.instances.iter().map(|i| &frame.instances[*i]);
+            let items: Vec<Item> = instances.flat_map(|i| loaded.items(i)).collect();
+            let items: Vec<&Item> = items.iter().filter(visible).collect();
+            let spheres = chosen.iter().map(|at| ball(&placed[*at as usize]));
+            let spheres = spheres.chain(items.iter().map(|i| sphere(i)));
+            let border = outline.width.clamp(0.5, 8.0) + 1.0;
+            let area = covered(&view, size, border, spheres);
+            outlined.push(area.map(|area| Outlined {
+                models: [Stage::MarkAll, Stage::MarkSeen].map(|stage| {
+                    let chosen = chosen.iter().copied();
+                    self.models
+                        .batch(gpu, stage, &placed, chosen, false, &mut rows)
+                }),
+                world: batch(items.into_iter(), &mut stream),
+                area,
+            }));
+        }
         let glass = {
             let depth = |center| dot(sub(center, view.eye), view.forward);
             let mut all: Vec<(f32, Veil)> = items()
@@ -1007,7 +1180,7 @@ impl SceneRenderer {
                     world: append(world, &mut stream),
                     models: self
                         .models
-                        .batch(gpu, Stage::Scene, &placed, models, true, &mut rows),
+                        .batch(gpu, scene_stage, &placed, models, true, &mut rows),
                 });
             }
             runs
@@ -1015,6 +1188,7 @@ impl SceneRenderer {
 
         self.instances.write(&self.ctx, &stream);
         self.placements.write(&self.ctx, &rows);
+        self.pieces.write(&self.ctx, &pieces);
         self.soups.write(&self.ctx, &soup_vertices);
         let sprites: Vec<PackedSprite> = frame
             .sprites
@@ -1071,6 +1245,9 @@ impl SceneRenderer {
             timer.begin();
         }
         self.models.bend(&mut encoder);
+        let pictures = self.models.pipelines();
+        self.grounds
+            .refresh(&ctx, &self.layouts, pictures, &spreads, &mut encoder);
         let stamps = Timer::stamps(self.timer.as_ref());
         let p = &self.pipelines;
         let models = &self.models;
@@ -1080,6 +1257,11 @@ impl SceneRenderer {
                 draws.set(draws.get() + batches.len() as u32);
                 models.draw(pass, stage, &placed, batches, placements);
             }
+        };
+        let draw_ground = |pass: &mut wgpu::RenderPass, stage, batches: &[GroundBatch]| {
+            draws.set(draws.get() + batches.len() as u32);
+            let pieces = self.pieces.buffer.as_ref();
+            self.grounds.draw(pass, stage, batches, pieces);
         };
         let draw_all = |pass: &mut wgpu::RenderPass, batches: &[Batch]| {
             let Some(instances) = &self.instances.buffer else {
@@ -1118,7 +1300,7 @@ impl SceneRenderer {
                 multiview_mask: None,
             });
             opens = false;
-            for (i, (batches, model_batches)) in draws.iter().enumerate() {
+            for (i, casters) in draws.iter().enumerate() {
                 let half = MAP_SIZE / 2;
                 let [x, y] = [i as u32 & 1, i as u32 >> 1].map(|v| v * half);
                 let side = half as f32;
@@ -1126,13 +1308,14 @@ impl SceneRenderer {
                 pass.set_scissor_rect(x, y, half, half);
                 pass.set_pipeline(&p.shadow);
                 pass.set_bind_group(0, &self.casters[CASCADES + layer * 4 + i].1, &[]);
-                draw_all(&mut pass, batches);
-                draw_models(&mut pass, Stage::Shadow, model_batches);
+                draw_all(&mut pass, &casters.world);
+                draw_models(&mut pass, Stage::Shadow, &casters.models);
+                draw_ground(&mut pass, Stage::Shadow, &casters.ground);
             }
         }
         // The kept cascade goes first, so the pass that closes the timing always runs.
         for i in (0..CASCADES).rev() {
-            let Some((batches, model_batches)) = &shadow_draws[i] else {
+            let Some(casters) = &shadow_draws[i] else {
                 continue;
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1150,11 +1333,12 @@ impl SceneRenderer {
             opens = false;
             pass.set_pipeline(&p.shadow);
             pass.set_bind_group(0, &self.casters[i].1, &[]);
-            draw_all(&mut pass, batches);
-            draw_models(&mut pass, Stage::Shadow, model_batches);
+            draw_all(&mut pass, &casters.world);
+            draw_models(&mut pass, Stage::Shadow, &casters.models);
+            draw_ground(&mut pass, Stage::Shadow, &casters.ground);
         }
 
-        let shades = frame.environment.post.occlusion > 0.0;
+        let shades = lit && frame.environment.post.occlusion > 0.0;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("depth"),
@@ -1166,8 +1350,11 @@ impl SceneRenderer {
             });
             pass.set_pipeline(&p.depth);
             pass.set_bind_group(0, &self.globals_only, &[]);
-            draw_all(&mut pass, &solid);
-            draw_models(&mut pass, Stage::Depth, &deep_models);
+            if !wire {
+                draw_all(&mut pass, &solid);
+                draw_models(&mut pass, Stage::Depth, &deep_models);
+                draw_ground(&mut pass, Stage::Depth, &ground);
+            }
         }
         let full = |encoder: &mut wgpu::CommandEncoder,
                     label,
@@ -1227,16 +1414,19 @@ impl SceneRenderer {
             Backdrop::Sky => clear,
             Backdrop::Clear => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
         };
-        let twice = !clear_models.is_empty();
+        let twice = !clear_models.is_empty() && !wire;
+        let lined = frame.grid.is_some() || !frame.lines.is_empty();
+        let last_outline = outlined.iter().rposition(Option::is_some);
+        let marked = lined || last_outline.is_some();
         let veils = |pass: &mut wgpu::RenderPass| {
             for run in &glass {
                 if !run.world.is_empty() {
-                    pass.set_pipeline(&p.glass);
+                    pass.set_pipeline(if wire { mesh_pipeline } else { &p.glass });
                     draw_all(pass, &run.world);
                 }
-                draw_models(pass, Stage::Scene, &run.models);
+                draw_models(pass, scene_stage, &run.models);
             }
-            if let (Some(buffer), false) = (&self.sprites.buffer, sprites.is_empty()) {
+            if let (Some(buffer), false) = (&self.sprites.buffer, sprites.is_empty() || wire) {
                 pass.set_pipeline(&p.sprite);
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..4, 0..sprites.len() as u32);
@@ -1246,32 +1436,44 @@ impl SceneRenderer {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(color_target(&targets.color, backdrop))],
-                depth_stencil_attachment: Some(depth_target(&targets.depth, None, twice)),
+                depth_stencil_attachment: Some(depth_target(&targets.depth, None, twice || marked)),
                 timestamp_writes: stamps.pass(Part::Scene, true, !twice),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &targets.frame, &[]);
             pass.set_bind_group(1, &loaded.bindings, &[]);
+            let sky = |pass: &mut wgpu::RenderPass| {
+                if frame.backdrop == Backdrop::Sky {
+                    pass.set_pipeline(&p.sky);
+                    pass.draw(0..3, 0..1);
+                }
+            };
+            // Edges leave no depth that would keep the sky behind them.
+            if wire {
+                sky(&mut pass);
+            }
             // Grass first: it hides ground that would be expensive to shade.
-            if let Some(grass) = &loaded.grass {
+            if let (Some(grass), false) = (&loaded.grass, wire) {
                 pass.set_pipeline(&p.blade);
                 pass.set_vertex_buffer(0, grass.slice(..));
                 for patch in &loaded.patches {
-                    let away = sub(patch.center, view.eye);
-                    let near = dot(away, away).sqrt() < grass::REACH_M + patch.radius;
+                    let away = view.looks_away(patch.center);
+                    let near = away < grass::REACH_M + patch.radius;
                     if near && view.sees(patch.center, patch.radius) {
                         pass.draw(0..5, patch.blades.clone());
                         blades += patch.blades.len() as u32;
                     }
                 }
             }
-            pass.set_pipeline(&p.mesh);
+            pass.set_pipeline(mesh_pipeline);
             draw_all(&mut pass, &solid);
-            draw_models(&mut pass, Stage::Scene, &solid_models);
-            if frame.backdrop == Backdrop::Sky {
-                pass.set_pipeline(&p.sky);
-                pass.draw(0..3, 0..1);
+            draw_models(&mut pass, scene_stage, &solid_models);
+            draw_ground(&mut pass, scene_stage, &ground);
+            if wire {
+                draw_models(&mut pass, scene_stage, &clear_models);
+            } else {
+                sky(&mut pass);
             }
             if !twice {
                 veils(&mut pass);
@@ -1284,7 +1486,7 @@ impl SceneRenderer {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("see-through"),
                 color_attachments: &[Some(color_target(&targets.color, wgpu::LoadOp::Load))],
-                depth_stencil_attachment: Some(depth_target(&targets.depth, None, false)),
+                depth_stencil_attachment: Some(depth_target(&targets.depth, None, marked)),
                 timestamp_writes: stamps.pass(Part::Scene, false, true),
                 occlusion_query_set: None,
                 multiview_mask: None,
@@ -1313,7 +1515,7 @@ impl SceneRenderer {
             let (from, to) = (&targets.bloom_from[i + 1], &targets.bloom[i - 1]);
             full(enc, "bloom up", &p.grow, from, to, None, wgpu::LoadOp::Load);
         }
-        let closes = stamps.pass(Part::Post, false, true);
+        let closes = stamps.pass(Part::Post, false, !marked);
         full(
             enc,
             "present",
@@ -1323,6 +1525,41 @@ impl SceneRenderer {
             closes,
             clear,
         );
+        let canvas = Canvas {
+            globals: &self.globals,
+            depth: &targets.depth,
+            nothing: &self.nothing,
+            sampler: &self.clamped,
+            target,
+            size,
+        };
+        if lined {
+            let what = (frame.grid.as_ref(), frame.lines);
+            let closes = stamps.pass(Part::Post, false, last_outline.is_none());
+            self.marks
+                .draw(&ctx, &self.layouts, enc, &canvas, what, closes);
+        }
+        for (i, (outline, shape)) in frame.outlines.iter().zip(&outlined).enumerate() {
+            let (Some(shape), Some(mask)) = (shape, &targets.mask) else {
+                continue;
+            };
+            {
+                let mut pass = mask.begin(enc, &targets.depth);
+                pass.set_bind_group(0, &self.globals_only, &[]);
+                let stages = [Stage::MarkAll, Stage::MarkSeen];
+                for ((pipeline, stage), models) in p.shape.iter().zip(stages).zip(&shape.models) {
+                    if !shape.world.is_empty() {
+                        pass.set_pipeline(pipeline);
+                        draw_all(&mut pass, &shape.world);
+                    }
+                    draw_models(&mut pass, stage, models);
+                }
+            }
+            let what = (i + 1, outline, mask, shape.area);
+            let closes = stamps.pass(Part::Post, false, last_outline == Some(i));
+            self.marks
+                .outline(&ctx, &self.layouts, enc, &canvas, what, closes);
+        }
 
         if let Some(timer) = &self.timer {
             timer.resolve(&mut encoder);
@@ -1341,7 +1578,8 @@ impl SceneRenderer {
             .map(|b| models.triangles(&placed, b));
         self.stats = SceneStats {
             triangles: solid.iter().chain(veiled).map(triangles).sum::<u64>()
-                + model_triangles.sum::<u64>(),
+                + model_triangles.sum::<u64>()
+                + ground.iter().map(GroundBatch::triangles).sum::<u64>(),
             draws: draws.get(),
             blades,
             loads: self.stats.loads,
@@ -1397,6 +1635,7 @@ impl SceneRenderer {
             size,
             inner,
             behind: None,
+            mask: None,
             surrounded,
             frame: self.frame_group(&occlusion[1], &self.nothing, surrounded),
             occlusion_from: bind(
@@ -1520,6 +1759,18 @@ impl SceneRenderer {
     }
 }
 
+/// Places in the list of the parts that are wanted and in view.
+fn seen_by<'a>(
+    placed: &'a [Drawn],
+    view: &'a View,
+    wanted: impl Fn(&Drawn) -> bool + 'a,
+) -> impl Iterator<Item = u32> + 'a {
+    (0..)
+        .zip(placed)
+        .filter(move |(_, d)| wanted(d) && view.sees(d.center, d.radius))
+        .map(|(at, _)| at)
+}
+
 /// Something that is blended over what is behind it.
 enum Veil<'a> {
     World(&'a Item),
@@ -1539,13 +1790,14 @@ impl Loaded {
         let packed = pack_instance(instance);
         let glass = self.glass[instance.material as usize];
         let chunks = self.meshes[instance.mesh as usize].iter();
-        chunks.map(move |&(shape, center, radius)| Item {
+        chunks.map(move |&(shape, center, radius, half)| Item {
             shape,
             packed,
             center: std::array::from_fn(|r| {
                 t[r][0] * center[0] + t[r][1] * center[1] + t[r][2] * center[2] + t[r][3]
             }),
             radius: radius * stretch,
+            half: turned_box(&t, half),
             glass,
         })
     }
@@ -1685,13 +1937,13 @@ fn upload_world(ctx: &GpuContext, layouts: &Layouts, world: &World) -> Loaded {
         let mut chunks = Vec::new();
         for tris in chunks_of(v, i) {
             let used = tris.iter().flatten().map(|&i| v[i as usize].position);
-            let (center, radius) = sphere(used);
+            let (center, radius) = sphere(used.clone());
             let shape = Shape::Mesh {
                 first: indices.len() as u32,
                 count: tris.len() as u32 * 3,
                 base,
             };
-            chunks.push((shape, center, radius));
+            chunks.push((shape, center, radius, half_box(used, center)));
             indices.extend(tris.as_flattened());
         }
         meshes.push(chunks);
@@ -1841,8 +2093,6 @@ fn noise_mips() -> Vec<u8> {
     }
 }
 
-/// Scale and bias on F0 for light from everywhere (Karis 2013), over roughness and N·V. The same
-/// 32 by 32 table with 64 samples per entry as `domains/render/render/src/ibl.rs`.
 /// Share of even light that standing fibres send towards the eye, with the terms of model.wgsl.
 fn fibre_share(n_dot_v: f32, roughness: f32) -> f32 {
     const TALL: u32 = 32;
@@ -1866,8 +2116,9 @@ fn fibre_share(n_dot_v: f32, roughness: f32) -> f32 {
     (sum / (TALL * ROUND) as f32).min(1.0)
 }
 
-/// For each roughness across and cosine of the view down: scale and bias on F0, and what the fibres
-/// of cloth reflect.
+/// For each roughness across and cosine of the view down: scale and bias on F0 for light from
+/// everywhere (Karis 2013), and what the fibres of cloth reflect. The first two are the same 32 by
+/// 32 table with 64 samples per entry as `domains/render/render/src/ibl.rs`.
 fn split_sum_table() -> Vec<[u16; 4]> {
     const N: u32 = 32;
     const SAMPLES: u32 = 64;
@@ -1923,10 +2174,23 @@ fn pack_globals(
     let with = |[x, y, z]: Vec3, w: f32| [x, y, z, w];
     let shown = |color: Vec3, w: f32| with(color.map(|c| c.max(0.0).powf(1.0 / 2.2)), w);
     let env = &frame.environment;
-    let (sky, fog, post) = (&env.sky, &env.fog, &env.post);
+    let (sky, fog) = (&env.sky, &env.fog);
+    let post = &match frame.display {
+        Display::Lit => env.post,
+        // Colours come out as they went in.
+        Display::Flat | Display::Wire => super::Post {
+            exposure: 1.0,
+            tone: super::Tone::Neutral,
+            bloom: 0.0,
+            saturation: 1.0,
+            contrast: 1.0,
+            vignette: 0.0,
+            occlusion: 0.0,
+        },
+    };
     let [tan_x, tan_y] = view.tan;
 
-    // Reversed infinite depth.
+    // Reversed infinite depth, or reversed even depth for a parallel view.
     let mut view_proj = [0.0; 16];
     for k in 0..3 {
         view_proj[k * 4] = view.right[k] / tan_x;
@@ -1937,6 +2201,15 @@ fn pack_globals(
     view_proj[13] = -dot(view.eye, view.up) / tan_y;
     view_proj[14] = view.near;
     view_proj[15] = -dot(view.eye, view.forward);
+    if view.parallel {
+        let scale = 0.5 / PARALLEL_REACH_M;
+        for k in 0..3 {
+            view_proj[k * 4 + 2] = -view.forward[k] * scale;
+            view_proj[k * 4 + 3] = 0.0;
+        }
+        view_proj[14] = 0.5 + dot(view.eye, view.forward) * scale;
+        view_proj[15] = 1.0;
+    }
 
     let mut lamps = [[0.0; 16]; MAX_LAMP_TILES];
     for (slot, tile) in lamps.iter_mut().zip(tiles) {
@@ -2019,6 +2292,12 @@ fn pack_globals(
         volume_size: volume[1],
         post: [post.exposure, post.bloom, post.saturation, post.contrast],
         finish: [post.vignette, post.occlusion.clamp(0.0, 1.0), 0.0, 0.0],
+        lens: [
+            f32::from(u8::from(view.parallel)),
+            view.looks_away(view.eye),
+            PARALLEL_REACH_M,
+            f32::from(u8::from(frame.display != Display::Lit)),
+        ],
         surround: sky.panorama.map_or([1.0, 0.0, 1.0, 0.0], |p| {
             let (sin, cos) = p.turn.sin_cos();
             [cos, sin, p.strength, 1.0]
@@ -2173,6 +2452,7 @@ mod tests {
             packed: pack_instance(&Instance::at(0, 0, [0.0; 3])),
             center: [0.0; 3],
             radius: 1.0,
+            half: [1.0; 3],
             glass: false,
         };
         // The chunk from 12 to 18 is out of view.
@@ -2196,6 +2476,7 @@ mod tests {
             packed: pack_instance(&Instance::at(0, first, [0.0; 3])),
             center: [0.0; 3],
             radius: 1.0,
+            half: [1.0; 3],
             glass: false,
         };
         let items = [item(3), item(0), item(3), item(0), item(6)];

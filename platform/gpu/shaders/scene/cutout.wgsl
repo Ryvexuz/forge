@@ -87,3 +87,30 @@ fn fs_cut_shadow(in: CutOut) {
         discard;
     }
 }
+
+// The shape of a model for its outline: first all of it, then what is seen.
+@fragment
+fn fs_mark_all() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 0.0);
+}
+
+@fragment
+fn fs_mark_seen() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 1.0, 0.0, 0.0);
+}
+
+@fragment
+fn fs_mark_holed_all(in: CutOut) -> @location(0) vec4<f32> {
+    if (textureSample(base, base_way, in.uv).a * finish.base.a * in.alpha < finish.emissive.w) {
+        discard;
+    }
+    return vec4<f32>(1.0, 0.0, 0.0, 0.0);
+}
+
+@fragment
+fn fs_mark_holed_seen(in: CutOut) -> @location(0) vec4<f32> {
+    if (textureSample(base, base_way, in.uv).a * finish.base.a * in.alpha < finish.emissive.w) {
+        discard;
+    }
+    return vec4<f32>(0.0, 1.0, 0.0, 0.0);
+}

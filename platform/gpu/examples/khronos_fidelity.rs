@@ -99,6 +99,7 @@ fn draw(
         up: [(-cp * st) as f32, sp as f32, (-cp * ct) as f32],
         fov_y: 45.0_f32.to_radians(),
         near: radius as f32 * 1e-3,
+        parallel: None,
     };
     let mut environment = Environment::default();
     environment.sun.color = [0.0; 3];

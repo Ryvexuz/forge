@@ -209,6 +209,7 @@ impl Show {
             up: view.up.to_array(),
             fov_y: view.fov_y,
             near: view.near,
+            parallel: None,
         };
         draw(&Frame {
             time: seconds,

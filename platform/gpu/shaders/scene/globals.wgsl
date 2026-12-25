@@ -13,8 +13,8 @@ struct Globals {
     shadow: array<mat4x4<f32>, 3>,
     texels: vec4<f32>,      // metres per shadow texel; w: 1 / map size
     eye: vec4<f32>,         // w: seconds
-    right: vec4<f32>,       // scaled to the frustum edge; w: radians per pixel
-    up: vec4<f32>,          // scaled to the frustum edge; w: near plane
+    right: vec4<f32>,       // scaled to the edge of the view at one metre; w: metres per pixel there
+    up: vec4<f32>,          // the same upwards; w: near plane
     forward: vec4<f32>,     // w: 1 when light is stored in the compact format
     sun_dir: vec4<f32>,     // towards the sun
     sun_color: vec4<f32>,   // w: disc radiance
@@ -34,6 +34,8 @@ struct Globals {
     volume_size: vec4<f32>, // w: 1 when there is a volume
     post: vec4<f32>,        // exposure, bloom, saturation, contrast
     finish: vec4<f32>,      // vignette, occlusion, 1 when the target encodes sRGB, 1 when enlarged
+    lens: vec4<f32>,        // 1 for a parallel view, how far away it looks, half its depth,
+                            // 1 without light
     surround: vec4<f32>,    // cosine and sine of the panorama's turn, strength, 1 when it is shown
     lights: array<Light, 16>,
     lamps: array<mat4x4<f32>, 8>,   // world to each tile of the lamp shadows

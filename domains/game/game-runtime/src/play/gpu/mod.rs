@@ -89,6 +89,7 @@ impl GameScene {
             up: basis.up,
             fov_y: view.fov_y_rad,
             near: 0.1,
+            parallel: None,
         };
         let environment = self.level.map_or_else(Environment::default, |(_, env)| env);
         Frame {

@@ -8,10 +8,16 @@ use gpu::scene::{
 use std::f32::consts::PI;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[path = "scene/ground.rs"]
+mod ground;
 #[path = "scene/lights.rs"]
 mod lights;
+#[path = "scene/marks.rs"]
+mod marks;
 #[path = "scene/models.rs"]
 mod models;
+#[path = "scene/views.rs"]
+mod views;
 
 type Vec3 = [f32; 3];
 
@@ -83,6 +89,7 @@ fn overhead(x: f32, z: f32, height: f32) -> Camera {
         up: [0.0, 0.0, -1.0],
         fov_y: 2.0 * 0.5_f32.atan(),
         near: 0.1,
+        parallel: None,
     }
 }
 

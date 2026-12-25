@@ -1,0 +1,67 @@
+// A surface before light falls on it.
+struct Bare {
+    base: vec3<f32>,
+    metalness: f32,
+    roughness: f32,
+    soft: f32,              // how much its relief spreads highlights beyond that, as alpha squared
+    normal: vec3<f32>,
+    face: vec3<f32>,        // the normal without relief
+    open: f32,              // share of the surroundings that reaches it
+    thin: f32,              // share of sunlight that passes through
+};
+
+// Light that a surface sends to the eye.
+fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
+    if (is_flat()) {
+        return b.base;
+    }
+    var s: Lit;
+    s.view = toward_eye(pos);
+    s.normal = b.normal;
+    s.n_dot_v = max(dot(s.normal, s.view), 1e-3);
+    let metal = clamp(b.metalness, 0.0, 1.0);
+    s.albedo = b.base * (1.0 - metal);
+    s.f0 = mix(vec3<f32>(0.04), b.base, metal);
+    s.f90 = 1.0;
+    // Normals that turn quickly across a pixel hold more highlight than one sample can catch, so
+    // spread it instead of letting it sparkle (Tokuyoshi and Kaplanyan 2019).
+    let nx = dpdx(s.normal);
+    let ny = dpdy(s.normal);
+    let spread = min(0.25 * (dot(nx, nx) + dot(ny, ny)), 0.18) + b.soft;
+    let rough = clamp(b.roughness, 0.0, 1.0);
+    s.alpha = max(sqrt(clamp(rough * rough * rough * rough + spread, 0.0, 1.0)), 1e-4);
+    let roughness = sqrt(s.alpha);
+    let table = split_at(roughness, s.n_dot_v).xy;
+    let boost = regained(s.f0, table);
+
+    let turn = turn_at(clip.xy);
+    var lit = 0.0;
+    let facing = dot(b.face, g.sun_dir.xyz);
+    if (facing > -0.05 || b.thin > 0.0) {
+        lit = sunlight(pos, b.face * select(1.0, -1.0, facing < 0.0), turn);
+    }
+    let sun = g.sun_color.rgb * lit;
+    var color = sun * reflect_light(s, sun_ray(), boost);
+    // Light through leaves is spread evenly and takes their colour twice.
+    let behind = clamp(0.35 - 0.65 * dot(s.normal, g.sun_dir.xyz), 0.0, 1.0);
+    color = color + sun * s.albedo * sqrt(max(b.base, vec3<f32>(0.0))) * (b.thin * behind / PI);
+    let mirror_dir = reflect(-s.view, s.normal);
+    for (var i = 0; i < i32(g.air.w); i = i + 1) {
+        let ray = local_light(g.lights[i], pos, mirror_dir, s.alpha);
+        if (ray.power > 0.0) {
+            let reach = ray.power * lamplight(g.lights[i], pos, b.face, turn);
+            color = color + g.lights[i].color.rgb * reach * reflect_light(s, ray, boost);
+        }
+    }
+
+    let indirect = baked(pos, b.face);
+    let open = b.open * crevices(clip, pos);
+    let around = (hemisphere(s.normal, indirect.open) + indirect.bounce) * open;
+    let mirror = reflected(mirror_dir, roughness, indirect.open)
+        * narrowed(s.n_dot_v, open, roughness);
+    let once = s.f0 * table.x + table.y;
+    let again = scattered_again(s.f0, table);
+    // What the surface layer sends back does not reach the matte body below it.
+    let plain = 0.04 * table.x + table.y + scattered_again(vec3<f32>(0.04), table).x;
+    return color + mirror * once + around * (again + s.albedo * (1.0 - plain));
+}
