@@ -31,7 +31,10 @@ mod speaker;
 mod state;
 mod window;
 
-pub use bank::{LevelSoundBanks, SoundBank};
+pub use bank::{
+    BankPart, BusSnapshot, LevelSoundBanks, MusicBank, MusicLayerDef, MusicPlaylistDef,
+    MusicSegmentDef, MusicStateDef, MusicTransitionDef, SnapshotDef, SoundBank,
+};
 pub use effects::LoadedEffect;
 pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};

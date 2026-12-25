@@ -1,5 +1,6 @@
 //! Tests that play whole levels: real files, scripts, physics and input events.
 
+mod banks;
 mod effects;
 mod feet;
 mod graphs;
