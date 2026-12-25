@@ -10,7 +10,9 @@ use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::slider::slider;
 use studio_ui::controls::text::TextField;
 use studio_ui::egui::{self, PaintCallbackInfo, RawInput};
-use studio_ui::gpu_output::gpu::{GpuContext, pollster, shared_context, wgpu};
+use studio_ui::gpu_output::gpu::{
+    GpuContext, GpuContextOptions, pollster, shared_context, shared_context_with, wgpu,
+};
 use studio_ui::gpu_output::{CallbackResources, CallbackTrait, GpuOutput, paint_callback};
 use studio_ui::output::Tessellated;
 use studio_ui::software::SoftwareRenderer;
@@ -326,4 +328,115 @@ fn a_view_can_draw_in_the_interfaces_own_pass() {
     assert_ne!(point(38.0, 31.0), magenta, "it stays in its area");
     assert_ne!(point(198.0, 122.0), magenta);
     assert_eq!(point(70.0, 60.0), Color32::WHITE);
+}
+
+/// Destroys the device under a running interface, as a driver reset does, and
+/// goes on with another one.
+#[test]
+fn a_lost_device_is_replaced_and_nothing_is_forgotten() {
+    let _gpu = serial();
+    let own = || Arc::new(GpuContext::new(GpuContextOptions::default()).unwrap());
+    let first = own();
+    let mut output = GpuOutput::new(first.clone(), FORMAT);
+    let ctx = Context::default();
+    studio_ui::install(&ctx, Theme::Dark);
+
+    // Three views, one of them given up, so the ids have a gap.
+    let area = Rect::from_min_size(pos2(300.0, 200.0), vec2(100.0, 60.0));
+    let red = |gpu: &GpuContext| {
+        let view = texture(gpu, [100, 60]).create_view(&Default::default());
+        render_view(gpu, &view, [1.0, 0.0, 0.0]);
+        view
+    };
+    let ids = [0; 3].map(|_| output.add_view(&red(&first)));
+    output.remove_view(ids[1]);
+    let loaded = ctx.load_texture(
+        "loaded",
+        egui::ColorImage::filled([4, 4], Color32::GREEN),
+        egui::TextureOptions::NEAREST,
+    );
+    let fill = Rect::from_min_size(pos2(420.0, 200.0), vec2(30.0, 30.0));
+    let mut name = String::from("Lamp");
+    let mut app = |ui: &mut Ui| {
+        let _ = TextField::new("Name").width(150.0).show(ui, &mut name);
+        ui.label("Fonts and icons live in one texture that grows");
+        egui::Image::new((ids[2], area.size())).paint_at(ui, area);
+        egui::Image::new((loaded.id(), vec2(20.0, 20.0))).paint_at(
+            ui,
+            Rect::from_min_size(pos2(300.0, 100.0), vec2(20.0, 20.0)),
+        );
+        ui.painter()
+            .add(paint_callback(fill, Fill { format: FORMAT }));
+    };
+    let mut before = Vec::new();
+    for _ in 0..3 {
+        let next = frame(&ctx, 1.0, &mut app);
+        before = draw(&mut output, next);
+    }
+    assert_eq!(at(&before, 350, 230), Color32::from_rgb(255, 0, 0));
+    assert_eq!(at(&before, 310, 110), Color32::GREEN);
+    assert_eq!(at(&before, 430, 210), Color32::from_rgb(255, 0, 255));
+    assert_eq!((output.lost(), output.generation()), (None, 0));
+
+    first.device.destroy();
+    assert!(output.lost().is_some(), "the loss is noticed");
+    // A frame in between brings new letters. They must not be lost with it.
+    let mut other = |ui: &mut Ui| {
+        ui.label("ÄÖÜ ßæø 0123456789 new letters");
+    };
+    let next = frame(&ctx, 1.0, &mut other);
+    let target = texture(&own(), [1, 1]).create_view(&Default::default());
+    let mut encoder = first.device.create_command_encoder(&Default::default());
+    let buffers = output.draw(next, &mut encoder, &target, SIZE, None);
+    assert!(buffers.is_empty(), "nothing is drawn on a lost device");
+
+    let second = own();
+    output.renew(second.clone(), FORMAT);
+    assert_eq!((output.lost(), output.generation()), (None, 1));
+    // Until the application is ready, its view is empty and the rest is there.
+    let next = frame(&ctx, 1.0, &mut app);
+    let waiting = draw(&mut output, next);
+    assert_ne!(at(&waiting, 350, 230), Color32::from_rgb(255, 0, 0));
+    assert_eq!(at(&waiting, 310, 110), Color32::GREEN);
+
+    output.replace_view(ids[2], &red(&second));
+    let next = frame(&ctx, 1.0, &mut app);
+    let after = draw(&mut output, next);
+    assert!(after == before, "the same picture as before the loss");
+
+    // The letters of the frame that was not drawn.
+    let next = frame(&ctx, 1.0, &mut other);
+    let letters = draw(&mut output, next);
+    let mut software = SoftwareRenderer::new(Color32::BLACK);
+    let fresh = Context::default();
+    studio_ui::install(&fresh, Theme::Dark);
+    for _ in 0..2 {
+        let Ok(()) = frame(&fresh, 1.0, &mut other).draw(&mut software, SIZE);
+    }
+    let far = letters
+        .iter()
+        .zip(&software.image.pixels)
+        .filter(|(a, b)| (0..3).any(|c| a.to_array()[c].abs_diff(b.to_array()[c]) > 8))
+        .count();
+    assert_eq!(far, 0, "pixels that differ from a fresh interface");
+
+    let new_id = output.add_view(&red(&second));
+    assert!(!ids.contains(&new_id), "ids are not used twice");
+}
+
+/// The shared context must not hand out a device that is gone.
+#[test]
+fn a_lost_device_is_not_shared_any_more() {
+    let _gpu = serial();
+    let options = GpuContextOptions::default();
+    let first = shared_context_with(options.clone()).unwrap();
+    assert!(Arc::ptr_eq(
+        &first,
+        &shared_context_with(options.clone()).unwrap()
+    ));
+    first.give_up("a test asked for it");
+    assert_eq!(first.lost().as_deref(), Some("a test asked for it"));
+    let second = shared_context_with(options).unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(second.lost(), None);
 }

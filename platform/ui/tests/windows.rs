@@ -13,7 +13,7 @@ fn main() {
 fn main() {
     // SAFETY: nothing else runs yet that could read the environment.
     unsafe { std::env::set_var("SDL_VIDEO_DRIVER", "dummy") };
-    let cases: [(&str, fn()); 7] = [
+    let cases: [(&str, fn()); 9] = [
         ("a second window has its own input", cases::second_window),
         (
             "closing a window asks the application",
@@ -24,6 +24,11 @@ fn main() {
         ("nothing is drawn without a reason", cases::rests),
         ("commands reach the window", cases::commands),
         ("size and scale belong to the window", cases::size_and_scale),
+        (
+            "a lost graphics card is replaced",
+            cases::lost_graphics_card,
+        ),
+        ("it gives up in the end", cases::graphics_card_stays_away),
     ];
     for (name, case) in cases {
         case();
@@ -39,16 +44,21 @@ mod cases {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
-    use studio_ui::app::{Options, Runner};
+    use studio_ui::app::{Options, Runner, Screens};
     use studio_ui::controls::button::Button;
     use studio_ui::controls::text::TextField;
     use studio_ui::egui::{OutputCommand, ViewportBuilder, ViewportCommand, ViewportId};
+    use studio_ui::output::Tessellated;
     use studio_ui::software_screens::SoftwareScreens;
     use studio_ui::{Rect, Ui};
     use window_input::events::{EventKind, MouseButton};
-    use window_input::ui_window::UiWindowOptions;
+    use window_input::ui_window::{UiWindow, UiWindowOptions};
 
     fn runner() -> Runner<SoftwareScreens> {
+        runner_with(SoftwareScreens::keeping_pictures())
+    }
+
+    fn runner_with<S: Screens + 'static>(screens: S) -> Runner<S> {
         let options = Options {
             window: UiWindowOptions {
                 size: (400, 300),
@@ -57,11 +67,11 @@ mod cases {
             screen_reader: false,
             ..Options::default()
         };
-        Runner::new("Main", options, SoftwareScreens::keeping_pictures()).unwrap()
+        Runner::new("Main", options, screens).unwrap()
     }
 
     /// Runs frames until nothing is waiting.
-    fn settle(runner: &mut Runner<SoftwareScreens>, app: &mut dyn FnMut(&mut Ui)) -> bool {
+    fn settle<S: Screens + 'static>(runner: &mut Runner<S>, app: &mut dyn FnMut(&mut Ui)) -> bool {
         let end = Instant::now() + Duration::from_millis(400);
         while Instant::now() < end {
             if !runner.step(app).unwrap() {
@@ -72,7 +82,7 @@ mod cases {
         true
     }
 
-    fn click(runner: &mut Runner<SoftwareScreens>, id: ViewportId, at: Rect) {
+    fn click<S: Screens + 'static>(runner: &mut Runner<S>, id: ViewportId, at: Rect) {
         let (x, y) = (at.center().x as i32, at.center().y as i32);
         runner.play(id, &EventKind::MouseMove { x, y });
         for down in [true, false] {
@@ -288,5 +298,120 @@ mod cases {
         runner.play(ViewportId::ROOT, &EventKind::Scale { factor: 2.0 });
         settle(&mut runner, &mut look);
         assert_eq!(seen, (2.0, 200.0));
+    }
+
+    /// Draws like the others until its graphics card "fails". It then needs
+    /// some attempts to come back.
+    struct Fragile {
+        inner: SoftwareScreens,
+        lost: bool,
+        failures_left: u32,
+        restarts: Vec<Vec<ViewportId>>,
+        shown: u32,
+    }
+
+    impl Fragile {
+        fn new() -> Self {
+            Self {
+                inner: SoftwareScreens::default(),
+                lost: false,
+                failures_left: 0,
+                restarts: Vec::new(),
+                shown: 0,
+            }
+        }
+    }
+
+    impl Screens for Fragile {
+        fn show(
+            &mut self,
+            id: ViewportId,
+            window: &UiWindow,
+            size: [u32; 2],
+            frame: Tessellated,
+        ) -> Result<bool, String> {
+            assert!(!self.lost, "drew without a graphics card");
+            self.shown += 1;
+            self.inner.show(id, window, size, frame)
+        }
+
+        fn skip(&mut self, frame: Tessellated) {
+            self.inner.skip(frame);
+        }
+
+        fn close(&mut self, id: ViewportId) {
+            self.inner.close(id);
+        }
+
+        fn lost(&self) -> Option<String> {
+            self.lost.then(|| "a test took it away".into())
+        }
+
+        fn restart(&mut self, windows: &[(ViewportId, &UiWindow)]) -> Result<(), String> {
+            self.restarts
+                .push(windows.iter().map(|(id, _)| *id).collect());
+            if self.failures_left > 0 {
+                self.failures_left -= 1;
+                return Err("not ready".into());
+            }
+            self.lost = false;
+            Ok(())
+        }
+    }
+
+    pub fn lost_graphics_card() {
+        let mut runner = runner_with(Fragile::new());
+        let mut state = State {
+            open: true,
+            ..State::default()
+        };
+        settle(&mut runner, &mut |ui| two_windows(ui, &mut state));
+        click(&mut runner, other(), state.other_field.unwrap());
+        settle(&mut runner, &mut |ui| two_windows(ui, &mut state));
+        runner.play(other(), &EventKind::Text("be".into()));
+        settle(&mut runner, &mut |ui| two_windows(ui, &mut state));
+
+        let shown = runner.with_screens(|screens| {
+            screens.lost = true;
+            screens.failures_left = 2;
+            screens.shown
+        });
+        // Typed while there is nothing to draw with.
+        runner.play(other(), &EventKind::Text("fore".into()));
+        assert!(runner.step(&mut |ui| two_windows(ui, &mut state)).unwrap());
+        assert_eq!(state.other_text, "be", "the frame waits");
+        for _ in 0..3 {
+            settle(&mut runner, &mut |ui| two_windows(ui, &mut state));
+        }
+        // The field still had the keyboard and the text before it.
+        assert_eq!(state.other_text, "before");
+        assert_eq!(runner.windows().len(), 2);
+        runner.with_screens(|screens| {
+            assert_eq!(screens.restarts, vec![vec![ViewportId::ROOT, other()]; 3]);
+            assert!(screens.shown >= shown + 2, "both windows are drawn again");
+        });
+        let problems = runner.take_problems();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("a test took it away"));
+    }
+
+    pub fn graphics_card_stays_away() {
+        let mut runner = runner_with(Fragile::new());
+        settle(&mut runner, &mut |_| ());
+        runner.with_screens(|screens| {
+            screens.lost = true;
+            screens.failures_left = u32::MAX;
+        });
+        let start = Instant::now();
+        let error = loop {
+            match runner.step(&mut |_| ()) {
+                Ok(true) => runner.sleep(),
+                Ok(false) => panic!("the window closed"),
+                Err(error) => break error,
+            }
+            assert!(start.elapsed() < Duration::from_secs(60));
+        };
+        assert!(error.contains("a test took it away"), "{error}");
+        assert_eq!(runner.with_screens(|screens| screens.restarts.len()), 7);
     }
 }

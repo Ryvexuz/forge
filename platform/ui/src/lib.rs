@@ -15,6 +15,7 @@ pub mod app;
 pub mod commands;
 pub mod controls;
 pub mod edit;
+mod focus;
 pub mod fonts;
 pub mod gpu_output;
 pub mod gpu_screens;
@@ -47,5 +48,6 @@ pub use egui_tiles;
 pub fn install(ctx: &Context, theme: Theme) {
     fonts::install(ctx);
     theme::install(ctx);
+    focus::install(ctx);
     theme.apply(ctx);
 }
