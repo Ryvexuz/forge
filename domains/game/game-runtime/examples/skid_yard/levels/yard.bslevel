@@ -1,0 +1,329 @@
+BSLEVEL 2
+
+level "Skid yard"
+
+world
+  size 100 30 100
+  gravity 0 -9.81 0
+  sky-top 0.16 0.33 0.68
+  sky-horizon 0.66 0.74 0.84
+  sky-ambient 0.42
+  sun -0.55 -0.62 -0.35 color 1 0.95 0.86 intensity 3.4 shadows
+
+asset arrow decal "decals/arrow.bsdecal"
+  sha256 cb35601ac2b613099ebb6803a390c5b74d06ceea15008b2bbb41e70f7a633ca9
+  bytes 196
+
+asset arrow_texture texture "decals/arrow.png"
+  sha256 5e51ecf0076d3670a219f29e6f35588642fca9efe6ae04c104a7a569b6066dfe
+  bytes 405690
+
+asset body model "models/body.glb"
+  sha256 76790296c0709e92f8a2c656c62fa933d28d229685ba5e67f04b6c7ca840e3fb
+  bytes 36252
+
+asset bullet_hole decal "decals/bullet_hole.bsdecal"
+  sha256 e2663fa2ad65beb80a0d2fe43790c64cfe9a1919882e505a987fa8bd50fd6ec4
+  bytes 304
+
+asset bullet_hole_normal_texture texture "decals/bullet_hole_normal.png"
+  sha256 6c713afca69c0624d7235d5f56f0d062a5eca2ddee9ce5d6d7fd1259bf6bbb96
+  bytes 93769
+
+asset bullet_hole_texture texture "decals/bullet_hole.png"
+  sha256 a51469068e0fca635481c4204e84a4af90e9c1851121cf78bbeb180d520f4797
+  bytes 300806
+
+asset camera_script script "scripts/camera.luau"
+  sha256 ade191c16cfe207346f268b2c02ed8f4fd5bb78e77b73c9f8b56c76794b2af82
+  bytes 774
+
+asset car_script script "scripts/car.luau"
+  sha256 31e9a8e1a42362fb787028d966236245207d31faeeb032aeae4c10111ec712aa
+  bytes 2539
+
+asset cracks decal "decals/cracks.bsdecal"
+  sha256 bf7ceec0723d6c1fb98826f7881a5626284b6f3f7be2e10610448214ebbb362b
+  bytes 258
+
+asset cracks_normal_texture texture "decals/cracks_normal.png"
+  sha256 1126d1c3fa822be038dfa186c6269d2b74ec00e9da59485acf183540de6ad3bd
+  bytes 41959
+
+asset cracks_texture texture "decals/cracks.png"
+  sha256 416b95e22d3c80a1598d907ad8538aaafd34528a5f04d95eb5c3ebb639746999
+  bytes 51453
+
+asset crate model "models/crate.glb"
+  sha256 4533fb1c2af810725d9cd2a7ae05b00c8d9f4d8ede1089d324f00bf5e560d3c1
+  bytes 12648
+
+asset ground model "models/ground.glb"
+  sha256 318d6d953c5480bec761d80160d677297a91a0073d9d9b1976bdd39698f47f29
+  bytes 77840
+
+asset puddle decal "decals/puddle.bsdecal"
+  sha256 cda113aa4c349389c8f8d7d322d5a5b25c86507a2f875ceac4e50021dbafe23c
+  bytes 308
+
+asset puddle_normal_texture texture "decals/puddle_normal.png"
+  sha256 71d432413a10aab25e5dee0aa377a1ca29dddef8eb2e30584135268d218c9d96
+  bytes 1489
+
+asset puddle_surface_texture texture "decals/puddle_surface.png"
+  sha256 917c2bd78160a99399c212de4b3343fb74f054bf743fee788de137e91fc8cbb7
+  bytes 11301
+
+asset puddle_texture texture "decals/puddle.png"
+  sha256 9f8f996586f7e303f7b465a66f2e42a3d69ffcbb83cf465202e42a64c72ea9b4
+  bytes 52566
+
+asset scorch decal "decals/scorch.bsdecal"
+  sha256 95a1d337c5948d14125a99bbd201e127d0860463b5157f4748feadc73e3a409b
+  bytes 227
+
+asset scorch_texture texture "decals/scorch.png"
+  sha256 08123877dadc477271714f0fccced64f6911e1364523b1af681fd68ba8f560ea
+  bytes 123860
+
+asset tyre_track decal "decals/tyre_track.bsdecal"
+  sha256 2faafd60f311141ab585b59ee970a988df52d285bead0ab61e31b0a97a92d5f3
+  bytes 257
+
+asset tyre_track_texture texture "decals/tyre_track.png"
+  sha256 bc53dd62524b1a2f1f6bacee057f4bbff2d9bcaec09c2d340e7985187d04a527
+  bytes 480917
+
+asset wall model "models/wall.glb"
+  sha256 37d83012a2f540e8abd6a64ee7b49d3222c7ffd4a5de304b2bfda2e45af28696
+  bytes 4120
+
+asset wheel model "models/wheel.glb"
+  sha256 f4572643b5ba5299dcc7b1aa6379436095134d81c27abad0acadc0e26274225c
+  bytes 52568
+
+prefab wall
+  node 1 "Wall"
+    model wall
+    collider box 8 2.6 0.4 static friction 0.6 offset 0 1.3 0
+
+entity 1 "Ground"
+  position 0 0 0
+  model ground
+  collider box 40 1 40 static friction 0.9 offset 0 -0.5 0
+  tags ground
+
+entity 2 "Wall"
+  position -16 0 -19
+  copy-of wall
+
+entity 3 "Wall"
+  position -16 0 19
+  copy-of wall
+
+entity 4 "Wall"
+  position -19 0 -16
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 5 "Wall"
+  position 19 0 -16
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 6 "Wall"
+  position -8 0 -19
+  copy-of wall
+
+entity 7 "Wall"
+  position -8 0 19
+  copy-of wall
+
+entity 8 "Wall"
+  position -19 0 -8
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 9 "Wall"
+  position 19 0 -8
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 10 "Wall"
+  position 0 0 -19
+  copy-of wall
+
+entity 11 "Wall"
+  position 0 0 19
+  copy-of wall
+
+entity 12 "Wall"
+  position -19 0 0
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 13 "Wall"
+  position 19 0 0
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 14 "Wall"
+  position 8 0 -19
+  copy-of wall
+
+entity 15 "Wall"
+  position 8 0 19
+  copy-of wall
+
+entity 16 "Wall"
+  position -19 0 8
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 17 "Wall"
+  position 19 0 8
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 18 "Wall"
+  position 16 0 -19
+  copy-of wall
+
+entity 19 "Wall"
+  position 16 0 19
+  copy-of wall
+
+entity 20 "Wall"
+  position -19 0 16
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 21 "Wall"
+  position 19 0 16
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 22 "Middle wall"
+  position 0 0 -2
+  copy-of wall
+
+entity 23 "Car"
+  position 6 0.8 12
+  model body
+  collider box 1.8 0.6 4 dynamic 1200
+  vehicle force 9000 top 34 brake 14000 steer 34 grip 1.15 drag 0.4 gears 4
+  script car_script
+  tags car
+
+entity 24 "Front left"
+  parent 23
+  position -0.85 -0.4 -1.35
+  model wheel
+  wheel radius 0.35 steered braked
+
+entity 25 "Front right"
+  parent 23
+  position 0.85 -0.4 -1.35
+  model wheel
+  wheel radius 0.35 steered braked
+
+entity 26 "Rear left"
+  parent 23
+  position -0.85 -0.4 1.35
+  model wheel
+  wheel radius 0.35 driven braked
+
+entity 27 "Rear right"
+  parent 23
+  position 0.85 -0.4 1.35
+  model wheel
+  wheel radius 0.35 driven braked
+
+entity 28 "Camera"
+  position 6 3 18
+  camera fov 60 near 0.1 far 300 active
+  script camera_script
+
+entity 29 "Crate"
+  position -10 0.5 -9
+  model crate
+  collider box 1 1 1 dynamic 30 friction 0.6
+
+entity 30 "Crate"
+  position -8.98 0.5 -9
+  model crate
+  collider box 1 1 1 dynamic 30 friction 0.6
+
+entity 31 "Crate"
+  position -7.96 0.5 -9
+  model crate
+  collider box 1 1 1 dynamic 30 friction 0.6
+
+entity 32 "Crate"
+  position -9.49 1.5 -9
+  model crate
+  collider box 1 1 1 dynamic 30 friction 0.6
+
+entity 33 "Crate"
+  position -8.47 1.5 -9
+  model crate
+  collider box 1 1 1 dynamic 30 friction 0.6
+
+entity 34 "Crate"
+  position -8.98 2.5 -9
+  model crate
+  collider box 1 1 1 dynamic 30 friction 0.6
+
+entity 35 "Arrow"
+  position 6 0 4
+  decal arrow
+
+entity 36 "Arrow"
+  position 6 0 -9
+  rotation-degrees 0 90 0
+  decal arrow
+
+entity 37 "Arrow"
+  position -6 0 -9
+  rotation-degrees 0 180 0
+  decal arrow
+
+entity 38 "Arrow"
+  position -6 0 9
+  rotation-degrees 0 -90 0
+  decal arrow
+
+entity 39 "Puddle"
+  position 1.5 0 7
+  rotation-degrees 0 20 0
+  decal puddle size 1.2
+
+entity 40 "Puddle"
+  position -12 0 3
+  rotation-degrees 0 130 0
+  decal puddle size 1.8
+
+entity 41 "Puddle"
+  position 12 0 -13
+  rotation-degrees 0 250 0
+  decal puddle size 1.4
+
+entity 42 "Cracks"
+  position 3 0 1.5
+  rotation-degrees 0 40 0
+  decal cracks size 2 picture 0
+
+entity 43 "Cracks"
+  position -3 0 -12
+  rotation-degrees 0 100 0
+  decal cracks size 2 picture 1
+
+entity 44 "Cracks"
+  position 13 0 8
+  rotation-degrees 0 200 0
+  decal cracks size 2 picture 2
+
+entity 45 "Cracks in the wall"
+  position -2.2 1.5 -1.8
+  rotation-degrees 90 0 0
+  decal cracks size 1.4 picture 3

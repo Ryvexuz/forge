@@ -1,11 +1,12 @@
 //! Marks on things, and tracks.
 
 use foundation::vec::Vec3;
-use game_runtime::world::{Game, GameOptions, NetSettings, Project, ShownDecal};
+use game_runtime::world::{Game, GameOptions, NetSettings, Project, ShownDecal, Source, rehearse};
+use game_script::{GameHost as _, JointHost as _};
 
 use crate::effects::say;
 use crate::net::{HERO, RULES, Table, arena, bad_line, no_line, pairs, write_scripts};
-use crate::support::{Folder, start, wait};
+use crate::support::{Folder, key, start, wait};
 
 /// Three at most, that stay for a second and fade in half of one.
 const HOLE: &str = r#"{
@@ -231,5 +232,35 @@ fn everybody_sees_marks_and_those_who_come_later_see_what_is_left() {
     table.wait(60);
     for guest in &table.guests {
         assert_eq!(shown(guest, 2.0).len(), 1);
+    }
+}
+
+/// The example is driven around once: rubber on the ground, holes in the wall, soot.
+#[test]
+fn the_skid_yard_gets_its_marks() {
+    let yard = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/skid_yard");
+    let level = yard.join("levels/yard.bslevel");
+    let play = yard.join("rehearsals/drive.txt");
+    rehearse(Source::Level(&level), &play).unwrap();
+
+    let mut game = start(&level);
+    let car = game.world().find_by_name("Car").unwrap();
+    wait(&mut game, 30);
+    let hung = game.picture().decals.len();
+    assert_eq!(hung, 11);
+    game.event(&key(0x57, true));
+    wait(&mut game, 100);
+    game.event(&key(0x41, true));
+    game.event(&key(0x20, true));
+    wait(&mut game, 60);
+    let picture = game.picture();
+    assert!(!picture.tracks.is_empty(), "nothing slides");
+    let speed = game.world().vehicle(car).unwrap().speed;
+    for track in &picture.tracks {
+        assert_eq!(track.decal.def.size[0], 0.22);
+        for point in track.points {
+            let height = point.at.y;
+            assert!(height.abs() < 0.05, "at {height}, with {speed} m/s");
+        }
     }
 }
