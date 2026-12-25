@@ -88,3 +88,27 @@ fn a_guest_sees_a_key_at_once_and_the_server_agrees_later() {
     assert_eq!(number(&table.server, hero, "steps"), Some(1.0));
     assert_eq!(number(&table.guests[0], hero, "steps"), Some(1.0));
 }
+
+/// Nothing depends on the clock or on chance, so that a game that went wrong can be played again.
+#[test]
+fn the_same_input_and_the_same_line_give_the_same_game() {
+    let play = || {
+        let mut table = table("same", bad_line(), None);
+        table.join(1);
+        table.join(2);
+        for frame in 0..400 {
+            for (index, guest) in table.guests.iter_mut().enumerate() {
+                let turn = frame as f32 * 0.03 + index as f32;
+                stick(guest, turn.sin(), turn.cos());
+            }
+            table.frame();
+        }
+        let sums: Vec<u64> = std::iter::once(&table.server)
+            .chain(&table.guests)
+            .map(Game::checksum)
+            .collect();
+        let reports: Vec<_> = table.guests.iter().map(Game::net_report).collect();
+        (sums, format!("{reports:?}"))
+    };
+    assert_eq!(play(), play());
+}
