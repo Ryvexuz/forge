@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+foundation = { path = "../foundation" }
 meshopt = { workspace = true }
 
 [lints]

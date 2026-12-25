@@ -26,5 +26,6 @@ pub mod slotmap;
 pub mod spatial_hash;
 pub mod trace;
 pub mod transform;
+pub mod trig;
 pub mod undo;
 pub mod vec;
