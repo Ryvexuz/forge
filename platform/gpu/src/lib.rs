@@ -2,6 +2,7 @@
 //! paired with deterministic CPU references for cross-backend parity checks.
 
 pub mod compute_rt;
+pub mod flat;
 pub mod nedo_compute;
 mod offscreen;
 pub mod presenter;

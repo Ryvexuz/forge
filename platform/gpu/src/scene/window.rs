@@ -51,6 +51,18 @@ impl SceneWindow {
     /// Draws `frame` at the window's current size and presents it, waiting for vsync when frames
     /// queue up. `false` means the compositor had no image to give and nothing was drawn.
     pub fn render(&mut self, frame: &Frame, width: u32, height: u32) -> Result<bool, GpuError> {
+        self.render_with(frame, width, height, |_, _| Ok(()))
+    }
+
+    /// The same, with something drawn over the scene before it is presented. `over` gets the
+    /// image and its size, and submits its own work.
+    pub fn render_with(
+        &mut self,
+        frame: &Frame,
+        width: u32,
+        height: u32,
+        over: impl FnOnce(&wgpu::TextureView, (u32, u32)) -> Result<(), GpuError>,
+    ) -> Result<bool, GpuError> {
         if let Some(reason) = self.renderer.lost() {
             return Err(GpuError::DeviceLost(reason));
         }
@@ -59,7 +71,9 @@ impl SceneWindow {
             return Ok(false);
         };
         let view = image.texture.create_view(&Default::default());
-        self.renderer.render(frame, &view, self.surface.size())?;
+        let size = self.surface.size();
+        self.renderer.render(frame, &view, size)?;
+        over(&view, size)?;
         self.surface.context().queue.present(image);
         Ok(true)
     }
