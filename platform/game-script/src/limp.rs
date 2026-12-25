@@ -32,6 +32,16 @@ pub struct Push {
     pub at: Option<Vec3>,
 }
 
+/// A blow on somebody who stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Blow {
+    pub push: Push,
+    /// From 0 to 1.
+    pub stiff: f32,
+    /// Whether it moves them, so that they have to keep their balance with their feet, or fall.
+    pub balance: bool,
+}
+
 /// How somebody falls. What is `None` stays as it is, or is nothing for somebody who stood.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Fall {
@@ -76,8 +86,10 @@ pub trait LimpHost {
     fn go_limp(&mut self, entity: EntityId, fall: Fall) -> Result<(), String>;
 
     /// Lets somebody who stands give way to a blow and come back. One without strength is pushed.
-    /// `stiff` is from 0 to 1.
-    fn flinch(&mut self, entity: EntityId, push: Push, stiff: f32) -> Result<(), String>;
+    fn flinch(&mut self, entity: EntityId, blow: Blow) -> Result<(), String>;
+
+    /// Whether somebody is busy keeping their balance, and goes nowhere else meanwhile.
+    fn is_unsteady(&self, entity: EntityId) -> bool;
 
     /// The limb that a ray hits first, whatever else is in between.
     fn limb_at(&self, entity: EntityId, ray: Ray) -> Result<Option<LimbHit>, String>;
@@ -140,13 +152,17 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
     r.add_method("flinch", move |lua, this, options: Table| {
         s.need_step("entity:flinch")?;
         s.charge(lua, FLINCH_WORK)?;
-        let options = Options::new(Some(options), &["push", "at", "stiff"])?;
+        let options = Options::new(Some(options), &["push", "at", "stiff", "balance"])?;
         let Some(push) = push_of(&options)? else {
             return fail("`entity:flinch` needs a `push`");
         };
-        let stiff = share(&options, "stiff")?.unwrap_or(STIFF);
+        let blow = Blow {
+            push,
+            stiff: share(&options, "stiff")?.unwrap_or(STIFF),
+            balance: options.get("balance")?.unwrap_or(false),
+        };
         s.host(|host| match host.limp() {
-            Some(host) => host.flinch(this.0, push, stiff),
+            Some(host) => host.flinch(this.0, blow),
             None => Ok(()),
         })?
         .map_err(Error::runtime)
@@ -188,5 +204,9 @@ pub(crate) fn entity_fields(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sha
     let s = shared.clone();
     r.add_field_method_get("limp", move |_, this| {
         s.host(|host| host.limp().is_some_and(|host| host.is_limp(this.0)))
+    });
+    let s = shared.clone();
+    r.add_field_method_get("unsteady", move |_, this| {
+        s.host(|host| host.limp().is_some_and(|host| host.is_unsteady(this.0)))
     });
 }

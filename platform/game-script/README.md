@@ -390,7 +390,7 @@ end
 - `stiff`, from 0 to 1, is the strength that is left. The limbs pull toward what the figure plays, and clips and graphs
   go on meanwhile: at 1 somebody falls like a tree, at 0.3 they sag, and with a clip of somebody who struggles they do
   that on the ground. `soften = 2` lets the strength go in two seconds. `entity:go_limp({ stiff = 0 })` ends it at once.
-  Nobody keeps their balance by this.
+  Nobody keeps their balance by this: [`balance`](#keeping-the-balance) is for those who still stand.
 - `protect = true` lets somebody who falls put their hands out to where they are going to land, and hold their head
   away from there. The arms do that with up to twice the strength in `stiff`, which is 0.4 with this unless given, and
   give way in the elbows. It ends when the body lies, and `protect = false` ends it at once. Without strength nobody
@@ -415,10 +415,25 @@ end
 - `entity:flinch({ push, at, stiff })` turns the limb that is hit, and less and less of what it hangs on. `push` is
   as for `go_limp`: 20 to 80 newton seconds suit a grown person. `stiff` is 0.4 unless given. Knees and elbows do not
   bend the wrong way, and feet and collider stay where they are. On somebody limp it is a push.
+- With `balance = true` it moves them too, see below.
 - `entity:limb_at(origin, direction, distance)` returns the limb that a ray hits first as `{ limb, point, normal,
   distance }`, or `nil`. `limb` is the name of the joint. It looks at this figure only, as it is now: `world.raycast` says
   whether anything is in between. The collider of a character is wider than the figure, so a ray can hit one and
   not the other.
+
+#### Keeping the balance
+
+```lua
+entity:flinch({ push = away * 90, at = shoulder, balance = true })
+```
+
+- A character with two legs, knees and feet then keeps its balance as people do: it leans on its feet, or steps to where
+  it can come to rest, or falls when no step gets there in time. No clip is needed, and feet that stand do not slide.
+- Somebody of 80 kg and 1.8 m gets over 95 newton seconds whichever way they come, and falls at 130, or at 160 straight
+  from behind. Small people stand less. A second push comes on top of the first. Whoever runs takes some of that along.
+- `entity.unsteady` is true for the one or two seconds that it takes. Meanwhile `entity.velocity` and walkers do
+  nothing, and the character goes where it stumbles. Walls stop it, and lifts take it along.
+- Whoever falls is limp, with `stiff = 0.5` and `protect = true`. `entity:go_limp` changes that, and `entity:get_up` ends it.
 
 In `headless::HeadlessGame` nobody falls.
 

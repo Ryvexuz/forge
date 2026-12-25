@@ -182,7 +182,11 @@ end
   size and weight need, some 100 newton metres in a knee of 70 kg. With `protect` a ray from the chest looks 0.6 seconds ahead
   along the fall, and arms and head aim for what it finds instead of the pose. In 24 falls of a Foundry worker, to eight
   sides and with 80 to 220 newton seconds, a hand was always down first, and the hardest knock on the head was 37 to
-  49 % less on average. `entity:flinch()` needs no bodies. Every limb
+  49 % less on average. With `balance`
+  [a pushed character](../../../../platform/game-script/README.md#keeping-the-balance) is a pendulum on its feet, which tells where
+  a foot has to go for it to stop (the capture point), and legs are bent to get there. Physics still moves the character.
+  With several players the server decides who falls, and each computer works out the steps by itself from where the
+  character is. Somebody who stumbles when a game is saved stands when it is loaded. `entity:flinch()` alone needs no bodies. Every limb
   has a spring about its joint, on top of the clips and graphs. A blow is over in about a second, and no saved game has it.
 - [Heads look at things and hands hold on to them](../../../../platform/game-script/README.md#looking-aiming-and-holding-on)
   on top of all that. In each step a figure looks where its targets are after everything has moved, first for what aims,

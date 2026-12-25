@@ -1238,13 +1238,12 @@ impl Server {
                 }
             }
         }
-        for (entity, push, stiff) in std::mem::take(&mut world.party.news.blows) {
+        for (entity, blow) in std::mem::take(&mut world.party.news.blows) {
             let blow = FromServer::Blow(BlowLine {
                 round: self.round,
                 step: self.step,
                 entity,
-                push,
-                stiff,
+                blow,
             });
             for (peer, _) in &ready {
                 self.tell_loosely(*peer, &blow);

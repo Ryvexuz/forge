@@ -18,7 +18,7 @@ use super::carry::pace;
 use super::entities::Entity;
 use super::ground::Ground;
 use super::joints::Joints;
-use super::limp::{LimpState, Limps};
+use super::limp::{LimpState, Limps, Unsteady};
 use super::models::{Model, Rows};
 use super::solid::{Arrived, Key, could_fall};
 use super::vehicles::Vehicles;
@@ -34,6 +34,8 @@ pub struct Bodies {
     /// What something carries, and has no body until it is let go.
     lifted: BTreeMap<EntityId, Lifted>,
     pub(super) limps: Limps,
+    /// Who is busy keeping their balance.
+    pub(super) unsteady: Unsteady,
     pub(super) joints: Joints,
     pub(super) vehicles: Vehicles,
 }
@@ -76,6 +78,7 @@ impl Bodies {
             breaking: Breaking::default(),
             lifted: BTreeMap::new(),
             limps: Limps::default(),
+            unsteady: Unsteady::new(),
             joints: Joints::default(),
             vehicles: Vehicles::default(),
         })
@@ -636,8 +639,8 @@ impl Bodies {
     }
 
     pub fn set_velocity(&mut self, id: EntityId, velocity: Vec3) -> Result<(), String> {
-        if self.limps.is_limp(id) || self.is_lifted(id) {
-            // Whoever steers it has no strength to, or is carried.
+        if self.limps.is_limp(id) || self.is_lifted(id) || self.is_unsteady(id) {
+            // Whoever steers it has no strength to, or other things to do, or is carried.
             return Ok(());
         }
         if let Some(body) = self.breaking.body(id) {
@@ -650,9 +653,13 @@ impl Bodies {
         Ok(())
     }
 
+    pub fn is_unsteady(&self, id: EntityId) -> bool {
+        self.unsteady.get(&id).is_some_and(|one| one.is_busy())
+    }
+
     /// Walks a character along the ground. Falling and jumping go on as before.
     pub fn walk(&mut self, id: EntityId, velocity: Vec3) -> Result<(), String> {
-        if self.limps.is_limp(id) || self.is_lifted(id) {
+        if self.limps.is_limp(id) || self.is_lifted(id) || self.is_unsteady(id) {
             return Ok(());
         }
         self.physics.walk(id, velocity).map_err(|e| e.to_string())

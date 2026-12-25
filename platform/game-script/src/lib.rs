@@ -42,7 +42,7 @@ pub use host::{
     WarpTo,
 };
 pub use joints::{JointBreak, JointHost, JointReport, Pedals, VehicleReport};
-pub use limp::{Fall, LimbHit, LimpHost, LyingOn, Push};
+pub use limp::{Blow, Fall, LimbHit, LimpHost, LyingOn, Push};
 pub use look::{EffectChange, LightChange, LightNow, Look, LookHost};
 pub use meet::{FoundGame, HostWish, Invitation, MeetHost, Standing};
 pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};

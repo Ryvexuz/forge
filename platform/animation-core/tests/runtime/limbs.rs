@@ -2,8 +2,10 @@
 
 use animation_core::figure::Figure;
 use animation_core::figure::flinch::Flinch;
+use animation_core::figure::legs::Footwork;
 use animation_core::figure::limbs::{Bend, LimbShape, Limbs, Placed};
 use animation_core::math::{Quat, Transform, Vec3};
+use animation_core::skeleton::Pose;
 use scene::gltf::{GlbDocument, GlbMesh, GlbNode, GlbPlace, GlbPrimitive, GlbSkin, GlbVrmMetadata};
 
 type At = [f64; 3];
@@ -553,6 +555,61 @@ fn hands_reach_for_the_ground_and_the_head_leans_away() {
         let head = find(&figure, &limbs, "head");
         let leans = by(head).rotate_vec3(Vec3::Y).dot(way);
         assert!(leans < Vec3::Y.dot(way) - 0.2, "{leans}");
+    }
+}
+
+#[test]
+fn feet_go_where_a_step_puts_them() {
+    // One is stretched by what is above its joints, and comes out the same.
+    for size in [1.0, 0.01] {
+        let (figure, limbs) = limbs(&bones(), size);
+        let legs = limbs.legs.as_ref().unwrap();
+        let build = legs.build(1.0);
+        assert!((build.height - 1.0).abs() < 0.03, "{build:?}");
+        assert!(build.leg > 0.75 && build.leg < build.height);
+        assert!(build.foot > 0.05 && build.foot < 0.12);
+        let rest = figure.skeleton.rest_pose();
+        let old = legs.soles(&figure, &rest).unwrap();
+        let hips = |pose: &Pose| figure.skeleton.compute_world_transforms(pose).unwrap()[0];
+        for (a, b, up, lean) in [
+            ([0.0, 0.0], [0.0, 0.3], 0.1, [0.0, 0.0]),
+            ([0.0, -0.3], [0.05, 0.55], 0.0, [0.0, 0.4]),
+            ([-0.4, 0.1], [0.1, 0.0], 0.05, [-0.3, 0.1]),
+        ] {
+            let wanted = [
+                old[0] + Vec3::new(a[0], 0.0, a[1]),
+                old[1] + Vec3::new(b[0], 0.0, b[1]),
+            ];
+            let mut work = Footwork {
+                soles: wanted.map(|at| Vec3::new(at.x, 0.0, at.z)),
+                lean: Vec3::new(lean[0], 0.0, lean[1]),
+                part: 1.0,
+            };
+            work.soles[1].y = up;
+            let mut pose = rest.clone();
+            legs.stand(&figure, &mut pose, &work).unwrap();
+            let new = legs.soles(&figure, &pose).unwrap();
+            for (leg, (new, wanted)) in new.iter().zip(wanted).enumerate() {
+                let wanted = wanted + Vec3::Y * work.soles[leg].y;
+                assert!((*new - wanted).length() < 2e-3, "{leg}: {new:?} {wanted:?}");
+            }
+            // Hips only go down, and the soles stay as flat as they were.
+            let sinks = hips(&rest).translation().y - hips(&pose).translation().y;
+            assert!((-1e-9..0.35).contains(&sinks), "{sinks}");
+            for name in ["foot_l", "foot_r"] {
+                let joint = figure.skeleton.joint_index(name).unwrap();
+                let turn = |pose: &Pose| {
+                    let world = figure.skeleton.compute_world_transforms(pose).unwrap();
+                    world[joint].to_rotation_quat()
+                };
+                assert!(turn(&rest).angle_between(turn(&pose)) < 1e-4);
+            }
+            // With nothing of it to be seen nothing changes.
+            work.part = 0.0;
+            let mut pose = rest.clone();
+            legs.stand(&figure, &mut pose, &work).unwrap();
+            assert_eq!(pose, rest);
+        }
     }
 }
 

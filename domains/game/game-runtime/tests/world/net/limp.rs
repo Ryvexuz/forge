@@ -2,10 +2,11 @@
 //! the same place.
 
 use game_runtime::world::NetSettings;
-use game_script::LimpHost as _;
+use game_script::{CarryHost as _, LimpHost as _};
 
 use super::*;
-use crate::limp::{FALLS, GUY, around, corners, farthest, tell};
+use crate::balance::PUSHED;
+use crate::limp::{FALLS, GUY, around, corners, farthest, tell, worker, worker_model};
 use crate::support::key_and_door;
 
 const PREFAB: &str = "prefab hero\n  node 1 \"Hero\"\n";
@@ -137,4 +138,80 @@ fn everybody_sees_somebody_take_a_blow() {
     table.wait(120);
     let apart = off(&table.server, &table.guests[0], 1);
     assert!(apart < before + 0.01, "{before} {apart}");
+}
+
+#[test]
+fn everybody_sees_somebody_keep_their_balance_or_lose_it() {
+    let pushed =
+        |force: u32| format!("  property way number 0.6\n  property force number {force}\n");
+    let body = format!(
+        "{PREFAB}{GUY}    script hero\n    tags hero\n{FLOOR}entity 99 \"Rules\"\n  script rules\n{}{}",
+        worker(1, "4 0.9 -4", &pushed(96)),
+        worker(2, "8 0.9 -4", &pushed(180)),
+    );
+    let mut table = Table::build(
+        "balance",
+        bad_line(),
+        NetSettings::default(),
+        None,
+        |folder| {
+            let model = std::fs::read(key_and_door().join("models/player.glb")).unwrap();
+            folder.write("figure.glb", &model);
+            let hero = hero();
+            let scripts = [
+                ("rules", RULES),
+                ("hero", hero.as_str()),
+                ("catches", PUSHED),
+            ];
+            let mut assets = write_scripts(folder, &scripts);
+            assets.push(("figure".to_owned(), "figure.glb".to_owned()));
+            assets.extend(worker_model(folder));
+            folder.level("arena", &pairs(&assets), &body)
+        },
+    );
+    for n in [1, 2] {
+        table.join(n);
+    }
+    table.all_playing();
+    table.wait(60);
+    let feet = |game: &Game| {
+        ["foot.l", "foot.r"].map(|foot| game.world().joint_place(201, foot).unwrap().translation)
+    };
+    let stood = feet(&table.guests[0]);
+    for name in ["Worker 1", "Worker 2"] {
+        tell(&mut table.server, name, "push");
+    }
+    let mut before: Vec<_> = table.guests.iter().map(feet).collect();
+    let (mut slid, mut steps, mut lifted) = ([0.0_f32; 2], [0; 2], [[false; 2]; 2]);
+    let mut busy = [0; 2];
+    for _ in 0..240 {
+        table.frame();
+        for (n, guest) in table.guests.iter().enumerate() {
+            let now = feet(guest);
+            let off = [0, 1].map(|foot| (now[foot] - before[n][foot]).length());
+            let unsteady = guest.world().is_unsteady(1);
+            if unsteady && busy[n] > 0 {
+                slid[n] = slid[n].max(off[0].min(off[1]));
+            }
+            busy[n] += usize::from(unsteady);
+            for foot in 0..2 {
+                let up = now[foot].y > stood[foot].y + 0.01;
+                steps[n] += usize::from(up && !lifted[n][foot]);
+                lifted[n][foot] = up;
+            }
+            before[n] = now;
+        }
+    }
+    println!("slid {slid:.3?}, {steps:?} steps, busy {busy:?}");
+    // Feet stand on every computer, although each works out the steps by itself.
+    assert!(slid.iter().all(|slid| *slid < 0.01), "{slid:?}");
+    assert!(steps.iter().all(|steps| *steps >= 2), "{steps:?}");
+    for guest in &table.guests {
+        assert!(!guest.world().is_limp(1) && guest.world().is_limp(2));
+        assert!(!guest.world().is_unsteady(1));
+        let [ours, theirs] = [&table.server, guest].map(&feet);
+        for (a, b) in ours.iter().zip(theirs) {
+            assert!((*a - b).length() < 0.05, "{a:?} {b:?}");
+        }
+    }
 }
