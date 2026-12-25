@@ -29,25 +29,6 @@ impl Workers {
     }
 
     /// One result per item, in the order of the items.
-    pub(crate) fn map<T: Sync, R: Send>(
-        &self,
-        items: &[T],
-        grain: usize,
-        work: impl Fn(&T) -> R + Sync + Send,
-    ) -> Vec<R> {
-        match &self.pool {
-            Some(pool) if items.len() > grain => pool.install(|| {
-                items
-                    .par_iter()
-                    .with_min_len(grain.max(1))
-                    .map(&work)
-                    .collect()
-            }),
-            _ => items.iter().map(work).collect(),
-        }
-    }
-
-    /// Like [`Self::map`], for items that the work uses up.
     pub(crate) fn map_owned<T: Send, R: Send>(
         &self,
         items: Vec<T>,

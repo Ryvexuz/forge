@@ -50,7 +50,11 @@ last run, in release on a 12-thread laptop with a load average of 7 to 9, next t
 | 1,000 agents a step, 4 threads, median | 0.93 ms | single-threaded |
 
 Another run, at a load of 7 to 22, gave Detour 10,207 and 7,075 paths a second against 8,722 and
-6,370, so read path speed as about equal. The first steps after 1,000 agents get a goal cost more
-while paths are searched: up to 10 ms on 4 threads and 23 ms on one (`paths_per_step`).
+6,370, so read path speed as about equal.
+
+The searches of one step look at no more than `search_nodes_per_step` polygons together, and a
+longer one goes on in the next step, as with Unity's `pathfindingIterationsPerFrame`. 1,000 agents
+sent at once all have their paths after 155 steps; the slowest of those steps took 1.9 ms on 4
+threads and 3.1 ms on one (load average 4).
 
 `cargo run --release -p navigation --example nav_bench` runs it.
