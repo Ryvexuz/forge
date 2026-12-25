@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+use live_link::land::{Land, TILE};
+use live_link::level_document::{Asset, AssetKind};
 use studio_ui::Color32;
 use studio_ui::accesskit::Role;
 use studio_ui::software::Image;
@@ -316,6 +318,48 @@ fn effects_levels_menus_and_sounds_show_what_they_are() {
     for ending in ["bsui", "bslevel"] {
         assert!(share(&icon(&h, ending), warm) < 0.01, "{ending}");
     }
+}
+
+#[test]
+fn a_level_shows_its_large_ground() {
+    let card = gpu::shared_context().expect("a Vulkan or DX12 adapter");
+    let folder = Folder::game("ground");
+    // Red to the left of the middle, and blue to the right. The colours are in the level.
+    let half = 8 * TILE / 2;
+    let path = folder.0.join("wide.land");
+    Land::build(&path, 8, 2, 2, |column, _, to| {
+        if column > half {
+            to.shares.copy_from_slice(&[0, 255]);
+        }
+    })
+    .unwrap();
+    RgbImage::from_pixel(8, 8, Rgb([255, 0, 0]))
+        .save(folder.0.join("red.png"))
+        .unwrap();
+    let mut text = "BSLEVEL 2\nlevel \"wide\"\n".to_owned();
+    for (name, kind, path) in [
+        ("red", AssetKind::Texture, "red.png"),
+        ("wide", AssetKind::Ground, "wide.land"),
+    ] {
+        let Asset { sha256, bytes, .. } = Asset::from_file(&folder.0, kind, path).unwrap();
+        let kind = kind.as_str();
+        text += &format!("asset {name} {kind} \"{path}\"\nsha256 {sha256}\nbytes {bytes}\n");
+    }
+    text += "world\n  size 2000 200 2000\n\
+        terrain\n  size 2000\n  file wide\n  layer Red texture red\n  layer Blue color 0 0 1\n\
+        entity 1 \"Eye\"\n  position 0 60 0\n  rotation-degrees -89 0 0\n  \
+        camera fov 60 near 0.1 far 500 active\n";
+    folder.write("levels/wide.bslevel", text);
+
+    let mut h = open(&folder);
+    h.state.files.set_card(&card);
+    go(&mut h, "levels");
+    drawn(&mut h);
+    keep(&h, "ground");
+    let wide = preview(&h, "wide.bslevel");
+    let red = share(&wide, |c| c.r() > 100 && c.b() < 90);
+    let blue = share(&wide, |c| c.b() > 100 && c.r() < 90);
+    assert!(red > 0.15 && blue > 0.15, "red {red}, blue {blue}");
 }
 
 #[test]

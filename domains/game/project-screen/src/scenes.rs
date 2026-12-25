@@ -10,12 +10,13 @@ use asset_db::catalog::resolve_uri;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
 use game_runtime::world::{
-    self, Ground, LoadedEffect, Model, Project, ShownEffect, ShownLight, ShownModel, air, lamps_of,
+    self, LoadedEffect, Model, Project, ShownEffect, ShownLight, ShownModel, air, lamps_of,
     place_of, tuning_of,
 };
 use game_script::space::place;
 use gpu::scene::Picture;
 use live_link::LevelError;
+use live_link::land::Land;
 use live_link::level_document::{LevelDocument, ResolvedEntity, Sky, Sun, Terrain};
 use preview_stage::{Floor, LOOK_STEP, extent};
 use vfx::{Air, Place, Running, Tuning};
@@ -33,6 +34,7 @@ const DUSK: f32 = 0.2;
 const BURNING: u32 = 60;
 
 type Pictures = BTreeMap<String, Arc<Picture>>;
+type Files = BTreeMap<String, Vec<u8>>;
 
 /// The effect at `path` in the project.
 fn read_effect(root: &Path, path: &str, pictures: &mut Pictures) -> Result<LoadedEffect, String> {
@@ -91,15 +93,10 @@ impl Painter {
             running: &running,
             part: 1.0,
         }];
-        let ground = Ground::new(&Terrain {
-            size: 5000.0,
-            height_scale: 1.0,
+        let ground = Terrain {
             surface: "grass".to_owned(),
-            layers: Vec::new(),
-            mix: None,
-            heightfield: None,
-            stamps: Vec::new(),
-        });
+            ..Terrain::flat(5000.0)
+        };
         let (day, sun) = (Sky::default(), Sun::default());
         let dim = |color: [f32; 3]| color.map(|v| v * DUSK);
         let sky = Sky {
@@ -128,6 +125,7 @@ impl Painter {
             models: None,
             pictures: &pictures,
             ground: Some(&ground),
+            files: &Files::new(),
             sky: None,
         };
         self.scene(&there, &picture, [side; 2], edge)
@@ -234,9 +232,22 @@ impl Painter {
             })
             .ok_or_else(|| Failed::File(NO_CAMERA.to_owned()))?;
 
-        let ground = level.terrain.as_ref().map(Ground::new);
-        let sky = level.world.sky.texture.as_deref().and_then(path_of);
-        let sky = sky.and_then(|path| fs::read(root.join(path)).ok());
+        let read = |name: &str| fs::read(root.join(path_of(name)?)).ok();
+        let mut ground = level.terrain.clone();
+        if let Some(terrain) = &mut ground
+            && let Some(file) = &terrain.file
+        {
+            let land = path_of(file).and_then(|path| Land::open(&root.join(path)).ok());
+            terrain.land = land.filter(|land| land.layers() == terrain.layers.len());
+        }
+        let ground = ground.filter(|terrain| terrain.file.is_none() || terrain.land.is_some());
+        let layers = ground.iter().flat_map(|terrain| &terrain.layers);
+        let files: Files = layers
+            .flat_map(|layer| [&layer.texture, &layer.normal])
+            .flatten()
+            .filter_map(|name| Some((name.clone(), read(name)?)))
+            .collect();
+        let sky = level.world.sky.texture.as_deref().and_then(read);
         let picture = world::Picture {
             view,
             sky: &level.world.sky,
@@ -251,6 +262,7 @@ impl Painter {
             models: Some(&models),
             pictures: &pictures,
             ground: ground.as_ref(),
+            files: &files,
             sky: sky.as_deref(),
         };
         self.scene(&there, &picture, size, edge)
@@ -272,10 +284,16 @@ impl Painter {
         let pictures = there.pictures.iter();
         let pictures = pictures.map(|(name, picture)| (name.as_str(), picture));
         show.set_pictures(pictures, renderer);
-        let set = (show.set_ground(there.ground, renderer)).and_then(|()| {
+        let file = |name: &str| there.files.get(name).map(Vec::as_slice);
+        let set = (show.set_ground(there.ground, file, renderer)).and_then(|()| {
             show.set_sky(there.sky, renderer)
                 .or_else(|_| show.set_sky(None, renderer))
         });
+        // Large ground comes a little at a time.
+        let begin = Instant::now();
+        while show.follow_ground(picture.view.eye, renderer) && begin.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let drawn = match set {
             Ok(()) => show.frame(picture, 0.0, |frame| {
                 let drawn = capture.capture(frame, size[0], size[1]);
@@ -286,7 +304,8 @@ impl Painter {
         let renderer = capture.renderer_mut();
         show.set_models(std::iter::empty(), renderer);
         show.set_pictures(std::iter::empty(), renderer);
-        let freed = (show.set_ground(None, renderer)).and_then(|()| show.set_sky(None, renderer));
+        let freed =
+            (show.set_ground(None, |_| None, renderer)).and_then(|()| show.set_sky(None, renderer));
         show.take_notes();
         let drawn = drawn.and_then(|drawn| freed.map(|()| drawn));
         drawn
@@ -299,7 +318,9 @@ impl Painter {
 struct There<'a> {
     models: Option<&'a BTreeMap<String, Arc<Model>>>,
     pictures: &'a Pictures,
-    ground: Option<&'a Ground>,
+    ground: Option<&'a Terrain>,
+    /// The pictures of the ground, by the names of their assets.
+    files: &'a Files,
     sky: Option<&'a [u8]>,
 }
 
