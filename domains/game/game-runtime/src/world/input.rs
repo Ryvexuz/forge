@@ -298,11 +298,47 @@ pub struct ActionState {
     pub before: f32,
 }
 
+impl ActionState {
+    pub fn went_down(self) -> bool {
+        self.now > 0.5 && self.before <= 0.5
+    }
+}
+
+/// What the steps since the last frame did to an action. There may be several, or none.
+#[derive(Clone, Copy, Debug, Default)]
+struct SinceFrame {
+    /// Of keys and sticks in the last step.
+    position: f32,
+    /// Of the mouse and wheel in all steps together.
+    movement: f32,
+    /// The value with which it went down, even if it is up again.
+    down: Option<f32>,
+    /// What the last frame saw.
+    last: f32,
+}
+
+impl SinceFrame {
+    fn state(&self) -> ActionState {
+        let now = self.position + self.movement;
+        match self.down {
+            Some(down) => ActionState {
+                now: if now > 0.5 { now } else { down },
+                before: 0.0,
+            },
+            None => ActionState {
+                now,
+                before: self.last,
+            },
+        }
+    }
+}
+
 /// Turns window events into action values, one set per step.
 #[derive(Debug)]
 pub struct Input {
     map: InputMap,
     states: BTreeMap<String, ActionState>,
+    frames: BTreeMap<String, SinceFrame>,
     held: BTreeSet<Button>,
     /// Pressed since the last step, even if let go again by now.
     pressed: BTreeSet<Button>,
@@ -333,6 +369,7 @@ impl Input {
                 .map(|name| (name.clone(), ActionState::default()))
                 .collect(),
             map,
+            frames: BTreeMap::new(),
             held: BTreeSet::new(),
             pressed: BTreeSet::new(),
             axes: BTreeMap::new(),
@@ -352,6 +389,7 @@ impl Input {
         let old = std::mem::take(&mut self.states);
         let state = |name: &String| old.get(name).copied().unwrap_or_default();
         self.states = names.map(|name| (name.clone(), state(name))).collect();
+        self.frames.retain(|name, _| map.actions.contains_key(name));
         self.map = map;
     }
 
@@ -359,10 +397,16 @@ impl Input {
         self.states.get(action).copied()
     }
 
+    /// What a frame sees: everything since the frame before it, and nothing twice.
+    pub fn frame_state(&self, action: &str) -> Option<ActionState> {
+        self.states.get(action)?;
+        let frame = self.frames.get(action);
+        Some(frame.map(SinceFrame::state).unwrap_or_default())
+    }
+
     /// Whether the action went down in this step.
     pub fn pressed(&self, action: &str) -> bool {
-        self.state(action)
-            .is_some_and(|s| s.now > 0.5 && s.before <= 0.5)
+        self.state(action).is_some_and(ActionState::went_down)
     }
 
     pub fn event(&mut self, event: &DesktopEvent) {
@@ -421,12 +465,16 @@ impl Input {
     pub fn begin_step(&mut self) {
         let mut states = std::mem::take(&mut self.states);
         for (action, state) in &mut states {
+            let list = self.map.actions.get(action);
+            let (position, movement) = list.map_or((0.0, 0.0), |list| self.value(list));
             state.before = state.now;
-            state.now = self
-                .map
-                .actions
-                .get(action)
-                .map_or(0.0, |list| self.value(list));
+            state.now = position + movement;
+            let frame = self.frames.entry(action.clone()).or_default();
+            frame.position = position;
+            frame.movement += movement;
+            if state.went_down() {
+                frame.down = Some(state.now);
+            }
         }
         self.states = states;
         self.pressed.clear();
@@ -434,14 +482,19 @@ impl Input {
         self.wheel = 0.0;
     }
 
-    /// Later frames without a step in between must not see the same press again.
+    /// Later frames without a step in between must not see the same press or movement again.
     pub fn end_frame(&mut self) {
-        for state in self.states.values_mut() {
-            state.before = state.now;
+        for frame in self.frames.values_mut() {
+            *frame = SinceFrame {
+                position: frame.position,
+                last: frame.state().now,
+                ..SinceFrame::default()
+            };
         }
     }
 
-    fn value(&self, bindings: &[Binding]) -> f32 {
+    /// Of keys and sticks, and of the mouse and wheel.
+    fn value(&self, bindings: &[Binding]) -> (f32, f32) {
         let (mut position, mut movement) = (0.0, 0.0);
         for binding in bindings {
             let sign = if binding.reversed { -1.0 } else { 1.0 };
@@ -464,7 +517,7 @@ impl Input {
                 Control::Wheel => movement += sign * self.wheel,
             }
         }
-        position.clamp(-1.0, 1.0) + movement
+        (position.clamp(-1.0, 1.0), movement)
     }
 
     /// The gamepad that is pushed furthest counts.
@@ -555,8 +608,6 @@ mod tests {
 
         step(&mut input, &[key(0x20, true), key(0x20, false)]);
         assert!(input.pressed("jump"));
-        input.end_frame();
-        assert!(!input.pressed("jump"));
         step(&mut input, &[]);
         assert_eq!(
             input.state("jump"),
@@ -569,6 +620,36 @@ mod tests {
         step(&mut input, &[key(0x44, true), DesktopEvent::KillFocus]);
         assert_eq!(now(&input, "move_x"), 0.0);
         assert_eq!(input.state("jmup"), None);
+    }
+
+    #[test]
+    fn a_frame_sees_everything_since_the_last_one_and_nothing_twice() {
+        let mut input = Input::new(InputMap::default());
+        let frame = |input: &mut Input, action: &str| {
+            let state = input.frame_state(action).unwrap();
+            input.end_frame();
+            (state.now, state.before)
+        };
+        assert_eq!(frame(&mut input, "jump"), (0.0, 0.0));
+        // A tap in the first of two steps.
+        step(&mut input, &[key(0x20, true), key(0x20, false)]);
+        step(&mut input, &[]);
+        assert_eq!(frame(&mut input, "jump"), (1.0, 0.0));
+        assert_eq!(frame(&mut input, "jump"), (0.0, 1.0));
+        assert_eq!(frame(&mut input, "jump"), (0.0, 0.0));
+        // Held for some frames, and let go and pressed again between two of them.
+        step(&mut input, &[key(0x20, true)]);
+        assert_eq!(frame(&mut input, "jump"), (1.0, 0.0));
+        assert_eq!(frame(&mut input, "jump"), (1.0, 1.0));
+        step(&mut input, &[key(0x20, false)]);
+        step(&mut input, &[key(0x20, true)]);
+        assert_eq!(frame(&mut input, "jump"), (1.0, 0.0));
+
+        step(&mut input, &[mouse(10, 10), mouse(260, 10)]);
+        step(&mut input, &[mouse(360, 10)]);
+        assert_eq!(frame(&mut input, "look_x").0, 3.5);
+        assert_eq!(frame(&mut input, "look_x").0, 0.0);
+        assert_eq!(input.frame_state("jmup"), None);
     }
 
     #[test]

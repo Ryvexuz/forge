@@ -649,7 +649,7 @@ impl ScriptRuntime {
                 continue;
             };
             let own = std::mem::replace(&mut instance.work, used);
-            self.shared.caller.set(Some(player));
+            self.shared.caller.set(Some((player, call.late)));
             let ran = self.run(call.entity, Phase::Step, "call", run);
             self.shared.caller.set(None);
             if let Some(instance) = self.instances.get_mut(&call.entity) {

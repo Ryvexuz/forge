@@ -231,8 +231,9 @@ pub trait GameHost {
         entity >= FIRST_LOCAL_ID
     }
 
-    /// Like [`GameHost::raycast`], with other things where a player saw them.
-    fn raycast_seen_by(&self, _player: Option<PlayerId>, ray: Ray) -> Option<RayHit> {
+    /// Like [`GameHost::raycast`], with other things where a player saw them, `late` steps before
+    /// the current one.
+    fn raycast_seen_by(&self, _player: Option<PlayerId>, _late: u32, ray: Ray) -> Option<RayHit> {
         self.raycast(ray)
     }
 

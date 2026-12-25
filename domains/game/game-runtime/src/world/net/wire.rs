@@ -37,11 +37,11 @@ pub enum FromPlayer {
         identity: Identity,
     },
     /// The level of this round is loaded.
-    Ready {
-        round: u32,
-    },
+    Ready { round: u32 },
     Call {
         round: u32,
+        /// It belongs to the command of this step and to what was on the screen then.
+        step: Step,
         call: Call,
     },
 }
@@ -122,8 +122,9 @@ impl FromPlayer {
                 out = head(1);
                 out.varint(u64::from(*round), 6);
             }
-            Self::Call { round, call } => {
+            Self::Call { round, step, call } => {
                 out = head(2);
+                out.varint(u64::from(*step), 8);
                 write_call(&mut out, *round, call);
             }
         }
@@ -143,8 +144,9 @@ impl FromPlayer {
                 round: read_round(&mut input)?,
             },
             2 => {
+                let step = read_step(&mut input)?;
                 let (round, call) = read_call(&mut input)?;
-                Self::Call { round, call }
+                Self::Call { round, step, call }
             }
             _ => return Err(OutOfBits),
         })
@@ -336,6 +338,7 @@ fn read_call(input: &mut BitReader<'_>) -> Read<(u32, Call)> {
         name,
         args,
         from: None,
+        late: 0,
     };
     Ok((round, call))
 }
@@ -378,6 +381,15 @@ impl Command {
         let round = |x: f32| (x * PER_ONE).round() as i16;
         Self {
             values: values.take(MAX_ACTIONS).map(round).collect(),
+        }
+    }
+
+    /// Keys and sticks end at 1 for everybody. Only the mouse can go further in a step.
+    pub fn limit(&mut self, movements: &[bool]) {
+        for (value, movement) in self.values.iter_mut().zip(movements) {
+            if !movement {
+                *value = (*value).clamp(-(PER_ONE as i16), PER_ONE as i16);
+            }
         }
     }
 
@@ -554,6 +566,7 @@ mod tests {
             name: "open".to_owned(),
             args: vec![None, Some(ScriptValue::Number(3.0))],
             from: None,
+            late: 0,
         }
     }
 
@@ -567,6 +580,7 @@ mod tests {
             FromPlayer::Ready { round: 300 },
             FromPlayer::Call {
                 round: 2,
+                step: 4000,
                 call: call(),
             },
         ]

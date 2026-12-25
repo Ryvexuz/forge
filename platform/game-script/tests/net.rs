@@ -27,6 +27,7 @@ fn call(entity: u64, name: &str, args: Vec<Option<ScriptValue>>, from: Option<u3
         name: name.to_owned(),
         args,
         from,
+        late: 0,
     }
 }
 

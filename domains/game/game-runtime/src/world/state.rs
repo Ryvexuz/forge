@@ -20,7 +20,7 @@ use live_link::level_document::{
 
 use super::bodies::Bodies;
 use super::entities::{Entities, Entity};
-use super::input::Input;
+use super::input::{ActionState, Input};
 use super::models::{Animation, Animations};
 use super::net::party::{NewCall, NewSound, Party, PlayedClip};
 use super::net::past::Past;
@@ -398,6 +398,14 @@ impl World {
         &self.input
     }
 
+    fn input_state(&self, action: &str) -> Result<ActionState, String> {
+        let state = match self.moment {
+            Moment::Step => self.input.state(action),
+            Moment::Frame(_) => self.input.frame_state(action),
+        };
+        state.ok_or_else(|| no_action(action))
+    }
+
     pub fn input_mut(&mut self) -> &mut Input {
         &mut self.input
     }
@@ -710,14 +718,12 @@ impl GameHost for World {
     }
 
     fn action(&self, action: &str) -> Result<f32, String> {
-        let state = self.input.state(action);
-        let here = state.ok_or_else(|| no_action(action))?.now;
+        let here = self.input_state(action)?.now;
         Ok(self.party.action(action).map_or(here, |(now, _)| now))
     }
 
     fn previous_action(&self, action: &str) -> Result<f32, String> {
-        let state = self.input.state(action);
-        let here = state.ok_or_else(|| no_action(action))?.before;
+        let here = self.input_state(action)?.before;
         Ok(self.party.action(action).map_or(here, |(_, before)| before))
     }
 
@@ -824,13 +830,15 @@ impl GameHost for World {
         Ok(())
     }
 
-    fn raycast_seen_by(&self, player: Option<PlayerId>, ray: Ray) -> Option<RayHit> {
+    fn raycast_seen_by(&self, player: Option<PlayerId>, late: u32, ray: Ray) -> Option<RayHit> {
         let player = player.filter(|_| self.party.side.server);
         let Some(sight) = player.and_then(|player| self.party.sights.get(&player)) else {
             return self.raycast(ray);
         };
         let ignored = ray.ignore.map(|id| self.entities.subtree(id));
-        let moved = self.party.past.poses(*sight);
+        let mut sight = *sight;
+        sight.step -= f64::from(late);
+        let moved = self.party.past.poses(sight);
         self.bodies
             .raycast_moved(ray, &ignored.unwrap_or_default(), &moved)
     }

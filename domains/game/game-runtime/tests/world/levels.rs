@@ -2,11 +2,11 @@
 
 use std::fs;
 
-use game_runtime::world::{Game, GameOptions, Project, Saves, is_level};
+use game_runtime::world::{Game, GameOptions, Project, STEP, Saves, is_level};
 use game_script::{GameHost as _, ScriptValue};
 use window_input::events::GamepadButton;
 
-use crate::support::{Folder, copy_folder, key_and_door, start, step, tap, wait};
+use crate::support::{Folder, copy_folder, key, key_and_door, start, step, tap, wait};
 
 const COUNTER: &str = r#"
 function fixed_update(_dt)
@@ -167,4 +167,16 @@ fn the_example_has_no_script_that_waits_for_a_player() {
     let mut game = start(&key_and_door().join("levels/vault.bslevel"));
     wait(&mut game, 300);
     assert!(game.world().find_by_name("Vault guard").is_some());
+}
+
+#[test]
+fn escape_ends_the_game_however_short_the_press() {
+    let mut game = start(&key_and_door().join("levels/gate.bslevel"));
+    wait(&mut game, 2);
+    assert!(!game.wants_to_quit());
+    game.event(&key(0x1B, true));
+    game.event(&key(0x1B, false));
+    // Two steps in one frame.
+    assert_eq!(game.frame(2.0 * STEP).unwrap(), 2);
+    assert!(game.wants_to_quit());
 }

@@ -71,6 +71,8 @@ pub struct Call {
     pub args: Vec<Option<ScriptValue>>,
     /// Who calls the server. `None` for calls from the server.
     pub from: Option<PlayerId>,
+    /// How many steps ago it was meant to run, because it took too long to get here.
+    pub late: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -396,6 +398,7 @@ impl Shared {
             name,
             args,
             from,
+            late: 0,
         };
         let me = self.host(|host| host.local_player())?;
         let here = match target {
@@ -493,15 +496,15 @@ pub(crate) fn library(lib: &Library<'_>) -> mlua::Result<()> {
             Option<AnyUserData>,
         )| {
             // Whoever is being served: the player who called, or the owner of what is controlled.
-            let viewer = match s.caller.get() {
-                Some(player) => Some(player),
+            let (viewer, late) = match s.caller.get() {
+                Some((player, late)) => (Some(player), late),
                 None => {
                     let id = s.entity.get();
-                    s.host(|host| host.owner(id))?
+                    (s.host(|host| host.owner(id))?, 0)
                 }
             };
             let ray = ray(lua, s, origin, direction, distance, ignore)?;
-            raycast(lua, s, |host| host.raycast_seen_by(viewer, ray))
+            raycast(lua, s, |host| host.raycast_seen_by(viewer, late, ray))
         },
     )
 }

@@ -189,7 +189,7 @@ pub(crate) struct Shared {
     /// Whether steps of `control` that ran before are run again.
     pub replay: Cell<bool>,
     /// The player whose call is running.
-    pub caller: Cell<Option<PlayerId>>,
+    pub caller: Cell<Option<(PlayerId, u32)>>,
     pub nets: RefCell<BTreeMap<EntityId, Rc<NetDeclaration>>>,
     pub allowances: RefCell<BTreeMap<(EntityId, PlayerId, String), Allowance>>,
     /// Calls to run on this computer.

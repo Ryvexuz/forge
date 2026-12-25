@@ -9,7 +9,7 @@ use game_net::{
     BitReader, BitWriter, Channel, Config, Endpoint, Event, Link, PeerId, PublicKey, Reason,
 };
 use game_script::{
-    CallTarget, EntityId, GameHost as _, LevelRequest, LogLevel, PlayerId, PlayerInfo,
+    Call, CallTarget, EntityId, GameHost as _, LevelRequest, LogLevel, PlayerId, PlayerInfo,
     ScriptRuntime, ScriptValue, Side,
 };
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID};
@@ -43,6 +43,8 @@ const MOST_IN_FLIGHT: usize = 256;
 const PACKET_COST: f32 = 60.0;
 /// Calls of a player per second, over all entities.
 const CALLS_PER_SECOND: f64 = 240.0;
+/// Bytes of calls of a player that may wait for their step.
+const MOST_WAITING: usize = 128 * 1024;
 /// Refused calls and broken messages, after which a player has to go. One is forgiven per second.
 const MOST_STRIKES: f64 = 60.0;
 /// Something that was seen stays until it is this much further away than what is just out of sight.
@@ -157,6 +159,8 @@ struct Guest {
     known: BTreeMap<EntityId, Known>,
     names: BTreeSet<u16>,
     commands: BTreeMap<Step, Command>,
+    /// Calls for steps to come, with their size.
+    waiting: VecDeque<(Step, usize, Call)>,
     last: Rc<Command>,
     before: Rc<Command>,
     /// The newest command, how early it was, and how far behind the player saw the others.
@@ -182,6 +186,7 @@ impl Guest {
             known: BTreeMap::new(),
             names: BTreeSet::new(),
             commands: BTreeMap::new(),
+            waiting: VecDeque::new(),
             last: Rc::default(),
             before: Rc::default(),
             newest: 0,
@@ -199,7 +204,10 @@ impl Guest {
         self.flight.clear();
         self.groups.clear();
         self.known.clear();
+        // Clients forget them, too.
+        self.names.clear();
         self.commands.clear();
+        self.waiting.clear();
         self.last = Rc::default();
         self.before = Rc::default();
         self.newest = 0;
@@ -477,25 +485,11 @@ impl Server {
                     guest.strikes = (guest.strikes - since).max(0.0);
                     guest.calls = (guest.calls + since * CALLS_PER_SECOND).min(CALLS_PER_SECOND);
                     let result = match channel {
-                        Channel::Reliable(_) => {
-                            self.message(peer, &data, world, scripts, &mut arrivals)
-                        }
-                        Channel::Unreliable => {
-                            self.loose(peer, &data, world, scripts, &mut arrivals)
-                        }
+                        Channel::Reliable(_) => self.message(peer, &data, world, &mut arrivals),
+                        Channel::Unreliable => self.loose(peer, &data, world, &mut arrivals),
                     };
-                    if let (Err(why), Some(guest)) = (result, self.guests.get_mut(&peer)) {
-                        guest.strikes += 1.0;
-                        if guest.strikes == 1.0 {
-                            let who = guest
-                                .player
-                                .map_or("somebody".to_owned(), |player| format!("player {player}"));
-                            world.log(LogLevel::Warning, &format!("{who}: {why}"));
-                        }
-                        if guest.strikes > MOST_STRIKES {
-                            self.drop_guest(peer, "too many wrong messages");
-                            self.gone(peer, false, world, &mut arrivals);
-                        }
+                    if let Err(why) = result {
+                        self.strike(peer, &why, world, &mut arrivals);
                     }
                 }
                 Event::Disconnected { peer, reason } => {
@@ -515,12 +509,34 @@ impl Server {
             self.drop_guest(peer, "nothing was said");
         }
         self.give_up_seats(world, &mut arrivals);
+        self.announce(arrivals, scripts);
+    }
+
+    fn announce(&mut self, arrivals: Vec<Arrival>, scripts: &mut ScriptRuntime) {
         for arrival in arrivals {
             match arrival {
                 Arrival::Joined(player) => scripts.player_changed(player, true),
                 Arrival::Left(player) => scripts.player_changed(player, false),
             }
             self.players_due = self.step;
+        }
+    }
+
+    /// Somebody did what they may not do. Now and then that is a mistake or a message that crossed
+    /// another one.
+    fn strike(&mut self, peer: PeerId, why: &str, world: &mut World, arrivals: &mut Vec<Arrival>) {
+        let Some(guest) = self.guests.get_mut(&peer) else {
+            return;
+        };
+        guest.strikes += 1.0;
+        if guest.strikes == 1.0 {
+            let who = guest.player;
+            let who = who.map_or("somebody".to_owned(), |player| format!("player {player}"));
+            world.log(LogLevel::Warning, &format!("{who}: {why}"));
+        }
+        if guest.strikes > MOST_STRIKES {
+            self.drop_guest(peer, "too many wrong messages");
+            self.gone(peer, false, world, arrivals);
         }
     }
 
@@ -585,7 +601,6 @@ impl Server {
         peer: PeerId,
         data: &[u8],
         world: &mut World,
-        scripts: &mut ScriptRuntime,
         arrivals: &mut Vec<Arrival>,
     ) -> Result<(), String> {
         let message = FromPlayer::read(data).map_err(|e| e.to_string())?;
@@ -631,8 +646,8 @@ impl Server {
                     self.tell(peer, &outcome);
                 }
             }
-            FromPlayer::Call { round, mut call } => {
-                let player = guest.player.ok_or("it calls before it said hello")?;
+            FromPlayer::Call { round, step, call } => {
+                guest.player.ok_or("it calls before it said hello")?;
                 if round != self.round || guest.ready != Some(round) {
                     return Ok(());
                 }
@@ -640,17 +655,12 @@ impl Server {
                     return Err("it calls too often".to_owned());
                 }
                 guest.calls -= 1.0;
-                let here = world.exists(call.entity) && !world.is_local(call.entity);
-                let root = world.entities.outermost(call.entity);
-                if !here || !matches!(guest.presence(root), Presence::Here | Presence::Coming(_)) {
-                    // Destroyed in the meantime, most likely.
-                    return Ok(());
+                let held: usize = guest.waiting.iter().map(|(_, bytes, _)| bytes).sum();
+                if held + data.len() > MOST_WAITING {
+                    return Err("it calls with too much at once".to_owned());
                 }
-                call.from = Some(player);
-                let owner = world.owner(call.entity);
-                let mut length = BitWriter::new();
-                write_args(&mut length, &call.args);
-                scripts.receive_call(call, length.len().div_ceil(8), owner)?;
+                let step = step.min(self.step + MOST_AHEAD);
+                guest.waiting.push_back((step, data.len(), call));
             }
         }
         Ok(())
@@ -661,7 +671,6 @@ impl Server {
         peer: PeerId,
         data: &[u8],
         world: &mut World,
-        scripts: &mut ScriptRuntime,
         arrivals: &mut Vec<Arrival>,
     ) -> Result<(), String> {
         let mut input = BitReader::new(data);
@@ -669,9 +678,7 @@ impl Server {
             Loose::Message => {
                 let rest = input.raw(input.left() / 8).map_err(|e| e.to_string())?;
                 match FromPlayer::read(&rest) {
-                    Ok(FromPlayer::Call { .. }) => {
-                        self.message(peer, &rest, world, scripts, arrivals)
-                    }
+                    Ok(FromPlayer::Call { .. }) => self.message(peer, &rest, world, arrivals),
                     _ => Err("a wrong message".to_owned()),
                 }
             }
@@ -700,10 +707,11 @@ impl Server {
                     guest.behind = commands.behind;
                 }
                 let count = commands.list.len() as Step;
-                for (command, step) in
+                for (mut command, step) in
                     (commands.list.into_iter()).zip(commands.newest + 1 - count..)
                 {
                     if step >= next {
+                        command.limit(&self.movements);
                         guest.commands.entry(step).or_insert(command);
                     }
                 }
@@ -755,7 +763,7 @@ impl Server {
     }
 
     /// Begins the next step: every player's command for it is the one that counts now.
-    pub fn begin_step(&mut self, world: &mut World) {
+    pub fn begin_step(&mut self, world: &mut World, scripts: &mut ScriptRuntime) {
         self.step += 1;
         world.party.step = self.step;
         let interval = self.settings.interval();
@@ -770,6 +778,30 @@ impl Server {
             };
             world.party.sights.insert(player, sight);
         }
+        let mut arrivals = Vec::new();
+        for (peer, player) in self.ready() {
+            while let Some(guest) = self.guests.get_mut(&peer)
+                && let Some((step, _, mut call)) =
+                    take_first(&mut guest.waiting, |(step, _, _)| *step <= self.step)
+            {
+                let here = world.exists(call.entity) && !world.is_local(call.entity);
+                let root = world.entities.outermost(call.entity);
+                if !here || !matches!(guest.presence(root), Presence::Here | Presence::Coming(_)) {
+                    // Destroyed in the meantime, most likely.
+                    continue;
+                }
+                call.from = Some(player);
+                call.late = self.step - step;
+                let owner = world.owner(call.entity);
+                let mut length = BitWriter::new();
+                write_args(&mut length, &call.args);
+                let taken = scripts.receive_call(call, length.len().div_ceil(8), owner);
+                if let Err(why) = taken {
+                    self.strike(peer, &why, world, &mut arrivals);
+                }
+            }
+        }
+        self.announce(arrivals, scripts);
     }
 
     /// Whose input steers something that belongs to `owner`.
@@ -831,6 +863,20 @@ impl Server {
     pub fn flush(&mut self, now: Duration) {
         self.now = now;
         self.endpoint.flush(now);
+    }
+
+    /// Everything that players can make grow: commands, calls that wait with their bytes, packets
+    /// that nobody confirmed, and seats.
+    #[cfg(test)]
+    pub fn held(&self) -> [usize; 5] {
+        let guests = || self.guests.values();
+        [
+            guests().map(|g| g.commands.len()).sum(),
+            guests().map(|g| g.waiting.len()).sum(),
+            guests().flat_map(|g| &g.waiting).map(|(_, n, _)| n).sum(),
+            guests().map(|g| g.flight.len()).sum(),
+            self.seats.len(),
+        ]
     }
 
     /// Ends the game for everybody.

@@ -1,7 +1,10 @@
 //! Games of several players on a network in memory, step by step and with the same result each time.
 
+mod calls;
 mod moving;
 mod party;
+mod rounds;
+mod shots;
 mod snapshots;
 
 use std::net::SocketAddr;
@@ -12,7 +15,7 @@ use game_runtime::world::{
     Conditions, Connection, Game, GameOptions, HostOptions, JoinOptions, NetSettings, Project,
     Role, STEP, ServerKey, SimNet,
 };
-use game_script::{EntityId, GameHost as _, PlayerId, ScriptValue};
+use game_script::{EntityId, GameHost as _, LogLevel, PlayerId, ScriptValue};
 
 use crate::support::Folder;
 
@@ -36,6 +39,8 @@ pub struct Table {
     pub net: SimNet,
     pub server: Game,
     pub guests: Vec<Game>,
+    /// Computers that took part so far.
+    hosts: u16,
     _folder: Folder,
 }
 
@@ -56,14 +61,22 @@ impl Table {
         scripts: &[(&str, &str)],
         body: &str,
     ) -> Self {
+        Self::build(name, conditions, settings, host, |folder| {
+            let assets = write_scripts(folder, scripts);
+            folder.level("arena", &pairs(&assets), body)
+        })
+    }
+
+    /// The same with a project that `make` puts into the folder. It returns the first level.
+    pub fn build(
+        name: &str,
+        conditions: Conditions,
+        settings: NetSettings,
+        host: Option<&str>,
+        make: impl FnOnce(&Folder) -> PathBuf,
+    ) -> Self {
         let folder = Folder::new(&format!("net-{name}"));
-        let mut assets = Vec::new();
-        for (name, text) in scripts {
-            folder.write(&format!("{name}.luau"), text.as_bytes());
-            assets.push((*name, format!("{name}.luau")));
-        }
-        let assets: Vec<(&str, &str)> = assets.iter().map(|(n, p)| (*n, p.as_str())).collect();
-        let level = folder.level("arena", &assets, body);
+        let level = make(&folder);
         let net = SimNet::new(7, conditions);
         let server = host_game(&level, &net, settings, host);
         Self {
@@ -71,13 +84,15 @@ impl Table {
             net,
             server,
             guests: Vec::new(),
+            hosts: 0,
             _folder: folder,
         }
     }
 
     /// Lets somebody join. `who` decides whether it is the same person as somebody before.
     pub fn join(&mut self, who: u8) -> usize {
-        let host = 10 + self.guests.len() as u16;
+        self.hosts += 1;
+        let host = 10 + self.hosts;
         let game = join_game(&self.level, &self.net, host, who);
         self.guests.push(game);
         self.guests.len() - 1
@@ -107,12 +122,17 @@ impl Table {
             }
             self.frame();
         }
+        for guest in &mut self.guests {
+            let log = guest.world_mut().take_log();
+            println!("{:?} {:?} {log:?}", guest.connection(), guest.net_report());
+        }
+        println!("server: {:?}", self.server.world_mut().take_log());
         panic!("not after {frames} frames: {what}");
     }
 
     #[track_caller]
     pub fn all_playing(&mut self) {
-        self.until(300, "everybody plays", |table| {
+        self.until(900, "everybody plays", |table| {
             table.guests.iter().all(|game| {
                 let me = game.world().local_player();
                 game.connection() == Connection::Playing
@@ -120,6 +140,29 @@ impl Table {
             })
         });
     }
+}
+
+/// Writes scripts and lists them as assets.
+pub fn write_scripts(folder: &Folder, scripts: &[(&str, &str)]) -> Vec<(String, String)> {
+    let write = |(name, text): &(&str, &str)| {
+        let path = format!("{name}.luau");
+        folder.write(&path, text.as_bytes());
+        ((*name).to_owned(), path)
+    };
+    scripts.iter().map(write).collect()
+}
+
+pub fn pairs(assets: &[(String, String)]) -> Vec<(&str, &str)> {
+    let assets = assets.iter();
+    assets.map(|(n, p)| (n.as_str(), p.as_str())).collect()
+}
+
+/// What scripts printed since the last call, without the names of the scripts.
+pub fn printed(game: &mut Game) -> Vec<String> {
+    let log = game.world_mut().take_log().into_iter();
+    let lines = log.filter(|(level, _)| *level == LogLevel::Info);
+    let text = |line: String| line.split_once(": ").map(|(_, text)| text.to_owned());
+    lines.filter_map(|(_, line)| text(line)).collect()
 }
 
 pub fn host_game(

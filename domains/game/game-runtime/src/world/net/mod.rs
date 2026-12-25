@@ -5,6 +5,8 @@
 
 pub(super) mod client;
 mod clock;
+#[cfg(test)]
+mod hostile;
 pub(super) mod party;
 pub(super) mod past;
 pub(super) mod server;

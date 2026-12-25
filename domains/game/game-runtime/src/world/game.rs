@@ -13,7 +13,7 @@ use game_script::{
 use window_input::desktop::DesktopEvent;
 use window_input::events::MouseButton;
 
-use super::input::Input;
+use super::input::{ActionState, Input};
 use super::net::client::{Client, Wish};
 use super::net::party::{Acting, FIRST_PLAYER, Party};
 use super::net::past::Past;
@@ -82,6 +82,7 @@ pub struct Game {
     /// Size of the window in pixels, for the pointer.
     window: (f32, f32),
     click: Option<Choice>,
+    quit: bool,
 }
 
 impl std::fmt::Debug for Game {
@@ -130,6 +131,7 @@ impl Game {
             since_save: 0,
             window: (1.0, 1.0),
             click: None,
+            quit: false,
         };
         game.add_scripts(&level)?;
         for (id, binding) in scripts {
@@ -252,9 +254,15 @@ impl Game {
             self.world.sounds.silence();
             return Ok(steps);
         }
-        self.world.moment = Moment::Frame(self.part());
+        let part = self.part();
+        if let Line::Client(client) = &mut self.line {
+            client.draws(part);
+        }
+        self.world.moment = Moment::Frame(part);
         self.scripts.frame_update(&mut self.world, seconds);
         self.world.moment = Moment::Step;
+        let quit = self.world.input.frame_state("quit");
+        self.quit |= quit.is_some_and(ActionState::went_down);
         self.world.input.end_frame();
         for animation in self.world.animations.values_mut() {
             animation.advance(seconds);
@@ -301,7 +309,7 @@ impl Game {
         self.world.begin_step();
         let mut time = self.scripts.time() + STEP;
         if let Line::Server(server) = &mut self.line {
-            server.begin_step(&mut self.world);
+            server.begin_step(&mut self.world, &mut self.scripts);
             time = server.time();
         }
         self.world.party.steering = true;
@@ -420,6 +428,14 @@ impl Game {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn server(&self) -> &Server {
+        match &self.line {
+            Line::Server(server) => server,
+            _ => panic!("this is not a server"),
+        }
+    }
+
     /// Says goodbye. Players who leave without it are expected back for a while.
     pub fn leave(&mut self) {
         match &mut self.line {
@@ -427,6 +443,11 @@ impl Game {
             Line::Server(server) => server.close("the server has stopped"),
             Line::Client(client) => client.leave(),
         }
+    }
+
+    /// Whether the player pressed the action `quit`.
+    pub fn wants_to_quit(&self) -> bool {
+        self.quit
     }
 
     pub fn level_name(&self) -> &str {

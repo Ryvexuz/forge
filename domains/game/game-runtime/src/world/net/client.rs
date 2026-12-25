@@ -19,7 +19,7 @@ use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, PrefabInstance, R
 
 use super::super::state::{STEP, World};
 use super::clock::Clock;
-use super::party::{Acting, Party};
+use super::party::{Acting, NewCall, Party};
 use super::server::start_of;
 use super::state::{
     EntityState, Motion, MotionBody, Names, Prop, Read, Step, read_id, read_motion, read_name,
@@ -223,6 +223,10 @@ pub struct Client {
     changes: VecDeque<(Step, Change)>,
     words: BTreeMap<EntityId, Word>,
     history: VecDeque<Frame>,
+    /// The moment of the server that is on the screen.
+    drawn: f64,
+    /// Calls to the server, with the step they belong to.
+    said: Vec<(Step, NewCall)>,
     /// When a command was sent, for the clock.
     left_at: VecDeque<(Step, f64)>,
     last: Rc<Command>,
@@ -275,6 +279,8 @@ impl Client {
             changes: VecDeque::new(),
             words: BTreeMap::new(),
             history: VecDeque::new(),
+            drawn: 0.0,
+            said: Vec::new(),
             left_at: VecDeque::new(),
             last: Rc::default(),
             calls: Vec::new(),
@@ -500,6 +506,7 @@ impl Client {
         self.words.clear();
         self.history.clear();
         self.left_at.clear();
+        self.said.clear();
         self.last = Rc::default();
         self.calls.clear();
         self.sounds.clear();
@@ -694,6 +701,8 @@ impl Client {
     ) -> Result<(), String> {
         world.begin_step();
         if !self.is_playing() {
+            // Nobody listens yet.
+            world.party.news.calls.clear();
             return Ok(());
         }
         self.compare(world, scripts)?;
@@ -710,6 +719,7 @@ impl Client {
             before: std::mem::replace(&mut self.last, command),
         };
         self.control(world, scripts, step, &steering, false);
+        self.collect_calls(world, step);
 
         let due = self.steps() - rest / STEP;
         self.clock.advance_view(due, 1.0 / self.speed);
@@ -728,7 +738,8 @@ impl Client {
         }
         self.deliver(world, scripts);
         scripts.client_update(world, self.time(step));
-        self.send(world);
+        self.collect_calls(world, step + 1);
+        self.send();
         Ok(())
     }
 
@@ -1191,8 +1202,15 @@ impl Client {
         }
     }
 
+    /// Calls made until now belong to the command of `step`, because the player saw the same as when
+    /// deciding on that.
+    fn collect_calls(&mut self, world: &mut World, step: Step) {
+        let calls = std::mem::take(&mut world.party.news.calls);
+        self.said.extend(calls.into_iter().map(|call| (step, call)));
+    }
+
     /// Sends the newest commands, and those before that the server may not have.
-    fn send(&mut self, world: &mut World) {
+    fn send(&mut self) {
         let newest = self.clock.step;
         self.left_at.push_back((newest, self.steps()));
         if self.left_at.len() > HISTORY {
@@ -1205,10 +1223,7 @@ impl Client {
             .take(MAX_COMMANDS);
         let mut list: Vec<Command> = missing.map(|frame| (*frame.steering.now).clone()).collect();
         list.reverse();
-        // What was on the screen while the player decided was made one step ago.
-        let frames = self.history.iter().rev();
-        let seen = frames.map(|frame| frame.view).nth(1);
-        let behind = f64::from(newest) - seen.unwrap_or(self.clock.view - 1.0);
+        let behind = f64::from(newest) - self.drawn;
         let commands = Commands {
             round: self.round,
             seen: self.seen,
@@ -1219,9 +1234,10 @@ impl Client {
         };
         let bytes = commands.write(self.actions.len());
         let _ = self.endpoint.send(self.server, Channel::Unreliable, &bytes);
-        for new in std::mem::take(&mut world.party.news.calls) {
+        for (step, new) in std::mem::take(&mut self.said) {
             let message = FromPlayer::Call {
                 round: self.round,
+                step,
                 call: new.call,
             };
             if new.reliable {
@@ -1234,6 +1250,15 @@ impl Client {
                     .send(self.server, Channel::Unreliable, out.as_bytes());
             }
         }
+    }
+
+    /// A picture is made, `part` of the way from the step before to the last one. What the player
+    /// does from now on is about that.
+    pub fn draws(&mut self, part: f32) {
+        let mut views = self.history.iter().rev().map(|frame| frame.view);
+        let last = views.next().unwrap_or(self.clock.view);
+        let before = views.next().unwrap_or(last);
+        self.drawn = before + (last - before) * f64::from(part);
     }
 
     pub fn flush(&mut self, now: Duration) {

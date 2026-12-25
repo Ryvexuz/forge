@@ -93,7 +93,7 @@ fn turn(
         print_log(game);
         // They are in the log already.
         game.take_faults();
-        if game.world().input().pressed("quit") {
+        if game.wants_to_quit() {
             return Ok(());
         }
         if let Some(speaker) = &mut speaker {
