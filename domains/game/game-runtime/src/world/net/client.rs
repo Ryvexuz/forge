@@ -1077,6 +1077,7 @@ impl Client {
                 velocity: speed,
                 spin: Vec3::ZERO,
                 pedals: self.known.get(&id).and_then(|known| known.pedals),
+                rolls: None,
             };
             let from = Motion { local, body };
             world.let_fall(id, true)?;
@@ -1126,6 +1127,7 @@ impl Client {
             velocity: Vec3::ZERO,
             spin: Vec3::ZERO,
             pedals: None,
+            rolls: None,
         };
         world.set_motion(id, &Motion { local: there, body })?;
         slide(world, id, drawn, SLIDE);
@@ -1230,7 +1232,8 @@ impl Client {
                     let kept = frame.kept.get(id).map_or(&pushed.from, |kept| &kept.motion);
                     if is_rival(world, *id) {
                         self.report.rivals_compared += 1;
-                        wrong.rival |= !agrees_roughly(kept, &word.motion);
+                        wrong.rival |= !agrees_roughly(kept, &word.motion)
+                            || rests_elsewhere(kept, &word.motion);
                         continue;
                     }
                     self.report.pushed_compared += 1;
@@ -1245,6 +1248,7 @@ impl Client {
                 }
                 let same = frame.kept.get(id).is_some_and(|kept| {
                     agrees(&kept.motion, &word.motion)
+                        && !rests_elsewhere(&kept.motion, &word.motion)
                         && self.props_agree(world, *id, &kept.props, &word.state)
                 });
                 wrong.own |= !same;
@@ -1395,7 +1399,7 @@ impl Client {
             } else if let Some(pushed) = self.pushed.get(id) {
                 // It did not fall here yet.
                 world.set_motion(*id, &pushed.from)?;
-                waiting.push((*id, *pushed));
+                waiting.push((*id, pushed.clone()));
             }
         }
 
@@ -1925,7 +1929,7 @@ fn agrees(here: &Motion, there: &Motion) -> bool {
             spin: other_spin,
             ..
         },
-    ) = (here.body, there.body)
+    ) = (&here.body, &there.body)
     {
         let turned = here.local.rotation.angular_distance(there.local.rotation);
         return turned <= PUSHED_TURNED
@@ -1934,8 +1938,8 @@ fn agrees(here: &Motion, there: &Motion) -> bool {
                 there.local.translation,
                 PUSHED_CLOSE,
             )
-            && close(velocity, other_velocity, PUSHED_SLOW)
-            && close(spin, other_spin, PUSHED_SPIN);
+            && close(*velocity, *other_velocity, PUSHED_SLOW)
+            && close(*spin, *other_spin, PUSHED_SPIN);
     }
     let turned = here.local.rotation.dot(there.local.rotation).abs() < 0.999_99;
     if turned || !close(here.local.scale, there.local.scale, 1e-4) {
@@ -1982,6 +1986,18 @@ fn slide(world: &mut World, id: EntityId, drawn: Transform, kept: f32) {
     }
 }
 
+/// Whether something came to rest here as at the server, but not in quite the same place. Nothing
+/// moves it there any more.
+fn rests_elsewhere(here: &Motion, there: &Motion) -> bool {
+    let rests = |motion: &Motion| {
+        matches!(motion.body, MotionBody::Loose { velocity, spin, .. }
+            if velocity == Vec3::ZERO && spin == Vec3::ZERO)
+    };
+    let off = (here.local.translation - there.local.translation).length();
+    let turned = here.local.rotation.angular_distance(there.local.rotation);
+    rests(here) && rests(there) && (off > REST_CLOSE || turned > REST_TURNED)
+}
+
 /// Where somebody else drives is guessed from what they did last, which often is a little off.
 fn agrees_roughly(here: &Motion, there: &Motion) -> bool {
     let close = |a: Vec3, b: Vec3, most: f32| (a - b).length() <= most;
@@ -1992,15 +2008,15 @@ fn agrees_roughly(here: &Motion, there: &Motion) -> bool {
             spin: other_spin,
             ..
         },
-    ) = (here.body, there.body)
+    ) = (&here.body, &there.body)
     else {
         return false;
     };
     let turned = here.local.rotation.angular_distance(there.local.rotation);
     turned <= PUSHED_TURNED
         && close(here.local.translation, there.local.translation, RIVAL_CLOSE)
-        && close(velocity, other_velocity, RIVAL_SLOW)
-        && close(spin, other_spin, RIVAL_SPIN)
+        && close(*velocity, *other_velocity, RIVAL_SLOW)
+        && close(*spin, *other_spin, RIVAL_SPIN)
 }
 
 fn remove(world: &mut World, scripts: &mut ScriptRuntime, id: EntityId) {

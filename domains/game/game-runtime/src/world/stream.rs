@@ -15,7 +15,7 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::{
     EntityId, Event, GameHost as _, GraphValue, KeptScript, LoadCenter, LoadPoint, LogLevel,
-    PlayerId, ScriptBinding, ScriptRuntime,
+    Pedals, PlayerId, ScriptBinding, ScriptRuntime,
 };
 use live_link::level_document::{
     Body, FIRST_RUNTIME_ENTITY_ID, LevelDocument, Parts, PrefabInstance, ResolvedEntity,
@@ -750,6 +750,13 @@ impl World {
             if let Some(velocity) = member.velocity {
                 self.bodies.set_velocity(*id, velocity)?;
             }
+            if let Some(spin) = member.spin {
+                let velocity = member.velocity.unwrap_or_default();
+                self.bodies.set_fall(*id, velocity, spin)?;
+            }
+            if let Some(pedals) = member.pedals {
+                self.steer_vehicle(*id, pedals)?;
+            }
             if let Some(steps) = member.life {
                 self.lives.leave(*id, steps);
             }
@@ -843,6 +850,8 @@ impl World {
                 _ if self.bodies.is_lifted(id) || self.bodies.is_unsteady(id) => None,
                 _ => self.bodies.velocity(id),
             };
+            let falls = matches!(self.bodies.kind(id), Some(Body::Dynamic { .. }));
+            let spin = self.bodies.fall(id).filter(|_| falls && velocity.is_some());
             let given = entity.components.properties.iter();
             let same = given.len() == entity.properties.len()
                 && given
@@ -858,6 +867,12 @@ impl World {
             let member = Member {
                 place: moved.then_some(local),
                 velocity: velocity.filter(|v| v.length() > STILL),
+                spin: spin.map(|(_, spin)| spin).filter(|v| v.length() > STILL),
+                pedals: self
+                    .bodies
+                    .vehicles
+                    .pedals(id)
+                    .filter(|pedals| *pedals != Pedals::default()),
                 properties: (!same).then(|| entity.properties.clone()),
                 script: script(id),
                 clip: clip.map(|played| played.request.clone()),

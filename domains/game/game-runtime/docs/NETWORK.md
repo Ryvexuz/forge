@@ -229,12 +229,12 @@ Measured with 100 ± 20 ms each way and 5 % loss, December 2026, in the tests of
 
 A body that falls and has `control` is calculated ahead like a character: a car with `entity:drive`, a ball or a
 boat with `entity.velocity`. So a car answers the wheel in the same step. The server says in every snapshot exactly
-how it moves and where its pedals are, at most 66 bytes. What the car pushes falls on the player's computer as well,
+how it moves, where its pedals are, how fast its wheels turn and which gear is in, at most 94 bytes. What the car pushes falls on the player's computer as well,
 from further away the faster it is, also cars in which nobody sits.
 
 Cars that others drive near to the player's are calculated ahead too, up to 12 of them from 60 m on, or everybody
 would see themselves metres in front: at 100 km/h and 100 ms to the server that is a lead of ten metres. What the
-others do in the meantime nobody knows, so their cars go on with the pedals as they last were. If the server says
+others do in the meantime nobody knows, so their cars go on with the pedals and the gear as they last were. If the server says
 that one is more than 10 cm, 2°, 0.5 m/s or 0.3 rad/s off, all of that is played again with the new pedals, and the
 picture slides there. `net.raycast` looks for these cars, and for whoever sits in them, where they are when the shot
 falls, because that is where the shooter sees them.
@@ -251,12 +251,12 @@ Measured with 100 ± 20 ms each way and 5 % loss, December 2026, in the tests of
 | --- | --- |
 | A car answers the pedal, for whoever drives it | 3 steps, which is how long it takes to move 1 cm |
 | The same at the server | 15 steps |
-| Corrections in 20 s with up to 105 km/h over bumps and a ramp | none in 582 comparisons |
-| The same into a parked car that hits another | none, and none of those cars |
-| Through a wall of 12 crates at 50 km/h | none of the car, 6 in 703 comparisons of the crates, 29 cm at most |
-| Another car next to the own at 90 km/h, straight on | 1 cm from where it is at the server |
-| The same while both weave | 11 cm; 24 corrections in 266 comparisons, 62 cm at most |
-| The same while one hits the other | 1.2 m at the moment of the blow |
+| Corrections in 20 s with up to 91 km/h over bumps and a ramp | none in 582 comparisons |
+| The same into a parked car that hits another | 3, of 4 cm at most, and 1 of those cars |
+| Through a wall of 12 crates at 50 km/h | none of the car, 5 in 601 comparisons of the crates, 10 cm at most |
+| Another car with gears next to the own at 85 km/h, straight on | 2 cm from where it is at the server |
+| The same while both weave | 28 cm; 20 corrections in 266 comparisons, 54 cm at most |
+| The same while one hits the other | 8 cm |
 | Shots at the other car at that speed | 39 of 40 hit |
 
 ### Hits

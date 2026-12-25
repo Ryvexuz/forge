@@ -10,6 +10,7 @@ use foundation::hash::Fnv1a64Hasher;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
+use game_physics::VehicleMotion;
 use game_script::space::{place, unplace};
 use game_script::{
     AimHost, AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost,
@@ -586,6 +587,7 @@ impl World {
                     velocity,
                     spin,
                     pedals: self.bodies.vehicles.pedals(id),
+                    rolls: self.bodies.physics.vehicle_motion(id).cloned(),
                 }
             }
             _ => MotionBody::None,
@@ -597,7 +599,7 @@ impl World {
     /// Puts an entity back into a motion, on top of the ground as it is here.
     pub(super) fn set_motion(&mut self, id: EntityId, motion: &Motion) -> Result<(), String> {
         let mut local = motion.local;
-        let mut body = motion.body;
+        let mut body = motion.body.clone();
         if let MotionBody::Character { motion, ride } = &mut body
             && let Some(ride) = ride
             && let Some(ground) = motion.ground.and_then(|ground| self.bodies.stand(ground))
@@ -627,12 +629,28 @@ impl World {
                 velocity,
                 spin,
                 pedals,
+                rolls,
             } => {
                 if matches!(self.bodies.kind(id), Some(Body::Dynamic { .. })) {
                     self.bodies.set_fall(id, velocity, spin)?;
                 }
                 if let Some(pedals) = pedals.filter(|_| self.bodies.vehicles.has(id)) {
                     self.steer_vehicle(id, pedals)?;
+                }
+                if let Some(here) = self.bodies.physics.vehicle_motion(id) {
+                    let (count, gear, shift) = (here.wheels.len(), here.gear, here.shift);
+                    let mut rolls = rolls.unwrap_or(VehicleMotion {
+                        wheels: Vec::new(),
+                        gear,
+                        shift,
+                    });
+                    // Nobody says how fast the wheels of others turn, and one may not have come yet.
+                    if rolls.wheels.len() != count {
+                        rolls.wheels.clear();
+                    }
+                    let physics = &mut self.bodies.physics;
+                    let set = physics.set_vehicle_motion(id, &rolls);
+                    set.map_err(|e| e.to_string())?;
                 }
             }
             MotionBody::None => {}

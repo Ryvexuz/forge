@@ -151,6 +151,11 @@ fn car_facing(w: &mut World, backwards: bool) {
         max_steer: 0.3,
         grip: 1.2,
         drag: 1.0,
+        down_force: 0.0,
+        stabilizer: 0.0,
+        lock: 0.0,
+        roll: 0.3,
+        gears: 0,
         backwards,
     };
     w.add_vehicle(10, &spec).unwrap();
@@ -166,12 +171,16 @@ fn a_vehicle_that_faces_the_other_way_drives_the_same() {
             throttle: 0.5,
             steer: 0.5,
             brake: 0.0,
+            ..VehicleInput::default()
         };
         w.drive(10, input).unwrap();
         run(&mut w, 2.5);
         let state = w.vehicle(10).unwrap();
         assert!(state.wheels.iter().all(|w| w.on_ground && w.spin > 5.0));
-        close(state.wheels[0].steer, 0.15, 1.0e-6);
+        // The wheel on the inside of the bend turns further.
+        let steers = [0, 1].map(|wheel: usize| state.wheels[wheel].steer);
+        close((steers[0] + steers[1]) * 0.5, 0.15, 1.0e-3);
+        assert!((steers[0] - steers[1]).abs() > 0.01, "{steers:?}");
         (at(&w, 10), state.speed)
     };
     let (there, speed) = trip(false);
@@ -221,6 +230,7 @@ fn a_vehicle_turns_on_its_steering_radius_to_the_right() {
         throttle: 0.12,
         steer: 1.0,
         brake: 0.0,
+        ..VehicleInput::default()
     };
     w.drive(10, input).unwrap();
     run(&mut w, 8.0);
@@ -881,6 +891,7 @@ fn busy(threads: usize) -> u64 {
         throttle: 0.6,
         steer: -0.4,
         brake: 0.0,
+        ..VehicleInput::default()
     };
     w.drive(10, input).unwrap();
     run(&mut w, 5.0);

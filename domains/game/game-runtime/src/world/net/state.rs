@@ -12,7 +12,7 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_net::{BitReader, BitWriter, OutOfBits};
-use game_physics::CharacterMotion;
+use game_physics::{CharacterMotion, VehicleMotion};
 use game_script::{EntityId, Pedals, PlayerId, ScriptValue};
 use live_link::level_document::FIRST_RUNTIME_ENTITY_ID;
 
@@ -708,14 +708,14 @@ pub fn read_value(input: &mut BitReader<'_>, depth: usize) -> Read<ScriptValue> 
 
 /// Everything that decides how an entity that a player steers goes on, without any rounding. The
 /// computer of the player compares it with what it expected.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Motion {
     /// Next to the parent.
     pub local: Transform,
     pub body: MotionBody,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum MotionBody {
     Character {
         motion: CharacterMotion,
@@ -732,6 +732,8 @@ pub enum MotionBody {
         spin: Vec3,
         /// What the driver of a vehicle does, until they do something else.
         pedals: Option<Pedals>,
+        /// How the wheels and the gears of a vehicle go on. Only its driver hears of the wheels.
+        rolls: Option<VehicleMotion>,
     },
     None,
 }
@@ -740,13 +742,25 @@ pub enum MotionBody {
 /// here and at the server differs by more than this.
 const PER_SPEED: f32 = 256.0;
 const SPEED_BITS: u32 = 6;
+const GEAR_BITS: u32 = 4;
+/// Steps of the time that a change of gear takes, in one second.
+const PER_SHIFT: f32 = 60.0;
+/// More than any level has on one vehicle.
+const MOST_WHEELS: u64 = 256;
 
 fn write_pedals(out: &mut BitWriter, pedals: Option<Pedals>) {
     out.flag(pedals.is_some());
     let Some(pedals) = pedals else {
         return;
     };
-    for part in [pedals.throttle, pedals.steer, pedals.brake] {
+    let Pedals {
+        throttle,
+        steer,
+        brake,
+        hand_brake,
+        gear,
+    } = pedals;
+    for part in [throttle, steer, brake, hand_brake] {
         // Most of the time a pedal is up or all the way down.
         out.flag(part == 0.0);
         if part != 0.0 {
@@ -756,13 +770,67 @@ fn write_pedals(out: &mut BitWriter, pedals: Option<Pedals>) {
             }
         }
     }
+    out.flag(gear.is_some());
+    if let Some(gear) = gear {
+        out.signed(gear.into(), GEAR_BITS);
+    }
+}
+
+fn read_gear(input: &mut BitReader<'_>) -> Read<i8> {
+    i8::try_from(input.signed(GEAR_BITS)?).map_err(|_| OutOfBits)
+}
+
+fn write_rolls(out: &mut BitWriter, rolls: Option<&VehicleMotion>) {
+    out.flag(rolls.is_some());
+    let Some(rolls) = rolls else {
+        return;
+    };
+    out.varint(rolls.wheels.len() as u64, 3);
+    let rests = rolls.wheels.iter().all(|speed| *speed == 0.0);
+    out.flag(rests);
+    if !rests {
+        for speed in &rolls.wheels {
+            out.f32(*speed);
+        }
+    }
+    out.signed(rolls.gear.into(), GEAR_BITS);
+    out.flag(rolls.shift != 0.0);
+    if rolls.shift != 0.0 {
+        out.f32(rolls.shift);
+    }
+}
+
+fn read_rolls(input: &mut BitReader<'_>) -> Read<Option<VehicleMotion>> {
+    if !input.flag()? {
+        return Ok(None);
+    }
+    let count = input.varint(3)?;
+    let rests = input.flag()?;
+    let mut wheels = Vec::new();
+    for _ in 0..count.min(MOST_WHEELS) {
+        wheels.push(if rests { 0.0 } else { finite(input.f32()?)? });
+    }
+    if count > MOST_WHEELS {
+        return Err(OutOfBits);
+    }
+    let gear = read_gear(input)?;
+    let shift = if input.flag()? {
+        finite(input.f32()?)?
+    } else {
+        0.0
+    };
+    Ok(Some(VehicleMotion {
+        wheels,
+        gear,
+        shift,
+    }))
 }
 
 fn read_pedals(input: &mut BitReader<'_>) -> Read<Option<Pedals>> {
     if !input.flag()? {
         return Ok(None);
     }
-    let mut parts = [0.0; 3];
+    let mut parts = [0.0; 4];
     for part in &mut parts {
         if !input.flag()? {
             *part = if input.flag()? {
@@ -772,11 +840,17 @@ fn read_pedals(input: &mut BitReader<'_>) -> Read<Option<Pedals>> {
             };
         }
     }
-    let [throttle, steer, brake] = parts;
+    let [throttle, steer, brake, hand_brake] = parts;
+    let gear = match input.flag()? {
+        true => Some(read_gear(input)?),
+        false => None,
+    };
     Ok(Some(Pedals {
         throttle,
         steer,
         brake,
+        hand_brake,
+        gear,
     }))
 }
 
@@ -793,8 +867,10 @@ pub fn write_motion(out: &mut BitWriter, motion: &Motion, exact: bool) {
         velocity,
         spin,
         pedals,
-    } = motion.body
+        rolls,
+    } = &motion.body
     {
+        let (velocity, spin, pedals) = (*velocity, *spin, *pedals);
         if !plain {
             write_pedals(out, pedals);
             out.flag(exact);
@@ -814,6 +890,15 @@ pub fn write_motion(out: &mut BitWriter, motion: &Motion, exact: bool) {
             write_vec(out, motion.local.translation);
             for part in motion.local.rotation.to_xyzw() {
                 out.f32(part);
+            }
+            write_rolls(out, rolls.as_ref());
+        } else if !plain {
+            // Its wheels turn as fast as it goes, more or less.
+            let gears = rolls.as_ref().filter(|rolls| rolls.gear != 0);
+            out.flag(gears.is_some());
+            if let Some(gears) = gears {
+                out.signed(gears.gear.into(), GEAR_BITS);
+                out.varint((gears.shift * PER_SHIFT).round() as u64, GEAR_BITS);
             }
         }
         return;
@@ -905,6 +990,7 @@ pub fn read_motion(input: &mut BitReader<'_>, place: &Place) -> Read<Motion> {
         }
         let [velocity, spin] = speeds;
         let mut local = place.transform();
+        let mut rolls = None;
         if exact {
             local.translation = read_vec(input)?;
             let mut turn = [0.0; 4];
@@ -912,6 +998,13 @@ pub fn read_motion(input: &mut BitReader<'_>, place: &Place) -> Read<Motion> {
                 *part = finite(input.f32()?)?;
             }
             local.rotation = Quat::from_xyzw(turn);
+            rolls = read_rolls(input)?;
+        } else if !plain && input.flag()? {
+            rolls = Some(VehicleMotion {
+                wheels: Vec::new(),
+                gear: read_gear(input)?,
+                shift: input.varint(GEAR_BITS)?.min(PER_SHIFT as u64) as f32 / PER_SHIFT,
+            });
         }
         return Ok(Motion {
             local,
@@ -919,6 +1012,7 @@ pub fn read_motion(input: &mut BitReader<'_>, place: &Place) -> Read<Motion> {
                 velocity,
                 spin,
                 pedals,
+                rolls,
             },
         });
     }
@@ -1203,13 +1297,36 @@ mod tests {
                     throttle: 1.0,
                     steer: -0.37,
                     brake: 0.0,
+                    hand_brake: 1.0,
+                    gear: Some(-1),
+                }),
+                rolls: Some(VehicleMotion {
+                    wheels: vec![22.5, 22.25, -3.0, 0.0],
+                    gear: 3,
+                    shift: 0.125,
+                }),
+            },
+            // It stands, with whoever drives it in charge of nothing but the brake.
+            MotionBody::Loose {
+                velocity: Vec3::ZERO,
+                spin: Vec3::ZERO,
+                pedals: Some(Pedals {
+                    brake: 0.5,
+                    ..Pedals::default()
+                }),
+                rolls: Some(VehicleMotion {
+                    wheels: vec![0.0; 6],
+                    ..VehicleMotion::default()
                 }),
             },
         ];
         for body in bodies {
             for turn in [Quat::IDENTITY, Quat::from_xyzw([0.5, 0.5, -0.5, 0.5])] {
                 let local = Transform::new(motion.position, turn, Vec3::ONE);
-                let motion = Motion { local, body };
+                let motion = Motion {
+                    local,
+                    body: body.clone(),
+                };
                 let mut out = BitWriter::new();
                 write_motion(&mut out, &motion, true);
                 let bytes = out.into_bytes();
@@ -1217,6 +1334,34 @@ mod tests {
                 assert_eq!(read_motion(&mut BitReader::new(&bytes), &place), Ok(motion));
             }
         }
+    }
+
+    #[test]
+    fn who_drives_next_to_others_is_told_with_pedals_and_gear() {
+        let local = Transform::new(Vec3::new(3.0, 0.75, -20.0), Quat::IDENTITY, Vec3::ONE);
+        let body = |wheels| MotionBody::Loose {
+            velocity: Vec3::new(0.0, 0.0, -20.5),
+            spin: Vec3::ZERO,
+            pedals: Some(Pedals {
+                throttle: 1.0,
+                ..Pedals::default()
+            }),
+            rolls: Some(VehicleMotion {
+                wheels,
+                gear: 3,
+                shift: 0.05,
+            }),
+        };
+        let motion = |wheels| Motion {
+            local,
+            body: body(wheels),
+        };
+        let mut out = BitWriter::new();
+        write_motion(&mut out, &motion(vec![58.0; 4]), false);
+        let bytes = out.into_bytes();
+        assert!(bytes.len() <= 9, "{}", bytes.len());
+        let back = read_motion(&mut BitReader::new(&bytes), &Place::new(local));
+        assert_eq!(back, Ok(motion(Vec::new())));
     }
 
     #[test]
@@ -1239,6 +1384,7 @@ mod tests {
                 velocity,
                 spin,
                 pedals,
+                rolls: None,
             };
             let mut out = BitWriter::new();
             write_motion(&mut out, &Motion { local, body }, false);
@@ -1251,6 +1397,7 @@ mod tests {
                 velocity: v,
                 spin: s,
                 pedals: None,
+                rolls: None,
             } = back.body
             else {
                 panic!("{back:?}");

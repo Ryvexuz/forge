@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use foundation::quat::Quat;
+use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_runtime::world::{Game, GameOptions, Project, Saves};
 use game_script::{EntityId, GameHost as _, JointHost as _};
@@ -339,9 +341,14 @@ fn a_car_stands_drives_steers_and_brakes() {
     let speed = report(&game).speed;
     assert!((7.0..10.0).contains(&speed), "{speed}");
     assert!(at.z < -7.0 && at.x.abs() < 0.05, "{at:?}");
-    // A wheel that rolls has come as far as its circumference says.
-    let rolled = game.world().entities().get(4).unwrap().rolled().unwrap();
-    near(rolled * 0.35, -at.z, 0.4);
+    // A wheel that rolls has come as far as its circumference says. One that drives slips a bit.
+    let rolled = |wheel| {
+        let wheel = game.world().entities().get(wheel).unwrap();
+        wheel.rolled().unwrap() * 0.35
+    };
+    near(rolled(2), -at.z, 0.1);
+    let more = rolled(4) / -at.z;
+    assert!((1.01..1.08).contains(&more), "{more}");
     tell(&mut game, "Car", "left");
     wait(&mut game, 60);
     let turned = game.world().transform(id(&game, "Car")).unwrap().rotation;
@@ -356,5 +363,96 @@ fn a_car_stands_drives_steers_and_brakes() {
     for wheel in WHEELS {
         near(position(&game, wheel).y, 0.35, 0.02);
     }
+    assert!(said(&mut game).is_empty());
+}
+
+#[test]
+fn a_car_changes_gear_skids_and_says_so() {
+    let driver = r#"
+function on_event(name)
+    if name == "go" then entity:drive(1)
+    elseif name == "stop" then entity:drive(0, 0, 1)
+    elseif name == "hold" then entity:drive(0, 0, 0, 1)
+    elseif name == "back" then entity:drive(-1)
+    elseif name == "second" then entity:drive(1, 0, 0, 0, 2)
+    elseif name == "ask" then
+        local ice, slides, load, stands = 0, 0, 0, 0
+        for _, wheel in entity:wheels() do
+            slides = math.max(slides, math.abs(wheel.slides_along))
+            load += wheel.load
+            if wheel.on_ground and wheel.normal.y > 0.99 and wheel.position.y < 0.1 then stands += 1 end
+            if wheel.ground and wheel.ground.name == "Ice" and wheel.entity.parent == entity then ice += 1 end
+        end
+        print(entity.vehicle_gear, entity.vehicle_engine > 0.1, stands, ice, slides > 2, math.round(load / 1000))
+    end
+end
+"#;
+    let car = CAR.replace("drag 0.5", "drag 0.5 lock 1 gears 4");
+    let ice = "entity 20 \"Ice\"\n  position 0 -0.49 -200\n  collider box 20 1 100 static friction 0.02\n";
+    let body = format!("{FLOOR}{car}{ice}");
+    let (_folder, mut game) = game("car-gears", &[("driver", driver)], &body);
+    let ask = |game: &mut Game, tell_it: &str, steps: usize| {
+        tell(game, "Car", tell_it);
+        wait(game, steps);
+        tell(game, "Car", "ask");
+        wait(game, 1);
+        said(game).pop().unwrap()
+    };
+    let speed = |game: &Game| game.world().vehicle(1).unwrap().speed;
+    // It stands on all four without a gear being in, and weighs 1.2 tonnes.
+    assert_eq!(ask(&mut game, "stop", 120), "1 true 4 0 false 12");
+    assert_eq!(ask(&mut game, "go", 60), "1 true 4 0 false 12");
+    let said = ask(&mut game, "go", 330);
+    assert!(said.starts_with("3 true 4 0 false"), "{said}");
+    // Its rear wheels stand still, so they slide.
+    let before = speed(&game);
+    let said = ask(&mut game, "hold", 30);
+    assert!(said.contains(" 4 0 true "), "{said}");
+    assert!(speed(&game) < before - 1.0);
+    ask(&mut game, "stop", 240);
+    near(speed(&game), 0.0, 0.05);
+    let said = ask(&mut game, "back", 120);
+    assert!(said.starts_with("-1 true 4 0 false"), "{said}");
+    assert!(speed(&game) < -3.0);
+    // The driver says which gear, whatever the speed.
+    ask(&mut game, "stop", 180);
+    let said = ask(&mut game, "second", 60);
+    assert!(said.starts_with("2 true 4 0 false"), "{said}");
+    // On ice they spin.
+    let at = Transform::new(Vec3::new(0.0, 0.76, -170.0), Quat::IDENTITY, Vec3::ONE);
+    game.world_mut().set_transform(1, at).unwrap();
+    let said = ask(&mut game, "go", 60);
+    assert!(said.contains(" 4 4 true "), "{said}");
+}
+
+#[test]
+fn a_car_drives_on_in_the_saved_game() {
+    // It faces along the plates.
+    let at = "position 20 0.75 4\n  rotation-degrees 0 -90 0";
+    let mut car = CAR.replacen("position 0 0.75 0", at, 1);
+    car = car
+        .replace("drag 0.5", "drag 0.5 gears 5")
+        .replace("parent 1\n", "parent 31\n");
+    for id in 1..6 {
+        car = car.replace(&format!("entity {id} "), &format!("entity 3{id} "));
+    }
+    let folder = Folder::new("joints-drive");
+    let body = plates("parts 16 reach 48\n  remember", &car);
+    let level = write(&folder, &[("walker", WALKER), ("driver", DRIVER)], &body);
+    let data = folder.0.join("data");
+    let mut game = play(&level, &data);
+    tell(&mut game, "Car", "go");
+    wait(&mut game, 90);
+    let speed = |game: &Game| game.world().vehicle(id(game, "Car")).unwrap().speed;
+    let before = speed(&game);
+    assert!(before > 4.0, "{before}");
+    game.save().unwrap();
+    drop(game);
+    let mut game = play(&level, &data);
+    wait(&mut game, 1);
+    near(speed(&game), before, 0.2);
+    wait(&mut game, 60);
+    // Nobody said "go" again.
+    assert!(speed(&game) > before + 1.5, "{} {before}", speed(&game));
     assert!(said(&mut game).is_empty());
 }

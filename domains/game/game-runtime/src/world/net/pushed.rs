@@ -33,7 +33,7 @@ const SAME_PLACE: f32 = 0.02;
 const SAME_TURN: f32 = 0.04;
 
 /// Something that falls here ahead of the server.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Pushed {
     /// The first step in which it did.
     pub since: Step,
@@ -49,9 +49,9 @@ impl Pushed {
     pub fn new(since: Step, from: Motion, touched: bool) -> Self {
         Self {
             since,
+            rested: from.local,
             from,
             touched,
-            rested: from.local,
         }
     }
 }
