@@ -11,6 +11,7 @@ use scene::gltf::{GlbAlphaMode, GlbMaterial};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 type Vec4 = [f32; 4];
 
@@ -169,8 +170,8 @@ impl Shelved {
             version: if bends { version } else { 0 },
             placement: Placement {
                 transform,
-                tint: halves(p.tint),
-                glow: halves(p.glow),
+                tint: halves(p.tint, f32::from(p.takes)),
+                glow: halves(p.glow, 0.0),
             },
             center,
             radius,
@@ -209,7 +210,8 @@ struct Posed {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Placement {
     transform: Rows,
-    /// In half floats, the last of each unused.
+    /// In half floats. The last of `tint` has the layers of decals that it takes, and that of `glow`
+    /// is unused.
     tint: [u16; 4],
     glow: [u16; 4],
 }
@@ -240,6 +242,32 @@ pub(super) struct Drawn {
     key: ModelKey,
 }
 
+/// Which draws come first. What lies behind the ones before it costs the card little.
+#[derive(Clone, Copy)]
+pub(super) enum Order {
+    AsGiven,
+    /// What is all within the shortest way from a place, so large things come after what stands
+    /// before them.
+    From(Vec3),
+    /// The same from far away in this direction.
+    Toward(Vec3),
+}
+
+impl Order {
+    /// Less for what comes first.
+    fn rank(self, d: &Drawn) -> f32 {
+        let gap = match self {
+            Self::AsGiven => return 0.0,
+            Self::From(eye) => {
+                let gap = super::sub(d.center, eye);
+                super::dot(gap, gap).sqrt()
+            }
+            Self::Toward(light) => -super::dot(d.center, light),
+        };
+        gap + d.radius
+    }
+}
+
 pub(super) struct ModelBatch {
     drawn: u32,
     pub instances: Range<u32>,
@@ -252,10 +280,35 @@ pub(super) struct Models {
     loader: ModelLoader,
     bend: wgpu::ComputePipeline,
     bend_layout: wgpu::BindGroupLayout,
+    tailor: Tailor,
 }
 
-fn halves([r, g, b]: Vec3) -> [u16; 4] {
-    [r, g, b, 0.0].map(|v| half(v.max(0.0)))
+/// Compiles pipelines while pictures go on without them.
+#[derive(Default)]
+struct Tailor(Option<JoinHandle<()>>);
+
+impl Tailor {
+    fn busy(&self) -> bool {
+        self.0.as_ref().is_some_and(|work| !work.is_finished())
+    }
+
+    fn wait(&mut self) {
+        // One that failed leaves pipelines missing, and those are asked for again.
+        if let Some(work) = self.0.take() {
+            let _ = work.join();
+        }
+    }
+}
+
+impl Drop for Tailor {
+    /// The driver must not be at work when the device goes.
+    fn drop(&mut self) {
+        self.wait();
+    }
+}
+
+fn halves([r, g, b]: Vec3, w: f32) -> [u16; 4] {
+    [r, g, b, w].map(|v| half(v.max(0.0)))
 }
 
 impl Drawn {
@@ -306,6 +359,7 @@ impl Models {
             loader,
             bend,
             bend_layout,
+            tailor: Tailor::default(),
         }
     }
 
@@ -538,13 +592,18 @@ impl Models {
         stage: Stage,
         all: &[Drawn],
         chosen: impl Iterator<Item = u32>,
-        ordered: bool,
+        order: Order,
         stream: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
         let same = |d: &Drawn| (d.key, d.slot, d.part, d.indices, d.posed);
         let mut chosen: Vec<u32> = chosen.collect();
-        if !ordered {
-            chosen.sort_by_key(|&i| same(&all[i as usize]));
+        let grouped = !matches!(order, Order::AsGiven);
+        if grouped {
+            chosen.sort_by(|&a, &b| {
+                let (a, b) = (&all[a as usize], &all[b as usize]);
+                let nearer = || order.rank(a).total_cmp(&order.rank(b));
+                same(a).cmp(&same(b)).then_with(nearer)
+            });
         }
         let mut out: Vec<ModelBatch> = Vec::new();
         for i in chosen {
@@ -566,7 +625,47 @@ impl Models {
                 }
             }
         }
+        if grouped {
+            let rank = |batch: &ModelBatch| order.rank(&all[batch.drawn as usize]);
+            out.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
+        }
         out
+    }
+
+    /// Has pipelines made for what a picture does without. Until they are there, general ones draw
+    /// it. Says whether some are missing, which never happens with `wait`.
+    pub(super) fn fit(
+        &mut self,
+        (device, layouts): (&wgpu::Device, &Layouts),
+        without: u32,
+        all: &[Drawn],
+        wait: bool,
+    ) -> bool {
+        let pipelines = self.loader.pipelines();
+        pipelines.set_without(without);
+        let missing = |pipelines: &ModelPipelines| pipelines.missing(all.iter().map(|d| d.key));
+        let mut keys = missing(pipelines);
+        if keys.is_empty() || (self.tailor.busy() && !wait) {
+            return !keys.is_empty();
+        }
+        self.tailor.wait();
+        let (pipelines, device, layouts) = (pipelines.clone(), device.clone(), layouts.clone());
+        if wait {
+            keys = missing(&pipelines);
+        }
+        let work = move || {
+            for key in keys {
+                pipelines.need(&device, &layouts, Stage::Scene, key);
+            }
+        };
+        if wait {
+            work();
+            return false;
+        }
+        let thread = std::thread::Builder::new().name("pipelines".into());
+        // Without a thread the general ones go on.
+        self.tailor = Tailor(thread.spawn(work).ok());
+        true
     }
 
     /// Sets everything but the bind groups that all models share.
@@ -589,7 +688,10 @@ impl Models {
             let Some(look) = &model.materials[part.material] else {
                 continue;
             };
-            let Some(pipeline) = self.loader.pipelines().get(stage, d.key) else {
+            // The general one does the same, only slower.
+            let pipelines = self.loader.pipelines();
+            let fitted = pipelines.get(stage, pipelines.fitted(d.key));
+            let Some(pipeline) = fitted.or_else(|| pipelines.get(stage, d.key)) else {
                 continue;
             };
             if last != Some((d.key, d.slot, part.material, d.posed)) {
@@ -648,6 +750,7 @@ pub(super) fn key_of(look: &Look, part: &Part, mirrored: bool) -> ModelKey {
     };
     ModelKey {
         features: look.features | tangents,
+        without: 0,
         cut: look.cut,
         faces: Faces {
             both: look.both_sides,

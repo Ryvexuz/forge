@@ -3,7 +3,7 @@ use super::*;
 use gpu::scene::{Backdrop, Model, ModelId, Panorama, Placed, Rows, Surrounded, Tone};
 use std::fmt::Write as _;
 
-const HERE: Rows = [
+pub(super) const HERE: Rows = [
     [1.0, 0.0, 0.0, 0.0],
     [0.0, 1.0, 0.0, 0.0],
     [0.0, 0.0, 1.0, 0.0],
@@ -245,7 +245,7 @@ fn shot(
     scene.capture(&frame, 128, 128).expect("capture")
 }
 
-fn furthest(a: &CapturedImage, b: &CapturedImage) -> u8 {
+pub(super) fn furthest(a: &CapturedImage, b: &CapturedImage) -> u8 {
     let pairs = a.rgba.iter().zip(&b.rgba);
     pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap()
 }

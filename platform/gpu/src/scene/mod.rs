@@ -12,6 +12,9 @@
 //!   eye, which a [`TileLoader`] prepares on another thread.
 //! - A [`Panorama`] is a picture of the surroundings that lights the scene, set with
 //!   [`SceneRenderer::set_panorama`].
+//! - A [`DecalPicture`] is what a [`Decal`] or a [`Track`] lays onto the surfaces in its reach, such as
+//!   dirt, cracks or the marks of tyres. It changes the material before light falls on it, so it is in
+//!   shadow where the surface is. What light shines through takes none of them.
 //! - A [`World`] is one batch of generated meshes and materials, replaced as a whole by
 //!   [`SceneRenderer::load`].
 //!
@@ -32,6 +35,7 @@
 //!
 //! [`SceneCapture`] renders to memory and [`SceneWindow`] to a native window.
 mod capture;
+mod decals;
 mod describe;
 mod governor;
 mod grass;
@@ -52,6 +56,10 @@ mod wide;
 mod window;
 
 pub use capture::{CapturedImage, SceneCapture};
+pub use decals::{
+    Decal, DecalPicture, DecalPictureId, MAX_DECALS, MAX_TRACK_POINTS, MAX_TRACKS, Track,
+    TrackPoint,
+};
 pub use describe::{
     Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing, Fog, Frame,
     Grid, Instance, LightVolume, Line, Material, Mesh, Outline, Panel, Particle, ParticleBatch,

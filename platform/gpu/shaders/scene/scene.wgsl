@@ -26,7 +26,7 @@ struct MeshIn {
     @location(4) row_x: vec4<f32>,
     @location(5) row_y: vec4<f32>,
     @location(6) row_z: vec4<f32>,
-    @location(7) material: u32,
+    @location(7) material: u32,     // and in the last eight bits the layers of decals that it takes
 };
 
 struct MeshOut {
@@ -37,6 +37,7 @@ struct MeshOut {
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) @interpolate(flat) material: u32,
+    @location(5) @interpolate(flat) takes: u32,
 };
 
 fn place(in: MeshIn) -> vec3<f32> {
@@ -67,7 +68,8 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
     out.normal = turned * sign(dot(x, cross(y, z)));
     out.uv = in.uv;
     out.color = vec4<f32>(in.color.rgb * in.color.rgb, in.color.a);
-    out.material = in.material;
+    out.material = in.material & 0xffffffu;
+    out.takes = in.material >> 24u;
     return out;
 }
 
@@ -270,7 +272,16 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
         && info.y <= 0.0);
     b.face = vertex_normal * side;
     b.normal = normalize(b.face + look.bend);
-    let color = shaded(b, in.world, in.clip) + look.emissive * in.color.rgb;
+    var m = Marked(b.base, b.metalness, b.roughness, b.normal, look.emissive * in.color.rgb);
+    // Where light passes through there is no surface for them to lie on.
+    if (info.z >= 1.0) {
+        mark(&m, in.world, at.pos_dx, at.pos_dy, b.face, in.takes);
+        b.base = m.base;
+        b.metalness = m.metalness;
+        b.roughness = m.roughness;
+        b.normal = m.normal;
+    }
+    let color = shaded(b, in.world, in.clip) + m.glow;
     return vec4<f32>(stored(hazed(color, in.world) * info.z, in.clip.xy), info.z);
 }
 

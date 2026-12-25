@@ -1,4 +1,5 @@
 //! Device resources and the frame graph.
+use super::decals::{CELL_WORDS, DECAL_BYTES, DecalPicture, DecalPictureId, Decals};
 use super::describe::Projection;
 use super::describe::{
     Frame, Instance, LightVolume, Material, Mesh, Surface, Vertex, World, is_finite,
@@ -6,20 +7,18 @@ use super::describe::{
 use super::governor::Governor;
 use super::grass::{self, Patch};
 use super::ground::{Ground, GroundBatch, GroundId, Grounds, Region};
-use super::lamps::{
-    self, CELL_BYTES, Cells, LAMP_LAYERS, LampShadows, MAX_TILES, PackedLight, PackedTile,
-};
+use super::lamps::{self, Cells, LAMP_LAYERS, LampShadows, MAX_TILES, PackedLight, PackedTile};
 use super::light::{
     CASCADES, Cascade, MAP_SIZE, PARALLEL_REACH_M, View, cascades, depth_range, one_cascade,
 };
 use super::loading::{LoadedModel, ModelLoader};
 use super::marks::{Canvas, Marks, Mask, covered};
 use super::model::{Model, Picture, half_box, pack_direction, sphere, stretch, turned_box};
-use super::models::{Drawn, ModelBatch, ModelId, Models, Shelved};
+use super::models::{Drawn, ModelBatch, ModelId, Models, Order, Shelved};
 use super::particles::{Cloud, Layer, Particles, PictureId, Scene};
 use super::pipelines::{
     COMPACT, DEPTH, DISTANCE, HDR, Layouts, ModelPipelines, OCCLUSION, Pipelines, SAMPLES, SHADOW,
-    Stage, source,
+    Stage, source, without,
 };
 use super::surroundings::{Blurrer, Panorama, Surroundings};
 use super::texture::{Texture, half, noise};
@@ -71,6 +70,7 @@ struct Globals {
     lens: Vec4,
     surround: Vec4,
     cells: Vec4,
+    decals: Vec4,
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -445,6 +445,12 @@ pub struct SceneStats {
     pub lamp_maps: u32,
     /// How often [`SceneRenderer::load`] has uploaded a world.
     pub loads: u64,
+    /// Shaders that would draw the same faster are still being compiled.
+    pub compiling: bool,
+    /// Decals and pieces of tracks in view.
+    pub decals: u32,
+    /// Points of tracks that went to the graphics card for this frame.
+    pub track_points: u32,
 }
 
 /// Draws a [`World`] through the camera of a [`Frame`]. See the [module documentation](super).
@@ -457,6 +463,9 @@ pub struct SceneRenderer {
     casters: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     /// All lights, which of them each cell of the view needs, and their shadow maps.
     lights: [wgpu::Buffer; 3],
+    /// All decals in view and the points of tracks.
+    decal_rows: wgpu::Buffer,
+    decals: Decals,
     lamp_shadows: LampShadows,
     shadow_all: wgpu::TextureView,
     shadow_layers: Vec<wgpu::TextureView>,
@@ -471,6 +480,7 @@ pub struct SceneRenderer {
     marks: Marks,
     particles: Particles,
     quality: Quality,
+    waits: bool,
     blurrer: Blurrer,
     painted: Surroundings,
     /// The sky and the direction of the sun that are in `painted`.
@@ -527,17 +537,18 @@ impl SceneRenderer {
         let globals = uniform("globals", size_of::<Globals>() as u64);
         let lights = [
             (MAX_LIGHTS * size_of::<PackedLight>()) as u64,
-            CELL_BYTES,
+            CELL_WORDS * 4,
             (MAX_TILES * size_of::<PackedTile>()) as u64,
         ];
-        let lights = lights.map(|size| {
+        let stored = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("lights"),
+                label: Some(label),
                 size,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
-        });
+        };
+        let lights = lights.map(|size| stored("lights", size));
         let shadow = device.create_texture(&wgpu::TextureDescriptor {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             ..texture(
@@ -624,6 +635,8 @@ impl SceneRenderer {
                 ..Default::default()
             }),
             shadow_layers,
+            decal_rows: stored("decals", DECAL_BYTES),
+            decals: Decals::new(device),
             clamped,
             tiled: sampler("tiled", wgpu::AddressMode::Repeat, None, anisotropy),
             shadow_cmp: sampler("shadow", edge, Some(wgpu::CompareFunction::LessEqual), 1),
@@ -639,6 +652,7 @@ impl SceneRenderer {
             panorama: None,
             blurrer,
             quality: Quality::HIGH,
+            waits: false,
             nothing,
             targets: None,
             instances: Stream::new("instances"),
@@ -686,6 +700,14 @@ impl SceneRenderer {
     /// Which costly parts to draw. All of them at first.
     pub const fn set_quality(&mut self, quality: Quality) {
         self.quality = quality;
+    }
+
+    /// Whether a frame waits for the shaders that draw it fastest. Otherwise, as at first, they are
+    /// compiled on the side when the lamps or the quality change, and general ones that are slower
+    /// and may round differently draw until then. A [`super::SceneCapture`] waits, so that its
+    /// images do not depend on how fast that goes.
+    pub const fn set_wait_for_shaders(&mut self, wait: bool) {
+        self.waits = wait;
     }
 
     /// Lowers and raises the scale so that a frame takes at most `gpu_ms` on the GPU. Without
@@ -807,6 +829,26 @@ impl SceneRenderer {
     /// Frees a picture. Its id is never used again, and removing it twice does nothing.
     pub fn remove_picture(&mut self, id: PictureId) {
         self.particles.remove(id);
+    }
+
+    /// Uploads a picture for decals and tracks. It takes memory for 512 by 512 texels, up to three
+    /// times: for its colour, its light, and its relief together with how rough and metallic it is.
+    pub fn add_decal_picture(
+        &mut self,
+        picture: &DecalPicture,
+    ) -> Result<DecalPictureId, GpuError> {
+        self.check()?;
+        let ctx = self.ctx.clone();
+        let id = guarded(&ctx, || self.decals.add(&ctx, picture))?;
+        // The textures may be others now.
+        self.targets = None;
+        id.map_err(GpuError::InvalidInput)
+    }
+
+    /// Frees a picture. Decals that still show it are left out. Its id is never used again, and
+    /// removing it twice does nothing.
+    pub fn remove_decal_picture(&mut self, id: DecalPictureId) {
+        self.decals.remove(id);
     }
 
     /// Uploads a ground. Show it with [`Frame::grounds`].
@@ -1169,6 +1211,26 @@ impl SceneRenderer {
             });
             packed.push(lamps::pack(light, shadow));
         }
+        let mut lacks = 0;
+        if !packed.iter().any(PackedLight::special) {
+            lacks |= without::SPECIAL_LAMPS;
+        }
+        if !self.quality.soft_shadows {
+            lacks |= without::SOFT_EDGES;
+        }
+        let listed = if wire {
+            [0.0; 4]
+        } else {
+            let into = [&self.lights[1], &self.decal_rows];
+            let lists = (frame.decals, frame.tracks);
+            self.decals.list(queue, into, &view, lists)
+        };
+        let decals = listed[2] > 0.0;
+        if !decals {
+            lacks |= without::DECALS;
+        }
+        let gpu = (&ctx.device, &self.layouts);
+        let compiling = self.models.fit(gpu, lacks, &placed, self.waits);
         let reaches: Vec<_> = nearest.iter().map(|l| lamps::reach(l)).collect();
         let cells = Cells::new(&view, &reaches);
         let [all, bits, maps_of] = &self.lights;
@@ -1221,7 +1283,6 @@ impl SceneRenderer {
         let mut stream = Vec::new();
         let mut rows = Vec::new();
         let mut pieces = Vec::new();
-        let gpu = (&ctx.device, &self.layouts);
         let last = CASCADES - 1;
         let shadow_draws: Vec<Option<Casters>> = maps
             .iter()
@@ -1250,7 +1311,7 @@ impl SceneRenderer {
                         Stage::Shadow,
                         &solids,
                         models,
-                        false,
+                        Order::Toward(sun),
                         &mut rows,
                     ),
                     ground: Grounds::batch(&spreads, |c, r| map.holds(c, r), &mut pieces),
@@ -1275,7 +1336,7 @@ impl SceneRenderer {
                         Stage::Shadow,
                         &solids,
                         models.map(|(at, _)| at),
-                        false,
+                        Order::From(tile.eye),
                         &mut rows,
                     ),
                     ground: Grounds::batch(&spreads, |c, r| tile.holds(c, r), &mut pieces),
@@ -1286,26 +1347,27 @@ impl SceneRenderer {
         let items = || loaded.items.iter().chain(&moving).filter(visible);
         let solid = batch(items().filter(casts), &mut stream);
         let ground = Grounds::batch(&spreads, |c, r| view.sees(c, r), &mut pieces);
+        let near = Order::From(view.eye);
         let seen = |wanted: fn(&Drawn) -> bool| seen_by(&placed, &view, wanted);
         let upright = |d: &Drawn| !d.blended && !d.through;
         let (scene_stage, mesh_pipeline) = match &self.pipelines.wire {
             Some(pipeline) if wire => (Stage::Wire, pipeline),
-            _ => (Stage::Scene, &self.pipelines.mesh),
+            _ => (Stage::Scene, &self.pipelines.mesh[usize::from(decals)]),
         };
         let solid_models =
             self.models
-                .batch(gpu, scene_stage, &placed, seen(upright), false, &mut rows);
+                .batch(gpu, scene_stage, &placed, seen(upright), near, &mut rows);
         let deep_models = {
             let seen = seen_by(&solids, &view, |_| true);
             self.models
-                .batch(gpu, Stage::Depth, &solids, seen, false, &mut rows)
+                .batch(gpu, Stage::Depth, &solids, seen, near, &mut rows)
         };
         let clear_models = self.models.batch(
             gpu,
             scene_stage,
             &placed,
             seen(|d| d.through),
-            false,
+            near,
             &mut rows,
         );
         let mut outlined: Vec<Option<Outlined>> = Vec::new();
@@ -1323,7 +1385,7 @@ impl SceneRenderer {
                 models: [Stage::MarkAll, Stage::MarkSeen].map(|stage| {
                     let chosen = chosen.iter().copied();
                     self.models
-                        .batch(gpu, stage, &placed, chosen, false, &mut rows)
+                        .batch(gpu, stage, &placed, chosen, near, &mut rows)
                 }),
                 world: batch(items.into_iter(), &mut stream),
                 area,
@@ -1375,9 +1437,14 @@ impl SceneRenderer {
                 });
                 runs.push(VeilBatch {
                     world: append(world, &mut stream),
-                    models: self
-                        .models
-                        .batch(gpu, scene_stage, &placed, models, true, &mut rows),
+                    models: self.models.batch(
+                        gpu,
+                        scene_stage,
+                        &placed,
+                        models,
+                        Order::AsGiven,
+                        &mut rows,
+                    ),
                     cloud,
                 });
             }
@@ -1398,6 +1465,8 @@ impl SceneRenderer {
             .collect();
         self.sprites.write(&self.ctx, &sprites);
         let mut globals = pack_globals(frame, &view, sun, &maps, cells.rule, &loaded.volume, inner);
+        globals.decals = listed;
+        globals.decals[3] = f32::from(frame.ground_takes);
         globals.finish[2] = f32::from(u8::from(self.encodes_srgb));
         globals.finish[3] = f32::from(u8::from(inner != size));
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
@@ -1479,7 +1548,7 @@ impl SceneRenderer {
         let draw_ground = |pass: &mut wgpu::RenderPass, stage, batches: &[GroundBatch]| {
             draws.set(draws.get() + batches.len() as u32);
             let pieces = self.pieces.buffer.as_ref();
-            self.grounds.draw(pass, stage, batches, pieces);
+            self.grounds.draw(pass, stage, batches, pieces, decals);
         };
         let draw_all = |pass: &mut wgpu::RenderPass, batches: &[Batch]| {
             let Some(instances) = &self.instances.buffer else {
@@ -1859,6 +1928,9 @@ impl SceneRenderer {
             blades,
             lamp_maps: renewed.len() as u32,
             loads: self.stats.loads,
+            compiling,
+            decals: listed[2] as u32,
+            track_points: if wire { 0 } else { self.decals.sent },
         };
     }
 
@@ -1989,6 +2061,7 @@ impl SceneRenderer {
         use wgpu::BindingResource::{Sampler, TextureView};
         let panorama = self.panorama.as_ref().filter(|_| surrounded);
         let around = panorama.unwrap_or(&self.painted);
+        let [colors, details] = &self.decals.views();
         bind(
             &self.ctx.device,
             "frame",
@@ -2009,6 +2082,9 @@ impl SceneRenderer {
                 self.lights[0].as_entire_binding(),
                 self.lights[1].as_entire_binding(),
                 self.lights[2].as_entire_binding(),
+                self.decal_rows.as_entire_binding(),
+                TextureView(colors),
+                TextureView(details),
             ],
         )
     }
@@ -2088,7 +2164,8 @@ impl Loaded {
 fn pack_instance(instance: &Instance) -> PackedInstance {
     PackedInstance {
         transform: instance.transform,
-        material: instance.material,
+        // Eight bits are for the decals that it takes.
+        material: instance.material | u32::from(instance.takes) << 24,
     }
 }
 
@@ -2547,6 +2624,7 @@ fn pack_globals(
             [cos, sin, p.strength, 1.0]
         }),
         cells,
+        decals: [0.0; 4],
     }
 }
 
@@ -2731,7 +2809,8 @@ mod tests {
                 unreachable!()
             };
             for i in b.instances.clone() {
-                assert_eq!(stream[i as usize].material, first);
+                // The number of the material, and above it that it takes all decals.
+                assert_eq!(stream[i as usize].material, first | 0xff << 24);
             }
         }
         assert_eq!(

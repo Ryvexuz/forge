@@ -10,7 +10,7 @@ pub const MAX_LIGHTS: usize = 512;
 
 /// The view is divided into so many cells across, up and in depth. light.wgsl knows them too.
 pub(super) const CELLS: [u32; 3] = [16, 9, 16];
-const CELL_COUNT: usize = (CELLS[0] * CELLS[1] * CELLS[2]) as usize;
+pub(super) const CELL_COUNT: usize = (CELLS[0] * CELLS[1] * CELLS[2]) as usize;
 /// Each cell has one bit for every light.
 pub(super) const CELL_BYTES: u64 = (CELL_COUNT * MAX_LIGHTS.div_ceil(32) * 4) as u64;
 
@@ -46,97 +46,117 @@ impl Cells {
     /// `lights` are spheres.
     pub(super) fn new(view: &View, lights: &[(Vec3, f32)]) -> Self {
         let words = lights.len().div_ceil(32);
-        let [columns, rows, slices] = CELLS;
-        let local: Vec<_> = lights
-            .iter()
-            .map(|(center, radius)| {
-                let rel = sub(*center, view.eye);
-                let at = [view.right, view.up, view.forward].map(|axis| dot(rel, axis));
-                // A little more, because the shader rounds in other places.
-                (at, radius * 1.01 + 0.01)
-            })
-            .collect();
-        // The first slice ends one metre away and the last one behind all lights.
-        let far = local.iter().map(|([.., z], r)| z + r).fold(2.0, f32::max);
-        let steep = (slices - 1) as f32 / far.log2();
-        let rule = if view.parallel {
-            [0.0, 0.5]
-        } else {
-            [steep, 1.0]
-        };
-        let start = |slice: u32| match slice {
-            0 => 0.0,
-            _ => ((slice - 1) as f32 / steep).exp2(),
-        };
         let mut bits = vec![0; CELL_COUNT * words];
-        for (i, ([x, y, z], radius)) in local.into_iter().enumerate() {
-            for slice in 0..slices {
-                let [from, to] = if view.parallel {
-                    [1.0; 2]
-                } else {
-                    [
-                        start(slice).max(z - radius).max(view.near),
-                        start(slice + 1).min(z + radius),
-                    ]
-                };
-                if from > to || view.parallel && slice > 0 {
-                    continue;
-                }
-                // How wide the sphere is at most between the two.
-                let off = if view.parallel {
-                    0.0
-                } else {
-                    z.clamp(from, to) - z
-                };
-                let wide = (radius * radius - off * off).max(0.0).sqrt();
-                let span = |at: f32, tan: f32, count: u32| {
-                    let (low, high) = (at - wide, at + wide);
-                    let low = low / if low < 0.0 { from } else { to } / tan;
-                    let high = high / if high > 0.0 { from } else { to } / tan;
-                    let cell = |v: f32| ((v * 0.5 + 0.5) * count as f32).floor();
-                    let last = (count - 1) as f32;
-                    let empty = low > 1.0 || high < -1.0;
-                    let (low, high) = (cell(low).clamp(0.0, last), cell(high).clamp(0.0, last));
-                    (!empty).then_some(low as u32..=high as u32)
-                };
-                let (Some(across), Some(up)) =
-                    (span(x, view.tan[0], columns), span(y, view.tan[1], rows))
-                else {
-                    continue;
-                };
-                // How far the light is from the box around a cell, along one axis.
-                let gap = |at: f32, tan: f32, count: u32, i: u32| {
-                    let edge = |i: u32| (i as f32 / count as f32 * 2.0 - 1.0) * tan;
-                    let (low, high) = (edge(i), edge(i + 1));
-                    let low = low * if low < 0.0 { to } else { from };
-                    let high = high * if high > 0.0 { to } else { from };
-                    at - at.clamp(low, high)
-                };
-                for row in up {
-                    let above = gap(y, view.tan[1], rows, row);
-                    let left = wide * wide - above * above;
-                    for column in across.clone() {
-                        let aside = gap(x, view.tan[0], columns, column);
-                        if aside * aside > left {
-                            continue;
-                        }
-                        let cell = (slice * rows + row) * columns + column;
-                        bits[cell as usize * words + i / 32] |= 1 << (i % 32);
-                    }
-                }
-            }
-        }
+        let [steep, offset] = spread(view, lights, |cell, i| {
+            bits[cell * words + i / 32] |= 1 << (i % 32);
+        });
         Self {
-            rule: [rule[0], rule[1], words as f32, 0.0],
+            rule: [steep, offset, words as f32, 0.0],
             bits,
         }
     }
+}
+
+/// Finds the cells of the view that spheres may reach, one sphere after the other. Returns the
+/// factor and offset that lead the shader from a distance to a slice.
+pub(super) fn spread(
+    view: &View,
+    spheres: &[(Vec3, f32)],
+    mut found: impl FnMut(usize, usize),
+) -> [f32; 2] {
+    let [columns, rows, slices] = CELLS;
+    let local: Vec<_> = spheres
+        .iter()
+        .map(|(center, radius)| {
+            let rel = sub(*center, view.eye);
+            let at = [view.right, view.up, view.forward].map(|axis| dot(rel, axis));
+            // A little more, because the shader rounds in other places.
+            (at, radius * 1.01 + 0.01)
+        })
+        .collect();
+    // The first slice ends one metre away and the last one behind all of them.
+    let far = local.iter().map(|([.., z], r)| z + r).fold(2.0, f32::max);
+    let steep = (slices - 1) as f32 / far.log2();
+    let rule = if view.parallel {
+        [0.0, 0.5]
+    } else {
+        [steep, 1.0]
+    };
+    let start = |slice: u32| match slice {
+        0 => 0.0,
+        _ => ((slice - 1) as f32 / steep).exp2(),
+    };
+    for (i, ([x, y, z], radius)) in local.into_iter().enumerate() {
+        for slice in 0..slices {
+            let [from, to] = if view.parallel {
+                [1.0; 2]
+            } else {
+                [
+                    start(slice).max(z - radius).max(view.near),
+                    start(slice + 1).min(z + radius),
+                ]
+            };
+            if from > to || view.parallel && slice > 0 {
+                continue;
+            }
+            // How wide the sphere is at most between the two.
+            let off = if view.parallel {
+                0.0
+            } else {
+                z.clamp(from, to) - z
+            };
+            let wide = (radius * radius - off * off).max(0.0).sqrt();
+            let span = |at: f32, tan: f32, count: u32| {
+                let (low, high) = (at - wide, at + wide);
+                let low = low / if low < 0.0 { from } else { to } / tan;
+                let high = high / if high > 0.0 { from } else { to } / tan;
+                let cell = |v: f32| ((v * 0.5 + 0.5) * count as f32).floor();
+                let last = (count - 1) as f32;
+                let empty = low > 1.0 || high < -1.0;
+                let (low, high) = (cell(low).clamp(0.0, last), cell(high).clamp(0.0, last));
+                (!empty).then_some(low as u32..=high as u32)
+            };
+            let (Some(across), Some(up)) =
+                (span(x, view.tan[0], columns), span(y, view.tan[1], rows))
+            else {
+                continue;
+            };
+            // How far the light is from the box around a cell, along one axis.
+            let gap = |at: f32, tan: f32, count: u32, i: u32| {
+                let edge = |i: u32| (i as f32 / count as f32 * 2.0 - 1.0) * tan;
+                let (low, high) = (edge(i), edge(i + 1));
+                let low = low * if low < 0.0 { to } else { from };
+                let high = high * if high > 0.0 { to } else { from };
+                at - at.clamp(low, high)
+            };
+            for row in up {
+                let above = gap(y, view.tan[1], rows, row);
+                let left = wide * wide - above * above;
+                for column in across.clone() {
+                    let aside = gap(x, view.tan[0], columns, column);
+                    if aside * aside > left {
+                        continue;
+                    }
+                    let cell = (slice * rows + row) * columns + column;
+                    found(cell as usize, i);
+                }
+            }
+        }
+    }
+    rule
 }
 
 /// As in light.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub(super) struct PackedLight([[f32; 4]; 6]);
+
+impl PackedLight {
+    /// It is a panel or has shadow maps, as in light.wgsl.
+    pub(super) fn special(&self) -> bool {
+        self.0[3][1] >= 0.0 || self.0[4][3] > 0.5
+    }
+}
 
 /// As in light.wgsl.
 #[repr(C)]
