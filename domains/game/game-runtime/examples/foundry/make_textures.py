@@ -2,8 +2,7 @@
 """Writes the pictures of this game to textures/. They are made of noise and numbers only.
 
 Surfaces repeat without a seam. Each has a colour, a normal map and a map with roughness in green
-and metal in blue, as glTF wants them. The sky is a Radiance file, because its sun and its horizon
-are brighter than white.
+and metal in blue, as glTF wants them.
 """
 
 import math
@@ -63,7 +62,7 @@ def normals(height, strength):
 
 
 def save(name, color, height, strength, rough, metal, quality=88):
-    """`color` in sRGB from 0 to 1. The ground of a level has no use for the third picture."""
+    """`color` in sRGB from 0 to 1."""
     size = color.shape[0]
     full = np.broadcast_to
 
@@ -72,8 +71,6 @@ def save(name, color, height, strength, rough, metal, quality=88):
         Image.fromarray(data).save(OUT / f"{name}_{kind}.jpg", quality=q, subsampling=0)
     write("color", color, quality)
     write("normal", normals(height, strength), 80)
-    if rough is None:
-        return
     hollow = np.clip(1 - 0.5 * ramp(blur(height, size / 128) - height, 0, 0.6), 0, 1)
     write("rough", np.stack([hollow, full(rough, (size, size)), full(metal, (size, size))], -1), 85)
 
@@ -122,29 +119,29 @@ def brick():
 def setts():
     """The ground of the yard: worn stones with soot between them."""
     size = 1024
-    wob = [(noise(size, 1.5, s) - 0.5) * 0.02 for s in (11, 12)]
-    number, edge, _, _ = tiles(size, 8, 12, 0.5, 5, wob)
+    wob = [(noise(size, 1.4, s) - 0.5) * 0.030 for s in (11, 12)]
+    number, edge, _, _ = tiles(size, 6, 10, 0.5, 3, wob)
     dice = np.random.default_rng(6)
-    shade = dice.random(96)[number]
-    fine, soft = noise(size, 0.8, 13), noise(size, 1.7, 14)
-    face = ramp(edge, 0, 16)
-    color = mix((0.27, 0.265, 0.275), (0.40, 0.375, 0.355), shade)
-    color = mix(color, (0.34, 0.29, 0.25), ramp(noise(size, 2, 15), 0.5, 0.8))
-    color = color * (0.75 + 0.5 * fine)[..., None]
-    color = mix((0.10, 0.09, 0.085), color, face)
-    color = mix(color, (0.13, 0.115, 0.11), 0.6 * ramp(soft, 0.5, 0.85))
-    height = face * (0.9 + 0.4 * shade) + 0.3 * fine
-    save("setts", color, height, 6, None, None)
+    shade = dice.random(60)[number]
+    fine, soft, mid = noise(size, 0.8, 13), noise(size, 1.7, 14), noise(size, 1.1, 16)
+    face = ramp(edge + (mid - 0.5) * 14, 0, 20)
+    color = mix((0.37, 0.36, 0.375), (0.47, 0.45, 0.435), shade)
+    color = mix(color, (0.42, 0.36, 0.31), ramp(noise(size, 2, 15), 0.5, 0.8))
+    color = color * (0.78 + 0.44 * fine)[..., None]
+    color = mix((0.215, 0.195, 0.185), color, face)
+    color = mix(color, (0.19, 0.17, 0.165), 0.65 * ramp(soft, 0.5, 0.85))
+    height = face * (0.8 + 0.3 * shade) + 0.35 * fine
+    save("setts", color, height, 4, 0.82 - 0.30 * face * (0.3 + 0.7 * soft), 0)
 
 
 def slag():
     """Loose cinders outside of the way."""
     size = 1024
     big, mid, fine = noise(size, 1.5, 21), noise(size, 1.0, 22), noise(size, 0.4, 23)
-    color = mix((0.13, 0.115, 0.11), (0.31, 0.26, 0.225), ramp(big * 0.6 + mid * 0.4, 0.3, 0.75))
+    color = mix((0.20, 0.18, 0.175), (0.42, 0.36, 0.32), ramp(big * 0.6 + mid * 0.4, 0.3, 0.75))
     color = mix(color, (0.40, 0.22, 0.13), 0.5 * ramp(mid, 0.64, 0.8))
     color = color * (0.6 + 0.8 * fine)[..., None]
-    save("slag", color, mid * 1.6 + fine * 0.9, 6, None, None)
+    save("slag", color, mid * 1.6 + fine * 0.9, 5, 0.93, 0)
 
 
 def plate():
@@ -181,6 +178,16 @@ def iron():
     color = color * (0.8 + 0.4 * fine)[..., None]
     rough = 0.42 + 0.22 * fine + 0.32 * rust - 0.12 * ramp(scratch, 0.6, 0.8)
     save("iron", color, fine * 0.8 + scratch * 0.6 + rust * 0.6, 2.2, rough, 1 - 0.75 * rust)
+
+
+def metal():
+    """Bright metal that hands have worn. Materials say which one it is."""
+    size = 256
+    fine, soft = noise(size, 0.6, 45), noise(size, 1.5, 46)
+    scratch = noise(size, 0.8, 47, (0.04, 1)) * 0.6 + noise(size, 0.8, 48, (1, 0.04)) * 0.4
+    dull = ramp(soft * 0.7 + fine * 0.3, 0.48, 0.72)
+    color = mix((0.97, 0.97, 0.97), (0.60, 0.56, 0.52), dull) * (0.9 + 0.2 * fine)[..., None]
+    save("metal", color, fine * 0.5 + scratch * 0.8, 1.6, 0.26 + 0.12 * fine + 0.30 * dull + 0.12 * scratch, 1)
 
 
 def paint():
@@ -229,7 +236,7 @@ def wood():
 def cast():
     """Poured concrete with the marks of its boards."""
     size = 1024
-    x, y = grid(size)
+    _, y = grid(size)
     fine, soft, mid = noise(size, 0.7, 81), noise(size, 1.7, 82), noise(size, 1.1, 83)
     rows = np.minimum(y * 5 % 1, 1 - y * 5 % 1) * size / 5
     drips = noise(size, 1.3, 84, (1, 0.08))
@@ -260,8 +267,8 @@ def melt():
     crack = np.abs(big - 0.5) * 3 + (mid - 0.5) * 0.35
     hot = 1 - ramp(crack, 0.02, 0.34)
     warm = 1 - ramp(crack, 0.2, 0.6)
-    glow = mix((0.30, 0.035, 0.0), (1.0, 0.33, 0.03), warm)
-    glow = mix(glow, (1.0, 0.86, 0.42), hot)
+    glow = mix((0.22, 0.02, 0.0), (1.0, 0.42, 0.05), warm)
+    glow = mix(glow, (1.0, 0.80, 0.32), hot)
     save("melt", mix((0.12, 0.08, 0.07), (0.4, 0.2, 0.1), warm), crack * 3, 2, 0.8, 0)
     data = np.clip(glow * 255, 0, 255).astype(np.uint8)
     Image.fromarray(data).save(OUT / "melt_glow.jpg", quality=90, subsampling=0)
@@ -329,35 +336,15 @@ def skyline(width, dice):
     return top
 
 
-def write_hdr(path, light):
-    """A Radiance picture with one length for each line of a channel."""
-    height, width, _ = light.shape
-    most = np.maximum(light.max(-1), 1e-9)
-    power = np.floor(np.log2(most)) + 1
-    scale = 256 / 2.0**power
-    data = np.dstack([np.clip(light * scale[..., None], 0, 255), power + 128]).astype(np.uint8)
-    out = bytearray(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n")
-    out += f"-Y {height} +X {width}\n".encode()
-    for line in data:
-        out += bytes([2, 2, width >> 8, width & 255])
-        for channel in line.T:
-            at = 0
-            while at < width:
-                run = 1
-                while at + run < width and run < 127 and channel[at + run] == channel[at]:
-                    run += 1
-                if run > 2:
-                    out += bytes([128 + run, channel[at]])
-                    at += run
-                    continue
-                end = at
-                while end < width and end - at < 128:
-                    if end + 2 < width and channel[end] == channel[end + 1] == channel[end + 2]:
-                        break
-                    end += 1
-                out += bytes([end - at]) + channel[at:end].tobytes()
-                at = end
-    path.write_bytes(bytes(out))
+def write_sky(path, light, white):
+    """Levels take no Radiance files, and white is as bright as a JPEG gets. So what is brighter
+    than `white` comes close to it without a hard edge."""
+    x = light / white
+    x = np.where(x < 0.7, x, 0.7 + 0.3 * (1 - np.exp(-(x - 0.7) / 0.3)))
+    srgb = np.where(x < 0.0031308, x * 12.92, 1.055 * np.maximum(x, 1e-9) ** (1 / 2.4) - 0.055)
+    dots = np.random.default_rng(1).random(x.shape) - 0.5
+    data = np.clip(srgb * 255 + dots + 0.5, 0, 255).astype(np.uint8)
+    Image.fromarray(data).save(path, quality=93, subsampling=0)
 
 
 # Where the sun stands, as the levels have it too: around the upright axis and above the ground.
@@ -373,7 +360,7 @@ def sky(name, night):
     if night:
         low, middle, high = (0.16, 0.115, 0.13), (0.05, 0.06, 0.11), (0.012, 0.018, 0.045)
     else:
-        low, middle, high = (1.25, 0.52, 0.22), (0.50, 0.33, 0.36), (0.075, 0.115, 0.25)
+        low, middle, high = (0.62, 0.40, 0.40), (0.36, 0.33, 0.45), (0.085, 0.155, 0.32)
     light = mix(low, middle, ramp(up, 0, 24))
     light = mix(light, high, ramp(up, 12, 75))
     away = np.radians((turn - SUN_TURN + 180) % 360 - 180)
@@ -381,7 +368,8 @@ def sky(name, night):
     e = np.radians(up)
     near = np.sin(e) * math.sin(height_sun) + np.cos(e) * math.cos(height_sun) * np.cos(away)
     if not night:
-        glow = np.exp((near - 1) * 9)[..., None] * np.array([1.6, 0.62, 0.2])
+        glow = np.exp((near - 1) * 2.6)[..., None] * np.array([0.75, 0.24, 0.03])
+        glow = glow + np.exp((near - 1) * 9)[..., None] * np.array([1.6, 0.62, 0.2])
         glow = glow + np.exp((near - 1) * 140)[..., None] * np.array([5.0, 2.6, 1.0])
         light = light + glow
     # Long clouds, lit from below by the sun or by the furnaces of the town.
@@ -407,29 +395,21 @@ def sky(name, night):
         for _ in range(900):
             x, y = dice.integers(0, width), int(dice.uniform(0, 0.42) * height)
             light[y, x] += (1 - cover[y, x]) * dice.uniform(0.1, 1.2) * np.array([0.9, 0.95, 1.1])
-    # Two rows of roofs, the far one paler. Windows glow in the near one.
-    haze = np.array(low)
+    # Two rows of roofs, the far one paler.
+    haze = light[int(height * 0.485)].mean(0) if night else light[int(height * 0.485)][None, :, :]
     for number, (share, tall) in enumerate(((0.42, 1.25), (0.16, 0.8))):
         top = skyline(width, np.random.default_rng(90 + number)) * tall
         inside = up < top[None, :]
         dark = haze * share + np.array([0.012, 0.012, 0.018])
         light = np.where(inside[..., None], dark, light)
-        if number == 1:
-            for _ in range(420):
-                x = int(dice.integers(4, width - 8))
-                y = dice.uniform(0.5, max(0.8, top[x] - 0.6))
-                if y > 5:
-                    continue
-                line = int((90 - y) / 180 * height)
-                light[line:line + 3, x:x + 2] = np.array([1.9, 0.9, 0.3]) * dice.uniform(0.3, 1.2)
     ground = np.array([0.055, 0.045, 0.045]) * (0.4 if night else 1.0)
-    light = np.where((up < 0)[..., None], mix(haze * 0.12 + ground, ground, ramp(-up, 0, 25)), light)
-    write_hdr(OUT / f"{name}.hdr", light)
+    light = np.where((up < 0)[..., None], haze * 0.10 * (1 - ramp(-up, 0, 25))[..., None] + ground, light)
+    write_sky(OUT / f"{name}.jpg", light, 0.35 if night else 1.5)
 
 
 def main():
     OUT.mkdir(exist_ok=True)
-    for make in (brick, setts, slag, plate, iron, paint, hazard, wood, cast, sheet, melt, cloth,
+    for make in (brick, setts, slag, plate, iron, metal, paint, hazard, wood, cast, sheet, melt, cloth,
                  sprites):
         make()
     sky("sky_dusk", False)

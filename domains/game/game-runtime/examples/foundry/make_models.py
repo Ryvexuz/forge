@@ -18,9 +18,11 @@ HERE = Path(__file__).parent
 IRON = Look("iron", (1, 1, 1), 1, 1, "iron", 1.3)
 DARK = Look("dark iron", (0.42, 0.43, 0.48), 1, 1, "iron", 1.3)
 BLACK = Look("soot", (0.035, 0.034, 0.038), 0.75, 0.2)
-STEEL = Look("steel", (0.62, 0.63, 0.66), 0.28, 1)
-BRASS = Look("brass", (0.86, 0.55, 0.20), 0.30, 1)
-COPPER = Look("copper", (0.80, 0.36, 0.20), 0.34, 1)
+STEEL = Look("steel", (0.62, 0.63, 0.66), 1, 1, "metal", 0.6)
+BRASS = Look("brass", (0.95, 0.60, 0.22), 1, 1, "metal", 0.6)
+COPPER = Look("copper", (0.88, 0.40, 0.22), 1, 1, "metal", 0.6)
+SETTS = Look("setts", (1, 1, 1), 1, 0, "setts", 3.4)
+SLAG = Look("slag", (1, 1, 1), 1, 0, "slag", 5)
 PLATE = Look("plate", (1, 1, 1), 1, 1, "plate", 2)
 SHEET = Look("sheet", (1, 1, 1), 1, 1, "sheet", 1.7)
 BRICK = Look("brick", (1, 1, 1), 1, 0, "brick", 2)
@@ -38,9 +40,9 @@ RUBBER = Look("rubber", (0.03, 0.03, 0.032), 0.85)
 LEATHER = Look("leather", (0.24, 0.115, 0.055), 0.8, 0, "cloth", 0.5)
 NAVY = Look("trousers", (0.075, 0.085, 0.13), 1, 0, "cloth", 0.5)
 SKIN = Look("skin", (0.60, 0.35, 0.24), 0.55)
-MELT = Look("melt", (1, 1, 1), 1, 0, "melt", 2.0, (1, 1, 1), 5, "melt_glow.jpg")
-FIRE = Look("fire", (0.05, 0.02, 0.01), 0.6, 0, glow=(1.0, 0.36, 0.07), strength=9)
-EMBER = Look("ember", (0.05, 0.02, 0.01), 0.6, 0, glow=(1.0, 0.22, 0.03), strength=3.5)
+MELT = Look("melt", (1, 1, 1), 1, 0, "melt", 2.0, (1, 1, 1), 3.2, "melt_glow.jpg")
+FIRE = Look("fire", (0.05, 0.02, 0.01), 0.6, 0, glow=(1.0, 0.46, 0.10), strength=5)
+EMBER = Look("ember", (0.05, 0.02, 0.01), 0.6, 0, glow=(1.0, 0.33, 0.045), strength=2.2)
 LAMP = Look("lamp", (0.9, 0.8, 0.6), 0.4, 0, glow=(1.0, 0.70, 0.36), strength=9)
 WINDOW = Look("window", (0.2, 0.15, 0.1), 0.3, 0, glow=(1.0, 0.56, 0.20), strength=1.7)
 EYE = Look("eye", (0.1, 0.0, 0.0), 0.3, 0, glow=(1.0, 0.05, 0.02), strength=11)
@@ -197,6 +199,15 @@ def furnace():
     return m
 
 
+def furnace_solid():
+    """What things bump into: the step and the hearth, much simpler than what is seen."""
+    m = Model()
+    m.node("solid")
+    m.lathe([(3.70, 0), (3.70, 0.33), (0, 0.33)], CAST, 8)
+    m.lathe([(2.72, 0.3), (2.72, 9), (0, 9)], CAST, 12)
+    return m
+
+
 def mouth(m):
     """An arch with fire behind it, at +Z."""
     arch = [(-0.85, 0.36), (0.85, 0.36), (0.85, 1.35)]
@@ -241,6 +252,58 @@ def runner(m):
     m.cylinder((0, 0.92, 2.5), (0, 0.92, 2.62), 0.22, FIRE, 14)
     m.ring((0, 0.92, 2.60), (0, 0, 1), 0.24, 0.05, IRON, 16, 6)
     m.box((0, 0.68, 2.62), (0.42, 0.40, 0.05), MELT, 0.0)
+
+
+def ground():
+    """The yard: stones inside the high wall, plates around the furnace, cinders outside."""
+    m = Model()
+    m.node("ground")
+    dice = np.random.default_rng(31)
+    spots = [(dice.uniform(-26, 26), dice.uniform(-24, 24), dice.uniform(1.5, 5), dice.uniform(0.2, 0.5)) for _ in range(46)]
+
+    def dirt(p):
+        out = np.ones(len(p))
+        for x, z, r, dark in spots:
+            far = np.hypot(p[:, 0] - x, p[:, 2] - z) / r
+            out *= 1 - dark * np.exp(-far * far)
+        # Soot gathers along the walls.
+        edge = np.minimum(27 - np.abs(p[:, 0]), 25 - np.abs(p[:, 2]))
+        inner = np.abs(np.maximum(np.abs(p[:, 0]) / 14, np.abs(p[:, 2]) / 12) - 1) * 12
+        out *= 0.55 + 0.45 * np.clip(edge / 3, 0, 1)
+        out *= np.where(edge > 0, 0.72 + 0.28 * np.clip(inner / 1.6, 0, 1), 1)
+        return np.clip(out, 0.25, 1)
+    m.shade = dirt
+
+    def field(x0, x1, z0, z1, step, look, y=0.0, leave=None):
+        xs, zs = (np.linspace(a, b, max(2, round((b - a) / step) + 1)) for a, b in ((x0, x1), (z0, z1)))
+        x, z = np.meshgrid(xs, zs)
+        points = np.stack([x.ravel(), np.full(x.size, y), z.ravel()], 1)
+        tris = []
+        for r in range(len(zs) - 1):
+            for c in range(len(xs) - 1):
+                if leave and leave((xs[c] + xs[c + 1]) / 2, (zs[r] + zs[r + 1]) / 2):
+                    continue
+                a = r * len(xs) + c
+                tris += [(a, a + 1, a + 1 + len(xs)), (a, a + 1 + len(xs), a + len(xs))]
+        m.add(points, np.tile((0.0, 1.0, 0.0), (len(points), 1)), points[:, [0, 2]] / look.tile, tris, look)
+    field(-27, 27, -25, 25, 1, SETTS)
+    field(-90, 90, -90, 90, 3, SLAG, -0.03)
+    # A path of plates through the hall, with an edge of iron.
+    field(-2, 2, -12, 12, 1, PLATE, 0.012)
+    field(-8, 8, -4, 4, 1, PLATE, 0.013)
+    m.shade = None
+    for x in (-2, 2):
+        for z in (-8, 8):
+            m.box((x, 0.012, z), (0.12, 0.036, 8), DARK, 0.01)
+    for z in (-4, 4):
+        for x in (-5, 5):
+            m.box((x, 0.014, z), (6, 0.036, 0.12), DARK, 0.01)
+    for x in (-8, 8):
+        m.box((x, 0.014, 0), (0.12, 0.036, 8), DARK, 0.01)
+    # Rails from the gate in the west to the one in the east.
+    for z in (17.58, 18.42):
+        m.box((0, 0.03, z), (54, 0.10, 0.08), STEEL, 0.01)
+    return m
 
 
 # Walls
@@ -751,7 +814,7 @@ def worker(jacket, stripe):
         m.box(foot + vec(0, -0.03, -0.16), (0.155, 0.085, 0.10), STEEL, 0.035)
     # Hips and body.
     m.weigh = between(m, "hips", "chest", (0, 1, 0), (0, 1.12, 0), 0.12)
-    body = [(0.0, 0.84), (0.165, 0.86), (0.185, 0.96), (0.172, 1.06), (0.19, 1.18), (0.215, 1.32), (0.20, 1.42),
+    body = [(0.0, 0.90), (0.15, 0.91), (0.185, 0.97), (0.172, 1.06), (0.19, 1.18), (0.215, 1.32), (0.20, 1.42),
             (0.12, 1.485), (0.075, 1.50)]
     squeeze(m, lambda: m.lathe(body, cloth, 20, smooth=60), (1.05, 1, 0.74))
     m.weigh = None
@@ -1245,6 +1308,7 @@ def spin_keys(m, name, axis, sense, keys=49):
 
 
 MODELS = {
+    "ground": ground,
     "furnace": furnace, "column": column, "solid_wall": solid_wall, "soft_wall": soft_wall, "barricade": barricade,
     "gateway": gateway, "yard_wall_a": lambda: yard_wall(0), "yard_wall_b": lambda: yard_wall(1),
     "yard_wall_c": lambda: yard_wall(2), "yard_gate": yard_gate, "crate": crate, "barrel": barrel, "coal_heap": coal_heap,
@@ -1255,7 +1319,7 @@ MODELS = {
     "worker_2": lambda: worker((0.42, 0.20, 0.03), (1.0, 0.55, 0.08)),
     "worker_3": lambda: worker((0.13, 0.27, 0.08), (0.35, 1.0, 0.25)),
     "worker_4": lambda: worker((0.27, 0.10, 0.32), (0.85, 0.30, 1.0)),
-    "scrapper": scrapper, "breaker": breaker, "spitter": spitter, "colossus": colossus, "slag_ball": slag_ball,
+    "scrapper": scrapper, "breaker": breaker, "spitter": spitter, "colossus": colossus, "slag_ball": slag_ball, "furnace_solid": furnace_solid,
     "scrap": scrap, "wreck_a": lambda: wreck(0), "wreck_b": lambda: wreck(1), "wreck_c": lambda: wreck(2),
     "wreck_d": lambda: wreck(3),
 }

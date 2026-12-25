@@ -1,0 +1,119 @@
+{
+ "format": "particle-effect",
+ "version": 1,
+ "emitters": [
+  {
+   "name": "smoke",
+   "looping": false,
+   "rate": 0,
+   "bursts": [
+    {
+     "count": [
+      10,
+      14
+     ]
+    }
+   ],
+   "life": [
+    1.2,
+    2.4
+   ],
+   "speed": [
+    0.6,
+    2.0
+   ],
+   "shape": {
+    "kind": "sphere",
+    "radius": 0.25
+   },
+   "gravity": -0.06,
+   "drag": 1.8,
+   "turbulence": {
+    "speed": 0.6,
+    "size": 1.4,
+    "drift": 0.4
+   },
+   "size": [
+    1.2,
+    2.0
+   ],
+   "size_over": [
+    [
+     0,
+     0.45
+    ],
+    [
+     0.4,
+     1
+    ],
+    [
+     1,
+     1.7
+    ]
+   ],
+   "angle": [
+    0,
+    360
+   ],
+   "spin": [
+    -25,
+    25
+   ],
+   "color": [
+    [
+     0.09,
+     0.05,
+     0.045,
+     0.65
+    ],
+    [
+     0.153,
+     0.085,
+     0.0765,
+     0.65
+    ]
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     0
+    ],
+    [
+     0.1,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.5,
+     1,
+     1,
+     1,
+     0.6
+    ],
+    [
+     1,
+     1,
+     1,
+     1,
+     0
+    ]
+   ],
+   "look": {
+    "picture": "../textures/smoke.png",
+    "grid": [
+     4,
+     4
+    ],
+    "frames": "any",
+    "blend": "alpha",
+    "lit": 1,
+    "soft": 0.4
+   }
+  }
+ ]
+}

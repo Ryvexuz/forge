@@ -1,0 +1,178 @@
+{
+ "format": "particle-effect",
+ "version": 1,
+ "emitters": [
+  {
+   "name": "flames",
+   "rate": 14,
+   "life": [
+    0.4,
+    0.8
+   ],
+   "shape": {
+    "kind": "cone",
+    "angle": 6,
+    "radius": 0.42
+   },
+   "speed": [
+    0.6,
+    1.4
+   ],
+   "drag": 0.6,
+   "turbulence": {
+    "speed": 0.5,
+    "size": 0.8,
+    "drift": 1
+   },
+   "size": [
+    0.5,
+    0.9
+   ],
+   "size_over": [
+    [
+     0,
+     0.55
+    ],
+    [
+     0.35,
+     1
+    ],
+    [
+     1,
+     0.45
+    ]
+   ],
+   "aspect": 1.5,
+   "color": [
+    [
+     1,
+     0.5,
+     0.14,
+     0.85
+    ],
+    [
+     1,
+     0.68,
+     0.28,
+     0.85
+    ]
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     0
+    ],
+    [
+     0.15,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.5,
+     1,
+     1,
+     1,
+     0.7
+    ],
+    [
+     1,
+     1,
+     1,
+     1,
+     0
+    ]
+   ],
+   "glow": 2.6,
+   "look": {
+    "picture": "../textures/fire.png",
+    "grid": [
+     4,
+     4
+    ],
+    "frames": "any",
+    "blend": "add",
+    "soft": 0.15,
+    "facing": {
+     "kind": "upright",
+     "foot": 0.2
+    }
+   },
+   "lamp": {
+    "intensity": 2.6,
+    "range": 9,
+    "most": 1
+   }
+  },
+  {
+   "name": "embers",
+   "rate": 9,
+   "life": [
+    0.8,
+    1.9
+   ],
+   "shape": {
+    "kind": "cone",
+    "angle": 25,
+    "radius": 0.4
+   },
+   "speed": [
+    0.8,
+    2.0
+   ],
+   "gravity": -0.02,
+   "drag": 0.8,
+   "turbulence": {
+    "speed": 1.5,
+    "size": 0.9,
+    "drift": 1
+   },
+   "size": [
+    0.012,
+    0.03
+   ],
+   "color": [
+    1,
+    0.42,
+    0.08,
+    1
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.5,
+     1,
+     0.55,
+     0.3,
+     1
+    ],
+    [
+     1,
+     0.45,
+     0.08,
+     0.02,
+     0
+    ]
+   ],
+   "glow": 14,
+   "look": {
+    "blend": "add",
+    "facing": {
+     "kind": "velocity",
+     "stretch": 0.02
+    }
+   }
+  }
+ ],
+ "warm_up": 2
+}

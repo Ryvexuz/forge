@@ -1,0 +1,332 @@
+{
+ "format": "particle-effect",
+ "version": 1,
+ "emitters": [
+  {
+   "name": "fireball",
+   "looping": false,
+   "rate": 0,
+   "bursts": [
+    {
+     "count": [
+      16,
+      22
+     ]
+    }
+   ],
+   "life": [
+    0.25,
+    0.6
+   ],
+   "shape": {
+    "kind": "sphere",
+    "radius": 1.0
+   },
+   "speed": [
+    3,
+    9
+   ],
+   "gravity": -0.2,
+   "drag": 4,
+   "size": [
+    2.0,
+    3.4
+   ],
+   "size_over": [
+    [
+     0,
+     0.5
+    ],
+    [
+     0.25,
+     1
+    ],
+    [
+     1,
+     1.4
+    ]
+   ],
+   "angle": [
+    0,
+    360
+   ],
+   "spin": [
+    -60,
+    60
+   ],
+   "color": [
+    [
+     1,
+     0.42,
+     0.1,
+     1
+    ],
+    [
+     1,
+     0.62,
+     0.22,
+     1
+    ]
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.4,
+     1,
+     0.6,
+     0.4,
+     0.9
+    ],
+    [
+     1,
+     0.3,
+     0.1,
+     0.05,
+     0
+    ]
+   ],
+   "glow": 6,
+   "look": {
+    "picture": "../textures/smoke.png",
+    "grid": [
+     4,
+     4
+    ],
+    "frames": "any",
+    "blend": "add",
+    "lit": 0,
+    "soft": 0.4
+   }
+  },
+  {
+   "name": "smoke",
+   "looping": false,
+   "rate": 0,
+   "bursts": [
+    {
+     "count": [
+      18,
+      24
+     ]
+    }
+   ],
+   "life": [
+    2.0,
+    4.5
+   ],
+   "speed": [
+    1.5,
+    5
+   ],
+   "shape": {
+    "kind": "sphere",
+    "radius": 0.25
+   },
+   "gravity": -0.06,
+   "drag": 1.8,
+   "turbulence": {
+    "speed": 0.6,
+    "size": 1.4,
+    "drift": 0.4
+   },
+   "size": [
+    2.2,
+    3.8
+   ],
+   "size_over": [
+    [
+     0,
+     0.45
+    ],
+    [
+     0.4,
+     1
+    ],
+    [
+     1,
+     1.7
+    ]
+   ],
+   "angle": [
+    0,
+    360
+   ],
+   "spin": [
+    -25,
+    25
+   ],
+   "color": [
+    [
+     0.1,
+     0.09,
+     0.085,
+     0.6
+    ],
+    [
+     0.17,
+     0.153,
+     0.14450000000000002,
+     0.6
+    ]
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     0
+    ],
+    [
+     0.1,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.5,
+     1,
+     1,
+     1,
+     0.6
+    ],
+    [
+     1,
+     1,
+     1,
+     1,
+     0
+    ]
+   ],
+   "look": {
+    "picture": "../textures/smoke.png",
+    "grid": [
+     4,
+     4
+    ],
+    "frames": "any",
+    "blend": "alpha",
+    "lit": 1,
+    "soft": 0.4
+   }
+  },
+  {
+   "name": "sparks",
+   "looping": false,
+   "rate": 0,
+   "bursts": [
+    {
+     "count": [
+      90,
+      130
+     ]
+    }
+   ],
+   "life": [
+    0.6,
+    2.0
+   ],
+   "shape": {
+    "kind": "cone",
+    "angle": 85
+   },
+   "speed": [
+    6,
+    18
+   ],
+   "gravity": 1,
+   "drag": 0.5,
+   "hits": {
+    "bounce": 0.4,
+    "friction": 0.2,
+    "wear": 0.15,
+    "radius": 0.5
+   },
+   "size": [
+    0.02,
+    0.05
+   ],
+   "color": [
+    [
+     1,
+     0.6,
+     0.2,
+     1
+    ],
+    [
+     1,
+     0.4,
+     0.1,
+     1
+    ]
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.5,
+     1,
+     0.55,
+     0.3,
+     1
+    ],
+    [
+     1,
+     0.45,
+     0.08,
+     0.02,
+     0
+    ]
+   ],
+   "glow": 22,
+   "look": {
+    "blend": "add",
+    "facing": {
+     "kind": "velocity",
+     "stretch": 0.03
+    }
+   }
+  },
+  {
+   "name": "flash",
+   "looping": false,
+   "rate": 0,
+   "bursts": [
+    {
+     "count": 1
+    }
+   ],
+   "life": 0.12,
+   "speed": 0,
+   "size": 6,
+   "color": [
+    1,
+    0.72,
+    0.4,
+    0.9
+   ],
+   "glow": 9,
+   "look": {
+    "blend": "add",
+    "soft": 0.1
+   },
+   "lamp": {
+    "intensity": 14,
+    "range": 26,
+    "most": 1
+   }
+  }
+ ]
+}
