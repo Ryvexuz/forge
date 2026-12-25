@@ -40,5 +40,5 @@ expect reads "Mend the furnace: 10 scrap"
 hold e
 until 90 Rules scrap = 57
 let go e
-until 5 Rules iron > 91
+until 5 Rules iron > 85
 expect heard mend

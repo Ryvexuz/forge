@@ -76,6 +76,21 @@ fn bank() -> SoundBank {
     SoundBank::read(ALL).unwrap()
 }
 
+/// The document is the only description of the format, so its example has to be a bank.
+#[test]
+fn the_example_in_the_document_is_a_bank() {
+    let document = include_str!("../../docs/SOUND_BANKS.md");
+    let example = document.split("```json").nth(1).unwrap();
+    let example = example.split("```").next().unwrap();
+    let bank = SoundBank::read(example).unwrap();
+    // Written and read again it says the same, so nothing of it was passed over.
+    let again = bank.to_json().unwrap();
+    assert_eq!(SoundBank::read(&again).unwrap().to_json().unwrap(), again);
+    for word in ["fuse", "layer_blend", "bridge", "evening", "low_pass"] {
+        assert!(again.contains(word), "{word}");
+    }
+}
+
 #[test]
 fn a_bank_reads_back_as_it_was_written() {
     let first = bank();

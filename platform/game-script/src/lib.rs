@@ -10,23 +10,28 @@
 mod api;
 mod breaking;
 mod carry;
+mod clock;
 mod fault;
 pub mod headless;
 mod host;
 mod interface;
 mod joints;
 mod limp;
+mod look;
+mod meet;
 mod nav;
 mod net;
 mod runtime;
 mod sequence;
 mod shared;
+mod sight;
 pub mod space;
 mod value;
 mod vm;
 
 pub use breaking::{BreakCause, BreakEvent, BreakHost};
 pub use carry::CarryHost;
+pub use clock::ClockHost;
 pub use fault::{Fault, FaultKind};
 pub use host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
@@ -35,6 +40,8 @@ pub use host::{
 };
 pub use joints::{JointBreak, JointHost, JointReport, Pedals, VehicleReport};
 pub use limp::{LimpHost, LyingOn, Push};
+pub use look::{EffectChange, LightChange, LightNow, Look, LookHost};
+pub use meet::{FoundGame, HostWish, Invitation, MeetHost, Standing};
 pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
 pub use runtime::{
@@ -42,6 +49,7 @@ pub use runtime::{
 };
 pub use sequence::{SequenceHost, SequenceNow, SequenceRequest};
 pub use shared::ScriptLimits;
+pub use sight::{ControlName, Device, Finish, SightHost};
 pub use value::ScriptValue;
 
 /// Type definitions of the script API for editors, in the format `luau-lsp` reads.

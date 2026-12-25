@@ -295,6 +295,10 @@ fn member(one: &Member) -> ScriptValue {
             "graph",
             (!values.is_empty()).then_some(ScriptValue::Map(values)),
         ),
+        (
+            "life",
+            one.life.map(|steps| ScriptValue::Number(f64::from(steps))),
+        ),
         // They follow, and they are all there are.
         (
             "properties",
@@ -322,6 +326,13 @@ fn sequence(kept: &KeptSequence) -> ScriptValue {
         ])
     });
     let made = kept.made.iter().map(|id| ScriptValue::Entity(*id));
+    let values = kept.values.iter().map(|((id, name), value)| {
+        map([
+            ("of", Some(ScriptValue::Entity(*id))),
+            ("name", Some(ScriptValue::Text(name.clone()))),
+            ("was", value.as_deref().map(numbers)),
+        ])
+    });
     map([
         ("name", Some(ScriptValue::Text(kept.sequence.clone()))),
         ("time", Some(ScriptValue::Number(kept.time))),
@@ -330,6 +341,7 @@ fn sequence(kept: &KeptSequence) -> ScriptValue {
         ("roles", Some(ScriptValue::Map(roles.collect()))),
         ("made", Some(ScriptValue::List(made.collect()))),
         ("places", Some(ScriptValue::List(places.collect()))),
+        ("values", Some(ScriptValue::List(values.collect()))),
     ])
 }
 
@@ -358,6 +370,12 @@ fn read_sequence(value: ScriptValue) -> Option<KeptSequence> {
         let usual = one.read("tie", read_tie).ok()?;
         Some((entity(one.take("of")?)?, (at, usual)))
     });
+    let values = list(fields.take("values")?)?.map(|one| {
+        let mut one = Fields(table(one)?);
+        let was = |value| list(value)?.map(|v| Some(number(v)? as f32)).collect();
+        let was: Option<Vec<f32>> = one.read("was", was).ok()?;
+        Some(((entity(one.take("of")?)?, text_of(one.take("name")?)?), was))
+    });
     Some(KeptSequence::Playing(Box::new(KeptPlay {
         sequence: text_of(fields.take("name")?)?,
         time: number(fields.take("time")?)?,
@@ -366,6 +384,7 @@ fn read_sequence(value: ScriptValue) -> Option<KeptSequence> {
         roles: (roles.map(|(role, id)| Some((role, entity(id)?)))).collect::<Option<_>>()?,
         made: (list(fields.take("made")?)?.map(entity)).collect::<Option<_>>()?,
         places: places.collect::<Option<_>>()?,
+        values: values.collect::<Option<_>>()?,
     })))
 }
 
@@ -537,6 +556,10 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
         graph_values: values.unwrap_or_default(),
         owner: None,
         rules: None,
+        life: fields.read("life", |value| match value {
+            ScriptValue::Number(steps) => Some(steps as u32),
+            _ => None,
+        })?,
         walk: fields.read("walk", goal)?,
         broken: None,
         limp: None,
@@ -604,6 +627,7 @@ mod tests {
             ]),
             owner: None,
             rules: None,
+            life: Some(90),
             walk: Some(WalkGoal {
                 to: GoalTo::Follow(9, 2.5),
                 options: WalkOptions {
@@ -629,6 +653,10 @@ mod tests {
                 roles: BTreeMap::from([("Guard 1".to_owned(), 7), ("Boat".to_owned(), 1 << 50)]),
                 made: BTreeSet::from([1 << 50]),
                 places: BTreeMap::from([(7, (at, Some(Tie::default()))), (8, (at, None))]),
+                values: BTreeMap::from([
+                    ((7, "property.heat".to_owned()), Some(vec![0.1])),
+                    ((8, "property.new".to_owned()), None),
+                ]),
             }))),
         };
         let up = Member {

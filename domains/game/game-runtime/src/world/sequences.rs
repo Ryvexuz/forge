@@ -19,11 +19,12 @@ use game_script::{
     EntityId, Event, GameHost as _, GraphValue, NavHost as _, ScriptRuntime, ScriptValue,
     SequenceHost, SequenceNow, SequenceRequest, SoundRequest,
 };
-use live_link::level_document::{self, Body, LightKind};
+use live_link::level_document::{self, Body};
 use sequence::{Ends, Happening, PartNow, Playhead, Sequence};
 
 use super::carry::pace;
 use super::entities::{Entity, Tie};
+use super::look::SceneLook;
 use super::models::{Animation, Rig, ToldClip};
 use super::net::state::Step;
 use super::state::{STEP, World};
@@ -31,6 +32,8 @@ use super::stream::start_scripts;
 
 /// Events that scripts hear of with other names than the marks of a file.
 const END: &str = "sequence_end";
+/// Names of values that scripts read begin with this.
+const PROPERTY: &str = "property.";
 /// Seconds in which sounds fade when a cutscene is ended before its time.
 const HUSH: f32 = 0.2;
 /// Seconds by which a computer may be off before it jumps to where the server is.
@@ -134,6 +137,8 @@ pub struct KeptPlay {
     pub made: BTreeSet<EntityId>,
     /// Where they were before, and what they moved along with.
     pub places: BTreeMap<EntityId, (Transform, Option<Tie>)>,
+    /// What properties were before, by entity and name.
+    pub values: BTreeMap<(EntityId, String), Option<Vec<f32>>>,
 }
 
 /// How a cutscene covers the picture.
@@ -332,6 +337,11 @@ impl Sequences {
             roles: play.roles.clone(),
             made: play.made.clone(),
             places: play.places.clone(),
+            // Nothing else that changed is in a saved game.
+            values: (play.values.iter())
+                .filter(|((_, name), _)| name.starts_with(PROPERTY))
+                .map(|(what, value)| (what.clone(), value.clone()))
+                .collect(),
         })))
     }
 
@@ -775,14 +785,19 @@ impl World {
         name: &str,
         value: &[f32],
     ) -> Result<(), String> {
-        if name.starts_with("property.") && !(self.party.side.server || self.is_local(who)) {
+        if name.starts_with(PROPERTY) && !(self.party.side.server || self.is_local(who)) {
             // Everybody hears of properties anyway.
             return Ok(());
         }
+        if play.over && SceneLook::named(name).is_some() {
+            // It stays like something that a script did.
+            return Ok(());
+        }
         let key = (who, name.to_owned());
-        let before = play.values.entry(key);
-        before.or_insert_with(|| self.value_of(who, name));
-        self.set_value(who, name, Some(value))
+        let before = self.value_of(who, name);
+        self.set_value(who, name, Some(value))?;
+        play.values.entry(key).or_insert(before);
+        Ok(())
     }
 
     /// What a value was that a cutscene can change. `None` for one that can only be given back.
@@ -790,14 +805,8 @@ impl World {
         let entity = self.entities.get(who)?;
         let parts = &entity.components;
         match name {
-            "light.intensity" => Some(vec![parts.light.as_ref()?.intensity]),
-            "light.color" => Some(parts.light.as_ref()?.color.to_vec()),
-            "light.range" => match parts.light.as_ref()?.kind {
-                LightKind::Point { range } | LightKind::Spot { range, .. } => Some(vec![range]),
-                LightKind::Directional => None,
-            },
             "camera.fov" => Some(vec![parts.camera.as_ref()?.fov]),
-            _ => match entity.properties.get(name.strip_prefix("property.")?)? {
+            _ => match entity.properties.get(name.strip_prefix(PROPERTY)?)? {
                 ScriptValue::Number(number) => Some(vec![*number as f32]),
                 ScriptValue::Vec3(all) => Some(all.to_vec()),
                 _ => None,
@@ -812,6 +821,10 @@ impl World {
         name: &str,
         value: Option<&[f32]>,
     ) -> Result<(), String> {
+        if let Some(look) = SceneLook::named(name) {
+            let done = self.set_scene_look(who, look, value);
+            return done.map_err(|why| format!("`{name}`: {why}"));
+        }
         let one = || match value {
             Some([one]) => Ok(*one),
             _ => Err(format!("`{name}` takes one number")),
@@ -829,10 +842,20 @@ impl World {
                 None => Ok(()),
             };
         }
+        if let (Some(key), None) = (name.strip_prefix(PROPERTY), value) {
+            return self.set_property(who, key, None);
+        }
         let Some(all) = value else {
             return Ok(());
         };
-        if let Some(key) = name.strip_prefix("property.") {
+        if let Some(key) = name.strip_prefix(PROPERTY) {
+            let old = self.entities.get(who).and_then(|e| e.properties.get(key));
+            if !matches!(
+                old,
+                None | Some(ScriptValue::Number(_) | ScriptValue::Vec3(_))
+            ) {
+                return Err(format!("`{name}` is something else than numbers"));
+            }
             let value = match *all {
                 [one] => ScriptValue::Number(one.into()),
                 [x, y, z] => ScriptValue::Vec3([x, y, z]),
@@ -843,25 +866,11 @@ impl World {
         let Some(entity) = self.entities.get_mut(who) else {
             return Ok(());
         };
-        let missing = |what: &str| format!("`{}` has no {what}", entity.name);
-        let (light, camera) = (missing("light"), missing("camera"));
-        let parts = &mut entity.components;
+        let camera = entity.components.camera.as_mut();
         match name {
-            "light.intensity" => parts.light.as_mut().ok_or(light)?.intensity = one()?.max(0.0),
-            "light.color" => {
-                let color: [f32; 3] = all
-                    .try_into()
-                    .map_err(|_| "`light.color` takes three numbers")?;
-                parts.light.as_mut().ok_or(light)?.color = color.map(|v| v.max(0.0));
-            }
-            "light.range" => match &mut parts.light.as_mut().ok_or(light)?.kind {
-                LightKind::Point { range } | LightKind::Spot { range, .. } => {
-                    *range = one()?.max(0.001);
-                }
-                LightKind::Directional => return Err("this light has no range".to_owned()),
-            },
             "camera.fov" => {
-                parts.camera.as_mut().ok_or(camera)?.fov = one()?.clamp(1.0, 179.0);
+                let camera = camera.ok_or_else(|| format!("`{}` has no camera", entity.name))?;
+                camera.fov = one()?.clamp(1.0, 179.0);
             }
             _ => return Err(format!("there is no value `{name}`")),
         }
@@ -914,6 +923,7 @@ impl World {
                     self.wrong_in(&play, &why);
                 }
             }
+            self.end_looks(&mut play, true);
             play.over = true;
             play.since = (self.party.step, play.head.time);
             play.places.clear();
@@ -923,6 +933,19 @@ impl World {
             self.close(play, Some(id));
         }
         self.note(id);
+    }
+
+    /// How things look is not up to a cutscene any more.
+    fn end_looks(&mut self, play: &mut Play, stays: bool) {
+        let looks: Vec<_> = (play.values.keys())
+            .filter_map(|(who, name)| Some((*who, SceneLook::named(name)?)))
+            .filter(|(who, _)| self.exists(*who))
+            .collect();
+        for (who, look) in looks {
+            if let Err(why) = self.end_scene_look(who, look, stays) {
+                self.wrong_in(play, &why);
+            }
+        }
     }
 
     /// Puts everything back as it was before a cutscene.
@@ -1036,6 +1059,8 @@ impl World {
                     self.wrong_in(&play, &why);
                 }
             }
+            // The server says how they look.
+            self.end_looks(&mut play, false);
             // Once more, as it is at the end.
             play.head.time = now;
             (play.over, play.begun) = (true, false);
@@ -1090,6 +1115,7 @@ impl World {
         let here = play.roles.values().copied().collect::<BTreeSet<_>>();
         play.made = kept.made.intersection(&here).copied().collect();
         play.places.clone_from(&kept.places);
+        play.values.clone_from(&kept.values);
         play.over = kept.over;
         play.head.fresh = kept.time == 0.0;
         play.since = (self.party.step, kept.time);

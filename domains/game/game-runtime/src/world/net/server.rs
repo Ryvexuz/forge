@@ -14,6 +14,7 @@ use game_script::{
 };
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID};
 
+use super::super::effects::change_request;
 use super::super::input::InputMap;
 use super::super::map::{Area, Cell, Home, cell_of};
 use super::super::project::LoadedLevel;
@@ -385,8 +386,8 @@ pub struct Server {
     /// Global sound parameters & switch states set by the server, for late joiners.
     global_params: BTreeMap<String, f32>,
     global_states: BTreeMap<String, String>,
-    /// Effects that go on in the same way.
-    effects: BTreeMap<u64, EffectLine>,
+    /// Effects that go on in the same way, and who sees one of their own instead.
+    effects: BTreeMap<u64, (EffectLine, Option<PlayerId>)>,
     outcome: Option<LevelRequest>,
     /// Properties that are too long to be sent were reported once.
     too_long: BTreeSet<(EntityId, String)>,
@@ -466,6 +467,10 @@ impl Server {
 
     pub fn address(&self) -> std::net::SocketAddr {
         self.endpoint.address()
+    }
+
+    pub fn most_players(&self) -> usize {
+        self.settings.max_players
     }
 
     pub fn key(&self) -> PublicKey {
@@ -762,7 +767,8 @@ impl Server {
                 if let Some(music) = self.music.clone() {
                     self.tell(peer, &FromServer::Music(music));
                 }
-                for line in self.effects.values().cloned().collect::<Vec<_>>() {
+                let effects = self.effects.values().map(|(line, _)| line.clone());
+                for line in effects.collect::<Vec<_>>() {
                     self.tell(peer, &FromServer::Effect(line));
                 }
                 if let Some(outcome) = self.outcome_message() {
@@ -1173,7 +1179,7 @@ impl Server {
             }
         }
         // What an effect hangs on may be gone, and the effect with it.
-        for (handle, line) in &self.effects {
+        for (handle, (line, _)) in &self.effects {
             let entity = line.request.entity;
             if entity.is_some_and(|id| !world.exists(id)) {
                 world.party.news.ended.push(*handle);
@@ -1188,7 +1194,7 @@ impl Server {
                 request: new.request,
             };
             if new.goes_on {
-                self.effects.insert(new.handle, line.clone());
+                self.effects.insert(new.handle, (line.clone(), new.except));
             }
             let message = FromServer::Effect(line);
             for (peer, player) in &ready {
@@ -1199,6 +1205,26 @@ impl Server {
                     self.tell(*peer, &message);
                 } else {
                     self.tell_loosely(*peer, &message);
+                }
+            }
+        }
+        let mut tuned = BTreeSet::new();
+        for (handle, change) in std::mem::take(&mut world.party.news.tuned) {
+            if let Some((line, _)) = self.effects.get_mut(&handle) {
+                change_request(&mut line.request, &change);
+                line.step = self.step;
+                tuned.insert(handle);
+            }
+        }
+        // The same handle again says how it goes on.
+        for handle in tuned {
+            let Some((line, except)) = self.effects.get(&handle).cloned() else {
+                continue;
+            };
+            let message = FromServer::Effect(line);
+            for (peer, player) in &ready {
+                if except != Some(*player) {
+                    self.tell(*peer, &message);
                 }
             }
         }
@@ -1435,11 +1461,8 @@ impl Server {
         let is_root = entity.parent.is_none();
         let start = start_of(id, is_root, entity.start());
         let root = world.entities.outermost(id);
-        let place = match &old {
-            // What a frame moved is only for the eyes of the player here.
-            _ if entity.placed_by_frame() => old.as_ref().map_or(start.place, |old| old.place),
-            _ => Place::new(world.place_next_to(id).unwrap_or_else(|| entity.local())),
-        };
+        // What a frame moved is only for the eyes of the player here.
+        let place = Place::new(world.place_next_to(id).unwrap_or_else(|| entity.stepped()));
         let mut state = EntityState {
             place,
             owner: world.party.owners.get(&id).copied(),

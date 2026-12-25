@@ -12,11 +12,12 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{
-    AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost, Contact,
-    EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, JointBreak,
-    JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel, Menu, MusicRequest, NavHost, NetRules,
-    PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime,
-    ScriptValue, SequenceHost, Side, SoundRequest, Spawned, StingerRequest,
+    AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost, ClockHost,
+    Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
+    JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel, LookHost, MeetHost, Menu,
+    MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText,
+    ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost, Side, SightHost, SoundRequest,
+    Spawned, StingerRequest,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -26,11 +27,15 @@ use super::assets::Assets;
 use super::bank::MAX_PARAMS;
 use super::bodies::Bodies;
 use super::breaking::{News, Recipe};
+use super::clock::Clock;
 use super::crew::Crew;
 use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::far::Far;
 use super::input::{ActionState, Input};
+use super::lives::Lives;
+use super::look::{LOOK, Looks};
+use super::meet::Meet;
 use super::memory::Memory;
 use super::models::{Animation, Animations, GraphEvent, Rig};
 use super::net::apart::Apart;
@@ -44,6 +49,7 @@ use super::project::{Files, LoadedLevel};
 use super::saves::Saves;
 use super::screen::Screen;
 use super::sequences::Sequences;
+use super::sight::Sight;
 use super::solid::{SolidGround, could_fall};
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
@@ -82,6 +88,8 @@ pub struct World {
     pub(super) saves: Saves,
     pub(super) sounds: Sounds,
     pub(super) effects: Effects,
+    pub(super) looks: Looks,
+    pub(super) lives: Lives,
     pub(super) moment: Moment,
     /// The first win or loss.
     pub(super) outcome: Option<LevelRequest>,
@@ -107,6 +115,9 @@ pub struct World {
     /// Broken things whose parts moved in the last step.
     stirred: BTreeSet<EntityId>,
     log: Vec<(LogLevel, String)>,
+    pub(super) meet: Meet,
+    pub(super) clock: Clock,
+    pub(super) sight: Sight,
     next_id: EntityId,
     next_local: EntityId,
 }
@@ -127,6 +138,7 @@ pub(super) struct Setup {
     pub seed: u64,
     /// Threads that work on navigation. The game is the same with any number.
     pub walk_threads: usize,
+    pub meet: Meet,
 }
 
 impl World {
@@ -142,6 +154,7 @@ impl World {
             smooth,
             seed,
             walk_threads,
+            meet,
         } = setup;
         let mut world = Self {
             bodies: Bodies::new(
@@ -164,6 +177,8 @@ impl World {
             saves,
             sounds: Sounds::new(seed),
             effects: Effects::default(),
+            looks: Looks::default(),
+            lives: Lives::default(),
             moment: Moment::Step,
             outcome: None,
             change: None,
@@ -174,6 +189,9 @@ impl World {
             waiting: BTreeMap::new(),
             stirred: BTreeSet::new(),
             log: Vec::new(),
+            meet,
+            clock: Clock::default(),
+            sight: Sight::default(),
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_local: FIRST_LOCAL_ID,
         };
@@ -208,6 +226,10 @@ impl World {
         self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
+        self.looks.clear();
+        self.lives.clear();
+        self.clock.restart();
+        self.sight = Sight::default();
         self.breaks.clear();
         self.joint_breaks.clear();
         self.waiting.clear();
@@ -382,7 +404,8 @@ impl World {
                 everyone: false,
             };
             let air = effects::air(&level.document.world);
-            self.effects.play(loaded, &request, &self.entities, &air);
+            self.effects
+                .play_own(loaded, &request, &self.entities, &air);
         }
         if let Some(script) = &parts.script {
             let asset = level.document.assets.get(&script.asset);
@@ -763,6 +786,15 @@ impl World {
         self.entities.depth(id)
     }
 
+    /// Whether there is a level of this name without anything wrong.
+    pub(super) fn can_play(&self, name: &str) -> Result<(), String> {
+        match self.levels.get(name) {
+            None => Err(format!("there is no level `{name}`")),
+            Some(Some(problem)) => Err(format!("level `{name}` cannot be played: {problem}")),
+            Some(None) => Ok(()),
+        }
+    }
+
     pub fn entities(&self) -> &Entities {
         &self.entities
     }
@@ -883,6 +915,8 @@ impl World {
             self.sequences.entity_gone(id);
             self.sounds.entity_gone(id);
             self.effects.entity_gone(id);
+            self.looks.forget(id);
+            self.lives.forget(id);
             self.walk_removed(id);
         }
     }
@@ -944,6 +978,22 @@ fn start_graph(assets: &Assets, entity: &Entity, graph: &str) -> Result<Animatio
 
 impl GameHost for World {
     fn navigation(&mut self) -> Option<&mut dyn NavHost> {
+        Some(self)
+    }
+
+    fn meeting(&mut self) -> Option<&mut dyn MeetHost> {
+        Some(self)
+    }
+
+    fn looks(&mut self) -> Option<&mut dyn LookHost> {
+        Some(self)
+    }
+
+    fn clock(&mut self) -> Option<&mut dyn ClockHost> {
+        Some(self)
+    }
+
+    fn sight(&mut self) -> Option<&mut dyn SightHost> {
         Some(self)
     }
 
@@ -1127,6 +1177,10 @@ impl GameHost for World {
             root,
             scripts: scripts.collect(),
         })
+    }
+
+    fn set_lifetime(&mut self, entity: EntityId, seconds: f32) {
+        self.lives.give(entity, seconds);
     }
 
     fn destroy(&mut self, entity: EntityId) {
@@ -1382,7 +1436,9 @@ impl GameHost for World {
         let known = self.entities.get(entity);
         let known = known.ok_or_else(|| format!("entity {entity} no longer exists"))?;
         let animation = self.animations.get_mut(&entity);
-        if let Some(shape) = name.strip_prefix(SHAPE) {
+        if let Some(look) = name.strip_prefix(LOOK) {
+            self.wear(entity, look, value)?;
+        } else if let Some(shape) = name.strip_prefix(SHAPE) {
             let weight = match value {
                 GraphValue::Number(weight) => Some(weight as f32),
                 _ => None,
@@ -1530,13 +1586,10 @@ impl GameHost for World {
                 // Whoever touches the exit and an enemy at once gets what came first.
                 self.outcome.get_or_insert(request);
             }
-            LevelRequest::Load(name) => match self.levels.get(name) {
-                None => return Err(format!("there is no level `{name}`")),
-                Some(Some(problem)) => {
-                    return Err(format!("level `{name}` cannot be played: {problem}"));
-                }
-                Some(None) => self.change = Some(request),
-            },
+            LevelRequest::Load(name) => {
+                self.can_play(name)?;
+                self.change = Some(request);
+            }
             LevelRequest::Restart => self.change = Some(request),
         }
         Ok(())
@@ -1722,7 +1775,7 @@ fn up_to(way: Vec3) -> Quat {
     }
 }
 
-fn no_action(action: &str) -> String {
+pub(super) fn no_action(action: &str) -> String {
     format!(
         "there is no input action `{action}`; add it to `{}`",
         super::input::INPUT_FILE

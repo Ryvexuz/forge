@@ -98,7 +98,7 @@ fn run(name: &str, source: &str) -> Result<(), String> {
         let (scripts, world) = game.parts();
         let begin = Instant::now();
         scripts.fixed_update(world, 1.0 / 60.0, &[]);
-        scripts.frame_update(world, 1.0 / 60.0);
+        scripts.frame_update(world, 1.0 / 60.0, 1.0 / 60.0);
         times.push(begin.elapsed());
     }
     let faults = game.scripts_mut().take_faults();

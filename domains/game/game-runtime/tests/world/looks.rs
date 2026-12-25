@@ -1,0 +1,226 @@
+//! Lights, colours, effects and things that are not seen, as scripts change them.
+
+use foundation::vec::Vec3;
+use game_runtime::world::{Game, GameOptions, Project, Saves, ShownLight, ShownModel};
+use game_script::{Event, GameHost as _, LogLevel};
+use live_link::level_document::LightKind;
+
+use crate::effects::{FILES, count, files};
+use crate::net::{pairs, write_scripts};
+use crate::support::{Folder, cube, start, wait};
+
+/// A post with a lamp and a fire that hang on it, and a script that does what events say.
+pub const POST: &str = "entity 1 \"Post\"\n  model cube\n  collider box 1 1 1 static\n  script post\n\
+    entity 2 \"Lamp\"\n  parent 1\n  position 0 2 0\n  light point 6 color 1 0.5 0 intensity 2\n\
+    entity 3 \"Fire\"\n  parent 1\n  position 0 1 0\n  effect fire amount 0.5\n";
+
+pub const SCRIPT: &str = r#"
+    local lamp, fire = world.find("Lamp"), world.find("Fire")
+    local own = nil
+    function on_event(name)
+        if name == "red" then
+            lamp:set_light({ color = vector.create(1, 0, 0), intensity = 3 })
+            lamp:set_light({ range = 9 })
+            entity:set_tint(vector.create(0.5, 0.5, 1))
+            entity:set_glow(vector.create(4, 0, 0))
+        end
+        if name == "off" then
+            lamp:set_light({ on = false })
+            fire:set_effect({ on = false })
+        end
+        if name == "usual" then
+            lamp:set_light()
+            fire:set_effect()
+            entity:set_tint()
+            entity:set_glow()
+        end
+        if name == "hide" then entity.visible = false end
+        if name == "show" then entity.visible = true end
+        if name == "play" then own = effects.play("fire", { at = vector.create(9, 5, 0), amount = 0.5 }) end
+        if name == "more" then effects.change(own, { amount = 1, tint = vector.create(0, 1, 0) }) end
+        if name == "say" then
+            local light = lamp:light()
+            print(entity.visible, lamp.visible, light.on, light.color, light.intensity, light.range)
+        end
+        if name == "wrong" then
+            for _, wrong in {
+                function() entity:set_light({ on = true }) end,
+                function() lamp:set_tint(vector.one) end,
+                function() lamp:set_effect({ on = true }) end,
+            } do
+                print(select(2, pcall(wrong)))
+            end
+        end
+    end
+"#;
+
+pub fn build(folder: &Folder) -> std::path::PathBuf {
+    files(folder);
+    folder.write("cube.glb", &cube(6));
+    let mut assets = write_scripts(folder, &[("post", SCRIPT)]);
+    assets.extend(FILES.map(|(name, path)| (name.to_owned(), path.to_owned())));
+    assets.push(("cube".to_owned(), "cube.glb".to_owned()));
+    let body = format!("world\n  gravity 0 -9.81 0\n  remember\n{POST}");
+    folder.level("post", &pairs(&assets), &body)
+}
+
+pub fn say(game: &mut Game, name: &str) {
+    let event = Event {
+        name: name.to_owned(),
+        data: None,
+        sender: None,
+        everywhere: false,
+    };
+    game.send_event(Some(1), event);
+}
+
+/// Colour with strength, and range.
+pub fn lamp(game: &Game) -> Option<(Vec3, f32)> {
+    let picture = game.picture();
+    let lamp = |light: &ShownLight| (light.entity == Some(2)).then_some((light.color, light.kind));
+    picture.lights.iter().find_map(lamp).map(|(color, kind)| {
+        let LightKind::Point { range } = kind else {
+            panic!("{kind:?}");
+        };
+        (color, range)
+    })
+}
+
+/// Tint and glow.
+pub fn colors(game: &Game) -> Option<([f32; 3], [f32; 3])> {
+    let picture = game.picture();
+    let post = |model: &&ShownModel| model.entity == 1;
+    let post = picture.models.iter().find(post);
+    post.map(|model| (model.tint, model.glow))
+}
+
+pub const RED: (Vec3, f32) = (Vec3::new(3.0, 0.0, 0.0), 9.0);
+pub const USUAL: (Vec3, f32) = (Vec3::new(2.0, 1.0, 0.0), 6.0);
+pub const TINTED: ([f32; 3], [f32; 3]) = ([0.5, 0.5, 1.0], [4.0, 0.0, 0.0]);
+pub const PLAIN: ([f32; 3], [f32; 3]) = ([1.0; 3], [0.0; 3]);
+
+#[test]
+fn lights_colours_and_effects_change_and_go_back() {
+    let folder = Folder::new("looks-change");
+    let mut game = start(&build(&folder));
+    wait(&mut game, 90);
+    assert_eq!((lamp(&game), colors(&game)), (Some(USUAL), Some(PLAIN)));
+    // Half of 60 per second, and each lives for one.
+    assert!((28..=31).contains(&count(&game, "sparks")));
+
+    say(&mut game, "red");
+    say(&mut game, "say");
+    wait(&mut game, 2);
+    assert_eq!((lamp(&game), colors(&game)), (Some(RED), Some(TINTED)));
+    say(&mut game, "off");
+    say(&mut game, "say");
+    say(&mut game, "wrong");
+    wait(&mut game, 70);
+    assert_eq!((lamp(&game), count(&game, "sparks")), (None, 0));
+    say(&mut game, "usual");
+    wait(&mut game, 70);
+    assert_eq!((lamp(&game), colors(&game)), (Some(USUAL), Some(PLAIN)));
+    assert!((28..=31).contains(&count(&game, "sparks")));
+
+    let log = game.world_mut().take_log().into_iter();
+    let lines = log.filter(|(level, _)| *level == LogLevel::Info);
+    let lines: Vec<String> = lines
+        .map(|(_, line)| line.split_once(": ").unwrap().1.to_owned())
+        .collect();
+    assert_eq!(
+        lines[..2],
+        ["true true true 1, 0, 0 3 9", "true true false 1, 0, 0 3 9"]
+    );
+    for (line, what) in lines[2..].iter().zip([
+        "`Post` has no light",
+        "`Lamp` has no model",
+        "`Lamp` has no effect of its own",
+    ]) {
+        assert!(line.contains(what), "{line}");
+    }
+    assert_eq!(lines.len(), 5);
+}
+
+#[test]
+fn what_is_hidden_hides_all_that_hangs_on_it() {
+    let folder = Folder::new("looks-hide");
+    let mut game = start(&build(&folder));
+    wait(&mut game, 60);
+    say(&mut game, "hide");
+    say(&mut game, "say");
+    wait(&mut game, 2);
+    let picture = game.picture();
+    let empty = (
+        picture.models.len(),
+        picture.lights.len(),
+        picture.effects.len(),
+    );
+    assert_eq!(empty, (0, 0, 0));
+    let log = game.world_mut().take_log();
+    assert!(
+        log[0].1.ends_with("false true true 1, 0.5, 0 2 6"),
+        "{log:?}"
+    );
+    // It is still there.
+    let ray = game_script::Ray {
+        origin: Vec3::new(0.0, 5.0, 0.0),
+        direction: Vec3::Y * -1.0,
+        max_distance: 10.0,
+        ignore: None,
+    };
+    assert_eq!(game.world().raycast(ray).map(|hit| hit.entity), Some(1));
+    say(&mut game, "show");
+    wait(&mut game, 2);
+    assert_eq!((lamp(&game), colors(&game)), (Some(USUAL), Some(PLAIN)));
+    // It went on burning.
+    assert!(count(&game, "sparks") > 25);
+}
+
+#[test]
+fn a_running_effect_changes() {
+    let folder = Folder::new("looks-effect");
+    let mut game = start(&build(&folder));
+    say(&mut game, "off");
+    say(&mut game, "play");
+    wait(&mut game, 90);
+    assert!((28..=31).contains(&count(&game, "sparks")));
+    say(&mut game, "more");
+    wait(&mut game, 70);
+    let burning = count(&game, "sparks");
+    assert!((57..=62).contains(&burning), "{burning}");
+    let picture = game.picture();
+    let tints: Vec<_> = picture
+        .effects
+        .iter()
+        .map(|e| e.running.tuning.tint)
+        .collect();
+    assert!(tints.contains(&[0.0, 1.0, 0.0, 1.0]), "{tints:?}");
+}
+
+#[test]
+fn looks_are_in_saved_games() {
+    let folder = Folder::new("looks-saved");
+    let level = build(&folder);
+    let data = folder.0.join("data");
+    let play = || {
+        let options = GameOptions {
+            saves: Saves::open(&data, "one").unwrap(),
+            ..GameOptions::default()
+        };
+        let mut game = Game::new(Project::open(&level).unwrap(), options).unwrap();
+        wait(&mut game, 5);
+        game
+    };
+    let mut game = play();
+    say(&mut game, "red");
+    wait(&mut game, 5);
+    game.save().unwrap();
+    drop(game);
+    let mut game = play();
+    assert_eq!((lamp(&game), colors(&game)), (Some(RED), Some(TINTED)));
+    say(&mut game, "hide");
+    wait(&mut game, 5);
+    game.save().unwrap();
+    drop(game);
+    assert_eq!(colors(&play()), None);
+}

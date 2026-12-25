@@ -5,12 +5,19 @@ mod common;
 
 use common::*;
 use game_script::headless::{HeadlessGame, STEP};
-use game_script::{Audience, Call, CallTarget, FIRST_LOCAL_ID, GameHost as _, ScriptValue, Side};
-use live_link::level_document::Body;
+use game_script::{
+    Audience, Call, CallTarget, Contact, ContactKind, FIRST_LOCAL_ID, GameHost as _, ScriptValue,
+    Side,
+};
+use live_link::level_document::{Body, Components};
 
 const DEDICATED: Side = Side {
     server: true,
     shows: false,
+};
+const ALONE: Side = Side {
+    server: true,
+    shows: true,
 };
 const REMOTE: Side = Side {
     server: false,
@@ -42,7 +49,7 @@ fn remote(source: &str) -> HeadlessGame {
 
 fn show(game: &mut HeadlessGame, step: u32) {
     let (scripts, world) = game.parts();
-    scripts.client_update(world, f64::from(step) * STEP);
+    scripts.client_update(world, (f64::from(step) * STEP, STEP), &[]);
 }
 
 const EVERY_HOOK: &str = r#"
@@ -96,10 +103,67 @@ fn each_hook_runs_where_it_belongs() {
     let (scripts, world) = game.parts();
     scripts.control(world, 1, (STEP, STEP), false);
     scripts.control(world, 1, (STEP, STEP), true);
-    scripts.frame_update(world, STEP);
+    scripts.frame_update(world, STEP, STEP);
     let expected = ["client_start", "event local", "control", "frame_update"];
     assert_eq!(printed(&game), expected, "nothing is printed in a replay");
     no_faults(&mut game);
+}
+
+#[test]
+fn what_only_one_computer_has_lives_there() {
+    let spark = r#"
+function start() print("start") task.delay(0.05, function() print("timer") end) end
+function client_start() print("client_start") end
+function fixed_update() entity.position += vector.create(1, 0, 0) end
+function on_destroy() print("on_destroy", entity.position.x) end
+function on_trigger_enter(other) print("met", other.id) end
+"#;
+    let owner = r#"
+function client_start()
+    world.spawn("spark", vector.zero, { lifetime = 0.1 })
+    shown = world.spawn("plain", vector.zero)
+end
+function frame_update() if shown and world.time() > 0.08 then shown:destroy() shown = nil end end
+"#;
+    let expected = ["start", "client_start", "met 1", "timer", "on_destroy 5"];
+    let build = || {
+        build()
+            .script("spark", spark)
+            .script("a", owner)
+            .prefab("spark", vec![script("spark")])
+            .prefab("plain", vec![Components::default()])
+            .entity(1, "a")
+            .start()
+    };
+    let met = |game: &HeadlessGame| {
+        let spark = game.world().find_by_name("spark 1");
+        let contact = |a| Contact {
+            a,
+            b: 1,
+            kind: ContactKind::TriggerEnter,
+        };
+        spark.into_iter().map(contact).collect::<Vec<_>>()
+    };
+    for side in [ALONE, REMOTE] {
+        let mut game = build();
+        game.parts().1.side = side;
+        for step in 1..=12 {
+            let contacts = if step == 3 { met(&game) } else { Vec::new() };
+            let (scripts, world) = game.parts();
+            for id in world.grow_old() {
+                scripts.destroy(id);
+            }
+            if side.server {
+                scripts.fixed_update(world, STEP, &contacts);
+            } else {
+                scripts.client_update(world, (f64::from(step) * STEP, STEP), &contacts);
+            }
+            scripts.frame_update(world, STEP, STEP);
+        }
+        no_faults(&mut game);
+        assert_eq!(printed(&game), expected, "{side:?}");
+        assert!(game.world().find_by_name("plain 1").is_none());
+    }
 }
 
 #[test]

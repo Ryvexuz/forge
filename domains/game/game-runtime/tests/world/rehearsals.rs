@@ -5,6 +5,7 @@ use std::time::Duration;
 use game_runtime::world::{CostReport, Outcome, Rehearsed, Source, refresh, rehearse};
 use game_script::ScriptCost;
 
+use crate::breaking::wav;
 use crate::support::{Folder, copy_folder, key_and_door, start, step};
 
 fn play(name: &str, instructions: &str) -> Result<Rehearsed, String> {
@@ -77,6 +78,121 @@ fn what_goes_wrong_is_named_with_its_line() {
         ),
     ] {
         let error = play(&format!("rehearse_{name}"), instructions).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+/// Two buttons that appear late, two lamps, and a box that counts how often `use` was pressed.
+const ROOM: &str = r#"
+    function start()
+        entity:set("used", 0)
+        task.delay(0.5, function()
+            ui.show("menu", ui.row {
+                ui.button { "Left", on_press = function() print("left") entity:set("left", true) end },
+                ui.column { grow = 1 },
+                ui.button { "Right", on_press = function() entity:set("right", true) end },
+            })
+        end)
+    end
+    function fixed_update()
+        if input.pressed("use") then
+            entity:set("used", entity:get("used") + 1)
+            audio.play("one")
+            audio.play("two")
+            if entity:get("used") == 4 then game.lose("Too often") end
+        end
+    end
+    local up, around = 0, 0
+    function frame_update()
+        up = math.clamp(up - input.value("look_y") * 5, -80, 80)
+        around -= input.value("look_x") * 5
+        world.find("Eye").rotation = vector.create(up, around, 0)
+    end
+"#;
+
+fn play_room(name: &str, instructions: &str) -> Result<Rehearsed, String> {
+    let folder = Folder::new(name);
+    folder.write("room.luau", ROOM.as_bytes());
+    folder.write("one.wav", &wav());
+    folder.write("two.wav", &wav());
+    folder.write(
+        "levels/input.toml",
+        b"[actions]\nuse = [\"e\"]\nlook_x = [\"mouse:x\"]\nlook_y = [\"mouse:y\"]\n",
+    );
+    let level = folder.level(
+        "room",
+        &[
+            ("room", "room.luau"),
+            ("one", "one.wav"),
+            ("two", "two.wav"),
+        ],
+        "entity 1 \"Room\"\n  script room\n\
+         entity 2 \"Eye\"\n  position 0 1 0\n  camera fov 60 near 0.1 far 100\n\
+         entity 3 \"Lamp\"\n  position 5 0 -5\n  light point 3\n\
+         entity 4 \"Lamp\"\n  position -5 4 5\n  light point 3\n",
+    );
+    let file = folder.0.join("play.txt");
+    std::fs::write(&file, instructions).unwrap();
+    rehearse(Source::Level(&level), &file)
+}
+
+#[test]
+fn instructions_do_what_somebody_would_do() {
+    let play = "
+        size 640 480
+        press Right
+        expect Room right = true
+        size 1600 500
+        press Right
+        press Left
+        expect Room left = true
+        tap e
+        expect heard one
+        expect heard two
+        hold e
+        wait 2
+        let go e
+        hold e
+        let go e
+        tap e
+        expect Room used = 4
+        expect heard one or won
+        listen
+        aim Lamp
+        aim Lamp#2 -1
+        expect Lamp x > 4
+        expect Lamp#2 y = 4
+        expect there Lamp#2
+        expect gone Lamp#3
+        show Lamp
+        expect won or lost
+    ";
+    play_room("rehearse_room", play).unwrap();
+    for (name, instructions, reason) in [
+        (
+            "listen",
+            "tap e\nlisten\nexpect heard one",
+            "no `one` was heard",
+        ),
+        (
+            "again",
+            "tap e\nexpect heard one\nexpect heard one",
+            "only {\"two\"}",
+        ),
+        ("missing", "press Middle", "it has `Left`, `Right`"),
+        ("aim", "aim Lamp#3", "there is no `Lamp#3`"),
+        (
+            "either",
+            "expect won or gone Eye",
+            "it is Playing, and `Eye` is there",
+        ),
+        (
+            "lost",
+            "tap e\ntap e\ntap e\nhold e\nuntil 90000 won or gone Room",
+            "after 300 steps it is Lost(\"Too often\"), and `Room` is there, and the game is lost",
+        ),
+    ] {
+        let error = play_room(&format!("rehearse_room_{name}"), instructions).unwrap_err();
         assert!(error.contains(reason), "{error}");
     }
 }

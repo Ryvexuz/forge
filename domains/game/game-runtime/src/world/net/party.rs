@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use game_script::{
-    AnimationRequest, Call, CallTarget, EffectRequest, EntityId, GraphValue, MusicRequest,
-    NetRules, PlayerId, PlayerInfo, Side, SoundRequest, StingerRequest,
+    AnimationRequest, Call, CallTarget, EffectChange, EffectRequest, EntityId, GraphValue,
+    MusicRequest, NetRules, PlayerId, PlayerInfo, Side, SoundRequest, StingerRequest,
 };
 
 use super::past::{Past, Sight};
@@ -118,6 +118,8 @@ pub struct News {
     pub music: Vec<NewMusic>,
     pub stingers: Vec<StingerRequest>,
     pub effects: Vec<NewEffect>,
+    /// Changes to effects that go on, by handle.
+    pub tuned: Vec<(u64, EffectChange)>,
     /// Effects that were stopped.
     pub ended: Vec<u64>,
     pub calls: Vec<NewCall>,

@@ -233,10 +233,10 @@ impl World {
         }
     }
 
-    /// Where an entity is next to what carries it, also while it waits for that.
+    /// Where the steps have an entity next to what carries it, also while it waits for that.
     pub(super) fn place_next_to(&self, id: EntityId) -> Option<Transform> {
         let waits = self.waiting.get(&id).map(|(_, local)| *local);
-        waits.or_else(|| Some(self.entities.get(id)?.local()))
+        waits.or_else(|| Some(self.entities.get(id)?.stepped()))
     }
 
     /// How something hangs that a saved game or a server knows about. What it hangs on may be gone.
