@@ -41,6 +41,14 @@ pub const MAX_PARENT_DEPTH: usize = 64;
 pub const MAX_HEIGHTFIELD_SIDE: usize = 1_025;
 pub const MAX_GROUND_LAYERS: usize = 8;
 pub const MAX_WORLD_LAYERS: usize = 64;
+/// Sizes of walker in one level, each with a surface of its own.
+pub const MAX_NAV_SIZES: usize = 4;
+/// Ground areas besides `ground`.
+pub const MAX_NAV_AREAS: usize = 63;
+/// The finest squares a surface is measured in, in metres.
+pub const MIN_NAV_CELL: f32 = 0.05;
+/// What ordinary ground is called.
+pub const NAV_GROUND: &str = "ground";
 /// Smallest side of a [`Parts::cell`] in metres.
 pub const MIN_CELL: f32 = 8.0;
 /// How many cells [`Parts::reach`] may span, so that one step can look at all of them.
@@ -111,6 +119,12 @@ pub struct WorldSettings {
     pub layers: BTreeMap<String, bool>,
     /// What changes in the level is kept in the saved game.
     pub remember: bool,
+    /// The sizes that walkers can have, each with a surface of its own. The first is the one a
+    /// walker gets that names none. Empty means the level has no navigation.
+    pub navigation: Vec<NavSize>,
+    /// What a metre costs in the ground areas that `nav-volume` and `nav-link` lines name.
+    /// Ordinary ground is `ground` and costs 1.
+    pub nav_areas: BTreeMap<String, f32>,
     pub properties: BTreeMap<String, Value>,
 }
 
@@ -154,6 +168,8 @@ impl Default for WorldSettings {
             parts: None,
             layers: BTreeMap::new(),
             remember: false,
+            navigation: Vec::new(),
+            nav_areas: BTreeMap::new(),
             properties: BTreeMap::new(),
         }
     }
@@ -394,6 +410,9 @@ pub enum ComponentKind {
     Sound,
     Reverb,
     Camera,
+    Walker,
+    NavLink,
+    NavVolume,
     Spawn,
     Script,
     Tags,
@@ -401,7 +420,7 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::Model,
         Self::Collider,
         Self::Light,
@@ -409,6 +428,9 @@ impl ComponentKind {
         Self::Sound,
         Self::Reverb,
         Self::Camera,
+        Self::Walker,
+        Self::NavLink,
+        Self::NavVolume,
         Self::Spawn,
         Self::Script,
         Self::Tags,
@@ -424,6 +446,9 @@ impl ComponentKind {
             Self::Sound => "sound",
             Self::Reverb => "reverb",
             Self::Camera => "camera",
+            Self::Walker => "walker",
+            Self::NavLink => "nav-link",
+            Self::NavVolume => "nav-volume",
             Self::Spawn => "spawn",
             Self::Script => "script",
             Self::Tags => "tags",
@@ -441,6 +466,9 @@ pub struct Components {
     pub sound: Option<Sound>,
     pub reverb: Option<ReverbZone>,
     pub camera: Option<Camera>,
+    pub walker: Option<Walker>,
+    pub nav_link: Option<NavLink>,
+    pub nav_volume: Option<NavVolume>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,
     pub script: Option<Script>,
@@ -632,6 +660,78 @@ pub struct Camera {
     pub far: f32,
     /// The camera the level starts with.
     pub active: bool,
+}
+
+/// A size of walker, and how its surface is built.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavSize {
+    /// What walkers and scripts call it. Only the first may go without.
+    pub name: Option<String>,
+    pub radius: f32,
+    pub height: f32,
+    /// Highest step it walks up.
+    pub climb: f32,
+    /// Steepest ground it walks on, in degrees.
+    pub slope: f32,
+    /// Width of the squares the ground is measured in. `None` takes half the radius.
+    pub cell: Option<f32>,
+}
+
+impl NavSize {
+    /// The width of the squares the ground is measured in.
+    pub fn cell_size(&self) -> f32 {
+        self.cell
+            .unwrap_or_else(|| (self.radius * 0.5).clamp(MIN_NAV_CELL, 0.25))
+    }
+}
+
+/// An entity that finds its own way and walks it. It needs a character or kinematic collider.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Walker {
+    /// Metres per second.
+    pub speed: f32,
+    /// Metres per second squared.
+    pub acceleration: f32,
+    /// Others give way to a higher number.
+    pub priority: u8,
+    /// Which of the world's `navigation` sizes it is. `None` is the first.
+    pub size: Option<String>,
+}
+
+impl Walker {
+    pub const DEFAULT_ACCELERATION: f32 = 12.0;
+
+    pub fn new(speed: f32) -> Self {
+        Self {
+            speed,
+            acceleration: Self::DEFAULT_ACCELERATION,
+            priority: 0,
+            size: None,
+        }
+    }
+}
+
+/// A way that walking alone does not take: a jump, a ladder, a door to open. It starts where the
+/// entity is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavLink {
+    /// Where it leads, in the entity's own space.
+    pub end: [f32; 3],
+    /// Only from the start to the end.
+    pub one_way: bool,
+    /// The area type of the crossing. `None` is ordinary ground.
+    pub area: Option<String>,
+    /// Added to the cost of its length.
+    pub cost: f32,
+}
+
+/// A box that changes what the ground inside it counts as.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavVolume {
+    /// Full side lengths, centred on the entity.
+    pub size: [f32; 3],
+    /// `None` means that nobody can walk there.
+    pub area: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]

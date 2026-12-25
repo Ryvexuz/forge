@@ -12,9 +12,9 @@ use foundation::vec::Vec3;
 use super::{
     Animation, Asset, AssetKind, Body, Camera, Collider, ComponentKind, Components, Content,
     Effect, Entity, Fog, GroundLayer, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light,
-    LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, Override, Parts,
-    Prefab, PrefabInstance, PrefabNode, ReverbShape, ReverbZone, Script, Shape, Sound, Sun,
-    Terrain, Value, WorldSettings,
+    LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, NavLink,
+    NavSize, NavVolume, Override, Parts, Prefab, PrefabInstance, PrefabNode, ReverbShape,
+    ReverbZone, Script, Shape, Sound, Sun, Terrain, Value, Walker, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -184,6 +184,41 @@ impl Writer {
             line.push_str(if camera.active { " active" } else { "" });
             self.line(&line);
         }
+        if let Some(walker) = &c.walker {
+            let mut line = format!(
+                "walker speed {} acceleration {}",
+                number(walker.speed),
+                number(walker.acceleration)
+            );
+            if walker.priority != 0 {
+                let _ = write!(line, " priority {}", walker.priority);
+            }
+            if let Some(size) = &walker.size {
+                let _ = write!(line, " size {size}");
+            }
+            self.line(&line);
+        }
+        if let Some(link) = &c.nav_link {
+            let mut line = format!("nav-link end {}", numbers(&link.end));
+            line.push_str(if link.one_way { " one-way" } else { "" });
+            if let Some(area) = &link.area {
+                let _ = write!(line, " area {area}");
+            }
+            if link.cost != 0.0 {
+                let _ = write!(line, " cost {}", number(link.cost));
+            }
+            self.line(&line);
+        }
+        if let Some(volume) = &c.nav_volume {
+            let mut line = format!("nav-volume box {}", numbers(&volume.size));
+            match &volume.area {
+                Some(area) => {
+                    let _ = write!(line, " area {area}");
+                }
+                None => line.push_str(" blocked"),
+            }
+            self.line(&line);
+        }
         if let Some(group) = &c.spawn {
             self.line(&format!("spawn {group}"));
         }
@@ -267,6 +302,27 @@ impl Writer {
         }
         if world.remember {
             self.line("remember");
+        }
+        for size in &world.navigation {
+            let mut line = "navigation".to_owned();
+            if let Some(name) = &size.name {
+                let _ = write!(line, " {name}");
+            }
+            let _ = write!(
+                line,
+                " radius {} height {} climb {} slope {}",
+                number(size.radius),
+                number(size.height),
+                number(size.climb),
+                number(size.slope)
+            );
+            if let Some(cell) = size.cell {
+                let _ = write!(line, " cell {}", number(cell));
+            }
+            self.line(&line);
+        }
+        for (name, cost) in &world.nav_areas {
+            self.line(&format!("nav-area {name} cost {}", number(*cost)));
         }
         self.values("property", &world.properties);
     }
@@ -448,6 +504,15 @@ impl<'a> Line<'a> {
             *slot = self.parse(what)?;
         }
         Ok(out)
+    }
+
+    /// The next word has to be `word`.
+    fn keyword(&mut self, word: &str) -> Read<()> {
+        if self.take(word) {
+            Ok(())
+        } else {
+            Err(self.error(format!("`{word}` is expected here")))
+        }
     }
 
     /// Takes the next word if it is `word`.
@@ -689,6 +754,49 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             camera.active = line.take("active");
             c.camera = Some(camera);
         }
+        "walker" => {
+            line.keyword("speed")?;
+            let mut walker = Walker::new(line.parse("a speed")?);
+            if line.take("acceleration") {
+                walker.acceleration = line.parse("an acceleration")?;
+            }
+            if line.take("priority") {
+                walker.priority = line.parse("a priority from 0 to 255")?;
+            }
+            if line.take("size") {
+                walker.size = Some(line.name("a navigation size")?);
+            }
+            c.walker = Some(walker);
+        }
+        "nav-link" => {
+            line.keyword("end")?;
+            let mut link = NavLink {
+                end: line.floats("where it leads")?,
+                one_way: line.take("one-way"),
+                area: None,
+                cost: 0.0,
+            };
+            if line.take("area") {
+                link.area = Some(line.name("an area name")?);
+            }
+            if line.take("cost") {
+                link.cost = line.parse("a cost")?;
+            }
+            c.nav_link = Some(link);
+        }
+        "nav-volume" => {
+            line.keyword("box")?;
+            let size = line.floats("a box size")?;
+            let area = if line.take("area") {
+                Some(line.name("an area name")?)
+            } else {
+                line.keyword("blocked").map_err(|_| {
+                    line.error("a volume needs `area NAME` or `blocked` after its size")
+                })?;
+                None
+            };
+            c.nav_volume = Some(NavVolume { size, area });
+        }
         "spawn" => c.spawn = Some(line.name("a spawn group")?),
         "script" => {
             c.script = Some(Script {
@@ -824,7 +932,16 @@ fn once_key(key: &str) -> &str {
 fn repeats(key: &str) -> bool {
     matches!(
         key,
-        "property" | "param" | "override" | "stamp" | "row" | "layer" | "mix-row" | "without"
+        "property"
+            | "param"
+            | "override"
+            | "stamp"
+            | "row"
+            | "layer"
+            | "mix-row"
+            | "without"
+            | "navigation"
+            | "nav-area"
     )
 }
 
@@ -1083,6 +1200,43 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
             }
         }
         "remember" => world.remember = true,
+        "navigation" => {
+            let name = if line.take("radius") {
+                None
+            } else {
+                let name = line.name("`radius` or a name")?;
+                line.keyword("radius")?;
+                Some(name)
+            };
+            let radius = line.parse("a radius")?;
+            line.keyword("height")?;
+            let height = line.parse("a height")?;
+            line.keyword("climb")?;
+            let climb = line.parse("a step height")?;
+            line.keyword("slope")?;
+            let slope = line.parse("a slope in degrees")?;
+            let cell = if line.take("cell") {
+                Some(line.parse("a cell size")?)
+            } else {
+                None
+            };
+            world.navigation.push(NavSize {
+                name,
+                radius,
+                height,
+                climb,
+                slope,
+                cell,
+            });
+        }
+        "nav-area" => {
+            let name = line.name("an area name")?;
+            line.keyword("cost")?;
+            let cost = line.parse("a cost")?;
+            if world.nav_areas.insert(name.clone(), cost).is_some() {
+                return Err(line.error(format!("area `{name}` is given twice")));
+            }
+        }
         "property" => line.insert_value(&mut world.properties)?,
         _ => return Ok(false),
     }

@@ -57,7 +57,7 @@ entity 1 "First coin"
 
 | Block | Lines |
 |---|---|
-| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `parts`, `layer`, `remember`, `property` |
+| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `stamp`, `heights`, `row`, `layer`, `mix`, `mix-row` |
 | `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
@@ -72,7 +72,8 @@ Components: `model ASSET [animation "clip" | graph ASSET]`, `collider box|sphere
 MASS|kinematic|character MASS|sensor [friction] [bounce] [offset]`, `light
 directional|point|spot ...`, `effect ASSET [amount A] [size S] [speed S] [tint R G B OPACITY]`,
 `sound ASSET [event "name"] ...`, `reverb sphere R | box X Y Z [decay] [damping] [wet] [send] [fade]
-[priority]`, `camera ...`, `spawn GROUP`, `script ASSET` followed
+[priority]`, `camera ...`, `walker ...`, `nav-link ...`, `nav-volume ...` (see
+[Navigation](#navigation)), `spawn GROUP`, `script ASSET` followed
 by `param` lines, `tags ...`, `property`. A `character` has to be a capsule. It stays upright, and
 its game moves it.
 
@@ -101,6 +102,42 @@ remember
 In an `entity` block, `always` keeps the entity loaded wherever the players are, and `layer NAME` puts
 it into a layer. Both count for the outermost entity. What hangs on it is loaded together with it.
 
+## Navigation
+
+A level without a `navigation` line has none, and pays nothing for it. With one, the engine works
+out where walkers can stand and leads them there. In the `world` block:
+
+```text
+navigation radius 0.4 height 1.8 climb 0.35 slope 50
+navigation giant radius 1.2 height 3 climb 0.6 slope 40 cell 0.3
+nav-area mud cost 4
+```
+
+- `navigation [NAME] radius R height H climb C slope D [cell S]` is a size of walker with a surface
+  of its own, up to four. The first is the one a walker or a script gets that names none, and only
+  it may go without a name. `climb` is the highest step it walks up, `slope` the steepest ground in
+  degrees. `cell` is the width of the squares the ground is measured in; without it, half the radius
+  and at most 0.25 m. Finer is more exact and takes longer to build.
+- `nav-area NAME cost N` is a kind of ground where a metre costs N times as much as ordinary ground,
+  from 1 to 1000, so walkers go around it when that is shorter for them. Ordinary ground is called
+  `ground`.
+
+The ground walkers stand on is the terrain and the colliders that are `static`, or `kinematic` and at
+rest. A kinematic thing that moves is walked around, and becomes ground where it comes to rest. So a
+door is a kinematic box. Things that are `dynamic` and characters that do not walk by themselves are
+walked around.
+
+In an `entity` or `node` block:
+
+- `walker speed S [acceleration A] [priority P] [size NAME]` walks by itself where a script sends it.
+  It needs a `character` or `kinematic` collider no bigger than its navigation size. `acceleration`
+  is 12 without one. Walkers give way to those with a higher `priority` (0 to 255).
+- `nav-link end X Y Z [one-way] [area NAME] [cost N]` is a way from the entity to `end` (in the
+  entity's own space) that walking does not find: a jump, a ladder. Both ends have to be on ground.
+  It goes both ways unless it says `one-way`. `cost` is added to its length.
+- `nav-volume box X Y Z (area NAME | blocked)` gives the ground inside the box around the entity
+  another kind, or makes it impassable. The box turns with the entity around the vertical.
+
 ## Ground
 
 Heights are a grid of points over the whole terrain, `row` by row along z, each from low to high x.
@@ -123,7 +160,8 @@ them. `LevelDocument::read_asset` checks the bytes it returns.
 
 ## Limits
 
-Cells at least 8 m wide, a `reach` of at most 32 cells, 64 layers of entities.
+Cells at least 8 m wide, a `reach` of at most 32 cells, 64 layers of entities, four navigation sizes
+and 63 kinds of ground besides `ground`.
 
 100,000 entities in the file, 400,000 after prefabs are unfolded, 1,000 nodes per prefab, 64
 parents above an entity, 64 MiB per file. A prefab cannot contain another prefab.
