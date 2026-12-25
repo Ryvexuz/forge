@@ -31,7 +31,8 @@ impl Vertex {
     }
 }
 
-/// Indexed triangles. Both sides are drawn.
+/// Indexed triangles. Both sides are drawn, but others may ask which one is the front: from there,
+/// the corners of a triangle go around counterclockwise.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
@@ -56,7 +57,13 @@ impl Mesh {
                     ..Vertex::new(std::array::from_fn(|k| dir[k] * half[k]), normal)
                 });
             }
-            mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+            // The same way around both faces of an axis is the front of only one of them.
+            let corners = if sign > 0.0 {
+                [0, 1, 2, 0, 2, 3]
+            } else {
+                [0, 2, 1, 0, 3, 2]
+            };
+            mesh.indices.extend(corners.map(|i| first + i));
         }
         mesh
     }
@@ -83,7 +90,7 @@ impl Mesh {
             for side in 0..sides {
                 let a = ring * (sides + 1) + side;
                 let b = a + sides + 1;
-                mesh.indices.extend([a, b, a + 1, a + 1, b, b + 1]);
+                mesh.indices.extend([a, a + 1, b, a + 1, b + 1, b]);
             }
         }
         mesh
@@ -759,4 +766,43 @@ impl Frame<'_> {
 
 pub(super) fn is_finite(v: Vec3) -> bool {
     v.iter().all(|c| c.is_finite())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_front_of_every_triangle_is_outside() {
+        let minus = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        for (name, mesh) in [
+            ("cuboid", Mesh::cuboid([1.0, 2.0, 0.5])),
+            ("sphere", Mesh::sphere(1.5, 12)),
+        ] {
+            let mut areas = 0;
+            for corners in mesh.indices.as_chunks::<3>().0 {
+                let [a, b, c] = corners.map(|i| mesh.vertices[i as usize]);
+                let (u, v) = (
+                    minus(b.position, a.position),
+                    minus(c.position, a.position),
+                );
+                let front = [
+                    u[1] * v[2] - u[2] * v[1],
+                    u[2] * v[0] - u[0] * v[2],
+                    u[0] * v[1] - u[1] * v[0],
+                ];
+                // At the poles of a sphere, two corners are the same place.
+                if dot(front, front) < 1e-10 {
+                    continue;
+                }
+                areas += 1;
+                for corner in [a, b, c] {
+                    let toward = dot(front, corner.normal);
+                    assert!(toward > 0.0, "{name}: {corners:?} shows its back");
+                }
+            }
+            assert!(areas >= 12, "{name}: {areas}");
+        }
+    }
 }
