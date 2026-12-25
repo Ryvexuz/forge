@@ -86,6 +86,29 @@ impl Unit {
             ("lb", 0.453_592_37),
         ],
     };
+    /// How loud something is beside what it was.
+    pub const DECIBELS: Self = Self {
+        shown: "dB",
+        scale: 1.0,
+        accepts: &[("dB", 1.0)],
+    };
+    /// Beats in a minute.
+    pub const TEMPO: Self = Self {
+        shown: "bpm",
+        scale: 1.0,
+        accepts: &[("bpm", 1.0)],
+    };
+    pub const HERTZ: Self = Self {
+        shown: "Hz",
+        scale: 1.0,
+        accepts: &[("Hz", 1.0), ("kHz", 1e3)],
+    };
+    /// Twelve of them double the pitch.
+    pub const SEMITONES: Self = Self {
+        shown: "st",
+        scale: 1.0,
+        accepts: &[("st", 1.0), ("ct", 0.01), ("oct", 12.0)],
+    };
     /// Stored from 0 to 1.
     pub const PERCENT: Self = Self {
         shown: "%",

@@ -1,0 +1,19 @@
+[package]
+name = "sound-screen"
+version = "0.1.0"
+edition.workspace = true
+# studio-ui needs it.
+rust-version = "1.95"
+publish = false
+description = "The editor for sound banks as a panel of Studio: events, music and mixer settings that can be heard while they are made"
+
+[dependencies]
+asset-db = { path = "../../../core/asset-db" }
+foundation = { path = "../../../core/foundation" }
+game-audio = { path = "../../../platform/game-audio" }
+game-runtime = { path = "../game-runtime" }
+live-link = { path = "../../../core/live-link" }
+studio-ui = { path = "../../../platform/ui" }
+
+[lints]
+workspace = true

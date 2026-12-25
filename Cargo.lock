@@ -4016,6 +4016,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sound-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "foundation",
+ "game-audio",
+ "game-runtime",
+ "live-link",
+ "studio-ui",
+]
+
+[[package]]
 name = "spade"
 version = "2.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

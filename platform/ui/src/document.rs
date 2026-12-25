@@ -117,6 +117,11 @@ impl<F: Format> Document<F> {
         }
     }
 
+    /// Whether a drag or the like is under way.
+    pub fn is_changing(&self) -> bool {
+        self.open.is_some()
+    }
+
     /// Begin something that becomes one step, such as a drag.
     pub fn token(&mut self) -> u64 {
         self.last += 1;
@@ -388,15 +393,12 @@ impl<F: Format> Document<F> {
         name: &str,
         spec: AssetSpec<'_>,
         now: Option<&str>,
-        set: impl FnOnce(&mut F::Content, Option<String>),
+        set: impl FnOnce(&mut F::Content, Option<String>) -> Result<(), F::Error>,
     ) {
         let mut values = [now.map(str::to_owned)];
         let edit = rows.asset(name, &mut values, spec);
         let [to] = values;
-        self.apply(name, edit, |content| {
-            set(content, to);
-            Ok(())
-        });
+        self.apply(name, edit, |content| set(content, to));
     }
 }
 
