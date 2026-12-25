@@ -17,7 +17,7 @@ use super::super::breaking::CRUMBS;
 use super::super::entities::Entity;
 use super::super::models::Animation;
 use super::super::state::{STEP, World};
-use super::{Doll, Fall, LimpState, into_world, out_of_world, shape_ray, size_of, solid};
+use super::{AGAIN, Doll, Fall, LimpState, into_world, out_of_world, shape_ray, size_of, solid};
 
 /// Seconds in which a figure that others let fall goes over to what they say.
 const OVER: f64 = 0.1;
@@ -374,9 +374,31 @@ impl World {
     }
 }
 
+impl World {
+    /// Lets those stand up who wait for room.
+    pub(in super::super) fn rise_when_free(&mut self) -> Result<(), String> {
+        let mut ready = Vec::new();
+        for (id, limp) in &mut self.bodies.limps.all {
+            if let Some((blend, wait)) = &mut limp.rises {
+                *wait = wait.saturating_sub(1);
+                if *wait == 0 {
+                    ready.push((*id, *blend));
+                }
+            }
+        }
+        for (id, blend) in ready {
+            self.get_up(id, blend, true)?;
+        }
+        Ok(())
+    }
+}
+
 impl LimpHost for World {
     fn go_limp(&mut self, entity: EntityId, fall: Falling) -> Result<(), String> {
         self.fall(entity, false, 0.0)?;
+        if let Some(limp) = self.bodies.limps.all.get_mut(&entity) {
+            limp.rises = None;
+        }
         if fall.stiff.is_some() || fall.soften.is_some() || fall.protect.is_some() {
             self.brace(entity, &fall)?;
         }
@@ -441,11 +463,17 @@ impl LimpHost for World {
         }))
     }
 
-    fn get_up(&mut self, entity: EntityId, blend: f32) -> Result<Option<LyingOn>, String> {
+    fn get_up(
+        &mut self,
+        entity: EntityId,
+        blend: f32,
+        when_free: bool,
+    ) -> Result<Option<LyingOn>, String> {
         let old = self.known(entity)?.world();
-        let Some(limp) = self.bodies.limps.all.get(&entity) else {
+        let Some(limp) = self.bodies.limps.all.get_mut(&entity) else {
             return Ok(None);
         };
+        limp.rises = when_free.then_some((blend, AGAIN));
         let (Some(hips), Some(figure)) = (limp.limbs.first(), self.entities.get(limp.figure))
         else {
             return Ok(None);

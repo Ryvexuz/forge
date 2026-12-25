@@ -29,6 +29,7 @@ use super::project::Project;
 use super::run::{Source, print_log};
 use super::show::Show;
 use super::sound::SoundCommand;
+use super::speaker::is_mute;
 use super::state::STEP;
 
 /// Images drawn before one that is kept, for what builds up over several.
@@ -67,6 +68,10 @@ enum Act {
     Wait(u32),
     /// Until a check is true, for this many steps at most.
     Until(u32, Check),
+    /// Does these over and over until the check is true, for this many steps at most.
+    Repeat(u32, Check, Vec<Line>),
+    /// Where a `repeat` ends. Only while reading.
+    End,
     Expect(Check),
     Hold(Binding, f32),
     LetGo(Binding),
@@ -317,8 +322,10 @@ impl Check {
             }
             Self::Heard(sound) => {
                 let heard = &memory.heard;
-                let found = heard.contains(sound);
-                (!found).then(|| format!("no `{sound}` was heard, only {heard:?}"))
+                if !heard.contains(sound) {
+                    return Some(format!("no `{sound}` was heard, only {heard:?}"));
+                }
+                is_mute(game, sound)
             }
             Self::Open(name) => (!is_open(name)).then(|| format!("`{name}` is not open")),
             Self::Closed(name) => is_open(name).then(|| format!("`{name}` is open")),
@@ -416,6 +423,11 @@ impl Act {
             [] => return Ok(None),
             ["wait", count] => Self::Wait(steps(count)?),
             ["until", count, ref check @ ..] => Self::Until(steps(count)?, Check::parse(check)?),
+            ["repeat", count, "until", ref check @ ..] => {
+                Self::Repeat(steps(count)?, Check::parse(check)?, Vec::new())
+            }
+            ["repeat", ..] => return Err("expected repeat STEPS until CHECK".to_owned()),
+            ["end"] => Self::End,
             ["expect", ref check @ ..] => Self::Expect(Check::parse(check)?),
             ["hold", control] => Self::Hold(held(control)?, 1.0),
             ["hold", control, value] => {
@@ -532,7 +544,8 @@ fn held(name: &str) -> Result<Binding, String> {
 type Line = (usize, Option<String>, Act);
 
 fn read(text: &str) -> Result<Vec<Line>, String> {
-    let mut out = Vec::<Line>::new();
+    // The lines of the file, and those of each `repeat` that is not closed yet.
+    let mut blocks = vec![Vec::<Line>::new()];
     let mut names = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let wrong = |e: String| format!("line {}: {e}", index + 1);
@@ -545,8 +558,20 @@ fn read(text: &str) -> Result<Vec<Line>, String> {
         let Some(act) = Act::parse(rest).map_err(wrong)? else {
             continue;
         };
+        let first = matches!(&blocks[..], [lines] if lines.is_empty());
         match &act {
-            Act::Serve if !out.is_empty() => {
+            Act::Serve
+            | Act::Join(_)
+            | Act::Computer(_)
+            | Act::Leave(_)
+            | Act::Network(_)
+            | Act::Measure(..)
+                if blocks.len() > 1 =>
+            {
+                let what = rest.split_whitespace().next().unwrap_or_default();
+                return Err(wrong(format!("`{what}` cannot be in a `repeat`")));
+            }
+            Act::Serve if !first => {
                 return Err(wrong("`serve` has to be the first instruction".to_owned()));
             }
             Act::Join(name) | Act::Computer(name) if names.contains(name) => {
@@ -558,9 +583,97 @@ fn read(text: &str) -> Result<Vec<Line>, String> {
             }
             _ => {}
         }
-        out.push((index + 1, who, act));
+        if act == Act::End {
+            let body = blocks.pop().filter(|_| !blocks.is_empty());
+            let body = body.ok_or_else(|| wrong("there is no `repeat` to end".to_owned()))?;
+            let begin = blocks.last_mut().and_then(|lines| lines.last_mut());
+            if let Some((_, _, Act::Repeat(_, _, lines))) = begin {
+                *lines = body;
+            }
+            continue;
+        }
+        let opens = matches!(act, Act::Repeat(..));
+        if let Some(lines) = blocks.last_mut() {
+            lines.push((index + 1, who, act));
+        }
+        if opens {
+            blocks.push(Vec::new());
+        }
     }
-    Ok(out)
+    let lines = blocks.swap_remove(0);
+    if !blocks.is_empty() {
+        // The outermost one is the last of the lines that are not in any.
+        let line = lines.last().map_or(0, |(line, ..)| *line);
+        return Err(format!("line {line}: this `repeat` has no `end`"));
+    }
+    Ok(lines)
+}
+
+/// Why an instruction did not go on.
+#[derive(Debug)]
+enum Stop {
+    Wrong(String),
+    /// The same, with the line that it happened in.
+    At(usize, String),
+    /// The check of the `repeat` at this depth is true.
+    Over(usize),
+}
+
+impl From<String> for Stop {
+    fn from(why: String) -> Self {
+        Self::Wrong(why)
+    }
+}
+
+impl From<&str> for Stop {
+    fn from(why: &str) -> Self {
+        Self::Wrong(why.to_owned())
+    }
+}
+
+/// A `repeat` that is going on.
+struct Round {
+    line: usize,
+    seat: usize,
+    check: Check,
+    /// Steps that it may take, and has taken.
+    most: u32,
+    passed: u32,
+    lost: SinceLost,
+}
+
+/// How long ago the game was lost while something waited. Whoever asks for something after that
+/// knows about it.
+struct SinceLost {
+    before: bool,
+    steps: u32,
+}
+
+impl SinceLost {
+    fn new(game: &Game) -> Self {
+        Self {
+            before: Self::is_lost(game),
+            steps: 0,
+        }
+    }
+
+    fn is_lost(game: &Game) -> bool {
+        matches!(game.outcome(), Outcome::Lost(_))
+    }
+
+    /// After every step. Whether to give up.
+    fn step(&mut self, game: &Game) -> bool {
+        self.steps += u32::from(!self.before && Self::is_lost(game));
+        self.steps >= LOST_STEPS
+    }
+
+    fn note(&self) -> &'static str {
+        if self.steps > 0 {
+            ", and the game is lost"
+        } else {
+            ""
+        }
+    }
 }
 
 struct Stage {
@@ -702,6 +815,8 @@ struct Rehearsal<'a> {
     /// Who carries out the instruction.
     at: usize,
     network: Option<Network>,
+    /// The outermost first.
+    rounds: Vec<Round>,
     steps: u64,
     pictures: usize,
 }
@@ -742,13 +857,17 @@ pub fn rehearse(source: Source<'_>, instructions: &Path) -> Result<Rehearsed, St
         seats: vec![Seat::new("", project, role, doors)?],
         at: 0,
         network,
+        rounds: Vec::new(),
         steps: 0,
         pictures: 0,
     };
-    for (line, who, act) in acts {
-        let done = rehearsal.take_seat(who.as_deref());
-        let done = done.and_then(|()| rehearsal.act(act));
-        done.map_err(|e| format!("{name}: line {line}, step {}: {e}", rehearsal.steps))?;
+    match rehearsal.play(&acts) {
+        Ok(()) | Err(Stop::Over(_)) => {}
+        Err(Stop::Wrong(why)) => return Err(format!("{name}: {why}")),
+        Err(Stop::At(line, why)) => {
+            let step = rehearsal.steps;
+            return Err(format!("{name}: line {line}, step {step}: {why}"));
+        }
     }
     let game = &rehearsal.seats[0].game;
     Ok(Rehearsed {
@@ -786,6 +905,72 @@ fn find(game: &Game, name: &str) -> Option<EntityId> {
 }
 
 impl Rehearsal<'_> {
+    fn play(&mut self, lines: &[Line]) -> Result<(), Stop> {
+        for (line, who, act) in lines {
+            let done = self.take_seat(who.as_deref()).map_err(Stop::from);
+            let done = done.and_then(|()| match act {
+                Act::Repeat(most, check, body) => self.repeat(*line, *most, check, body),
+                act => self.act(act),
+            });
+            done.map_err(|stop| match stop {
+                Stop::Wrong(why) => Stop::At(*line, why),
+                other => other,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The check is looked at after every step, so it also ends what goes on just then.
+    fn repeat(&mut self, line: usize, most: u32, check: &Check, body: &[Line]) -> Result<(), Stop> {
+        let depth = self.rounds.len();
+        let seat = self.at;
+        self.rounds.push(Round {
+            line,
+            seat,
+            check: check.clone(),
+            most,
+            passed: 0,
+            lost: SinceLost::new(self.game()),
+        });
+        let done = loop {
+            let now = &self.seats[seat];
+            if check.fails(&now.game, &now.memory).is_none() {
+                break Ok(());
+            }
+            let before = self.steps;
+            match self.play(body) {
+                Ok(()) if self.steps == before => {
+                    break Err("nothing in this `repeat` takes a step".into());
+                }
+                Ok(()) => {}
+                Err(Stop::Over(over)) if over == depth => break Ok(()),
+                Err(stop) => break Err(stop),
+            }
+        };
+        self.rounds.truncate(depth);
+        done?;
+        check.forget(&mut self.seats[seat].memory.heard);
+        Ok(())
+    }
+
+    /// Whether a `repeat` is over after this step, or has gone on for too long.
+    fn look_at_rounds(&mut self) -> Result<(), Stop> {
+        for (depth, round) in self.rounds.iter_mut().enumerate() {
+            let seat = &self.seats[round.seat];
+            let Some(why) = round.check.fails(&seat.game, &seat.memory) else {
+                return Err(Stop::Over(depth));
+            };
+            round.passed += 1;
+            let lost = round.lost.step(&seat.game);
+            if lost || round.passed >= round.most {
+                let (passed, note) = (round.passed, round.lost.note());
+                let why = format!("after {passed} steps {why}{note}");
+                return Err(Stop::At(round.line, why));
+            }
+        }
+        Ok(())
+    }
+
     fn take_seat(&mut self, who: Option<&str>) -> Result<(), String> {
         let who = who.unwrap_or_default();
         let at = self.seats.iter().position(|seat| seat.name == who);
@@ -801,7 +986,7 @@ impl Rehearsal<'_> {
         &mut self.seats[self.at].game
     }
 
-    fn join(&mut self, name: &str) -> Result<(), String> {
+    fn join(&mut self, name: &str) -> Result<(), Stop> {
         let network = self.network.as_mut().ok_or("nobody can join here")?;
         let server = self.seats[0].game.server_address();
         let (server, key) = server.ok_or("nobody can join here")?;
@@ -820,13 +1005,13 @@ impl Rehearsal<'_> {
                     return Ok(());
                 }
                 Connection::Playing => playing += 1,
-                Connection::Ended(why) => return Err(format!("`{name}` could not join: {why}")),
+                Connection::Ended(why) => {
+                    return Err(format!("`{name}` could not join: {why}").into());
+                }
                 _ => {}
             }
         }
-        Err(format!(
-            "`{name}` is still joining after {JOIN_STEPS} steps"
-        ))
+        Err(format!("`{name}` is still joining after {JOIN_STEPS} steps").into())
     }
 
     fn sit_down(&mut self, name: &str, role: Role, doors: SimDoors) -> Result<(), String> {
@@ -836,7 +1021,7 @@ impl Rehearsal<'_> {
         Ok(())
     }
 
-    fn leave(&mut self, name: &str) -> Result<(), String> {
+    fn leave(&mut self, name: &str) -> Result<(), Stop> {
         self.take_seat(Some(name))?;
         self.game_mut().leave();
         self.step()?;
@@ -846,7 +1031,7 @@ impl Rehearsal<'_> {
     }
 
     /// A step for everybody.
-    fn step(&mut self) -> Result<(), String> {
+    fn step(&mut self) -> Result<(), Stop> {
         self.steps += 1;
         for seat in &mut self.seats {
             seat.touched.clear();
@@ -857,78 +1042,83 @@ impl Rehearsal<'_> {
             seat.game.frame(STEP).map_err(|e| format!("{who}{e}"))?;
             print_log(&mut seat.game, &who);
             if let Some(fault) = seat.game.take_faults().first() {
-                return Err(format!("{who}{fault}"));
+                return Err(format!("{who}{fault}").into());
             }
             for command in seat.game.take_sounds() {
-                if let SoundCommand::Start(_, voice) = command {
-                    seat.memory.heard.insert(voice.sound);
-                }
+                match command {
+                    SoundCommand::Start(_, voice) => seat.memory.heard.insert(voice.sound),
+                    SoundCommand::Music(music) => seat.memory.heard.insert(music.name),
+                    _ => false,
+                };
             }
         }
-        Ok(())
+        self.look_at_rounds()
     }
 
-    fn act(&mut self, act: Act) -> Result<(), String> {
+    fn act(&mut self, act: &Act) -> Result<(), Stop> {
         match act {
+            // `play` does the first one, and the second is only for reading.
+            Act::Repeat(..) | Act::End => {}
             Act::Wait(count) => {
-                for _ in 0..count {
+                for _ in 0..*count {
                     self.step()?;
                 }
             }
             Act::Until(count, check) => {
-                let is_lost = |game: &Game| matches!(game.outcome(), Outcome::Lost(_));
-                // Whoever asks for something after that knows about it.
-                let was_lost = is_lost(self.game());
-                let (mut passed, mut since) = (0, 0);
-                while passed < count && since < LOST_STEPS {
+                let mut lost = SinceLost::new(self.game());
+                let mut passed = 0;
+                while passed < *count {
                     let seat = &self.seats[self.at];
                     if check.fails(&seat.game, &seat.memory).is_none() {
                         break;
                     }
                     self.step()?;
                     passed += 1;
-                    since += u32::from(!was_lost && is_lost(self.game()));
+                    if lost.step(self.game()) {
+                        break;
+                    }
                 }
-                let lost = if since > 0 {
-                    ", and the game is lost"
-                } else {
-                    ""
-                };
-                self.expect(&check)
-                    .map_err(|e| format!("after {passed} steps {e}{lost}"))?;
+                let note = lost.note();
+                self.expect(check)
+                    .map_err(|e| format!("after {passed} steps {e}{note}"))?;
             }
-            Act::Expect(check) => self.expect(&check)?,
-            Act::Hold(binding, value) => {
+            Act::Expect(check) => self.expect(check)?,
+            &Act::Hold(binding, value) => {
                 self.finish(binding)?;
                 self.control(binding, Some(value));
                 self.seats[self.at].touched.push(binding);
             }
-            Act::LetGo(binding) => {
+            &Act::LetGo(binding) => {
                 self.finish(binding)?;
                 self.control(binding, None);
                 self.seats[self.at].touched.push(binding);
             }
-            Act::Tap(binding) => {
+            &Act::Tap(binding) => {
                 self.finish(binding)?;
                 self.control(binding, Some(1.0));
-                self.step()?;
+                let stepped = self.step();
                 self.control(binding, None);
+                if stepped.is_err() {
+                    // The game has not seen yet that it was let go.
+                    self.seats[self.at].touched.push(binding);
+                }
+                stepped?;
                 self.step()?;
             }
-            Act::Look(dx, dy) => self.game_mut().event(&DesktopEvent::MouseMotion { dx, dy }),
-            Act::Point(x, y) => self.point(x, y),
+            &Act::Look(dx, dy) => self.game_mut().event(&DesktopEvent::MouseMotion { dx, dy }),
+            &Act::Point(x, y) => self.point(x, y),
             Act::Press(name) => {
-                let [x, y] = self.wait_for(&name)?;
-                self.act(Act::Click(x, y))?;
+                let [x, y] = self.wait_for(name)?;
+                self.act(&Act::Click(x, y))?;
             }
-            Act::Click(x, y) => {
+            &Act::Click(x, y) => {
                 self.point(x, y);
                 self.step()?;
                 let left = Binding {
                     control: Control::Mouse(MouseButton::Left),
                     reversed: false,
                 };
-                self.act(Act::Tap(left))?;
+                self.act(&Act::Tap(left))?;
             }
             Act::Type(text) => {
                 for letter in text.chars() {
@@ -940,54 +1130,54 @@ impl Rehearsal<'_> {
                 name,
                 to,
                 by_camera,
-            } => self.go(&name, to, by_camera)?,
-            Act::Aim(target) => self.aim(&target)?,
+            } => self.go(name, *to, *by_camera)?,
+            Act::Aim(target) => self.aim(target)?,
             Act::Size(width, height) => {
-                self.seats[self.at].resize((width, height));
+                self.seats[self.at].resize((*width, *height));
                 // Menus find their new places.
                 self.step()?;
             }
             Act::Gamepad(model) => {
-                self.seats[self.at].change_gamepad(model);
+                self.seats[self.at].change_gamepad(*model);
                 self.step()?;
             }
             Act::Listen => self.seats[self.at].memory.heard.clear(),
-            Act::Quality(quality) => self.game_mut().set_quality(quality),
+            Act::Quality(quality) => self.game_mut().set_quality(*quality),
             Act::GpuTime(ms) => {
                 self.draw()?;
                 let stage = self.seats[self.at].stage.as_mut();
                 let stage = stage.ok_or("there is no picture to keep the time for")?;
-                keep_to(stage.capture.renderer_mut(), ms);
+                keep_to(stage.capture.renderer_mut(), *ms);
                 stage.limited = ms.is_some();
             }
             Act::Serve => {}
-            Act::Join(name) => self.join(&name)?,
+            Act::Join(name) => self.join(name)?,
             Act::Computer(name) => {
                 let network = self.network.as_mut().ok_or("there is no network")?;
                 let doors = network.plug_in()?;
-                self.sit_down(&name, Role::Alone, doors)?;
+                self.sit_down(name, Role::Alone, doors)?;
             }
-            Act::Leave(name) => self.leave(&name)?,
+            Act::Leave(name) => self.leave(name)?,
             Act::Network(conditions) => {
                 let network = self.network.as_ref();
                 let network = network.ok_or("nobody joins here, so there is no network")?;
-                network.net.set(conditions);
+                network.net.set(*conditions);
             }
-            Act::Picture(path) => self.picture(&path, None)?,
+            Act::Picture(path) => self.picture(path, None)?,
             Act::NavigationPicture(path, size) => {
-                self.picture(&path, Some(size.as_deref()))?;
+                self.picture(path, Some(size.as_deref()))?;
             }
             Act::Note(name, key) => self.note(name, key)?,
-            Act::Show(name) => self.show(&name),
-            Act::Measure(count, what) => self.measure(count, what)?,
+            Act::Show(name) => self.show(name),
+            Act::Measure(count, what) => self.measure(*count, *what)?,
         }
         Ok(())
     }
 
     /// What was just done with a control has to be seen by the game before it is used again.
-    fn finish(&mut self, binding: Binding) -> Result<(), String> {
+    fn finish(&mut self, binding: Binding) -> Result<(), Stop> {
         if binding.control.device() == Device::Gamepad && self.seats[self.at].gamepad.is_none() {
-            return Err("there is no gamepad since `gamepad none`".to_owned());
+            return Err("there is no gamepad since `gamepad none`".into());
         }
         if self.seats[self.at].touched.contains(&binding) {
             self.step()?;
@@ -996,7 +1186,7 @@ impl Rehearsal<'_> {
     }
 
     /// Where the part of a menu is that has this text or key. It may need some steps to appear.
-    fn wait_for(&mut self, name: &str) -> Result<[i32; 2], String> {
+    fn wait_for(&mut self, name: &str) -> Result<[i32; 2], Stop> {
         let named = |shown: &&Shown| shown.text == name || shown.key.as_deref() == Some(name);
         let mut left = PRESS_STEPS;
         loop {
@@ -1007,7 +1197,7 @@ impl Rehearsal<'_> {
             }
             if left == 0 {
                 let have = quoted(&all);
-                return Err(format!("nothing to press is called `{name}`: {have}"));
+                return Err(format!("nothing to press is called `{name}`: {have}").into());
             }
             left -= 1;
             self.step()?;
@@ -1025,7 +1215,20 @@ impl Rehearsal<'_> {
     }
 
     /// Ends early when the level or the outcome changes.
-    fn go(&mut self, name: &str, [x, z]: [f32; 2], by_camera: bool) -> Result<(), String> {
+    fn go(&mut self, name: &str, to: [f32; 2], by_camera: bool) -> Result<(), Stop> {
+        let left = self.walk(name, to, by_camera);
+        self.stick(0.0, 0.0);
+        let left = left?;
+        self.step()?;
+        if left < ARRIVED {
+            Ok(())
+        } else {
+            Err(format!("`{name}` did not get there, {left:.2} m are left").into())
+        }
+    }
+
+    /// How far it is from there in the end. The stick stays as it is.
+    fn walk(&mut self, name: &str, [x, z]: [f32; 2], by_camera: bool) -> Result<f32, Stop> {
         let level = self.game().level_name().to_owned();
         let outcome = self.game().outcome();
         let mut left = f32::INFINITY;
@@ -1057,17 +1260,11 @@ impl Rehearsal<'_> {
                 break;
             }
         }
-        self.stick(0.0, 0.0);
-        self.step()?;
-        if left < ARRIVED {
-            Ok(())
-        } else {
-            Err(format!("`{name}` did not get there, {left:.2} m are left"))
-        }
+        Ok(left)
     }
 
     /// Finds out by itself how far the camera turns for a pixel, and in which direction.
-    fn aim(&mut self, target: &Target) -> Result<(), String> {
+    fn aim(&mut self, target: &Target) -> Result<(), Stop> {
         let place = |game: &Game| -> Result<Vec3, String> {
             match target {
                 Target::Place(at) => Ok(Vec3::from_array(*at)),
@@ -1091,7 +1288,10 @@ impl Rehearsal<'_> {
         // Pixels for a radian: around to the right, and up.
         let mut gain = [300.0_f32, -300.0];
         let mut before = angles(self.game())?;
-        for _ in 0..AIM_TRIES {
+        let turned = |game: &Game| game.picture().view.forward;
+        let between = |a: Vec3, b: Vec3| (a - b).length();
+        let (mut most_turned, mut most_back) = (0.0_f32, 0.0_f32);
+        for tries in 0..AIM_TRIES {
             if before.iter().all(|off| off.abs() < AIMED) {
                 return Ok(());
             }
@@ -1100,9 +1300,18 @@ impl Rehearsal<'_> {
                 let most = before[i].clamp(-0.5, 0.5);
                 (most * gain[i]).clamp(-400.0, 400.0)
             });
-            self.act(Act::Look(moved[0], moved[1]))?;
+            let from = turned(self.game());
+            self.act(&Act::Look(moved[0], moved[1]))?;
+            let mut furthest = 0.0_f32;
             for _ in 0..AIM_SETTLES {
                 self.step()?;
+                furthest = furthest.max(between(from, turned(self.game())));
+            }
+            let stays = between(from, turned(self.game()));
+            most_turned = most_turned.max(furthest);
+            // Only the last ones count, when the mouse is as good as it gets.
+            if tries >= AIM_TRIES / 2 {
+                most_back = most_back.max(furthest - stays);
             }
             let now = angles(self.game())?;
             for i in 0..2 {
@@ -1114,21 +1323,39 @@ impl Rehearsal<'_> {
             before = now;
         }
         let [around, up] = before.map(f32::to_degrees);
+        // Now without the mouse.
+        let from = turned(self.game());
+        for _ in 0..AIM_SETTLES {
+            self.step()?;
+        }
+        let by_itself = between(from, turned(self.game()));
+        let why = if most_turned < AIMED {
+            ". The mouse does not turn it: a menu may be open, or the game holds the camera"
+        } else if by_itself.max(most_back) > AIMED {
+            ". Something else turns it, too, such as help with aiming or a script. Let go of what \
+             the game helps with before `aim`"
+        } else {
+            ""
+        };
         Err(format!(
-            "the camera did not get there, {around:.1} degrees around and {up:.1} up are left"
-        ))
+            "the camera did not get there, {around:.1} degrees around and {up:.1} up are left{why}"
+        )
+        .into())
     }
 
-    fn note(&mut self, name: String, key: String) -> Result<(), String> {
+    fn note(&mut self, name: &str, key: &str) -> Result<(), String> {
         let game = self.game();
-        let id = find(game, &name).ok_or_else(|| format!("there is no `{name}`"))?;
-        let now = value_of(game, id, &key);
+        let id = find(game, name).ok_or_else(|| format!("there is no `{name}`"))?;
+        let now = value_of(game, id, key);
         let number = now.as_ref().and_then(|now| now.parse().ok());
         let number = number.ok_or_else(|| {
             let now = now.as_deref().unwrap_or("nothing");
             format!("{key} of `{name}` is {now}, and only numbers can be noted")
         })?;
-        self.seats[self.at].memory.notes.insert((name, key), number);
+        self.seats[self.at]
+            .memory
+            .notes
+            .insert((name.to_owned(), key.to_owned()), number);
         Ok(())
     }
 
@@ -1334,7 +1561,7 @@ impl Rehearsal<'_> {
         Ok(capture.renderer_mut().take_gpu_times())
     }
 
-    fn measure(&mut self, count: u32, what: What) -> Result<(), String> {
+    fn measure(&mut self, count: u32, what: What) -> Result<(), Stop> {
         let (plays, drawn) = (what != What::Pictures, what != What::Steps);
         let mut pictures = Vec::new();
         if drawn {
@@ -1404,6 +1631,13 @@ mod tests {
 
     #[test]
     fn a_line_can_say_who_does_it() {
+        let text = "repeat 9 until won\nwait 1\nrepeat 5 until lost\ntap w\nend\nend\nwait 2";
+        let acts = read(text).unwrap();
+        assert_eq!(acts.len(), 2);
+        let Act::Repeat(9, Check::Won, lines) = &acts[0].2 else {
+            panic!("{:?}", acts[0]);
+        };
+        assert!(matches!(&lines[1].2, Act::Repeat(5, Check::Lost, lines) if lines[0].0 == 4));
         let acts = read("serve\njoin \"Bo B\"\nBo B: hold w\nleave \"Bo B\"").unwrap();
         assert_eq!(acts[2].1.as_deref(), Some("Bo B"));
         assert!(matches!(acts[2].2, Act::Hold(..)));
@@ -1414,6 +1648,19 @@ mod tests {
             ("computer Bo\njoin Bo", "line 2: there was a `Bo` before"),
             ("Bo: hold w", "line 1: `Bo:` is not an instruction"),
             ("network fog=3", "line 1: there is no `fog`"),
+            ("end", "line 1: there is no `repeat` to end"),
+            (
+                "wait 1\nrepeat 9 until won\nrepeat 9 until won\nend",
+                "line 2: this `repeat` has no `end`",
+            ),
+            (
+                "repeat 9 until won\njoin Bo\nend",
+                "line 2: `join` cannot be in a `repeat`",
+            ),
+            (
+                "repeat 9 won\nend",
+                "line 1: expected repeat STEPS until CHECK",
+            ),
         ] {
             let error = read(text).unwrap_err();
             assert!(error.contains(part), "{error}");

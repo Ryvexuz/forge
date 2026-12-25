@@ -24,6 +24,7 @@ mod floor;
 mod game;
 mod goals;
 mod greenery;
+mod grips;
 mod ground;
 mod input;
 mod joints;

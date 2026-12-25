@@ -356,6 +356,8 @@ pub struct Limp {
     joints: Vec<JointId>,
     /// `None` hangs without strength.
     braced: Option<Braced>,
+    /// It gets up as soon as there is room, in so many seconds, and looks again in so many steps.
+    rises: Option<(f32, u32)>,
 }
 
 /// The strength that something limp still has.
@@ -662,6 +664,7 @@ impl Limps {
             stiff: 0,
             joints,
             braced: None,
+            rises: None,
         };
         self.owners.insert(first, id);
         self.all.insert(id, limp);
@@ -850,13 +853,17 @@ impl Limps {
             out.extend(numbers.flat_map(f32::to_le_bytes));
             out.push(u8::from(body.sleeping));
         }
-        if let Some(braced) = &self.all.get(&id)?.braced {
+        let limp = self.all.get(&id)?;
+        if let Some(braced) = &limp.braced {
             out.extend(
                 [braced.strength, braced.fades]
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes),
+                    .map(f32::to_le_bytes)
+                    .as_flattened(),
             );
             out.push(u8::from(braced.guard.is_some()));
+        }
+        if let Some((blend, _)) = limp.rises {
+            out.extend(blend.to_le_bytes());
         }
         Some(LimpState(out.into()))
     }
@@ -870,8 +877,9 @@ impl Limps {
         let Some(limp) = self.all.get_mut(&id) else {
             return Ok(());
         };
-        let known = read_state(&state.0).filter(|(bodies, _)| bodies.len() == limp.limbs.len());
-        let (bodies, braced) = known.ok_or("it had other limbs")?;
+        let known = read_state(&state.0).filter(|(bodies, ..)| bodies.len() == limp.limbs.len());
+        let (bodies, braced, rises) = known.ok_or("it had other limbs")?;
+        limp.rises = rises.map(|blend| (blend, AGAIN));
         limp.braced = braced.map(|([strength, fades], guards)| Braced {
             strength,
             fades,
@@ -893,16 +901,26 @@ impl Limps {
     }
 }
 
+/// Somebody who waits for room looks again after so many steps.
+const AGAIN: u32 = 10;
+
 /// Numbers of one limb in a [`LimpState`]: place, turn, velocity and spin.
 const NUMBERS: usize = 13;
 
-/// The limbs, and how strong they are, how quickly that goes away, and whether they protect
-/// themselves.
-type Kept = (Vec<BodyState>, Option<([f32; 2], bool)>);
+/// The limbs; how strong they are, how quickly that goes away, and whether they protect
+/// themselves; and the seconds in which somebody gets up as soon as there is room.
+type Kept = (Vec<BodyState>, Option<([f32; 2], bool)>, Option<f32>);
 
 fn read_state(bytes: &[u8]) -> Option<Kept> {
     let (limbs, rest) = bytes.as_chunks::<{ NUMBERS * 4 + 1 }>();
-    let braced = match rest.as_chunks::<4>() {
+    // Who waits for room has one more number at the end.
+    let (how, rises) = match rest.len() {
+        4 | 13 => rest
+            .split_last_chunk()
+            .map(|(how, last)| (how, Some(f32::from_le_bytes(*last))))?,
+        _ => (rest, None),
+    };
+    let braced = match how.as_chunks::<4>() {
         ([], []) => None,
         // Older saved games do not have the last one.
         ([strength, fades], [] | [0 | 1]) => {
@@ -910,10 +928,13 @@ fn read_state(bytes: &[u8]) -> Option<Kept> {
             if !(0.0..=1.0).contains(&braced[0]) || braced[1].is_nan() || braced[1] < 0.0 {
                 return None;
             }
-            Some((braced, rest.len() == 9 && rest[8] == 1))
+            Some((braced, how.len() == 9 && how[8] == 1))
         }
         _ => return None,
     };
+    if rises.is_some_and(|blend| blend.is_nan() || blend < 0.0) {
+        return None;
+    }
     let limb = |bytes: &[u8; NUMBERS * 4 + 1]| {
         let (numbers, asleep) = bytes.as_chunks::<4>();
         let mut n = [0.0; NUMBERS];
@@ -930,7 +951,7 @@ fn read_state(bytes: &[u8]) -> Option<Kept> {
         })
     };
     let limbs: Option<Vec<_>> = limbs.iter().map(limb).collect();
-    Some((limbs?, braced))
+    Some((limbs?, braced, rises))
 }
 
 /// The turn from one limb to another.
@@ -1056,15 +1077,21 @@ mod tests {
             .collect();
         let read = |more: &[u8]| {
             let bytes = [&limb[..], &limb, more].concat();
-            read_state(&bytes).map(|(limbs, braced)| (limbs.len(), braced))
+            read_state(&bytes).map(|(limbs, braced, rises)| (limbs.len(), braced, rises))
         };
-        assert_eq!(read(&[]), Some((2, None)));
+        assert_eq!(read(&[]), Some((2, None, None)));
         let with = |last: &[u8]| read(&[&strength[..], last].concat());
-        assert_eq!(with(&[]), Some((2, Some(([0.5, 0.1], false)))));
-        assert_eq!(with(&[0]), Some((2, Some(([0.5, 0.1], false)))));
-        assert_eq!(with(&[1]), Some((2, Some(([0.5, 0.1], true)))));
+        assert_eq!(with(&[]), Some((2, Some(([0.5, 0.1], false)), None)));
+        assert_eq!(with(&[0]), Some((2, Some(([0.5, 0.1], false)), None)));
+        assert_eq!(with(&[1]), Some((2, Some(([0.5, 0.1], true)), None)));
         for wrong in [&[2][..], &[1, 0], &[0; 4]] {
             assert_eq!(with(wrong), None);
         }
+        // Who gets up as soon as there is room.
+        let half = 0.5_f32.to_le_bytes();
+        assert_eq!(read(&half), Some((2, None, Some(0.5))));
+        let both = [&[1], &half[..]].concat();
+        assert_eq!(with(&both), Some((2, Some(([0.5, 0.1], true)), Some(0.5))));
+        assert_eq!(read(&(-1.0_f32).to_le_bytes()), None);
     }
 }

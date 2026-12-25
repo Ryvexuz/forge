@@ -68,9 +68,9 @@ pub use decals::{
 };
 pub use describe::{
     Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing, Fog, Frame,
-    Grid, Instance, LightVolume, Line, Material, Mesh, Outline, Panel, Particle, ParticleBatch,
-    ParticleLook, Placed, PointLight, Post, Projection, Quality, RibbonBatch, RibbonPoint, Sky,
-    Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
+    Grid, Instance, LightVolume, Line, Material, Mesh, Outline, Paint, Panel, Particle,
+    ParticleBatch, ParticleLook, Placed, PointLight, Post, Projection, Quality, RibbonBatch,
+    RibbonPoint, Sky, Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
 };
 pub use grass::Meadow;
 pub use ground::{Ground, GroundId, GroundLayer, GroundMix, MAX_GROUND_LAYERS, Region};

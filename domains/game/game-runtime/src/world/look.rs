@@ -3,15 +3,20 @@
 //! Each change is a number under a name of its own among the values that an entity's animation graph
 //! gets. So it goes the same ways as those: to the other players, also those who come later, into
 //! saved games, and along with a thing whose part of the world is put away.
+//!
+//! Tint and glow are of the whole model or of one of its materials, and can take their time. Every
+//! computer works out for itself how far they are, from the step in which they began.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use game_script::{EffectChange, EntityId, GraphValue, LightNow, Look, LookHost};
+use game_script::{Coloring, EffectChange, EntityId, GraphValue, LightNow, Look, LookHost};
+use gpu::scene::Paint;
 use live_link::level_document::{Light, LightKind};
 use vfx::Tuning;
 
 use super::effects::tuning_of;
-use super::state::World;
+use super::models::Model;
+use super::state::{STEP, World};
 
 /// Names of looks begin with this, and no graph has such names.
 pub(super) const LOOK: &str = "\u{3}";
@@ -83,7 +88,75 @@ impl SceneLook {
     }
 }
 
-/// What was changed about one entity, by the place in [`NAMES`].
+/// The numbers of a colour, after `tint ` or `glow `. The name of a material can follow after a colon.
+const CHANNELS: [&str; 8] = [
+    "r", "g", "b", "from r", "from g", "from b", "seconds", "since",
+];
+const SECONDS: usize = 6;
+const SINCE: usize = 7;
+
+/// Whether a name with [`LOOK`] says how a colour gets to where it goes. Nothing keeps that.
+pub(super) fn is_on_the_way(name: &str) -> bool {
+    let look = name.strip_prefix(LOOK);
+    look.and_then(channel_of)
+        .is_some_and(|(_, channel, _)| channel >= 3)
+}
+
+/// Tint or glow, the place in [`CHANNELS`], and the material or nothing.
+fn channel_of(name: &str) -> Option<(usize, usize, &str)> {
+    let (name, material) = name.split_once(':').unwrap_or((name, ""));
+    let (what, channel) = name.split_once(' ')?;
+    let what = match what {
+        "tint" => TINT,
+        "glow" => GLOW,
+        _ => return None,
+    };
+    let channel = CHANNELS.iter().position(|known| *known == channel)?;
+    Some((what, channel, material))
+}
+
+fn channel_name(what: usize, channel: usize, material: &str) -> String {
+    let what = if what == TINT { "tint" } else { "glow" };
+    let colon = if material.is_empty() { "" } else { ":" };
+    format!("{what} {}{colon}{material}", CHANNELS[channel])
+}
+
+/// The colour that a model or one of its materials has when nobody changes it.
+const fn usual_color(what: usize) -> [f32; 3] {
+    if what == TINT { [1.0; 3] } else { [0.0; 3] }
+}
+
+/// A colour that scripts gave, by the place in [`CHANNELS`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Coat([Option<f64>; CHANNELS.len()]);
+
+impl Coat {
+    fn seconds(&self) -> f64 {
+        self.0[SECONDS].unwrap_or(0.0)
+    }
+
+    fn goal(&self) -> [Option<f32>; 3] {
+        std::array::from_fn(|i| self.0[i].map(|value| value as f32))
+    }
+
+    /// `clock` is in steps.
+    fn now(&self, usual: [f32; 3], clock: f64) -> [f32; 3] {
+        let goal = self.goal();
+        let goal: [f32; 3] = std::array::from_fn(|i| goal[i].unwrap_or(usual[i]));
+        let passed = (clock - self.0[SINCE].unwrap_or(f64::MIN)) * STEP;
+        if self.seconds() <= 0.0 || passed >= self.seconds() {
+            return goal;
+        }
+        let part = (passed / self.seconds()).max(0.0) as f32;
+        std::array::from_fn(|i| {
+            let from = self.0[3 + i].map_or(usual[i], |value| value as f32);
+            from + (goal[i] - from) * part
+        })
+    }
+}
+
+/// What was changed about one entity, by the place in [`NAMES`]. Colours of models that scripts
+/// change are in [`Coat`] instead.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Worn([Option<f32>; NAMES.len()]);
 
@@ -161,6 +234,10 @@ pub(super) struct Looks {
     /// By cutscenes, which every computer plays by itself. They count more, and leave what is below
     /// as it is.
     scenes: BTreeMap<EntityId, Worn>,
+    /// Tints and glows by scripts, for each material or for all, which is `""`.
+    coats: BTreeMap<EntityId, BTreeMap<(usize, String), Coat>>,
+    /// The step that is shown, unless the server counts them.
+    pub clock: f64,
 }
 
 impl Looks {
@@ -171,6 +248,7 @@ impl Looks {
     pub fn forget(&mut self, entity: EntityId) {
         self.worn.remove(&entity);
         self.scenes.remove(&entity);
+        self.coats.remove(&entity);
     }
 
     pub fn get(&self, entity: EntityId) -> Option<Worn> {
@@ -180,11 +258,10 @@ impl Looks {
         }
     }
 
-    /// Factors for the colours of a model, and what it glows with.
-    pub fn colors(&self, entity: EntityId) -> ([f32; 3], [f32; 3]) {
-        self.get(entity).map_or(([1.0; 3], [0.0; 3]), |worn| {
-            (worn.color(TINT, [1.0; 3]), worn.color(GLOW, [0.0; 3]))
-        })
+    fn coat(&self, entity: EntityId, what: usize, material: &str) -> Coat {
+        let coats = self.coats.get(&entity);
+        let coat = coats.and_then(|coats| coats.get(&(what, material.to_owned())));
+        coat.copied().unwrap_or_default()
     }
 
     pub fn is_hidden(&self, entity: EntityId) -> bool {
@@ -193,6 +270,61 @@ impl Looks {
 }
 
 impl World {
+    fn look_clock(&self) -> f64 {
+        match self.party.tells() {
+            true => self.party.step.into(),
+            false => self.looks.clock,
+        }
+    }
+
+    /// Factors for the colours of a model, and what it glows with.
+    pub(super) fn colors(&self, entity: EntityId) -> ([f32; 3], [f32; 3]) {
+        let coats = self.looks.coats.get(&entity);
+        let scene = self.looks.scenes.get(&entity);
+        let [tint, glow] = [TINT, GLOW].map(|what| {
+            let usual = usual_color(what);
+            let coat = coats.and_then(|coats| coats.get(&(what, String::new())));
+            let color = coat.map_or(usual, |coat| coat.now(usual, self.look_clock()));
+            scene.map_or(color, |scene| scene.color(what, color))
+        });
+        (tint, glow)
+    }
+
+    /// The materials of a model that differ from the rest of it, with what `colors` says about all.
+    pub(super) fn paints(
+        &self,
+        entity: EntityId,
+        model: &str,
+        (tint, glow): ([f32; 3], [f32; 3]),
+    ) -> Vec<Paint> {
+        let coats = self.looks.coats.get(&entity).into_iter().flatten();
+        let coats = coats.filter(|((_, material), _)| !material.is_empty());
+        let mut out = Vec::<Paint>::new();
+        for ((what, material), coat) in coats {
+            let color = coat.now(usual_color(*what), self.look_clock());
+            let model = self.assets.model(model);
+            for index in model.into_iter().flat_map(|m| materials_named(m, material)) {
+                let known = out.iter().position(|paint| paint.material == index);
+                let known = known.unwrap_or_else(|| {
+                    out.push(Paint {
+                        material: index,
+                        tint,
+                        glow,
+                    });
+                    out.len() - 1
+                });
+                let paint = &mut out[known];
+                for (i, value) in color.into_iter().enumerate() {
+                    match *what {
+                        TINT => paint.tint[i] *= value,
+                        _ => paint.glow[i] += value,
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Whether the entity or something that it hangs on is not to be seen.
     pub(super) fn is_hidden(&self, entity: EntityId) -> bool {
         if self.looks.worn.is_empty() && self.looks.scenes.is_empty() {
@@ -215,6 +347,15 @@ impl World {
         name: &str,
         value: GraphValue,
     ) -> Result<(), String> {
+        if let Some((what, channel, material)) = channel_of(name) {
+            let coats = self.looks.coats.entry(entity).or_default();
+            let coat = coats.entry((what, material.to_owned())).or_default();
+            coat.0[channel] = match value {
+                GraphValue::Number(value) => Some(value),
+                _ => None,
+            };
+            return Ok(());
+        }
         let place = NAMES.iter().position(|known| *known == name);
         let place = place.ok_or_else(|| format!("nothing looks like `{name}`"))?;
         let worn = self.looks.worn.entry(entity).or_default();
@@ -287,6 +428,10 @@ impl World {
         self.set_scene_look(entity, look, None)?;
         match stays {
             true => {
+                if let TINT | GLOW = look.place {
+                    // It is there at once.
+                    self.stop_fading(entity, look.place, "", true)?;
+                }
                 let changes = places.map(|place| (place, scene.0[place]));
                 self.dress(entity, changes.collect(), true)
             }
@@ -308,6 +453,26 @@ impl LookHost for World {
         let parts = &known.components;
         let lacks = |what: &str| format!("`{}` has no {what}", known.name);
         let on = |on: bool| Some(f32::from(u8::from(on)));
+        if let Look::Tint(coloring) | Look::Glow(coloring) = &look {
+            let model = parts.model.as_ref().ok_or_else(|| lacks("model"))?;
+            if let Some(material) = &coloring.material {
+                let name = &model.asset;
+                let model = self.assets.model(name);
+                let model = model.ok_or_else(|| format!("model `{name}` is not loaded"))?;
+                if materials_named(model, material).next().is_none() {
+                    let known = names_of(model);
+                    return Err(format!(
+                        "model `{name}` has no material `{material}`, {known}"
+                    ));
+                }
+            }
+            let what = if matches!(look, Look::Tint(_)) {
+                TINT
+            } else {
+                GLOW
+            };
+            return self.paint(entity, what, coloring, everyone);
+        }
         // What a script does not say stays as it is.
         let said = |place: usize, value: Option<f32>| value.map(|value| (place, Some(value)));
         let mut changes = Vec::new();
@@ -335,17 +500,8 @@ impl LookHost for World {
                         .flat_map(|c| numbers(LIGHT_COLOR, Some(*c))),
                 );
             }
-            Look::Tint(color) | Look::Glow(color) => {
-                if parts.model.is_none() {
-                    return Err(lacks("model"));
-                }
-                let first = if matches!(look, Look::Tint(_)) {
-                    TINT
-                } else {
-                    GLOW
-                };
-                changes.extend(numbers(first, color));
-            }
+            // These are done.
+            Look::Tint(_) | Look::Glow(_) => {}
             Look::Effect(effect) => {
                 if parts.effect.is_none() {
                     return Err(lacks("effect of its own"));
@@ -391,7 +547,87 @@ impl LookHost for World {
     }
 }
 
+/// Its materials of this name, which several can have.
+fn materials_named<'a>(model: &'a Model, name: &'a str) -> impl Iterator<Item = u32> + 'a {
+    let all = (0..).zip(&model.document.materials);
+    all.filter(move |(_, material)| material.name.as_deref() == Some(name))
+        .map(|(index, _)| index)
+}
+
+/// For messages.
+fn names_of(model: &Model) -> String {
+    let all = model.document.materials.iter();
+    let names: BTreeSet<&str> = all.filter_map(|m| m.name.as_deref()).collect();
+    if names.is_empty() {
+        return "and its materials have no names".to_owned();
+    }
+    let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    format!("only {}", names.join(", "))
+}
+
 impl World {
+    /// Gives a model or one of its materials a colour, at once or bit by bit.
+    fn paint(
+        &mut self,
+        entity: EntityId,
+        what: usize,
+        coloring: &Coloring,
+        everyone: bool,
+    ) -> Result<(), String> {
+        let material = coloring.material.as_deref().unwrap_or_default();
+        let coat = self.looks.coat(entity, what, material);
+        let goal = coloring.color.map_or([None; 3], |color| color.map(Some));
+        let seconds = coloring.seconds;
+        if seconds > 0.0 {
+            // Whoever says it in every step does not begin anew each time.
+            if coat.goal() == goal && coat.seconds() > 0.0 {
+                return Ok(());
+            }
+            let clock = self.look_clock();
+            let from = coat.now(usual_color(what), clock);
+            let way = from.map(f64::from).into_iter();
+            let way = way.chain([f64::from(seconds), clock]);
+            for (channel, value) in (3..).zip(way) {
+                let name = channel_name(what, channel, material);
+                self.put_on(entity, &name, Some(value), everyone)?;
+            }
+        } else {
+            self.stop_fading(entity, what, material, everyone)?;
+        }
+        for (channel, value) in goal.into_iter().enumerate() {
+            let name = channel_name(what, channel, material);
+            self.put_on(entity, &name, value.map(f64::from), everyone)?;
+        }
+        Ok(())
+    }
+
+    /// The next colour is there at once.
+    fn stop_fading(
+        &mut self,
+        entity: EntityId,
+        what: usize,
+        material: &str,
+        everyone: bool,
+    ) -> Result<(), String> {
+        if self.looks.coat(entity, what, material).seconds() > 0.0 {
+            let name = channel_name(what, SECONDS, material);
+            self.put_on(entity, &name, Some(0.0), everyone)?;
+        }
+        Ok(())
+    }
+
+    fn put_on(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        value: Option<f64>,
+        everyone: bool,
+    ) -> Result<(), String> {
+        let value = value.map_or(GraphValue::Switch(false), GraphValue::Number);
+        let name = format!("{LOOK}{name}");
+        game_script::GameHost::set_graph_value(self, entity, &name, value, everyone)
+    }
+
     fn dress(
         &mut self,
         entity: EntityId,
@@ -399,9 +635,7 @@ impl World {
         everyone: bool,
     ) -> Result<(), String> {
         for (place, value) in changes {
-            let value = value.map_or(GraphValue::Switch(false), |v| GraphValue::Number(v.into()));
-            let name = format!("{LOOK}{}", NAMES[place]);
-            game_script::GameHost::set_graph_value(self, entity, &name, value, everyone)?;
+            self.put_on(entity, NAMES[place], value.map(f64::from), everyone)?;
         }
         Ok(())
     }

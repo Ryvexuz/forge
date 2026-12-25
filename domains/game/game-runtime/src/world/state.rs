@@ -65,6 +65,8 @@ use super::walk::Walk;
 /// Shapes are kept and sent like the values of an animation graph, under names that begin with this
 /// and that no graph has.
 const SHAPE: &str = "\u{2}";
+/// And a tag that a script gave or took away is one with this before it.
+const TAG: &str = "\u{4}";
 
 /// Length of a step in seconds.
 pub const STEP: f64 = 1.0 / 60.0;
@@ -716,7 +718,11 @@ impl World {
 
     /// Plays one step of all animation graphs, and returns what their clips mark.
     pub(super) fn step_graphs(&mut self) -> Result<Vec<(EntityId, GraphEvent)>, String> {
+        self.rise_when_free()?;
         self.pose_limp()?;
+        if self.party.side.server {
+            self.looks.clock += 1.0;
+        }
         for animation in self.animations.values_mut() {
             animation.advance(STEP);
         }
@@ -1160,6 +1166,14 @@ impl GameHost for World {
         Some(self.entities.get(entity)?.name.clone())
     }
 
+    fn set_tag(&mut self, entity: EntityId, tag: &str, on: bool) -> Result<(), String> {
+        let known = self.known(entity)?;
+        if known.components.tags.contains(tag) == on {
+            return Ok(());
+        }
+        self.set_graph_value(entity, &format!("{TAG}{tag}"), GraphValue::Switch(on), true)
+    }
+
     fn has_tag(&self, entity: EntityId, tag: &str) -> bool {
         let entity = self.entities.get(entity);
         entity.is_some_and(|entity| entity.components.tags.contains(tag))
@@ -1357,6 +1371,9 @@ impl GameHost for World {
             return;
         };
         self.stream.destroyed(entity, found.parent.is_none());
+        for id in self.entities.subtree(entity) {
+            self.release(id);
+        }
         if self.party.tells() && !self.is_local(entity) && self.exists(entity) {
             let root = self.entities.outermost(entity);
             self.party.news.gone.push((entity, root));
@@ -1625,6 +1642,9 @@ impl GameHost for World {
         let animation = self.animations.get_mut(&entity);
         if let Some(look) = name.strip_prefix(LOOK) {
             self.wear(entity, look, value)?;
+        } else if let Some(tag) = name.strip_prefix(TAG) {
+            let on = value == GraphValue::Switch(true);
+            self.entities.set_tag(entity, tag, on);
         } else if let Some(shape) = name.strip_prefix(SHAPE) {
             let weight = match value {
                 GraphValue::Number(weight) => Some(weight as f32),
@@ -1648,7 +1668,8 @@ impl GameHost for World {
             let given = GivenValue {
                 value,
                 at: self.party.step,
-                steered: self.party.steering,
+                // Only the server gives tags, also in `control`.
+                steered: self.party.steering && !name.starts_with(TAG),
             };
             let values = self.party.graph_values.entry(entity).or_default();
             let same = values.get(name).is_some_and(|old| {

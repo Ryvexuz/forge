@@ -17,6 +17,7 @@ use super::game::Game;
 use super::look::lit;
 use super::models::{Rows, ShownPose};
 use super::state::{World, forward};
+use gpu::scene::Paint;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
@@ -45,6 +46,8 @@ pub struct ShownModel<'a> {
     pub glow: [f32; 3],
     /// Which decals it takes, as bits of [`decals::On`].
     pub takes: u8,
+    /// Those of its materials that differ from that.
+    pub paints: Vec<Paint>,
 }
 
 impl<'a> ShownModel<'a> {
@@ -58,6 +61,7 @@ impl<'a> ShownModel<'a> {
             tint: [1.0; 3],
             glow: [0.0; 3],
             takes: On::WORLD,
+            paints: Vec::new(),
         }
     }
 }
@@ -286,12 +290,16 @@ impl Game {
                 continue;
             }
             let at = thing.drawn(part);
-            let (tint, glow) = world.looks.colors(entity);
+            let (tint, glow) = world.colors(entity);
             let takes = match world.animation(entity) {
                 _ if vehicles.contains(&entity) => On::VEHICLES,
                 Some(_) => On::CHARACTERS,
                 None => On::WORLD,
             };
+            // What is cut out of a model has the same materials, and one more.
+            let paints = parts.model.as_ref().map_or_else(Vec::new, |model| {
+                world.paints(entity, &model.asset, (tint, glow))
+            });
             if let Some((model, joints)) = pieces {
                 models.push(ShownModel {
                     entity,
@@ -304,6 +312,7 @@ impl Game {
                     tint,
                     glow,
                     takes,
+                    paints,
                 });
             } else if let Some(model) = &parts.model {
                 models.push(ShownModel {
@@ -314,6 +323,7 @@ impl Game {
                     tint,
                     glow,
                     takes,
+                    paints,
                 });
             }
             if let Some(own) = &parts.decal

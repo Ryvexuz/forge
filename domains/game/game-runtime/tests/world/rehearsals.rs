@@ -102,32 +102,48 @@ const ROOM: &str = r#"
             entity:set("used", entity:get("used") + 1)
             audio.play("one")
             audio.play("two")
+            if input.down("bad") then
+                audio.play("quiet")
+                audio.play("damaged")
+            end
             if entity:get("used") == 4 then game.lose("Too often") end
         end
     end
     local up, around = 0, 0
     function frame_update()
+        if input.down("fixed") then return end
+        -- Helps with aiming at what is on the right.
+        if input.down("help") then around += (-90 - around) * 0.3 end
         up = math.clamp(up - input.value("look_y") * 5, -80, 80)
         around -= input.value("look_x") * 5
         world.find("Eye").rotation = vector.create(up, around, 0)
     end
 "#;
 
+const TUNE: &[u8] =
+    include_bytes!("../../../../../platform/game-audio/tests/fixtures/tune_vorbis.ogg");
+const DAMAGED: &[u8] =
+    include_bytes!("../../../../../platform/game-audio/tests/fixtures/broken_vorbis.ogg");
+
 fn play_room(name: &str, instructions: &str) -> Result<Rehearsed, String> {
     let folder = Folder::new(name);
     folder.write("room.luau", ROOM.as_bytes());
-    folder.write("one.wav", &wav());
-    folder.write("two.wav", &wav());
+    folder.write("one.ogg", TUNE);
+    folder.write("two.ogg", TUNE);
+    folder.write("quiet.wav", &wav());
+    folder.write("damaged.ogg", DAMAGED);
     folder.write(
         "levels/input.toml",
-        b"[actions]\nuse = [\"e\"]\nlook_x = [\"mouse:x\"]\nlook_y = [\"mouse:y\"]\n",
+        b"[actions]\nuse = [\"e\"]\nhelp = [\"h\"]\nfixed = [\"f\"]\nbad = [\"b\"]\nlook_x = [\"mouse:x\"]\nlook_y = [\"mouse:y\"]\n",
     );
     let level = folder.level(
         "room",
         &[
             ("room", "room.luau"),
-            ("one", "one.wav"),
-            ("two", "two.wav"),
+            ("one", "one.ogg"),
+            ("two", "two.ogg"),
+            ("quiet", "quiet.wav"),
+            ("damaged", "damaged.ogg"),
         ],
         "entity 1 \"Room\"\n  script room\n\
          entity 2 \"Eye\"\n  position 0 1 0\n  camera fov 60 near 0.1 far 100\n\
@@ -189,6 +205,16 @@ fn instructions_do_what_somebody_would_do() {
             "only {\"two\"}",
         ),
         (
+            "quiet",
+            "hold b\ntap e\nexpect heard quiet",
+            "nothing in the sound `quiet`",
+        ),
+        (
+            "damaged",
+            "hold b\ntap e\nexpect heard damaged",
+            "sound `damaged` cannot be played",
+        ),
+        (
             "noted",
             "tap e\nnote Room used\ntap e\nexpect Room used = noted",
             "used of `Room` is 2",
@@ -197,6 +223,36 @@ fn instructions_do_what_somebody_would_do() {
         ("words", "note Room jump", "only numbers"),
         ("missing", "press Middle", "it has `Left`, `Right`"),
         ("aim", "aim Lamp#3", "there is no `Lamp#3`"),
+        (
+            "aim_help",
+            "hold h\naim -5 1 0",
+            "Something else turns it, too",
+        ),
+        (
+            "aim_fixed",
+            "hold f\naim -5 1 0",
+            "The mouse does not turn it",
+        ),
+        (
+            "repeat",
+            "repeat 50 until won\n  wait 20\nend",
+            "line 1, step 50: after 50 steps it is Playing",
+        ),
+        (
+            "repeat_inside",
+            "repeat 50 until won\n  wait 20\n  expect lost\nend",
+            "line 3, step 20: it is Playing",
+        ),
+        (
+            "repeat_nothing",
+            "wait 1\nrepeat 50 until won\n  expect playing\nend",
+            "line 2, step 1: nothing in this `repeat` takes a step",
+        ),
+        (
+            "repeat_lost",
+            "repeat 9000 until won\n  tap e\nend",
+            "steps it is Lost(\"Too often\"), and the game is lost",
+        ),
         (
             "either",
             "expect won or gone Eye",
@@ -211,6 +267,31 @@ fn instructions_do_what_somebody_would_do() {
         let error = play_room(&format!("rehearse_room_{name}"), instructions).unwrap_err();
         assert!(error.contains(reason), "{error}");
     }
+}
+
+#[test]
+fn a_repeat_ends_as_soon_as_its_check_is_true() {
+    // `used` goes up in every round, and the last ones are cut short.
+    let play = "
+        repeat 600 until Room used = 2
+            tap e
+            repeat 100 until heard two
+                wait 1
+            end
+            wait 30
+        end
+        expect Room used = 2
+        repeat 600 until Room used = 3
+            tap e
+            wait 500
+        end
+        repeat 5 until playing
+            expect lost
+        end
+        expect Room used = 3
+    ";
+    let done = play_room("rehearse_repeat", play).unwrap();
+    assert!(done.steps < 60, "{}", done.steps);
 }
 
 #[test]
