@@ -132,8 +132,8 @@ pub struct Picture<'a> {
     pub finishing: Finishing,
 }
 
-/// From a place, along the way it faces.
-fn looking(at: Transform) -> View {
+/// From a place, along the way it faces, with a usual lens.
+pub fn looking(at: Transform) -> View {
     View {
         eye: at.translation,
         forward: forward(at.rotation),
@@ -144,7 +144,8 @@ fn looking(at: Transform) -> View {
     }
 }
 
-fn seen_by(camera: &Camera, at: Transform) -> View {
+/// What a camera sees that stands like this.
+pub fn seen_by(camera: &Camera, at: Transform) -> View {
     View {
         fov_y: camera.fov.to_radians(),
         near: camera.near,
@@ -155,7 +156,7 @@ fn seen_by(camera: &Camera, at: Transform) -> View {
 
 impl View {
     /// The view this part of the way to another one.
-    fn mixed(&self, to: &Self, part: f32) -> Self {
+    pub fn mixed(&self, to: &Self, part: f32) -> Self {
         let turn = |view: &Self| {
             let right = view.forward.cross(view.up).normalize();
             Quat::from_mat3(Mat3::from_cols(right, view.up, view.forward * -1.0))

@@ -29,12 +29,11 @@ mod strip;
 mod timeline;
 mod trial;
 
-pub use library::Sounds;
+pub use library::{Library, Sound, Sounds};
 pub use trial::{Open, Trial, Tune};
 
 use document::{BankFormat, Document};
 use inspector::Work;
-use library::Library;
 use sounds::SoundsView;
 use timeline::Timeline;
 

@@ -338,6 +338,10 @@ fn empty_audio(config: &AudioStreamConfig) -> AudioBuffer {
     }
 }
 
+/// A seek begins this part of a second before its target. Opus needs 80 ms, and the longest blocks
+/// of the others are a little longer.
+const PREROLL_PER_SECOND: u32 = 10;
+
 /// Decodes one audio track of a container file into reusable [`AudioBuffer`]s with
 /// sample-exact seeking.
 pub struct AudioStreamReader {
@@ -352,11 +356,17 @@ pub struct AudioStreamReader {
     buffer: AudioBuffer,
     demux_done: bool,
     flushed: bool,
-    /// Sample index of the next decoded sample frame, once known from the first packet.
+    /// Sample index of the next decoded sample frame, once known from the first samples.
     position: Option<i64>,
+    /// Sample index at which the last packet begins that the decoder got.
+    pushed: i64,
+    /// Nothing has been decoded yet since the beginning of the stream.
+    from_start: bool,
+    /// Sample index of the first sample frame of the stream, once it was decoded.
+    first: Option<i64>,
     /// Sample frames before this index are dropped (after a seek).
     discard_before: Option<i64>,
-    /// Whether the first packet after a seek must be checked for landing after the target.
+    /// Whether the first samples after a seek must be checked for landing after the target.
     check_landing: bool,
 }
 
@@ -424,6 +434,9 @@ impl AudioStreamReader {
             demux_done: false,
             flushed: false,
             position: None,
+            pushed: 0,
+            from_start: true,
+            first: None,
             discard_before: None,
             check_landing: false,
         })
@@ -483,7 +496,19 @@ impl AudioStreamReader {
         loop {
             if self.decoder.pull_audio(out)? {
                 let frames = i64::try_from(out.frame_count()).unwrap_or(i64::MAX);
-                let start = self.position.unwrap_or(0);
+                // The first samples belong to the packet that they came with. Those before it may
+                // only have prepared the decoder, as in Vorbis.
+                let start = self.position.unwrap_or(self.pushed);
+                if std::mem::replace(&mut self.from_start, false) {
+                    self.first = Some(start);
+                }
+                if std::mem::replace(&mut self.check_landing, false)
+                    && self.discard_before.is_some_and(|target| start > target)
+                {
+                    // Landed after the target: rewind and decode forward from the start.
+                    self.restart_from_beginning()?;
+                    continue;
+                }
                 self.position = Some(start.saturating_add(frames));
                 if let Some(target) = self.discard_before {
                     let end = start.saturating_add(frames);
@@ -523,19 +548,7 @@ impl AudioStreamReader {
     }
 
     fn on_packet(&mut self, pkt: &OwnedPacket) -> Result<(), CodecError> {
-        if self.position.is_none() {
-            let landed = self.pts_to_sample(pkt.pts);
-            let check = std::mem::replace(&mut self.check_landing, false);
-            if check
-                && let Some(target) = self.discard_before
-                && landed > target
-            {
-                // Landed after the target: rewind and decode forward from the start.
-                self.restart_from_beginning()?;
-                return Ok(());
-            }
-            self.position = Some(landed);
-        }
+        self.pushed = self.pts_to_sample(pkt.pts);
         self.decoder.push_packet(&pkt.as_encoded())
     }
 
@@ -554,7 +567,14 @@ impl AudioStreamReader {
                 "seek sample {sample} must be >= 0"
             )));
         }
-        let pts = self.sample_to_pts(sample);
+        // Decoders of lossy streams need some packets before what they give is right.
+        let early = sample - i64::from(self.config.sample_rate / PREROLL_PER_SECOND);
+        if early <= 0 {
+            self.restart_from_beginning()?;
+            self.discard_before = Some(sample);
+            return Ok(());
+        }
+        let pts = self.sample_to_pts(early);
         let landed_in_index = match self.demuxer.seek_to_pts(self.track.stream_index, pts) {
             Ok(()) => {
                 self.reset_decoder()?;
@@ -566,10 +586,31 @@ impl AudioStreamReader {
                 false
             }
         };
-        self.position = None;
         self.check_landing = landed_in_index;
         self.discard_before = Some(sample);
         Ok(())
+    }
+
+    /// Seeks so the next sample returned is the one that comes `frame` samples after the first of
+    /// the stream, whatever time that one has.
+    pub fn seek_to_frame(&mut self, frame: u64) -> Result<(), CodecError> {
+        let first = match self.first {
+            Some(first) => first,
+            None => {
+                self.restart_from_beginning()?;
+                self.discard_before = None;
+                self.next_audio()?;
+                self.first.unwrap_or(0)
+            }
+        };
+        let sample = first.saturating_add_unsigned(frame);
+        if sample < 0 {
+            // Some streams begin before time zero.
+            self.restart_from_beginning()?;
+            self.discard_before = Some(sample);
+            return Ok(());
+        }
+        self.seek_to_sample(sample)
     }
 
     /// Seeks to `us` microseconds from stream start, sample-exact.
@@ -585,15 +626,16 @@ impl AudioStreamReader {
     /// Re-opens the container and decoder at the first sample.
     pub fn rewind(&mut self) -> Result<(), CodecError> {
         self.restart_from_beginning()?;
-        self.position = None;
         self.discard_before = None;
-        self.check_landing = false;
         Ok(())
     }
 
     fn restart_from_beginning(&mut self) -> Result<(), CodecError> {
         self.demuxer = Self::open_demuxer(&self.path, &self.limits)?;
-        self.reset_decoder()
+        self.reset_decoder()?;
+        self.from_start = true;
+        self.check_landing = false;
+        Ok(())
     }
 
     fn reset_decoder(&mut self) -> Result<(), CodecError> {
@@ -602,6 +644,8 @@ impl AudioStreamReader {
             .open_audio_decoder_with_backend(self.backend, &self.config)?;
         self.demux_done = false;
         self.flushed = false;
+        self.position = None;
+        self.from_start = false;
         Ok(())
     }
 }

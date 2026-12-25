@@ -24,8 +24,10 @@ use vfx::EffectDef;
 use crate::level_edit::{EditError, LevelEditor, ModelShapes, Viewport};
 
 mod files;
+mod moment;
 mod navigation;
 
+pub use moment::{Moment, Reads};
 pub use navigation::{NavShown, SurfaceView};
 
 use files::{Files, Stamp};
@@ -44,6 +46,7 @@ pub struct Session {
     /// Why that file cannot be used.
     land_problem: Option<String>,
     others: Others,
+    rehearsing: moment::Rehearsing,
 }
 
 /// Opens the file of large ground. Tiles are read from it when they are needed.
@@ -179,6 +182,7 @@ impl Session {
             root,
             file,
             others: Others::default(),
+            rehearsing: moment::Rehearsing::default(),
         })
     }
 
@@ -221,6 +225,9 @@ impl Session {
         });
         let figures = figures.collect();
         self.editor.set_figures(figures);
+        if changed {
+            self.forget_rehearsed();
+        }
         changed
     }
 

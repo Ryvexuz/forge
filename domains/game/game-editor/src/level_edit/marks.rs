@@ -231,10 +231,16 @@ impl LevelEditor {
     }
 
     pub fn light(&self, id: u64) -> Option<&Light> {
+        if let Some(light) = self.acted(id).and_then(|acted| acted.light.as_ref()) {
+            return Some(light);
+        }
         self.component(id, ComponentKind::Light, |c| c.light.as_ref())
     }
 
     pub fn camera(&self, id: u64) -> Option<&Camera> {
+        if let Some(camera) = self.acted(id).and_then(|acted| acted.camera.as_ref()) {
+            return Some(camera);
+        }
         self.component(id, ComponentKind::Camera, |c| c.camera.as_ref())
     }
 

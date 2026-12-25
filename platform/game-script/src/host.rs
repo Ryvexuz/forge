@@ -77,6 +77,8 @@ pub struct SoundRequest {
     pub volume: f32,
     pub pitch: f32,
     pub looping: bool,
+    /// How many seconds into the sound it begins.
+    pub start: f64,
     /// Initial per-instance numeric parameters (sorted by name for determinism).
     pub params: Vec<(String, f32)>,
     /// Initial per-instance switch states (sorted by name for determinism).

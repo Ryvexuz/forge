@@ -1161,6 +1161,7 @@ impl Body for Doer<'_> {
                     volume: 1.0,
                     pitch: 1.0,
                     looping: false,
+                    start: 0.0,
                     params: Vec::new(),
                     states: Vec::new(),
                     seed: self.world.minds.rng.next_u64(),

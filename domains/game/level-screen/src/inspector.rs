@@ -537,6 +537,12 @@ impl Inspector {
                         ),
                         ("edit_decal", "Decal", "Edit Decal", Icon::Image),
                         ("edit_mind", "Mind file", "Edit Mind", Icon::Tree),
+                        (
+                            "edit_sequence",
+                            "Cutscene editor",
+                            "Edit Cutscene",
+                            Icon::Camera,
+                        ),
                     ] {
                         if offered(id) {
                             rows.section(title, |rows| {

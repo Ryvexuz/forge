@@ -8,6 +8,7 @@ publish = false
 description = "The level editor as a screen of Studio: objects, 3D view, properties, project files and ground tools"
 
 [dependencies]
+animation-core = { path = "../../../platform/animation-core" }
 asset-db = { path = "../../../core/asset-db" }
 decal-screen = { path = "../decal-screen" }
 decals = { path = "../../../platform/decals" }
@@ -24,6 +25,8 @@ mind-screen = { path = "../mind-screen" }
 minds = { path = "../../../platform/minds" }
 preview-stage = { path = "../preview-stage" }
 project-screen = { path = "../project-screen" }
+sequence = { path = "../../../platform/sequence" }
+sequence-screen = { path = "../sequence-screen" }
 sound-screen = { path = "../sound-screen" }
 studio-ui = { path = "../../../platform/ui" }
 vfx = { path = "../../../platform/vfx" }

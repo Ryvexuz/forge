@@ -208,6 +208,8 @@ end
 - The picture is from the camera that it cuts to. Between two steps the view is where the time of the picture is, and
   never halfway of a cut or of a place that jumps. Parts of the level around that camera are loaded.
 - `fade` and `bars` are behind the menus and displays of scripts, and `lines` in front of them.
+- A sound begins at its `start`. When a cutscene begins or jumps into the middle of one, what is left of it is heard,
+  in the same round if it is an event that loops. While it stands still or goes backwards no sound begins.
 - A clip takes over from the graph or the clip of a figure by its weight. It can be from another model whose joints have
   the same names.
 - What it can change of a role is listed with the [sequences](../../../../platform/sequence/docs/SEQUENCES.md#values).

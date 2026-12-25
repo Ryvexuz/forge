@@ -105,13 +105,10 @@ impl LevelScreen {
                 .filter_map(|clip| resolve_uri(folder, clip.file.as_ref()?))
                 .collect(),
             Editor::Bank(bank) => {
-                let assets = self.session.editor.level().assets.iter();
-                let names = assets.filter(|(_, asset)| asset.kind == AssetKind::Sound);
-                let names = names.map(|(name, asset)| (name.clone(), asset.path.clone()));
                 let files = self.files.by_kind().get(&AssetKind::Sound);
                 let sounds = Sounds {
                     files: files.map_or(&[], Vec::as_slice),
-                    names: &names.collect(),
+                    names: &beside::sound_names(&self.session),
                 };
                 let written = bank.bank().sounds();
                 (written.iter())
@@ -128,6 +125,9 @@ impl LevelScreen {
                 .filter_map(|file| resolve_uri(folder, file))
                 .collect(),
             Editor::Menu(menu) => (menu.screen().files().into_iter())
+                .filter_map(|(_, file)| resolve_uri(folder, &file))
+                .collect(),
+            Editor::Sequence(sequence) => (sequence.def().files().into_iter())
                 .filter_map(|(_, file)| resolve_uri(folder, &file))
                 .collect(),
         }

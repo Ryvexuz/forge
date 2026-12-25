@@ -907,6 +907,7 @@ fn play_or_post(s: &Shared, sound: String, options: Option<Table>, what: &str) -
         volume: options.number("volume", 1.0)?.max(0.0),
         pitch: options.number("pitch", 1.0)?.max(0.01),
         looping: options.flag("loop")?,
+        start: 0.0,
         params: parse_number_map(options.get("params")?)?,
         states: parse_text_map(options.get("state")?)?,
         seed: s.rng.borrow_mut().next_u64(),

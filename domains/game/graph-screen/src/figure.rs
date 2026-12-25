@@ -117,6 +117,12 @@ impl Trial {
         self.animation.as_ref()
     }
 
+    /// The clip that leads in the state that a machine is in, and how many seconds into it that
+    /// is. In a search it is what was found.
+    pub fn playing(&self, machine: &str) -> Option<(&str, f64)> {
+        self.animation.as_ref()?.playing(machine)
+    }
+
     /// The graph that the figure follows, if nothing is wrong with it.
     pub fn tried_graph(&self) -> Option<&GraphDef> {
         let (graph, _) = self.tried.as_ref()?;

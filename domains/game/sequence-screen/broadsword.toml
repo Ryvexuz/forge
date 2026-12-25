@@ -1,0 +1,4 @@
+[crate]
+name = "sequence-screen"
+group = "game"
+node = "4.2"

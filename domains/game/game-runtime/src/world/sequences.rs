@@ -20,7 +20,7 @@ use game_script::{
     SequenceHost, SequenceNow, SequenceRequest, SoundRequest,
 };
 use live_link::level_document::{self, Body};
-use sequence::{Ends, Happening, PartNow, Playhead, Sequence};
+use sequence::{Ends, Happening, PartNow, Playhead, Sequence, SoundDef};
 
 use super::carry::pace;
 use super::entities::{Entity, Tie};
@@ -73,6 +73,8 @@ struct Play {
     begun: bool,
     /// It was put to another time, so there is no way there.
     jumps: bool,
+    /// What is heard at its time has to begin in the middle, as soon as it goes on.
+    misses: bool,
     /// It is at its end and only says how things are.
     over: bool,
     /// Its place in the order in which they began.
@@ -98,8 +100,9 @@ struct Play {
 /// The figure, the file and the name of a clip.
 type ClipKey = (EntityId, Option<String>, String);
 
+/// Where a role is without keys.
 #[derive(Clone, Copy, Debug)]
-struct Rest {
+pub struct Rest {
     position: Vec3,
     /// Degrees.
     turn: [f32; 3],
@@ -161,7 +164,7 @@ pub(super) struct SceneView {
 }
 
 impl Rest {
-    fn new(at: Transform) -> Self {
+    pub fn new(at: Transform) -> Self {
         Self {
             position: at.translation,
             turn: degrees(at.rotation),
@@ -172,7 +175,7 @@ impl Rest {
 
 /// Of the two ways to say a turn in degrees around x, y and z, the one that leans less. Somebody
 /// upright only turns around y then, whichever way they face.
-fn degrees(turn: Quat) -> [f32; 3] {
+pub fn degrees(turn: Quat) -> [f32; 3] {
     let (x, y, z) = turn.to_euler_xyz();
     let one = [x, y, z].map(f32::to_degrees);
     let half = |angle: f32| angle - 180.0_f32.copysign(angle);
@@ -186,7 +189,7 @@ fn degrees(turn: Quat) -> [f32; 3] {
 }
 
 /// Where a role is, next to what its place is given by.
-fn next_to(part: &PartNow<'_>, rest: &Rest) -> Transform {
+pub fn next_to(part: &PartNow<'_>, rest: &Rest) -> Transform {
     let pick = |now: [Option<f32>; 3], rest: [f32; 3]| {
         std::array::from_fn::<_, 3, _>(|axis| now[axis].unwrap_or(rest[axis]))
     };
@@ -198,7 +201,8 @@ fn next_to(part: &PartNow<'_>, rest: &Rest) -> Transform {
     )
 }
 
-fn has_place(part: &PartNow<'_>) -> bool {
+/// Whether a cutscene says where a role is.
+pub fn has_place(part: &PartNow<'_>) -> bool {
     let axes = [part.position, part.turn, part.size];
     part.held.is_some() || axes.into_iter().flatten().any(|axis| axis.is_some())
 }
@@ -222,6 +226,7 @@ impl Play {
             made: BTreeSet::new(),
             begun: false,
             jumps: true,
+            misses: true,
             over: false,
             number,
             fixed: None,
@@ -452,6 +457,7 @@ impl World {
                 play.begun = true;
             }
             play.before = play.head.time;
+            self.catch_up(&mut play);
             let (length, ends) = (play.sequence.length(), play.sequence.def().ends);
             let was_over = play.over;
             let (ways, over) = match was_over {
@@ -522,39 +528,60 @@ impl World {
         let sequence = play.sequence.clone();
         for (time, what) in sequence.between(from, to, first) {
             match what {
-                Happening::Sound(sound) => {
-                    let on = sound.from.as_deref().and_then(|role| play.role(role));
-                    let on = on.filter(|on| self.exists(*on));
-                    if sound.from.is_some() && on.is_none() {
-                        continue;
-                    }
-                    let name = sound.event.as_ref().unwrap_or(&sound.sound);
-                    let request = SoundRequest {
-                        sound: name.clone(),
-                        at: None,
-                        on,
-                        volume: sound.volume,
-                        pitch: 1.0,
-                        looping: false,
-                        params: Vec::new(),
-                        states: Vec::new(),
-                        seed: 0,
-                        // The others play this too.
-                        everyone: false,
-                    };
-                    match self.play_sound(request) {
-                        Ok(handle) => {
-                            let until = sound.length.map_or(f64::INFINITY, |l| time + f64::from(l));
-                            play.sounds.push((handle, until, sound.fade));
-                        }
-                        Err(why) => self.wrong_in(play, &why),
-                    }
-                }
+                Happening::Sound(sound) => self.sound(play, sound, time, 0.0),
                 Happening::Mark(mark) => {
                     let to = mark.to.as_deref().and_then(|role| play.role(role));
                     self.mark(id, to, &mark.name);
                 }
             }
+        }
+    }
+
+    /// Lets a sound be heard that began at the time `began`, `gone` seconds ago.
+    fn sound(&mut self, play: &mut Play, sound: &SoundDef, began: f64, gone: f64) {
+        let on = sound.from.as_deref().and_then(|role| play.role(role));
+        let on = on.filter(|on| self.exists(*on));
+        if sound.from.is_some() && on.is_none() {
+            return;
+        }
+        let name = sound.event.as_ref().unwrap_or(&sound.sound);
+        let request = SoundRequest {
+            sound: name.clone(),
+            at: None,
+            on,
+            volume: sound.volume,
+            pitch: 1.0,
+            looping: false,
+            start: f64::from(sound.start) + gone,
+            params: Vec::new(),
+            states: Vec::new(),
+            seed: 0,
+            // The others play this too.
+            everyone: false,
+        };
+        match self.play_sound(request) {
+            Ok(handle) => {
+                let until = sound.length.map_or(f64::INFINITY, |l| began + f64::from(l));
+                play.sounds.push((handle, until, sound.fade));
+            }
+            Err(why) => self.wrong_in(play, &why),
+        }
+    }
+
+    /// After a jump, what was heard elsewhere ends, and what is heard here begins in the middle.
+    fn catch_up(&mut self, play: &mut Play) {
+        if play.jumps {
+            self.hush(play, true);
+            play.misses = true;
+        }
+        // Nothing is heard while it stands still, and nothing plays backwards.
+        if play.head.speed <= 0.0 || play.over || !std::mem::take(&mut play.misses) {
+            return;
+        }
+        let sequence = play.sequence.clone();
+        let time = play.head.time;
+        for now in sequence.under_way(time, play.head.fresh) {
+            self.sound(play, now.sound, now.began, (time - now.began).max(0.0));
         }
     }
 

@@ -17,6 +17,7 @@ use studio_ui::{
 use viewport_tools::{Axis, Handle, View};
 
 use crate::breaking;
+use crate::cutscene::Staging;
 use crate::navigation::{self, Overlay};
 use crate::{commands, outline};
 
@@ -62,6 +63,14 @@ impl Default for ViewPanel {
     }
 }
 
+/// What the view shows.
+#[derive(Clone, Copy)]
+pub struct Picture<'a> {
+    /// Of the level, as a [`crate::Stage`] drew it.
+    pub level: Option<TextureId>,
+    pub staging: &'a Staging,
+}
+
 /// What the view did in one frame.
 #[derive(Default)]
 pub struct Seen {
@@ -97,7 +106,7 @@ impl ViewPanel {
         session: &mut Session,
         viewport: &mut Viewport,
         commands: &mut CommandSet,
-        picture: Option<TextureId>,
+        picture: Picture<'_>,
     ) -> Seen {
         let mut seen = Seen::default();
         let rect = ui.available_rect_before_wrap();
@@ -153,7 +162,10 @@ impl ViewPanel {
 
         if ui.is_rect_visible(rect) {
             let painter = ui.painter().with_clip_rect(rect);
-            self.paint(&painter, ui, rect, session, viewport, picture);
+            self.paint(&painter, ui, rect, session, viewport, picture.level);
+            if picture.staging.recording {
+                recording(&painter, rect, Palette::of(ui));
+            }
             if dragged
                 && let Some((view, at)) = viewport.view().zip(seen.under)
                 && let Some(at) = view.project(at)
@@ -281,7 +293,7 @@ impl ViewPanel {
                 along(Key::W, Key::S),
             ];
             let far = self.speed * passed * if held.shift { HURRY } else { 1.0 };
-            viewport.camera.fly(way.map(|part| part * far));
+            viewport.fly(way.map(|part| part * far));
         }
         seen.ground = viewport.tick(&mut session.editor, passed);
         if self.held.is_some() {
@@ -406,6 +418,13 @@ impl ViewPanel {
             }
         }
     }
+}
+
+/// Says that what somebody moves goes into a cutscene.
+fn recording(painter: &Painter, rect: Rect, p: &Palette) {
+    let edge = Stroke::new(2.0, p.error);
+    let inside = studio_ui::egui::StrokeKind::Inside;
+    painter.rect_stroke(rect, 0.0, edge, inside);
 }
 
 /// Fill `rect` with a picture.
