@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use foundation::vec::DVec3;
+use foundation::vec::{DVec3, Vec3};
 use game_editor::level_edit::{LevelEditor, Viewport};
 use game_editor::session::{NavShown, Session, SurfaceView};
 use studio_ui::egui::epaint::Mesh;
@@ -42,12 +42,14 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    /// Keep the surfaces up to date. It never waits for them.
-    pub fn update(&mut self, ui: &Ui, session: &Session) {
+    /// Keep the surfaces up to date around `near`. It never waits for them.
+    pub fn update(&mut self, ui: &Ui, session: &Session, near: DVec3) {
         if !self.on {
             return;
         }
-        self.surfaces.update(session, size_of(&session.editor));
+        let near = Vec3::new(near.x as f32, near.y as f32, near.z as f32);
+        self.surfaces
+            .update(session, size_of(&session.editor), near);
         if self.surfaces.pending() {
             ui.ctx().request_repaint_after(LOOK);
         }

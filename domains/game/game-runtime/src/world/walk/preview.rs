@@ -8,6 +8,7 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_physics::Mesh;
 use game_script::space::place;
+use live_link::land::{Land, LandTile};
 use live_link::level_document::{
     Body, Collider, LevelDocument, NavLink, NavSize, NavVolume, ResolvedEntity, Shape, Terrain,
 };
@@ -15,7 +16,13 @@ use navigation::NavMesh;
 
 use super::super::ground::Ground;
 use super::super::state::TERRAIN_ENTITY;
-use super::{Change, NavDrawing, apply, areas_of, ground, meshes};
+use super::wide::{Piece, Raster};
+use super::{Change, NavDrawing, apply, areas_of, ground, meshes, square_source};
+
+/// Large ground counts this far around the place that is looked at, in metres.
+const AROUND: f32 = 96.0;
+/// It stays until it is further away than this.
+const STAYS: f32 = 128.0;
 
 /// Everything about an entity that the surfaces depend on.
 #[derive(PartialEq)]
@@ -30,7 +37,7 @@ struct Part {
 }
 
 /// The walkable surfaces of a level as it is in the editor. Everything that is in it from the
-/// start counts, also in a level that is played in parts.
+/// start counts, also in a level that is played in parts, but large ground only around a place.
 #[derive(Default)]
 pub struct NavPreview {
     threads: usize,
@@ -39,6 +46,9 @@ pub struct NavPreview {
     meshes: Vec<NavMesh>,
     parts: BTreeMap<u64, Part>,
     terrain: Option<Terrain>,
+    /// Large ground, and the tile that each piece of it in the surfaces was cut from.
+    raster: Option<Raster>,
+    pieces: BTreeMap<Piece, Arc<LandTile>>,
 }
 
 impl NavPreview {
@@ -59,11 +69,12 @@ impl NavPreview {
         &self.sizes
     }
 
-    /// Brings the surfaces up to date with `level`. `model` gives the triangles of a model of
-    /// the asset table, once they are read.
+    /// Brings the surfaces up to date with `level`. Large ground is only looked at around `near`.
+    /// `model` gives the triangles of a model of the asset table, once they are read.
     pub fn update(
         &mut self,
         level: &LevelDocument,
+        near: Vec3,
         model: impl Fn(&str) -> Option<Arc<Mesh>>,
     ) -> Result<(), String> {
         let areas = areas_of(&level.world).0;
@@ -73,6 +84,8 @@ impl NavPreview {
             self.meshes = meshes(&self.sizes, self.threads)?;
             self.parts.clear();
             self.terrain = None;
+            self.raster = None;
+            self.pieces.clear();
         }
         if self.sizes.is_empty() {
             return Ok(());
@@ -84,12 +97,12 @@ impl NavPreview {
             let change = level
                 .terrain
                 .as_ref()
-                // The game does not walk on large ground either.
                 .filter(|terrain| terrain.file.is_none())
                 .map(|terrain| Arc::new(ground::terrain(&Ground::new(terrain), None)));
             apply(&mut self.meshes, &Change::Source(TERRAIN_ENTITY, change))?;
             self.terrain.clone_from(&level.terrain);
         }
+        self.follow_land(level.terrain.as_ref(), near)?;
 
         let mut there = BTreeSet::new();
         for entity in &entities {
@@ -157,6 +170,43 @@ impl NavPreview {
             if let Some((_, why)) = mesh.rebuild().failed.first() {
                 return Err(format!("navigation: {why}"));
             }
+        }
+        Ok(())
+    }
+
+    /// Keeps the pieces of large ground that are around a place.
+    fn follow_land(&mut self, terrain: Option<&Terrain>, near: Vec3) -> Result<(), String> {
+        let land: Option<(&Land, f32)> = terrain.and_then(|t| Some((t.land.as_ref()?, t.size)));
+        let raster = land.map(|(land, size)| Raster::new(land, size));
+        let same = raster == self.raster;
+        self.raster = raster;
+        let stays: BTreeSet<Piece> = (raster.iter().filter(|_| same))
+            .flat_map(|raster| raster.pieces_around(near, STAYS))
+            .collect();
+        let gone: Vec<Piece> = (self.pieces.keys().copied())
+            .filter(|piece| !stays.contains(piece))
+            .collect();
+        for piece in gone {
+            self.pieces.remove(&piece);
+            apply(
+                &mut self.meshes,
+                &Change::Source(square_source(piece), None),
+            )?;
+        }
+        let (Some(raster), Some((land, _))) = (raster, land) else {
+            return Ok(());
+        };
+        for piece in raster.pieces_around(near, AROUND) {
+            let tile = land.tile(raster.tile_of(piece));
+            let tile = tile.map_err(|why| format!("navigation: {why}"))?;
+            let old = self.pieces.get(&piece);
+            if old.is_some_and(|old| Arc::ptr_eq(old, &tile)) {
+                continue;
+            }
+            let geometry = Some(raster.cut(&tile, piece)).filter(|g| !g.triangles.is_empty());
+            let change = Change::Source(square_source(piece), geometry.map(Arc::new));
+            apply(&mut self.meshes, &change)?;
+            self.pieces.insert(piece, tile);
         }
         Ok(())
     }
@@ -252,7 +302,7 @@ mod tests {
         let mut level = level();
         let mut preview = NavPreview::new(2);
         let update = |preview: &mut NavPreview, level: &LevelDocument| {
-            preview.update(level, |_| None).unwrap();
+            preview.update(level, Vec3::ZERO, |_| None).unwrap();
         };
         update(&mut preview, &level);
         assert!(under(&preview, 0.0, 0.0).is_some());
@@ -282,5 +332,51 @@ mod tests {
         level.world.navigation.clear();
         update(&mut preview, &level);
         assert_eq!(preview.drawing(0), None);
+    }
+
+    /// Large ground has surfaces around the place that is looked at, and those follow its changes.
+    #[test]
+    fn large_ground_is_there_around_a_place() {
+        use live_link::land::Rect;
+        use live_link::level_document::{Asset, AssetKind};
+        let mut level = level();
+        let mut land = Land::flat(4, 0).unwrap();
+        let terrain = level.terrain.as_mut().unwrap();
+        terrain.size = 512.0;
+        terrain.file = Some("wide".to_owned());
+        terrain.land = Some(land.clone());
+        let file = Asset {
+            kind: AssetKind::Ground,
+            path: "wide.land".to_owned(),
+            sha256: "0".repeat(64),
+            bytes: 1,
+        };
+        level.assets.insert("wide".to_owned(), file);
+        let mut preview = NavPreview::new(4);
+        let mut update = |level: &LevelDocument, x: f32| {
+            let near = Vec3::new(x, 0.0, 0.0);
+            preview.update(level, near, |_| None).unwrap();
+            [0.0, 60.0, 200.0].map(|x| under(&preview, x, 1.0).map(|(height, _)| height.round()))
+        };
+        assert_eq!(update(&level, 0.0), [Some(0.0), Some(0.0), None]);
+        assert_eq!(update(&level, 200.0), [None, None, Some(0.0)]);
+        // A hill of 3 metres with a wall around it, and a hole in the ground.
+        let mut patch = land
+            .patch(Rect {
+                columns: 240..=330,
+                rows: 240..=270,
+            })
+            .unwrap();
+        for (n, height) in patch.heights.iter_mut().enumerate() {
+            *height = if n % 91 < 40 { 3.0 } else { 0.0 };
+        }
+        for (n, hole) in patch.holes.iter_mut().enumerate() {
+            *hole = (70..82).contains(&(n % 91));
+        }
+        land.put(&patch).unwrap();
+        level.terrain.as_mut().unwrap().land = Some(land);
+        assert_eq!(update(&level, 0.0), [Some(3.0), None, None]);
+        level.terrain = Some(Terrain::flat(20.0));
+        assert_eq!(update(&level, 0.0), [Some(0.0), None, None]);
     }
 }

@@ -171,6 +171,9 @@ builds nothing and pays nothing.
   editor's Play is a played game. A
   walker that is sent beyond what is loaded goes to the nearest loaded place on the way, and on from
   there.
+- [Large ground](STREAMING.md) has surfaces where physics has it: around players and around
+  everything that stands on it, walkers included, also where nobody looks. A tile is cut into 16
+  pieces beside the step, and two of them go into the surfaces per step.
 - A step spends a fixed amount of work on path searches. Walkers that are all sent at once get their
   ways over the next steps, the longest waiting first, and stand until then.
 - Walking runs after the graphs and before `fixed_update`, so what a script says in a step wins.
@@ -185,6 +188,7 @@ builds nothing and pays nothing.
   hollow house has floors, and a closed rock that is high enough has unreachable ground inside.
 - The level editor shows the surfaces over its 3D view (View, Navigation), built by `NavPreview`
   beside the window: everything that is in the level from the start, also for a level in parts.
+  Large ground is shown within about 100 m of what the camera looks at.
   `World::navigation_drawing` gives the surfaces, links and ways of a running game.
 - Platforms that move carry no walkers, and there is no flying or swimming.
 

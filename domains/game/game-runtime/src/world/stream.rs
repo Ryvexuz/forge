@@ -606,7 +606,12 @@ impl World {
                 ahead: at + velocity * SOON,
                 near: None,
             });
-            let standers: Vec<_> = sources.chain(bodies).collect();
+            let walkers = self.walk_standers().map(|at| Stander {
+                at,
+                ahead: at,
+                near: None,
+            });
+            let standers: Vec<_> = sources.chain(bodies).chain(walkers).collect();
             let coming = self.stream.coming.iter().flat_map(|c| &c.stands);
             let waiting: Vec<_> = coming.copied().collect();
             if let Some(solid) = &mut self.solid {

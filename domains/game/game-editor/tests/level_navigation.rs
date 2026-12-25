@@ -154,11 +154,11 @@ fn the_far_end_of_a_link_is_taken_hold_of_and_moved() {
 /// Lets frames pass until the surfaces are as new as the level.
 fn built<'a>(view: &'a mut SurfaceView, session: &Session) -> &'a NavShown {
     let end = Instant::now() + Duration::from_secs(60);
-    view.update(session, 0);
+    view.update(session, 0, Vec3::ZERO);
     while view.pending() {
         assert!(Instant::now() < end, "the surfaces take too long");
         std::thread::sleep(Duration::from_millis(2));
-        view.update(session, 0);
+        view.update(session, 0, Vec3::ZERO);
     }
     view.shown().expect("surfaces")
 }

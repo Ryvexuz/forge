@@ -3,6 +3,9 @@
 //!
 //! - `--walkers 200`, `--size 128` (metres), `--seconds 30` of the game
 //! - `--ground` stands the rooms on hills made as terrain
+//! - `--land` stands them on hills in a file of their own, with a point for each metre. The size
+//!   becomes 128 times a power of two, rooms are only along the way of the runner, and somebody is
+//!   locked up in the first one and told to get out
 //! - `--parts 64` loads the world in parts of so many metres, crossed by a runner at 8 m/s
 //! - `--played` runs as a played game does: real time passes and surfaces are built beside it.
 //!   Without it steps follow one another and each waits for its surfaces.
@@ -19,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use game_runtime::world::{Game, GameOptions, Project, STEP};
 use game_script::{GameHost as _, NavHost as _, Walking};
+use live_link::land::{Land, TILE};
 use live_link::level_document::{Asset, AssetKind};
 
 /// Goes somewhere near, and from there somewhere else.
@@ -40,6 +44,18 @@ function control(dt)
 end
 ";
 
+/// Between four walls.
+const LOCKED: &str = "
+local steps = 0
+function fixed_update(dt)
+    steps += 1
+    if steps % 97 == 0 then
+        entity:stop_walking()
+        entity:walk_to(entity.position + vector.create(12, 0, 0))
+    end
+end
+";
+
 /// Walks without looking where it goes.
 const DRIVEN: &str = "
 local turn = math.random() * 6.28
@@ -53,6 +69,7 @@ end
 ";
 
 const ROOM: f32 = 16.0;
+const LOCKED_UP: u64 = 4;
 
 struct Options {
     walkers: usize,
@@ -60,6 +77,7 @@ struct Options {
     seconds: f64,
     parts: Option<f32>,
     ground: bool,
+    land: bool,
     played: bool,
     still: bool,
     driven: bool,
@@ -73,6 +91,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         seconds: 30.0,
         parts: None,
         ground: false,
+        land: false,
         played: false,
         still: false,
         driven: false,
@@ -88,11 +107,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--parts" => options.parts = Some(value()?.parse()?),
             "--threads" => options.threads = Some(value()?.parse()?),
             "--ground" => options.ground = true,
+            "--land" => options.land = true,
             "--played" => options.played = true,
             "--still" => options.still = true,
             "--driven" => options.driven = true,
             _ => return Err(format!("`{arg}` is not known").into()),
         }
+    }
+    if options.land {
+        let tiles = (options.size / TILE as f32).ceil().max(1.0) as usize;
+        options.size = (tiles.next_power_of_two() * TILE) as f32;
     }
     let folder = std::env::temp_dir().join(format!("forge-walk-bench-{}", std::process::id()));
     let result = make(&folder, &options).and_then(|level| run(&level, &options));
@@ -117,6 +141,7 @@ fn run(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     let mut times = Vec::with_capacity(count);
     let begin = Instant::now();
     let mut most_walking = 0;
+    let (mut told, mut thinks) = (Vec::new(), 0);
     while times.len() < count {
         let frame = Instant::now();
         let steps = if options.played {
@@ -135,6 +160,13 @@ fn run(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
                 due.saturating_sub(begin.elapsed())
                     .max(Duration::from_millis(1)),
             );
+        }
+        if options.land && steps > 0 {
+            match game.world().walking(LOCKED_UP) {
+                Walking::Planning => thinks += 1,
+                Walking::Unreachable if thinks > 0 => told.push(std::mem::take(&mut thinks)),
+                _ => {}
+            }
         }
         if times.len() % 60 == 0 {
             most_walking = most_walking.max(walking(&game));
@@ -156,6 +188,11 @@ fn run(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
         at(1.0),
         times.len()
     );
+    if options.land {
+        println!(
+            "steps until the one locked up hears that there is no way: {told:?}, then {thinks}"
+        );
+    }
     println!(
         "walking at once: {most_walking} of {}, checksum {:016x}",
         options.walkers,
@@ -189,6 +226,7 @@ fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
         ("wanderer", WANDERER),
         ("driven", DRIVEN),
         ("runner", RUNNER),
+        ("locked", LOCKED),
     ] {
         let file = format!("{name}.luau");
         fs::write(folder.join(&file), code)?;
@@ -203,13 +241,28 @@ fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
     }
     let edge = size / 2.0;
     let height = |x: f32, z: f32| {
-        if options.ground {
+        if options.ground || options.land {
             (x / 9.0).sin() * (z / 9.0).cos()
         } else {
             0.0
         }
     };
-    if options.ground {
+    if options.land {
+        let file = folder.join("hills.land");
+        let place = |point: usize| point as f32 - edge;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        Land::build(&file, size as usize / TILE, 0, threads, |x, z, to| {
+            *to.height = height(place(x), place(z));
+        })?;
+        let asset = Asset::from_file(folder, AssetKind::Ground, "hills.land")?;
+        let _ = write!(
+            text,
+            "asset hills {} \"hills.land\"\n  sha256 {}\n  bytes {}\nterrain\n  size {size}\n  file hills\n",
+            AssetKind::Ground.as_str(),
+            asset.sha256,
+            asset.bytes
+        );
+    } else if options.ground {
         let along = (size as usize).next_power_of_two() + 1;
         let _ = writeln!(text, "terrain\n  size {size}\n  heights {along} {along}");
         for row in 0..along {
@@ -242,6 +295,9 @@ fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
             for middle in [from + half / 2.0, from + ROOM - half / 2.0] {
                 for (x, z, wide, deep) in [(across, middle, 0.4, half), (middle, across, half, 0.4)]
                 {
+                    if options.land && !(-8.0..=40.0).contains(&z) {
+                        continue;
+                    }
                     let y = height(x, z) + 1.0;
                     add(
                         &mut text,
@@ -256,7 +312,12 @@ fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
     // In rows through every room, away from its walls.
     let mut placed = 0;
     for turn in 0.. {
-        for room in 0..rooms * rooms {
+        let row = rooms / 2 * rooms;
+        let used = match options.land {
+            true => row..row + rooms,
+            false => 0..rooms * rooms,
+        };
+        for room in used {
             if placed == options.walkers {
                 break;
             }
@@ -295,6 +356,29 @@ fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
              entity 3 \"Eye\"\n  parent 2\n  position 0 1.7 0\n  \
              camera fov 60 near 0.1 far 200 active\n"
         );
+    }
+    if options.land && navigates {
+        let (x, z) = (8.0 - edge, (rooms / 2) as f32 * ROOM - edge + 13.0);
+        let y = height(x, z);
+        let _ = write!(
+            text,
+            "entity {LOCKED_UP} \"Locked up\"\n  position {x} {:.3} {z}\n  walker speed 3\n  script locked\n  \
+             collider capsule 0.3 1.8 character 70 offset 0 0.9 0\n",
+            y + 0.1
+        );
+        for (n, (to_x, to_z)) in [(1.5, 0.0), (-1.5, 0.0), (0.0, 1.5), (0.0, -1.5)]
+            .into_iter()
+            .enumerate()
+        {
+            let (wide, deep) = if to_x == 0.0 { (3.4, 0.4) } else { (0.4, 3.4) };
+            let _ = write!(
+                text,
+                "entity {} \"Wall {n}\"\n  position {} {y:.3} {}\n  collider box {wide} 6 {deep} static\n",
+                n + 5,
+                x + to_x,
+                z + to_z
+            );
+        }
     }
     let level = folder.join("levels/rooms.bslevel");
     fs::write(&level, text)?;
