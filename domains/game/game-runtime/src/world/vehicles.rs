@@ -50,6 +50,17 @@ impl Vehicles {
         self.all.contains_key(&id)
     }
 
+    /// What the driver of a vehicle does.
+    pub fn pedals(&self, id: EntityId) -> Option<Pedals> {
+        self.all.get(&id).map(|car| car.pedals)
+    }
+
+    /// The wheels of a vehicle that drives here.
+    pub fn wheels(&self, id: EntityId) -> &[EntityId] {
+        let car = self.all.get(&id).filter(|car| car.made);
+        car.map_or(&[], |car| &car.wheels)
+    }
+
     pub fn remove(&mut self, id: EntityId) {
         self.all.remove(&id);
     }
@@ -165,6 +176,9 @@ impl World {
                 continue;
             };
             let state = car.made.then(|| self.bodies.physics.vehicle(id)).flatten();
+            // Ahead of the server some steps are driven twice, once a correction has put it back.
+            // How far it is from there says what all of them together have rolled.
+            let once = self.party.side.server || self.is_local(id);
             let way = at.translation - car.last.replace(at.translation).unwrap_or(at.translation);
             let way = if way.length() < JUMP {
                 way.dot(forward(at.rotation))
@@ -183,7 +197,9 @@ impl World {
                 });
                 let mut now = before + way / rolls;
                 if let Some(state) = state.as_ref().and_then(|state| state.wheels.get(i)) {
-                    now = state.spin;
+                    if once {
+                        now = state.spin;
+                    }
                     let steer = Quat::from_axis_angle(Vec3::Y, -state.steer);
                     let rotation = (at.rotation * steer * start).normalize();
                     let new = Transform::new(state.position, rotation, place.scale);

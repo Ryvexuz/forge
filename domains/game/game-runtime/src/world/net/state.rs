@@ -13,7 +13,7 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_net::{BitReader, BitWriter, OutOfBits};
 use game_physics::CharacterMotion;
-use game_script::{EntityId, PlayerId, ScriptValue};
+use game_script::{EntityId, Pedals, PlayerId, ScriptValue};
 use live_link::level_document::FIRST_RUNTIME_ENTITY_ID;
 
 use super::super::entities::Tie;
@@ -730,6 +730,8 @@ pub enum MotionBody {
         velocity: Vec3,
         /// In radians per second.
         spin: Vec3,
+        /// What the driver of a vehicle does, until they do something else.
+        pedals: Option<Pedals>,
     },
     None,
 }
@@ -739,16 +741,79 @@ pub enum MotionBody {
 const PER_SPEED: f32 = 256.0;
 const SPEED_BITS: u32 = 6;
 
-/// The place of a loose body is left out, because the state next to it says as much.
-pub fn write_motion(out: &mut BitWriter, motion: &Motion) {
+fn write_pedals(out: &mut BitWriter, pedals: Option<Pedals>) {
+    out.flag(pedals.is_some());
+    let Some(pedals) = pedals else {
+        return;
+    };
+    for part in [pedals.throttle, pedals.steer, pedals.brake] {
+        // Most of the time a pedal is up or all the way down.
+        out.flag(part == 0.0);
+        if part != 0.0 {
+            out.flag(part == 1.0);
+            if part != 1.0 {
+                out.f32(part);
+            }
+        }
+    }
+}
+
+fn read_pedals(input: &mut BitReader<'_>) -> Read<Option<Pedals>> {
+    if !input.flag()? {
+        return Ok(None);
+    }
+    let mut parts = [0.0; 3];
+    for part in &mut parts {
+        if !input.flag()? {
+            *part = if input.flag()? {
+                1.0
+            } else {
+                finite(input.f32()?)?
+            };
+        }
+    }
+    let [throttle, steer, brake] = parts;
+    Ok(Some(Pedals {
+        throttle,
+        steer,
+        brake,
+    }))
+}
+
+/// A loose body is rounded, and its place is left out, because the state next to it says as much.
+/// `exact` is for one that the player steers.
+pub fn write_motion(out: &mut BitWriter, motion: &Motion, exact: bool) {
     let loose = matches!(motion.body, MotionBody::Loose { .. });
-    out.flag(loose);
-    if let MotionBody::Loose { velocity, spin } = motion.body {
+    let plain = !exact && matches!(motion.body, MotionBody::Loose { pedals: None, .. });
+    out.flag(plain);
+    if !plain {
+        out.flag(loose);
+    }
+    if let MotionBody::Loose {
+        velocity,
+        spin,
+        pedals,
+    } = motion.body
+    {
+        if !plain {
+            write_pedals(out, pedals);
+            out.flag(exact);
+        }
         let rests = velocity == Vec3::ZERO && spin == Vec3::ZERO;
         out.flag(rests);
-        if !rests {
+        if !rests && !exact {
             for speed in velocity.to_array().into_iter().chain(spin.to_array()) {
                 out.signed((speed * PER_SPEED).round() as i64, SPEED_BITS);
+            }
+        }
+        if !rests && exact {
+            write_vec(out, velocity);
+            write_vec(out, spin);
+        }
+        if exact {
+            write_vec(out, motion.local.translation);
+            for part in motion.local.rotation.to_xyzw() {
+                out.f32(part);
             }
         }
         return;
@@ -821,19 +886,39 @@ pub fn write_motion(out: &mut BitWriter, motion: &Motion) {
 
 /// `place` is where the state that came along has it.
 pub fn read_motion(input: &mut BitReader<'_>, place: &Place) -> Read<Motion> {
-    if input.flag()? {
-        let mut speeds = [0.0; 6];
+    let plain = input.flag()?;
+    if plain || input.flag()? {
+        let (pedals, exact) = match plain {
+            true => (None, false),
+            false => (read_pedals(input)?, input.flag()?),
+        };
+        let mut speeds = [Vec3::ZERO; 2];
         if !input.flag()? {
             for speed in &mut speeds {
-                *speed = input.signed(SPEED_BITS)? as f32 / PER_SPEED;
+                *speed = if exact {
+                    read_vec(input)?
+                } else {
+                    let mut part = || Ok(input.signed(SPEED_BITS)? as f32 / PER_SPEED);
+                    Vec3::new(part()?, part()?, part()?)
+                };
             }
         }
-        let [x, y, z, a, b, c] = speeds;
+        let [velocity, spin] = speeds;
+        let mut local = place.transform();
+        if exact {
+            local.translation = read_vec(input)?;
+            let mut turn = [0.0; 4];
+            for part in &mut turn {
+                *part = finite(input.f32()?)?;
+            }
+            local.rotation = Quat::from_xyzw(turn);
+        }
         return Ok(Motion {
-            local: place.transform(),
+            local,
             body: MotionBody::Loose {
-                velocity: Vec3::new(x, y, z),
-                spin: Vec3::new(a, b, c),
+                velocity,
+                spin,
+                pedals,
             },
         });
     }
@@ -1110,13 +1195,23 @@ mod tests {
                 },
                 ride: Some(Vec3::new(0.2, 0.3, 0.4)),
             },
+            // A player drives it.
+            MotionBody::Loose {
+                velocity: Vec3::new(0.1, -20.3, 7.7),
+                spin: Vec3::new(1e-3, 0.7, -0.2),
+                pedals: Some(Pedals {
+                    throttle: 1.0,
+                    steer: -0.37,
+                    brake: 0.0,
+                }),
+            },
         ];
         for body in bodies {
             for turn in [Quat::IDENTITY, Quat::from_xyzw([0.5, 0.5, -0.5, 0.5])] {
                 let local = Transform::new(motion.position, turn, Vec3::ONE);
                 let motion = Motion { local, body };
                 let mut out = BitWriter::new();
-                write_motion(&mut out, &motion);
+                write_motion(&mut out, &motion, true);
                 let bytes = out.into_bytes();
                 let place = Place::new(motion.local);
                 assert_eq!(read_motion(&mut BitReader::new(&bytes), &place), Ok(motion));
@@ -1139,9 +1234,14 @@ mod tests {
             };
             let at = Vec3::new(part(300.0), part(20.0), part(300.0));
             let local = Transform::new(at, Quat::IDENTITY, Vec3::ONE);
-            let body = MotionBody::Loose { velocity, spin };
+            let pedals = None;
+            let body = MotionBody::Loose {
+                velocity,
+                spin,
+                pedals,
+            };
             let mut out = BitWriter::new();
-            write_motion(&mut out, &Motion { local, body });
+            write_motion(&mut out, &Motion { local, body }, false);
             let bytes = out.into_bytes();
             assert!(bytes.len() <= if rests { 1 } else { 16 }, "{}", bytes.len());
             let place = Place::new(local);
@@ -1150,6 +1250,7 @@ mod tests {
             let MotionBody::Loose {
                 velocity: v,
                 spin: s,
+                pedals: None,
             } = back.body
             else {
                 panic!("{back:?}");

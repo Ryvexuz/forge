@@ -1270,3 +1270,37 @@ fn a_body_sleeps_below_twice_its_sleep_speed_and_not_above() {
     assert!(w.body(1).unwrap().sleeping);
     assert!(!w.body(2).unwrap().sleeping);
 }
+
+/// Nothing touches a car that stands but the rays of its wheels.
+#[test]
+fn a_parked_vehicle_sleeps_until_its_ground_moves() {
+    let mut w = world();
+    let deck = BodySpec::new(
+        cube(v(6.0, 1.0, 10.0)),
+        BodyType::Kinematic,
+        v(0.0, -0.5, 0.0),
+    );
+    w.add(1, &deck).unwrap();
+    car(&mut w);
+    let brake = VehicleInput {
+        brake: 1.0,
+        ..VehicleInput::default()
+    };
+    w.drive(10, brake).unwrap();
+    run(&mut w, 3.0);
+    assert!(w.body(10).unwrap().sleeping);
+    let stood = at(&w, 10).y;
+    for step in 1..=120 {
+        let to = v(0.0, -0.5 + step as f32 * DT, 0.0);
+        w.set_transform(1, to, Quat::IDENTITY).unwrap();
+        w.step(DT).unwrap();
+    }
+    run(&mut w, 2.0);
+    close(at(&w, 10).y, stood + 2.0, 0.02);
+    // It falls once there is no deck any more.
+    run(&mut w, 2.0);
+    assert!(w.body(10).unwrap().sleeping);
+    w.remove(1).unwrap();
+    run(&mut w, 1.0);
+    assert!(at(&w, 10).y < stood - 1.0);
+}

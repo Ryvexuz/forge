@@ -371,7 +371,8 @@ end
 - `entity:unjoin()` lets go. `on_joint_break` comes only for joints that were pulled apart.
 - `entity.joint_position` is the angle or way, `entity.joint_force` what it holds.
 - `entity:drive(throttle, steer, brake)` drives a `vehicle`. `entity.vehicle_speed` and
-  `entity.wheels_on_ground` say how it goes.
+  `entity.wheels_on_ground` say how it goes. The pedals stay as they are until the next call. In `control` it
+  answers whoever owns the car at once, also in a game over the network.
 
 `headless::HeadlessGame` has no joints and no vehicles.
 

@@ -460,9 +460,9 @@ impl World {
         entity.is_some_and(|entity| matches!(body(entity), Some(Body::Dynamic { .. })))
     }
 
-    /// Whether an entity is a body of its own that nothing holds. Where the parts of something
-    /// broken or limp go, and what is carried, held by a joint or on wheels, only the server knows.
-    /// What a cutscene leads goes where the cutscene says.
+    /// Whether an entity is a body of its own that nothing holds, on wheels or not. Where the parts
+    /// of something broken or limp go, and what is carried or held by a joint, only the server
+    /// knows. What a cutscene leads goes where the cutscene says.
     pub(super) fn is_free(&self, id: EntityId) -> bool {
         let held = self.is_carried(id) || self.bodies.is_held(id);
         self.bodies.is_whole(id) && !held && !self.sequences.is_led(id)
@@ -582,7 +582,11 @@ impl World {
             },
             Some(Body::Dynamic { .. }) => {
                 let (velocity, spin) = self.bodies.fall(id)?;
-                MotionBody::Loose { velocity, spin }
+                MotionBody::Loose {
+                    velocity,
+                    spin,
+                    pedals: self.bodies.vehicles.pedals(id),
+                }
             }
             _ => MotionBody::None,
         };
@@ -619,9 +623,16 @@ impl World {
                     self.bodies.set_velocity(id, velocity)?;
                 }
             }
-            MotionBody::Loose { velocity, spin } => {
+            MotionBody::Loose {
+                velocity,
+                spin,
+                pedals,
+            } => {
                 if matches!(self.bodies.kind(id), Some(Body::Dynamic { .. })) {
                     self.bodies.set_fall(id, velocity, spin)?;
+                }
+                if let Some(pedals) = pedals.filter(|_| self.bodies.vehicles.has(id)) {
+                    self.steer_vehicle(id, pedals)?;
                 }
             }
             MotionBody::None => {}
@@ -1781,13 +1792,33 @@ impl GameHost for World {
 
     fn raycast_seen_by(&self, player: Option<PlayerId>, late: u32, ray: Ray) -> Option<RayHit> {
         let player = player.filter(|_| self.party.side.server);
-        let Some(sight) = player.and_then(|player| self.party.sights.get(&player)) else {
+        let known = player.and_then(|player| Some((player, self.party.sights.get(&player)?)));
+        let Some((player, sight)) = known else {
             return self.raycast(ray);
         };
         let ignored = ray.ignore.map(|id| self.own_things(id));
         let mut sight = *sight;
         sight.step -= f64::from(late);
-        let moved = self.party.past.poses(sight);
+        let mut moved = self.party.past.poses(sight);
+        let rivals = self.party.rivals.get(&player);
+        if let Some(rivals) = rivals.filter(|rivals| !rivals.is_empty()) {
+            // Those are on the screen of the player where they are when the shot falls, and so is
+            // whoever sits in them.
+            moved.retain_mut(|(id, pose)| {
+                let mut above = Some(*id);
+                while let Some(up) = above.filter(|up| !rivals.contains(up)) {
+                    above = self.entities.get(up).and_then(Entity::base);
+                }
+                if above.is_none() {
+                    return true;
+                }
+                let then = self.party.past.before(*id, late);
+                then.is_some_and(|then| {
+                    *pose = then;
+                    true
+                })
+            });
+        }
         self.bodies
             .raycast_moved(ray, &ignored.unwrap_or_default(), &moved)
     }

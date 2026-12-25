@@ -19,9 +19,12 @@ use super::state::{Motion, Step};
 /// What is this near to the own character falls here before it is touched, in metres, so that not
 /// even the first step goes against something that stands like a wall.
 const REACH: f32 = 1.5;
+/// The same for what is ahead of something fast, in seconds of its speed.
+const AHEAD: f32 = 0.1;
 /// The same for what is near to something that moves here.
 const BESIDE: f32 = 0.25;
-/// Whatever is further away than this goes back to the server once it is where that has it.
+/// Whatever is further away than this goes back to the server once it is where that has it. Near to
+/// something that moves here it stays up to twice as far as it is taken.
 const STAYS: f32 = 3.0;
 /// Things that fall here at the same time.
 const MOST: usize = 16;
@@ -69,6 +72,17 @@ fn same_place(a: &Transform, b: &Transform) -> bool {
     off <= SAME_PLACE && a.rotation.angular_distance(b.rotation) <= SAME_TURN
 }
 
+/// Whether somebody else drives something. The server tells of those that are near while the player
+/// drives as well. They go on as they were last driven, so that everybody is at the same time.
+pub fn is_rival(world: &World, id: EntityId) -> bool {
+    let driver = world.owner(id);
+    driver.is_some()
+        && driver != world.party.me
+        && world.bodies.vehicles.has(id)
+        && world.falls(id)
+        && world.is_free(id)
+}
+
 /// Looks at what is around the own character. Others are shown at `view`.
 pub fn reach_out(
     world: &World,
@@ -85,7 +99,14 @@ pub fn reach_out(
 
     // What the own character touches, what that touches, and so on.
     let falls = |id: EntityId| {
-        world.falls(id) && world.is_free(id) && !world.is_local(id) && foreseeable(id, scripts)
+        let vehicle = world.bodies.vehicles.has(id);
+        world.falls(id)
+            && world.is_free(id)
+            && !world.is_local(id)
+            && !own.contains(&id)
+            && foreseeable(id, world, scripts)
+            // How a parked one is held has to be known first.
+            && (!vehicle || known.get(&id).is_some_and(|known| known.pedals.is_some()))
     };
     let mut touched = BTreeSet::new();
     let pairs: Vec<(EntityId, EntityId)> = world
@@ -110,7 +131,13 @@ pub fn reach_out(
         }
     }
 
+    let rivals: BTreeSet<EntityId> = (pushed.keys().copied())
+        .filter(|id| is_rival(world, *id))
+        .collect();
     for (id, pushed) in pushed.iter_mut() {
+        if rivals.contains(id) {
+            continue;
+        }
         let known = known.get(id);
         if let Some(entity) = world.entities.get(*id) {
             // What the server never moved is as in the level.
@@ -128,24 +155,29 @@ pub fn reach_out(
         pushed.touched |= touched.contains(id);
     }
 
-    let near = |reach: f32| -> BTreeSet<EntityId> {
-        let own = own.iter();
-        own.flat_map(|own| world.bodies.near(*own, reach)).collect()
+    // What is ahead of something fast is soon beside it.
+    let around = |id: EntityId, reach: f32| {
+        let speed = world.bodies.velocity(id).unwrap_or(Vec3::ZERO).length();
+        world.bodies.near(id, reach + speed * AHEAD)
     };
-    let stays = near(STAYS);
+    let rolling: Vec<EntityId> = (pushed.iter())
+        .filter(|(id, pushed)| pushed.touched && world.bodies.is_awake(**id))
+        .map(|(id, _)| *id)
+        .collect();
+    let near = |reach: f32, beside: f32| -> BTreeSet<EntityId> {
+        let own = own.iter().map(|id| (*id, reach));
+        let all = own.chain(rolling.iter().map(|id| (*id, beside)));
+        all.flat_map(|(id, reach)| around(id, reach)).collect()
+    };
+    let stays = near(STAYS, 2.0 * BESIDE);
     let far = pushed.keys().filter(|id| !stays.contains(id));
     out.far.extend(far.copied());
 
-    let mut found: Vec<EntityId> = near(REACH).into_iter().collect();
-    for (id, pushed) in pushed.iter() {
-        if pushed.touched && world.bodies.is_awake(*id) {
-            found.extend(world.bodies.near(*id, BESIDE));
-        }
-    }
+    let found = near(REACH, BESIDE);
     // What is touched already comes first, even if it moves.
     let mut seen = BTreeSet::new();
     for id in touched.iter().copied().chain(found) {
-        if pushed.len() + out.new.len() >= MOST {
+        if pushed.len() - rivals.len() + out.new.len() >= MOST {
             break;
         }
         if pushed.contains_key(&id) || !seen.insert(id) || !falls(id) {

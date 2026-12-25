@@ -25,6 +25,20 @@ fn facing(spec: &VehicleSpec) -> f32 {
     if spec.backwards { -1.0 } else { 1.0 }
 }
 
+/// Whether something under the wheels went away or moves. Nothing else touches it there, so nothing
+/// else would wake it.
+fn ground_moves(controller: &DynamicRayCastVehicleController, rapier: &PhysicsWorld) -> bool {
+    let wheels = controller.wheels().iter();
+    let mut below = wheels.filter_map(|wheel| wheel.raycast_info().ground_object);
+    below.any(|ground| {
+        let Some(ground) = rapier.colliders.get(ground) else {
+            return true;
+        };
+        let body = ground.parent().and_then(|body| rapier.bodies.get(body));
+        body.is_some_and(|body| !body.is_fixed() && !body.is_sleeping() && body.is_moving())
+    })
+}
+
 impl World {
     /// Puts wheels on the dynamic body `chassis`. It faces its +z, with its
     /// right hand side at -x, unless `backwards` turns that around.
@@ -109,11 +123,18 @@ impl World {
             .vehicles
             .get_mut(&chassis)
             .ok_or(Error::Unknown(chassis))?;
-        vehicle.input = VehicleInput {
+        let input = VehicleInput {
             throttle: throttle.clamp(-1.0, 1.0),
             steer: steer.clamp(-1.0, 1.0),
             brake: brake.clamp(0.0, 1.0),
         };
+        if vehicle.input != input {
+            vehicle.input = input;
+            let body = self.entities.get(&chassis).map(|entity| entity.body);
+            if let Some(body) = body.and_then(|body| self.rapier.bodies.get_mut(body)) {
+                body.wake_up(true);
+            }
+        }
         Ok(())
     }
 
@@ -155,6 +176,7 @@ impl World {
             else {
                 continue;
             };
+            let carried_off = ground_moves(&vehicle.controller, &self.rapier);
             let Some(body) = self.rapier.bodies.get_mut(entity.body) else {
                 continue;
             };
@@ -186,7 +208,8 @@ impl World {
                     0.0
                 };
             }
-            if input.throttle != 0.0 || input.steer != 0.0 || input.brake != 0.0 {
+            // With the brake on it may come to rest, on a slope as well.
+            if engine != 0.0 || carried_off {
                 body.wake_up(true);
             }
             if body.is_sleeping() {
