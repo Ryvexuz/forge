@@ -1466,6 +1466,7 @@ impl SceneRenderer {
         self.sprites.write(&self.ctx, &sprites);
         let mut globals = pack_globals(frame, &view, sun, &maps, cells.rule, &loaded.volume, inner);
         globals.decals = listed;
+        globals.decals[3] = f32::from(frame.ground_takes);
         globals.finish[2] = f32::from(u8::from(self.encodes_srgb));
         globals.finish[3] = f32::from(u8::from(inner != size));
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
@@ -2082,8 +2083,8 @@ impl SceneRenderer {
                 self.lights[1].as_entire_binding(),
                 self.lights[2].as_entire_binding(),
                 self.decal_rows.as_entire_binding(),
-                TextureView(&colors),
-                TextureView(&details),
+                TextureView(colors),
+                TextureView(details),
             ],
         )
     }
@@ -2808,7 +2809,8 @@ mod tests {
                 unreachable!()
             };
             for i in b.instances.clone() {
-                assert_eq!(stream[i as usize].material, first);
+                // The number of the material, and above it that it takes all decals.
+                assert_eq!(stream[i as usize].material, first | 0xff << 24);
             }
         }
         assert_eq!(

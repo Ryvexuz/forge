@@ -238,6 +238,29 @@ fn ground_takes_decals_too() {
         },
     );
     assert!(furthest(&got, &want) <= 1, "{}", furthest(&got, &want));
+    // Those for other layers do not lie on it, unless it is told to take them.
+    let others = [Decal {
+        on: !1,
+        ..decals[0]
+    }];
+    let frame = Frame {
+        grounds: &[green],
+        decals: &others,
+        ..view()
+    };
+    let bare = shot(
+        &mut scene,
+        &Frame {
+            decals: &[],
+            ..frame
+        },
+    );
+    assert_eq!(furthest(&shot(&mut scene, &frame), &bare), 0);
+    let all = Frame {
+        ground_takes: 2,
+        ..frame
+    };
+    assert!(furthest(&shot(&mut scene, &all), &want) <= 1);
 }
 
 #[test]
@@ -541,18 +564,22 @@ fn a_track_that_grows_is_the_same_as_one_that_was_there_at_once() {
         let mut early = *point;
         early.position[0] += 0.02;
         have.push(early);
-        let frame = |have| Frame {
-            tracks: &[track(2, 0, have)],
-            ..frame
+        let mut draw = |have: &[TrackPoint]| {
+            let tracks = [track(2, 0, have)];
+            let frame = Frame {
+                tracks: &tracks,
+                ..frame
+            };
+            scene.draw(&frame, 64, 64).unwrap();
+            scene.renderer().stats().track_points
         };
         if i % 3 == 0 {
-            scene.draw(&frame(&have), 64, 64).unwrap();
+            draw(&have);
         }
         have[i] = *point;
         if i % 3 == 1 {
-            scene.draw(&frame(&have), 64, 64).unwrap();
-            let sent = scene.renderer().stats().track_points;
-            assert!(sent <= 5, "{sent} points for {} new ones", 2);
+            let sent = draw(&have);
+            assert!(sent <= 5, "{sent} points for one or two new ones");
         }
     }
     let grown = shot(

@@ -931,6 +931,9 @@ pub struct Frame<'a> {
     pub ribbons: &'a [RibbonBatch<'a>],
     /// All that there are, also those out of view. Tens of thousands are fine.
     pub decals: &'a [super::Decal],
+    /// As in [`Placed::takes`], for every [`super::Ground`] and [`super::WideGround`]. Only the first
+    /// layer unless it says otherwise.
+    pub ground_takes: u8,
     pub tracks: &'a [super::Track<'a>],
     /// Premultiplied BGRA8 pixels in display space at the target's size, drawn over the scene.
     pub overlay: Option<&'a [u8]>,
@@ -959,6 +962,7 @@ impl Frame<'_> {
             particles: &[],
             ribbons: &[],
             decals: &[],
+            ground_takes: 1,
             tracks: &[],
             overlay: None,
             grid: None,

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 /// Decals in view beyond this many are left out, those that look smallest first.
 pub const MAX_DECALS: usize = 2048;
 /// Tracks beyond this many are left out, the last in the list first.
-pub const MAX_TRACKS: usize = 256;
+pub const MAX_TRACKS: usize = 1024;
 /// So many points of tracks have room between them.
 pub const MAX_TRACK_POINTS: usize = PAGES * SEGMENTS;
 
@@ -26,10 +26,10 @@ const SIDE: u32 = 512;
 /// Down to four texels.
 const LEVELS: u32 = 8;
 /// Points come in pages, so that tracks can grow at one end and go away at the other.
-const PAGE: usize = 64;
+const PAGE: usize = 66;
 /// The last point of a page is also the first of the next.
 const SEGMENTS: usize = PAGE - 1;
-const PAGES: usize = 512;
+const PAGES: usize = 1024;
 
 /// Rows of a decal in the shader. The first of them belong to tracks, then come the others.
 const ROWS: usize = 9;
@@ -970,6 +970,22 @@ mod tests {
         let back = [rows[0], rows[1], rows[2]].map(|r| dot([r[0], r[1], r[2]], place) + r[3]);
         for (got, want) in back.into_iter().zip([0.5, -0.25, 0.125]) {
             assert!((got - want).abs() < 1e-4, "{got} {want}");
+        }
+    }
+
+    #[test]
+    fn the_shader_reads_where_this_writes() {
+        let shader = include_str!("../../shaders/scene/decals.wgsl");
+        for (name, value) in [
+            ("DECAL_ROWS", ROWS as u64),
+            ("TRACK_POINTS", POINTS_AT as u64),
+            ("POINT_ROWS", POINT_ROWS as u64),
+            ("DECAL_CELLS", STARTS_AT),
+            ("DECAL_LIST", LIST_AT),
+            ("OF_TRACK", u64::from(OF_TRACK)),
+        ] {
+            let line = format!("const {name}: u32 = {value}u;");
+            assert!(shader.contains(&line), "{line}");
         }
     }
 

@@ -31,5 +31,5 @@ struct Globals {
     surround: vec4<f32>,    // cosine and sine of the panorama's turn, strength, 1 when it is shown
     cells: vec4<f32>,       // from the logarithm of the distance to the slice: factor and offset;
                             // words of each cell
-    decals: vec4<f32>,      // the same for decals, and how many there are
+    decals: vec4<f32>,      // the same for decals, how many there are, and which of their layers the ground takes
 };

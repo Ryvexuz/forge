@@ -6,7 +6,7 @@
 
 // Where things are in `decals` and `cells`, as in decals.rs.
 const DECAL_ROWS: u32 = 9u;
-const TRACK_POINTS: u32 = 20736u;
+const TRACK_POINTS: u32 = 27648u;
 const POINT_ROWS: u32 = 3u;
 const DECAL_CELLS: u32 = 36864u;
 const DECAL_LIST: u32 = 39169u;

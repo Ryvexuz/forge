@@ -3,7 +3,7 @@ use super::*;
 use gpu::scene::{Backdrop, Model, ModelId, Panorama, Placed, Rows, Surrounded, Tone};
 use std::fmt::Write as _;
 
-const HERE: Rows = [
+pub(super) const HERE: Rows = [
     [1.0, 0.0, 0.0, 0.0],
     [0.0, 1.0, 0.0, 0.0],
     [0.0, 0.0, 1.0, 0.0],

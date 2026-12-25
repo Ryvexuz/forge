@@ -177,7 +177,7 @@ fn fs_ground(in: GroundOut, @builtin(front_facing) front: bool) -> @location(0) 
     b.face = upright * side;
     b.normal = normalize(upright + sum.bend * whole) * side;
     var m = Marked(b.base, 0.0, b.roughness, b.normal, vec3<f32>(0.0));
-    mark(&m, pos, dx, dy, b.face, 255u);
+    mark(&m, pos, dx, dy, b.face, u32(g.decals.w));
     b.base = m.base;
     b.metalness = m.metalness;
     b.roughness = m.roughness;
