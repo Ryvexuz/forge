@@ -21,6 +21,17 @@
 
 const PI: f32 = 3.14159265;
 
+// What a picture does without. A pipeline that knows takes about a sixth less time than one that
+// finds out in each pixel, and draws the same.
+override without: u32 = 0u;
+const SPECIAL_LAMPS: u32 = 1u;  // panels, and lamps with shadow maps
+const SOFT_EDGES: u32 = 2u;     // shadows whose edge widens with distance
+const DECALS: u32 = 4u;
+
+fn lacks(what: u32) -> bool {
+    return (without & what) != 0u;
+}
+
 // These two are in lamps.rs as well.
 struct Light {
     position: vec4<f32>,    // w: range
@@ -47,17 +58,22 @@ struct Walk {
     bits: u32,
 };
 
+// The part of the view that holds a place, of so many across and up and 16 into the distance. `rule`
+// leads from its distance to a slice.
+fn cell_at(pos: vec3<f32>, rule: vec2<f32>, grid: vec2<f32>) -> u32 {
+    let clip = g.view_proj * vec4<f32>(pos, 1.0);
+    let deep = max(clip.w, 1e-4);
+    let at = clamp((clip.xy / deep * 0.5 + 0.5) * grid, vec2<f32>(0.0), grid - 1.0);
+    let slice = clamp(log2(deep) * rule.x + rule.y, 0.0, 15.0);
+    return (u32(slice) * u32(grid.y) + u32(at.y)) * u32(grid.x) + u32(at.x);
+}
+
 fn lamps_at(pos: vec3<f32>) -> Walk {
     let words = u32(g.cells.z);
     if (words == 0u) {
         return Walk(0u, 0u, 0u, 0u);
     }
-    let clip = g.view_proj * vec4<f32>(pos, 1.0);
-    let deep = max(clip.w, 1e-4);
-    let at = clamp((clip.xy / deep * 0.5 + 0.5) * vec2<f32>(16.0, 9.0), vec2<f32>(0.0),
-        vec2<f32>(15.0, 8.0));
-    let slice = clamp(log2(deep) * g.cells.x + g.cells.y, 0.0, 15.0);
-    let first = ((u32(slice) * 9u + u32(at.y)) * 16u + u32(at.x)) * words;
+    let first = cell_at(pos, g.cells.xy, vec2<f32>(16.0, 9.0)) * words;
     return Walk(first, first, first + words, cells[first]);
 }
 
@@ -280,7 +296,7 @@ fn sunlight(pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 {
         let border = min(min(at.x, 1.0 - at.x), min(at.y, 1.0 - at.y));
         if (border > 0.005 && at.z < 1.0) {
             let weight = open * smoothstep(0.005, 0.045, border);
-            if (g.tint.z > 0.0 && turn >= 0.0) {
+            if (!lacks(SOFT_EDGES) && g.tint.z > 0.0 && turn >= 0.0) {
                 lit = lit + weight * sun_soft(pos, normal, lift, i, turn);
             } else {
                 lit = lit + weight * shadow_tent(at.xy * g.air.w, at.z, i);
@@ -296,7 +312,7 @@ fn sunlight(pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 {
 
 // Share of a local light that reaches a point.
 fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 {
-    if (light.size.y < 0.0) {
+    if (lacks(SPECIAL_LAMPS) || light.size.y < 0.0) {
         return 1.0;
     }
     var tile = i32(light.size.y);
@@ -328,7 +344,7 @@ fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 
     f.high = place.xy + place.z - edge;
     f.at = vec3<f32>(clamp(place.xy + at.xy / at.w * place.z, f.low, f.high), at.z / at.w);
     f.layer = 3 + i32(place.w);
-    if (turn < 0.0 || g.tint.z <= 0.0) {
+    if (lacks(SOFT_EDGES) || turn < 0.0 || g.tint.z <= 0.0) {
         return shadow_tent(f.at.xy, f.at.z, f.layer);
     }
     // Depth is a - b / distance.
@@ -562,7 +578,7 @@ fn local_light(light: Light, pos: vec3<f32>, mirror: vec3<f32>, alpha: f32) -> R
     }
     let radius = light.size.x;
     var aim: vec3<f32>;
-    if (light.across.w > 0.5) {
+    if (!lacks(SPECIAL_LAMPS) && light.across.w > 0.5) {
         let right = light.across.xyz;
         let up = light.along.xyz;
         let depth = -dot(d, light.axis.xyz);
@@ -594,6 +610,37 @@ fn local_light(light: Light, pos: vec3<f32>, mirror: vec3<f32>, alpha: f32) -> R
     let wide = alpha / min(alpha + radius / (2.0 * dist), 1.0);
     out.focus = wide * wide;
     return out;
+}
+
+// What a surface sends to the eye of lamp `i`, which is neither a panel nor has shadow maps. The
+// same as `local_light` and `reflect_light` give, in fewer steps.
+fn plain_lamp(i: i32, s: Lit, pos: vec3<f32>, mirror: vec3<f32>, boost: vec3<f32>) -> vec3<f32> {
+    let place = lights[i].position;
+    let radius = lights[i].size.x;
+    let d = place.xyz - pos;
+    let dist2 = max(dot(d, d), 1e-6);
+    let x = dist2 / (place.w * place.w);
+    // Out of reach, or all of the lamp is behind the surface.
+    if (x >= 1.0 || dot(d, s.normal) <= -radius) {
+        return vec3<f32>(0.0);
+    }
+    let near = inverseSqrt(dist2);
+    let l = d * near;
+    let window = 1.0 - x * x;
+    let cone = clamp((dot(-l, lights[i].axis.xyz) - lights[i].color.w) * lights[i].axis.w, 0.0, 1.0);
+    let power = cone * cone * window * window / max(dist2, radius * radius);
+    let off = mirror * dot(d, mirror) - d;
+    let shine = normalize(d + off * min(radius * inverseSqrt(max(dot(off, off), 1e-9)), 1.0));
+    let h = normalize(shine + s.view);
+    let f = schlick_to(s.f0, s.f90, abs(dot(s.view, h)));
+    var out = (1.0 - f) * s.albedo * (max(dot(s.normal, l), 0.0) / PI);
+    let n_dot_l = dot(s.normal, shine);
+    if (n_dot_l > 0.0) {
+        let wide = s.alpha / min(s.alpha + radius * 0.5 * near, 1.0);
+        out = out + f * boost * (ggx_d(s.normal, h, s.alpha) * smith_v(n_dot_l, s.n_dot_v, s.alpha)
+            * n_dot_l * wide * wide);
+    }
+    return lights[i].color.rgb * power * out;
 }
 
 // Whether light along a ray gets to the front of a surface at all. Most of the time goes into

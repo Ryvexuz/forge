@@ -121,6 +121,12 @@ impl LevelScreen {
             Editor::Effect(effect) => (effect.effect().pictures().into_iter())
                 .filter_map(|picture| resolve_uri(folder, picture))
                 .collect(),
+            Editor::Decal(decal) => (decal.decal().pictures())
+                .filter_map(|picture| resolve_uri(folder, picture))
+                .collect(),
+            Editor::Mind(mind) => (mind.mind().files().into_iter())
+                .filter_map(|file| resolve_uri(folder, file))
+                .collect(),
             Editor::Menu(menu) => (menu.screen().files().into_iter())
                 .filter_map(|(_, file)| resolve_uri(folder, &file))
                 .collect(),

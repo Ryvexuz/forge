@@ -1,0 +1,539 @@
+//! Shows what grows on the ground of a level: patches of it that come and go around the eye.
+//!
+//! [`super::plants`] says where everything stands. This works it out beside the game, for squares of
+//! the ground in reach of the eye, and makes simpler versions of each model for the distance.
+
+use std::collections::BTreeMap;
+use std::f32::consts::TAU;
+use std::sync::Arc;
+
+use foundation::vec::Vec3;
+use gpu::scene::{
+    Blade, LoadedModel, Meadow, ModelId, SceneRenderer, Stand, StandCopy, StandLevel, StandPatch,
+};
+use live_link::level_document::{Plant, Terrain};
+
+use super::crew::{Crew, Task};
+use super::models::Model;
+use super::plants::{Area, Grown, Soil, grow};
+
+/// So many patches of a kind lie between the eye and the end of its reach.
+const ACROSS: f64 = 8.0;
+/// Sides of a patch in metres, at least and at most.
+const SIDES: [f64; 2] = [8.0, 128.0];
+/// Copies of a model that are at least so many pixels high are drawn in full, before what it is made
+/// of counts.
+const FULL: f32 = 520.0;
+const LIGHTER: f32 = 130.0;
+/// Triangles of a model that is worth making simpler.
+const HEAVY: f32 = 2_000.0;
+
+type Cell = [i32; 2];
+
+/// What grows in one square of the ground. Nothing does in many.
+enum Crop {
+    Bare,
+    Stand(StandPatch),
+    Meadow(Meadow),
+}
+
+#[derive(Default)]
+struct Patch {
+    shown: Option<Crop>,
+    coming: Option<Task<Result<Crop, String>>>,
+    /// The ground has changed since it was asked for.
+    stale: bool,
+}
+
+/// Simpler versions of a model, made beside the game.
+struct Simpler {
+    bounds: ([f32; 3], f32),
+    triangles: u32,
+    lighter: Option<LoadedModel>,
+    flat: LoadedModel,
+}
+
+/// What a kind is drawn with.
+enum Form {
+    Blades,
+    /// Its model is not there yet.
+    Waiting,
+    Coming(Task<Result<Simpler, String>>),
+    Landing(Box<Simpler>, Ready),
+    Ready(Ready),
+    /// It cannot be drawn.
+    Broken,
+}
+
+struct Ready {
+    bounds: ([f32; 3], f32),
+    /// The first is the model itself.
+    levels: Vec<StandLevel>,
+    flat: Option<ModelId>,
+}
+
+impl Ready {
+    fn remove(&self, renderer: &mut SceneRenderer) {
+        // The first one belongs to somebody else.
+        let own = self.levels.iter().skip(1).map(|level| level.model);
+        for id in own.chain(self.flat) {
+            renderer.remove_model(id);
+        }
+    }
+}
+
+struct Kind {
+    plant: Arc<Plant>,
+    form: Form,
+    /// The model that `form` was made from.
+    model: Option<Arc<Model>>,
+    /// Side of a patch.
+    side: f64,
+    patches: BTreeMap<Cell, Patch>,
+}
+
+/// All that grows, as the renderer has it.
+#[derive(Default)]
+pub struct Greenery {
+    soil: Option<Soil>,
+    kinds: Vec<Kind>,
+    crew: Crew,
+    /// Nothing has been shown of it yet.
+    begins: bool,
+}
+
+/// The number of pixels from which on a model with so many triangles is worth it.
+fn worth(pixels: f32, triangles: u32) -> f32 {
+    // Something simple costs little, wherever it stands.
+    pixels * (triangles as f32 / HEAVY).sqrt().clamp(0.2, 1.0)
+}
+
+fn simplify(model: &Model, loader: &gpu::scene::ModelLoader) -> Result<Simpler, String> {
+    let whole = gpu::scene::Model::from_document(&model.document)?;
+    let load = |model: &gpu::scene::Model| loader.load(model).map_err(|e| e.to_string());
+    let heavy = whole.triangles() as f32 > HEAVY;
+    let lighter = heavy.then(|| whole.lighter()).flatten();
+    Ok(Simpler {
+        bounds: whole.bounds(),
+        triangles: whole.triangles(),
+        lighter: lighter.as_ref().map(load).transpose()?,
+        flat: load(&whole.impostor())?,
+    })
+}
+
+/// How a plant stands, from its model to the world.
+fn place(grown: &Grown) -> [[f32; 4]; 3] {
+    let (sin, cos) = (grown.turn * TAU).sin_cos();
+    let up = grown.up;
+    let along = Vec3::new(cos, 0.0, -sin);
+    let right = along - up * along.dot(up);
+    let right = right * (1.0 / right.dot(right).sqrt());
+    let back = right.cross(up);
+    let axes = [right, up, back].map(|axis| (axis * grown.size).to_array());
+    let at = grown.at.to_array();
+    std::array::from_fn(|r| [axes[0][r], axes[1][r], axes[2][r], at[r]])
+}
+
+fn crop(
+    plant: &Plant,
+    soil: &Soil,
+    area: &Area,
+    bounds: Option<([f32; 3], f32)>,
+) -> Result<Crop, String> {
+    let all = grow(plant, soil, area)?;
+    if all.is_empty() {
+        return Ok(Crop::Bare);
+    }
+    let color = |grown: &Grown| plant.color.map(|v| v * grown.shade);
+    let Some(bounds) = bounds else {
+        let blades: Vec<Blade> = (all.iter())
+            .map(|grown| Blade {
+                root: grown.at.to_array(),
+                yaw: grown.turn * TAU,
+                height: grown.size,
+                // Any number that has nothing to do with the others.
+                lean: (grown.luck * 61.7).fract() * 2.0 - 1.0,
+                color: color(grown),
+            })
+            .collect();
+        return Meadow::new(&blades, plant.reach, plant.sway).map(Crop::Meadow);
+    };
+    let copies: Vec<StandCopy> = (all.iter())
+        .map(|grown| StandCopy {
+            place: place(grown),
+            tint: color(grown),
+            sway: plant.sway,
+            luck: grown.luck,
+        })
+        .collect();
+    StandPatch::new(&copies, bounds).map(Crop::Stand)
+}
+
+impl Kind {
+    fn new(plant: Plant) -> Self {
+        Self {
+            form: match plant.model {
+                Some(_) => Form::Waiting,
+                None => Form::Blades,
+            },
+            model: None,
+            side: (f64::from(plant.reach) / ACROSS).clamp(SIDES[0], SIDES[1]),
+            patches: BTreeMap::new(),
+            plant: Arc::new(plant),
+        }
+    }
+
+    /// Only once this is known can anything of it be planted.
+    fn bounds(&self) -> Option<Option<([f32; 3], f32)>> {
+        match &self.form {
+            Form::Blades => Some(None),
+            Form::Landing(_, ready) | Form::Ready(ready) => Some(Some(ready.bounds)),
+            _ => None,
+        }
+    }
+
+    fn remove(&mut self, renderer: &mut SceneRenderer) {
+        if let Form::Landing(_, ready) | Form::Ready(ready) = &self.form {
+            ready.remove(renderer);
+        }
+        self.form = Form::Waiting;
+        self.patches.clear();
+    }
+
+    fn area(&self, [i, j]: Cell) -> Area {
+        let ends = |n: i32| [f64::from(n) * self.side, f64::from(n + 1) * self.side];
+        Area {
+            x: ends(i),
+            z: ends(j),
+        }
+    }
+
+    /// How far a patch is from the eye, across the ground.
+    fn away(&self, cell: Cell, eye: [f64; 2]) -> f64 {
+        let gap = |n: i32, eye: f64| {
+            let [low, high] = [f64::from(n) * self.side, f64::from(n + 1) * self.side];
+            (low - eye).max(eye - high).max(0.0)
+        };
+        gap(cell[0], eye[0]).hypot(gap(cell[1], eye[1]))
+    }
+
+    /// Follows the model that the renderer has. Returns whether something is still on its way.
+    fn follow_model(
+        &mut self,
+        model: Option<(&Arc<Model>, Option<ModelId>)>,
+        crew: &Crew,
+        renderer: &mut SceneRenderer,
+        budget: &mut u64,
+        waits: bool,
+    ) -> Result<bool, String> {
+        if matches!(self.form, Form::Blades) {
+            return Ok(false);
+        }
+        let Some((model, Some(id))) = model else {
+            // It comes later, or cannot be drawn, which others say.
+            if self.model.take().is_some() {
+                self.remove(renderer);
+            }
+            return Ok(false);
+        };
+        if !(self.model.as_ref()).is_some_and(|known| Arc::ptr_eq(known, model)) {
+            self.remove(renderer);
+            self.model = Some(model.clone());
+            let (model, loader) = (model.clone(), renderer.loader());
+            self.form = Form::Coming(crew.run(move || simplify(&model, &loader)));
+        }
+        let form = std::mem::replace(&mut self.form, Form::Broken);
+        self.form = match form {
+            Form::Coming(task) if waits => landing(task.wait()??, id),
+            Form::Coming(task) => match task.poll() {
+                None => Form::Coming(task),
+                Some(done) => landing(done??, id),
+            },
+            other => other,
+        };
+        let form = std::mem::replace(&mut self.form, Form::Broken);
+        self.form = match form {
+            Form::Landing(mut simpler, mut ready) => {
+                let mut all = u64::MAX;
+                let most = if waits { &mut all } else { budget };
+                let mut take = |model: &mut LoadedModel| {
+                    renderer.take_model(model, most).map_err(|e| e.to_string())
+                };
+                let done = match &mut simpler.lighter {
+                    Some(lighter) => take(lighter)?,
+                    None => None,
+                };
+                if let Some(id) = done {
+                    let from = worth(LIGHTER, simpler.triangles);
+                    ready.levels[0].from = worth(FULL, simpler.triangles);
+                    ready.levels.push(StandLevel { model: id, from });
+                    simpler.lighter = None;
+                }
+                if simpler.lighter.is_none() && ready.flat.is_none() {
+                    ready.flat = take(&mut simpler.flat)?;
+                }
+                if ready.flat.is_some() {
+                    Form::Ready(ready)
+                } else {
+                    Form::Landing(simpler, ready)
+                }
+            }
+            other => other,
+        };
+        if let Form::Landing(_, ready) | Form::Ready(ready) = &mut self.form {
+            ready.levels[0].model = id;
+        }
+        Ok(matches!(self.form, Form::Coming(_) | Form::Landing(..)))
+    }
+}
+
+fn landing(simpler: Simpler, id: ModelId) -> Form {
+    let ready = Ready {
+        bounds: simpler.bounds,
+        levels: vec![StandLevel {
+            model: id,
+            from: worth(LIGHTER, simpler.triangles),
+        }],
+        flat: None,
+    };
+    Form::Landing(Box::new(simpler), ready)
+}
+
+impl Greenery {
+    /// For a new renderer.
+    pub fn forget(&mut self) {
+        self.soil = None;
+        self.kinds.clear();
+    }
+
+    /// Grows what this ground has from now on. What is there stays in the picture until something
+    /// else has grown in its place.
+    pub fn set(&mut self, terrain: Option<&Terrain>, renderer: &mut SceneRenderer) {
+        let grows = terrain.filter(|terrain| !terrain.plants.is_empty());
+        let soil = grows.and_then(|terrain| Soil::new(terrain, None));
+        let (Some(terrain), Some(soil)) = (grows, soil) else {
+            for mut kind in self.kinds.drain(..) {
+                kind.remove(renderer);
+            }
+            self.soil = None;
+            return;
+        };
+        let changes = match &self.soil {
+            Some(old) => old.changes(&soil),
+            None => None,
+        };
+        self.begins = self.soil.is_none();
+        self.soil = Some(soil);
+        let mut old = std::mem::take(&mut self.kinds);
+        for plant in &terrain.plants {
+            let known = old
+                .iter()
+                .position(|kind| kind.plant.name == plant.name && kind.plant.model == plant.model);
+            let Some(known) = known else {
+                self.kinds.push(Kind::new(plant.clone()));
+                continue;
+            };
+            let mut kind = old.swap_remove(known);
+            let same = *kind.plant == *plant;
+            let new = Kind::new(plant.clone());
+            if kind.side != new.side {
+                // Its patches are others now.
+                kind.patches.clear();
+            }
+            (kind.side, kind.plant) = (new.side, new.plant);
+            let cells: Vec<Cell> = kind.patches.keys().copied().collect();
+            for cell in cells {
+                let area = kind.area(cell);
+                let changed = match &changes {
+                    Some(changes) => changes.iter().any(|change| change.meets(&area)),
+                    None => true,
+                };
+                if (!same || changed)
+                    && let Some(patch) = kind.patches.get_mut(&cell)
+                {
+                    patch.stale = true;
+                }
+            }
+            self.kinds.push(kind);
+        }
+        for mut kind in old {
+            kind.remove(renderer);
+        }
+    }
+
+    /// Goes on around `eye`, a little in each frame. `model` finds a model of the level and what the
+    /// renderer calls it. Returns whether the next picture will be another one. An error is said
+    /// once.
+    pub fn follow<'a>(
+        &mut self,
+        eye: Vec3,
+        model: impl Fn(&str) -> Option<(&'a Arc<Model>, Option<ModelId>)>,
+        renderer: &mut SceneRenderer,
+        budget: &mut u64,
+        notes: &mut Vec<String>,
+    ) -> bool {
+        let Some(soil) = &self.soil else {
+            return false;
+        };
+        // The first picture has all of it.
+        let begins = std::mem::take(&mut self.begins);
+        let mut goes_on = false;
+        for kind in &mut self.kinds {
+            let known = kind.plant.model.as_ref().and_then(|name| model(name));
+            let done = kind.follow_model(known, &self.crew, renderer, budget, begins);
+            goes_on |= done.unwrap_or_else(|error| {
+                notes.push(format!("plant `{}`: {error}", kind.plant.name));
+                kind.form = Form::Broken;
+                false
+            });
+        }
+        let half = soil.size() * 0.5;
+        let eye = [f64::from(eye.x), f64::from(eye.z)];
+        let mut busy = 0;
+        // What is missing, by how much of the way to where the kind ends lies between.
+        let mut missing: Vec<(f64, usize, Cell)> = Vec::new();
+        for (n, kind) in self.kinds.iter_mut().enumerate() {
+            let reach = f64::from(kind.plant.reach);
+            let mut patches = std::mem::take(&mut kind.patches);
+            patches.retain(|cell, _| kind.away(*cell, eye) < reach + kind.side);
+            for patch in patches.values_mut() {
+                let Some(task) = patch.coming.take() else {
+                    continue;
+                };
+                match task.poll() {
+                    None => {
+                        patch.coming = Some(task);
+                        busy += 1;
+                    }
+                    Some(done) => {
+                        goes_on = true;
+                        patch.shown = Some(take(done, kind, notes));
+                    }
+                }
+            }
+            kind.patches = patches;
+            if kind.bounds().is_none() {
+                continue;
+            }
+            let cells = eye.map(|eye| {
+                let (low, high) = ((eye - reach).max(-half), (eye + reach).min(half));
+                (low / kind.side).floor() as i32..(high / kind.side).ceil() as i32
+            });
+            for j in cells[1].clone() {
+                for i in cells[0].clone() {
+                    let away = kind.away([i, j], eye);
+                    let known = kind.patches.get(&[i, j]);
+                    let done = known.is_some_and(|patch| !patch.stale || patch.coming.is_some());
+                    if away < reach && !done {
+                        missing.push((away / reach, n, [i, j]));
+                    }
+                }
+            }
+        }
+        missing.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let most = if begins {
+            usize::MAX
+        } else {
+            self.crew.size() * 3
+        };
+        goes_on |= busy > 0 || !missing.is_empty();
+        for (_, n, cell) in missing.into_iter().take(most.saturating_sub(busy)) {
+            let kind = &mut self.kinds[n];
+            let Some(bounds) = kind.bounds() else {
+                continue;
+            };
+            let (plant, soil, area) = (kind.plant.clone(), soil.clone(), kind.area(cell));
+            let task = self.crew.run(move || crop(&plant, &soil, &area, bounds));
+            let patch = kind.patches.entry(cell).or_default();
+            (patch.coming, patch.stale) = (Some(task), false);
+        }
+        if begins {
+            for kind in &mut self.kinds {
+                let mut patches = std::mem::take(&mut kind.patches);
+                for patch in patches.values_mut() {
+                    if let Some(task) = patch.coming.take() {
+                        patch.shown = Some(take(task.wait(), kind, notes));
+                    }
+                }
+                kind.patches = patches;
+            }
+        }
+        goes_on
+    }
+
+    /// Everything that can be drawn by now.
+    pub fn stands(&self) -> Vec<Stand<'_>> {
+        let mut out = Vec::new();
+        for kind in &self.kinds {
+            let (Form::Landing(_, ready) | Form::Ready(ready)) = &kind.form else {
+                continue;
+            };
+            out.extend(
+                kind.patches
+                    .values()
+                    .filter_map(|patch| match &patch.shown {
+                        Some(Crop::Stand(stand)) => Some(Stand {
+                            patch: stand,
+                            levels: &ready.levels,
+                            flat: ready.flat,
+                            reach: kind.plant.reach,
+                            shadows: kind.plant.shadows,
+                        }),
+                        _ => None,
+                    }),
+            );
+        }
+        out
+    }
+
+    pub fn meadows(&self) -> Vec<&Meadow> {
+        let patches = self.kinds.iter().flat_map(|kind| kind.patches.values());
+        let meadows = patches.filter_map(|patch| match &patch.shown {
+            Some(Crop::Meadow(meadow)) => Some(meadow),
+            _ => None,
+        });
+        meadows.collect()
+    }
+}
+
+/// A patch that has grown, or nothing where it could not.
+fn take(done: Result<Result<Crop, String>, String>, kind: &Kind, notes: &mut Vec<String>) -> Crop {
+    done.and_then(|done| done).unwrap_or_else(|error| {
+        let note = format!("plant `{}`: {error}", kind.plant.name);
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+        Crop::Bare
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plant_stands_upright_on_its_ground_whichever_way_it_is_turned() {
+        for (turn, up) in [
+            (0.0, Vec3::new(0.0, 1.0, 0.0)),
+            (0.3, Vec3::new(0.6, 0.8, 0.0)),
+            (0.8, Vec3::new(0.0, 0.8, -0.6)),
+        ] {
+            let rows = place(&Grown {
+                spot: [0, 0],
+                at: Vec3::new(4.0, 5.0, 6.0),
+                size: 2.0,
+                turn,
+                up,
+                shade: 1.0,
+                luck: 0.5,
+            });
+            let axis = |k: usize| Vec3::new(rows[0][k], rows[1][k], rows[2][k]);
+            let gap = axis(1) - up * 2.0;
+            assert!(gap.dot(gap) < 1e-9, "{rows:?}");
+            assert_eq!(axis(3), Vec3::new(4.0, 5.0, 6.0));
+            // Not mirrored, and as large along every axis.
+            let volume = axis(0).cross(axis(1)).dot(axis(2));
+            assert!((volume - 8.0).abs() < 1e-4, "{volume}");
+        }
+    }
+}

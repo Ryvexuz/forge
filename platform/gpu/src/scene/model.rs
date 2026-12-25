@@ -41,6 +41,8 @@ pub struct Model {
     /// Where the file itself puts each joint.
     pub(super) rest: Vec<Rows>,
     pub(super) weights: usize,
+    /// Its parts are pictures of something that is not flat.
+    pub(super) flat: bool,
 }
 
 /// Two sets of texture coordinates and a colour.
@@ -169,7 +171,7 @@ pub(super) fn pack_direction(v: Vec3) -> u32 {
     snorm(x) | snorm(z) << 16
 }
 
-fn pack_tangent([x, y, z, w]: [f32; 4]) -> u32 {
+pub(super) fn pack_tangent([x, y, z, w]: [f32; 4]) -> u32 {
     pack_direction([x, y, z]) & !1 | u32::from(w < 0.0)
 }
 
@@ -229,6 +231,7 @@ impl Model {
             images: Vec::new(),
             rest: Vec::new(),
             weights: document.morph_slots().count(),
+            flat: false,
         };
         // For primitives without a material.
         model.materials.push(GlbMaterial::default());
@@ -524,9 +527,9 @@ impl Part {
 }
 
 /// The textures of a material in the order the shader binds them.
-pub(super) fn maps_of(m: &GlbMaterial) -> [Option<GlbTextureInfo>; 17] {
+pub(super) fn maps_of(m: &GlbMaterial) -> [Option<GlbTextureInfo>; 19] {
     let (specular, coat, sheen) = (&m.specular, &m.clearcoat, &m.sheen);
-    let film = &m.iridescence;
+    let (film, leaf) = (&m.iridescence, &m.diffuse_transmission);
     [
         m.base_color_texture,
         m.metallic_roughness_texture,
@@ -545,13 +548,15 @@ pub(super) fn maps_of(m: &GlbMaterial) -> [Option<GlbTextureInfo>; 17] {
         m.anisotropy.and_then(|a| a.texture),
         film.and_then(|f| f.texture),
         film.and_then(|f| f.thickness_texture),
+        leaf.and_then(|l| l.texture),
+        leaf.and_then(|l| l.color_texture),
     ]
 }
 
 /// Which of [`maps_of`] hold colours, stored in sRGB. The rest are plain numbers.
-pub(super) const COLORED: [bool; 17] = {
-    let mut out = [false; 17];
-    (out[0], out[4], out[6], out[10]) = (true, true, true, true);
+pub(super) const COLORED: [bool; 19] = {
+    let mut out = [false; 19];
+    (out[0], out[4], out[6], out[10], out[18]) = (true, true, true, true, true);
     out
 };
 

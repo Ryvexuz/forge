@@ -30,6 +30,7 @@ struct Drawn {
     revision: u64,
     /// Particles that moved.
     burning: u64,
+    hanging: u64,
 }
 
 pub struct Stage {
@@ -61,6 +62,8 @@ struct Level {
     sky: Option<Arc<[u8]>>,
     /// The state of the pictures of particles.
     pictured: u64,
+    /// The state of the decals and their pictures.
+    hanging: u64,
     changes: u64,
     revision: u64,
 }
@@ -225,6 +228,7 @@ impl Stage {
                 self.drawn = None;
             }
             picture.effects = screen.burning().shown();
+            picture.decals = screen.hanging().shown();
             picture.lights.extend(lamps_of(&picture.effects));
             let now = Drawn {
                 view,
@@ -232,6 +236,7 @@ impl Stage {
                 changes: screen.changes(),
                 revision: editor.revision(),
                 burning: screen.burning().changes(),
+                hanging: screen.hanging().changes(),
             };
             if self.drawn.as_ref() == Some(&now) {
                 Ok(true)
@@ -260,13 +265,18 @@ impl Stage {
         let session = screen.session();
         let (changes, revision) = (screen.changes(), session.editor.revision());
         let (pictured, _) = screen.burning().pictures();
+        let (hanging, decals) = screen.hanging().loaded();
         if let Some(level) = &self.level
-            && (level.changes, level.revision, level.pictured) == (changes, revision, pictured)
+            && (level.changes, level.revision) == (changes, revision)
+            && (level.pictured, level.hanging) == (pictured, hanging)
         {
             return;
         }
         let (_, pictures) = screen.burning().pictures();
-        let failed = self.show.set_pictures(pictures, &mut self.renderer);
+        let mut failed = self.show.set_pictures(pictures, &mut self.renderer);
+        let decals = decals.map(|(_, decal)| &**decal);
+        let picture = |path: &str| screen.hanging().picture(path);
+        failed.extend(self.show.set_decals(decals, picture, &mut self.renderer));
         let failed = failed.into_iter();
         self.problems
             .extend(failed.map(|(name, error)| format!("Picture “{name}”: {error}")));
@@ -319,6 +329,7 @@ impl Stage {
             pictures,
             sky: sky.cloned(),
             pictured,
+            hanging,
             changes,
             revision,
         });

@@ -135,6 +135,16 @@ impl Form for u32 {
     }
 }
 
+impl Form for i32 {
+    fn read(value: &JsonValue) -> Result<Self, String> {
+        (value.as_i64().and_then(|v| v.try_into().ok()))
+            .ok_or_else(|| "needs a whole number".into())
+    }
+    fn write(&self) -> JsonValue {
+        JsonValue::Int(i64::from(*self))
+    }
+}
+
 impl Form for u8 {
     fn read(value: &JsonValue) -> Result<Self, String> {
         (value.as_u32().and_then(|v| v.try_into().ok()))

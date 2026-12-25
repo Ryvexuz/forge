@@ -489,7 +489,9 @@ impl Game {
             self.step_graphs()?;
             self.world.step_balance()?;
             self.lap(&mut lap, "animation");
-            // Only for walkers that this computer alone has.
+            // Minds and walkers only for what this computer alone has.
+            self.world.step_minds(&mut self.scripts);
+            self.lap(&mut lap, "minds");
             let costs = &mut self.costs;
             self.world.walk_step(&self.scripts, &mut |part| {
                 Costs::lap(costs, &mut lap, part);
@@ -497,6 +499,7 @@ impl Game {
             self.world.step_feet();
             self.lap(&mut lap, "animation");
             self.world.step_effects();
+            self.world.step_decals();
             self.lap(&mut lap, "effects");
             self.use_screens();
             self.lap(&mut lap, "menus");
@@ -547,6 +550,8 @@ impl Game {
         self.step_graphs()?;
         self.world.step_balance()?;
         self.lap(&mut lap, "animation");
+        self.world.step_minds(&mut self.scripts);
+        self.lap(&mut lap, "minds");
         // After the graphs, so that what scripts say in this step goes before what walkers do.
         let costs = &mut self.costs;
         self.world.walk_step(&self.scripts, &mut |part| {
@@ -555,6 +560,7 @@ impl Game {
         self.world.step_feet();
         self.lap(&mut lap, "animation");
         self.world.step_effects();
+        self.world.step_decals();
         self.lap(&mut lap, "effects");
         self.use_screens();
         self.lap(&mut lap, "menus");

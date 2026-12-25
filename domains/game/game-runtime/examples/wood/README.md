@@ -1,0 +1,15 @@
+# A walk in the wood
+
+Hills with oaks, birches, pines, bushes, ferns, flowers, stones and grass, and a path through them. The level says in
+eight lines what grows where ([LEVEL2](../../../../../core/live-link/docs/LEVEL2.md#plants)), and none of the plants is
+in it by itself.
+
+    broadsword-game --level levels/wood.bslevel
+
+W, A, S and D or the left stick walk, Shift runs, and the mouse or the right stick turns the head. There are five
+mushrooms beside the path.
+
+    broadsword-game --level levels/wood.bslevel --rehearse rehearsals/walk.txt
+
+[make_plants.py](make_plants.py) grows the plants with their pictures from numbers alone, and
+[make_wood.py](make_wood.py) writes the ground, the mushrooms and the level.

@@ -1,0 +1,152 @@
+{
+  "format": "mind",
+  "root": {
+    "children": [
+      {
+        "away": 25,
+        "do": "go",
+        "name": "Flee",
+        "speed": 5,
+        "to": "target",
+        "when": [
+          "target",
+          "health < 20"
+        ]
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "do": "go",
+                "near": 1.6,
+                "speed": 5,
+                "to": "target"
+              },
+              {
+                "do": "face",
+                "to": "target"
+              },
+              {
+                "cooldown": 0.8,
+                "do": "task",
+                "task": "strike"
+              }
+            ],
+            "do": "all",
+            "name": "Strike"
+          },
+          {
+            "children": [
+              {
+                "apart": 2,
+                "do": "find",
+                "hidden_from": "target",
+                "key": "cover",
+                "within": [
+                  2,
+                  15
+                ]
+              },
+              {
+                "do": "go",
+                "speed": 5,
+                "to": "cover"
+              },
+              {
+                "do": "wait",
+                "seconds": 2,
+                "spread": 1
+              }
+            ],
+            "do": "all",
+            "name": "Into cover"
+          },
+          {
+            "children": [
+              {
+                "apart": 3,
+                "around": "target",
+                "do": "find",
+                "key": "flank",
+                "seeing": "target",
+                "within": [
+                  3,
+                  8
+                ]
+              },
+              {
+                "do": "go",
+                "speed": 4,
+                "to": "flank"
+              }
+            ],
+            "do": "all",
+            "limit": 6,
+            "name": "Go round"
+          }
+        ],
+        "do": "best",
+        "name": "Fight",
+        "scores": [
+          [
+            {
+              "from": 6,
+              "of": "distance target",
+              "to": 1.5
+            }
+          ],
+          [
+            {
+              "from": 100,
+              "of": "health",
+              "to": 20
+            },
+            {
+              "from": 2,
+              "of": "distance target",
+              "shape": "early",
+              "to": 8
+            }
+          ],
+          [
+            {
+              "from": 2,
+              "of": "distance target",
+              "to": 15
+            }
+          ]
+        ],
+        "when": [
+          "target"
+        ]
+      },
+      {
+        "children": [
+          {
+            "do": "find",
+            "key": "spot",
+            "within": [
+              3,
+              10
+            ]
+          },
+          {
+            "do": "go",
+            "to": "spot"
+          },
+          {
+            "do": "wait",
+            "seconds": 2,
+            "spread": 1
+          }
+        ],
+        "do": "all",
+        "name": "Wander"
+      }
+    ],
+    "do": "first",
+    "name": "Fighter"
+  },
+  "version": 1
+}

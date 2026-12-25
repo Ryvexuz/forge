@@ -167,6 +167,7 @@ impl Actors {
             mesh: CUBE,
             material: BOX,
             transform,
+            takes: u8::MAX,
         });
     }
 

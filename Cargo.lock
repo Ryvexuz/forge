@@ -812,6 +812,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "decal-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "decals",
+ "effect-screen",
+ "foundation",
+ "game-runtime",
+ "gpu",
+ "live-link",
+ "preview-stage",
+ "studio-ui",
+]
+
+[[package]]
+name = "decals"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+]
+
+[[package]]
 name = "defer"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1502,11 +1524,13 @@ dependencies = [
  "agent-api",
  "animation-core",
  "asset-db",
+ "decals",
  "foundation",
  "game-runtime",
  "game-script",
  "game-ui",
  "live-link",
+ "minds",
  "sequence",
  "vfx",
  "viewport-tools",
@@ -1540,6 +1564,7 @@ dependencies = [
  "animation-core",
  "asset-db",
  "audio-device",
+ "decals",
  "destruction-kit",
  "foundation",
  "game-audio",
@@ -1550,6 +1575,7 @@ dependencies = [
  "gpu",
  "live-link",
  "mediaio",
+ "minds",
  "navigation",
  "rapier3d",
  "scene",
@@ -2173,6 +2199,8 @@ name = "level-screen"
 version = "0.1.0"
 dependencies = [
  "asset-db",
+ "decal-screen",
+ "decals",
  "effect-screen",
  "foundation",
  "game-editor",
@@ -2183,6 +2211,8 @@ dependencies = [
  "graph-screen",
  "live-link",
  "menu-screen",
+ "mind-screen",
+ "minds",
  "preview-stage",
  "project-screen",
  "sound-screen",
@@ -2394,6 +2424,24 @@ dependencies = [
  "cc",
  "float-cmp",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mind-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "foundation",
+ "live-link",
+ "minds",
+ "studio-ui",
+]
+
+[[package]]
+name = "minds"
+version = "0.1.0"
+dependencies = [
+ "foundation",
 ]
 
 [[package]]
@@ -3298,6 +3346,7 @@ name = "project-screen"
 version = "0.1.0"
 dependencies = [
  "asset-db",
+ "decals",
  "foundation",
  "game-audio",
  "game-runtime",

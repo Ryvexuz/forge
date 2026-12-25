@@ -9,6 +9,8 @@ description = "The level editor as a screen of Studio: objects, 3D view, propert
 
 [dependencies]
 asset-db = { path = "../../../core/asset-db" }
+decal-screen = { path = "../decal-screen" }
+decals = { path = "../../../platform/decals" }
 effect-screen = { path = "../effect-screen" }
 foundation = { path = "../../../core/foundation" }
 game-editor = { path = "../game-editor" }
@@ -18,6 +20,8 @@ graph-screen = { path = "../graph-screen" }
 gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 menu-screen = { path = "../menu-screen" }
+mind-screen = { path = "../mind-screen" }
+minds = { path = "../../../platform/minds" }
 preview-stage = { path = "../preview-stage" }
 project-screen = { path = "../project-screen" }
 sound-screen = { path = "../sound-screen" }

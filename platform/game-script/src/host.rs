@@ -585,6 +585,11 @@ pub trait GameHost {
         None
     }
 
+    /// Marks on things, for the library `decals`. A game without them answers `None`.
+    fn decals(&mut self) -> Option<&mut dyn crate::DecalHost> {
+        None
+    }
+
     /// Joints that follow things, for `entity:aim` and `entity:reach`. A game without them answers
     /// `None`.
     fn aiming(&mut self) -> Option<&mut dyn crate::AimHost> {
@@ -616,6 +621,12 @@ pub trait GameHost {
     /// The mouse, the devices and the picture of the player here. A game that nobody sees answers
     /// `None`.
     fn sight(&mut self) -> Option<&mut dyn crate::SightHost> {
+        None
+    }
+
+    /// Characters that decide by themselves, for `entity:notice`, `world.noise` and the like. A game
+    /// without them answers `None`.
+    fn minds(&mut self) -> Option<&mut dyn crate::MindHost> {
         None
     }
 

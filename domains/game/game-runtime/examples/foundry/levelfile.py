@@ -9,6 +9,7 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 KINDS = {".glb": ("model", "models"), ".luau": ("script", "scripts"), ".bsfx": ("effect", "effects"),
+         ".bsdecal": ("decal", "decals"), ".bsmind": ("mind", "minds"),
          ".wav": ("sound", "sounds"), ".bsbank": ("sound-bank", "audio"), ".bsanim": ("animation", "models"),
          ".jpg": ("texture", "textures"), ".png": ("texture", "textures")}
 
@@ -42,10 +43,24 @@ class Level:
         if kind == "model":
             length = struct.unpack("<I", data[12:16])[0]
             for image in json.loads(data[20:20 + length]).get("images", []):
+                if "uri" not in image:
+                    continue
                 self.use("textures/" + Path(image["uri"]).name)
         elif kind == "effect":
             for picture in re.findall(rb'"picture": "\.\./([^"]+)"', data):
                 self.use(picture.decode())
+        elif kind == "decal":
+            made = json.loads(data)
+            for slot in ("color", "normal", "surface", "glow"):
+                if slot in made:
+                    self.use((Path(file).parent / made[slot]).as_posix())
+        elif kind == "mind":
+            def files(node):
+                if node["do"] == "mind":
+                    self.use((Path(file).parent / node["file"]).as_posix())
+                for child in node.get("children", []):
+                    files(child)
+            files(json.loads(data)["root"])
         elif kind == "sound-bank":
             for sound in sorted(set(re.findall(rb'"\.\./(sounds/[^"]+)"', data))):
                 self.use(sound.decode())

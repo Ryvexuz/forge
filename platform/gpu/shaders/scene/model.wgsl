@@ -10,6 +10,8 @@ const SHEEN: u32 = 32u;
 const GRAIN: u32 = 64u;
 const FILM: u32 = 128u;
 const THROUGH: u32 = 256u;
+const LEAF: u32 = 512u;         // scatters light to its other side
+const FLAT: u32 = 1024u;        // a picture of something that is not flat
 
 fn has(feature: u32) -> bool {
     return (features & feature) != 0u;
@@ -33,23 +35,27 @@ fn has(feature: u32) -> bool {
 @group(2) @binding(15) var grain_map: texture_2d<f32>;
 @group(2) @binding(16) var film_map: texture_2d<f32>;
 @group(2) @binding(17) var film_thickness_map: texture_2d<f32>;
-@group(2) @binding(18) var base_way: sampler;
-@group(2) @binding(19) var metal_rough_way: sampler;
-@group(2) @binding(20) var normal_way: sampler;
-@group(2) @binding(21) var occlusion_way: sampler;
-@group(2) @binding(22) var emissive_way: sampler;
-@group(2) @binding(23) var specular_way: sampler;
-@group(2) @binding(24) var specular_color_way: sampler;
-@group(2) @binding(25) var coat_way: sampler;
-@group(2) @binding(26) var coat_rough_way: sampler;
-@group(2) @binding(27) var coat_normal_way: sampler;
-@group(2) @binding(28) var sheen_way: sampler;
-@group(2) @binding(29) var sheen_rough_way: sampler;
-@group(2) @binding(30) var through_way: sampler;
-@group(2) @binding(31) var thickness_way: sampler;
-@group(2) @binding(32) var grain_way: sampler;
-@group(2) @binding(33) var film_way: sampler;
-@group(2) @binding(34) var film_thickness_way: sampler;
+@group(2) @binding(18) var leaf_map: texture_2d<f32>;
+@group(2) @binding(19) var leaf_color_map: texture_2d<f32>;
+@group(2) @binding(20) var base_way: sampler;
+@group(2) @binding(21) var metal_rough_way: sampler;
+@group(2) @binding(22) var normal_way: sampler;
+@group(2) @binding(23) var occlusion_way: sampler;
+@group(2) @binding(24) var emissive_way: sampler;
+@group(2) @binding(25) var specular_way: sampler;
+@group(2) @binding(26) var specular_color_way: sampler;
+@group(2) @binding(27) var coat_way: sampler;
+@group(2) @binding(28) var coat_rough_way: sampler;
+@group(2) @binding(29) var coat_normal_way: sampler;
+@group(2) @binding(30) var sheen_way: sampler;
+@group(2) @binding(31) var sheen_rough_way: sampler;
+@group(2) @binding(32) var through_way: sampler;
+@group(2) @binding(33) var thickness_way: sampler;
+@group(2) @binding(34) var grain_way: sampler;
+@group(2) @binding(35) var film_way: sampler;
+@group(2) @binding(36) var film_thickness_way: sampler;
+@group(2) @binding(37) var leaf_way: sampler;
+@group(2) @binding(38) var leaf_color_way: sampler;
 
 struct ModelIn {
     @location(0) pos: vec3<f32>,
@@ -59,8 +65,8 @@ struct ModelIn {
     @location(4) row_x: vec4<f32>,
     @location(5) row_y: vec4<f32>,
     @location(6) row_z: vec4<f32>,
-    @location(7) tint: vec4<f32>,
-    @location(8) glow: vec4<f32>,
+    @location(7) tint: vec4<f32>,       // w: the layers of decals that it takes
+    @location(8) glow: vec4<f32>,       // light, or a plant when w is not zero, see sway.wgsl
 };
 
 struct ModelOut {
@@ -73,6 +79,7 @@ struct ModelOut {
     @location(4) color: vec4<f32>,
     @location(5) @interpolate(flat) scale: f32,
     @location(6) @interpolate(flat) glow: vec3<f32>,
+    @location(7) @interpolate(flat) takes: u32,
 };
 
 fn place(pos: vec3<f32>, x: vec4<f32>, y: vec4<f32>, z: vec4<f32>) -> vec3<f32> {
@@ -82,7 +89,9 @@ fn place(pos: vec3<f32>, x: vec4<f32>, y: vec4<f32>, z: vec4<f32>) -> vec3<f32> 
 
 @vertex
 fn vs_model(in: ModelIn) -> ModelOut {
-    let world = place(in.pos, in.row_x, in.row_y, in.row_z);
+    let base = vec3<f32>(in.row_x.w, in.row_y.w, in.row_z.w);
+    let world = swayed(place(in.pos, in.row_x, in.row_y, in.row_z), base, in.glow,
+        vec3<f32>(g.eye.w, g.air.yz));
     let x = in.row_x.xyz;
     let y = in.row_y.xyz;
     let z = in.row_z.xyz;
@@ -100,7 +109,8 @@ fn vs_model(in: ModelIn) -> ModelOut {
     out.uv = in.uv;
     out.color = vec4<f32>(in.color.rgb * in.color.rgb * in.tint.rgb, in.color.a);
     out.scale = pow(abs(size), 1.0 / 3.0);
-    out.glow = in.glow.rgb;
+    out.glow = select(in.glow.rgb, vec3<f32>(0.0), in.glow.w > 0.0);
+    out.takes = u32(in.tint.a);
     return out;
 }
 
@@ -235,15 +245,29 @@ fn behind_level(uv: vec2<f32>, wanted: f32) -> vec4<f32> {
 
 @fragment
 fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let base = finish.base * in.color
+    var glow = in.glow;
+    var base = finish.base * in.color
         * textureSample(base_map, base_way, map_at(finish.maps[0], in.uv));
     // The depth pass cuts the holes of everything else.
     if (has(THROUGH) && base.a < finish.emissive.w) {
         discard;
     }
     let alpha = select(1.0, clamp(base.a, 0.0, 1.0), has(BLENDED));
+    // Where light passes through there is no surface for them to lie on.
+    let bare = lacks(DECALS) || has(BLENDED) || has(THROUGH) || has(UNLIT);
+    let dx = dpdx(in.world);
+    let dy = dpdy(in.world);
     if (is_flat()) {
-        let own = base.rgb + in.glow + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
+        if (!bare) {
+            var m: Marked;
+            m.base = base.rgb;
+            m.normal = normalize(in.normal);
+            m.glow = in.glow;
+            mark(&m, in.world, dx, dy, m.normal * select(-1.0, 1.0, front), in.takes);
+            base = vec4<f32>(m.base, base.a);
+            glow = m.glow;
+        }
+        let own = base.rgb + glow + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
             map_at(finish.maps[4], in.uv)).rgb;
         return vec4<f32>(stored(own * alpha, in.clip.xy), alpha);
     }
@@ -272,8 +296,18 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     let metal_rough = textureSample(metal_rough_map, metal_rough_way,
         map_at(finish.maps[1], in.uv));
-    let metal = clamp(finish.core.x * metal_rough.b, 0.0, 1.0);
-    let rough = clamp(finish.core.y * metal_rough.g, 0.0, 1.0);
+    var metal = clamp(finish.core.x * metal_rough.b, 0.0, 1.0);
+    var rough = clamp(finish.core.y * metal_rough.g, 0.0, 1.0);
+    if (!bare) {
+        var m = Marked(base.rgb, metal, rough, s.normal, glow);
+        mark(&m, in.world, dx, dy, smooth_normal, in.takes);
+        base = vec4<f32>(m.base, base.a);
+        metal = clamp(m.metalness, 0.0, 1.0);
+        rough = clamp(m.roughness, 0.0, 1.0);
+        s.normal = m.normal;
+        s.n_dot_v = clamp(dot(s.normal, s.view), 1e-3, 1.0);
+        glow = m.glow;
+    }
     s.alpha = steady(rough, s.normal);
     let roughness = sqrt(s.alpha);
     let baked_open = mix(1.0, textureSample(occlusion_map, occlusion_way,
@@ -305,7 +339,15 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
             map_at(finish.maps[12], in.uv)).r;
     }
     let matte = s.albedo;
-    s.albedo = matte * (1.0 - share_through);
+    // What comes out of this side of the light that falls on the other.
+    var leaf = vec3<f32>(0.0);
+    if (has(LEAF)) {
+        let share = finish.leaf.w * textureSample(leaf_map, leaf_way, map_at(finish.maps[17], in.uv)).a;
+        leaf = finish.leaf.rgb * textureSample(leaf_color_map, leaf_color_way,
+            map_at(finish.maps[18], in.uv)).rgb * (share * (1.0 - metal));
+        s.albedo = s.albedo * (1.0 - share);
+    }
+    s.albedo = s.albedo * (1.0 - share_through);
 
     var coat = 0.0;
     var c = s;
@@ -368,22 +410,27 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var fuzz_light = vec3<f32>(0.0);
     var coat_light = vec3<f32>(0.0);
     // The sun first, and then lamps.
+    let simple = lacks(SPECIAL_LAMPS) && !has(GRAIN) && !has(COAT) && !has(SHEEN)
+        && !has(LEAF);
     var walk = lamps_at(in.world);
     var i = -1;
     loop {
         var ray = sun_ray();
         var light = g.sun_color.rgb;
         if (i < 0) {
-            let facing = dot(smooth_normal, ray.matte);
+            // Only the directions in the picture say which way something flat faces.
+            let side = select(smooth_normal, s.normal, has(FLAT));
+            let facing = dot(side, ray.matte);
             let shines = max(light.r, max(light.g, light.b)) > 0.0;
-            if (facing <= -0.05 || !shines || !(faces(s.normal, ray) || has(COAT))) {
+            if (!shines || (!has(LEAF)
+                && (facing <= -0.05 || !(faces(s.normal, ray) || has(COAT))))) {
                 continue;
             }
-            light = light * sunlight(in.world, smooth_normal * select(1.0, -1.0, facing < 0.0),
+            light = light * sunlight(in.world, side * select(1.0, -1.0, facing < 0.0),
                 turn);
         } else {
             ray = local_light(lights[i], in.world, mirror_dir, sqrt(s.alpha * along));
-            if (ray.power <= 0.0 || !(faces(s.normal, ray) || has(COAT))) {
+            if (ray.power <= 0.0 || !(faces(s.normal, ray) || has(COAT) || has(LEAF))) {
                 continue;
             }
             light = lights[i].color.rgb
@@ -398,8 +445,17 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 color = color + light * f * boost
                     * (grain_shine(s, ray.shine, h, t, b, along, lean) * lean * ray.focus);
             }
-        } else {
+        } else if (!has(LEAF)) {
             color = color + light * reflect_light(s, ray, boost);
+        } else if (faces(s.normal, ray)) {
+            // Leaves lie in all directions, whatever the normals of a crown say. The more the light
+            // comes from ahead, the fewer of them have it and the eye on the same side, and only
+            // those are glossy.
+            let same = 0.5 + 0.5 * dot(s.view, ray.shine);
+            color = color + light * reflect_light(s, ray, boost * same * same);
+        }
+        if (has(LEAF)) {
+            color = color + light * leaf * (max(-dot(s.normal, ray.matte), 0.0) / PI);
         }
         if (has(SHEEN)) {
             let h = normalize(ray.matte + s.view);
@@ -416,8 +472,16 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
             coat_light = coat_light + light * reflect_light(c, ray, vec3<f32>(1.0));
         }
         continuing {
-            i = next_lamp(&walk);
+            i = -1;
+            if (!simple) {
+                i = next_lamp(&walk);
+            }
             break if i < 0;
+        }
+    }
+    if (simple) {
+        for (var k = next_lamp(&walk); k >= 0; k = next_lamp(&walk)) {
+            color = color + plain_lamp(k, s, in.world, mirror_dir, boost);
         }
     }
 
@@ -436,6 +500,9 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let left = 1.0 - max(plain_all.r, max(plain_all.g, plain_all.b));
     color = color + mirror * once + around * again + s.albedo * left * around;
 
+    if (has(LEAF)) {
+        color = color + leaf * (hemisphere(-s.normal, indirect.open) + indirect.bounce) * (left * open);
+    }
     if (has(THROUGH)) {
         let thickness = finish.body.x * in.scale * textureSample(thickness_map, thickness_way,
             map_at(finish.maps[13], in.uv)).g;
@@ -453,7 +520,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let passed = exp(-finish.through.rgb * thickness);
         color = color + beyond.rgb * passed * matte * (share_through * left);
     }
-    color = color + in.glow + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
+    color = color + glow + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
         map_at(finish.maps[4], in.uv)).rgb;
 
     if (has(SHEEN)) {

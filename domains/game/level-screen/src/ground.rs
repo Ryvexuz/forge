@@ -9,6 +9,7 @@ use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::{PropertyGrid, Rows};
 use studio_ui::{Edit, Icon, ScrollArea, Ui};
 
+use crate::growth::Growth;
 use crate::inspector::{Files, Steps, asset_path, file_row, tidy};
 
 /// Side of new ground in metres, unless the level is larger.
@@ -47,6 +48,7 @@ pub struct Ground {
     layer: usize,
     /// Which of [`LARGE`] is made next.
     large: usize,
+    growth: Growth,
 }
 
 impl Default for Ground {
@@ -60,6 +62,7 @@ impl Default for Ground {
             amount: 1.0,
             layer: 0,
             large: 1,
+            growth: Growth::default(),
         }
     }
 }
@@ -144,6 +147,11 @@ impl Ground {
                 rows.section("Layers", |rows| {
                     done = self.layer_rows(rows, session, steps, files, &layers);
                 });
+                rows.section("Plants", |rows| {
+                    let ground = (&layers[..], self.layer);
+                    let grown = self.growth.rows(rows, session, steps, files, ground);
+                    done = std::mem::replace(&mut done, Ok(())).and(grown);
+                });
             });
         });
         done.map(|()| used)
@@ -212,7 +220,7 @@ impl Ground {
         if new {
             let taken = |name: &String| layers.iter().any(|layer| layer.name == *name);
             let free = (layers.len() + 1..)
-                .map(|n| format!("Layer {n}"))
+                .map(|n| format!("Layer{n}"))
                 .find(|name| !taken(name));
             let layer = GroundLayer::new(free.unwrap_or_default());
             self.layer = session.editor.add_ground_layer(layer)?;
@@ -230,6 +238,16 @@ impl Ground {
             return Ok(());
         }
 
+        let mut name = [layer.name.clone()];
+        let edit = rows.whole_text("Name", &mut name);
+        steps.apply(session, edit, |session, token| {
+            session.editor.edit_live("Rename Layer", token, |tx| {
+                if let Some(ground) = tx.terrain() {
+                    ground.rename_layer(index, name[0].trim());
+                }
+                Ok(())
+            })
+        });
         let mut change = |edit: Edit, label: &str, to: &dyn Fn(&mut GroundLayer)| {
             steps.apply(session, edit, |session, token| {
                 session.editor.edit_live(label, token, |tx| {
@@ -241,11 +259,6 @@ impl Ground {
                 })
             });
         };
-        let mut name = [layer.name.clone()];
-        let edit = rows.whole_text("Name", &mut name);
-        change(edit, "Rename Layer", &|layer| {
-            name[0].trim().clone_into(&mut layer.name);
-        });
         let [r, g, b] = layer.color;
         let mut color = [[r, g, b, 1.0]];
         let plain = ColorSpec {

@@ -206,6 +206,8 @@ pub struct Instance {
     pub material: u32,
     /// Rows of the affine matrix from mesh to world space.
     pub transform: [[f32; 4]; 3],
+    /// As in [`Placed::takes`].
+    pub takes: u8,
 }
 
 impl Instance {
@@ -216,6 +218,7 @@ impl Instance {
             mesh,
             material,
             transform,
+            takes: u8::MAX,
         }
     }
 
@@ -265,6 +268,9 @@ pub struct Placed<'a> {
     pub glow: [f32; 3],
     /// Otherwise it is not there, and neither is its shadow.
     pub visible: bool,
+    /// The layers of decals that may lie on it, a bit for each, as in [`super::Decal::on`]. All of
+    /// them unless it says otherwise. What is blended, unlit or lets light through never takes any.
+    pub takes: u8,
 }
 
 impl Placed<'_> {
@@ -279,6 +285,7 @@ impl Placed<'_> {
             tint: [1.0; 3],
             glow: [0.0; 3],
             visible: true,
+            takes: u8::MAX,
         }
     }
 }
@@ -295,7 +302,7 @@ pub struct Soup {
 pub struct Blade {
     pub root: [f32; 3],
     pub yaw: f32,
-    /// Metres, up to one.
+    /// Metres.
     pub height: f32,
     /// -1 to 1.
     pub lean: f32,
@@ -916,12 +923,20 @@ pub struct Frame<'a> {
     pub display: Display,
     pub models: &'a [Placed<'a>],
     pub grounds: &'a [GroundId],
+    pub stands: &'a [super::Stand<'a>],
+    pub meadows: &'a [&'a super::Meadow],
     pub instances: &'a [Instance],
     pub soups: &'a [Soup],
     pub lights: &'a [PointLight],
     pub sprites: &'a [Sprite],
     pub particles: &'a [ParticleBatch<'a>],
     pub ribbons: &'a [RibbonBatch<'a>],
+    /// All that there are, also those out of view. Tens of thousands are fine.
+    pub decals: &'a [super::Decal],
+    /// As in [`Placed::takes`], for every [`super::Ground`] and [`super::WideGround`]. Only the first
+    /// layer unless it says otherwise.
+    pub ground_takes: u8,
+    pub tracks: &'a [super::Track<'a>],
     /// Premultiplied BGRA8 pixels in display space at the target's size, drawn over the scene.
     pub overlay: Option<&'a [u8]>,
     /// Marks for editors, drawn over all of the above at the full size of the target.
@@ -942,12 +957,17 @@ impl Frame<'_> {
             display: Display::Lit,
             models: &[],
             grounds: &[],
+            stands: &[],
+            meadows: &[],
             instances: &[],
             soups: &[],
             lights: &[],
             sprites: &[],
             particles: &[],
             ribbons: &[],
+            decals: &[],
+            ground_takes: 1,
+            tracks: &[],
             overlay: None,
             grid: None,
             lines: &[],

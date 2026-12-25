@@ -1,0 +1,15 @@
+{
+  "format": "decal",
+  "version": 1,
+  "color": "tyre_track.png",
+  "size": [0.22, 0.44],
+  "depth": 0.3,
+  "opacity": 0.85,
+  "roughness": 0.75,
+  "angle_fade": [40, 60],
+  "on": ["world"],
+  "seconds": 30,
+  "fade": 6,
+  "most": 128,
+  "repeat": 0.44
+}

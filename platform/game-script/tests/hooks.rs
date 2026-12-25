@@ -4,7 +4,7 @@ mod common;
 
 use common::{build, cube, fault, no_faults, printed, script, single, steps, warnings};
 use foundation::vec::Vec3;
-use game_script::{EffectChange, LightChange, Look, ScriptBinding, ScriptValue};
+use game_script::{EffectChange, LightChange, Look, ScriptBinding, ScriptValue, TaskState};
 use live_link::level_document::{Asset, AssetKind, Body, Components, Value};
 
 #[test]
@@ -299,6 +299,76 @@ end"#;
     assert_eq!((on.entity, on.at), (Some(1), Vec3::Y));
     let up = on.rotation.rotate_vec(Vec3::Y);
     assert!((up + Vec3::Y).length() < 1e-6, "{up:?}");
+}
+
+#[test]
+fn marks_go_where_something_hit_and_tracks_grow() {
+    let code = r#"
+function start()
+    decals.place("hole", { at = vector.create(1, 2, 3), normal = vector.create(0, 0, 5), on = entity, turn = 90 })
+    local gone = decals.place("hole", { at = vector.zero, size = 2, opacity = 0.5, seconds = 0 })
+    decals.remove(gone)
+    decals.place("hole", { at = vector.zero, size = 2, opacity = 0.5, seconds = 0 })
+    local track = decals.track("hole", { width = 0.2 })
+    decals.extend(track, vector.zero)
+    decals.extend(track, vector.create(1, 0, 0), vector.create(0, 2, 0), 7)
+    decals.finish(track)
+    decals.extend(track, vector.create(2, 0, 0))
+end"#;
+    let hole = |code: &str| {
+        let mut builder = build().script("a", code).entity(1, "a");
+        let hole = Asset {
+            kind: AssetKind::Decal,
+            path: "hole.bsdecal".to_owned(),
+            sha256: "0".repeat(64),
+            bytes: 1,
+        };
+        builder.level.assets.insert("hole".to_owned(), hole);
+        let mut game = builder.start();
+        steps(&mut game, 1);
+        game
+    };
+    let mut game = hole(code);
+    no_faults(&mut game);
+    let world = game.world();
+    let marks: Vec<_> = world.decals.values().collect();
+    let [on, free] = marks[..] else {
+        panic!("{marks:?}");
+    };
+    assert_eq!((on.entity, on.at), (Some(1), Vec3::new(1.0, 2.0, 3.0)));
+    assert_eq!((on.normal, on.seconds), (Vec3::Z, None));
+    assert!((on.turn - std::f32::consts::FRAC_PI_2).abs() < 1e-6 && on.everyone);
+    assert_eq!((free.entity, free.normal, free.size), (None, Vec3::Y, 2.0));
+    assert_eq!((free.tint, free.seconds), ([1.0, 1.0, 1.0, 0.5], Some(0.0)));
+    let tracks: Vec<_> = world.tracks.values().collect();
+    let [(request, places, finished)] = tracks[..] else {
+        panic!("{tracks:?}");
+    };
+    assert_eq!((request.width, *finished), (Some(0.2), true));
+    assert_eq!(
+        places[..],
+        [(Vec3::ZERO, Vec3::Y, 1.0), (Vec3::X, Vec3::Y, 1.0)]
+    );
+    for (call, problem) in [
+        ("decals.place('hole', {})", "say where with `at`"),
+        (
+            "decals.place('dust', { at = vector.zero })",
+            "no decal `dust`",
+        ),
+        (
+            "decals.place('hole', { at = vector.zero, size = 0 })",
+            "more than 0",
+        ),
+        (
+            "decals.place('hole', { at = vector.zero, normal = vector.zero })",
+            "the normal must not be zero",
+        ),
+        ("decals.track('dust')", "no decal `dust`"),
+    ] {
+        let mut game = hole(&format!("function start() {call} end"));
+        let fault = fault(&mut game);
+        assert!(fault.message.contains(problem), "{call}: {fault}");
+    }
 }
 
 #[test]
@@ -606,4 +676,114 @@ fn a_world_without_parts_is_always_loaded() {
     assert_eq!(lines[0], "true false true");
     assert!(lines[1].contains("no layer `night`"), "{}", lines[1]);
     assert!(lines[2].contains("not a string"), "{}", lines[2]);
+}
+
+#[test]
+fn scripts_tell_senses_and_minds() {
+    let code = r#"
+function start()
+    local other = world.find("E2")
+    entity:make_noise(12)
+    world.noise(vector.create(0, 5, 0), 3)
+    world.noise(vector.create(1, 5, 0), 4, { by = other })
+    entity:notice(other)
+    local sensed = entity:sensed()
+    print(#sensed, sensed[1].entity == other, sensed[1].seen, sensed[1].at, sensed[1].ago)
+    entity:use_mind("guard")
+    print(table.concat(entity:doing(), ", "))
+    entity:use_mind()
+    print(#entity:doing(), #other:sensed())
+end"#;
+    let start = |code: &str| {
+        let mut game = build().script("a", code).entity(1, "a");
+        game = game.entity(2, "b").script("b", "");
+        let mut game = game.start();
+        steps(&mut game, 1);
+        game
+    };
+    let mut game = start(code);
+    no_faults(&mut game);
+    assert_eq!(printed(&game), ["1 true true 0, 0, 0 0", "guard", "0 0"]);
+    let noises = [
+        (Vec3::ZERO, 12.0, Some(1)),
+        (Vec3::new(0.0, 5.0, 0.0), 3.0, None),
+        (Vec3::new(1.0, 5.0, 0.0), 4.0, Some(2)),
+    ];
+    assert_eq!(game.world().noises, noises);
+    for (call, problem) in [
+        ("entity:make_noise(-1)", "0 to 10000 metres"),
+        ("world.noise(vector.zero, 1, { from = 2 })", "from"),
+    ] {
+        let fault = fault(&mut start(&format!("function start() {call} end")));
+        assert!(fault.message.contains(problem), "{call}: {fault}");
+    }
+}
+
+#[test]
+fn a_mind_runs_functions_and_hears_how_they_ended() {
+    let code = r#"
+function quick(with) print("quick", with) end
+function no() return false end
+function slow(with)
+    print("begins")
+    task.wait(0.05)
+    print("ends", with)
+    return with
+end
+function broken() task.wait(0) error("oh") end
+local secret = function() end
+number = 3
+"#;
+    let mut game = build().script("a", code).entity(1, "a").start();
+    let (scripts, world) = game.parts();
+    // It has not been loaded yet.
+    assert_eq!(scripts.begin_task(world, 1, "quick", None), None);
+    let dt = 1.0 / 60.0;
+    scripts.fixed_update(world, dt, &[]);
+    let number = ScriptValue::Number(5.0);
+    let mut begin = |world: &mut game_script::headless::World, name: &str, with| {
+        scripts.begin_task(world, 1, name, with)
+    };
+    assert_eq!(
+        begin(world, "quick", Some(&number)),
+        Some(TaskState::Over(true))
+    );
+    assert_eq!(begin(world, "no", None), Some(TaskState::Over(false)));
+    for none in ["nothing", "secret", "number"] {
+        assert_eq!(begin(world, none, None), None, "{none}");
+    }
+    let no = ScriptValue::Bool(false);
+    let mut slow =
+        |world: &mut game_script::headless::World, with| match begin(world, "slow", Some(with)) {
+            Some(TaskState::Running(id)) => id,
+            other => panic!("{other:?}"),
+        };
+    let ids = [slow(world, &number), slow(world, &no), slow(world, &number)];
+    scripts.end_task(1, ids[2]);
+    let waits = [TaskState::Running(ids[0]), TaskState::Running(ids[1])];
+    assert_eq!([ids[0], ids[1]].map(|id| scripts.task_state(id)), waits);
+    for _ in 0..4 {
+        scripts.fixed_update(world, dt, &[]);
+    }
+    let ends = [TaskState::Over(true), TaskState::Over(false)];
+    assert_eq!([ids[0], ids[1]].map(|id| scripts.task_state(id)), ends);
+    // A script that stops takes its tasks along.
+    let Some(TaskState::Running(id)) = scripts.begin_task(world, 1, "broken", None) else {
+        panic!("it waits");
+    };
+    scripts.fixed_update(world, dt, &[]);
+    assert_eq!(scripts.task_state(id), TaskState::Over(false));
+    assert_eq!(scripts.take_faults().len(), 1);
+    assert_eq!(scripts.begin_task(world, 1, "quick", None), None);
+    assert_eq!(
+        printed(&game),
+        [
+            "quick 5",
+            "begins",
+            "begins",
+            "begins",
+            "ends 5",
+            "ends false"
+        ]
+    );
 }

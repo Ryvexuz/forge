@@ -1182,6 +1182,7 @@ impl Grounds {
         stage: Stage,
         batches: &[GroundBatch],
         stream: Option<&wgpu::Buffer>,
+        decals: bool,
     ) {
         let (Some(tools), Some(stream), false) = (&self.tools, stream, batches.is_empty()) else {
             return;
@@ -1190,7 +1191,9 @@ impl Grounds {
         pass.set_index_buffer(tools.indices.slice(..), wgpu::IndexFormat::Uint16);
         for batch in batches {
             let tools = if batch.wide { &self.wide } else { &self.grid };
-            let pipeline = tools.as_ref().and_then(|t| t.get(stage, batch.holed));
+            let pipeline = tools
+                .as_ref()
+                .and_then(|t| t.get(stage, batch.holed, decals));
             let (Some(ground), Some(pipeline)) = (self.get(batch.id), pipeline) else {
                 continue;
             };

@@ -367,6 +367,7 @@ fn spheres(scene: &mut SceneCapture, glb: &Path, dir: &Path, notes: &mut String)
                 mesh: world.meshes.len() as u32,
                 material: p.material.unwrap_or(0) as u32,
                 transform,
+                takes: u8::MAX,
             });
             world.meshes.push(Mesh {
                 vertices: vertices.collect(),

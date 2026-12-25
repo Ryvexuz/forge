@@ -7,7 +7,7 @@ use std::rc::Rc;
 use foundation::vec::Vec3;
 use game_editor::session::Session;
 use game_script::{BreakHost as _, GameHost as _};
-use level_screen::LevelScreen;
+use level_screen::{Editor, LevelScreen};
 use studio_ui::accesskit::Role;
 use studio_ui::egui::{CursorGrab, ViewportCommand};
 use studio_ui::harness::Harness;
@@ -248,4 +248,57 @@ fn a_wall_that_was_made_to_break_can_break_when_played() {
     assert_eq!(world.broken(wall), Some(0.0));
     let other = world.find_by_name("South wall").unwrap();
     assert_eq!(world.broken(other), None);
+}
+
+#[test]
+fn what_a_character_does_and_knows_shows_beside_the_game() {
+    let folder = Folder::new("play-mind");
+    let mind = r#"{ "format": "mind", "version": 1, "root": { "do": "all", "children": [
+        { "do": "set", "key": "mood", "value": "calm" },
+        { "do": "wait", "name": "Stand", "seconds": 60 },
+        { "do": "wait", "name": "Later", "seconds": 1 } ] } }"#;
+    fs::write(folder.0.join("calm.bsmind"), mind).unwrap();
+    let mut h = open(&folder);
+    let session = h.state.session_mut();
+    let asset = session.use_file("calm.bsmind", "Mind", 1).unwrap();
+    let editor = &mut session.editor;
+    let ids: Vec<u64> = editor
+        .objects()
+        .filter(|id| *id != PLAYER)
+        .take(2)
+        .collect();
+    let done = editor.change_components("Mind", None, &ids, |_, parts| {
+        parts.mind = Some(asset.clone());
+    });
+    done.unwrap();
+    let names: Vec<String> = (ids.iter())
+        .map(|id| editor.name(*id).unwrap().to_owned())
+        .collect();
+    h.key(Key::F5);
+    for _ in 0..10 {
+        h.frame();
+    }
+    h.state.open_file("calm.bsmind");
+    h.settle();
+    let running = |h: &mut Screen| -> Vec<bool> {
+        let Some(Editor::Mind(screen)) = h.state.editor_of("calm.bsmind") else {
+            panic!("the mind is open");
+        };
+        let nodes = screen.mind().root.children();
+        nodes
+            .iter()
+            .map(|node| screen.is_running(node.id))
+            .collect()
+    };
+    assert_eq!(running(&mut h), [false, true, false], "{}", h.tree_text());
+    assert!(h.tree_text().contains("calm"), "{}", h.tree_text());
+    h.click(Role::ComboBox, "Character");
+    for name in &names {
+        assert!(h.try_find(Role::ListBoxOption, name).is_some(), "{name}");
+    }
+    h.key(Key::Escape);
+    // Without a game there is nobody to show.
+    h.key(Key::F5);
+    h.settle();
+    assert_eq!(running(&mut h), [false; 3]);
 }

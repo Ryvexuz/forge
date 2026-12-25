@@ -71,7 +71,9 @@ fn way(entry: &Entry) -> Option<Way> {
         FileKind::Picture => Some(Way::Picture),
         FileKind::Sound => Some(Way::Sound),
         FileKind::Model if !matches!(entry.extension(), "glb" | "gltf") => None,
-        FileKind::Model | FileKind::Effect | FileKind::Level | FileKind::Menu => Some(Way::Drawn),
+        FileKind::Model | FileKind::Effect | FileKind::Decal | FileKind::Level | FileKind::Menu => {
+            Some(Way::Drawn)
+        }
         _ => None,
     }
 }

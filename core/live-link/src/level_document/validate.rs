@@ -37,7 +37,7 @@ pub(super) fn is_identifier(raw: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-fn identifier(what: &str, raw: &str) -> Checked {
+pub(super) fn identifier(what: &str, raw: &str) -> Checked {
     if is_identifier(raw) {
         return Ok(());
     }
@@ -123,6 +123,12 @@ impl LevelDocument {
             check_terrain(terrain)?;
             if let Some(file) = &terrain.file {
                 self.check_asset("terrain", file, AssetKind::Ground)?;
+            }
+            for plant in &terrain.plants {
+                if let Some(model) = &plant.model {
+                    let at = format!("plant `{}`", plant.name);
+                    self.check_asset(&at, model, AssetKind::Model)?;
+                }
             }
             for layer in &terrain.layers {
                 for asset in [&layer.texture, &layer.normal].into_iter().flatten() {
@@ -341,6 +347,11 @@ impl LevelDocument {
             )?;
             at_least_zero(format_args!("{at} effect tint"), &effect.tint)?;
         }
+        if let Some(decal) = &c.decal {
+            self.check_asset(at, &decal.asset, AssetKind::Decal)?;
+            positive(format_args!("{at} decal size"), &[decal.size])?;
+            at_least_zero(format_args!("{at} decal tint"), &decal.tint)?;
+        }
         if let Some(sound) = &c.sound {
             if let Some(event) = &sound.event {
                 self.check_asset(at, &sound.asset, AssetKind::SoundBank)?;
@@ -459,6 +470,12 @@ impl LevelDocument {
         }
         if let Some(group) = &c.spawn {
             identifier("spawn group", group)?;
+        }
+        if let Some(mind) = &c.mind {
+            self.check_asset(at, mind, AssetKind::Mind)?;
+        }
+        if let Some(senses) = &c.senses {
+            senses.check(at)?;
         }
         if let Some(script) = &c.script {
             self.check_asset(at, &script.asset, AssetKind::Script)?;
@@ -948,6 +965,7 @@ fn check_terrain(terrain: &Terrain) -> Checked {
             return Err(range("terrain layer roughness must be 0 to 1"));
         }
     }
+    super::plants::check(terrain)?;
     if let Some(mix) = &terrain.mix {
         let sides = 2..=MAX_HEIGHTFIELD_SIDE;
         if !sides.contains(&mix.ncols) || !sides.contains(&mix.nrows) {

@@ -21,7 +21,13 @@ impl LevelEditor {
         let Lens::Perspective { fov_y } = view.lens() else {
             return None;
         };
-        let WorldSettings { sky, sun, fog, .. } = &self.level.world;
+        let WorldSettings {
+            sky,
+            sun,
+            fog,
+            wind,
+            ..
+        } = &self.level.world;
         let mut models = Vec::new();
         let mut lights = Vec::new();
         for entity in self.objects() {
@@ -58,10 +64,13 @@ impl LevelEditor {
             sky,
             sun: sun.as_ref(),
             fog: fog.as_ref(),
+            wind: *wind,
             models,
             far: Vec::new(),
             lights,
             effects: Vec::new(),
+            decals: Vec::new(),
+            tracks: Vec::new(),
             finishing: Finishing::default(),
         })
     }

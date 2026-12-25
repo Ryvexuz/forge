@@ -126,8 +126,8 @@ pub struct World {
     pub(crate) entities: BTreeMap<Id, Entity>,
     /// Which entity a collider belongs to. Only ever looked up.
     pub(crate) owners: HashMap<ColliderHandle, Id>,
-    /// The tiles of ground that comes in tiles.
-    pub(crate) grounds: BTreeMap<Id, BTreeMap<[u32; 2], ColliderHandle>>,
+    /// The tiles of ground that comes in tiles: what they are of, and what stands on them.
+    pub(crate) grounds: BTreeMap<Id, BTreeMap<[u32; 2], [Option<ColliderHandle>; 2]>>,
     pub(crate) characters: BTreeMap<Id, Character>,
     pub(crate) vehicles: BTreeMap<Id, Vehicle>,
     pub(crate) joints: BTreeMap<u64, Joint>,
@@ -612,7 +612,7 @@ impl World {
         let entity = self.entities.remove(&id).ok_or(Error::Unknown(id))?;
         self.part(id);
         let tiles = self.grounds.remove(&id).unwrap_or_default();
-        let mut colliders: Vec<ColliderHandle> = tiles.into_values().collect();
+        let mut colliders: Vec<ColliderHandle> = tiles.into_values().flatten().flatten().collect();
         if entity.parts.is_empty() {
             colliders.push(entity.collider);
         } else {

@@ -255,6 +255,28 @@ builds nothing and pays nothing.
   `World::navigation_drawing` gives the surfaces, links and ways of a running game.
 - Platforms that move carry no walkers, and there is no flying or swimming.
 
+## Characters that decide
+
+`mind` and `senses` make an entity think for itself. [MINDS.md](../../../../platform/minds/docs/MINDS.md)
+has the trees and [LEVEL2.md](../../../../core/live-link/docs/LEVEL2.md) the lines.
+
+- After the walls and before the walkers of a step, every character looks around, ten times a second and
+  not all in the same step, and goes through its tree.
+- What it knows are its properties. The senses set `target` (the entity it minds most), `target_seen`
+  while that is in sight, `target_at` (where it was seen last) and `heard_at` (where the last noise was).
+  A property that changes is looked at in the same step.
+- Eyes are near the top of the collider. Somebody is in sight if a ray reaches their middle or their eyes,
+  and what somebody carries or wears hides nothing.
+- `go` needs a `walker` and `navigation`, `play` a figure, `task` a script with that function. What a mind
+  asks for and cannot have is logged once for each character.
+- While a figure lies limp or a cutscene leads it, its mind is stopped, and begins anew afterwards.
+- The server thinks for what everybody sees. Guests get the walks, animations and declared properties.
+- Saved games keep what is known. The tree begins from its root, and the senses look around again.
+- In Studio a double click on a `.bsmind` file opens its tree beside the level, with minds to start from.
+  Objects get minds and senses in the inspector. While the level plays, the tree shows what one of the
+  characters is at, with what they know beside it. `World::watch_mind` gives the same to other tools.
+- [night_watch](../examples/night_watch/README.md) is a small game with three of them.
+
 ## Input
 
 `input.toml` beside the levels names the actions of a game and their controls. The top of
@@ -401,6 +423,23 @@ wind and gravity, and hit its physics shapes. *View, Moving Effects* (V) lets th
 Effects decide nothing. Every computer moves its own particles, a dedicated server has none, and
 whoever joins later sees those that go on.
 
+
+## Decals
+
+A decal is a mark that lies on whatever is there: a bullet hole, a burn, a poster, a puddle, the track of
+a tyre. Its file ([format](../../../../platform/decals/docs/DECALS.md)) says which pictures it has, how
+large it is, what takes it and how long it stays. The level puts one up with `decal` on an entity, which
+points down at first; turned by 90 degrees about X it hangs on a wall.
+
+Scripts leave marks with `decals.place`. A mark that says what it is `on` goes along with that and is
+gone when that is destroyed. Its place is kept in the space of the entity, so it stays where it was made
+when a crate falls over. Of every kind there are as many as its file allows, then the oldest makes room.
+
+As with effects, a mark that server code makes shows for everybody, also for those who come later and
+for things that come back into sight. Whoever steers sees a mark from `control` at once. Tracks belong
+to one computer: scripts draw them in `frame_update` from what `entity:wheels()` or the feet of a figure
+say. Marks and tracks are not in saved games.
+
 ## Menus and displays
 
 Studio makes and edits them ([menu-screen](../../menu-screen/src/lib.rs)): *Create, Menu or Display…* in
@@ -509,8 +548,62 @@ the longest steps:
 The first lines are parts of the engine and add up to the step. Those with the name of a script belong to
 `scripts`, except `frame_update`, which runs between the steps. The longest steps are numbered from
 the first step that was measured; parts under 0.05 ms are left out of them. What the engine does when a script asks for
-it, such as a ray, counts as time of the script. In a window the picture gets smaller by itself when the GPU
-needs more than 8 ms.
+it, such as a ray, counts as time of the script. In a window the scene gets fewer pixels when the GPU takes
+longer than the [player allows](#quality-of-the-picture).
+
+## Quality of the picture
+
+A player decides how good the picture is and how long the graphics card may take for it. The settings menu
+of a game sets both, and so does the command line:
+
+| Script | Command line | |
+|---|---|---|
+| `game.set_quality("medium")` | `--quality medium` | `low`, `medium`, `high` or `best`. `high` at first |
+| `game.set_gpu_time(12)` | `--gpu-time 12` | Milliseconds from 1 to 1000. 8 at first, which is half of the time at 60 Hz |
+| `game.set_gpu_time(nil)` | `--gpu-time unlimited` | Every picture has all its pixels |
+
+When a picture takes longer than that, the scene is drawn with fewer pixels and made larger. Menus always
+have all of them.
+
+| | low | medium | high | best |
+|---|---|---|---|---|
+| Shadows of the sun, texels along a side | 1024 | 1536 | 2048 | 2048 |
+| They get softer with distance | – | – | yes | yes |
+| Less light in corners and gaps | – | yes | yes | yes |
+| Bright things shine over their edges | – | yes | yes | yes |
+| Shadow maps of lamps, texels along a side | 256 | 512 | 1024 | 1024 |
+| How many of those are drawn again in a picture | 2 | 6 | 24 | all |
+| A wave of Foundry on a Radeon 740M | 10.5 ms | 12.7 ms | 14.0 ms | 14.1 ms |
+
+That is the busiest moment of [Foundry](../examples/foundry) with 1920 × 1080 pixels and no limit. At `high`,
+the soft shadows take 0.6 ms of it, less light in corners 1.1 ms and shining edges 0.5 ms. A lamp only costs
+more when it casts shadows, and none does there. With a limit it ends like this:
+
+| | Pixels | The GPU took |
+|---|---|---|
+| `high`, 8 ms | 1152 × 648 | 7.5 ms |
+| `low`, 8 ms | 1306 × 734 | 6.4 ms |
+| `high`, 12 ms | 1478 × 832 | 9.5 ms |
+
+Where the time goes at three places in that wave and in a level with almost nothing in it, in milliseconds at
+`high`:
+
+| | Front | Side | Back | Empty |
+|---|---|---|---|---|
+| Shadows of the sun, middle distance | 1.0 | 1.2 | 1.1 | 0.2 |
+| Shadows of the sun, near | 1.2 | 1.3 | 1.3 | 0.2 |
+| Depth | 1.2 | 1.0 | 1.5 | 0.0 |
+| Less light in corners and gaps | 0.9 | 0.9 | 0.9 | 0.3 |
+| Solid surfaces with their light | 6.5 | 4.8 | 6.1 | 0.4 |
+| Particles and glass | 0.3 | 0.3 | 1.0 | – |
+| From samples to pixels | 0.7 | 0.7 | 0.7 | 0.5 |
+| Shining edges | 0.5 | 0.5 | 0.6 | 0.5 |
+| Tone and what lies on top | 0.7 | 0.7 | 0.7 | 0.6 |
+| All of it | 13.4 | 11.7 | 14.4 | 2.8 |
+
+To measure a game of your own, use `measure` with `quality` and `gpu-time` in a [rehearsal](#rehearsals). A
+graphics card lowers its clock when it has little to do, and then the same work takes about twice as long, so
+only compare numbers from the same kind of run.
 
 ## Packages
 

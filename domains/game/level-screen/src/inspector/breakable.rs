@@ -132,22 +132,9 @@ fn count(
     work: &mut Work<'_>,
     name: &str,
     most: u32,
-    mut field: impl FnMut(&mut Components) -> Option<&mut u32>,
+    field: impl FnMut(&mut Components) -> Option<&mut u32>,
 ) {
-    let before = work.read(&mut field, |&number| f64::from(number));
-    if before.len() != work.ids.len() {
-        return;
-    }
-    let mut after = before.clone();
-    let whole = NumberSpec::default().range(1.0, f64::from(most));
-    let edit = rows.number(name, &mut after, whole.decimals(0, 0).speed(0.3), None);
-    work.apply(name, edit, |at, parts| {
-        if after[at] != before[at]
-            && let Some(field) = field(parts)
-        {
-            *field = after[at].round() as u32;
-        }
-    });
+    work.whole(rows, name, 1..=most, None, field);
 }
 
 pub(super) fn breakable(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {

@@ -20,6 +20,7 @@ use live_link::level_document::{
 };
 
 use crate::clock::ClockHost;
+use crate::decals::{DecalHost, DecalRequest, TrackRequest};
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
     LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
@@ -27,6 +28,7 @@ use crate::host::{
 };
 use crate::look::{EffectChange, LightNow, Look, LookHost};
 use crate::meet::MeetHost;
+use crate::minds::{MindHost, Sensed};
 use crate::nav::NavHost;
 use crate::net::{Call, CallTarget, PlayerId, Side};
 use crate::runtime::{Contact, ContactKind, Event, ScriptRuntime};
@@ -74,6 +76,9 @@ impl Bounds {
     }
 }
 
+/// Where a track is, which way is up there, and how strong it is.
+pub type TrackPoint = (Vec3, Vec3, f32);
+
 /// The host side of [`HeadlessGame`]: the level, the screen, saved values and the log.
 #[derive(Debug)]
 pub struct World {
@@ -84,6 +89,7 @@ pub struct World {
     next_id: EntityId,
     next_sound: u64,
     next_effect: u64,
+    next_decal: u64,
     /// Now and at the step before.
     actions: BTreeMap<String, (f32, f32)>,
     contacts: BTreeSet<(EntityId, EntityId)>,
@@ -118,6 +124,16 @@ pub struct World {
     pub snapshot: Option<String>,
     /// Effects that were started and not stopped, by handle.
     pub effects: BTreeMap<u64, EffectRequest>,
+    /// Marks that were placed and not removed, by handle.
+    pub decals: BTreeMap<u64, DecalRequest>,
+    /// Noises since the start: where, how far they carry, and whose they are.
+    pub noises: Vec<(Vec3, f32, Option<EntityId>)>,
+    /// Whom entities were told to notice, with the place they had then.
+    pub noticed: Vec<(EntityId, EntityId, Vec3)>,
+    /// Minds that scripts gave to entities.
+    pub minds: BTreeMap<EntityId, String>,
+    /// Tracks with their places, how strong they are there, and whether they are finished.
+    pub tracks: BTreeMap<u64, (TrackRequest, Vec<TrackPoint>, bool)>,
     /// Looks that scripts gave to entities, and whether everybody is to see them.
     pub looks: Vec<(EntityId, Look, bool)>,
     pub effect_changes: Vec<(u64, EffectChange, bool)>,
@@ -456,6 +472,7 @@ impl World {
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_sound: 0,
             next_effect: 0,
+            next_decal: 0,
             actions: BTreeMap::new(),
             contacts: BTreeSet::new(),
             outcome: None,
@@ -476,6 +493,11 @@ impl World {
             bus_volumes: BTreeMap::new(),
             snapshot: None,
             effects: BTreeMap::new(),
+            decals: BTreeMap::new(),
+            noises: Vec::new(),
+            noticed: Vec::new(),
+            minds: BTreeMap::new(),
+            tracks: BTreeMap::new(),
             looks: Vec::new(),
             effect_changes: Vec::new(),
             animations: BTreeMap::new(),
@@ -536,6 +558,14 @@ impl World {
             self.things.insert(entity.id, thing);
         }
         Ok(scripts)
+    }
+
+    fn decal(&self, name: &str) -> Result<(), String> {
+        let asset = self.level.assets.get(name);
+        match asset.is_some_and(|asset| asset.kind == AssetKind::Decal) {
+            true => Ok(()),
+            false => Err(format!("the level has no decal `{name}`")),
+        }
     }
 
     fn thing(&mut self, id: EntityId) -> Result<&mut Thing, String> {
@@ -798,7 +828,91 @@ impl ClockHost for World {
     }
 }
 
+impl DecalHost for World {
+    fn place_decal(&mut self, request: DecalRequest) -> Result<u64, String> {
+        self.decal(&request.decal)?;
+        if let Some(entity) = request.entity {
+            self.thing(entity)?;
+        }
+        self.next_decal += 1;
+        self.decals.insert(self.next_decal, request);
+        Ok(self.next_decal)
+    }
+
+    fn remove_decal(&mut self, handle: u64) {
+        self.decals.remove(&handle);
+        self.tracks.remove(&handle);
+    }
+
+    fn start_track(&mut self, request: TrackRequest) -> Result<u64, String> {
+        self.decal(&request.decal)?;
+        self.next_decal += 1;
+        self.tracks
+            .insert(self.next_decal, (request, Vec::new(), false));
+        Ok(self.next_decal)
+    }
+
+    fn extend_track(&mut self, handle: u64, at: Vec3, normal: Vec3, strength: f32) {
+        if let Some((_, places, false)) = self.tracks.get_mut(&handle) {
+            places.push((at, normal, strength));
+        }
+    }
+
+    fn finish_track(&mut self, handle: u64) {
+        if let Some((.., finished)) = self.tracks.get_mut(&handle) {
+            *finished = true;
+        }
+    }
+}
+
+impl MindHost for World {
+    fn make_noise(&mut self, at: Vec3, loud: f32, by: Option<EntityId>) -> Result<(), String> {
+        self.noises.push((at, loud, by));
+        Ok(())
+    }
+
+    fn notice(&mut self, entity: EntityId, other: EntityId) -> Result<(), String> {
+        self.thing(entity)?;
+        self.thing(other)?;
+        let at = GameHost::transform(self, other).map_or(Vec3::ZERO, |at| at.translation);
+        self.noticed.push((entity, other, at));
+        Ok(())
+    }
+
+    fn sensed(&self, entity: EntityId) -> Vec<Sensed> {
+        let own = self.noticed.iter().filter(|(who, ..)| *who == entity);
+        own.map(|&(_, entity, at)| Sensed {
+            entity,
+            seen: true,
+            at,
+            ago: 0.0,
+        })
+        .collect()
+    }
+
+    fn use_mind(&mut self, entity: EntityId, mind: Option<&str>) -> Result<(), String> {
+        self.thing(entity)?;
+        match mind {
+            Some(mind) => self.minds.insert(entity, mind.to_owned()),
+            None => self.minds.remove(&entity),
+        };
+        Ok(())
+    }
+
+    fn doing(&self, entity: EntityId) -> Vec<String> {
+        self.minds.get(&entity).cloned().into_iter().collect()
+    }
+}
+
 impl GameHost for World {
+    fn minds(&mut self) -> Option<&mut dyn MindHost> {
+        Some(self)
+    }
+
+    fn decals(&mut self) -> Option<&mut dyn DecalHost> {
+        Some(self)
+    }
+
     fn looks(&mut self) -> Option<&mut dyn LookHost> {
         Some(self)
     }

@@ -373,6 +373,7 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         crate::joints::entity_methods(r, shared);
         crate::limp::entity_methods(r, shared);
         crate::carry::entity_methods(r, shared);
+        crate::minds::entity_methods(r, shared);
         crate::aim::entity_methods(r, shared);
         crate::sequence::entity_methods(r, shared);
         let s = shared.clone();
@@ -654,9 +655,12 @@ impl<'a> Library<'a> {
 pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     register_entity(lua, shared)?;
     globals(lua, shared)?;
-    world(&Library::new(lua, shared, "world")?)?;
+    let things = Library::new(lua, shared, "world")?;
+    world(&things)?;
+    crate::minds::world(&things)?;
     audio(&Library::new(lua, shared, "audio")?)?;
     effects(&Library::new(lua, shared, "effects")?)?;
+    crate::decals::library(&Library::new(lua, shared, "decals")?)?;
     input(&Library::new(lua, shared, "input")?)?;
     ui(&Library::new(lua, shared, "ui")?)?;
     save(&Library::new(lua, shared, "save")?)?;
