@@ -42,6 +42,8 @@ fn a_package_has_exactly_the_listed_files_and_runs_elsewhere() {
     let folder = Folder::new("package");
     let source = folder.0.join("source");
     copy_folder(&key_and_door(), &source);
+    let settings = source.join("levels/network.toml");
+    fs::write(settings, "max_players = 4\nkilobytes_per_second = 12.5\n").unwrap();
     let project = Project::open(&source.join("levels/gate.bslevel")).unwrap();
     let target = folder.0.join("out/game");
     let package = export(&project, &target, "key_and_door", &player()).unwrap();
@@ -63,9 +65,12 @@ fn a_package_has_exactly_the_listed_files_and_runs_elsewhere() {
         "THIRD_PARTY_NOTICES.md",
         "levels/gate.bslevel",
         "levels/input.toml",
+        "levels/network.toml",
         "levels/vault.bslevel",
     ];
     assert_eq!(others.into_iter().collect::<Vec<_>>(), rest);
+    assert_eq!(package.project().unwrap().network, project.network);
+    assert_eq!(project.network.bytes_per_second, 12_800);
 
     // Neither the project nor the first place of the package is needed.
     let moved = folder.0.join("another place");

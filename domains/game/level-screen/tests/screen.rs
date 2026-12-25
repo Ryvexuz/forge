@@ -1,55 +1,20 @@
 //! The level editor, used through mouse and keyboard only.
 
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use foundation::vec::DVec3;
 use game_editor::session::Session;
 use level_screen::{LevelScreen, Request, ScreenOutput};
-use live_link::level_document::{Entity, LevelDocument, LightKind, Shape, Terrain};
+use live_link::level_document::{Animation, Entity, LevelDocument, LightKind, Shape, Terrain};
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
 use studio_ui::{Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use viewport_tools::Mode;
 
-/// A copy of the example game that is gone when the test is over.
-struct Folder(PathBuf);
+mod common;
 
-impl Folder {
-    fn new(name: &str) -> Self {
-        let id = std::process::id();
-        let to = std::env::temp_dir().join(format!("forge-level-screen-{name}-{id}"));
-        let _ = fs::remove_dir_all(&to);
-        let from = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../platform/game-script/examples/key_and_door");
-        copy(&from, &to);
-        Self(to.canonicalize().unwrap())
-    }
-
-    fn level(&self) -> PathBuf {
-        self.0.join("levels/gate.bslevel")
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn copy(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
+use common::Folder;
 
 struct State {
     screen: LevelScreen,
@@ -352,6 +317,47 @@ fn a_model_is_chosen_from_the_files_of_the_project() {
     h.key_with(ctrl(), Key::Z);
     assert_eq!(level(&h).assets.len(), 0);
     assert_eq!(h.state.screen.session().editor.model(1), None);
+}
+
+#[test]
+fn an_animation_graph_is_a_file_of_the_project_too() {
+    let folder = Folder::new("graph");
+    let graph = r#"{"format":"animation-graph","version":1,
+        "clips":[{"name":"watch","file":"guard.glb","clip":"idle"}]}"#;
+    std::fs::write(folder.0.join("models/moves.bsanim"), graph).unwrap();
+    let mut h = new(&folder, boxes());
+    h.click(Role::TreeItem, "Post 1");
+    let file = h.find(Role::TreeItem, "models");
+    h.double_click_at(file.rect.center());
+    let give = |h: &mut Screen, file: &str, slot: &str| {
+        let file = h.find(Role::TreeItem, file).rect.center();
+        let slot = (h.nodes().iter())
+            .find(|node| node.name == slot && node.role != Role::Label)
+            .unwrap_or_else(|| panic!("no slot {slot}\n{}", text(h)))
+            .rect
+            .center();
+        h.drag(file, slot);
+    };
+    let animation = |h: &Screen| {
+        let model = h.state.screen.session().editor.model(1);
+        model.and_then(|model| model.animation.clone())
+    };
+    give(&mut h, "player.glb", "Model");
+    assert_eq!(animation(&h), None);
+    give(&mut h, "moves.bsanim", "Animation graph");
+    let Some(Animation::Graph(graph)) = animation(&h) else {
+        panic!("{:?}", animation(&h));
+    };
+    assert_eq!(level(&h).assets[&graph].path, "models/moves.bsanim");
+    // The file it takes a clip from comes along.
+    let has = |h: &Screen, path: &str| level(h).assets.values().any(|asset| asset.path == path);
+    assert!(has(&h, "models/guard.glb"));
+    // It stays when another figure takes over.
+    give(&mut h, "guard.glb", "Model file");
+    assert_eq!(animation(&h), Some(Animation::Graph(graph)));
+    h.key_with(ctrl(), Key::Z);
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(animation(&h), None);
 }
 
 #[test]

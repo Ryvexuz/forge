@@ -1,0 +1,45 @@
+BSLEVEL 2
+
+level "First level"
+
+world
+  size 24 12 24
+  gravity 0 -9.81 0
+  sky-top 0.18 0.36 0.72
+  sky-horizon 0.62 0.74 0.88
+  sky-ambient 0.3
+  sun -0.4 -1 -0.3 color 1 0.96 0.9 intensity 3 shadows
+
+asset camera script "scripts/camera.luau"
+  sha256 0b3df45fee8cae78be0707ce1e2b9f54d122a95ec590fbbe67d392d580b6e958
+  bytes 319
+
+asset floor_model model "models/floor.glb"
+  sha256 ba52fc499ad3ff4e935d7d72da089a7b9d1bbb276adfcfebd08934054981c405
+  bytes 249520
+
+asset player script "scripts/player.luau"
+  sha256 c357e98a643c51c0de98838ff2df3e9d7d65f153925a98cec208ce210d20175e
+  bytes 1296
+
+asset player_model model "models/player.glb"
+  sha256 f735459478d1a4c33c58c5e7ae90152b145b7a3d1f87815b5ab089fc67069439
+  bytes 217300
+
+entity 1 "Camera"
+  position 0 6.91 8
+  camera fov 60 near 0.1 far 1000
+  script camera
+  param target entity 2
+
+entity 2 "Player"
+  position 0 0.91 0
+  model player_model animation "idle"
+  collider capsule 0.4 1.8 character 70 friction 0 bounce 0
+  script player
+  tags player
+
+entity 3 "Floor"
+  position 0 -0.5 0
+  model floor_model
+  collider box 24 1 24 static friction 0.5 bounce 0

@@ -10,7 +10,9 @@ use crate::concurrency::{ConcurrencyGroupConfig, ConcurrencyGroupId};
 use crate::convolver::PreparedIr;
 use crate::cue::{DeterministicRng, ResolvedCue, SoundCue};
 use crate::decode::{SoundData, load_file, load_wav_bytes};
-use crate::effects::{BusId, DuckingConfig, LimiterConfig, ReverbParams, db_to_linear};
+use crate::effects::{
+    BusId, DuckingConfig, HdrConfig, LimiterConfig, ReverbParams, VoiceModConfig, db_to_linear,
+};
 use crate::error::AudioError;
 use crate::limits::AudioLimits;
 use crate::mixer::{Mixer, MixerConfig};
@@ -290,6 +292,21 @@ impl AudioEngine {
         })
     }
 
+    /// Schedules a sample-accurate stop at `stop_frame` (`fade_frames == Some(0)` for a hard cut).
+    pub fn stop_voice_at(
+        &mut self,
+        voice_id: VoiceId,
+        stop_frame: u64,
+        fade_frames: Option<u32>,
+    ) -> Result<(), AudioError> {
+        self.tracked_spatial.remove(&voice_id);
+        self.send(Command::StopVoiceAt {
+            voice_id,
+            stop_frame,
+            fade_frames,
+        })
+    }
+
     pub fn stop_all(&mut self, fade_frames: Option<u32>) -> Result<(), AudioError> {
         self.tracked_spatial.clear();
         self.send(Command::StopAll { fade_frames })
@@ -330,6 +347,35 @@ impl AudioEngine {
             voice_id,
             occlusion,
         })
+    }
+
+    /// Updates a playing or virtualized voice's user low-pass cutoff frequency in Hz.
+    pub fn set_voice_low_pass(
+        &mut self,
+        voice_id: VoiceId,
+        cutoff_hz: Option<f32>,
+    ) -> Result<(), AudioError> {
+        self.send(Command::SetVoiceLowPass {
+            voice_id,
+            cutoff_hz,
+        })
+    }
+
+    /// Updates a playing or virtualized voice's per-voice LFO / ADSR modulation config.
+    pub fn set_voice_modulation(
+        &mut self,
+        voice_id: VoiceId,
+        modulation: VoiceModConfig,
+    ) -> Result<(), AudioError> {
+        self.send(Command::SetVoiceModulation {
+            voice_id,
+            modulation,
+        })
+    }
+
+    /// Updates the mixer's HDR loudness window configuration.
+    pub fn set_hdr_config(&mut self, config: HdrConfig) -> Result<(), AudioError> {
+        self.send(Command::SetHdrConfig(config))
     }
 
     pub fn set_voice_reverb_send(

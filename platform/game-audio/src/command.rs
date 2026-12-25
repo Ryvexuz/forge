@@ -6,7 +6,9 @@ use std::sync::Arc;
 use crate::concurrency::{ConcurrencyGroupConfig, ConcurrencyGroupId};
 use crate::convolver::PreparedIr;
 use crate::decode::SoundData;
-use crate::effects::{BusId, DuckingConfig, LimiterConfig, ReverbParams};
+use crate::effects::{
+    BusId, DuckingConfig, HdrConfig, LimiterConfig, ReverbParams, VoiceModConfig,
+};
 use crate::spatial::{DopplerConfig, Listener, OcclusionResult, Source3D};
 use crate::stream::StreamVoiceSource;
 use crate::submix::BusEffectSpec;
@@ -29,6 +31,12 @@ pub enum Command {
         voice_id: VoiceId,
         fade_frames: Option<u32>,
     },
+    /// Schedule a sample-accurate stop at `stop_frame` (`fade_frames == Some(0)` = hard cut).
+    StopVoiceAt {
+        voice_id: VoiceId,
+        stop_frame: u64,
+        fade_frames: Option<u32>,
+    },
     /// Smoothly stop all active and virtualized voices.
     StopAll { fade_frames: Option<u32> },
     /// Update a playing or virtualized voice's linear gain smoothly.
@@ -48,6 +56,16 @@ pub enum Command {
     SetVoiceOcclusion {
         voice_id: VoiceId,
         occlusion: OcclusionResult,
+    },
+    /// Update a playing or virtualized voice's user low-pass cutoff frequency in Hz.
+    SetVoiceLowPass {
+        voice_id: VoiceId,
+        cutoff_hz: Option<f32>,
+    },
+    /// Update a playing or virtualized voice's per-voice LFO / ADSR modulation config.
+    SetVoiceModulation {
+        voice_id: VoiceId,
+        modulation: VoiceModConfig,
     },
     /// Update a playing or virtualized voice's wet reverb send level.
     SetVoiceReverbSend { voice_id: VoiceId, send: f32 },
@@ -88,6 +106,8 @@ pub enum Command {
     ClearConcurrencyGroup { group: ConcurrencyGroupId },
     /// Update Music-under-Voice side-chain ducking parameters.
     SetDucking(DuckingConfig),
+    /// Update HDR loudness window configuration.
+    SetHdrConfig(HdrConfig),
     /// Update shared algorithmic reverb parameters (e.g. from Reverb Zones).
     SetReverbParams(ReverbParams),
     /// Transition the dual-zone partitioned convolution reverb smoothly to a new zone IR.

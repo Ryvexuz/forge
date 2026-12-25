@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::concurrency::ConcurrencyGroupId;
 use crate::decode::{MAX_MARKERS_PER_CLIP, SoundData};
-use crate::effects::{BusId, SmoothBiquad, Smoother};
+use crate::effects::{BusId, SmoothBiquad, Smoother, VoiceModConfig, VoiceModState};
 use crate::hrtf::{HrtfDataset, HrtfVoiceState};
 use crate::resampler::{LoopRegion, SincTable};
 use crate::spatial::{
@@ -71,12 +71,20 @@ pub struct PlayParams {
     pub pitch: f32,
     /// Sample-accurate mixer clock frame at which playback begins (`0` = immediately).
     pub start_frame: u64,
+    /// Initial source sample cursor offset (used e.g. for musical matching-position transitions).
+    pub start_offset_frames: u64,
     /// Optional seamless loop region `[start_frame, end_frame)`.
     pub loop_region: Option<LoopRegion>,
     /// Optional 3D spatial source configuration (`None` = 2D non-spatial).
     pub spatial: Option<Source3D>,
     /// Initial acoustic occlusion state.
     pub occlusion: OcclusionResult,
+    /// Optional per-voice user low-pass filter cutoff frequency in Hz (combined with occlusion/cone).
+    pub low_pass_hz: Option<f32>,
+    /// Optional per-voice LFO and/or ADSR envelope modulation.
+    pub modulation: VoiceModConfig,
+    /// Perceived HDR loudness in dB relative to 0 dB normal sounds (used when [`crate::HdrConfig`] is enabled).
+    pub hdr_loudness_db: f32,
     /// Per-voice wet reverb send (`0.0..=1.0`, added on top of bus reverb send).
     pub reverb_send: f32,
     /// Fade-in duration in mixer frames (`0` = immediate start from sample 0).
@@ -103,9 +111,13 @@ impl PlayParams {
             gain: 1.0,
             pitch: 1.0,
             start_frame: 0,
+            start_offset_frames: 0,
             loop_region: None,
             spatial: None,
             occlusion: OcclusionResult::unobstructed(),
+            low_pass_hz: None,
+            modulation: VoiceModConfig::default(),
+            hdr_loudness_db: 0.0,
             reverb_send: 0.0,
             fade_in_frames: 0,
             concurrency_group: None,
@@ -256,6 +268,9 @@ pub(crate) struct VirtualVoiceSlot {
     pub user_pitch: f32,
     pub spatial: Option<Source3D>,
     pub occlusion: OcclusionResult,
+    pub user_lpf_hz: Option<f32>,
+    pub modulation: VoiceModConfig,
+    pub hdr_loudness_db: f32,
     pub reverb_send: f32,
     pub audibility: f32,
     pub doppler_ratio: f32,
@@ -287,6 +302,9 @@ impl VirtualVoiceSlot {
             user_pitch: 1.0,
             spatial: None,
             occlusion: OcclusionResult::unobstructed(),
+            user_lpf_hz: None,
+            modulation: VoiceModConfig::default(),
+            hdr_loudness_db: 0.0,
             reverb_send: 0.0,
             audibility: 0.0,
             doppler_ratio: 1.0,
@@ -326,7 +344,7 @@ impl VirtualVoiceSlot {
         self.source = source;
         self.source_rate = source_rate.max(1);
         self.source_channels = source_channels.clamp(1, 8);
-        self.cursor = 0.0;
+        self.cursor = params.start_offset_frames as f64;
         self.has_looped = false;
         self.loop_region = params.loop_region;
         self.user_gain = if params.gain.is_finite() {
@@ -341,6 +359,13 @@ impl VirtualVoiceSlot {
         };
         self.spatial = params.spatial;
         self.occlusion = params.occlusion;
+        self.user_lpf_hz = params.low_pass_hz;
+        self.modulation = params.modulation;
+        self.hdr_loudness_db = if params.hdr_loudness_db.is_finite() {
+            params.hdr_loudness_db.clamp(-96.0, 96.0)
+        } else {
+            0.0
+        };
         self.reverb_send = if params.reverb_send.is_finite() {
             params.reverb_send.clamp(0.0, 1.0)
         } else {
@@ -522,6 +547,8 @@ pub(crate) struct VoiceSlot {
     pub virtualize_mode: VirtualizeMode,
     pub birth_frame: u64,
     pub start_frame: u64,
+    pub scheduled_stop_frame: Option<u64>,
+    pub scheduled_stop_fade: Option<u32>,
     pub source: VoiceSource,
     pub source_rate: u32,
     pub source_channels: u16,
@@ -535,8 +562,13 @@ pub(crate) struct VoiceSlot {
     pub spatial_atten: f32,
     pub doppler_ratio: f32,
     pub cone_lpf_hz: Option<f32>,
+    pub user_lpf_hz: Option<f32>,
     pub gain_smoother: Smoother,
     pub fade_smoother: Smoother,
+    pub hdr_smoother: Smoother,
+    pub hdr_loudness_db: f32,
+    pub mod_config: VoiceModConfig,
+    pub mod_state: VoiceModState,
     pub reverb_send: Smoother,
     pub pan_smoothers: [Smoother; MAX_OUTPUT_CHANNELS],
     pub lpf_mix: Smoother,
@@ -563,6 +595,8 @@ impl VoiceSlot {
             virtualize_mode: VirtualizeMode::Disabled,
             birth_frame: 0,
             start_frame: 0,
+            scheduled_stop_frame: None,
+            scheduled_stop_fade: None,
             source: VoiceSource::Empty,
             source_rate: sample_rate,
             source_channels: 1,
@@ -576,8 +610,13 @@ impl VoiceSlot {
             spatial_atten: 1.0,
             doppler_ratio: 1.0,
             cone_lpf_hz: None,
+            user_lpf_hz: None,
             gain_smoother: Smoother::new(1.0),
             fade_smoother: Smoother::new(1.0),
+            hdr_smoother: Smoother::new(1.0),
+            hdr_loudness_db: 0.0,
+            mod_config: VoiceModConfig::default(),
+            mod_state: VoiceModState::new(sample_rate.max(1)),
             reverb_send: Smoother::new(0.0),
             pan_smoothers: [Smoother::new(0.0); MAX_OUTPUT_CHANNELS],
             lpf_mix: Smoother::new(0.0),
@@ -615,10 +654,12 @@ impl VoiceSlot {
         self.virtualize_mode = params.effective_virtualize_mode();
         self.birth_frame = now_frame;
         self.start_frame = params.start_frame;
+        self.scheduled_stop_frame = None;
+        self.scheduled_stop_fade = None;
         self.source = source;
         self.source_rate = source_rate.max(1);
         self.source_channels = source_channels.clamp(1, 8);
-        self.cursor = 0.0;
+        self.cursor = params.start_offset_frames as f64;
         self.has_looped = false;
         self.loop_region = params.loop_region;
         self.user_gain = if params.gain.is_finite() {
@@ -633,6 +674,15 @@ impl VoiceSlot {
         };
         self.spatial = params.spatial;
         self.occlusion = params.occlusion;
+        self.user_lpf_hz = params.low_pass_hz;
+        self.hdr_loudness_db = if params.hdr_loudness_db.is_finite() {
+            params.hdr_loudness_db.clamp(-96.0, 96.0)
+        } else {
+            0.0
+        };
+        self.hdr_smoother.reset(1.0);
+        self.mod_config = params.modulation;
+        self.mod_state.reset(params.modulation);
         self.markers = params.markers;
         self.marker_count = params.marker_count.min(MAX_MARKERS_PER_CLIP);
         self.last_output = [0.0; MAX_OUTPUT_CHANNELS];
@@ -671,6 +721,8 @@ impl VoiceSlot {
         self.virtualize_mode = virt.virtualize_mode;
         self.birth_frame = virt.birth_frame;
         self.start_frame = virt.start_frame.max(now_frame);
+        self.scheduled_stop_frame = None;
+        self.scheduled_stop_fade = None;
         self.source = source;
         self.source_rate = virt.source_rate;
         self.source_channels = virt.source_channels;
@@ -686,6 +738,11 @@ impl VoiceSlot {
         self.user_pitch = virt.user_pitch;
         self.spatial = virt.spatial;
         self.occlusion = virt.occlusion;
+        self.user_lpf_hz = virt.user_lpf_hz;
+        self.hdr_loudness_db = virt.hdr_loudness_db;
+        self.hdr_smoother.reset(1.0);
+        self.mod_config = virt.modulation;
+        self.mod_state.reset(virt.modulation);
         self.markers = virt.markers;
         self.marker_count = virt.marker_count;
         self.last_output = [0.0; MAX_OUTPUT_CHANNELS];
@@ -732,6 +789,9 @@ impl VoiceSlot {
         virt.user_pitch = self.user_pitch;
         virt.spatial = self.spatial;
         virt.occlusion = self.occlusion;
+        virt.user_lpf_hz = self.user_lpf_hz;
+        virt.modulation = self.mod_config;
+        virt.hdr_loudness_db = self.hdr_loudness_db;
         virt.reverb_send = self.reverb_send.target();
         virt.markers = self.markers;
         virt.marker_count = self.marker_count;
@@ -880,6 +940,26 @@ impl VoiceSlot {
         self.apply_voice_lpf(false);
     }
 
+    pub fn set_user_low_pass(&mut self, cutoff_hz: Option<f32>) {
+        self.user_lpf_hz = cutoff_hz.filter(|hz| hz.is_finite());
+        self.apply_voice_lpf(false);
+    }
+
+    pub fn set_modulation(&mut self, modulation: VoiceModConfig) {
+        self.mod_config = modulation;
+        self.mod_state.set_config(modulation);
+    }
+
+    pub fn set_hdr_gain(&mut self, gain: f32, ramp_frames: u32) {
+        self.hdr_smoother
+            .set_target(gain.clamp(0.0, 1.0), ramp_frames);
+    }
+
+    #[inline]
+    pub fn effective_hdr_db(&self) -> f32 {
+        self.hdr_loudness_db + crate::effects::linear_to_db(self.effective_target_gain())
+    }
+
     pub fn set_reverb_send(&mut self, send: f32) {
         let s = if send.is_finite() {
             send.clamp(0.0, 1.0)
@@ -896,6 +976,9 @@ impl VoiceSlot {
         ) {
             return;
         }
+        self.scheduled_stop_frame = None;
+        self.scheduled_stop_fade = None;
+        self.mod_state.trigger_release();
         self.lifecycle = VoiceLifecycle::Stopping;
         let frames = fade_frames.unwrap_or(self.smooth_frames);
         if frames == 0 {
@@ -903,6 +986,23 @@ impl VoiceSlot {
             self.mark_pending_retire();
         } else {
             self.fade_smoother.set_target(0.0, frames);
+        }
+    }
+
+    /// Schedules a sample-accurate stop beginning at `stop_frame` (if `stop_frame <= now_frame`,
+    /// begins stopping immediately).
+    pub fn schedule_stop(&mut self, stop_frame: u64, fade_frames: Option<u32>, now_frame: u64) {
+        if !matches!(
+            self.lifecycle,
+            VoiceLifecycle::Active | VoiceLifecycle::Stopping | VoiceLifecycle::Virtualizing
+        ) {
+            return;
+        }
+        if stop_frame <= now_frame {
+            self.begin_stop(fade_frames);
+        } else {
+            self.scheduled_stop_frame = Some(stop_frame);
+            self.scheduled_stop_fade = fade_frames;
         }
     }
 
@@ -932,12 +1032,18 @@ impl VoiceSlot {
     }
 
     fn apply_voice_lpf(&mut self, snap: bool) {
-        let target_hz = match (self.occlusion.lpf_hz, self.cone_lpf_hz) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let mut target_hz: Option<f32> = None;
+        for cand in [self.occlusion.lpf_hz, self.cone_lpf_hz, self.user_lpf_hz]
+            .into_iter()
+            .flatten()
+        {
+            if cand.is_finite() {
+                target_hz = Some(match target_hz {
+                    Some(cur) => cur.min(cand),
+                    None => cand,
+                });
+            }
+        }
         match target_hz {
             Some(hz) if hz.is_finite() => {
                 let clamped = hz.clamp(60.0, (self.sample_rate * 0.45) as f32);
@@ -1009,16 +1115,26 @@ impl VoiceSlot {
         let lpf_active =
             self.lpf_enabled || self.lpf_mix.current() > 1e-6 || self.lpf_mix.is_ramping();
         let hrtf_active = self.hrtf.is_active();
+        let mod_active = self.mod_state.is_active();
+        let hdr_active =
+            (self.hdr_smoother.current() - 1.0).abs() > 1e-6 || self.hdr_smoother.is_ramping();
 
         // Fast block-resampler path for mono in-memory voices (steady-state, smoothly ramping
         // speaker panning, and binaural headphone HRTF).
         let any_ramping = self.gain_smoother.is_ramping()
             || self.fade_smoother.is_ramping()
+            || hdr_active
             || self.reverb_send.is_ramping()
             || self.pan_smoothers[..out_channels]
                 .iter()
                 .any(Smoother::is_ramping);
+        let stop_due_this_block = self
+            .scheduled_stop_frame
+            .is_some_and(|sf| sf < block_end_frame);
+
         if !lpf_active
+            && !mod_active
+            && !stop_due_this_block
             && self.marker_count == 0
             && self.lifecycle == VoiceLifecycle::Active
             && src_ch == 1
@@ -1031,6 +1147,14 @@ impl VoiceSlot {
             let src_samples = data.samples();
 
             if hrtf_active {
+                let mut hrtf_l = [0.0_f32; 256];
+                let mut hrtf_r = [0.0_f32; 256];
+                let use_avx2 = sinc.is_using_avx2();
+                let gain_ramping = self.gain_smoother.is_ramping()
+                    || self.fade_smoother.is_ramping()
+                    || hdr_active;
+                let rev_ramping = self.reverb_send.is_ramping();
+
                 while cursor_frame < frames {
                     let chunk = (frames - cursor_frame).min(mono_buf.len());
                     let produced = sinc.resample_mono_block(
@@ -1042,48 +1166,109 @@ impl VoiceSlot {
                         self.loop_region,
                         &mut mono_buf[..chunk],
                     );
-                    for (i, &s) in mono_buf[..produced].iter().enumerate() {
-                        let f_idx = cursor_frame + i;
-                        let g = self.gain_smoother.next_value() * self.fade_smoother.next_value();
-                        let rev_send = self.reverb_send.next_value();
-                        let scaled = s * g;
-                        let (hl, hr, bmix) = self.hrtf.process_sample(scaled);
-                        let spk_w = 1.0 - bmix;
-                        let mut out_frame = [0.0_f32; MAX_OUTPUT_CHANNELS];
-                        if out_channels == 2 {
-                            let pl = self.pan_smoothers[0].next_value();
-                            let pr = self.pan_smoothers[1].next_value();
-                            let l = scaled * pl * spk_w + hl * bmix;
-                            let r = scaled * pr * spk_w + hr * bmix;
-                            bus_buf[f_idx * 2] += l;
-                            bus_buf[f_idx * 2 + 1] += r;
-                            out_frame[0] = l;
-                            out_frame[1] = r;
-                            if rev_send > 1e-6 {
-                                reverb_buf[f_idx * 2] += l * rev_send;
-                                reverb_buf[f_idx * 2 + 1] += r * rev_send;
+                    if produced > 0 {
+                        // Scale resampled mono block by gain * fade * hdr in place.
+                        if !gain_ramping {
+                            let g = self.gain_smoother.current()
+                                * self.fade_smoother.current()
+                                * self.hdr_smoother.current();
+                            for s in &mut mono_buf[..produced] {
+                                *s *= g;
                             }
                         } else {
-                            let base = f_idx * out_channels;
-                            for c in 0..out_channels {
-                                let p = self.pan_smoothers[c].next_value();
-                                let h_ch = match c {
-                                    0 => hl,
-                                    1 => hr,
-                                    _ => 0.0,
-                                };
-                                let v = scaled * p * spk_w + h_ch * bmix;
-                                bus_buf[base + c] += v;
-                                out_frame[c] = v;
-                            }
-                            if rev_send > 1e-6 {
-                                let (rl, rr) =
-                                    crate::effects::stereo_tap(&out_frame[..out_channels]);
-                                reverb_buf[f_idx * 2] += rl * rev_send;
-                                reverb_buf[f_idx * 2 + 1] += rr * rev_send;
+                            for s in &mut mono_buf[..produced] {
+                                let g = self.gain_smoother.next_value()
+                                    * self.fade_smoother.next_value()
+                                    * self.hdr_smoother.next_value();
+                                *s *= g;
                             }
                         }
-                        self.last_output = out_frame;
+
+                        self.hrtf.process_block(
+                            &mono_buf[..produced],
+                            &mut hrtf_l[..produced],
+                            &mut hrtf_r[..produced],
+                            use_avx2,
+                        );
+
+                        if out_channels == 2 && self.hrtf.is_pure_binaural() {
+                            self.pan_smoothers[0].skip(produced as u32);
+                            self.pan_smoothers[1].skip(produced as u32);
+                            let dst_slice =
+                                &mut bus_buf[cursor_frame * 2..(cursor_frame + produced) * 2];
+                            for i in 0..produced {
+                                dst_slice[i * 2] += hrtf_l[i];
+                                dst_slice[i * 2 + 1] += hrtf_r[i];
+                            }
+                            if !rev_ramping {
+                                let rev_send = self.reverb_send.current();
+                                if rev_send > 1e-6 {
+                                    let rev_slice = &mut reverb_buf
+                                        [cursor_frame * 2..(cursor_frame + produced) * 2];
+                                    for i in 0..produced {
+                                        rev_slice[i * 2] += hrtf_l[i] * rev_send;
+                                        rev_slice[i * 2 + 1] += hrtf_r[i] * rev_send;
+                                    }
+                                }
+                            } else {
+                                let rev_slice = &mut reverb_buf
+                                    [cursor_frame * 2..(cursor_frame + produced) * 2];
+                                for i in 0..produced {
+                                    let rev_send = self.reverb_send.next_value();
+                                    if rev_send > 1e-6 {
+                                        rev_slice[i * 2] += hrtf_l[i] * rev_send;
+                                        rev_slice[i * 2 + 1] += hrtf_r[i] * rev_send;
+                                    }
+                                }
+                            }
+                            self.last_output[0] = hrtf_l[produced - 1];
+                            self.last_output[1] = hrtf_r[produced - 1];
+                        } else {
+                            for i in 0..produced {
+                                let f_idx = cursor_frame + i;
+                                let scaled = mono_buf[i];
+                                let hl = hrtf_l[i];
+                                let hr = hrtf_r[i];
+                                let bmix = self.hrtf.next_binaural_mix();
+                                let spk_w = 1.0 - bmix;
+                                let rev_send = self.reverb_send.next_value();
+                                let mut out_frame = [0.0_f32; MAX_OUTPUT_CHANNELS];
+                                if out_channels == 2 {
+                                    let pl = self.pan_smoothers[0].next_value();
+                                    let pr = self.pan_smoothers[1].next_value();
+                                    let l = scaled * pl * spk_w + hl * bmix;
+                                    let r = scaled * pr * spk_w + hr * bmix;
+                                    bus_buf[f_idx * 2] += l;
+                                    bus_buf[f_idx * 2 + 1] += r;
+                                    out_frame[0] = l;
+                                    out_frame[1] = r;
+                                    if rev_send > 1e-6 {
+                                        reverb_buf[f_idx * 2] += l * rev_send;
+                                        reverb_buf[f_idx * 2 + 1] += r * rev_send;
+                                    }
+                                } else {
+                                    let base = f_idx * out_channels;
+                                    for c in 0..out_channels {
+                                        let p = self.pan_smoothers[c].next_value();
+                                        let h_ch = match c {
+                                            0 => hl,
+                                            1 => hr,
+                                            _ => 0.0,
+                                        };
+                                        let v = scaled * p * spk_w + h_ch * bmix;
+                                        bus_buf[base + c] += v;
+                                        out_frame[c] = v;
+                                    }
+                                    if rev_send > 1e-6 {
+                                        let (rl, rr) =
+                                            crate::effects::stereo_tap(&out_frame[..out_channels]);
+                                        reverb_buf[f_idx * 2] += rl * rev_send;
+                                        reverb_buf[f_idx * 2 + 1] += rr * rev_send;
+                                    }
+                                }
+                                self.last_output = out_frame;
+                            }
+                        }
                     }
                     cursor_frame += produced;
                     if produced < chunk {
@@ -1175,7 +1360,9 @@ impl VoiceSlot {
                     );
                     for (i, &s) in mono_buf[..produced].iter().enumerate() {
                         let f_idx = cursor_frame + i;
-                        let g = self.gain_smoother.next_value() * self.fade_smoother.next_value();
+                        let g = self.gain_smoother.next_value()
+                            * self.fade_smoother.next_value()
+                            * self.hdr_smoother.next_value();
                         let rev_send = self.reverb_send.next_value();
                         let scaled = s * g;
                         let mut out_frame = [0.0_f32; MAX_OUTPUT_CHANNELS];
@@ -1222,14 +1409,64 @@ impl VoiceSlot {
 
         let mut outcome = RenderOutcome::Running;
         for frame in start_offset..frames {
-            let gain = self.gain_smoother.next_value() * self.fade_smoother.next_value();
+            let cur_mixer_frame = block_start_frame + frame as u64;
+            if let Some(sf) = self.scheduled_stop_frame
+                && cur_mixer_frame >= sf
+            {
+                let fade = self.scheduled_stop_fade;
+                self.begin_stop(fade);
+                if self.lifecycle == VoiceLifecycle::PendingRetire {
+                    outcome = RenderOutcome::Finished;
+                    break;
+                }
+            }
+            let mod_sample = if mod_active {
+                Some(self.mod_state.next_sample())
+            } else {
+                None
+            };
+            let mod_gain = mod_sample.map_or(1.0, |m| m.gain_mult);
+            let sample_ratio = if let Some(m) = mod_sample
+                && m.pitch_st.abs() > 1e-5
+            {
+                (ratio * 2.0_f64.powf(f64::from(m.pitch_st) / 12.0)).clamp(0.03125, 16.0)
+            } else {
+                ratio
+            };
+
+            let gain = self.gain_smoother.next_value()
+                * self.fade_smoother.next_value()
+                * self.hdr_smoother.next_value()
+                * mod_gain;
             let rev_send = self.reverb_send.next_value();
-            let lpf_mix = self.lpf_mix.next_value();
-            if lpf_active && self.lpf_hz.is_ramping() {
-                let hz = self.lpf_hz.next_value();
-                if (frame & 15) == 0 || !self.lpf_hz.is_ramping() {
+            let mod_drives_lpf = mod_sample.is_some_and(|m| m.drives_lpf);
+            let effective_lpf_active = lpf_active || mod_drives_lpf;
+            let lpf_mix = if mod_drives_lpf {
+                let _ = self.lpf_mix.next_value();
+                1.0
+            } else {
+                self.lpf_mix.next_value()
+            };
+            if effective_lpf_active {
+                let was_ramping = self.lpf_hz.is_ramping();
+                let base_hz = if was_ramping {
+                    self.lpf_hz.next_value()
+                } else if self.lpf_enabled {
+                    self.lpf_hz.current()
+                } else {
+                    2_000.0
+                };
+                if mod_drives_lpf {
+                    let mod_hz = (base_hz + mod_sample.unwrap().lpf_hz_offset)
+                        .clamp(60.0, (self.sample_rate * 0.45) as f32);
+                    if (frame & 15) == 0 || frame == start_offset {
+                        for f in &mut self.lpf_filters {
+                            f.set_low_pass(self.sample_rate, f64::from(mod_hz));
+                        }
+                    }
+                } else if was_ramping && ((frame & 15) == 0 || !self.lpf_hz.is_ramping()) {
                     for f in &mut self.lpf_filters {
-                        f.set_low_pass(self.sample_rate, f64::from(hz));
+                        f.set_low_pass(self.sample_rate, f64::from(base_hz));
                     }
                 }
             }
@@ -1257,12 +1494,12 @@ impl VoiceSlot {
                         src_ch,
                         total_frames,
                         self.cursor,
-                        ratio,
+                        sample_ratio,
                         self.loop_region,
                         self.has_looped,
                         &mut raw,
                     );
-                    let next_pos = self.cursor + ratio;
+                    let next_pos = self.cursor + sample_ratio;
                     if let Some(lr) = self.loop_region {
                         let end = (lr.end_frame as usize).min(total_frames) as f64;
                         let start = lr.start_frame as f64;
@@ -1300,10 +1537,10 @@ impl VoiceSlot {
                             src_ch,
                             stream.valid_frames(),
                             stream.read_pos(),
-                            ratio,
+                            sample_ratio,
                             &mut raw,
                         );
-                        stream.advance(ratio);
+                        stream.advance(sample_ratio);
                     }
                     next_logical_cursor = stream.stream_frame_cursor();
                     wrapped_this_step = next_logical_cursor < prev_logical_cursor;
@@ -1341,7 +1578,7 @@ impl VoiceSlot {
                     mono += s;
                 }
                 mono /= src_ch as f32;
-                if lpf_active {
+                if effective_lpf_active {
                     let wet = self.lpf_filters[0].process(mono);
                     mono += (wet - mono) * lpf_mix;
                 }
@@ -1374,7 +1611,7 @@ impl VoiceSlot {
             } else if src_ch == 2 {
                 let mut l = raw[0];
                 let mut r = raw[1];
-                if lpf_active {
+                if effective_lpf_active {
                     let wl = self.lpf_filters[0].process(l);
                     let wr = self.lpf_filters[1].process(r);
                     l += (wl - l) * lpf_mix;

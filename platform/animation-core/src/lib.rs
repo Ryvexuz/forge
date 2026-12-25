@@ -13,6 +13,7 @@ pub mod clip;
 pub mod curve;
 pub mod dual_quat;
 pub mod easing;
+pub mod figure;
 pub mod gltf_import;
 pub mod graph;
 pub mod graph_def;

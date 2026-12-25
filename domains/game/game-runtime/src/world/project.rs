@@ -4,12 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use animation_core::graph::AnimGraph;
+use animation_core::graph_def::GraphDef;
 use asset_db::catalog::resolve_uri;
-use live_link::level_document::{Asset, AssetKind, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity};
+use live_link::level_document::{
+    Animation, Asset, AssetKind, Components, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity,
+};
 
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
-use super::models::Model;
+use super::models::{Model, Rig};
+use super::net::{NETWORK_FILE, NetSettings};
 
 /// Whether a file says that it is a level this module plays.
 pub fn is_level(path: &Path) -> bool {
@@ -36,6 +41,8 @@ pub struct Project {
     /// Models that are in memory already, by the SHA-256 of their file. They are not read again.
     /// Only for files that need no others.
     pub known: BTreeMap<String, Arc<Model>>,
+    /// For games that several people play.
+    pub network: NetSettings,
 }
 
 /// Everything a level needs, read and checked.
@@ -51,6 +58,18 @@ pub struct LoadedLevel {
     pub textures: BTreeMap<String, Vec<u8>>,
     pub sounds: BTreeMap<String, Vec<u8>>,
     pub ground: Option<Ground>,
+    /// Animation graphs, made ready for the models they are used with, and those models with the
+    /// clips of the graph. By asset names, the graph first.
+    pub graphs: BTreeMap<(String, String), (Arc<Rig>, Arc<AnimGraph>)>,
+}
+
+/// The model and the graph of components that have both.
+fn graph_of(parts: &Components) -> Option<(&str, &str)> {
+    let model = parts.model.as_ref()?;
+    match &model.animation {
+        Some(Animation::Graph(graph)) => Some((graph, &model.asset)),
+        _ => None,
+    }
 }
 
 impl Project {
@@ -117,6 +136,12 @@ impl Project {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(shown(&file, &error)),
         }
+        let file = folder.join(NETWORK_FILE);
+        let network = match std::fs::read_to_string(&file) {
+            Ok(text) => NetSettings::parse(&text).map_err(|e| shown(&file, &e))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => NetSettings::default(),
+            Err(error) => return Err(shown(&file, &error)),
+        };
         Ok(Self {
             root,
             folder,
@@ -124,6 +149,7 @@ impl Project {
             first,
             input,
             known: BTreeMap::new(),
+            network,
         })
     }
 
@@ -164,8 +190,10 @@ impl Project {
             textures: BTreeMap::new(),
             sounds: BTreeMap::new(),
             ground: document.terrain.as_ref().map(Ground::new),
+            graphs: BTreeMap::new(),
             document,
         };
+        let mut graphs = BTreeMap::new();
         let document = &loaded.document;
         // One run shows everything that is wrong.
         let mut problems = Vec::new();
@@ -186,9 +214,14 @@ impl Project {
                         loaded.scripts.insert(asset.path.clone(), text);
                     }
                     AssetKind::Model => {
-                        let model =
-                            Model::new(bytes, |uri| self.beside(document, asset, uri))?;
+                        let model = Model::new(bytes, |uri| self.beside(document, asset, uri))?;
                         loaded.models.insert(asset_name, Arc::new(model));
+                    }
+                    AssetKind::Animation => {
+                        let text = String::from_utf8(bytes);
+                        let text = text.map_err(|_| "is not UTF-8 text".to_owned())?;
+                        let graph = GraphDef::from_json(&text).map_err(|e| e.to_string())?;
+                        graphs.insert(asset_name, graph);
                     }
                     AssetKind::Texture => {
                         loaded.textures.insert(asset_name, bytes);
@@ -208,11 +241,67 @@ impl Project {
                 ));
             }
         }
+        let nodes = document
+            .prefabs
+            .values()
+            .flat_map(|prefab| prefab.nodes.values());
+        let all = (loaded.entities.iter().map(|entity| &entity.components))
+            .chain(nodes.map(|node| &node.components));
+        for (graph, model) in all.filter_map(graph_of).collect::<BTreeSet<_>>() {
+            // What is not there has been said already.
+            let (Some(def), Some(on)) = (graphs.get(graph), loaded.models.get(model)) else {
+                continue;
+            };
+            let ready = match &on.rig {
+                Some(rig) => rig
+                    .with_clips_of(def, |file| {
+                        self.figure(document, graph, file, &loaded.models)
+                    })
+                    .and_then(|rig| {
+                        let ready = rig.compile(def)?;
+                        Ok((Arc::new(rig), ready))
+                    }),
+                None => Err("nothing in the model can move".to_owned()),
+            };
+            match ready {
+                Ok(ready) => {
+                    let key = (graph.to_owned(), model.to_owned());
+                    loaded.graphs.insert(key, ready);
+                }
+                Err(error) => problems.push(format!(
+                    "level `{name}`: animation graph `{graph}` on model `{model}`: {error}"
+                )),
+            }
+        }
         if problems.is_empty() {
             Ok(loaded)
         } else {
             Err(problems.join("\n"))
         }
+    }
+
+    /// What moves in a file that the graph `graph` takes clips from.
+    fn figure(
+        &self,
+        level: &LevelDocument,
+        graph: &str,
+        file: &str,
+        models: &BTreeMap<String, Arc<Model>>,
+    ) -> Result<Arc<Rig>, String> {
+        let path = |asset: &Asset| {
+            let folder = asset.path.rsplit_once('/').map_or("", |(folder, _)| folder);
+            resolve_uri(folder, file)
+        };
+        let path = level.assets.get(graph).and_then(path);
+        let known = path.and_then(|path| {
+            let mut assets = level.assets.iter();
+            assets.find(|(_, asset)| asset.path == path)
+        });
+        let (name, _) = known.ok_or_else(|| format!("`{file}` is no asset of the level"))?;
+        let model = models.get(name);
+        let model = model.ok_or_else(|| format!("`{file}` is no model in the level"))?;
+        let rig = model.rig.clone();
+        rig.ok_or_else(|| format!("nothing in `{file}` moves"))
     }
 
     /// Reads a file that a model names, which has to be an asset of the level too.

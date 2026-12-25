@@ -82,23 +82,34 @@ impl Default for ConvolutionReverbConfig {
     }
 }
 
-/// Pre-transformed stereo impulse response (`L -> L`, `R -> R`) ready for zero-allocation use on
-/// the real-time audio thread. Built off-thread via [`PreparedIr::from_stereo`] or
-/// [`PreparedIr::from_mono`].
+/// Pre-transformed stereo (`L -> L`, `R -> R`) or true-stereo four-path (`LL, LR, RL, RR`)
+/// impulse response ready for zero-allocation use on the real-time audio thread.
+///
+/// Built off-thread via [`PreparedIr::from_mono`], [`PreparedIr::from_stereo`], or
+/// [`PreparedIr::from_true_stereo`].
 pub struct PreparedIr {
     sample_rate: u32,
     length_frames: usize,
+    true_stereo: bool,
     head_l: [f32; HEAD_LEN],
     head_r: [f32; HEAD_LEN],
+    head_lr: [f32; HEAD_LEN],
+    head_rl: [f32; HEAD_LEN],
     s1_parts: usize,
-    s1_l: Box<[Complex32]>, // s1_parts * S1_BINS
-    s1_r: Box<[Complex32]>,
+    s1_l: Box<[Complex32]>,  // s1_parts * S1_BINS (L -> L)
+    s1_r: Box<[Complex32]>,  // s1_parts * S1_BINS (R -> R)
+    s1_lr: Box<[Complex32]>, // s1_parts * S1_BINS (L -> R, non-empty iff true_stereo)
+    s1_rl: Box<[Complex32]>, // s1_parts * S1_BINS (R -> L, non-empty iff true_stereo)
     s2_parts: usize,
     s2_l: Box<[Complex32]>, // s2_parts * S2_BINS
     s2_r: Box<[Complex32]>,
+    s2_lr: Box<[Complex32]>,
+    s2_rl: Box<[Complex32]>,
     s3_parts: usize,
     s3_l: Box<[Complex32]>, // s3_parts * S3_BINS
     s3_r: Box<[Complex32]>,
+    s3_lr: Box<[Complex32]>,
+    s3_rl: Box<[Complex32]>,
 }
 
 impl PreparedIr {
@@ -113,6 +124,35 @@ impl PreparedIr {
     pub fn from_stereo(
         left: &[f32],
         right: &[f32],
+        sample_rate: u32,
+    ) -> Result<Arc<Self>, AudioError> {
+        Self::build_internal(left, right, None, sample_rate)
+    }
+
+    /// Prepares a four-path true-stereo impulse response (`ll`: L→L, `lr`: L→R, `rl`: R→L,
+    /// `rr`: R→R) off the audio thread.
+    ///
+    /// Output channels are computed as `out_L = in_L * ll + in_R * rl` and
+    /// `out_R = in_L * lr + in_R * rr`.
+    pub fn from_true_stereo(
+        ll: &[f32],
+        lr: &[f32],
+        rl: &[f32],
+        rr: &[f32],
+        sample_rate: u32,
+    ) -> Result<Arc<Self>, AudioError> {
+        if lr.len() != ll.len() || rl.len() != ll.len() {
+            return Err(AudioError::InvalidConfig(
+                "true-stereo IR paths (ll, lr, rl, rr) must all have equal length".into(),
+            ));
+        }
+        Self::build_internal(ll, rr, Some((lr, rl)), sample_rate)
+    }
+
+    fn build_internal(
+        left: &[f32],
+        right: &[f32],
+        cross: Option<(&[f32], &[f32])>,
         sample_rate: u32,
     ) -> Result<Arc<Self>, AudioError> {
         if left.is_empty() || left.len() != right.len() {
@@ -130,13 +170,26 @@ impl PreparedIr {
                 "convolution IR contains non-finite samples".into(),
             ));
         }
+        if let Some((lr, rl)) = cross
+            && (lr.iter().any(|s| !s.is_finite()) || rl.iter().any(|s| !s.is_finite()))
+        {
+            return Err(AudioError::InvalidConfig(
+                "true-stereo IR cross paths contain non-finite samples".into(),
+            ));
+        }
 
         let len = left.len();
         let mut head_l = [0.0_f32; HEAD_LEN];
         let mut head_r = [0.0_f32; HEAD_LEN];
+        let mut head_lr = [0.0_f32; HEAD_LEN];
+        let mut head_rl = [0.0_f32; HEAD_LEN];
         let head_n = len.min(HEAD_LEN);
         head_l[..head_n].copy_from_slice(&left[..head_n]);
         head_r[..head_n].copy_from_slice(&right[..head_n]);
+        if let Some((lr, rl)) = cross {
+            head_lr[..head_n].copy_from_slice(&lr[..head_n]);
+            head_rl[..head_n].copy_from_slice(&rl[..head_n]);
+        }
 
         let mut planner = FftPlanner::<f32>::new();
         let (s1_parts, s1_l, s1_r) = build_stage_spectra(
@@ -170,20 +223,72 @@ impl PreparedIr {
             None,
         );
 
+        let (s1_lr, s1_rl, s2_lr, s2_rl, s3_lr, s3_rl) = if let Some((lr, rl)) = cross {
+            let (_, a1, b1) = build_stage_spectra(
+                &mut planner,
+                lr,
+                rl,
+                S1_OFFSET,
+                S1_PART,
+                S1_FFT,
+                S1_BINS,
+                Some(S1_MAX_PARTS),
+            );
+            let (_, a2, b2) = build_stage_spectra(
+                &mut planner,
+                lr,
+                rl,
+                S2_OFFSET,
+                S2_PART,
+                S2_FFT,
+                S2_BINS,
+                Some(S2_MAX_PARTS),
+            );
+            let (_, a3, b3) = build_stage_spectra(
+                &mut planner,
+                lr,
+                rl,
+                S3_OFFSET,
+                S3_PART,
+                S3_FFT,
+                S3_BINS,
+                None,
+            );
+            (a1, b1, a2, b2, a3, b3)
+        } else {
+            (
+                Vec::new().into_boxed_slice(),
+                Vec::new().into_boxed_slice(),
+                Vec::new().into_boxed_slice(),
+                Vec::new().into_boxed_slice(),
+                Vec::new().into_boxed_slice(),
+                Vec::new().into_boxed_slice(),
+            )
+        };
+
         Ok(Arc::new(Self {
             sample_rate,
             length_frames: len,
+            true_stereo: cross.is_some(),
             head_l,
             head_r,
+            head_lr,
+            head_rl,
             s1_parts,
             s1_l,
             s1_r,
+            s1_lr,
+            s1_rl,
             s2_parts,
             s2_l,
             s2_r,
+            s2_lr,
+            s2_rl,
             s3_parts,
             s3_l,
             s3_r,
+            s3_lr,
+            s3_rl,
         }))
     }
 
@@ -195,6 +300,12 @@ impl PreparedIr {
     #[must_use]
     pub const fn length_frames(&self) -> usize {
         self.length_frames
+    }
+
+    /// Returns `true` when this impulse response uses all four stereo paths (`LL, LR, RL, RR`).
+    #[must_use]
+    pub const fn is_true_stereo(&self) -> bool {
+        self.true_stereo
     }
 }
 
@@ -518,6 +629,9 @@ impl PartitionedConvolver {
                 let ir = self.ir.as_ref().unwrap();
                 let head_l = &ir.head_l;
                 let head_r = &ir.head_r;
+                let head_lr = &ir.head_lr;
+                let head_rl = &ir.head_rl;
+                let true_stereo = ir.true_stereo;
 
                 for i in 0..chunk {
                     let f = done + i;
@@ -544,11 +658,18 @@ impl PartitionedConvolver {
                     let pos2 = sub2_base + pos1;
                     let pos3 = sub3_base + pos1;
 
-                    let yl = dot256(hl_win, head_l, self.use_avx2)
+                    let mut head_out_l = dot256(hl_win, head_l, self.use_avx2);
+                    let mut head_out_r = dot256(hr_win, head_r, self.use_avx2);
+                    if true_stereo {
+                        head_out_l += dot256(hr_win, head_rl, self.use_avx2);
+                        head_out_r += dot256(hl_win, head_lr, self.use_avx2);
+                    }
+
+                    let yl = head_out_l
                         + self.s1_ready_l[pos1]
                         + self.s2_ready_l[pos2]
                         + self.s3_ready_l[pos3];
-                    let yr = dot256(hr_win, head_r, self.use_avx2)
+                    let yr = head_out_r
                         + self.s1_ready_r[pos1]
                         + self.s2_ready_r[pos2]
                         + self.s3_ready_r[pos3];
@@ -639,8 +760,9 @@ impl PartitionedConvolver {
             &mut self.s1_fdl_r[head * S1_BINS..(head + 1) * S1_BINS],
         );
 
-        // Complex MAC + IFFT for L.
+        // Complex MAC + IFFT for L (L->L, plus R->L when true_stereo).
         let use_avx2 = self.use_avx2;
+        let true_stereo = ir.true_stereo;
         let mut acc = [Complex32::new(0.0, 0.0); S1_BINS];
         for p in 0..parts {
             let fdl_idx = (head + S1_MAX_PARTS - p) % S1_MAX_PARTS;
@@ -650,6 +772,14 @@ impl PartitionedConvolver {
                 &ir.s1_l[p * S1_BINS..(p + 1) * S1_BINS],
                 use_avx2,
             );
+            if true_stereo {
+                cmac_add(
+                    &mut acc,
+                    &self.s1_fdl_r[fdl_idx * S1_BINS..(fdl_idx + 1) * S1_BINS],
+                    &ir.s1_rl[p * S1_BINS..(p + 1) * S1_BINS],
+                    use_avx2,
+                );
+            }
         }
         ifft_half_spectrum_overlap_add(
             &self.plans.s1_inv,
@@ -661,7 +791,7 @@ impl PartitionedConvolver {
             &mut self.s1_overlap_l,
         );
 
-        // Complex MAC + IFFT for R.
+        // Complex MAC + IFFT for R (R->R, plus L->R when true_stereo).
         acc.fill(Complex32::new(0.0, 0.0));
         for p in 0..parts {
             let fdl_idx = (head + S1_MAX_PARTS - p) % S1_MAX_PARTS;
@@ -671,6 +801,14 @@ impl PartitionedConvolver {
                 &ir.s1_r[p * S1_BINS..(p + 1) * S1_BINS],
                 use_avx2,
             );
+            if true_stereo {
+                cmac_add(
+                    &mut acc,
+                    &self.s1_fdl_l[fdl_idx * S1_BINS..(fdl_idx + 1) * S1_BINS],
+                    &ir.s1_lr[p * S1_BINS..(p + 1) * S1_BINS],
+                    use_avx2,
+                );
+            }
         }
         ifft_half_spectrum_overlap_add(
             &self.plans.s1_inv,
@@ -713,23 +851,40 @@ impl PartitionedConvolver {
             }
             1 | 2 => {
                 let use_avx2 = self.use_avx2;
+                let true_stereo = ir.true_stereo;
                 let head = self.s2_fdl_head;
                 let half = parts.div_ceil(2);
                 let (p_start, p_end) = if sub2 == 1 { (0, half) } else { (half, parts) };
                 for p in p_start..p_end {
                     let fdl_idx = (head + S2_MAX_PARTS - p) % S2_MAX_PARTS;
+                    let xl = &self.s2_fdl_l[fdl_idx * S2_BINS..(fdl_idx + 1) * S2_BINS];
+                    let xr = &self.s2_fdl_r[fdl_idx * S2_BINS..(fdl_idx + 1) * S2_BINS];
                     cmac_add(
                         &mut self.s2_acc_spec_l,
-                        &self.s2_fdl_l[fdl_idx * S2_BINS..(fdl_idx + 1) * S2_BINS],
+                        xl,
                         &ir.s2_l[p * S2_BINS..(p + 1) * S2_BINS],
                         use_avx2,
                     );
                     cmac_add(
                         &mut self.s2_acc_spec_r,
-                        &self.s2_fdl_r[fdl_idx * S2_BINS..(fdl_idx + 1) * S2_BINS],
+                        xr,
                         &ir.s2_r[p * S2_BINS..(p + 1) * S2_BINS],
                         use_avx2,
                     );
+                    if true_stereo {
+                        cmac_add(
+                            &mut self.s2_acc_spec_l,
+                            xr,
+                            &ir.s2_rl[p * S2_BINS..(p + 1) * S2_BINS],
+                            use_avx2,
+                        );
+                        cmac_add(
+                            &mut self.s2_acc_spec_r,
+                            xl,
+                            &ir.s2_lr[p * S2_BINS..(p + 1) * S2_BINS],
+                            use_avx2,
+                        );
+                    }
                 }
             }
             _ => {
@@ -790,24 +945,41 @@ impl PartitionedConvolver {
             }
             2..=13 => {
                 let use_avx2 = self.use_avx2;
+                let true_stereo = ir.true_stereo;
                 let head = self.s3_fdl_head;
                 let slice = sub3 - 2;
                 let p_start = (slice * parts) / S3_MAC_SLICES;
                 let p_end = ((slice + 1) * parts) / S3_MAC_SLICES;
                 for p in p_start..p_end {
                     let fdl_idx = (head + cap - p) % cap;
+                    let xl = &self.s3_fdl_l[fdl_idx * S3_BINS..(fdl_idx + 1) * S3_BINS];
+                    let xr = &self.s3_fdl_r[fdl_idx * S3_BINS..(fdl_idx + 1) * S3_BINS];
                     cmac_add(
                         &mut self.s3_acc_spec_l,
-                        &self.s3_fdl_l[fdl_idx * S3_BINS..(fdl_idx + 1) * S3_BINS],
+                        xl,
                         &ir.s3_l[p * S3_BINS..(p + 1) * S3_BINS],
                         use_avx2,
                     );
                     cmac_add(
                         &mut self.s3_acc_spec_r,
-                        &self.s3_fdl_r[fdl_idx * S3_BINS..(fdl_idx + 1) * S3_BINS],
+                        xr,
                         &ir.s3_r[p * S3_BINS..(p + 1) * S3_BINS],
                         use_avx2,
                     );
+                    if true_stereo {
+                        cmac_add(
+                            &mut self.s3_acc_spec_l,
+                            xr,
+                            &ir.s3_rl[p * S3_BINS..(p + 1) * S3_BINS],
+                            use_avx2,
+                        );
+                        cmac_add(
+                            &mut self.s3_acc_spec_r,
+                            xl,
+                            &ir.s3_lr[p * S3_BINS..(p + 1) * S3_BINS],
+                            use_avx2,
+                        );
+                    }
                 }
             }
             14 => {

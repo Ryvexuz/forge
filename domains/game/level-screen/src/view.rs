@@ -97,14 +97,13 @@ impl ViewPanel {
         let id = ui.make_persistent_id("3D view");
         let response = ui.interact(rect, id, Sense::click_and_drag());
         self.id = Some(id);
+        self.measure(ui, rect);
         response.widget_info(|| {
             studio_ui::egui::WidgetInfo::labeled(accesskit::Role::Canvas, true, "3D view")
         });
         // Points keep handles the same size on every screen. Only the picture
         // needs to know about pixels.
         viewport.resize([rect.width().into(), rect.height().into()]);
-        let scale = ui.pixels_per_point();
-        self.pixels = [rect.width(), rect.height()].map(|side| (side * scale).round() as u32);
 
         let covered = !response.contains_pointer();
         self.input(ui, id, (rect, covered), session, viewport, &mut seen);
@@ -153,6 +152,12 @@ impl ViewPanel {
                 .rect_stroke(inner, 0.0, ring, studio_ui::egui::StrokeKind::Inside);
         }
         seen
+    }
+
+    /// Note how large the picture has to be.
+    pub fn measure(&mut self, ui: &Ui, rect: Rect) {
+        let scale = ui.pixels_per_point();
+        self.pixels = [rect.width(), rect.height()].map(|side| (side * scale).round() as u32);
     }
 
     fn input(
@@ -293,8 +298,7 @@ impl ViewPanel {
             view,
         };
         if let Some(picture) = picture {
-            let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            painter.image(picture, rect, whole, Color32::WHITE);
+            whole(painter, picture, rect);
         } else {
             pen.sketch(session, viewport, self.grid, p);
         }
@@ -379,6 +383,12 @@ impl ViewPanel {
             }
         }
     }
+}
+
+/// Fill `rect` with a picture.
+pub fn whole(painter: &Painter, picture: TextureId, rect: Rect) {
+    let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    painter.image(picture, rect, all, Color32::WHITE);
 }
 
 /// From the window into the view, whose corner is the origin.

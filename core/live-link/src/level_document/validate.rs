@@ -7,11 +7,11 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 
 use super::{
-    AssetKind, Body, Collider, ComponentKind, Components, Content, LevelDocument, LightKind,
-    MAX_AUTHORED_ENTITY_ID, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES, MAX_DOCUMENT_PREFABS,
-    MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PARENT_DEPTH, MAX_PREFAB_NODE_ID,
-    MAX_PREFAB_NODES, Override, Prefab, PrefabInstance, Shape, Terrain, Value, WorldSettings,
-    prefab_child_id,
+    Animation, AssetKind, Body, Collider, ComponentKind, Components, Content, LevelDocument,
+    LightKind, MAX_AUTHORED_ENTITY_ID, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES,
+    MAX_DOCUMENT_PREFABS, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PARENT_DEPTH,
+    MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, Override, Prefab, PrefabInstance, Shape, Terrain, Value,
+    WorldSettings, prefab_child_id,
 };
 use crate::level::{LevelError, MAX_LEVEL_STAMPS};
 
@@ -250,7 +250,13 @@ impl LevelDocument {
     ) -> Checked {
         if let Some(model) = &c.model {
             self.check_asset(at, &model.asset, AssetKind::Model)?;
-            model.animation.as_deref().map_or(Ok(()), display_name)?;
+            match &model.animation {
+                Some(Animation::Clip(clip)) => display_name(clip)?,
+                Some(Animation::Graph(asset)) => {
+                    self.check_asset(at, asset, AssetKind::Animation)?;
+                }
+                None => {}
+            }
         }
         if let Some(collider) = &c.collider {
             self.check_collider(at, collider)?;
@@ -330,7 +336,9 @@ impl LevelDocument {
         if matches!(collider.body, Body::Character { .. })
             && !matches!(collider.shape, Shape::Capsule { .. })
         {
-            return Err(malformed(format!("{at} is a character, which needs a capsule")));
+            return Err(malformed(format!(
+                "{at} is a character, which needs a capsule"
+            )));
         }
         if let Body::Dynamic { mass } | Body::Character { mass } = collider.body {
             positive(format_args!("{at} mass"), &[mass])?;

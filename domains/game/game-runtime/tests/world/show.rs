@@ -53,7 +53,12 @@ fn scripts_blend_from_standing_to_walking() {
     wait(&mut game, 20);
     let player = game.world().find_by_name("Player").unwrap();
     let clip = |game: &game_runtime::world::Game| {
-        game.world().animation(player).unwrap().clip().to_owned()
+        game.world()
+            .animation(player)
+            .unwrap()
+            .clip()
+            .unwrap_or_default()
+            .to_owned()
     };
     assert_eq!(clip(&game), "idle");
     stick(&mut game, 0.0, -1.0);
@@ -61,7 +66,7 @@ fn scripts_blend_from_standing_to_walking() {
     assert_eq!(clip(&game), "walk");
     let joints = |game: &game_runtime::world::Game| {
         let animation = game.world().animation(player).unwrap();
-        animation.joints()
+        animation.joints(1.0)
     };
     let early = joints(&game);
     wait(&mut game, 20);
@@ -77,10 +82,11 @@ fn scripts_blend_from_standing_to_walking() {
 
     // A clip that is not there says which ones are.
     let request = AnimationRequest {
-        clip: "swim".into(),
+        clip: Some("swim".into()),
         looping: true,
         speed: 1.0,
         blend: 0.0,
+        everyone: true,
     };
     let error = game
         .world_mut()
@@ -111,7 +117,7 @@ fn text_models_are_the_same_as_binary_ones() {
     );
     assert!(whole.triangles.indices.len() > 500);
     assert_eq!(model.triangles, whole.triangles);
-    assert!(matches!(model.rig, Ok(Some(_))));
+    assert!(model.rig.is_some());
 
     // A buffer inside the text.
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -172,8 +178,10 @@ fn the_gpu_draws_the_example() {
         assert!(notes.is_empty(), "{notes:?}");
         let (width, height) = (960, 540);
         let picture = game.picture();
-        let image = capture
-            .capture(&show.frame(&picture, (width, height), 0.0), width, height)
+        let image = show
+            .frame(&picture, (width, height), 0.0, |frame| {
+                capture.capture(frame, width, height)
+            })
             .unwrap();
         if let Some(folder) = std::env::var_os("FORGE_WORLD_PICTURE") {
             let mut data = format!("P6 {width} {height} 255\n").into_bytes();

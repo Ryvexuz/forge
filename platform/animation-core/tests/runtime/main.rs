@@ -4,6 +4,7 @@
 mod blend;
 mod data;
 mod events;
+mod figure;
 mod layers;
 mod machine;
 mod retarget;

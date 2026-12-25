@@ -91,6 +91,8 @@ fn graph() -> GraphDef {
         };
         ClipDef {
             name: name.into(),
+            file: None,
+            clip: None,
             looping: true,
             events: contacts.clone(),
             sync_markers: contacts,
@@ -186,6 +188,7 @@ fn graph() -> GraphDef {
             vertical: false,
             rotation: true,
         }),
+        joints: Default::default(),
     }
 }
 

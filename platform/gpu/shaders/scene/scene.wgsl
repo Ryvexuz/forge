@@ -12,240 +12,9 @@ struct Material {
     info: vec4<f32>,        // covers, translucency, opacity
 };
 
-@group(0) @binding(0) var<uniform> g: Globals;
-@group(0) @binding(1) var clamped: sampler;
-@group(0) @binding(2) var tiled: sampler;
-@group(0) @binding(3) var shadow_cmp: sampler_comparison;
-@group(0) @binding(4) var shadows: texture_depth_2d_array;
-@group(0) @binding(5) var noise: texture_2d<f32>;
-@group(0) @binding(6) var split_sum: texture_2d<f32>;
-@group(0) @binding(7) var occlusion: texture_2d<f32>;
-
 @group(1) @binding(0) var<storage, read> materials: array<Material>;
 @group(1) @binding(1) var colors: texture_2d_array<f32>;
 @group(1) @binding(2) var details: texture_2d_array<f32>;
-@group(1) @binding(3) var volume: texture_3d<f32>;
-
-const PI: f32 = 3.14159265;
-
-fn to_linear(c: vec3<f32>) -> vec3<f32> {
-    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
-}
-
-// ---- Air ----------------------------------------------------------------------------------------
-
-// Cloudless sky along a unit direction in display space. Alpha is the scatter towards the sun.
-fn air(dir: vec3<f32>) -> vec4<f32> {
-    let y = dir.y;
-    let mu = dot(dir, g.sun_dir.xyz);
-    let r = y * select(2.6, 9.0, y >= 0.0);
-    var band = 1.0 / (1.0 + r * r);
-    band = band * band;
-    let thin = 1.0 - max(y, 0.0);
-    let above = mix(g.zenith.rgb, g.horizon.rgb, thin * thin * thin);
-    let base = select(g.below.rgb, above, y >= 0.0);
-    let half_mu = 0.5 + 0.5 * mu;
-    let scatter = half_mu * half_mu * half_mu * half_mu;
-    let m2 = max(mu, 0.0) * max(mu, 0.0);
-    let m8 = m2 * m2 * m2 * m2;
-    let m16 = m8 * m8;
-    let m64 = m16 * m16 * m16 * m16;
-    let warm = g.glow.w * (scatter * (0.20 + 0.45 * band) + 0.20 * m8 + 0.30 * m64);
-    return vec4<f32>(mix(mix(base, g.haze.rgb, band), g.glow.rgb, clamp(warm, 0.0, 1.0)), scatter);
-}
-
-// Fades a lit colour into the sky behind it, so far ground meets the horizon without an edge.
-fn hazed(color: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
-    let ray = pos - g.eye.xyz;
-    let dist = length(ray);
-    let x = max(dist - g.fog.x, 0.0) * g.fog.y;
-    let thick = 1.0 - exp(-1.15 * x - 0.55 * x * x);
-    let amount = g.fog.z * thick / (1.0 + g.fog.w * max(pos.y - g.air.x, 0.0));
-    if (amount < 0.002) {
-        return color;
-    }
-    return mix(color, to_linear(air(ray / max(dist, 0.001)).rgb), amount);
-}
-
-// ---- Shadows ------------------------------------------------------------------------------------
-
-// A tent over five by five texels in nine bilinear fetches. It moves smoothly under the receiver,
-// so edges stay soft without noise.
-fn shadow_tent(at: vec2<f32>, depth: f32, layer: i32) -> f32 {
-    let size = 1.0 / g.texels.w;
-    let uv = at * size;
-    let base = floor(uv + 0.5);
-    let f = uv + 0.5 - base;
-    let origin = (base - 0.5) * g.texels.w;
-    let w0 = 4.0 - 3.0 * f;
-    let w2 = 1.0 + 3.0 * f;
-    let o0 = ((3.0 - 2.0 * f) / w0 - 2.0) * g.texels.w;
-    let o1 = ((3.0 + f) / 7.0) * g.texels.w;
-    let o2 = (f / w2 + 2.0) * g.texels.w;
-    var wx = array<f32, 3>(w0.x, 7.0, w2.x);
-    var wy = array<f32, 3>(w0.y, 7.0, w2.y);
-    var ox = array<f32, 3>(o0.x, o1.x, o2.x);
-    var oy = array<f32, 3>(o0.y, o1.y, o2.y);
-    var lit = 0.0;
-    for (var j = 0; j < 3; j = j + 1) {
-        for (var i = 0; i < 3; i = i + 1) {
-            let tap = origin + vec2<f32>(ox[i], oy[j]);
-            lit = lit + wx[i] * wy[j]
-                * textureSampleCompareLevel(shadows, shadow_cmp, tap, layer, depth);
-        }
-    }
-    return lit / 144.0;
-}
-
-// Share of the sun that reaches a point. The finest cascade that holds the point decides, and
-// neighbouring cascades blend over a narrow border.
-fn sunlight(pos: vec3<f32>, normal: vec3<f32>) -> f32 {
-    let cosine = clamp(dot(normal, g.sun_dir.xyz), 0.0, 1.0);
-    let lift = 1.2 + 2.6 * sqrt(1.0 - cosine * cosine);
-    var lit = 0.0;
-    var open = 1.0;
-    for (var i = 0; i < 3; i = i + 1) {
-        let at = (g.shadow[i] * vec4<f32>(pos + normal * (g.texels[i] * lift), 1.0)).xyz;
-        let border = min(min(at.x, 1.0 - at.x), min(at.y, 1.0 - at.y));
-        if (border > 0.005 && at.z < 1.0) {
-            let weight = open * smoothstep(0.005, 0.045, border);
-            lit = lit + weight * shadow_tent(at.xy, at.z, i);
-            open = open - weight;
-            if (open < 0.01) {
-                break;
-            }
-        }
-    }
-    return lit + open;
-}
-
-// The same from a single fetch, for things too small to show a soft edge.
-fn sunlight_at(pos: vec3<f32>) -> f32 {
-    for (var i = 0; i < 3; i = i + 1) {
-        let at = (g.shadow[i] * vec4<f32>(pos + g.sun_dir.xyz * (g.texels[i] * 1.5), 1.0)).xyz;
-        if (min(min(at.x, 1.0 - at.x), min(at.y, 1.0 - at.y)) > 0.01 && at.z < 1.0) {
-            return textureSampleCompareLevel(shadows, shadow_cmp, at.xy, i, at.z);
-        }
-    }
-    return 1.0;
-}
-
-// ---- Ambient ------------------------------------------------------------------------------------
-
-struct Indirect {
-    bounce: vec3<f32>,
-    open: f32,
-};
-
-fn baked(pos: vec3<f32>, normal: vec3<f32>) -> Indirect {
-    var out: Indirect;
-    out.bounce = vec3<f32>(0.0);
-    out.open = 1.0;
-    if (g.volume_size.w > 0.5) {
-        // Half a cell off the surface keeps samples inside walls out of the blend.
-        let cell = (pos - g.volume_origin.xyz) * g.volume_origin.w + normal * 0.5 + 0.5;
-        let grid = textureSampleLevel(volume, clamped, cell / g.volume_size.xyz, 0.0);
-        out.bounce = grid.rgb;
-        out.open = grid.a;
-    }
-    return out;
-}
-
-// Light from the whole hemisphere around a direction, as reflected by a white surface.
-fn hemisphere(dir: vec3<f32>, open: f32) -> vec3<f32> {
-    let above = to_linear(mix(g.horizon.rgb, g.zenith.rgb, 0.45 * max(dir.y, 0.0)));
-    return mix(g.ground.rgb, above * open, 0.5 + 0.5 * dir.y) * g.ground.w;
-}
-
-// The sky as a mirror of the given roughness would show it.
-fn reflected(dir: vec3<f32>, roughness: f32, open: f32) -> vec3<f32> {
-    let above = vec3<f32>(dir.x, abs(dir.y), dir.z);
-    let sharp = to_linear(air(above).rgb) * g.ground.w * open;
-    let edge = 0.03 + 0.5 * roughness;
-    let ground = g.ground.rgb * g.ground.w;
-    let mirror = mix(ground, sharp, smoothstep(-edge, edge, dir.y));
-    return mix(mirror, hemisphere(dir, open), smoothstep(0.15, 0.95, roughness));
-}
-
-// Screen-space occlusion was found at half size. Taking only the texels at this depth keeps it
-// from bleeding across edges.
-fn crevices(clip: vec4<f32>, view_z: f32) -> f32 {
-    if (g.finish.y <= 0.0) {
-        return 1.0;
-    }
-    let limit = vec2<i32>(textureDimensions(occlusion)) - 1;
-    let at = clip.xy * 0.5 - 0.5;
-    let base = vec2<i32>(floor(at));
-    let f = at - floor(at);
-    var sum = 0.0;
-    var total = 0.0;
-    for (var i = 0; i < 4; i = i + 1) {
-        let step = vec2<i32>(i & 1, i >> 1u);
-        let texel = textureLoad(occlusion, clamp(base + step, vec2<i32>(0), limit), 0).rg;
-        let near = select(1.0 - f, f, step == vec2<i32>(1));
-        let gap = abs(texel.g - view_z) / (0.02 * view_z + 0.02);
-        let weight = (near.x * near.y + 0.01) / (1.0 + gap * gap * gap);
-        sum = sum + texel.r * weight;
-        total = total + weight;
-    }
-    return mix(1.0, sum / max(total, 1e-5), g.finish.y);
-}
-
-// ---- Reflection ---------------------------------------------------------------------------------
-// The same terms as domains/render/render/shaders/pbr.wgsl.
-
-fn ggx_d(n_dot_h: f32, alpha: f32) -> f32 {
-    let a2 = alpha * alpha;
-    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / (PI * d * d);
-}
-
-fn smith_v(n_dot_l: f32, n_dot_v: f32, alpha: f32) -> f32 {
-    let a2 = alpha * alpha;
-    let lv = sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
-    let ll = sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
-    return 0.5 / max(n_dot_l * lv + n_dot_v * ll, 1e-7);
-}
-
-fn schlick(f0: vec3<f32>, cosine: f32) -> vec3<f32> {
-    let x = clamp(1.0 - cosine, 0.0, 1.0);
-    let x2 = x * x;
-    return f0 + (1.0 - f0) * (x2 * x2 * x);
-}
-
-struct Lit {
-    normal: vec3<f32>,
-    view: vec3<f32>,
-    n_dot_v: f32,
-    albedo: vec3<f32>,
-    f0: vec3<f32>,
-    alpha: f32,
-};
-
-// Radiance towards the eye per unit of irradiance from `l`.
-fn reflect_light(s: Lit, l: vec3<f32>) -> vec3<f32> {
-    let n_dot_l = dot(s.normal, l);
-    if (n_dot_l <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let h = normalize(l + s.view);
-    let f = schlick(s.f0, abs(dot(s.view, h)));
-    let shine = ggx_d(clamp(dot(s.normal, h), 0.0, 1.0), s.alpha)
-        * smith_v(n_dot_l, s.n_dot_v, s.alpha);
-    return ((1.0 - f) * s.albedo / PI + f * shine) * n_dot_l;
-}
-
-// Irradiance from one local light, and the direction towards it.
-fn local_light(light: Light, pos: vec3<f32>) -> vec4<f32> {
-    let d = light.position.xyz - pos;
-    let dist2 = dot(d, d);
-    let inv_range = 1.0 / light.position.w;
-    let x = dist2 * inv_range * inv_range;
-    let window = clamp(1.0 - x * x, 0.0, 1.0);
-    let l = d / sqrt(max(dist2, 1e-6));
-    let cone = clamp((dot(-l, light.axis.xyz) - light.color.w) * light.axis.w, 0.0, 1.0);
-    return vec4<f32>(l, window * window * cone * cone / max(dist2, light.size.x * light.size.x));
-}
 
 // ---- Meshes -------------------------------------------------------------------------------------
 
@@ -491,6 +260,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let metal = clamp(look.metalness, 0.0, 1.0);
     s.albedo = base * (1.0 - metal);
     s.f0 = mix(vec3<f32>(0.04), base, metal);
+    s.f90 = 1.0;
     // Normals that turn quickly across a pixel hold more highlight than one sample can catch, so
     // spread it instead of letting it sparkle (Tokuyoshi and Kaplanyan 2019).
     let nx = dpdx(s.normal);
@@ -499,6 +269,8 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let rough = clamp(look.roughness, 0.0, 1.0);
     s.alpha = max(sqrt(clamp(rough * rough * rough * rough + spread, 0.0, 1.0)), 1e-4);
     let roughness = sqrt(s.alpha);
+    let table = split_at(roughness, s.n_dot_v).xy;
+    let boost = regained(s.f0, table);
 
     var lit = 0.0;
     let facing = dot(base_normal, g.sun_dir.xyz);
@@ -507,7 +279,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
         lit = sunlight(in.world, base_normal * select(1.0, -1.0, facing < 0.0));
     }
     let sun = g.sun_color.rgb * lit;
-    var color = sun * reflect_light(s, g.sun_dir.xyz);
+    var color = sun * reflect_light(s, g.sun_dir.xyz, boost);
     // Light through leaves is spread evenly and takes their colour twice.
     let behind = clamp(0.35 - 0.65 * dot(s.normal, g.sun_dir.xyz), 0.0, 1.0);
     color = color + sun * s.albedo * sqrt(max(base, vec3<f32>(0.0))) * (thin * behind / PI);
@@ -519,21 +291,20 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
             var wide = s;
             let away = distance(g.lights[i].position.xyz, in.world);
             wide.alpha = clamp(s.alpha + g.lights[i].size.x / (2.0 * away + 0.01), s.alpha, 1.0);
-            color = color + g.lights[i].color.rgb * light.w * reflect_light(wide, light.xyz);
+            color = color + g.lights[i].color.rgb * light.w * reflect_light(wide, light.xyz, boost);
         }
     }
 
     let indirect = baked(in.world, base_normal);
     let open = in.color.a * look.cavity * crevices(in.clip, dot(-to_eye, g.forward.xyz));
-    let fresnel = schlick(s.f0, s.n_dot_v);
-    let around = hemisphere(s.normal, indirect.open) + indirect.bounce;
-    color = color + s.albedo * (1.0 - fresnel) * around * open;
-    let table = textureSampleLevel(split_sum, clamped,
-        vec2<f32>(roughness, s.n_dot_v) * (31.0 / 32.0) + 0.5 / 32.0, 0.0).rg;
-    // Crevices shut out reflections sooner than the wide light above (Lagarde and de Rousiers).
-    let shut = clamp(pow(s.n_dot_v + open, exp2(-16.0 * roughness - 1.0)) - 1.0 + open, 0.0, 1.0);
-    let mirror = reflected(reflect(-s.view, s.normal), roughness, indirect.open);
-    color = color + mirror * (s.f0 * table.x + table.y) * shut;
+    let around = (hemisphere(s.normal, indirect.open) + indirect.bounce) * open;
+    let mirror = reflected(reflect(-s.view, s.normal), roughness, indirect.open)
+        * narrowed(s.n_dot_v, open, roughness);
+    let once = s.f0 * table.x + table.y;
+    let again = scattered_again(s.f0, table);
+    // What the surface layer sends back does not reach the matte body below it.
+    let plain = 0.04 * table.x + table.y + scattered_again(vec3<f32>(0.04), table).x;
+    color = color + mirror * once + around * (again + s.albedo * (1.0 - plain));
 
     color = color + look.emissive * in.color.rgb;
     return vec4<f32>(stored(hazed(color, in.world) * info.z, in.clip.xy), info.z);
@@ -671,6 +442,14 @@ fn vs_sky(@builtin(vertex_index) index: u32) -> SkyOut {
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let dir = normalize(in.ray);
+    if (g.surround.w > 0.5) {
+        let to = turned(dir);
+        let edge = 0.5 / f32(textureDimensions(panorama).y);
+        let at = vec2<f32>(atan2(to.z, to.x) / (2.0 * PI) + 0.5,
+            clamp(0.5 - asin(clamp(to.y, -1.0, 1.0)) / PI, edge, 1.0 - edge));
+        let light = textureSampleLevel(panorama, tiled, at, 0.0).rgb * g.surround.z;
+        return vec4<f32>(stored(light, in.clip.xy), 1.0);
+    }
     let sky = air(dir);
     var shown = sky.rgb;
     var cover = 0.0;

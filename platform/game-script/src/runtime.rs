@@ -12,6 +12,7 @@ use mlua::{Function, IntoLuaMulti, Lua, Table, Value};
 use crate::api::{entity, entity_or_nil, from_lua, kind, to_lua, vector};
 use crate::fault::{Fault, FaultKind};
 use crate::host::{EntityId, GameHost, LogLevel, ScriptBinding};
+use crate::net::{self, Audience, Call, NetDeclaration, PlayerId};
 use crate::shared::{Action, Loading, Phase, ScriptLimits, Shared, Timer};
 use crate::value::ScriptValue;
 use crate::vm::{HOOKS, ScriptVm, Sources, compile, module_path};
@@ -23,6 +24,10 @@ const MAX_FAULTS: usize = 1_000;
 /// Copies of one script that may run out of work in a single step. After that the others stop too,
 /// or a thousand copies of an endless loop would freeze the game for a thousand budgets.
 const RUNAWAY_COPIES: usize = 3;
+/// Different warnings that are remembered so that none comes twice.
+const MAX_WARNED: usize = 1_000;
+/// All calls of one player in a step get this part of the work a script may do.
+const CALL_SHARE: u32 = 4;
 
 /// A message for `on_event`.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +36,9 @@ pub struct Event {
     pub data: Option<ScriptValue>,
     /// The entity whose script sent it. `None` for the game itself.
     pub sender: Option<EntityId>,
+    /// Every computer gets this event by itself, so sounds and animations that its hooks start stay
+    /// on theirs.
+    pub everywhere: bool,
 }
 
 /// Something physics found between two entities. Both get told.
@@ -92,6 +100,7 @@ struct Loaded {
     declared: BTreeMap<String, ScriptValue>,
     dropped: Vec<String>,
     warnings: Vec<String>,
+    net: NetDeclaration,
     rng: Rng,
 }
 
@@ -115,6 +124,16 @@ struct Instance {
     /// Separate, so that the number of frames drawn does not change what fixed steps draw.
     frame_rng: Rng,
     work: u32,
+    /// Only this computer has the entity, so nothing that decides the game runs for it.
+    local: bool,
+}
+
+/// How code of a script ended.
+enum Ran {
+    /// The script does not run.
+    Skipped,
+    Fine,
+    Failed(Box<Fault>),
 }
 
 /// Runs scripts for one game world.
@@ -132,6 +151,10 @@ pub struct ScriptRuntime {
     faults: Vec<Fault>,
     /// Copies per script that ran out of work in this step.
     runaways: BTreeMap<Rc<str>, usize>,
+    /// Players who came or left since the last step.
+    arrivals: Vec<(PlayerId, bool)>,
+    /// Work that the calls of each player did in this step.
+    call_work: BTreeMap<PlayerId, u32>,
     /// Warnings already logged, so that a thousand copies of a script log each one once.
     warned: BTreeSet<String>,
     /// Compiles files without running them.
@@ -151,6 +174,8 @@ impl ScriptRuntime {
             waiting: BTreeSet::new(),
             faults: Vec::new(),
             runaways: BTreeMap::new(),
+            arrivals: Vec::new(),
+            call_work: BTreeMap::new(),
             warned: BTreeSet::new(),
             checker: Lua::new(),
             seed,
@@ -165,6 +190,7 @@ impl ScriptRuntime {
         self.vms.clear();
         self.runaways.clear();
         self.warned.clear();
+        self.arrivals.clear();
         self.shared = Rc::new(Shared::new(limits));
         self.seed = seed;
     }
@@ -283,7 +309,8 @@ impl ScriptRuntime {
         }
         report.entities = reloaded.len();
         for id in reloaded {
-            self.call_hook(id, Phase::Step, "on_reload", |_| Ok(()));
+            let phase = self.usual_phase(id);
+            self.call_hook(id, phase, "on_reload", |_| Ok(()));
         }
         report
     }
@@ -308,6 +335,7 @@ impl ScriptRuntime {
                 rng: Rng::from_seed(streams.next_u64()),
                 frame_rng: Rng::from_seed(streams.next_u64()),
                 work: 0,
+                local: false,
             },
         );
     }
@@ -316,7 +344,15 @@ impl ScriptRuntime {
     pub fn detach(&mut self, entity: EntityId) {
         self.instances.remove(&entity);
         self.waiting.remove(&entity);
+        self.forget(entity);
+    }
+
+    /// Drops what the interpreters share about an entity.
+    fn forget(&self, entity: EntityId) {
         self.shared.timers.borrow_mut().remove_entity(entity);
+        self.shared.nets.borrow_mut().remove(&entity);
+        let mut allowances = self.shared.allowances.borrow_mut();
+        allowances.retain(|(id, _, _), _| *id != entity);
     }
 
     /// Destroys an entity at the end of the next fixed step, as `entity:destroy()` does. Use this
@@ -337,6 +373,114 @@ impl ScriptRuntime {
     pub fn fixed_update(&mut self, host: &mut dyn GameHost, dt: f64, contacts: &[Contact]) {
         let shared = self.shared.clone();
         shared.lend(host, || self.step(dt, contacts));
+    }
+
+    /// Runs `control` of an entity for one step, which ends `time` seconds after the level started.
+    /// `replay` says that the same step ran before from another place.
+    pub fn control(
+        &mut self,
+        host: &mut dyn GameHost,
+        entity: EntityId,
+        (time, dt): (f64, f64),
+        replay: bool,
+    ) {
+        if !self.has_control(entity) {
+            return;
+        }
+        let shared = self.shared.clone();
+        let before = shared.time.replace(time);
+        shared.replay.set(replay);
+        // The server and the computer of the player draw the same numbers for the same step.
+        let step = (time / dt).round() as u64;
+        let mut streams = SplitMix64::new(step ^ entity.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut rng = Rng::from_seed(streams.next_u64());
+        shared.lend(host, || {
+            if let Some(instance) = self.instances.get_mut(&entity) {
+                instance.work = 0;
+                std::mem::swap(&mut instance.frame_rng, &mut rng);
+            }
+            self.call_hook(entity, Phase::Control, "control", |_| Ok(dt));
+            if let Some(instance) = self.instances.get_mut(&entity) {
+                std::mem::swap(&mut instance.frame_rng, &mut rng);
+            }
+        });
+        shared.replay.set(false);
+        shared.time.set(before);
+    }
+
+    /// Whether the script of the entity runs and has the hook `control`.
+    pub fn has_control(&self, entity: EntityId) -> bool {
+        self.instances
+            .get(&entity)
+            .is_some_and(|instance| !instance.stopped && instance.hooks.get("control").is_some())
+    }
+
+    /// The entities that have `control`, in ascending order.
+    pub fn steered(&self) -> Vec<EntityId> {
+        let ids = self.instances.keys().copied();
+        ids.filter(|id| self.has_control(*id)).collect()
+    }
+
+    /// Runs one step on a computer that only shows what a server decides, `time` seconds after the
+    /// level started. New scripts load, and the hooks for players' computers run.
+    pub fn client_update(&mut self, host: &mut dyn GameHost, time: f64) {
+        let shared = self.shared.clone();
+        shared.time.set(time);
+        shared.lend(host, || {
+            self.renew_work();
+            let events = shared.events.take();
+            let age = shared.timers.borrow().age();
+            self.adopt_spawned();
+            self.start_waiting();
+            self.show_changes();
+            self.run_calls(false);
+            self.deliver_events(events);
+            self.run_timers(age);
+            self.adopt_spawned();
+            self.destroy_doomed();
+        });
+    }
+
+    /// Calls `on_player_joined` or `on_player_left` of every script in the next fixed step.
+    pub fn player_changed(&mut self, player: PlayerId, joined: bool) {
+        self.arrivals.push((player, joined));
+        if !joined {
+            let mut allowances = self.shared.allowances.borrow_mut();
+            allowances.retain(|(_, from, _), _| *from != player);
+        }
+    }
+
+    /// Takes a call that came over the network and was `bytes` long there. `owner` is the owner of
+    /// the entity. A call that its script did not declare like this is refused with the reason.
+    pub fn receive_call(
+        &mut self,
+        call: Call,
+        bytes: usize,
+        owner: Option<PlayerId>,
+    ) -> Result<(), String> {
+        self.shared.check_call(&call, bytes, owner)?;
+        self.shared.calls.borrow_mut().push(call);
+        Ok(())
+    }
+
+    /// Has `on_net_change` called for a value that arrived from the server.
+    pub fn value_changed(&mut self, entity: EntityId, key: String, old: Option<ScriptValue>) {
+        self.shared.changes.borrow_mut().push((entity, key, old));
+    }
+
+    /// The properties of an entity that its script wants others to see. `None` until it is loaded.
+    pub fn with_replicated<R>(
+        &self,
+        entity: EntityId,
+        read: impl FnOnce(&BTreeMap<String, Audience>) -> R,
+    ) -> Option<R> {
+        let nets = self.shared.nets.borrow();
+        nets.get(&entity)?.replicated.as_ref().map(read)
+    }
+
+    /// Whether the entity has a script that has not been loaded yet.
+    pub fn is_waiting(&self, entity: EntityId) -> bool {
+        self.waiting.contains(&entity)
     }
 
     /// Runs `frame_update` once per drawn frame, after the fixed steps of that frame. Scripts
@@ -425,7 +569,18 @@ impl ScriptRuntime {
         self.doom_children();
         self.adopt_spawned();
         self.start_waiting();
+        for (player, joined) in std::mem::take(&mut self.arrivals) {
+            let hook = if joined {
+                "on_player_joined"
+            } else {
+                "on_player_left"
+            };
+            for id in self.ids() {
+                self.call_hook(id, Phase::Step, hook, |_| Ok(player));
+            }
+        }
         self.deliver_contacts(contacts);
+        self.run_calls(true);
         self.deliver_events(events);
         self.run_timers(age);
         for id in self.ids() {
@@ -433,6 +588,84 @@ impl ScriptRuntime {
         }
         self.adopt_spawned();
         self.destroy_doomed();
+        self.show_changes();
+        self.run_calls(false);
+    }
+
+    /// The hooks that decide the game run on the server, and not for things that only one computer
+    /// has.
+    fn serves(&self, id: EntityId) -> bool {
+        self.shared.side.get().server && self.instances.get(&id).is_some_and(|i| !i.local)
+    }
+
+    /// The phase of hooks that run on every computer.
+    fn usual_phase(&self, id: EntityId) -> Phase {
+        if self.serves(id) {
+            Phase::Step
+        } else {
+            Phase::Client
+        }
+    }
+
+    /// Tells scripts which replicated values are new.
+    fn show_changes(&mut self) {
+        let changes = self.shared.changes.take();
+        if !self.shared.side.get().shows {
+            return;
+        }
+        let shared = self.shared.clone();
+        for (id, key, old) in changes {
+            self.call_hook(id, Phase::Client, "on_net_change", |lua| {
+                let new = shared.host(|host| host.property(id, &key))?;
+                let [new, old] = [&new, &old].map(|value| match value {
+                    Some(value) => to_lua(lua, value),
+                    None => Ok(Value::Nil),
+                });
+                Ok((key.as_str(), new?, old?))
+            });
+        }
+    }
+
+    /// Runs the calls that wait for the server, or those that wait for a player's computer.
+    fn run_calls(&mut self, to_server: bool) {
+        let (now, later) = (self.shared.calls.take().into_iter())
+            .partition(|call: &Call| call.from.is_some() == to_server);
+        self.shared.calls.replace(later);
+        for call in now {
+            let Some(spec) = self.shared.run_of(&call) else {
+                continue;
+            };
+            let run = |_: &Hooks, lua: &Lua| spec.run.call::<()>(net::arguments(lua, &call)?);
+            let Some(player) = call.from else {
+                self.call(call.entity, Phase::Client, "call", run);
+                continue;
+            };
+            if self.shared.is_doomed(call.entity) || !self.serves(call.entity) {
+                continue;
+            }
+            // The work of players is counted apart from that of the script, and a fault only ends
+            // the call. Otherwise a player could stop the script for everybody.
+            let limit = self.shared.limits.work_per_step;
+            let used = self.call_work.get(&player).copied();
+            let used = used.unwrap_or(limit - limit / CALL_SHARE);
+            let Some(instance) = self.instances.get_mut(&call.entity) else {
+                continue;
+            };
+            let own = std::mem::replace(&mut instance.work, used);
+            self.shared.caller.set(Some((player, call.late)));
+            let ran = self.run(call.entity, Phase::Step, "call", run);
+            self.shared.caller.set(None);
+            if let Some(instance) = self.instances.get_mut(&call.entity) {
+                self.call_work.insert(player, instance.work);
+                instance.work = own;
+            }
+            if let Ran::Failed(fault) = ran {
+                let text = format!("`{}` called by player {player}: {fault}", call.name);
+                if self.warned.len() < MAX_WARNED && self.warned.insert(text) {
+                    self.report(fault);
+                }
+            }
+        }
     }
 
     /// Entities the game itself destroyed since the last step take their children along.
@@ -452,6 +685,7 @@ impl ScriptRuntime {
 
     fn renew_work(&mut self) {
         self.runaways.clear();
+        self.call_work.clear();
         for instance in self.instances.values_mut() {
             instance.work = 0;
         }
@@ -468,6 +702,10 @@ impl ScriptRuntime {
             // It may have been destroyed again already.
             if self.shared.host(|host| host.exists(id)).unwrap_or(false) {
                 self.attach(id, binding);
+                let local = self.shared.host(|host| host.is_local(id));
+                if let Some(instance) = self.instances.get_mut(&id) {
+                    instance.local = local.unwrap_or(false);
+                }
             }
         }
     }
@@ -478,12 +716,19 @@ impl ScriptRuntime {
             self.load_first_time(id);
         }
         // Separate from loading, so that every script exists before the first one starts.
+        let shows = self.shared.side.get().shows;
         for &id in &waiting {
-            if self.call_hook(id, Phase::Step, "start", |_| Ok(()))
+            let fine = !self.serves(id) || self.call_hook(id, Phase::Step, "start", |_| Ok(()));
+            if fine
+                && self.is_running(id)
+                && !self.shared.is_doomed(id)
                 && let Some(instance) = self.instances.get_mut(&id)
             {
                 instance.started = true;
             }
+        }
+        for &id in waiting.iter().filter(|_| shows) {
+            self.call_hook(id, Phase::Client, "client_start", |_| Ok(()));
         }
     }
 
@@ -555,12 +800,14 @@ impl ScriptRuntime {
     fn deliver_events(&mut self, events: Vec<(Option<EntityId>, Event)>) {
         let everyone = self.ids();
         for (target, event) in events {
+            self.shared.everywhere.set(event.everywhere);
             let receivers = match &target {
                 Some(id) => std::slice::from_ref(id),
                 None => everyone.as_slice(),
             };
             for &id in receivers {
-                self.call_hook(id, Phase::Step, "on_event", |lua| {
+                let phase = self.usual_phase(id);
+                self.call_hook(id, phase, "on_event", |lua| {
                     let data = match &event.data {
                         Some(data) => to_lua(lua, data)?,
                         None => Value::Nil,
@@ -570,6 +817,7 @@ impl ScriptRuntime {
                 });
             }
         }
+        self.shared.everywhere.set(false);
     }
 
     /// Runs the due timers that are older than `age`.
@@ -577,14 +825,20 @@ impl ScriptRuntime {
         let now = self.shared.time.get();
         loop {
             let next = self.shared.timers.borrow_mut().take_due(now, age);
-            let Some((due, Timer { id, entity, action })) = next else {
+            let Some((due, timer)) = next else {
                 return;
             };
+            let Timer {
+                id,
+                entity,
+                phase,
+                action,
+            } = timer;
             let shared = self.shared.clone();
             if shared.is_doomed(entity) {
                 continue;
             }
-            self.call(entity, Phase::Step, "task", |_, lua| match action {
+            self.call(entity, phase, "task", |_, lua| match action {
                 Action::Resume(thread) => shared.run_task(id, thread, Vec::new()).map(|_| ()),
                 Action::Call(function, args) => shared
                     .run_task(id, lua.create_thread(function)?, args)
@@ -595,6 +849,7 @@ impl ScriptRuntime {
                     let again = Timer {
                         id,
                         entity,
+                        phase,
                         action: Action::Repeat(function, seconds),
                     };
                     shared
@@ -637,14 +892,16 @@ impl ScriptRuntime {
                 })
                 .unwrap_or_default();
             for &id in &all {
-                self.run_hook(id, Phase::Step, "on_destroy", |_| Ok(()));
+                if self.serves(id) {
+                    self.run_hook(id, Phase::Step, "on_destroy", |_| Ok(()));
+                }
                 gone.insert(id);
             }
             let _ = self.shared.host(|host| host.destroy(root));
             for id in all {
                 self.instances.remove(&id);
                 self.waiting.remove(&id);
-                self.shared.timers.borrow_mut().remove_entity(id);
+                self.forget(id);
             }
             // The game may have removed the entity by itself.
             self.detach(root);
@@ -679,7 +936,8 @@ impl ScriptRuntime {
         })
     }
 
-    /// Runs code of an entity's script within its limits. A script that fails is stopped.
+    /// Runs code of an entity's script within its limits. A script that fails is stopped. Returns
+    /// whether the script is fine.
     fn call(
         &mut self,
         id: EntityId,
@@ -687,17 +945,38 @@ impl ScriptRuntime {
         hook: &'static str,
         run: impl FnOnce(&Hooks, &Lua) -> mlua::Result<()>,
     ) -> bool {
-        if self.waiting.contains(&id) {
+        // What decides the game does not run for things that only this computer has.
+        if phase == Phase::Step && !self.serves(id) {
             return false;
         }
+        match self.run(id, phase, hook, run) {
+            Ran::Skipped => false,
+            Ran::Fine => true,
+            Ran::Failed(fault) => {
+                self.stop(id, Some(fault));
+                false
+            }
+        }
+    }
+
+    fn run(
+        &mut self,
+        id: EntityId,
+        phase: Phase,
+        hook: &'static str,
+        run: impl FnOnce(&Hooks, &Lua) -> mlua::Result<()>,
+    ) -> Ran {
+        if self.waiting.contains(&id) {
+            return Ran::Skipped;
+        }
         let Some(instance) = self.instances.get_mut(&id).filter(|i| !i.stopped) else {
-            return false;
+            return Ran::Skipped;
         };
         let Some(Ok(vm)) = self.vms.get(&instance.script) else {
-            return false;
+            return Ran::Skipped;
         };
         let rng = match phase {
-            Phase::Frame => &mut instance.frame_rng,
+            Phase::Frame | Phase::Client | Phase::Control => &mut instance.frame_rng,
             Phase::Load | Phase::Step => &mut instance.rng,
         };
         let shared = &self.shared;
@@ -707,7 +986,7 @@ impl ScriptRuntime {
         std::mem::swap(&mut *shared.rng.borrow_mut(), rng);
         instance.work = shared.work.get();
         let Some((kind, error)) = shared.verdict(result) else {
-            return true;
+            return Ran::Fine;
         };
         let mut fault = Box::new(Fault::new(&error, kind, &instance.script, Some(id), hook));
         if fault.kind == FaultKind::Memory {
@@ -718,8 +997,7 @@ impl ScriptRuntime {
                 fault.line = place.line_defined.and_then(|line| u32::try_from(line).ok());
             }
         }
-        self.stop(id, Some(fault));
-        false
+        Ran::Failed(fault)
     }
 
     /// Ends the script of an entity. Its state is kept for a reload.
@@ -897,6 +1175,7 @@ impl ScriptRuntime {
             declared,
             dropped,
             warnings,
+            net: loading.net,
             rng: shared.rng.borrow().clone(),
         })
     }
@@ -910,12 +1189,16 @@ impl ScriptRuntime {
         instance.kept = None;
         instance.stopped = false;
         instance.rng = loaded.rng;
+        self.shared
+            .nets
+            .borrow_mut()
+            .insert(id, Rc::new(loaded.net));
         if self.declared.get(&instance.script) != Some(&loaded.declared) {
             self.declared
                 .insert(instance.script.clone(), loaded.declared);
         }
         for warning in loaded.warnings {
-            if !self.warned.contains(&warning) {
+            if self.warned.len() < MAX_WARNED && !self.warned.contains(&warning) {
                 let _ = self
                     .shared
                     .host(|host| host.log(LogLevel::Warning, &warning));

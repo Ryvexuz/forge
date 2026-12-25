@@ -11,9 +11,13 @@ description = "The level editor as a screen of Studio: objects, 3D view, propert
 asset-db = { path = "../../../core/asset-db" }
 foundation = { path = "../../../core/foundation" }
 game-editor = { path = "../game-editor" }
+game-runtime = { path = "../game-runtime" }
+game-script = { path = "../../../platform/game-script" }
+gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 studio-ui = { path = "../../../platform/ui" }
 viewport-tools = { path = "../../../platform/viewport-tools" }
+window-input = { path = "../../../platform/window-input" }
 
 [lints]
 workspace = true

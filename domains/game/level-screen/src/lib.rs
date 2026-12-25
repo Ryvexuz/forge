@@ -3,13 +3,15 @@
 //!
 //! All changes go through [`game_editor::session::Session`], so everything done
 //! here can be undone, and an agent that uses the session sees the same level.
-//! The picture of the level comes from outside, as a texture.
+//! [`Stage`] draws the picture of the level, and of the game while it is played.
 
 use std::path::{Path, PathBuf};
 
 use foundation::vec::{DVec3, Vec3};
 use game_editor::level_edit::{EditError, Viewport};
 use game_editor::session::Session;
+use game_runtime::world::Game;
+use game_script::LogLevel;
 use live_link::level_document::{
     Body, Collider, Components, Entity, Light, LightKind, MAX_AUTHORED_ENTITY_ID, Shape,
 };
@@ -29,13 +31,20 @@ mod commands;
 mod files;
 mod ground;
 mod inspector;
+mod messages;
 mod outline;
+mod playing;
+mod stage;
 mod view;
+
+pub use stage::Stage;
 
 use files::{Pick, ProjectFiles};
 use ground::Ground;
 use inspector::Inspector;
+use messages::Messages;
 use outline::Outline;
+use playing::Playing;
 use view::{Seen, ViewPanel};
 
 const OBJECTS: &str = "objects";
@@ -43,7 +52,8 @@ const VIEW: &str = "view";
 const FILES: &str = "files";
 const PROPERTIES: &str = "properties";
 const GROUND: &str = "ground";
-const PANELS: [&str; 5] = [OBJECTS, VIEW, FILES, PROPERTIES, GROUND];
+const MESSAGES: &str = "messages";
+const PANELS: [&str; 6] = [OBJECTS, VIEW, FILES, PROPERTIES, GROUND, MESSAGES];
 
 /// Seconds between looks at whether another program changed the level file.
 const LOOK: f64 = 1.0;
@@ -52,7 +62,10 @@ fn arrangement() -> Layout {
     Layout::row([
         (
             0.2,
-            Layout::column([(0.6, Layout::tabs([OBJECTS])), (0.4, Layout::tabs([FILES]))]),
+            Layout::column([
+                (0.6, Layout::tabs([OBJECTS])),
+                (0.4, Layout::tabs([FILES, MESSAGES])),
+            ]),
         ),
         (0.57, Layout::tabs([VIEW])),
         (0.23, Layout::tabs([PROPERTIES, GROUND])),
@@ -62,12 +75,14 @@ fn arrangement() -> Layout {
 /// Something that the application around the screen has to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    /// Run the level as it is now, with [`Session::play`].
-    Play,
     /// Show another level instead. Everything here is saved or given up.
     Open(PathBuf),
+    /// Ask the person for another level. This one stays open until then.
+    Choose,
     /// Close the screen. Everything here is saved or given up.
     Close,
+    /// End the application. Everything here is saved or given up.
+    Quit,
 }
 
 /// What a frame of the screen needs from outside.
@@ -128,6 +143,14 @@ pub struct LevelScreen {
     /// The place under the mouse, for the line at the bottom.
     under: Option<DVec3>,
     request: Option<Request>,
+    playing: Option<Playing>,
+    messages: Messages,
+    /// Whether games may be heard.
+    pub sound: bool,
+    /// Counts what [`Stage`] has to know besides the editor's revision.
+    changes: u64,
+    /// Whether the mouse was changing the level in the last frame.
+    live: bool,
 }
 
 /// The panels, with what they show and change.
@@ -147,6 +170,10 @@ struct Panels<'a> {
     /// The brush was changed, so it is wanted in the view.
     brush: bool,
     seen: Option<Seen>,
+    playing: &'a mut Option<Playing>,
+    messages: &'a mut Messages,
+    /// Whether the game goes on after this frame.
+    game: Result<bool, String>,
 }
 
 impl DockContent for Panels<'_> {
@@ -156,6 +183,8 @@ impl DockContent for Panels<'_> {
             FILES => "Project Files".into(),
             PROPERTIES => "Properties".into(),
             GROUND => "Ground".into(),
+            MESSAGES => "Messages".into(),
+            VIEW if self.playing.is_some() => "Game".into(),
             _ => self.session.editor.level().name.clone(),
         }
     }
@@ -166,6 +195,8 @@ impl DockContent for Panels<'_> {
             FILES => Icon::Folder,
             PROPERTIES => Icon::Settings,
             GROUND => Icon::Curve,
+            MESSAGES => Icon::Info,
+            VIEW if self.playing.is_some() => Icon::Play,
             _ => Icon::Grid,
         })
     }
@@ -179,6 +210,14 @@ impl DockContent for Panels<'_> {
     }
 
     fn show(&mut self, ui: &mut Ui, panel: &str) {
+        if panel == VIEW
+            && let Some(playing) = self.playing
+        {
+            let id = ui.make_persistent_id("game");
+            self.view.measure(ui, ui.available_rect_before_wrap());
+            self.game = playing.show(ui, id, self.picture, self.messages);
+            return;
+        }
         if panel == VIEW {
             let seen = self
                 .view
@@ -211,6 +250,7 @@ impl DockContent for Panels<'_> {
                         Err(error) => self.problems.push(error),
                     }
                 }
+                MESSAGES => self.messages.show(ui),
                 _ => {}
             };
         });
@@ -239,6 +279,11 @@ impl LevelScreen {
             started: false,
             under: None,
             request: None,
+            playing: None,
+            messages: Messages::default(),
+            sound: true,
+            changes: 0,
+            live: false,
         }
     }
 
@@ -261,6 +306,21 @@ impl LevelScreen {
         &mut self.viewport
     }
 
+    /// The game that runs in the place of the 3D view, and for how many
+    /// seconds it has.
+    pub fn game(&self) -> Option<(&Game, f32)> {
+        self.playing.as_ref().map(Playing::game)
+    }
+
+    fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Show the person that something outside of the screen went wrong.
+    pub fn warn(&mut self, problem: impl Into<String>) {
+        self.toasts.push(ToastKind::Warning, problem.into());
+    }
+
     /// The arrangement of the panels, to keep for the next time.
     pub fn arrangement(&self) -> String {
         self.dock.save()
@@ -276,8 +336,8 @@ impl LevelScreen {
         self.next(Next::Leave(request));
     }
 
-    /// Show the screen in all the space of `ui`. `picture` is what the camera
-    /// of [`Self::viewport`] sees. Without one, the level shows as lines.
+    /// Show the screen in all the space of `ui`. `picture` comes from a
+    /// [`Stage`]. Without one, the level shows as lines.
     pub fn show(&mut self, ui: &mut Ui, picture: Option<TextureId>) -> ScreenOutput {
         let ctx = ui.ctx().clone();
         self.watch(&ctx);
@@ -317,6 +377,9 @@ impl LevelScreen {
             problems: Vec::new(),
             brush: false,
             seen: None,
+            playing: &mut self.playing,
+            messages: &mut self.messages,
+            game: Ok(true),
         };
         CentralPanel::default()
             .frame(Frame::new().fill(p.window))
@@ -329,8 +392,26 @@ impl LevelScreen {
             problems,
             brush,
             seen,
+            game,
             ..
         } = panels;
+        match game {
+            Ok(true) => {}
+            Ok(false) => self.stop(),
+            Err(error) => {
+                self.messages.add(LogLevel::Error, error);
+                self.stop();
+            }
+        }
+        if let Some(first) = self.messages.take_errors().first() {
+            let line = first.lines().next().unwrap_or_default();
+            self.toasts.push(ToastKind::Error, line);
+            self.dock.open(MESSAGES);
+        }
+        let live = self.session.editor.dragging() || self.session.editor.stroking();
+        if std::mem::replace(&mut self.live, live) || live {
+            self.changes += 1;
+        }
         for problem in problems {
             self.complain(&problem);
         }
@@ -380,7 +461,9 @@ impl LevelScreen {
         if !std::mem::replace(&mut self.started, true) {
             self.files.rescan(ctx, self.session.root());
         }
-        self.session.update();
+        if self.session.update() {
+            self.changes += 1;
+        }
         self.files.update();
         if self.session.loading() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -410,6 +493,7 @@ impl LevelScreen {
             viewport,
             commands,
             view,
+            playing,
             ..
         } = self;
         let editor = &session.editor;
@@ -436,6 +520,7 @@ impl LevelScreen {
             ("prefab_unpack", copy),
             ("reload", session.path().exists()),
             ("add_ground", editor.level().terrain.is_none()),
+            ("step", playing.as_ref().is_some_and(|game| game.paused)),
         ] {
             set(id, enabled, None);
         }
@@ -453,6 +538,14 @@ impl LevelScreen {
             ("colliders", Some(view.all_colliders)),
         ] {
             set(id, true, checked);
+        }
+        let paused = playing.as_ref().is_some_and(|game| game.paused);
+        set("pause", playing.is_some(), Some(paused));
+        if let Some(command) = commands.get_mut("play") {
+            (command.title, command.icon) = match playing {
+                Some(_) => ("Stop".to_owned(), Some(Icon::Stop)),
+                None => ("Play".to_owned(), Some(Icon::Play)),
+            };
         }
         for (id, name, step) in [
             ("undo", "Undo", editor.undo_label()),
@@ -474,6 +567,8 @@ impl LevelScreen {
         let on = |id: Option<studio_ui::Id>| id.is_some() && focus == id;
         let flying = self.view.takes_letters(&self.viewport);
         let letters = !flying && !on(self.outline.id) && !on(self.files.id);
+        // The game has the keyboard, apart from what stops it.
+        let game = self.playing.as_ref().is_some_and(|game| game.focused);
         // Delete in the list of files must not delete objects.
         let delete = !on(self.files.id);
         let mut off = Vec::new();
@@ -485,7 +580,9 @@ impl LevelScreen {
                 let held = shortcut.modifiers;
                 let typed = shortcut.key.name().chars().count() == 1;
                 let types = typed && !(held.ctrl || held.command || held.alt);
-                (types && !letters) || (command.id == "delete" && !delete)
+                (game && !commands::PLAY.contains(&command.id))
+                    || (types && !letters)
+                    || (command.id == "delete" && !delete)
             })
             .map(|command| command.id)
             .collect();
@@ -560,7 +657,9 @@ impl LevelScreen {
                 });
             }
             "reload" => self.next(Next::Reload),
+            "open" => self.request = Some(Request::Choose),
             "close" => self.next(Next::Leave(Request::Close)),
+            "quit" => self.next(Next::Leave(Request::Quit)),
             "undo" => {
                 editor.undo();
             }
@@ -648,10 +747,42 @@ impl LevelScreen {
             "panel_ground" => self.dock.open(GROUND),
             "rescan" => self.files.rescan(ctx, self.session.root()),
             "palette" => self.palette.open(),
-            "play" => self.request = Some(Request::Play),
+            "panel_messages" => self.dock.open(MESSAGES),
+            "play" if self.playing.is_some() => self.stop(),
+            "play" => self.play(),
+            "pause" => {
+                if let Some(game) = &mut self.playing {
+                    game.paused ^= true;
+                }
+            }
+            "step" => {
+                if let Some(game) = &mut self.playing {
+                    game.one_step = true;
+                }
+            }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Run the level as it is now, saved or not.
+    fn play(&mut self) {
+        self.viewport.cancel(&mut self.session.editor);
+        self.messages.clear();
+        let session = &mut self.session;
+        match Playing::start(session, self.sound, &mut self.messages) {
+            Ok(game) => {
+                self.playing = Some(game);
+                self.dock.open(VIEW);
+            }
+            Err(error) => self.messages.add(LogLevel::Error, error),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.playing = None;
+        // The renderer has the game's level now.
+        self.changes += 1;
     }
 
     fn save(&mut self, next: Option<Next>) {
@@ -685,6 +816,7 @@ impl LevelScreen {
     }
 
     fn go(&mut self, next: Next) {
+        self.stop();
         match next {
             Next::Leave(request) => self.request = Some(request),
             Next::Reload => {

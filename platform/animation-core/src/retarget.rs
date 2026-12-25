@@ -3,7 +3,8 @@
 //!
 //! Each mapped joint is turned, in model space, by as much as its source joint
 //! has turned from rest; bone lengths stay the target's. Both rest poses have
-//! to show the same stance (both T-poses, say), and joint scales are ignored.
+//! to show the same stance (both T-poses, say), or [`Retargeter::match_stance`]
+//! has to make up for the difference. Joint scales are ignored.
 
 use crate::AnimError;
 use crate::math::{Quat, Transform, Vec3};
@@ -43,9 +44,12 @@ pub struct Retargeter {
     target: Skeleton,
     /// Source joint for each target joint.
     map: Vec<Option<usize>>,
-    /// `(source, target)` joint whose travel from rest is copied.
-    hips: Option<(usize, usize)>,
+    /// Target joints whose travel from rest is copied: the hips and what is
+    /// mapped above them.
+    travels: Vec<bool>,
     scale: f64,
+    /// How each target joint is turned while the source rests.
+    stance: Vec<Quat>,
     source_rest: Vec<Placed>,
     target_rest: Vec<Placed>,
     source_now: Vec<Placed>,
@@ -55,7 +59,8 @@ pub struct Retargeter {
 impl Retargeter {
     /// `joints` pairs `(source name, target name)`. Unpaired target joints keep
     /// their rest rotation under their parent. `hips` names the pair that also
-    /// carries translation, scaled by the ratio of their rest heights.
+    /// carries translation, scaled by the ratio of their rest heights. Joints
+    /// above the hips, such as a root for the way of the whole figure, do too.
     pub fn new(
         source: &Skeleton,
         target: &Skeleton,
@@ -91,17 +96,69 @@ impl Retargeter {
             }
             None => 1.0,
         };
+        let mut travels = vec![false; target.joints.len()];
+        let mut next = hips.map(|(_, to)| to);
+        while let Some(to) = next {
+            travels[to] = map[to].is_some();
+            next = target.joints[to].parent;
+        }
         Ok(Self {
+            stance: target_rest.iter().map(|rest| rest.0).collect(),
             source_now: source_rest.clone(),
             target_now: target_rest.clone(),
             source: source.clone(),
             target: target.clone(),
             map,
-            hips,
+            travels,
             scale,
             source_rest,
             target_rest,
         })
+    }
+
+    /// Turns the limbs of the target to where those of the source point at
+    /// rest, so that arms held down go along with arms held out. Feet stay
+    /// flat on the ground as they are: joints lower than a sixth of the way
+    /// from the lowest joint to the highest that travels keep their rest.
+    pub fn match_stance(&mut self) {
+        let height = |i: usize| self.target_rest[i].1.y;
+        let all = 0..self.target.joints.len();
+        let lowest = all.clone().map(height).fold(f64::INFINITY, f64::min);
+        let hips = all.clone().filter(|i| self.travels[*i]).map(height);
+        let low = lowest + (hips.fold(lowest, f64::max) - lowest) / 6.0;
+
+        // The mapped joints next below each joint, with others left out.
+        let mut below = vec![Vec::new(); all.len()];
+        for i in all.clone().filter(|i| self.map[*i].is_some()) {
+            let mut above = self.target.joints[i].parent;
+            while let Some(parent) = above {
+                if self.map[parent].is_some() {
+                    below[parent].push(i);
+                    break;
+                }
+                above = self.target.joints[parent].parent;
+            }
+        }
+        let mut turns: Vec<Quat> = Vec::with_capacity(below.len());
+        for i in all {
+            let parent = self.target.joints[i].parent;
+            let mut turn = parent.map_or(Quat::IDENTITY, |parent| turns[parent]);
+            if let (Some(from), [child]) = (self.map[i], below[i].as_slice())
+                && let Some(child_from) = self.map[*child]
+            {
+                let here = turn.rotate_vec3(self.target_rest[*child].1 - self.target_rest[i].1);
+                let there = self.source_rest[child_from].1 - self.source_rest[from].1;
+                if here.length() > 1e-9 && there.length() > 1e-9 {
+                    let arc = Quat::from_rotation_arc(here.normalize(), there.normalize());
+                    turn = (arc * turn).normalized();
+                }
+            }
+            if height(i) < low {
+                turn = Quat::IDENTITY;
+            }
+            self.stance[i] = (turn * self.target_rest[i].0).normalized();
+            turns.push(turn);
+        }
     }
 
     /// Target size over source size, measured at the hips. Multiply root motion
@@ -130,9 +187,9 @@ impl Retargeter {
             let mut local = joint.rest;
             if let Some(s) = self.map[i] {
                 let turned = self.source_now[s].0 * self.source_rest[s].0.conjugate();
-                local.rotation = (to_parent * turned * self.target_rest[i].0).normalized();
+                local.rotation = (to_parent * turned * self.stance[i]).normalized();
             }
-            if let Some((s, _)) = self.hips.filter(|h| h.1 == i) {
+            if let Some(s) = self.map[i].filter(|_| self.travels[i]) {
                 let travel = self.source_now[s].1 - self.source_rest[s].1;
                 let wanted = self.target_rest[i].1 + travel * self.scale;
                 local.translation = to_parent.rotate_vec3(wanted - parent_position);

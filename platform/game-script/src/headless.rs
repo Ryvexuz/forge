@@ -18,9 +18,10 @@ use live_link::level_document::{
 };
 
 use crate::host::{
-    AnimationRequest, EntityId, GameHost, LevelRequest, LogLevel, Menu, RayHit, ScreenText,
-    ScriptBinding, SoundRequest, Spawned,
+    AnimationRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, LevelRequest,
+    LogLevel, Menu, Ray, RayHit, ScreenText, ScriptBinding, SoundRequest, Spawned,
 };
+use crate::net::{Call, CallTarget, PlayerId, Side};
 use crate::runtime::{Contact, ContactKind, Event, ScriptRuntime};
 use crate::shared::ScriptLimits;
 use crate::space::{place, scaled, unplace};
@@ -84,9 +85,18 @@ pub struct World {
     pub sounds: BTreeMap<u64, SoundRequest>,
     /// The last animation each entity was told to play.
     pub animations: BTreeMap<EntityId, AnimationRequest>,
+    /// The last value of each kind that each entity gave its animation graph.
+    pub graph_values: BTreeMap<(EntityId, String), GraphValue>,
     /// Survives restarts and level changes.
     pub saved: BTreeMap<String, ScriptValue>,
     pub log: Vec<(LogLevel, String)>,
+    /// What this computer is. Tests can make it one that only shows a game.
+    pub side: Side,
+    pub player: Option<PlayerId>,
+    pub owners: BTreeMap<EntityId, PlayerId>,
+    /// Calls to other computers, with whether they have to arrive.
+    pub sent: Vec<(Call, CallTarget, bool)>,
+    next_local: EntityId,
 }
 
 /// Levels, scripts and the state of one running game.
@@ -181,10 +191,15 @@ impl HeadlessGame {
             actions: std::mem::take(&mut old.actions),
             saved: std::mem::take(&mut old.saved),
             log: std::mem::take(&mut old.log),
+            side: old.side,
+            player: old.player,
             ..World::new(name, level)
         };
         for (id, binding) in self.world.add(entities)? {
             self.scripts.attach(id, binding);
+        }
+        if let Some(player) = self.world.player.filter(|_| self.world.side.server) {
+            self.scripts.player_changed(player, true);
         }
         Ok(())
     }
@@ -198,6 +213,15 @@ impl HeadlessGame {
 
     /// Plays one fixed step and one frame, then carries out what the scripts asked of the level.
     pub fn step(&mut self) -> Result<(), String> {
+        let time = self.scripts.time() + STEP;
+        let ids: Vec<EntityId> = self.world.things.keys().copied().collect();
+        for id in ids {
+            let owner = GameHost::owner(&self.world, id);
+            if owner.is_none() || owner == self.world.player {
+                self.scripts
+                    .control(&mut self.world, id, (time, STEP), false);
+            }
+        }
         let contacts = self.world.simulate(STEP as f32);
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
         self.scripts.frame_update(&mut self.world, STEP);
@@ -232,6 +256,7 @@ impl HeadlessGame {
             name: "menu".to_owned(),
             data: Some(ScriptValue::Map(data)),
             sender: None,
+            everywhere: false,
         };
         self.scripts.send_event(None, event);
         Ok(())
@@ -324,8 +349,17 @@ impl World {
             menus: BTreeMap::new(),
             sounds: BTreeMap::new(),
             animations: BTreeMap::new(),
+            graph_values: BTreeMap::new(),
             saved: BTreeMap::new(),
             log: Vec::new(),
+            side: Side {
+                server: true,
+                shows: true,
+            },
+            player: Some(1),
+            owners: BTreeMap::new(),
+            sent: Vec::new(),
+            next_local: FIRST_LOCAL_ID,
         }
     }
 
@@ -551,6 +585,39 @@ impl World {
 }
 
 impl GameHost for World {
+    fn side(&self) -> Side {
+        self.side
+    }
+
+    fn local_player(&self) -> Option<PlayerId> {
+        self.player
+    }
+
+    fn owner(&self, entity: EntityId) -> Option<PlayerId> {
+        let up = |id: &EntityId| self.things.get(id)?.parent;
+        std::iter::successors(Some(entity), up).find_map(|id| self.owners.get(&id).copied())
+    }
+
+    fn set_owner(&mut self, entity: EntityId, player: Option<PlayerId>) -> Result<(), String> {
+        self.thing(entity)?;
+        match player {
+            Some(player) => self.owners.insert(entity, player),
+            None => self.owners.remove(&entity),
+        };
+        Ok(())
+    }
+
+    fn send_call(
+        &mut self,
+        call: &Call,
+        to: CallTarget,
+        reliable: bool,
+        _max_bytes: usize,
+    ) -> Result<(), String> {
+        self.sent.push((call.clone(), to, reliable));
+        Ok(())
+    }
+
     fn exists(&self, entity: EntityId) -> bool {
         self.things.contains_key(&entity)
     }
@@ -658,8 +725,13 @@ impl GameHost for World {
         prefab: &str,
         transform: Transform,
         properties: BTreeMap<String, ScriptValue>,
+        everyone: bool,
     ) -> Result<Spawned, String> {
-        let root = self.next_id;
+        let next_id = match everyone {
+            true => &mut self.next_id,
+            false => &mut self.next_local,
+        };
+        let root = *next_id;
         let mut next = root + 1;
         let instance = PrefabInstance {
             prefab: prefab.to_owned(),
@@ -673,7 +745,7 @@ impl GameHost for World {
             .level
             .instantiate(&instance, root, &mut child_id, transform)
             .map_err(|e| e.to_string())?;
-        self.next_id = next;
+        *next_id = next;
         let scripts = self.add(entities)?;
         self.thing(root)?.properties.extend(properties);
         Ok(Spawned { root, scripts })
@@ -683,16 +755,17 @@ impl GameHost for World {
         for id in self.subtree(entity) {
             self.things.remove(&id);
             self.animations.remove(&id);
+            self.graph_values.retain(|(entity, _), _| *entity != id);
         }
     }
 
-    fn raycast(
-        &self,
-        origin: Vec3,
-        direction: Vec3,
-        max_distance: f32,
-        ignore: Option<EntityId>,
-    ) -> Option<RayHit> {
+    fn raycast(&self, ray: Ray) -> Option<RayHit> {
+        let Ray {
+            origin,
+            direction,
+            max_distance,
+            ignore,
+        } = ray;
         let ignored = ignore.map(|id| self.subtree(id)).unwrap_or_default();
         let mut nearest: Option<RayHit> = None;
         for (id, bounds) in self.colliders(|c| !matches!(c.body, Body::Sensor)) {
@@ -739,6 +812,30 @@ impl GameHost for World {
         }
         self.animations.insert(entity, request);
         Ok(())
+    }
+
+    fn set_graph_value(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        value: GraphValue,
+        _everyone: bool,
+    ) -> Result<(), String> {
+        self.thing(entity)?;
+        self.graph_values.insert((entity, name.to_owned()), value);
+        Ok(())
+    }
+
+    fn graph_state(&self, entity: EntityId, _machine: &str) -> Result<Option<String>, String> {
+        if self.exists(entity) {
+            Ok(None)
+        } else {
+            Err(format!("entity {entity} no longer exists"))
+        }
+    }
+
+    fn graph_motion(&self, _entity: EntityId) -> Option<GraphMotion> {
+        None
     }
 
     fn action(&self, action: &str) -> Result<f32, String> {

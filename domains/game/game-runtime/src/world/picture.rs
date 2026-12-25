@@ -81,7 +81,7 @@ impl Game {
                     place: rows(at),
                     joints: world
                         .animation(entity)
-                        .map(super::models::Animation::joints),
+                        .map(|animation| animation.joints(part)),
                 });
             }
             if let Some(light) = &parts.light {
@@ -108,6 +108,7 @@ impl Game {
                 view = Some((camera.active, shown));
             }
         }
+        let lines = world.screen().lines().into_iter();
         Picture {
             view: view.map_or_else(|| overview(settings.size), |(_, view)| view),
             sky: &settings.sky,
@@ -115,8 +116,20 @@ impl Game {
             fog: settings.fog.as_ref(),
             models,
             lights,
-            lines: world.screen().lines(),
+            lines: lines.chain(self.notice().map(notice)).collect(),
         }
+    }
+}
+
+/// Something about the game itself, below the middle of the screen.
+fn notice(text: String) -> Line {
+    Line {
+        text,
+        x: 0.5,
+        y: 0.7,
+        size: 0.05,
+        color: [1.0; 4],
+        centered: true,
     }
 }
 

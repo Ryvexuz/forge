@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use animation_core::graph_def::GraphDef;
 use asset_db::catalog::{gltf_json, resolve_uri};
 use foundation::json::JsonValue;
 use foundation::vec::{DVec3, Vec3};
@@ -90,10 +91,12 @@ impl Session {
     }
 
     /// Call this once for each frame. It never waits for a file. `true` if
-    /// models or problems changed.
+    /// models, the sky or problems changed.
     pub fn update(&mut self) -> bool {
-        let assets = &self.editor.level().assets;
-        let changed = self.files.update(assets);
+        let LevelDocument { assets, world, .. } = self.editor.level();
+        let sky = world.sky.texture.as_ref();
+        let sky = sky.and_then(|name| Some(assets.get(name)?.path.as_str()));
+        let changed = self.files.update(assets, sky);
         let models = assets.iter().filter(|(_, a)| a.kind == AssetKind::Model);
         let shapes: BTreeMap<_, _> = models
             .filter_map(|(name, asset)| {
@@ -122,6 +125,22 @@ impl Session {
         Some(&self.files.model(&asset.path)?.model)
     }
 
+    /// The models that are read, by asset name.
+    pub fn models(&self) -> impl Iterator<Item = (&str, &Arc<Model>)> + Clone {
+        let models = self.editor.level().assets.iter();
+        models
+            .filter(|(_, asset)| asset.kind == AssetKind::Model)
+            .filter_map(|(name, asset)| {
+                Some((name.as_str(), &self.files.model(&asset.path)?.model))
+            })
+    }
+
+    /// The file with the picture of the sky, if the level has one and it is
+    /// read.
+    pub fn sky(&self) -> Option<&Arc<[u8]>> {
+        self.files.sky()
+    }
+
     /// Files of the level that are missing or unusable, by asset name.
     pub fn problems(&self) -> Vec<(&str, &str)> {
         (self.editor.level().assets.iter())
@@ -144,8 +163,18 @@ impl Session {
             return refuse(format!("`{path}` is no file that a level can use"));
         };
         let mut paths = vec![(kind, path.to_owned())];
-        if kind == AssetKind::Model {
-            paths.extend(self.parts_of(path)?);
+        match kind {
+            AssetKind::Model => paths.extend(self.parts_of(path)?),
+            AssetKind::Animation => {
+                for file in self.files_of_graph(path)? {
+                    let parts = self.parts_of(&file)?;
+                    paths.push((AssetKind::Model, file));
+                    paths.extend(parts);
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                paths.retain(|(_, path)| seen.insert(path.clone()));
+            }
+            _ => {}
         }
         let table = &self.editor.level().assets;
         let mut new: Vec<(String, Asset)> = Vec::new();
@@ -168,6 +197,25 @@ impl Session {
             Some(name) => Ok((name, new)),
             None => refuse(format!("`{path}` is not in the level")),
         }
+    }
+
+    /// The models that an animation graph takes clips from.
+    fn files_of_graph(&self, path: &str) -> Result<Vec<String>, EditError> {
+        let bytes = Asset::from_file(&self.root, AssetKind::Animation, path)?.read(&self.root)?;
+        let wrong = |e: &dyn std::fmt::Display| EditError::Refused(format!("`{path}`: {e}"));
+        let text = String::from_utf8(bytes).map_err(|e| wrong(&e))?;
+        let graph = GraphDef::from_json(&text).map_err(|e| wrong(&e))?;
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let files = graph.clips.iter().filter_map(|clip| clip.file.as_ref());
+        let files = files.map(|file| {
+            let part = resolve_uri(folder, file)
+                .ok_or_else(|| wrong(&format!("it points outside the project: `{file}`")))?;
+            match kind_of(&part) {
+                Some(AssetKind::Model) => Ok(part),
+                _ => Err(wrong(&format!("`{file}` is no model"))),
+            }
+        });
+        files.collect()
     }
 
     /// The buffers and pictures of a glTF file.

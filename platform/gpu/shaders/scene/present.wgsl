@@ -20,6 +20,24 @@ fn neutral(light: vec3<f32>) -> vec3<f32> {
     return mix(color * (rolled / peak), vec3<f32>(rolled), white);
 }
 
+// The ACES reference and output transforms as Stephen Hill fitted them. Middle grey keeps its
+// brightness with the factor on the way in.
+fn film(light: vec3<f32>) -> vec3<f32> {
+    let into = mat3x3<f32>(
+        0.59719, 0.07600, 0.02840,
+        0.35458, 0.90834, 0.13383,
+        0.04823, 0.01566, 0.83777,
+    );
+    let back = mat3x3<f32>(
+        1.60475, -0.10208, -0.00327,
+        -0.53108, 1.10813, -0.07276,
+        -0.07367, -0.00605, 1.07602,
+    );
+    let v = into * (light / 0.6);
+    let bent = (v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.4329510) + 0.238081);
+    return clamp(back * bent, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn encode(c: vec3<f32>) -> vec3<f32> {
     let high = 1.055 * pow(max(c, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055;
     return select(high, c * 12.92, c <= vec3<f32>(0.0031308));
@@ -65,10 +83,17 @@ fn enlarged(uv: vec2<f32>) -> vec3<f32> {
 fn fs_present(in: Quad) -> @location(0) vec4<f32> {
     let at = vec2<i32>(in.clip.xy);
     var color: vec3<f32>;
+    var alpha: f32;
     if (g.finish.w > 0.5) {
         color = enlarged(in.uv);
+        alpha = textureSampleLevel(scene, linear_clamp, in.uv, 0.0).a;
     } else {
-        color = textureLoad(scene, at, 0).rgb;
+        let texel = textureLoad(scene, at, 0);
+        color = texel.rgb;
+        alpha = texel.a;
+    }
+    if (alpha < 1.0) {
+        color = color / max(alpha, 1e-3);
     }
     color = color + textureSampleLevel(bloom, linear_clamp, in.uv, 0.0).rgb * g.post.y;
     let off = in.uv - 0.5;
@@ -79,16 +104,28 @@ fn fs_present(in: Quad) -> @location(0) vec4<f32> {
     if (g.post.w != 1.0) {
         color = 0.18 * pow(max(color / 0.18, vec3<f32>(1e-6)), vec3<f32>(g.post.w));
     }
-    var shown = encode(neutral(color));
+    var shown: vec3<f32>;
+    if (g.tint.y > 0.5) {
+        shown = encode(film(color));
+    } else {
+        shown = encode(neutral(color));
+    }
 
     // One level of ordered noise hides banding in smooth skies.
     let noise = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2<f32>(0.06711056, 0.00583715))));
     shown = clamp(shown + (noise - 0.5) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
 
     let over = textureLoad(overlay, at, 0);
-    shown = over.rgb + shown * (1.0 - over.a);
+    if (alpha < 1.0) {
+        // The colour stays apart from the alpha, as image files have it.
+        let kept = alpha * (1.0 - over.a);
+        alpha = over.a + kept;
+        shown = (over.rgb + shown * kept) / max(alpha, 1e-3);
+    } else {
+        shown = over.rgb + shown * (1.0 - over.a);
+    }
     if (g.finish.z > 0.5) {
         shown = decode(shown);
     }
-    return vec4<f32>(shown, 1.0);
+    return vec4<f32>(shown, alpha);
 }

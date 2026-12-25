@@ -10,8 +10,8 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
 use super::{
-    Asset, AssetKind, Body, Camera, Collider, ComponentKind, Components, Content, Entity, Fog,
-    GroundLayer, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind,
+    Animation, Asset, AssetKind, Body, Camera, Collider, ComponentKind, Components, Content,
+    Entity, Fog, GroundLayer, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind,
     MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, Override, Prefab,
     PrefabInstance, PrefabNode, Script, Shape, Sound, Sun, Terrain, Value, WorldSettings,
 };
@@ -89,8 +89,14 @@ impl Writer {
     fn components(&mut self, c: &Components) {
         if let Some(model) = &c.model {
             let mut line = format!("model {}", model.asset);
-            if let Some(clip) = &model.animation {
-                let _ = write!(line, " animation {}", quoted(clip));
+            match &model.animation {
+                Some(Animation::Clip(clip)) => {
+                    let _ = write!(line, " animation {}", quoted(clip));
+                }
+                Some(Animation::Graph(asset)) => {
+                    let _ = write!(line, " graph {asset}");
+                }
+                None => {}
             }
             self.line(&line);
         }
@@ -484,9 +490,12 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "model" => {
             c.model = Some(Model {
                 asset: line.name("a model asset")?,
-                animation: match line.take("animation") {
-                    true => Some(line.text("a clip name")?),
-                    false => None,
+                animation: if line.take("animation") {
+                    Some(Animation::Clip(line.text("a clip name")?))
+                } else if line.take("graph") {
+                    Some(Animation::Graph(line.name("an animation asset")?))
+                } else {
+                    None
                 },
             });
         }

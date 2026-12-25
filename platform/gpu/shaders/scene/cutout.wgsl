@@ -1,0 +1,89 @@
+// Depth of model parts, where they are solid or where their texture has holes.
+struct Caster {
+    light: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(0) var<uniform> caster: Caster;
+@group(1) @binding(0) var<uniform> finish: Finish;
+@group(1) @binding(1) var base: texture_2d<f32>;
+@group(1) @binding(2) var base_way: sampler;
+
+struct CutIn {
+    @location(0) pos: vec3<f32>,
+    @location(2) uv: vec4<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) row_x: vec4<f32>,
+    @location(5) row_y: vec4<f32>,
+    @location(6) row_z: vec4<f32>,
+};
+
+struct CutOut {
+    @invariant @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) alpha: f32,
+};
+
+fn place(pos: vec3<f32>, x: vec4<f32>, y: vec4<f32>, z: vec4<f32>) -> vec3<f32> {
+    let p = vec4<f32>(pos, 1.0);
+    return vec3<f32>(dot(x, p), dot(y, p), dot(z, p));
+}
+
+fn cast_to(world: vec3<f32>) -> vec4<f32> {
+    let at = caster.light * vec4<f32>(world, 1.0);
+    // As in shadow.wgsl.
+    return vec4<f32>(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, max(at.z, 0.0), 1.0);
+}
+
+@vertex
+fn vs_depth(
+    @location(0) pos: vec3<f32>,
+    @location(4) row_x: vec4<f32>,
+    @location(5) row_y: vec4<f32>,
+    @location(6) row_z: vec4<f32>,
+) -> @invariant @builtin(position) vec4<f32> {
+    return g.view_proj * vec4<f32>(place(pos, row_x, row_y, row_z), 1.0);
+}
+
+@vertex
+fn vs_shadow(
+    @location(0) pos: vec3<f32>,
+    @location(4) row_x: vec4<f32>,
+    @location(5) row_y: vec4<f32>,
+    @location(6) row_z: vec4<f32>,
+) -> @builtin(position) vec4<f32> {
+    return cast_to(place(pos, row_x, row_y, row_z));
+}
+
+@vertex
+fn vs_cut_depth(in: CutIn) -> CutOut {
+    let clip = g.view_proj * vec4<f32>(place(in.pos, in.row_x, in.row_y, in.row_z), 1.0);
+    return CutOut(clip, map_at(finish.maps[0], in.uv), in.color.a);
+}
+
+@vertex
+fn vs_cut_shadow(in: CutIn) -> CutOut {
+    let clip = cast_to(place(in.pos, in.row_x, in.row_y, in.row_z));
+    return CutOut(clip, map_at(finish.maps[0], in.uv), in.color.a);
+}
+
+// Covers as many of the four samples as the edge of the hole leaves of the pixel. The scene pass
+// then draws only where the depth is equal.
+@fragment
+fn fs_cut_depth(in: CutOut) -> @builtin(sample_mask) u32 {
+    let alpha = textureSample(base, base_way, in.uv).a * finish.base.a * in.alpha;
+    let share = (alpha - finish.emissive.w) / max(fwidth(alpha), 1e-4) + 0.5;
+    var masks = array<u32, 5>(0u, 1u, 9u, 11u, 15u);
+    let mask = masks[u32(clamp(share, 0.0, 1.0) * 4.0 + 0.5)];
+    if (mask == 0u) {
+        discard;
+    }
+    return mask;
+}
+
+@fragment
+fn fs_cut_shadow(in: CutOut) {
+    if (textureSample(base, base_way, in.uv).a * finish.base.a * in.alpha < finish.emissive.w) {
+        discard;
+    }
+}

@@ -7,14 +7,14 @@ rust-version.workspace = true
 [dependencies]
 adaptive-geom = { path = "../../core/adaptive-geom" }
 bytemuck = { workspace = true }
+mediaio = { path = "../mediaio" }
 numerics = { path = "../../core/numerics", features = ["nedo"] }
 pollster = { workspace = true }
+scene = { path = "../../core/scene" }
 wgpu = { workspace = true }
 
 [dev-dependencies]
 log = "0.4"
-mediaio = { path = "../mediaio" }
-scene = { path = "../../core/scene" }
 
 [lints]
 workspace = true

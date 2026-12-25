@@ -71,6 +71,14 @@ impl View {
         self.up
     }
 
+    pub fn forward(&self) -> DVec3 {
+        self.forward
+    }
+
+    pub fn lens(&self) -> Lens {
+        self.lens
+    }
+
     /// World units one pixel covers at `depth` along the view.
     fn pixel(&self, depth: f64) -> f64 {
         let height = match self.lens {

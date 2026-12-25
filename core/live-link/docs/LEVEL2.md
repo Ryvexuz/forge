@@ -59,7 +59,7 @@ entity 1 "First coin"
 |---|---|
 | `world` | `size`, `gravity`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `stamp`, `heights`, `row`, `layer`, `mix`, `mix-row` |
-| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `script`, `data` |
+| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `script`, `animation`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below |
 | `entity` that is a copy | `copy-of PREFAB`, then `override NODE ...` with any component line, a placement, `param`, or `without COMPONENT` |
@@ -67,7 +67,7 @@ entity 1 "First coin"
 A child is placed in its parent's space, and the scales are multiplied along the child's own axes. Under a parent that is both turned
 and stretched unevenly this leaves out the skew that an exact product would have.
 
-Components: `model ASSET [animation "clip"]`, `collider box|sphere|capsule|mesh ... static|dynamic
+Components: `model ASSET [animation "clip" | graph ASSET]`, `collider box|sphere|capsule|mesh ... static|dynamic
 MASS|kinematic|character MASS|sensor [friction] [bounce] [offset]`, `light
 directional|point|spot ...`, `sound ASSET ...`, `camera ...`, `spawn GROUP`, `script ASSET` followed
 by `param` lines, `tags ...`, `property`. A `character` has to be a capsule. It stays upright, and
@@ -89,8 +89,8 @@ and without layers the game chooses a look by `surface`.
 
 Paths are relative to the project folder and use `/`. Refused, each with a message: absolute
 paths, `..`, links that lead out of the folder, names Windows cannot store, two entries for one
-file, files whose size or SHA-256 differs, and files that are too large (scripts 1 MiB, textures
-and sounds 256 MiB, models and data 1 GiB, 16 GiB per level). A model that points at other files
+file, files whose size or SHA-256 differs, and files that are too large (scripts 1 MiB,
+animation graphs 16 MiB, textures and sounds 256 MiB, models and data 1 GiB, 16 GiB per level). A model that points at other files
 needs those in the table too.
 
 `Asset::from_file` measures a file for the table. `LevelDocument::verify_assets` checks all of

@@ -2,6 +2,7 @@
 
 pub mod aabb;
 pub mod arena;
+pub mod base64_codec;
 pub mod bench;
 pub mod bvh;
 pub mod dynlib;
