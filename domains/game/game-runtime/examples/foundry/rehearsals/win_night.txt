@@ -87,6 +87,10 @@ go me -7.4 4.5 by camera
 wait 100
 go me 1 7.5 by camera
 wait 100
+# Late ones saw at the far side of the furnace: once more there.
+go me 7.6 4.5 by camera
+go me 7.6 -4.5 by camera
+go me 0 -6.6 by camera
 until 1500 Rules left = 0
 let go mouse:left
 until 30 Rules phase = rest
@@ -94,6 +98,8 @@ until 200 open cards
 wait 20
 click 640 330
 until 30 me chosen = 2
+go me -7.4 -4.5 by camera
+go me -7.4 4.5 by camera
 go me 1 7.5 by camera
 go me 0 14 by camera
 go me -18 14 by camera
@@ -255,6 +261,29 @@ go me -7.4 4.5 by camera
 wait 100
 go me 1 7.5 by camera
 wait 100
+# Late ones saw at the far side of the furnace: once more there.
+go me 7.6 4.5 by camera
+go me 7.6 -4.5 by camera
+go me 0 -6.6 by camera
+# Looks around for late ones.
+let go mouse:left
+aim 0 1 -26.6
+hold mouse:left
+wait 50
+look 350 0
+wait 50
+look 350 0
+wait 50
+look 350 0
+wait 50
+look 350 0
+wait 50
+look 350 0
+wait 50
+look 350 0
+wait 50
+look 350 0
+wait 50
 until 1500 Rules left = 0
 let go mouse:left
 until 30 Rules phase = rest
@@ -262,6 +291,8 @@ until 200 open cards
 wait 20
 click 640 330
 until 30 me chosen = 6
+go me -7.4 -4.5 by camera
+go me -7.4 4.5 by camera
 go me 1 7.5 by camera
 go me 0 14 by camera
 go me -18 14 by camera

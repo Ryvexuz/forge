@@ -22,7 +22,7 @@ network or type an address. The pause menu of whoever hosts shows the address.
 
 ## Play
 
-| | Keyboard and mouse | Gamepad |
+| | Keyboard and mouse | Gamepad (names of an Xbox one) |
 |---|---|---|
 | Walk, look | WASD, mouse | sticks |
 | Shoot | left button | right trigger |
@@ -59,6 +59,17 @@ the script that makes it, then `make_levels.py`, because levels hold the size an
 `scripts/rules.luau` runs the waves and has the values everybody sees, `machine.luau` thinks for
 machines, `worker.luau` is a player, `display.luau` draws what is on the screen, and all numbers of the
 game are in `scripts/lib/plan.luau`. `scripts/lib/company.luau` hosts and joins. Where the files and sounds come from: `ASSETS.md`.
+
+What people hold are entities of their own. `worker.luau` hangs the rivet gun on the joint `gun` and the
+hod with coal on `load` (`entity:attach_to`), and both hands reach for the grips (`entity:reach`). The
+clips move these two joints, never the hands. Chest and head follow the view (`entity:aim`). Whoever
+goes down lets go of everything, falls with `entity:go_limp`, and gets up from there (`entity:get_up`).
+Machines flinch at a rivet, and broken ones fall over, lie there glowing for a moment and burst. They
+keep their tag meanwhile, so scripts ask `mates.machines()` for those that still go on.
+
+A glow covers a whole model. That is why the barrel of the gun, which gets hot, is a model of its own
+(`barrel_of_gun.luau`). How hot something is goes over the network; every computer makes its own glow
+of it in `frame_update`.
 
 The walking grids in `make_levels.py` need cells that divide the radius: the engine rounds a radius up
 to whole cells, and a rounded colossus no longer fits between two columns.

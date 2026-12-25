@@ -15,8 +15,8 @@ replicate({
 	seat = "all",
 	chosen = "owner",
 	wounds = "owner",
-	-- The gun
-	gun = "owner",
+	-- The gun. Everybody sees how hot it is.
+	gun = "all",
 	jammed = "owner",
 	pause = "owner",
 	power = "owner",
@@ -32,7 +32,50 @@ replicate({
 	progress = "owner",
 })
 
-local state = persist({ hurt_at = -10, rises_at = 0, held = 0, held_on = "" })
+local state = persist({ hurt_at = -10, rises_at = 0, held = 0, held_on = "", gun = nil, hod = nil, tries_at = 0 })
+
+-- Where hands go on what they hold, next to its joint.
+local grips = {
+	gun = { ["hand.r"] = vector.create(0, -0.10, 0.02), ["hand.l"] = vector.create(0, -0.08, -0.30) },
+	load = { ["hand.r"] = vector.create(0.21, 0.02, 0.04), ["hand.l"] = vector.create(-0.21, 0.02, 0.04) },
+}
+
+local function hold(thing, joint, seconds)
+	thing:attach_to(entity, { joint = joint, seconds = seconds })
+	for hand, place in grips[joint] do
+		entity:reach(hand, thing, { position = place, seconds = seconds })
+	end
+end
+
+local function drop(thing)
+	thing:detach()
+	thing.velocity = entity.velocity + vector.create(math.random() - 0.5, 1.5, math.random() - 0.5)
+end
+
+local function take_coal(heap)
+	state.hod = world.spawn("hod", heap.position + vector.create(0, 1.2, 0))
+	hold(state.hod, "load", 0.35)
+	entity:set("loaded", true)
+end
+
+-- The coal is in the fire, or on the ground.
+local function lose_coal(falls)
+	entity:set("loaded", false)
+	local hod = state.hod
+	state.hod = nil
+	if hod and hod.valid then
+		if falls then
+			drop(hod)
+			task.delay(5, function()
+				if hod.valid then
+					hod:destroy()
+				end
+			end)
+		else
+			hod:destroy()
+		end
+	end
+end
 
 calls({
 	set_up = {
@@ -63,6 +106,16 @@ function start()
 	do
 		entity:set(key, value)
 	end
+	state.gun = world.spawn("rivet_gun", entity.position + vector.create(0, 1.2, 0))
+	hold(state.gun, "gun", 0)
+end
+
+function on_destroy()
+	for _, thing in { state.gun or false, state.hod or false } do
+		if thing and thing.valid then
+			thing:destroy()
+		end
+	end
 end
 
 function client_start()
@@ -81,7 +134,7 @@ end
 local function target(widest, reach)
 	local from, ahead = eye(), mates.ways(entity:get("yaw"), entity:get("pitch"))
 	local found, best = nil, math.cos(math.rad(widest))
-	for _, machine in world.find_all("machine") do
+	for _, machine in mates.machines() do
 		local way = machine.position + vector.create(0, machine:get("middle") or 0.7, 0) - from
 		local far = vector.magnitude(way)
 		local straight = vector.dot(way, ahead) / math.max(far, 0.1)
@@ -121,8 +174,8 @@ local function shoot()
 	local way = mates.unit(ahead + right * (math.random() - 0.5) * loose * 2 + up * (math.random() - 0.5) * loose * 2)
 	local from = eye()
 	local hit = net.raycast(from, way, 70, entity)
-	local straight = mates.ways(entity:get("yaw"), 0)
-	local muzzle = entity.position + vector.create(0, 1.20, 0) + right * 0.17 + straight * 0.80
+	-- The gun is where the hands have it.
+	local muzzle = entity:joint_place("gun") + ahead * 0.60
 	local goal = if hit then hit.point else from + way * 70
 	audio.play("rivet", { at = muzzle })
 	effects.play("muzzle", { at = muzzle, direction = way })
@@ -185,7 +238,7 @@ local function chance()
 	if entity:get("loaded") then
 		if vector.magnitude(mates.flat(furnace.position - at)) < 5.2 then
 			return "Feed the fire", 0.25, function()
-				entity:set("loaded", false)
+				lose_coal(false)
 				rules:send("coal")
 				local way = mates.unit(mates.flat(at - furnace.position))
 				effects.play("feed", { at = furnace.position + way * 2.6 + vector.create(0, 1.2, 0), direction = way + vector.create(0, 0.6, 0) })
@@ -205,7 +258,7 @@ local function chance()
 	local heap = mates.nearest("coal", at, 3.4)
 	if heap then
 		return "Take coal", 0.35, function()
-			entity:set("loaded", true)
+			take_coal(heap)
 			effects.play("coal_dust", { at = at + vector.create(0, 1, 0) })
 			audio.play("coal", { at = at })
 		end
@@ -303,7 +356,7 @@ function control(dt)
 	elseif fires then
 		speed *= 0.8
 	end
-	if down or working then
+	if down or working or entity.limp then
 		way = vector.zero
 	end
 	local old = entity.velocity
@@ -317,7 +370,11 @@ function control(dt)
 	entity:animate("side", vector.dot(now, right))
 	entity:animate("loaded", loaded)
 	entity:animate("working", working)
-	entity:animate("down", down)
+	-- Whoever holds the gun points it where they look, and the head goes along.
+	local far = if down then nil else eye() + mates.ways(yaw, entity:get("pitch")) * 30
+	local armed = not loaded and not working
+	entity:aim("chest", if armed then far else nil, { limit = 65 })
+	entity:aim("head", far, { limit = 60 })
 	gun(dt, down or loaded or working)
 	if net.is_server() then
 		if down then
@@ -330,6 +387,15 @@ function control(dt)
 	end
 end
 
+-- Whoever has no room to stand tries again a little later.
+local function stand_up()
+	if entity:get_up(0.6) then
+		hold(state.gun, "gun", 0.4)
+	else
+		state.tries_at = world.time() + 0.2
+	end
+end
+
 function fixed_update(dt)
 	if mates.halted() then
 		return
@@ -337,11 +403,16 @@ function fixed_update(dt)
 	local now = world.time()
 	if entity:get("down") then
 		if now >= state.rises_at then
-			on_event("rise")
 			local spot = world.find_all("start")[(entity:get("seat") - 1) % 4 + 1]
 			entity.position = spot.position
+			on_event("rise")
 		end
-	elseif now > state.hurt_at + 4 then
+		return
+	end
+	if entity.limp and now >= state.tries_at then
+		stand_up()
+	end
+	if now > state.hurt_at + 4 then
 		entity:set("hp", math.min(entity:get("hp_most"), entity:get("hp") + 9 * dt))
 	end
 end
@@ -350,19 +421,27 @@ function on_event(name, data)
 	if name == "hurt" and not entity:get("down") and not mates.halted() then
 		local grade = plan.grades[mates.rules():get("grade")]
 		local hp = entity:get("hp") - data.amount * grade.harm
+		local way = mates.unit(mates.flat(entity.position - data.from))
+		local chest = entity.position + vector.create(0, 1.3, 0) - way * 0.2
 		state.hurt_at = world.time()
 		entity:set("wounds", entity:get("wounds") + 1)
 		audio.play("hurt", { at = entity.position })
 		if hp <= 0 then
 			hp = 0
 			entity:set("down", true)
-			entity:set("loaded", false)
 			state.rises_at = world.time() + 7
 			audio.play("fall", { at = entity.position })
+			lose_coal(true)
+			drop(state.gun)
+			-- Not like a sack: the strength goes in half a second.
+			entity:go_limp({ push = way * 110 + vector.create(0, 25, 0), at = chest, stiff = 0.5, soften = 0.5 })
+		else
+			entity:flinch({ push = way * math.min(80, 25 + data.amount * 2), at = chest })
 		end
 		entity:set("hp", hp)
 	elseif name == "rise" and entity:get("down") then
 		entity:set("down", false)
+		stand_up()
 		entity:set("hp", entity:get("hp_most") * 0.6)
 		effects.play("done", { on = entity })
 		audio.play("rise", { at = entity.position })
