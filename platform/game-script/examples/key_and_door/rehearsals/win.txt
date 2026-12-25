@@ -33,3 +33,7 @@ let go w
 wait 80
 go Player 0 -10
 expect won
+expect reads "You escaped with"
+press "Play again"
+until 60 level gate
+expect playing

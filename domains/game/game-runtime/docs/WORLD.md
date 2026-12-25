@@ -26,7 +26,10 @@ loaded in parts.
 Asset paths start at the project folder. That is the one around `levels`, or the level's own folder
 if it is not called `levels`. The other version 2 levels in the same folder are the ones that
 `game.load_level("name")` can open. A level loads only if every asset is there with the size and hash
-that the level lists.
+that the level lists. After changing files without the level editor, this brings all levels of the
+folder up to date:
+
+    broadsword-game --level levels/gate.bslevel --refresh
 
 ## Steps and frames
 

@@ -26,6 +26,7 @@ fn main() -> ExitCode {
     let mut slot: Option<String> = None;
     let mut rehearsal: Option<PathBuf> = None;
     let mut stats = false;
+    let mut refresh = false;
     let mut online = OnlineArgs::default();
     let mut i = 0usize;
     while i < args.len() {
@@ -100,6 +101,7 @@ fn main() -> ExitCode {
                 rehearsal = Some(PathBuf::from(val));
             }
             "--stats" => stats = true,
+            "--refresh" => refresh = true,
             "--host" => online.host = true,
             "--server" => online.server = true,
             name @ ("--join" | "--listen" | "--name" | "--net-sim") => {
@@ -120,7 +122,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json> [--play]] [--smoke-frames <n>] [--corrupt-sim] [--renderer auto|gpu|cpu]\n       broadsword-game --level <version 2 .bslevel> [--stats] [--smoke-frames <n> | --slot <name> | --export <new folder> | --rehearse <file>]\n       broadsword-game --level <version 2 .bslevel> [--host | --server | --join <address>] [--listen <address:port>] [--name <name>] [--net-sim delay=100,jitter=20,loss=5]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --manifest checks an exported game and steps it for a few frames. Add --play to open it in a window. --smoke-frames always runs the check.\n  --renderer picks who draws the window: auto uses the GPU and falls back to the CPU, gpu fails without one.\n  --slot names the saved game that a version 2 level continues, `main` by default.\n  --stats shows in a corner of the window what the game costs: pictures a second, the GPU, the parts of a step and the most expensive scripts.\n  --export writes the game around a version 2 level to a folder that runs anywhere.\n  --rehearse plays a version 2 level by the instructions of a file, without a window, checks what they expect and writes the pictures they ask for.\n  --host plays and lets others join, --server only lets others join and opens no window. Both print the address for --join, which includes the key of the server, and listen at 0.0.0.0:7777 unless --listen says otherwise.\n  --name is what others see. --net-sim makes the line worse, in milliseconds and percent, to try a game under bad conditions."
+                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json> [--play]] [--smoke-frames <n>] [--corrupt-sim] [--renderer auto|gpu|cpu]\n       broadsword-game --level <version 2 .bslevel> [--stats] [--smoke-frames <n> | --slot <name> | --refresh | --export <new folder> | --rehearse <file>]\n       broadsword-game --level <version 2 .bslevel> [--host | --server | --join <address>] [--listen <address:port>] [--name <name>] [--net-sim delay=100,jitter=20,loss=5]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --manifest checks an exported game and steps it for a few frames. Add --play to open it in a window. --smoke-frames always runs the check.\n  --renderer picks who draws the window: auto uses the GPU and falls back to the CPU, gpu fails without one.\n  --slot names the saved game that a version 2 level continues, `main` by default.\n  --stats shows in a corner of the window what the game costs: pictures a second, the GPU, the parts of a step and the most expensive scripts.\n  --refresh writes the size and hash of every file into the levels, after files were changed outside of the editor. An asset line without them gets them.\n  --export writes the game around a version 2 level to a folder that runs anywhere.\n  --rehearse plays a version 2 level by the instructions of a file, without a window, checks what they expect and writes the pictures they ask for.\n  --host plays and lets others join, --server only lets others join and opens no window. Both print the address for --join, which includes the key of the server, and listen at 0.0.0.0:7777 unless --listen says otherwise.\n  --name is what others see. --net-sim makes the line worse, in milliseconds and percent, to try a game under bad conditions."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -143,7 +145,20 @@ fn main() -> ExitCode {
     };
     if let Some(source) = source {
         let old = campaign || corrupt_sim || renderer == RendererChoice::Cpu;
-        let result = if old {
+        let refreshed = match source {
+            Source::Level(level) if refresh => world::refresh(level, true).map(Some),
+            _ if refresh => Err("--refresh needs a version 2 --level".to_owned()),
+            _ => Ok(None),
+        };
+        let result = if let Err(error) = refreshed {
+            Err(error)
+        } else if let Ok(Some(levels)) = refreshed {
+            for (level, files) in &levels {
+                println!("{level}: {}", files.join(", "));
+            }
+            println!("broadsword_game: ok refreshed={}", levels.len());
+            Ok(())
+        } else if old {
             Err(
                 "--campaign, --corrupt-sim and --renderer cpu do not go with version 2 levels"
                     .to_owned(),
@@ -171,9 +186,21 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("broadsword_game: error: {err}");
+                if let Source::Level(level) = source
+                    && !refresh
+                    && world::refresh(level, false).is_ok_and(|levels| !levels.is_empty())
+                {
+                    eprintln!(
+                        "Files have changed since the levels were written. Run the same --level with --refresh, or open the level in the editor."
+                    );
+                }
                 ExitCode::from(1)
             }
         };
+    }
+    if refresh {
+        eprintln!("broadsword_game: error: --refresh needs a version 2 --level");
+        return ExitCode::from(1);
     }
     if export.is_some()
         || slot.is_some()

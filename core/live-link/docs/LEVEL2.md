@@ -53,6 +53,10 @@ entity 1 "First coin"
   override 1 param speed number 180
 ```
 
+`sha256` and `bytes` make sure that a level gets the very files it was made with. Nobody has to write them:
+`broadsword-game --level levels/yard.bslevel --refresh` adds and corrects them in every level of the folder
+and leaves the rest of the text as it is. The level editor does the same by itself.
+
 ## Lines
 
 | Block | Lines |

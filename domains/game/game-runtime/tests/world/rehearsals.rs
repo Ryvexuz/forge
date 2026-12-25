@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use game_runtime::world::{CostReport, Outcome, Rehearsed, Source, rehearse};
+use game_runtime::world::{CostReport, Outcome, Rehearsed, Source, refresh, rehearse};
 use game_script::ScriptCost;
 
 use crate::support::{Folder, copy_folder, key_and_door, start, step};
@@ -20,8 +20,10 @@ fn the_rehearsal_of_the_example_game_wins_it_every_time() {
     let level = key_and_door().join("levels/gate.bslevel");
     let file = key_and_door().join("rehearsals/win.txt");
     let first = rehearse(Source::Level(&level), &file).unwrap();
-    assert!(matches!(first.outcome, Outcome::Won(_)), "{first}");
-    assert_eq!(first.level, "vault");
+    assert_eq!(
+        (first.level.as_str(), first.outcome.clone()),
+        ("gate", Outcome::Playing)
+    );
     assert_eq!(rehearse(Source::Level(&level), &file).unwrap(), first);
 }
 
@@ -100,4 +102,27 @@ fn what_a_step_costs_is_counted_by_part_and_script_and_changes_nothing() {
     assert_eq!(guard.calls, 30);
     assert!(guard.time > Duration::ZERO);
     assert!(counted.take_costs().steps.is_empty());
+}
+
+#[test]
+fn changed_scripts_are_taken_over_by_all_levels_of_a_game() {
+    let folder = Folder::new("refresh");
+    copy_folder(&key_and_door(), &folder.0);
+    let level = folder.0.join("levels/gate.bslevel");
+    assert!(refresh(&level, false).unwrap().is_empty());
+    let script = folder.0.join("scripts/key.luau");
+    let text = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(&script, text + "\n-- Changed.\n").unwrap();
+    let play = folder.0.join("rehearsals/win.txt");
+    let error = rehearse(Source::Level(&level), &play).unwrap_err();
+    assert!(error.contains("scripts/key.luau"), "{error}");
+    let both = ["gate.bslevel", "vault.bslevel"].map(|name| {
+        let files = vec!["scripts/key.luau".to_owned()];
+        (name.to_owned(), files)
+    });
+    // Looking changes nothing.
+    assert_eq!(refresh(&level, false).unwrap(), both.clone().into());
+    assert_eq!(refresh(&level, true).unwrap(), both.into());
+    assert!(refresh(&level, true).unwrap().is_empty());
+    rehearse(Source::Level(&level), &play).unwrap();
 }
