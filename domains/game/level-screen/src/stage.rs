@@ -188,6 +188,13 @@ impl Stage {
         });
     }
 
+    /// The next picture is of another [`LevelScreen`].
+    pub fn forget(&mut self) {
+        self.current = false;
+        self.drawn = None;
+        self.level = None;
+    }
+
     /// Let go of the picture. Call this before the stage is dropped, unless
     /// the output goes, too.
     pub fn close(&mut self, output: &mut GpuOutput) {

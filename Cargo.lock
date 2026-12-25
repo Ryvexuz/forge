@@ -83,7 +83,7 @@ dependencies = [
  "adaptive-geom",
  "bytemuck",
  "gpu",
- "pollster",
+ "pollster 0.4.0",
  "wgpu",
 ]
 
@@ -890,6 +890,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.2",
+ "block2",
+ "libc",
  "objc2",
 ]
 
@@ -1771,7 +1773,7 @@ dependencies = [
  "log",
  "mediaio",
  "numerics",
- "pollster",
+ "pollster 0.4.0",
  "scene",
  "wgpu",
 ]
@@ -2639,6 +2641,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-app-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2",
+ "objc2",
+ "objc2-foundation",
+ "objc2-uniform-type-identifiers",
+]
+
+[[package]]
 name = "objc2-core-foundation"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2713,6 +2728,16 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-metal",
+]
+
+[[package]]
+name = "objc2-uniform-type-identifiers"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7902ac02859fc1f7045f8b598c63f1ae0cc7efeaa06a9bc9f3d9a3c955974fa4"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
 ]
 
 [[package]]
@@ -2889,6 +2914,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "percent-encoding"
+version = "2.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
 name = "phf"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2986,6 +3017,12 @@ name = "pollster"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
+
+[[package]]
+name = "pollster"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
 
 [[package]]
 name = "polycool"
@@ -3204,7 +3241,7 @@ dependencies = [
  "brush-engine",
  "bytemuck",
  "gpu",
- "pollster",
+ "pollster 0.4.0",
  "wgpu",
 ]
 
@@ -3347,7 +3384,7 @@ dependencies = [
  "gltf",
  "gpu",
  "image",
- "pollster",
+ "pollster 0.4.0",
  "wgpu",
  "window-input",
 ]
@@ -3357,6 +3394,31 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
+
+[[package]]
+name = "rfd"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4b9d4857b10297ffb0f64cae711e983a7aeaee561848d56d429d3858bd8ed93"
+dependencies = [
+ "block2",
+ "dispatch2",
+ "js-sys",
+ "libc",
+ "log",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-uniform-type-identifiers",
+ "percent-encoding",
+ "pollster 1.0.3",
+ "raw-window-handle",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "rigging-tools"
@@ -3535,7 +3597,7 @@ dependencies = [
  "bytemuck",
  "gpu",
  "mesh-kernel",
- "pollster",
+ "pollster 0.4.0",
  "procedural-geometry",
  "scene",
  "wgpu",
@@ -3820,6 +3882,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "studio"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+ "game-editor",
+ "game-runtime",
+ "game-script",
+ "gpu",
+ "level-screen",
+ "rfd",
+ "studio-ui",
+ "window-input",
 ]
 
 [[package]]
@@ -4275,7 +4352,7 @@ dependencies = [
  "foundation",
  "gpu",
  "mediaio",
- "pollster",
+ "pollster 0.4.0",
  "wgpu",
 ]
 

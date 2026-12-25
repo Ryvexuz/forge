@@ -77,8 +77,12 @@ fn arrangement() -> Layout {
 pub enum Request {
     /// Show another level instead. Everything here is saved or given up.
     Open(PathBuf),
+    /// Ask the person for another level. This one stays open until then.
+    Choose,
     /// Close the screen. Everything here is saved or given up.
     Close,
+    /// End the application. Everything here is saved or given up.
+    Quit,
 }
 
 /// What a frame of the screen needs from outside.
@@ -653,7 +657,9 @@ impl LevelScreen {
                 });
             }
             "reload" => self.next(Next::Reload),
+            "open" => self.request = Some(Request::Choose),
             "close" => self.next(Next::Leave(Request::Close)),
+            "quit" => self.next(Next::Leave(Request::Quit)),
             "undo" => {
                 editor.undo();
             }

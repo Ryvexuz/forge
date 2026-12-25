@@ -7,7 +7,7 @@ This document provides machine-verified third-party license notices, copyright a
 ## Supply-Chain Zero-GPL Summary
 
 - **Root Harness (`crates/broadsword`):** `1` workspace crate, `0` external third-party crates (pure Rust `std`-only).
-- **Forge Workspace (`projects/forge`):** `70` workspace crates, `433` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
+- **Forge Workspace (`projects/forge`):** `71` workspace crates, `438` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
 - **Native C/C++ Bundles (`shared/native/`):** `10` staged bundles (`0` GPL-linked libraries; dynamic unmodified LGPL only for `ffmpeg-lgpl`, `occt`, `proj-gdal`; `libx264`/`libx265`/`xvid` excluded; `libopenh264` enabled).
 - **Automated Gate:** `python -I -B scripts/check_licenses.py` and `python -I -B scripts/native_deps.py verify-manifest`.
 
@@ -15,7 +15,7 @@ This document provides machine-verified third-party license notices, copyright a
 
 ## 1. Forge Workspace Resolved Third-Party Rust Crates
 
-Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **433**.
+Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **438**.
 
 Key adopted libraries include `egui` (`0.38.1`, `MIT OR Apache-2.0`), `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`), `wgpu` (`30.0.2`, `MIT OR Apache-2.0`), `rapier3d` (`0.36.1`, `Apache-2.0`), `parry3d` (`0.31.1`, `Apache-2.0`), `robust` (`1.2.0`, `MIT/Apache-2.0`), `meshopt` (`0.7.0`, `MIT`), `rkyv` (`0.8.18`, `MIT`), `lz4_flex` (`0.14.2`, `MIT`), `rustfft` (`6.4.1`, `MIT OR Apache-2.0`), `tree-sitter` (`0.27.2`, `MIT`), `wasmi` (`2.0.5`, `MIT OR Apache-2.0`), `exr` (`1.74.3`, `BSD-3-Clause`), `png` (`0.17.16`, `MIT OR Apache-2.0`), `rustybuzz` (`0.20.1`, `MIT`), `ttf-parser` (`0.25.1`, `MIT OR Apache-2.0`), and `openusd` / `openusd-schemas` (`0.9.0`, `MIT OR Apache-2.0`).
 
@@ -232,6 +232,7 @@ Key adopted libraries include `egui` (`0.38.1`, `MIT OR Apache-2.0`), `faer` (`0
 | `num-traits` | `0.2.19` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-traits | The Rust Project Developers |
 | `num_cpus` | `1.17.0` | `MIT OR Apache-2.0` | https://github.com/seanmonstar/num_cpus | Sean McArthur <sean@seanmonstar.com> |
 | `objc2` | `0.6.5` | `MIT` | https://github.com/madsmtm/objc2 | Mads Marquart <mads@marquart.dk> |
+| `objc2-app-kit` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/madsmtm/objc2 | See repository |
 | `objc2-core-foundation` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/madsmtm/objc2 | objc2-core-foundation |
 | `objc2-core-graphics` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/madsmtm/objc2 | objc2-core-graphics |
 | `objc2-encode` | `4.1.0` | `MIT` | https://github.com/madsmtm/objc2 | Mads Marquart <mads@marquart.dk> |
@@ -239,6 +240,7 @@ Key adopted libraries include `egui` (`0.38.1`, `MIT OR Apache-2.0`), `faer` (`0
 | `objc2-io-surface` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/madsmtm/objc2 | objc2-io-surface |
 | `objc2-metal` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/madsmtm/objc2 | objc2-metal |
 | `objc2-quartz-core` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/madsmtm/objc2 | objc2-quartz-core |
+| `objc2-uniform-type-identifiers` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/madsmtm/objc2 | See repository |
 | `once_cell` | `1.21.4` | `MIT OR Apache-2.0` | https://github.com/matklad/once_cell | Aleksey Kladov <aleksey.kladov@gmail.com> |
 | `openusd` | `0.9.0` | `MIT` | https://github.com/mxpv/openusd | *(not specified in Cargo metadata)* |
 | `openusd-build` | `0.9.0` | `MIT` | https://github.com/mxpv/openusd | *(not specified in Cargo metadata)* |
@@ -251,6 +253,7 @@ Key adopted libraries include `egui` (`0.38.1`, `MIT OR Apache-2.0`), `faer` (`0
 | `parry3d` | `0.31.1` | `Apache-2.0` | https://github.com/dimforge/parry | Sébastien Crozet <developer@crozet.re> |
 | `paste` | `1.0.15` | `MIT OR Apache-2.0` | https://github.com/dtolnay/paste | David Tolnay <dtolnay@gmail.com> |
 | `peniko` | `0.6.1` | `Apache-2.0 OR MIT` | https://github.com/linebender/peniko | peniko |
+| `percent-encoding` | `2.3.2` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url/ | The rust-url developers |
 | `phf` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf | Steven Fackler <sfackler@gmail.com> |
 | `phf_generator` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf | Steven Fackler <sfackler@gmail.com> |
 | `phf_macros` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf | Steven Fackler <sfackler@gmail.com> |
@@ -261,6 +264,7 @@ Key adopted libraries include `egui` (`0.38.1`, `MIT OR Apache-2.0`), `faer` (`0
 | `png` | `0.17.16` | `MIT OR Apache-2.0` | https://github.com/image-rs/image-png | The image-rs Developers |
 | `polling` | `3.12.0` | `Apache-2.0 OR MIT` | https://github.com/smol-rs/polling | Stjepan Glavina <stjepang@gmail.com>, John Nunley <dev@notgull.net> |
 | `pollster` | `0.4.0` | `Apache-2.0/MIT` | https://github.com/zesterer/pollster | Joshua Barretto <joshua.s.barretto@gmail.com> |
+| `pollster` | `1.0.3` | `MIT OR Apache-2.0` | https://github.com/zesterer/pollster | Joshua Barretto <joshua@jsbarretto.com> |
 | `polycool` | `0.4.0` | `MIT OR Apache-2.0` | https://github.com/linebender/kurbo | polycool |
 | `portable-atomic` | `1.15.0` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/portable-atomic | portable-atomic |
 | `portable-atomic-util` | `0.2.8` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/portable-atomic-util | portable-atomic-util |
@@ -297,6 +301,7 @@ Key adopted libraries include `egui` (`0.38.1`, `MIT OR Apache-2.0`), `faer` (`0
 | `regex-syntax` | `0.8.12` | `MIT OR Apache-2.0` | https://github.com/rust-lang/regex | The Rust Project Developers, Andrew Gallant <jamslam@gmail.com> |
 | `rend` | `0.5.4` | `MIT` | https://github.com/djkoloski/rend | David Koloski <djkoloski@gmail.com> |
 | `renderdoc-sys` | `1.1.0` | `MIT OR Apache-2.0` | https://github.com/ebkalderon/renderdoc-rs | Eyal Kalderon <ebkalderon@gmail.com> |
+| `rfd` | `0.18.0` | `MIT` | https://github.com/PolyMeilex/rfd | Poly <marynczak.bartlomiej@gmail.com> |
 | `rkyv` | `0.8.18` | `MIT` | https://github.com/rkyv/rkyv | David Koloski <djkoloski@gmail.com> |
 | `rkyv_derive` | `0.8.18` | `MIT` | https://github.com/rkyv/rkyv | David Koloski <djkoloski@gmail.com> |
 | `robust` | `1.2.0` | `MIT OR Apache-2.0` | https://github.com/georust/robust | The Spade Developers, The GeoRust Developers |

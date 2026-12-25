@@ -1,0 +1,28 @@
+[package]
+name = "studio"
+version = "0.1.0"
+edition.workspace = true
+# studio-ui needs it.
+rust-version = "1.95"
+publish = false
+description = "Studio on the new interface: a start page and the level editor in a real window"
+
+[[bin]]
+name = "forge-studio"
+path = "src/main.rs"
+
+[dependencies]
+foundation = { path = "../../core/foundation" }
+game-editor = { path = "../../domains/game/game-editor" }
+game-runtime = { path = "../../domains/game/game-runtime" }
+gpu = { path = "../../platform/gpu" }
+level-screen = { path = "../../domains/game/level-screen" }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+studio-ui = { path = "../../platform/ui" }
+
+[dev-dependencies]
+game-script = { path = "../../platform/game-script" }
+window-input = { path = "../../platform/window-input" }
+
+[lints]
+workspace = true

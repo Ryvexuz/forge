@@ -16,7 +16,9 @@ pub fn all() -> CommandSet {
             .shortcut(ctrl(Key::S)),
         new("save_as", "File", "Save As…").shortcut(ctrl_shift(Key::S)),
         new("reload", "File", "Reload From Disk"),
+        new("open", "File", "Open…").shortcut(ctrl(Key::O)),
         new("close", "File", "Close Level").shortcut(ctrl(Key::W)),
+        new("quit", "File", "Quit").shortcut(ctrl(Key::Q)),
         new("undo", "Edit", "Undo")
             .icon(Icon::Undo)
             .shortcut(ctrl(Key::Z)),
@@ -134,11 +136,14 @@ pub fn menus() -> Vec<Menu> {
         Menu::new(
             "File",
             [
+                Command("open"),
+                Separator,
                 Command("save"),
                 Command("save_as"),
                 Command("reload"),
                 Separator,
                 Command("close"),
+                Command("quit"),
             ],
         ),
         Menu::new(

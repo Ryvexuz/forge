@@ -4,6 +4,7 @@
 //! role and value, and report changes as an [`Edit`].
 
 pub mod button;
+pub mod card;
 pub mod choice;
 pub mod color;
 pub mod curve;
