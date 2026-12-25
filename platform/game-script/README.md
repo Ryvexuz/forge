@@ -386,10 +386,34 @@ end
   it is another blow. The model can also be on an entity below.
 - The entity goes along and is on the ground below the hips. It has no collider meanwhile: the limbs are what
   others hit. `entity.velocity` and walking do nothing. Rays, explosions and touches name the entity.
+- `stiff`, from 0 to 1, is the strength that is left. The limbs pull toward what the figure plays, and clips and graphs
+  go on meanwhile: at 1 somebody falls like a tree, at 0.3 they sag, and with a clip of somebody who struggles they do
+  that on the ground. `soften = 2` lets the strength go in two seconds. `entity:go_limp({ stiff = 0 })` ends it at once.
+  Nobody keeps their balance by this.
 - `entity:get_up(seconds)` puts it on its feet near to where it lies, facing the way it will stand, and goes
   back to its animation in that time, 0.5 unless said otherwise. It returns `"back"` or `"front"` for the
   side it lay on, for the right clip, or `nil` if it did not lie there or has no room to stand.
-- Clips and graphs that are told to play meanwhile begin when it is up.
+- Without strength, clips and graphs that are told to play meanwhile begin when it is up.
+
+Somebody who is hit and stays on their feet gives way and comes back, on top of whatever they play:
+
+```lua
+function on_event(name, data)
+    if name == "shot" then
+        local hit = entity:limb_at(data.from, data.way)
+        entity:flinch({ push = data.way * 40, at = hit and hit.point })
+        health -= if hit and hit.limb == "head" then 100 else 30
+    end
+end
+```
+
+- `entity:flinch({ push, at, stiff })` turns the limb that is hit, and less and less of what it hangs on. `push` is
+  as for `go_limp`: 20 to 80 newton seconds suit a grown person. `stiff` is 0.4 unless given. Knees and elbows do not
+  bend the wrong way, and feet and collider stay where they are. On somebody limp it is a push.
+- `entity:limb_at(origin, direction, distance)` returns the limb that a ray hits first as `{ limb, point, normal,
+  distance }`, or `nil`. `limb` is the name of the joint. It looks at this figure only, as it is now: `world.raycast` says
+  whether anything is in between. The collider of a character is wider than the figure, so a ray can hit one and
+  not the other.
 
 In `headless::HeadlessGame` nobody falls.
 

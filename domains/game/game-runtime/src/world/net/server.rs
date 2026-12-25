@@ -29,8 +29,9 @@ use super::state::{
     write_motion, write_state,
 };
 use super::wire::{
-    Command, Commands, EffectLine, FromPlayer, FromServer, Identity, Loose, MusicLine, PlayerLine,
-    SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose, write_args,
+    BlowLine, Command, Commands, EffectLine, FromPlayer, FromServer, Identity, Loose, MusicLine,
+    PlayerLine, SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose,
+    write_args,
 };
 use super::{HostOptions, fingerprint, take_first};
 
@@ -1234,6 +1235,18 @@ impl Server {
                 for (peer, _) in &ready {
                     self.tell(*peer, &FromServer::StopEffect { round, handle });
                 }
+            }
+        }
+        for (entity, push, stiff) in std::mem::take(&mut world.party.news.blows) {
+            let blow = FromServer::Blow(BlowLine {
+                round: self.round,
+                step: self.step,
+                entity,
+                push,
+                stiff,
+            });
+            for (peer, _) in &ready {
+                self.tell_loosely(*peer, &blow);
             }
         }
         for new in std::mem::take(&mut world.party.news.calls) {

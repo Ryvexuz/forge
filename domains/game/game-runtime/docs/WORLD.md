@@ -128,6 +128,9 @@ end
   them; the pose follows the limbs, and joints without one keep the angle they had. A body that lies still
   sleeps and costs next to nothing. Characters walk through bodies, and everything else hits them.
   Bodies stay as they lie in saved games and in parts of the level that sleep.
+- With `stiff` its joints get muscles: springs toward the pose that the figure would be in, as strong as limbs of that
+  size and weight need, some 100 newton metres in a knee of 70 kg. `entity:flinch()` needs no bodies. Every limb
+  has a spring about its joint, on top of the clips and graphs. A blow is over in about a second, and no saved game has it.
 - [Swords, riders and crates](../../../../platform/game-script/README.md#carrying-things) go along with a joint or
   with a whole entity. After each step they are where the pose has the joint, and in each picture exactly where
   the figure is drawn. What is carried is so in saved games and in parts of the level that sleep, and is loaded where

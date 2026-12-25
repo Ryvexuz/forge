@@ -22,6 +22,12 @@ function on_event(name, data)
     elseif name == "kicked" then
         entity:go_limp({ push = vector.create(0, 0, -220), at = entity.position + vector.create(0, 0.5, 0) })
     elseif name == "up" then print(entity:get_up(0.4), entity.limp)
+    elseif name == "brace" then entity:go_limp({ stiff = 1 })
+    elseif name == "tire" then entity:go_limp({ stiff = 1, soften = 1 })
+    elseif name == "walk" then entity:play_animation("walk", { loop = true })
+    elseif name == "struggle" then entity:go_limp({ stiff = 0.6 })
+    elseif name == "hit" then
+        entity:flinch({ push = vector.create(0, 0, 60), at = entity.position + vector.create(0, 0.45, -0.1) })
     elseif name == "boom" then world.blast(entity.position + vector.create(-1, 0, 0), 5, 900)
     end
 end
@@ -107,6 +113,27 @@ pub fn around(all: &[Vec3]) -> (Vec3, Vec3) {
     all.iter().fold((all[0], all[0]), |(low, high), at| {
         (low.min(*at), high.max(*at))
     })
+}
+
+/// The farthest that a corner of a figure is from where it was.
+pub fn farthest(before: &[Vec3], now: &[Vec3]) -> f32 {
+    let pairs = before.iter().zip(now);
+    pairs.map(|(a, b)| (*a - *b).length()).fold(0.0, f32::max)
+}
+
+/// About how far the corners of a figure are apart at most.
+fn length(all: &[Vec3]) -> f32 {
+    let (first, last) = all.iter().fold((all[0], all[0]), |(a, b), at| {
+        let farther = |from: Vec3, old: Vec3| (*at - from).length() > (old - from).length();
+        if farther(a, b) {
+            (a, *at)
+        } else if farther(b, a) {
+            (*at, b)
+        } else {
+            (a, b)
+        }
+    });
+    (first - last).length()
 }
 
 fn person(number: u32, name: &str, at: &str, rest: &str) -> String {
@@ -323,6 +350,7 @@ fn bodies_lie_as_they_were_left_when_they_sleep_and_in_the_saved_game() {
             "{}{}",
             person(11, "Guy", "24 0.9 13", ""),
             person(12, "Corpse", "24 0.9 3", "  ragdoll limp\n")
+                + &person(13, "Firm", "20 0.9 8", "")
         ),
     );
     let level = write(&folder, &[("walker", WALKER)], &body);
@@ -338,6 +366,9 @@ fn bodies_lie_as_they_were_left_when_they_sleep_and_in_the_saved_game() {
     };
     let mut game = play();
     tell(&mut game, "Guy", "shot");
+    tell(&mut game, "Firm", "shot");
+    step(&mut game);
+    tell(&mut game, "Firm", "brace");
     wait(&mut game, 300);
     tell(&mut game, "Corpse", "up");
     wait(&mut game, 60);
@@ -362,6 +393,9 @@ fn bodies_lie_as_they_were_left_when_they_sleep_and_in_the_saved_game() {
     same(&look(&game), &lying);
     let is_limp = |name: &str| game.world().is_limp(id(&game, name));
     assert!(is_limp("Guy") && !is_limp("Corpse"));
+    // Who was firm still is.
+    let long = length(&corners(&game, id(&game, "Firm")));
+    assert!(is_limp("Firm") && long > 1.6, "{long}");
     assert!((position(&game, "Corpse") - corpse).length() < 0.02);
     assert!((position(&game, "Guy") - guy).length() < 0.02);
 }
@@ -394,4 +428,192 @@ fn a_heap_of_bodies_comes_to_rest_until_one_of_them_is_hit() {
         .zip(&before[4])
         .any(|(a, b)| (*a - *b).length() > 0.05);
     assert!(moved, "a blow wakes them");
+}
+
+#[test]
+fn a_figure_with_strength_keeps_its_pose_until_that_is_gone() {
+    let people = ["Loose", "Firm", "Tired"].into_iter().zip(1..);
+    let people = people.map(|(name, n)| person(n, name, &format!("{} 0.9 0", n * 3), ""));
+    let body = format!("{FLOOR}{}", people.collect::<String>());
+    let (_folder, mut game) = game("firm", &[], &body);
+    wait(&mut game, 30);
+    for (name, how) in [("Loose", "drop"), ("Firm", "brace"), ("Tired", "tire")] {
+        tell(&mut game, name, how);
+    }
+    let high = |game: &Game, n| around(&corners(game, n)).1.y;
+    wait(&mut game, 40);
+    let [loose, firm, tired] = [1, 2, 3].map(|n| high(&game, n));
+    assert!(loose < 1.45, "it falls down where it stands: {loose}");
+    assert!(firm > 1.6 && tired > loose + 0.1, "{firm} {tired}");
+    wait(&mut game, 300);
+    let [loose, _, tired] = [1, 2, 3].map(|n| high(&game, n));
+    assert!(loose < 0.8 && tired < 0.8, "{loose} {tired}");
+    // What has none left sleeps like the others.
+    let lying = corners(&game, 3);
+    wait(&mut game, 60);
+    assert!(farthest(&lying, &corners(&game, 3)) < 0.003);
+
+    // It falls like a tree, with its head as far from its feet as before.
+    let long = |game: &Game| length(&corners(game, 2));
+    let before = long(&game);
+    tell(&mut game, "Firm", "shot");
+    let mut shortest = before;
+    for _ in 0..180 {
+        step(&mut game);
+        shortest = shortest.min(long(&game));
+    }
+    assert!(high(&game, 2) < 0.9, "it lies: {}", high(&game, 2));
+    assert!(shortest > 0.88 * before, "{before} {shortest}");
+}
+
+#[test]
+fn whoever_struggles_follows_what_is_played() {
+    let body = format!(
+        "{FLOOR}{}{}",
+        person(1, "Weak", "0 0.9 0", ""),
+        person(2, "Lively", "6 0.9 0", "")
+    );
+    let (_folder, mut game) = game("struggle", &[], &body);
+    wait(&mut game, 30);
+    tell(&mut game, "Weak", "shot");
+    tell(&mut game, "Lively", "shot");
+    step(&mut game);
+    tell(&mut game, "Lively", "struggle");
+    for name in ["Weak", "Lively"] {
+        tell(&mut game, name, "walk");
+    }
+    wait(&mut game, 240);
+    // Both lie there. One of them walks on, on its back.
+    let mut most = [0.0_f32; 2];
+    let before = [1, 2].map(|n| corners(&game, n));
+    for _ in 0..90 {
+        step(&mut game);
+        for n in [1, 2] {
+            let now = corners(&game, n);
+            assert!(around(&now).1.y < 1.1);
+            let index = n as usize - 1;
+            most[index] = most[index].max(farthest(&before[index], &now));
+        }
+    }
+    assert!(most[0] < 0.01 && most[1] > 0.15, "{most:?}");
+    tell(&mut game, "Lively", "drop");
+    wait(&mut game, 30);
+    let at = position(&game, "Lively");
+    assert!((at.y - 0.9).abs() < 0.1, "{at:?}");
+}
+
+#[test]
+fn somebody_who_is_hit_staggers_and_stands_on() {
+    let body = format!("{FLOOR}{}", person(1, "Guy", "0 0.9 0", ""));
+    let (_folder, mut game) = game("hit", &[], &body);
+    wait(&mut game, 30);
+    // What it does without the blow.
+    let mut calm = Vec::new();
+    for _ in 0..200 {
+        calm.push(corners(&game, 1));
+        step(&mut game);
+    }
+    drop(game);
+    let folder = Folder::new("limp-hit-2");
+    let mut game = start(&write(&folder, &[], &body));
+    wait(&mut game, 30);
+    tell(&mut game, "Guy", "hit");
+    let mut off = Vec::new();
+    for calm in &calm {
+        off.push(farthest(calm, &corners(&game, 1)));
+        assert!(!game.world().is_limp(1));
+        step(&mut game);
+    }
+    let most = off.iter().copied().fold(0.0, f32::max);
+    assert!((0.06..0.6).contains(&most), "{most}");
+    // It takes no leaps, and it is over.
+    let leaps = off.windows(2).map(|two| (two[1] - two[0]).abs());
+    assert!(leaps.fold(0.0, f32::max) < 0.06);
+    assert!(off[199] < 1e-3, "{}", off[199]);
+    let at = position(&game, "Guy");
+    assert!((at - Vec3::new(0.0, 0.9, 0.0)).length() < 0.02, "{at:?}");
+}
+
+#[test]
+fn a_shot_knows_which_limb_it_hits() {
+    let shoots = r#"
+        function on_event(name)
+            local guy = world.find("Guy")
+            local function shoot(x, y)
+                local hit = guy:limb_at(vector.create(x, y, -5), vector.create(0, 0, 1), 20)
+                if hit then
+                    print(hit.limb, hit.distance > 4 and hit.distance < 6, hit.normal.z < 0)
+                else
+                    print("nothing")
+                end
+            end
+            if name == "standing" then
+                shoot(0, 1.68)
+                shoot(0, 1.2)
+                shoot(0.8, 1.2)
+                print(pcall(function() guy:limb_at(vector.zero, vector.zero) end))
+            else
+                local hit = guy:limb_at(guy.position + vector.create(0, 3, 0), vector.create(0, -1, 0))
+                print(hit ~= nil and hit.point.y > 0 and hit.point.y < 0.8)
+            end
+        end
+    "#;
+    let body = format!(
+        "{FLOOR}{}entity 2 \"Shooter\"\n  script shoots\n{}",
+        person(1, "Guy", "0 0.9 0", ""),
+        // Nobody hides behind anything here.
+        "entity 3 \"Glass\"\n  position 0 1 -2\n  collider box 3 3 0.1 static\n"
+    );
+    let (_folder, mut game) = game("limbs", &[("shoots", shoots)], &body);
+    wait(&mut game, 30);
+    said(&mut game);
+    tell(&mut game, "Shooter", "standing");
+    step(&mut game);
+    let heard = said(&mut game);
+    println!("{heard:?}");
+    let head = heard[0].to_lowercase();
+    assert!(
+        head.contains("head") && head.ends_with("true true"),
+        "{heard:?}"
+    );
+    assert!(heard[1].ends_with("true true") && heard[1] != heard[0]);
+    assert_eq!(heard[2], "nothing");
+    assert!(heard[3].starts_with("false"), "{heard:?}");
+    tell(&mut game, "Guy", "shot");
+    wait(&mut game, 200);
+    said(&mut game);
+    tell(&mut game, "Shooter", "lying");
+    step(&mut game);
+    assert_eq!(said(&mut game), ["true"]);
+}
+
+#[test]
+fn wrong_blows_are_told_to_the_script() {
+    let wrong = r#"
+        function start()
+            local guy = world.find("Guy")
+            local up = vector.create(0, 1, 0)
+            print(pcall(function() guy:go_limp({ stiff = 1.5 }) end))
+            print(pcall(function() guy:go_limp({ soften = -1 }) end))
+            print(pcall(function() guy:flinch({ at = up }) end))
+            print(pcall(function() entity:flinch({ push = up }) end))
+            print(guy.limp)
+        end
+    "#;
+    let body = format!(
+        "{FLOOR}{}entity 2 \"Wrong\"\n  script wrong\n",
+        person(1, "Guy", "0 0.9 0", "")
+    );
+    let (_folder, mut game) = game("wrong", &[("wrong", wrong)], &body);
+    wait(&mut game, 5);
+    let heard = said(&mut game);
+    for (line, part) in heard.iter().zip([
+        "`stiff` goes from 0 to 1, not 1.5",
+        "`soften` cannot be less than 0",
+        "needs a `push`",
+        "`Wrong` cannot flinch: it has no model",
+    ]) {
+        assert!(line.starts_with("false") && line.contains(part), "{line}");
+    }
+    assert_eq!(heard[4], "false");
 }

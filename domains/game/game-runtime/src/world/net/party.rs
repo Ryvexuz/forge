@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use game_script::{
     AnimationRequest, Call, CallTarget, EffectChange, EffectRequest, EntityId, GraphValue,
-    MusicRequest, NetRules, PlayerId, PlayerInfo, Side, SoundRequest, StingerRequest,
+    MusicRequest, NetRules, PlayerId, PlayerInfo, Push, Side, SoundRequest, StingerRequest,
 };
 
 use super::past::{Past, Sight};
@@ -122,6 +122,8 @@ pub struct News {
     pub tuned: Vec<(u64, EffectChange)>,
     /// Effects that were stopped.
     pub ended: Vec<u64>,
+    /// Blows on those who stood, and how stiff they were.
+    pub blows: Vec<(EntityId, Push, f32)>,
     pub calls: Vec<NewCall>,
 }
 

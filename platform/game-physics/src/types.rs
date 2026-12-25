@@ -514,6 +514,20 @@ pub struct RagdollSpec {
     pub through: Vec<(Id, Id)>,
 }
 
+/// How the joint of a limb pulls itself into a pose. The numbers are newton metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Muscle {
+    /// How the two bodies are turned in that pose, in the order of the joint. Only how they are to
+    /// each other counts.
+    pub pose: [Quat; 2],
+    /// For each radian away from it.
+    pub stiffness: f32,
+    /// For each radian per second.
+    pub damping: f32,
+    /// The most that it has, about each of its axes.
+    pub torque: f32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub gravity: Vec3,

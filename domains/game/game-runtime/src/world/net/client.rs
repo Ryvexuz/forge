@@ -30,8 +30,8 @@ use super::state::{
     read_motion, read_name, read_state,
 };
 use super::wire::{
-    Command, Commands, EffectLine, FromPlayer, FromServer, Loose, MAX_COMMANDS, SnapshotHead,
-    SoundLine, Steering, VERSION, clean_name, read_loose, start_loose,
+    BlowLine, Command, Commands, EffectLine, FromPlayer, FromServer, Loose, MAX_COMMANDS,
+    SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose,
 };
 use super::{JoinOptions, NetReport, fingerprint, identity, take_first};
 
@@ -301,6 +301,8 @@ pub struct Client {
     calls: Vec<(f64, Call)>,
     sounds: Vec<SoundLine>,
     effects: Vec<EffectLine>,
+    /// Blows that are still to come.
+    blows: Vec<BlowLine>,
     /// Sounds that go on, by their handle at the server, with the one here.
     loops: BTreeMap<u64, (SoundLine, u64)>,
     /// Effects that go on, by their handle at the server, with the one here.
@@ -358,6 +360,7 @@ impl Client {
             calls: Vec::new(),
             sounds: Vec::new(),
             effects: Vec::new(),
+            blows: Vec::new(),
             fires: BTreeMap::new(),
             loops: BTreeMap::new(),
             report: NetReport::default(),
@@ -618,6 +621,11 @@ impl Client {
                     self.effects.push(line);
                 }
             }
+            FromServer::Blow(line) => {
+                if line.round == self.round && self.blows.len() < MOST_WAITING {
+                    self.blows.push(line);
+                }
+            }
             FromServer::StopEffect { round, handle } => {
                 if round == self.round {
                     self.effects.retain(|line| line.handle != handle);
@@ -680,6 +688,7 @@ impl Client {
         self.sounds.clear();
         self.loops.clear();
         self.effects.clear();
+        self.blows.clear();
         self.fires.clear();
         self.stage = Stage::Playing;
         self.tell(&FromPlayer::Ready { round: next.round });
@@ -1487,6 +1496,14 @@ impl Client {
                 self.loops.insert(line.handle, (line, here));
             }
         }
+        self.blows.retain(|line| {
+            let waits = f64::from(line.step) > view;
+            // Whoever is not here yet is over it when they come.
+            if !waits && world.exists(line.entity) {
+                world.sway_as_told(line.entity, &line.push, line.stiff);
+            }
+            waits
+        });
         let waiting = &mut self.effects;
         self.fires.retain(|_, (line, _)| {
             let entity = line.request.entity;

@@ -15,7 +15,7 @@ use viewport_tools::{
 };
 
 use super::navigation::TOKENS;
-use super::{Brush, EditError, LevelEditor, Tool};
+use super::{Brush, EditError, LevelEditor, Limb, Tool};
 
 /// What objects look like, which the level itself does not know.
 pub trait Shapes {
@@ -33,6 +33,11 @@ pub trait Shapes {
     /// objects that collide like a model without showing it.
     fn model_bounds(&self, _asset: &str) -> Option<DAabb3> {
         None
+    }
+
+    /// The limbs of a model that can fall, at rest and in its own space.
+    fn limbs(&self, _asset: &str) -> &[Limb] {
+        &[]
     }
 }
 

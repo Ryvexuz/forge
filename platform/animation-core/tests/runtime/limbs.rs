@@ -1,6 +1,7 @@
 //! A person made of boxes, taken apart into limbs for physics.
 
 use animation_core::figure::Figure;
+use animation_core::figure::flinch::Flinch;
 use animation_core::figure::limbs::{Bend, LimbShape, Limbs, Placed};
 use animation_core::math::{Quat, Transform, Vec3};
 use scene::gltf::{GlbDocument, GlbMesh, GlbNode, GlbPlace, GlbPrimitive, GlbSkin, GlbVrmMetadata};
@@ -404,6 +405,121 @@ fn a_pose_goes_to_limbs_and_back() {
             assert!((a.translation - b.translation).length() < 1e-6);
             assert!(a.rotation.angle_between(b.rotation) < 1e-6);
         }
+    }
+}
+
+/// Where the end of a limb is that is away from its joint.
+fn tip(limbs: &Limbs, shapes: &[Placed], limb: usize) -> Vec3 {
+    let (turn, middle) = shapes[limb];
+    let LimbShape::Capsule { half, .. } = limbs.all[limb].shape else {
+        return middle;
+    };
+    let ends = [half, -half].map(|y| middle + turn.rotate_vec3(Vec3::Y * y));
+    // The model stands or holds its arms out, so this is the lower or the outer one.
+    let out = |at: Vec3| at.x.abs() * 4.0 - at.y;
+    if out(ends[0]) > out(ends[1]) {
+        ends[0]
+    } else {
+        ends[1]
+    }
+}
+
+#[test]
+fn somebody_who_is_hit_gives_way_and_comes_back() {
+    let (figure, limbs) = limbs(&bones(), 1.0);
+    let rest = figure.skeleton.rest_pose();
+    let shapes = limbs.placed(&figure, &rest).unwrap();
+    let limb = |name: &str| find(&figure, &limbs, name);
+    // Runs until it is over and returns how far each limb got at most, with the steps it took.
+    let hit = |at: Vec3, push: Vec3, stiff: f64| {
+        let mut flinch = Flinch::new(&limbs);
+        assert!(flinch.is_over());
+        flinch.blow(&limbs, &shapes, at, push, stiff);
+        let mut most = vec![Vec3::ZERO; limbs.all.len()];
+        let mut steps = 0;
+        while !flinch.is_over() {
+            flinch.step(1.0 / 60.0);
+            let mut pose = rest.clone();
+            flinch.bend(&limbs, &figure, &mut pose, 1.0).unwrap();
+            let now = limbs.placed(&figure, &pose).unwrap();
+            for (index, most) in most.iter_mut().enumerate() {
+                let way = tip(&limbs, &now, index) - tip(&limbs, &shapes, index);
+                if way.length() > most.length() {
+                    *most = way;
+                }
+            }
+            steps += 1;
+            assert!(steps < 200);
+        }
+        (most, steps)
+    };
+    // A blow from the front on the chest, which would throw a whole body at 1 m/s.
+    let chest = Vec3::new(0.05, 1.42, 0.12);
+    let (loose, long) = hit(chest, -Vec3::Z, 0.0);
+    let head = loose[limb("head")];
+    assert!(head.z < -0.04 && head.x.abs() < 0.1, "{head:?}");
+    for still in ["hips", "calf_l", "foot_r"] {
+        assert!(loose[limb(still)].length() < 1e-9, "{still}");
+    }
+    let (stiff, short) = hit(chest, -Vec3::Z, 1.0);
+    assert!(stiff[limb("head")].length() < 0.7 * head.length());
+    assert!(short < long && long < 150, "{short} {long}");
+
+    // On the left hand, the arm goes along, more than the body and the other arm does.
+    let (arm, _) = hit(Vec3::new(0.76, 1.46, 0.0), -Vec3::Z * 0.2, 0.3);
+    let [hand, body, other] = ["hand_l", "head", "hand_r"].map(|name| arm[limb(name)]);
+    assert!(hand.z < -0.05, "{hand:?}");
+    assert!(body.length() < 0.3 * hand.length(), "{body:?} {hand:?}");
+    assert!(other.length() < 0.6 * hand.length(), "{other:?} {hand:?}");
+
+    // One on the hips from behind leaves the head behind.
+    let (hips, _) = hit(Vec3::new(0.0, 1.0, -0.12), Vec3::Z, 0.0);
+    assert!(hips[limb("head")].z < -0.03, "{:?}", hips[limb("head")]);
+}
+
+#[test]
+fn no_blow_bends_a_knee_or_an_elbow_the_wrong_way() {
+    let (figure, limbs) = limbs(&bones(), 1.0);
+    let shapes = limbs.rest.clone();
+    for (name, at, limits) in [
+        ("calf_l", [0.1, 0.2, 0.0], [-0.06, 0.8]),
+        ("forearm_r", [-0.6, 1.46, 0.0], [-0.06, 0.8]),
+    ] {
+        let limb = find(&figure, &limbs, name);
+        let mut most = [0.0_f64; 2];
+        for push in [Vec3::Z, -Vec3::Z] {
+            let mut flinch = Flinch::new(&limbs);
+            let at = Vec3::new(at[0], at[1], at[2]);
+            flinch.blow(&limbs, &shapes, at, push * 3.0, 0.0);
+            for _ in 0..90 {
+                flinch.step(1.0 / 60.0);
+                let mut pose = figure.skeleton.rest_pose();
+                flinch.bend(&limbs, &figure, &mut pose, 0.5).unwrap();
+                let shapes = limbs.placed(&figure, &pose).unwrap();
+                let (_, angle) = limbs.hinge(limb, &shapes).unwrap();
+                most = [most[0].min(angle), most[1].max(angle)];
+            }
+        }
+        assert!(
+            most[0] >= limits[0] && most[1] < limits[1],
+            "{name} {most:?}"
+        );
+        assert!(most[1] > 0.2, "{name} {most:?}");
+    }
+    assert_eq!(limbs.hinge(find(&figure, &limbs, "head"), &shapes), None);
+}
+
+#[test]
+fn the_limb_next_to_a_place_is_found() {
+    let (figure, limbs) = limbs(&bones(), 1.0);
+    for (at, wanted) in [
+        ([0.1, 0.3, 0.3], "calf_l"),
+        ([0.0, 1.95, 0.0], "head"),
+        ([-0.58, 1.6, 0.0], "forearm_r"),
+        ([-0.1, 0.05, 0.05], "foot_r"),
+    ] {
+        let limb = limbs.nearest(&limbs.rest, Vec3::new(at[0], at[1], at[2]));
+        assert_eq!(name(&figure, &limbs, limb), wanted);
     }
 }
 
