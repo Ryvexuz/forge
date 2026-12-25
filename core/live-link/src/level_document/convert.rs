@@ -36,6 +36,7 @@ impl LevelDocument {
             layers: Vec::new(),
             mix: None,
             plants: Vec::new(),
+            clearings: Vec::new(),
             file: None,
             land: None,
         });

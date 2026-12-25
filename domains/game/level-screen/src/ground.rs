@@ -15,7 +15,7 @@ use crate::inspector::{Files, Steps, asset_path, file_row, tidy};
 /// Side of new ground in metres, unless the level is larger.
 const SIDE: f32 = 200.0;
 
-const TOOLS: [&str; 11] = [
+const TOOLS: [&str; 13] = [
     "Raise",
     "Lower",
     "Smooth",
@@ -25,11 +25,15 @@ const TOOLS: [&str; 11] = [
     "Slide",
     "Paint",
     "Blend",
+    "Clear Plants",
+    "Grow Plants",
     "Cut Hole",
     "Fill Hole",
 ];
+/// These and the next ones have nothing to set but their size.
+const PLANTS: usize = 9;
 /// The last ones are only for large ground.
-const HOLES: usize = 9;
+const HOLES: usize = 11;
 
 /// Kilometres along a side of large ground, and its tiles. One is 128 metres wide.
 const LARGE: [(&str, usize); 4] = [("1 km", 8), ("2 km", 16), ("4 km", 32), ("8 km", 64)];
@@ -46,6 +50,8 @@ pub struct Ground {
     /// Share of the layer that paint goes to.
     amount: f64,
     layer: usize,
+    /// Whether only the chosen plants are cleared.
+    only: bool,
     /// Which of [`LARGE`] is made next.
     large: usize,
     growth: Growth,
@@ -56,11 +62,14 @@ impl Default for Ground {
         Self {
             tool: 0,
             brush: Brush::default(),
-            rates: [4.0, 4.0, 4.0, 4.0, 2.0, 4.0, 4.0, 2.0, 4.0, 0.0, 0.0],
+            rates: [
+                4.0, 4.0, 4.0, 4.0, 2.0, 4.0, 4.0, 2.0, 4.0, 0.0, 0.0, 0.0, 0.0,
+            ],
             bump: 6.0,
             steepest: 35f64.to_radians(),
             amount: 1.0,
             layer: 0,
+            only: false,
             large: 1,
             growth: Growth::default(),
         }
@@ -91,6 +100,10 @@ impl Ground {
                 amount: self.amount,
             },
             8 => Tool::Blend { rate },
+            9 | 10 => Tool::Clear {
+                plant: self.only.then_some(self.growth.chosen),
+                grow: self.tool > PLANTS,
+            },
             tool => Tool::Hole {
                 open: tool == HOLES,
             },
@@ -162,16 +175,23 @@ impl Ground {
         let mut tool = [self.tool];
         used |= rows.choice("Tool", &mut tool, tools, None).any();
         self.tool = tool[0];
+        let radius = NumberSpec::length().range(0.25, 100.0);
+        let mut now = [self.brush.radius];
+        used |= rows.slider("Radius", &mut now, radius, None).any();
+        self.brush.radius = now[0];
+        if (PLANTS..HOLES).contains(&self.tool) {
+            let mut only = [self.only];
+            used |= rows.toggle("Only the chosen", &mut only, Some(false)).any();
+            self.only = only[0];
+        }
+        if self.tool >= PLANTS {
+            return used;
+        }
         let mut slide = |name: &str, value: &mut f64, spec: NumberSpec| {
             let mut now = [*value];
             used |= rows.slider(name, &mut now, spec, None).any();
             *value = now[0];
         };
-        let radius = NumberSpec::length().range(0.25, 100.0);
-        slide("Radius", &mut self.brush.radius, radius);
-        if self.tool >= HOLES {
-            return used;
-        }
         let part = NumberSpec::percent();
         slide("Hard middle", &mut self.brush.hardness, part);
         let strength = NumberSpec::default().range(0.1, 20.0);

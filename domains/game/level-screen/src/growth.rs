@@ -17,7 +17,8 @@ use crate::inspector::{Files, Steps, asset_path, file_row, tidy};
 /// The panel section for them.
 #[derive(Default)]
 pub struct Growth {
-    chosen: usize,
+    /// Which kind the panel shows.
+    pub chosen: usize,
 }
 
 /// How tall ground can be, in metres.
@@ -154,14 +155,19 @@ impl Growth {
         };
         let mut name = [plant.name.clone()];
         let edit = rows.whole_text("Plant name", &mut name);
-        self.change(session, steps, (edit, "Rename Plants"), |plant| {
-            name[0].trim().clone_into(&mut plant.name);
+        let index = self.chosen;
+        steps.apply(session, edit, |session, token| {
+            session.editor.edit_live("Rename Plants", token, |tx| {
+                if let Some(ground) = tx.terrain() {
+                    ground.rename_plant(index, name[0].trim());
+                }
+                Ok(())
+            })
         });
 
         let level = session.editor.level();
         let mut path = [plant.model.as_ref().map(|name| asset_path(level, name))];
         let edit = file_row(rows, "Model", AssetKind::Model, files, &mut path);
-        let index = self.chosen;
         steps.apply(session, edit, |session, token| {
             let model = match &path[0] {
                 Some(path) => Some(session.use_file(path, "Plant Model", token)?),
@@ -306,17 +312,17 @@ impl Growth {
         number(
             "Groups",
             "Plant Groups",
-            metres.clone().range(0.0, 500.0),
+            metres.range(0.0, 500.0),
             plant.groups,
             |plant| &mut plant.groups,
         );
-        number("Gaps", "Plant Gaps", part.clone(), plant.gaps, |plant| {
+        number("Gaps", "Plant Gaps", part, plant.gaps, |plant| {
             &mut plant.gaps
         });
         number("Leans", "Plant Lean", part, plant.leans, |plant| {
             &mut plant.leans
         });
-        let deep = metres.clone().range(0.0, 5.0);
+        let deep = metres.range(0.0, 5.0);
         number("In the ground", "Plant Depth", deep, plant.sink, |plant| {
             &mut plant.sink
         });
@@ -332,7 +338,7 @@ impl Growth {
         if let Some(trunk) = plant.solid {
             let spec = metres.range(0.01, 100.0);
             let mut size = [tidy(trunk.radius)];
-            let edit = rows.number("Trunk radius", &mut size, spec.clone(), Some(0.3));
+            let edit = rows.number("Trunk radius", &mut size, spec, Some(0.3));
             self.change(session, steps, (edit, "Trunk Radius"), |plant| {
                 if let Some(trunk) = &mut plant.solid {
                     trunk.radius = size[0] as f32;

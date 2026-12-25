@@ -36,7 +36,10 @@ pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
 pub use moving::{BallLimits, Drive, Falling, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
-pub use plants::{LEAST_SOLID_SPACING, LEAST_SPACING, MAX_PLANT_ROWS, MAX_PLANTS, Plant, Trunk};
+pub use plants::{
+    Clearing, LEAST_SOLID_SPACING, LEAST_SPACING, MAX_CLEARING, MAX_CLEARINGS, MAX_PLANT_ROWS,
+    MAX_PLANTS, Plant, Trunk,
+};
 pub use refresh::Refreshed;
 pub use scene::Sequence;
 pub use thinking::Senses;
@@ -257,6 +260,8 @@ pub struct Terrain {
     pub mix: Option<LayerMix>,
     /// What grows on it by itself.
     pub plants: Vec<Plant>,
+    /// Where it does not.
+    pub clearings: Vec<Clearing>,
     /// An asset with the heights, the mix and the holes, for ground that is too large to be here.
     pub file: Option<String>,
     /// What is in that file, once somebody has opened it, and what an editor has made of it.
@@ -275,6 +280,7 @@ impl Terrain {
             layers: Vec::new(),
             mix: None,
             plants: Vec::new(),
+            clearings: Vec::new(),
             file: None,
             land: None,
         }
@@ -289,6 +295,19 @@ impl Terrain {
         for on in self.plants.iter_mut().filter_map(|plant| plant.on.as_mut()) {
             if *on == old {
                 name.clone_into(on);
+            }
+        }
+    }
+
+    /// Gives a kind of plants another name, also where only it is kept away.
+    pub fn rename_plant(&mut self, index: usize, name: &str) {
+        let Some(plant) = self.plants.get_mut(index) else {
+            return;
+        };
+        let old = std::mem::replace(&mut plant.name, name.to_owned());
+        for of in (self.clearings.iter_mut()).filter_map(|clearing| clearing.of.as_mut()) {
+            if *of == old {
+                name.clone_into(of);
             }
         }
     }

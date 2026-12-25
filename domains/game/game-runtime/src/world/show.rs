@@ -118,6 +118,9 @@ impl Show {
             }
         }
         if known.is_some_and(|known| Rc::ptr_eq(&known, level)) {
+            if let Some(cleared) = world.planted.cleared() {
+                self.greenery.clear(cleared, &mut self.notes);
+            }
             self.follow_ground(self.eye.unwrap_or_default(), renderer);
             self.level = Some(level.clone());
             return Ok(());
@@ -128,6 +131,9 @@ impl Show {
         }
         let file = |name: &str| level.textures.get(name).map(Vec::as_slice);
         self.set_ground(terrain.as_ref(), file, renderer)?;
+        if let Some(cleared) = world.planted.cleared() {
+            self.greenery.clear(cleared, &mut self.notes);
+        }
         self.follow_ground(game.picture().view.eye, renderer);
         let sky = match &level.document.world.sky.texture {
             Some(name) => {

@@ -474,8 +474,23 @@ asset turf_texture texture "textures/turf.jpg"
   bytes 43700
 
 asset walker_script script "scripts/walker.luau"
-  sha256 738a5bf4f33100314bde83965cd57dfcc227720e6b150e47a8724065bdd92bfe
-  bytes 1603
+  sha256 31bc262cf9caab3fcd180747bdeaa79e6dae2fabb017f077005104d58aedb571
+  bytes 2386
+
+prefab felled_oak
+  node 1 "Oak"
+    model oak
+    collider capsule 0.3 7 dynamic 900 offset 0 3.6 0
+
+prefab felled_birch
+  node 1 "Birch"
+    model birch
+    collider capsule 0.16 9 dynamic 300 offset 0 4.6 0
+
+prefab felled_pine
+  node 1 "Pine"
+    model pine
+    collider capsule 0.2 12 dynamic 500 offset 0 6.1 0
 
 entity 1 "Walker"
   position 17.2314 -0.7751 60

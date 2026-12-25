@@ -143,6 +143,7 @@ impl Grass {
         &mut self,
         ctx: &GpuContext,
         view: &View,
+        percent: u32,
         all: impl Iterator<Item = &'a Meadow>,
     ) -> Vec<(wgpu::Buffer, u32)> {
         self.0.retain(|_, (_, idle)| {
@@ -151,7 +152,9 @@ impl Grass {
         });
         let mut out = Vec::new();
         for meadow in all {
-            let count = meadow.seen_by(view);
+            // The ones that go first are spread evenly, as with distance.
+            let most = meadow.len() as u64 * u64::from(percent) / 100;
+            let count = u64::from(meadow.seen_by(view)).min(most) as u32;
             if count == 0 {
                 continue;
             }

@@ -46,6 +46,7 @@ mod online;
 mod overlay;
 mod package;
 mod picture;
+mod planted;
 mod plants;
 mod project;
 mod puffs;

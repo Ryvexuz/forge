@@ -16,9 +16,9 @@ use game_script::{
     AimHost, AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost,
     ClockHost, Contact, DecalHost, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost,
     GraphMotion, GraphValue, JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel,
-    LookHost, MeetHost, Menu, MindHost, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray,
-    RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost,
-    Shove, Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo,
+    LookHost, MeetHost, Menu, MindHost, MusicRequest, NavHost, NetRules, PlantHost, PlayerId,
+    PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue,
+    SequenceHost, Shove, Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo,
 };
 use gpu::scene::Quality;
 use live_link::level_document::{
@@ -51,13 +51,14 @@ use super::net::party::{
 };
 use super::net::past::Past;
 use super::net::state::{Motion, MotionBody};
-use super::plants::Grove;
+use super::planted::Planted;
+use super::plants;
 use super::project::{Files, LoadedLevel};
 use super::saves::Saves;
 use super::screen::Screen;
 use super::sequences::Sequences;
 use super::sight::Sight;
-use super::solid::{SolidGround, could_fall};
+use super::solid::{SolidGround, could_fall, lots};
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
 use super::walk::Walk;
@@ -99,6 +100,7 @@ pub struct World {
     pub(super) gpu_ms: Option<f64>,
     pub(super) effects: Effects,
     pub(super) decals: Decals,
+    pub(super) planted: Planted,
     pub(super) looks: Looks,
     pub(super) lives: Lives,
     pub(super) moment: Moment,
@@ -195,6 +197,7 @@ impl World {
             gpu_ms: Some(looks::GPU_MS),
             effects: Effects::default(),
             decals: Decals::default(),
+            planted: Planted::default(),
             looks: Looks::default(),
             lives: Lives::default(),
             moment: Moment::Step,
@@ -291,6 +294,7 @@ impl World {
             next: self.next_id,
             layers: self.stream.layers.clone(),
             gone: self.stream.gone.clone(),
+            felled: self.planted.felled.clone(),
             groups,
         };
         self.saves.keep_level(&self.level.name, Some(memory));
@@ -298,6 +302,7 @@ impl World {
 
     /// Prepares a new level to be as the saved game has it.
     fn recall(&mut self) {
+        let mut felled = Vec::new();
         if let Some(memory) = self
             .saves
             .level(&self.level.name)
@@ -305,7 +310,9 @@ impl World {
         {
             self.next_id = memory.next.max(FIRST_RUNTIME_ENTITY_ID);
             self.stream.recall(&self.level.document, memory);
+            felled.clone_from(&memory.felled);
         }
+        self.planted = Planted::new(&self.level, felled);
     }
 
     pub(super) fn add_ground(&mut self, level: &LoadedLevel) -> Result<(), String> {
@@ -324,13 +331,35 @@ impl World {
                 (None, Some(land)) => {
                     let terrain = level.document.terrain.as_ref();
                     let size = terrain.map_or(1.0, |t| t.size);
-                    let grove = terrain.and_then(|t| Grove::new(t, Some(land)));
+                    let grove = self.planted.grove.clone();
                     self.solid = Some(SolidGround::new(land.clone(), size, grove));
                     self.bodies.add_wide_ground(TERRAIN_ENTITY)
                 }
                 (None, None) => Ok(()),
             };
+            let added = added.and_then(|()| match self.solid {
+                Some(_) => Ok(()),
+                None => self.replant_solid(&plants::Area::ALL),
+            });
             added.map_err(|e| format!("the terrain: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Puts what stands in the way in an area into the physics again.
+    pub(super) fn replant_solid(&mut self, area: &plants::Area) -> Result<(), String> {
+        let Some(grove) = &self.planted.grove else {
+            return Ok(());
+        };
+        if let Some(solid) = &mut self.solid {
+            for (key, posts, at) in solid.replant(grove.clone(), area, &self.crew)? {
+                self.bodies.put_posts(TERRAIN_ENTITY, key, &posts, at)?;
+            }
+            return Ok(());
+        }
+        for (key, _, lot) in lots(grove.size(), area) {
+            let posts = grove.posts(&lot)?;
+            (self.bodies).put_posts(TERRAIN_ENTITY, key, &posts, Vec3::ZERO)?;
         }
         Ok(())
     }
@@ -1137,6 +1166,10 @@ impl GameHost for World {
     }
 
     fn decals(&mut self) -> Option<&mut dyn DecalHost> {
+        Some(self)
+    }
+
+    fn plants(&mut self) -> Option<&mut dyn PlantHost> {
         Some(self)
     }
 

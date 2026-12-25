@@ -378,6 +378,7 @@ fn old_terrain_does_not_pile_up_without_limit() {
         layers: Vec::new(),
         mix: None,
         plants: Vec::new(),
+        clearings: Vec::new(),
         file: None,
         land: None,
     };

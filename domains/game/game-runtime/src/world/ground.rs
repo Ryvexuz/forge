@@ -1,11 +1,8 @@
 //! The terrain of a level as a grid of heights.
 
 use foundation::vec::Vec3;
-use game_physics::Post;
 use live_link::level::TerrainHeightfield;
 use live_link::level_document::Terrain;
-
-use super::plants::{Area, Grove};
 
 /// Heights in metres on a square around the origin. X goes along rows, Z from row to row.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,8 +13,6 @@ pub struct Ground {
     pub heights: Vec<f32>,
     /// Name of the ground look, chosen by the game.
     pub surface: String,
-    /// Trunks of what grows on it, if anybody has asked for them.
-    pub posts: Vec<Post>,
 }
 
 impl Ground {
@@ -38,18 +33,7 @@ impl Ground {
             rows: field.nrows,
             heights: field.heights,
             surface: terrain.surface.clone(),
-            posts: Vec::new(),
         }
-    }
-
-    /// The same with what stands in the way on it.
-    pub fn planted(terrain: &Terrain) -> Self {
-        let mut ground = Self::new(terrain);
-        if let Some(grove) = Grove::new(terrain, None) {
-            // Only ground that is read from a file can fail.
-            ground.posts = grove.posts(&Area::ALL).unwrap_or_default();
-        }
-        ground
     }
 
     pub fn point(&self, index: usize) -> Vec3 {
@@ -78,6 +62,7 @@ mod tests {
             layers: Vec::new(),
             mix: None,
             plants: Vec::new(),
+            clearings: Vec::new(),
             heightfield: Some(TerrainHeightfield {
                 ncols: 3,
                 nrows: 2,

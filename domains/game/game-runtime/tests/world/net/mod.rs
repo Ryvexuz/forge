@@ -14,6 +14,7 @@ mod menus;
 mod moving;
 mod parts;
 mod party;
+mod plants;
 mod processes;
 mod pushing;
 mod rounds;

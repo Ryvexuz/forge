@@ -3,8 +3,10 @@
 use std::time::{Duration, Instant};
 
 use foundation::vec::Vec3;
-use game_runtime::world::{Game, Show};
-use game_script::{GameHost as _, NavHost as _, Ray, ScriptValue, Walking};
+use game_runtime::world::{Game, GameOptions, Project, STEP, Saves, Show};
+use game_script::{
+    GameHost as _, NavHost as _, PlantFound, PlantHost as _, Ray, ScriptValue, Walking,
+};
 use gpu::scene::{CapturedImage, SceneCapture, SceneStats};
 use live_link::land::Land;
 use live_link::level::TerrainHeightfield;
@@ -30,6 +32,10 @@ end
 
 /// Flat ground with thick trunks close together, in the level itself or in a file.
 fn wood(folder: &Folder, wide: bool, walker: &str) -> Game {
+    start(&wood_level(folder, wide, walker))
+}
+
+pub fn wood_level(folder: &Folder, wide: bool, walker: &str) -> std::path::PathBuf {
     folder.write("walker.luau", SCRIPT.as_bytes());
     folder.write("cube.glb", &cube(6));
     let mut assets = vec![("walker", "walker.luau"), ("cube", "cube.glb")];
@@ -42,12 +48,12 @@ fn wood(folder: &Folder, wide: bool, walker: &str) -> Game {
     }
     ground += "  layer Moss\n  plant Pine model cube on Moss every 5 size 1 1 solid 1 6\n";
     let body = format!(
-        "world\n  size {SIDE} 100 {SIDE}\n  navigation radius 0.4 height 1.8 climb 0.35 slope 50\n\
+        "world\n  remember\n  size {SIDE} 100 {SIDE}\n  navigation radius 0.4 height 1.8 climb 0.35 slope 50\n\
          {ground}entity 1 \"Walker\"\n  position 0 0.1 0\n  \
          collider capsule 0.4 1.8 character 70 offset 0 0.9 0\n  script walker\n{walker}\
          entity 2 \"Eye\"\n  parent 1\n  position 0 2 0\n  camera fov 60 near 0.1 far 500 active\n"
     );
-    start(&folder.level("wood", &assets, &body))
+    folder.level("wood", &assets, &body)
 }
 
 /// How far it is to the next trunk along x, from a place a metre above the ground.
@@ -106,6 +112,100 @@ fn walkers_find_a_way_between_the_trunks() {
         let far = (at - Vec3::new(60.0, at.y, 45.0)).length();
         // The goal itself may be in a trunk.
         assert!(far < 2.0, "{far} m away at {at:?}");
+    }
+}
+
+/// How far a ray gets towards the middle of a tree, from three metres beside it.
+pub fn beside(game: &Game, tree: &PlantFound) -> Option<f32> {
+    next(game, tree.at.x - 3.0, tree.at.z).filter(|far| *far < 3.0)
+}
+
+pub fn trees(game: &mut Game, at: Vec3, radius: f32) -> Vec<PlantFound> {
+    let found = game.world_mut().plants_near(at, radius, Some("Pine"));
+    found.unwrap()
+}
+
+#[test]
+fn a_tree_that_was_felled_stays_away() {
+    for wide in [false, true] {
+        let folder = Folder::new(&format!("plants-fell-{wide}"));
+        let level = wood_level(&folder, wide, "");
+        let data = folder.0.join("data");
+        let play = || {
+            let options = GameOptions {
+                saves: Saves::open(&data, "one").unwrap(),
+                ..GameOptions::default()
+            };
+            let mut game = Game::new(Project::open(&level).unwrap(), options).unwrap();
+            wait(&mut game, 5);
+            game
+        };
+        let mut game = play();
+        let around = Vec3::new(12.0, 0.0, 9.0);
+        let before = trees(&mut game, around, 12.0);
+        assert!((12..=25).contains(&before.len()), "{before:?}");
+        let away = |tree: &PlantFound| (tree.at.x - around.x).hypot(tree.at.z - around.z);
+        assert!(before.is_sorted_by(|a, b| away(a) <= away(b)));
+        assert!(
+            before
+                .iter()
+                .all(|tree| away(tree) < 12.0 && tree.size == 1.0)
+        );
+        let side = Vec3::new(2.2, 0.0, 0.0);
+        let way = |game: &Game, tree: &PlantFound| {
+            let path = game.world().path(tree.at - side, tree.at + side, None);
+            let path = path.unwrap();
+            let legs = path.points.windows(2).map(|leg| (leg[1] - leg[0]).length());
+            legs.sum::<f32>()
+        };
+        // One with no others close to it, so that somebody can walk around it.
+        let free = |tree: &PlantFound| {
+            let others = before.iter().filter(|other| *other != tree);
+            let gaps = others.map(|other| (other.at - tree.at).length());
+            gaps.fold(f32::MAX, f32::min) > 4.6
+        };
+        let index = before.iter().position(free).unwrap();
+        let tree = before[index].clone();
+        let mut left = before.clone();
+        left.remove(index);
+        // It is a metre thick on each side.
+        let far = beside(&game, &tree).unwrap();
+        assert!((far - 2.0).abs() < 0.01, "{far}");
+        // What walkers go by is made while the game goes on.
+        let mut around_it = way(&game, &tree);
+        for _ in 0..100 {
+            if around_it > 4.7 {
+                break;
+            }
+            wait(&mut game, 1);
+            around_it = way(&game, &tree);
+        }
+        assert!(around_it > 4.7, "{around_it}, wide: {wide}, {tree:?}");
+
+        let world = game.world_mut();
+        assert!(world.clear_plants(tree.at, 0.1, Some("Oak")).is_err());
+        assert!(world.clear_plants(tree.at, 0.0, None).is_err());
+        let gone = world.clear_plants(tree.at, 0.1, Some("Pine")).unwrap();
+        assert_eq!(gone, std::slice::from_ref(&tree));
+        let again = world.clear_plants(tree.at, 0.1, Some("Pine")).unwrap();
+        assert!(again.is_empty());
+        let check = |game: &mut Game| {
+            assert_eq!(beside(game, &tree), None, "wide: {wide}");
+            assert!(beside(game, &left[0]).is_some());
+            assert_eq!(trees(game, around, 12.0), left);
+            for _ in 0..100 {
+                wait(game, 1);
+                if (1.0..4.5).contains(&way(game, &tree)) {
+                    return;
+                }
+            }
+            let way = way(game, &tree);
+            panic!("walkers still go around it: {way}, wide: {wide}");
+        };
+        check(&mut game);
+        game.save().unwrap();
+        drop(game);
+        check(&mut play());
     }
 }
 
@@ -293,4 +393,36 @@ fn a_brush_moves_only_the_plants_under_it() {
         })
         .unwrap();
     assert_eq!(seen.capture.renderer().stats().blades, 0);
+}
+
+#[test]
+fn what_a_script_fells_is_out_of_the_picture_at_once() {
+    let folder = Folder::new("plants-felled");
+    let plants = "  plant Block model cube every 4 size 0.5 0.5 reach 60\n  \
+                  plant Grass every 0.5 size 0.3 0.6 reach 40\n";
+    let mut game = start(&garden(&folder, 64.0, plants, [0.0, 20.0, 0.0]));
+    let mut seen = Seen::new();
+    let before = seen.settle(&game).0;
+    let world = game.world_mut();
+    let block = world.plants_near(Vec3::ZERO, 5.0, None).unwrap()[0].clone();
+    assert_eq!(block.kind, "Block", "grass is not told");
+    world.clear_plants(block.at, 0.1, Some("Block")).unwrap();
+    let after = seen.draw(&game).0;
+    assert_eq!(after.plants, before.plants - 1);
+    // Everything goes, grass as well, which may take a moment.
+    let gone = game
+        .world_mut()
+        .clear_plants(Vec3::ZERO, 6.0, None)
+        .unwrap();
+    assert!(gone.len() > 3);
+    let last = seen.draw(&game).0;
+    assert_eq!(last.plants, after.plants - gone.len() as u32);
+    let last = seen.settle(&game).0;
+    assert!(last.blades + 300 < before.blades, "{last:?} {before:?}");
+    // The level begins again with all of them.
+    game.start_level("garden").unwrap();
+    game.frame(STEP).unwrap();
+    seen.draw(&game);
+    let again = seen.settle(&game).0;
+    assert_eq!((again.plants, again.blades), (before.plants, before.blades));
 }

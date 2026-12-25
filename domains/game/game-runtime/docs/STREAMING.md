@@ -208,11 +208,13 @@ Compared with the documentation of Unreal 5.9, Unity 6.7 and Godot 4.8, read in 
 | Kept apart | A radius when painting, a grid for grass | Spacing of a stroke | Not stated | By `every` |
 | Simpler with distance | Levels of the mesh, a cluster at a time; Nanite | Pictures for trees; the pages do not say who makes them | Not stated | Made by the game, plant by plant |
 | Wind | The material of the artist | Built in for grass and trees made for it | Not stated | Built in |
-| Player's setting | A share of the density | A share of the density, distances | Not stated | Missing |
+| Player's setting | A share of the density | A share of the density, distances | Not stated | A share of the grass, and how near models get simpler, in the [levels of quality](WORLD.md#quality-of-the-picture) |
 | In the way | Not on those pages | On another page | Not stated | A trunk, also for ways |
 
-What is missing here: painting single plants and taking some away, in the editor and by scripts, areas that stay clear,
-a setting for players, and shadows of grass. Unreal's pages do not name limits for slope and height; its
+A brush in the editor keeps plants away from places, all of them or one kind. Scripts find plants with `plants.near`
+and take them away with `plants.clear`, one tree or a whole field: rays, bodies and walkers know at once, all players
+see it, and saved games that keep the level keep that too. Only the cleared places are sent and stored. What is missing
+here: painting single plants, plants that a script adds, and shadows of grass. Unreal's pages do not name limits for slope and height; its
 material can do that.
 
 Sources: Unreal [Grass](https://dev.epicgames.com/documentation/en-us/unreal-engine/grass-quick-start-in-unreal-engine) and

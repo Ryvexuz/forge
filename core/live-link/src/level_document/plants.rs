@@ -21,6 +21,45 @@ pub const LEAST_SOLID_SPACING: f32 = 0.5;
 /// the number in view below about three million.
 pub const MAX_PLANT_ROWS: f32 = 1_000.0;
 
+/// Most places of a level that plants are kept away from.
+pub const MAX_CLEARINGS: usize = 16_384;
+/// Metres to the edge of the largest one.
+pub const MAX_CLEARING: f32 = 500.0;
+
+/// A round place where no plant has its foot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clearing {
+    /// Along x and z.
+    pub at: [f32; 2],
+    pub radius: f32,
+    /// Only for the kind of this name.
+    pub of: Option<String>,
+}
+
+impl Clearing {
+    pub(super) fn write(&self) -> String {
+        let mut line = format!("clear {} radius {}", numbers(&self.at), number(self.radius));
+        if let Some(plant) = &self.of {
+            let _ = write!(line, " of {plant}");
+        }
+        line
+    }
+
+    pub(super) fn read(line: &mut Line<'_>) -> Read<Self> {
+        let at = line.floats("where it is clear")?;
+        if !line.take("radius") {
+            return Err(line.error("`radius` is missing"));
+        }
+        let radius = line.parse("a radius")?;
+        let of = if line.take("of") {
+            Some(line.name("a plant")?)
+        } else {
+            None
+        };
+        Ok(Self { at, radius, of })
+    }
+}
+
 /// The part of a plant that is in the way: an upright capsule that begins at the ground.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Trunk {
@@ -262,6 +301,23 @@ pub(super) fn check(terrain: &Terrain) -> Checked {
         if plant.every < least || plant.reach > plant.every * MAX_PLANT_ROWS {
             return Err(range(format!(
                 "{at} must be at least {least} m apart and reach at most {MAX_PLANT_ROWS} times that"
+            )));
+        }
+    }
+    limit("clearings", terrain.clearings.len(), MAX_CLEARINGS)?;
+    for clearing in &terrain.clearings {
+        finite("a clearing", &clearing.at)?;
+        positive("the radius of a clearing", &[clearing.radius])?;
+        if clearing.radius > MAX_CLEARING {
+            return Err(range(format!(
+                "a clearing has a radius of at most {MAX_CLEARING} m"
+            )));
+        }
+        if let Some(of) = &clearing.of
+            && !terrain.plants.iter().any(|plant| plant.name == *of)
+        {
+            return Err(malformed(format!(
+                "a clearing is for `{of}`, which is no plant of the ground"
             )));
         }
     }

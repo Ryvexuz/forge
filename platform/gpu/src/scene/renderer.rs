@@ -1321,7 +1321,8 @@ impl SceneRenderer {
         let near_maps = if lit { &maps[..last] } else { &[] };
         let mut planted = {
             let shades = (sun, near_maps);
-            shapes.seen(frame.stands, &view, size.1 as f32, shades, &mut rows)
+            let fine = size.1 as f32 * self.quality.plants as f32 * 0.01;
+            shapes.seen(frame.stands, &view, fine, shades, &mut rows)
         };
         let shadow_draws: Vec<Option<Casters>> = maps
             .iter()
@@ -1427,7 +1428,7 @@ impl SceneRenderer {
             Vec::new()
         } else {
             let meadows = loaded.grass.iter().chain(frame.meadows.iter().copied());
-            self.grass.gather(&ctx, &view, meadows)
+            self.grass.gather(&ctx, &view, self.quality.plants, meadows)
         };
         let mut outlined: Vec<Option<Outlined>> = Vec::new();
         for outline in frame.outlines {

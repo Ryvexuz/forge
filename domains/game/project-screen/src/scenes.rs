@@ -226,6 +226,14 @@ impl Painter {
         let mut effects: BTreeMap<String, LoadedEffect> = BTreeMap::new();
         let mut decals: BTreeMap<String, LoadedDecal> = BTreeMap::new();
         let mut pictures = Pictures::new();
+        let grown = level.terrain.iter().flat_map(|ground| &ground.plants);
+        for name in grown.filter_map(|plant| plant.model.as_ref()) {
+            if !models.contains_key(name)
+                && let Some(Ok(read)) = path_of(name).map(|path| read_model(root, path))
+            {
+                models.insert(name.clone(), Arc::new(read));
+            }
+        }
         for entity in &entities {
             let parts = &entity.components;
             if let Some(model) = &parts.model

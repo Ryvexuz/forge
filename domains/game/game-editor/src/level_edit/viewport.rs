@@ -646,6 +646,10 @@ fn held(tool: Tool, keys: Keys) -> Tool {
         Tool::Hole { open } => Tool::Hole {
             open: open != keys.shift,
         },
+        Tool::Clear { plant, grow } => Tool::Clear {
+            plant,
+            grow: grow != keys.shift,
+        },
         _ if keys.ctrl => Tool::Smooth { rate: 4.0 },
         Tool::Raise { rate } if keys.shift => Tool::Raise { rate: -rate },
         Tool::Noise { rate, size } if keys.shift => Tool::Noise { rate: -rate, size },

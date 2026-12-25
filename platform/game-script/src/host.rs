@@ -590,6 +590,11 @@ pub trait GameHost {
         None
     }
 
+    /// What grows on the ground, for the library `plants`. A game without it answers `None`.
+    fn plants(&mut self) -> Option<&mut dyn crate::PlantHost> {
+        None
+    }
+
     /// Joints that follow things, for `entity:aim` and `entity:reach`. A game without them answers
     /// `None`.
     fn aiming(&mut self) -> Option<&mut dyn crate::AimHost> {
