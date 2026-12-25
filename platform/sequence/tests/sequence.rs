@@ -249,6 +249,28 @@ fn a_file_brings_back_the_same_sequence() {
 }
 
 #[test]
+fn a_line_can_be_a_text_of_the_languages() {
+    let line =
+        r#"{ "at": 1, "length": 2, "text": { "key": "guard.halt" }, "who": { "key": "guard" } }"#;
+    let json =
+        format!(r#"{{ "format": "sequence", "version": 1, "length": 4, "lines": [{line}] }}"#);
+    let def = SequenceDef::from_json(&json).unwrap();
+    let values = std::collections::BTreeMap::new();
+    let live = |key| words::live(key, &values);
+    assert_eq!(def.lines[0].text, live("guard.halt"));
+    assert_eq!(def.lines[0].who, Some(live("guard")));
+    let written = def.to_json().unwrap();
+    assert!(written.contains(r#""key": "guard.halt""#), "{written}");
+    assert_eq!(SequenceDef::from_json(&written).unwrap(), def);
+    // Whoever shows it gets it as it is.
+    let play = alone(def);
+    assert_eq!(play.lines(2.0)[0].text, live("guard.halt"));
+    let wrong = json.replace("guard.halt", "guard halt");
+    let error = SequenceDef::from_json(&wrong).unwrap_err();
+    assert!(error.contains("a key cannot be `guard halt`"), "{error}");
+}
+
+#[test]
 fn a_wrong_file_says_what_and_where() {
     let file = |rest: &str| format!(r#"{{"format":"sequence","version":1,"length":10{rest}}}"#);
     for (text, why) in [

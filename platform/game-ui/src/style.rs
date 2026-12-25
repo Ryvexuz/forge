@@ -215,7 +215,14 @@ pub struct Style {
     /// Clicks go through to what is behind.
     pub through: bool,
 
-    /// These five go down to the children.
+    /// In a language that is read from the right the insides are turned around: the first of a row
+    /// is on the right, and so is the start of a text. This and what texts look like go down to the
+    /// children.
+    pub mirror: bool,
+    /// Whether the language is read from the right, and whether the part it is in is turned.
+    pub(crate) from_right: bool,
+    pub(crate) in_turned: bool,
+
     pub text: TextStyle,
     pub text_align: TextAlign,
     /// Texts go on in the next line when there is no room.
@@ -285,6 +292,9 @@ impl Default for Style {
             transition: 0.0,
             ease: Ease::Out,
             through: false,
+            mirror: true,
+            from_right: false,
+            in_turned: false,
             text: TextStyle::default(),
             text_align: TextAlign::Start,
             text_wrap: true,
@@ -327,6 +337,7 @@ pub enum Prop {
     Transition(f32),
     Ease(Ease),
     Through(bool),
+    Mirror(bool),
     Color(Color),
     TextSize(f32),
     Weight(u16),
@@ -406,6 +417,7 @@ impl Prop {
             "transition" => value.at_least_zero().map(Self::Transition),
             "ease" => Ease::parse(value).map(Self::Ease),
             "through" => value.flag().map(Self::Through),
+            "mirror" => value.flag().map(Self::Mirror),
             "color" => color(value).map(Self::Color),
             "text_size" => value
                 .number()
@@ -500,6 +512,7 @@ impl Prop {
             Self::Transition(v) => ("transition", Value::Number(*v)),
             Self::Ease(v) => ("ease", word(v.word())),
             Self::Through(v) => ("through", Value::Flag(*v)),
+            Self::Mirror(v) => ("mirror", Value::Flag(*v)),
             Self::Color(v) => ("color", write_color(*v)),
             Self::TextSize(v) => ("text_size", Value::Number(*v)),
             Self::Weight(v) => ("weight", Value::Number(f32::from(*v))),
@@ -514,12 +527,43 @@ impl Prop {
     }
 }
 
+pub(crate) fn turn_sides<T>([left, top, right, bottom]: [T; 4], turned: bool) -> [T; 4] {
+    match turned {
+        true => [right, top, left, bottom],
+        false => [left, top, right, bottom],
+    }
+}
+
 impl Style {
-    /// The style of a child before its own properties: only what texts look like comes along.
-    pub(crate) fn below(parent: &TextStyle) -> Self {
+    /// The style of a child before its own properties: only what texts look like and
+    /// whether it is turned come along.
+    pub(crate) fn below(parent: &Self) -> Self {
         Self {
-            text: parent.clone(),
+            text: parent.text.clone(),
+            mirror: parent.mirror,
+            from_right: parent.from_right,
+            in_turned: parent.turned(),
             ..Self::default()
+        }
+    }
+
+    /// Whether what is inside runs from the right to the left.
+    pub(crate) fn turned(&self) -> bool {
+        self.from_right && self.mirror
+    }
+
+    /// Padding as it is on the picture: left, top, right, bottom.
+    pub(crate) fn padding_seen(&self) -> [f32; 4] {
+        turn_sides(self.padding, self.turned())
+    }
+
+    /// Of the corners on the picture, from the top left one clockwise.
+    pub(crate) fn radius_seen(&self) -> [f32; 4] {
+        let [a, b, c, d] = self.radius;
+        if self.turned() {
+            [b, a, d, c]
+        } else {
+            self.radius
         }
     }
 
@@ -558,6 +602,7 @@ impl Style {
                 Prop::Transition(v) => self.transition = v,
                 Prop::Ease(v) => self.ease = v,
                 Prop::Through(v) => self.through = v,
+                Prop::Mirror(v) => self.mirror = v,
                 Prop::Color(v) => self.text.color = v,
                 Prop::TextSize(v) => self.text.size = v,
                 Prop::Weight(v) => self.text.weight = v,

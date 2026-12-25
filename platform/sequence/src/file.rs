@@ -3,6 +3,7 @@
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_pretty};
 use foundation::json_form::{Fields, Form, Record, read_record, write_record};
 use foundation::{json_record, json_words};
+use words::Words;
 
 use crate::curve::{Curve, Ease, Handle, Key};
 use crate::def::*;
@@ -101,8 +102,23 @@ record!(ValueDef, needs { of parts }, may {});
 record!(CutDef, needs { at }, may { camera blend });
 record!(SoundDef, needs { at sound }, may { event from volume length fade });
 record!(MarkDef, needs { at name }, may { to always });
-record!(LineDef, needs { at length text }, may { who });
 record!(ShotDef, needs { at length sequence }, may { start speed });
+
+/// What is said and who says it can also be `{ "key": … }`, a text of the game's languages.
+impl Record for LineDef {
+    fn fields(&mut self, f: &mut Fields) -> Result<(), String> {
+        f.needed("at", &mut self.at)?;
+        f.needed("length", &mut self.length)?;
+        let mut text = Words(std::mem::take(&mut self.text));
+        let mut who = self.who.take().map(Words);
+        f.needed("text", &mut text)?;
+        f.field("who", &mut who, &None)?;
+        self.text = text.0;
+        self.who = who.map(|who| who.0);
+        Ok(())
+    }
+}
+json_record!(LineDef, LineDef::default());
 
 impl Record for RoleDef {
     fn fields(&mut self, f: &mut Fields) -> Result<(), String> {
