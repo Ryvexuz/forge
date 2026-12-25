@@ -2,11 +2,11 @@
 //!
 //! A picture belongs to the content of a file, by its check sum, and not to its path. So a file
 //! that is moved or copied keeps its picture, and one that changes gets a new one. Memory is
-//! bounded: what was not seen for the longest time goes first.
+//! bounded: what was not seen for the longest time goes first. Finished ones are also kept on the
+//! disk by `shelf.rs`, for the next start.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -22,7 +22,9 @@ use studio_ui::{Context, TextureHandle, vec2};
 use crate::kinds::FileKind;
 use crate::models::{Failed, Painter};
 use crate::pictures::{self, Sum};
+use crate::shelf::Shelf;
 use crate::shrink::Small;
+use crate::sounds;
 
 /// The longest side in pixels. Each file has one picture in the size that is needed.
 const EDGES: [u16; 4] = [64, 128, 256, 512];
@@ -30,12 +32,12 @@ const EDGES: [u16; 4] = [64, 128, 256, 512];
 const ROOM: usize = 128 * 1024 * 1024;
 /// How many files to know the check sum of.
 const KNOWN: usize = 50_000;
-/// Threads that read image files.
+/// Threads that read pictures and sounds.
 const READERS: usize = 2;
 /// Bytes to give to the graphics card in one frame.
 const UPLOAD: usize = 2 * 1024 * 1024;
-/// Models with their pictures and buffers.
-const LARGEST_MODEL: u64 = 256 * 1024 * 1024;
+/// Models, levels and all others that are drawn, with everything they need.
+const LARGEST: u64 = 256 * 1024 * 1024;
 /// Without work for so long, the renderer lets go of its memory.
 const IDLE: Duration = Duration::from_secs(10);
 
@@ -55,15 +57,79 @@ struct Kept {
 
 type Key = (Sum, u16);
 
+/// How a file becomes a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    Picture,
+    Sound,
+    /// Drawn by the graphics card.
+    Drawn,
+}
+
+fn way(entry: &Entry) -> Option<Way> {
+    match FileKind::of(&entry.path) {
+        FileKind::Picture => Some(Way::Picture),
+        FileKind::Sound => Some(Way::Sound),
+        FileKind::Model if !matches!(entry.extension(), "glb" | "gltf") => None,
+        FileKind::Model | FileKind::Effect | FileKind::Level | FileKind::Menu => Some(Way::Drawn),
+        _ => None,
+    }
+}
+
+/// What the picture of one file depends on.
+#[derive(Clone, Debug, PartialEq)]
+struct Depends {
+    /// Files besides this one.
+    uses: Arc<[String]>,
+    /// Of the size and time of all of them. The same in every run of the program.
+    stamp: u64,
+}
+
+impl Depends {
+    fn new(catalog: &Catalog, entry: &Entry) -> Self {
+        // As written down by Fowler, Noll and Vo.
+        let mut stamp = 0xcbf2_9ce4_8422_2325_u64;
+        let mut add = |bytes: &[u8]| {
+            for byte in bytes {
+                stamp = (stamp ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        };
+        add(&entry.bytes.to_le_bytes());
+        add(&entry.modified.to_le_bytes());
+        let mut uses = Vec::new();
+        if way(entry) == Some(Way::Drawn) {
+            // What a level does and how it sounds does not show.
+            let shows = |path: &str| {
+                use FileKind::{Animation, Level, Menu, Script, Sound, SoundBank};
+                let unseen = [Animation, Level, Menu, Script, Sound, SoundBank];
+                !unseen.contains(&FileKind::of(path))
+            };
+            for used in catalog.everything_used_by(&[&entry.path]) {
+                if used.path != entry.path && shows(&used.path) {
+                    add(used.path.as_bytes());
+                    add(&used.bytes.to_le_bytes());
+                    add(&used.modified.to_le_bytes());
+                    uses.push(used.path.clone());
+                }
+            }
+        }
+        Self {
+            uses: uses.into(),
+            stamp,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Job {
     path: String,
-    uses: Vec<String>,
-    stamp: u64,
+    depends: Depends,
     edge: u16,
-    model: bool,
+    way: Way,
     /// If it is known already.
     sum: Option<Sum>,
+    /// It is not on the disk, and has to be drawn.
+    looked: bool,
 }
 
 struct Made {
@@ -89,6 +155,7 @@ struct State {
 struct Shared {
     root: PathBuf,
     ctx: Context,
+    shelf: Shelf,
     state: Mutex<State>,
     more: Condvar,
 }
@@ -105,6 +172,8 @@ pub struct Previews {
     /// For the threads, until they start.
     results: Option<Sender<Made>>,
     files: HashMap<String, Known>,
+    /// Of files that were asked for, until the project changes.
+    depends: RefCell<HashMap<String, Depends>>,
     kept: HashMap<Key, Kept>,
     bytes: usize,
     frame: u64,
@@ -120,12 +189,14 @@ impl Previews {
             shared: Arc::new(Shared {
                 root: root.to_path_buf(),
                 ctx: ctx.clone(),
+                shelf: Shelf::new(root),
                 state: Mutex::default(),
                 more: Condvar::new(),
             }),
             made,
             results: Some(results),
             files: HashMap::new(),
+            depends: RefCell::default(),
             kept: HashMap::new(),
             bytes: 0,
             frame: 1,
@@ -135,7 +206,8 @@ impl Previews {
         }
     }
 
-    /// The graphics card to draw models with. Until then they have no pictures.
+    /// The graphics card to draw models, levels, effects and menus with. Until then they have no
+    /// pictures.
     pub fn set_card(&mut self, card: &Arc<GpuContext>) {
         let mut state = self.shared.state();
         let known = state.card.as_ref().is_some_and(|it| Arc::ptr_eq(it, card));
@@ -146,6 +218,21 @@ impl Previews {
             self.asked.clear();
             self.shared.more.notify_all();
         }
+    }
+
+    /// Call this whenever the catalogue is another one.
+    pub fn project_changed(&mut self) {
+        self.depends.get_mut().clear();
+    }
+
+    fn depends(&self, catalog: &Catalog, entry: &Entry) -> Depends {
+        let mut known = self.depends.borrow_mut();
+        if let Some(known) = known.get(&entry.path) {
+            return known.clone();
+        }
+        let new = Depends::new(catalog, entry);
+        known.insert(entry.path.clone(), new.clone());
+        new
     }
 
     /// Memory that the pictures take.
@@ -167,7 +254,7 @@ impl Previews {
         let Some(known) = self.files.get(&entry.path) else {
             return Picture::Loading;
         };
-        let fresh = known.stamp == stamp(catalog, entry);
+        let fresh = known.stamp == self.depends(catalog, entry).stamp;
         let Ok(sum) = known.sum else {
             return if fresh {
                 Picture::None
@@ -194,11 +281,7 @@ impl Previews {
 
     /// Whether a file may have a picture.
     fn possible(&self, entry: &Entry) -> bool {
-        match FileKind::of(&entry.path) {
-            FileKind::Picture => true,
-            FileKind::Model => self.has_card && matches!(entry.extension(), "glb" | "gltf"),
-            _ => false,
-        }
+        way(entry).is_some_and(|way| way != Way::Drawn || self.has_card)
     }
 
     /// Say once per frame which files show, the most urgent first. Nothing else is worked on.
@@ -206,29 +289,25 @@ impl Previews {
         self.frame += 1;
         let mut jobs: Vec<Job> = Vec::new();
         for (entry, pixels) in files {
-            if !self.possible(entry) {
+            let Some(way) = way(entry).filter(|_| self.possible(entry)) else {
                 continue;
-            }
-            let (edge, stamp) = (edge(pixels), stamp(catalog, entry));
-            let known = (self.files.get(&entry.path)).filter(|known| known.stamp == stamp);
+            };
+            let (edge, depends) = (edge(pixels), self.depends(catalog, entry));
+            let known = self.files.get(&entry.path);
+            let known = known.filter(|known| known.stamp == depends.stamp);
             let sum = match known.map(|known| &known.sum) {
                 Some(Ok(sum)) if self.kept.contains_key(&(*sum, edge)) => continue,
                 Some(Ok(sum)) => Some(*sum),
                 Some(Err(_)) => continue,
                 None => None,
             };
-            let model = FileKind::of(&entry.path) == FileKind::Model;
             jobs.push(Job {
                 path: entry.path.clone(),
-                uses: if model {
-                    entry.uses.clone()
-                } else {
-                    Vec::new()
-                },
-                stamp,
+                depends,
                 edge,
-                model,
+                way,
                 sum,
+                looked: false,
             });
         }
         self.waiting = jobs.len();
@@ -245,10 +324,10 @@ impl Previews {
     fn start(&self, results: &Sender<Made>) {
         for _ in 0..READERS {
             let (shared, results) = (self.shared.clone(), results.clone());
-            std::thread::spawn(move || read_pictures(&shared, &results));
+            std::thread::spawn(move || read_files(&shared, &results));
         }
         let (shared, results) = (self.shared.clone(), results.clone());
-        std::thread::spawn(move || draw_models(&shared, &results));
+        std::thread::spawn(move || draw_files(&shared, &results));
     }
 
     /// Take over finished pictures, a few in each frame.
@@ -339,28 +418,17 @@ fn edge(pixels: f32) -> u16 {
     EDGES.into_iter().find(fits).unwrap_or(EDGES[3])
 }
 
-fn stamp(catalog: &Catalog, entry: &Entry) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    (entry.bytes, entry.modified).hash(&mut hasher);
-    if FileKind::of(&entry.path) == FileKind::Model {
-        for used in &entry.uses {
-            (catalog.get(used).map(|used| (used.bytes, used.modified))).hash(&mut hasher);
-        }
-    }
-    hasher.finish()
-}
-
 /// Waits for work. `None` when `idle` is over or there is no more.
-fn next(shared: &Shared, model: bool, idle: Option<Duration>) -> Result<Option<Job>, ()> {
+fn next(shared: &Shared, drawing: bool, idle: Option<Duration>) -> Result<Option<Job>, ()> {
     let until = idle.map(|idle| Instant::now() + idle);
     let mut state = shared.state();
     loop {
         if state.quit {
             return Err(());
         }
-        if !model || state.card.is_some() {
+        if !drawing || state.card.is_some() {
             let State { jobs, busy, .. } = &mut *state;
-            let fits = |job: &Job| job.model == model && !busy.contains(&job.path);
+            let fits = |job: &Job| job.looked == drawing && !busy.contains(&job.path);
             if let Some(at) = jobs.iter().position(fits) {
                 let job = jobs.remove(at);
                 busy.insert(job.path.clone());
@@ -397,19 +465,49 @@ fn finish(shared: &Shared, results: &Sender<Made>, job: Job, made: Option<Made>)
     shared.more.notify_all();
 }
 
-fn read_pictures(shared: &Shared, results: &Sender<Made>) {
+/// Reads pictures and sounds, and looks for all others on the disk. What is not there goes on to
+/// the thread that draws.
+fn read_files(shared: &Shared, results: &Sender<Made>) {
     while let Ok(job) = next(shared, false, None) {
         let Some(job) = job else {
             continue;
         };
-        let path = shared.root.join(&job.path);
-        let sum = job.sum.map_or_else(|| careful(|| pictures::sum(&path)), Ok);
-        let new = |sum: &Sum| !shared.state().have.contains(&(*sum, job.edge));
-        let picture = (sum.as_ref().is_ok_and(new))
-            .then(|| careful(|| pictures::small(&path, usize::from(job.edge))));
+        let stamp = job.depends.stamp;
+        let known = job.sum.or_else(|| shared.shelf.sum(&job.path, stamp));
+        let sum = known.map_or_else(|| careful(|| sum_of(shared, &job)), Ok);
+        if let Ok(sum) = &sum {
+            shared.shelf.learn(&job.path, stamp, sum);
+        }
+        let missing = |sum: &&Sum| !shared.state().have.contains(&(**sum, job.edge));
+        let mut picture = None;
+        if let Some(sum) = sum.as_ref().ok().filter(missing) {
+            picture = shared.shelf.get(sum, job.edge).map(Ok);
+            if picture.is_none() {
+                let (path, edge) = (shared.root.join(&job.path), usize::from(job.edge));
+                let made = match job.way {
+                    Way::Picture => careful(|| pictures::small(&path, edge)),
+                    Way::Sound => careful(|| sounds::small(&path, edge)),
+                    Way::Drawn => {
+                        let mut state = shared.state();
+                        state.busy.remove(&job.path);
+                        let job = Job {
+                            sum: Some(*sum),
+                            looked: true,
+                            ..job
+                        };
+                        state.jobs.insert(0, job);
+                        drop(state);
+                        shared.more.notify_all();
+                        continue;
+                    }
+                };
+                keep(shared, sum, job.edge, &made);
+                picture = Some(made);
+            }
+        }
         let made = Made {
             path: job.path.clone(),
-            stamp: job.stamp,
+            stamp,
             edge: job.edge,
             sum,
             picture,
@@ -418,7 +516,14 @@ fn read_pictures(shared: &Shared, results: &Sender<Made>) {
     }
 }
 
-fn draw_models(shared: &Shared, results: &Sender<Made>) {
+/// For the next start. A file that has no picture today may have one with the next version.
+fn keep(shared: &Shared, sum: &Sum, edge: u16, made: &Result<Small, String>) {
+    if let Ok(small) = made {
+        shared.shelf.put(sum, edge, small);
+    }
+}
+
+fn draw_files(shared: &Shared, results: &Sender<Made>) {
     let mut painter: Option<Painter> = None;
     loop {
         let job = match next(shared, true, painter.as_ref().map(|_| IDLE)) {
@@ -430,12 +535,11 @@ fn draw_models(shared: &Shared, results: &Sender<Made>) {
             Err(()) => return,
         };
         let begin = Instant::now();
-        let sum = job
-            .sum
-            .map_or_else(|| careful(|| model_sum(shared, &job)), Ok);
-        let new = |sum: &Sum| !shared.state().have.contains(&(*sum, job.edge));
+        // The reader knew it, or this would not be here.
+        let sum = job.sum.ok_or_else(String::new);
+        let new = |sum: &&Sum| !shared.state().have.contains(&(**sum, job.edge));
         let mut picture = None;
-        if sum.as_ref().is_ok_and(new) {
+        if let Some(sum) = sum.as_ref().ok().filter(new) {
             let drawn = draw(shared, &mut painter, &job);
             if matches!(drawn, Err(Failed::Card)) {
                 // Goes on with the next one, which the screen brings.
@@ -444,14 +548,16 @@ fn draw_models(shared: &Shared, results: &Sender<Made>) {
                 finish(shared, results, job, None);
                 continue;
             }
-            picture = Some(drawn.map_err(|failed| match failed {
-                Failed::Model(problem) => problem,
+            let made = drawn.map_err(|failed| match failed {
+                Failed::File(problem) => problem,
                 Failed::Card => String::new(),
-            }));
+            });
+            keep(shared, sum, job.edge, &made);
+            picture = Some(made);
         }
         let made = Made {
             path: job.path.clone(),
-            stamp: job.stamp,
+            stamp: job.depends.stamp,
             edge: job.edge,
             sum,
             picture,
@@ -470,15 +576,18 @@ fn draw(shared: &Shared, painter: &mut Option<Painter>, job: &Job) -> Result<Sma
     };
     let work = || painter.small(&shared.root, &job.path, usize::from(job.edge));
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-        .unwrap_or_else(|_| Err(Failed::Model("the model cannot be read".to_owned())))
+        .unwrap_or_else(|_| Err(Failed::File("the file cannot be read".to_owned())))
 }
 
-/// Of the file and everything it is made of.
-fn model_sum(shared: &Shared, job: &Job) -> Result<Sum, String> {
-    let files = || std::iter::once(&job.path).chain(&job.uses);
+/// Of the file, and of everything else that shows in its picture.
+fn sum_of(shared: &Shared, job: &Job) -> Result<Sum, String> {
+    if job.way != Way::Drawn {
+        return pictures::sum(&shared.root.join(&job.path));
+    }
+    let files = || std::iter::once(&job.path).chain(job.depends.uses.iter());
     let sizes = files().map(|path| shared.root.join(path).metadata().map_or(0, |it| it.len()));
-    if sizes.sum::<u64>() > LARGEST_MODEL {
-        return Err("the model is too large for a preview".to_owned());
+    if sizes.sum::<u64>() > LARGEST {
+        return Err("the file needs too much for a preview".to_owned());
     }
     let mut all = Sha256Hasher::new();
     for path in files() {

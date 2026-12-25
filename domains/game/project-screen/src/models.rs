@@ -1,14 +1,20 @@
-//! Pictures of models, drawn with the renderer of the game.
+//! Pictures that need the graphics card, drawn with the renderer of the game. Models are here,
+//! levels and effects in `scenes.rs`, and menus in `menus.rs`.
 
+use std::fmt::Display;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
 use asset_db::catalog::resolve_uri;
+use game_runtime::world::Show;
 use gpu::GpuContext;
-use gpu::scene::{Backdrop, Camera, Detail, Environment, Frame, Model, Placed, SceneCapture};
+use gpu::scene::{
+    Backdrop, Camera, CapturedImage, Detail, Environment, Frame, Model, Placed, SceneCapture,
+};
 
 use crate::folder_of;
+use crate::kinds::FileKind;
 use crate::shrink::{Shrink, Small, light};
 
 /// From the bottom to the top of the picture.
@@ -22,35 +28,54 @@ const HERE: [[f32; 4]; 3] = [
 ];
 
 pub enum Failed {
-    /// This model has no picture.
-    Model(String),
-    /// The graphics card has a problem, which says nothing about the model.
+    /// This file has no picture.
+    File(String),
+    /// The graphics card has a problem, which says nothing about the file.
     Card,
 }
 
-pub struct Painter(SceneCapture);
+pub struct Painter {
+    pub(crate) capture: SceneCapture,
+    pub(crate) show: Show,
+}
 
 impl Painter {
     pub fn new(card: Arc<GpuContext>) -> Result<Self, Failed> {
         // Only this one can leave out the background.
         let capture = SceneCapture::with_context(card.clone(), Detail::Full);
-        capture.map(Self).map_err(|error| match card.lost() {
+        let capture = capture.map_err(|error| match card.lost() {
             Some(_) => Failed::Card,
-            None => Failed::Model(error.to_string()),
+            None => Failed::File(error.to_string()),
+        })?;
+        Ok(Self {
+            capture,
+            show: Show::default(),
         })
     }
 
-    /// Draw the model at `path` in the project.
+    /// Draw the file at `path` in the project.
     pub fn small(&mut self, root: &Path, path: &str, edge: usize) -> Result<Small, Failed> {
-        let model = read(root, path).map_err(Failed::Model)?;
-        let lost = |capture: &SceneCapture| capture.renderer().lost().is_some();
-        let failed = |capture: &SceneCapture, error: gpu::GpuError| match lost(capture) {
-            true => Failed::Card,
-            false => Failed::Model(error.to_string()),
-        };
-        let id = match self.0.renderer_mut().add_model(&model) {
+        match FileKind::of(path) {
+            FileKind::Effect => self.effect(root, path, edge),
+            FileKind::Level => self.level(root, path, edge),
+            FileKind::Menu => self.menu(root, path, edge),
+            _ => self.model(root, path, edge),
+        }
+    }
+
+    /// Whose fault it was.
+    pub(crate) fn failed(&self, error: impl Display) -> Failed {
+        match self.capture.renderer().lost() {
+            Some(_) => Failed::Card,
+            None => Failed::File(error.to_string()),
+        }
+    }
+
+    fn model(&mut self, root: &Path, path: &str, edge: usize) -> Result<Small, Failed> {
+        let model = read(root, path).map_err(Failed::File)?;
+        let id = match self.capture.renderer_mut().add_model(&model) {
             Ok(id) => id,
-            Err(error) => return Err(failed(&self.0, error)),
+            Err(error) => return Err(self.failed(error)),
         };
         let (middle, radius) = model.bounds();
         let radius = radius.max(1e-4);
@@ -70,19 +95,24 @@ impl Painter {
         };
         // Twice as large, for smooth edges.
         let side = edge as u32 * 2;
-        let drawn = self.0.capture(&frame, side, side);
-        self.0.renderer_mut().remove_model(id);
-        let drawn = drawn.map_err(|error| failed(&self.0, error))?;
-        let across = side as usize * 4;
-        let mut shrink = Shrink::new([side as usize; 2], edge);
-        for row in drawn.rgba.chunks_exact(across) {
-            shrink.row(|x| {
-                let pixel = [row[x * 4], row[x * 4 + 1], row[x * 4 + 2], row[x * 4 + 3]];
-                light(pixel.map(|c| f32::from(c) / 255.0))
-            });
-        }
-        Ok(shrink.finish(false))
+        let drawn = self.capture.capture(&frame, side, side);
+        self.capture.renderer_mut().remove_model(id);
+        let drawn = drawn.map_err(|error| self.failed(error))?;
+        Ok(small(&drawn, edge))
     }
+}
+
+/// Makes a picture smaller that was drawn larger.
+pub fn small(drawn: &CapturedImage, edge: usize) -> Small {
+    let size = [drawn.width as usize, drawn.height as usize];
+    let mut shrink = Shrink::new(size, edge);
+    for row in drawn.rgba.chunks_exact(size[0] * 4) {
+        shrink.row(|x| {
+            let pixel = [row[x * 4], row[x * 4 + 1], row[x * 4 + 2], row[x * 4 + 3]];
+            light(pixel.map(|c| f32::from(c) / 255.0))
+        });
+    }
+    shrink.finish(false)
 }
 
 fn read(root: &Path, path: &str) -> Result<Model, String> {

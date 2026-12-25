@@ -3207,11 +3207,13 @@ dependencies = [
 name = "preview-stage"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "game-runtime",
  "game-ui",
  "gpu",
  "live-link",
  "studio-ui",
+ "vfx",
  "viewport-tools",
 ]
 
@@ -3283,11 +3285,18 @@ version = "0.1.0"
 dependencies = [
  "asset-db",
  "foundation",
+ "game-audio",
+ "game-runtime",
+ "game-script",
+ "game-ui",
  "gpu",
  "image",
  "live-link",
  "mediaio",
+ "preview-stage",
  "studio-ui",
+ "vfx",
+ "viewport-tools",
 ]
 
 [[package]]

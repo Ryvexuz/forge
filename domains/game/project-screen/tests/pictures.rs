@@ -238,3 +238,173 @@ fn a_real_picture_and_real_models() {
     drawn(&mut h);
     keep(&h, "models");
 }
+
+const MENU: &str = r##"{
+  "format": "game-screen", "version": 1,
+  "root": { "kind": "column", "background": "#2060dc", "width": "100%", "height": "100%",
+    "align": "center", "justify": "center", "children": [
+    { "kind": "label", "name": "title", "text": "Key and Door", "text_size": 200 },
+    { "kind": "image", "picture": "gone.png", "width": 64, "height": 64 }
+  ] }
+}"##;
+
+fn colors(image: &Image) -> std::collections::HashSet<[u8; 4]> {
+    let all = (0..image.height).flat_map(|y| (0..image.width).map(move |x| (x, y)));
+    all.map(|(x, y)| image.pixel(x, y).to_array()).collect()
+}
+
+/// The part of the pixels that `test` is true for.
+fn share(image: &Image, test: impl Fn(Color32) -> bool) -> f64 {
+    let all = (0..image.height).flat_map(|y| (0..image.width).map(move |x| (x, y)));
+    let hits = all.filter(|&(x, y)| test(image.pixel(x, y))).count();
+    hits as f64 / (image.width * image.height) as f64
+}
+
+/// A game with one file of every kind that has a preview, and a broken one of each.
+fn everything(name: &str) -> Folder {
+    let folder = Folder::game(name);
+    let effects =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../platform/vfx/examples/effects");
+    for file in ["campfire.bsfx", "flame.png", "smoke.png"] {
+        std::fs::copy(effects.join(file), folder.0.join(file)).unwrap();
+    }
+    folder.write("start.bsui", MENU);
+    for ending in ["bsfx", "bsui", "bslevel", "wav"] {
+        folder.write(&format!("broken.{ending}"), "nothing that belongs there");
+    }
+    for path in ["levels/gate.bslevel", "sounds/alarm.wav"] {
+        let name = path.split_once('/').unwrap().1;
+        std::fs::copy(folder.0.join(path), folder.0.join(name)).unwrap();
+    }
+    folder
+}
+
+#[test]
+fn effects_levels_menus_and_sounds_show_what_they_are() {
+    let card = gpu::shared_context().expect("a Vulkan or DX12 adapter");
+    let folder = everything("kinds");
+    let mut h = open(&folder);
+    h.state.files.set_card(&card);
+    drawn(&mut h);
+    go(&mut h, "levels");
+    drawn(&mut h);
+    keep(&h, "levels");
+    let icon = |h: &Screen, ending: &str| preview(h, &format!("broken.{ending}"));
+    let vault = preview(&h, "vault.bslevel");
+    let gate = preview(&h, "gate.bslevel");
+    assert!(colors(&gate).len() > 200 && !same(&gate, &vault));
+
+    let crumbs = h.state.files.root().file_name().unwrap().to_owned();
+    h.click(Role::Button, crumbs.to_str().unwrap());
+    drawn(&mut h);
+    keep(&h, "kinds");
+    // The fire is bright and orange, in front of dusk.
+    let fire = preview(&h, "campfire.bsfx");
+    let warm = |c: Color32| c.r() > 180 && u32::from(c.r()) > u32::from(c.b()) + 80;
+    assert!(share(&fire, warm) > 0.02, "{}", share(&fire, warm));
+    assert!(!same(&fire, &icon(&h, "bsfx")));
+    // A blue area with white letters, without the picture that is not there.
+    let menu = preview(&h, "start.bsui");
+    let blue = share(&menu, |c| near(c, [0x20, 0x60, 0xdc]));
+    let white = share(&menu, |c| c.r() > 200 && c.g() > 200);
+    assert!(blue > 0.2 && white > 0.01, "blue {blue}, white {white}");
+    // As the sound begins loud and ends quiet, so does its picture.
+    let sound = preview(&h, "alarm.wav");
+    let wave = share(&sound, |c| c.b() > 150 && c.r() < 130);
+    assert!(wave > 0.05, "{wave}");
+    assert!(!same(&sound, &icon(&h, "wav")));
+    for ending in ["bsui", "bslevel"] {
+        assert!(share(&icon(&h, ending), warm) < 0.01, "{ending}");
+    }
+}
+
+#[test]
+fn a_level_is_drawn_again_when_its_model_changes() {
+    let card = gpu::shared_context().expect("a Vulkan or DX12 adapter");
+    let folder = Folder::game("depends");
+    let mut h = open(&folder);
+    h.state.files.set_card(&card);
+    go(&mut h, "levels");
+    drawn(&mut h);
+    let before = preview(&h, "gate.bslevel");
+    // The floor becomes something else. The level file stays as it is.
+    let models = folder.0.join("models");
+    std::fs::copy(models.join("key.glb"), models.join("floor.glb")).unwrap();
+    drawn(&mut h);
+    until(&mut h, "the new picture", |h| {
+        !h.state.files.drawing() && !same(&before, &preview(h, "gate.bslevel"))
+    });
+}
+
+#[test]
+fn the_next_start_has_the_pictures_at_once() {
+    let card = gpu::shared_context().expect("a Vulkan or DX12 adapter");
+    let folder = everything("again");
+    let shelf = folder.0.join(".broadsword/previews");
+    let kept = || {
+        let files = std::fs::read_dir(&shelf)
+            .unwrap()
+            .map(|it| it.unwrap().path());
+        let mut files: Vec<_> = files
+            .filter(|path| path.extension().is_some_and(|it| it == "png"))
+            .collect();
+        files.sort();
+        files
+    };
+    let start = || {
+        let mut h = open(&folder);
+        h.state.files.set_card(&card);
+        drawn(&mut h);
+        h
+    };
+    let names = [
+        "campfire.bsfx",
+        "gate.bslevel",
+        "start.bsui",
+        "alarm.wav",
+        "smoke.png",
+    ];
+    let first = {
+        let h = start();
+        names.map(|name| preview(&h, name))
+    };
+    let files = kept();
+    assert_eq!(files.len(), names.len() + 1, "{files:?}, with flame.png");
+    assert_eq!(folder.text(".broadsword/previews/.gitignore"), "*\n");
+
+    // The same pictures, and none of them is made again.
+    let time = |path: &PathBuf| path.metadata().unwrap().modified().unwrap();
+    let times: Vec<_> = files.iter().map(time).collect();
+    let h = start();
+    for (name, first) in names.iter().zip(&first) {
+        assert!(same(first, &preview(&h, name)), "{name}");
+    }
+    drop(h);
+    assert_eq!(kept(), files);
+    assert_eq!(files.iter().map(time).collect::<Vec<_>>(), times);
+
+    // Really from there: whatever is in these files shows.
+    for path in &files {
+        let green = image::RgbaImage::from_pixel(64, 64, image::Rgba([30, 180, 40, 255]));
+        green.save(path).unwrap();
+    }
+    let mut h = start();
+    let is_green = |h: &Screen, name: &str| {
+        let image = preview(h, name);
+        near(
+            image.pixel(image.width / 2, image.height / 2),
+            [30, 180, 40],
+        )
+    };
+    for name in names {
+        assert!(is_green(&h, name), "{name}");
+    }
+    // But not when the file is another one by then.
+    std::fs::copy(
+        folder.0.join("sounds/pickup.wav"),
+        folder.0.join("alarm.wav"),
+    )
+    .unwrap();
+    until(&mut h, "the new picture", |h| !is_green(h, "alarm.wav"));
+    assert!(is_green(&h, "start.bsui"));
+}

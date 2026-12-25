@@ -15,6 +15,7 @@ use mediaio::limits::DecodeLimits;
 use mediaio::png::decode_png;
 use mediaio::tiled::{StreamingPngSource, TiledSource};
 
+use crate::blocks::{self, Stored};
 use crate::shrink::{Light, Shrink, Small, light};
 
 pub type Sum = [u8; 32];
@@ -31,6 +32,7 @@ const LIMITS: DecodeLimits = DecodeLimits {
     ..DecodeLimits::standard_4k()
 };
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+const KTX2: &[u8] = b"\xabKTX 20\xbb\r\n\x1a\n";
 
 /// The check sum of a file.
 pub fn sum(path: &Path) -> Result<Sum, String> {
@@ -102,13 +104,21 @@ pub fn small(path: &Path, edge: usize) -> Result<Small, String> {
             exr(&decode_exr(d, &LIMITS).map_err(|e| e.to_string())?, edge)
         }
         d if d.starts_with(b"BM") => other(d, ImageFormat::Bmp, edge),
-        d if d.starts_with(b"DDS ") => match dds(d, edge) {
-            Some(small) => small,
-            None => other(d, ImageFormat::Dds, edge),
+        d if d.starts_with(b"DDS ") => match blocks::dds(d) {
+            Some(stored) => blocky(&stored?, d, edge),
+            None => dds(d, edge).unwrap_or_else(|| Err("the file is damaged".to_owned())),
         },
+        d if d.starts_with(KTX2) => blocky(&blocks::ktx2(d)?, d, edge),
         d if ending == "tga" => other(d, ImageFormat::Tga, edge),
         _ => Err("there is no preview for this kind of picture".to_owned()),
     }
+}
+
+/// Pictures as graphics cards keep them.
+fn blocky(stored: &Stored, data: &[u8], edge: usize) -> Result<Small, String> {
+    let mut shrink = Shrink::new(stored.size, edge);
+    stored.rows(data, |row| shrink.row(|x| light(row[x])))?;
+    Ok(shrink.finish(false))
 }
 
 /// A DDS file without compression. `None` if it is of another kind.

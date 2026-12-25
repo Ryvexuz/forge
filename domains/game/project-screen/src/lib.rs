@@ -16,6 +16,7 @@ use studio_ui::controls::table::{RowSet, TableState};
 use studio_ui::controls::tree::TreeState;
 use studio_ui::{CommandSet, Context, Id};
 
+mod blocks;
 mod commands;
 mod details;
 mod dialogs;
@@ -23,11 +24,15 @@ mod folders;
 mod formats;
 mod kinds;
 mod librarian;
+mod menus;
 mod models;
 mod pictures;
 mod previews;
+mod scenes;
 mod screen;
+mod shelf;
 mod shrink;
+mod sounds;
 mod sources;
 
 pub use formats::formats;
@@ -218,7 +223,7 @@ impl ProjectScreen {
         &self.root
     }
 
-    /// The graphics card of the interface, to draw models with.
+    /// The graphics card of the interface, to draw models, levels, effects and menus with.
     pub fn set_card(&mut self, card: &Arc<GpuContext>) {
         if let Some(previews) = &mut self.previews {
             previews.set_card(card);
@@ -338,6 +343,9 @@ impl ProjectScreen {
                 News::Project(project) => {
                     if let Some(old) = self.project.replace(project) {
                         self.order(Order::Drop(Box::new(old)));
+                    }
+                    if let Some(previews) = &mut self.previews {
+                        previews.project_changed();
                     }
                     self.about = None;
                 }
