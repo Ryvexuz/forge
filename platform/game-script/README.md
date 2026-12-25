@@ -88,6 +88,12 @@ the entity is gone, and `effects.play("sparks", { at = hit.point, direction = hi
 `amount`, `size`, `speed`, `tint` and `opacity` change them, also later with
 `effects.change(fire, { amount = 0.2 })`. Effects only show something, so scripts cannot ask about them.
 
+`decals.place("hole", { at = hit.point, normal = hit.normal, on = hit.entity })` leaves a mark on what
+a ray hit, and `decals.remove(mark)` lets it fade early. `decals.track("rubber")` starts a band that grows
+with `decals.extend(track, at, normal, strength)` until `decals.finish(track)`, such as the tracks of a
+tyre: `entity:wheels()` says where each one touches and how much it slips. Tracks are for the computer
+that draws them, so they belong into `frame_update`.
+
 How things look can change while the game goes on:
 
 - `entity.visible = false` hides the entity and all that hangs on it.

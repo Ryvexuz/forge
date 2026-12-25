@@ -9,6 +9,7 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 KINDS = {".glb": ("model", "models"), ".luau": ("script", "scripts"), ".bsfx": ("effect", "effects"),
+         ".bsdecal": ("decal", "decals"),
          ".wav": ("sound", "sounds"), ".bsbank": ("sound-bank", "audio"), ".bsanim": ("animation", "models"),
          ".jpg": ("texture", "textures"), ".png": ("texture", "textures")}
 
@@ -46,6 +47,11 @@ class Level:
         elif kind == "effect":
             for picture in re.findall(rb'"picture": "\.\./([^"]+)"', data):
                 self.use(picture.decode())
+        elif kind == "decal":
+            made = json.loads(data)
+            for slot in ("color", "normal", "surface", "glow"):
+                if slot in made:
+                    self.use((Path(file).parent / made[slot]).as_posix())
         elif kind == "sound-bank":
             for sound in sorted(set(re.findall(rb'"\.\./(sounds/[^"]+)"', data))):
                 self.use(sound.decode())

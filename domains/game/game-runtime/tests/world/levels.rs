@@ -216,6 +216,7 @@ fn written(line: &str, with_all: bool) -> String {
         "PATTERN" => "chunks 5",
         "HOW" => "bottom",
         "TYPE" => "number",
+        "AXES" => "x z",
         "ASSET" | "TEXTURE" | "EFFECT" | "SOUND" | "NAME" | "GROUP" | "TAG" => "thing",
         "..." => "",
         value if value.chars().all(|c| c.is_ascii_uppercase()) => "1",

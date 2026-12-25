@@ -657,6 +657,7 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     world(&Library::new(lua, shared, "world")?)?;
     audio(&Library::new(lua, shared, "audio")?)?;
     effects(&Library::new(lua, shared, "effects")?)?;
+    crate::decals::library(&Library::new(lua, shared, "decals")?)?;
     input(&Library::new(lua, shared, "input")?)?;
     ui(&Library::new(lua, shared, "ui")?)?;
     save(&Library::new(lua, shared, "save")?)?;
@@ -1233,6 +1234,14 @@ fn game(lib: &Library<'_>) -> Result<()> {
             return Ok(());
         }
         s.host(|host| host.set_quality(&level))?
+            .map_err(Error::runtime)
+    })?;
+    lib.add("set_gpu_time", |_, s, ms: Option<f64>| {
+        s.need_running("game.set_gpu_time")?;
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.set_gpu_time(ms))?
             .map_err(Error::runtime)
     })?;
     crate::clock::library(lib)

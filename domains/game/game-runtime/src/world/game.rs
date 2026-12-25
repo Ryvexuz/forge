@@ -17,6 +17,7 @@ use window_input::desktop::DesktopEvent;
 use super::costs::{CostReport, Costs, Lap};
 use super::crew::Task;
 use super::input::{ActionState, Input};
+use super::looks;
 use super::meet::{Company, Doors, Meet};
 use super::models::GraphEvent;
 use super::net::client::{Client, Wish};
@@ -496,6 +497,7 @@ impl Game {
             self.world.step_feet();
             self.lap(&mut lap, "animation");
             self.world.step_effects();
+            self.world.step_decals();
             self.lap(&mut lap, "effects");
             self.use_screens();
             self.lap(&mut lap, "menus");
@@ -554,6 +556,7 @@ impl Game {
         self.world.step_feet();
         self.lap(&mut lap, "animation");
         self.world.step_effects();
+        self.world.step_decals();
         self.lap(&mut lap, "effects");
         self.use_screens();
         self.lap(&mut lap, "menus");
@@ -737,6 +740,10 @@ impl Game {
             Connection::Ended(why) => Some(format!("The connection has ended: {why}")),
             Connection::Playing => {
                 let silent = match &self.line {
+                    // Until the server has said how things are, they are as the level starts.
+                    Line::Client(client) if !client.is_playing() => {
+                        return Some("Connecting...".to_owned());
+                    }
                     Line::Client(client) => client.silence(),
                     _ => Duration::ZERO,
                 };
@@ -843,6 +850,18 @@ impl Game {
 
     pub fn set_quality(&mut self, quality: Quality) {
         self.world.quality = quality;
+    }
+
+    /// How long the GPU may take for one picture in a window, as `game.set_gpu_time` in a script
+    /// says. When it needs more, the scene is drawn with fewer pixels.
+    pub const fn gpu_ms(&self) -> Option<f64> {
+        self.world.gpu_ms
+    }
+
+    /// Without a time every picture has all its pixels.
+    pub fn set_gpu_ms(&mut self, ms: Option<f64>) -> Result<(), String> {
+        self.world.gpu_ms = looks::checked(ms)?;
+        Ok(())
     }
 
     /// What went wrong in scripts since the last call. The world's log has it too.

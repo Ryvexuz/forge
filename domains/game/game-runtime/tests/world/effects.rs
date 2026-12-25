@@ -55,7 +55,7 @@ pub fn count(game: &Game, emitter: &str) -> usize {
     all.map(|(_, count)| count).sum()
 }
 
-fn places(game: &Game) -> Vec<Vec3> {
+pub fn places(game: &Game) -> Vec<Vec3> {
     let mut all = Vec::new();
     for shown in &game.picture().effects {
         for batch in shown.running.batches() {
@@ -65,7 +65,7 @@ fn places(game: &Game) -> Vec<Vec3> {
     all
 }
 
-fn say(game: &mut Game, name: &str) {
+pub fn say(game: &mut Game, name: &str) {
     let event = Event {
         name: name.to_owned(),
         data: None,

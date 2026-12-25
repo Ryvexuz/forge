@@ -371,6 +371,11 @@ pub trait GameHost {
     fn set_quality(&mut self, _level: &str) -> Result<(), String> {
         Ok(())
     }
+    /// How many milliseconds the graphics card may take for a picture before it gets fewer pixels.
+    /// `None` is no limit.
+    fn set_gpu_time(&mut self, _ms: Option<f64>) -> Result<(), String> {
+        Ok(())
+    }
     /// Returns a handle for [`GameHost::stop_effect`].
     fn play_effect(&mut self, request: EffectRequest) -> Result<u64, String>;
     /// Lets no new particles appear. Those that are there live on.
@@ -577,6 +582,11 @@ pub trait GameHost {
 
     /// Cutscenes, for `entity:play_sequence`. A game without them answers `None`.
     fn sequences(&mut self) -> Option<&mut dyn crate::SequenceHost> {
+        None
+    }
+
+    /// Marks on things, for the library `decals`. A game without them answers `None`.
+    fn decals(&mut self) -> Option<&mut dyn crate::DecalHost> {
         None
     }
 

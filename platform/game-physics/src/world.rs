@@ -350,15 +350,19 @@ impl World {
             .get(body)
             .is_some_and(|b| b.is_dynamic() && !b.is_ccd_enabled())
             && collider.shape().as_compound().is_some();
-        if !unswept {
-            return self.rapier.insert_collider(collider, Some(body));
-        }
-        let shape = collider.shared_shape().clone();
-        collider.set_shape(UNSWEPT.clone());
+        let shape = unswept.then(|| {
+            let shape = collider.shared_shape().clone();
+            collider.set_shape(UNSWEPT.clone());
+            shape
+        });
         let handle = self.rapier.insert_collider(collider, Some(body));
-        if let Some(collider) = self.rapier.colliders.get_mut(handle) {
+        if let Some(shape) = shape
+            && let Some(collider) = self.rapier.colliders.get_mut(handle)
+        {
             collider.set_shape(shape);
         }
+        // Rapier adds the mass of a collider to what the body weighed, which
+        // would count one that was just taken off until the next step.
         if let Some(body) = self.rapier.bodies.get_mut(body) {
             body.recompute_mass_properties_from_colliders(&self.rapier.colliders);
         }

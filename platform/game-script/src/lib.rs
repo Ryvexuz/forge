@@ -12,6 +12,7 @@ mod api;
 mod breaking;
 mod carry;
 mod clock;
+mod decals;
 mod fault;
 mod forces;
 pub mod headless;
@@ -35,6 +36,7 @@ pub use aim::{AimHost, Goal, How, Mark};
 pub use breaking::{BreakCause, BreakEvent, BreakHost};
 pub use carry::CarryHost;
 pub use clock::ClockHost;
+pub use decals::{DecalHost, DecalRequest, TrackRequest};
 pub use fault::{Fault, FaultKind};
 pub use host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,

@@ -25,6 +25,7 @@ use crate::host::{
     LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
     ScriptBinding, SoundRequest, Spawned, StingerRequest, WarpTo,
 };
+use crate::decals::{DecalHost, DecalRequest, TrackRequest};
 use crate::look::{EffectChange, LightNow, Look, LookHost};
 use crate::meet::MeetHost;
 use crate::nav::NavHost;
@@ -84,6 +85,7 @@ pub struct World {
     next_id: EntityId,
     next_sound: u64,
     next_effect: u64,
+    next_decal: u64,
     /// Now and at the step before.
     actions: BTreeMap<String, (f32, f32)>,
     contacts: BTreeSet<(EntityId, EntityId)>,
@@ -118,6 +120,10 @@ pub struct World {
     pub snapshot: Option<String>,
     /// Effects that were started and not stopped, by handle.
     pub effects: BTreeMap<u64, EffectRequest>,
+    /// Marks that were placed and not removed, by handle.
+    pub decals: BTreeMap<u64, DecalRequest>,
+    /// Tracks with their places, how strong they are there, and whether they are finished.
+    pub tracks: BTreeMap<u64, (TrackRequest, Vec<(Vec3, Vec3, f32)>, bool)>,
     /// Looks that scripts gave to entities, and whether everybody is to see them.
     pub looks: Vec<(EntityId, Look, bool)>,
     pub effect_changes: Vec<(u64, EffectChange, bool)>,
@@ -456,6 +462,7 @@ impl World {
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_sound: 0,
             next_effect: 0,
+            next_decal: 0,
             actions: BTreeMap::new(),
             contacts: BTreeSet::new(),
             outcome: None,
@@ -476,6 +483,8 @@ impl World {
             bus_volumes: BTreeMap::new(),
             snapshot: None,
             effects: BTreeMap::new(),
+            decals: BTreeMap::new(),
+            tracks: BTreeMap::new(),
             looks: Vec::new(),
             effect_changes: Vec::new(),
             animations: BTreeMap::new(),
@@ -536,6 +545,14 @@ impl World {
             self.things.insert(entity.id, thing);
         }
         Ok(scripts)
+    }
+
+    fn decal(&self, name: &str) -> Result<(), String> {
+        let asset = self.level.assets.get(name);
+        match asset.is_some_and(|asset| asset.kind == AssetKind::Decal) {
+            true => Ok(()),
+            false => Err(format!("the level has no decal `{name}`")),
+        }
     }
 
     fn thing(&mut self, id: EntityId) -> Result<&mut Thing, String> {
@@ -798,7 +815,48 @@ impl ClockHost for World {
     }
 }
 
+impl DecalHost for World {
+    fn place_decal(&mut self, request: DecalRequest) -> Result<u64, String> {
+        self.decal(&request.decal)?;
+        if let Some(entity) = request.entity {
+            self.thing(entity)?;
+        }
+        self.next_decal += 1;
+        self.decals.insert(self.next_decal, request);
+        Ok(self.next_decal)
+    }
+
+    fn remove_decal(&mut self, handle: u64) {
+        self.decals.remove(&handle);
+        self.tracks.remove(&handle);
+    }
+
+    fn start_track(&mut self, request: TrackRequest) -> Result<u64, String> {
+        self.decal(&request.decal)?;
+        self.next_decal += 1;
+        self.tracks
+            .insert(self.next_decal, (request, Vec::new(), false));
+        Ok(self.next_decal)
+    }
+
+    fn extend_track(&mut self, handle: u64, at: Vec3, normal: Vec3, strength: f32) {
+        if let Some((_, places, false)) = self.tracks.get_mut(&handle) {
+            places.push((at, normal, strength));
+        }
+    }
+
+    fn finish_track(&mut self, handle: u64) {
+        if let Some((.., finished)) = self.tracks.get_mut(&handle) {
+            *finished = true;
+        }
+    }
+}
+
 impl GameHost for World {
+    fn decals(&mut self) -> Option<&mut dyn DecalHost> {
+        Some(self)
+    }
+
     fn looks(&mut self) -> Option<&mut dyn LookHost> {
         Some(self)
     }

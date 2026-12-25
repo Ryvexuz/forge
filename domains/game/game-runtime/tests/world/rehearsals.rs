@@ -152,9 +152,15 @@ fn instructions_do_what_somebody_would_do() {
         tap e
         expect heard one
         expect heard two
+        note Room used
+        expect Room used = noted
         hold e
         wait 2
         let go e
+        expect Room used = noted + 1
+        expect Room used > noted
+        expect Room used < noted + 1.5
+        expect Room used != noted
         hold e
         let go e
         tap e
@@ -182,6 +188,13 @@ fn instructions_do_what_somebody_would_do() {
             "tap e\nexpect heard one\nexpect heard one",
             "only {\"two\"}",
         ),
+        (
+            "noted",
+            "tap e\nnote Room used\ntap e\nexpect Room used = noted",
+            "used of `Room` is 2",
+        ),
+        ("unnoted", "expect Room used = noted - 1", "was not noted"),
+        ("words", "note Room jump", "only numbers"),
         ("missing", "press Middle", "it has `Left`, `Right`"),
         ("aim", "aim Lamp#3", "there is no `Lamp#3`"),
         (

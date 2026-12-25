@@ -1203,6 +1203,102 @@ fn effects_go_on_in_the_level_and_hit_what_is_there() {
     assert!(h.state.screen.burning().shown().is_empty());
 }
 
+/// Large ground is read around the effect, and particles lie on it as they do in a game.
+#[test]
+fn particles_hit_large_ground_in_the_editor() {
+    let folder = Folder::new("effect-land");
+    let drops = r#"{"format":"particle-effect","version":1,"emitters":[{"name":"drops",
+        "rate":100,"life":3,"speed":0,"gravity":1,"size":0.1,"hits":{"bounce":0,"radius":0}}]}"#;
+    std::fs::write(folder.0.join("drops.bsfx"), drops).unwrap();
+    let mut h = new(&folder, LevelDocument::new("Wide"));
+    let session = h.state.screen.session_mut();
+    session.create_land(8).unwrap();
+    session
+        .place("drops.bsfx", DVec3::new(20.0, 3.0, -30.0))
+        .unwrap();
+    let heights = |h: &Screen| {
+        let mut heights = Vec::new();
+        for shown in h.state.screen.burning().shown() {
+            for batch in shown.running.batches() {
+                batch.draw(1.0, &mut heights, |drawn| drawn.position.y);
+            }
+        }
+        heights
+    };
+    // Those that fell before the ground was read are gone after three seconds.
+    until(&mut h, "drops that lie on the ground", |h| {
+        let all = heights(h);
+        let lying = all.iter().filter(|y| y.abs() < 0.05).count();
+        lying > 100 && all.iter().all(|y| *y > -0.05)
+    });
+}
+
+#[test]
+fn a_decal_is_made_given_to_an_object_and_shows_unsaved() {
+    let folder = Folder::new("decal-panel");
+    let mut h = open(&folder);
+    pick_menu(&mut h, "Create", "Decal…");
+    h.click(Role::Button, "Make Decal");
+    assert!(folder.0.join("decal.bsdecal").exists(), "{}", text(&h));
+    until(&mut h, "the new file", |h| {
+        !text(h).contains("looking for files")
+    });
+    let key = (h.state.screen.session().editor.objects())
+        .find(|&id| h.state.screen.session().editor.name(id) == Some("Key"))
+        .expect("there is a key");
+    h.state.screen.session_mut().editor.select([key]);
+    h.settle();
+    fill(&mut h, Role::TextInput, "Filter properties", "decal");
+    h.click(Role::ComboBox, "Decal");
+    h.type_text("bsdecal");
+    h.key(Key::Enter);
+    let editor = &h.state.screen.session().editor;
+    let decal = editor.components(key).unwrap().into_owned().decal;
+    let decal = decal.unwrap_or_else(|| panic!("no decal\n{}", text(&h)));
+    assert_eq!(level(&h).assets[&decal.asset].path, "decal.bsdecal");
+    let sizes = |h: &Screen| -> Vec<f32> {
+        let shown = h.state.screen.hanging().shown();
+        shown.iter().map(|decal| decal.place.scale.x).collect()
+    };
+    // Its panel lies over the view, which draws nothing while nobody sees it.
+    h.click(Role::Tab, "The gate");
+    until(&mut h, "the decal", |h| sizes(h).len() == 1);
+    let before = sizes(&h)[0];
+
+    // What its panel says counts before it is saved.
+    let hash = level(&h).assets[&decal.asset].sha256.clone();
+    h.state.screen.session_mut().save(false).unwrap();
+    h.settle();
+    h.click(Role::Button, "Close decal.bsdecal");
+    assert!(h.state.screen.editor_of("decal.bsdecal").is_none());
+    h.click(Role::Button, "Edit Decal");
+    let dirty = |h: &mut Screen| {
+        let Some(Editor::Decal(screen)) = h.state.screen.editor_of("decal.bsdecal") else {
+            panic!("the decal is open");
+        };
+        screen.is_dirty()
+    };
+    // Tall enough for all of what the panel has.
+    h.resize([1440.0, 1300.0]);
+    h.settle();
+    fill(&mut h, Role::SpinButton, "Width", "3");
+    assert!(dirty(&mut h));
+    h.click(Role::Tab, "The gate");
+    until(&mut h, "the wider decal", |h| sizes(h)[0] > before * 1.5);
+    let wide = sizes(&h)[0];
+    h.click(Role::Tab, "decal.bsdecal");
+    h.key_with(ctrl(), Key::S);
+    h.settle();
+    assert!(!dirty(&mut h));
+    until(&mut h, "the level to know the file", |h| {
+        level(h).assets[&decal.asset].sha256 != hash
+    });
+    h.click(Role::Button, "Close decal.bsdecal");
+    until(&mut h, "the saved decal", |h| sizes(h) == [wide]);
+    let game = game_runtime::world::Project::open(&folder.level());
+    assert!(game.is_ok(), "{:?}", game.err());
+}
+
 #[test]
 fn a_menu_is_made_and_put_into_the_level_for_scripts() {
     let folder = Folder::new("menu-panel");

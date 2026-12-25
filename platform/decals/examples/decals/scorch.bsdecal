@@ -1,0 +1,14 @@
+{
+  "format": "decal",
+  "version": 1,
+  "color": "scorch.png",
+  "size": [2.5, 2.5],
+  "size_spread": 0.15,
+  "depth": 1,
+  "turned": true,
+  "roughness": 0.95,
+  "on": ["world"],
+  "seconds": 120,
+  "fade": 8,
+  "most": 32
+}

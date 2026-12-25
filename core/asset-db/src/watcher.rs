@@ -462,6 +462,7 @@ pub(crate) fn classify_extension(ext: &str) -> AssetKind {
         "bsbank" => AssetKind::SoundBank,
         "bsanim" => AssetKind::Animation,
         "bsfx" => AssetKind::Effect,
+        "bsdecal" => AssetKind::Decal,
         "bsseq" => AssetKind::Sequence,
         "bsui" => AssetKind::Screen,
         _ => AssetKind::Generic,

@@ -62,6 +62,8 @@ impl LevelEditor {
             far: Vec::new(),
             lights,
             effects: Vec::new(),
+            decals: Vec::new(),
+            tracks: Vec::new(),
             finishing: Finishing::default(),
         })
     }

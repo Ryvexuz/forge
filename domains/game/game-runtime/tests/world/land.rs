@@ -29,12 +29,12 @@ const FALLS: &str = "function start() task.delay(1, function() entity:shatter() 
 /// Somebody who loses all strength after a second.
 const DROPS: &str = "function start() task.delay(1, function() entity:go_limp() end) end";
 
-fn height(x: f32, z: f32) -> f32 {
+pub fn height(x: f32, z: f32) -> f32 {
     8.0 * (x / 60.0).sin() * (z / 45.0).cos() + 0.01 * x
 }
 
 /// Where the ground has a square hole.
-fn hole(x: f32, z: f32) -> bool {
+pub fn hole(x: f32, z: f32) -> bool {
     (400.0..404.0).contains(&x) && (0.0..4.0).contains(&z)
 }
 
@@ -43,7 +43,7 @@ fn level(folder: &Folder, body: &str) -> PathBuf {
     level_with(folder, "", &[], body)
 }
 
-fn level_with(folder: &Folder, world: &str, files: &[(&str, &str)], body: &str) -> PathBuf {
+pub fn level_with(folder: &Folder, world: &str, files: &[(&str, &str)], body: &str) -> PathBuf {
     folder.write("walker.luau", WALKER.as_bytes());
     let place = |point: usize| point as f32 - SIDE / 2.0;
     Land::build(
@@ -255,14 +255,14 @@ fn a_land_that_does_not_fit_is_refused() {
     assert!(problems(&text).contains("SHA-256"));
 }
 
-const NAVIGATION: &str = "navigation radius 0.4 height 1.8 climb 0.35 slope 50";
-const GOER: &str = r#"
+pub const NAVIGATION: &str = "navigation radius 0.4 height 1.8 climb 0.35 slope 50";
+pub const GOER: &str = r#"
     local P = parameters({ to = vector.zero })
     function start() entity:walk_to(P.to, { speed = 10 }) end
 "#;
 
 /// One that walks by itself, as a character or as something that only the walk moves.
-fn goer(id: u64, name: &str, body: &str, from: [f32; 2], to: [f32; 2]) -> String {
+pub fn goer(id: u64, name: &str, body: &str, from: [f32; 2], to: [f32; 2]) -> String {
     let [from, to] = [from, to].map(|[x, z]| format!("{x} {} {z}", height(x, z) + 0.05));
     format!(
         "entity {id} \"{name}\"\n  position {from}\n  \
@@ -362,4 +362,26 @@ fn walks_on_large_ground_are_the_same_every_time() {
     let one = run(1);
     assert!(one.1.x > 310.0, "{one:?}");
     assert_eq!(one, run(3));
+}
+
+/// Sparks that fall lie on large ground as on any other.
+#[test]
+fn particles_lie_on_large_ground() {
+    let folder = Folder::new("land-sparks");
+    crate::effects::files(&folder);
+    let [x, z] = [-590.0, 24.0];
+    let y = height(x, z) + 3.0;
+    let mut body = walker(-600.0, 20.0);
+    body += &format!("entity 9 \"Torch\"\n  position {x} {y} {z}\n  effect fire amount 0.5\n");
+    let mut game = start(&level_with(&folder, "", &crate::effects::FILES, &body));
+    wait(&mut game, 120);
+    let places = crate::effects::places(&game);
+    assert!(places.len() > 20, "{places:?}");
+    // A spark is 0.05 above the ground when it lies there. The ground is flat between its points,
+    // which are a metre apart.
+    let above = places.iter().map(|at| at.y - height(at.x, at.z));
+    let above: Vec<f32> = above.collect();
+    assert!(above.iter().all(|&up| up > 0.0), "{above:?}");
+    let lying = above.iter().filter(|&&up| up < 0.1).count();
+    assert!(lying >= 5, "{above:?}");
 }

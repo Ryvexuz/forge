@@ -54,8 +54,10 @@ pub fn all() -> CommandSet {
         new("new_bank", "Create", "Sound Bank…").icon(Icon::Sound),
         new("edit_bank", "Edit", "Edit Sound Bank").icon(Icon::Sound),
         new("new_effect", "Create", "Particle Effect…").icon(Icon::Sparks),
+        new("new_decal", "Create", "Decal…").icon(Icon::Image),
         new("new_menu", "Create", "Menu or Display…").icon(Icon::Select),
         new("edit_effect", "Edit", "Edit Particle Effect").icon(Icon::Sparks),
+        new("edit_decal", "Edit", "Edit Decal").icon(Icon::Image),
         new("move", "Tools", "Move")
             .icon(Icon::Move)
             .shortcut(plain(Key::W))
@@ -144,7 +146,7 @@ pub fn all() -> CommandSet {
 }
 
 /// What can be made from nothing but the menu.
-pub const CREATE: [&str; 15] = [
+pub const CREATE: [&str; 16] = [
     "add_empty",
     "add_start",
     "add_wall",
@@ -159,6 +161,7 @@ pub const CREATE: [&str; 15] = [
     "new_graph",
     "new_bank",
     "new_effect",
+    "new_decal",
     "new_menu",
 ];
 
@@ -196,6 +199,7 @@ pub fn menus() -> Vec<Menu> {
                 Command("edit_graph"),
                 Command("edit_bank"),
                 Command("edit_effect"),
+                Command("edit_decal"),
                 Submenu(Menu::new(
                     "Prefab",
                     list(&["prefab_make", "prefab_reset", "prefab_unpack"]),

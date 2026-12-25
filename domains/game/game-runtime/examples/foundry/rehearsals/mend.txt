@@ -34,11 +34,14 @@ wait 5
 
 go me 0 4.8 by camera
 wait 5
-expect Rules iron < 80
-expect Rules scrap = 67
+# How much exactly hangs on how the machines jostle each other. It has to be clearly less than what
+# mending brings it to.
+expect Rules iron < 84
+expect Rules scrap > 10
+note Rules scrap
 expect reads "Mend the furnace: 10 scrap"
 hold e
-until 90 Rules scrap = 57
+until 90 Rules scrap = noted - 10
 let go e
 until 5 Rules iron > 85
 expect heard mend

@@ -14,12 +14,13 @@ use game_script::{
 };
 
 use super::super::bank::MAX_PARAMS;
+use super::super::decals::Stuck;
 use super::state::{
     Read, Step, finite, read_id, read_step, read_value, read_vec, write_id, write_value, write_vec,
 };
 
 /// Both sides have to be built from the same version of all this.
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 21;
 
 pub const MAX_NAME: usize = 32;
 /// Commands in one packet, a third of a second.
@@ -109,6 +110,17 @@ pub struct EffectLine {
     pub request: EffectRequest,
 }
 
+/// A mark on something.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecalLine {
+    pub round: u32,
+    /// Of the server, to remove it.
+    pub handle: u64,
+    /// When it was made.
+    pub step: Step,
+    pub stuck: Stuck,
+}
+
 /// A blow on somebody who stood.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlowLine {
@@ -178,6 +190,11 @@ pub enum FromServer {
         round: u32,
         handle: u64,
     },
+    Decal(DecalLine),
+    RemoveDecal {
+        round: u32,
+        handle: u64,
+    },
     /// Which layers of the level are on.
     Layers {
         round: u32,
@@ -185,9 +202,17 @@ pub enum FromServer {
     },
 }
 
+/// Begins what a player says.
 fn head(kind: u64) -> BitWriter {
     let mut out = BitWriter::new();
     out.bits(kind, 4);
+    out
+}
+
+/// Begins what a server says.
+fn news(kind: u64) -> BitWriter {
+    let mut out = BitWriter::new();
+    out.bits(kind, 5);
     out
 }
 
@@ -249,7 +274,7 @@ impl FromServer {
                 interval,
                 actions,
             } => {
-                out = head(0);
+                out = news(0);
                 out.varint(u64::from(*player), 6);
                 out.bits(u64::from(*interval), 8);
                 out.varint(actions.len() as u64, 6);
@@ -263,14 +288,14 @@ impl FromServer {
                 fingerprint,
                 start,
             } => {
-                out = head(1);
+                out = news(1);
                 out.varint(u64::from(*round), 6);
                 out.text(name);
                 out.raw(fingerprint);
                 out.varint(u64::from(*start), 8);
             }
             Self::Players(players) => {
-                out = head(2);
+                out = news(2);
                 out.varint(players.len() as u64, 6);
                 for line in players {
                     out.varint(u64::from(line.player), 6);
@@ -280,17 +305,17 @@ impl FromServer {
                 }
             }
             Self::Outcome { round, won, text } => {
-                out = head(3);
+                out = news(3);
                 out.varint(u64::from(*round), 6);
                 out.flag(*won);
                 out.text(text);
             }
             Self::Call { round, call } => {
-                out = head(4);
+                out = news(4);
                 write_call(&mut out, *round, call);
             }
             Self::Sound(line) => {
-                out = head(5);
+                out = news(5);
                 out.varint(u64::from(line.round), 6);
                 out.varint(line.handle, 8);
                 out.varint(u64::from(line.step), 8);
@@ -325,7 +350,7 @@ impl FromServer {
                 handle,
                 fade,
             } => {
-                out = head(6);
+                out = news(6);
                 out.varint(u64::from(*round), 6);
                 out.varint(*handle, 8);
                 write_opt_f32(&mut out, *fade);
@@ -336,7 +361,7 @@ impl FromServer {
                 name,
                 value,
             } => {
-                out = head(7);
+                out = news(7);
                 out.varint(u64::from(*round), 6);
                 out.flag(handle.is_some());
                 if let Some(h) = handle {
@@ -351,7 +376,7 @@ impl FromServer {
                 name,
                 value,
             } => {
-                out = head(8);
+                out = news(8);
                 out.varint(u64::from(*round), 6);
                 out.flag(handle.is_some());
                 if let Some(h) = handle {
@@ -361,7 +386,7 @@ impl FromServer {
                 out.text(value);
             }
             Self::Music(line) => {
-                out = head(9);
+                out = news(9);
                 out.varint(u64::from(line.round), 6);
                 out.varint(u64::from(line.step), 8);
                 out.text(&line.request.name);
@@ -376,19 +401,19 @@ impl FromServer {
                 }
             }
             Self::StopMusic { round, fade } => {
-                out = head(10);
+                out = news(10);
                 out.varint(u64::from(*round), 6);
                 write_opt_f32(&mut out, *fade);
             }
             Self::Stinger { round, request } => {
-                out = head(11);
+                out = news(11);
                 out.varint(u64::from(*round), 6);
                 out.text(&request.sound);
                 write_music_sync(&mut out, request.sync);
                 out.f32(request.volume);
             }
             Self::Effect(line) => {
-                out = head(12);
+                out = news(12);
                 out.varint(u64::from(line.round), 6);
                 out.varint(line.handle, 8);
                 out.varint(u64::from(line.step), 8);
@@ -407,7 +432,7 @@ impl FromServer {
                 }
             }
             Self::Blow(line) => {
-                out = head(15);
+                out = news(15);
                 out.varint(u64::from(line.round), 6);
                 out.varint(u64::from(line.step), 8);
                 write_id(&mut out, line.entity);
@@ -420,12 +445,49 @@ impl FromServer {
                 out.flag(line.blow.balance);
             }
             Self::StopEffect { round, handle } => {
-                out = head(13);
+                out = news(13);
+                out.varint(u64::from(*round), 6);
+                out.varint(*handle, 8);
+            }
+            Self::Decal(line) => {
+                out = news(16);
+                out.varint(u64::from(line.round), 6);
+                out.varint(line.handle, 8);
+                out.varint(u64::from(line.step), 8);
+                let Stuck {
+                    decal,
+                    entity,
+                    mark,
+                    tint,
+                    seconds,
+                } = &line.stuck;
+                out.text(decal);
+                out.flag(entity.is_some());
+                if let Some(entity) = entity {
+                    write_id(&mut out, *entity);
+                }
+                write_vec(&mut out, mark.at);
+                for part in mark.rotation.to_xyzw() {
+                    out.f32(part);
+                }
+                out.f32(mark.size);
+                out.varint(u64::from(mark.picture), 4);
+                out.flag(*tint != [1.0; 4]);
+                if *tint != [1.0; 4] {
+                    tint.iter().for_each(|&part| out.f32(part));
+                }
+                out.flag(seconds.is_some());
+                if let Some(seconds) = seconds {
+                    out.f32(*seconds);
+                }
+            }
+            Self::RemoveDecal { round, handle } => {
+                out = news(17);
                 out.varint(u64::from(*round), 6);
                 out.varint(*handle, 8);
             }
             Self::Layers { round, layers } => {
-                out = head(14);
+                out = news(14);
                 out.varint(u64::from(*round), 6);
                 out.varint(layers.len() as u64, 6);
                 for (name, on) in layers {
@@ -440,7 +502,7 @@ impl FromServer {
     pub fn read(data: &[u8]) -> Read<Self> {
         let mut input = BitReader::new(data);
         let input = &mut input;
-        Ok(match input.bits(4)? {
+        Ok(match input.bits(5)? {
             0 => Self::Welcome {
                 player: read_round(input)?,
                 interval: input.bits(8)? as u8,
@@ -610,7 +672,17 @@ impl FromServer {
                 round: read_round(input)?,
                 layers: read_list(input, |input| Ok((input.text()?, input.flag()?)))?,
             },
-            _ => {
+            16 => Self::Decal(DecalLine {
+                round: read_round(input)?,
+                handle: input.varint(8)?,
+                step: read_step(input)?,
+                stuck: read_stuck(input)?,
+            }),
+            17 => Self::RemoveDecal {
+                round: read_round(input)?,
+                handle: input.varint(8)?,
+            },
+            15 => {
                 let round = read_round(input)?;
                 let step = read_step(input)?;
                 let entity = read_id(input)?;
@@ -630,8 +702,47 @@ impl FromServer {
                     },
                 })
             }
+            _ => return Err(OutOfBits),
         })
     }
+}
+
+fn read_stuck(input: &mut BitReader<'_>) -> Read<Stuck> {
+    let number = |input: &mut BitReader<'_>| finite(input.f32()?);
+    let decal = input.text()?;
+    let entity = match input.flag()? {
+        true => Some(read_id(input)?),
+        false => None,
+    };
+    let at = read_vec(input)?;
+    let mut turn = [0.0; 4];
+    for part in &mut turn {
+        *part = number(input)?;
+    }
+    let rotation = Quat::from_xyzw(turn).try_normalize(1e-6);
+    let size = number(input)?.max(0.0);
+    let picture = input.varint(4)?.try_into().map_err(|_| OutOfBits)?;
+    let mut tint = [1.0; 4];
+    if input.flag()? {
+        for part in &mut tint {
+            *part = number(input)?.max(0.0);
+        }
+    }
+    Ok(Stuck {
+        decal,
+        entity,
+        mark: decals::Mark {
+            at,
+            rotation: rotation.ok_or(OutOfBits)?,
+            size,
+            picture,
+        },
+        tint,
+        seconds: match input.flag()? {
+            true => Some(number(input)?.max(0.0)),
+            false => None,
+        },
+    })
 }
 
 fn write_opt_f32(out: &mut BitWriter, value: Option<f32>) {
@@ -1100,6 +1211,27 @@ mod tests {
             FromServer::StopEffect {
                 round: 1,
                 handle: 78,
+            },
+            FromServer::Decal(DecalLine {
+                round: 3,
+                handle: 5_000,
+                step: 100,
+                stuck: Stuck {
+                    decal: "hole".to_owned(),
+                    entity: Some(12),
+                    mark: decals::Mark {
+                        at: Vec3::new(1.0, -2.0, 3.0),
+                        rotation: Quat::from_xyzw([0.5, 0.5, -0.5, 0.5]),
+                        size: 1.5,
+                        picture: 3,
+                    },
+                    tint: [1.0, 0.5, 0.0, 0.75],
+                    seconds: Some(4.0),
+                },
+            }),
+            FromServer::RemoveDecal {
+                round: 3,
+                handle: 5_000,
             },
         ]
     }

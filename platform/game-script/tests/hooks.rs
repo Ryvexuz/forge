@@ -302,6 +302,76 @@ end"#;
 }
 
 #[test]
+fn marks_go_where_something_hit_and_tracks_grow() {
+    let code = r#"
+function start()
+    decals.place("hole", { at = vector.create(1, 2, 3), normal = vector.create(0, 0, 5), on = entity, turn = 90 })
+    local gone = decals.place("hole", { at = vector.zero, size = 2, opacity = 0.5, seconds = 0 })
+    decals.remove(gone)
+    decals.place("hole", { at = vector.zero, size = 2, opacity = 0.5, seconds = 0 })
+    local track = decals.track("hole", { width = 0.2 })
+    decals.extend(track, vector.zero)
+    decals.extend(track, vector.create(1, 0, 0), vector.create(0, 2, 0), 7)
+    decals.finish(track)
+    decals.extend(track, vector.create(2, 0, 0))
+end"#;
+    let hole = |code: &str| {
+        let mut builder = build().script("a", code).entity(1, "a");
+        let hole = Asset {
+            kind: AssetKind::Decal,
+            path: "hole.bsdecal".to_owned(),
+            sha256: "0".repeat(64),
+            bytes: 1,
+        };
+        builder.level.assets.insert("hole".to_owned(), hole);
+        let mut game = builder.start();
+        steps(&mut game, 1);
+        game
+    };
+    let mut game = hole(code);
+    no_faults(&mut game);
+    let world = game.world();
+    let marks: Vec<_> = world.decals.values().collect();
+    let [on, free] = marks[..] else {
+        panic!("{marks:?}");
+    };
+    assert_eq!((on.entity, on.at), (Some(1), Vec3::new(1.0, 2.0, 3.0)));
+    assert_eq!((on.normal, on.seconds), (Vec3::Z, None));
+    assert!((on.turn - std::f32::consts::FRAC_PI_2).abs() < 1e-6 && on.everyone);
+    assert_eq!((free.entity, free.normal, free.size), (None, Vec3::Y, 2.0));
+    assert_eq!((free.tint, free.seconds), ([1.0, 1.0, 1.0, 0.5], Some(0.0)));
+    let tracks: Vec<_> = world.tracks.values().collect();
+    let [(request, places, finished)] = tracks[..] else {
+        panic!("{tracks:?}");
+    };
+    assert_eq!((request.width, *finished), (Some(0.2), true));
+    assert_eq!(
+        places[..],
+        [(Vec3::ZERO, Vec3::Y, 1.0), (Vec3::X, Vec3::Y, 1.0)]
+    );
+    for (call, problem) in [
+        ("decals.place('hole', {})", "say where with `at`"),
+        (
+            "decals.place('dust', { at = vector.zero })",
+            "no decal `dust`",
+        ),
+        (
+            "decals.place('hole', { at = vector.zero, size = 0 })",
+            "more than 0",
+        ),
+        (
+            "decals.place('hole', { at = vector.zero, normal = vector.zero })",
+            "the normal must not be zero",
+        ),
+        ("decals.track('dust')", "no decal `dust`"),
+    ] {
+        let mut game = hole(&format!("function start() {call} end"));
+        let fault = fault(&mut game);
+        assert!(fault.message.contains(problem), "{call}: {fault}");
+    }
+}
+
+#[test]
 fn looks_change_for_everybody_or_only_here() {
     let code = r#"
 function start()

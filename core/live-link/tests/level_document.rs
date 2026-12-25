@@ -64,6 +64,10 @@ asset gate model "models/gate.glb"
   sha256 {zero}
   bytes 78
 
+asset stain decal "decals/stain.bsdecal"
+  sha256 {zero}
+  bytes 79
+
 asset swing animation "models/swing.bsanim"
   sha256 {zero}
   bytes 90
@@ -82,6 +86,7 @@ prefab door
     model gate animation "Turn"
     light spot 5 20 35 color 1 0.5 0 intensity 2 shadows
     effect blaze amount 2 size 0.5 speed 1.5 tint 1 0.5 0.25 0.75
+    decal stain size 2 picture 3 tint 0.5 1 1 0.5
     sound ding volume 0.5 pitch 1 range 8 loop autoplay
 
 entity 1 "Spieler Größe"
@@ -106,6 +111,7 @@ entity 3 "Blue door"
   override 1 param speed number 2
   override 2 without light
   override 2 without effect
+  override 2 without decal
   override 2 position 0 2 0
   override 2 collider sphere 0.5 dynamic 2 friction 0.5 bounce 0.25
   override 2 tags shiny
@@ -116,6 +122,7 @@ entity 9 "Rock"
   collider mesh gate static friction 0.5 bounce 0
   light point 4 color 1 1 1 intensity 1
   effect blaze
+  decal stain
   property look asset gate
   property note text "two\nlines # not a comment"
   property opens entity 3
@@ -1058,6 +1065,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             shadows: false,
         }),
         effect: Some(Effect::new("fire.bsfx")),
+        decal: Some(Decal::new("stain.bsdecal")),
         sound: Some(Sound {
             asset: "wind.wav".into(),
             event: None,
@@ -1148,6 +1156,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         for (kind, path) in [
             (AssetKind::Model, "door.glb"),
             (AssetKind::Effect, "fire.bsfx"),
+            (AssetKind::Decal, "stain.bsdecal"),
             (AssetKind::Sequence, "intro.bsseq"),
             (AssetKind::Sound, "wind.wav"),
             (AssetKind::Script, "door.luau"),

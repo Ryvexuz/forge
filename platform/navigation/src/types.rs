@@ -40,7 +40,7 @@ impl Default for AgentShape {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BuildSettings {
     /// Width of the voxels, along x and z. The surface keeps an agent's radius to
-    /// walls and edges to within one of these.
+    /// walls; at a corner its straight edges can cut up to 1.5 voxels into it.
     pub cell_size: f32,
     /// Height of the voxels. Steps are exact to one of these.
     pub cell_height: f32,

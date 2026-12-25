@@ -120,6 +120,8 @@ impl Painter {
             far: Vec::new(),
             lights: lamps_of(&effects).collect(),
             effects,
+            decals: Vec::new(),
+            tracks: Vec::new(),
             finishing: world::Finishing::default(),
         };
         let there = There {
@@ -253,6 +255,8 @@ impl Painter {
             far: Vec::new(),
             lights,
             effects,
+            decals: Vec::new(),
+            tracks: Vec::new(),
             finishing: world::Finishing::default(),
         };
         let there = There {

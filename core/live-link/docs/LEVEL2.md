@@ -63,7 +63,7 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 |---|---|
 | `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `mix`, `mix-row` |
-| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `sequence`, `screen`, `font`, `ground`, `data` |
+| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `sequence`, `screen`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below. `parent-joint "NAME"` puts a child [on a joint](#on-a-joint) |
 | `entity` | also `always` and `layer NAME`, see [Parts and layers](#parts-and-layers) |
@@ -87,6 +87,7 @@ light directional [color R G B] [intensity I] [shadows]
 light point RANGE [color R G B] [intensity I] [shadows]
 light spot RANGE INNER OUTER [color R G B] [intensity I] [shadows]
 effect ASSET [amount A] [size S] [speed S] [tint R G B OPACITY]
+decal ASSET [size S] [picture N] [tint R G B OPACITY]
 sound ASSET [event "NAME"] [volume V] [pitch P] [range METRES] [loop] [autoplay]
 reverb sphere RADIUS [decay SECONDS] [damping D] [wet W] [send S] [fade METRES] [priority N]
 reverb box X Y Z [decay SECONDS] [damping D] [wet W] [send S] [fade METRES] [priority N]
@@ -113,6 +114,7 @@ property NAME TYPE VALUE
 | `breakable` | See [Breaking](#breaking) |
 | `light` | Shines along -Z. Angles are from the middle to the side: full within INNER, nothing beyond OUTER. The colour is linear and 1 1 1 without the word, `intensity` 1 |
 | `effect` | Particles from the start. All numbers are factors, 1 without the word |
+| `decal` | A mark on everything below: it points along -Y, and the top of its picture along -Z. `size` and `tint` are factors, 1 without the word. `picture` is which one of a file with several, counted from 0 |
 | `sound` | A sound, an event of a bank, or a bank with `event`. Without `range` it is as loud everywhere. It waits for a script unless it says `autoplay` |
 | `reverb` | How a room sounds around whoever is in it. 2 seconds, `damping` 0.35, `wet` 0.35, `send` 0.5, `fade` 2 metres, `priority` 0 |
 | `camera` | Looks along -Z. `fov` is upright, 60 degrees; `near` 0.1 and `far` 1000. The level starts with the `active` one, or else the first |
@@ -175,9 +177,10 @@ nav-area mud cost 4
   it may go without a name. `climb` is the highest step it walks up, `slope` the steepest ground in
   degrees. `cell` is the width of the squares the ground is measured in; without it, half the radius
   and at most 0.25 m. Finer is more exact and takes longer to build.
-- The radius is kept from walls and edges as they really are, to within the cell: it is not rounded
-  up to whole cells. A walker never gets through an opening narrower than twice its radius, and
-  always through a straight one that is twice its radius and two cells wide.
+- The radius is measured from walls and edges as they really are: it is not rounded up to whole
+  cells. A walker never gets through a straight opening narrower than twice its radius, and always
+  through one that is twice its radius and two cells wide. The surface is drawn with straight edges,
+  which at a corner can come up to a cell and a half closer than the radius.
 - `nav-area NAME cost N` is a kind of ground where a metre costs N times as much as ordinary ground,
   from 1 to 1000, so walkers go around it when that is shorter for them. Ordinary ground is called
   `ground`.
@@ -383,9 +386,9 @@ heights up to 16,000 m in steps of 1/512 m.
 
 Paths are relative to the project folder and use `/`. Refused, each with a message: absolute
 paths, `..`, links that lead out of the folder, names Windows cannot store, two entries for one
-file, files whose size or SHA-256 differs, and files that are too large (scripts, effects and screens 1 MiB,
+file, files whose size or SHA-256 differs, and files that are too large (scripts, effects, decals and screens 1 MiB,
 animation graphs, sequences and sound banks 16 MiB, textures and sounds 256 MiB, models and data 1 GiB, 16 GiB per level). A model, animation
-graph, effect, sequence or screen that points at other files needs those in the table too.
+graph, effect, decal, sequence or screen that points at other files needs those in the table too.
 
 `Asset::from_file` measures a file for the table. `LevelDocument::verify_assets` checks all of
 them. `LevelDocument::read_asset` checks the bytes it returns.

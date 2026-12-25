@@ -35,6 +35,7 @@ mod commands;
 mod files;
 mod graphs;
 mod ground;
+mod hanging;
 mod inspector;
 mod messages;
 mod navigation;
@@ -49,6 +50,7 @@ use beside::Beside;
 pub use beside::Editor;
 pub use burning::Burning;
 use ground::Ground;
+pub use hanging::Hanging;
 use inspector::Inspector;
 use messages::Messages;
 use outline::Outline;
@@ -171,6 +173,7 @@ pub struct LevelScreen {
     messages: Messages,
     beside: Beside,
     burning: Burning,
+    hanging: Hanging,
     /// Whether games may be heard.
     pub sound: bool,
     /// Counts what [`Stage`] has to know besides the editor's revision.
@@ -302,6 +305,7 @@ impl LevelScreen {
     pub fn new(session: Session) -> Self {
         Self {
             burning: Burning::new(session.root()),
+            hanging: Hanging::new(session.root()),
             session,
             viewport: Viewport::default(),
             commands: commands::all(),
@@ -364,6 +368,11 @@ impl LevelScreen {
     /// Where the selected object breaks, or why it cannot.
     pub fn cuts(&self) -> Option<&Result<Arc<Cuts>, String>> {
         self.view.cuts.shown()
+    }
+
+    /// The decals of the level.
+    pub fn hanging(&self) -> &Hanging {
+        &self.hanging
     }
 
     /// The particle effects of the level as they go on in the 3D view.
@@ -520,6 +529,7 @@ impl LevelScreen {
             } else {
                 self.beside.close(path);
                 self.burning.refresh();
+                self.hanging.refresh();
             }
         }
         if let Some(first) = self.messages.take_errors().first() {
@@ -543,7 +553,9 @@ impl LevelScreen {
             if self.playing.is_none() {
                 let changes = self.changes;
                 (self.burning).update(&ctx, &self.session, &self.beside, changes);
-                for problem in self.burning.take_problems() {
+                self.hanging.update(&ctx, &self.session, &self.beside);
+                let decals = self.hanging.take_problems();
+                for problem in self.burning.take_problems().into_iter().chain(decals) {
                     self.messages.add(LogLevel::Error, problem);
                 }
             }
@@ -604,6 +616,7 @@ impl LevelScreen {
         if focused && !moving && (came_back || time - self.looked > LOOK) {
             self.looked = time;
             self.burning.refresh();
+            self.hanging.refresh();
             if !self.told && self.question.is_none() && self.session.changed_outside() {
                 self.told = true;
                 self.question = Some(Question::Changed);
@@ -648,6 +661,7 @@ impl LevelScreen {
             ("new_graph", graphs::figure_of_selection(session).is_some()),
             ("edit_bank", bank_of_selection(session).is_some()),
             ("edit_effect", effect_of_selection(session).is_some()),
+            ("edit_decal", decal_of_selection(session).is_some()),
             ("step", playing.as_ref().is_some_and(|game| game.paused)),
         ] {
             set(id, enabled, None);
@@ -880,10 +894,16 @@ impl LevelScreen {
                     self.open_file(&path);
                 }
             }
-            "new_bank" | "new_effect" | "new_menu" => {
+            "edit_decal" => {
+                if let Some(path) = decal_of_selection(&self.session) {
+                    self.open_file(&path);
+                }
+            }
+            "new_bank" | "new_effect" | "new_decal" | "new_menu" => {
                 let new = match id {
                     "new_bank" => NEW_BANK,
                     "new_effect" => NEW_EFFECT,
+                    "new_decal" => NEW_DECAL,
                     _ => NEW_MENU,
                 };
                 // Beside others of its kind, or what it is made of.
@@ -1353,6 +1373,14 @@ fn effect_of_selection(session: &Session) -> Option<String> {
     Some(inspector::asset_path(editor.level(), &effect.asset))
 }
 
+/// The decal of the selected object.
+fn decal_of_selection(session: &Session) -> Option<String> {
+    let editor = &session.editor;
+    let parts = editor.components(*editor.selection().first()?)?;
+    let decal = parts.decal.as_ref()?;
+    Some(inspector::asset_path(editor.level(), &decal.asset))
+}
+
 /// A kind of file that can be made here.
 #[derive(Clone, Copy)]
 struct NewFile {
@@ -1386,6 +1414,17 @@ const NEW_EFFECT: NewFile = NewFile {
     stem: "effect",
     near: &[AssetKind::Effect],
     create: effect_screen::create,
+};
+
+const NEW_DECAL: NewFile = NewFile {
+    title: "New Decal",
+    button: "Make Decal",
+    about: "A mark that lies on whatever is there: bullet holes, posters, puddles, the tracks of \
+            tyres. Objects have decals, and scripts leave them.",
+    ending: decal_screen::ENDING,
+    stem: "decal",
+    near: &[AssetKind::Decal],
+    create: decal_screen::create,
 };
 
 const NEW_MENU: NewFile = NewFile {

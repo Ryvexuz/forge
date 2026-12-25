@@ -14,9 +14,9 @@ use game_physics::VehicleMotion;
 use game_script::space::{place, unplace};
 use game_script::{
     AimHost, AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost,
-    ClockHost, Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion,
-    GraphValue, JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel, LookHost,
-    MeetHost, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
+    ClockHost, Contact, DecalHost, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost,
+    GraphMotion, GraphValue, JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel,
+    LookHost, MeetHost, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
     ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost, Shove,
     Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo,
 };
@@ -32,12 +32,14 @@ use super::breaking::{News, Recipe};
 use super::carry::Reach;
 use super::clock::Clock;
 use super::crew::Crew;
+use super::decals::Decals;
 use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::far::Far;
 use super::input::{ActionState, Input};
 use super::lives::Lives;
 use super::look::{LOOK, Looks};
+use super::looks;
 use super::meet::Meet;
 use super::memory::Memory;
 use super::models::{Animation, Animations, GraphEvent, GraphSaid, Mark, Rig};
@@ -92,7 +94,9 @@ pub struct World {
     pub(super) sounds: Sounds,
     /// What the player has chosen, for all levels.
     pub(super) quality: Quality,
+    pub(super) gpu_ms: Option<f64>,
     pub(super) effects: Effects,
+    pub(super) decals: Decals,
     pub(super) looks: Looks,
     pub(super) lives: Lives,
     pub(super) moment: Moment,
@@ -184,7 +188,9 @@ impl World {
             saves,
             sounds: Sounds::new(seed),
             quality: Quality::default(),
+            gpu_ms: Some(looks::GPU_MS),
             effects: Effects::default(),
+            decals: Decals::default(),
             looks: Looks::default(),
             lives: Lives::default(),
             moment: Moment::Step,
@@ -235,6 +241,7 @@ impl World {
         self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
+        self.decals.restart();
         self.looks.clear();
         self.lives.clear();
         self.clock.restart();
@@ -1107,6 +1114,10 @@ impl GameHost for World {
         Some(self)
     }
 
+    fn decals(&mut self) -> Option<&mut dyn DecalHost> {
+        Some(self)
+    }
+
     fn carrying(&mut self) -> Option<&mut dyn CarryHost> {
         Some(self)
     }
@@ -1325,6 +1336,12 @@ impl GameHost for World {
             let root = self.entities.outermost(entity);
             self.party.news.gone.push((entity, root));
         }
+        // On a guest it may only have gone out of sight.
+        if self.party.side.server || self.is_local(entity) {
+            for id in self.entities.subtree(entity) {
+                self.decals.entity_gone(id);
+            }
+        }
         self.take_out(entity);
     }
 
@@ -1473,6 +1490,11 @@ impl GameHost for World {
             let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
             format!("unknown quality `{level}` (expected {known})")
         })?;
+        Ok(())
+    }
+
+    fn set_gpu_time(&mut self, ms: Option<f64>) -> Result<(), String> {
+        self.gpu_ms = looks::checked(ms)?;
         Ok(())
     }
 

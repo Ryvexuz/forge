@@ -427,6 +427,7 @@ pub enum ComponentKind {
     Breakable,
     Light,
     Effect,
+    Decal,
     Sound,
     Reverb,
     Camera,
@@ -446,13 +447,14 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::Model,
         Self::Collider,
         Self::Falling,
         Self::Breakable,
         Self::Light,
         Self::Effect,
+        Self::Decal,
         Self::Sound,
         Self::Reverb,
         Self::Camera,
@@ -479,6 +481,7 @@ impl ComponentKind {
             Self::Breakable => "breakable",
             Self::Light => "light",
             Self::Effect => "effect",
+            Self::Decal => "decal",
             Self::Sound => "sound",
             Self::Reverb => "reverb",
             Self::Camera => "camera",
@@ -507,6 +510,7 @@ pub struct Components {
     pub breakable: Option<Breakable>,
     pub light: Option<Light>,
     pub effect: Option<Effect>,
+    pub decal: Option<Decal>,
     pub sound: Option<Sound>,
     pub reverb: Option<ReverbZone>,
     pub camera: Option<Camera>,
@@ -731,6 +735,29 @@ impl Effect {
             amount: 1.0,
             size: 1.0,
             speed: 1.0,
+            tint: [1.0; 4],
+        }
+    }
+}
+
+/// A mark on everything within a box around the entity, seen from its +Y side.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decal {
+    pub asset: String,
+    /// Times the width and height that its file gives.
+    pub size: f32,
+    /// Which picture of a file with several, from 0.
+    pub picture: u32,
+    /// Linear red, green and blue, and opacity. Times what its file gives.
+    pub tint: [f32; 4],
+}
+
+impl Decal {
+    pub fn new(asset: impl Into<String>) -> Self {
+        Self {
+            asset: asset.into(),
+            size: 1.0,
+            picture: 0,
             tint: [1.0; 4],
         }
     }

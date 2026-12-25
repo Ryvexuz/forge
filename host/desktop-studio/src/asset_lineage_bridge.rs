@@ -1008,6 +1008,7 @@ pub fn classify_studio(record: &AssetRecord) -> String {
         AssetKind::Audio | AssetKind::SoundBank => "audio",
         AssetKind::Animation
         | AssetKind::Effect
+        | AssetKind::Decal
         | AssetKind::Sequence
         | AssetKind::Screen => "game",
         AssetKind::Script => "dev",

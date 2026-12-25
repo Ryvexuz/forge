@@ -65,6 +65,8 @@ pub enum AssetKind {
     SoundBank,
     Animation,
     Effect,
+    /// A mark on the things of a game.
+    Decal,
     /// A cutscene of a game.
     Sequence,
     /// A menu or display of a game.
@@ -85,6 +87,7 @@ impl AssetKind {
             Self::SoundBank => "sound_bank",
             Self::Animation => "animation",
             Self::Effect => "effect",
+            Self::Decal => "decal",
             Self::Sequence => "sequence",
             Self::Screen => "screen",
             Self::Generic => "generic",
@@ -113,6 +116,7 @@ impl FromStr for AssetKind {
             "sound_bank" | "sound-bank" | "soundbank" => Ok(Self::SoundBank),
             "animation" => Ok(Self::Animation),
             "effect" => Ok(Self::Effect),
+            "decal" => Ok(Self::Decal),
             "sequence" => Ok(Self::Sequence),
             "screen" => Ok(Self::Screen),
             "generic" => Ok(Self::Generic),

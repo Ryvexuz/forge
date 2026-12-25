@@ -30,6 +30,7 @@ struct Drawn {
     revision: u64,
     /// Particles that moved.
     burning: u64,
+    hanging: u64,
 }
 
 pub struct Stage {
@@ -225,6 +226,7 @@ impl Stage {
                 self.drawn = None;
             }
             picture.effects = screen.burning().shown();
+            picture.decals = screen.hanging().shown();
             picture.lights.extend(lamps_of(&picture.effects));
             let now = Drawn {
                 view,
@@ -232,6 +234,7 @@ impl Stage {
                 changes: screen.changes(),
                 revision: editor.revision(),
                 burning: screen.burning().changes(),
+                hanging: screen.hanging().changes(),
             };
             if self.drawn.as_ref() == Some(&now) {
                 Ok(true)

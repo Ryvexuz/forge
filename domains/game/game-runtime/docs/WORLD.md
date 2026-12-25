@@ -401,6 +401,23 @@ wind and gravity, and hit its physics shapes. *View, Moving Effects* (V) lets th
 Effects decide nothing. Every computer moves its own particles, a dedicated server has none, and
 whoever joins later sees those that go on.
 
+
+## Decals
+
+A decal is a mark that lies on whatever is there: a bullet hole, a burn, a poster, a puddle, the track of
+a tyre. Its file ([format](../../../../platform/decals/docs/DECALS.md)) says which pictures it has, how
+large it is, what takes it and how long it stays. The level puts one up with `decal` on an entity, which
+points down at first; turned by 90 degrees about X it hangs on a wall.
+
+Scripts leave marks with `decals.place`. A mark that says what it is `on` goes along with that and is
+gone when that is destroyed. Its place is kept in the space of the entity, so it stays where it was made
+when a crate falls over. Of every kind there are as many as its file allows, then the oldest makes room.
+
+As with effects, a mark that server code makes shows for everybody, also for those who come later and
+for things that come back into sight. Whoever steers sees a mark from `control` at once. Tracks belong
+to one computer: scripts draw them in `frame_update` from what `entity:wheels()` or the feet of a figure
+say. Marks and tracks are not in saved games.
+
 ## Menus and displays
 
 Studio makes and edits them ([menu-screen](../../menu-screen/src/lib.rs)): *Create, Menu or Display…* in
@@ -444,7 +461,9 @@ step is 1/60 s.
 | `type "Ada"` | Letters, for the text fields of menus |
 | `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given. Takes a step |
 | `listen` | Forgets all sounds until now, for `heard` |
+| `note Rules scrap` | Remembers what a property is now, for checks such as `Rules scrap = noted - 10` |
 | `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows` |
+| `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
 | `picture gate.png navigation` | The same with the walking surface drawn over it, its links and the ways of the walkers, as the editor shows them. The name of a navigation size may follow |
 | `show Player` | Prints where an entity is, and its properties. If there are several of that name, all of them |
@@ -464,7 +483,7 @@ the player. If several have the same name, `Crate` is the oldest of them and `Cr
 | `heard door_open` | That sound began since the last check for it, or since `listen` |
 | `open pause`, `closed pause` | A menu or display of that name is open, or not |
 | `reads locked` | The word is somewhere on the screen |
-| `Player health > 20` | A property of an entity compares like that: `=`, `!=`, `>` or `<`. `x`, `y`, `z`, `speed` and `broken` (from 0 to 1) work for every entity |
+| `Player health > 20` | A property of an entity compares like that: `=`, `!=`, `>` or `<`. `x`, `y`, `z`, `speed` and `broken` (from 0 to 1) work for every entity. After `note`, `noted`, `noted + 5` and `noted - 5` are what it was then |
 | `won or lost`, `gone Door or Door open = true` | One of several is true |
 
 A rehearsal can have several players, each with a computer, a screen and a line of their own. All of it

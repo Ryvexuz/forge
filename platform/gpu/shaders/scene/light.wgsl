@@ -216,6 +216,7 @@ fn turn_at(clip: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(floor(clip), vec2<f32>(0.06711056, 0.00583715))));
 }
 
+// A place in map `i`, from 0 to 1 across it.
 fn in_cascade(pos: vec3<f32>, i: i32) -> vec3<f32> {
     return (g.shadow[i] * vec4<f32>(pos, 1.0)).xyz;
 }
@@ -230,11 +231,12 @@ fn cascade_field(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32) -> Field 
         dot(normal, g.sun_dir.xyz));
     let edge = 2.0 * g.texels.w;
     var f: Field;
-    f.at = in_cascade(pos + normal * (g.texels[i] * lift), i);
+    let at = in_cascade(pos + normal * (g.texels[i] * lift), i);
+    f.at = vec3<f32>(at.xy * g.air.w, at.z);
     f.layer = i;
     f.low = vec2<f32>(edge);
-    f.high = vec2<f32>(1.0 - edge);
-    f.slope = slope_of(seen, metres, length(vec3<f32>(m[0].z, m[1].z, m[2].z)));
+    f.high = vec2<f32>(g.air.w - edge);
+    f.slope = slope_of(seen, metres / g.air.w, length(vec3<f32>(m[0].z, m[1].z, m[2].z)));
     return f;
 }
 
@@ -256,7 +258,7 @@ fn sun_soft(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, turn: f32) -> 
     let width = 2.0 * g.tint.z * (f.at.z - found.x) / depth_per_metre;
     if (found.y <= 0.0 || width < 5.0 * g.texels[i]) {
         let at = in_cascade(pos + normal * (g.texels[i] * lift), i);
-        return shadow_tent(at.xy, at.z, i);
+        return shadow_tent(at.xy * g.air.w, at.z, i);
     }
     let layer = select(i, 1, wider && width > 12.0 * g.texels[i]);
     if (layer != f.layer) {
@@ -281,7 +283,7 @@ fn sunlight(pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 {
             if (g.tint.z > 0.0 && turn >= 0.0) {
                 lit = lit + weight * sun_soft(pos, normal, lift, i, turn);
             } else {
-                lit = lit + weight * shadow_tent(at.xy, at.z, i);
+                lit = lit + weight * shadow_tent(at.xy * g.air.w, at.z, i);
             }
             open = open - weight;
             if (open < 0.01) {
@@ -360,7 +362,8 @@ fn sunlight_at(pos: vec3<f32>) -> f32 {
     for (var i = 0; i < 3; i = i + 1) {
         let at = (g.shadow[i] * vec4<f32>(pos + g.sun_dir.xyz * (g.texels[i] * 1.5), 1.0)).xyz;
         if (min(min(at.x, 1.0 - at.x), min(at.y, 1.0 - at.y)) > 0.01 && at.z < 1.0) {
-            return textureSampleCompareLevel(shadows, shadow_cmp, at.xy, i, at.z);
+            return textureSampleCompareLevel(shadows, shadow_cmp, at.xy * g.air.w, i,
+                at.z);
         }
     }
     return 1.0;

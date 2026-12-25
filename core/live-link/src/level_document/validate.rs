@@ -341,6 +341,11 @@ impl LevelDocument {
             )?;
             at_least_zero(format_args!("{at} effect tint"), &effect.tint)?;
         }
+        if let Some(decal) = &c.decal {
+            self.check_asset(at, &decal.asset, AssetKind::Decal)?;
+            positive(format_args!("{at} decal size"), &[decal.size])?;
+            at_least_zero(format_args!("{at} decal tint"), &decal.tint)?;
+        }
         if let Some(sound) = &c.sound {
             if let Some(event) = &sound.event {
                 self.check_asset(at, &sound.asset, AssetKind::SoundBank)?;
