@@ -58,6 +58,16 @@ pub struct View<'a> {
     pub from: Option<(Option<&'a str>, f32)>,
 }
 
+/// A sound that has begun.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundNow<'a> {
+    /// Its place among the sounds, after those of the shots that it is in.
+    pub which: Vec<usize>,
+    /// When it began.
+    pub began: f64,
+    pub sound: &'a SoundDef,
+}
+
 /// Something that begins or happens at one moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Happening<'a> {
@@ -281,6 +291,45 @@ impl Sequence {
         }
     }
 
+    /// When a role last took hold of something else, or let go, up to `time`. `None` if it has
+    /// moved along with the same thing from the beginning, without being held.
+    pub fn tied_since(&self, role: &str, time: f64) -> Option<f64> {
+        /// Less than any frame, and more than what times lose on their way through shots.
+        const JUST: f64 = 1e-5;
+        let mut edges = Vec::new();
+        self.tie_edges(role, &mut |edge| edges.push(edge));
+        edges.retain(|edge| (0.0..=time).contains(edge));
+        edges.sort_by(f64::total_cmp);
+        edges.into_iter().rev().find(|&edge| {
+            let held = |time: f64| self.part(role, time).held;
+            let before = (edge > JUST).then(|| held(edge - JUST)).flatten();
+            // At the very end nothing comes after it.
+            before != held((edge + JUST).min(self.length()))
+        })
+    }
+
+    /// The times at which a role may begin or stop to be held.
+    fn tie_edges(&self, role: &str, found: &mut dyn FnMut(f64)) {
+        for hold in self.def.role(role).iter().flat_map(|role| &role.holds) {
+            found(hold.at.into());
+            if let Some(length) = hold.length {
+                found(f64::from(hold.at) + f64::from(length));
+            }
+        }
+        for (shot, inside) in self.def.shots.iter().zip(&self.shots) {
+            let begin = f64::from(shot.at);
+            let end = begin + f64::from(shot.length);
+            found(begin);
+            found(end);
+            inside.tie_edges(role, &mut |edge| {
+                let edge = begin + (edge - f64::from(shot.start)) / f64::from(shot.speed);
+                if edge > begin && edge < end {
+                    found(edge);
+                }
+            });
+        }
+    }
+
     /// Every clip of a role, with the file that it is in, also of its shots.
     pub fn clips(&self, role: &str) -> Vec<(Option<&str>, &str)> {
         let own = self.def.role(role).into_iter().flat_map(|r| &r.clips);
@@ -395,6 +444,47 @@ impl Sequence {
                 }
             });
         }
+    }
+
+    /// The sounds that may be heard at a time: they began up to then, and are not to end before.
+    /// Those without an own length may be over all the same.
+    pub fn heard_at(&self, time: f64) -> Vec<SoundNow<'_>> {
+        let mut heard = self.began_by(time);
+        heard.retain(|now| {
+            let length = now.sound.length.map_or(f64::INFINITY, f64::from);
+            time < now.began + length
+        });
+        heard
+    }
+
+    /// Every sound that began up to a time, also those that are over.
+    fn began_by(&self, time: f64) -> Vec<SoundNow<'_>> {
+        let own = self
+            .def
+            .sounds
+            .iter()
+            .enumerate()
+            .map(|(at, sound)| SoundNow {
+                which: vec![at],
+                began: sound.at.into(),
+                sound,
+            });
+        let mut all: Vec<_> = own.collect();
+        for (number, (shot, inside)) in self.def.shots.iter().zip(&self.shots).enumerate() {
+            let begin = f64::from(shot.at);
+            let end = begin + f64::from(shot.length);
+            if time < begin {
+                continue;
+            }
+            let last = f64::from(shot.start) + (time.min(end) - begin) * f64::from(shot.speed);
+            all.extend(inside.began_by(last).into_iter().filter_map(|mut now| {
+                now.which.insert(0, number);
+                now.began = begin + (now.began - f64::from(shot.start)) / f64::from(shot.speed);
+                (now.began >= begin && now.began < end).then_some(now)
+            }));
+        }
+        all.retain(|now| now.began <= time);
+        all
     }
 
     /// Every sound that it can play, with those of its shots.

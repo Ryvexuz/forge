@@ -67,7 +67,7 @@ A curve can go on past its keys. It is written with them as `keys`, and with `be
 | `marks` | `at`, `name` is an event for scripts, `to` a role that hears it too. `always` also when it is skipped |
 | `lines` | `at`, `length`, `text` on the screen, and `who` says it |
 | `shots` | `at`, `length`, `sequence` is another file that plays then, from its time `start` and with `speed` |
-| `fade`, `fade_color` | How much of the picture is covered, from 0 to 1, and by which colour |
+| `fade`, `fade_color` | How much of the picture is covered, from 0 to 1, and by which colour: red, green and blue from 0 to 1 as in colour codes |
 | `bars` | How much of the picture's height the black bars take together |
 | `off` | Tracks that are left out: `cuts`, `shots`, `sounds`, `marks`, `lines`, `fade`, `bars` |
 | `locked`, `notes` | For editors only: tracks that are not to be changed, and remarks with `at`, `text` and `color` |

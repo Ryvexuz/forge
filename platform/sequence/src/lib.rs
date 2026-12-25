@@ -19,4 +19,4 @@ pub use def::{
     NoteDef, RoleDef, RoleTrack, SequenceDef, ShotDef, SoundDef, Track, ValueDef,
 };
 pub use file::{MAX_FILE_BYTES, SEQUENCE_FORMAT, SEQUENCE_VERSION};
-pub use run::{ClipNow, Happening, Held, PartNow, Playhead, Sequence, View};
+pub use run::{ClipNow, Happening, Held, PartNow, Playhead, Sequence, SoundNow, View};

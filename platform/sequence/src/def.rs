@@ -48,7 +48,7 @@ pub enum RoleTrack {
 }
 
 /// Tracks of the sequence itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Track {
     Cuts,
     Shots,
