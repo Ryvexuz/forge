@@ -32,7 +32,8 @@ impl Scratch {
             std::env::temp_dir().join(format!("bs-studio-tools-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        // Studio reports paths as the disk spells them, not by a short name.
+        Self(foundation::path::canonicalize(dir).unwrap())
     }
 
     fn out(&self) -> PathBuf {

@@ -69,6 +69,9 @@ impl Scratch {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create scratch");
+        // Studio reports paths as the disk spells them, not by a short name.
+        let root = foundation::path::canonicalize(root).expect("spell scratch");
         let cwd = root.join("cwd");
         let out = root.join("out");
         let shared_scratch = root.join("shared-scratch");
