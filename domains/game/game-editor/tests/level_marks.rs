@@ -11,7 +11,7 @@ use game_editor::level_edit::{
 };
 use game_editor::session::Session;
 use game_runtime::world::GameOptions;
-use game_script::GameHost as _;
+use game_script::{GameHost as _, Ray};
 use live_link::level_document::{
     Body, Camera, Collider, Components, Entity, LevelDocument, Light, LightKind, Shape, Sound,
 };
@@ -117,7 +117,12 @@ fn collision_shapes_are_drawn_where_the_game_has_them() {
             // where the line is drawn.
             let out = (corner - middle).normalize();
             let from = Vec3::from(corner + out);
-            let hit = (game.world()).raycast(from, Vec3::from(out * -1.0), 5.0, None);
+            let hit = game.world().raycast(Ray {
+                origin: from,
+                direction: Vec3::from(out * -1.0),
+                max_distance: 5.0,
+                ignore: None,
+            });
             let hit = hit.unwrap_or_else(|| panic!("nothing at {corner:?} of {}", mark.id));
             assert_eq!(hit.entity, mark.id);
             let apart = (hit.distance - 1.0).abs();
