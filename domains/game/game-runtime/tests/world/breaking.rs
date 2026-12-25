@@ -251,6 +251,26 @@ fn destroying_takes_every_piece_away() {
 }
 
 #[test]
+fn something_shattered_comes_apart_by_itself() {
+    let hand = "function start() world.find('Wall'):shatter() end";
+    let wall = "entity 1 \"Wall\"\n  position 0 1.5 0\n  scale 4 3 0.3\n  model cube\n  \
+        collider box 1 1 1 dynamic 900\n  breakable chunks 40\n  script tells\n";
+    let body = format!("{wall}\nentity 2 \"Hand\"\n  script hand\n");
+    let play = |name: &str| {
+        let (_folder, mut game) = game(name, &[("hand", hand)], &body);
+        wait(&mut game, 60);
+        pieces(&game, "Wall").unwrap()
+    };
+    let places = play("shatter-1");
+    // It has bulged to the front and lies there.
+    let front = places.iter().filter(|at| at.z > 0.3).count();
+    assert!(front * 2 > places.len(), "{places:?}");
+    let highest = places.iter().map(|at| at.y).fold(0.0, f32::max);
+    assert!(highest < 2.6, "{highest}");
+    assert_eq!(play("shatter-2"), places);
+}
+
+#[test]
 fn the_same_game_breaks_the_same_way() {
     let play = |name: &str| {
         let ball = "entity 2 \"Ball\"\n  position 0.4 2 6\n  collider sphere 0.3 dynamic 30\n  script throw";

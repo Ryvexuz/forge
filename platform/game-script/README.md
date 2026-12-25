@@ -299,7 +299,7 @@ end
 ```
 
 - `entity:strike(impulse, point, reach)` hits one entity, `entity:shatter()` breaks it into all of
-  its pieces, and `world.blast(point, radius, impulse, speed)` is an explosion. It throws everything
+  its pieces and pushes them gently apart, flat things to the side where their thinnest axis points, and `world.blast(point, radius, impulse, speed)` is an explosion. It throws everything
   loose, whether it can break or not. All three take effect in the next step.
 - `entity.broken` is how much has come apart, from 0 to 1, or `nil` if the entity cannot break.
 - What is left stays the entity. Its position follows the largest part that is still held, or else

@@ -5,9 +5,11 @@
 //! Until something hits it hard enough, a breakable entity is an ordinary body. After that
 //! [`Breaking`] has a body for every part that still holds together.
 
+mod burst;
 mod preview;
 mod shared;
 
+use burst::Burst;
 pub use preview::{CutLine, CutPreview, Cuts};
 pub use shared::{Blast, News, Outline};
 
@@ -762,6 +764,8 @@ pub struct Breaking {
     broke: Vec<Broke>,
     /// The last explosion that reached each broken entity.
     blasts: BTreeMap<EntityId, Blast>,
+    /// Pushes for what scripts shattered, once it is in pieces.
+    bursts: BTreeMap<EntityId, Burst>,
     /// Where something gave way or was thrown, until others are told.
     fresh: BTreeSet<EntityId>,
 }
@@ -777,6 +781,7 @@ impl Default for Breaking {
             before: BTreeMap::new(),
             broke: Vec::new(),
             blasts: BTreeMap::new(),
+            bursts: BTreeMap::new(),
             fresh: BTreeSet::new(),
         }
     }
@@ -807,6 +812,7 @@ impl Breaking {
     pub fn remove(&mut self, id: EntityId, physics: &mut Physics) -> bool {
         self.whole.remove(&id);
         self.blasts.remove(&id);
+        self.bursts.remove(&id);
         self.fresh.remove(&id);
         // It is there: both lists change together.
         self.broken.remove(&id).is_some() && self.destruction.remove(physics, id).is_ok()
@@ -922,6 +928,7 @@ impl Breaking {
         }
         let updated = self.destruction.update(physics, seconds);
         updated.map_err(|e| format!("something that breaks: {e}"))?;
+        self.burst(physics)?;
         self.report();
         if !self.destruction.breaks().is_empty() || !self.destruction.removed().is_empty() {
             self.choose_main(physics);
@@ -1037,7 +1044,12 @@ impl Breaking {
                 self.destruction.strike(id, at, impulse, reach, cause);
                 Ok(())
             }
-            None => (self.destruction.shatter(id)).map_err(|e| e.to_string()),
+            None => {
+                let shattered = self.destruction.shatter(id);
+                shattered.map_err(|e| e.to_string())?;
+                self.plan_burst(id, physics);
+                Ok(())
+            }
         }
     }
 
@@ -1063,15 +1075,7 @@ impl Breaking {
         let reached: BTreeSet<EntityId> = near.iter().map(|&body| self.owner(body)).collect();
         for id in reached {
             if self.is_broken(id) && !self.is_led(id) {
-                let count = self.blasts.get(&id).map_or(0, |last| last.count) + 1;
-                let blast = Blast {
-                    count,
-                    at,
-                    radius,
-                    speed,
-                };
-                self.blasts.insert(id, blast);
-                self.fresh.insert(id);
+                self.thrown(id, at, radius, speed);
             }
         }
         Ok(())
