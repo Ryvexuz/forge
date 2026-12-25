@@ -1,5 +1,8 @@
 //! What one frame shows, as plain data. Nothing here knows how it is drawn.
 
+use std::collections::BTreeSet;
+
+use decals::On;
 use foundation::mat::Mat3;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
@@ -40,6 +43,8 @@ pub struct ShownModel<'a> {
     pub tint: [f32; 3],
     /// Linear light that its surface gives off besides that of its materials.
     pub glow: [f32; 3],
+    /// Which decals it takes, as bits of [`decals::On`].
+    pub takes: u8,
 }
 
 impl<'a> ShownModel<'a> {
@@ -52,6 +57,7 @@ impl<'a> ShownModel<'a> {
             pose: None,
             tint: [1.0; 3],
             glow: [0.0; 3],
+            takes: On::WORLD,
         }
     }
 }
@@ -189,6 +195,18 @@ impl View {
 }
 
 impl World {
+    /// Vehicles with all that hangs on them, such as doors and wheels, but not who sits in them.
+    fn of_vehicles(&self) -> BTreeSet<EntityId> {
+        // Nothing asks where there are no decals.
+        let all = self
+            .entities
+            .iter()
+            .filter(|_| !self.level.decals.is_empty());
+        let vehicles = all.filter(|(_, thing)| thing.components.vehicle.is_some());
+        let parts = vehicles.flat_map(|(id, _)| self.entities.subtree(id));
+        parts.filter(|&id| self.animation(id).is_none()).collect()
+    }
+
     /// Where the picture is taken from: the camera of a cutscene, or that of the game.
     /// `part` is how far it is on the way from the step before to the last one.
     pub(super) fn view(&self, part: f32) -> View {
@@ -255,6 +273,7 @@ impl Game {
         let mut lights = Vec::new();
         let mut hanging = Vec::new();
         let mut broken = world.bodies.pieces(part);
+        let vehicles = world.of_vehicles();
         for (entity, thing) in world.entities().iter() {
             let parts = &thing.components;
             if parts.model.is_none() && parts.light.is_none() && parts.decal.is_none() {
@@ -266,6 +285,11 @@ impl Game {
             }
             let at = thing.drawn(part);
             let (tint, glow) = world.looks.colors(entity);
+            let takes = match world.animation(entity) {
+                _ if vehicles.contains(&entity) => On::VEHICLES,
+                Some(_) => On::CHARACTERS,
+                None => On::WORLD,
+            };
             if let Some((model, joints)) = pieces {
                 models.push(ShownModel {
                     entity,
@@ -277,6 +301,7 @@ impl Game {
                     }),
                     tint,
                     glow,
+                    takes,
                 });
             } else if let Some(model) = &parts.model {
                 models.push(ShownModel {
@@ -286,6 +311,7 @@ impl Game {
                     pose: world.animation(entity).map(|moves| moves.shown(part)),
                     tint,
                     glow,
+                    takes,
                 });
             }
             if let Some(own) = &parts.decal
@@ -368,7 +394,7 @@ fn overview([width, _, depth]: [f32; 3]) -> View {
     }
 }
 
-fn rows(at: Transform) -> Rows {
+pub(super) fn rows(at: Transform) -> Rows {
     let [x, y, z] = [
         Vec3::X * at.scale.x,
         Vec3::Y * at.scale.y,

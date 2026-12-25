@@ -39,8 +39,9 @@ impl On {
 /// How one kind of mark looks and how long it stays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecalDef {
-    /// Pictures by their path from the folder of the file. Without a colour picture the tint fills
-    /// the whole mark. Its opacity is that of the mark, also for the other pictures.
+    /// Pictures by their path from the folder of the file. The opacity of the colour
+    /// picture is that of the mark, also for the other pictures. With others but without it the
+    /// colour below stays, and without any picture the tint fills the whole mark.
     pub color: Option<String>,
     pub normal: Option<String>,
     /// Roughness in green and metal in blue, as in glTF.

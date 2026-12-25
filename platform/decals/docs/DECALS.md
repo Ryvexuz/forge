@@ -19,7 +19,7 @@ A `.bsdecal` file is JSON. What has its usual value can be left out.
 
 | Field | Usual | Meaning |
 |---|---|---|
-| `color`, `normal`, `surface`, `glow` | none | Pictures, by their path from the folder of the file. The opacity of `color` is that of the whole mark. `surface` has roughness in green and metal in blue, as in glTF. Without `color` the tint fills the mark |
+| `color`, `normal`, `surface`, `glow` | none | Pictures, by their path from the folder of the file. The opacity of `color` is that of the whole mark. `surface` has roughness in green and metal in blue, as in glTF. With other pictures but no `color` the colour below stays, for dents and wet ground. Without any picture the tint fills the mark |
 | `grid` | `[1, 1]` | Columns and rows of pictures in each file. Every mark takes one of them |
 | `size` | `[1, 1]` | Width and height in metres. A track only takes the width |
 | `size_spread` | 0 | 0.2 makes marks from 80 to 120 percent of `size` |
