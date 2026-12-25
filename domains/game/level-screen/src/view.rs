@@ -17,6 +17,7 @@ use studio_ui::{
 use viewport_tools::{Axis, Handle, View};
 
 use crate::breaking;
+use crate::cutscene::Staging;
 use crate::navigation::{self, Overlay};
 use crate::{commands, outline};
 
@@ -62,6 +63,14 @@ impl Default for ViewPanel {
     }
 }
 
+/// What the view shows.
+#[derive(Clone, Copy)]
+pub struct Picture<'a> {
+    /// Of the level, as a [`crate::Stage`] drew it.
+    pub level: Option<TextureId>,
+    pub staging: &'a Staging,
+}
+
 /// What the view did in one frame.
 #[derive(Default)]
 pub struct Seen {
@@ -97,7 +106,7 @@ impl ViewPanel {
         session: &mut Session,
         viewport: &mut Viewport,
         commands: &mut CommandSet,
-        picture: Option<TextureId>,
+        picture: Picture<'_>,
     ) -> Seen {
         let mut seen = Seen::default();
         let rect = ui.available_rect_before_wrap();
@@ -153,7 +162,8 @@ impl ViewPanel {
 
         if ui.is_rect_visible(rect) {
             let painter = ui.painter().with_clip_rect(rect);
-            self.paint(&painter, ui, rect, session, viewport, picture);
+            self.paint(&painter, ui, rect, session, viewport, picture.level);
+            cover(&painter, rect, picture.staging, Palette::of(ui));
             if dragged
                 && let Some((view, at)) = viewport.view().zip(seen.under)
                 && let Some(at) = view.project(at)
@@ -281,7 +291,7 @@ impl ViewPanel {
                 along(Key::W, Key::S),
             ];
             let far = self.speed * passed * if held.shift { HURRY } else { 1.0 };
-            viewport.camera.fly(way.map(|part| part * far));
+            viewport.fly(way.map(|part| part * far));
         }
         seen.ground = viewport.tick(&mut session.editor, passed);
         if self.held.is_some() {
@@ -405,6 +415,56 @@ impl ViewPanel {
                     .add(Drawn::line(points, Stroke::new(2.0, color)));
             }
         }
+    }
+}
+
+/// What a cutscene puts over the picture of its camera, as the game does.
+fn cover(painter: &Painter, rect: Rect, staging: &Staging, p: &Palette) {
+    if staging.recording {
+        let edge = Stroke::new(2.0, p.error);
+        let inside = studio_ui::egui::StrokeKind::Inside;
+        painter.rect_stroke(rect, 0.0, edge, inside);
+    }
+    let Some(over) = staging.cover() else {
+        return;
+    };
+    let bar = vec2(rect.width(), rect.height() * over.bars / 2.0);
+    if over.bars > 0.0 {
+        let below = pos2(rect.left(), rect.bottom() - bar.y);
+        for corner in [rect.min, below] {
+            painter.rect_filled(Rect::from_min_size(corner, bar), 0.0, Color32::BLACK);
+        }
+    }
+    let (color, share) = over.fade;
+    if share > 0.0 {
+        let [r, g, b] = color;
+        // As in colour codes, like everything in the interface of a game.
+        let [r, g, b, a] =
+            [r, g, b, share].map(|part| (part.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let color = Color32::from_rgba_unmultiplied(r, g, b, a);
+        painter.rect_filled(rect, 0.0, color);
+    }
+    let mut bottom = rect.bottom() - rect.height() * 0.035;
+    let font = studio_ui::egui::FontId::proportional((rect.height() * 0.04).max(1.0));
+    for (who, text) in over.lines.iter().rev() {
+        let text = match who {
+            Some(who) => format!("{who}: {text}"),
+            None => text.clone(),
+        };
+        let mut job = studio_ui::egui::text::LayoutJob::simple(
+            text,
+            font.clone(),
+            Color32::WHITE,
+            rect.width() * 0.7,
+        );
+        job.halign = studio_ui::egui::Align::Center;
+        let shown = painter.layout_job(job);
+        bottom -= shown.size().y;
+        let at = pos2(rect.center().x, bottom);
+        let shade = Color32::from_black_alpha(180);
+        painter.galley_with_override_text_color(at + vec2(1.0, 1.0), shown.clone(), shade);
+        painter.galley(at, shown, Color32::WHITE);
+        bottom -= 8.0;
     }
 }
 

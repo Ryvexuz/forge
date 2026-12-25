@@ -508,6 +508,12 @@ impl Inspector {
                             "Edit Effect",
                             Icon::Sparks,
                         ),
+                        (
+                            "edit_sequence",
+                            "Cutscene editor",
+                            "Edit Cutscene",
+                            Icon::Camera,
+                        ),
                     ] {
                         if offered(id) {
                             rows.section(title, |rows| {

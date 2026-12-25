@@ -1,18 +1,21 @@
 //! Files with an editor of their own that are open beside the level, each in a
-//! panel: animation graphs, sound banks, particle effects and menus.
+//! panel: animation graphs, sound banks, particle effects, menus and cutscenes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use effect_screen::EffectScreen;
+use game_editor::level_edit::Viewport;
 use game_editor::session::Session;
 use graph_screen::GraphScreen;
 use live_link::level_document::AssetKind;
 use menu_screen::{Available, MenuScreen};
 use preview_stage::{Scene, Sheet};
+use sequence_screen::{Around, SequenceScreen};
 use sound_screen::{SoundScreen, Sounds};
 use studio_ui::{Icon, TextureId, Ui};
 
+use crate::cutscene::{LevelStage, Staging};
 use crate::graphs;
 use crate::inspector::Files;
 
@@ -24,6 +27,25 @@ pub enum Editor {
     Bank(Box<SoundScreen>),
     Effect(Box<EffectScreen>),
     Menu(Box<MenuScreen>),
+    Sequence(Box<SequenceScreen>),
+}
+
+/// The level behind the open files, for those that show themselves in it.
+pub struct Level<'a> {
+    pub session: &'a mut Session,
+    pub viewport: &'a mut Viewport,
+    pub staging: &'a mut Staging,
+}
+
+impl Level<'_> {
+    fn stage<'a>(&'a mut self, file: &'a str) -> LevelStage<'a> {
+        LevelStage {
+            session: self.session,
+            viewport: self.viewport,
+            staging: self.staging,
+            file,
+        }
+    }
 }
 
 /// Calls the same function of every kind of editor.
@@ -34,6 +56,7 @@ macro_rules! each {
             Editor::Bank($screen) => $call,
             Editor::Effect($screen) => $call,
             Editor::Menu($screen) => $call,
+            Editor::Sequence($screen) => $call,
         }
     };
 }
@@ -54,6 +77,9 @@ impl Editor {
             }
             Some(AssetKind::Screen) => {
                 Self::Menu(Box::new(MenuScreen::open(session.root(), path)?))
+            }
+            Some(AssetKind::Sequence) => {
+                Self::Sequence(Box::new(SequenceScreen::open(session.root(), path)?))
             }
             _ => return Err(format!("`{path}` has no editor here")),
         })
@@ -87,7 +113,7 @@ impl Editor {
     fn scene(&self) -> Option<Scene<'_>> {
         match self {
             Self::Graph(graph) => graph.trial().scene(),
-            Self::Bank(_) | Self::Menu(_) => None,
+            Self::Bank(_) | Self::Menu(_) | Self::Sequence(_) => None,
             Self::Effect(effect) => effect.trial().scene(),
         }
     }
@@ -107,6 +133,15 @@ impl Editor {
 
 fn kind_of(path: &str) -> Option<AssetKind> {
     game_editor::session::kind_of(path)
+}
+
+/// The names that the level has for sounds, with their paths.
+pub fn sound_names(session: &Session) -> BTreeMap<String, String> {
+    let assets = session.editor.level().assets.iter();
+    let sounds = assets.filter(|(_, asset)| asset.kind == AssetKind::Sound);
+    sounds
+        .map(|(name, asset)| (name.clone(), asset.path.clone()))
+        .collect()
 }
 
 /// The panel for a file.
@@ -206,15 +241,48 @@ impl Beside {
     }
 
     /// Nothing is heard any more, because the game plays now.
-    pub fn quiet(&mut self) {
-        for editor in self.open.values_mut() {
-            if let Editor::Bank(bank) = editor {
-                bank.trial().stop();
+    pub fn quiet(&mut self, level: &mut Level<'_>) {
+        for (path, editor) in &mut self.open {
+            match editor {
+                Editor::Bank(bank) => bank.trial().stop(),
+                Editor::Sequence(sequence) => sequence.quiet(&mut level.stage(path)),
+                _ => {}
             }
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, path: &str, session: &Session, files: &Files) {
+    /// Cutscenes that nobody sees any more stop, and paths of shots that somebody wants to see.
+    pub fn after(&mut self, level: &mut Level<'_>) -> Vec<String> {
+        let mut wanted = Vec::new();
+        for (path, editor) in &mut self.open {
+            let Editor::Sequence(sequence) = editor else {
+                continue;
+            };
+            wanted.extend(sequence.take_wanted());
+            if !self.showing.contains(path) {
+                sequence.quiet(&mut level.stage(path));
+            }
+        }
+        wanted
+    }
+
+    /// The cutscene in this file, if one is open.
+    pub fn sequence(&self, path: &str) -> Option<&SequenceScreen> {
+        match self.open.get(path)? {
+            Editor::Sequence(sequence) => Some(sequence),
+            _ => None,
+        }
+    }
+
+    /// `active` says whether somebody works in it.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        path: &str,
+        level: &mut Level<'_>,
+        files: &Files,
+        active: bool,
+    ) {
         let Some(editor) = self.open.get_mut(path) else {
             return;
         };
@@ -232,14 +300,31 @@ impl Beside {
                 menu.show(ui, available, picture);
             }
             Editor::Bank(bank) => {
-                let assets = session.editor.level().assets.iter();
-                let sounds = assets.filter(|(_, asset)| asset.kind == AssetKind::Sound);
-                let names = sounds.map(|(name, asset)| (name.clone(), asset.path.clone()));
                 let sounds = Sounds {
                     files: of(AssetKind::Sound),
-                    names: &names.collect(),
+                    names: &sound_names(level.session),
                 };
                 bank.show(ui, sounds);
+            }
+            Editor::Sequence(sequence) => {
+                let known = level.session.editor.level();
+                let prefabs: Vec<String> = known.prefabs.keys().cloned().collect();
+                let names = sound_names(level.session);
+                sequence.show(
+                    ui,
+                    &mut Around {
+                        files: sequence_screen::Files {
+                            sequences: of(AssetKind::Sequence),
+                            sounds: of(AssetKind::Sound),
+                            banks: of(AssetKind::SoundBank),
+                            models: of(AssetKind::Model),
+                            prefabs: &prefabs,
+                            sound_names: Some(&names),
+                        },
+                        stage: &mut level.stage(path),
+                        active,
+                    },
+                );
             }
         });
     }

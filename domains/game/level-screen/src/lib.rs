@@ -32,6 +32,7 @@ mod beside;
 mod breaking;
 mod burning;
 mod commands;
+mod cutscene;
 mod files;
 mod graphs;
 mod ground;
@@ -45,9 +46,10 @@ mod view;
 
 pub use stage::Stage;
 
-use beside::Beside;
 pub use beside::Editor;
+use beside::{Beside, Level};
 pub use burning::Burning;
+use cutscene::Staging;
 use ground::Ground;
 use inspector::Inspector;
 use messages::Messages;
@@ -170,6 +172,7 @@ pub struct LevelScreen {
     playing: Option<Playing>,
     messages: Messages,
     beside: Beside,
+    staging: Staging,
     burning: Burning,
     /// Whether games may be heard.
     pub sound: bool,
@@ -199,6 +202,9 @@ struct Panels<'a> {
     playing: &'a mut Option<Playing>,
     messages: &'a mut Messages,
     beside: &'a mut Beside,
+    staging: &'a mut Staging,
+    /// The file whose panel somebody works in.
+    active: Option<String>,
     /// Whether the game goes on after this frame.
     game: Result<bool, String>,
 }
@@ -255,15 +261,25 @@ impl DockContent for Panels<'_> {
             return;
         }
         if panel == VIEW {
+            let show = view::Picture {
+                level: self.picture,
+                staging: self.staging,
+            };
             let seen = self
                 .view
-                .show(ui, self.session, self.viewport, self.commands, self.picture);
+                .show(ui, self.session, self.viewport, self.commands, show);
             self.seen = Some(seen);
             return;
         }
         if let Some(path) = beside::path_of(panel) {
             let files = self.files.by_kind();
-            self.beside.show(ui, path, self.session, files);
+            let mut level = Level {
+                session: self.session,
+                viewport: self.viewport,
+                staging: self.staging,
+            };
+            let active = self.active.as_deref() == Some(path);
+            self.beside.show(ui, path, &mut level, files, active);
             return;
         }
         Frame::new().inner_margin(Margin::same(4)).show(ui, |ui| {
@@ -302,6 +318,7 @@ impl LevelScreen {
     pub fn new(session: Session) -> Self {
         Self {
             burning: Burning::new(session.root()),
+            staging: Staging::new(session.root()),
             session,
             viewport: Viewport::default(),
             commands: commands::all(),
@@ -371,6 +388,17 @@ impl LevelScreen {
         &self.burning
     }
 
+    /// What of a cutscene the level shows now, if anything.
+    fn staging(&self) -> &Staging {
+        &self.staging
+    }
+
+    /// The cutscene that the level shows now, as somebody works on it.
+    pub fn cutscene(&self) -> Option<&sequence_screen::SequenceScreen> {
+        let path = self.staging.leader().filter(|_| self.staging.shows())?;
+        self.beside.sequence(path)
+    }
+
     fn changes(&self) -> u64 {
         self.changes
     }
@@ -397,15 +425,17 @@ impl LevelScreen {
         self.beside.get_mut(path)
     }
 
-    /// Open an animation graph, a sound bank or a particle effect of the
-    /// project in a panel.
+    /// Open an animation graph, a sound bank, a particle effect, a menu or a
+    /// cutscene of the project in a panel.
     pub fn open_file(&mut self, path: &str) {
         match self.beside.open(&self.session, path) {
             Ok(()) => {
                 // New panels go beside the active one, and this one is large.
                 let panel = beside::panel_of(path);
                 if !self.dock.is_open(&panel) {
-                    self.dock.open(VIEW);
+                    // A cutscene is about the level, so both have to be seen.
+                    let below = self.beside.sequence(path).is_some();
+                    self.dock.open(if below { FILES } else { VIEW });
                 }
                 self.dock.open(&panel);
             }
@@ -417,6 +447,34 @@ impl LevelScreen {
     fn active_file(&self) -> Option<&str> {
         let path = beside::path_of(self.dock.active_panel()?)?;
         self.beside.get(path).map(|_| path)
+    }
+
+    /// The file that undoing is about: what somebody moves in the 3D view may have become keys of
+    /// a cutscene.
+    fn undo_file(&self) -> Option<&str> {
+        let cutscene = || {
+            let path = self.staging.leader().filter(|_| self.staging.was_last())?;
+            let file = self.beside.get(path)?;
+            (file.undo_label().is_some() || file.redo_label().is_some()).then_some(path)
+        };
+        self.active_file().or_else(cutscene)
+    }
+
+    /// Says which cutscene the level shows: the one that somebody works on, or worked on last.
+    fn choose_cutscene(&mut self) {
+        let shown = |path: &&str| {
+            let there = self.beside.sequence(path).is_some();
+            there && self.beside.showing.contains(*path)
+        };
+        let active = self.active_file();
+        let active = active.filter(|path| self.beside.sequence(path).is_some());
+        let showing = || self.beside.showing.iter().map(String::as_str);
+        let next = active
+            .or_else(|| self.staging.leader().filter(shown))
+            .or_else(|| showing().find(shown));
+        // A game shows the level by itself.
+        let next = next.filter(|_| self.playing.is_none()).map(str::to_owned);
+        (self.staging).follow(&mut self.session, &mut self.viewport, next.as_deref());
     }
 
     /// Show the person that something outside of the screen went wrong.
@@ -450,7 +508,9 @@ impl LevelScreen {
     pub fn show(&mut self, ui: &mut Ui, picture: Option<TextureId>) -> ScreenOutput {
         let ctx = ui.ctx().clone();
         self.watch(&ctx);
+        self.choose_cutscene();
         self.refresh();
+        let led = (self.session.editor.act_changes(), self.viewport.through);
         let mut picked = self.shortcuts(&ctx);
 
         let p = Palette::of(ui);
@@ -471,6 +531,7 @@ impl LevelScreen {
             ui.label(RichText::new(text).color(p.text_weak));
         });
 
+        let active = self.active_file().map(str::to_owned);
         let mut panels = Panels {
             session: &mut self.session,
             viewport: &mut self.viewport,
@@ -489,6 +550,8 @@ impl LevelScreen {
             playing: &mut self.playing,
             messages: &mut self.messages,
             beside: &mut self.beside,
+            staging: &mut self.staging,
+            active,
             game: Ok(true),
         };
         panels.beside.showing.clear();
@@ -505,6 +568,27 @@ impl LevelScreen {
             game,
             ..
         } = panels;
+        let wanted = self.beside.after(&mut Level {
+            session: &mut self.session,
+            viewport: &mut self.viewport,
+            staging: &mut self.staging,
+        });
+        for path in wanted {
+            self.open_file(&path);
+        }
+        for problem in self.staging.take_problems() {
+            self.complain(&problem);
+        }
+        let known = self
+            .staging
+            .leader()
+            .and_then(|path| self.beside.sequence(path));
+        let revision = known.map_or(0, sequence_screen::SequenceScreen::revision);
+        self.staging.note(self.session.editor.revision(), revision);
+        if led != (self.session.editor.act_changes(), self.viewport.through) {
+            // The 3D view may have been drawn before the cutscene said where things are.
+            ctx.request_repaint();
+        }
         match game {
             Ok(true) => {}
             Ok(false) => self.stop(),
@@ -585,6 +669,7 @@ impl LevelScreen {
         if self.session.update() {
             self.changes += 1;
         }
+        self.staging.update(ctx, &mut self.session);
         self.watch_files(ctx);
         if self.session.loading() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -597,6 +682,7 @@ impl LevelScreen {
         });
         if came_back {
             self.beside.refresh();
+            self.staging.refresh();
             self.files.rescan(ctx, self.session.root());
         }
         // The files change the level themselves when something in it moves.
@@ -614,6 +700,7 @@ impl LevelScreen {
     /// Make the commands say what they would do now.
     fn refresh(&mut self) {
         let file = self.active_file().map(str::to_owned);
+        let undone = self.undo_file().map(str::to_owned);
         let Self {
             session,
             viewport,
@@ -648,6 +735,7 @@ impl LevelScreen {
             ("new_graph", graphs::figure_of_selection(session).is_some()),
             ("edit_bank", bank_of_selection(session).is_some()),
             ("edit_effect", effect_of_selection(session).is_some()),
+            ("edit_sequence", cutscene::of_selection(session).is_some()),
             ("step", playing.as_ref().is_some_and(|game| game.paused)),
         ] {
             set(id, enabled, None);
@@ -679,7 +767,7 @@ impl LevelScreen {
             };
         }
         let file = file.and_then(|path| beside.get(&path));
-        let (undo, redo) = match file {
+        let (undo, redo) = match undone.and_then(|path| beside.get(&path)) {
             Some(file) => (file.undo_label(), file.redo_label()),
             None => (editor.undo_label(), editor.redo_label()),
         };
@@ -758,6 +846,13 @@ impl LevelScreen {
         if let Some(at) = self.under {
             parts.push(format!("{:.2}, {:.2}, {:.2} m", at.x, at.y, at.z));
         }
+        if let Some(path) = self.staging.leader().filter(|_| self.staging.shows()) {
+            let name = file_name(Path::new(path));
+            parts.push(match self.staging.recording {
+                true => format!("keys what is moved in {name}"),
+                false => format!("shows {name}"),
+            });
+        }
         match self.session.loading() {
             0 => {}
             1 => parts.push("reading 1 file".to_owned()),
@@ -787,8 +882,11 @@ impl LevelScreen {
     // --- Commands ----------------------------------------------------------
 
     fn run(&mut self, id: &'static str, ctx: &Context) {
-        let file = self.active_file().map(str::to_owned);
-        if let Some(path) = file
+        let file = match id {
+            "undo" | "redo" => self.undo_file(),
+            _ => self.active_file(),
+        };
+        if let Some(path) = file.map(str::to_owned)
             && let Some(file) = self.beside.get_mut(&path)
             && file.takes(id)
         {
@@ -880,10 +978,16 @@ impl LevelScreen {
                     self.open_file(&path);
                 }
             }
-            "new_bank" | "new_effect" | "new_menu" => {
+            "edit_sequence" => {
+                if let Some(path) = cutscene::of_selection(&self.session) {
+                    self.open_file(&path);
+                }
+            }
+            "new_bank" | "new_effect" | "new_menu" | "new_sequence" => {
                 let new = match id {
                     "new_bank" => NEW_BANK,
                     "new_effect" => NEW_EFFECT,
+                    "new_sequence" => NEW_SEQUENCE,
                     _ => NEW_MENU,
                 };
                 // Beside others of its kind, or what it is made of.
@@ -986,10 +1090,15 @@ impl LevelScreen {
     fn play(&mut self) {
         self.viewport.cancel(&mut self.session.editor);
         self.messages.clear();
+        // The game begins with the level as it is, and shows cutscenes itself.
+        self.beside.quiet(&mut Level {
+            session: &mut self.session,
+            viewport: &mut self.viewport,
+            staging: &mut self.staging,
+        });
         let session = &mut self.session;
         match Playing::start(session, self.sound, &mut self.messages) {
             Ok(game) => {
-                self.beside.quiet();
                 let unsaved: Vec<_> = (self.beside.unsaved())
                     .map(|path| file_name(Path::new(path)))
                     .collect();
@@ -1397,6 +1506,17 @@ const NEW_MENU: NewFile = NewFile {
     stem: "menu",
     near: &[AssetKind::Screen],
     create: menu_screen::create,
+};
+
+const NEW_SEQUENCE: NewFile = NewFile {
+    title: "New Cutscene",
+    button: "Make Cutscene",
+    about: "Who moves where, what the camera sees and what is heard, over time. An object in the \
+            level has it and says who plays the roles.",
+    ending: sequence_screen::ENDING,
+    stem: "cutscene",
+    near: &[AssetKind::Sequence],
+    create: sequence_screen::create,
 };
 
 /// What came of the question for the name of a new file.

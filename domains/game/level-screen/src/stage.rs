@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use game_runtime::world::{Overlay, Show, lamps_of};
+use game_runtime::world::{Overlay, Show, View as GameView, lamps_of};
 use gpu::scene::{Detail, SceneRenderer};
 use live_link::level_document::Terrain;
 use preview_stage::{PreviewStage, SheetStage};
@@ -25,6 +25,10 @@ const SMALL_MS: f64 = 5.0;
 #[derive(PartialEq)]
 struct Drawn {
     view: View,
+    /// The camera of a cutscene, exactly as the game has it.
+    seen: Option<GameView>,
+    /// What a cutscene has another way than the level.
+    act: u64,
     size: [u32; 2],
     changes: u64,
     revision: u64,
@@ -220,6 +224,8 @@ impl Stage {
             let Some(mut picture) = editor.picture(&view) else {
                 return Ok(before.is_some());
             };
+            let seen = screen.staging().seen();
+            picture.view = seen.unwrap_or(picture.view);
             self.coming = (self.show).follow_ground(picture.view.eye, &mut self.renderer);
             if self.coming {
                 self.drawn = None;
@@ -228,6 +234,8 @@ impl Stage {
             picture.lights.extend(lamps_of(&picture.effects));
             let now = Drawn {
                 view,
+                seen,
+                act: editor.act_changes(),
                 size,
                 changes: screen.changes(),
                 revision: editor.revision(),
