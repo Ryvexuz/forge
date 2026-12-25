@@ -3,7 +3,7 @@
 //! It shows whoever makes a game, a person or a program, what the game does, and tests it again
 //! after every change. `docs/WORLD.md` lists the instructions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -111,6 +111,8 @@ enum Act {
     Network(Conditions),
     /// Forgets the sounds until now.
     Listen,
+    /// Writes down what a property is now, to compare it later.
+    Note(String, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -131,7 +133,7 @@ enum Check {
     There(String),
     Gone(String),
     /// A property of an entity and how it should compare with a value.
-    Property(String, String, Relation, String),
+    Property(String, String, Relation, Than),
     Heard(String),
     /// A menu or display of that name is open.
     Open(String),
@@ -140,6 +142,22 @@ enum Check {
     Reads(String),
     /// One of these is enough.
     Any(Vec<Check>),
+}
+
+/// What a property is compared with.
+#[derive(Clone, Debug, PartialEq)]
+enum Than {
+    Text(String),
+    /// So much more than it was at the last `note`.
+    Noted(f64),
+}
+
+/// What one player heard and wrote down.
+#[derive(Default)]
+struct Memory {
+    heard: BTreeSet<String>,
+    /// Numbers of properties, by the entity and the property.
+    notes: BTreeMap<(String, String), f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -238,7 +256,7 @@ impl Check {
             ["open", name] => Self::Open((*name).to_owned()),
             ["closed", name] => Self::Closed((*name).to_owned()),
             ["reads", text] => Self::Reads((*text).to_owned()),
-            [name, key, relation, value] => {
+            [name, key, relation, ref value @ ..] if !value.is_empty() => {
                 let relation = match *relation {
                     "=" => Relation::Is,
                     "!=" => Relation::IsNot,
@@ -246,11 +264,22 @@ impl Check {
                     "<" => Relation::Below,
                     other => return Err(format!("`{other}` is not one of = != > <")),
                 };
-                if matches!(relation, Relation::Above | Relation::Below) {
+                let than = match value {
+                    ["noted"] => Than::Noted(0.0),
+                    ["noted", "+", more] => Than::Noted(number(more)?),
+                    ["noted", "-", less] => Than::Noted(-number::<f64>(less)?),
+                    [value] => Than::Text((*value).to_owned()),
+                    _ => {
+                        return Err(
+                            "after the value there is only `noted + 5` or the like".to_owned()
+                        );
+                    }
+                };
+                if let (Relation::Above | Relation::Below, Than::Text(value)) = (relation, &than) {
                     number::<f64>(value)?;
                 }
                 let own = |text: &str| text.to_owned();
-                Self::Property(own(name), own(key), relation, own(value))
+                Self::Property(own(name), own(key), relation, than)
             }
             _ => {
                 return Err(
@@ -263,7 +292,7 @@ impl Check {
     }
 
     /// Why it is not true.
-    fn fails(&self, game: &Game, heard: &BTreeSet<String>) -> Option<String> {
+    fn fails(&self, game: &Game, memory: &Memory) -> Option<String> {
         let is_open = |name: &str| {
             let screen = game.world().screen();
             screen.is_open(name) || screen.menu().is_some_and(|(menu, _)| menu == name)
@@ -287,6 +316,7 @@ impl Check {
                 found.is_some().then(|| format!("`{name}` is there"))
             }
             Self::Heard(sound) => {
+                let heard = &memory.heard;
                 let found = heard.contains(sound);
                 (!found).then(|| format!("no `{sound}` was heard, only {heard:?}"))
             }
@@ -302,15 +332,31 @@ impl Check {
                     return Some(format!("there is no `{name}`"));
                 };
                 let now = value_of(game, id, key);
-                let says = |text: Option<&String>| text.is_some_and(|text| text == value);
+                let as_number = |text: &String| text.parse::<f64>().ok();
+                let limit = match value {
+                    Than::Text(value) => as_number(value).unwrap_or(f64::NAN),
+                    Than::Noted(more) => {
+                        let noted = memory.notes.get(&(name.clone(), key.clone()));
+                        let Some(noted) = noted else {
+                            return Some(format!("{key} of `{name}` was not noted before"));
+                        };
+                        noted + more
+                    }
+                };
+                let says = match value {
+                    Than::Text(value) => now.as_ref() == Some(value),
+                    Than::Noted(_) => {
+                        let now = now.as_ref().and_then(as_number);
+                        now.is_some_and(|now| (now - limit).abs() < 1e-6)
+                    }
+                };
                 let far = |above: bool| {
-                    let limit: f64 = value.parse().unwrap_or(f64::NAN);
-                    let now = now.as_ref().and_then(|text| text.parse::<f64>().ok());
+                    let now = now.as_ref().and_then(as_number);
                     now.is_some_and(|now| if above { now > limit } else { now < limit })
                 };
                 let right = match relation {
-                    Relation::Is => says(now.as_ref()),
-                    Relation::IsNot => !says(now.as_ref()),
+                    Relation::Is => says,
+                    Relation::IsNot => !says,
                     Relation::Above => far(true),
                     Relation::Below => far(false),
                 };
@@ -319,7 +365,7 @@ impl Check {
             }
             Self::Any(checks) => {
                 let why: Option<Vec<String>> = (checks.iter())
-                    .map(|check| check.fails(game, heard))
+                    .map(|check| check.fails(game, memory))
                     .collect();
                 why.map(|why| why.join(", and "))
             }
@@ -398,6 +444,7 @@ impl Act {
             ["aim", x, y, z] => Self::Aim(Target::Place([number(x)?, number(y)?, number(z)?])),
             ["gamepad", name] => Self::Gamepad(gamepad(name)?),
             ["listen"] => Self::Listen,
+            ["note", name, key] => Self::Note(name.to_owned(), key.to_owned()),
             ["press", name] => Self::Press(name.to_owned()),
             ["type", text] => Self::Type(text.to_owned()),
             ["size", width, height] => {
@@ -531,7 +578,7 @@ struct Seat {
     game: Game,
     size: (u32, u32),
     /// Sounds that began since a check asked for them.
-    heard: BTreeSet<String>,
+    memory: Memory,
     /// Controls that were pressed or let go since the last step.
     touched: Vec<Binding>,
     pointer: (i32, i32),
@@ -559,7 +606,7 @@ impl Seat {
             name: name.to_owned(),
             game: Game::new(project, options)?,
             size: (1280, 720),
-            heard: BTreeSet::new(),
+            memory: Memory::default(),
             touched: Vec::new(),
             pointer: (0, 0),
             gamepad: Some(0),
@@ -814,7 +861,7 @@ impl Rehearsal<'_> {
             }
             for command in seat.game.take_sounds() {
                 if let SoundCommand::Start(_, voice) = command {
-                    seat.heard.insert(voice.sound);
+                    seat.memory.heard.insert(voice.sound);
                 }
             }
         }
@@ -835,7 +882,7 @@ impl Rehearsal<'_> {
                 let (mut passed, mut since) = (0, 0);
                 while passed < count && since < LOST_STEPS {
                     let seat = &self.seats[self.at];
-                    if check.fails(&seat.game, &seat.heard).is_none() {
+                    if check.fails(&seat.game, &seat.memory).is_none() {
                         break;
                     }
                     self.step()?;
@@ -904,7 +951,7 @@ impl Rehearsal<'_> {
                 self.seats[self.at].change_gamepad(model);
                 self.step()?;
             }
-            Act::Listen => self.seats[self.at].heard.clear(),
+            Act::Listen => self.seats[self.at].memory.heard.clear(),
             Act::Quality(quality) => self.game_mut().set_quality(quality),
             Act::GpuTime(ms) => {
                 self.draw()?;
@@ -930,6 +977,7 @@ impl Rehearsal<'_> {
             Act::NavigationPicture(path, size) => {
                 self.picture(&path, Some(size.as_deref()))?;
             }
+            Act::Note(name, key) => self.note(name, key)?,
             Act::Show(name) => self.show(&name),
             Act::Measure(count, what) => self.measure(count, what)?,
         }
@@ -1071,10 +1119,23 @@ impl Rehearsal<'_> {
         ))
     }
 
+    fn note(&mut self, name: String, key: String) -> Result<(), String> {
+        let game = self.game();
+        let id = find(game, &name).ok_or_else(|| format!("there is no `{name}`"))?;
+        let now = value_of(game, id, &key);
+        let number = now.as_ref().and_then(|now| now.parse().ok());
+        let number = number.ok_or_else(|| {
+            let now = now.as_deref().unwrap_or("nothing");
+            format!("{key} of `{name}` is {now}, and only numbers can be noted")
+        })?;
+        self.seats[self.at].memory.notes.insert((name, key), number);
+        Ok(())
+    }
+
     fn expect(&mut self, check: &Check) -> Result<(), String> {
         let seat = &mut self.seats[self.at];
-        let wrong = check.fails(&seat.game, &seat.heard);
-        check.forget(&mut seat.heard);
+        let wrong = check.fails(&seat.game, &seat.memory);
+        check.forget(&mut seat.memory.heard);
         wrong.map_or(Ok(()), Err)
     }
 
@@ -1392,6 +1453,8 @@ mod tests {
             ("expect", "expected won"),
             ("expect Door x ~ 3", "not one of"),
             ("expect Door x > wide", "not a number"),
+            ("expect Door x > noted * 3", "`noted + 5`"),
+            ("note Door", "lacks words"),
             ("size 1 1", "from 16"),
             ("press", "lacks words"),
             ("expect won or", "expected won"),
