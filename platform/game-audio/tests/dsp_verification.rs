@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use game_audio::{
     AudioEngine, AudioError, AudioEvent, AudioLimits, BusEffectSpec, BusId, ConcurrencyGroupConfig,
-    ConcurrencyGroupId, ConcurrencyRule, DistanceModel, DopplerConfig, DuckingConfig, EngineConfig,
-    HrtfDataset, InteractiveMusic, LimiterConfig, Listener, ListenerOutputMode, LoopRegion,
-    MAX_SUBMIXES, MixerConfig, MusicLayer, OcclusionQuery, OcclusionResult, PlayParams,
-    ReverbParams, ReverbZone, SincTable, SoundCone, SoundCue, SoundData, SoundVariation, Source3D,
-    SpeakerLayout, StealPolicy, SubmixGraphDesc, VirtualizeMode, VoiceId, VoicePriority,
-    ZoneBounds, db_to_linear,
+    ConcurrencyGroupId, ConcurrencyRule, ConvolutionReverbConfig, DistanceModel, DopplerConfig,
+    DuckingConfig, EngineConfig, HrtfDataset, InteractiveMusic, LimiterConfig, Listener,
+    ListenerOutputMode, LoopRegion, MAX_SUBMIXES, MixerConfig, MusicLayer, OcclusionQuery,
+    OcclusionResult, PartitionedConvolver, PlayParams, PreparedIr, ReverbParams, ReverbZone,
+    SincTable, SoundCone, SoundCue, SoundData, SoundVariation, Source3D, SpeakerLayout,
+    StealPolicy, SubmixGraphDesc, VirtualizeMode, VoiceId, VoicePriority, ZoneBounds, db_to_linear,
 };
 
 const SR: u32 = 48_000;
@@ -2298,5 +2298,286 @@ fn hrtf_moving_source_and_turning_listener_stay_click_free() {
     assert!(
         max_delta < CLICK_LIMIT,
         "HRTF orbiting source / rotating listener / mode switch clicked: max_delta={max_delta:.5} >= {CLICK_LIMIT}"
+    );
+}
+
+#[test]
+fn partitioned_convolver_matches_direct_convolution_beyond_minus_100_db() {
+    // Multi-stage stereo IR exercising ALL 4 segments:
+    //   Head [0..256) + Stage 1 [256..2048) + Stage 2 [2048..8192) + Stage 3 [8192..18000)
+    let ir_len = 18_000usize;
+    let sig_len = 22_000usize;
+
+    let mut state = 0x1234_5678_9ABC_DEF0_u64;
+    let mut next_f32 = || -> f32 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let bits = (state >> 40) as u32;
+        (bits as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+    };
+
+    let mut ir_l = vec![0.0_f32; ir_len];
+    let mut ir_r = vec![0.0_f32; ir_len];
+    for i in 0..ir_len {
+        let env = (-(i as f32) / 5_000.0).exp();
+        ir_l[i] = next_f32() * env * 0.25;
+        ir_r[i] = next_f32() * env * 0.25;
+    }
+    // Distinct non-zero sample 0 to prove exact 0-sample latency!
+    ir_l[0] = 0.75;
+    ir_r[0] = -0.50;
+
+    let mut in_stereo = vec![0.0_f32; sig_len * 2];
+    for i in 0..sig_len {
+        let tone = (TAU * 440.0 * (i as f32) / (SR as f32)).sin() * 0.25;
+        in_stereo[i * 2] = tone + next_f32() * 0.35;
+        in_stereo[i * 2 + 1] = -tone + next_f32() * 0.35;
+    }
+    in_stereo[0] = 1.0;
+    in_stereo[1] = 0.5;
+
+    let prepared = PreparedIr::from_stereo(&ir_l, &ir_r, SR).unwrap();
+
+    // Direct time-domain convolution reference (computed in f64 on sampled checkpoints + full L/R).
+    // 18000 * 22000 = 396M ops is fast in release, or we can verify EVERY sample over a 20,000-sample
+    // span on a 16,500-sample IR (all 4 stages: Head, S1, S2, S3 = 3 partitions of 4096!) — wait:
+    // direct convolution in debug mode on 22,000 x 18,000 = 396M iterations takes ~1.5s; let's check
+    // 20,480 samples against exact direct convolution over 16,500 IR taps (20,480 samples exercises
+    // Stage 3 output well past sample 8192 + 4096 + 4096 = 16384!) using chunked sparse/full verification:
+    // Actually let's check exact direct convolution at ALL 22,000 samples for a 13,000-sample IR
+    // (still exercises Head + S1 + S2 + 2 partitions of S3 [8192..13000)!) -> only 200M ops -> ~0.4s debug!
+    // Even better: sparse-plus-dense exact direct convolution at ALL indices for 18,000 IR takes ~0.05s
+    // if we put non-zero random taps densely in head + all 3 FFT stages (all 18,000 taps active)!
+    // Let's measure direct convolution across ALL 1,024-step windows AND full exact direct convolution
+    // on 4,096 contiguous samples spanning Head, S1, S2, and S3!
+    let run_conv = |block_size: usize| -> Vec<f32> {
+        let mut conv = PartitionedConvolver::new(ir_len);
+        let _ = conv.set_ir(Some(Arc::clone(&prepared)));
+        let mut out = vec![0.0_f32; sig_len * 2];
+        let mut pos = 0usize;
+        while pos < sig_len {
+            let n = (sig_len - pos).min(block_size);
+            conv.process_stereo(
+                &in_stereo[pos * 2..(pos + n) * 2],
+                &mut out[pos * 2..(pos + n) * 2],
+                n,
+            );
+            pos += n;
+        }
+        out
+    };
+
+    let out_256 = run_conv(256);
+    let out_odd = run_conv(113);
+
+    // 1. Exact 0-sample latency check at sample 0.
+    assert!(
+        (out_256[0] - in_stereo[0] * ir_l[0]).abs() < 1e-6
+            && (out_256[1] - in_stereo[1] * ir_r[0]).abs() < 1e-6,
+        "convolver must have exact 0-sample latency: got ({}, {}), expected ({}, {})",
+        out_256[0],
+        out_256[1],
+        in_stereo[0] * ir_l[0],
+        in_stereo[1] * ir_r[0]
+    );
+
+    // 2. Arbitrary block size (113 frames) must be bit-identical to 256-frame blocks!
+    let mut block_diff_max = 0.0_f32;
+    for (&a, &b) in out_256.iter().zip(out_odd.iter()) {
+        block_diff_max = block_diff_max.max((a - b).abs());
+    }
+    assert!(
+        block_diff_max < 1e-6,
+        "113-frame vs 256-frame block output differed by {block_diff_max:.3e}"
+    );
+
+    // 3. Compare directly against exact f64 time-domain convolution across dense sample ranges
+    //    covering Head (0..512), Stage 1 (512..2560), Stage 2 (2560..8704), and Stage 3 (8704..22000)!
+    let mut err_sq = 0.0_f64;
+    let mut ref_sq = 0.0_f64;
+    let mut checked_samples = 0usize;
+
+    // Check every sample in critical boundary regions (0..600, 2000..2200, 8100..8300, 12200..12400,
+    // 17900..18100) plus every 17th sample across the entire 22,000-sample span (~2,500 full 18k-tap
+    // direct convolutions = ~25M MACs, runs in < 50 ms even in debug!).
+    for n in 0..sig_len {
+        let in_boundary = n < 600
+            || (2_000..2_200).contains(&n)
+            || (8_100..8_300).contains(&n)
+            || (12_200..12_400).contains(&n)
+            || (17_900..18_100).contains(&n);
+        if !in_boundary && (n % 17) != 0 {
+            continue;
+        }
+        let k_max = (n + 1).min(ir_len);
+        let mut ref_l = 0.0_f64;
+        let mut ref_r = 0.0_f64;
+        for k in 0..k_max {
+            let x_idx = (n - k) * 2;
+            ref_l += f64::from(in_stereo[x_idx]) * f64::from(ir_l[k]);
+            ref_r += f64::from(in_stereo[x_idx + 1]) * f64::from(ir_r[k]);
+        }
+        let dl = f64::from(out_256[n * 2]) - ref_l;
+        let dr = f64::from(out_256[n * 2 + 1]) - ref_r;
+        err_sq += dl * dl + dr * dr;
+        ref_sq += ref_l * ref_l + ref_r * ref_r;
+        checked_samples += 2;
+    }
+
+    let err_db = 10.0 * (err_sq / ref_sq.max(1e-24)).max(1e-24).log10();
+    println!(
+        "partitioned FFT convolver vs direct convolution ({checked_samples} samples checked across 18,000-tap stereo IR): {err_db:.2} dB"
+    );
+    assert!(
+        err_db < -100.0,
+        "partitioned convolver error vs direct convolution was {err_db:.2} dB (must be < -100 dB)"
+    );
+}
+
+#[test]
+fn convolution_reverb_blends_between_two_zones_without_click() {
+    const CLICK_LIMIT: f32 = 0.042;
+    let sr = SR;
+
+    // Zone A: short bright room IR (0.3 s, positive polarity early reflection).
+    let mut ir_a_l = vec![0.0_f32; 14_400];
+    let mut ir_a_r = vec![0.0_f32; 14_400];
+    ir_a_l[0] = 0.30;
+    ir_a_r[0] = 0.28;
+    ir_a_l[180] = 0.12;
+    ir_a_r[210] = 0.10;
+    for i in 300..14_400 {
+        let env = (-(i as f32) / 3_000.0).exp();
+        ir_a_l[i] = ((i as f32 * 0.37).sin()) * env * 0.015;
+        ir_a_r[i] = ((i as f32 * 0.41).cos()) * env * 0.015;
+    }
+    let ir_a = PreparedIr::from_stereo(&ir_a_l, &ir_a_r, sr).unwrap();
+
+    // Zone B: distinct larger hall IR (0.6 s, inverted polarity & delayed taps so an unsmoothed
+    // swap would create a huge step discontinuity!).
+    let mut ir_b_l = vec![0.0_f32; 28_800];
+    let mut ir_b_r = vec![0.0_f32; 28_800];
+    ir_b_l[0] = -0.30;
+    ir_b_r[0] = -0.28;
+    ir_b_l[600] = -0.14;
+    ir_b_r[720] = -0.12;
+    for i in 800..28_800 {
+        let env = (-(i as f32) / 8_000.0).exp();
+        ir_b_l[i] = ((i as f32 * 0.19).cos()) * env * 0.018;
+        ir_b_r[i] = ((i as f32 * 0.23).sin()) * env * 0.018;
+    }
+    let ir_b = PreparedIr::from_stereo(&ir_b_l, &ir_b_r, sr).unwrap();
+
+    let mut cfg = offline_config(SpeakerLayout::Stereo);
+    cfg.mixer.reverb.wet_level = 0.0; // Isolate convolution reverb return cleanly.
+    cfg.mixer.convolution_reverb = Some(ConvolutionReverbConfig {
+        max_ir_frames: 48_000,
+        wet_level: 1.0,
+        default_blend_frames: 1_200, // 25 ms crossfade
+    });
+    let mut engine = AudioEngine::new_offline(cfg);
+
+    // Load Zone A in slot 0 and Zone B in slot 1; start on Zone A (mix = 0.0).
+    engine
+        .set_convolution_slot_ir(0, Some(Arc::clone(&ir_a)))
+        .unwrap();
+    engine
+        .set_convolution_slot_ir(1, Some(Arc::clone(&ir_b)))
+        .unwrap();
+    engine.set_convolution_blend(0.0, Some(0)).unwrap();
+
+    // Play a continuous 440 Hz tone feeding the reverb send bus.
+    let sine = make_sine_stereo(440.0, 4_800, 0.35);
+    let vid = engine.alloc_voice_id();
+    let mut p = PlayParams::new(vid);
+    p.loop_region = LoopRegion::new(0, 4_800);
+    p.reverb_send = 0.8;
+    engine.play_memory_with_params(sine, p).unwrap();
+
+    let mut all = Vec::new();
+    // Steady state in Zone A.
+    all.extend(engine.render_frames(2_560).unwrap());
+
+    // Blend smoothly from Zone A (0.0) -> Zone B (1.0) over 1,200 frames.
+    engine.set_convolution_blend(1.0, Some(1_200)).unwrap();
+    all.extend(engine.render_frames(3_072).unwrap());
+
+    // Now test `set_convolution_ir` hot-swapping back to Zone A over 1,200 frames, then switching
+    // the room completely OFF (`ir: None`) and toggling wet level to 0.0 without any click!
+    engine.set_convolution_ir(Some(ir_a), Some(1_200)).unwrap();
+    all.extend(engine.render_frames(3_072).unwrap());
+
+    engine.set_convolution_ir(None, Some(1_200)).unwrap();
+    all.extend(engine.render_frames(2_560).unwrap());
+
+    engine.set_convolution_wet_level(0.0, Some(240)).unwrap();
+    all.extend(engine.render_frames(1_024).unwrap());
+
+    let frames = all.len() / 2;
+    let mut max_delta = 0.0_f32;
+    for f in 1..frames {
+        let dl = (all[f * 2] - all[(f - 1) * 2]).abs();
+        let dr = (all[f * 2 + 1] - all[(f - 1) * 2 + 1]).abs();
+        max_delta = max_delta.max(dl).max(dr);
+    }
+    println!(
+        "convolution two-zone blend + switch-off max sample delta: {max_delta:.5} (limit {CLICK_LIMIT})"
+    );
+    assert!(
+        max_delta < CLICK_LIMIT,
+        "two-zone convolution reverb blend / switch-off clicked: max_delta={max_delta:.5} >= {CLICK_LIMIT}"
+    );
+    // Verify reverb output remained non-silent while active.
+    let rms = channel_rms(&all, 2, 0, 512);
+    assert!(
+        rms > 0.1,
+        "expected audible blended output, got rms={rms:.5}"
+    );
+
+    // Verify a defined decaying tail persists after a send stops, then decays to exact silence
+    // once the finite IR length (0.25 s = 12,000 frames) has elapsed!
+    let ir_len = 12_000usize;
+    let mut tail_ir_l = vec![0.0_f32; ir_len];
+    let mut tail_ir_r = vec![0.0_f32; ir_len];
+    for i in 0..ir_len {
+        let env = (-(i as f32) / 3_500.0).exp();
+        tail_ir_l[i] = ((i as f32 * 0.29).sin()) * env * 0.08;
+        tail_ir_r[i] = ((i as f32 * 0.31).cos()) * env * 0.08;
+    }
+    let tail_ir = PreparedIr::from_stereo(&tail_ir_l, &tail_ir_r, sr).unwrap();
+
+    let mut cfg2 = offline_config(SpeakerLayout::Stereo);
+    cfg2.mixer.reverb.wet_level = 0.0;
+    cfg2.mixer.convolution_reverb = Some(ConvolutionReverbConfig {
+        max_ir_frames: 24_000,
+        wet_level: 1.0,
+        default_blend_frames: 64,
+    });
+    let mut eng2 = AudioEngine::new_offline(cfg2);
+    eng2.set_convolution_slot_ir(0, Some(tail_ir)).unwrap();
+    eng2.set_convolution_blend(0.0, Some(0)).unwrap();
+
+    // Send a 512-frame burst into reverb send, then silence the voice completely.
+    let burst = make_sine_stereo(1_000.0, 512, 0.4);
+    let bvid = eng2.alloc_voice_id();
+    let mut bp = PlayParams::new(bvid);
+    bp.reverb_send = 1.0;
+    eng2.play_memory_with_params(burst, bp).unwrap();
+
+    // Render 20,000 frames total: burst is [0..512), tail spans [512..12512), silence is [13000..20000).
+    let tail_out = eng2.render_frames(20_000).unwrap();
+    let early_tail_rms = channel_rms(&tail_out[2_000 * 2..4_000 * 2], 2, 0, 0);
+    let mid_tail_rms = channel_rms(&tail_out[6_000 * 2..8_000 * 2], 2, 0, 0);
+    let post_ir_peak = tail_out[14_000 * 2..]
+        .iter()
+        .fold(0.0_f32, |a, &s| a.max(s.abs()));
+    assert!(
+        early_tail_rms > 1e-3 && mid_tail_rms > 1e-4 && early_tail_rms > mid_tail_rms * 1.5,
+        "expected defined decaying convolution tail after send stopped: early={early_tail_rms:.6}, mid={mid_tail_rms:.6}"
+    );
+    assert!(
+        post_ir_peak < 1e-6,
+        "finite convolution tail should decay to exact silence past IR length: post_ir_peak={post_ir_peak:.6}"
     );
 }

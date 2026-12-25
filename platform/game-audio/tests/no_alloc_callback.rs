@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use game_audio::{
     AudioEvent, AudioLimits, BusEffectSpec, BusId, Command, ConcurrencyGroupConfig,
-    ConcurrencyGroupId, ConcurrencyRule, DistanceModel, DuckingConfig, LimiterConfig, Listener,
-    ListenerOutputMode, LoopRegion, Mixer, MixerConfig, OcclusionResult, PlayParams, ReverbParams,
-    SoundData, Source3D, SpeakerLayout, SubmixGraphDesc, VirtualizeMode, VoiceId, VoicePriority,
-    spsc_queue,
+    ConcurrencyGroupId, ConcurrencyRule, ConvolutionReverbConfig, DistanceModel, DuckingConfig,
+    LimiterConfig, Listener, ListenerOutputMode, LoopRegion, Mixer, MixerConfig, OcclusionResult,
+    PlayParams, PreparedIr, ReverbParams, SoundData, Source3D, SpeakerLayout, SubmixGraphDesc,
+    VirtualizeMode, VoiceId, VoicePriority, spsc_queue,
 };
 
 struct CountingAllocator;
@@ -411,5 +411,111 @@ fn audio_callback_never_deallocates_when_retire_queue_is_full() {
     assert!(
         total_reclaimed >= 192,
         "expected all 192 rejected clips to retire off-thread once drained, got {total_reclaimed}"
+    );
+}
+
+#[test]
+fn audio_callback_never_allocates_with_partitioned_convolution_reverb() {
+    let sr = 48_000u32;
+    let frames = 256usize;
+
+    let clip = SoundData::from_interleaved_f32(
+        (0..2_048)
+            .map(|i| 0.2 * (TAU * 440.0 * (i as f32) / (sr as f32)).sin())
+            .collect(),
+        sr,
+        1,
+        &AudioLimits::for_memory(),
+    )
+    .unwrap()
+    .into_shared();
+
+    let ir1 = PreparedIr::from_mono(&vec![0.01_f32; 16_384], sr).unwrap();
+    let ir2 = PreparedIr::from_mono(&vec![-0.01_f32; 16_384], sr).unwrap();
+
+    let (mut cmd_tx, cmd_rx) = spsc_queue(64);
+    let (retire_tx, mut retire_rx) = spsc_queue(64);
+    let (event_tx, _event_rx) = spsc_queue(64);
+
+    let config = MixerConfig {
+        sample_rate: sr,
+        layout: SpeakerLayout::Stereo,
+        max_voices: 128,
+        max_virtual_voices: 16,
+        max_block_frames: 256,
+        convolution_reverb: Some(ConvolutionReverbConfig {
+            max_ir_frames: 32_768,
+            wet_level: 0.8,
+            default_blend_frames: 512,
+        }),
+        ..MixerConfig::default()
+    };
+    let mut mixer = Mixer::new(config, cmd_rx, retire_tx, event_tx);
+
+    let mut p = PlayParams::new(VoiceId(1));
+    p.loop_region = LoopRegion::new(0, 2_048);
+    p.reverb_send = 0.8;
+    cmd_tx
+        .try_push(Command::PlayMemory {
+            params: p,
+            data: clip,
+        })
+        .ok()
+        .unwrap();
+    cmd_tx
+        .try_push(Command::SetConvolutionIr {
+            ir: Some(ir1),
+            blend_frames: Some(512),
+        })
+        .ok()
+        .unwrap();
+
+    let mut out = vec![0.0_f32; frames * 2];
+
+    CALLBACK_ALLOCS.store(0, Ordering::SeqCst);
+    CALLBACK_DEALLOCS.store(0, Ordering::SeqCst);
+    TRACK_THIS_THREAD.with(|t| t.set(true));
+
+    for _ in 0..24 {
+        assert_eq!(mixer.render_block(&mut out), frames);
+    }
+
+    // Queue a zone IR swap (moving the sole remaining Arc<PreparedIr> for ir2 into cmd_tx).
+    TRACK_THIS_THREAD.with(|t| t.set(false));
+    cmd_tx
+        .try_push(Command::SetConvolutionIr {
+            ir: Some(ir2),
+            blend_frames: Some(512),
+        })
+        .ok()
+        .unwrap();
+    cmd_tx
+        .try_push(Command::SetConvolutionIr {
+            ir: None,
+            blend_frames: Some(512),
+        })
+        .ok()
+        .unwrap();
+    TRACK_THIS_THREAD.with(|t| t.set(true));
+
+    for _ in 0..24 {
+        assert_eq!(mixer.render_block(&mut out), frames);
+    }
+
+    TRACK_THIS_THREAD.with(|t| t.set(false));
+
+    assert_eq!(CALLBACK_ALLOCS.load(Ordering::SeqCst), 0);
+    assert_eq!(CALLBACK_DEALLOCS.load(Ordering::SeqCst), 0);
+
+    let mut retired_irs = 0usize;
+    while let Some(res) = retire_rx.try_pop() {
+        if matches!(res, game_audio::RetiredResource::ConvolutionIr(_)) {
+            retired_irs += 1;
+        }
+        drop(res);
+    }
+    assert!(
+        retired_irs >= 1,
+        "expected replaced PreparedIr to retire off-thread, got {retired_irs}"
     );
 }
