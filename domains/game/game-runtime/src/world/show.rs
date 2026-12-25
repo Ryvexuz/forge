@@ -19,7 +19,6 @@ use live_link::level_document::{LightKind, Sky};
 use super::crew::{Crew, Task};
 use super::game::Game;
 use super::ground::Ground;
-use super::letters::Letters;
 use super::map::Area;
 use super::models::{Model, Rows};
 use super::picture::Picture;
@@ -67,7 +66,6 @@ pub struct Show {
     /// Where each entity was last drawn, and for how many images it has been there.
     stood: BTreeMap<EntityId, (Rows, u8)>,
     lights: Vec<PointLight>,
-    letters: Letters,
     notes: Vec<String>,
 }
 
@@ -251,11 +249,10 @@ impl Show {
         std::mem::take(&mut self.notes)
     }
 
-    /// Draws one image of `width` by `height` pixels with `draw`. `seconds` moves the clouds.
+    /// Draws one image with `draw`. `seconds` moves the clouds.
     pub fn frame<R>(
         &mut self,
         picture: &Picture<'_>,
-        (width, height): (u32, u32),
         seconds: f32,
         draw: impl FnOnce(&Frame<'_>) -> R,
     ) -> R {
@@ -298,6 +295,7 @@ impl Show {
                 range,
                 radius: LAMP,
                 cone,
+                ..PointLight::default()
             };
             match light.kind {
                 LightKind::Point { range } => self.lights.push(lamp(range, None)),
@@ -337,15 +335,13 @@ impl Show {
             up: view.up.to_array(),
             fov_y: view.fov_y,
             near: view.near,
+            parallel: None,
         };
         draw(&Frame {
             time: seconds,
             models: &models,
             instances: &self.tiles,
             lights: &self.lights,
-            overlay: self
-                .letters
-                .draw(&picture.lines, width as usize, height as usize),
             ..Frame::new(camera, environment)
         })
     }

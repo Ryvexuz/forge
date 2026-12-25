@@ -76,6 +76,17 @@ fn vs_depth(in: MeshIn) -> @invariant @builtin(position) vec4<f32> {
     return g.view_proj * vec4<f32>(place(in), 1.0);
 }
 
+// The shape of a mesh for its outline: first all of it, then what is seen.
+@fragment
+fn fs_mark_all() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 0.0);
+}
+
+@fragment
+fn fs_mark_seen() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 1.0, 0.0, 0.0);
+}
+
 struct Texel {
     color: vec4<f32>,       // a: height
     detail: vec4<f32>,      // normal x and y, roughness, metalness
@@ -246,67 +257,20 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let to_eye = g.eye.xyz - in.world;
-    let dist = length(to_eye);
-    var s: Lit;
-    s.view = to_eye / max(dist, 1e-4);
+    var b: Bare;
+    b.base = look.color * in.color.rgb;
+    b.metalness = look.metalness;
+    b.roughness = look.roughness;
+    b.soft = 0.0;
+    b.open = in.color.a * look.cavity;
+    b.thin = info.y;
     // Meshes are drawn from both sides, so the normal turns towards the eye. Leaves keep theirs.
-    let side = select(1.0, -1.0, dot(cross(at.pos_dy, at.pos_dx), vertex_normal)
-        * dot(cross(at.pos_dy, at.pos_dx), s.view) < 0.0 && info.y <= 0.0);
-    let base_normal = vertex_normal * side;
-    s.normal = normalize(base_normal + look.bend);
-    s.n_dot_v = max(dot(s.normal, s.view), 1e-3);
-    let base = look.color * in.color.rgb;
-    let metal = clamp(look.metalness, 0.0, 1.0);
-    s.albedo = base * (1.0 - metal);
-    s.f0 = mix(vec3<f32>(0.04), base, metal);
-    s.f90 = 1.0;
-    // Normals that turn quickly across a pixel hold more highlight than one sample can catch, so
-    // spread it instead of letting it sparkle (Tokuyoshi and Kaplanyan 2019).
-    let nx = dpdx(s.normal);
-    let ny = dpdy(s.normal);
-    let spread = min(0.25 * (dot(nx, nx) + dot(ny, ny)), 0.18);
-    let rough = clamp(look.roughness, 0.0, 1.0);
-    s.alpha = max(sqrt(clamp(rough * rough * rough * rough + spread, 0.0, 1.0)), 1e-4);
-    let roughness = sqrt(s.alpha);
-    let table = split_at(roughness, s.n_dot_v).xy;
-    let boost = regained(s.f0, table);
-
-    var lit = 0.0;
-    let facing = dot(base_normal, g.sun_dir.xyz);
-    let thin = info.y;
-    if (facing > -0.05 || thin > 0.0) {
-        lit = sunlight(in.world, base_normal * select(1.0, -1.0, facing < 0.0));
-    }
-    let sun = g.sun_color.rgb * lit;
-    var color = sun * reflect_light(s, g.sun_dir.xyz, boost);
-    // Light through leaves is spread evenly and takes their colour twice.
-    let behind = clamp(0.35 - 0.65 * dot(s.normal, g.sun_dir.xyz), 0.0, 1.0);
-    color = color + sun * s.albedo * sqrt(max(base, vec3<f32>(0.0))) * (thin * behind / PI);
-    for (var i = 0; i < i32(g.air.w); i = i + 1) {
-        let light = local_light(g.lights[i], in.world);
-        if (light.w > 0.0) {
-            // A source with some size widens the highlight (Karis 2013). Dividing by the growth
-            // keeps its energy.
-            var wide = s;
-            let away = distance(g.lights[i].position.xyz, in.world);
-            wide.alpha = clamp(s.alpha + g.lights[i].size.x / (2.0 * away + 0.01), s.alpha, 1.0);
-            color = color + g.lights[i].color.rgb * light.w * reflect_light(wide, light.xyz, boost);
-        }
-    }
-
-    let indirect = baked(in.world, base_normal);
-    let open = in.color.a * look.cavity * crevices(in.clip, dot(-to_eye, g.forward.xyz));
-    let around = (hemisphere(s.normal, indirect.open) + indirect.bounce) * open;
-    let mirror = reflected(reflect(-s.view, s.normal), roughness, indirect.open)
-        * narrowed(s.n_dot_v, open, roughness);
-    let once = s.f0 * table.x + table.y;
-    let again = scattered_again(s.f0, table);
-    // What the surface layer sends back does not reach the matte body below it.
-    let plain = 0.04 * table.x + table.y + scattered_again(vec3<f32>(0.04), table).x;
-    color = color + mirror * once + around * (again + s.albedo * (1.0 - plain));
-
-    color = color + look.emissive * in.color.rgb;
+    let flat = cross(at.pos_dy, at.pos_dx);
+    let side = select(1.0, -1.0, dot(flat, vertex_normal) * dot(flat, toward_eye(in.world)) < 0.0
+        && info.y <= 0.0);
+    b.face = vertex_normal * side;
+    b.normal = normalize(b.face + look.bend);
+    let color = shaded(b, in.world, in.clip) + look.emissive * in.color.rgb;
     return vec4<f32>(stored(hazed(color, in.world) * info.z, in.clip.xy), info.z);
 }
 
@@ -328,8 +292,7 @@ fn vs_blade(
 ) -> BladeOut {
     let along = f32(index / 2u) * 0.5;
     let edge = select(1.0, -1.0, (index & 1u) == 0u) * (1.0 - along);
-    let to_eye = g.eye.xyz - root;
-    let dist = length(to_eye);
+    let dist = looks_away(distance(g.eye.xyz, root));
     // Every blade has its own reach, so a meadow thins with distance instead of ending.
     let reach = 16.0 + 26.0 * fract(shape.x * 7.31 + shape.w * 3.17);
     if (dist > reach) {
@@ -348,7 +311,7 @@ fn vs_blade(
     let lean = vec3<f32>(-across.z, 0.0, across.x) * (shape.z * 2.0 - 1.0) * 0.6
         + vec3<f32>(g.air.y, 0.0, g.air.z) * (0.1 * gust + 0.05);
     // Never much thinner than a pixel, so far blades do not sparkle.
-    let width = max(0.012 + 0.022 * shape.y, dist * g.right.w * 0.55) * step(0.001, grow);
+    let width = max(0.012 + 0.022 * shape.y, widened(dist) * g.right.w * 0.55) * step(0.001, grow);
     let bend = along * along;
     let pos = root + across * edge * width
         + vec3<f32>(lean.x * bend, along - 0.25 * bend * dot(lean, lean), lean.z * bend) * tall;
@@ -357,19 +320,19 @@ fn vs_blade(
     let lit = sunlight_at(root + vec3<f32>(0.0, tall * 0.6, 0.0));
     let tip = tint.rgb * tint.rgb;
     let albedo = tip * mix(0.28, 1.0, along);
-    let back = pow(max(dot(-to_eye / max(dist, 0.01), g.sun_dir.xyz), 0.0), 2.0);
+    let back = pow(max(dot(-toward_eye(root), g.sun_dir.xyz), 0.0), 2.0);
     let indirect = baked(root, vec3<f32>(0.0, 1.0, 0.0));
     let sun = g.sun_color.rgb * (lit / PI)
         * (max(dot(up, g.sun_dir.xyz), 0.0) * 0.75 + back * along * 0.9) * (0.4 + 0.6 * along);
     var color = sun + (hemisphere(up, indirect.open) + indirect.bounce) * (0.45 + 0.55 * along);
     for (var i = 0; i < i32(g.air.w); i = i + 1) {
-        let light = local_light(g.lights[i], root);
-        color = color + g.lights[i].color.rgb * (light.w * (0.3 + 0.7 * max(light.y, 0.0)) / PI);
+        let ray = local_light(g.lights[i], root, up, 1.0);
+        color = color + g.lights[i].color.rgb * (ray.power * (0.3 + 0.7 * max(ray.matte.y, 0.0)) / PI);
     }
 
     var out: BladeOut;
     out.clip = g.view_proj * vec4<f32>(pos, 1.0);
-    out.color = hazed(color * albedo, pos);
+    out.color = select(hazed(color * albedo, pos), albedo, is_flat());
     return out;
 }
 
@@ -393,20 +356,19 @@ fn vs_sprite(
     @location(1) color: vec4<f32>,
 ) -> SpriteOut {
     let uv = vec2<f32>(f32(index & 1u), f32(index / 2u)) * 2.0 - 1.0;
-    let ray = g.eye.xyz - at.xyz;
-    let dist = max(length(ray), 0.01);
+    let dist = max(length(g.eye.xyz - at.xyz), 0.01);
     // Pulled towards the eye, so the disc clears the surface it sits on.
-    let toward = min(at.w * 0.6, dist * 0.5);
-    let shrink = 1.0 - toward / dist;
-    let pos = at.xyz + ray / dist * toward
+    let toward = select(min(at.w * 0.6, dist * 0.5), at.w * 0.6, is_parallel());
+    let shrink = select(1.0 - toward / dist, 1.0, is_parallel());
+    let pos = at.xyz + toward_eye(at.xyz) * toward
         + (normalize(g.right.xyz) * uv.x + normalize(g.up.xyz) * uv.y) * at.w * shrink;
     // Fade out before a sprite can fill the view of a camera passing through it.
-    let near = smoothstep(at.w * 0.8, at.w * 0.8 + 1.5, dist);
+    let near = select(smoothstep(at.w * 0.8, at.w * 0.8 + 1.5, dist), 1.0, is_parallel());
     var rgb = color.rgb;
     if (color.a > 0.0) {
         let up = vec3<f32>(0.0, 1.0, 0.0);
-        let sun = g.sun_color.rgb * (sunlight(at.xyz, up) * 0.55 / PI);
-        rgb = rgb * (sun + hemisphere(up, 1.0)) * color.a;
+        let sun = g.sun_color.rgb * (sunlight(at.xyz, up, -1.0) * 0.55 / PI);
+        rgb = rgb * select(sun + hemisphere(up, 1.0), vec3<f32>(1.0), is_flat()) * color.a;
     }
     var out: SpriteOut;
     out.clip = g.view_proj * vec4<f32>(pos, 1.0);
@@ -435,7 +397,10 @@ fn vs_sky(@builtin(vertex_index) index: u32) -> SkyOut {
     var out: SkyOut;
     // Depth is reversed and infinite, so zero is behind everything.
     out.clip = vec4<f32>(uv, 0.0, 1.0);
-    out.ray = g.forward.xyz + g.right.xyz * uv.x + g.up.xyz * uv.y;
+    out.ray = g.forward.xyz;
+    if (!is_parallel()) {
+        out.ray = out.ray + g.right.xyz * uv.x + g.up.xyz * uv.y;
+    }
     return out;
 }
 

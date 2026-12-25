@@ -114,6 +114,13 @@ impl Playing {
         let size = (rect.size() * scale).round();
         self.game.set_window(size.x as usize, size.y as usize);
         for event in window_events(ui.ctx()).iter() {
+            if let EventKind::Text(text) = event
+                && focused
+            {
+                for letter in text.chars() {
+                    self.game.event(&DesktopEvent::Char(letter));
+                }
+            }
             if let Some(event) = self.translate(event, (corner.x as i32, corner.y as i32), over)
                 && (focused || !steers(&event))
             {

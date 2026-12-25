@@ -22,6 +22,7 @@ use super::input::{INPUT_FILE, InputMap};
 use super::map::{Home, Map, places};
 use super::models::{Model, Rig, size_of_file};
 use super::net::{NETWORK_FILE, NetSettings};
+use super::screen::picture_size;
 
 /// Whether a file says that it is a level this module plays.
 pub fn is_level(path: &Path) -> bool {
@@ -65,10 +66,11 @@ pub struct LoadedLevel {
     pub scripts: BTreeMap<String, String>,
     /// By asset name, like all of the following.
     pub models: BTreeMap<String, Arc<Model>>,
-    /// Without those of the ground in a level with parts.
+    /// In a level with parts only those of the sky and of effects.
     pub textures: BTreeMap<String, Vec<u8>>,
     /// None in a level with parts.
     pub sounds: BTreeMap<String, Vec<u8>>,
+    pub fonts: BTreeMap<String, Arc<[u8]>>,
     /// Sound banks parsed and checked against the level's sound assets.
     pub banks: LevelSoundBanks,
     pub effects: BTreeMap<String, Arc<LoadedEffect>>,
@@ -119,6 +121,29 @@ impl Files {
             .map_err(|e| e.to_string())
     }
 
+    /// Width and height of a picture, from the start of its file.
+    pub fn picture_size(&self, level: &LevelDocument, name: &str) -> Result<[u32; 2], String> {
+        use std::io::Read as _;
+        let asset = level.assets.get(name);
+        let asset = asset.filter(|asset| asset.kind == AssetKind::Texture);
+        let asset = asset.ok_or_else(|| format!("the level has no texture `{name}`"))?;
+        let shown = |error: std::io::Error| format!("texture `{name}`: {error}");
+        let mut file = std::fs::File::open(self.root.join(&asset.path)).map_err(shown)?;
+        // Photos can have a small picture and a lot of text before their size.
+        let mut start = Vec::new();
+        for most in [1 << 12, asset.bytes] {
+            let more = most.saturating_sub(start.len() as u64);
+            (&mut file)
+                .take(more)
+                .read_to_end(&mut start)
+                .map_err(shown)?;
+            if let Some(size) = picture_size(&start) {
+                return Ok(size);
+            }
+        }
+        Err(format!("texture `{name}` is neither PNG nor JPEG"))
+    }
+
     /// Reads a file that a model names, which has to be an asset of the level too.
     fn beside(&self, level: &LevelDocument, model: &Asset, uri: &str) -> Result<Vec<u8>, String> {
         let (name, _) = neighbour(level, model, uri)?;
@@ -147,6 +172,7 @@ enum Loaded {
     Model(Arc<Model>),
     Texture(Vec<u8>),
     Sound(Vec<u8>),
+    Font(Vec<u8>),
     /// Read by the models that name it.
     Data,
 }
@@ -185,6 +211,7 @@ impl Loader {
             models: BTreeMap::new(),
             textures: BTreeMap::new(),
             sounds: BTreeMap::new(),
+            fonts: BTreeMap::new(),
             banks: LevelSoundBanks::default(),
             effects: BTreeMap::new(),
             ground: document.terrain.as_ref().map(Ground::new),
@@ -200,7 +227,11 @@ impl Loader {
         let small = |kind| {
             matches!(
                 kind,
-                AssetKind::Script | AssetKind::Animation | AssetKind::Effect | AssetKind::SoundBank
+                AssetKind::Font
+                    | AssetKind::Script
+                    | AssetKind::Animation
+                    | AssetKind::Effect
+                    | AssetKind::SoundBank
             )
         };
         self.read(&mut loaded, &mut problems, |_, asset| small(asset.kind));
@@ -260,6 +291,9 @@ impl Loader {
                 Ok(Loaded::Sound(bytes)) => {
                     loaded.sounds.insert(asset_name, bytes);
                 }
+                Ok(Loaded::Font(bytes)) => {
+                    loaded.fonts.insert(asset_name, bytes.into());
+                }
                 Ok(Loaded::Data) => {}
                 Err(problem) => problems.push(format!(
                     "level `{}`: asset `{name}` ({}): {problem}",
@@ -290,6 +324,7 @@ impl Loader {
             AssetKind::Model => Loaded::Model(Arc::new(self.files.model(&self.document, name)?)),
             AssetKind::Texture => Loaded::Texture(bytes()?),
             AssetKind::Sound => Loaded::Sound(bytes()?),
+            AssetKind::Font => Loaded::Font(bytes()?),
             AssetKind::SoundBank => {
                 Loaded::Bank(SoundBank::from_json(&text()?, asset, &self.document)?)
             }

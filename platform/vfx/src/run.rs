@@ -931,7 +931,8 @@ impl<'a> Batch<'a> {
             _ => 0.0,
         };
         let radius = (group.high - group.low).length() * 0.5
-            + group.largest * (1.0 + stretch)
+            + group.largest
+            + stretch
             + group.fastest * self.of.step;
         let middle = (group.low + group.high) * 0.5;
         match self.emitter().local {

@@ -40,7 +40,7 @@ fn light(position: Vec3, color: Vec3, strength: f32, range: f32) -> PointLight {
         color,
         range,
         radius: 0.3,
-        cone: None,
+        ..PointLight::default()
     }
 }
 

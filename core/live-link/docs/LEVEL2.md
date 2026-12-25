@@ -59,7 +59,7 @@ entity 1 "First coin"
 |---|---|
 | `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `parts`, `layer`, `remember`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `stamp`, `heights`, `row`, `layer`, `mix`, `mix-row` |
-| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `data` |
+| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `font`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below |
 | `entity` | also `always` and `layer NAME`, see [Parts and layers](#parts-and-layers) |

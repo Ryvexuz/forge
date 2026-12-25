@@ -63,6 +63,12 @@ impl SceneCapture {
         &mut self.renderer
     }
 
+    /// Of the images that [`Self::capture_with`] hands out.
+    #[must_use]
+    pub const fn format(&self) -> wgpu::TextureFormat {
+        FORMAT
+    }
+
     pub fn load(&mut self, world: &World) -> Result<(), GpuError> {
         self.renderer.load(world)
     }
@@ -122,11 +128,26 @@ impl SceneCapture {
         width: u32,
         height: u32,
     ) -> Result<CapturedImage, GpuError> {
+        self.capture_with(frame, width, height, |_, _| Ok(()))
+    }
+
+    /// The same, with something drawn over the scene, as in [`super::SceneWindow::render_with`].
+    pub fn capture_with(
+        &mut self,
+        frame: &Frame,
+        width: u32,
+        height: u32,
+        over: impl FnOnce(&wgpu::TextureView, (u32, u32)) -> Result<(), GpuError>,
+    ) -> Result<CapturedImage, GpuError> {
         self.draw(frame, width, height)?;
         let ctx = self.renderer.context();
         let Some(target) = &self.target else {
             return Err(GpuError::InvalidInput("nothing was drawn".into()));
         };
+        over(
+            &target.texture.create_view(&Default::default()),
+            target.size,
+        )?;
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
             target.texture.as_image_copy(),

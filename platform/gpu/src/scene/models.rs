@@ -1,5 +1,5 @@
 //! Models on the GPU: their buffers and materials, their poses, and what a frame draws of them.
-use super::model::{COLORED, Model, Part, after, maps_of, mirrors, moved, stretch};
+use super::model::{COLORED, Model, Part, after, maps_of, mirrors, moved, stretch, turned_box};
 use super::pipelines::{Faces, Layouts, ModelKey, ModelPipelines, Stage};
 use super::renderer::{bind, extent, texture};
 use super::{Placed, Rows, Vec3};
@@ -103,12 +103,16 @@ struct Posed {
 /// One part of one placed model, ready to draw.
 #[derive(Clone, Copy)]
 pub(super) struct Drawn {
+    /// Which of the placed models it belongs to.
+    pub of: u32,
     slot: u32,
     part: u32,
     posed: Option<u32>,
     transform: Rows,
     pub center: Vec3,
     pub radius: f32,
+    /// Half the size of a box around the center.
+    pub half: Vec3,
     pub still: bool,
     /// Blended over the rest.
     pub blended: bool,
@@ -461,7 +465,7 @@ impl Models {
             posed.idle += 1;
         }
         let mut out = Vec::new();
-        for p in placed {
+        for (of, p) in (0..).zip(placed) {
             let posed = self.pose(ctx, p);
             let Some(model) = self.get(p.model) else {
                 continue;
@@ -486,12 +490,18 @@ impl Models {
                 let (center, radius) = around.fold(first, join);
                 let bends = part.skinned || weights.iter().any(|w| *w != 0.0);
                 out.push(Drawn {
+                    of,
                     slot: p.model.slot,
                     part: i as u32,
                     posed: posed.filter(|_| bends),
                     transform,
                     center,
                     radius,
+                    half: if bends {
+                        [radius; 3]
+                    } else {
+                        turned_box(&transform, part.geometry.half)
+                    },
                     still: p.still && posed.is_none(),
                     blended: look.blended && look.features & feature::THROUGH == 0,
                     through: look.features & feature::THROUGH != 0,
@@ -686,11 +696,9 @@ impl Models {
                 pass.set_vertex_buffer(2, model.looks.slice(..));
                 pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
                 match (stage, &look.holes) {
-                    (Stage::Depth | Stage::Shadow, Some(holes)) => {
-                        pass.set_bind_group(1, holes, &[]);
-                    }
-                    (Stage::Depth | Stage::Shadow, None) => {}
-                    _ => pass.set_bind_group(2, &look.group, &[]),
+                    (Stage::Scene | Stage::Wire, _) => pass.set_bind_group(2, &look.group, &[]),
+                    (_, Some(holes)) => pass.set_bind_group(1, holes, &[]),
+                    (_, None) => {}
                 }
                 last = Some((d.key, d.slot, part.material, d.posed));
             }

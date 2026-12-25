@@ -32,7 +32,7 @@ fn place(pos: vec3<f32>, x: vec4<f32>, y: vec4<f32>, z: vec4<f32>) -> vec3<f32> 
 fn cast_to(world: vec3<f32>) -> vec4<f32> {
     let at = caster.light * vec4<f32>(world, 1.0);
     // As in shadow.wgsl.
-    return vec4<f32>(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, max(at.z, 0.0), 1.0);
+    return vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, 0.0), at.w);
 }
 
 @vertex
@@ -86,4 +86,31 @@ fn fs_cut_shadow(in: CutOut) {
     if (textureSample(base, base_way, in.uv).a * finish.base.a * in.alpha < finish.emissive.w) {
         discard;
     }
+}
+
+// The shape of a model for its outline: first all of it, then what is seen.
+@fragment
+fn fs_mark_all() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 0.0);
+}
+
+@fragment
+fn fs_mark_seen() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 1.0, 0.0, 0.0);
+}
+
+@fragment
+fn fs_mark_holed_all(in: CutOut) -> @location(0) vec4<f32> {
+    if (textureSample(base, base_way, in.uv).a * finish.base.a * in.alpha < finish.emissive.w) {
+        discard;
+    }
+    return vec4<f32>(1.0, 0.0, 0.0, 0.0);
+}
+
+@fragment
+fn fs_mark_holed_seen(in: CutOut) -> @location(0) vec4<f32> {
+    if (textureSample(base, base_way, in.uv).a * finish.base.a * in.alpha < finish.emissive.w) {
+        discard;
+    }
+    return vec4<f32>(0.0, 1.0, 0.0, 0.0);
 }

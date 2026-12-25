@@ -105,7 +105,9 @@ fn fs_present(in: Quad) -> @location(0) vec4<f32> {
         color = 0.18 * pow(max(color / 0.18, vec3<f32>(1e-6)), vec3<f32>(g.post.w));
     }
     var shown: vec3<f32>;
-    if (g.tint.y > 0.5) {
+    if (g.lens.w > 0.5) {
+        shown = encode(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)));
+    } else if (g.tint.y > 0.5) {
         shown = encode(film(color));
     } else {
         shown = encode(neutral(color));

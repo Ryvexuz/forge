@@ -460,7 +460,7 @@ mod painter {
             self.models = start.elapsed().as_secs_f64() * 1000.0;
             let capture = &mut self.capture;
             let size = (1280, 720);
-            let shown = self.show.frame(&game.picture(), size, 0.0, |frame| {
+            let shown = self.show.frame(&game.picture(), 0.0, |frame| {
                 capture.draw(frame, size.0, size.1)
             });
             shown.map_err(|e| e.to_string())
@@ -469,7 +469,7 @@ mod painter {
         pub fn write(&mut self, game: &Game, file: &Path) -> Result<(), String> {
             let capture = &mut self.capture;
             let size = (1280, 720);
-            let image = self.show.frame(&game.picture(), size, 0.0, |frame| {
+            let image = self.show.frame(&game.picture(), 0.0, |frame| {
                 capture.capture(frame, size.0, size.1)
             });
             let image = image.map_err(|e| e.to_string())?;

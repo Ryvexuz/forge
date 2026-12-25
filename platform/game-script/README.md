@@ -51,7 +51,7 @@ One fixed step, `ScriptRuntime::fixed_update`. Entities always go by ascending i
    before, and then `client_start`.
 3. `on_player_left` and `on_player_joined`, in the order it happened.
 4. Contacts from physics: exits, then enters, then collisions, by ids. Both sides are told.
-5. Calls from players, then events sent before this step, oldest first. Events sent during the step
+5. Calls from players, then functions of screens that the player used, then events sent before this step, oldest first. Events sent during the step
    wait for the next.
 6. Timers and waiting tasks that are due, by due time and then by age.
 7. `fixed_update`.
@@ -80,6 +80,9 @@ unless the server passes `everyone = true`), and `audio.bus` / `audio.snapshot` 
 the entity is gone, and `effects.play("sparks", { at = hit.point, direction = hit.normal })` from a place.
 `amount`, `size`, `speed`, `tint` and `opacity` change them. Effects only show something, so scripts
 cannot ask about them.
+
+`ui.show("pause", ui.column { ... }, { modal = true })` opens a menu or display made of parts, whose
+functions run when the player uses it; [SCREENS.md](../game-ui/docs/SCREENS.md) lists the parts.
 
 A game should do this in every fixed step: record input, call `control`, move physics, call
 `fixed_update` with the contacts, then carry out the level request, if any.

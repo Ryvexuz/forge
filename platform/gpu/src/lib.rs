@@ -2,6 +2,7 @@
 //! paired with deterministic CPU references for cross-backend parity checks.
 
 pub mod compute_rt;
+pub mod flat;
 pub mod nedo_compute;
 mod offscreen;
 pub mod presenter;
@@ -885,6 +886,9 @@ impl GpuContext {
             }
         } else if avail.contains(wgpu::Features::TIMESTAMP_QUERY) {
             features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+        if avail.contains(wgpu::Features::POLYGON_MODE_LINE) {
+            features |= wgpu::Features::POLYGON_MODE_LINE;
         }
 
         let experimental_features = if features.intersects(ray_query::HW_RT_FEATURES) {

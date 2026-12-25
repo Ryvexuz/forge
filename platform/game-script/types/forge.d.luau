@@ -188,6 +188,9 @@ declare input: {
 	released: (action: string) -> boolean,
 }
 
+-- What `ui.row` and the like take and give back.
+type UiPart = { [any]: any }
+
 declare ui: {
 	-- Position and size are shares of the screen, colours go from 0 to 1.
 	text: (
@@ -199,6 +202,36 @@ declare ui: {
 	-- The choice arrives as event "menu" with { menu = id, choice = 1, 2, ... }.
 	menu: (id: string, title: string, items: { string }) -> (),
 	close_menu: (id: string) -> (),
+
+	-- Screens of your own, built from parts. A plain text or number is a part, too, and `false` and
+	-- nil are none. docs/SCREENS.md of game-ui lists what parts can have.
+	row: (part: UiPart?) -> UiPart,
+	column: (part: UiPart?) -> UiPart,
+	stack: (part: UiPart?) -> UiPart,
+	-- columns = 2
+	grid: (part: UiPart?) -> UiPart,
+	-- across = false
+	scroll: (part: UiPart?) -> UiPart,
+	-- Pieces of text, plain or as { text, color = "#fc0", weight = 700 }.
+	label: (part: (UiPart | string | number)?) -> UiPart,
+	-- { "texture", fit = "contain" | "cover" | "fill" } or { "texture", slices = { 8, 8, 8, 8 } }
+	image: (part: UiPart | string) -> UiPart,
+	button: (part: (UiPart | string | number)?) -> UiPart,
+	-- on = false
+	toggle: (part: UiPart?) -> UiPart,
+	-- value, min = 0, max = 1, step = 0
+	slider: (part: UiPart?) -> UiPart,
+	-- text = "", hint = "", limit = 200, secret = false
+	field: (part: UiPart?) -> UiPart,
+
+	-- Opens a screen or changes the one with that name.
+	show: (
+		name: string,
+		part: UiPart | string | number,
+		options: { layer: number?, modal: boolean?, on: Entity?, at: vector? }?
+	) -> (),
+	close: (name: string) -> (),
+	is_open: (name: string) -> boolean,
 }
 
 declare save: {

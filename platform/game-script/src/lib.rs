@@ -11,6 +11,7 @@ mod api;
 mod fault;
 pub mod headless;
 mod host;
+mod interface;
 mod net;
 mod runtime;
 mod shared;
@@ -22,7 +23,7 @@ pub use fault::{Fault, FaultKind};
 pub use host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
     LevelRequest, LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit,
-    ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
+    ScreenOptions, ScreenPlace, ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
 pub use runtime::{Contact, ContactKind, Event, KeptScript, ReloadReport, ScriptRuntime};

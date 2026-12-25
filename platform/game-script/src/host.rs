@@ -194,6 +194,24 @@ pub struct Menu {
     pub items: Vec<String>,
 }
 
+/// How a screen of a script lies in the picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScreenOptions {
+    /// Higher ones are in front.
+    pub layer: i32,
+    /// It gets all input, and the game none.
+    pub modal: bool,
+    /// It goes along with something in the level instead of lying over the whole picture.
+    pub place: Option<ScreenPlace>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenPlace {
+    pub entity: Option<EntityId>,
+    /// In the space of `entity`, or of the level without one.
+    pub at: Vec3,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LevelRequest {
     Win(String),
@@ -338,6 +356,16 @@ pub trait GameHost {
     fn clear_text(&mut self, id: Option<&str>);
     fn show_menu(&mut self, id: &str, menu: Menu);
     fn close_menu(&mut self, id: &str);
+
+    /// Shows a screen, or changes the one with that name. When the player uses it, the game passes
+    /// the number of the handler to [`crate::ScriptRuntime::screen_used`].
+    fn show_screen(
+        &mut self,
+        name: &str,
+        node: game_ui::Node,
+        options: ScreenOptions,
+    ) -> Result<(), String>;
+    fn close_screen(&mut self, name: &str);
 
     fn save_value(&mut self, key: &str, value: Option<ScriptValue>) -> Result<(), String>;
     fn load_value(&self, key: &str) -> Option<ScriptValue>;

@@ -13,8 +13,8 @@ use game_script::space::{place, unplace};
 use game_script::{
     AnimationRequest, Call, CallTarget, Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID,
     GameHost, GraphMotion, GraphValue, LevelRequest, LoadPoint, LogLevel, Menu, MusicRequest,
-    NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenText, ScriptBinding, ScriptRuntime,
-    ScriptValue, Side, SoundRequest, Spawned, StingerRequest,
+    NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding,
+    ScriptRuntime, ScriptValue, Side, SoundRequest, Spawned, StingerRequest,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -141,6 +141,7 @@ impl World {
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_local: FIRST_LOCAL_ID,
         };
+        world.screen.enter(&world.level)?;
         world.recall();
         let scripts = world.fill()?;
         Ok((world, scripts))
@@ -162,7 +163,7 @@ impl World {
         self.level = level;
         self.entities = Entities::default();
         self.animations.clear();
-        self.screen = Screen::default();
+        self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
         self.outcome = None;
@@ -472,7 +473,7 @@ impl World {
     /// Everything counts as having arrived, and the controls are read.
     pub(super) fn begin_step(&mut self) {
         self.entities.begin_step();
-        self.input.begin_step();
+        self.input.begin_step(self.screen.has_input());
     }
 
     /// Moves everything by one step and returns what began or stopped touching.
@@ -1143,6 +1144,20 @@ impl GameHost for World {
 
     fn close_menu(&mut self, id: &str) {
         self.screen.close_menu(id);
+    }
+
+    fn show_screen(
+        &mut self,
+        name: &str,
+        node: game_ui::Node,
+        options: ScreenOptions,
+    ) -> Result<(), String> {
+        self.screen
+            .show(name, node, options, &self.level, &self.files)
+    }
+
+    fn close_screen(&mut self, name: &str) {
+        self.screen.close(name);
     }
 
     fn save_value(&mut self, key: &str, value: Option<ScriptValue>) -> Result<(), String> {

@@ -17,6 +17,7 @@ use crate::host::{
     LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit, ScreenText,
     SoundRequest, StingerRequest,
 };
+use crate::interface;
 use crate::net;
 use crate::runtime::Event;
 use crate::shared::{Action, Phase, Shared, Timer};
@@ -51,7 +52,7 @@ pub(crate) fn vector(v: Vec3) -> Vector {
     Vector::new(v.x, v.y, v.z)
 }
 
-fn vec3(what: &str, v: Vector) -> Result<Vec3> {
+pub(crate) fn vec3(what: &str, v: Vector) -> Result<Vec3> {
     let v = Vec3::new(v.x(), v.y(), v.z());
     if v.is_finite() {
         return Ok(v);
@@ -186,7 +187,7 @@ pub(crate) fn kind(value: &Value) -> &'static str {
 }
 
 /// The message of an error without the traceback.
-fn plain(error: &Error) -> String {
+pub(crate) fn plain(error: &Error) -> String {
     match error {
         Error::RuntimeError(text) => text.lines().next().unwrap_or("").to_owned(),
         other => other.to_string(),
@@ -194,7 +195,7 @@ fn plain(error: &Error) -> String {
 }
 
 /// Text for `print`. Tables and functions show no address, because that differs from run to run.
-fn show(value: &Value) -> Result<String> {
+pub(crate) fn show(value: &Value) -> Result<String> {
     Ok(match value {
         Value::Table(table) => {
             let custom = table
@@ -246,7 +247,7 @@ impl Options {
             .map_or(Ok(default), |value| finite(key, value))
     }
 
-    fn flag(&self, key: &str) -> Result<bool> {
+    pub fn flag(&self, key: &str) -> Result<bool> {
         Ok(self.get::<bool>(key)?.unwrap_or(false))
     }
 }
@@ -1102,7 +1103,8 @@ fn ui(lib: &Library<'_>) -> Result<()> {
     lib.add("close_menu", |_, s, id: String| {
         s.need_running("ui.close_menu")?;
         s.host(|host| host.close_menu(&id))
-    })
+    })?;
+    interface::library(lib)
 }
 
 fn save(lib: &Library<'_>) -> Result<()> {
