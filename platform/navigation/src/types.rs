@@ -39,8 +39,8 @@ impl Default for AgentShape {
 /// How finely a surface is built.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BuildSettings {
-    /// Width of the voxels, along x and z. Widths are exact to one voxel, so an
-    /// agent's radius should be a whole number of them.
+    /// Width of the voxels, along x and z. The surface keeps an agent's radius to
+    /// walls and edges to within one of these.
     pub cell_size: f32,
     /// Height of the voxels. Steps are exact to one of these.
     pub cell_height: f32,

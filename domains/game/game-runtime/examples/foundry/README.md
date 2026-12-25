@@ -71,9 +71,6 @@ A glow covers a whole model. That is why the barrel of the gun, which gets hot, 
 (`barrel_of_gun.luau`). How hot something is goes over the network; every computer makes its own glow
 of it in `frame_update`.
 
-The walking grids in `make_levels.py` need cells that divide the radius: the engine rounds a radius up
-to whole cells, and a rounded colossus no longer fits between two columns.
-
 ## Rehearsals
 
 ```sh
