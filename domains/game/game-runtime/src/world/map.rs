@@ -8,7 +8,8 @@ use foundation::vec::Vec3;
 use game_script::EntityId;
 use game_script::space::place;
 use live_link::level_document::{
-    Components, Content, LevelDocument, ResolvedEntity, Shape, entity_in_file, prefab_child_id,
+    Components, Content, FIRST_RUNTIME_ENTITY_ID, LevelDocument, ResolvedEntity, Shape,
+    entity_in_file, prefab_child_id,
 };
 
 /// A square of the ground, counted from the origin along x and z.
@@ -146,6 +147,14 @@ impl Map {
     /// The group with this outermost entity.
     pub fn group(&self, root: EntityId) -> Option<&Group> {
         self.groups.get(&root)
+    }
+
+    /// Whether an outermost entity is there from the start and stays, so that every player has it.
+    pub fn is_fixed(&self, root: EntityId) -> bool {
+        root < FIRST_RUNTIME_ENTITY_ID
+            && self
+                .group(root)
+                .is_none_or(|group| group.home == Home::Always && group.layer.is_none())
     }
 
     /// The outermost entity of an entity of the level.

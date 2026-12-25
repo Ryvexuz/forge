@@ -25,6 +25,7 @@ use super::assets::{Need, needs};
 use super::kept::{Kept, Member};
 use super::map::{Area, Cell, Home, cell_of, places};
 use super::memory::Memory;
+use super::net::party::Sleep;
 use super::state::{STEP, World};
 
 /// Steps between two looks at what is near.
@@ -129,6 +130,8 @@ pub struct Stream {
     /// Where the next look at the groups in the world goes on.
     next: EntityId,
     steps: u32,
+    /// Groups that the server sent and that wait for their files.
+    pub held: usize,
     /// Something happened that should be looked at now.
     hurry: bool,
     /// All groups in the world have to be looked at, not only some.
@@ -294,6 +297,14 @@ pub fn copy_of(
     group.map_err(|e| e.to_string())
 }
 
+/// What a group needs from files where it stands.
+pub fn needs_of(group: &[ResolvedEntity]) -> Vec<Need> {
+    let places = places(&group.iter().collect::<Vec<_>>());
+    needs(group, |entity| {
+        places.get(&entity.id).map_or(Vec3::ONE, |at| at.scale)
+    })
+}
+
 /// Gives scripts to the runtime.
 pub fn start_scripts(runtime: &mut ScriptRuntime, scripts: Scripts) {
     for (id, binding, kept) in scripts {
@@ -334,6 +345,11 @@ impl World {
             if !other.contains(&root) || again.last() == Some(&root) {
                 let layered = group.layer.is_some();
                 self.stream.follow(root, Some(group.home), layered);
+                if layered && !other.contains(&root) && self.party.tells() {
+                    let woke = Sleep::Woke(root, None, BTreeSet::new());
+                    self.party.news.sleep.push(woke);
+                    self.party.news.changed.insert(root);
+                }
             }
         }
         let start = if other.is_empty() {
@@ -449,6 +465,11 @@ impl World {
         let Some((_, needs)) = &coming.group else {
             return Ok(false);
         };
+        self.files_ready(needs)
+    }
+
+    /// Whether these are in memory. In a game that does not have to be smooth, they are then.
+    pub(super) fn files_ready(&mut self, needs: &[Need]) -> Result<bool, String> {
         let mut ready = true;
         for need in needs {
             if self.stream.smooth {
@@ -552,7 +573,8 @@ impl World {
         stream.follow(root, known.map(|group| group.home), layered);
         stream.report.woken += 1;
         if self.party.tells() {
-            self.party.news.woken.push((root, kept.prefab.clone()));
+            let woke = Sleep::Woke(root, kept.prefab.clone(), kept.missing.clone());
+            self.party.news.sleep.push(woke);
             let ids = self.entities.subtree(root);
             self.party.news.changed.extend(ids);
         }
@@ -650,7 +672,7 @@ impl World {
         }
         stream.report.put_away += 1;
         if self.party.tells() {
-            self.party.news.put_away.push(root);
+            self.party.news.sleep.push(Sleep::PutAway(root));
         }
     }
 
@@ -966,6 +988,10 @@ impl World {
 
     pub(super) fn all_loaded(&self, at: Vec3, reach: f32) -> bool {
         let stream = &self.stream;
+        if !self.party.side.server {
+            // The server decides what there is. Here only files can be missing.
+            return stream.held == 0;
+        }
         let missing = |id: &EntityId| {
             let group = self.level.map.group(*id);
             stream.is_on(group.and_then(|group| group.layer.as_ref()))
@@ -1005,17 +1031,9 @@ impl World {
 
     /// Whether a prefab could be spawned without waiting for files.
     pub(super) fn prefab_ready(&mut self, prefab: &str) -> Result<bool, String> {
-        let group = copy_of(&self.level.document, 1, prefab)?;
-        let places = places(&group.iter().collect::<Vec<_>>());
-        let scale =
-            |entity: &ResolvedEntity| places.get(&entity.id).map_or(Vec3::ONE, |at| at.scale);
-        let mut ready = true;
-        for need in needs(&group, scale) {
-            if self.stream.smooth {
-                ready &= self.assets.ready(&need)?;
-            } else {
-                self.assets.fetch(&need)?;
-            }
+        let needs = needs_of(&copy_of(&self.level.document, 1, prefab)?);
+        let ready = self.files_ready(&needs)?;
+        for need in &needs {
             self.assets.stay(&need.model);
         }
         Ok(ready)

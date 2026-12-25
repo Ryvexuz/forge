@@ -49,6 +49,14 @@ pub struct PlayedClip {
     pub steered: bool,
 }
 
+/// What happened to a group of a world that is loaded in parts.
+#[derive(Clone, Debug)]
+pub enum Sleep {
+    /// With the prefab if it was spawned, and what was destroyed of it before.
+    Woke(EntityId, Option<String>, BTreeSet<EntityId>),
+    PutAway(EntityId),
+}
+
 /// What happened since the last snapshot was put together.
 #[derive(Debug, Default)]
 pub struct News {
@@ -56,10 +64,8 @@ pub struct News {
     pub changed: BTreeSet<EntityId>,
     /// Copies of prefabs, by their outermost entity.
     pub spawned: Vec<(EntityId, String)>,
-    /// Groups that came into the world from their sleep, with the prefab if they were spawned.
-    pub woken: Vec<(EntityId, Option<String>)>,
-    /// Groups that were put away.
-    pub put_away: Vec<EntityId>,
+    /// Groups that came into the world or were put away, in this order.
+    pub sleep: Vec<Sleep>,
     /// What was destroyed, together with the outermost entity it belonged to.
     pub gone: Vec<(EntityId, EntityId)>,
     pub sounds: Vec<NewSound>,

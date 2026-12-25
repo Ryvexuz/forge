@@ -14,6 +14,7 @@ use game_script::{
 use window_input::desktop::DesktopEvent;
 use window_input::events::MouseButton;
 
+use super::crew::Task;
 use super::input::{ActionState, Input};
 use super::net::client::{Client, Wish};
 use super::net::party::{Acting, FIRST_PLAYER, Party};
@@ -33,6 +34,8 @@ const MAX_STEPS: u32 = 8;
 const CATCH_UP: u32 = 120;
 /// Time to say goodbye when the program ends.
 const GOODBYE: Duration = Duration::from_millis(400);
+/// Players hear of a server that says nothing for this long.
+const SILENT: Duration = Duration::from_secs(2);
 /// Steps between two writes of a saved game that keeps changing.
 const SAVE_EVERY: u32 = 60;
 /// The same with a level that is remembered, which is more work.
@@ -94,6 +97,8 @@ pub struct Game {
     window: (f32, f32),
     click: Option<Choice>,
     quit: bool,
+    /// The next level while it is being read, in a game that goes on meanwhile.
+    loading: Option<Task<Result<LoadedLevel, String>>>,
 }
 
 impl std::fmt::Debug for Game {
@@ -156,6 +161,7 @@ impl Game {
             window: (1.0, 1.0),
             click: None,
             quit: false,
+            loading: None,
         };
         game.add_scripts(&level)?;
         start_scripts(&mut game.scripts, scripts);
@@ -201,6 +207,9 @@ impl Game {
     /// Goes to a level. Saved values stay, and a level that says `remember` is as it was left. The
     /// level that is being played starts over, as if nothing had happened in it. In a game that joined another one, the
     /// server says where to go.
+    ///
+    /// In a [smooth](GameOptions::smooth) game the level is there some frames later. It stands
+    /// still until then.
     pub fn start_level(&mut self, name: &str) -> Result<(), String> {
         if matches!(self.line, Line::Client(_)) {
             return Err("only the server can go to another level".to_owned());
@@ -209,6 +218,8 @@ impl Game {
     }
 
     fn go_to(&mut self, name: &str) -> Result<(), String> {
+        // Whatever was on its way is not wanted any more.
+        self.loading = None;
         let level = if name == self.level_name() {
             self.world.saves.keep_level(name, None);
             self.world.level.clone()
@@ -216,9 +227,32 @@ impl Game {
             self.world.remember(&self.scripts);
             let linked = !matches!(self.line, Line::None);
             let files = self.world.files.clone();
-            Rc::new(self.project.loader(name, files, linked)?.run()?)
+            let loader = self.project.loader(name, files, linked)?;
+            if self.world.stream.is_smooth() {
+                self.loading = Some(self.world.crew.run(move || loader.run()));
+                return Ok(());
+            }
+            Rc::new(loader.run()?)
         };
         self.enter(level)
+    }
+
+    /// Enters the next level if it has been read.
+    fn arrive(&mut self) -> Result<(), String> {
+        let Some(result) = self.loading.as_ref().and_then(Task::poll) else {
+            return Ok(());
+        };
+        self.loading = None;
+        self.rest = 0.0;
+        let level = result.and_then(|result| result);
+        let entered = level.and_then(|level| self.enter(Rc::new(level)));
+        match &mut self.line {
+            Line::Client(client) => {
+                client.entered(&mut self.world, entered);
+                Ok(())
+            }
+            _ => entered,
+        }
     }
 
     /// Tells the size of the window, which pointer positions are measured by.
@@ -256,6 +290,7 @@ impl Game {
         self.clock += Duration::try_from_secs_f64(seconds).unwrap_or_default();
         self.world.stream.new_frame();
         self.receive()?;
+        self.arrive()?;
         let passed = seconds.clamp(0.0, f64::from(MAX_STEPS) * STEP);
         let (passed, most) = match &mut self.line {
             // A client that is far behind has more to make up for.
@@ -264,7 +299,7 @@ impl Game {
         };
         self.rest += passed;
         let mut steps = 0;
-        while self.rest >= STEP {
+        while self.rest >= STEP && self.loading.is_none() {
             self.rest -= STEP;
             if steps < most {
                 if !self.try_step()? {
@@ -290,7 +325,9 @@ impl Game {
             client.draws(part);
         }
         self.world.moment = Moment::Frame(part);
-        self.scripts.frame_update(&mut self.world, seconds);
+        if self.loading.is_none() {
+            self.scripts.frame_update(&mut self.world, seconds);
+        }
         self.world.moment = Moment::Step;
         let quit = self.world.input.frame_state("quit");
         self.quit |= quit.is_some_and(ActionState::went_down);
@@ -317,6 +354,9 @@ impl Game {
                 if let Some(Wish::Enter(name)) = client.receive(self.clock, &mut self.world) {
                     let entered = self.go_to(&name);
                     self.rest = 0.0;
+                    if self.loading.is_some() {
+                        return Ok(());
+                    }
                     if let Line::Client(client) = &mut self.line {
                         client.entered(&mut self.world, entered);
                     }
@@ -478,10 +518,20 @@ impl Game {
 
     /// What the player should know about the connection, if there is something.
     pub fn notice(&self) -> Option<String> {
+        if self.loading.is_some() {
+            return Some("Loading...".to_owned());
+        }
         match self.connection() {
             Connection::Joining => Some("Connecting...".to_owned()),
             Connection::Ended(why) => Some(format!("The connection has ended: {why}")),
-            Connection::Alone | Connection::Hosting | Connection::Playing => None,
+            Connection::Playing => {
+                let silent = match &self.line {
+                    Line::Client(client) => client.silence(),
+                    _ => Duration::ZERO,
+                };
+                (silent > SILENT).then(|| "Waiting for the server...".to_owned())
+            }
+            Connection::Alone | Connection::Hosting => None,
         }
     }
 

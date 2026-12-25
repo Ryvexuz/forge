@@ -17,8 +17,9 @@ use game_script::{
 };
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, entity_in_file};
 
+use super::super::assets::Need;
 use super::super::state::{STEP, World};
-use super::super::stream::{copy_of, start_scripts};
+use super::super::stream::{copy_of, needs_of, start_scripts};
 use super::clock::Clock;
 use super::party::{Acting, NewCall, Party};
 use super::server::start_of;
@@ -222,6 +223,8 @@ pub struct Client {
     /// that made or removed them last, and whether they are there.
     groups: BTreeMap<EntityId, (u32, bool)>,
     changes: VecDeque<(Step, Change)>,
+    /// Groups whose time has come, but not all their files.
+    held: BTreeMap<EntityId, (Vec<ResolvedEntity>, Vec<Need>)>,
     words: BTreeMap<EntityId, Word>,
     history: VecDeque<Frame>,
     /// The moment of the server that is on the screen.
@@ -278,6 +281,7 @@ impl Client {
             known: BTreeMap::new(),
             groups: BTreeMap::new(),
             changes: VecDeque::new(),
+            held: BTreeMap::new(),
             words: BTreeMap::new(),
             history: VecDeque::new(),
             drawn: 0.0,
@@ -298,6 +302,11 @@ impl Client {
             Stage::Playing => super::Connection::Playing,
             Stage::Ended(why) => super::Connection::Ended(why.clone()),
         }
+    }
+
+    /// How long the server has said nothing.
+    pub fn silence(&self) -> Duration {
+        self.endpoint.silence(self.server).unwrap_or_default()
     }
 
     pub fn is_playing(&self) -> bool {
@@ -452,6 +461,11 @@ impl Client {
                     self.sounds.push(line);
                 }
             }
+            FromServer::Layers { round, layers } => {
+                if round == self.round {
+                    world.stream.layers = layers.into_iter().collect();
+                }
+            }
             FromServer::StopSound { round, handle } => {
                 if round == self.round {
                     self.sounds.retain(|line| line.handle != handle);
@@ -504,6 +518,7 @@ impl Client {
         self.known.clear();
         self.groups.clear();
         self.changes.clear();
+        self.held.clear();
         self.words.clear();
         self.history.clear();
         self.left_at.clear();
@@ -556,7 +571,7 @@ impl Client {
         let shown = if head.step == first { shown } else { head.step };
         while input.flag()? {
             let root = read_id(input)?;
-            self.group_gone(root, head.number, shown);
+            self.group_gone(world, root, head.number, shown);
         }
         while input.flag()? {
             self.record(input, head, shown, world)?;
@@ -564,8 +579,8 @@ impl Client {
         Ok(())
     }
 
-    fn group_gone(&mut self, root: EntityId, number: u32, shown: Step) {
-        let (packet, there) = self.group(root);
+    fn group_gone(&mut self, world: &World, root: EntityId, number: u32, shown: Step) {
+        let (packet, there) = self.group(world, root);
         if packet >= number || !there {
             return;
         }
@@ -575,8 +590,8 @@ impl Client {
         self.changes.push_back((shown, Change::Remove(root)));
     }
 
-    fn group(&self, root: EntityId) -> (u32, bool) {
-        let usual = (0, root < FIRST_RUNTIME_ENTITY_ID);
+    fn group(&self, world: &World, root: EntityId) -> (u32, bool) {
+        let usual = (0, world.level.map.is_fixed(root));
         self.groups.get(&root).copied().unwrap_or(usual)
     }
 
@@ -595,7 +610,7 @@ impl Client {
             } else {
                 None
             };
-            let (packet, there) = self.group(id);
+            let (packet, there) = self.group(world, id);
             if !there && packet < head.number {
                 let made = make_group(world, id, prefab.as_deref()).ok_or(game_net::OutOfBits)?;
                 for entity in &made {
@@ -609,8 +624,8 @@ impl Client {
         // The start is known from the level.
         if !self.known.contains_key(&id)
             && id < FIRST_RUNTIME_ENTITY_ID
-            && self.group(id).1
             && let Some((root, transform)) = in_level(world, id)
+            && self.group(world, root).1
         {
             let start = start_of(id, root == id, transform);
             self.known.insert(id, Known::new(root, start));
@@ -724,7 +739,9 @@ impl Client {
         let due = self.steps() - rest / STEP;
         self.clock.advance_view(due, 1.0 / self.speed);
         let view = self.clock.view;
+        world.assets.collect();
         self.show(world, scripts, view)?;
+        world.assets.end_step();
         world.simulate()?;
         let kept = self.keep(world, scripts);
         self.history.push_back(Frame {
@@ -1042,15 +1059,13 @@ impl Client {
         while let Some((_, change)) = take_first(&mut self.changes, due) {
             match change {
                 Change::Make(root, entities) => {
-                    if world.exists(root) {
-                        remove(world, scripts, root);
-                    }
-                    made.extend(entities.iter().map(|entity| entity.id));
-                    start_scripts(scripts, world.add(entities)?);
-                    world.stream.pick_up(root);
+                    remove(world, scripts, root);
+                    let needs = needs_of(&entities);
+                    self.held.insert(root, (entities, needs));
                 }
                 Change::Remove(root) => {
                     // It may be on its way back already.
+                    self.held.remove(&root);
                     remove(world, scripts, root);
                     if let Some(group) = world.level.map.group(root) {
                         world.stream.lay_down(root, group.home);
@@ -1058,6 +1073,26 @@ impl Client {
                 }
             }
         }
+
+        for root in self.held.keys().copied().collect::<Vec<_>>() {
+            let ready = |(_, needs): &(_, Vec<Need>)| world.files_ready(needs);
+            match self.held.get(&root).map_or(Ok(false), ready) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    // The game goes on without it.
+                    world.log(game_script::LogLevel::Error, &error);
+                    self.held.remove(&root);
+                    continue;
+                }
+            }
+            if let Some((entities, _)) = self.held.remove(&root) {
+                made.extend(entities.iter().map(|entity| entity.id));
+                start_scripts(scripts, world.add(entities)?);
+                world.stream.pick_up(root);
+            }
+        }
+        world.stream.held = self.held.len();
 
         let mut moved: Vec<(usize, EntityId, Transform, bool)> = Vec::new();
         let mut told: Vec<(EntityId, Rc<EntityState>, Rc<EntityState>)> = Vec::new();

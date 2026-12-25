@@ -48,6 +48,7 @@ pub fn play(source: Source<'_>, slot: &str, online: &Online) -> Result<(), Strin
         },
         seed: seed(),
         role: online.role(&folder)?,
+        smooth: true,
         ..GameOptions::default()
     };
     let title = project.document(&project.first)?.name.clone();

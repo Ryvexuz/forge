@@ -14,7 +14,7 @@ use super::state::{
 };
 
 /// Both sides have to be built from the same version of all this.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 pub const MAX_NAME: usize = 32;
 /// Commands in one packet, a third of a second.
@@ -95,6 +95,11 @@ pub enum FromServer {
     StopSound {
         round: u32,
         handle: u64,
+    },
+    /// Which layers of the level are on.
+    Layers {
+        round: u32,
+        layers: Vec<(String, bool)>,
     },
 }
 
@@ -222,6 +227,15 @@ impl FromServer {
                 out.varint(u64::from(*round), 6);
                 out.varint(*handle, 8);
             }
+            Self::Layers { round, layers } => {
+                out = head(7);
+                out.varint(u64::from(*round), 6);
+                out.varint(layers.len() as u64, 6);
+                for (name, on) in layers {
+                    out.text(name);
+                    out.flag(*on);
+                }
+            }
         }
         out.into_bytes()
     }
@@ -277,6 +291,10 @@ impl FromServer {
             6 => Self::StopSound {
                 round: read_round(input)?,
                 handle: input.varint(8)?,
+            },
+            7 => Self::Layers {
+                round: read_round(input)?,
+                layers: read_list(input, |input| Ok((input.text()?, input.flag()?)))?,
             },
             _ => return Err(OutOfBits),
         })
