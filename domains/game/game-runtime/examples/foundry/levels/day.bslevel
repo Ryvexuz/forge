@@ -157,8 +157,8 @@ asset coal_dust effect "effects/coal_dust.bsfx"
   bytes 1210
 
 asset coal_heap model "models/coal_heap.glb"
-  sha256 ad1fa80c4f89563ad34a130f13fbc583e3647a36462c213309e04ca3a920976d
-  bytes 256004
+  sha256 835874068f753f492f447f6e48ccc997c8df629f4643f9e5679fa18ba36b809e
+  bytes 424484
 
 asset colossus model "models/colossus.glb"
   sha256 443728b497c3a1600106574d2d59ac3d8b3e98ac86ba82cf34bf4a81bc647f82
@@ -181,12 +181,12 @@ asset crate model "models/crate.glb"
   bytes 2264
 
 asset crate_script script "scripts/crate.luau"
-  sha256 bdd800f6d320f54dd69ebaf38eb9eca466149df6c2fa969fa2b730af40294a10
-  bytes 378
+  sha256 8894d92e852082a5e10046df869ce70d8a7dae03a5bd63046c03dc133298996c
+  bytes 553
 
 asset display_script script "scripts/display.luau"
-  sha256 ea53a5be748d9761570d7d405eddee37e7612b6711e3cc2db36b8bd74cdaab02
-  bytes 16388
+  sha256 8b9b5e42178c831871aca1459b49d305dd700fae864a4c8666ad1a93f16d30d0
+  bytes 16669
 
 asset done effect "effects/done.bsfx"
   sha256 87a5a38a42215743741956d3ba03539fce3942e0a53fe392248edbe48c398651
@@ -481,8 +481,8 @@ asset pick effect "effects/pick.bsfx"
   bytes 719
 
 asset place_script script "scripts/place.luau"
-  sha256 bbdec696d035a7dd554db049b4fd7ddd19ed21fef992733b4bfeddebd2e03593
-  bytes 1881
+  sha256 c2df8e9f1eeb00a791b55c20782000fe69be7b2dc8c09050fd3dd32c9fe4fc25
+  bytes 2249
 
 asset plan_script script "scripts/lib/plan.luau"
   sha256 7c1215a219c8dfbc32b6a138dab662d25b872e2f3b7f997fdef0bc55cc54f082
@@ -529,8 +529,8 @@ asset rivet_4 sound "sounds/rivet_4.wav"
   bytes 36940
 
 asset rules_script script "scripts/rules.luau"
-  sha256 46bc89d45c5316b9f161d6582c8eda9a8a3900c25a8427d976a97d568a0f7718
-  bytes 8883
+  sha256 d6bbaad1fbd9a543cd6bb286be4796c53a8b07d7c68c6d6aaaca05cbdece03e3
+  bytes 8973
 
 asset saw_1 sound "sounds/saw_1.wav"
   sha256 3e606173cdc146de2a9de704df8da0ad944f74a863ac806ce61d74720eeab8ce
@@ -557,8 +557,8 @@ asset scrap_3 sound "sounds/scrap_3.wav"
   bytes 15644
 
 asset scrap_script script "scripts/scrap.luau"
-  sha256 b77d6a69ab9868f00ff90e1213c419cef585332aa19c128ba4beb69f9488e4ef
-  bytes 815
+  sha256 c8a53ea6769225d9b9ca9f28345cc80050e53c8e399b544f5ca55131e56cc4e7
+  bytes 790
 
 asset scrapper model "models/scrapper.glb"
   sha256 6428950c4b4053f0ed986bfb2c20a237c44eb26c7b1e1188f4b5debe69f7e4cd
@@ -845,8 +845,8 @@ asset worker_4 model "models/worker_4.glb"
   bytes 427796
 
 asset worker_script script "scripts/worker.luau"
-  sha256 6adfd9605bec14092f990f2e09980a4383677c017e92419b158909e517bb8653
-  bytes 12180
+  sha256 8a93c1cc1fde2649a5715834c3b1e663f38962a62b4cfe6e1dfadf66bbd29d1c
+  bytes 12183
 
 asset wreck_a model "models/wreck_a.glb"
   sha256 b703e301bcadf2f30787038190eb7a19c22f76734152367aafd2c68e280672a1
@@ -942,7 +942,7 @@ prefab brick_wall
   node 1 "Brick wall"
     model soft_wall
     collider box 3.4 2.3 0.4 static friction 0.6 offset 0 1.15 0
-    breakable bricks 0.42 0.23 0.2 strength 900 density 1700 held bottom seed 3 inside brick_color_texture color 0.8 0.7 0.65 dust chips sound hit_stone
+    breakable bricks 0.4 0.19 0.2 strength 900 density 1700 held bottom seed 3 inside brick_color_texture color 0.8 0.7 0.65 dust chips sound hit_stone
     tags wall
 
 prefab barricade
@@ -1612,19 +1612,19 @@ entity 121 "Bell"
   tags bell
 
 entity 122 "Start"
-  position -1.2 0 9
+  position -1.2 0 7.6
   tags start
 
 entity 123 "Start"
-  position 1.2 0 9
+  position 1.2 0 7.6
   tags start
 
 entity 124 "Start"
-  position -3.2 0 8.4
+  position -3.4 0 7
   tags start
 
 entity 125 "Start"
-  position 3 0 9.6
+  position 3 0 8.2
   tags start
 
 entity 126 "Gate"
@@ -1744,7 +1744,7 @@ entity 144 "Crate"
   rotation-degrees 0 10 0
   model crate
   collider box 1 1 1 static friction 0.6 offset 0 0.5 0
-  breakable planks 0.25 0.5 strength 500 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
   script crate_script
   tags crate
 
@@ -1753,7 +1753,7 @@ entity 145 "Crate"
   rotation-degrees 0 35 0
   model crate
   collider box 1 1 1 static friction 0.6 offset 0 0.5 0
-  breakable planks 0.25 0.5 strength 500 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
   script crate_script
   tags crate
 
@@ -1762,7 +1762,7 @@ entity 146 "Crate"
   rotation-degrees 0 5 0
   model crate
   collider box 1 1 1 static friction 0.6 offset 0 0.5 0
-  breakable planks 0.25 0.5 strength 500 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
   script crate_script
   tags crate
 
@@ -1771,7 +1771,7 @@ entity 147 "Crate"
   rotation-degrees 0 50 0
   model crate
   collider box 1 1 1 static friction 0.6 offset 0 0.5 0
-  breakable planks 0.25 0.5 strength 500 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
   script crate_script
   tags crate
 
@@ -1779,7 +1779,7 @@ entity 148 "Crate"
   position 24.5 0 8
   model crate
   collider box 1 1 1 static friction 0.6 offset 0 0.5 0
-  breakable planks 0.25 0.5 strength 500 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
   script crate_script
   tags crate
 
@@ -1788,7 +1788,7 @@ entity 149 "Crate"
   rotation-degrees 0 15 0
   model crate
   collider box 1 1 1 static friction 0.6 offset 0 0.5 0
-  breakable planks 0.25 0.5 strength 500 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
   script crate_script
   tags crate
 
@@ -1797,7 +1797,7 @@ entity 150 "Crate"
   rotation-degrees 0 25 0
   model crate
   collider box 1 1 1 static friction 0.6 offset 0 0.5 0
-  breakable planks 0.25 0.5 strength 500 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
   script crate_script
   tags crate
 
@@ -1806,7 +1806,7 @@ entity 151 "Crate"
   rotation-degrees 0 70 0
   model crate
   collider box 1 1 1 static friction 0.6 offset 0 0.5 0
-  breakable planks 0.25 0.5 strength 500 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
   script crate_script
   tags crate
 
@@ -1814,7 +1814,7 @@ entity 152 "Crate"
   position 11.8 0 9.8
   model crate
   collider box 1 1 1 static friction 0.6 offset 0 0.5 0
-  breakable planks 0.25 0.5 strength 500 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
   script crate_script
   tags crate
 
@@ -1822,7 +1822,7 @@ entity 153 "Crate"
   position -12 0 -9.9
   model crate
   collider box 1 1 1 static friction 0.6 offset 0 0.5 0
-  breakable planks 0.25 0.5 strength 500 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
+  breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside wood_color_texture dust splinters sound smash
   script crate_script
   tags crate
 

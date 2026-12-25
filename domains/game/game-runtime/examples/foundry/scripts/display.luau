@@ -113,13 +113,7 @@ end
 
 local function finish(rules)
 	local won, shift = rules:get("won"), rules:get("shift")
-	local score, before = math.floor(rules:get("score")), save.get("best_" .. shift, 0)
-	if score > before then
-		save.set("best_" .. shift, score)
-	end
-	if won then
-		save.set("won_" .. shift, true)
-	end
+	local score, before = math.floor(rules:get("score")), seen.best or save.get("best_" .. shift, 0)
 	for _, name in { "cards", "pause", "settings", "how", "hud" } do
 		ui.close(name)
 	end
@@ -264,6 +258,23 @@ local function warn(name, on, text, sound)
 	end
 	seen.warned[name] = on
 end
+
+calls({
+	-- The server tells everybody the result, and each computer keeps its own best.
+	keep = {
+		to = "all",
+		args = { "string", "number", "boolean" },
+		run = function(shift, score, won)
+			seen.best = save.get("best_" .. shift, 0)
+			if score > seen.best then
+				save.set("best_" .. shift, score)
+			end
+			if won then
+				save.set("won_" .. shift, true)
+			end
+		end,
+	},
+})
 
 function client_start()
 	panels.set_buses()

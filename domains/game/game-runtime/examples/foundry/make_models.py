@@ -497,12 +497,12 @@ def coal_heap():
     m.box((0, 0.75, -1.3), (4.0, 1.5, 0.2), WOOD, 0.02)
     m.shade = None
     dice = np.random.default_rng(4)
-    m.ball((0, -0.35, -0.35), (1.9, 1.55, 1.35), COAL, 14, 6, (0, 100))
-    for k in range(120):
+    m.ball((0, -0.55, -0.35), (1.9, 1.55, 1.35), COAL, 14, 6, (0, 100))
+    for k in range(210):
         a, r = dice.uniform(0, math.tau), math.sqrt(dice.random())
         x, z = 1.72 * r * math.cos(a), -0.3 + 1.35 * r * math.sin(a)
         y = max(0.0, -0.35 + 1.55 * math.sqrt(max(0, 1 - (x / 1.95) ** 2 - ((z + 0.35) / 1.5) ** 2)))
-        lump(m, (x, y, z), dice.uniform(0.12, 0.26), COAL, k)
+        lump(m, (x, y, z), dice.uniform(0.10, 0.22), COAL, k)
     # A shovel, so that everybody sees what this is for.
     m.tube([(1.15, 0.75, 0.95), (1.5, 1.75, 1.35)], 0.03, WOOD, 8)
     m.prism([(-0.16, 0), (0.16, 0), (0.16, 0.36), (0, 0.46), (-0.16, 0.36)], (1.15, 0.78, 0.95), (0.9, 0, -0.3),

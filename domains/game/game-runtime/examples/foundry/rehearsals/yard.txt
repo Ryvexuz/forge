@@ -1,0 +1,17 @@
+# What lies in the yard: a crate with scrap in it, and barrels that blow each other up.
+wait 10
+go me 0 13.5 by camera
+go me 3.2 14.5 by camera
+aim 4.6 0.5 18.9
+hold mouse:left
+until 240 heard smash
+let go mouse:left
+go me 4.4 17 by camera
+until 120 Rules scrap > 44
+expect heard scrap
+go me 2 13.6 by camera
+aim 5.2 0.6 17
+hold mouse:left
+until 120 heard big_boom
+let go mouse:left
+expect me hp < 101

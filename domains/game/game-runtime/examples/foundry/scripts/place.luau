@@ -21,10 +21,21 @@ function start()
 	end
 end
 
-local function fall()
+-- `from` is where the blow came from.
+local function fall(from)
 	entity:set("standing", false)
 	if state.wall and state.wall.valid then
 		state.wall:shatter()
+	end
+	-- Loose bricks stay on each other until something pushes them.
+	local out = entity.forward
+	if from and vector.dot(out, from - entity.position) < 0 then
+		out = -out
+	end
+	for index, height in { 0.5, 1.5 } do
+		task.delay(0.02 * index, function()
+			world.blast(entity.position + out * 0.9 + vector.create(0, height, 0), 2.6, 900, 5)
+		end)
 	end
 	audio.play("wall_falls", { at = entity.position })
 	effects.play("brick_dust", { at = entity.position + vector.create(0, 1, 0), size = 1.6, amount = 1.5 })
@@ -36,8 +47,8 @@ function fixed_update(dt)
 		return
 	end
 	state.look = 0.2
-	-- A wall with large holes does not stay up.
-	if (state.wall.broken or 0) > 0.34 then
+	-- Holes as large as a door bring down the rest.
+	if (state.wall.broken or 0) > 0.16 then
 		fall()
 	end
 end
@@ -49,15 +60,14 @@ function on_event(name, data)
 		audio.play("built", { at = entity.position })
 	elseif entity:get("standing") then
 		if name == "ram" then
-			world.blast(data, 1.5, 2600, 6)
-			fall()
+			fall(data)
 		elseif name == "saw" then
 			state.saws += 1
 			local out = mates.unit(mates.flat(data - entity.position))
 			state.wall:strike(260, entity.position + out * 0.2 + vector.create(math.random() - 0.5, 0.6, 0), 0.5)
 			effects.play("brick_dust", { at = entity.position + out * 0.3 + vector.create(0, 0.6, 0), size = 0.5, amount = 0.5 })
 			if state.saws >= 7 then
-				fall()
+				fall(data)
 			end
 		end
 	end

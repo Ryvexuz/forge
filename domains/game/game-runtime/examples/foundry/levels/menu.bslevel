@@ -29,10 +29,6 @@ asset barricade model "models/barricade.glb"
   sha256 fdd2049823bd73fab087ebce245f79bad46e47037ff47c13c323f8fc890392ef
   bytes 2344
 
-asset bell model "models/bell.glb"
-  sha256 6693c0180ad77a72e530a553fee85992c1922a5024a1365835bffd3f6d8c71e0
-  bytes 36260
-
 asset bell_1 sound "sounds/bell_1.wav"
   sha256 08a591f928bf1add06c8993df8af229cf95c57eeb09550963d35569e29edb980
   bytes 194318
@@ -114,8 +110,8 @@ asset coal_2 sound "sounds/coal_2.wav"
   bytes 36044
 
 asset coal_heap model "models/coal_heap.glb"
-  sha256 ad1fa80c4f89563ad34a130f13fbc583e3647a36462c213309e04ca3a920976d
-  bytes 256004
+  sha256 835874068f753f492f447f6e48ccc997c8df629f4643f9e5679fa18ba36b809e
+  bytes 424484
 
 asset colossus_1 sound "sounds/colossus_1.wav"
   sha256 848d4f1a26ba4413cb87699958563ba774619dc1eec52701cfb9eea17ec0c0b3
@@ -727,7 +723,7 @@ prefab brick_wall
   node 1 "Brick wall"
     model soft_wall
     collider box 3.4 2.3 0.4 static friction 0.6 offset 0 1.15 0
-    breakable bricks 0.42 0.23 0.2 strength 900 density 1700 held bottom seed 3 inside brick_color_texture color 0.8 0.7 0.65 dust chips sound hit_stone
+    breakable bricks 0.4 0.19 0.2 strength 900 density 1700 held bottom seed 3 inside brick_color_texture color 0.8 0.7 0.65 dust chips sound hit_stone
     tags wall
 
 prefab barricade
@@ -1315,8 +1311,3 @@ entity 129 "Worker"
   position -2.6 0 6.6
   rotation-degrees 0 60 0
   model worker_3 animation "loaded"
-
-entity 130 "Bell"
-  position 4.6 0 7.4
-  rotation-degrees 0 -30 0
-  model bell animation "idle"

@@ -107,6 +107,7 @@ local function finish(won)
 	add("score", math.floor((math.max(0, waves) * 100 + (if won then 500 + 5 * entity:get("iron") else 0)) * grade().score))
 	entity:set("won", won)
 	entity:set("phase", "over")
+	world.find("Display"):call("keep", settings.shift, math.floor(entity:get("score")), won)
 	world.broadcast("shift_over", won)
 	if won then
 		game.win("The furnace stands.")

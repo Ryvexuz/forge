@@ -102,7 +102,7 @@ local function look(dt)
 	pitch -= (input.value("look_y") * 13 + input.value("turn_y") * 110 * dt) * sense * up
 	local help = entity:get("help")
 	if help > 0 and input.down("fire") and not entity:get("loaded") then
-		local way = target(if help == 2 then 60 else 7, if help == 2 then 24 else 30)
+		local way = target(if help == 2 then 180 else 7, if help == 2 then 24 else 30)
 		if way then
 			local share = math.min(1, dt * (if help == 2 then 12 else 5))
 			local flat = vector.magnitude(mates.flat(way))
@@ -148,9 +148,9 @@ local function shoot()
 		if other:has_tag("machine") or other:has_tag("barrel") then
 			other:send("hit", { amount = amount, at = hit.point, from = from, by = entity })
 		elseif other:has_tag("wall") then
-			other:strike(70, hit.point - hit.normal * 0.1, 0.35)
+			other:strike(240, hit.point - hit.normal * 0.1, 0.42)
 		elseif other:has_tag("crate") then
-			other:strike(60, hit.point, 0.5)
+			other:strike(200, hit.point, 0.6)
 		end
 	end
 end

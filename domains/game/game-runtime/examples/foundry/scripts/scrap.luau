@@ -4,6 +4,7 @@ local state = persist({ age = 0 })
 
 function fixed_update(dt)
 	state.age += dt
+	entity.rotation = vector.create(0, 70 * state.age, 0)
 	if state.age > 40 then
 		entity:destroy()
 		return
@@ -20,8 +21,4 @@ function fixed_update(dt)
 		end
 		entity.position += mates.unit(way) * math.min(vector.magnitude(way), (11 - 2 * far) * dt)
 	end
-end
-
-function frame_update(dt)
-	entity.rotation += vector.create(0, 70 * dt, 0)
 end

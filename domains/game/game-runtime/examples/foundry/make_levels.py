@@ -111,7 +111,7 @@ SOFT = {(-8, -12): 0, (8, -12): 0, (-8, 12): 0, (8, 12): 0, (-14, -2): 90, (-14,
 def walls(level):
     level.prefab("brick_wall", ("Brick wall", [
         "model @models/soft_wall.glb", "collider box 3.4 2.3 0.4 static friction 0.6 offset 0 1.15 0",
-        "breakable bricks 0.42 0.23 0.2 strength 900 density 1700 held bottom seed 3 inside @textures/brick_color.jpg color 0.8 0.7 0.65 dust @effects/chips.bsfx sound hit_stone", "tags wall"]))
+        "breakable bricks 0.4 0.19 0.2 strength 900 density 1700 held bottom seed 3 inside @textures/brick_color.jpg color 0.8 0.7 0.65 dust @effects/chips.bsfx sound hit_stone", "tags wall"]))
     level.prefab("barricade", ("Barricade", [
         "model @models/barricade.glb", "collider box 3.2 1.56 0.22 static friction 0.6 offset 0 0.78 0",
         "breakable planks 0.26 0.9 strength 1500 density 700 held bottom seed 5 inside @textures/wood_color.jpg dust @effects/splinters.bsfx sound hit_stone", "tags wall"]))
@@ -158,7 +158,7 @@ def shift(name, title, night):
     e("Display", (0, 0, 0), 0, "script @scripts/display.luau")
     e("Camera", (0, 4, 14), 0, "camera fov 62 near 0.1 far 400 active", "script @scripts/camera.luau")
     e("Bell", (4.6, 0, 7.4), -30, 'model @models/bell.glb animation "idle"', solid(0.9, 2.3, 0.5), "script @scripts/bell.luau", "tags bell")
-    for x, z in ((-1.2, 9), (1.2, 9), (-3.2, 8.4), (3.0, 9.6)):
+    for x, z in ((-1.2, 7.6), (1.2, 7.6), (-3.4, 7), (3.0, 8.2)):
         e("Start", (x, 0, z), 0, "tags start")
     for x, z, turn in ((0, -YARD_Z - 1.3, 180), (0, YARD_Z + 1.3, 0), (-YARD_X - 1.3, 20, -90), (YARD_X + 1.3, -12, 90)):
         e("Gate", (x, 0.05, z), turn, "tags gate")
@@ -171,7 +171,7 @@ def shift(name, title, night):
           f"param ready bool {'true' if k == 0 and not night else 'false'}", "tags site")
     for x, z, turn in ((-17.5, -14.5, 10), (-18.8, -14.2, 35), (17.5, 12.6, 5), (17.2, 14, 50), (24.5, 8, 0), (-24.4, 10, 15), (-3.8, -19.6, 25), (4.6, 18.9, 70), (11.8, 9.8, 0), (-12, -9.9, 0)):
         e("Crate", (x, 0, z), turn, "model @models/crate.glb", "collider box 1 1 1 static friction 0.6 offset 0 0.5 0",
-          "breakable planks 0.25 0.5 strength 500 density 500 held bottom seed 2 inside @textures/wood_color.jpg dust @effects/splinters.bsfx sound smash",
+          "breakable planks 0.2 0.4 strength 120 density 500 held bottom seed 2 inside @textures/wood_color.jpg dust @effects/splinters.bsfx sound smash",
           "script @scripts/crate.luau", "tags crate")
     for x, z in ((-5, -18.6), (5.6, -20), (5.2, 17), (-6, 19.2), (-23.6, 15.4), (23.8, -7.4), (23.2, -16.4), (-17.2, 4.4)):
         e("Barrel", (x, 0, z), 0, "model @models/barrel.glb", solid(0.66, 1.05, 0.66), "script @scripts/barrel.luau", "tags barrel")
@@ -190,7 +190,7 @@ def menu():
         e("Brick wall", (x, 0, z), turn, "model @models/soft_wall.glb")
     for seat, clip, x, z, turn in ((1, "idle", 5.6, 6.4, 40), (2, "work", 1.4, 5.0, 10), (3, "loaded", -2.6, 6.6, 60)):
         e("Worker", (x, 0, z), turn, f'model @models/worker_{seat}.glb animation "{clip}"')
-    e("Bell", (4.6, 0, 7.4), -30, 'model @models/bell.glb animation "idle"')
+    
     level.write("menu")
 
 
