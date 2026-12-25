@@ -208,6 +208,7 @@ impl PreviewStage {
                 sky: &scene.sky,
                 sun: scene.sun.as_ref(),
                 fog: None,
+                wind: [0.0; 3],
                 models: models.collect(),
                 far: Vec::new(),
                 lights: lamps_of(&scene.effects).collect(),

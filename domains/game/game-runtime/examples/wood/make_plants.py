@@ -324,7 +324,7 @@ def broadleaf(seed, tall, color, bark_colors, spread_out=1.0, cards=2):
     rng = np.random.default_rng(seed)
     plant = Plant()
     wood = plant.look("bark", *bark(seed, *bark_colors))
-    green = plant.look("leaves", leaves(seed, color), cut=True, rough=0.75, through=0.4)
+    green = plant.look("leaves", leaves(seed, color), cut=True, rough=0.9, through=0.4)
     middle = np.array([0, tall * 0.66, 0])
     size = np.array([tall * 0.4 * spread_out, tall * 0.36, tall * 0.4 * spread_out])
     ends = []
@@ -338,9 +338,15 @@ def broadleaf(seed, tall, color, bark_colors, spread_out=1.0, cards=2):
             at = at + ahead * length / steps
             points.append(at)
             radii.append(radius * (1 - (0.45 if depth < 4 else 0.8) * (i + 1) / steps))
+        line = list(points)
         if depth == 0:
             radii[0] *= 1.5
-            points[0] = points[0] - UP * 0.3
+            points[0] = line[0] = points[0] - UP * 0.3
+        elif depth < 3:
+            # It grows out of the middle of another, and its end must not look out on the other side.
+            first = unit(points[1] - points[0])
+            points.insert(1, points[0] + first * radius * 1.3)
+            radii = [radius * 0.4, *radii]
         plant.tube(wood, points, radii, [10, 7, 5, 4, 3][min(depth, 4)])
         if depth >= 3:
             ends.extend((p, ahead) for p in points[1:])
@@ -352,7 +358,7 @@ def broadleaf(seed, tall, color, bark_colors, spread_out=1.0, cards=2):
             t = 1.0 if i == 0 else rng.uniform(0.35, 0.95)
             place = min(int(t * steps), steps - 1)
             f = t * steps - place
-            start = points[place] * (1 - f) + points[place + 1] * f
+            start = line[place] * (1 - f) + line[place + 1] * f
             side = across(ahead)[0]
             angle = 0.25 if i == 0 else rng.uniform(0.7, 1.1) * spread_out
             way = turned(turned(ahead, side, angle), ahead, around + i * 2.4)

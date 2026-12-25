@@ -62,7 +62,7 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 | Block | Lines |
 |---|---|
 | `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
-| `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `mix`, `mix-row` |
+| `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `plant`, `mix`, `mix-row` |
 | `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below. `parent-joint "NAME"` puts a child [on a joint](#on-a-joint) |
@@ -385,6 +385,42 @@ heights, the mix and holes in tiles of 128 by 128 cells, at several levels of de
 only reads what is near. `size` stays the side in metres and `layer` lines stay here, as many as the
 file has. The format is described in [`land.rs`](../src/land.rs): up to 32,768 cells along a side,
 heights up to 16,000 m in steps of 1/512 m.
+
+### Plants
+
+A `plant` line lets one kind of thing grow on the ground: trees, bushes, flowers, stones, or grass, one blade at
+a time. A level says where a kind likes to be and never names a single plant. Where they stand follows from
+the line and the ground alone, so everybody who plays together has the same wood without a word about it.
+
+```terrain
+plant oak model oak on Turf every 11 size 0.8 1.35 slope 0 32 groups 60 0.35 sink 0.12 sway 1 reach 900 solid 0.36 4
+plant grass on Turf every 0.1 size 0.12 0.42 color 0.2 0.3 0.07 varied 0.45 reach 60
+```
+
+The words come in this order, and all but the name may be left out:
+
+| Word | Meaning | Without it: models | blades |
+| --- | --- | --- | --- |
+| `model ASSET` | what grows. Without it blades of grass do | | |
+| `on LAYER` | the layer of the ground it grows on. Where the layer has half of the ground, half as many stand there | everywhere | everywhere |
+| `every METRES` | how close two of them are at most, on average | 6 | 0.16 |
+| `size LEAST MOST` | a factor for a model, and the height of a blade in metres | 0.8 1.25 | 0.15 0.4 |
+| `slope LEAST MOST` | how steep the ground may be, in degrees | 0 40 | 0 40 |
+| `heights LEAST MOST` | how high the ground may be, in metres | any | any |
+| `groups METRES GAPS` | grows in groups about as wide, which leave this share of the ground empty | evenly | evenly |
+| `leans SHARE` | 0 grows straight up, 1 square to the ground | 0 | 0 |
+| `sink METRES` | how deep the foot is in the ground, for size 1 | 0 | 0 |
+| `color R G B` | multiplied with a model's own, or the colour of the tips of blades | 1 1 1 | 0.22 0.34 0.09 |
+| `varied SHARE` | how much darker some are than others | 0.15 | 0.3 |
+| `sway AMOUNT` | how far the `wind` of the level moves it | 0 | 1 |
+| `reach METRES` | how far away the last ones are drawn | 250 | 60 |
+| `shadows` or `no-shadows` | | shadows | none |
+| `solid RADIUS HEIGHT` | an upright capsule for size 1 that walkers, bodies and rays run into and paths lead around | nothing | nothing |
+
+A level has at most 32 kinds. Two solid ones are at least 0.5 m apart, others 0.05 m, and `reach` is at most 1,000
+times `every`. The foot of a model is its origin, and +Y is up. A model needs no simpler versions for the
+distance: the game makes them. A material whose light goes through (`KHR_materials_diffuse_transmission`) makes
+leaves glow against the sun.
 
 ## Assets
 

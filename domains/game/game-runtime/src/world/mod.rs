@@ -23,6 +23,7 @@ mod feet;
 mod floor;
 mod game;
 mod goals;
+mod greenery;
 mod ground;
 mod input;
 mod joints;

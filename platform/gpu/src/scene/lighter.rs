@@ -1,0 +1,166 @@
+//! A plant with fewer leaves and twigs, for where it is too small in the picture to count them.
+use super::model::{Geometry, Model, Part, half_box, sphere};
+use super::{Vec3, sub};
+use scene::gltf::GlbAlphaMode;
+use std::collections::BTreeMap;
+
+/// One of so many pieces that are cut out stays, and is this much larger.
+const KEEPS: usize = 3;
+const LARGER: f32 = 1.42;
+/// With fewer pieces than this every one counts.
+const FEW: usize = 24;
+/// Solid pieces that are longer than this part of the whole model stay.
+const LONG: f32 = 0.2;
+
+/// Triangles that hang together, by the least of their corners.
+fn pieces(indices: &[u32]) -> Vec<Vec<[u32; 3]>> {
+    fn root(over: &mut BTreeMap<u32, u32>, mut at: u32) -> u32 {
+        loop {
+            let up = *over.entry(at).or_insert(at);
+            if up == at {
+                return at;
+            }
+            let next = over[&up];
+            over.insert(at, next);
+            at = next;
+        }
+    }
+    let triangles = indices.as_chunks::<3>().0;
+    let mut over = BTreeMap::new();
+    for triangle in triangles {
+        let roots = triangle.map(|corner| root(&mut over, corner));
+        let least = roots.into_iter().min().unwrap_or(0);
+        for corner in roots {
+            over.insert(corner, least);
+        }
+    }
+    let mut out: BTreeMap<u32, Vec<[u32; 3]>> = BTreeMap::new();
+    for triangle in triangles {
+        let own = root(&mut over, triangle[0]);
+        out.entry(own).or_default().push(*triangle);
+    }
+    out.into_values().collect()
+}
+
+impl Model {
+    /// The same with a third of its leaves, each of them larger, and without its smallest twigs.
+    /// `None` when that would leave out hardly anything. What bends keeps the pose of its file.
+    ///
+    /// It takes every group of triangles that are joined with each other for one piece, which suits
+    /// plants and little else.
+    #[must_use]
+    pub fn lighter(&self) -> Option<Self> {
+        if !self.skin.is_empty() || !self.deltas.is_empty() {
+            return None;
+        }
+        let whole = self.bounds().1;
+        let mut out = Self {
+            positions: Vec::new(),
+            frames: Vec::new(),
+            looks: Vec::new(),
+            indices: Vec::new(),
+            parts: Vec::new(),
+            ..self.clone()
+        };
+        for part in &self.parts {
+            let shape = &part.geometry;
+            let range = shape.first_index as usize..(shape.first_index + shape.indices) as usize;
+            let mut all = pieces(&self.indices[range]);
+            let cut = self.materials[part.material].alpha_mode == GlbAlphaMode::Mask;
+            let mut larger = 1.0;
+            if cut && all.len() >= FEW {
+                // Neighbours in the list are most often neighbours in the plant.
+                let mut at = 0;
+                all.retain(|_| {
+                    at += 1;
+                    at % KEEPS == 1
+                });
+                larger = LARGER;
+            } else if !cut && all.len() >= FEW {
+                let long = |piece: &Vec<[u32; 3]>| {
+                    let corners = piece.iter().flatten();
+                    let (_, radius) = sphere(corners.map(|i| self.positions[*i as usize]));
+                    radius * 2.0 > LONG * whole
+                };
+                all.retain(long);
+            }
+            if all.is_empty() {
+                continue;
+            }
+            let geometry = out.take_pieces(self, &all, larger, shape.tangents);
+            out.parts.push(Part {
+                geometry,
+                ..part.clone()
+            });
+        }
+        (out.indices.len() * 10 < self.indices.len() * 8 && !out.parts.is_empty()).then_some(out)
+    }
+
+    fn take_pieces(
+        &mut self,
+        from: &Self,
+        pieces: &[Vec<[u32; 3]>],
+        larger: f32,
+        tangents: bool,
+    ) -> Geometry {
+        let (first_index, first_vertex) = (self.indices.len(), self.positions.len());
+        for piece in pieces {
+            let corners = piece.iter().flatten().map(|i| from.positions[*i as usize]);
+            let (middle, _) = sphere(corners);
+            let mut known: BTreeMap<u32, u32> = BTreeMap::new();
+            for index in piece.iter().flatten() {
+                let next = self.positions.len() as u32;
+                let own = *known.entry(*index).or_insert_with(|| {
+                    let i = *index as usize;
+                    let away = sub(from.positions[i], middle);
+                    let at: Vec3 = std::array::from_fn(|k| middle[k] + away[k] * larger);
+                    self.positions.push(at);
+                    self.frames.push(from.frames[i]);
+                    self.looks.push(from.looks[i]);
+                    next
+                });
+                self.indices.push(own);
+            }
+        }
+        let points = || self.positions[first_vertex..].iter().copied();
+        let (center, radius) = sphere(points());
+        Geometry {
+            first_index: first_index as u32,
+            indices: (self.indices.len() - first_index) as u32,
+            first_vertex: first_vertex as u32,
+            vertices: (self.positions.len() - first_vertex) as u32,
+            targets: 0,
+            deltas: 0,
+            center,
+            radius,
+            half: half_box(points(), center),
+            reach: Vec::new(),
+            joints: Vec::new(),
+            tangents,
+        }
+    }
+
+    /// How many triangles are drawn for it.
+    #[must_use]
+    pub fn triangles(&self) -> u32 {
+        self.parts
+            .iter()
+            .map(|part| part.geometry.indices / 3)
+            .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn triangles_that_share_corners_are_one_piece() {
+        let found = pieces(&[
+            0, 1, 2, 10, 11, 12, 2, 3, 0, 12, 13, 10, 20, 21, 22, 3, 4, 5,
+        ]);
+        let sizes: Vec<usize> = found.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [3, 2, 1]);
+        assert_eq!(found[0], [[0, 1, 2], [2, 3, 0], [3, 4, 5]]);
+    }
+}

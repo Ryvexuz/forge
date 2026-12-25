@@ -289,10 +289,25 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
         let renderer = scene.renderer_mut();
         all.push(Grown {
-            levels: vec![StandLevel {
-                model: renderer.add_model(&model)?,
-                from: kind.flat,
-            }],
+            levels: {
+                let mut levels = vec![StandLevel {
+                    model: renderer.add_model(&model)?,
+                    from: kind.flat,
+                }];
+                if let Some(lighter) = model.lighter() {
+                    levels[0].from = kind.flat * 4.0;
+                    levels.push(StandLevel {
+                        model: renderer.add_model(&lighter)?,
+                        from: kind.flat,
+                    });
+                    println!(
+                        "  {} and {} triangles",
+                        model.triangles(),
+                        lighter.triangles()
+                    );
+                }
+                levels
+            },
             flat: renderer.add_model(&flat)?,
             reach: kind.reach,
             shadows: kind.shadows,

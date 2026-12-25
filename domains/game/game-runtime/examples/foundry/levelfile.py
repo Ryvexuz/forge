@@ -43,6 +43,8 @@ class Level:
         if kind == "model":
             length = struct.unpack("<I", data[12:16])[0]
             for image in json.loads(data[20:20 + length]).get("images", []):
+                if "uri" not in image:
+                    continue
                 self.use("textures/" + Path(image["uri"]).name)
         elif kind == "effect":
             for picture in re.findall(rb'"picture": "\.\./([^"]+)"', data):

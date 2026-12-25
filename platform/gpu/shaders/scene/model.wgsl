@@ -445,8 +445,14 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 color = color + light * f * boost
                     * (grain_shine(s, ray.shine, h, t, b, along, lean) * lean * ray.focus);
             }
-        } else if (!has(LEAF) || faces(s.normal, ray)) {
+        } else if (!has(LEAF)) {
             color = color + light * reflect_light(s, ray, boost);
+        } else if (faces(s.normal, ray)) {
+            // Leaves lie in all directions, whatever the normals of a crown say. The more the light
+            // comes from ahead, the fewer of them have it and the eye on the same side, and only
+            // those are glossy.
+            let same = 0.5 + 0.5 * dot(s.view, ray.shine);
+            color = color + light * reflect_light(s, ray, boost * same * same);
         }
         if (has(LEAF)) {
             color = color + light * leaf * (max(-dot(s.normal, ray.matte), 0.0) / PI);

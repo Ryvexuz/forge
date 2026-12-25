@@ -11,9 +11,11 @@ use std::sync::Arc;
 use foundation::rng::SplitMix64;
 use foundation::vec::Vec3;
 use game_physics::Post;
+use gpu::scene::Region;
 use live_link::land::{Land, LandTile, TILE, TILE_POINTS, TileId};
 use live_link::level_document::{LayerMix, Plant, Terrain};
 
+use super::floor::change;
 use super::ground::Ground;
 
 /// Column and row of a plant in the grid of its kind.
@@ -49,6 +51,12 @@ impl Area {
         x: [f64::NEG_INFINITY, f64::INFINITY],
         z: [f64::NEG_INFINITY, f64::INFINITY],
     };
+
+    /// Whether they have any place in common.
+    pub fn meets(&self, other: &Self) -> bool {
+        let both = |a: [f64; 2], b: [f64; 2]| a[0] <= b[1] && b[0] <= a[1];
+        both(self.x, other.x) && both(self.z, other.z)
+    }
 }
 
 /// What plants need to know about the ground. Copies share everything.
@@ -134,7 +142,71 @@ impl Soil {
         })
     }
 
-    fn size(&self) -> f64 {
+    /// Where other plants may stand on the new ground. `None` when that is everywhere.
+    pub fn changes(&self, new: &Self) -> Option<Vec<Area>> {
+        // More places than this are not worth telling apart.
+        const MOST: usize = 256;
+        match (self, new) {
+            (Self::Grid(old), Self::Grid(new)) => {
+                let size = f64::from(old.ground.size);
+                let mixes = |bed: &Bed| bed.mix.as_ref().map(|mix| (mix.ncols, mix.nrows));
+                if (old.ground.size, old.ground.columns, old.ground.rows)
+                    != (new.ground.size, new.ground.columns, new.ground.rows)
+                    || (mixes(old), &old.layers) != (mixes(new), &new.layers)
+                {
+                    return None;
+                }
+                let area = |region: Region, columns: usize, rows: usize| {
+                    let ends = |first: u32, count: u32, points: usize| {
+                        let place = |point: f64| (point / (points - 1) as f64 - 0.5) * size;
+                        // A point counts as far as its neighbours.
+                        [
+                            place(f64::from(first) - 1.0),
+                            place(f64::from(first + count)),
+                        ]
+                    };
+                    Area {
+                        x: ends(region.column, region.columns, columns),
+                        z: ends(region.row, region.rows, rows),
+                    }
+                };
+                let ground = &new.ground;
+                let heights = change(&old.ground.heights, &ground.heights, ground.columns, 1);
+                let mut out: Vec<Area> = (heights.into_iter())
+                    .map(|region| area(region, ground.columns, ground.rows))
+                    .collect();
+                if let (Some(old), Some(mix)) = (&old.mix, &new.mix) {
+                    let shares = change(&old.shares, &mix.shares, mix.ncols, new.layers.len());
+                    out.extend(shares.map(|region| area(region, mix.ncols, mix.nrows)));
+                }
+                Some(out)
+            }
+            (
+                Self::Wide { land, size, layers },
+                Self::Wide {
+                    land: other,
+                    size: wide,
+                    layers: names,
+                },
+            ) if size == wide && layers == names && land.tiles() == other.tiles() => {
+                let tiles = land.differences(other);
+                let tiles = tiles.iter().filter(|tile| tile.level == 0);
+                let side = size / land.tiles() as f64;
+                let ends = |n: usize| [n as f64, (n + 1) as f64].map(|n| n * side - size * 0.5);
+                let out: Vec<Area> = tiles
+                    .take(MOST + 1)
+                    .map(|tile| Area {
+                        x: ends(tile.column),
+                        z: ends(tile.row),
+                    })
+                    .collect();
+                (out.len() <= MOST).then_some(out)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn size(&self) -> f64 {
         match self {
             Self::Grid(bed) => f64::from(bed.ground.size),
             Self::Wide { size, .. } => *size,

@@ -1,9 +1,14 @@
 //! What grows on the ground and is in the way.
 
+use std::time::{Duration, Instant};
+
 use foundation::vec::Vec3;
-use game_runtime::world::Game;
+use game_runtime::world::{Game, Show};
 use game_script::{GameHost as _, NavHost as _, Ray, ScriptValue, Walking};
+use gpu::scene::{CapturedImage, SceneCapture, SceneStats};
 use live_link::land::Land;
+use live_link::level::TerrainHeightfield;
+use live_link::level_document::{LevelDocument, Terrain};
 
 use crate::support::{Folder, cube, position, start, wait};
 
@@ -102,4 +107,190 @@ fn walkers_find_a_way_between_the_trunks() {
         // The goal itself may be in a trunk.
         assert!(far < 2.0, "{far} m away at {at:?}");
     }
+}
+
+/// A game that looks down on a few kinds of plants, and how many it draws.
+struct Seen {
+    show: Show,
+    capture: SceneCapture,
+}
+
+impl Seen {
+    fn new() -> Self {
+        Self {
+            show: Show::default(),
+            capture: SceneCapture::new().unwrap(),
+        }
+    }
+
+    fn draw(&mut self, game: &Game) -> (SceneStats, CapturedImage) {
+        let Self { show, capture } = self;
+        show.sync(game, capture.renderer_mut()).unwrap();
+        let image = show.frame(&game.picture(), 0.0, |frame| capture.capture(frame, 96, 64));
+        assert_eq!(show.take_notes(), [""; 0]);
+        (capture.renderer().stats(), image.unwrap())
+    }
+
+    /// Draws until all that is missing has grown, a frame at a time.
+    fn settle(&mut self, game: &Game) -> (SceneStats, CapturedImage) {
+        let begin = Instant::now();
+        while (self.show).follow_ground(game.picture().view.eye, self.capture.renderer_mut()) {
+            assert!(begin.elapsed() < Duration::from_secs(30), "it never ends");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.draw(game)
+    }
+}
+
+fn garden(folder: &Folder, size: f32, plants: &str, eye: [f32; 3]) -> std::path::PathBuf {
+    folder.write("cube.glb", &cube(6));
+    let [x, y, z] = eye;
+    let body = format!(
+        "world\n  size {size} 100 {size}\nterrain\n  size {size}\n  layer Moss\n  layer Sand\n{plants}  \
+         mix 2 2\n  mix-row 0 ff0000ff\n  mix-row 1 ff0000ff\n\
+         entity 1 \"Eye\"\n  position {x} {y} {z}\n  rotation-degrees -90 0 0\n  \
+         camera fov 90 near 0.1 far 500 active\n"
+    );
+    folder.level("garden", &[("cube", "cube.glb")], &body)
+}
+
+#[test]
+fn the_first_picture_shows_all_that_grows() {
+    let folder = Folder::new("plants-first");
+    let bare = start(&garden(&folder, 64.0, "", [0.0, 20.0, 0.0]));
+    let mut seen = Seen::new();
+    let (stats, empty) = seen.draw(&bare);
+    assert_eq!((stats.plants, stats.blades), (0, 0));
+
+    let plants = "  plant Block model cube every 4 size 0.5 0.5 color 1 0.1 0.1 reach 60\n  \
+                  plant Grass on Moss every 0.4 size 0.3 0.6 reach 60\n";
+    let game = start(&garden(&folder, 64.0, plants, [0.0, 20.0, 0.0]));
+    let (stats, image) = seen.draw(&game);
+    // 60 by 40 metres are in view, and one side of them has little moss.
+    assert!((100..=200).contains(&stats.plants), "{stats:?}");
+    assert!((6_000..13_000).contains(&stats.blades), "{stats:?}");
+    assert_ne!(empty.rgba, image.rgba);
+    let (again, same) = seen.settle(&game);
+    assert_eq!((again.plants, again.blades), (stats.plants, stats.blades));
+    assert!(
+        same.rgba == image.rgba,
+        "the first picture is like the next"
+    );
+    // And nothing of it is left on other ground.
+    let (stats, last) = seen.draw(&bare);
+    assert_eq!((stats.plants, stats.blades), (0, 0));
+    assert!(last.rgba == empty.rgba);
+}
+
+#[test]
+fn plants_come_and_go_with_whoever_looks() {
+    let folder = Folder::new("plants-follow");
+    let plants = "  plant Block model cube every 4 size 0.5 0.5 reach 40\n";
+    let level = |x: f32| garden(&folder, 1_000.0, plants, [x, 20.0, 0.0]);
+    let there = start(&level(300.0));
+    let count = Seen::new().draw(&there).0.plants;
+    assert!(count > 50, "{count}");
+
+    let here = start(&level(-300.0));
+    let mut seen = Seen::new();
+    assert!(seen.draw(&here).0.plants > 50);
+    // Somebody far away looks at the same level.
+    let mut picture = here.picture();
+    picture.view = there.picture().view;
+    let Seen { show, capture } = &mut seen;
+    let mut look = |show: &mut Show| {
+        show.frame(&picture, 0.0, |frame| capture.capture(frame, 96, 64))
+            .unwrap();
+        capture.renderer().stats().plants
+    };
+    assert_eq!(look(show), 0);
+    let eye = picture.view.eye;
+    let begin = Instant::now();
+    while show.follow_ground(eye, capture.renderer_mut()) {
+        assert!(begin.elapsed() < Duration::from_secs(30), "it never ends");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut look = |show: &mut Show| {
+        show.frame(&picture, 0.0, |frame| capture.capture(frame, 96, 64))
+            .unwrap();
+        capture.renderer().stats().plants
+    };
+    assert_eq!(look(show), count);
+}
+
+#[test]
+fn a_brush_moves_only_the_plants_under_it() {
+    let folder = Folder::new("plants-brush");
+    let plants = "  plant Block model cube every 4 size 0.5 0.5 reach 60\n  \
+                  plant Grass every 0.5 size 0.3 0.6 reach 40\n";
+    let level = garden(&folder, 64.0, plants, [0.0, 20.0, 0.0]);
+    let game = start(&level);
+    let mut seen = Seen::new();
+    let (before, first) = seen.draw(&game);
+    let mut terrain = LevelDocument::load_from_path(&level)
+        .unwrap()
+        .terrain
+        .unwrap();
+    let points = 33;
+    let mut heights = vec![0.0; points * points];
+    let flat = |heights: &[f32]| TerrainHeightfield {
+        ncols: points,
+        nrows: points,
+        heights: heights.to_vec(),
+    };
+    terrain.heightfield = Some(flat(&heights));
+    let mut set = |seen: &mut Seen, terrain: &Terrain| {
+        let renderer = seen.capture.renderer_mut();
+        (seen.show)
+            .set_ground(Some(terrain), |_| None, renderer)
+            .unwrap();
+        // The old ones are there until the new ones are.
+        let image = (seen.show)
+            .frame(&game.picture(), 0.0, |frame| {
+                seen.capture.capture(frame, 96, 64)
+            })
+            .unwrap();
+        assert_eq!(seen.capture.renderer().stats().plants, before.plants);
+        let begin = Instant::now();
+        while (seen.show).follow_ground(game.picture().view.eye, seen.capture.renderer_mut()) {
+            assert!(begin.elapsed() < Duration::from_secs(30), "it never ends");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(image);
+        (seen.show)
+            .frame(&game.picture(), 0.0, |frame| {
+                seen.capture.capture(frame, 96, 64)
+            })
+            .unwrap()
+    };
+    let same = set(&mut seen, &terrain);
+    // The same ground in finer steps, so that light may be rounded differently on it.
+    let gap = (same.rgba.iter().zip(&first.rgba)).map(|(a, b)| a.abs_diff(*b));
+    assert!(gap.max() <= Some(1));
+    // A hill in one corner.
+    for i in 0..8 {
+        for k in 0..8 {
+            heights[i * points + k] = 4.0;
+        }
+    }
+    terrain.heightfield = Some(flat(&heights));
+    let hill = set(&mut seen, &terrain);
+    let far = |image: &CapturedImage| {
+        let row = |y: u32| (56..96).map(move |x| image.pixel(x, y));
+        (30..64).flat_map(row).collect::<Vec<_>>()
+    };
+    assert_eq!(far(&hill), far(&same));
+    assert_ne!(hill.rgba, same.rgba);
+    // Without its line, a kind is gone.
+    terrain.plants.truncate(1);
+    let renderer = seen.capture.renderer_mut();
+    (seen.show)
+        .set_ground(Some(&terrain), |_| None, renderer)
+        .unwrap();
+    (seen.show)
+        .frame(&game.picture(), 0.0, |frame| {
+            seen.capture.capture(frame, 96, 64)
+        })
+        .unwrap();
+    assert_eq!(seen.capture.renderer().stats().blades, 0);
 }

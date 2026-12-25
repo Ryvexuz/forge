@@ -176,9 +176,22 @@ struct Group {
     solids: Vec<u32>,
 }
 
-/// Placements for each shape, before they go to the card.
+/// Placements for each shape, before they go to the card, and how far away each is.
 #[derive(Default)]
-pub(super) struct Heap(Vec<Vec<Placement>>);
+pub(super) struct Heap(Vec<Vec<(f32, Placement)>>);
+
+impl Heap {
+    fn put(&mut self, slot: usize, away: f32, placement: Placement) {
+        self.0[slot].push((away, placement));
+    }
+
+    /// Has near ones hide what is behind them.
+    fn sort(&mut self) {
+        for copies in &mut self.0 {
+            copies.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        }
+    }
+}
 
 /// All shapes that the stands of a frame need.
 pub(super) struct Shapes {
@@ -277,8 +290,10 @@ impl Shapes {
             for group in groups {
                 let first = rows.len() as u32;
                 match &group.place {
-                    None => rows.extend_from_slice(copies),
-                    Some(place) => rows.extend(copies.iter().map(|copy| copy.within(place))),
+                    None => rows.extend(copies.iter().map(|(_, copy)| copy)),
+                    Some(place) => {
+                        rows.extend(copies.iter().map(|(_, copy)| copy.within(place)));
+                    }
                 }
                 let last = rows.len() as u32;
                 for (out, parts) in out.iter_mut().zip([&group.parts, &group.solids]) {
@@ -378,34 +393,43 @@ impl Shapes {
                     Some(_) => None,
                     None => Some(levels.len() - 1),
                 });
-                match (level, flat) {
-                    (Some(level), _) => {
-                        let placement = copy.placement(copy.grown(grow));
-                        if visible {
-                            lit.0[levels[level]].push(placement);
-                        }
-                        for i in within.iter().filter(shades) {
-                            dark[*i].0[levels[level]].push(placement);
-                        }
+                if visible {
+                    if let Some(level) = level {
+                        lit.put(levels[level], away, copy.placement(copy.grown(grow)));
+                    } else if let Some(flat) = flat {
+                        let toward = if view.parallel {
+                            view.forward.map(|v| -v)
+                        } else {
+                            sub(view.eye, copy.center).map(|v| v / away.max(1e-3))
+                        };
+                        let (side, rows) = copy.flat(toward, grow, 0.0);
+                        lit.put(flat + side, away, copy.placement(rows));
                     }
-                    (None, Some(flat)) => {
-                        if visible {
-                            let toward = if view.parallel {
-                                view.forward.map(|v| -v)
-                            } else {
-                                sub(view.eye, copy.center).map(|v| v / away.max(1e-3))
-                            };
-                            let (side, rows) = copy.flat(toward, grow, 0.0);
-                            lit.0[flat + side].push(copy.placement(rows));
-                        }
-                        for i in within.iter().filter(shades) {
+                }
+                // Shadows show less than the picture does, and one leaf over another costs as much.
+                // Leaf by leaf are those of what stands in the nearest map, but not of what stands
+                // before it and may have its crown all over it.
+                let mut shadow = None;
+                let deep = -dot(copy.center, sun);
+                let beside = away - copy.radius < near.first().map_or(0.0, Cascade::reaches);
+                for i in within.iter().filter(shades) {
+                    let real = *i == 0 && level.is_some() && beside || flat.is_none();
+                    let heap = &mut dark[*i];
+                    if real {
+                        let place = copy.grown(grow);
+                        heap.put(levels[levels.len() - 1], deep, copy.placement(place));
+                    } else if let Some(flat) = flat {
+                        let (side, placement) = *shadow.get_or_insert_with(|| {
                             let (side, rows) = copy.flat(sun, grow, PUSHED);
-                            dark[*i].0[flat + side].push(copy.placement(rows));
-                        }
+                            (side, copy.placement(rows))
+                        });
+                        heap.put(flat + side, deep, placement);
                     }
-                    (None, None) => {}
                 }
             }
+        }
+        for heap in dark.iter_mut().chain([&mut lit]) {
+            heap.sort();
         }
         let [lit, deep] = self.batch(&lit, rows);
         Planted {
@@ -437,11 +461,11 @@ impl Shapes {
             if let Some(flat) = stand.flat.map(|model| self.slot(model)) {
                 for copy in copies {
                     let (side, rows) = copy.flat(sun, 1.0, PUSHED);
-                    heap.0[flat + side].push(copy.placement(rows));
+                    heap.put(flat + side, 0.0, copy.placement(rows));
                 }
             } else if let Some(level) = stand.levels.last() {
                 let slot = self.slot(level.model);
-                heap.0[slot].extend(copies.map(|copy| copy.placement(copy.place)));
+                heap.0[slot].extend(copies.map(|copy| (0.0, copy.placement(copy.place))));
             }
         }
         let [_, solids] = self.batch(&heap, rows);
@@ -460,7 +484,7 @@ impl Shapes {
             let slot = self.slot(level);
             let copies = stand.patch.copies.iter();
             let copies = copies.filter(|copy| tile.holds(copy.center, copy.radius));
-            heap.0[slot].extend(copies.map(|copy| copy.placement(copy.place)));
+            heap.0[slot].extend(copies.map(|copy| (0.0, copy.placement(copy.place))));
         }
         let [_, solids] = self.batch(&heap, rows);
         solids

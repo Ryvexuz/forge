@@ -112,6 +112,8 @@ pub struct Picture<'a> {
     pub sky: &'a Sky,
     pub sun: Option<&'a Sun>,
     pub fog: Option<&'a Fog>,
+    /// Metres per second. Where the level has none, plants still move in a breeze.
+    pub wind: [f32; 3],
     /// In ascending entity order.
     pub models: Vec<ShownModel<'a>>,
     /// Stand-ins for what is too far away to be loaded, by name, and where they are.
@@ -350,6 +352,7 @@ impl Game {
             sky: &settings.sky,
             sun: settings.sun.as_ref(),
             fog: settings.fog.as_ref(),
+            wind: settings.wind,
             models,
             far: world.far.shown().collect(),
             lights,

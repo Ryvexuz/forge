@@ -18,6 +18,7 @@ use live_link::level_document::{LightKind, Sky, Terrain};
 use super::crew::{Crew, Task};
 use super::floor::Floor;
 use super::game::Game;
+use super::greenery::Greenery;
 use super::models::{Model, Rows};
 use super::picture::Picture;
 use super::project::LoadedLevel;
@@ -32,6 +33,9 @@ const SETTLED: u8 = 60;
 /// Bytes that the graphics card may copy per frame, in a world that is loaded in parts. That is a
 /// fraction of a millisecond for the slowest cards and 240 MB per second.
 const UPLOADS: u64 = 4 << 20;
+/// Metres per second that the renderer calls a wind of 1, and the most of that which it is told.
+const BREEZE: f32 = 4.0;
+const STORM: f32 = 3.0;
 /// Radius of a lamp in metres. The format does not have one.
 const LAMP: f32 = 0.05;
 
@@ -78,6 +82,7 @@ pub struct Show {
     level: Option<Rc<LoadedLevel>>,
     models: BTreeMap<String, (Arc<Model>, Look)>,
     floor: Floor,
+    greenery: Greenery,
     /// Where the last picture was seen from.
     eye: Option<Vec3>,
     /// Whether a picture surrounds the level.
@@ -261,20 +266,27 @@ impl Show {
         renderer: &mut SceneRenderer,
     ) -> Result<(), String> {
         self.level = None;
+        self.greenery.set(terrain, renderer);
         self.floor.set(terrain, file, renderer, &mut self.notes)
     }
 
-    /// Brings large ground to the graphics card where it is seen from `eye`, a little in each
-    /// frame. Returns whether that goes on, so that the next picture will be another one.
+    /// Brings large ground and what grows on it to the graphics card where it is seen from `eye`,
+    /// a little in each frame. The models of plants have to be there already or come later with
+    /// [`Self::set_models`]. Returns whether that goes on, so that the next picture will be another one.
     /// [`Self::sync`] does this for a game.
     pub fn follow_ground(&mut self, eye: Vec3, renderer: &mut SceneRenderer) -> bool {
-        match self.floor.follow(eye, renderer) {
-            Ok((changed, goes_on)) => changed || goes_on,
-            Err(error) => {
-                self.notes.push(format!("the ground: {error}"));
-                true
+        let models = &self.models;
+        let model = |name: &str| models.get(name).map(|(model, look)| (model, look.id()));
+        let mut budget = UPLOADS;
+        let grows = (self.greenery).follow(eye, model, renderer, &mut budget, &mut self.notes);
+        grows
+            | match self.floor.follow(eye, renderer) {
+                Ok((changed, goes_on)) => changed || goes_on,
+                Err(error) => {
+                    self.notes.push(format!("the ground: {error}"));
+                    true
+                }
             }
-        }
     }
 
     /// Surrounds the level with a picture, given as the bytes of its file.
@@ -297,6 +309,7 @@ impl Show {
         self.level = None;
         self.models.clear();
         self.floor.forget();
+        self.greenery.forget();
         self.surrounded = false;
         self.stood.clear();
         self.puffs.forget();
@@ -409,6 +422,8 @@ impl Show {
             ribbons: &self.puffs.trails(),
             models: &models,
             grounds: self.floor.ids(),
+            stands: &self.greenery.stands(),
+            meadows: &self.greenery.meadows(),
             lights: &self.lights,
             ..Frame::new(camera, environment)
         })
@@ -431,6 +446,13 @@ fn environment(picture: &Picture<'_>) -> Environment {
         ..
     } = *picture.sky;
     let mut out = Environment::default();
+    let [x, _, z] = picture.wind;
+    let speed = x.hypot(z);
+    if speed > 0.0 {
+        // The renderer counts a fresh breeze as 1.
+        let strength = (speed / BREEZE).min(STORM);
+        out.wind = [x, z].map(|v| v / speed * strength);
+    }
     match picture.sun {
         Some(sun) => {
             out.sun.direction = sun.direction.map(|v| -v);
