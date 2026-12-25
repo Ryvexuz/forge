@@ -51,7 +51,8 @@ class Level:
                 self.use(sound.decode())
         elif kind == "script":
             for module in re.findall(rb'require\("([^"]+)"\)', data):
-                self.use(module.decode().replace("./", "scripts/", 1) + ".luau")
+                here = Path(file).parent if module.startswith(b"./") else Path()
+                self.use((here / module.decode()).as_posix() + ".luau")
         return name
 
     def body(self, lines):

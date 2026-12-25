@@ -15,15 +15,18 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_ui::{Node, ScreenDef, When};
 use live_link::level_document::{
-    AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, LevelDocument, PrefabInstance,
-    ResolvedEntity, Shape,
+    AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, LevelDocument, LightKind,
+    PrefabInstance, ResolvedEntity, Shape,
 };
 
+use crate::clock::ClockHost;
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
     LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
     ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
+use crate::look::{EffectChange, LightNow, Look, LookHost};
+use crate::meet::MeetHost;
 use crate::nav::NavHost;
 use crate::net::{Call, CallTarget, PlayerId, Side};
 use crate::runtime::{Contact, ContactKind, Event, ScriptRuntime};
@@ -93,6 +96,12 @@ pub struct World {
     /// in the files.
     pub screen_files: BTreeMap<String, Arc<ScreenDef>>,
     pub mouse_held: bool,
+    /// Scripts stopped the time.
+    pub paused: bool,
+    /// Scripts want the program to end.
+    pub ended: bool,
+    /// Answers `net.host`, `net.join` and the like.
+    pub desk: Option<Box<dyn MeetHost>>,
     /// Sounds that were started and not stopped, by handle.
     pub sounds: BTreeMap<u64, SoundRequest>,
     /// Global sound parameters set by scripts.
@@ -109,6 +118,9 @@ pub struct World {
     pub snapshot: Option<String>,
     /// Effects that were started and not stopped, by handle.
     pub effects: BTreeMap<u64, EffectRequest>,
+    /// Looks that scripts gave to entities, and whether everybody is to see them.
+    pub looks: Vec<(EntityId, Look, bool)>,
+    pub effect_changes: Vec<(u64, EffectChange, bool)>,
     /// The last animation each entity was told to play.
     pub animations: BTreeMap<EntityId, AnimationRequest>,
     /// The last value of each kind that each entity gave its animation graph.
@@ -125,6 +137,8 @@ pub struct World {
     /// Calls to other computers, with whether they have to arrive.
     pub sent: Vec<(Call, CallTarget, bool)>,
     next_local: EntityId,
+    /// Steps that are left, by entity.
+    lives: BTreeMap<EntityId, u32>,
     walks: nav::Walks,
 }
 
@@ -275,6 +289,11 @@ impl HeadlessGame {
 
     /// Plays one fixed step and one frame, then carries out what the scripts asked of the level.
     pub fn step(&mut self) -> Result<(), String> {
+        if self.world.paused {
+            self.scripts.stand_still(&mut self.world);
+            self.scripts.frame_update(&mut self.world, 0.0, STEP);
+            return self.go_on();
+        }
         let time = self.scripts.time() + STEP;
         let ids: Vec<EntityId> = self.world.things.keys().copied().collect();
         for id in ids {
@@ -286,8 +305,16 @@ impl HeadlessGame {
         }
         self.world.walk(STEP as f32);
         let contacts = self.world.simulate(STEP as f32);
+        for id in self.world.grow_old() {
+            self.scripts.destroy(id);
+        }
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
-        self.scripts.frame_update(&mut self.world, STEP);
+        self.scripts.frame_update(&mut self.world, STEP, STEP);
+        self.go_on()
+    }
+
+    /// The end of a step: input grows old, and another level may begin.
+    fn go_on(&mut self) -> Result<(), String> {
         for state in self.world.actions.values_mut() {
             state.1 = state.0;
         }
@@ -438,6 +465,9 @@ impl World {
             screens: BTreeMap::new(),
             screen_files: BTreeMap::new(),
             mouse_held: false,
+            paused: false,
+            ended: false,
+            desk: None,
             sounds: BTreeMap::new(),
             sound_params: BTreeMap::new(),
             sound_states: BTreeMap::new(),
@@ -446,6 +476,8 @@ impl World {
             bus_volumes: BTreeMap::new(),
             snapshot: None,
             effects: BTreeMap::new(),
+            looks: Vec::new(),
+            effect_changes: Vec::new(),
             animations: BTreeMap::new(),
             graph_values: BTreeMap::new(),
             shapes: BTreeMap::new(),
@@ -459,6 +491,7 @@ impl World {
             owners: BTreeMap::new(),
             sent: Vec::new(),
             next_local: FIRST_LOCAL_ID,
+            lives: BTreeMap::new(),
             walks: nav::Walks::default(),
         }
     }
@@ -509,6 +542,11 @@ impl World {
         self.things
             .get_mut(&id)
             .ok_or_else(|| format!("entity {id} no longer exists"))
+    }
+
+    fn seen(&self, id: EntityId) -> Result<&Thing, String> {
+        let thing = self.things.get(&id);
+        thing.ok_or_else(|| format!("entity {id} no longer exists"))
     }
 
     fn bounds(&self, id: EntityId) -> Option<Bounds> {
@@ -684,7 +722,95 @@ impl World {
     }
 }
 
+impl World {
+    /// One step passes. Returns whose time is over.
+    pub fn grow_old(&mut self) -> Vec<EntityId> {
+        let mut over = Vec::new();
+        self.lives.retain(|id, left| {
+            *left -= 1;
+            if *left == 0 {
+                over.push(*id);
+            }
+            *left > 0
+        });
+        over
+    }
+}
+
+/// Looks are written down and not shown.
+impl LookHost for World {
+    fn set_look(&mut self, entity: EntityId, look: Look, everyone: bool) -> Result<(), String> {
+        self.thing(entity)?;
+        self.looks.push((entity, look, everyone));
+        Ok(())
+    }
+
+    fn is_visible(&self, entity: EntityId) -> Result<bool, String> {
+        self.seen(entity)?;
+        let mut looks = self.looks.iter().rev();
+        let last = looks.find_map(|(id, look, _)| match look {
+            Look::Visible(visible) if *id == entity => Some(*visible),
+            _ => None,
+        });
+        Ok(last.unwrap_or(true))
+    }
+
+    /// As the level has it.
+    fn light(&self, entity: EntityId) -> Result<Option<LightNow>, String> {
+        let light = self.seen(entity)?.components.light.as_ref();
+        Ok(light.map(|light| LightNow {
+            on: true,
+            color: light.color,
+            intensity: light.intensity,
+            range: match light.kind {
+                LightKind::Directional => None,
+                LightKind::Point { range } | LightKind::Spot { range, .. } => Some(range),
+            },
+        }))
+    }
+
+    fn change_effect(&mut self, handle: u64, change: EffectChange, everyone: bool) {
+        self.effect_changes.push((handle, change, everyone));
+    }
+}
+
+impl ClockHost for World {
+    fn pause(&mut self, on: bool) -> bool {
+        self.paused = on;
+        on
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Every step is as long as the others here.
+    fn set_speed(&mut self, _speed: f32) -> bool {
+        false
+    }
+
+    fn speed(&self) -> f32 {
+        if self.paused { 0.0 } else { 1.0 }
+    }
+
+    fn quit(&mut self) {
+        self.ended = true;
+    }
+}
+
 impl GameHost for World {
+    fn looks(&mut self) -> Option<&mut dyn LookHost> {
+        Some(self)
+    }
+
+    fn clock(&mut self) -> Option<&mut dyn ClockHost> {
+        Some(self)
+    }
+
+    fn meeting(&mut self) -> Option<&mut dyn MeetHost> {
+        Some(self.desk.as_mut()?.as_mut())
+    }
+
     fn navigation(&mut self) -> Option<&mut dyn NavHost> {
         Some(self)
     }
@@ -853,6 +979,11 @@ impl GameHost for World {
         let scripts = self.add(entities)?;
         self.thing(root)?.properties.extend(properties);
         Ok(Spawned { root, scripts })
+    }
+
+    fn set_lifetime(&mut self, entity: EntityId, seconds: f32) {
+        let steps = (f64::from(seconds) / STEP).round().max(1.0);
+        self.lives.insert(entity, steps as u32);
     }
 
     fn destroy(&mut self, entity: EntityId) {

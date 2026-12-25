@@ -20,13 +20,15 @@ const JOINT_WORK: u32 = 40;
 /// Things that carry others. See [`crate::GameHost::carrying`].
 pub trait CarryHost {
     /// Lets an entity move along with another one, or with a joint of its figure. `place` is where
-    /// it is next to that from now on, and `None` keeps it where it is in the world.
+    /// it is next to that from now on, and `None` keeps it where it is in the world. It gets there
+    /// in `seconds`.
     fn attach(
         &mut self,
         entity: EntityId,
         to: EntityId,
         joint: Option<&str>,
         place: Option<(Vec3, Quat)>,
+        seconds: f32,
     ) -> Result<(), String>;
 
     /// Lets go of an entity where it is. What falls goes on as fast as it was carried.
@@ -46,16 +48,21 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
         move |lua, this, (to, options): (UserDataRef<EntityRef>, Option<Table>)| {
             s.need_step("entity:attach_to")?;
             s.charge(lua, JOINT_WORK)?;
-            let options = Options::new(options, &["joint", "position", "rotation", "keep"])?;
+            let options = Options::new(options, &["joint", "position", "rotation", "keep", "seconds"])?;
             let joint: Option<String> = options.get("joint")?;
             let position = options.get::<Vector>("position")?;
             let position = position.map(|v| vec3("position", v)).transpose()?;
             let rotation = options.get::<Vector>("rotation")?;
             let rotation = rotation.map(|v| vec3("rotation", v)).transpose()?;
+            let seconds = options.number("seconds", 0.0)?;
+            if seconds < 0.0 {
+                return Err(Error::runtime("`seconds` cannot be less than 0"));
+            }
             let place = if options.flag("keep")? {
-                if position.is_some() || rotation.is_some() {
+                if position.is_some() || rotation.is_some() || seconds > 0.0 {
                     return Err(Error::runtime(
-                        "with `keep` it stays where it is, so it cannot have a position or rotation",
+                        "with `keep` it stays where it is, so it cannot have a position or rotation, \
+                         or `seconds` to get there",
                     ));
                 }
                 None
@@ -64,7 +71,7 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
                 Some((position.unwrap_or(Vec3::ZERO), turn))
             };
             s.host(|host| match host.carrying() {
-                Some(host) => host.attach(this.0, to.0, joint.as_deref(), place),
+                Some(host) => host.attach(this.0, to.0, joint.as_deref(), place, seconds),
                 None => Ok(()),
             })?
             .map_err(Error::runtime)

@@ -143,6 +143,7 @@ impl World {
             .map(|spot| Seat::new(spot.1, self.joint_now(spot)));
         self.entities.fasten(id, base, seat, tie);
         self.waiting.remove(&id);
+        self.reaching.remove(&id);
         if let Some(to) = to.filter(|_| there.is_none()) {
             let local = local.unwrap_or(Transform::IDENTITY);
             self.waiting.insert(id, (to, local));
@@ -233,10 +234,34 @@ impl World {
         }
     }
 
-    /// Where an entity is next to what carries it, also while it waits for that.
+    /// Where the steps have an entity next to what carries it, also while it waits for that.
     pub(super) fn place_next_to(&self, id: EntityId) -> Option<Transform> {
         let waits = self.waiting.get(&id).map(|(_, local)| *local);
-        waits.or_else(|| Some(self.entities.get(id)?.local()))
+        waits.or_else(|| Some(self.entities.get(id)?.stepped()))
+    }
+
+    /// Where an entity is next to what carries it when it has got there.
+    pub(super) fn place_at_last(&self, id: EntityId) -> Option<Transform> {
+        let reach = self.reaching.get(&id).map(|reach| reach.to);
+        reach.or_else(|| self.place_next_to(id))
+    }
+
+    /// Brings what was just picked up a step closer to its place.
+    fn reach(&mut self) -> Result<(), String> {
+        for (id, mut reach) in std::mem::take(&mut self.reaching) {
+            // Scripts may have moved it since, and it may be gone.
+            let now = self.entities.get(id).map(Entity::stepped);
+            if now != Some(reach.now) {
+                continue;
+            }
+            reach.since += STEP as f32;
+            reach.now = reach.place();
+            self.put(id, reach.now, false)?;
+            if reach.since < reach.seconds {
+                self.reaching.insert(id, reach);
+            }
+        }
+        Ok(())
     }
 
     /// How something hangs that a saved game or a server knows about. What it hangs on may be gone.
@@ -252,6 +277,7 @@ impl World {
 
     /// What hangs on joints goes where these are after this step.
     pub(super) fn carry(&mut self) -> Result<(), String> {
+        self.reach()?;
         let seated = self.entities.seated();
         let mut changed = Vec::new();
         for group in seated.chunk_by(|a, b| a.1 == b.1) {
@@ -306,6 +332,33 @@ impl World {
     }
 }
 
+/// The way of something from where it was to its place next to what carries it. All places are next
+/// to that.
+#[derive(Clone, Copy, Debug)]
+pub struct Reach {
+    from: Transform,
+    to: Transform,
+    /// Where it was put last.
+    now: Transform,
+    since: f32,
+    seconds: f32,
+}
+
+impl Reach {
+    fn place(&self) -> Transform {
+        let part = (self.since / self.seconds).min(1.0);
+        if part >= 1.0 {
+            return self.to;
+        }
+        let part = part * part * (3.0 - 2.0 * part);
+        Transform::new(
+            self.from.translation.lerp(self.to.translation, part),
+            self.from.rotation.slerp(self.to.rotation, part),
+            self.to.scale,
+        )
+    }
+}
+
 impl CarryHost for World {
     fn attach(
         &mut self,
@@ -313,6 +366,7 @@ impl CarryHost for World {
         to: EntityId,
         joint: Option<&str>,
         next: Option<(Vec3, Quat)>,
+        seconds: f32,
     ) -> Result<(), String> {
         let known = self.known(entity)?;
         let (parent, start) = (known.parent, known.components.parent_joint.clone());
@@ -329,8 +383,21 @@ impl CarryHost for World {
         let usual = parent == Some(to) && start == tie.joint && start.is_some();
         self.tie(entity, (!usual).then_some(tie), None)?;
         if let Some((position, rotation)) = next {
-            let scale = self.known(entity)?.local().scale;
-            self.jump_next(entity, Transform::new(position, rotation, scale))?;
+            let from = self.known(entity)?.local();
+            let to = Transform::new(position, rotation, from.scale);
+            // What waits is not here, so nobody sees it get there.
+            if seconds > 0.0 && !self.waiting.contains_key(&entity) {
+                let reach = Reach {
+                    from,
+                    to,
+                    now: from,
+                    since: 0.0,
+                    seconds,
+                };
+                self.reaching.insert(entity, reach);
+            } else {
+                self.jump_next(entity, to)?;
+            }
         }
         Ok(())
     }

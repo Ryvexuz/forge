@@ -1,6 +1,8 @@
 //! What the editor draws over a level has to agree with the game.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use foundation::quat::Quat;
 use foundation::rng::Rng;
@@ -13,7 +15,8 @@ use game_editor::session::Session;
 use game_runtime::world::GameOptions;
 use game_script::{GameHost as _, Ray};
 use live_link::level_document::{
-    Body, Camera, Collider, Components, Entity, LevelDocument, Light, LightKind, Shape, Sound,
+    Asset, AssetKind, Body, Camera, Collider, Components, Entity, LevelDocument, Light, LightKind,
+    Model, Ragdoll, Shape, Sound,
 };
 use viewport_tools::{Lens, View};
 
@@ -321,4 +324,69 @@ fn a_camera_shows_exactly_its_picture() {
 fn models_that_are_not_read_yet_still_show_their_place() {
     let shapes = ModelShapes::default();
     assert!(shapes.model_bounds("chair").is_some());
+}
+
+/// The limbs of a figure that is turned, enlarged, and below what falls.
+#[test]
+fn limbs_are_drawn_where_the_game_hits_them() {
+    let folder = std::env::temp_dir().join(format!("forge-limbs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../platform/game-script/examples/key_and_door");
+    std::fs::copy(example.join("models/player.glb"), folder.join("guy.glb")).unwrap();
+    let mut level = LevelDocument::new("limbs");
+    let asset = Asset::from_file(&folder, AssetKind::Model, "guy.glb").unwrap();
+    level.assets.insert("guy".to_owned(), asset);
+    let ragdoll = parts(|parts| parts.ragdoll = Some(Ragdoll::default()));
+    let mut guy = Entity::new("Guy", ragdoll);
+    guy.transform.translation = Vec3::new(3.0, 1.0, -2.0);
+    guy.transform.rotation = turned(&mut Rng::from_seed(3));
+    let model = parts(|parts| {
+        parts.model = Some(Model {
+            asset: "guy".to_owned(),
+            animation: None,
+        })
+    });
+    let mut figure = Entity::new("Figure", model);
+    figure.parent = Some(1);
+    figure.transform.scale = Vec3::new(1.5, 1.5, 1.5);
+    figure.transform.translation = Vec3::new(0.0, -0.9, 0.0);
+    level.entities.insert(1, guy);
+    level.entities.insert(2, figure);
+    let mut session = Session::create(&folder.join("limbs.bslevel"), level).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while session.update() || session.loading() > 0 {
+        assert!(Instant::now() < end, "the model does not load");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let drawn = |session: &Session| {
+        let marks = session
+            .editor
+            .marks(session.shapes(), MarkOptions::default());
+        of(&marks, 1, Role::Moving).map(|mark| points(mark).collect::<Vec<_>>())
+    };
+    assert_eq!(drawn(&session), None);
+    session.editor.select([1]);
+    let corners = drawn(&session).unwrap();
+    assert!(corners.len() > 1000, "{}", corners.len());
+    let mut game = session.play(GameOptions::default()).unwrap();
+    let limbs = game.world_mut().limp().unwrap();
+    for corner in corners {
+        // It is on or in one of the limbs, whichever way that surface looks.
+        let near = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().any(|way| {
+            [way, way * -1.0].into_iter().any(|way| {
+                let ray = Ray {
+                    origin: Vec3::from(corner) - way * 2e-3,
+                    direction: way,
+                    max_distance: 4e-3,
+                    ignore: None,
+                };
+                limbs.limb_at(1, ray).unwrap().is_some()
+            })
+        });
+        assert!(near, "nothing at {corner:?}");
+    }
+    drop(game);
+    let _ = std::fs::remove_dir_all(&folder);
 }

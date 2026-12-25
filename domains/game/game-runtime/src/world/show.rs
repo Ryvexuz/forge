@@ -11,7 +11,7 @@ use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
     Camera, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama, Placed, PointLight,
-    SceneRenderer, Surrounded,
+    Post, SceneRenderer, Surrounded,
 };
 use live_link::level_document::{LightKind, Sky, Terrain};
 
@@ -19,7 +19,7 @@ use super::crew::{Crew, Task};
 use super::floor::Floor;
 use super::game::Game;
 use super::models::{Model, Rows};
-use super::picture::Picture;
+use super::picture::{Picture, ShownModel};
 use super::project::LoadedLevel;
 use super::puffs::Puffs;
 
@@ -305,6 +305,12 @@ impl Show {
         std::mem::take(&mut self.notes)
     }
 
+    fn note_once(&mut self, note: &str) {
+        if !self.notes.iter().any(|known| known == note) {
+            self.notes.push(note.to_owned());
+        }
+    }
+
     /// Draws one image with `draw`. `seconds` moves the clouds.
     pub fn frame<R>(
         &mut self,
@@ -313,6 +319,10 @@ impl Show {
         draw: impl FnOnce(&Frame<'_>) -> R,
     ) -> R {
         let before = std::mem::take(&mut self.stood);
+        let changed = |shown: &ShownModel| shown.tint != [1.0; 3] || shown.glow != [0.0; 3];
+        if picture.models.iter().any(changed) {
+            self.note_once("tints and glows of models are not drawn yet");
+        }
         let mut models: Vec<Placed> = picture
             .models
             .iter()
@@ -377,9 +387,7 @@ impl Show {
                 }
                 LightKind::Directional => {
                     let note = "only one directional light is drawn, the sun if the level has one";
-                    if !self.notes.iter().any(|n| n == note) {
-                        self.notes.push(note.to_owned());
-                    }
+                    self.note_once(note);
                 }
             }
         }
@@ -452,5 +460,41 @@ fn environment(picture: &Picture<'_>) -> Environment {
         }
         None => out.fog.limit = 0.0,
     }
+    let finishing = picture.finishing;
+    out.post = Post {
+        exposure: finishing.exposure,
+        saturation: finishing.saturation,
+        contrast: finishing.contrast,
+        bloom: finishing.bloom,
+        vignette: finishing.vignette,
+        ..out.post
+    };
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::Finishing;
+
+    #[test]
+    fn the_usual_picture_is_that_of_the_renderer() {
+        let post = Environment::default().post;
+        let usual = Finishing::default();
+        let same = [
+            usual.exposure,
+            usual.saturation,
+            usual.contrast,
+            usual.bloom,
+            usual.vignette,
+        ];
+        let of = [
+            post.exposure,
+            post.saturation,
+            post.contrast,
+            post.bloom,
+            post.vignette,
+        ];
+        assert_eq!(same, of);
+    }
 }

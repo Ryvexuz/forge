@@ -6,6 +6,9 @@ mod carry;
 mod coop;
 mod joints;
 mod limp;
+mod lives;
+mod looks;
+mod menus;
 mod moving;
 mod parts;
 mod party;
@@ -15,6 +18,7 @@ mod rounds;
 mod sequences;
 mod shots;
 mod snapshots;
+mod time;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

@@ -10,6 +10,7 @@ use animation_core::animator::Animator;
 use animation_core::clip::{SampledClip, blend_poses};
 use animation_core::feet::{Feet, Footing};
 use animation_core::figure::Figure;
+use animation_core::figure::flinch::Flinch;
 use animation_core::graph::AnimGraph;
 use animation_core::graph_def::GraphDef;
 use animation_core::math::Mat4;
@@ -265,6 +266,8 @@ struct Hanging {
     poses: [Pose; 2],
     /// What it goes on with when it gets up.
     then: Motion,
+    /// Whether that goes on already, because the limbs have the strength to follow it.
+    goes_on: bool,
 }
 
 /// An animation graph that runs on one entity. It moves in steps, so that what it tells scripts
@@ -295,6 +298,8 @@ pub struct Animation {
     from: Option<(Motion, f64, f64)>,
     graph: Option<Box<Running>>,
     limp: Option<Box<Hanging>>,
+    /// Blows that it has not got over yet.
+    hit: Option<(Arc<Doll>, Flinch)>,
     /// Shapes that scripts have taken over from the clips, by their place in the figure: how much
     /// of each there was after the step before, and is now.
     shapes: BTreeMap<usize, [f32; 2]>,
@@ -339,6 +344,7 @@ impl Animation {
             from: None,
             graph: None,
             limp: None,
+            hit: None,
             shapes: BTreeMap::new(),
             told: Default::default(),
         })
@@ -352,6 +358,7 @@ impl Animation {
             from: None,
             graph: None,
             limp: None,
+            hit: None,
             shapes: BTreeMap::new(),
             told: Default::default(),
         }
@@ -376,6 +383,7 @@ impl Animation {
             from: None,
             graph: Some(running),
             limp: None,
+            hit: None,
             shapes: BTreeMap::new(),
             told: Default::default(),
         })
@@ -437,7 +445,7 @@ impl Animation {
             (Motion::Clip(playing), None) => {
                 let mut before = *playing;
                 before.time -= seconds * before.speed;
-                self.pose_of(&Motion::Clip(before), 1.0)
+                self.shaken(self.pose_of(&Motion::Clip(before), 1.0), 0.0)
             }
             (Motion::Graph, None) => self.pose(0.0),
             _ => now.clone(),
@@ -457,10 +465,54 @@ impl Animation {
         let then = self.now.clone();
         self.change(Motion::Limp, blend);
         let poses = [pose.clone(), pose];
-        self.limp = Some(Box::new(Hanging { poses, then }));
+        self.hit = None;
+        self.limp = Some(Box::new(Hanging {
+            poses,
+            then,
+            goes_on: false,
+        }));
         for foot in self.graph.iter_mut().flat_map(|graph| &mut graph.ground) {
             *foot = [Footing::LEVEL; 2];
         }
+    }
+
+    /// Whether something limp plays on, for its limbs to follow.
+    pub fn go_on(&mut self, goes_on: bool) {
+        if let Some(limp) = &mut self.limp {
+            limp.goes_on = goes_on;
+        }
+    }
+
+    /// The pose that something limp would be in if it had all its strength, as long as it plays on.
+    pub fn wanted(&self) -> Option<Pose> {
+        let limp = self.limp.as_ref().filter(|limp| limp.goes_on)?;
+        Some(self.pose_of(&limp.then, 1.0))
+    }
+
+    /// Takes a blow where it stands. See [`Doll::blow`].
+    pub fn flinch(
+        &mut self,
+        doll: &Arc<Doll>,
+        blow: (Option<Vec3>, Vec3),
+        stiff: f32,
+    ) -> Result<(), String> {
+        let pose = self.pose(1.0);
+        let known = self
+            .hit
+            .take()
+            .filter(|(known, _)| Arc::ptr_eq(known, doll));
+        let mut flinch = known.map(|(_, flinch)| flinch);
+        let hit = doll.blow(&mut flinch, &pose, blow, stiff);
+        self.hit = flinch.map(|flinch| (doll.clone(), flinch));
+        hit
+    }
+
+    /// A pose with the blows on it.
+    fn shaken(&self, mut pose: Pose, part: f32) -> Pose {
+        if let Some((doll, flinch)) = &self.hit {
+            doll.bend(flinch, &mut pose, part);
+        }
+        pose
     }
 
     /// Follows the limbs by a step. `follow` turns the last pose into the next.
@@ -489,6 +541,7 @@ impl Animation {
         let Hanging {
             poses: [_, mut pose],
             then,
+            ..
         } = *limp;
         let followed = follow(&mut pose);
         self.now = then;
@@ -509,6 +562,22 @@ impl Animation {
 
     /// Lets time pass for clips.
     pub fn advance(&mut self, seconds: f64) {
+        if let Some((_, flinch)) = &mut self.hit {
+            flinch.step(seconds);
+            if flinch.is_over() {
+                self.hit = None;
+            }
+        }
+        if let Some(limp) = self.limp.as_mut().filter(|limp| limp.goes_on)
+            && let Motion::Clip(then) = &mut limp.then
+        {
+            then.time += seconds * then.speed;
+            then.played += seconds;
+            let over = then.time.abs() >= self.rig.0.clips[then.clip].duration;
+            if self.graph.is_some() && !then.looping && over {
+                limp.then = Motion::Graph;
+            }
+        }
         if let Motion::Clip(now) = &mut self.now {
             now.time += seconds * now.speed;
             now.played += seconds;
@@ -538,7 +607,7 @@ impl Animation {
         let Some(graph) = &mut self.graph else {
             return Ok(());
         };
-        if self.limp.is_some() {
+        if self.limp.as_ref().is_some_and(|limp| !limp.goes_on) {
             return Ok(());
         }
         graph
@@ -717,10 +786,11 @@ impl Animation {
     /// `part` is how far the picture is on the way from the last step but one to the last.
     pub fn pose(&self, part: f32) -> Pose {
         let pose = self.own_pose(part);
-        match self.told[1].is_empty() || self.limp.is_some() {
+        let pose = match self.told[1].is_empty() || self.limp.is_some() {
             true => pose,
             false => self.follow_told(pose, part),
-        }
+        };
+        self.shaken(pose, part)
     }
 
     /// Without what a cutscene says.

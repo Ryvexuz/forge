@@ -1,0 +1,68 @@
+# Two computers that both begin at the title: Ada hosts from the menu, and Bo joins from theirs.
+computer Bo
+wait 20
+press "Play together"
+wait 10
+press "Host a shift"
+wait 10
+expect reads "Which shift for all?"
+press "Apprentice"
+wait 5
+press day
+until 60 level day
+until 120 open hud
+expect Rules grade = 1
+
+# The address stands in the pause menu.
+tap escape
+wait 10
+expect reads "Others join at 10.0.0.1:7777"
+press "Go on"
+
+# Bo mistypes it at first.
+Bo: press "Play together"
+wait 10
+Bo: press address
+wait 2
+Bo: type "10.0.0.1:x"
+Bo: press "Join"
+wait 40
+Bo: expect reads "That did not work"
+Bo: expect level menu
+Bo: press address
+wait 2
+Bo: tap backspace
+Bo: type "7777"
+Bo: press "Join"
+Bo: until 300 level day
+Bo: until 200 there me
+Bo: until 60 me seat = 2
+Bo: until 120 open hud
+
+# Bo leaves by the pause menu and is at their own title, without a complaint.
+Bo: tap escape
+wait 10
+Bo: press "Leave the shift"
+Bo: until 120 level menu
+wait 40
+Bo: expect open title
+expect Rules phase = rest
+
+# Bo comes back, and then the host ends it.
+Bo: press "Play together"
+wait 10
+Bo: press address
+wait 2
+Bo: type "10.0.0.1"
+Bo: tap enter
+Bo: until 300 level day
+Bo: until 200 there me
+tap escape
+wait 10
+press "Leave the shift"
+until 120 level menu
+Bo: until 300 level menu
+wait 20
+Bo: expect open company
+Bo: expect reads "the server has stopped"
+expect open title

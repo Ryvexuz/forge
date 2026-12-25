@@ -4,7 +4,7 @@ use crate::shape;
 use crate::types::{Error, Shape};
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
-use rapier3d::parry::query;
+use rapier3d::parry::query::{self, Ray};
 use rapier3d::parry::shape::SharedShape;
 use rapier3d::prelude::Pose;
 use std::collections::BTreeMap;
@@ -42,6 +42,25 @@ pub fn shape_gap(
     let gap = query::distance(&a_at, &*a?, &b_at, &*b?);
     gap.map(|gap| gap.distance)
         .map_err(|_| Error::Invalid("pair of shapes"))
+}
+
+/// Where a ray hits a shape: how far away, and which way the surface looks there. `way` has any
+/// length, and the distance counts in metres up to `most`. A ray that begins inside hits at 0.
+pub fn shape_ray(
+    (shape, (at, turn)): (&Shape, (Vec3, Quat)),
+    from: Vec3,
+    way: Vec3,
+    most: f32,
+) -> Result<Option<(f32, Vec3)>, Error> {
+    let length = way.length();
+    let wrong = !shape::finite(from) || !length.is_finite() || length == 0.0 || most.is_nan();
+    if wrong {
+        return Err(Error::Invalid("ray"));
+    }
+    let shape = shape::build(shape, Vec3::ONE, false)?;
+    let ray = Ray::new(shape::vector(from), shape::vector(way * (1.0 / length)));
+    let hit = shape.cast_ray_and_get_normal(&shape::pose(at, turn), &ray, most, true);
+    Ok(hit.map(|hit| (hit.time_of_impact, shape::vec3(hit.normal))))
 }
 
 /// The faces of the convex hull around some points, seen from outside counter-clockwise. `None`
@@ -95,6 +114,17 @@ mod tests {
         };
         assert!((gap(1.75) - 0.5).abs() < 1e-3, "{}", gap(1.75));
         assert_eq!(gap(1.0), 0.0);
+        let ray = |from: Vec3, most| {
+            shape_ray((&limb, (Vec3::Y, lying)), from, Vec3::Y * -4.0, most).unwrap()
+        };
+        let (far, looks) = ray(Vec3::new(0.7, 3.0, 0.0), 9.0).unwrap();
+        assert!(
+            (far - 1.75).abs() < 1e-4 && looks.y > 0.999,
+            "{far} {looks:?}"
+        );
+        assert_eq!(ray(Vec3::new(0.7, 3.0, 0.0), 1.7), None);
+        assert_eq!(ray(Vec3::new(1.1, 3.0, 0.0), 9.0), None);
+        assert_eq!(ray(Vec3::Y, 9.0).unwrap().0, 0.0);
         let flat = Shape::ConvexHull(vec![Vec3::ZERO]);
         let here = (Vec3::ZERO, Quat::IDENTITY);
         assert!(shape_gap((&flat, here), (&head, here)).is_err());

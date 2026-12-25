@@ -745,6 +745,9 @@ impl World {
             if let Some(velocity) = member.velocity {
                 self.bodies.set_velocity(*id, velocity)?;
             }
+            if let Some(steps) = member.life {
+                self.lives.leave(*id, steps);
+            }
             if let Some(rules) = &member.rules {
                 self.party.rules.insert(*id, rules.clone());
             }
@@ -823,9 +826,9 @@ impl World {
                 kept.at = entity.world().translation;
             }
             // What only frames move is back at its start then.
-            let local = self.place_next_to(id).unwrap_or_default();
+            let local = self.place_at_last(id).unwrap_or_default();
             let tie = entity.tie().cloned();
-            let moved = tie.is_some() || local != entity.start() && !entity.placed_by_frame();
+            let moved = tie.is_some() || local != entity.start();
             let velocity = match self.bodies.kind(id) {
                 Some(Body::Kinematic) => Some(self.bodies.drive(id)),
                 _ if self.bodies.is_lifted(id) => None,
@@ -854,6 +857,7 @@ impl World {
                     .collect(),
                 owner: self.party.owners.get(&id).copied(),
                 rules: self.party.rules.get(&id).cloned(),
+                life: self.lives.left(id),
                 walk: self.walk.goal(id),
                 broken: self.bodies.broken_state(id),
                 joint: self.kept_joint(id),

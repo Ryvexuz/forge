@@ -3,13 +3,15 @@
 //! It shows whoever makes a game, a person or a program, what the game does, and tests it again
 //! after every change. `docs/WORLD.md` lists the instructions.
 
+use std::collections::BTreeSet;
 use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use foundation::vec::Vec3;
-use game_net::{Conditions, ServerKey, SimNet};
-use game_script::{EntityId, GameHost as _, ScriptValue};
+use game_net::{Conditions, PublicKey, ServerKey, SimNet};
+use game_script::{EntityId, GameHost as _, HostWish, ScriptValue};
 use game_ui::Shown;
 use gpu::scene::{CapturedImage, GpuTimes, SceneCapture};
 use window_input::desktop::DesktopEvent;
@@ -17,6 +19,7 @@ use window_input::events::{GamepadAxis, MouseButton};
 
 use super::game::{Game, GameOptions, Outcome};
 use super::input::{Binding, Control, WHEEL_NOTCH};
+use super::meet::Doors;
 use super::net::{Connection, HostOptions, JoinOptions, Role};
 use super::overlay::Overlay;
 use super::project::Project;
@@ -27,8 +30,6 @@ use super::state::STEP;
 
 /// Images drawn before one that is kept, for what builds up over several.
 const WARM_UP: usize = 4;
-/// The address of the first computer in the network of a rehearsal.
-const SERVER: u16 = 1;
 const JOIN_STEPS: u32 = 1_800;
 const FIGURE_STEPS: u32 = 120;
 /// Steps that a single instruction may take, which is an hour.
@@ -40,6 +41,10 @@ const ARRIVED: f32 = 0.15;
 const AIM_TRIES: u32 = 40;
 const AIM_SETTLES: u32 = 4;
 const AIMED: f32 = 0.01;
+/// How long a menu may take to show what is to be pressed.
+const PRESS_STEPS: u32 = 60;
+/// How long `until` goes on after the game was lost, for what comes then, such as a menu.
+const LOST_STEPS: u32 = 300;
 
 /// One line of a rehearsal.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,7 +71,7 @@ enum Act {
         by_camera: bool,
     },
     /// Turns the camera towards a place with the mouse.
-    Aim([f32; 3]),
+    Aim(Target),
     Size(u32, u32),
     Picture(PathBuf),
     Show(String),
@@ -76,8 +81,20 @@ enum Act {
     Serve,
     /// Somebody comes in from another computer.
     Join(String),
+    /// Somebody starts the game at another computer, alone. The first computer is then alone too, and
+    /// games are hosted and joined by their menus.
+    Computer(String),
     Leave(String),
     Network(Conditions),
+    /// Forgets the sounds until now.
+    Listen,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+    Place([f32; 3]),
+    /// An entity, and so many metres above it.
+    Entity(String, f32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +102,8 @@ enum Check {
     Won,
     Lost,
     Playing,
+    /// The program would end now.
+    Quit,
     Level(String),
     There(String),
     Gone(String),
@@ -96,6 +115,8 @@ enum Check {
     Closed(String),
     /// These words are somewhere on the screen.
     Reads(String),
+    /// One of these is enough.
+    Any(Vec<Check>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,10 +199,15 @@ fn quoted<'a>(shown: impl IntoIterator<Item = &'a Shown>) -> String {
 
 impl Check {
     fn parse(words: &[&str]) -> Result<Self, String> {
+        if words.contains(&"or") {
+            let each = words.split(|word| *word == "or").map(Self::parse);
+            return Ok(Self::Any(each.collect::<Result<_, _>>()?));
+        }
         Ok(match words {
             ["won"] => Self::Won,
             ["lost"] => Self::Lost,
             ["playing"] => Self::Playing,
+            ["quit"] => Self::Quit,
             ["level", name] => Self::Level((*name).to_owned()),
             ["there", name] => Self::There((*name).to_owned()),
             ["gone", name] => Self::Gone((*name).to_owned()),
@@ -205,8 +231,8 @@ impl Check {
             }
             _ => {
                 return Err(
-                    "expected won, lost, playing, level NAME, there NAME, gone NAME, heard SOUND, \
-                     open MENU, closed MENU, reads TEXT or NAME KEY = VALUE"
+                    "expected won, lost, playing, quit, level NAME, there NAME, gone NAME, heard SOUND, \
+                     open MENU, closed MENU, reads TEXT or NAME KEY = VALUE, and several with `or` between them"
                         .to_owned(),
                 );
             }
@@ -214,7 +240,7 @@ impl Check {
     }
 
     /// Why it is not true.
-    fn fails(&self, game: &Game, heard: &[String]) -> Option<String> {
+    fn fails(&self, game: &Game, heard: &BTreeSet<String>) -> Option<String> {
         let is_open = |name: &str| {
             let screen = game.world().screen();
             screen.is_open(name) || screen.menu().is_some_and(|(menu, _)| menu == name)
@@ -224,6 +250,7 @@ impl Check {
             Self::Won => outcome(matches!(game.outcome(), Outcome::Won(_))),
             Self::Lost => outcome(matches!(game.outcome(), Outcome::Lost(_))),
             Self::Playing => outcome(game.outcome() == Outcome::Playing),
+            Self::Quit => (!game.wants_to_quit()).then(|| "the game goes on".to_owned()),
             Self::Level(name) => {
                 let now = game.level_name();
                 (now != name).then(|| format!("the level is `{now}`"))
@@ -238,7 +265,7 @@ impl Check {
             }
             Self::Heard(sound) => {
                 let found = heard.contains(sound);
-                (!found).then(|| format!("no `{sound}` since the last time, only {heard:?}"))
+                (!found).then(|| format!("no `{sound}` was heard, only {heard:?}"))
             }
             Self::Open(name) => (!is_open(name)).then(|| format!("`{name}` is not open")),
             Self::Closed(name) => is_open(name).then(|| format!("`{name}` is open")),
@@ -267,6 +294,23 @@ impl Check {
                 let now = now.unwrap_or_else(|| "nothing".to_owned());
                 (!right).then(|| format!("{key} of `{name}` is {now}"))
             }
+            Self::Any(checks) => {
+                let why: Option<Vec<String>> = (checks.iter())
+                    .map(|check| check.fails(game, heard))
+                    .collect();
+                why.map(|why| why.join(", and "))
+            }
+        }
+    }
+
+    /// The next check for the same sound is about what comes from here on.
+    fn forget(&self, heard: &mut BTreeSet<String>) {
+        match self {
+            Self::Heard(sound) => {
+                heard.remove(sound);
+            }
+            Self::Any(checks) => checks.iter().for_each(|check| check.forget(heard)),
+            _ => {}
         }
     }
 }
@@ -326,7 +370,10 @@ impl Act {
                     _ => return Err("after the place only `by camera` can follow".to_owned()),
                 },
             },
-            ["aim", x, y, z] => Self::Aim([number(x)?, number(y)?, number(z)?]),
+            ["aim", name] => Self::Aim(Target::Entity(name.to_owned(), 0.0)),
+            ["aim", name, above] => Self::Aim(Target::Entity(name.to_owned(), number(above)?)),
+            ["aim", x, y, z] => Self::Aim(Target::Place([number(x)?, number(y)?, number(z)?])),
+            ["listen"] => Self::Listen,
             ["press", name] => Self::Press(name.to_owned()),
             ["type", text] => Self::Type(text.to_owned()),
             ["size", width, height] => {
@@ -340,6 +387,7 @@ impl Act {
             ["show", name] => Self::Show(name.to_owned()),
             ["serve"] => Self::Serve,
             ["join", name] => Self::Join(name.to_owned()),
+            ["computer", name] => Self::Computer(name.to_owned()),
             ["leave", name] => Self::Leave(name.to_owned()),
             ["network", conditions] => Self::Network(conditions.parse()?),
             ["measure", count] => Self::Measure(steps(count)?.max(1), false),
@@ -379,10 +427,10 @@ fn read(text: &str) -> Result<Vec<Line>, String> {
             Act::Serve if !out.is_empty() => {
                 return Err(wrong("`serve` has to be the first instruction".to_owned()));
             }
-            Act::Join(name) if names.contains(name) => {
+            Act::Join(name) | Act::Computer(name) if names.contains(name) => {
                 return Err(wrong(format!("there was a `{name}` before")));
             }
-            Act::Join(name) => names.push(name.clone()),
+            Act::Join(name) | Act::Computer(name) => names.push(name.clone()),
             Act::Leave(name) if !names.contains(name) => {
                 return Err(wrong(format!("no `{name}` has joined")));
             }
@@ -405,24 +453,33 @@ struct Seat {
     name: String,
     game: Game,
     size: (u32, u32),
-    /// Sounds since the last check that asked for one.
-    heard: Vec<String>,
+    /// Sounds that began since a check asked for them.
+    heard: BTreeSet<String>,
+    /// Controls that were pressed or let go since the last step.
+    touched: Vec<Binding>,
     pointer: (i32, i32),
     /// Opened for the first picture, so that rehearsals without any need no GPU.
     stage: Option<Stage>,
 }
 
 impl Seat {
-    fn new(name: &str, project: Project, role: Role) -> Result<Self, String> {
+    fn new(
+        name: &str,
+        project: Project,
+        role: Role,
+        doors: Option<Box<dyn Doors>>,
+    ) -> Result<Self, String> {
         let options = GameOptions {
             role,
+            doors,
             ..GameOptions::default()
         };
         let mut seat = Self {
             name: name.to_owned(),
             game: Game::new(project, options)?,
             size: (1280, 720),
-            heard: Vec::new(),
+            heard: BTreeSet::new(),
+            touched: Vec::new(),
             pointer: (0, 0),
             stage: None,
         };
@@ -442,6 +499,58 @@ struct Network {
     joined: u8,
 }
 
+impl Network {
+    /// Another computer, with a number from 1.
+    fn plug_in(&mut self) -> Result<SimDoors, String> {
+        self.joined = self.joined.checked_add(1).ok_or("too many computers")?;
+        Ok(SimDoors {
+            net: self.net.clone(),
+            number: self.joined,
+            calls: 0,
+        })
+    }
+}
+
+/// The way of one computer to the others.
+struct SimDoors {
+    net: SimNet,
+    number: u8,
+    /// Every join takes a way of its own, as a program opens a new socket for each: the last one may
+    /// still be saying goodbye.
+    calls: u8,
+}
+
+impl Doors for SimDoors {
+    fn host(&mut self, wish: &HostWish) -> Result<HostOptions, String> {
+        let name = wish.name.clone();
+        Ok(HostOptions {
+            link: Box::new(self.net.link(self.number.into())),
+            key: ServerKey::generate()?,
+            player: Some(name.unwrap_or_else(|| "Host".to_owned())),
+            settings: None,
+            seed: Some(self.number.into()),
+        })
+    }
+
+    fn join(
+        &mut self,
+        server: SocketAddr,
+        key: Option<PublicKey>,
+        name: Option<String>,
+    ) -> Result<JoinOptions, String> {
+        self.calls = self.calls.wrapping_add(1).max(1);
+        let from = u16::from_be_bytes([self.calls, self.number]);
+        Ok(JoinOptions {
+            link: Box::new(self.net.link(from)),
+            server,
+            key,
+            name: name.unwrap_or_else(|| "Player".to_owned()),
+            secret: [self.number; 32],
+            seed: Some(self.number.into()),
+        })
+    }
+}
+
 struct Rehearsal<'a> {
     source: Source<'a>,
     seats: Vec<Seat>,
@@ -459,8 +568,9 @@ pub fn rehearse(source: Source<'_>, instructions: &Path) -> Result<Rehearsed, St
     let text = std::fs::read_to_string(instructions).map_err(|e| format!("{name}: {e}"))?;
     let acts = read(&text).map_err(|e| format!("{name}: {e}"))?;
     let (project, _) = source.open(true)?;
-    let several = |act: &Act| matches!(act, Act::Serve | Act::Join(_));
-    let network = if acts.iter().any(|(_, _, act)| several(act)) {
+    let several = |act: &Act| matches!(act, Act::Serve | Act::Join(_) | Act::Computer(_));
+    let by_menu = (acts.iter()).any(|(_, _, act)| matches!(act, Act::Computer(_)));
+    let mut network = if acts.iter().any(|(_, _, act)| several(act)) {
         Some(Network {
             net: SimNet::new(1, Conditions::default()),
             joined: 0,
@@ -468,22 +578,23 @@ pub fn rehearse(source: Source<'_>, instructions: &Path) -> Result<Rehearsed, St
     } else {
         None
     };
-    let role = match &network {
-        None => Role::Alone,
-        Some(network) => {
-            let served = acts.first().is_some_and(|(_, _, act)| *act == Act::Serve);
-            Role::Host(HostOptions {
-                link: Box::new(network.net.link(SERVER)),
-                key: ServerKey::generate()?,
-                player: (!served).then(|| "Host".to_owned()),
-                settings: None,
-                seed: Some(1),
-            })
+    let served = acts.first().is_some_and(|(_, _, act)| *act == Act::Serve);
+    if served && by_menu {
+        return Err(format!("{name}: `serve` and `computer` do not go together"));
+    }
+    let mut doors = network.as_mut().map(Network::plug_in).transpose()?;
+    let role = match &mut doors {
+        Some(doors) if !by_menu => {
+            let mut options = doors.host(&HostWish::default())?;
+            options.player = options.player.filter(|_| !served);
+            Role::Host(options)
         }
+        _ => Role::Alone,
     };
+    let doors = doors.map(|doors| Box::new(doors) as Box<dyn Doors>);
     let mut rehearsal = Rehearsal {
         source,
-        seats: vec![Seat::new("", project, role)?],
+        seats: vec![Seat::new("", project, role, doors)?],
         at: 0,
         network,
         steps: 0,
@@ -504,11 +615,24 @@ pub fn rehearse(source: Source<'_>, instructions: &Path) -> Result<Rehearsed, St
     })
 }
 
-/// The entity of a name. `me` is what belongs to whoever plays there and hangs on nothing else.
+/// Everything of a name, the oldest first.
+fn find_all(game: &Game, name: &str) -> Vec<EntityId> {
+    let all = game.world().entities().iter();
+    all.filter(|(_, entity)| entity.name == name)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// The entity of a name, the oldest if there are several. `Crate#2` is the second oldest. `me` is
+/// what belongs to whoever plays there and hangs on nothing else.
 fn find(game: &Game, name: &str) -> Option<EntityId> {
     let world = game.world();
     if name != "me" {
-        return world.find_by_name(name);
+        return world.find_by_name(name).or_else(|| {
+            let (name, number) = name.rsplit_once('#')?;
+            let before = number.parse::<usize>().ok()?.checked_sub(1)?;
+            find_all(game, name).get(before).copied()
+        });
     }
     let me = world.local_player()?;
     let all = world.entities().iter();
@@ -536,17 +660,9 @@ impl Rehearsal<'_> {
         let network = self.network.as_mut().ok_or("nobody can join here")?;
         let server = self.seats[0].game.server_address();
         let (server, key) = server.ok_or("nobody can join here")?;
-        network.joined += 1;
-        let role = Role::Join(JoinOptions {
-            link: Box::new(network.net.link(SERVER + u16::from(network.joined))),
-            server,
-            key: Some(key),
-            name: name.to_owned(),
-            secret: [network.joined; 32],
-            seed: Some(1 + u64::from(network.joined)),
-        });
-        let (project, _) = self.source.open(false)?;
-        self.seats.push(Seat::new(name, project, role)?);
+        let mut doors = network.plug_in()?;
+        let role = Role::Join(doors.join(server, Some(key), Some(name.to_owned()))?);
+        self.sit_down(name, role, doors)?;
         let mut playing = 0;
         for _ in 0..JOIN_STEPS {
             self.step()?;
@@ -568,6 +684,13 @@ impl Rehearsal<'_> {
         ))
     }
 
+    fn sit_down(&mut self, name: &str, role: Role, doors: SimDoors) -> Result<(), String> {
+        let (project, _) = self.source.open(false)?;
+        let seat = Seat::new(name, project, role, Some(Box::new(doors)))?;
+        self.seats.push(seat);
+        Ok(())
+    }
+
     fn leave(&mut self, name: &str) -> Result<(), String> {
         self.take_seat(Some(name))?;
         self.game_mut().leave();
@@ -581,6 +704,7 @@ impl Rehearsal<'_> {
     fn step(&mut self) -> Result<(), String> {
         self.steps += 1;
         for seat in &mut self.seats {
+            seat.touched.clear();
             let who = match seat.name.as_str() {
                 "" => String::new(),
                 name => format!("{name}: "),
@@ -592,7 +716,7 @@ impl Rehearsal<'_> {
             }
             for command in seat.game.take_sounds() {
                 if let SoundCommand::Start(_, voice) = command {
-                    seat.heard.push(voice.sound);
+                    seat.heard.insert(voice.sound);
                 }
             }
         }
@@ -607,22 +731,40 @@ impl Rehearsal<'_> {
                 }
             }
             Act::Until(count, check) => {
-                for _ in 0..count {
-                    if check
-                        .fails(self.game(), &self.seats[self.at].heard)
-                        .is_none()
-                    {
+                let is_lost = |game: &Game| matches!(game.outcome(), Outcome::Lost(_));
+                // Whoever asks for something after that knows about it.
+                let was_lost = is_lost(self.game());
+                let (mut passed, mut since) = (0, 0);
+                while passed < count && since < LOST_STEPS {
+                    let seat = &self.seats[self.at];
+                    if check.fails(&seat.game, &seat.heard).is_none() {
                         break;
                     }
                     self.step()?;
+                    passed += 1;
+                    since += u32::from(!was_lost && is_lost(self.game()));
                 }
+                let lost = if since > 0 {
+                    ", and the game is lost"
+                } else {
+                    ""
+                };
                 self.expect(&check)
-                    .map_err(|e| format!("after {count} steps {e}"))?;
+                    .map_err(|e| format!("after {passed} steps {e}{lost}"))?;
             }
             Act::Expect(check) => self.expect(&check)?,
-            Act::Hold(binding, value) => self.control(binding, Some(value)),
-            Act::LetGo(binding) => self.control(binding, None),
+            Act::Hold(binding, value) => {
+                self.finish(binding)?;
+                self.control(binding, Some(value));
+                self.seats[self.at].touched.push(binding);
+            }
+            Act::LetGo(binding) => {
+                self.finish(binding)?;
+                self.control(binding, None);
+                self.seats[self.at].touched.push(binding);
+            }
             Act::Tap(binding) => {
+                self.finish(binding)?;
                 self.control(binding, Some(1.0));
                 self.step()?;
                 self.control(binding, None);
@@ -631,16 +773,7 @@ impl Rehearsal<'_> {
             Act::Look(dx, dy) => self.game_mut().event(&DesktopEvent::MouseMotion { dx, dy }),
             Act::Point(x, y) => self.point(x, y),
             Act::Press(name) => {
-                let mut all = self.game().world().screen().ui().shown();
-                all.retain(|shown| shown.usable);
-                let named = |shown: &&Shown| {
-                    shown.text == name || shown.key.as_deref() == Some(name.as_str())
-                };
-                let Some(found) = all.iter().find(named) else {
-                    let have = quoted(&all);
-                    return Err(format!("nothing to press is called `{name}`: {have}"));
-                };
-                let [x, y] = found.at.map(|at| at.round() as i32);
+                let [x, y] = self.wait_for(&name)?;
                 self.act(Act::Click(x, y))?;
             }
             Act::Click(x, y) => {
@@ -663,10 +796,20 @@ impl Rehearsal<'_> {
                 to,
                 by_camera,
             } => self.go(&name, to, by_camera)?,
-            Act::Aim(at) => self.aim(Vec3::from_array(at))?,
-            Act::Size(width, height) => self.seats[self.at].resize((width, height)),
+            Act::Aim(target) => self.aim(&target)?,
+            Act::Size(width, height) => {
+                self.seats[self.at].resize((width, height));
+                // Menus find their new places.
+                self.step()?;
+            }
+            Act::Listen => self.seats[self.at].heard.clear(),
             Act::Serve => {}
             Act::Join(name) => self.join(&name)?,
+            Act::Computer(name) => {
+                let network = self.network.as_mut().ok_or("there is no network")?;
+                let doors = network.plug_in()?;
+                self.sit_down(&name, Role::Alone, doors)?;
+            }
             Act::Leave(name) => self.leave(&name)?,
             Act::Network(conditions) => {
                 let network = self.network.as_ref();
@@ -674,10 +817,37 @@ impl Rehearsal<'_> {
                 network.net.set(conditions);
             }
             Act::Picture(path) => self.picture(&path)?,
-            Act::Show(name) => println!("{}", self.describe(&name)),
+            Act::Show(name) => self.show(&name),
             Act::Measure(count, drawn) => self.measure(count, drawn)?,
         }
         Ok(())
+    }
+
+    /// What was just done with a control has to be seen by the game before it is used again.
+    fn finish(&mut self, binding: Binding) -> Result<(), String> {
+        if self.seats[self.at].touched.contains(&binding) {
+            self.step()?;
+        }
+        Ok(())
+    }
+
+    /// Where the part of a menu is that has this text or key. It may need some steps to appear.
+    fn wait_for(&mut self, name: &str) -> Result<[i32; 2], String> {
+        let named = |shown: &&Shown| shown.text == name || shown.key.as_deref() == Some(name);
+        let mut left = PRESS_STEPS;
+        loop {
+            let mut all = self.game().world().screen().ui().shown();
+            all.retain(|shown| shown.usable);
+            if let Some(found) = all.iter().find(named) {
+                return Ok(found.at.map(|at| at.round() as i32));
+            }
+            if left == 0 {
+                let have = quoted(&all);
+                return Err(format!("nothing to press is called `{name}`: {have}"));
+            }
+            left -= 1;
+            self.step()?;
+        }
     }
 
     fn stick(&mut self, x: f32, y: f32) {
@@ -733,19 +903,30 @@ impl Rehearsal<'_> {
     }
 
     /// Finds out by itself how far the camera turns for a pixel, and in which direction.
-    fn aim(&mut self, at: Vec3) -> Result<(), String> {
-        let angles = |game: &Game| {
+    fn aim(&mut self, target: &Target) -> Result<(), String> {
+        let place = |game: &Game| -> Result<Vec3, String> {
+            match target {
+                Target::Place(at) => Ok(Vec3::from_array(*at)),
+                Target::Entity(name, above) => {
+                    let at = find(game, name).and_then(|id| game.world().transform(id));
+                    let at = at.ok_or_else(|| format!("there is no `{name}`"))?;
+                    Ok(at.translation + Vec3::Y * *above)
+                }
+            }
+        };
+        let angles = |game: &Game| -> Result<[f32; 2], String> {
+            let at = place(game)?;
             let view = game.picture().view;
             let to = (at - view.eye).normalize();
             let turned = view.forward.x.atan2(-view.forward.z);
             let wanted = to.x.atan2(-to.z);
             let around = (wanted - turned + PI).rem_euclid(TAU) - PI;
             let up = to.y.clamp(-1.0, 1.0).asin() - view.forward.y.clamp(-1.0, 1.0).asin();
-            [around, up]
+            Ok([around, up])
         };
         // Pixels for a radian: around to the right, and up.
         let mut gain = [300.0_f32, -300.0];
-        let mut before = angles(self.game());
+        let mut before = angles(self.game())?;
         for _ in 0..AIM_TRIES {
             if before.iter().all(|off| off.abs() < AIMED) {
                 return Ok(());
@@ -759,7 +940,7 @@ impl Rehearsal<'_> {
             for _ in 0..AIM_SETTLES {
                 self.step()?;
             }
-            let now = angles(self.game());
+            let now = angles(self.game())?;
             for i in 0..2 {
                 let turned = before[i] - now[i];
                 if turned.abs() > 0.02 {
@@ -775,10 +956,9 @@ impl Rehearsal<'_> {
     }
 
     fn expect(&mut self, check: &Check) -> Result<(), String> {
-        let wrong = check.fails(self.game(), &self.seats[self.at].heard);
-        if matches!(check, Check::Heard(_)) {
-            self.seats[self.at].heard.clear();
-        }
+        let seat = &mut self.seats[self.at];
+        let wrong = check.fails(&seat.game, &seat.heard);
+        check.forget(&mut seat.heard);
         wrong.map_or(Ok(()), Err)
     }
 
@@ -844,6 +1024,17 @@ impl Rehearsal<'_> {
             Control::Wheel | Control::MouseX | Control::MouseY => return,
         };
         self.game_mut().event(&event);
+    }
+
+    fn show(&self, name: &str) {
+        let count = find_all(self.game(), name).len();
+        if count < 2 {
+            println!("{}", self.describe(name));
+            return;
+        }
+        for number in 1..=count {
+            println!("{}", self.describe(&format!("{name}#{number}")));
+        }
     }
 
     fn describe(&self, name: &str) -> String {
@@ -1004,6 +1195,7 @@ mod tests {
             ("wait 1\nserve", "line 2: `serve` has to be the first"),
             ("join Bo\njoin Bo", "line 2: there was a `Bo` before"),
             ("leave Bo", "line 1: no `Bo` has joined"),
+            ("computer Bo\njoin Bo", "line 2: there was a `Bo` before"),
             ("Bo: hold w", "line 1: `Bo:` is not an instruction"),
             ("network fog=3", "line 1: there is no `fog`"),
         ] {
@@ -1021,6 +1213,10 @@ mod tests {
         assert_eq!(acts.len(), 10);
         assert_eq!(acts[0], (3, None, Act::Wait(60)));
         assert_eq!(acts[6].2, Act::Picture("out/my picture.png".into()));
+        let either = read("until 9 won or gone \"Big Door\"").unwrap();
+        let gone = Check::Gone("Big Door".to_owned());
+        let any = Check::Any(vec![Check::Won, gone]);
+        assert_eq!(either[0].2, Act::Until(9, any));
         let there = Check::There("Big Door".to_owned());
         assert_eq!(acts[7].2, Act::Until(90, there));
         for (line, part) in [
@@ -1035,6 +1231,8 @@ mod tests {
             ("expect Door x > wide", "not a number"),
             ("size 1 1", "from 16"),
             ("press", "lacks words"),
+            ("expect won or", "expected won"),
+            ("aim Door high", "not a number"),
             ("go Me 1 2 by foot", "by camera"),
             ("show \"Door", "not closed"),
         ] {

@@ -120,6 +120,7 @@ impl Painter {
             far: Vec::new(),
             lights: lamps_of(&effects).collect(),
             effects,
+            finishing: world::Finishing::default(),
         };
         let there = There {
             models: None,
@@ -172,12 +173,7 @@ impl Painter {
                 && models.contains_key(&model.asset)
             {
                 let [x, y, z, _] = at.to_mat4().to_rows();
-                shown.push(ShownModel {
-                    entity: entity.id,
-                    model: &model.asset,
-                    place: [x, y, z],
-                    pose: None,
-                });
+                shown.push(ShownModel::new(entity.id, &model.asset, [x, y, z]));
             }
             if let Some(light) = &parts.light {
                 lights.push(ShownLight {
@@ -257,6 +253,7 @@ impl Painter {
             far: Vec::new(),
             lights,
             effects,
+            finishing: world::Finishing::default(),
         };
         let there = There {
             models: Some(&models),

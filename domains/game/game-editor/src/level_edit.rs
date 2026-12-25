@@ -39,7 +39,7 @@ pub use hanging::Joints;
 pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
 pub use navigation::{NavKind, NavShape, WALKER_SIZE};
 pub use paint::ShapeRule;
-pub use shapes::{ModelShape, ModelShapes};
+pub use shapes::{Limb, ModelShape, ModelShapes};
 pub use terrain::{Brush, Falloff, Tool};
 pub use viewport::{Button, Keys, Shapes, Viewport};
 

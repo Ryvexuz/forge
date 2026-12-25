@@ -473,7 +473,9 @@ fn a_screen_from_a_file_works_in_a_game() {
 fn a_screen_file_with_a_mistake_is_named() {
     let project = |file: &str| {
         let (_folder, level) = shop("mistake", file);
-        Game::new(Project::open(&level).unwrap(), GameOptions::default()).err().unwrap()
+        Game::new(Project::open(&level).unwrap(), GameOptions::default())
+            .err()
+            .unwrap()
     };
     let error = project(&SHOP.replace("../gem.png", "gone.png"));
     assert!(

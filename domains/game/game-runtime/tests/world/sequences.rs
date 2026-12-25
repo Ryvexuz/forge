@@ -332,10 +332,78 @@ fn values_change_and_come_back() {
         if ends == "back" {
             assert_eq!(light(&game), [1.0, 1.0, 1.0]);
             assert_eq!(property(&game, "heat"), Some(7.0));
+            assert_eq!(property(&game, "new"), None);
         } else {
             assert_eq!(light(&game), [8.0, 0.0, 0.0]);
             assert_eq!(property(&game, "heat"), Some(30.0));
         }
+    }
+}
+
+#[test]
+fn looks_change_over_those_of_scripts_and_what_stays_is_saved() {
+    let values = r#""roles": [{ "name": "Lamp", "values": [
+        { "of": "visible", "parts": [[[0, 1, "hold"], [1, 0]]] },
+        { "of": "tint", "parts": [1, 0.5, 0] },
+        { "of": "light.intensity", "parts": [[[0, 0, "linear"], [2, 8]]] }] }]"#;
+    let lamp = "function start() entity:set_light({ intensity = 3 }) end\nfunction on_return() end\n\
+                function on_event() entity:set_light({ intensity = 5 }) end";
+    for ends in ["back", "stay"] {
+        let folder = Folder::new(&format!("scenes-looks-{ends}"));
+        folder.write("lamp.luau", lamp.as_bytes());
+        let body = format!(
+            "world\n  remember\n{FLOOR}{}entity 2 \"Lamp\"\n  position 0 3 0\n  model cube\n  \
+             light point 9 color 1 1 1 intensity 2\n  script lamp\n",
+            scene(&[("Lamp", 2)])
+        );
+        let level = write(&folder, &[("scene", json(2.0, ends, values))], &body);
+        // The script is one more asset.
+        let asset = Asset::from_file(&folder.0, AssetKind::Script, "lamp.luau").unwrap();
+        let text = std::fs::read_to_string(&level).unwrap();
+        let new = format!(
+            "asset lamp script \"lamp.luau\"\n  sha256 {}\n  bytes {}\nasset figure ",
+            asset.sha256, asset.bytes
+        );
+        std::fs::write(&level, text.replacen("asset figure ", &new, 1)).unwrap();
+        let data = folder.0.join("data");
+        let play = || {
+            let options = GameOptions {
+                saves: Saves::open(&data, "one").unwrap(),
+                ..GameOptions::default()
+            };
+            Game::new(Project::open(&level).unwrap(), options).unwrap()
+        };
+        let look = |game: &Game| {
+            let picture = game.picture();
+            let shown = picture.models.iter().find(|model| model.entity == 2);
+            let light = picture.lights.first().map(|light| light.color.x);
+            (shown.map(|model| model.tint), light)
+        };
+        let mut game = play();
+        wait(&mut game, 2);
+        assert_eq!(look(&game), (Some([1.0; 3]), Some(3.0)));
+        tell(&mut game, "Scene", "play");
+        wait(&mut game, 30);
+        let (tint, light) = look(&game);
+        assert_eq!(tint, Some([1.0, 0.5, 0.0]));
+        assert!((light.unwrap() - 2.0).abs() < 0.1, "{light:?}");
+        // The script goes on below it.
+        tell(&mut game, "Lamp", "more");
+        let light = look(&game).1.unwrap();
+        assert!((light - 2.0).abs() < 0.2, "{light}");
+        wait(&mut game, 40);
+        assert_eq!(look(&game), (None, None), "nobody sees it");
+        wait(&mut game, 60);
+        let expected = match ends {
+            "back" => (Some([1.0; 3]), Some(5.0)),
+            _ => (None, None),
+        };
+        assert_eq!(look(&game), expected);
+        game.save().unwrap();
+        drop(game);
+        let mut game = play();
+        wait(&mut game, 2);
+        assert_eq!(look(&game), expected, "after a while away");
     }
 }
 
@@ -564,7 +632,8 @@ fn it_brings_actors_of_its_own() {
 #[test]
 fn a_saved_game_goes_on_in_the_middle() {
     let moves = r#""roles": [
-        { "name": "Ball", "position": [null, [[0, 3, "linear"], [4, 7]], null] },
+        { "name": "Ball", "position": [null, [[0, 3, "linear"], [4, 7]], null],
+          "values": [{ "of": "property.heat", "parts": [[[0, 1], [4, 9]]] }] },
         { "name": "Extra", "spawn": "extra", "position": [0, 0, [[0, 0, "linear"], [4, 4]]] }],
         "marks": [{ "at": 0, "name": "first" }, { "at": 3, "name": "late" }]"#;
     for start_here in [true, false] {
@@ -626,6 +695,7 @@ fn a_saved_game_goes_on_in_the_middle() {
             "{ball:?}"
         );
         assert_eq!(game.world().find_by_name("Extra"), None);
+        assert_eq!(game.world().property(12, "heat"), None);
         game.save().unwrap();
         drop(game);
 

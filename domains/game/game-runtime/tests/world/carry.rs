@@ -20,6 +20,8 @@ local function crate() return world.find("Crate") end
 function on_event(name, data)
     if name == "take" then
         crate():attach_to(entity, { joint = "arm.r", position = vector.create(0, -0.4, 0) })
+    elseif name == "reach" then
+        crate():attach_to(entity, { joint = "arm.r", position = vector.create(0, -0.4, 0), seconds = 0.5 })
     elseif name == "keep" then crate():attach_to(entity, { joint = "arm.r", keep = true })
     elseif name == "let go" then crate():detach()
     elseif name == "throw" then
@@ -37,6 +39,7 @@ function on_event(name, data)
         print(pcall(entity.attach_to, entity, entity))
         print(pcall(crate().attach_to, crate(), entity, { keep = true, position = vector.zero }))
         print(pcall(entity.joint_place, entity, "nose"))
+        print(pcall(crate().attach_to, crate(), entity, { seconds = -1 }))
     elseif name == "gone" then entity:destroy()
     end
 end
@@ -198,6 +201,60 @@ fn a_crate_is_picked_up_carried_and_thrown() {
 }
 
 #[test]
+fn what_is_picked_up_can_take_its_time() {
+    let folder = Folder::new("carry-reach");
+    let body = plates(
+        "parts 16 reach 48\n  remember",
+        &format!(
+            "{}entity 12 \"Crate\"\n  position 25 0.2 10\n{CRATE}",
+            // The hand moves away meanwhile.
+            person(11, "Guy", "24 0.9 13", "hands").replace("\"idle\"", "\"walk\""),
+        ),
+    );
+    let level = write(&folder, &[("walker", WALKER)], &body);
+    let data = folder.0.join("data");
+    let play = || {
+        let options = GameOptions {
+            saves: Saves::open(&data, "one").unwrap(),
+            ..GameOptions::default()
+        };
+        let mut game = Game::new(Project::open(&level).unwrap(), options).unwrap();
+        step(&mut game);
+        game
+    };
+    let mut game = play();
+    wait(&mut game, 30);
+    let start = position(&game, "Crate");
+    tell(&mut game, "Guy", "reach");
+    let hand = |game: &Game| {
+        let hand = game.world().joint_place(id(game, "Guy"), "arm.r").unwrap();
+        hand.translation + hand.rotation.rotate_vec(Vec3::new(0.0, -0.4, 0.0))
+    };
+    let whole = (hand(&game) - start).length();
+    let (mut before, mut leap) = (start, 0.0_f32);
+    for n in 0..45 {
+        step(&mut game);
+        let at = position(&game, "Crate");
+        leap = leap.max((at - before).length());
+        before = at;
+        let far = (at - hand(&game)).length();
+        if n == 14 {
+            assert!((0.3..0.7).contains(&(far / whole)), "{far} of {whole}");
+            game.save().unwrap();
+        }
+        if n >= 32 {
+            assert!(far < 2e-3, "it is there: {far}");
+        }
+    }
+    assert!(leap < 0.25, "it leaps {leap} m");
+    drop(game);
+    // A saved game has it in the hand.
+    let mut game = play();
+    wait(&mut game, 5);
+    near(position(&game, "Crate"), hand(&game), 2e-3);
+}
+
+#[test]
 fn what_is_let_go_flies_on_as_it_was_carried() {
     let both = "function start() world.find('Crate'):attach_to(entity, { joint = 'arm.r', \
                 position = vector.create(1.5, 0.5, 0) }) end\nfunction on_event() \
@@ -279,6 +336,7 @@ fn what_cannot_be_carried_is_said_plainly() {
         "`Guy` carries it already",
         "with `keep` it stays where it is",
         "there is no joint `nose`",
+        "`seconds` cannot be less than 0",
     ];
     assert_eq!(lines.len(), expected.len(), "{lines:?}");
     for (line, expected) in lines.iter().zip(expected) {

@@ -133,7 +133,7 @@ fn role(name: &str) -> Role {
 }
 
 /// Turns of all joints of a pose, and where they are. Sizes count for the places only.
-fn placed(figure: &Figure, pose: &Pose) -> Result<Vec<Placed>, AnimError> {
+pub(super) fn placed(figure: &Figure, pose: &Pose) -> Result<Vec<Placed>, AnimError> {
     let worlds = figure.skeleton.compute_world_transforms(pose)?;
     let mut out: Vec<Placed> = Vec::with_capacity(worlds.len());
     for ((joint, local), world) in (figure.skeleton.joints.iter())
@@ -545,14 +545,14 @@ impl Figure {
 }
 
 impl Limb {
-    fn shape_at(&self, joint: Placed) -> Placed {
+    pub(super) fn shape_at(&self, joint: Placed) -> Placed {
         (
             (joint.0 * self.middle.0).normalized(),
             joint.1 + joint.0.rotate_vec3(self.middle.1),
         )
     }
 
-    fn joint_at(&self, shape: Placed) -> Placed {
+    pub(super) fn joint_at(&self, shape: Placed) -> Placed {
         let turn = (shape.0 * self.middle.0.conjugate()).normalized();
         (turn, shape.1 - turn.rotate_vec3(self.middle.1))
     }
@@ -564,6 +564,44 @@ impl Limbs {
         let joints = placed(figure, pose)?;
         let all = self.all.iter();
         Ok(all.map(|limb| limb.shape_at(joints[limb.joint])).collect())
+    }
+
+    /// The limb that is closest to a place.
+    pub fn nearest(&self, shapes: &[Placed], at: Vec3) -> usize {
+        let away = |(limb, (turn, middle)): (&Limb, &Placed)| {
+            let v = turn.conjugate().rotate_vec3(at - *middle);
+            match limb.shape {
+                LimbShape::Capsule { radius, half } => {
+                    let straight = half - radius;
+                    let along = v.y - v.y.clamp(-straight, straight);
+                    Vec3::new(v.x, along, v.z).length() - radius
+                }
+                LimbShape::Box(half) => {
+                    let off = |v: f64, half: f64| v.abs() - half;
+                    let [x, y, z] = [off(v.x, half.x), off(v.y, half.y), off(v.z, half.z)];
+                    let out = Vec3::new(x.max(0.0), y.max(0.0), z.max(0.0)).length();
+                    out + x.max(y).max(z).min(0.0)
+                }
+            }
+        };
+        let all = self.all.iter().zip(shapes).map(away).enumerate();
+        let nearest = all.min_by(|a, b| a.1.total_cmp(&b.1));
+        nearest.map_or(0, |(limb, _)| limb)
+    }
+
+    /// The axis of a knee or an elbow in the space of the figure, and how far it is bent from how
+    /// the model rests. `None` for what does not bend like that.
+    pub fn hinge(&self, limb: usize, shapes: &[Placed]) -> Option<(Vec3, f64)> {
+        let one = self.all.get(limb)?;
+        let (Bend::Hinge { axis, .. }, Some(parent)) = (one.bend, one.parent) else {
+            return None;
+        };
+        let since = |limb: usize| Some(shapes.get(limb)?.0 * self.rest[limb].0.conjugate());
+        let (above, own) = (since(parent)?, since(limb)?);
+        let bent = above.conjugate() * own;
+        let sine = Vec3::new(bent.x, bent.y, bent.z).dot(axis);
+        let angle = 2.0 * (sine * bent.w.signum()).atan2(bent.w.abs());
+        Some((above.rotate_vec3(axis), angle))
     }
 
     /// Turns a pose so that the limbs are at `shapes`. Bones keep their length, so what hangs on
