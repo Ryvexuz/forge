@@ -161,7 +161,7 @@ impl SceneCapture {
             },
             target.texture.size(),
         );
-        ctx.queue.submit(Some(encoder.finish()));
+        crate::submit(&ctx.queue, Some(encoder.finish()));
         let (sender, receiver) = mpsc::channel();
         target
             .readback

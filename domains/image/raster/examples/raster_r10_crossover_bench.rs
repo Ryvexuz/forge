@@ -396,7 +396,7 @@ impl ExplicitWgpu {
             pass.dispatch_workgroups((pixel_count as u32).div_ceil(256), 1, 1);
         }
         encoder.copy_buffer_to_buffer(&fb_buf, 0, &staging, 0, buf_bytes);
-        self.queue.submit(Some(encoder.finish()));
+        gpu::submit(&self.queue, Some(encoder.finish()));
 
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();

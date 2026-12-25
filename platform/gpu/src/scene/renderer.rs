@@ -1545,7 +1545,7 @@ impl SceneRenderer {
         if let Some(timer) = &self.timer {
             timer.resolve(&mut encoder);
         }
-        queue.submit(Some(encoder.finish()));
+        crate::submit(queue, Some(encoder.finish()));
         if let Some(timer) = &mut self.timer {
             timer.submitted();
         }

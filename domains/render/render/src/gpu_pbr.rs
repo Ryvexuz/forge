@@ -827,7 +827,7 @@ impl GpuPbrRenderer {
             );
         }
 
-        self.queue.submit(std::iter::once(encoder.finish()));
+        gpu::submit(&self.queue, std::iter::once(encoder.finish()));
         gpu::wait_idle(&self.device);
     }
 
@@ -1081,7 +1081,7 @@ impl GpuPbrRenderer {
             },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
-        self.queue.submit(std::iter::once(encoder.finish()));
+        gpu::submit(&self.queue, std::iter::once(encoder.finish()));
 
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();

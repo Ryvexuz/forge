@@ -58,7 +58,7 @@ impl OffscreenPresenter {
             self.target = Self::create_target(&self.ctx.device, width, height);
         }
         let encoder = self.blit.draw(&self.ctx, rgba8, &self.target);
-        self.ctx.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.ctx.queue, Some(encoder.finish()));
         Ok(())
     }
 
@@ -71,7 +71,7 @@ impl OffscreenPresenter {
                 label: Some("offscreen-frame-readback"),
             });
         let readback = FrameReadback::encode(&self.ctx, &mut encoder, &self.target)?;
-        self.ctx.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.ctx.queue, Some(encoder.finish()));
         readback.read(&self.ctx)
     }
 }

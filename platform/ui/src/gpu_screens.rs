@@ -178,8 +178,7 @@ impl Screens for GpuScreens {
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         let view = image.texture.create_view(&Default::default());
         let first = output.draw(frame, &mut encoder, &view, size, Some(self.background));
-        ctx.queue
-            .submit(first.into_iter().chain([encoder.finish()]));
+        gpu::submit(&ctx.queue, first.into_iter().chain([encoder.finish()]));
         ctx.queue.present(image);
         Ok(true)
     }

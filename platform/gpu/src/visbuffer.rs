@@ -2169,7 +2169,7 @@ impl GpuVisBufferRenderer {
         let byte_len = (pixel_count * 4) as u64;
         encoder.copy_buffer_to_buffer(&fs.out_pixels_buf, 0, &fs.readback_buf, 0, byte_len);
         encoder.copy_buffer_to_buffer(&st.dag_stats_buf, 0, &st.dag_stats_readback_buf, 0, 36);
-        st.queue.submit(Some(encoder.finish()));
+        crate::submit(&st.queue, Some(encoder.finish()));
 
         let pixels = map_readback_bytes(&st.device, &fs.readback_buf, pixel_count * 4)?;
         let stats_raw = map_readback_u32_vec(&st.device, &st.dag_stats_readback_buf, 9)?;
@@ -2523,7 +2523,7 @@ impl GpuVisBufferRenderer {
 
         let byte_len = (pixel_count * 4) as u64;
         encoder.copy_buffer_to_buffer(&fs.out_pixels_buf, 0, &fs.readback_buf, 0, byte_len);
-        st.queue.submit(Some(encoder.finish()));
+        crate::submit(&st.queue, Some(encoder.finish()));
 
         map_readback_bytes(&st.device, &fs.readback_buf, pixel_count * 4)
     }
