@@ -24,6 +24,7 @@ use crate::host::{
     LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
     ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
+use crate::meet::MeetHost;
 use crate::nav::NavHost;
 use crate::net::{Call, CallTarget, PlayerId, Side};
 use crate::runtime::{Contact, ContactKind, Event, ScriptRuntime};
@@ -93,6 +94,8 @@ pub struct World {
     /// in the files.
     pub screen_files: BTreeMap<String, Arc<ScreenDef>>,
     pub mouse_held: bool,
+    /// Answers `net.host`, `net.join` and the like.
+    pub desk: Option<Box<dyn MeetHost>>,
     /// Sounds that were started and not stopped, by handle.
     pub sounds: BTreeMap<u64, SoundRequest>,
     /// Global sound parameters set by scripts.
@@ -438,6 +441,7 @@ impl World {
             screens: BTreeMap::new(),
             screen_files: BTreeMap::new(),
             mouse_held: false,
+            desk: None,
             sounds: BTreeMap::new(),
             sound_params: BTreeMap::new(),
             sound_states: BTreeMap::new(),
@@ -685,6 +689,10 @@ impl World {
 }
 
 impl GameHost for World {
+    fn meeting(&mut self) -> Option<&mut dyn MeetHost> {
+        Some(self.desk.as_mut()?.as_mut())
+    }
+
     fn navigation(&mut self) -> Option<&mut dyn NavHost> {
         Some(self)
     }

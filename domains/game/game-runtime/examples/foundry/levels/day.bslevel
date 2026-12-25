@@ -172,6 +172,10 @@ asset column model "models/column.glb"
   sha256 793bd9be0b2b13687e5b10b28007561a410d29a3521202cf22f7f2eff18e535a
   bytes 41520
 
+asset company_script script "scripts/lib/company.luau"
+  sha256 f9e84b0e996ffb3ab2bfde601ccbbd49cb24bed09e0d79b3ee4158c62e51c1a7
+  bytes 3623
+
 asset crane model "models/crane.glb"
   sha256 f609c1d4d63008de971b2c83aefc15c6bf6fd0fa7923a9ba5c052598f44ddaf3
   bytes 199644
@@ -185,8 +189,8 @@ asset crate_script script "scripts/crate.luau"
   bytes 553
 
 asset display_script script "scripts/display.luau"
-  sha256 f0089e9fde88ac4b70edbff87e0859a2860d1e6e9016e78b9094d99a57b04b8d
-  bytes 17375
+  sha256 e1e7a1129857b3ad3d1a27e83ddf1d18519ebb580fedb09a224eaa7aa6fe4ccb
+  bytes 17500
 
 asset done effect "effects/done.bsfx"
   sha256 87a5a38a42215743741956d3ba03539fce3942e0a53fe392248edbe48c398651
@@ -533,8 +537,8 @@ asset rivet_4 sound "sounds/rivet_4.wav"
   bytes 36940
 
 asset rules_script script "scripts/rules.luau"
-  sha256 2aefcde46042894aaa5bcbc5f37e03f8489d85496bbf7a736d6c644ad0965170
-  bytes 9545
+  sha256 425bbd2aef98bdfb558ce04ee09658f3d9e0d08018b99d5aea6378192b6a2cf7
+  bytes 9689
 
 asset saw_1 sound "sounds/saw_1.wav"
   sha256 3e606173cdc146de2a9de704df8da0ad944f74a863ac806ce61d74720eeab8ce

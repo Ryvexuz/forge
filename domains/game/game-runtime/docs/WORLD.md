@@ -310,8 +310,15 @@ is in memory and in step, so it is fast and the same every time.
 | `leave Bo` | Bo leaves the game |
 | `network delay=100,jitter=20,loss=5` | How bad the line is from now on, in milliseconds and percent |
 | `serve` | As the first instruction: nobody plays at the computer that decides |
+| `computer Bo` | Bo starts the game at another computer, alone. See below |
 
 Lines without a name are for the first computer, which decides what happens.
+
+`computer` is for games whose menus [host and join](../../../../platform/game-script/README.md#hosting-and-joining).
+With it in a rehearsal, the first computer starts alone as well, and whoever wants company has to ask for
+it in a menu. The first computer has the address `10.0.0.1`, the next ones `10.0.0.2` and so on, in the
+order in which they come. A rehearsal without `join`, `serve` and `computer` has no others, and `net.host`
+and `net.join` say so.
 
 ## What a game costs
 

@@ -5,11 +5,12 @@
 
 use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use foundation::vec::Vec3;
-use game_net::{Conditions, ServerKey, SimNet};
-use game_script::{EntityId, GameHost as _, ScriptValue};
+use game_net::{Conditions, PublicKey, ServerKey, SimNet};
+use game_script::{EntityId, GameHost as _, HostWish, ScriptValue};
 use game_ui::Shown;
 use gpu::scene::{CapturedImage, GpuTimes, SceneCapture};
 use window_input::desktop::DesktopEvent;
@@ -17,6 +18,7 @@ use window_input::events::{GamepadAxis, MouseButton};
 
 use super::game::{Game, GameOptions, Outcome};
 use super::input::{Binding, Control, WHEEL_NOTCH};
+use super::meet::Doors;
 use super::net::{Connection, HostOptions, JoinOptions, Role};
 use super::overlay::Overlay;
 use super::project::Project;
@@ -27,8 +29,6 @@ use super::state::STEP;
 
 /// Images drawn before one that is kept, for what builds up over several.
 const WARM_UP: usize = 4;
-/// The address of the first computer in the network of a rehearsal.
-const SERVER: u16 = 1;
 const JOIN_STEPS: u32 = 1_800;
 const FIGURE_STEPS: u32 = 120;
 /// Steps that a single instruction may take, which is an hour.
@@ -76,6 +76,9 @@ enum Act {
     Serve,
     /// Somebody comes in from another computer.
     Join(String),
+    /// Somebody starts the game at another computer, alone. The first computer is then alone too, and
+    /// games are hosted and joined by their menus.
+    Computer(String),
     Leave(String),
     Network(Conditions),
 }
@@ -340,6 +343,7 @@ impl Act {
             ["show", name] => Self::Show(name.to_owned()),
             ["serve"] => Self::Serve,
             ["join", name] => Self::Join(name.to_owned()),
+            ["computer", name] => Self::Computer(name.to_owned()),
             ["leave", name] => Self::Leave(name.to_owned()),
             ["network", conditions] => Self::Network(conditions.parse()?),
             ["measure", count] => Self::Measure(steps(count)?.max(1), false),
@@ -379,10 +383,10 @@ fn read(text: &str) -> Result<Vec<Line>, String> {
             Act::Serve if !out.is_empty() => {
                 return Err(wrong("`serve` has to be the first instruction".to_owned()));
             }
-            Act::Join(name) if names.contains(name) => {
+            Act::Join(name) | Act::Computer(name) if names.contains(name) => {
                 return Err(wrong(format!("there was a `{name}` before")));
             }
-            Act::Join(name) => names.push(name.clone()),
+            Act::Join(name) | Act::Computer(name) => names.push(name.clone()),
             Act::Leave(name) if !names.contains(name) => {
                 return Err(wrong(format!("no `{name}` has joined")));
             }
@@ -413,9 +417,15 @@ struct Seat {
 }
 
 impl Seat {
-    fn new(name: &str, project: Project, role: Role) -> Result<Self, String> {
+    fn new(
+        name: &str,
+        project: Project,
+        role: Role,
+        doors: Option<Box<dyn Doors>>,
+    ) -> Result<Self, String> {
         let options = GameOptions {
             role,
+            doors,
             ..GameOptions::default()
         };
         let mut seat = Self {
@@ -442,6 +452,58 @@ struct Network {
     joined: u8,
 }
 
+impl Network {
+    /// Another computer, with a number from 1.
+    fn plug_in(&mut self) -> Result<SimDoors, String> {
+        self.joined = self.joined.checked_add(1).ok_or("too many computers")?;
+        Ok(SimDoors {
+            net: self.net.clone(),
+            number: self.joined,
+            calls: 0,
+        })
+    }
+}
+
+/// The way of one computer to the others.
+struct SimDoors {
+    net: SimNet,
+    number: u8,
+    /// Every join takes a way of its own, as a program opens a new socket for each: the last one may
+    /// still be saying goodbye.
+    calls: u8,
+}
+
+impl Doors for SimDoors {
+    fn host(&mut self, wish: &HostWish) -> Result<HostOptions, String> {
+        let name = wish.name.clone();
+        Ok(HostOptions {
+            link: Box::new(self.net.link(self.number.into())),
+            key: ServerKey::generate()?,
+            player: Some(name.unwrap_or_else(|| "Host".to_owned())),
+            settings: None,
+            seed: Some(self.number.into()),
+        })
+    }
+
+    fn join(
+        &mut self,
+        server: SocketAddr,
+        key: Option<PublicKey>,
+        name: Option<String>,
+    ) -> Result<JoinOptions, String> {
+        self.calls = self.calls.wrapping_add(1).max(1);
+        let from = u16::from_be_bytes([self.calls, self.number]);
+        Ok(JoinOptions {
+            link: Box::new(self.net.link(from)),
+            server,
+            key,
+            name: name.unwrap_or_else(|| "Player".to_owned()),
+            secret: [self.number; 32],
+            seed: Some(self.number.into()),
+        })
+    }
+}
+
 struct Rehearsal<'a> {
     source: Source<'a>,
     seats: Vec<Seat>,
@@ -459,8 +521,9 @@ pub fn rehearse(source: Source<'_>, instructions: &Path) -> Result<Rehearsed, St
     let text = std::fs::read_to_string(instructions).map_err(|e| format!("{name}: {e}"))?;
     let acts = read(&text).map_err(|e| format!("{name}: {e}"))?;
     let (project, _) = source.open(true)?;
-    let several = |act: &Act| matches!(act, Act::Serve | Act::Join(_));
-    let network = if acts.iter().any(|(_, _, act)| several(act)) {
+    let several = |act: &Act| matches!(act, Act::Serve | Act::Join(_) | Act::Computer(_));
+    let by_menu = (acts.iter()).any(|(_, _, act)| matches!(act, Act::Computer(_)));
+    let mut network = if acts.iter().any(|(_, _, act)| several(act)) {
         Some(Network {
             net: SimNet::new(1, Conditions::default()),
             joined: 0,
@@ -468,22 +531,23 @@ pub fn rehearse(source: Source<'_>, instructions: &Path) -> Result<Rehearsed, St
     } else {
         None
     };
-    let role = match &network {
-        None => Role::Alone,
-        Some(network) => {
-            let served = acts.first().is_some_and(|(_, _, act)| *act == Act::Serve);
-            Role::Host(HostOptions {
-                link: Box::new(network.net.link(SERVER)),
-                key: ServerKey::generate()?,
-                player: (!served).then(|| "Host".to_owned()),
-                settings: None,
-                seed: Some(1),
-            })
+    let served = acts.first().is_some_and(|(_, _, act)| *act == Act::Serve);
+    if served && by_menu {
+        return Err(format!("{name}: `serve` and `computer` do not go together"));
+    }
+    let mut doors = network.as_mut().map(Network::plug_in).transpose()?;
+    let role = match &mut doors {
+        Some(doors) if !by_menu => {
+            let mut options = doors.host(&HostWish::default())?;
+            options.player = options.player.filter(|_| !served);
+            Role::Host(options)
         }
+        _ => Role::Alone,
     };
+    let doors = doors.map(|doors| Box::new(doors) as Box<dyn Doors>);
     let mut rehearsal = Rehearsal {
         source,
-        seats: vec![Seat::new("", project, role)?],
+        seats: vec![Seat::new("", project, role, doors)?],
         at: 0,
         network,
         steps: 0,
@@ -536,17 +600,9 @@ impl Rehearsal<'_> {
         let network = self.network.as_mut().ok_or("nobody can join here")?;
         let server = self.seats[0].game.server_address();
         let (server, key) = server.ok_or("nobody can join here")?;
-        network.joined += 1;
-        let role = Role::Join(JoinOptions {
-            link: Box::new(network.net.link(SERVER + u16::from(network.joined))),
-            server,
-            key: Some(key),
-            name: name.to_owned(),
-            secret: [network.joined; 32],
-            seed: Some(1 + u64::from(network.joined)),
-        });
-        let (project, _) = self.source.open(false)?;
-        self.seats.push(Seat::new(name, project, role)?);
+        let mut doors = network.plug_in()?;
+        let role = Role::Join(doors.join(server, Some(key), Some(name.to_owned()))?);
+        self.sit_down(name, role, doors)?;
         let mut playing = 0;
         for _ in 0..JOIN_STEPS {
             self.step()?;
@@ -566,6 +622,13 @@ impl Rehearsal<'_> {
         Err(format!(
             "`{name}` is still joining after {JOIN_STEPS} steps"
         ))
+    }
+
+    fn sit_down(&mut self, name: &str, role: Role, doors: SimDoors) -> Result<(), String> {
+        let (project, _) = self.source.open(false)?;
+        let seat = Seat::new(name, project, role, Some(Box::new(doors)))?;
+        self.seats.push(seat);
+        Ok(())
     }
 
     fn leave(&mut self, name: &str) -> Result<(), String> {
@@ -667,6 +730,11 @@ impl Rehearsal<'_> {
             Act::Size(width, height) => self.seats[self.at].resize((width, height)),
             Act::Serve => {}
             Act::Join(name) => self.join(&name)?,
+            Act::Computer(name) => {
+                let network = self.network.as_mut().ok_or("there is no network")?;
+                let doors = network.plug_in()?;
+                self.sit_down(&name, Role::Alone, doors)?;
+            }
             Act::Leave(name) => self.leave(&name)?,
             Act::Network(conditions) => {
                 let network = self.network.as_ref();
@@ -1004,6 +1072,7 @@ mod tests {
             ("wait 1\nserve", "line 2: `serve` has to be the first"),
             ("join Bo\njoin Bo", "line 2: there was a `Bo` before"),
             ("leave Bo", "line 1: no `Bo` has joined"),
+            ("computer Bo\njoin Bo", "line 2: there was a `Bo` before"),
             ("Bo: hold w", "line 1: `Bo:` is not an instruction"),
             ("network fog=3", "line 1: there is no `fog`"),
         ] {

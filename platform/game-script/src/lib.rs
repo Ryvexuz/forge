@@ -14,6 +14,7 @@ pub mod headless;
 mod host;
 mod interface;
 mod joints;
+mod meet;
 mod nav;
 mod net;
 mod runtime;
@@ -30,6 +31,7 @@ pub use host::{
     ScreenOptions, ScreenPlace, ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
 pub use joints::{JointBreak, JointHost, JointReport, Pedals, VehicleReport};
+pub use meet::{FoundGame, HostWish, Invitation, MeetHost, Standing};
 pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
 pub use runtime::{

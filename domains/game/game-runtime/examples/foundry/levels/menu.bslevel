@@ -121,6 +121,10 @@ asset column model "models/column.glb"
   sha256 793bd9be0b2b13687e5b10b28007561a410d29a3521202cf22f7f2eff18e535a
   bytes 41520
 
+asset company_script script "scripts/lib/company.luau"
+  sha256 f9e84b0e996ffb3ab2bfde601ccbbd49cb24bed09e0d79b3ee4158c62e51c1a7
+  bytes 3623
+
 asset crane model "models/crane.glb"
   sha256 f609c1d4d63008de971b2c83aefc15c6bf6fd0fa7923a9ba5c052598f44ddaf3
   bytes 199644
@@ -590,8 +594,8 @@ asset tick_1 sound "sounds/tick_1.wav"
   bytes 10124
 
 asset title_script script "scripts/title.luau"
-  sha256 dc0dd7a924d80632f4403394c318972308402fcb4d2c1039d8cd0bd038e3d9f4
-  bytes 4215
+  sha256 a0e3f543536ddb7571aee52725a4700145173005ea7dc40703321f4e16eb83f3
+  bytes 4869
 
 asset tower model "models/tower.glb"
   sha256 9180766dfac7194496f0be12ec07c87ceb33eac75a1d714892d98e8966acf4a4

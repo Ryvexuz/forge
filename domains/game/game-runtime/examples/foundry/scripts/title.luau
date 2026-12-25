@@ -1,6 +1,7 @@
 -- The title: choose a shift and a grade, change settings, read how to play.
 local plan = require("./lib/plan")
 local panels = require("./lib/panels")
+local company = require("./lib/company")
 local state = persist({ at = 0 })
 
 calls({
@@ -19,7 +20,8 @@ calls({
 	},
 })
 
-local show
+local show, together
+local hosts, looked = false, 0
 
 local function best(shift)
 	local score = save.get("best_" .. shift, 0)
@@ -40,7 +42,12 @@ local function shift_card(name, title, text, number)
 		end,
 		on_press = function()
 			audio.play("ui_press")
-			entity:call("play", name, save.get("grade", 2))
+			if not hosts then
+				entity:call("play", name, save.get("grade", 2))
+			elseif not company.host(name) then
+				ui.close("choose")
+				together()
+			end
 		end,
 		ui.column { gap = 8, grow = 1,
 			ui.label { title, text_size = 34, weight = 800, color = panels.cream },
@@ -64,13 +71,13 @@ local function choose()
 	local function back()
 		audio.play("ui_back")
 		ui.close("choose")
-		show()
+		if hosts then together() else show() end
 	end
 	ui.show("choose", ui.column {
 		align = "center", justify = "center", background = "#0a0605a0", on_back = back,
 		panels.sheet {
 			gap = 22, align = "stretch",
-			panels.heading "Which shift?",
+			panels.heading(if hosts then "Which shift for all?" else "Which shift?"),
 			ui.row { gap = 24,
 				shift_card("day", "Evening shift", "Six waves. Good for a first day at the works.", 1),
 				shift_card("night", "Night shift", "Seven waves, less light, and more of everything.", 2) },
@@ -80,7 +87,15 @@ local function choose()
 	}, { modal = true, layer = 20 })
 end
 
+function together()
+	company.show(function()
+		hosts = true
+		choose()
+	end, show)
+end
+
 function show()
+	hosts = false
 	local function entry(text, run, more)
 		return panels.button(text, function()
 			ui.close("title")
@@ -93,6 +108,7 @@ function show()
 			ui.image { "logo_texture", width = 620, height = 186, fit = "contain", enter = { opacity = 0, offset = { -30, 0 } }, transition = 0.5 },
 			ui.label { "Keep the fire. Hold the walls.", text_size = 27, color = "#e8d2b0", margin = { 4, 0, 0, 34 } },
 			entry("Play", choose, { focus = true, width = 380 }),
+			entry("Play together", together, { width = 380 }),
 			entry("How to play", function() panels.how(show) end, { width = 380 }),
 			entry("Settings", function() panels.settings(function() end, show) end, { width = 380 }) },
 		ui.label { "F10 closes the game", right = 50, bottom = 34, text_size = 20, color = "#ffffff80" },
@@ -104,7 +120,8 @@ function client_start()
 	audio.set_param("danger", 0)
 	audio.music("works", { fade = 1.5 })
 	audio.play("yard_air")
-	show()
+	-- Whoever comes back from the others wants to know why.
+	if company.news() then together() else show() end
 end
 
 on_reload = client_start
@@ -116,4 +133,10 @@ function frame_update(dt)
 	local place = vector.create(math.sin(a) * 13.5, 2.5 + 0.4 * math.sin(state.at * 0.17), math.cos(a) * 13.5)
 	entity.position = place
 	entity:look_at(vector.create(-3.6, 3.9, 0))
+	-- Games in the network come and go.
+	looked -= dt
+	if looked <= 0 and ui.is_open("company") then
+		looked = 0.5
+		together()
+	end
 end

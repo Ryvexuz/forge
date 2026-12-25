@@ -630,7 +630,9 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     ui(&Library::new(lua, shared, "ui")?)?;
     save(&Library::new(lua, shared, "save")?)?;
     game(&Library::new(lua, shared, "game")?)?;
-    net::library(&Library::new(lua, shared, "net")?)?;
+    let together = Library::new(lua, shared, "net")?;
+    net::library(&together)?;
+    crate::meet::library(&together)?;
     crate::nav::library(&Library::new(lua, shared, "nav")?)?;
     let tasks = Library::new(lua, shared, "task")?;
     task(&tasks)?;

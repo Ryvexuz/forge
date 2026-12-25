@@ -15,6 +15,9 @@ broadsword-game --level levels/day.bslevel --join ADDRESS --name Ada    # everyb
 broadsword-game --level levels/menu.bslevel --export NEW_FOLDER         # a package that runs anywhere
 ```
 
+"Play together" in the title does the same from the menu: host a shift, pick a game in the local
+network or type an address. The pause menu of whoever hosts shows the address.
+
 `levels/night.bslevel` is the second level: seven waves, two of them with a colossus.
 
 ## Play
@@ -56,7 +59,7 @@ the script that makes it, then `make_levels.py`, because levels hold the size an
 
 `scripts/rules.luau` runs the waves and has the values everybody sees, `machine.luau` thinks for
 machines, `worker.luau` is a player, `display.luau` draws what is on the screen, and all numbers of the
-game are in `scripts/lib/plan.luau`. Where the files and sounds come from: `ASSETS.md`.
+game are in `scripts/lib/plan.luau`. `scripts/lib/company.luau` hosts and joins. Where the files and sounds come from: `ASSETS.md`.
 
 The walking grids in `make_levels.py` need cells that divide the radius: the engine rounds a radius up
 to whole cells, and a rounded colossus no longer fits between two columns.
@@ -70,4 +73,4 @@ broadsword-game --level levels/day.bslevel --rehearse rehearsals/coal.txt
 | Level | Rehearsals |
 |---|---|
 | `day` | `coal`, `walls`, `mend`, `yard`, `fall`, `breaker`, `gamepad`, `together` (two players), `lose` |
-| `menu` | `menus`, `win` (six waves), `win_night` (seven waves) |
+| `menu` | `menus`, `company` (hosting and joining from the menu), `win` (six waves), `win_night` (seven waves) |

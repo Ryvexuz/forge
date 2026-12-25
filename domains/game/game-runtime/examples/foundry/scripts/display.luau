@@ -2,6 +2,7 @@
 local plan = require("./lib/plan")
 local mates = require("./lib/mates")
 local panels = require("./lib/panels")
+local company = require("./lib/company")
 
 local seen = {
 	look = 0, says = {}, hurt = 0, hp = 100, danger = 0, wave = 0, cards = false, ended = false, strike = 0, strikes = 0,
@@ -49,6 +50,7 @@ function pause()
 			width = 520,
 			panels.heading "Pause",
 			not alone and ui.label { "The others play on.", text_size = 22, color = "#cdb99b" },
+			ui.label { company.invitation() or "", text_size = 22, color = panels.steam },
 			panels.button("Go on", resume, { focus = true }),
 			panels.button("Settings", function()
 				ui.close("pause")
@@ -62,7 +64,7 @@ function pause()
 				mates.rules():call("again")
 			end),
 			panels.button("Leave the shift", function()
-				mates.rules():call("leave")
+				company.leave(mates.rules())
 			end),
 		},
 	}, { modal = true, layer = 10 })
@@ -136,7 +138,7 @@ local function finish(rules)
 				mates.rules():call("again")
 			end, { focus = true }),
 			panels.button("To the title", function()
-				mates.rules():call("leave")
+				company.leave(mates.rules())
 			end),
 		},
 	}, { modal = true, layer = 20 })

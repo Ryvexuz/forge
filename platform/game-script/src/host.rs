@@ -521,6 +521,12 @@ pub trait GameHost {
         None
     }
 
+    /// Hosting and joining, for `net.host`, `net.join` and `net.state`. A game that is always played
+    /// alone answers `None`.
+    fn meeting(&mut self) -> Option<&mut dyn crate::MeetHost> {
+        None
+    }
+
     /// Walkers and the ground they walk on, for `entity:walk_to`, `nav.path` and the hooks of
     /// walkers. A game without them answers `None`.
     fn navigation(&mut self) -> Option<&mut dyn crate::NavHost> {

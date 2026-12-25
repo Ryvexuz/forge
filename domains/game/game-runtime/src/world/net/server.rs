@@ -467,6 +467,10 @@ impl Server {
         self.endpoint.address()
     }
 
+    pub fn most_players(&self) -> usize {
+        self.settings.max_players
+    }
+
     pub fn key(&self) -> PublicKey {
         self.key
     }

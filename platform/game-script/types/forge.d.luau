@@ -378,6 +378,23 @@ declare net: {
 	-- Like world.raycast. On the server, everything is where the player saw it who calls or whose
 	-- entity is controlled.
 	raycast: (origin: vector, direction: vector, distance: number, ignore: Entity?) -> RayHit?,
+	-- Lets others join, and goes to `level`, or starts this one over. Returns false and the reason if
+	-- that does not work. `players` counts the one here. A `hidden` game is not in net.nearby.
+	host: (
+		options: { level: string?, name: string?, players: number?, port: number?, hidden: boolean? }?
+	) -> (boolean, string?),
+	-- `address`, `address:port`, or either with # and the key of the server. This game goes on until
+	-- the server lets the player in. Returns false and the reason if the address is wrong.
+	join: (address: string, options: { name: string? }?) -> (boolean, string?),
+	-- Goes to the first level alone. While joining, it only gives up.
+	leave: () -> (),
+	-- How things are, and why the last connection ended or did not come about.
+	state: () -> ("alone" | "hosting" | "joining" | "playing" | "ended", string?),
+	-- Where others can join this game while it is hosted, and the key that proves it is this one.
+	address: () -> (string?, string?),
+	-- Hosted copies of this game in the local network. It looks for them while somebody keeps asking.
+	-- `address` is for net.join, `name` that of the player who hosts.
+	nearby: () -> { { address: string, name: string, level: string, players: number, most: number } },
 }
 
 -- The ground that walkers walk on. `size` names a navigation size of the level.

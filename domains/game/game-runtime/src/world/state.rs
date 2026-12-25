@@ -14,9 +14,9 @@ use game_script::space::{place, unplace};
 use game_script::{
     AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, Contact, EffectRequest,
     EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, JointBreak, JointHost,
-    LevelRequest, LoadPoint, LogLevel, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo,
-    Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, Side,
-    SoundRequest, Spawned, StingerRequest,
+    LevelRequest, LoadPoint, LogLevel, MeetHost, Menu, MusicRequest, NavHost, NetRules, PlayerId,
+    PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue,
+    Side, SoundRequest, Spawned, StingerRequest,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -31,6 +31,7 @@ use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::far::Far;
 use super::input::{ActionState, Input};
+use super::meet::Meet;
 use super::memory::Memory;
 use super::models::{Animation, Animations, GraphEvent, Rig};
 use super::net::apart::Apart;
@@ -100,6 +101,7 @@ pub struct World {
     /// Broken things whose parts moved in the last step.
     stirred: BTreeSet<EntityId>,
     log: Vec<(LogLevel, String)>,
+    pub(super) meet: Meet,
     next_id: EntityId,
     next_local: EntityId,
 }
@@ -120,6 +122,7 @@ pub(super) struct Setup {
     pub seed: u64,
     /// Threads that work on navigation. The game is the same with any number.
     pub walk_threads: usize,
+    pub meet: Meet,
 }
 
 impl World {
@@ -135,6 +138,7 @@ impl World {
             smooth,
             seed,
             walk_threads,
+            meet,
         } = setup;
         let mut world = Self {
             bodies: Bodies::new(Vec3::from_array(level.document.world.gravity))?,
@@ -161,6 +165,7 @@ impl World {
             joint_breaks: Vec::new(),
             stirred: BTreeSet::new(),
             log: Vec::new(),
+            meet,
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_local: FIRST_LOCAL_ID,
         };
@@ -676,6 +681,15 @@ impl World {
         std::iter::successors(above(&id), above).count()
     }
 
+    /// Whether there is a level of this name without anything wrong.
+    pub(super) fn can_play(&self, name: &str) -> Result<(), String> {
+        match self.levels.get(name) {
+            None => Err(format!("there is no level `{name}`")),
+            Some(Some(problem)) => Err(format!("level `{name}` cannot be played: {problem}")),
+            Some(None) => Ok(()),
+        }
+    }
+
     pub fn entities(&self) -> &Entities {
         &self.entities
     }
@@ -853,6 +867,10 @@ fn start_graph(assets: &Assets, entity: &Entity, graph: &str) -> Result<Animatio
 
 impl GameHost for World {
     fn navigation(&mut self) -> Option<&mut dyn NavHost> {
+        Some(self)
+    }
+
+    fn meeting(&mut self) -> Option<&mut dyn MeetHost> {
         Some(self)
     }
 
@@ -1420,13 +1438,10 @@ impl GameHost for World {
                 // Whoever touches the exit and an enemy at once gets what came first.
                 self.outcome.get_or_insert(request);
             }
-            LevelRequest::Load(name) => match self.levels.get(name) {
-                None => return Err(format!("there is no level `{name}`")),
-                Some(Some(problem)) => {
-                    return Err(format!("level `{name}` cannot be played: {problem}"));
-                }
-                Some(None) => self.change = Some(request),
-            },
+            LevelRequest::Load(name) => {
+                self.can_play(name)?;
+                self.change = Some(request);
+            }
             LevelRequest::Restart => self.change = Some(request),
         }
         Ok(())

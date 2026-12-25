@@ -327,6 +327,10 @@ function on_player_left(player)
 	if worker then
 		worker:destroy()
 	end
+	-- A server without anybody gets ready for the next ones.
+	if entity:get("phase") == "over" and #net.players() == 0 then
+		game.restart()
+	end
 end
 
 function on_event(name, data)

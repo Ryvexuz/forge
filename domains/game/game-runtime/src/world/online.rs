@@ -3,18 +3,20 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead as _, ErrorKind, Write as _};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _};
-use std::path::Path;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use foundation::sha256::Sha256Hasher;
 use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, UdpLink, random_secret};
-use game_script::GameHost as _;
+use game_script::{FoundGame, GameHost as _, HostWish};
 
 use super::game::{Game, GameOptions};
-use super::net::{HostOptions, JoinOptions, Role};
-use super::run::{Source, print_log};
+use super::meet::Doors;
+use super::nearby::{Beacon, Card, Seeker, Sign};
+use super::net::{Connection, HostOptions, JoinOptions, Role};
+use super::run::{SmokeReport, Source, Watch, print_log};
 use super::saves::{Saves, user_folder};
 use super::state::STEP;
 use super::window::seed;
@@ -24,6 +26,8 @@ pub const USUAL_PORT: u16 = 7777;
 /// The secret half of a server's key and the secret of a player, in the folder of the game.
 const SERVER_KEY: &str = "server.key";
 const PLAYER_KEY: &str = "player.key";
+/// How long somebody may take to get into a game when nobody watches.
+const JOIN_TIME: Duration = Duration::from_secs(60);
 
 /// Who a game started by `broadsword-game` plays with.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -46,63 +50,181 @@ pub struct Online {
 }
 
 impl Online {
-    pub(super) fn role(&self, folder: &Path) -> Result<Role, String> {
-        let name = self.name.clone().unwrap_or_else(|| "Player".to_owned());
-        match &self.company {
-            Company::Alone => Ok(Role::Alone),
-            Company::Host(at) => Ok(Role::Host(self.host(*at, folder, Some(name))?)),
-            Company::Join(address) => {
-                let (server, key) = find(address)?;
-                // Nothing outside can reach a socket that only talks to this computer.
-                let here: IpAddr = match (server.ip(), server.ip().is_loopback()) {
-                    (IpAddr::V4(_), true) => Ipv4Addr::LOCALHOST.into(),
-                    (IpAddr::V4(_), false) => Ipv4Addr::UNSPECIFIED.into(),
-                    (IpAddr::V6(_), true) => Ipv6Addr::LOCALHOST.into(),
-                    (IpAddr::V6(_), false) => Ipv6Addr::UNSPECIFIED.into(),
-                };
-                // Several players can use one computer, if their names differ.
-                let mut secret = Sha256Hasher::new();
-                secret.update(&player_secret(&folder.join(PLAYER_KEY))?);
-                secret.update(name.as_bytes());
-                Ok(Role::Join(JoinOptions {
-                    link: self.link((here, 0).into())?,
-                    server,
-                    key,
-                    name,
-                    secret: secret.finalize(),
-                    seed: None,
-                }))
-            }
+    /// `folder` is where the keys of this player are. Without one they are new every time.
+    pub(super) fn ways(&self, game: &str, folder: Option<&Path>) -> Ways {
+        Ways {
+            game: game.to_owned(),
+            folder: folder.map(Path::to_owned),
+            name: self.name.clone(),
+            conditions: self.conditions,
+            sign: Sign::default(),
+            card: None,
+            seeker: None,
         }
     }
 
+    pub(super) fn role(&self, ways: &mut Ways) -> Result<Role, String> {
+        match &self.company {
+            Company::Alone => Ok(Role::Alone),
+            Company::Host(at) => {
+                let name = ways.name_or(None);
+                Ok(Role::Host(ways.open(*at, Some(name), false)?))
+            }
+            Company::Join(address) => {
+                let (server, key) = find(address)?;
+                Ok(Role::Join(ways.join(server, key, None)?))
+            }
+        }
+    }
+}
+
+/// UDP and the keys in the folder of the game.
+pub(super) struct Ways {
+    game: String,
+    folder: Option<PathBuf>,
+    /// Of the player here, if a script does not say another one.
+    name: Option<String>,
+    conditions: Option<Conditions>,
+    /// What those get to know who look for games.
+    sign: Sign,
+    /// What is on it, without what changes.
+    card: Option<Card>,
+    seeker: Option<Seeker>,
+}
+
+impl Ways {
+    fn name_or(&self, name: Option<String>) -> String {
+        let name = name.or_else(|| self.name.clone());
+        name.unwrap_or_else(|| "Player".to_owned())
+    }
+
     /// `player` is whoever plays at this computer.
-    fn host(
-        &self,
+    fn open(
+        &mut self,
         at: SocketAddr,
-        folder: &Path,
         player: Option<String>,
+        hidden: bool,
     ) -> Result<HostOptions, String> {
+        let key = match &self.folder {
+            Some(folder) => server_key(&folder.join(SERVER_KEY))?,
+            None => ServerKey::generate()?,
+        };
+        self.sign = Sign::default();
+        let link = self.link(at, Some(self.sign.clone()))?;
+        self.card = (!hidden).then(|| Card {
+            key: key.public(),
+            name: player.clone().unwrap_or_default(),
+            level: String::new(),
+            players: 0,
+            most: 0,
+        });
         Ok(HostOptions {
-            link: self.link(at)?,
-            key: server_key(&folder.join(SERVER_KEY))?,
+            link,
+            key,
             player,
             settings: None,
             seed: None,
         })
     }
 
-    fn link(&self, at: SocketAddr) -> Result<Box<dyn Link>, String> {
-        let link = UdpLink::bind(at).map_err(|e| format!("the address {at}: {e}"))?;
+    fn link(&self, at: SocketAddr, sign: Option<Sign>) -> Result<Box<dyn Link>, String> {
+        let link = UdpLink::bind(at).map_err(|e| match e.kind() {
+            ErrorKind::AddrInUse => {
+                format!("the address {at} is already used by another game or program")
+            }
+            _ => format!("the address {at}: {e}"),
+        })?;
+        let mut link: Box<dyn Link> = Box::new(link);
+        if let Some(sign) = sign {
+            link = Box::new(Beacon::new(link, &self.game, sign));
+        }
         Ok(match self.conditions {
             Some(conditions) => Box::new(Shaped::new(link, conditions, seed())),
-            None => Box::new(link),
+            None => link,
         })
     }
 }
 
+impl Doors for Ways {
+    fn host(&mut self, wish: &HostWish) -> Result<HostOptions, String> {
+        let at = (Ipv4Addr::UNSPECIFIED, wish.port.unwrap_or(USUAL_PORT)).into();
+        let name = self.name_or(wish.name.clone());
+        self.open(at, Some(name), wish.hidden)
+    }
+
+    fn join(
+        &mut self,
+        server: SocketAddr,
+        key: Option<PublicKey>,
+        name: Option<String>,
+    ) -> Result<JoinOptions, String> {
+        // Nothing outside can reach a socket that only talks to this computer.
+        let here: IpAddr = match (server.ip(), server.ip().is_loopback()) {
+            (IpAddr::V4(_), true) => Ipv4Addr::LOCALHOST.into(),
+            (IpAddr::V4(_), false) => Ipv4Addr::UNSPECIFIED.into(),
+            (IpAddr::V6(_), true) => Ipv6Addr::LOCALHOST.into(),
+            (IpAddr::V6(_), false) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        let own = match &self.folder {
+            Some(folder) => player_secret(&folder.join(PLAYER_KEY))?,
+            None => random_secret()?.to_vec(),
+        };
+        let name = self.name_or(name);
+        // Several players can use one computer, if their names differ.
+        let mut secret = Sha256Hasher::new();
+        secret.update(&own);
+        secret.update(name.as_bytes());
+        Ok(JoinOptions {
+            link: self.link((here, 0).into(), None)?,
+            server,
+            key,
+            name,
+            secret: secret.finalize(),
+            seed: None,
+        })
+    }
+
+    fn seen_as(&self, own: SocketAddr) -> SocketAddr {
+        if !own.ip().is_unspecified() {
+            return own;
+        }
+        (
+            own_address().unwrap_or(Ipv4Addr::LOCALHOST.into()),
+            own.port(),
+        )
+            .into()
+    }
+
+    fn tell(&mut self, level: &str, players: usize, most: usize) {
+        let card = self.card.as_ref().map(|card| Card {
+            level: level.to_owned(),
+            players,
+            most,
+            ..card.clone()
+        });
+        self.sign.replace(card);
+    }
+
+    fn nearby(&mut self) -> Vec<FoundGame> {
+        if self.seeker.is_none() {
+            // Without a socket there is nothing to find. It may work later.
+            self.seeker = Seeker::everywhere(&self.game, USUAL_PORT).ok();
+        }
+        self.seeker.as_mut().map(Seeker::look).unwrap_or_default()
+    }
+}
+
+/// Where this computer is in its network. Choosing a way to somewhere else says it without sending
+/// anything. The address is one that is kept for examples.
+fn own_address() -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    let here = socket.local_addr().ok()?.ip();
+    Some(here).filter(|here| !here.is_unspecified())
+}
+
 /// Reads `address[:port][#key]`.
-fn find(text: &str) -> Result<(SocketAddr, Option<PublicKey>), String> {
+pub(super) fn find(text: &str) -> Result<(SocketAddr, Option<PublicKey>), String> {
     let (address, key) = match text.split_once('#') {
         Some((address, key)) => (address, Some(key.parse()?)),
         None => (text, None),
@@ -197,10 +319,12 @@ pub fn serve(source: Source<'_>, slot: &str, online: &Online) -> Result<(), Stri
     };
     let (project, name) = source.open(true)?;
     let folder = user_folder(|key| std::env::var_os(key), &name)?;
+    let mut ways = online.ways(&name, Some(&folder));
     let options = GameOptions {
         saves: Saves::open(&folder, slot)?,
         seed: seed(),
-        role: Role::Host(online.host(at, &folder, None)?),
+        role: Role::Host(ways.open(at, None, false)?),
+        doors: Some(Box::new(ways)),
         smooth: true,
         ..GameOptions::default()
     };
@@ -253,6 +377,49 @@ fn keep_time(game: &mut Game, orders: &mpsc::Receiver<String>) -> Result<(), Str
             None => due = Instant::now(),
         }
     }
+}
+
+/// Plays `frames` frames with others in real time, without a window, input or sound. They are
+/// counted from when the game has begun. Nothing is saved.
+pub fn attend(source: Source<'_>, frames: usize, online: &Online) -> Result<SmokeReport, String> {
+    let (project, name) = source.open(true)?;
+    let mut ways = online.ways(&name, None);
+    let options = GameOptions {
+        role: online.role(&mut ways)?,
+        doors: Some(Box::new(ways)),
+        smooth: true,
+        ..GameOptions::default()
+    };
+    let mut game = Game::new(project, options)?;
+    announce(&game);
+    let mut watch = Watch::default();
+    let step = Duration::from_secs_f64(STEP);
+    let start = Instant::now();
+    let mut last = start;
+    let mut frame = 0;
+    let result = loop {
+        let now = Instant::now();
+        let passed = game.frame((now - last).as_secs_f64());
+        last = now;
+        if let Err(error) = passed.and_then(|_| watch.look(&mut game, frame)) {
+            break Err(error);
+        }
+        match game.connection() {
+            Connection::Ended(why) => break Err(format!("the connection has ended: {why}")),
+            Connection::Joining if now - start > JOIN_TIME => {
+                break Err("the server does not let this player in".to_owned());
+            }
+            Connection::Joining => {}
+            _ => frame += 1,
+        }
+        if frame >= frames {
+            break Ok(());
+        }
+        std::thread::sleep((now + step).saturating_duration_since(Instant::now()));
+    };
+    let report = watch.report(&game, frame);
+    game.leave_and_wait();
+    result.map(|()| report)
 }
 
 /// Everybody who is connected.

@@ -141,6 +141,38 @@ end
 - **Hits.** `net.raycast` on the server finds things where the player saw them who called or whose
   entity is controlled.
 
+### Hosting and joining
+
+A menu does it with a few functions of `net`. They work on the computer of a player, in steps, and what
+they ask for happens after the step.
+
+```lua
+local ok, why = net.host({ level = "yard", name = "Ada", players = 4 })   -- others can come in
+local address, key = net.address()                                        -- "192.168.0.12:7777", "5f3c..."
+
+local ok, why = net.join("192.168.0.12", { name = "Bo" })                 -- or "address:port#key"
+local state, why = net.state()      -- "alone", "hosting", "joining", "playing" or "ended"
+net.leave()                         -- alone again, in the first level of the project
+
+for _, game in net.nearby() do      -- in the local network, for as long as somebody keeps asking
+    print(game.name, game.level, game.players, game.most, game.address)
+end
+```
+
+- **What goes wrong is an answer**, not an error: `false` and a reason to show. Right away if the port
+  is taken, the level does not exist or the address makes no sense; later in `net.state()` if nobody
+  answers or the connection ends. The reason stays until the next `net.host`, `net.join` or `net.leave`.
+- **Hosting** begins the level anew, or goes to another one. Players come and go with
+  `on_player_joined` and `on_player_left`. `players` counts the one here. `port` is usually 7777.
+- **Joining** takes a moment. The game here goes on until the server lets the player in, so a menu can
+  show that it is `"joining"`, and `net.leave()` gives up.
+- **When it is over**, whoever joined from a menu is alone in the first level, whose script can show the
+  reason from `net.state()`. In a game that was started with `--join` there is nothing to go back to
+  by itself: it stands still, tells the player why, and is `"ended"`.
+- **Saves**: `save` in the hooks of a player's computer is always the player's own file, at a server
+  too. That is the place for settings and the best results of each player.
+- **Not possible** in tests and rehearsals without other computers. They answer `false` and say so.
+
 ## Walking
 
 A level with a `navigation` line has walkable ground, and an entity with a `walker` component can

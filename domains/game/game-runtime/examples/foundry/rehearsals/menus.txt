@@ -16,6 +16,8 @@ tap down
 wait 5
 tap down
 wait 5
+tap down
+wait 5
 tap enter
 wait 10
 expect open settings
@@ -28,6 +30,8 @@ expect closed settings
 expect open title
 
 # Gamepad: down to the settings again, and back with B.
+tap pad:dpad_down
+wait 5
 tap pad:dpad_down
 wait 5
 tap pad:dpad_down
