@@ -134,9 +134,12 @@ builds nothing and pays nothing.
   things that move are walked around, as discs.
 - A whole level is built when it is entered, a level in parts where something is loaded: one square
   of terrain and up to 8 tiles of each size at a time. A played game cuts and builds beside the step
-  and takes what is done; otherwise the game waits, so that the same input gives the same game. A
+  and takes what is done; otherwise the game waits, so that the same input gives the same game. The
+  editor's Play is a played game. A
   walker that is sent beyond what is loaded goes to the nearest loaded place on the way, and on from
   there.
+- A step spends a fixed amount of work on path searches. Walkers that are all sent at once get their
+  ways over the next steps, the longest waiting first, and stand until then.
 - Walking runs after the graphs and before `fixed_update`, so what a script says in a step wins.
   Walkers turn where they go, unless their script has turned them, and set the number `speed` of
   their graph if it has one.

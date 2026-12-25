@@ -191,6 +191,11 @@ impl Filter {
         self.costs[usize::from(area % AREA_COUNT)]
     }
 
+    /// The allowed areas, one bit each.
+    pub(crate) fn allowed(&self) -> u64 {
+        self.allowed
+    }
+
     pub fn allows(&self, area: u8) -> bool {
         self.allowed & (1 << (area % AREA_COUNT)) != 0
     }

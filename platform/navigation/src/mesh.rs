@@ -130,6 +130,7 @@ pub struct NavMesh {
     /// Looked up, never walked through: its order is not fixed.
     pub(crate) poly_links: HashMap<PolyRef, Vec<LinkEnd>>,
     revision: u64,
+    pub(crate) regions: crate::regions::Cache,
     workers: Workers,
 }
 
@@ -151,6 +152,7 @@ impl NavMesh {
             links: BTreeMap::new(),
             poly_links: HashMap::new(),
             revision: 0,
+            regions: Default::default(),
             workers: Workers::new(settings.threads),
         })
     }
@@ -398,19 +400,7 @@ impl NavMesh {
         let batch: Vec<(i32, i32)> = if near.is_empty() {
             free.copied().take(limit).collect()
         } else {
-            let size = self.grid.tile_size();
-            let away = |(x, z): (i32, i32)| {
-                let middle = ((x as f32 + 0.5) * size, (z as f32 + 0.5) * size);
-                near.iter()
-                    .map(|at| (at.x - middle.0).hypot(at.z - middle.1))
-                    .fold(f32::MAX, f32::min)
-            };
-            let mut all: Vec<(f32, (i32, i32))> = free.map(|&coord| (away(coord), coord)).collect();
-            all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            all.into_iter()
-                .take(limit)
-                .map(|(_, coord)| coord)
-                .collect()
+            closest_first(free.copied(), near, self.grid.tile_size(), limit)
         };
         let mut jobs = Vec::new();
         let mut removed = BTreeSet::new();
@@ -827,6 +817,46 @@ impl NavMesh {
             })
         })
     }
+}
+
+/// The `limit` tiles of `tiles` closest to a tile that holds one of `near`,
+/// closest first. A game has hundreds of walkers and a new level thousands of
+/// tiles, so this does not measure every tile against every walker.
+fn closest_first(
+    tiles: impl Iterator<Item = (i32, i32)>,
+    near: &[Vec3],
+    size: f32,
+    limit: usize,
+) -> Vec<(i32, i32)> {
+    // Saturates far beyond any surface.
+    let tile = |at: f32| i64::from((at / size).floor() as i32);
+    // Sorted by x, and each once.
+    let held: BTreeSet<(i64, i64)> = near.iter().map(|at| (tile(at.x), tile(at.z))).collect();
+    let held: Vec<(i64, i64)> = held.into_iter().collect();
+    let away = |(x, z): (i32, i32)| {
+        let (x, z) = (i64::from(x), i64::from(z));
+        let (below, above) = held.split_at(held.partition_point(|at| at.0 < x));
+        let mut best = u64::MAX;
+        // Outwards in x until x alone is as far as the closest found.
+        let mut closer = |&(other_x, other_z): &(i64, i64)| {
+            let across = other_x.abs_diff(x).pow(2);
+            let worth = across < best;
+            if worth {
+                best = best.min(across.saturating_add(other_z.abs_diff(z).pow(2)));
+            }
+            worth
+        };
+        above.iter().all(&mut closer);
+        below.iter().rev().all(&mut closer);
+        best
+    };
+    let mut all: Vec<(u64, (i32, i32))> = tiles.map(|coord| (away(coord), coord)).collect();
+    if limit < all.len() {
+        all.select_nth_unstable(limit);
+        all.truncate(limit);
+    }
+    all.sort_unstable();
+    all.into_iter().map(|(_, coord)| coord).collect()
 }
 
 fn check(shape: &AgentShape, settings: &BuildSettings) -> Result<(), Error> {
