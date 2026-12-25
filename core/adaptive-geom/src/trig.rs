@@ -6,8 +6,7 @@
 
 /// `(sin, cos)` of `angle` in radians, like [`f32::sin_cos`]. Made for angles
 /// of a few turns. Accuracy falls off far outside that.
-#[must_use]
-pub fn sin_cos(angle: f32) -> (f32, f32) {
+pub(crate) fn sin_cos(angle: f32) -> (f32, f32) {
     // π/2 as the nearest f64 and what that leaves out.
     const HALF_PI: f64 = std::f64::consts::FRAC_PI_2;
     const HALF_PI_REST: f64 = 6.123_233_995_736_766e-17;

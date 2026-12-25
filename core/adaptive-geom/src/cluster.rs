@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use foundation::trig::sin_cos;
+use crate::trig::sin_cos;
 
 use crate::quant::{
     compute_aabb, compute_bounding_sphere, compute_normal_cone, compute_scale_inv, cross3,
