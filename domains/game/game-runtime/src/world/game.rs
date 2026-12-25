@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use foundation::hash::Fnv1a64Hasher;
 use game_script::{
@@ -29,6 +29,8 @@ use super::state::{Moment, STEP, World};
 const MAX_STEPS: u32 = 8;
 /// The same for a game that joined another one, where time does not wait.
 const CATCH_UP: u32 = 120;
+/// Time to say goodbye when the program ends.
+const GOODBYE: Duration = Duration::from_millis(400);
 /// Steps between two writes of a saved game that keeps changing.
 const SAVE_EVERY: u32 = 60;
 
@@ -404,6 +406,15 @@ impl Game {
         }
     }
 
+    /// What the player should know about the connection, if there is something.
+    pub fn notice(&self) -> Option<String> {
+        match self.connection() {
+            Connection::Joining => Some("Connecting...".to_owned()),
+            Connection::Ended(why) => Some(format!("The connection has ended: {why}")),
+            Connection::Alone | Connection::Hosting | Connection::Playing => None,
+        }
+    }
+
     /// Where players reach this server, and the public half of its key.
     pub fn server_address(&self) -> Option<(SocketAddr, game_net::PublicKey)> {
         match &self.line {
@@ -433,6 +444,22 @@ impl Game {
         match &self.line {
             Line::Server(server) => server,
             _ => panic!("this is not a server"),
+        }
+    }
+
+    /// Says goodbye and takes a moment for it, because it may get lost on the way. For programs
+    /// that end afterwards.
+    pub fn leave_and_wait(&mut self) {
+        self.leave();
+        let start = Instant::now();
+        while start.elapsed() < GOODBYE {
+            let now = self.clock + start.elapsed();
+            match &mut self.line {
+                Line::None => return,
+                Line::Server(server) => server.fade(now),
+                Line::Client(client) => client.fade(now),
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

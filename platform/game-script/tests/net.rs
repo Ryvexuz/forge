@@ -60,7 +60,6 @@ function on_player_left(player) print("left " .. player) end
 fn each_hook_runs_where_it_belongs() {
     // Alone, a computer is server and player at once.
     let mut game = single(EVERY_HOOK);
-    game.scripts_mut().player_changed(1, true);
     steps(&mut game, 1);
     let first = [
         "start",
@@ -84,6 +83,8 @@ fn each_hook_runs_where_it_belongs() {
     let mut game = single(EVERY_HOOK);
     let world = game.parts().1;
     (world.side, world.player) = (DEDICATED, None);
+    let level = game.level_name().to_owned();
+    game.start_level(&level).unwrap();
     let (scripts, world) = game.parts();
     scripts.fixed_update(world, STEP, &[]);
     scripts.fixed_update(world, STEP, &[]);
@@ -407,7 +408,6 @@ end
         .script("a", source)
         .with(1, components, [0.0; 3])
         .start();
-    game.scripts_mut().player_changed(1, true);
     steps(&mut game, 1);
     assert_eq!(printed(&game), ["1 true true 1 Player"]);
     no_faults(&mut game);

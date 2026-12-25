@@ -196,6 +196,9 @@ impl HeadlessGame {
         for (id, binding) in self.world.add(entities)? {
             self.scripts.attach(id, binding);
         }
+        if let Some(player) = self.world.player.filter(|_| self.world.side.server) {
+            self.scripts.player_changed(player, true);
+        }
         Ok(())
     }
 

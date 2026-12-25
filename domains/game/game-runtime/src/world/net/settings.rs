@@ -104,6 +104,23 @@ impl NetSettings {
         })
     }
 
+    /// The file that [`Self::parse`] reads.
+    pub fn to_text(&self) -> String {
+        let mut out = format!(
+            "max_players = {}\nsnapshots_per_second = {}\nkilobytes_per_second = {:?}\n\
+             rewind_ms = {}\nrejoin_seconds = {}\n",
+            self.max_players,
+            self.snapshots_per_second,
+            f64::from(self.bytes_per_second) / 1024.0,
+            self.rewind.as_millis(),
+            self.rejoin.as_secs(),
+        );
+        if self.distance.is_finite() {
+            out += &format!("distance = {:?}\n", self.distance);
+        }
+        out
+    }
+
     /// Steps between two snapshots.
     pub(super) fn interval(&self) -> u32 {
         (STEPS / self.snapshots_per_second.clamp(1, STEPS)).max(1)
@@ -123,6 +140,9 @@ mod tests {
         assert_eq!(settings.interval(), 3);
         assert_eq!(settings.distance, 80.5);
         assert_eq!(settings.rewind, Duration::ZERO);
+        for settings in [settings, NetSettings::default()] {
+            assert_eq!(NetSettings::parse(&settings.to_text()), Ok(settings));
+        }
         for (text, part) in [
             ("max_players = 0", "max_players"),
             ("snapshots_per_second = 25", "20, 30"),

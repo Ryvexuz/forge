@@ -15,12 +15,12 @@ asset alarm sound "sounds/alarm.wav"
   bytes 8864
 
 asset camera script "scripts/camera.luau"
-  sha256 bd9d1d58a92ba8c5aeae7a2910a9b50b785b76dc9fe3b818dc558f6406dce554
-  bytes 274
+  sha256 484c71e41f57e4e4bc6d0ff89f2093ffddfe4502eafa974c6b086c65a3399d4e
+  bytes 345
 
 asset door script "scripts/door.luau"
-  sha256 8b080bf6b8afc4d851046c8ea6e235afe2932931fd123c556086c5f275010596
-  bytes 765
+  sha256 a09a926541372e7f51a386ecbe1a8f22e46bea1720696205d1d6f8fc131c52ae
+  bytes 1051
 
 asset door_model model "models/door.glb"
   sha256 887c1e5830ea49288918abe68685a104b96f347ec9027668de406380be0688fc
@@ -43,8 +43,8 @@ asset gate_wall_model model "models/gate_wall.glb"
   bytes 40032
 
 asset guard script "scripts/guard.luau"
-  sha256 759bc00112fd430806b44bf4a18e42be6249687491edb3f414b5c2443ea4ac8f
-  bytes 1685
+  sha256 e16e45147ec71ef357a36a8752d4187a706d5d523c66cd4c33f0ffa9e50f7ce5
+  bytes 1879
 
 asset guard_model model "models/guard.glb"
   sha256 b3827f4c993bc0e95fdab21e8c52654f650105c30b6c68f78c7c056650eebfba
@@ -63,16 +63,16 @@ asset pickup sound "sounds/pickup.wav"
   bytes 7982
 
 asset player script "scripts/player.luau"
-  sha256 1d9e382fba5cda1fc602bf1cef0cb2ab10b16c63271f7ac82846bd8515172967
-  bytes 743
+  sha256 a74914577f5af4289ea63e892d8c731e8fc9b853e8045605386cc7593b6a021e
+  bytes 757
 
 asset player_model model "models/player.glb"
   sha256 f735459478d1a4c33c58c5e7ae90152b145b7a3d1f87815b5ab089fc67069439
   bytes 217300
 
 asset rules script "scripts/rules.luau"
-  sha256 eb5f07ac12e5f4231fdf35c8749b21dad63486f2718d665641e6e1dab30a4eed
-  bytes 1289
+  sha256 e10e44c584dc73243d97b21479d3a0f9155807063bc436d96d47f879e5435bf5
+  bytes 2444
 
 asset steer script "scripts/lib/steer.luau"
   sha256 1d29ebfa120d734e1730ab84b9b776a5bfd3d3f023452d86424f809333b1d454
@@ -111,7 +111,6 @@ entity 1 "Rules"
 entity 2 "Camera"
   camera fov 60 near 0.1 far 1000
   script camera
-  param target entity 3
 
 entity 3 "Player"
   position 0 0.91 9

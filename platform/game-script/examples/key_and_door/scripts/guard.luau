@@ -14,17 +14,21 @@ function start()
 	state.post = entity.position
 end
 
+-- The nearest one that somebody plays and that nothing hides.
 local function visible_player(): Entity?
-	local player = world.find("Player")
-	if not player then
-		return nil
+	local found: Entity? = nil
+	local nearest = settings.sight
+	for _, player in world.find_all("player") do
+		local way = player.position - entity.position
+		local distance = vector.magnitude(way)
+		if net.owner(player) and distance <= nearest then
+			local hit = world.raycast(entity.position, way, settings.sight, entity)
+			if hit and hit.entity == player then
+				found, nearest = player, distance
+			end
+		end
 	end
-	local way = player.position - entity.position
-	if vector.magnitude(way) > settings.sight then
-		return nil
-	end
-	local hit = world.raycast(entity.position, way, settings.sight, entity)
-	return if hit and hit.entity == player then player else nil
+	return found
 end
 
 function fixed_update(_dt: number)
@@ -50,7 +54,7 @@ function fixed_update(_dt: number)
 end
 
 function on_collision(other: Entity)
-	if other:has_tag("player") then
+	if other:has_tag("player") and net.owner(other) then
 		world.broadcast("lost", "A guard caught you.")
 	end
 end

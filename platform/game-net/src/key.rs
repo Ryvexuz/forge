@@ -9,7 +9,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use ring::rand::SystemRandom;
+use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls13_signature_with_raw_key};
@@ -104,6 +104,14 @@ impl ServerKey {
     pub fn public(&self) -> PublicKey {
         self.public
     }
+}
+
+/// 32 bytes that nobody can guess.
+pub fn random_secret() -> Result<[u8; 32], String> {
+    let mut out = [0; 32];
+    let filled = SystemRandom::new().fill(&mut out);
+    filled.map_err(|_| "the system has no random numbers".to_owned())?;
+    Ok(out)
 }
 
 /// Recorded traffic could be read one day by a quantum computer that breaks X25519. That does not

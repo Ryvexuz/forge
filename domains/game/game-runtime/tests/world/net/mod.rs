@@ -3,6 +3,7 @@
 mod calls;
 mod moving;
 mod party;
+mod processes;
 mod rounds;
 mod shots;
 mod snapshots;

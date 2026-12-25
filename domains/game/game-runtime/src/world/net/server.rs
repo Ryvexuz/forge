@@ -860,6 +860,12 @@ impl Server {
         });
     }
 
+    /// Repeats the goodbye to whoever has not heard it and goes on talking.
+    pub fn fade(&mut self, now: Duration) {
+        self.endpoint.update(now);
+        self.endpoint.flush(now);
+    }
+
     pub fn flush(&mut self, now: Duration) {
         self.now = now;
         self.endpoint.flush(now);

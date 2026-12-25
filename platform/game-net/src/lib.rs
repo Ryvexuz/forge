@@ -42,7 +42,7 @@ pub use bytes::Bytes;
 pub use endpoint::{
     Channel, Config, ConnectError, Endpoint, Event, LANES, PeerId, PeerStats, Reason, SendError,
 };
-pub use key::{PublicKey, ServerKey};
+pub use key::{PublicKey, ServerKey, random_secret};
 pub use link::{Link, UdpLink};
 pub use rate::Rate;
 pub use sim::{Conditions, Shaped, SimLink, SimNet};
