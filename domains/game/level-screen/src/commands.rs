@@ -105,6 +105,7 @@ pub fn all() -> CommandSet {
         new("navigation", "View", "Navigation")
             .shortcut(plain(Key::P))
             .checked(false),
+        new("cuts", "View", "Break Lines").checked(true),
         new("panels", "View", "Reset Panels"),
         new("panel_objects", "View", "Objects"),
         new("panel_files", "View", "Project Files"),
@@ -126,6 +127,7 @@ pub fn all() -> CommandSet {
             .icon(Icon::StepForward)
             .shortcut(plain(Key::F7)),
         new("part_collider", "Add Part", "Physics Shape").icon(Icon::Zone),
+        new("part_breakable", "Add Part", "Breaking").icon(Icon::Grid),
         new("part_light", "Add Part", "Light").icon(Icon::Light),
         new("part_reverb", "Add Part", "Reverb Zone").icon(Icon::Sound),
         new("part_camera", "Add Part", "Camera").icon(Icon::Camera),
@@ -222,6 +224,7 @@ pub fn menus() -> Vec<Menu> {
                 Command("colliders"),
                 Command("effects"),
                 Command("navigation"),
+                Command("cuts"),
                 Separator,
                 Submenu(Menu::new(
                     "Panels",

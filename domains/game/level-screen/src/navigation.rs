@@ -144,7 +144,7 @@ impl Overlay {
 }
 
 /// White letters with a dark shade, readable on any picture.
-fn text(painter: &Painter, at: Pos2, words: &str) {
+pub(crate) fn text(painter: &Painter, at: Pos2, words: &str) {
     for (shift, color) in [(1.0, Color32::from_black_alpha(200)), (0.0, Color32::WHITE)] {
         let at = at + vec2(shift, shift);
         painter.text(at, Align2::LEFT_TOP, words, theme::body(), color);

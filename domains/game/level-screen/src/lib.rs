@@ -6,11 +6,12 @@
 //! [`Stage`] draws the picture of the level, and of the game while it is played.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use foundation::vec::{DVec3, Vec3};
 use game_editor::level_edit::{EditError, Viewport};
 use game_editor::session::{NavShown, Session};
-use game_runtime::world::Game;
+use game_runtime::world::{Cuts, Game};
 use game_script::LogLevel;
 use live_link::level_document::{
     AssetKind, Body, Collider, Components, Entity, Light, LightKind, MAX_AUTHORED_ENTITY_ID, Shape,
@@ -28,6 +29,7 @@ use studio_ui::{
 use viewport_tools::{Mode, Side, Space};
 
 mod beside;
+mod breaking;
 mod burning;
 mod commands;
 mod files;
@@ -349,6 +351,11 @@ impl LevelScreen {
         self.playing.as_ref().map(Playing::game)
     }
 
+    /// Where the selected object breaks, or why it cannot.
+    pub fn cuts(&self) -> Option<&Result<Arc<Cuts>, String>> {
+        self.view.cuts.shown()
+    }
+
     /// The particle effects of the level as they go on in the 3D view.
     pub fn burning(&self) -> &Burning {
         &self.burning
@@ -648,6 +655,7 @@ impl LevelScreen {
             ("colliders", Some(view.all_colliders)),
             ("effects", Some(burning.moves)),
             ("navigation", Some(view.navigation.on)),
+            ("cuts", Some(view.cuts.on)),
         ] {
             set(id, true, checked);
         }
@@ -895,7 +903,10 @@ impl LevelScreen {
                 entity.transform.translation = Vec3::from(self.viewport.camera.pivot);
                 editor.add(entity)?;
             }
-            _ if id.starts_with("part_") => inspector::add_part(editor, id)?,
+            _ if id.starts_with("part_") => {
+                let shapes = self.session.shapes().clone();
+                inspector::add_part(&mut self.session.editor, id, &shapes)?;
+            }
             "move" | "rotate" | "scale" => {
                 self.viewport.sculpt = None;
                 self.viewport.gizmo.mode = match id {
@@ -922,6 +933,7 @@ impl LevelScreen {
             "colliders" => self.view.all_colliders ^= true,
             "effects" => self.burning.moves ^= true,
             "navigation" => self.view.navigation.on ^= true,
+            "cuts" => self.view.cuts.on ^= true,
             "flat" => self.viewport.camera.orthographic ^= true,
             "frame" => {
                 let shapes = self.session.shapes();

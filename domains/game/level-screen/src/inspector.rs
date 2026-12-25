@@ -23,6 +23,7 @@ use studio_ui::controls::text::TextField;
 use studio_ui::units::Unit;
 use studio_ui::{CommandSet, Edit, Icon, Palette, RichText, ScrollArea, Ui};
 
+mod breakable;
 mod level;
 mod navigation;
 mod shape;
@@ -600,13 +601,19 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 12] = [
+    let sections: [(&str, Has, Take, Show); 13] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
             |c| c.collider.is_some(),
             |c| c.collider = None,
             collider,
+        ),
+        (
+            "Breaking",
+            |c| c.breakable.is_some(),
+            |c| c.breakable = None,
+            breakable::breakable,
         ),
         ("Light", |c| c.light.is_some(), |c| c.light = None, light),
         (
@@ -1114,8 +1121,13 @@ fn missing(
     if !work.all(|c| c.script.is_some()) {
         script_file(rows, work, "Script");
     }
-    let kinds: [(&'static str, bool); 8] = [
+    let kinds: [(&'static str, bool); 9] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
+        // Only a model can break.
+        (
+            "part_breakable",
+            work.all(|c| c.breakable.is_some()) || !work.all(|c| c.model.is_some()),
+        ),
         ("part_light", work.all(|c| c.light.is_some())),
         ("part_reverb", work.all(|c| c.reverb.is_some())),
         ("part_camera", work.all(|c| c.camera.is_some())),
@@ -1138,7 +1150,11 @@ fn missing(
 }
 
 /// Give a part to all selected objects that lack it.
-pub fn add_part(editor: &mut LevelEditor, part: &str) -> Result<(), EditError> {
+pub fn add_part(
+    editor: &mut LevelEditor,
+    part: &str,
+    shapes: &ModelShapes,
+) -> Result<(), EditError> {
     let navigation = match part {
         "part_walker" => Some(NavKind::Walker),
         "part_nav_link" => Some(NavKind::Link),
@@ -1158,6 +1174,7 @@ pub fn add_part(editor: &mut LevelEditor, part: &str) -> Result<(), EditError> {
             let new = || Collider::new(shape, Body::Static);
             parts.collider.get_or_insert_with(new);
         }
+        "part_breakable" => breakable::add(parts, shapes),
         "part_light" => {
             parts.light.get_or_insert_with(lamp);
         }

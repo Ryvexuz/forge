@@ -5,13 +5,17 @@
 //! Until something hits it hard enough, a breakable entity is an ordinary body. After that
 //! [`Breaking`] has a body for every part that still holds together.
 
+mod preview;
+
+pub use preview::{CutLine, CutPreview, Cuts};
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use destruction_kit::{
     Anchor, Axis, Breakable as Cut, Cause, Destruction, Fractured, Material, Mesh, Pattern,
-    Settings,
+    Settings, Shells,
 };
 use foundation::hash::Fnv1a64Hasher;
 use foundation::quat::Quat;
@@ -119,15 +123,7 @@ pub fn cook(model: &Model, recipe: &Recipe, picture: Option<Vec<u8>>) -> Result<
     }
     let (low, high) = around(mesh.positions.iter().copied());
     let breakable = &recipe.breakable;
-    let settings = Settings {
-        levels: patterns(breakable, low, high),
-        density: breakable.density,
-        inner_material: INSIDE,
-        uv_scale: 1.0,
-        threads: THREADS,
-    };
-    let made = Fractured::of_model(&mesh, &settings);
-    let made = made.map_err(|error| format!("it cannot break: {error}"))?;
+    let made = fracture(&mesh, recipe)?;
     let mut shape = made.shape;
     if let Some(mass) = recipe.mass {
         weigh(&mut shape, f64::from(mass));
@@ -175,6 +171,19 @@ pub fn cook(model: &Model, recipe: &Recipe, picture: Option<Vec<u8>>) -> Result<
         threshold,
     });
     Ok(out)
+}
+
+fn fracture(mesh: &Mesh, recipe: &Recipe) -> Result<Shells, String> {
+    let (low, high) = around(mesh.positions.iter().copied());
+    let settings = Settings {
+        levels: patterns(&recipe.breakable, low, high),
+        density: recipe.breakable.density,
+        inner_material: INSIDE,
+        uv_scale: 1.0,
+        threads: THREADS,
+    };
+    let made = Fractured::of_model(mesh, &settings);
+    made.map_err(|error| format!("it cannot break: {error}"))
 }
 
 /// The whole model as one mesh at its size in the world. The material slot of a triangle is its

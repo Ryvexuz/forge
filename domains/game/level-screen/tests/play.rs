@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use foundation::vec::Vec3;
 use game_editor::session::Session;
+use game_script::{BreakHost as _, GameHost as _};
 use level_screen::LevelScreen;
 use studio_ui::accesskit::Role;
 use studio_ui::egui::{CursorGrab, ViewportCommand};
@@ -231,4 +232,20 @@ fn a_game_holds_the_mouse_until_escape_a_pause_or_its_end() {
     h.key(Key::F5);
     assert!(h.state.game().is_none());
     assert!(!held.get(), "the game is over");
+}
+
+#[test]
+fn a_wall_that_was_made_to_break_can_break_when_played() {
+    let folder = Folder::new("play-breaking");
+    let mut h = open(&folder);
+    h.click(Role::TreeItem, "North wall");
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Breaking");
+    h.key(Key::F5);
+    let (game, _) = h.state.game().expect("the game runs");
+    let world = game.world();
+    let wall = world.find_by_name("North wall").unwrap();
+    assert_eq!(world.broken(wall), Some(0.0));
+    let other = world.find_by_name("South wall").unwrap();
+    assert_eq!(world.broken(other), None);
 }

@@ -8,8 +8,8 @@ use foundation::vec::Vec3;
 use game_editor::session::Session;
 use level_screen::{Editor, LevelScreen, Request, ScreenOutput};
 use live_link::level_document::{
-    Animation, Body, Collider, Components, Content, Effect, Entity, LevelDocument, LightKind,
-    Shape, Terrain,
+    Animation, Body, BreakPattern, Collider, Components, Content, Effect, Entity, Held,
+    LevelDocument, LightKind, Shape, Terrain,
 };
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
@@ -1092,4 +1092,78 @@ fn links_volumes_and_area_types_are_made_and_set() {
     let editor = &h.state.screen.session().editor;
     assert!(editor.nav_link(link).unwrap().one_way);
     assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+}
+
+#[test]
+fn a_model_is_made_to_break() {
+    let folder = Folder::new("breaking");
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    fill(&mut h, Role::TextInput, "Find a file", "wall.glb");
+    let row = h.find(Role::TreeItem, "wall.glb").rect.center();
+    let to = spot(&h, DVec3::new(0.0, 0.0, 0.0));
+    h.drag(row, to);
+    let id = chosen(&h)[0];
+    until(&mut h, "the model", |h| {
+        h.state.screen.session().loading() == 0
+    });
+    let parts = |h: &Screen| match &level(h).entities[&id].content {
+        Content::Own(parts) => (*parts).clone(),
+        Content::Instance(_) => unreachable!(),
+    };
+    let breaks = |h: &Screen| parts(h).breakable.unwrap();
+
+    // It gets a shape for physics with it, in one step.
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Breaking");
+    let collider = parts(&h).collider.unwrap();
+    assert!(matches!(collider.shape, Shape::Box(_)), "{collider:?}");
+    assert_eq!(collider.body, Body::Static);
+    assert_eq!(breaks(&h).pattern, BreakPattern::Chunks(40));
+    assert_eq!(breaks(&h).held, Held::Bottom);
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+    h.key_with(ctrl(), Key::Z);
+    assert!(parts(&h).breakable.is_none() && parts(&h).collider.is_none());
+    h.key_with(ctrl() | Modifiers::SHIFT, Key::Z);
+
+    // Its cuts show on its surface.
+    let cuts = |h: &mut Screen| {
+        until(h, "the cuts", |h| h.state.screen.cuts().is_some());
+        h.state.screen.cuts().unwrap().clone()
+    };
+    let found = cuts(&mut h).unwrap();
+    // Small or thin pieces break into fewer than the most.
+    assert!((60..=160).contains(&found.pieces), "{}", found.pieces);
+    assert!(found.lines.iter().any(|l| l.first) && found.lines.iter().any(|l| !l.first));
+    for shown in [false, true] {
+        h.click(Role::MenuItem, "View");
+        h.click(Role::MenuItemCheckBox, "Break Lines");
+        if !shown {
+            assert!(h.state.screen.cuts().is_none());
+        }
+    }
+    assert_eq!(cuts(&mut h).unwrap().pieces, found.pieces);
+
+    h.click(Role::ComboBox, "Made of");
+    h.click(Role::ListBoxOption, "Glass");
+    assert_eq!(breaks(&h).pattern, BreakPattern::Shards(80));
+    fill(&mut h, Role::SpinButton, "Pieces", "24");
+    assert_eq!(breaks(&h).pattern, BreakPattern::Shards(24));
+    let found = cuts(&mut h).unwrap();
+    // Each part of the model has at least one.
+    assert!((18..=36).contains(&found.pieces), "{}", found.pieces);
+    h.click(Role::ComboBox, "Held at");
+    h.click(Role::ListBoxOption, "All Edges");
+    assert_eq!(breaks(&h).held, Held::Edges);
+
+    // What falls is held by nothing, and what stands has to be held again.
+    h.click(Role::ComboBox, "Moves");
+    h.click(Role::ListBoxOption, "By Physics");
+    assert_eq!(breaks(&h).held, Held::Loose);
+    assert!(h.try_find(Role::ComboBox, "Held at").is_none());
+    h.click(Role::ComboBox, "Moves");
+    h.click(Role::ListBoxOption, "Never");
+    assert_eq!(breaks(&h).held, Held::Bottom);
+
+    h.click(Role::Button, "Remove Breaking");
+    assert!(parts(&h).breakable.is_none() && parts(&h).collider.is_some());
 }

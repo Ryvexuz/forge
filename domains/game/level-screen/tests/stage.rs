@@ -12,6 +12,7 @@ use foundation::vec::{DVec3, Vec3};
 use game_editor::session::Session;
 use gpu::{GpuContext, pollster, shared_context, wgpu};
 use level_screen::{Editor, LevelScreen, ScreenOutput, Stage};
+use live_link::level_document::{BreakPattern, Breakable, Held};
 use studio_ui::egui::{Event, RawInput};
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::output::Tessellated;
@@ -530,4 +531,38 @@ fn the_walkable_surfaces_show_over_the_picture() {
     window.keys = vec![Key::P];
     let gone = window.settled();
     assert!(changed(&plain, &gone) < 200, "only the menus differ");
+}
+
+#[test]
+fn the_cuts_of_a_wall_show_over_the_picture() {
+    let _gpu = serial();
+    let folder = Folder::new("stage-cuts");
+    let mut window = Window::open(&folder);
+    let editor = &mut window.screen.session_mut().editor;
+    let wall = editor
+        .objects()
+        .find(|&id| editor.name(id) == Some("North wall"));
+    let wall = wall.unwrap();
+    editor.select([wall]);
+    window.keys = vec![Key::F];
+    window.frame();
+    let plain = window.settled();
+    let editor = &mut window.screen.session_mut().editor;
+    editor
+        .change_components("Breaks", None, &[wall], |_, parts| {
+            let mut breakable = Breakable::new(BreakPattern::Chunks(30));
+            (breakable.held, breakable.again) = (Held::Bottom, 4);
+            parts.breakable = Some(breakable);
+        })
+        .unwrap();
+    window.frame();
+    while window.screen.cuts().is_none() {
+        std::thread::sleep(Duration::from_millis(5));
+        window.frame();
+    }
+    let shown = window.settled();
+    keep(&shown, "cuts");
+    let found = window.screen.cuts().unwrap().as_ref().unwrap();
+    assert!(found.lines.len() > 100, "{} lines", found.lines.len());
+    assert!(changed(&inside(&plain), &inside(&shown)) > 2_000);
 }

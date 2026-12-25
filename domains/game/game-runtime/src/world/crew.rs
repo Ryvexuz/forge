@@ -71,6 +71,14 @@ impl Default for Crew {
 }
 
 impl Crew {
+    /// For `most` jobs at the same time.
+    pub fn new(most: usize) -> Self {
+        Self {
+            shared: Arc::default(),
+            most: most.max(1),
+        }
+    }
+
     /// How many jobs are done at the same time.
     pub fn size(&self) -> usize {
         self.most

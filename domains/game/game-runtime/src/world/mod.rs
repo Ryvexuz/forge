@@ -45,6 +45,7 @@ pub use bank::{
     BUSES, BankPart, BusSnapshot, LevelSoundBanks, MusicBank, MusicLayerDef, MusicPlaylistDef,
     MusicSegmentDef, MusicStart, MusicStateDef, MusicTransitionDef, SnapshotDef, SoundBank,
 };
+pub use breaking::{CutLine, CutPreview, Cuts};
 pub use effects::{LoadedEffect, Surroundings, air, place_of, tuning_of};
 pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};

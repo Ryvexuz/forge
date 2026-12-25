@@ -86,6 +86,7 @@ pub(super) fn collider(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
                 3 => Body::Character { mass },
                 _ => Body::Sensor,
             };
+            breakable::fit(parts);
         },
     );
     let mass = NumberSpec::default().unit(Unit::MASS);
@@ -118,7 +119,12 @@ fn shape(parts: &Components) -> Option<&Shape> {
 }
 
 /// Turn a collider into another kind of shape that takes up the same room.
-fn reshape(collider: &mut Collider, kind: usize, model: Option<String>, shapes: &ModelShapes) {
+pub(super) fn reshape(
+    collider: &mut Collider,
+    kind: usize,
+    model: Option<String>,
+    shapes: &ModelShapes,
+) {
     let sides = match &collider.shape {
         Shape::Box(sides) => *sides,
         Shape::Sphere { radius } => [radius * 2.0; 3],
