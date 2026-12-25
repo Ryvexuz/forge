@@ -1,0 +1,25 @@
+# Two players over a bad line. Nobody plays at the server.
+serve
+network delay=100,jitter=20,loss=5
+join Ada
+join Bo
+wait 60
+
+# Bo stands at the door and is told that it is locked, Ada is not.
+Bo: go me 0 -2
+Bo: hold w
+Bo: until 120 reads locked
+Bo: let go w
+Ada: expect me z > 8
+
+# A guard catches Bo, and both have lost.
+Bo: go me 6 0
+Ada: until 120 lost
+Ada: until 30 open lost
+Ada: press "Try again"
+until 300 playing
+wait 60
+Bo: expect me z > 8
+Bo: expect closed lost
+leave Bo
+Ada: expect playing

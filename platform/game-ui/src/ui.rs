@@ -105,6 +105,19 @@ impl Seen {
     }
 }
 
+/// A text or a control that the player can see, for tests and tools.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    pub screen: String,
+    pub key: Option<String>,
+    /// All that is written on it.
+    pub text: String,
+    /// The middle in pixels.
+    pub at: [f32; 2],
+    /// Whether a click there reaches it.
+    pub usable: bool,
+}
+
 /// Something a game wants to know.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
@@ -352,6 +365,56 @@ impl Ui {
         out
     }
 
+    /// Texts and controls, the front screen first. A control has the texts in it, so they are not
+    /// listed by themselves.
+    pub fn shown(&self) -> Vec<Shown> {
+        fn text(item: &Item, out: &mut String) {
+            let part = match (&item.node.kind, &item.held) {
+                (Kind::Text(spans), _) => spans.iter().map(|span| span.text.as_str()).collect(),
+                (_, Held::Text(text)) => text.clone(),
+                _ => String::new(),
+            };
+            if !part.is_empty() && !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&part);
+            item.children.iter().for_each(|child| text(child, out));
+        }
+        fn go<'a>(item: &'a Item, out: &mut Vec<&'a Item>) {
+            if item.leaving.is_some() {
+                return;
+            }
+            if item.node.reacts() || matches!(item.node.kind, Kind::Text(_)) {
+                out.push(item);
+            } else {
+                item.children.iter().for_each(|child| go(child, out));
+            }
+        }
+        let mut out = Vec::new();
+        for screen in self.screens.iter().rev() {
+            if screen.closed || (screen.options.placed && screen.place.is_none()) {
+                continue;
+            }
+            let mut items = Vec::new();
+            go(&screen.root, &mut items);
+            for item in items {
+                let [left, top, width, height] = item.rect;
+                let at = item.forth.at([left + width / 2.0, top + height / 2.0]);
+                let hit = self.under(at, &|item| item.node.reacts());
+                let mut words = String::new();
+                text(item, &mut words);
+                out.push(Shown {
+                    screen: screen.name.clone(),
+                    key: item.node.key.clone(),
+                    text: words,
+                    at,
+                    usable: hit.is_some_and(|(_, id)| id == item.id),
+                });
+            }
+        }
+        out
+    }
+
     fn item(&self, name: &str, key: &str) -> Option<&Item> {
         fn find<'a>(item: &'a Item, key: &str) -> Option<&'a Item> {
             if item.node.key.as_deref() == Some(key) {
@@ -463,9 +526,8 @@ impl Ui {
         (modal.unwrap_or(0)..self.screens.len()).rev().filter(open)
     }
 
-    /// The front node that `take` wants under the pointer. The first solid one hides the rest.
-    fn under(&self, take: &dyn Fn(&Item) -> bool) -> Option<(usize, u64)> {
-        let point = self.pointer?;
+    /// The front node that `take` wants at a point. The first solid one hides the rest.
+    fn under(&self, point: [f32; 2], take: &dyn Fn(&Item) -> bool) -> Option<(usize, u64)> {
         for at in self.reachable() {
             let mut found = Vec::new();
             let root = &self.screens[at].root;
@@ -483,10 +545,15 @@ impl Ui {
         None
     }
 
+    /// The same under the pointer.
+    fn pointed(&self, take: &dyn Fn(&Item) -> bool) -> Option<(usize, u64)> {
+        self.under(self.pointer?, take)
+    }
+
     fn hover(&mut self) {
         let over = match self.dragged {
             Some(_) => return,
-            None => self.under(&|item| item.node.reacts() || item.handler(When::Enter).is_some()),
+            None => self.pointed(&|item| item.node.reacts() || item.handler(When::Enter).is_some()),
         };
         for at in 0..self.screens.len() {
             let new = over.filter(|(screen, _)| *screen == at).map(|(_, id)| id);
@@ -581,12 +648,12 @@ impl Ui {
     }
 
     fn button_down(&mut self) -> bool {
-        let Some((at, id)) = self.under(&|item| item.node.reacts()) else {
+        let Some((at, id)) = self.pointed(&|item| item.node.reacts()) else {
             // A click beside a field ends typing.
             if let Some((at, _)) = self.focused_field() {
                 self.screens[at].busy.focus = None;
             }
-            return self.under(&Item::is_solid).is_some();
+            return self.pointed(&Item::is_solid).is_some();
         };
         for (number, screen) in self.screens.iter_mut().enumerate() {
             if number == at {
@@ -672,8 +739,8 @@ impl Ui {
     fn wheel(&mut self, notches: f32) -> bool {
         let scrolls = |item: &Item| matches!(item.node.kind, Kind::Scroll { .. });
         let far = notches * NOTCH * self.scale();
-        let Some((at, id)) = self.under(&scrolls) else {
-            return self.under(&Item::is_solid).is_some();
+        let Some((at, id)) = self.pointed(&scrolls) else {
+            return self.pointed(&Item::is_solid).is_some();
         };
         if let Some(item) = self.screens[at].root.find_mut(id) {
             item.scroll_to = (item.scroll_to - far).clamp(0.0, item.scroll_most);

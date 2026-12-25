@@ -2,8 +2,8 @@
 //! gamepad.
 
 use game_ui::{
-    Align, Change, Fill, Fit, Go, Input, Justify, Key, Kind, Node, Options, Paint, Prop, Size,
-    Source, State, TextAlign, Ui, Value, When,
+    Align, Change, Fill, Fit, Go, Input, Justify, Key, Kind, Node, Options, Paint, Prop, Shown,
+    Size, Source, State, TextAlign, Ui, Value, When,
 };
 
 const MODAL: Options = Options {
@@ -699,4 +699,33 @@ fn properties_say_what_is_wrong_with_them() {
     ] {
         assert_eq!(read(name, value), Some(Err(problem.to_owned())));
     }
+}
+
+#[test]
+fn what_is_shown_is_listed_with_its_text_and_whether_a_click_reaches_it() {
+    let off = Node {
+        disabled: true,
+        ..button("Load", 2)
+    };
+    let menu = Node::new(Kind::Column).holding([Node::text("Forge"), button("Start", 1), off]);
+    let mut ui = show(menu, MODAL);
+    let short = |ui: &Ui| -> Vec<(String, bool)> {
+        let all = ui.shown().into_iter();
+        all.map(|Shown { text, usable, .. }| (text, usable))
+            .collect()
+    };
+    let own = [("Forge", false), ("Start", true), ("Load", false)];
+    let own = own.map(|(text, usable)| (text.to_owned(), usable));
+    assert_eq!(short(&ui), own);
+    let start = ui.shown().swap_remove(1);
+    assert_eq!(start.key.as_deref(), Some("Start"));
+    click(&mut ui, start.at);
+    assert_eq!(handlers(&mut ui, When::Press), [1]);
+
+    // Another menu in front keeps clicks away from it.
+    ui.show("sure", Node::text("Sure?"), MODAL);
+    ui.frame(0.0, [1920.0, 1080.0]);
+    let behind = own.map(|(text, _)| (text, false));
+    let all = [vec![("Sure?".to_owned(), false)], behind.to_vec()].concat();
+    assert_eq!(short(&ui), all);
 }

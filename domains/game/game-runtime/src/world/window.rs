@@ -100,7 +100,7 @@ fn turn(
         let now = Instant::now();
         game.frame((now - last).as_secs_f64())?;
         last = now;
-        print_log(game);
+        print_log(game, "");
         // They are in the log already.
         game.take_faults();
         if game.wants_to_quit() {
