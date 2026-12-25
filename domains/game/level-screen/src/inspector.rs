@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
-use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, Shapes};
+use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, NavKind, Shapes};
 use game_editor::session::Session;
 use live_link::level_document::{
     Animation, AssetKind, Body, Camera, Collider, Components, Effect, LevelDocument, Light,
@@ -24,6 +24,7 @@ use studio_ui::units::Unit;
 use studio_ui::{CommandSet, Edit, Icon, Palette, RichText, ScrollArea, Ui};
 
 mod level;
+mod navigation;
 mod shape;
 mod values;
 
@@ -598,7 +599,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 9] = [
+    let sections: [(&str, Has, Take, Show); 12] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -631,6 +632,24 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.spawn.is_some(),
             |c| c.spawn = None,
             start,
+        ),
+        (
+            "Walker",
+            |c| c.walker.is_some(),
+            |c| c.walker = None,
+            navigation::walker,
+        ),
+        (
+            "Nav Link",
+            |c| c.nav_link.is_some(),
+            |c| c.nav_link = None,
+            navigation::link,
+        ),
+        (
+            "Nav Volume",
+            |c| c.nav_volume.is_some(),
+            |c| c.nav_volume = None,
+            navigation::volume,
         ),
         (
             "Script",
@@ -1094,12 +1113,15 @@ fn missing(
     if !work.all(|c| c.script.is_some()) {
         script_file(rows, work, "Script");
     }
-    let kinds: [(&'static str, bool); 5] = [
+    let kinds: [(&'static str, bool); 8] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
         ("part_light", work.all(|c| c.light.is_some())),
         ("part_reverb", work.all(|c| c.reverb.is_some())),
         ("part_camera", work.all(|c| c.camera.is_some())),
         ("part_start", work.all(|c| c.spawn.is_some())),
+        ("part_walker", work.all(|c| c.walker.is_some())),
+        ("part_nav_link", work.all(|c| c.nav_link.is_some())),
+        ("part_nav_volume", work.all(|c| c.nav_volume.is_some())),
     ];
     let entries: Vec<MenuEntry> = (kinds.iter())
         .filter(|(_, there)| !there)
@@ -1116,6 +1138,15 @@ fn missing(
 
 /// Give a part to all selected objects that lack it.
 pub fn add_part(editor: &mut LevelEditor, part: &str) -> Result<(), EditError> {
+    let navigation = match part {
+        "part_walker" => Some(NavKind::Walker),
+        "part_nav_link" => Some(NavKind::Link),
+        "part_nav_volume" => Some(NavKind::Volume),
+        _ => None,
+    };
+    if let Some(kind) = navigation {
+        return editor.add_navigation_part(kind);
+    }
     let ids: Vec<u64> = editor.selection().iter().copied().collect();
     editor.change_components("Add Part", None, &ids, |_, parts| match part {
         "part_collider" => {

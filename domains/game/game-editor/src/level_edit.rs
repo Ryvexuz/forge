@@ -20,6 +20,7 @@ use live_link::level_document::{
 use viewport_tools::Change;
 
 mod marks;
+mod navigation;
 mod paint;
 mod parts;
 mod picture;
@@ -30,6 +31,7 @@ mod terrain;
 mod viewport;
 
 pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
+pub use navigation::{NavKind, NavShape, WALKER_SIZE};
 pub use paint::ShapeRule;
 pub use shapes::{ModelShape, ModelShapes};
 pub use terrain::{Brush, Falloff, Tool};

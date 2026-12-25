@@ -66,5 +66,5 @@ pub use sound::{SoundCommand, Voice};
 pub use speaker::Speaker;
 pub use state::{STEP, TERRAIN_ENTITY, World};
 pub use stream::PartsReport;
-pub use walk::{GoalTo, NavDrawing, WalkGoal};
+pub use walk::{GoalTo, NavDrawing, NavPreview, WalkGoal};
 pub use window::play;

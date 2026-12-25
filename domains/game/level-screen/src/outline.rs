@@ -19,6 +19,9 @@ pub fn icon(mark: Mark) -> Icon {
         Mark::Effect => Icon::Sparks,
         Mark::Sound => Icon::Sound,
         Mark::Spawn => Icon::Flag,
+        Mark::Walker => Icon::StepForward,
+        Mark::NavLink => Icon::Link,
+        Mark::NavVolume => Icon::Zone,
         Mark::Trigger | Mark::Collider => Icon::Zone,
         Mark::Empty => Icon::Folder,
     }

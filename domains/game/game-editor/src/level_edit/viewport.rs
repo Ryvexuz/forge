@@ -14,6 +14,7 @@ use viewport_tools::{
     Camera, Catch, Drag, Gizmo, Handle, Mode, Region, Shape, Snap, Up, View, into_object,
 };
 
+use super::navigation::TOKENS;
 use super::{Brush, EditError, LevelEditor, Tool};
 
 /// What objects look like, which the level itself does not know.
@@ -70,6 +71,16 @@ enum Action {
     },
     Handle(Box<Drag>),
     Sculpt,
+    /// Took hold of the far end of a link, which shows its handles now.
+    PickEnd,
+    /// Drags the far end of a link.
+    End {
+        drag: Box<Drag>,
+        /// Where the end was when it was taken hold of.
+        from: DVec3,
+        /// Makes one step of all of the drag.
+        token: u64,
+    },
 }
 
 struct Press {
@@ -97,6 +108,8 @@ pub struct Viewport {
     press: Option<Press>,
     hover: Option<Handle>,
     clicked: Option<[f64; 2]>,
+    /// The link whose far end has the handles.
+    end_of: Option<u64>,
 }
 
 impl Default for Viewport {
@@ -117,6 +130,7 @@ impl Default for Viewport {
             press: None,
             hover: None,
             clicked: None,
+            end_of: None,
         }
     }
 }
@@ -142,6 +156,9 @@ impl Viewport {
     /// Where the handles are: on the selected object, or in the middle of
     /// several.
     pub fn target(&self, editor: &LevelEditor) -> Option<DTransform> {
+        if let Some((_, end)) = self.held_end(editor) {
+            return Some(DTransform::new(end, DQuat::IDENTITY, DVec3::splat(1.0)));
+        }
         let roots = editor.selected_roots();
         if let [only] = roots[..] {
             return editor.handle(only);
@@ -163,7 +180,7 @@ impl Viewport {
     pub fn handles(&self, editor: &LevelEditor) -> Vec<Shape> {
         match (self.view(), self.target(editor)) {
             (Some(view), Some(target)) if self.sculpt.is_none() => {
-                self.gizmo.shapes(&view, &target)
+                self.gizmo_on(editor).shapes(&view, &target)
             }
             _ => Vec::new(),
         }
@@ -173,7 +190,7 @@ impl Viewport {
     pub fn active_handle(&self) -> Option<Handle> {
         match &self.press {
             Some(Press {
-                action: Action::Handle(drag),
+                action: Action::Handle(drag) | Action::End { drag, .. },
                 ..
             }) => Some(drag.handle()),
             Some(_) => None,
@@ -245,12 +262,7 @@ impl Viewport {
                 editor.begin_stroke(brush, held(tool, keys))?;
                 Action::Sculpt
             }
-            Button::Primary => match self.grab(editor, cursor) {
-                Some(drag) => Action::Handle(Box::new(drag)),
-                None => Action::Click {
-                    extend: keys.shift || keys.ctrl,
-                },
-            },
+            Button::Primary => self.take_hold(editor, cursor, keys),
         };
         if !matches!(action, Action::Click { .. }) {
             self.clicked = None;
@@ -280,11 +292,72 @@ impl Viewport {
         editor.stroke_to([at.x, at.z], seconds)
     }
 
-    fn grab(&self, editor: &mut LevelEditor, cursor: [f64; 2]) -> Option<Drag> {
+    /// What a press of the primary button takes hold of: a handle, the far end of a link, or
+    /// nothing yet.
+    fn take_hold(&mut self, editor: &mut LevelEditor, cursor: [f64; 2], keys: Keys) -> Action {
+        // The mark of a far end lies on the handles of its object, so it comes first.
+        if self.held_end(editor).is_none()
+            && let Some((id, at)) = self.link_end_at(editor)
+            && apart(at, cursor) <= ICON
+        {
+            self.end_of = Some(id);
+            return Action::PickEnd;
+        }
+        if let Some(drag) = self.grab(editor, cursor) {
+            if let Some((_, from)) = self.held_end(editor) {
+                // Apart from the tokens of the drags before, as the revision counts up.
+                let token = TOKENS | editor.revision();
+                let drag = Box::new(drag);
+                return Action::End { drag, from, token };
+            }
+            if editor.begin_drag() {
+                return Action::Handle(Box::new(drag));
+            }
+        }
+        self.end_of = None;
+        Action::Click {
+            extend: keys.shift || keys.ctrl,
+        }
+    }
+
+    fn grab(&self, editor: &LevelEditor, cursor: [f64; 2]) -> Option<Drag> {
         let (view, target) = (self.view()?, self.target(editor)?);
-        let handle = self.gizmo.hit(&view, &target, cursor)?;
-        let drag = self.gizmo.begin(&view, &target, handle, cursor)?;
-        editor.begin_drag().then_some(drag)
+        let gizmo = self.gizmo_on(editor);
+        let handle = gizmo.hit(&view, &target, cursor)?;
+        gizmo.begin(&view, &target, handle, cursor)
+    }
+
+    /// The handles in use. The end of a link can only be moved.
+    fn gizmo_on(&self, editor: &LevelEditor) -> Gizmo {
+        let mut gizmo = self.gizmo;
+        if self.held_end(editor).is_some() {
+            gizmo.mode = Mode::Move;
+        }
+        gizmo
+    }
+
+    /// The far end of the link whose end has the handles, while it alone is selected.
+    fn held_end(&self, editor: &LevelEditor) -> Option<(u64, DVec3)> {
+        let id = self.end_of?;
+        editor.selection().iter().eq([&id]).then_some(())?;
+        Some((id, editor.link_end(id)?))
+    }
+
+    /// Where the far end of the only selected link shows.
+    fn link_end_at(&self, editor: &LevelEditor) -> Option<(u64, [f64; 2])> {
+        let mut chosen = editor.selection().iter();
+        let (&id, None) = (chosen.next()?, chosen.next()) else {
+            return None;
+        };
+        let at = self.view()?.project(editor.link_end(id)?)?;
+        self.sculpt.is_none().then_some((id, at))
+    }
+
+    /// Where to draw the handle at the far end of the selected link, in pixels, and whether
+    /// it has the handles that move it.
+    pub fn link_end_mark(&self, editor: &LevelEditor) -> Option<([f64; 2], bool)> {
+        let (id, at) = self.link_end_at(editor)?;
+        Some((at, self.end_of == Some(id)))
     }
 
     /// Call this for every cursor event, with or without a button held.
@@ -295,7 +368,7 @@ impl Viewport {
             self.hover = view
                 .filter(|_| self.sculpt.is_none())
                 .zip(self.target(editor))
-                .and_then(|(view, target)| self.gizmo.hit(&view, &target, cursor));
+                .and_then(|(view, target)| self.gizmo_on(editor).hit(&view, &target, cursor));
             return;
         };
         let by = [cursor[0] - press.last[0], cursor[1] - press.last[1]];
@@ -324,6 +397,25 @@ impl Viewport {
                     editor.drag_to(&change);
                 }
             }
+            Action::End { drag, from, token } => {
+                let snap = if self.snapping != keys.ctrl {
+                    self.steps
+                } else {
+                    Snap::default()
+                };
+                let start = DTransform::new(*from, DQuat::IDENTITY, DVec3::splat(1.0));
+                let (drag, token) = (
+                    view.and_then(|view| drag.update(&view, cursor, snap)),
+                    *token,
+                );
+                if let Some(change) = drag
+                    && let Some(id) = self.end_of
+                {
+                    // A refused place leaves the end where it was.
+                    let _ = editor.set_link_end(id, change.apply(start).translation, token);
+                }
+            }
+            Action::PickEnd => {}
         }
     }
 
@@ -339,6 +431,8 @@ impl Viewport {
         };
         match press.action {
             Action::Orbit | Action::Pan | Action::Look => {}
+            // The end of a link is in the level as it is dragged.
+            Action::PickEnd | Action::End { .. } => {}
             Action::Sculpt => return editor.finish_stroke(),
             Action::Click { extend } => self.click(editor, shapes, press.from, extend),
             Action::Rectangle { to, extend } => {
@@ -365,6 +459,9 @@ impl Viewport {
         match self.press.take().map(|press| press.action) {
             Some(Action::Handle(_)) => editor.cancel_drag(),
             Some(Action::Sculpt) => editor.cancel_stroke(),
+            Some(Action::End { token, .. }) => {
+                editor.take_back(token);
+            }
             _ => {}
         }
         self.hover = None;
@@ -376,7 +473,7 @@ impl Viewport {
         if !matches!(
             self.press,
             Some(Press {
-                action: Action::Handle(_),
+                action: Action::Handle(_) | Action::End { .. },
                 ..
             })
         ) {

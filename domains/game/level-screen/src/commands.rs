@@ -47,6 +47,8 @@ pub fn all() -> CommandSet {
         new("add_sun", "Create", "Directional Light").icon(Icon::Light),
         new("add_camera", "Create", "Camera").icon(Icon::Camera),
         new("add_ground", "Create", "Ground").icon(Icon::Grid),
+        new("add_nav_link", "Create", "Nav Link").icon(Icon::Link),
+        new("add_nav_volume", "Create", "Nav Volume").icon(Icon::Zone),
         new("new_graph", "Create", "Animation Graph for Object…").icon(Icon::Curve),
         new("edit_graph", "Edit", "Edit Animation Graph").icon(Icon::Curve),
         new("new_bank", "Create", "Sound Bank…").icon(Icon::Sound),
@@ -95,6 +97,9 @@ pub fn all() -> CommandSet {
             .icon(Icon::Zone)
             .shortcut(plain(Key::C))
             .checked(false),
+        new("navigation", "View", "Navigation")
+            .shortcut(plain(Key::P))
+            .checked(false),
         new("panels", "View", "Reset Panels"),
         new("panel_objects", "View", "Objects"),
         new("panel_files", "View", "Project Files"),
@@ -120,11 +125,14 @@ pub fn all() -> CommandSet {
         new("part_reverb", "Add Part", "Reverb Zone").icon(Icon::Sound),
         new("part_camera", "Add Part", "Camera").icon(Icon::Camera),
         new("part_start", "Add Part", "Start Place").icon(Icon::Flag),
+        new("part_walker", "Add Part", "Walker").icon(Icon::StepForward),
+        new("part_nav_link", "Add Part", "Nav Link").icon(Icon::Link),
+        new("part_nav_volume", "Add Part", "Nav Volume").icon(Icon::Zone),
     ])
 }
 
 /// What can be made from nothing but the menu.
-pub const CREATE: [&str; 12] = [
+pub const CREATE: [&str; 14] = [
     "add_empty",
     "add_start",
     "add_wall",
@@ -134,6 +142,8 @@ pub const CREATE: [&str; 12] = [
     "add_sun",
     "add_camera",
     "add_ground",
+    "add_nav_link",
+    "add_nav_volume",
     "new_graph",
     "new_bank",
     "new_effect",
@@ -204,6 +214,7 @@ pub fn menus() -> Vec<Menu> {
                 Separator,
                 Command("grid"),
                 Command("colliders"),
+                Command("navigation"),
                 Separator,
                 Submenu(Menu::new(
                     "Panels",

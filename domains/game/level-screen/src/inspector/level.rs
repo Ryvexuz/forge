@@ -115,6 +115,7 @@ pub fn show(ui: &mut Ui, session: &mut Session, steps: &mut Steps, filter: &str,
         rows.section("Sky", |rows| sky(rows, &mut world, files));
         rows.section("Sun", |rows| sun(rows, &mut world));
         rows.section("Fog", |rows| fog(rows, &mut world));
+        super::navigation::settings(rows, world.session, world.steps);
     });
 }
 

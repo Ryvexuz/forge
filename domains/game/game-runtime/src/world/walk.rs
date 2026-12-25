@@ -7,6 +7,9 @@
 //! takes what is done; otherwise the game waits, so that the same input gives the same game.
 
 mod ground;
+mod preview;
+
+pub use preview::NavPreview;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -21,7 +24,9 @@ use game_script::{
     EntityId, GameHost, GraphValue, NavHost, NavPath, ScriptRuntime, WalkEvent, WalkOptions,
     WalkTarget, Walking,
 };
-use live_link::level_document::{Body, Collider, LevelDocument, NAV_GROUND, NavSize, Shape};
+use live_link::level_document::{
+    Body, Collider, LevelDocument, NAV_GROUND, NavSize, Shape, WorldSettings,
+};
 use navigation::{
     AgentParams, AgentShape, BuildSettings, BuiltTile, Crowd, CrowdSettings, Filter, Geometry,
     Link, NavMesh, Status, Volume,
@@ -219,6 +224,22 @@ fn meshes(sizes: &[NavSize], threads: usize) -> Result<Vec<NavMesh>, String> {
         .collect()
 }
 
+/// The number of each area type of a level, and what crossing it costs.
+fn areas_of(world: &WorldSettings) -> (BTreeMap<String, u8>, Filter) {
+    let mut areas = BTreeMap::from([(NAV_GROUND.to_owned(), navigation::GROUND)]);
+    let mut filter = Filter::default();
+    for (next, (name, &cost)) in world.nav_areas.iter().enumerate() {
+        let area = match name == NAV_GROUND {
+            true => navigation::GROUND,
+            // Checked levels have fewer areas than there are numbers.
+            false => u8::try_from(next + 1).unwrap_or(navigation::GROUND),
+        };
+        areas.insert(name.clone(), area);
+        filter.set_cost(area, cost);
+    }
+    (areas, filter)
+}
+
 /// Returns what could not be taken.
 fn apply(meshes: &mut [NavMesh], change: &Change) -> Result<(), String> {
     for mesh in meshes {
@@ -291,18 +312,7 @@ impl Walk {
                 ..Self::default()
             };
         }
-        let mut areas = BTreeMap::from([(NAV_GROUND.to_owned(), navigation::GROUND)]);
-        let mut filter = Filter::default();
-        let named = document.world.nav_areas.iter();
-        for (next, (name, &cost)) in named.enumerate() {
-            let area = match name == NAV_GROUND {
-                true => navigation::GROUND,
-                // Checked levels have fewer areas than there are numbers.
-                false => u8::try_from(next + 1).unwrap_or(navigation::GROUND),
-            };
-            areas.insert(name.clone(), area);
-            filter.set_cost(area, cost);
-        }
+        let (areas, filter) = areas_of(&document.world);
         Self {
             surfaces: Surfaces::Collecting(Vec::new()),
             sizes,

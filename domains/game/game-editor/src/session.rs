@@ -19,6 +19,9 @@ use vfx::EffectDef;
 use crate::level_edit::{EditError, LevelEditor, ModelShapes, Viewport};
 
 mod files;
+mod navigation;
+
+pub use navigation::{NavShown, SurfaceView};
 
 use files::{Files, Stamp};
 

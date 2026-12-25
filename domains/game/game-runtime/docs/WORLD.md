@@ -145,7 +145,11 @@ builds nothing and pays nothing.
   sleeps and in saved games.
 - A character walks on the physics of the level. A kinematic walker is moved at the height of the
   surface, which is as exact as its voxels.
-- `World::navigation_drawing` gives an editor the triangles, links and ways. Nothing draws it yet.
+- Nothing walks inside a box, ball or capsule. A model collider counts by its faces only, so a
+  hollow house has floors, and a closed rock that is high enough has unreachable ground inside.
+- The level editor shows the surfaces over its 3D view (View, Navigation), built by `NavPreview`
+  beside the window: everything that is in the level from the start, also for a level in parts.
+  `World::navigation_drawing` gives the surfaces, links and ways of a running game.
 - Platforms that move carry no walkers, and there is no flying or swimming.
 
 ## Input
