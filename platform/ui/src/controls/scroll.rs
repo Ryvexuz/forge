@@ -28,6 +28,21 @@ impl RowScroll {
     }
 }
 
+/// Scrolls while something is dragged to the upper or lower edge.
+pub(crate) fn scroll_at_edges(ui: &Ui, area: Rect, edge: f32, scroll: &mut RowScroll) {
+    let Some(pointer) = ui.input(|input| input.pointer.latest_pos()) else {
+        return;
+    };
+    let above = (area.top() + edge - pointer.y).max(0.0);
+    let below = (pointer.y - (area.bottom() - edge)).max(0.0);
+    let speed = (below - above).clamp(-60.0, 60.0) * 20.0;
+    if speed != 0.0 {
+        let time = ui.input(|input| input.stable_dt).min(0.1);
+        scroll.offset += f64::from(speed * time);
+        ui.request_repaint();
+    }
+}
+
 /// Where the rows of the current frame are.
 #[derive(Clone, Debug)]
 pub struct Rows {
@@ -56,6 +71,24 @@ impl Rows {
     pub fn at(&self, y: f32) -> Option<usize> {
         let row = (f64::from(y - self.view.top()) + self.offset) / f64::from(self.height);
         (row >= 0.0 && (row as usize) < self.count).then_some(row as usize)
+    }
+
+    /// Points from the top of the first row to a height on the screen.
+    pub(crate) fn below_top(&self, y: f32) -> f64 {
+        f64::from(y - self.view.top()) + self.offset
+    }
+
+    /// The rows that touch a part of the list, in points from its top.
+    pub(crate) fn between(&self, top: f64, bottom: f64) -> Range<usize> {
+        let height = f64::from(self.height);
+        // Below 0 becomes 0.
+        let first = (top / height) as usize;
+        let last = if bottom < 0.0 {
+            0
+        } else {
+            (bottom / height) as usize + 1
+        };
+        first.min(self.count)..last.min(self.count)
     }
 
     /// Rows that fit on one page.

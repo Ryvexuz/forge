@@ -592,3 +592,66 @@ fn every_cursor_exists() {
         }
     });
 }
+
+#[test]
+fn a_window_opens_where_it_was_and_within_reach() {
+    on_dummy_sdl_thread(|rt| {
+        let window = open(rt);
+        window.set_position(120, 90);
+        assert_eq!(window.position(), Some((120, 90)));
+        // A screen that is gone.
+        window.set_position(9000, -400);
+        let (x, y) = window.position().unwrap();
+        assert!((0..4000).contains(&x) && y >= 0, "{x} {y}");
+    });
+}
+
+#[test]
+fn a_window_covers_the_screen_and_comes_back() {
+    on_dummy_sdl_thread(|rt| {
+        let mut window = open(rt);
+        window.show();
+        window.pump();
+        let before = window.size();
+        assert!(!window.is_full_screen());
+        window.set_full_screen(true);
+        window.pump();
+        assert!(window.is_full_screen());
+        assert!(window.size().0 > before.0, "{:?}", window.size());
+        window.set_full_screen(false);
+        window.pump();
+        assert!(!window.is_full_screen());
+        assert_eq!(window.size(), before);
+        // SDL's display without a screen has no windows above others, and the
+        // window says so instead of pretending.
+        window.set_always_on_top(true).unwrap_err();
+        assert!(!window.is_always_on_top());
+        window.set_always_on_top(false).unwrap();
+    });
+}
+
+#[test]
+fn selected_text_is_not_the_clipboard() {
+    on_dummy_sdl_thread(|rt| {
+        let window = open(rt);
+        window.set_clipboard_text("copied").unwrap();
+        window.set_selected_text("selected ÄÖ");
+        assert_eq!(window.selected_text().as_deref(), Some("selected ÄÖ"));
+        assert_eq!(window.clipboard_text().as_deref(), Some("copied"));
+        window.set_selected_text("");
+        assert_eq!(window.selected_text(), None);
+    });
+}
+
+#[test]
+fn a_window_can_belong_to_another() {
+    on_dummy_sdl_thread(|rt| {
+        let main = open(rt);
+        let mut tool = open(rt);
+        tool.set_owner(&main);
+        tool.show();
+        assert!(tool.pump().iter().all(|event| event.window == tool.id()));
+        drop(tool);
+        assert_eq!(main.size(), (640, 400));
+    });
+}

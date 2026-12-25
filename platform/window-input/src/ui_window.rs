@@ -24,7 +24,8 @@ pub struct UiWindowOptions {
     pub size: (u32, u32),
     /// The smallest size the person can make it, in points.
     pub min_size: (u32, u32),
-    /// Where to put the window, in screen coordinates. Wayland ignores it.
+    /// Where to put the content's corner, in screen coordinates. Wayland
+    /// ignores it.
     pub position: Option<(i32, i32)>,
     /// Open windows hidden to finish the first picture before anyone sees it,
     /// and for tests.
@@ -39,6 +40,47 @@ impl Default for UiWindowOptions {
             position: None,
             visible: true,
         }
+    }
+}
+
+/// The place nearest to `at` where a person can still take hold of the window.
+/// `screen` is the usable part of the nearest screen: left, top, width, height.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn within_reach(
+    at: (i32, i32),
+    size: (i32, i32),
+    screen: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    /// Room for a title bar above, and a piece of window at the sides.
+    const TITLE: i32 = 32;
+    const PIECE: i32 = 96;
+    let (left, top, width, height) = screen;
+    let (least, most) = (left + PIECE - size.0, left + width - PIECE);
+    let (highest, lowest) = (top + TITLE, top + height - TITLE);
+    (
+        at.0.min(most).max(least.min(most)),
+        at.1.min(lowest).max(highest.min(lowest)),
+    )
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod place_tests {
+    use super::within_reach;
+
+    #[test]
+    fn windows_stay_within_reach() {
+        let screen = (0, 0, 1920, 1080);
+        let size = (800, 600);
+        assert_eq!(within_reach((100, 100), size, screen), (100, 100));
+        // On a screen that is gone.
+        assert_eq!(within_reach((4000, 300), size, screen), (1824, 300));
+        assert_eq!(within_reach((-3000, 300), size, screen), (-704, 300));
+        // The title bar must not be above the screen or below it.
+        assert_eq!(within_reach((50, 0), size, screen), (50, 32));
+        assert_eq!(within_reach((50, 5000), size, screen), (50, 1048));
+        // A screen left of the main one.
+        let left = (-1280, 0, 1280, 1024);
+        assert_eq!(within_reach((-1200, 80), size, left), (-1200, 80));
     }
 }
 
@@ -147,6 +189,33 @@ mod unsupported {
             match self.0 {}
         }
         pub fn is_minimised(&self) -> bool {
+            match self.0 {}
+        }
+        pub fn is_covered(&self) -> bool {
+            match self.0 {}
+        }
+        pub fn set_owner(&self, _owner: &UiWindow) {
+            match self.0 {}
+        }
+        pub fn set_full_screen(&self, _on: bool) {
+            match self.0 {}
+        }
+        pub fn is_full_screen(&self) -> bool {
+            match self.0 {}
+        }
+        pub fn set_always_on_top(&self, _on: bool) -> Result<(), String> {
+            match self.0 {}
+        }
+        pub fn is_always_on_top(&self) -> bool {
+            match self.0 {}
+        }
+        pub fn selected_text(&self) -> Option<String> {
+            match self.0 {}
+        }
+        pub fn set_selected_text(&self, _text: &str) {
+            match self.0 {}
+        }
+        pub fn hovered_files(&self) -> Vec<String> {
             match self.0 {}
         }
         pub fn set_title(&self, _title: &str) {

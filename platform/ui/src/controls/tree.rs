@@ -17,7 +17,11 @@
 //! | Delete | delete the selected items |
 //! | Alt+Up, Alt+Down | move the selected items among their siblings |
 //! | Alt+Left, Alt+Right | move them out of their parent, or into the item above |
+//! | Ctrl+Shift+D | pick the selected items up, to drop them on another control |
 //! | letters | go to the next row that starts with them |
+//!
+//! Dragging a row moves the selected items. Dragging from the empty space below
+//! the rows selects with a rectangle.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -30,7 +34,9 @@ use egui::{
     UiBuilder, WidgetInfo, pos2, vec2,
 };
 
-use super::scroll::{RowScroll, Rows, show_rows};
+use super::band::Band;
+use super::drag::{self, Carried};
+use super::scroll::{RowScroll, Rows, scroll_at_edges, show_rows};
 use super::text::{TextField, select_all};
 use super::{TypeAhead, describe, elided, focus_ring, keep_keys, starts_with, take_key, text_at};
 use crate::theme::{Palette, RADIUS, body, size, space};
@@ -113,6 +119,26 @@ struct Drag<K> {
     target: Option<Target<K>>,
     /// The closed item under the pointer, and since when.
     hovering: Option<(K, f64)>,
+    /// They may be moved inside the tree, not only out of it.
+    movable: bool,
+}
+
+/// Something from another control that is held over the tree.
+#[derive(Clone, Copy, Debug)]
+struct Guest<K> {
+    target: Option<Target<K>>,
+    hovering: Option<(K, f64)>,
+}
+
+/// Rows being selected with a rectangle.
+#[derive(Clone, Debug)]
+struct Pulling<K> {
+    band: Band,
+    /// What was selected before.
+    before: HashSet<K>,
+    /// Whether that stays selected.
+    add: bool,
+    rows: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +165,8 @@ pub struct TreeState<K> {
     /// The row pressed, and whether letting go should select only it.
     pressed: Option<(K, bool)>,
     drag: Option<Drag<K>>,
+    guest: Option<Guest<K>>,
+    pulling: Option<Pulling<K>>,
     renaming: Option<Renaming<K>>,
     typed: TypeAhead,
 }
@@ -157,6 +185,8 @@ impl<K> Default for TreeState<K> {
             reveal: false,
             pressed: None,
             drag: None,
+            guest: None,
+            pulling: None,
             renaming: None,
             typed: TypeAhead::default(),
         }
@@ -438,7 +468,25 @@ pub struct TreeOutput<K> {
     pub edit: Edit,
     /// Enter was pressed on this item, or it was double clicked.
     pub activated: Option<K>,
+    /// A drag of these items began, in the order they show. Call
+    /// [`drag::carry`] to let other controls and 3D views take them, too.
+    pub drag_started: Option<Vec<K>>,
+    /// Something from another control was dropped here. See [`Tree::accept`].
+    pub dropped: Option<Dropped<K>>,
 }
+
+/// Where something from another control was dropped.
+#[derive(Clone, Debug)]
+pub struct Dropped<K> {
+    pub carried: Carried,
+    /// `None` is the top level.
+    pub parent: Option<K>,
+    /// In front of this child, or at the end.
+    pub before: Option<K>,
+}
+
+/// Whether something may be put under this item.
+type Accept<'a, K> = &'a dyn Fn(&Carried, Option<K>) -> bool;
 
 /// Drawn at the right end of a row, such as a button to hide the object.
 type Tail<'a, K> = &'a mut dyn FnMut(&mut Ui, K);
@@ -451,6 +499,7 @@ pub struct Tree<'a, K> {
     tail: Option<(f32, Tail<'a, K>)>,
     empty: &'a str,
     double_click_renames: bool,
+    accept: Option<Accept<'a, K>>,
 }
 
 const ROW: f32 = size::CONTROL;
@@ -466,7 +515,15 @@ impl<'a, K: Copy + Eq + Hash + Debug + Send + Sync + 'static> Tree<'a, K> {
             tail: None,
             empty: "Nothing here yet",
             double_click_renames: true,
+            accept: None,
         }
+    }
+
+    /// Takes things that are dragged here from other controls. `accept` says
+    /// whether they may go under an item, or to the top level.
+    pub fn accept(mut self, accept: Accept<'a, K>) -> Self {
+        self.accept = Some(accept);
+        self
     }
 
     /// Defaults to all the space there is.
@@ -513,7 +570,8 @@ impl<'a, K: Copy + Eq + Hash + Debug + Send + Sync + 'static> Tree<'a, K> {
         }
         let response = ui.interact(outer, id, Sense::click_and_drag());
         if focused {
-            keep_keys(ui, id, true, true, state.drag.is_some());
+            let busy = state.drag.is_some() || state.pulling.is_some();
+            keep_keys(ui, id, true, true, busy);
         }
         let enabled = ui.is_enabled();
         response.widget_info(|| WidgetInfo::labeled(Role::Tree, enabled, self.name));
@@ -549,8 +607,8 @@ impl<'a, K: Copy + Eq + Hash + Debug + Send + Sync + 'static> Tree<'a, K> {
             );
         }
         let mut scroll = state.scroll;
-        if state.drag.is_some() {
-            scroll_at_edges(ui, area, &mut scroll);
+        if state.drag.is_some() || state.pulling.is_some() || state.guest.is_some() {
+            scroll_at_edges(ui, area, ROW, &mut scroll);
         }
         let count = state.rows.len();
         // The scroll bar and controls in rows lie on top of the tree.
@@ -577,6 +635,9 @@ impl<'a, K: Copy + Eq + Hash + Debug + Send + Sync + 'static> Tree<'a, K> {
                     self.double_click_renames,
                     &mut act,
                 );
+                if let Some(accept) = self.accept {
+                    guest(ui, &response, rows, state, source, accept, &mut act);
+                }
                 state.rebuild(source);
                 self.paint(ui, id, rows, focused, state, source, &mut act);
             },
@@ -611,6 +672,8 @@ impl<'a, K: Copy + Eq + Hash + Debug + Send + Sync + 'static> Tree<'a, K> {
             edit: Edit::instant_if(act.change.is_some()),
             change: act.change,
             activated: act.activated,
+            drag_started: act.drag_started,
+            dropped: act.dropped,
         }
     }
 
@@ -777,7 +840,14 @@ impl<'a, K: Copy + Eq + Hash + Debug + Send + Sync + 'static> Tree<'a, K> {
                 add(&mut child, row.key);
             }
         }
-        if let Some(target) = state.drag.as_ref().and_then(|drag| drag.target) {
+        if let Some(pulling) = &state.pulling
+            && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+        {
+            pulling.band.paint(ui, rows, rows.view.left(), pos);
+        }
+        let own = state.drag.as_ref().and_then(|drag| drag.target);
+        let foreign = state.guest.and_then(|guest| guest.target);
+        if let Some(target) = own.or(foreign) {
             let painter = ui.painter();
             match target.line {
                 Some((row, depth)) => {
@@ -811,6 +881,8 @@ struct Act<K> {
     cursor_node: Option<Id>,
     rename_shown: bool,
     take_focus: bool,
+    drag_started: Option<Vec<K>>,
+    dropped: Option<Dropped<K>>,
 }
 
 impl<K> Default for Act<K> {
@@ -822,6 +894,8 @@ impl<K> Default for Act<K> {
             cursor_node: None,
             rename_shown: false,
             take_focus: false,
+            drag_started: None,
+            dropped: None,
         }
     }
 }
@@ -893,9 +967,21 @@ fn keyboard<S: TreeSource>(
         }
         return;
     }
+    if state.pulling.is_some() {
+        if take_key(ctx, Modifiers::NONE, Key::Escape) > 0
+            && let Some(pulling) = state.pulling.take()
+        {
+            state.selected = pulling.before;
+            act.selection_changed = true;
+        }
+        return;
+    }
     let Some(last) = state.rows.len().checked_sub(1) else {
         return;
     };
+    if drag::picks_up(ctx) && !state.selected.is_empty() {
+        act.drag_started = Some(state.selected().collect());
+    }
     for modifiers in [
         Modifiers::NONE,
         Modifiers::SHIFT,
@@ -1117,20 +1203,6 @@ fn plan_move<S: TreeSource>(
     })
 }
 
-fn scroll_at_edges(ui: &Ui, area: Rect, scroll: &mut RowScroll) {
-    let Some(pointer) = ui.input(|input| input.pointer.latest_pos()) else {
-        return;
-    };
-    let above = (area.top() + ROW - pointer.y).max(0.0);
-    let below = (pointer.y - (area.bottom() - ROW)).max(0.0);
-    let speed = (below - above).clamp(-60.0, 60.0) * 12.0;
-    if speed != 0.0 {
-        let time = ui.input(|input| input.stable_dt).min(0.1);
-        scroll.offset += f64::from(speed * time);
-        ui.request_repaint();
-    }
-}
-
 fn pointer<S: TreeSource>(
     ui: &Ui,
     response: &Response,
@@ -1161,6 +1233,7 @@ fn pointer<S: TreeSource>(
     if (primary || secondary) && on_tree {
         response.request_focus();
         state.pressed = None;
+        state.pulling = None;
         match row {
             Some(row) if primary && on_arrow(row, state) => {
                 let key = state.rows[row].key;
@@ -1200,9 +1273,19 @@ fn pointer<S: TreeSource>(
                 act.selection_changed = true;
             }
             None => {
-                if primary && !modifiers.any() && !state.selected.is_empty() {
-                    state.selected.clear();
-                    act.selection_changed = true;
+                if primary {
+                    let before = state.selected.clone();
+                    let add = modifiers.command || modifiers.shift;
+                    if !modifiers.any() && !state.selected.is_empty() {
+                        state.selected.clear();
+                        act.selection_changed = true;
+                    }
+                    state.pulling = Some(Pulling {
+                        band: Band::new(rows, rows.view.left(), pos),
+                        before,
+                        add,
+                        rows: 0..0,
+                    });
                 }
             }
         }
@@ -1239,22 +1322,38 @@ fn pointer<S: TreeSource>(
             .into_iter()
             .map(|row| state.rows[row].key)
             .collect();
-        if keys.iter().all(|&key| source.can_move(key)) {
-            state.drag = Some(Drag {
-                keys,
-                target: None,
-                hovering: None,
-            });
-        }
+        let movable = keys.iter().all(|&key| source.can_move(key));
+        act.drag_started = Some(state.selected().collect());
+        state.drag = Some(Drag {
+            keys,
+            target: None,
+            hovering: None,
+            movable,
+        });
     }
+    pull(response, rows, pos, state, act);
     if let Some(mut drag) = state.drag.take() {
         if response.dragged() {
-            drag.target = drop_target(ui, rows, pos, state, source, &mut drag);
-            ui.set_cursor_icon(if drag.target.is_some() {
-                CursorIcon::Grabbing
-            } else {
-                CursorIcon::NoDrop
-            });
+            let keys: HashSet<_> = drag.keys.iter().copied().collect();
+            let allowed = |parent: Option<S::Key>| {
+                let mut above = parent;
+                while let Some(key) = above {
+                    if keys.contains(&key) {
+                        return false; // into itself
+                    }
+                    above = source.parent(key);
+                }
+                drag.movable && source.accepts(parent, &drag.keys)
+            };
+            drag.target = drop_target(ui, rows, pos, state, source, &mut drag.hovering, &allowed);
+            // Another control might take what this one does not.
+            if !drag::stays_inside(ui.ctx(), drag.target.is_some()) {
+                ui.set_cursor_icon(if drag.target.is_some() {
+                    CursorIcon::Grabbing
+                } else {
+                    CursorIcon::NoDrop
+                });
+            }
             state.drag = Some(drag);
         } else if response.drag_stopped()
             && let Some(target) = drag.target
@@ -1268,6 +1367,125 @@ fn pointer<S: TreeSource>(
     }
 }
 
+/// Selects what the rectangle covers.
+fn pull<K: Copy + Eq + Hash>(
+    response: &Response,
+    rows: &Rows,
+    pos: egui::Pos2,
+    state: &mut TreeState<K>,
+    act: &mut Act<K>,
+) {
+    let Some(mut pulling) = state.pulling.take() else {
+        return;
+    };
+    if !response.dragged() {
+        // Not yet, or not any more.
+        if response.is_pointer_button_down_on() {
+            state.pulling = Some(pulling);
+        }
+        return;
+    }
+    let now = pulling.band.rows(rows, pos);
+    let was = std::mem::replace(&mut pulling.rows, now.clone());
+    if now != was {
+        // Only what came or went, so a long list stays fast.
+        for row in was.clone().filter(|row| !now.contains(row)) {
+            let key = state.rows.get(row).map(|row| row.key);
+            if let Some(key) = key.filter(|key| !pulling.add || !pulling.before.contains(key)) {
+                state.selected.remove(&key);
+            }
+        }
+        for row in now.clone().filter(|row| !was.contains(row)) {
+            state.selected.insert(state.rows[row].key);
+        }
+        // The keyboard goes on from the far end.
+        let up = pulling.band.starts_below(rows, pos);
+        let ends = if up {
+            (now.start, now.end.saturating_sub(1))
+        } else {
+            (now.end.saturating_sub(1), now.start)
+        };
+        if !now.is_empty() {
+            state.set_cursor(ends.0);
+            state.anchor = Some(state.rows[ends.1].key);
+            state.reveal = false;
+        }
+        act.selection_changed = true;
+    }
+    state.pulling = Some(pulling);
+}
+
+/// Takes what is dragged here from another control.
+fn guest<S: TreeSource>(
+    ui: &Ui,
+    response: &Response,
+    rows: &Rows,
+    state: &mut TreeState<S::Key>,
+    source: &S,
+    accept: Accept<'_, S::Key>,
+    act: &mut Act<S::Key>,
+) {
+    let before = state.guest.take();
+    let Some(carried) = drag::carried(ui.ctx()).filter(|carried| carried.from != response.id)
+    else {
+        return;
+    };
+    let allowed = |parent: Option<S::Key>| accept(&carried, parent);
+    let mut hovering = before.and_then(|guest| guest.hovering);
+    let mut target = None;
+    let over = drag::quietly_over(ui, response, |_| {
+        target = if let Some(pos) = drag::pointer(ui) {
+            drop_target(ui, rows, pos, state, source, &mut hovering, &allowed)
+        } else {
+            // With the keyboard: into the current item, or below it.
+            state.find_cursor().and_then(|row| {
+                let key = state.rows[row].key;
+                let inside = Target {
+                    parent: Some(key),
+                    before: None,
+                    line: None,
+                    row,
+                };
+                if allowed(Some(key)) {
+                    return Some(inside);
+                }
+                let parent = source.parent(key);
+                let mut siblings = Vec::new();
+                source.children(parent, &mut siblings);
+                let at = siblings.iter().position(|sibling| *sibling == key)?;
+                allowed(parent).then_some(Target {
+                    parent,
+                    before: siblings.get(at + 1).copied(),
+                    line: Some((row + 1, state.rows[row].depth)),
+                    row,
+                })
+            })
+        };
+        if target.is_none() && state.rows.is_empty() && allowed(None) {
+            target = Some(Target {
+                parent: None,
+                before: None,
+                line: Some((0, 0)),
+                row: 0,
+            });
+        }
+        target.is_some()
+    });
+    match (over, target) {
+        (Some(over), Some(target)) if over.dropped => {
+            if let Some(parent) = target.parent {
+                state.set_expanded(parent, true);
+            }
+            act.dropped = Some(Dropped {
+                carried: over.carried,
+                parent: target.parent,
+                before: target.before,
+            });
+        }
+        _ => state.guest = Some(Guest { target, hovering }),
+    }
+}
+
 /// Finds out where the items would go, and opens closed items the pointer
 /// rests on.
 fn drop_target<S: TreeSource>(
@@ -1276,26 +1494,17 @@ fn drop_target<S: TreeSource>(
     pos: egui::Pos2,
     state: &mut TreeState<S::Key>,
     source: &S,
-    drag: &mut Drag<S::Key>,
+    hovering: &mut Option<(S::Key, f64)>,
+    allowed: &dyn Fn(Option<S::Key>) -> bool,
 ) -> Option<Target<S::Key>> {
     let area = rows.view.expand2(vec2(40.0, 24.0));
     if !area.contains(pos) || state.rows.is_empty() {
-        drag.hovering = None;
+        *hovering = None;
         return None;
     }
     let y = pos.y.clamp(rows.view.top(), rows.view.bottom() - 0.5);
     let count = state.rows.len();
-    let allowed = |target: Target<S::Key>| {
-        let keys = drag.keys.clone();
-        let mut above = target.parent;
-        while let Some(key) = above {
-            if keys.contains(&key) {
-                return None;
-            }
-            above = source.parent(key);
-        }
-        source.accepts(target.parent, &keys).then_some(target)
-    };
+    let allowed = |target: Target<S::Key>| allowed(target.parent).then_some(target);
 
     // The gap the line would be in: above row `gap`.
     let gap = match rows.at(y) {
@@ -1313,21 +1522,21 @@ fn drop_target<S: TreeSource>(
             // With room for all three, the middle half puts items inside.
             let edge = if inside.is_some() { 0.25 } else { 0.5 };
             if along < edge {
-                drag.hovering = None;
+                *hovering = None;
                 row
             } else if along >= 1.0 - edge {
-                drag.hovering = None;
+                *hovering = None;
                 row + 1
             } else {
                 let now = ui.input(|input| input.time);
                 if flat.has_children && !state.is_expanded(flat.key) {
-                    match drag.hovering {
+                    match *hovering {
                         Some((key, since)) if key == flat.key => {
                             if now - since >= OPEN_AFTER {
                                 state.set_expanded(flat.key, true);
                             }
                         }
-                        _ => drag.hovering = Some((flat.key, now)),
+                        _ => *hovering = Some((flat.key, now)),
                     }
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(100));

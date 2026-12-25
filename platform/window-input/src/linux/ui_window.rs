@@ -27,7 +27,10 @@ use std::ptr::{NonNull, null, null_mut};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+const SDL_WINDOW_FULLSCREEN: u64 = 0x1;
+const SDL_WINDOW_OCCLUDED: u64 = 0x4;
 const SDL_WINDOW_RESIZABLE: u64 = 0x20;
+const SDL_WINDOW_ALWAYS_ON_TOP: u64 = 0x1_0000;
 const SDL_WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x2000;
 
 const SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: u32 = 0x207;
@@ -81,6 +84,7 @@ struct SdlPinchEvent {
 }
 
 #[repr(C)]
+#[derive(Default)]
 struct SdlRect {
     x: c_int,
     y: c_int,
@@ -120,10 +124,18 @@ struct UiApi {
     get_key_from_scancode: unsafe extern "C" fn(u32, u16, bool) -> u32,
     wait_event_timeout: unsafe extern "C" fn(*mut SdlEvent, i32) -> bool,
     set_window_title: unsafe extern "C" fn(*mut SdlWindow, *const c_char) -> bool,
+    get_window_size: unsafe extern "C" fn(*mut SdlWindow, *mut c_int, *mut c_int) -> bool,
     set_window_size: unsafe extern "C" fn(*mut SdlWindow, c_int, c_int) -> bool,
     get_window_position: unsafe extern "C" fn(*mut SdlWindow, *mut c_int, *mut c_int) -> bool,
     set_window_position: unsafe extern "C" fn(*mut SdlWindow, c_int, c_int) -> bool,
     raise_window: unsafe extern "C" fn(*mut SdlWindow) -> bool,
+    set_window_parent: unsafe extern "C" fn(*mut SdlWindow, *mut SdlWindow) -> bool,
+    set_window_fullscreen: unsafe extern "C" fn(*mut SdlWindow, bool) -> bool,
+    set_window_always_on_top: unsafe extern "C" fn(*mut SdlWindow, bool) -> bool,
+    get_display_for_rect: unsafe extern "C" fn(*const SdlRect) -> u32,
+    get_display_usable_bounds: unsafe extern "C" fn(u32, *mut SdlRect) -> bool,
+    get_primary_text: unsafe extern "C" fn() -> *mut c_char,
+    set_primary_text: unsafe extern "C" fn(*const c_char) -> bool,
     get_window_pixel_density: unsafe extern "C" fn(*mut SdlWindow) -> f32,
     set_text_input_area: unsafe extern "C" fn(*mut SdlWindow, *const SdlRect, c_int) -> bool,
     clear_composition: unsafe extern "C" fn(*mut SdlWindow) -> bool,
@@ -158,10 +170,18 @@ fn ui_api(api: &Sdl3Api) -> Result<&'static UiApi, String> {
             get_key_from_scancode: resolve!(c"SDL_GetKeyFromScancode"),
             wait_event_timeout: resolve!(c"SDL_WaitEventTimeout"),
             set_window_title: resolve!(c"SDL_SetWindowTitle"),
+            get_window_size: resolve!(c"SDL_GetWindowSize"),
             set_window_size: resolve!(c"SDL_SetWindowSize"),
             get_window_position: resolve!(c"SDL_GetWindowPosition"),
             set_window_position: resolve!(c"SDL_SetWindowPosition"),
             raise_window: resolve!(c"SDL_RaiseWindow"),
+            set_window_parent: resolve!(c"SDL_SetWindowParent"),
+            set_window_fullscreen: resolve!(c"SDL_SetWindowFullscreen"),
+            set_window_always_on_top: resolve!(c"SDL_SetWindowAlwaysOnTop"),
+            get_display_for_rect: resolve!(c"SDL_GetDisplayForRect"),
+            get_display_usable_bounds: resolve!(c"SDL_GetDisplayUsableBounds"),
+            get_primary_text: resolve!(c"SDL_GetPrimarySelectionText"),
+            set_primary_text: resolve!(c"SDL_SetPrimarySelectionText"),
             get_window_pixel_density: resolve!(c"SDL_GetWindowPixelDensity"),
             set_text_input_area: resolve!(c"SDL_SetTextInputArea"),
             clear_composition: resolve!(c"SDL_ClearComposition"),
@@ -586,9 +606,6 @@ impl UiWindow {
             if grow(width) != width as c_int {
                 (ui.set_window_size)(window.as_ptr(), grow(width), grow(height));
             }
-            if let Some((x, y)) = options.position {
-                (ui.set_window_position)(window.as_ptr(), x, y);
-            }
         }
         QUEUES.with_borrow_mut(|queues| {
             queues.insert(
@@ -616,6 +633,9 @@ impl UiWindow {
             caret: None,
             _not_send: PhantomData,
         };
+        if let Some((x, y)) = options.position {
+            this.set_position(x, y);
+        }
         if options.visible {
             this.show();
         }
@@ -698,7 +718,29 @@ impl UiWindow {
             .then_some((x, y))
     }
 
+    /// Moves the content's corner there, or as near as keeps the title bar
+    /// within reach: a saved place can be on a screen that is gone.
     pub fn set_position(&self, x: i32, y: i32) {
+        let mut size = (0, 0);
+        let mut screen = SdlRect::default();
+        // SAFETY: a live window on its owning thread and writable outputs.
+        let known = unsafe {
+            (self.ui.get_window_size)(self.window.as_ptr(), &mut size.0, &mut size.1);
+            let area = SdlRect {
+                x,
+                y,
+                w: size.0.max(1),
+                h: size.1.max(1),
+            };
+            let display = (self.ui.get_display_for_rect)(&area);
+            display != 0 && (self.ui.get_display_usable_bounds)(display, &mut screen)
+        };
+        let (x, y) = if known {
+            let screen = (screen.x, screen.y, screen.w, screen.h);
+            crate::ui_window::within_reach((x, y), size, screen)
+        } else {
+            (x, y)
+        };
         // SAFETY: a live window on its owning thread.
         unsafe {
             (self.ui.set_window_position)(self.window.as_ptr(), x, y);
@@ -725,6 +767,57 @@ impl UiWindow {
 
     pub fn is_minimised(&self) -> bool {
         self.flags() & SDL_WINDOW_MINIMIZED != 0
+    }
+
+    /// Whether nobody can see it, for example on another workspace. Not every
+    /// desktop tells.
+    pub fn is_covered(&self) -> bool {
+        self.flags() & SDL_WINDOW_OCCLUDED != 0
+    }
+
+    /// Keeps this window above `owner` and minimises it together with it. Drop
+    /// it before the owner.
+    pub fn set_owner(&self, owner: &UiWindow) {
+        // SAFETY: two live windows on their owning thread. Where the desktop
+        // has no such order the call fails and nothing changes.
+        unsafe {
+            (self.ui.set_window_parent)(self.window.as_ptr(), owner.window.as_ptr());
+        }
+    }
+
+    /// Covers the whole screen the window is on, or goes back to the size
+    /// before. The desktop does it a moment later.
+    pub fn set_full_screen(&self, on: bool) {
+        // SAFETY: a live window on its owning thread.
+        unsafe {
+            (self.ui.set_window_fullscreen)(self.window.as_ptr(), on);
+        }
+    }
+
+    pub fn is_full_screen(&self) -> bool {
+        self.flags() & SDL_WINDOW_FULLSCREEN != 0
+    }
+
+    /// Keeps the window above those of other programs.
+    pub fn set_always_on_top(&self, on: bool) -> Result<(), String> {
+        if on && self.api.current_video_driver().as_deref() == Some("wayland") {
+            return Err("Wayland leaves it to the desktop which window is on top. \
+                 Use the window's own menu there."
+                .into());
+        }
+        if on == self.is_always_on_top() {
+            return Ok(());
+        }
+        // SAFETY: a live window on its owning thread.
+        if unsafe { (self.ui.set_window_always_on_top)(self.window.as_ptr(), on) } {
+            Ok(())
+        } else {
+            Err(self.api.last_error())
+        }
+    }
+
+    pub fn is_always_on_top(&self) -> bool {
+        self.flags() & SDL_WINDOW_ALWAYS_ON_TOP != 0
     }
 
     pub fn set_title(&self, title: &str) {
@@ -852,6 +945,34 @@ impl UiWindow {
         } else {
             Err(self.api.last_error())
         }
+    }
+
+    /// The text that was selected last in any program. The middle mouse button
+    /// pastes it.
+    pub fn selected_text(&self) -> Option<String> {
+        // SAFETY: SDL returns a NUL-terminated copy that we free once.
+        unsafe {
+            let text = (self.ui.get_primary_text)();
+            let copy = owned(text);
+            (self.api.free)(text.cast());
+            copy.filter(|text| !text.is_empty())
+        }
+    }
+
+    /// Offers selected text to other programs, without touching the clipboard.
+    pub fn set_selected_text(&self, text: &str) {
+        let text = CString::new(text.replace('\0', "")).unwrap_or_default();
+        // SAFETY: a NUL-terminated string, which SDL copies. Desktops without
+        // this kind of selection refuse, which is fine.
+        unsafe {
+            (self.ui.set_primary_text)(text.as_ptr());
+        }
+    }
+
+    /// Files over the window, once the system names them. SDL does so only
+    /// after they were let go.
+    pub fn hovered_files(&self) -> Vec<String> {
+        Vec::new()
     }
 
     pub fn clipboard_image(&self) -> Option<ClipboardImage> {

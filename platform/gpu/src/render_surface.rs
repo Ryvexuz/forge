@@ -15,6 +15,8 @@ pub struct RenderSurface {
     surface: wgpu::Surface<'static>,
     ctx: Arc<GpuContext>,
     config: wgpu::SurfaceConfiguration,
+    /// The driver can replace a picture that waits for the screen.
+    can_replace: bool,
 }
 
 impl RenderSurface {
@@ -102,6 +104,7 @@ impl RenderSurface {
             surface,
             ctx,
             config,
+            can_replace: caps.present_modes.contains(&wgpu::PresentMode::Mailbox),
         })
     }
 
@@ -128,6 +131,22 @@ impl RenderSurface {
             self.surface.configure(&self.ctx.device, &self.config);
         }
         Ok(())
+    }
+
+    /// Whether showing a picture waits for the screen. With several windows only one should wait,
+    /// or each frame takes as many refreshes as there are windows. The others then replace a
+    /// picture that was not shown yet, without tearing. Where the driver can not do that, they
+    /// wait as well.
+    pub fn set_waiting(&mut self, wait: bool) {
+        let mode = if wait || !self.can_replace {
+            wgpu::PresentMode::Fifo
+        } else {
+            wgpu::PresentMode::Mailbox
+        };
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            self.surface.configure(&self.ctx.device, &self.config);
+        }
     }
 
     /// Next image to draw into. `None` means the compositor had none to give, or the surface

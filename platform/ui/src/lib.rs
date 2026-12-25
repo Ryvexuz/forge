@@ -50,5 +50,6 @@ pub fn install(ctx: &Context, theme: Theme) {
     fonts::install(ctx);
     theme::install(ctx);
     focus::install(ctx);
+    ctx.add_plugin(controls::drag::Dragging::default());
     theme.apply(ctx);
 }
