@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use animation_core::animator::Animator;
-use animation_core::clip::blend_poses;
+use animation_core::clip::{SampledClip, blend_poses};
 use animation_core::feet::{Feet, Footing};
 use animation_core::figure::Figure;
 use animation_core::graph::AnimGraph;
@@ -298,6 +298,20 @@ pub struct Animation {
     /// Shapes that scripts have taken over from the clips, by their place in the figure: how much
     /// of each there was after the step before, and is now.
     shapes: BTreeMap<usize, [f32; 2]>,
+    /// Clips that a cutscene plays over everything else, after the step before and now.
+    told: [Vec<ToldClip>; 2],
+}
+
+/// A clip at some time that is not up to the figure.
+#[derive(Clone, Debug)]
+pub struct ToldClip {
+    /// Made for this figure.
+    pub clip: Arc<SampledClip>,
+    /// Seconds into the clip. For one that loops this goes on over its end.
+    pub time: f64,
+    pub looping: bool,
+    /// What is left to 1 belongs to what the figure does otherwise.
+    pub weight: f32,
 }
 
 impl std::fmt::Debug for Animation {
@@ -326,6 +340,7 @@ impl Animation {
             graph: None,
             limp: None,
             shapes: BTreeMap::new(),
+            told: Default::default(),
         })
     }
 
@@ -338,6 +353,7 @@ impl Animation {
             graph: None,
             limp: None,
             shapes: BTreeMap::new(),
+            told: Default::default(),
         }
     }
 
@@ -361,6 +377,7 @@ impl Animation {
             graph: Some(running),
             limp: None,
             shapes: BTreeMap::new(),
+            told: Default::default(),
         })
     }
 
@@ -589,8 +606,53 @@ impl Animation {
         out
     }
 
+    /// Lets a cutscene play these clips over everything else, until it says something else. With
+    /// `jump` they do not go on from what it said before.
+    pub fn tell(&mut self, clips: Vec<ToldClip>, jump: bool) {
+        if jump {
+            self.told[0].clone_from(&clips);
+        }
+        self.told[1] = clips;
+    }
+
+    /// Whether a cutscene has a say in how the figure moves.
+    pub fn is_told(&self) -> bool {
+        !self.told[1].is_empty()
+    }
+
+    /// The pose with the clips of a cutscene over it.
+    fn follow_told(&self, mut pose: Pose, part: f32) -> Pose {
+        let [before, now] = &self.told;
+        let at_part = |told: &ToldClip| {
+            let same = |old: &&ToldClip| Arc::ptr_eq(&old.clip, &told.clip);
+            match before.iter().find(same) {
+                Some(old) => (
+                    old.time + (told.time - old.time) * f64::from(part),
+                    old.weight + (told.weight - old.weight) * part,
+                ),
+                None => (told.time, told.weight),
+            }
+        };
+        let all: f32 = now.iter().map(|told| at_part(told).1).sum();
+        // What the figure does otherwise has what they leave.
+        let mut share = (1.0 - all).max(0.0);
+        for told in now {
+            let (time, weight) = at_part(told);
+            if weight <= 0.0 {
+                continue;
+            }
+            share += weight;
+            let over = f64::from(weight / share);
+            let next = told.clip.sample(&self.rig.0.skeleton, time, told.looping);
+            pose = blend_poses(&pose, &next, over).unwrap_or(next);
+        }
+        pose
+    }
+
     /// What scripts set from now on belongs to the next step.
     pub fn begin_step(&mut self) {
+        let [before, now] = &mut self.told;
+        before.clone_from(now);
         for weight in self.shapes.values_mut() {
             weight[0] = weight[1];
         }
@@ -654,6 +716,15 @@ impl Animation {
 
     /// `part` is how far the picture is on the way from the last step but one to the last.
     pub fn pose(&self, part: f32) -> Pose {
+        let pose = self.own_pose(part);
+        match self.told[1].is_empty() || self.limp.is_some() {
+            true => pose,
+            false => self.follow_told(pose, part),
+        }
+    }
+
+    /// Without what a cutscene says.
+    fn own_pose(&self, part: f32) -> Pose {
         let now = self.pose_of(&self.now, part);
         let Some((old, since, blend)) = &self.from else {
             return now;
@@ -863,6 +934,19 @@ impl Rig {
     /// The names of the clips, in the order of the file.
     pub fn clip_names(&self) -> Vec<String> {
         self.0.clips.iter().map(|clip| clip.name.clone()).collect()
+    }
+
+    /// A clip for this figure, from another one if that is said.
+    pub fn take_clip(&self, from: Option<&Self>, clip: &str) -> Result<SampledClip, String> {
+        let owner = from.unwrap_or(self);
+        let found = &owner.0.clips[owner.find(clip)?];
+        match from {
+            Some(from) => {
+                let adopted = self.0.adopt(found, &from.0, &BTreeMap::new());
+                adopted.map_err(|e| e.to_string())
+            }
+            None => Ok(found.clone()),
+        }
     }
 
     /// Seconds.

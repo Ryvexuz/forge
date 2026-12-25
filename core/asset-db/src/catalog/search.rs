@@ -233,6 +233,7 @@ fn kind(value: &str) -> Option<AssetKind> {
         "level" => AssetKind::Scene,
         "bank" => AssetKind::SoundBank,
         "menu" => AssetKind::Screen,
+        "cutscene" => AssetKind::Sequence,
         "part" | "cad" => AssetKind::BrepPart,
         "other" => AssetKind::Generic,
         _ => AssetKind::from_str(value).ok()?,

@@ -1458,7 +1458,13 @@ impl Server {
             apart: None,
             slack: None,
             tie: None,
+            scene: None,
         };
+        if let Some(told) = world.sequences.told(id) {
+            let before = old.as_ref().and_then(|old| old.scene.as_ref());
+            let same = before.filter(|before| ***before == told).cloned();
+            state.scene = Some(same.unwrap_or_else(|| Rc::new(told)));
+        }
         if let Some(outline) = world.bodies.outline(id) {
             let before = old.as_ref().and_then(|old| old.apart.as_ref());
             let apart = Apart::new(outline, before.map(|b| &**b), self.step);
@@ -1754,6 +1760,10 @@ impl Server {
         let nobody = BTreeSet::new();
         let mut ids: BTreeSet<EntityId> = guest.groups.keys().copied().collect();
         ids.extend(&self.special);
+        // Whoever is far away sees the same picture then.
+        let shown = world.sequences.shown();
+        let shown: BTreeSet<EntityId> = shown.map(|id| world.entities.outermost(id)).collect();
+        ids.extend(&shown);
         match eye {
             Some(eye) if self.reach.is_finite() => {
                 ids.extend(self.near.within(self.reach, eye));
@@ -1779,7 +1789,7 @@ impl Server {
                 let tracked = self.tracked.get(&root);
                 let home = self.groups.get(&root).and_then(|group| group.home);
                 let own = tracked.is_some_and(|tracked| tracked.owner == Some(player));
-                let shown = rules
+                let seen = rules
                     .and_then(|rules| rules.visible_to.as_ref())
                     .is_none_or(|players| players.contains(&player));
                 let reach = rules
@@ -1797,7 +1807,8 @@ impl Server {
                 // See above.
                 let lost = eye.is_none() && self.near.of.contains_key(&root);
                 let away = away.or(lost.then_some(f32::INFINITY).filter(|_| in_parts));
-                own || (shown && away.is_none_or(|away| away <= reach))
+                let in_scene = shown.contains(&root);
+                own || in_scene || (seen && away.is_none_or(|away| away <= reach))
             };
             if wanted == there {
                 continue;

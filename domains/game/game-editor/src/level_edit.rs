@@ -308,6 +308,9 @@ impl Tx<'_> {
             let joints = moving::joints_mut(entity);
             let mut links = joints.iter().flat_map(|joint| joint.iter());
             changes |= links.any(|joint| joint.links().any(|id| to(id) != Some(id)));
+            let scenes = moving::sequences_mut(entity);
+            let mut roles = scenes.iter().flat_map(|scene| scene.roles.values());
+            changes |= roles.any(|&id| to(id) != Some(id));
             if changes {
                 self.keep_entity(id);
                 let Some(entity) = self.level.entities.get_mut(&id) else {
@@ -325,6 +328,11 @@ impl Tx<'_> {
                         *joint = None;
                         removed += 1;
                     }
+                }
+                for scene in moving::sequences_mut(entity) {
+                    let before = scene.roles.len();
+                    (scene.roles).retain(|_, id| to(*id).map(|new| *id = new).is_some());
+                    removed += before - scene.roles.len();
                 }
                 if let Content::Instance(instance) = &mut entity.content {
                     instance

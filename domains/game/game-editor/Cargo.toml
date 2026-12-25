@@ -13,6 +13,7 @@ foundation = { path = "../../../core/foundation" }
 live-link = { path = "../../../core/live-link" }
 game-runtime = { path = "../game-runtime" }
 game-ui = { path = "../../../platform/game-ui" }
+sequence = { path = "../../../platform/sequence" }
 vfx = { path = "../../../platform/vfx" }
 viewport-tools = { path = "../../../platform/viewport-tools" }
 

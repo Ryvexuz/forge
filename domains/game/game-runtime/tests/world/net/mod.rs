@@ -11,6 +11,7 @@ mod parts;
 mod party;
 mod processes;
 mod rounds;
+mod sequences;
 mod shots;
 mod snapshots;
 

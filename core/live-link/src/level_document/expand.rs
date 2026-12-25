@@ -4,8 +4,8 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
 use super::{
-    ComponentKind, Components, Content, Joint, LevelDocument, MAX_RESOLVED_ENTITIES, Override,
-    Prefab, PrefabInstance, Script, Value,
+    ComponentKind, Components, Content, LevelDocument, MAX_RESOLVED_ENTITIES, Override, Prefab,
+    PrefabInstance, Script, Value,
 };
 use crate::level::LevelError;
 
@@ -141,7 +141,7 @@ impl LevelDocument {
                     *target = real_id(u32::try_from(*target).unwrap_or(u32::MAX))?;
                 }
             }
-            for target in components.joint.iter_mut().flat_map(Joint::links_mut) {
+            for target in components.links_mut() {
                 *target = real_id(u32::try_from(*target).unwrap_or(u32::MAX))?;
             }
             let mut placed = node.transform;
@@ -216,6 +216,7 @@ impl Override {
             wheel: _,
             ragdoll: _,
             parent_joint: _,
+            sequence: _,
             spawn: _,
             script: _,
             tags: _,
@@ -238,6 +239,7 @@ impl Override {
             wheel Wheel,
             ragdoll Ragdoll,
             parent_joint ParentJoint,
+            sequence Sequence,
             spawn Spawn
         );
 
@@ -308,6 +310,7 @@ impl Override {
         replace(&mut components.wheel, &set.wheel);
         replace(&mut components.ragdoll, &set.ragdoll);
         replace(&mut components.parent_joint, &set.parent_joint);
+        replace(&mut components.sequence, &set.sequence);
         replace(&mut components.spawn, &set.spawn);
         replace(&mut components.script, &set.script);
         components.tags.extend(set.tags.iter().cloned());
@@ -337,6 +340,7 @@ impl Components {
             ComponentKind::Wheel => self.wheel = None,
             ComponentKind::Ragdoll => self.ragdoll = None,
             ComponentKind::ParentJoint => self.parent_joint = None,
+            ComponentKind::Sequence => self.sequence = None,
             ComponentKind::Spawn => self.spawn = None,
             ComponentKind::Script => self.script = None,
             ComponentKind::Tags => self.tags.clear(),

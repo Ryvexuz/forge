@@ -192,6 +192,7 @@ fn things() -> LevelEditor {
         parts(|c| c.collider = Some(Collider::new(Shape::Box([1.0; 3]), Body::Sensor))),
         Components::default(),
         parts(|c| c.effect = Some(live_link::level_document::Effect::new("fire"))),
+        parts(|c| c.sequence = Some(live_link::level_document::Sequence::new("intro"))),
     ];
     let mut level = LevelDocument::new("things");
     level.assets.insert(
@@ -208,6 +209,15 @@ fn things() -> LevelEditor {
         live_link::level_document::Asset {
             kind: live_link::level_document::AssetKind::Effect,
             path: "effects/fire.bsfx".into(),
+            bytes: 1,
+            sha256: "0".repeat(64),
+        },
+    );
+    level.assets.insert(
+        "intro".into(),
+        live_link::level_document::Asset {
+            kind: live_link::level_document::AssetKind::Sequence,
+            path: "scenes/intro.bsseq".into(),
             bytes: 1,
             sha256: "0".repeat(64),
         },
@@ -232,7 +242,7 @@ fn everything_without_a_model_has_an_icon() {
     assert_eq!(
         icons,
         [
-            Sun, Lamp, Spot, Camera, Sound, Sound, Spawn, Trigger, Empty, Effect
+            Sun, Lamp, Spot, Camera, Sound, Sound, Spawn, Trigger, Empty, Effect, Cutscene
         ]
     );
     assert!(shown.icons.iter().all(|mark| !mark.selected));

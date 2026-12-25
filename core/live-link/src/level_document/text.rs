@@ -9,13 +9,14 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
+use super::scene::role;
 use super::{
     Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Collider, ComponentKind,
     Components, Content, Effect, Entity, Fog, GroundLayer, Held, Joint, LEVEL_DOCUMENT_HEADER,
     LayerMix, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS,
     MAX_HEIGHTFIELD_SIDE, Model, NavLink, NavSize, NavVolume, Override, Parts, Prefab,
-    PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone, Script, Shape, Sound, Sun,
-    Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
+    PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone, Script, Sequence, Shape, Sound,
+    Sun, Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -35,7 +36,7 @@ pub(super) fn numbers(values: &[f32]) -> String {
     all.join(" ")
 }
 
-fn quoted(text: &str) -> String {
+pub(super) fn quoted(text: &str) -> String {
     let mut out = String::new();
     write_escaped_str(text, &mut out);
     out
@@ -237,6 +238,12 @@ impl Writer {
         }
         if let Some(joint) = &c.parent_joint {
             self.line(&format!("parent-joint {}", quoted(joint)));
+        }
+        if let Some(sequence) = &c.sequence {
+            self.line(&sequence.write());
+            for role in sequence.role_lines() {
+                self.line(&role);
+            }
         }
         if let Some(group) = &c.spawn {
             self.line(&format!("spawn {group}"));
@@ -536,11 +543,11 @@ impl<'a> Line<'a> {
         }
     }
 
-    fn name(&mut self, what: &str) -> Read<String> {
+    pub(super) fn name(&mut self, what: &str) -> Read<String> {
         self.word(what).map(str::to_owned)
     }
 
-    fn text(&mut self, what: &str) -> Read<String> {
+    pub(super) fn text(&mut self, what: &str) -> Read<String> {
         match self.tokens.next() {
             Some(Token::Text(text)) => Ok(text),
             Some(Token::Word(_)) => Err(self.error(format!("{what} must be in quotes"))),
@@ -917,6 +924,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "wheel" => c.wheel = Some(Wheel::read(line)?),
         "ragdoll" => c.ragdoll = Some(Ragdoll::read(line)?),
         "parent-joint" => c.parent_joint = Some(line.text("the name of a joint")?),
+        "sequence" => c.sequence = Some(Sequence::read(line)?),
         "spawn" => c.spawn = Some(line.name("a spawn group")?),
         "script" => {
             c.script = Some(Script {
@@ -1026,6 +1034,7 @@ fn override_line(line: &mut Line<'_>, key: &str, change: &mut Override) -> Read<
         "position" => change.position = Some(line.floats("a position")?),
         "scale" => change.scale = Some(line.floats("a scale")?),
         "param" => line.insert_value(&mut change.params)?,
+        "role" => role(line, &mut change.set.sequence)?,
         "without" => {
             let word = line.word("a component")?;
             let kind = ComponentKind::ALL
@@ -1054,6 +1063,7 @@ fn repeats(key: &str) -> bool {
         key,
         "property"
             | "param"
+            | "role"
             | "override"
             | "stamp"
             | "row"
@@ -1126,6 +1136,10 @@ impl Reader {
                 }
                 "param" => {
                     param(&mut line, &mut node.components.script)?;
+                    true
+                }
+                "role" => {
+                    role(&mut line, &mut node.components.sequence)?;
                     true
                 }
                 _ => {
@@ -1558,6 +1572,10 @@ fn entity_line(
     match &mut entity.content {
         Content::Own(components) if key == "param" => {
             param(line, &mut components.script)?;
+            Ok(true)
+        }
+        Content::Own(components) if key == "role" => {
+            role(line, &mut components.sequence)?;
             Ok(true)
         }
         Content::Own(components) => component(key, line, components),

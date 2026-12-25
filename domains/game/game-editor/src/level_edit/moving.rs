@@ -8,7 +8,7 @@ use foundation::transform::{DTransform, Transform};
 use foundation::vec::{DVec3, Vec3};
 use live_link::level_document::{
     Body, Collider, ComponentKind, Components, Content, Entity, Joint, JointKind,
-    MAX_AUTHORED_ENTITY_ID, Shape, Vehicle, Wheel,
+    MAX_AUTHORED_ENTITY_ID, Sequence, Shape, Vehicle, Wheel,
 };
 
 use super::marks::{arc, ball};
@@ -33,6 +33,33 @@ pub(super) fn joints_mut(entity: &mut Entity) -> Vec<&mut Option<Joint>> {
     }
 }
 
+/// Every cutscene whose roles can point at entities of the level.
+pub(super) fn sequences_mut(entity: &mut Entity) -> Vec<&mut Sequence> {
+    match &mut entity.content {
+        Content::Own(components) => components.sequence.iter_mut().collect(),
+        Content::Instance(instance) => (instance.overrides.values_mut())
+            .filter_map(|change| change.set.sequence.as_mut())
+            .collect(),
+    }
+}
+
+/// The same for a cutscene as [`detach`] for a joint.
+pub(super) fn detach_roles(
+    scene: &mut Option<Sequence>,
+    nodes: &BTreeMap<u64, u32>,
+) -> Option<Sequence> {
+    let inside = |scene: &Sequence| scene.roles.values().all(|id| nodes.contains_key(id));
+    if !scene.as_ref().is_some_and(inside) {
+        return scene.take();
+    }
+    for role in scene.iter_mut().flat_map(|scene| scene.roles.values_mut()) {
+        if let Some(&node) = nodes.get(role) {
+            *role = node.into();
+        }
+    }
+    None
+}
+
 /// Lead a joint inside a prefab to its nodes. One that also holds something outside belongs to the
 /// copy, and is handed back.
 pub(super) fn detach(joint: &mut Option<Joint>, nodes: &BTreeMap<u64, u32>) -> Option<Joint> {
@@ -51,6 +78,10 @@ pub(super) fn detach(joint: &mut Option<Joint>, nodes: &BTreeMap<u64, u32>) -> O
 impl LevelEditor {
     pub fn joint(&self, id: u64) -> Option<&Joint> {
         self.component(id, ComponentKind::Joint, |c| c.joint.as_ref())
+    }
+
+    pub fn sequence(&self, id: u64) -> Option<&Sequence> {
+        self.component(id, ComponentKind::Sequence, |c| c.sequence.as_ref())
     }
 
     pub fn vehicle(&self, id: u64) -> Option<&Vehicle> {

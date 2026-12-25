@@ -47,7 +47,7 @@ fn identifier(what: &str, raw: &str) -> Checked {
     )))
 }
 
-fn display_name(raw: &str) -> Checked {
+pub(super) fn display_name(raw: &str) -> Checked {
     if raw.is_empty() || raw.len() > 128 || raw.contains(['\n', '\r', '\0']) {
         return Err(LevelError::InvalidName(format!(
             "`{}` must be 1 to 128 bytes on a single line",
@@ -80,7 +80,7 @@ pub(super) fn positive(what: impl Display, values: &[f32]) -> Checked {
     Err(range(format!("{what} must be greater than zero")))
 }
 
-fn limit(what: &str, count: usize, max: usize) -> Checked {
+pub(super) fn limit(what: &str, count: usize, max: usize) -> Checked {
     if count <= max {
         return Ok(());
     }
@@ -437,6 +437,10 @@ impl LevelDocument {
         }
         if let Some(joint) = &c.parent_joint {
             display_name(joint)?;
+        }
+        if let Some(sequence) = &c.sequence {
+            self.check_asset(at, &sequence.asset, AssetKind::Sequence)?;
+            sequence.check(at, entity_exists)?;
         }
         if let Some(group) = &c.spawn {
             identifier("spawn group", group)?;

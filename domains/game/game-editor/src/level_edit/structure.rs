@@ -124,6 +124,10 @@ impl LevelEditor {
                 for id in joints.flat_map(|joint| joint.links_mut()) {
                     *id = moved(*id, &new_ids);
                 }
+                let scenes = super::moving::sequences_mut(entity).into_iter();
+                for id in scenes.flat_map(|scene| scene.roles.values_mut()) {
+                    *id = moved(*id, &new_ids);
+                }
                 for map in Tx::values_mut(entity) {
                     for value in map.values_mut() {
                         if let live_link::level_document::Value::Entity(id) = value {

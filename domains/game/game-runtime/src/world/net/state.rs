@@ -17,6 +17,7 @@ use game_script::{EntityId, PlayerId, ScriptValue};
 use live_link::level_document::FIRST_RUNTIME_ENTITY_ID;
 
 use super::super::entities::Tie;
+use super::super::sequences::Told;
 use super::apart::Apart;
 use super::slack::Slack;
 
@@ -208,6 +209,8 @@ pub struct EntityState {
     pub slack: Option<Rc<Slack>>,
     /// What it moves along with, if that is not as the level has it. `place` is next to that.
     pub tie: Option<Rc<Tie>>,
+    /// The cutscene that it plays.
+    pub scene: Option<Rc<Told>>,
 }
 
 impl EntityState {
@@ -222,6 +225,7 @@ impl EntityState {
             apart: None,
             slack: None,
             tie: None,
+            scene: None,
         }
     }
 }
@@ -343,6 +347,7 @@ pub fn write_state(out: &mut BitWriter, now: Seen<'_>, base: Seen<'_>, names: &m
         || state.apart != old.apart
         || state.slack != old.slack
         || state.tie != old.tie
+        || state.scene != old.scene
         || !changed.is_empty()
         || !back.is_empty();
     out.flag(rest);
@@ -411,6 +416,13 @@ pub fn write_state(out: &mut BitWriter, now: Seen<'_>, base: Seen<'_>, names: &m
             }
         }
     }
+    out.flag(state.scene != old.scene);
+    if state.scene != old.scene {
+        out.flag(state.scene.is_some());
+        if let Some(told) = &state.scene {
+            write_scene(out, told);
+        }
+    }
     for name in changed {
         out.flag(true);
         names.write(out, name);
@@ -427,6 +439,40 @@ pub fn write_state(out: &mut BitWriter, now: Seen<'_>, base: Seen<'_>, names: &m
         out.flag(false);
     }
     out.flag(false);
+}
+
+fn write_scene(out: &mut BitWriter, told: &Told) {
+    out.text(&told.sequence);
+    out.varint(u64::from(told.step), 8);
+    out.f64(told.time);
+    out.f64(told.speed);
+    out.flag(told.over);
+    out.varint(told.roles.len() as u64, 4);
+    for (role, id) in &told.roles {
+        out.text(role);
+        write_id(out, *id);
+    }
+}
+
+fn read_scene(input: &mut BitReader<'_>) -> Read<Told> {
+    let sequence = input.text()?;
+    let step = read_step(input)?;
+    let mut number =
+        || Ok(input.f64()?).and_then(|x: f64| x.is_finite().then_some(x).ok_or(OutOfBits));
+    let (time, speed) = (number()?, number()?);
+    let over = input.flag()?;
+    let mut roles = BTreeMap::new();
+    for _ in 0..input.varint(4)? {
+        roles.insert(input.text()?, read_id(input)?);
+    }
+    Ok(Told {
+        sequence,
+        step,
+        time,
+        speed,
+        over,
+        roles,
+    })
 }
 
 /// Reads a state that was written against `base`.
@@ -507,6 +553,12 @@ pub fn read_state(
                 };
                 Some(Rc::new(Tie { to, joint }))
             }
+            false => None,
+        };
+    }
+    if input.flag()? {
+        out.scene = match input.flag()? {
+            true => Some(Rc::new(read_scene(input)?)),
             false => None,
         };
     }
@@ -904,6 +956,16 @@ mod tests {
             }
         }
         state.missing = (0..seed % 4).collect();
+        state.scene = seed.is_multiple_of(3).then(|| {
+            Rc::new(Told {
+                sequence: "arrival".to_owned(),
+                step: seed as Step,
+                time: 0.1 * seed as f64,
+                speed: -1.0,
+                over: seed == 6,
+                roles: [("Guard \"1\"".to_owned(), 5 + seed)].into(),
+            })
+        });
         state
     }
 

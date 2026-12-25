@@ -25,6 +25,7 @@ mod convert;
 mod expand;
 mod moving;
 mod refresh;
+mod scene;
 mod text;
 mod uses;
 mod validate;
@@ -34,6 +35,7 @@ pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
 pub use moving::{BallLimits, Drive, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
 pub use refresh::Refreshed;
+pub use scene::Sequence;
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
@@ -435,6 +437,7 @@ pub enum ComponentKind {
     Wheel,
     Ragdoll,
     ParentJoint,
+    Sequence,
     Spawn,
     Script,
     Tags,
@@ -442,7 +445,7 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Model,
         Self::Collider,
         Self::Breakable,
@@ -459,6 +462,7 @@ impl ComponentKind {
         Self::Wheel,
         Self::Ragdoll,
         Self::ParentJoint,
+        Self::Sequence,
         Self::Spawn,
         Self::Script,
         Self::Tags,
@@ -483,6 +487,7 @@ impl ComponentKind {
             Self::Wheel => "wheel",
             Self::Ragdoll => "ragdoll",
             Self::ParentJoint => "parent-joint",
+            Self::Sequence => "sequence",
             Self::Spawn => "spawn",
             Self::Script => "script",
             Self::Tags => "tags",
@@ -510,6 +515,7 @@ pub struct Components {
     pub ragdoll: Option<Ragdoll>,
     /// A joint in the model of its parent that it hangs on, instead of the parent as a whole.
     pub parent_joint: Option<String>,
+    pub sequence: Option<Sequence>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,
     pub script: Option<Script>,

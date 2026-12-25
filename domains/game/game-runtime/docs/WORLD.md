@@ -134,6 +134,23 @@ end
 - With several players each computer plays the graphs by itself, from the values the server sends.
   Events therefore happen on every computer, and a sound that one starts is heard there only.
 
+## Cutscenes
+
+[Scripts](../../../../platform/game-script/README.md#cutscenes) and the level say who plays in a
+[sequence](../../../../platform/sequence/docs/SEQUENCES.md) and when.
+
+- It goes on by a step before physics. What it moves is a body that nothing pushes, so a lift in a cutscene carries what
+  stands on it, and a figure that is led pushes crates.
+- The picture is from the camera that it cuts to. Between two steps the view is where the time of the picture is, and
+  never halfway of a cut or of a place that jumps. Parts of the level around that camera are loaded.
+- `fade` and `bars` are behind the menus and displays of scripts, and `lines` in front of them.
+- A clip takes over from the graph or the clip of a figure by its weight. It can be from another model whose joints have
+  the same names.
+- What it can change of a role is listed with the [sequences](../../../../platform/sequence/docs/SEQUENCES.md#values).
+  Everything that it changed goes back at its end, unless it `stay`s.
+- What does not fit, such as a clip that a figure does not have, is said once in the log, and the rest plays.
+- A role that nobody plays and that has no `spawn` is left out, with its sounds.
+
 ## Walking
 
 A level with a `navigation` line has surfaces for its walkers to walk on; the lines are in

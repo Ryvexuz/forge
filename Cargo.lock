@@ -1497,6 +1497,7 @@ dependencies = [
  "game-script",
  "game-ui",
  "live-link",
+ "sequence",
  "vfx",
  "viewport-tools",
 ]
@@ -1542,6 +1543,7 @@ dependencies = [
  "navigation",
  "rapier3d",
  "scene",
+ "sequence",
  "text",
  "vfx",
  "window-input",
