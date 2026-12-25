@@ -392,6 +392,8 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                 .map_err(Error::runtime)
         });
 
+        crate::forces::entity_methods(r, shared);
+
         let s = shared.clone();
         r.add_method("has_tag", move |_, this, tag: String| {
             s.host(|host| host.has_tag(this.0, &tag))

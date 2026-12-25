@@ -154,6 +154,11 @@ pub struct BodySpec {
     pub continuous: bool,
     /// World axes (x, y, z) a dynamic body may not turn about.
     pub locked_rotation: [bool; 3],
+    /// World axes a dynamic body may not move along.
+    pub locked_translation: [bool; 3],
+    /// Where the mass of a dynamic body is, in the entity's space at scale 1. How hard it is to
+    /// turn about that still goes by the shape. `None` is the middle of the shape.
+    pub centre: Option<Vec3>,
     /// Without one the mass is spread as if the collision shape were solid.
     pub mass_frame: Option<MassFrame>,
     pub gravity_scale: f32,
@@ -178,6 +183,8 @@ impl BodySpec {
             sleep_after: 0.5,
             continuous: false,
             locked_rotation: [false; 3],
+            locked_translation: [false; 3],
+            centre: None,
             mass_frame: None,
             gravity_scale: 1.0,
             linear_damping: 0.0,

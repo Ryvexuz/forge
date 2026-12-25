@@ -467,3 +467,41 @@ end
     );
     assert!(seen.jolt < real.jolt + 0.05);
 }
+
+/// A ship of the player's own making: its script pushes and turns it with forces.
+#[test]
+fn a_ship_that_forces_drive_answers_at_once() {
+    const FLY: &str = r#"
+function control()
+    local ahead = entity.forward * -input.value("move_z") * 4000
+    entity:force(ahead, entity.position + entity.forward)
+    entity:torque(vector.create(0, -input.value("move_x") * 3000, 0))
+    entity:force(vector.create(0, 9.81 * entity.mass, 0))
+end
+"#;
+    let ship = "entity 1 \"Ship\"\n  position 0 5 0\n  collider box 2 1 4 dynamic 500\n  \
+                falling drag 0.5 spin-drag 1.5 center 0 -0.2 0 hold-turn x z\n  script fly\n  \
+                tags car\n  property seat bool true\n";
+    let scripts = [("rules", SEATS), ("fly", FLY)];
+    let level = format!("{FLOOR}entity 99 \"Rules\"\n  script rules\n{ship}");
+    let settings = NetSettings::default();
+    let mut table = Table::new("ship", bad_line(), settings, None, &scripts, &level);
+    table.join(1);
+    play(&mut table);
+    let (mut seen, mut real) = (Ride::default(), Ride::default());
+    for frame in 0..400 {
+        let side = (frame as f32 / 40.0).sin() * 0.5;
+        stick(&mut table.guests[0], side, -1.0);
+        table.frame();
+        seen.look(drawn(&table.guests[0], 1));
+        real.look(drawn(&table.server, 1));
+    }
+    let report = table.guests[0].net_report().unwrap();
+    println!("ship: jolts {} and {}, {report:?}", seen.jolt, real.jolt);
+    assert!(at(&table.server, 1).length() > 30.0);
+    assert!(
+        report.compared > 200 && report.corrections == 0,
+        "{report:?}"
+    );
+    assert!(seen.jolt < real.jolt + 0.02);
+}

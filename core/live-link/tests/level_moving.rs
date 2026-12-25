@@ -71,6 +71,14 @@ entity 16 \"Racing car\"
   collider box 1.8 0.6 4 dynamic 900 friction 0.5 bounce 0
   vehicle force 9000 top 80 brake 20000 steer 25 grip 1.6 drag 0.6 down 1.5 lock 0.8 gears 6
 
+entity 17 \"Balloon\"
+  collider sphere 0.5 dynamic 1 friction 0.5 bounce 0
+  falling drag 0.8 spin-drag 2 gravity -0.1 center 0 -0.4 0 hold z hold-turn x z
+
+entity 18 \"Plain\"
+  collider sphere 0.5 dynamic 1 friction 0.5 bounce 0
+  falling
+
 entity 15 \"Lamp in a hand\"
   parent 12
   copy-of chain
@@ -175,6 +183,16 @@ fn mistakes_are_explained() {
             "needs a dynamic collider",
         ),
         (one("  wheel\n"), "right below a vehicle"),
+        (one("  falling drag 1\n"), "needs a dynamic collider"),
+        (one(&format!("{BODY}  falling drag -1\n")), "drag"),
+        (
+            one(&format!("{BODY}  falling hold\n")),
+            "needs some of x y z",
+        ),
+        (
+            one(&format!("{BODY}  falling gravity inf\n")),
+            "must be finite",
+        ),
         (one(&format!("{BODY}  vehicle steer 100\n")), "from 0 to 80"),
         (one(&format!("{BODY}  vehicle lock 2\n")), "from 0 to 1"),
         (one(&format!("{BODY}  vehicle gears 13\n")), "from 0 to 12"),

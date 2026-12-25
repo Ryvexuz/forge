@@ -237,6 +237,19 @@ pub enum LogLevel {
     Error,
 }
 
+/// What pushes something that falls.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shove {
+    /// Newton seconds, or newtons of what lasts.
+    pub push: Vec3,
+    /// Where in the world. Without it at the centre of mass, which does not turn it.
+    pub at: Option<Vec3>,
+    /// Newton metre seconds about the axes of the world, or newton metres of what lasts.
+    pub turn: Vec3,
+    /// It goes on all through a step, the next one that physics makes, instead of being a blow.
+    pub lasts: bool,
+}
+
 /// The game as scripts see it.
 ///
 /// The runtime calls these methods only while the game is inside a [`crate::ScriptRuntime`] call
@@ -262,6 +275,22 @@ pub trait GameHost {
     /// Metres per second. `None` if the entity cannot move by physics.
     fn velocity(&self, entity: EntityId) -> Option<Vec3>;
     fn set_velocity(&mut self, entity: EntityId, velocity: Vec3) -> Result<(), String>;
+    /// How something falling turns, in radians per second about the axes of the world. `None` for
+    /// everything else.
+    fn spin(&self, _entity: EntityId) -> Option<Vec3> {
+        None
+    }
+    fn set_spin(&mut self, _entity: EntityId, _spin: Vec3) -> Result<(), String> {
+        Err("nothing turns by itself in this game".to_owned())
+    }
+    /// Kilograms of what falls or walks.
+    fn mass(&self, _entity: EntityId) -> Option<f32> {
+        None
+    }
+    /// Pushes something that falls by itself.
+    fn push(&mut self, _entity: EntityId, _push: &Shove) -> Result<(), String> {
+        Err("nothing falls by itself in this game".to_owned())
+    }
     fn property(&self, entity: EntityId, key: &str) -> Option<ScriptValue>;
     /// `None` removes the property.
     fn set_property(

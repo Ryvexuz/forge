@@ -437,10 +437,15 @@ fn a_car_drives_on_in_the_saved_game() {
         car = car.replace(&format!("entity {id} "), &format!("entity 3{id} "));
     }
     let folder = Folder::new("joints-drive");
-    let body = plates("parts 16 reach 48\n  remember", &car);
-    let level = write(&folder, &[("walker", WALKER), ("driver", DRIVER)], &body);
+    let top = "entity 40 \"Top\"\n  position 4 2 4\n  collider sphere 0.3 dynamic 5\n  \
+               falling gravity 0\n  script top\n";
+    let turn = "function start() entity.spin = vector.create(0, 7, 0) end";
+    let body = plates("parts 16 reach 48\n  remember", &format!("{car}{top}"));
+    let scripts = [("walker", WALKER), ("driver", DRIVER), ("top", turn)];
+    let level = write(&folder, &scripts, &body);
     let data = folder.0.join("data");
     let mut game = play(&level, &data);
+    wait(&mut game, 5);
     tell(&mut game, "Car", "go");
     wait(&mut game, 90);
     let speed = |game: &Game| game.world().vehicle(id(game, "Car")).unwrap().speed;
@@ -451,6 +456,8 @@ fn a_car_drives_on_in_the_saved_game() {
     let mut game = play(&level, &data);
     wait(&mut game, 1);
     near(speed(&game), before, 0.2);
+    let spin = |game: &Game| game.world().spin(id(game, "Top")).unwrap().y;
+    near(spin(&game), 7.0, 0.01);
     wait(&mut game, 60);
     // Nobody said "go" again.
     assert!(speed(&game) > before + 1.5, "{} {before}", speed(&game));

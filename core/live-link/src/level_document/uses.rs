@@ -49,6 +49,7 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
     let Components {
         model,
         collider,
+        falling: _,
         breakable,
         light: _,
         effect,

@@ -1035,6 +1035,8 @@ entity 5 "Hall"
 #[test]
 fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
     let full = Components {
+        // What breaks falls as its material says, see `drives`.
+        falling: None,
         model: Some(Model {
             asset: "door.glb".into(),
             animation: None,
@@ -1118,6 +1120,11 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             Shape::Box([1.0; 3]),
             Body::Dynamic { mass: 9.0 },
         )),
+        falling: Some(Falling {
+            gravity: 0.5,
+            hold: [true, false, false],
+            ..Falling::default()
+        }),
         vehicle: Some(Vehicle::default()),
         ..Components::default()
     };
