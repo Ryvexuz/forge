@@ -75,7 +75,8 @@ and stretched unevenly this leaves out the skew that an exact product would have
 ## Components
 
 What is in `[ ]` can be left out. **The words of a line come in the order given here**: `offset 0 1 0 friction 1`
-is refused at `friction`, because `friction` comes before `offset`. That holds for every line of the format.
+is refused at `friction`, because `friction` comes before `offset`, and the message gives the order of that line. That
+holds for every line of the format.
 
 ```components
 model ASSET [animation "CLIP" | graph ASSET]

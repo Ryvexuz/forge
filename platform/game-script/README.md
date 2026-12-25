@@ -169,8 +169,11 @@ world.picture({ exposure = 0 }, 0.5)                        -- fades to black; w
 - A new level begins without a pause, at the usual speed and with the usual picture.
 - **Escape** ends the program unless a running script has `on_quit` or a screen takes it as its way
   back. A script that fails in `on_quit` is stopped like any other, so the next Escape works.
-- Buttons of gamepads have the names of an Xbox controller: `A`, `LB`, `Menu`. Which kind of gamepad it
-  is remains unknown. `control` is the same everywhere and good for choosing a picture.
+- **Buttons of gamepads** have the names of the one in use: `pad:south` is `A` for Xbox, `Cross` for
+  PlayStation, `B` for Nintendo and `Bottom button` for one that nobody knows. It changes when the player
+  takes another one, so ask when you show it, and again in `frame_update` if it stays on the screen.
+  `input.gamepad()` is `"xbox"`, `"playstation"`, `"nintendo"`, `"other"` or nil. Together with `control`,
+  which is the same everywhere, it chooses a picture.
 
 ## Playing together
 

@@ -3,6 +3,7 @@
 //! Uses Win32 on Windows and dynamically loaded SDL3 on Linux.
 
 use crate::events::{GamepadAxis, GamepadButton, MouseButton};
+use crate::gamepad::GamepadKind;
 use core::ffi::c_void;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +112,16 @@ pub enum DesktopEvent {
         button: GamepadButton,
         down: bool,
         t0_us: u64,
+    },
+    /// A gamepad is there, or something about it changed. A new window hears of all that were there
+    /// before. It may come more than once for the same gamepad.
+    GamepadConnected {
+        gamepad: u32,
+        kind: GamepadKind,
+    },
+    /// Its number does not come back, even if the same gamepad does.
+    GamepadRemoved {
+        gamepad: u32,
     },
 }
 

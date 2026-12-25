@@ -755,6 +755,82 @@ fn broken_levels_are_refused_with_the_line_or_the_reason() {
     }
 }
 
+#[test]
+fn words_in_the_wrong_order_are_told_the_right_one() {
+    let read = |lines: &str| {
+        let text = format!("BSLEVEL 2\nlevel \"a\"\n{lines}\n");
+        LevelDocument::from_text(&text)
+    };
+    let light = "the order in this line is `color`, `intensity`, `shadows`";
+    let wheel = "the order in this line is `radius`, `travel`, `hertz`, `damping`, `steered`, `driven`, `braked`";
+    for (line, reason) in [
+        (
+            "light point 3 intensity 2 color 1 1 1",
+            format!("line 4: `color` comes too late; {light}"),
+        ),
+        (
+            "light point 3 shadows intensity 2",
+            format!("line 4: `intensity` comes too late; {light}"),
+        ),
+        (
+            "wheel driven radius 0.4",
+            format!("line 4: `radius` comes too late; {wheel}"),
+        ),
+        (
+            "collider box 1 1 1 static offset 0 1 0 friction 1",
+            "`friction` comes too late; the order in this line is `friction`, `bounce`, `offset`"
+                .to_owned(),
+        ),
+        (
+            "camera active fov 50",
+            "the order in this line is `fov`, `near`, `far`, `active`".to_owned(),
+        ),
+        (
+            "joint hinge at 0 1 0 of 2 axis 0 1 0",
+            "`axis` is expected here, not `of`".to_owned(),
+        ),
+        (
+            "joint hinge axis 0 1 0 motor 1 5 limits 0 90",
+            "`of`, `to`, `at`, `axis`, `limits`, `motor` or `spring`, `break`, `break-torque`, `touch`"
+                .to_owned(),
+        ),
+        // Not a matter of order.
+        (
+            "light point 3 color 1 1 1 color 1 0 0",
+            "`color` is given twice".to_owned(),
+        ),
+        (
+            "joint slider axis 0 1 0 motor 1 5 spring 0 2 1",
+            "a line has either `motor` or `spring`, not both".to_owned(),
+        ),
+        (
+            "light point 3 colour 1 1 1",
+            "`colour` was not expected here; this line can have `color`, `intensity`, `shadows`, in this order"
+                .to_owned(),
+        ),
+    ] {
+        let error = read(&format!("entity 1 \"a\"\n{line}")).unwrap_err().to_string();
+        assert!(error.contains(&reason), "{line}: {error}");
+    }
+    for (line, reason) in [
+        (
+            "world\nsun 0 -1 0 shadows intensity 3",
+            "`intensity` comes too late; the order in this line is `color`, `intensity`, `shadows`",
+        ),
+        (
+            "world\nnavigation big radius 1 climb 0.3 height 2 slope 45",
+            "`height` is expected here, not `climb`",
+        ),
+        (
+            "terrain\nlayer grass color 1 1 1 tile 4",
+            "`tile` comes too late; the order in this line is `tile`, `color`, `roughness`, `texture`, `normal`",
+        ),
+    ] {
+        let error = read(line).unwrap_err().to_string();
+        assert!(error.contains(reason), "{line}: {error}");
+    }
+}
+
 fn pick<'a, T>(rng: &mut Rng, items: &'a [T]) -> &'a T {
     &items[rng.gen_range_usize(items.len())]
 }

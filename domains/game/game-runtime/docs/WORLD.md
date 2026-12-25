@@ -245,7 +245,7 @@ goes before the one of the game.
 |---|---|
 | Keys | `a` to `z`, `0` to `9`, `f1` to `f12`, `space`, `enter`, `escape`, `tab`, `backspace`, `delete`, `shift`, `ctrl`, `alt`, `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `minus`, `equals`, `left_bracket`, `right_bracket`, `keypad_plus`, `keypad_minus`, and only on Windows `comma` and `period` |
 | Mouse | `mouse:left`, `mouse:right`, `mouse:middle`, and as movement `mouse:x`, `mouse:y`, `mouse:wheel` |
-| Gamepad buttons | `pad:south` (A on an Xbox controller), `pad:east` (B), `pad:west` (X), `pad:north` (Y), `pad:left_shoulder`, `pad:right_shoulder`, `pad:left_stick`, `pad:right_stick`, `pad:dpad_up`, `pad:dpad_down`, `pad:dpad_left`, `pad:dpad_right`, `pad:start`, `pad:back`, `pad:guide` |
+| Gamepad buttons | `pad:south` (the lower one of the four on the right), `pad:east`, `pad:west`, `pad:north`, `pad:left_shoulder`, `pad:right_shoulder`, `pad:left_stick`, `pad:right_stick`, `pad:dpad_up`, `pad:dpad_down`, `pad:dpad_left`, `pad:dpad_right`, `pad:start`, `pad:back`, `pad:guide` |
 | Gamepad sticks and triggers | `pad:left_x`, `pad:left_y`, `pad:right_x`, `pad:right_y` from -1 to 1, where 1 is right and down, `pad:left_trigger`, `pad:right_trigger` from 0 to 1 |
 
 A `-` before the name turns a control around: `move_x = ["d", "-a", "pad:left_x"]`. Rehearsals use the same names.
@@ -257,8 +257,28 @@ Studio, Escape gives it back until the next click into the game.
 `frame_update` sees all input since the last frame, and none twice.
 
 `input.controls("use")` gives the names of what drives an action on the device that was used last, for
-hints on the screen. Buttons of gamepads are called as on an Xbox controller, because the window layer does
-not say which kind of gamepad it is.
+hints on the screen. The controls above are places, which are the same on every gamepad. The names are those
+of the gamepad that was used last:
+
+| Control | Xbox | PlayStation | Nintendo | Any other |
+|---|---|---|---|---|
+| `pad:south` | A | Cross | B | Bottom button |
+| `pad:east` | B | Circle | A | Right button |
+| `pad:west` | X | Square | Y | Left button |
+| `pad:north` | Y | Triangle | X | Top button |
+| `pad:left_shoulder`, `pad:right_shoulder` | LB, RB | L1, R1 | L, R | Left shoulder, Right shoulder |
+| `pad:left_trigger`, `pad:right_trigger` | LT, RT | L2, R2 | ZL, ZR | Left trigger, Right trigger |
+| `pad:left_stick`, `pad:right_stick` | LS, RS | L3, R3 | Left stick button, Right stick button | the same |
+| `pad:back` | View (360: Back) | Create (4: Share, 3: Select) | - | Select |
+| `pad:start` | Menu (360: Start) | Options (3: Start) | + | Start |
+
+So "accept" is A on an Xbox gamepad and B on a Nintendo one, at the same place. A game that wants A to
+accept on both needs a map of its own for one of them. A GameCube controller and that of a Steam Deck have
+their own names too. When the last gamepad is taken away, hints go back to the keyboard.
+
+Which gamepad it is comes from SDL, by the numbers of its maker. This was tried with gamepads that SDL
+makes up and with made-up events, not with real ones in the hand. Windows has no gamepads yet, and neither
+has a game that is played inside Studio.
 
 `quit` ends the program, unless a script has `on_quit`: then the game decides what Escape does. Closing the
 window always ends it. A computer that is still joining, or whose game with others is over, has no scripts to
@@ -390,6 +410,7 @@ step is 1/60 s.
 | `hold w`, `hold pad:left_x -0.5`, `let go w` | Holds a control until it is let go. Between two uses of the same control at least one step passes |
 | `go Player 3 -4` | Walks an entity to x and z with the left stick, straight ahead. `by camera` after it is for games in which the stick goes the way that the camera looks |
 | `aim 3 1 -4`, `aim Guard`, `aim Guard 1.5` | Turns the camera with the mouse towards a place, an entity, or so many metres above one |
+| `gamepad playstation` | Takes the gamepad away and connects another one, for the names of buttons: `xbox`, `xbox360`, `playstation`, `playstation4`, `playstation3`, `nintendo`, `gamecube`, `other`, or `none`. What was held on the old one is let go. Without it there is one like an Xbox gamepad |
 | `look 40 -5` | Moves the mouse by pixels while the window holds it |
 | `press "Try again"` | Clicks on the part of a menu that has this text or key, and waits up to 60 steps for it to appear |
 | `point 640 360`, `click 640 360` | The mouse at a pixel |
