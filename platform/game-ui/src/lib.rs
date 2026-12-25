@@ -30,5 +30,5 @@ pub use paint::{Clip, Paint, Quad, Source};
 pub use ready::READY_MADE;
 pub use screen::Affine;
 pub use style::{Align, Ease, Fill, Justify, Prop, Shadow, Size, Style, TextAlign, TextStyle};
-pub use ui::{Change, Event, Go, Input, Key, Options, Seen, Ui};
+pub use ui::{Change, Event, Go, Input, Key, Options, Seen, Shown, Ui};
 pub use value::{Color, Value};

@@ -75,6 +75,9 @@ broadsword-game --level game/levels/gate.bslevel --server               serve wi
 broadsword-game --level game/levels/gate.bslevel --join 192.0.2.7:7777#5f3c... --name Bo
 ```
 
+To try a game with several players alone and without windows, let a
+[rehearsal](WORLD.md#rehearsals) `join` them.
+
 `--host` and `--server` print the address for `--join` and listen at `0.0.0.0:7777` unless `--listen`
 says otherwise. Exported games take the same options. Typing `stop` ends a server and says goodbye;
 players of a server that is just killed notice after about two seconds, and after 10 if its whole

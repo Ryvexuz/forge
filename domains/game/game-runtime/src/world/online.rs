@@ -231,7 +231,7 @@ fn keep_time(game: &mut Game, orders: &mpsc::Receiver<String>) -> Result<(), Str
         let now = Instant::now();
         game.frame((now - last).as_secs_f64())?;
         last = now;
-        print_log(game);
+        print_log(game, "");
         game.take_faults();
         let here = names(game);
         for (player, name) in here.iter().filter(|line| !players.contains(*line)) {

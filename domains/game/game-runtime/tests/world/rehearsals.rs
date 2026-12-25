@@ -23,6 +23,17 @@ fn the_rehearsal_of_the_example_game_wins_it_every_time() {
 }
 
 #[test]
+fn the_other_rehearsals_of_the_example_game_go_well() {
+    let level = key_and_door().join("levels/gate.bslevel");
+    for name in ["lose.txt", "together.txt"] {
+        let file = key_and_door().join("rehearsals").join(name);
+        let first = rehearse(Source::Level(&level), &file).unwrap();
+        assert_eq!(first.outcome, Outcome::Playing);
+        assert_eq!(rehearse(Source::Level(&level), &file).unwrap(), first);
+    }
+}
+
+#[test]
 fn what_goes_wrong_is_named_with_its_line() {
     for (name, instructions, reason) in [
         (
@@ -45,6 +56,14 @@ fn what_goes_wrong_is_named_with_its_line() {
             "go Nobody 0 0",
             "line 1, step 0: there is no `Nobody`",
         ),
+        ("menu", "expect open lost", "`lost` is not open"),
+        (
+            "press",
+            "wait 1\npress Start",
+            "nothing to press is called `Start`: it is empty",
+        ),
+        ("left", "join Bo\nleave Bo\nBo: wait 1", "line 3, step "),
+        ("line", "network delay=5", "nobody joins here"),
         ("heard", "expect heard door_open", "no `door_open`"),
         (
             "speed",
