@@ -8,7 +8,10 @@ description = "Real-time lock-free 3D game audio mixer, asset decoder, disk stre
 [dependencies]
 audio-device = { path = "../audio-device" }
 mediaio = { path = "../mediaio" }
+# 0.6.1 mixes up the speakers of 5.1 Vorbis files; this is what comes after it.
+symphonia = { git = "https://github.com/pdeljanov/Symphonia", rev = "a0fded45fa47152393f544ce1a65fa56c9b3a46a", default-features = false, features = ["ape", "flac", "id3v1", "id3v2", "mp3", "ogg", "opt-simd", "vorbis"] }
 rustfft = { workspace = true }
+rusty-opus = "1.2.2"
 
 [lints]
 workspace = true

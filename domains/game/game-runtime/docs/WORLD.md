@@ -326,6 +326,11 @@ per level.
 
 ## Sound banks, music, reverb zones and occlusion
 
+Sounds are WAV, FLAC, Ogg Vorbis, Ogg Opus or MP3 files with up to eight channels. The program
+decodes them itself, so nothing has to be installed on the player's computer. Loops have no gap in
+any of them; an MP3 needs the tag that LAME writes for that. For music and long ambience, Vorbis and
+Opus take about a fourteenth of the room of a WAV file.
+
 A level can list JSON sound banks (`asset main sound-bank "audio/main.bsbank"`).
 [SOUND_BANKS.md](SOUND_BANKS.md) describes the format and has an example. Every sound file
 referenced by a bank (in events, containers, music layers, stingers or bridges) must also be a
@@ -488,5 +493,4 @@ needs more than 8 ms.
 A package has the levels, exactly the assets they list, `input.toml`, `network.toml` if the game has
 one, the program, SDL3, the licence notices and a launcher. `export_manifest.json` lists each
 file with size and SHA-256. The folder can be moved. Checks without `--play` read every file and name
-those that changed. Compressed sounds (FLAC and Ogg) need FFmpeg on the player's computer, which
-packages do not have yet. WAV works everywhere.
+those that changed.
