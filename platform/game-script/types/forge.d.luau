@@ -42,6 +42,29 @@ declare extern type Entity with
 	function strike(self, impulse: number, at: vector?, reach: number?): ()
 	-- Breaks it into all of its pieces.
 	function shatter(self): ()
+	-- Degrees of a hinge, metres of a slider, or how far the ends of a rope or spring are apart. Nil
+	-- without a joint. Read only.
+	joint_position: number?
+	-- Newtons that the joint of this entity holds. Read only.
+	joint_force: number?
+	-- Fastens this entity to another one or to the world, in place of the joint it had. All is at
+	-- rest as it stands now. Angles are in degrees, places in the space of this entity.
+	function join(self, joint: Joint): ()
+	function unjoin(self): ()
+	-- Hinges and sliders: keeps a speed in degrees or metres per second, with at most this many
+	-- newton metres or newtons. Without a speed it swings freely again.
+	function set_motor(self, speed: number?, force: number?): ()
+	-- Hinges and sliders: goes to an angle or place and holds it.
+	function set_spring(
+		self,
+		target: number,
+		options: { hertz: number?, damping: number?, force: number? }?
+	): ()
+	-- Vehicles: throttle and steering from -1 to 1, brake from 0 to 1. They stay like that.
+	function drive(self, throttle: number, steer: number?, brake: number?): ()
+	-- Metres per second the way a vehicle faces, or nil for what is none. Read only.
+	vehicle_speed: number?
+	wheels_on_ground: number?
 	function has_tag(self, tag: string): boolean
 	-- Reads a free property from the level or an earlier set.
 	function get(self, key: string): any
@@ -76,6 +99,35 @@ declare extern type Entity with
 end
 
 export type WalkOptions = { speed: number?, arrive: number?, size: string? }
+-- See "Joints" in the level format. `kind` is "fixed", "ball", "hinge", "slider", "rope" or
+-- "spring".
+export type Joint = {
+	kind: string,
+	-- What it holds, if not this entity, and what to. Without `to` that is the world.
+	of: Entity?,
+	to: Entity?,
+	at: vector?,
+	-- Hinges and sliders need one.
+	axis: vector?,
+	limits: { number }?,
+	-- How far a ball joint leans and turns.
+	swing: number?,
+	twist: { number }?,
+	-- Speed and force.
+	motor: { number }?,
+	-- The angle or place to go to.
+	spring: number?,
+	-- Where a rope or spring is fastened to the other thing, in the space of this entity.
+	end_at: vector?,
+	length: number?,
+	hertz: number?,
+	damping: number?,
+	force: number?,
+	break_force: number?,
+	break_torque: number?,
+	-- Whether the two still collide with each other.
+	touch: boolean?,
+}
 export type RayHit = { entity: Entity, point: vector, normal: vector, distance: number }
 export type Break = {
 	position: vector,
@@ -364,6 +416,8 @@ declare on_trigger_exit: (other: Entity) -> ()
 declare on_collision: (other: Entity, hit: Hit) -> ()
 -- For breakable entities, once for everything that came apart in a step.
 declare on_break: (event: Break) -> ()
+-- For the entity that a joint belonged to and the one it held.
+declare on_joint_break: (event: { joint: Entity, force: number, torque: number }) -> ()
 -- Where the event was sent.
 declare on_event: (name: string, data: any, sender: Entity?) -> ()
 declare on_reload: () -> ()

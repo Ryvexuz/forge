@@ -593,6 +593,9 @@ impl World {
                     }
                 }
             }
+            if let Some(joint) = &member.joint {
+                self.restore_joint(*id, joint);
+            }
             if let Some(goal) = &member.walk {
                 self.walk_restore(*id, goal.clone());
             }
@@ -713,6 +716,7 @@ impl World {
                 rules: self.party.rules.get(&id).cloned(),
                 walk: self.walk.goal(id),
                 broken: self.bodies.broken_state(id),
+                joint: self.kept_joint(id),
             };
             if member != Member::default() {
                 kept.members.insert(id, member);

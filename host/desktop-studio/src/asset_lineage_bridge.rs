@@ -1005,7 +1005,8 @@ pub fn classify_studio(record: &AssetRecord) -> String {
     match record.kind {
         AssetKind::BrepPart => "cad",
         AssetKind::Texture => "image",
-        AssetKind::Audio => "audio",
+        AssetKind::Audio | AssetKind::SoundBank => "audio",
+        AssetKind::Animation | AssetKind::Effect | AssetKind::Screen => "game",
         AssetKind::Script => "dev",
         AssetKind::Scene => "dcc",
         AssetKind::Mesh => "model",

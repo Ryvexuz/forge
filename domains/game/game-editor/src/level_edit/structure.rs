@@ -119,6 +119,10 @@ impl LevelEditor {
                 entity.parent = entity
                     .parent
                     .map(|above| *new_ids.get(&above).unwrap_or(&above));
+                let joints = super::moving::joints_mut(entity).into_iter().flatten();
+                for id in joints.flat_map(|joint| joint.links_mut()) {
+                    *id = moved(*id, &new_ids);
+                }
                 for map in Tx::values_mut(entity) {
                     for value in map.values_mut() {
                         if let live_link::level_document::Value::Entity(id) = value {

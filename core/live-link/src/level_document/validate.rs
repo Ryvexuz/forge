@@ -13,17 +13,17 @@ use super::{
     MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_NAV_AREAS, MAX_NAV_SIZES, MAX_PARENT_DEPTH,
     MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, MAX_REACH_CELLS, MAX_WORLD_LAYERS, MIN_CELL,
     MIN_NAV_CELL, NAV_GROUND, NavSize, Override, Parts, Prefab, PrefabInstance, ReverbShape, Shape,
-    Terrain, Value, WorldSettings, prefab_child_id,
+    Terrain, Value, WorldSettings, moving, prefab_child_id,
 };
 use crate::level::{LevelError, MAX_LEVEL_STAMPS};
 
-type Checked = Result<(), LevelError>;
+pub(super) type Checked = Result<(), LevelError>;
 
-fn malformed(message: impl Into<String>) -> LevelError {
+pub(super) fn malformed(message: impl Into<String>) -> LevelError {
     LevelError::Malformed(message.into())
 }
 
-fn range(message: impl Into<String>) -> LevelError {
+pub(super) fn range(message: impl Into<String>) -> LevelError {
     LevelError::OutOfRange(message.into())
 }
 
@@ -57,14 +57,14 @@ fn display_name(raw: &str) -> Checked {
     Ok(())
 }
 
-fn finite(what: impl Display, values: &[f32]) -> Checked {
+pub(super) fn finite(what: impl Display, values: &[f32]) -> Checked {
     if values.iter().all(|v| v.is_finite()) {
         return Ok(());
     }
     Err(LevelError::NonFinite(what.to_string()))
 }
 
-fn at_least_zero(what: impl Display, values: &[f32]) -> Checked {
+pub(super) fn at_least_zero(what: impl Display, values: &[f32]) -> Checked {
     finite(&what, values)?;
     if values.iter().all(|&v| v >= 0.0) {
         return Ok(());
@@ -72,7 +72,7 @@ fn at_least_zero(what: impl Display, values: &[f32]) -> Checked {
     Err(range(format!("{what} must not be negative")))
 }
 
-fn positive(what: impl Display, values: &[f32]) -> Checked {
+pub(super) fn positive(what: impl Display, values: &[f32]) -> Checked {
     finite(&what, values)?;
     if values.iter().all(|&v| v > 0.0) {
         return Ok(());
@@ -152,6 +152,13 @@ impl LevelDocument {
                 Content::Own(components) => {
                     self.check_components(&at, components, &|target| self.names_entity(target))?;
                     self.check_whole(&at, components, entity.transform.scale.to_array())?;
+                    let above = entity.parent.and_then(|above| self.entities.get(&above));
+                    let above = above.map(|above| match &above.content {
+                        Content::Own(parts) => parts.vehicle.is_some(),
+                        // It may be one by what the copy changes.
+                        Content::Instance(_) => true,
+                    });
+                    moving::check_wheel(&at, components, above)?;
                 }
                 Content::Instance(instance) => {
                     self.check_instance(&at, instance)?;
@@ -405,6 +412,20 @@ impl LevelDocument {
                 self.has_area(at, area)?;
             }
         }
+        if let Some(joint) = &c.joint {
+            joint.check(at)?;
+            if let Some(lost) = joint.links().find(|id| !entity_exists(*id)) {
+                return Err(malformed(format!(
+                    "{at} is joined to entity {lost}, which does not exist"
+                )));
+            }
+        }
+        if let Some(vehicle) = &c.vehicle {
+            vehicle.check(at)?;
+        }
+        if let Some(wheel) = &c.wheel {
+            wheel.check(at)?;
+        }
         if let Some(group) = &c.spawn {
             identifier("spawn group", group)?;
         }
@@ -489,6 +510,7 @@ impl LevelDocument {
     /// What depends on several parts of an entity. `c` is a whole entity, not a change to one.
     fn check_whole(&self, at: &str, c: &Components, scale: [f32; 3]) -> Checked {
         self.check_walker(at, c, scale)?;
+        moving::check_whole(at, c)?;
         let Some(breakable) = &c.breakable else {
             return Ok(());
         };
@@ -630,6 +652,9 @@ impl LevelDocument {
             self.check_components(&at, &node.components, &|target| {
                 u32::try_from(target).is_ok_and(|target| prefab.nodes.contains_key(&target))
             })?;
+            let above = node.parent.and_then(|above| prefab.nodes.get(&above));
+            let above = above.map(|above| above.components.vehicle.is_some());
+            moving::check_wheel(&at, &node.components, above)?;
         }
         check_parents(&format!("prefab `{name}` node"), &prefab.nodes, |node| {
             node.parent
@@ -660,7 +685,13 @@ impl LevelDocument {
         };
         for (&id, node) in &prefab.nodes {
             let change = instance.overrides.get(&id);
-            let depends = |parts: &Components| parts.walker.is_some() || parts.breakable.is_some();
+            let depends = |parts: &Components| {
+                parts.walker.is_some()
+                    || parts.breakable.is_some()
+                    || parts.joint.is_some()
+                    || parts.vehicle.is_some()
+                    || parts.wheel.is_some()
+            };
             if !depends(&node.components) && change.is_none_or(|change| !depends(&change.set)) {
                 continue;
             }
@@ -731,7 +762,7 @@ fn at_most(what: impl Display, values: &[f32], max: f32) -> Checked {
     Err(range(format!("{what} must not be above {max}")))
 }
 
-fn between(what: impl Display, value: f32, low: f32, high: f32) -> Checked {
+pub(super) fn between(what: impl Display, value: f32, low: f32, high: f32) -> Checked {
     if (low..=high).contains(&value) {
         return Ok(());
     }

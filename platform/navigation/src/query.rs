@@ -9,6 +9,7 @@ use foundation::vec::{Vec2, Vec3};
 use crate::geom::{closest_on_segment, cross, crossing_on_portal, flat, side};
 use crate::mesh::NavMesh;
 use crate::path::{Hop, NavPoint, Path, PathError, PathPoint, Step, Wall};
+use crate::regions::{Patch, area_of};
 use crate::tile::{PolyRef, Portal, Tile};
 use crate::types::{Filter, usable_point};
 
@@ -55,13 +56,18 @@ impl Ord for Open {
     }
 }
 
-/// Memory of a search, kept to be used again.
+/// A search, which can stop and go on later. Its memory is kept to be used
+/// again.
 #[derive(Default)]
 pub(crate) struct Search {
     nodes: Vec<Node>,
     /// Looked up, never walked through.
     index: HashMap<PolyRef, u32>,
     open: BinaryHeap<Open>,
+    goal: Option<NavPoint>,
+    order: u32,
+    /// The node closest to the goal, and how far it is from it.
+    closest: (f32, u32),
 }
 
 impl NavMesh {
@@ -169,6 +175,17 @@ impl NavMesh {
         filter: &Filter,
     ) -> Path {
         let (corridor, complete) = self.corridor(search, start, goal, filter);
+        self.path_along(start, goal, corridor, complete)
+    }
+
+    /// The path through the polygons a search found.
+    pub(crate) fn path_along(
+        &self,
+        start: NavPoint,
+        goal: NavPoint,
+        corridor: Vec<Step>,
+        complete: bool,
+    ) -> Path {
         let end = match corridor.last() {
             Some(last) if !complete => {
                 self.poly(last.poly).map_or(start.position, |(tile, poly)| {
@@ -193,35 +210,84 @@ impl NavMesh {
         goal: NavPoint,
         filter: &Filter,
     ) -> (Vec<Step>, bool) {
-        let Search { nodes, index, open } = search;
-        nodes.clear();
-        index.clear();
-        open.clear();
+        self.begin_search(search, start, goal, filter);
+        // A search ends by itself long before this many are looked at.
+        let (_, found) = self.advance_search(search, filter, usize::MAX);
+        found.unwrap_or_default()
+    }
+
+    /// Makes `search` ready to look for the way from `start` to `goal`.
+    pub(crate) fn begin_search(
+        &self,
+        search: &mut Search,
+        start: NavPoint,
+        goal: NavPoint,
+        filter: &Filter,
+    ) {
+        search.nodes.clear();
+        search.index.clear();
+        search.open.clear();
+        search.goal = Some(goal);
+        search.order = 0;
         if self.poly(start.poly).is_none() {
-            return (Vec::new(), false);
+            return;
         }
-        let cheapest = filter.cheapest();
-        let remaining = |at: Vec3| at.distance(goal.position);
-        nodes.push(Node {
+        let remaining = start.position.distance(goal.position);
+        search.nodes.push(Node {
             poly: start.poly,
             parent: u32::MAX,
             hop: None,
             position: start.position,
             cost: 0.0,
         });
-        index.insert(start.poly, 0);
-        let mut order = 0u32;
-        open.push(Open {
-            total: remaining(start.position) * cheapest,
-            remaining: remaining(start.position),
-            order,
+        search.index.insert(start.poly, 0);
+        search.open.push(Open {
+            total: remaining * filter.cheapest(),
+            remaining,
+            order: 0,
             node: 0,
             cost: 0.0,
         });
-        let mut closest = (remaining(start.position), 0u32);
-        let mut reached = None;
+        search.closest = (remaining, 0);
+    }
 
-        while let Some(next) = open.pop() {
+    /// Goes on with a search for at most `allowance` polygons. Returns how many
+    /// it looked at and, once it is done, the way and whether that ends at the
+    /// goal's polygon. `filter` is the one it began with. The surface may have
+    /// changed in between: whoever uses the way checks that it still exists.
+    pub(crate) fn advance_search(
+        &self,
+        search: &mut Search,
+        filter: &Filter,
+        allowance: usize,
+    ) -> (usize, Option<(Vec<Step>, bool)>) {
+        let Search {
+            nodes,
+            index,
+            open,
+            goal,
+            order,
+            closest,
+        } = search;
+        let Some(goal) = *goal else {
+            return (0, Some((Vec::new(), false)));
+        };
+        if nodes.is_empty() {
+            return (0, Some((Vec::new(), false)));
+        }
+        let cheapest = filter.cheapest();
+        let remaining = |at: Vec3| at.distance(goal.position);
+        let mut reached = None;
+        let mut used = 0;
+
+        while !open.is_empty() {
+            if used >= allowance {
+                return (used, None);
+            }
+            let Some(next) = open.pop() else {
+                break;
+            };
+            used += 1;
             let at = next.node as usize;
             if next.cost > nodes[at].cost {
                 continue;
@@ -287,13 +353,13 @@ impl NavMesh {
                     }
                 };
                 if left < closest.0 {
-                    closest = (left, node);
+                    *closest = (left, node);
                 }
-                order += 1;
+                *order += 1;
                 open.push(Open {
                     total: total_cost + left * cheapest,
                     remaining: left,
-                    order,
+                    order: *order,
                     node,
                     cost: total_cost,
                 });
@@ -346,7 +412,7 @@ impl NavMesh {
             at = node.parent;
         }
         corridor.reverse();
-        (corridor, complete)
+        (used, Some((corridor, complete)))
     }
 
     /// The portal from one polygon of a corridor to the next.
@@ -586,19 +652,13 @@ impl NavMesh {
     /// A point anywhere on the surface, each square metre as likely as any
     /// other. `None` if there is none that `filter` allows.
     pub fn random_point(&self, rng: &mut Rng, filter: &Filter) -> Option<NavPoint> {
-        let all = self.coords.values().flat_map(|&slot| {
-            let count = self.slots[slot as usize]
-                .tile
-                .as_ref()
-                .map_or(0, |tile| tile.data.polys.len());
-            (0..count).map(move |poly| (slot, poly))
-        });
-        let polys: Vec<PolyRef> = all.map(|(slot, poly)| self.reference(slot, poly)).collect();
-        self.pick(&polys, rng, filter)
+        let regions = self.regions(filter);
+        let patches: Vec<&Patch> = regions.tiles.values().flatten().collect();
+        self.pick_among(&patches, rng, |_| true)
     }
 
     /// A point that can be walked to from `from`, at most `radius` metres from
-    /// it as the crow flies.
+    /// it as the crow flies, each square metre of that as likely as any other.
     pub fn random_reachable_point(
         &self,
         from: NavPoint,
@@ -610,6 +670,76 @@ impl NavMesh {
         if radius.is_nan() || radius < 0.0 {
             return None;
         }
+        let near = |at: Vec3| flat(at).distance(flat(from.position)) <= radius;
+        let regions = self.regions(filter);
+        if let Some(home) = regions.of(from.poly) {
+            let reach = regions.reach(home);
+            let size = self.grid.tile_size();
+            // Saturates for a radius beyond any surface.
+            let tile = |x: f32| (x / size).floor() as i32;
+            let low = from.position - Vec3::splat(radius);
+            let high = from.position + Vec3::splat(radius);
+            let patches: Vec<&Patch> = regions
+                .tiles
+                .range((tile(low.x), i32::MIN)..=(tile(high.x), i32::MAX))
+                .filter(|((_, z), _)| (tile(low.z)..=tile(high.z)).contains(z))
+                .flat_map(|(_, patches)| patches)
+                .filter(|patch| reach.binary_search(&patch.region).is_ok())
+                .collect();
+            if let Some(found) = self.pick_among(&patches, rng, near) {
+                return Some(found);
+            }
+        }
+        // So little of those tiles is within reach that picking among them
+        // kept missing: then there is little to walk over too.
+        self.point_near(from, radius, rng, filter)
+    }
+
+    /// A point of `patches`, chosen by area, that `wanted` takes.
+    fn pick_among(
+        &self,
+        patches: &[&Patch],
+        rng: &mut Rng,
+        wanted: impl Fn(Vec3) -> bool,
+    ) -> Option<NavPoint> {
+        let total: f64 = patches.iter().map(|patch| patch.area()).sum();
+        if total <= 0.0 {
+            return None;
+        }
+        for _ in 0..32 {
+            let mut target = rng.next_f64_unit() * total;
+            let patch = patches.iter().find(|patch| {
+                let inside = target < patch.area();
+                if !inside {
+                    target -= patch.area();
+                }
+                inside
+            });
+            // Past the last one only by rounding.
+            let Some(patch) = patch else {
+                continue;
+            };
+            let index = patch.polys.partition_point(|&(_, area)| area <= target);
+            let Some(&(poly, _)) = patch.polys.get(index) else {
+                continue;
+            };
+            let found = self.point_on(poly, rng)?;
+            if wanted(found.position) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// As [`NavMesh::random_reachable_point`], by walking outwards from `from`
+    /// over the polygons within `radius`.
+    fn point_near(
+        &self,
+        from: NavPoint,
+        radius: f32,
+        rng: &mut Rng,
+        filter: &Filter,
+    ) -> Option<NavPoint> {
         let near = |poly: PolyRef| {
             self.poly(poly).is_some_and(|(tile, number)| {
                 flat(tile.closest(number, from.position).0).distance(flat(from.position)) <= radius
@@ -640,11 +770,36 @@ impl NavMesh {
                 let open = self
                     .poly(to)
                     .is_some_and(|(t, n)| filter.allows(t.data.polys[n].area));
-                if open && near(to) && seen.insert(to) {
+                if open && !seen.contains(&to) && near(to) {
+                    seen.insert(to);
                     queue.push_back(to);
                 }
             }
         }
+        // A point of the circle, if there is surface under it: right for a
+        // circle much smaller than the polygons around it.
+        for _ in 0..32 {
+            let (turn, out) = (rng.next_f32_unit(), rng.next_f32_unit().sqrt() * radius);
+            let angle = turn * std::f32::consts::TAU;
+            let at = flat(from.position) + Vec2::new(libm::cosf(angle), libm::sinf(angle)) * out;
+            let under: Vec<(PolyRef, &Tile, usize)> = reached
+                .iter()
+                .filter_map(|&reference| {
+                    let (tile, poly) = self.poly(reference)?;
+                    (filter.allows(tile.data.polys[poly].area) && tile.covers(poly, at))
+                        .then_some((reference, tile, poly))
+                })
+                .collect();
+            if under.is_empty() {
+                continue;
+            }
+            let (reference, tile, poly) = under[rng.next_u64() as usize % under.len()];
+            return Some(NavPoint {
+                poly: reference,
+                position: Vec3::new(at.x, tile.height(poly, at), at.y),
+            });
+        }
+        // Little of the circle is surface, as at the end of a narrow ledge.
         for _ in 0..32 {
             let found = self.pick(&reached, rng, filter)?;
             if flat(found.position).distance(flat(from.position)) <= radius {
@@ -654,42 +809,53 @@ impl NavMesh {
         Some(from)
     }
 
+    /// A point on `reference`, each square metre of it as likely.
+    fn point_on(&self, reference: PolyRef, rng: &mut Rng) -> Option<NavPoint> {
+        let (tile, poly) = self.poly(reference)?;
+        let triangles = (2..tile.data.polys[poly].count()).map(|i| {
+            let corner = |i| flat(tile.corner(poly, i));
+            let corners = [corner(0), corner(i - 1), corner(i)];
+            let area = side(corners[0], corners[1], corners[2]).max(0.0);
+            (corners, area)
+        });
+        let total: f32 = triangles.clone().map(|t| t.1).sum();
+        let mut target = rng.next_f32_unit() * total;
+        let mut chosen = None;
+        for (corners, area) in triangles {
+            chosen = Some(corners);
+            target -= area;
+            if target <= 0.0 {
+                break;
+            }
+        }
+        let [a, b, c] = chosen?;
+        let root = rng.next_f32_unit().sqrt();
+        let second = rng.next_f32_unit();
+        let at = a * (1.0 - root) + b * (root * (1.0 - second)) + c * (root * second);
+        Some(NavPoint {
+            poly: reference,
+            position: Vec3::new(at.x, tile.height(poly, at), at.y),
+        })
+    }
+
     /// A point on one of `polys`, chosen by area.
     fn pick(&self, polys: &[PolyRef], rng: &mut Rng, filter: &Filter) -> Option<NavPoint> {
-        let triangles = |reference: PolyRef| {
+        let area = |reference: PolyRef| {
             let found = self
                 .poly(reference)
                 .filter(|(tile, poly)| filter.allows(tile.data.polys[*poly].area));
-            found.into_iter().flat_map(|(tile, poly)| {
-                (2..tile.data.polys[poly].count()).map(move |i| {
-                    let corners = [
-                        flat(tile.corner(poly, 0)),
-                        flat(tile.corner(poly, i - 1)),
-                        flat(tile.corner(poly, i)),
-                    ];
-                    let area = side(corners[0], corners[1], corners[2]).max(0.0);
-                    (tile, poly, corners, f64::from(area))
-                })
-            })
+            found.map_or(0.0, |(tile, poly)| area_of(tile, poly))
         };
-        let total: f64 = polys.iter().flat_map(|&p| triangles(p)).map(|t| t.3).sum();
+        let areas: Vec<f64> = polys.iter().map(|&poly| area(poly)).collect();
+        let total: f64 = areas.iter().sum();
         if total <= 0.0 {
             return None;
         }
         let mut target = rng.next_f64_unit() * total;
-        for &reference in polys {
-            for (tile, poly, [a, b, c], area) in triangles(reference) {
-                target -= area;
-                if target > 0.0 {
-                    continue;
-                }
-                let root = rng.next_f32_unit().sqrt();
-                let second = rng.next_f32_unit();
-                let at = a * (1.0 - root) + b * (root * (1.0 - second)) + c * (root * second);
-                return Some(NavPoint {
-                    poly: reference,
-                    position: Vec3::new(at.x, tile.height(poly, at), at.y),
-                });
+        for (&poly, area) in polys.iter().zip(areas) {
+            target -= area;
+            if target <= 0.0 && area > 0.0 {
+                return self.point_on(poly, rng);
             }
         }
         None

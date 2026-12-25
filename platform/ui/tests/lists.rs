@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use studio_ui::accesskit::{Action, Role, SortDirection};
+use studio_ui::accesskit::{Action, ActionData, Role, SortDirection};
 use studio_ui::controls::button::Button;
 use studio_ui::controls::table::{CellChange, Column, Table, TableSource, TableState};
 use studio_ui::controls::tree::{Tree, TreeChange, TreeSource, TreeState};
@@ -787,6 +787,35 @@ fn change(row: usize, column: usize, text: &str) -> CellChange {
         column,
         text: text.into(),
     }
+}
+
+#[test]
+fn a_screen_reader_changes_cells() {
+    let mut h = editable(30);
+    let give = |h: &mut Harness<Editable>, name: &str, text: &str| {
+        let node = cell(h, name);
+        let text = ActionData::Value(text.into());
+        h.accessibility_action(&node, Action::SetValue, Some(text));
+    };
+    give(&mut h, "20 f", "77");
+    give(&mut h, "clip_003", "door");
+    assert_eq!(h.state.changes, [change(2, 1, "77"), change(3, 0, "door")]);
+    // The same text is no change, and a cell that is only shown stays.
+    give(&mut h, "door", "door");
+    let state = h.state.clips.cell(4, 2).into_owned();
+    let shown = h.find_all(Role::GridCell, &state)[0].clone();
+    let text = ActionData::Value("other".into());
+    h.accessibility_action(&shown, Action::SetValue, Some(text));
+    assert_eq!(h.state.changes.len(), 2);
+    // A text that cannot be is there to be put right, with the reason.
+    give(&mut h, "40 f", "many");
+    let field = h.find(Role::TextInput, "Frames");
+    assert_eq!(field.value.as_deref(), Some("many"));
+    assert_eq!(field.description.as_deref(), Some("Type a whole number"));
+    assert!(field.focused);
+    h.type_text("12");
+    h.key(Key::Enter);
+    assert_eq!(h.state.changes.last(), Some(&change(4, 1, "12")));
 }
 
 #[test]

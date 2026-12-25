@@ -26,7 +26,10 @@ use game_script::{
     AnimationRequest, EntityId, GraphValue, KeptScript, ScriptValue, WalkOptions, WalkTarget,
 };
 
+use live_link::level_document::Joint;
+
 use super::breaking::BrokenState;
+use super::joints::KeptJoint;
 use super::kept::{Kept, Member};
 use super::saves::{line, read_line};
 use super::walk::{GoalTo, WalkGoal};
@@ -230,14 +233,22 @@ fn numbers(values: &[f32]) -> ScriptValue {
     ScriptValue::List(values.iter().map(number).collect())
 }
 
+fn of_place(at: Transform) -> [f32; 10] {
+    let ([x, y, z], turn, [i, j, k]) =
+        (at.translation.to_array(), at.rotation, at.scale.to_array());
+    [x, y, z, turn.w, turn.x, turn.y, turn.z, i, j, k]
+}
+
+fn to_place([x, y, z, a, b, c, d, i, j, k]: [f32; 10]) -> Transform {
+    Transform::new(
+        Vec3::new(x, y, z),
+        Quat::new(a, b, c, d),
+        Vec3::new(i, j, k),
+    )
+}
+
 fn member(one: &Member) -> ScriptValue {
-    let place = one.place.map(|at| {
-        let mut all = at.translation.to_array().to_vec();
-        let turn = at.rotation;
-        all.extend([turn.w, turn.x, turn.y, turn.z]);
-        all.extend(at.scale.to_array());
-        numbers(&all)
-    });
+    let place = one.place.map(|at| numbers(&of_place(at)));
     let clip = one.clip.as_ref().map(|clip| {
         map([
             ("clip", clip.clip.clone().map(ScriptValue::Text)),
@@ -269,7 +280,36 @@ fn member(one: &Member) -> ScriptValue {
             one.properties.as_ref().map(|_| ScriptValue::Bool(true)),
         ),
         ("walk", one.walk.as_ref().map(walk)),
+        ("joint", one.joint.as_ref().map(joint)),
     ])
+}
+
+/// As in a level, with the places where it is at rest. An empty one is gone.
+fn joint(kept: &KeptJoint) -> ScriptValue {
+    let KeptJoint::Other(made) = kept else {
+        return map([]);
+    };
+    let (joint, rest) = &**made;
+    let rest = rest.map(|rest| numbers(rest.map(of_place).as_flattened()));
+    map([
+        ("is", Some(ScriptValue::Text(joint.write()))),
+        ("rest", rest),
+    ])
+}
+
+fn read_joint(value: ScriptValue) -> Option<KeptJoint> {
+    let mut fields = Fields(table(value)?);
+    let Some(text) = fields.read("is", text_of).ok()? else {
+        return Some(KeptJoint::Gone);
+    };
+    let joint = Joint::from_text(&text).ok()?;
+    let rest = fields.read("rest", |value| {
+        let all = floats::<30>(value)?;
+        let (rest, _) = all.as_chunks::<10>();
+        let rest: Vec<_> = rest.iter().map(|at| to_place(*at)).collect();
+        rest.try_into().ok()
+    });
+    Some(KeptJoint::Other(Box::new((joint, rest.ok()?))))
 }
 
 fn walk(goal: &WalkGoal) -> ScriptValue {
@@ -394,14 +434,19 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
         rules: None,
         walk: fields.read("walk", goal)?,
         broken: None,
+        joint: fields.read("joint", read_joint)?,
     })
 }
 
 fn place(value: ScriptValue) -> Option<Transform> {
+    floats(value).map(to_place)
+}
+
+fn floats<const N: usize>(value: ScriptValue) -> Option<[f32; N]> {
     let ScriptValue::List(list) = value else {
         return None;
     };
-    let mut all = [0.0; 10];
+    let mut all = [0.0; N];
     if list.len() != all.len() {
         return None;
     }
@@ -411,12 +456,7 @@ fn place(value: ScriptValue) -> Option<Transform> {
             _ => return None,
         }
     }
-    let [x, y, z, a, b, c, d, i, j, k] = all;
-    Some(Transform::new(
-        Vec3::new(x, y, z),
-        Quat::new(a, b, c, d),
-        Vec3::new(i, j, k),
-    ))
+    Some(all)
 }
 
 #[cfg(test)]
@@ -425,7 +465,10 @@ mod tests {
 
     #[test]
     fn a_world_comes_back_from_its_lines() {
+        let at = Transform::new(Vec3::X, Quat::new(0.6, 0.0, 0.8, 0.0), Vec3::ONE);
+        let made = Joint::from_text("hinge to 5 axis 0 1 0 motor 30 5").unwrap();
         let member = Member {
+            joint: Some(KeptJoint::Other(Box::new((made, Some([at; 3]))))),
             place: Some(Transform::new(
                 Vec3::new(0.1, -2.0, 1e-7),
                 Quat::new(0.0, 0.6, 0.0, 0.8),

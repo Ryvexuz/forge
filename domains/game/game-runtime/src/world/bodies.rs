@@ -15,16 +15,20 @@ use live_link::level_document::{Body, Collider, Shape};
 
 use super::breaking::{Breaking, Broke, BrokenState, CHARACTERS, CRUMBS, News, Outline};
 use super::ground::Ground;
+use super::joints::Joints;
 use super::models::{Model, Rows};
+use super::vehicles::Vehicles;
 
 pub struct Bodies {
-    physics: Physics,
+    pub(super) physics: Physics,
     kinds: BTreeMap<EntityId, Body>,
     /// Velocities that kinematic bodies were given. Physics reports how they really move.
     drives: BTreeMap<EntityId, Vec3>,
     /// Where kinematic bodies were put since the last step.
     puts: BTreeMap<EntityId, Transform>,
     breaking: Breaking,
+    pub(super) joints: Joints,
+    pub(super) vehicles: Vehicles,
 }
 
 impl std::fmt::Debug for Bodies {
@@ -46,6 +50,8 @@ impl Bodies {
             drives: BTreeMap::new(),
             puts: BTreeMap::new(),
             breaking: Breaking::default(),
+            joints: Joints::default(),
+            vehicles: Vehicles::default(),
         })
     }
 
@@ -123,6 +129,7 @@ impl Bodies {
             self.physics.add(id, &spec).map_err(|e| e.to_string())?;
         }
         self.kinds.insert(id, collider.body);
+        self.touched(id);
         Ok(())
     }
 
@@ -134,7 +141,17 @@ impl Bodies {
             }
             self.drives.remove(&id);
             self.puts.remove(&id);
+            self.touched(id);
         }
+    }
+
+    fn touched(&mut self, id: EntityId) {
+        self.joints.touched(id);
+        self.vehicles.touched(id);
+    }
+
+    pub fn is_broken(&self, id: EntityId) -> bool {
+        self.breaking.is_broken(id)
     }
 
     /// Lets an entity come apart into the pieces of `model`, which has this name. `led` says that a
@@ -480,6 +497,8 @@ impl Bodies {
             out.push(Contact { a, b, kind });
         }
         self.breaking.step(&mut self.physics, seconds)?;
+        let broke = self.breaking.broke().iter().map(|broke| broke.entity);
+        self.joints.after_step(&self.physics, broke);
         Ok(out)
     }
 

@@ -351,6 +351,8 @@ pub struct VehicleSpec {
     pub grip: f32,
     /// Aerodynamic drag, newtons per (m/s)².
     pub drag: f32,
+    /// It faces the -z of its body instead of +z.
+    pub backwards: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -367,7 +369,7 @@ pub struct VehicleInput {
 pub struct WheelState {
     /// Wheel centre in world space.
     pub position: Vec3,
-    /// Angle rolled about the axle, in radians.
+    /// Angle rolled forwards, in radians.
     pub spin: f32,
     /// Angle steered from straight ahead, positive to the right.
     pub steer: f32,
@@ -376,14 +378,14 @@ pub struct WheelState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VehicleState {
-    /// Speed along the chassis's forward axis, negative in reverse.
+    /// Speed the way it faces, negative in reverse.
     pub speed: f32,
     /// In the order of the spec.
     pub wheels: Vec<WheelState>,
 }
 
-/// A joint between two bodies. Anchors and axes are in world space at the
-/// moment the joint is made. Jointed bodies do not collide with each other.
+/// A joint between two bodies. Anchors and axes are in world space, with the
+/// bodies as they stand when the joint is made or as [`Joining::rest`] says.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum JointSpec {
     Fixed {
@@ -406,12 +408,93 @@ pub enum JointSpec {
         axis: Vec3,
         limits: Option<[f32; 2]>,
     },
+    /// A drawer or lift, which only moves along `axis`. The way is zero as
+    /// built.
+    Slider {
+        anchor: Vec3,
+        axis: Vec3,
+        limits: Option<[f32; 2]>,
+    },
     /// Keeps two points within `length` of each other.
     Rope {
         anchor_a: Vec3,
         anchor_b: Vec3,
         length: f32,
     },
+    /// Pulls and pushes two points towards `length` from each other.
+    Spring {
+        anchor_a: Vec3,
+        anchor_b: Vec3,
+        length: f32,
+        /// How often it swings in a second, whatever hangs on it.
+        hertz: f32,
+        /// How quickly it calms down: 0 never, 1 without swinging at all.
+        damping: f32,
+    },
+}
+
+/// What moves a hinge or slider by itself. Angles are in radians and ways in
+/// metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JointDrive {
+    /// Keeps a speed with at most this many newtons, or newton metres.
+    Motor { speed: f32, force: f32 },
+    /// Goes to an angle or place and holds it.
+    Spring {
+        target: f32,
+        /// How often it swings in a second, whatever hangs on it.
+        hertz: f32,
+        /// 0 never calms down, 1 does not swing at all.
+        damping: f32,
+        /// The most newtons or newton metres it has, if there is a limit.
+        force: Option<f32>,
+    },
+}
+
+/// What a joint can have next to its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct JointSettings {
+    /// Only for hinges and sliders.
+    pub drive: Option<JointDrive>,
+    /// The newtons that pull it apart.
+    pub break_force: Option<f32>,
+    /// The newton metres that twist it apart.
+    pub break_torque: Option<f32>,
+    /// Whether the two bodies collide with each other.
+    pub collide: bool,
+}
+
+/// Everything about a new joint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Joining {
+    /// `None` is the world itself.
+    pub a: Option<Id>,
+    /// Angles and ways are those of this body as seen from `a`.
+    pub b: Id,
+    pub spec: JointSpec,
+    pub settings: JointSettings,
+    /// Where `a` and `b` stand when the joint is at rest, if that is not where
+    /// they are now.
+    pub rest: Option<[Transform; 2]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JointState {
+    /// The angle of a hinge, the way of a slider, or how far the ends of a
+    /// rope or spring are apart. Zero for the others.
+    pub position: f32,
+    /// What it held in the last step, in newtons.
+    pub force: f32,
+    /// The same for turning, in newton metres.
+    pub torque: f32,
+}
+
+/// A joint that gave way in the last step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrokenJoint {
+    pub joint: JointId,
+    pub force: f32,
+    pub torque: f32,
 }
 
 /// Handle to a joint.

@@ -120,10 +120,15 @@ fn elastic_and_inelastic_collisions_keep_momentum() {
 }
 
 fn car(w: &mut World) {
+    car_facing(w, false);
+}
+
+fn car_facing(w: &mut World, backwards: bool) {
+    let side: f32 = if backwards { -1.0 } else { 1.0 };
     let chassis = dynamic(cube(v(1.8, 0.6, 4.0)), 1200.0, v(0.0, 0.9, 0.0));
     w.add(10, &chassis).unwrap();
-    let wheel = |x, z, steered, driven| WheelSpec {
-        attach: v(x, -0.1, z),
+    let wheel = |x: f32, z: f32, steered, driven| WheelSpec {
+        attach: v(x * side, -0.1, z * side),
         radius: 0.35,
         rest_length: 0.3,
         travel: 0.2,
@@ -146,8 +151,35 @@ fn car(w: &mut World) {
         max_steer: 0.3,
         grip: 1.2,
         drag: 1.0,
+        backwards,
     };
     w.add_vehicle(10, &spec).unwrap();
+}
+
+#[test]
+fn a_vehicle_that_faces_the_other_way_drives_the_same() {
+    let trip = |backwards| {
+        let mut w = world();
+        floor(&mut w, 1);
+        car_facing(&mut w, backwards);
+        let input = VehicleInput {
+            throttle: 0.5,
+            steer: 0.5,
+            brake: 0.0,
+        };
+        w.drive(10, input).unwrap();
+        run(&mut w, 2.5);
+        let state = w.vehicle(10).unwrap();
+        assert!(state.wheels.iter().all(|w| w.on_ground && w.spin > 5.0));
+        close(state.wheels[0].steer, 0.15, 1.0e-6);
+        (at(&w, 10), state.speed)
+    };
+    let (there, speed) = trip(false);
+    let (back, same) = trip(true);
+    assert!(speed > 5.0 && there.z > 5.0 && there.x < -0.5, "{there:?}");
+    close(same, speed, 0.01);
+    close(back.x, -there.x, 0.02);
+    close(back.z, -there.z, 0.02);
 }
 
 #[test]

@@ -21,9 +21,13 @@ fn wheel_ok(w: &WheelSpec) -> bool {
         && w.damping >= 0.0
 }
 
+fn facing(spec: &VehicleSpec) -> f32 {
+    if spec.backwards { -1.0 } else { 1.0 }
+}
+
 impl World {
-    /// Puts wheels on the dynamic body `chassis`. The chassis faces its +z, so
-    /// its right hand side is -x.
+    /// Puts wheels on the dynamic body `chassis`. It faces its +z, with its
+    /// right hand side at -x, unless `backwards` turns that around.
     pub fn add_vehicle(&mut self, chassis: Id, spec: &VehicleSpec) -> Result<(), Error> {
         let entity = self
             .entities
@@ -52,6 +56,8 @@ impl World {
         let mut controller = DynamicRayCastVehicleController::new(entity.body);
         controller.index_up_axis = 1;
         controller.index_forward_axis = 2;
+        // It drives the way that is up x axle.
+        let axle = -Vector::X * facing(spec);
         for wheel in &spec.wheels {
             let tuning = WheelTuning {
                 suspension_stiffness: wheel.stiffness,
@@ -66,7 +72,7 @@ impl World {
             controller.add_wheel(
                 vector(wheel.attach),
                 -Vector::Y,
-                -Vector::X,
+                axle,
                 wheel.rest_length,
                 wheel.radius,
                 &tuning,
@@ -81,6 +87,12 @@ impl World {
             },
         );
         Ok(())
+    }
+
+    /// Takes the wheels off again. The body stays.
+    pub fn remove_vehicle(&mut self, chassis: Id) -> Result<(), Error> {
+        let gone = self.vehicles.remove(&chassis);
+        gone.map(|_| ()).ok_or(Error::Unknown(chassis))
     }
 
     /// Sets the pedals and wheel, which stay where put.
@@ -108,7 +120,7 @@ impl World {
     pub fn vehicle(&self, chassis: Id) -> Option<VehicleState> {
         let vehicle = self.vehicles.get(&chassis)?;
         let body = self.rapier.bodies.get(self.entities.get(&chassis)?.body)?;
-        let forward = body.position().rotation * Vector::Z;
+        let forward = body.position().rotation * Vector::Z * facing(&vehicle.spec);
         Some(VehicleState {
             speed: body.linvel().dot(forward),
             wheels: vehicle
@@ -116,7 +128,12 @@ impl World {
                 .wheels()
                 .iter()
                 .map(|w| WheelState {
-                    position: vec3(w.center()),
+                    // The controller has it for the place before the last step.
+                    position: vec3(
+                        body.position()
+                            * (w.chassis_connection_point_cs
+                                + w.direction_cs * w.raycast_info().suspension_length),
+                    ),
                     spin: w.rotation,
                     steer: -w.steering,
                     on_ground: w.raycast_info().is_in_contact,
@@ -144,7 +161,7 @@ impl World {
             let spec = &vehicle.spec;
             let input = vehicle.input;
             let velocity = body.linvel();
-            let speed = velocity.dot(body.position().rotation * Vector::Z);
+            let speed = velocity.dot(body.position().rotation * Vector::Z) * facing(spec);
 
             // Drive falls to nothing at top speed, in either direction.
             let towards = (speed * input.throttle.signum()).max(0.0);
@@ -162,7 +179,7 @@ impl World {
                 } else {
                     0.0
                 };
-                // Rapier steers towards +x, the left, for positive angles.
+                // Rapier steers to the left for positive angles.
                 wheel.steering = if place.steered {
                     -input.steer * spec.max_steer
                 } else {

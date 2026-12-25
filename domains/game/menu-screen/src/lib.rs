@@ -12,6 +12,7 @@ use game_ui::{Part, PartDef, ScreenDef};
 use preview_stage::Sheet;
 use studio_ui::controls::button::Button;
 use studio_ui::controls::choice::choice;
+use studio_ui::controls::sides::{Side, Sides};
 use studio_ui::document::Format as _;
 use studio_ui::{
     CentralPanel, Command, CommandSet, Context, Frame, Icon, Id, Key, Margin, Palette, Panel,
@@ -34,9 +35,6 @@ use trial::{Files, Now};
 
 /// The ending of screen files.
 pub const ENDING: &str = "bsui";
-
-/// With less room than this, the properties are below the tree.
-const NARROW: f32 = 1000.0;
 
 /// What the properties show.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -359,38 +357,16 @@ impl MenuScreen {
         self.document.watch(&ctx);
 
         let p = Palette::of(ui);
-        let side = || Frame::new().fill(p.panel).inner_margin(Margin::same(4));
         // A name that is still being typed among the properties belongs to
         // what was chosen before, so the new choice counts afterwards.
-        let mut next = self.chosen.clone();
-        if ui.available_width() < NARROW {
-            let height = ui.available_height();
-            Panel::left("screen side")
-                .frame(side())
-                .default_size(290.0)
-                .size_range(240.0..=420.0)
-                .show(ui, |ui| {
-                    Panel::top("screen parts above")
-                        .frame(Frame::new())
-                        .resizable(true)
-                        .default_size(height * 0.45)
-                        .size_range(120.0..=(height - 160.0).max(121.0))
-                        .show(ui, |ui| self.parts(ui, &mut next));
-                    self.properties(ui, available);
-                });
-        } else {
-            Panel::left("screen parts")
-                .frame(side())
-                .default_size(236.0)
-                .size_range(180.0..=420.0)
-                .show(ui, |ui| self.parts(ui, &mut next));
-            Panel::right("screen inspector")
-                .frame(side())
-                .default_size(310.0)
-                .size_range(240.0..=600.0)
-                .show(ui, |ui| self.properties(ui, available));
-        }
-        let next = (next != self.chosen).then_some(next);
+        let before = self.chosen.clone();
+        let mut next = before.clone();
+        Sides::new("screen")
+            .properties(310.0, 240.0..=600.0)
+            .show(ui, |ui, side| match side {
+                Side::Parts => self.parts(ui, &mut next),
+                Side::Properties => self.properties(ui, available),
+            });
         CentralPanel::default()
             .frame(Frame::new().fill(p.field))
             .show(ui, |ui| {
@@ -399,7 +375,7 @@ impl MenuScreen {
                 self.way(ui);
                 self.picture(ui, picture);
             });
-        if let Some(next) = next {
+        if next != before {
             self.chosen = next;
             ctx.request_repaint();
         }

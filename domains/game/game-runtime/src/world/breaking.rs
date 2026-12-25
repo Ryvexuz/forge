@@ -1009,6 +1009,11 @@ impl Breaking {
         }
     }
 
+    /// What came apart since it was last taken.
+    pub fn broke(&self) -> &[Broke] {
+        &self.broke
+    }
+
     /// What came apart since the last call.
     pub fn take_broke(&mut self) -> Vec<Broke> {
         std::mem::take(&mut self.broke)

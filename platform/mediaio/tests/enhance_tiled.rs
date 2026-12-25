@@ -10,7 +10,7 @@ use mediaio::limits::DecodeLimits;
 use mediaio::png::{PngColorType, decode_png_raw, encode_png_raw};
 use mediaio::tiled::{
     BinaryRawSlab, BinaryRawSlabSource, MemoryRgba32fSource, StreamPixelFormat, StreamingPngSource,
-    TiledUpscaleConfig, compute_adaptive_tile_plan, run_tiled_upscale_to_png,
+    TiledSource, TiledUpscaleConfig, compute_adaptive_tile_plan, run_tiled_upscale_to_png,
 };
 use mediaio::upscale::{UpscaleAlgorithm, upscale_rgba32f};
 use mediaio::visual_eval::{EvalImage, evaluate};
@@ -426,4 +426,40 @@ fn tiled_4k_to_32k_streaming_under_ram_budget_and_seam_free() {
     let _ = std::fs::remove_file(&out_png);
     let _ = std::fs::remove_file(&out_slab);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn streaming_png_source_reads_grey_with_several_pixels_in_a_byte() {
+    let dir = scratch_subdir("png-stream-grey");
+    let path = dir.join("grey.png");
+    // Two rows of eleven pixels, which count up from black and start again after white.
+    let (width, height) = (11_usize, 2_usize);
+    for bits in [1_usize, 2, 4, 8] {
+        let most = (1_usize << bits) - 1;
+        let pixel = |x: usize, y: usize| (x + y * width) % (most + 1);
+        let row_len = (width * bits).div_ceil(8);
+        let mut data = vec![0_u8; row_len * height];
+        for y in 0..height {
+            for x in 0..width {
+                let shift = 8 - bits - (x * bits) % 8;
+                data[y * row_len + x * bits / 8] |= (pixel(x, y) as u8) << shift;
+            }
+        }
+        let depth = bits as u8;
+        let encoded = encode_png_raw(11, 2, depth, &PngColorType::Grey, &data).unwrap();
+        std::fs::write(&path, encoded).unwrap();
+        let mut source = StreamingPngSource::open(&path, &DecodeLimits::standard_4k(), 4).unwrap();
+        let mut rows = vec![0.0; width * height * 4];
+        source.read_rows_rgba32f(0, 2, &mut rows).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                let grey = pixel(x, y) as f32 / most as f32;
+                let at = (y * width + x) * 4;
+                let got = &rows[at..at + 4];
+                let same = got[..3].iter().all(|v| (v - grey).abs() < 1e-6) && got[3] == 1.0;
+                assert!(same, "{bits} bits, pixel {x} {y}: {got:?}, not {grey}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

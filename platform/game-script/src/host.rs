@@ -515,6 +515,12 @@ pub trait GameHost {
         None
     }
 
+    /// Joints and vehicles, for `entity:join`, `entity:drive` and `on_joint_break`. A game without
+    /// them answers `None`.
+    fn joints(&mut self) -> Option<&mut dyn crate::JointHost> {
+        None
+    }
+
     /// Walkers and the ground they walk on, for `entity:walk_to`, `nav.path` and the hooks of
     /// walkers. A game without them answers `None`.
     fn navigation(&mut self) -> Option<&mut dyn crate::NavHost> {

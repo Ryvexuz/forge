@@ -20,6 +20,7 @@ use live_link::level_document::{
 use viewport_tools::Change;
 
 mod marks;
+mod moving;
 mod navigation;
 mod paint;
 mod parts;
@@ -262,8 +263,8 @@ impl Tx<'_> {
         }
     }
 
-    /// Change what every entity value of the level points at. `None` removes
-    /// the value. Returns how many were removed.
+    /// Change what every entity value and joint of the level points at. `None`
+    /// removes the value or joint. Returns how many were removed.
     fn retarget(&mut self, to: &dyn Fn(u64) -> Option<u64>) -> usize {
         fn wants(value: &Value, to: &dyn Fn(u64) -> Option<u64>) -> bool {
             matches!(value, Value::Entity(id) if to(*id) != Some(*id))
@@ -291,10 +292,13 @@ impl Tx<'_> {
             let Some(entity) = self.level.entities.get_mut(&id) else {
                 continue;
             };
-            if Self::values_mut(entity)
-                .iter()
-                .any(|map| map.values().any(|value| wants(value, to)))
-            {
+            let values = Self::values_mut(entity);
+            let mut values = values.iter().flat_map(|map| map.values());
+            let mut changes = values.any(|value| wants(value, to));
+            let joints = moving::joints_mut(entity);
+            let mut links = joints.iter().flat_map(|joint| joint.iter());
+            changes |= links.any(|joint| joint.links().any(|id| to(id) != Some(id)));
+            if changes {
                 self.keep_entity(id);
                 let Some(entity) = self.level.entities.get_mut(&id) else {
                     continue;
@@ -303,6 +307,15 @@ impl Tx<'_> {
                     .into_iter()
                     .map(|map| change(map, to))
                     .sum::<usize>();
+                for joint in moving::joints_mut(entity) {
+                    let follows = |id: &mut u64| to(*id).map(|new| *id = new).is_some();
+                    let links = joint.as_mut().map(|joint| joint.links_mut().all(follows));
+                    if links == Some(false) {
+                        // Half a joint holds nothing.
+                        *joint = None;
+                        removed += 1;
+                    }
+                }
                 if let Content::Instance(instance) = &mut entity.content {
                     instance
                         .overrides
@@ -843,6 +856,60 @@ impl LevelEditor {
                 .or_insert_with(|| asset.clone());
             if known.path == asset.path {
                 *known = asset;
+            }
+        }
+    }
+
+    /// Goes on after files were moved. `new_path` says where to, and `now` is the level as it is
+    /// on the disk since then. All steps know the files under their new paths afterwards. This
+    /// is no step either, and moving the files back is another call.
+    ///
+    /// `false` if anything else in the level is different, or something is just being dragged.
+    /// Nothing has changed then.
+    pub(crate) fn follow(
+        &mut self,
+        now: &LevelDocument,
+        new_path: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        if self.drag.is_some() || self.stroke.is_some() {
+            return false;
+        }
+        // The file at this path, if it changed because it names one that was moved.
+        let on_disk: BTreeMap<&str, &Asset> = (now.assets.values())
+            .map(|asset| (asset.path.as_str(), asset))
+            .collect();
+        let follow = |asset: &mut Asset| {
+            if let Some(new) = new_path(&asset.path) {
+                asset.path = new;
+            }
+            if let Some(known) = on_disk.get(asset.path.as_str())
+                && known.kind == asset.kind
+            {
+                asset.clone_from(known);
+            }
+        };
+        let mut assets = self.level.assets.clone();
+        assets.values_mut().for_each(follow);
+        let before = std::mem::replace(&mut self.level.assets, assets);
+        if self.level != *now {
+            self.level.assets = before;
+            return false;
+        }
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            step.parts.assets.values_mut().flatten().for_each(follow);
+        }
+        self.revision += 1;
+        true
+    }
+
+    /// Tells the steps where files are that were moved, and that the level itself does not use
+    /// now. A step can bring them back.
+    pub fn steps_follow(&mut self, new_path: &dyn Fn(&str) -> Option<String>) {
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            for asset in step.parts.assets.values_mut().flatten() {
+                if let Some(new) = new_path(&asset.path) {
+                    asset.path = new;
+                }
             }
         }
     }

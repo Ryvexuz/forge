@@ -1,0 +1,392 @@
+//! Pictures of levels and particle effects, drawn with the renderer of the game.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use asset_db::catalog::resolve_uri;
+use foundation::transform::Transform;
+use foundation::vec::{DVec3, Vec3};
+use game_runtime::world::{
+    self, Ground, LoadedEffect, Model, Project, ShownEffect, ShownLight, ShownModel, air, lamps_of,
+    place_of, tuning_of,
+};
+use game_script::space::place;
+use gpu::scene::Picture;
+use live_link::LevelError;
+use live_link::level_document::{LevelDocument, ResolvedEntity, Sky, Sun, Terrain};
+use preview_stage::{Floor, LOOK_STEP, extent};
+use vfx::{Air, Place, Running, Tuning};
+use viewport_tools::{Camera, Lens, Up};
+
+use crate::folder_of;
+use crate::models::{Failed, Painter, small};
+use crate::shrink::Small;
+
+/// For looking for the best moment of an effect.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// How much of the daylight falls on an effect. Fire shows best at dusk.
+const DUSK: f32 = 0.2;
+/// The effects of a level burn for so many steps before the picture.
+const BURNING: u32 = 60;
+
+type Pictures = BTreeMap<String, Arc<Picture>>;
+
+/// The effect at `path` in the project.
+fn read_effect(root: &Path, path: &str, pictures: &mut Pictures) -> Result<LoadedEffect, String> {
+    let bytes = fs::read(root.join(path)).map_err(|e| e.to_string())?;
+    let loaded = LoadedEffect::new(bytes, |file| {
+        let beside = resolve_uri(folder_of(path), file);
+        beside.ok_or_else(|| format!("`{file}` points outside the project"))
+    })?;
+    for path in loaded.pictures.values() {
+        if !pictures.contains_key(path) {
+            // Without its picture a particle is a soft dot, as in the game.
+            let read = fs::read(root.join(path)).map_err(|e| e.to_string());
+            if let Ok(picture) = read.and_then(|bytes| Picture::from_file(&bytes)) {
+                pictures.insert(path.clone(), Arc::new(picture));
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+/// Looks at a round space from the usual side.
+fn look_at(middle: DVec3, radius: f64, size: [u32; 2]) -> Option<world::View> {
+    let size = size.map(f64::from);
+    let mut camera = Camera::new(Up::Y);
+    camera.frame(middle, radius, size);
+    let view = camera.view(size)?;
+    let Lens::Perspective { fov_y } = view.lens() else {
+        return None;
+    };
+    Some(world::View {
+        eye: view.eye().into(),
+        forward: view.forward().into(),
+        up: view.up().into(),
+        fov_y: fov_y as f32,
+        near: (radius * 0.01).clamp(0.02, 1.0) as f32,
+        far: 1e5,
+    })
+}
+
+const NO_CAMERA: &str = "there is nothing to look at";
+
+impl Painter {
+    pub(crate) fn effect(&mut self, root: &Path, path: &str, edge: usize) -> Result<Small, Failed> {
+        let mut pictures = Pictures::new();
+        let effect = read_effect(root, path, &mut pictures).map_err(Failed::File)?;
+        let (place, still) = (Place::default(), Air::default());
+        let begin = || Running::new(effect.effect.clone(), 0, place, Tuning::default(), &still);
+        let extent = extent(begin(), place, &still, Some(&Floor), PATIENCE);
+        // The same again, up to the moment with the most to see.
+        let mut running = begin();
+        for _ in 0..extent.best {
+            running.step(LOOK_STEP, place, &still, Some(&Floor));
+        }
+        let effects = vec![ShownEffect {
+            effect: &effect,
+            running: &running,
+            part: 1.0,
+        }];
+        let ground = Ground::new(&Terrain {
+            size: 5000.0,
+            height_scale: 1.0,
+            surface: "grass".to_owned(),
+            layers: Vec::new(),
+            mix: None,
+            heightfield: None,
+            stamps: Vec::new(),
+        });
+        let (day, sun) = (Sky::default(), Sun::default());
+        let dim = |color: [f32; 3]| color.map(|v| v * DUSK);
+        let sky = Sky {
+            top: dim(day.top),
+            horizon: dim(day.horizon),
+            ambient: day.ambient * DUSK,
+            texture: None,
+        };
+        let sun = Sun {
+            intensity: sun.intensity * DUSK,
+            ..sun
+        };
+        let side = edge as u32 * 2;
+        let view = look_at(extent.middle, extent.radius, [side; 2]);
+        let picture = world::Picture {
+            view: view.ok_or_else(|| Failed::File(NO_CAMERA.to_owned()))?,
+            sky: &sky,
+            sun: Some(&sun),
+            fog: None,
+            models: Vec::new(),
+            far: Vec::new(),
+            lights: lamps_of(&effects).collect(),
+            effects,
+        };
+        let there = There {
+            models: None,
+            pictures: &pictures,
+            ground: Some(&ground),
+            sky: None,
+        };
+        self.scene(&there, &picture, [side; 2], edge)
+    }
+
+    /// A level as it begins. What cannot be read is left out, because a picture with a hole
+    /// says more than none.
+    pub(crate) fn level(&mut self, root: &Path, path: &str, edge: usize) -> Result<Small, Failed> {
+        let shown = |e: LevelError| Failed::File(e.to_string());
+        let file = root.join(path);
+        let level = LevelDocument::load_from_path(&file).map_err(shown)?;
+        let entities = level.resolve().map_err(shown)?;
+        // The files of a level are named from the folder of its game.
+        let root = Project::root_of(&file);
+        let path_of = |name: &str| Some(level.assets.get(name)?.path.as_str());
+        let places = places(&entities);
+
+        let mut models: BTreeMap<String, Arc<Model>> = BTreeMap::new();
+        let mut effects: BTreeMap<String, LoadedEffect> = BTreeMap::new();
+        let mut pictures = Pictures::new();
+        for entity in &entities {
+            let parts = &entity.components;
+            if let Some(model) = &parts.model
+                && !models.contains_key(&model.asset)
+                && let Some(Ok(read)) = path_of(&model.asset).map(|path| read_model(root, path))
+            {
+                models.insert(model.asset.clone(), Arc::new(read));
+            }
+            if let Some(effect) = &parts.effect
+                && !effects.contains_key(&effect.asset)
+                && let Some(Ok(read)) =
+                    path_of(&effect.asset).map(|path| read_effect(root, path, &mut pictures))
+            {
+                effects.insert(effect.asset.clone(), read);
+            }
+        }
+
+        let (mut shown, mut lights) = (Vec::new(), Vec::new());
+        let mut burning: Vec<(&LoadedEffect, Running)> = Vec::new();
+        let begin = Instant::now();
+        for entity in &entities {
+            let (parts, at) = (&entity.components, places[&entity.id]);
+            if let Some(model) = &parts.model
+                && models.contains_key(&model.asset)
+            {
+                let [x, y, z, _] = at.to_mat4().to_rows();
+                shown.push(ShownModel {
+                    entity: entity.id,
+                    model: &model.asset,
+                    place: [x, y, z],
+                    pose: None,
+                });
+            }
+            if let Some(light) = &parts.light {
+                lights.push(ShownLight {
+                    entity: Some(entity.id),
+                    kind: light.kind,
+                    position: at.translation,
+                    direction: at.rotation.rotate_vec(Vec3::Z * -1.0),
+                    color: Vec3::from_array(light.color) * light.intensity,
+                    shadows: light.shadows,
+                });
+            }
+            if let Some(effect) = &parts.effect
+                && let Some(loaded) = effects.get(&effect.asset)
+                && begin.elapsed() < PATIENCE
+            {
+                let (place, around) = (place_of(at), air(&level.world));
+                let (made, tuning) = (loaded.effect.clone(), tuning_of(effect));
+                let mut running = Running::new(made, entity.id as u32, place, tuning, &around);
+                for _ in 0..BURNING {
+                    running.step(LOOK_STEP, place, &around, None);
+                }
+                burning.push((loaded, running));
+            }
+        }
+        let effects: Vec<_> = (burning.iter())
+            .map(|(effect, running)| ShownEffect {
+                effect,
+                running,
+                part: 1.0,
+            })
+            .collect();
+        lights.extend(lamps_of(&effects));
+
+        let bounds: BTreeMap<&str, (Vec3, f32)> = (models.iter())
+            .filter_map(|(name, model)| Some((name.as_str(), bounds(model.solid.vertices())?)))
+            .collect();
+        let round: Vec<(Vec3, f32)> = (entities.iter())
+            .filter_map(|entity| {
+                let model = entity.components.model.as_ref()?;
+                let (middle, radius) = bounds.get(model.asset.as_str())?;
+                let at = places[&entity.id];
+                let scale = at.scale.abs();
+                let scale = scale.x.max(scale.y).max(scale.z);
+                Some((at.transform_point(*middle), radius * scale))
+            })
+            .collect();
+        let size = [edge as u32 * 2, edge as u32 * 9 / 8];
+        let view = view_of(&entities, &places, &round, size)
+            .or_else(|| {
+                let (middle, radius) = around(&round).unwrap_or((Vec3::ZERO, 10.0));
+                look_at(middle.into(), f64::from(radius.max(0.1)), size)
+            })
+            .ok_or_else(|| Failed::File(NO_CAMERA.to_owned()))?;
+
+        let ground = level.terrain.as_ref().map(Ground::new);
+        let sky = level.world.sky.texture.as_deref().and_then(path_of);
+        let sky = sky.and_then(|path| fs::read(root.join(path)).ok());
+        let picture = world::Picture {
+            view,
+            sky: &level.world.sky,
+            sun: level.world.sun.as_ref(),
+            fog: level.world.fog.as_ref(),
+            models: shown,
+            far: Vec::new(),
+            lights,
+            effects,
+        };
+        let there = There {
+            models: Some(&models),
+            pictures: &pictures,
+            ground: ground.as_ref(),
+            sky: sky.as_deref(),
+        };
+        self.scene(&there, &picture, size, edge)
+    }
+
+    /// Draws a picture of the game's world, and lets go of everything it needed.
+    fn scene(
+        &mut self,
+        there: &There<'_>,
+        picture: &world::Picture<'_>,
+        size: [u32; 2],
+        edge: usize,
+    ) -> Result<Small, Failed> {
+        let (capture, show) = (&mut self.capture, &mut self.show);
+        let renderer = capture.renderer_mut();
+        // Those that the renderer refuses are left out of the picture.
+        let models = there.models.into_iter().flatten();
+        show.set_models(models.map(|(name, model)| (name.as_str(), model)), renderer);
+        let pictures = there.pictures.iter();
+        let pictures = pictures.map(|(name, picture)| (name.as_str(), picture));
+        show.set_pictures(pictures, renderer);
+        let set = (show.set_ground(there.ground, renderer)).and_then(|()| {
+            show.set_sky(there.sky, renderer)
+                .or_else(|_| show.set_sky(None, renderer))
+        });
+        let drawn = match set {
+            Ok(()) => show.frame(picture, 0.0, |frame| {
+                let drawn = capture.capture(frame, size[0], size[1]);
+                drawn.map_err(|e| e.to_string())
+            }),
+            Err(error) => Err(error),
+        };
+        let renderer = capture.renderer_mut();
+        show.set_models(std::iter::empty(), renderer);
+        show.set_pictures(std::iter::empty(), renderer);
+        let freed = (show.set_ground(None, renderer)).and_then(|()| show.set_sky(None, renderer));
+        show.take_notes();
+        let drawn = drawn.and_then(|drawn| freed.map(|()| drawn));
+        drawn
+            .map(|drawn| small(&drawn, edge))
+            .map_err(|error| self.failed(error))
+    }
+}
+
+/// What a scene needs besides its [`world::Picture`].
+struct There<'a> {
+    models: Option<&'a BTreeMap<String, Arc<Model>>>,
+    pictures: &'a Pictures,
+    ground: Option<&'a Ground>,
+    sky: Option<&'a [u8]>,
+}
+
+fn read_model(root: &Path, path: &str) -> Result<Model, String> {
+    let bytes = fs::read(root.join(path)).map_err(|e| e.to_string())?;
+    Model::new(bytes, |uri| {
+        let beside = resolve_uri(folder_of(path), uri).ok_or("it points outside the project")?;
+        fs::read(root.join(beside)).map_err(|e| e.to_string())
+    })
+}
+
+/// Where everything is in the world. `entities` are in ascending order of their ids, but a parent
+/// can come after its children.
+fn places(entities: &[ResolvedEntity]) -> BTreeMap<u64, Transform> {
+    let by_id: BTreeMap<u64, &ResolvedEntity> = entities.iter().map(|it| (it.id, it)).collect();
+    let mut out: BTreeMap<u64, Transform> = BTreeMap::new();
+    for entity in entities {
+        // Up to one that is known, and back down. A checked level has no loops.
+        let mut way = Vec::new();
+        let mut next = Some(entity.id);
+        while let Some(it) = next.and_then(|id| by_id.get(&id))
+            && !out.contains_key(&it.id)
+        {
+            way.push(*it);
+            next = it.parent;
+        }
+        for it in way.into_iter().rev() {
+            let above = it.parent.and_then(|parent| out.get(&parent)).copied();
+            let at = above.map_or(it.transform, |above| place(above, it.transform));
+            out.insert(it.id, at);
+        }
+    }
+    out
+}
+
+/// The middle of a box around the points, and how far it reaches from there.
+fn bounds(points: &[Vec3]) -> Option<(Vec3, f32)> {
+    let first = *points.first()?;
+    let (low, high) = (points.iter()).fold((first, first), |(low, high), &at| {
+        (low.min(at), high.max(at))
+    });
+    let middle = (low + high) * 0.5;
+    Some((middle, (high - middle).length()))
+}
+
+fn around(round: &[(Vec3, f32)]) -> Option<(Vec3, f32)> {
+    let ends = |&(middle, radius): &(Vec3, f32)| {
+        let reach = Vec3::new(radius, radius, radius);
+        [middle - reach, middle + reach]
+    };
+    let points: Vec<Vec3> = round.iter().flat_map(ends).collect();
+    // The corners of the box are farther away than anything in it.
+    bounds(&points).map(|(middle, radius)| (middle, radius / 3_f32.sqrt()))
+}
+
+/// Through the camera that the level begins with, if it sees any model from there. Often a script
+/// moves it to its place first.
+fn view_of(
+    entities: &[ResolvedEntity],
+    places: &BTreeMap<u64, Transform>,
+    round: &[(Vec3, f32)],
+    size: [u32; 2],
+) -> Option<world::View> {
+    let mut cameras = entities.iter().filter_map(|entity| {
+        let camera = entity.components.camera.as_ref()?;
+        Some((camera, places[&entity.id]))
+    });
+    let first = cameras.next()?;
+    let (camera, at) = match first.0.active {
+        true => first,
+        false => cameras.find(|(camera, _)| camera.active).unwrap_or(first),
+    };
+    let view = world::View {
+        eye: at.translation,
+        forward: at.rotation.rotate_vec(Vec3::Z * -1.0),
+        up: at.rotation.rotate_vec(Vec3::Y),
+        fov_y: camera.fov.to_radians(),
+        near: camera.near,
+        far: camera.far,
+    };
+    let aspect = size[0] as f32 / size[1] as f32;
+    let sees = |(middle, radius): &(Vec3, f32)| {
+        // Not from the inside, and not a speck.
+        let away = (*middle - view.eye).length();
+        let shows = away > *radius && away < radius * 100.0;
+        let at = view.project(*middle, aspect).filter(|_| shows);
+        at.is_some_and(|at| at.iter().all(|share| (0.05..0.95).contains(share)))
+    };
+    round.iter().any(sees).then_some(view)
+}
