@@ -1969,8 +1969,9 @@ impl Server {
         let next = guest.number + 1;
         out.varint(base.map_or(0, |base| u64::from(next - base.packet)), 4);
         // If it stood still until a moment ago, it does not drift there from its last place.
-        let still = known.and_then(Known::newest).map(|sent| sent.step);
-        let still = still.is_some_and(|step| step + 1 < tracked.since);
+        // That is said until it surely has arrived: without it, it would jump most of the way.
+        let still = known.and_then(|known| base.or(known.flight.front()));
+        let still = !created && still.is_none_or(|sent| sent.step + 1 < tracked.since);
         out.flag(still);
         if still {
             out.varint(u64::from(self.step - tracked.since), 2);

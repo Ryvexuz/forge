@@ -80,6 +80,8 @@ struct Sample {
 pub(super) struct Known {
     /// The outermost entity it belongs to.
     root: EntityId,
+    /// The step of the server that brought it here, or 0 if the level did.
+    made: Step,
     /// By packet, to read later ones against.
     bases: VecDeque<(u32, Rc<EntityState>)>,
     start: Rc<EntityState>,
@@ -92,10 +94,11 @@ pub(super) struct Known {
 }
 
 impl Known {
-    fn new(root: EntityId, start: EntityState) -> Self {
+    fn new(root: EntityId, start: EntityState, made: Step) -> Self {
         let start = Rc::new(start);
         Self {
             root,
+            made,
             bases: VecDeque::new(),
             shown: start.clone(),
             start,
@@ -824,7 +827,8 @@ impl Client {
                 let made = make_group(world, id, prefab.as_deref()).ok_or(game_net::OutOfBits)?;
                 for entity in &made {
                     let start = start_of(entity.id, entity.id == id, entity.transform);
-                    self.known.insert(entity.id, Known::new(id, start));
+                    self.known
+                        .insert(entity.id, Known::new(id, start, head.step));
                 }
                 self.groups.insert(id, (head.number, true));
                 self.changes.push_back((shown, Change::Make(id, made)));
@@ -837,7 +841,7 @@ impl Client {
             && self.group(world, root).1
         {
             let start = start_of(id, root == id, transform);
-            self.known.insert(id, Known::new(root, start));
+            self.known.insert(id, Known::new(root, start, 0));
         }
 
         let since = u32::try_from(input.varint(4)?).map_err(|_| game_net::OutOfBits)?;
@@ -891,7 +895,9 @@ impl Client {
         if let Some(ago) = still {
             let step = head.step.saturating_sub(ago + 1);
             let last = known.samples.back().map(|sample| sample.step);
-            if last.is_none_or(|last| last < step) {
+            // Nothing is known of what it did before it was here.
+            let begun = known.made.max(self.first.map_or(0, |(step, _)| step));
+            if last.is_none_or(|last| last < step) && step >= begun {
                 let state = known
                     .samples
                     .back()

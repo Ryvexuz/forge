@@ -173,6 +173,8 @@ loss a client is 17 to 19 steps ahead and shows the others 4 to 6 steps behind t
 
 - A snapshot has only what differs from the newest state that this client has confirmed, entity by
   entity. Lost packets are not repeated; the next one has what is still missing.
+- What begins to move comes with how long it stood still, again and again until the client has
+  confirmed that. So it starts from rest there too, also if the first packets are lost.
 - Places are rounded to 1/512 m. A turn takes 12 bits, or 32 if it is not upright. What nothing
   moved costs nothing.
 - If not everything fits, urgency decides: it grows with every snapshot that something waits, faster
