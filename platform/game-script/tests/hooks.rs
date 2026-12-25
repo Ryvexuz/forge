@@ -3,7 +3,7 @@
 mod common;
 
 use common::{build, cube, fault, no_faults, printed, script, single, steps, warnings};
-use game_script::ScriptValue;
+use game_script::{ScriptBinding, ScriptValue};
 use live_link::level_document::{Body, Components, Value};
 
 #[test]
@@ -426,4 +426,76 @@ fn the_game_can_destroy_an_entity_with_its_children() {
     ];
     assert_eq!(printed(&game), expected);
     assert!(game.scripts().state(1 << 50).is_none());
+}
+
+#[test]
+fn a_script_that_was_put_away_goes_on_where_it_was() {
+    let source = r#"
+        local state = persist({ visits = 0 })
+        function start() print("start", state.visits) end
+        function on_return() print("back", state.visits) end
+        function fixed_update()
+            state.visits += 1
+            task.delay(0, print, "never", state.visits)
+            print("random", math.random(1000000))
+        end
+    "#;
+    let run = |away: bool| {
+        let mut game = build()
+            .script("a", source)
+            .script("b", "function start() print('anew') end")
+            .entity(1, "a")
+            .entity(2, "b")
+            .start();
+        steps(&mut game, 1);
+        if away {
+            let binding = |name: &str| ScriptBinding {
+                script: format!("{name}.luau"),
+                ..ScriptBinding::default()
+            };
+            let scripts = game.scripts_mut();
+            let mut kept = scripts.put_away(&[1, 2]);
+            assert_eq!(kept.keys().copied().collect::<Vec<_>>(), [1]);
+            assert!(!scripts.is_running(1));
+            let kept = kept.remove(&1).unwrap();
+            scripts.bring_back(1, binding("a"), kept.clone());
+            // Away again before it ran, nothing is lost.
+            assert_eq!(scripts.put_away(&[1])[&1].state, kept.state);
+            scripts.bring_back(1, binding("a"), kept);
+            scripts.attach(2, binding("b"));
+        }
+        steps(&mut game, 1);
+        no_faults(&mut game);
+        let lines = printed(&game).into_iter().map(str::to_owned);
+        lines.collect::<Vec<_>>()
+    };
+    let lines = run(true);
+    let words: Vec<_> = lines.iter().map(|l| l.split(' ').next().unwrap()).collect();
+    assert_eq!(words, ["start", "anew", "random", "back", "anew", "random"]);
+    assert_eq!(lines[3], "back 1");
+    assert_ne!(lines[2], lines[5], "the numbers do not start over");
+    assert_eq!(run(true), lines);
+    assert!(run(false).contains(&"never 1".to_owned()));
+}
+
+#[test]
+fn a_world_without_parts_is_always_loaded() {
+    let mut game = single(
+        r#"
+        function start()
+            world.load_around("here", entity, 50)
+            world.load_around("here", nil)
+            entity:keep_loaded(true)
+            print(entity.valid, entity.asleep, world.is_loaded(vector.zero, 10))
+            print(pcall(world.layer, "night"))
+            print(pcall(world.load_around, "x", "a name"))
+        end
+        "#,
+    );
+    steps(&mut game, 1);
+    no_faults(&mut game);
+    let lines = printed(&game);
+    assert_eq!(lines[0], "true false true");
+    assert!(lines[1].contains("no layer `night`"), "{}", lines[1]);
+    assert!(lines[2].contains("not a string"), "{}", lines[2]);
 }

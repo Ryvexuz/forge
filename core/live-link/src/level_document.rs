@@ -27,7 +27,7 @@ mod validate;
 
 pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
-pub use expand::{ResolvedEntity, prefab_child_id};
+pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;

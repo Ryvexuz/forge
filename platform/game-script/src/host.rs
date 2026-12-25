@@ -6,6 +6,7 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
 use crate::net::{Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
+use crate::runtime::Event;
 use crate::value::ScriptValue;
 
 /// Stable id of an entity. Ids must stay below 2^53, which every id of a level file and
@@ -46,6 +47,21 @@ pub struct RayHit {
     pub point: Vec3,
     pub normal: Vec3,
     pub distance: f32,
+}
+
+/// Something that keeps its surroundings loaded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoadPoint {
+    pub at: LoadCenter,
+    /// In metres. `None` is as far as around a player.
+    pub reach: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LoadCenter {
+    Place(Vec3),
+    /// Goes along with the entity.
+    Entity(EntityId),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,6 +201,56 @@ pub trait GameHost {
 
     /// Output of `print` and `warn`, and every fault.
     fn log(&mut self, level: LogLevel, text: &str);
+
+    // What follows is for worlds that are loaded in parts. Without it everything is always there.
+
+    /// Whether the entity is still part of the game but not loaded, so that
+    /// [`GameHost::exists`] is false.
+    fn is_asleep(&self, _entity: EntityId) -> bool {
+        false
+    }
+
+    /// Keeps an event for an entity that is not loaded and sends it again when it is. False if
+    /// there is no such entity.
+    fn keep_event(&mut self, _entity: EntityId, _event: &Event) -> bool {
+        false
+    }
+
+    /// Loads what is around a place or an entity as if a player were there, under a name that a
+    /// later call replaces. `None` ends it. It also ends with the entity `by`.
+    fn load_around(
+        &mut self,
+        _by: EntityId,
+        _name: &str,
+        _around: Option<LoadPoint>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Whether everything within `reach` metres of a place is loaded.
+    fn is_loaded(&self, _at: Vec3, _reach: f32) -> bool {
+        true
+    }
+
+    /// Whether an entity stays loaded wherever the players are.
+    fn keep_loaded(&mut self, _entity: EntityId, _keep: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Reads what a prefab needs, so that spawning it later does not have to wait for files.
+    /// Returns whether everything is there.
+    fn preload(&mut self, _prefab: &str) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    /// Whether a layer of the level is on.
+    fn layer(&self, name: &str) -> Result<bool, String> {
+        Err(format!("the level has no layer `{name}`"))
+    }
+
+    fn set_layer(&mut self, name: &str, _on: bool) -> Result<(), String> {
+        Err(format!("the level has no layer `{name}`"))
+    }
 
     // What follows is for games that several people play. Without it one player plays alone.
 

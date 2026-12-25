@@ -5,10 +5,12 @@
 -- vector, Entity, lists, and tables with text keys. No functions.
 
 declare extern type Entity with
-	-- Read only: id, valid, name, parent, forward.
+	-- Read only: id, valid, asleep, name, parent, forward.
 	id: number
-	-- False once the entity is gone.
+	-- False once the entity is gone, and while the part of the world it is in is not loaded.
 	valid: boolean
+	-- Whether it is only not loaded. It becomes valid when somebody comes near.
+	asleep: boolean
 	name: string
 	parent: Entity?
 	-- World space, metres.
@@ -26,13 +28,15 @@ declare extern type Entity with
 	-- Reads a free property from the level or an earlier set.
 	function get(self, key: string): any
 	function set(self, key: string, value: any): ()
-	-- Calls on_event of this entity in the next fixed step.
+	-- Calls on_event of this entity in the next fixed step, or when it is loaded again.
 	function send(self, name: string, data: any?): ()
 	-- Runs a call that the script of this entity declares with `calls`, on the server or on the
 	-- computers of players. For calls to one player, the player comes before the arguments.
 	function call(self, name: string, ...: any): ()
 	-- Goes away at the end of this step, together with its children.
 	function destroy(self): ()
+	-- Whether it stays loaded wherever the players are.
+	function keep_loaded(self, keep: boolean): ()
 	function look_at(self, point: vector): ()
 	function play_animation(self, clip: string, options: { loop: boolean?, speed: number?, blend: number? }?): ()
 end
@@ -45,7 +49,7 @@ declare entity: Entity
 
 -- Declares the parameters a level can set, with defaults. Use `entity` as default for an entity.
 declare function parameters<T>(defaults: T): T
--- Declares state that a hot reload keeps.
+-- Declares state that a hot reload keeps, and a part of the world that is not loaded for a while.
 declare function persist<T>(defaults: T): T
 
 -- Lists the properties that players see, by entity:get. "owner" is for the entity's owner only.
@@ -85,6 +89,16 @@ declare world: {
 	broadcast: (name: string, data: any?) -> (),
 	-- The nearest solid thing. Skips `ignore` and its children.
 	raycast: (origin: vector, direction: vector, distance: number, ignore: Entity?) -> RayHit?,
+	-- For worlds that are loaded in parts. Loads what is within `reach` metres of a place or an
+	-- entity as if a player were there, until the same name is given another place or nil.
+	load_around: (name: string, center: (Entity | vector)?, reach: number?) -> (),
+	-- Whether everything within `reach` metres is loaded, 0 without it.
+	is_loaded: (place: vector, reach: number?) -> boolean,
+	-- Reads the models of a prefab ahead of time. Returns whether they are there.
+	preload: (prefab: string) -> boolean,
+	-- Layers are groups of entities that the level names.
+	layer: (name: string) -> boolean,
+	set_layer: (name: string, on: boolean) -> (),
 }
 
 declare audio: {
@@ -179,6 +193,8 @@ declare on_collision: (other: Entity, hit: Hit) -> ()
 -- Where the event was sent.
 declare on_event: (name: string, data: any, sender: Entity?) -> ()
 declare on_reload: () -> ()
+-- In place of `start` when the entity was there before and is loaded again.
+declare on_return: () -> ()
 declare on_destroy: () -> ()
 -- Steers an entity by the input of its owner, on the server and at once on the owner's computer.
 declare control: (dt: number) -> ()

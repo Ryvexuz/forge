@@ -47,7 +47,8 @@ luau-lsp analyze --platform=standard --definitions=types/forge.d.luau --base-lua
 One fixed step, `ScriptRuntime::fixed_update`. Entities always go by ascending id.
 
 1. Time advances. Work limits start anew.
-2. New scripts load, all of them. Then `start` runs for each, and then `client_start`.
+2. New scripts load, all of them. Then `start` runs for each, or `on_return` for one that was there
+   before, and then `client_start`.
 3. `on_player_left` and `on_player_joined`, in the order it happened.
 4. Contacts from physics: exits, then enters, then collisions, by ids. Both sides are told.
 5. Calls from players, then events sent before this step, oldest first. Events sent during the step
@@ -120,6 +121,22 @@ end
   have, such as sparks, and move those.
 - **Hits.** `net.raycast` on the server finds things where the player saw them who called or whose
   entity is controlled.
+
+## Worlds that are loaded in parts
+
+A large level is not in memory as a whole. Entities far from every player sleep: they are not in the
+world, their scripts do not run, and time stands still for them. They come back as they were.
+
+- `entity.valid` is false for something that sleeps, `entity.asleep` is true. `world.find` and
+  `world.find_all` see only what is loaded. An entity in a parameter or a variable stays the right one
+  and is valid again when it is back.
+- An event sent to something that sleeps waits for it, up to 16 for each entity.
+- Going to sleep ends the timers and tasks of a script. Its `persist` table and its random numbers are
+  kept. When it is back, the body of the script runs again and then `on_return`, if the script has it,
+  or else `start`. A `start` that sets up what `persist` keeps should therefore come with an
+  `on_return` that does not. `on_destroy` does not run.
+- `world.load_around`, `entity:keep_loaded` and layers say what else is loaded, `world.is_loaded`
+  whether it is there, and `world.preload` reads the models of something that will be spawned.
 
 ## Replays
 
