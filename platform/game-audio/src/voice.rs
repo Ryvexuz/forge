@@ -71,6 +71,8 @@ pub struct PlayParams {
     pub pitch: f32,
     /// Sample-accurate mixer clock frame at which playback begins (`0` = immediately).
     pub start_frame: u64,
+    /// Initial source sample cursor offset (used e.g. for musical matching-position transitions).
+    pub start_offset_frames: u64,
     /// Optional seamless loop region `[start_frame, end_frame)`.
     pub loop_region: Option<LoopRegion>,
     /// Optional 3D spatial source configuration (`None` = 2D non-spatial).
@@ -105,6 +107,7 @@ impl PlayParams {
             gain: 1.0,
             pitch: 1.0,
             start_frame: 0,
+            start_offset_frames: 0,
             loop_region: None,
             spatial: None,
             occlusion: OcclusionResult::unobstructed(),
@@ -331,7 +334,7 @@ impl VirtualVoiceSlot {
         self.source = source;
         self.source_rate = source_rate.max(1);
         self.source_channels = source_channels.clamp(1, 8);
-        self.cursor = 0.0;
+        self.cursor = params.start_offset_frames as f64;
         self.has_looped = false;
         self.loop_region = params.loop_region;
         self.user_gain = if params.gain.is_finite() {
@@ -528,6 +531,8 @@ pub(crate) struct VoiceSlot {
     pub virtualize_mode: VirtualizeMode,
     pub birth_frame: u64,
     pub start_frame: u64,
+    pub scheduled_stop_frame: Option<u64>,
+    pub scheduled_stop_fade: Option<u32>,
     pub source: VoiceSource,
     pub source_rate: u32,
     pub source_channels: u16,
@@ -570,6 +575,8 @@ impl VoiceSlot {
             virtualize_mode: VirtualizeMode::Disabled,
             birth_frame: 0,
             start_frame: 0,
+            scheduled_stop_frame: None,
+            scheduled_stop_fade: None,
             source: VoiceSource::Empty,
             source_rate: sample_rate,
             source_channels: 1,
@@ -623,10 +630,12 @@ impl VoiceSlot {
         self.virtualize_mode = params.effective_virtualize_mode();
         self.birth_frame = now_frame;
         self.start_frame = params.start_frame;
+        self.scheduled_stop_frame = None;
+        self.scheduled_stop_fade = None;
         self.source = source;
         self.source_rate = source_rate.max(1);
         self.source_channels = source_channels.clamp(1, 8);
-        self.cursor = 0.0;
+        self.cursor = params.start_offset_frames as f64;
         self.has_looped = false;
         self.loop_region = params.loop_region;
         self.user_gain = if params.gain.is_finite() {
@@ -680,6 +689,8 @@ impl VoiceSlot {
         self.virtualize_mode = virt.virtualize_mode;
         self.birth_frame = virt.birth_frame;
         self.start_frame = virt.start_frame.max(now_frame);
+        self.scheduled_stop_frame = None;
+        self.scheduled_stop_fade = None;
         self.source = source;
         self.source_rate = virt.source_rate;
         self.source_channels = virt.source_channels;
@@ -912,6 +923,8 @@ impl VoiceSlot {
         ) {
             return;
         }
+        self.scheduled_stop_frame = None;
+        self.scheduled_stop_fade = None;
         self.lifecycle = VoiceLifecycle::Stopping;
         let frames = fade_frames.unwrap_or(self.smooth_frames);
         if frames == 0 {
@@ -919,6 +932,23 @@ impl VoiceSlot {
             self.mark_pending_retire();
         } else {
             self.fade_smoother.set_target(0.0, frames);
+        }
+    }
+
+    /// Schedules a sample-accurate stop beginning at `stop_frame` (if `stop_frame <= now_frame`,
+    /// begins stopping immediately).
+    pub fn schedule_stop(&mut self, stop_frame: u64, fade_frames: Option<u32>, now_frame: u64) {
+        if !matches!(
+            self.lifecycle,
+            VoiceLifecycle::Active | VoiceLifecycle::Stopping | VoiceLifecycle::Virtualizing
+        ) {
+            return;
+        }
+        if stop_frame <= now_frame {
+            self.begin_stop(fade_frames);
+        } else {
+            self.scheduled_stop_frame = Some(stop_frame);
+            self.scheduled_stop_fade = fade_frames;
         }
     }
 
@@ -1040,7 +1070,12 @@ impl VoiceSlot {
             || self.pan_smoothers[..out_channels]
                 .iter()
                 .any(Smoother::is_ramping);
+        let stop_due_this_block = self
+            .scheduled_stop_frame
+            .is_some_and(|sf| sf < block_end_frame);
+
         if !lpf_active
+            && !stop_due_this_block
             && self.marker_count == 0
             && self.lifecycle == VoiceLifecycle::Active
             && src_ch == 1
@@ -1244,6 +1279,17 @@ impl VoiceSlot {
 
         let mut outcome = RenderOutcome::Running;
         for frame in start_offset..frames {
+            let cur_mixer_frame = block_start_frame + frame as u64;
+            if let Some(sf) = self.scheduled_stop_frame
+                && cur_mixer_frame >= sf
+            {
+                let fade = self.scheduled_stop_fade;
+                self.begin_stop(fade);
+                if self.lifecycle == VoiceLifecycle::PendingRetire {
+                    outcome = RenderOutcome::Finished;
+                    break;
+                }
+            }
             let gain = self.gain_smoother.next_value() * self.fade_smoother.next_value();
             let rev_send = self.reverb_send.next_value();
             let lpf_mix = self.lpf_mix.next_value();

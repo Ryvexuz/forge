@@ -70,7 +70,10 @@ pub use limits::AudioLimits;
 pub use mixer::{
     DEFAULT_MAX_VIRTUAL_VOICES, DEFAULT_VIRTUALIZE_THRESHOLD, MIN_VOICES, Mixer, MixerConfig,
 };
-pub use music::{InteractiveMusic, MusicLayer};
+pub use music::{
+    BridgeSegment, InteractiveMusic, MusicLayer, MusicPlaylist, MusicSegment, MusicSegmentLayer,
+    MusicSystem, PlaylistMode, SyncPoint, TimeSignature, TransitionMode, TransitionRule,
+};
 pub use output::LiveOutput;
 pub use queue::{QueueConsumer, QueueProducer, spsc_queue};
 pub use resampler::{LoopRegion, SincTable};

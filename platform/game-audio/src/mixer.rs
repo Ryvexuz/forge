@@ -84,6 +84,9 @@ pub struct MixerConfig {
     pub force_scalar_resampler: bool,
     /// Optional custom acyclic submix graph (`None` uses the default five-bus layout).
     pub submix_graph: Option<SubmixGraphDesc>,
+    /// Initial mixer sample clock frame (default `0`; useful for starting offline renders at an
+    /// arbitrary timeline offset).
+    pub initial_frame: u64,
 }
 
 impl Default for MixerConfig {
@@ -104,6 +107,7 @@ impl Default for MixerConfig {
             smooth_frames: None,
             force_scalar_resampler: false,
             submix_graph: None,
+            initial_frame: 0,
         }
     }
 }
@@ -194,7 +198,7 @@ impl Mixer {
             channels,
             smooth_frames,
             virtualize_threshold,
-            mixer_frame: 0,
+            mixer_frame: config.initial_frame,
             listener: Listener::default(),
             doppler: config.doppler,
             sinc_table,
@@ -679,6 +683,22 @@ impl Mixer {
                     let _ = self.event_tx.try_push(AudioEvent::VoiceFinished {
                         voice_id,
                         mixer_frame: self.mixer_frame,
+                    });
+                }
+            }
+            Command::StopVoiceAt {
+                voice_id,
+                stop_frame,
+                fade_frames,
+            } => {
+                let now = self.mixer_frame;
+                if let Some(voice) = self.find_voice_mut(voice_id) {
+                    voice.schedule_stop(stop_frame, fade_frames, now);
+                } else if let Some(v_idx) = self.find_virtual_index(voice_id) {
+                    self.retire_virtual_slot(v_idx);
+                    let _ = self.event_tx.try_push(AudioEvent::VoiceFinished {
+                        voice_id,
+                        mixer_frame: now,
                     });
                 }
             }

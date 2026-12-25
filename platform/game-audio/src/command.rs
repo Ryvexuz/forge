@@ -29,6 +29,12 @@ pub enum Command {
         voice_id: VoiceId,
         fade_frames: Option<u32>,
     },
+    /// Schedule a sample-accurate stop at `stop_frame` (`fade_frames == Some(0)` = hard cut).
+    StopVoiceAt {
+        voice_id: VoiceId,
+        stop_frame: u64,
+        fade_frames: Option<u32>,
+    },
     /// Smoothly stop all active and virtualized voices.
     StopAll { fade_frames: Option<u32> },
     /// Update a playing or virtualized voice's linear gain smoothly.

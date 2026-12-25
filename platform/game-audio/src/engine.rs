@@ -290,6 +290,21 @@ impl AudioEngine {
         })
     }
 
+    /// Schedules a sample-accurate stop at `stop_frame` (`fade_frames == Some(0)` for a hard cut).
+    pub fn stop_voice_at(
+        &mut self,
+        voice_id: VoiceId,
+        stop_frame: u64,
+        fade_frames: Option<u32>,
+    ) -> Result<(), AudioError> {
+        self.tracked_spatial.remove(&voice_id);
+        self.send(Command::StopVoiceAt {
+            voice_id,
+            stop_frame,
+            fade_frames,
+        })
+    }
+
     pub fn stop_all(&mut self, fade_frames: Option<u32>) -> Result<(), AudioError> {
         self.tracked_spatial.clear();
         self.send(Command::StopAll { fade_frames })
