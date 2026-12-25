@@ -8,12 +8,21 @@ until 3000 me down = true
 expect heard fall
 wait 30
 expect reads "You are down"
-hold w
+# The gun fell out of the hands.
+until 60 "Rivet gun" y < 0.3
+# The body slides on a moment after the blow. Once it lies still, walking does not move it.
 wait 60
+until 120 me speed < 0.1
+hold w
+wait 30
+expect me speed < 0.1
+wait 30
 expect me speed < 0.1
 let go w
 until 460 me down = false
 wait 5
 expect me hp > 50
+wait 60
+expect "Rivet gun" y > 0.8
 expect me z < 9
 expect playing

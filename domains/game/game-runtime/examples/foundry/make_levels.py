@@ -122,14 +122,23 @@ def people(level):
         level.prefab(f"worker_{seat}", ("Worker", [
             f"model @models/worker_{seat}.glb graph @models/worker.bsanim", "collider capsule 0.34 1.8 character 75 friction 0 bounce 0 offset 0 0.9 0",
             "script @scripts/worker.luau", "tags worker"]))
+    in_hands(level)
+
+
+def in_hands(level):
+    """What people carry. It falls to the ground when somebody lets go of it."""
+    level.prefab("rivet_gun", ("Rivet gun", ["model @models/rivet_gun.glb", "collider box 0.1 0.22 0.6 dynamic 5 friction 0.7 offset 0 -0.02 -0.2"]),
+                 ("Barrel", 1, ["model @models/rivet_barrel.glb", "script @scripts/barrel_of_gun.luau"]))
+    level.prefab("hod", ("Hod", ["model @models/hod.glb", "collider box 0.4 0.24 0.34 dynamic 12 friction 0.8"]))
 
 
 def machines(level):
-    for kind, wide, high, speed, size, priority in (("scrapper", 0.42, 1.3, 3.7, "small", 40), ("breaker", 0.95, 2.2, 1.9, "big", 160),
-                                                    ("spitter", 0.52, 2.0, 2.3, "small", 90), ("colossus", 1.0, 4.2, 1.5, "giant", 250)):
+    for kind, wide, high, speed, size, priority, mass in (
+            ("scrapper", 0.42, 1.3, 3.7, "small", 40, 90), ("breaker", 0.95, 2.2, 1.9, "big", 160, 500),
+            ("spitter", 0.52, 2.0, 2.3, "small", 90, 160), ("colossus", 1.0, 4.2, 1.5, "giant", 250, 2000)):
         nodes = [(kind.capitalize(), [
             f'model @models/{kind}.glb animation "walk"', f"collider capsule {wide} {high} kinematic friction 0.2 bounce 0 offset 0 {high / 2} 0",
-            f"walker speed {speed} acceleration {10 if size == 'small' else 5} priority {priority} size {size}", "script @scripts/machine.luau", f'param kind text "{kind}"', "tags machine"])]
+            f"walker speed {speed} acceleration {10 if size == 'small' else 5} priority {priority} size {size}", f"ragdoll mass {mass}", "script @scripts/machine.luau", f'param kind text "{kind}"', "tags machine"])]
         if kind in ("breaker", "colossus"):
             y, z = (1.5, 1.2) if kind == "breaker" else (4.0, 0.3)
             nodes.append(("Smoke", 1, [f"position 0 {y} {z}", f"effect @effects/exhaust.bsfx size {1 if kind == 'breaker' else 1.8}"]))
@@ -190,7 +199,10 @@ def menu():
     for (x, z), turn in SOFT.items():
         e("Brick wall", (x, 0, z), turn, "model @models/soft_wall.glb")
     for seat, clip, x, z, turn in ((1, "idle", 5.6, 6.4, 40), (2, "work", 1.4, 5.0, 10), (3, "loaded", -2.6, 6.6, 60)):
-        e("Worker", (x, 0, z), turn, f'model @models/worker_{seat}.glb animation "{clip}"')
+        worker = e("Worker", (x, 0, z), turn, f'model @models/worker_{seat}.glb animation "{clip}"')
+        for title, joint, models in (("Rivet gun", "gun", ("rivet_gun", "rivet_barrel")), ("Hod", "load", ("hod",) if clip == "loaded" else ())):
+            for model in models:
+                e(title, (0, 0, 0), 0, f"parent {worker}", f'parent-joint "{joint}"', f"model @models/{model}.glb")
     fire_light(level)
     level.write("menu")
 
