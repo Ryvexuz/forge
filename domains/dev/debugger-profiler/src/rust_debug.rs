@@ -684,7 +684,11 @@ impl RustDebugSession {
             }
         };
         if outside {
-            return Err(invalid("stop outside selected source or breakpoint line"));
+            return Err(invalid(&format!(
+                "stop outside selected source or breakpoint line ({} {})",
+                hit.reason,
+                hit.description.as_deref().unwrap_or_default()
+            )));
         }
         if frames.len() > 256 || frames.iter().map(|f| f.name.len()).sum::<usize>() > 16384 {
             return Err(invalid("stack exceeds 256 frames or 16 KiB of names"));
@@ -901,6 +905,21 @@ impl RustDebugSession {
                         && hit.description.as_deref() == Some("signal SIGSTOP") =>
                 {
                     hit.reason = "pause".to_owned();
+                    hit
+                }
+                // Windows has no such signal. LLDB breaks in on a thread of its own and
+                // reports the breakpoint exception there. The sampled thread stays ours.
+                LldbDapEvent::Stopped(mut hit)
+                    if cfg!(windows)
+                        && requested
+                        && hit.reason == "exception"
+                        && hit
+                            .description
+                            .as_deref()
+                            .is_some_and(|text| text.contains("0x80000003")) =>
+                {
+                    hit.reason = "pause".to_owned();
+                    hit.thread_id = Some(thread_id);
                     hit
                 }
                 LldbDapEvent::Stopped(hit) => hit,

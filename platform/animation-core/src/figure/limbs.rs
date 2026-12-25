@@ -8,8 +8,11 @@
 use foundation::vec::DVec3;
 use scene::gltf::GlbDocument;
 
+use super::guard::Guard;
+use super::legs::Legs;
 use super::{Figure, plain_name};
 use crate::AnimError;
+use crate::dangle::Capsule;
 use crate::math::{Mat4, Quat, Vec3};
 use crate::skeleton::Pose;
 
@@ -38,6 +41,25 @@ pub enum LimbShape {
 }
 
 impl LimbShape {
+    /// The same as a capsule, for a shape at a place.
+    pub fn capsule(self, (turn, at): Placed) -> Capsule {
+        let (way, radius) = match self {
+            Self::Capsule { radius, half } => (Vec3::Y * (half - radius), radius),
+            Self::Box(half) => {
+                // Along its longest side, and as thick as the next.
+                let mut sides = [(half.x, Vec3::X), (half.y, Vec3::Y), (half.z, Vec3::Z)];
+                sides.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let [(long, way), (radius, _), _] = sides;
+                (way * (long - radius), radius)
+            }
+        };
+        let way = turn.rotate_vec3(way);
+        Capsule {
+            ends: [at - way, at + way],
+            radius,
+        }
+    }
+
     pub fn volume(self) -> f64 {
         use std::f64::consts::PI;
         match self {
@@ -83,10 +105,13 @@ pub struct Limbs {
     pub rest: Vec<Placed>,
     /// Which way the figure looks.
     pub front: Vec3,
+    pub guard: Guard,
+    /// `None` for whoever does not go on two legs with knees and feet.
+    pub legs: Option<Legs>,
 }
 
 /// Part of the surface: points in the model at rest, and how much surface each stands for.
-type Skin = Vec<(Vec3, f64)>;
+pub(super) type Skin = Vec<(Vec3, f64)>;
 
 /// What names say about a joint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +158,7 @@ fn role(name: &str) -> Role {
 }
 
 /// Turns of all joints of a pose, and where they are. Sizes count for the places only.
-fn placed(figure: &Figure, pose: &Pose) -> Result<Vec<Placed>, AnimError> {
+pub(super) fn placed(figure: &Figure, pose: &Pose) -> Result<Vec<Placed>, AnimError> {
     let worlds = figure.skeleton.compute_world_transforms(pose)?;
     let mut out: Vec<Placed> = Vec::with_capacity(worlds.len());
     for ((joint, local), world) in (figure.skeleton.joints.iter())
@@ -212,7 +237,7 @@ fn middle_of(skin: &Skin) -> Vec3 {
 }
 
 /// From where to where a surface reaches along a direction, without its spikes.
-fn reach(skin: &Skin, along: Vec3) -> [f64; 2] {
+pub(super) fn reach(skin: &Skin, along: Vec3) -> [f64; 2] {
     let mut ways: Vec<(f64, f64)> = skin
         .iter()
         .map(|(at, size)| (at.dot(along), *size))
@@ -307,12 +332,27 @@ impl Figure {
     /// `None` for a figure without a surface to put shapes around, or one that is squeezed by what
     /// is above its skeleton. `document` is the one that this was made of.
     pub fn limbs(&self, document: &GlbDocument) -> Result<Option<Limbs>, AnimError> {
+        self.limbs_without(document, |_| false)
+    }
+
+    /// Like [`Self::limbs`], as if the figure had no surface on some of its joints: a body without
+    /// its cape and its hair.
+    pub fn limbs_without(
+        &self,
+        document: &GlbDocument,
+        without: impl Fn(usize) -> bool,
+    ) -> Result<Option<Limbs>, AnimError> {
         if self.above.iter().any(|above| *above != Mat4::IDENTITY) {
             return Ok(None);
         }
         let joints = &self.skeleton.joints;
         let rest = placed(self, &self.skeleton.rest_pose())?;
-        let skins = surface(self, document)?;
+        let mut skins = surface(self, document)?;
+        for (joint, skin) in skins.iter_mut().enumerate() {
+            if without(joint) {
+                skin.clear();
+            }
+        }
         let points = || skins.iter().flatten().map(|(at, _)| *at);
         let Some(first) = points().next() else {
             return Ok(None);
@@ -371,12 +411,22 @@ impl Figure {
             .iter()
             .map(|limb| middle_of(&skins[limb.joint]))
             .collect();
-        let front = self.bends(&mut all, &middles, low.y);
-        let rest = all
+        let (front, shins) = self.bends(&mut all, &middles, low.y);
+        let legs = Legs::new(&self.skeleton, &rest, (&all, &skins), &shins, low.y, front);
+        let rest: Vec<Placed> = all
             .iter()
             .map(|limb| limb.shape_at(rest[limb.joint]))
             .collect();
-        Ok(Some(Limbs { all, rest, front }))
+        let is = |limb: usize, one: Role| role(&joints[all[limb].joint].name) == one;
+        let is_arm = |limb| is(limb, Role::UpperArm);
+        let guard = Guard::new(&all, &rest, is_arm, |limb| is(limb, Role::Head));
+        Ok(Some(Limbs {
+            all,
+            rest,
+            front,
+            guard,
+            legs,
+        }))
     }
 
     /// The joint whose limb each joint belongs to, and the surface of every limb. What is short
@@ -414,8 +464,9 @@ impl Figure {
         (owner, skins)
     }
 
-    /// Finds out how each limb bends. Returns where the front of the figure is.
-    fn bends(&self, all: &mut [Limb], middles: &[Vec3], ground: f64) -> Vec3 {
+    /// Finds out how each limb bends. Returns where the front of the figure is, and the limbs below
+    /// a knee.
+    fn bends(&self, all: &mut [Limb], middles: &[Vec3], ground: f64) -> (Vec3, Vec<usize>) {
         let roles: Vec<Role> = (all.iter())
             .map(|limb| role(&self.skeleton.joints[limb.joint].name))
             .collect();
@@ -537,22 +588,24 @@ impl Figure {
                 Bend::Cone { axis, swing, twist }
             })
             .collect();
+        let shins = (0..all.len()).filter(|limb| knees[*limb] && is_leg(*limb));
+        let shins = shins.collect();
         for (limb, bend) in all.iter_mut().zip(bends) {
             limb.bend = bend;
         }
-        front
+        (front, shins)
     }
 }
 
 impl Limb {
-    fn shape_at(&self, joint: Placed) -> Placed {
+    pub(super) fn shape_at(&self, joint: Placed) -> Placed {
         (
             (joint.0 * self.middle.0).normalized(),
             joint.1 + joint.0.rotate_vec3(self.middle.1),
         )
     }
 
-    fn joint_at(&self, shape: Placed) -> Placed {
+    pub(super) fn joint_at(&self, shape: Placed) -> Placed {
         let turn = (shape.0 * self.middle.0.conjugate()).normalized();
         (turn, shape.1 - turn.rotate_vec3(self.middle.1))
     }
@@ -564,6 +617,49 @@ impl Limbs {
         let joints = placed(figure, pose)?;
         let all = self.all.iter();
         Ok(all.map(|limb| limb.shape_at(joints[limb.joint])).collect())
+    }
+
+    /// How the joint of a limb is turned in the model at rest.
+    pub(super) fn turned_at_rest(&self, limb: usize) -> Quat {
+        self.all[limb].joint_at(self.rest[limb]).0
+    }
+
+    /// The limb that is closest to a place.
+    pub fn nearest(&self, shapes: &[Placed], at: Vec3) -> usize {
+        let away = |(limb, (turn, middle)): (&Limb, &Placed)| {
+            let v = turn.conjugate().rotate_vec3(at - *middle);
+            match limb.shape {
+                LimbShape::Capsule { radius, half } => {
+                    let straight = half - radius;
+                    let along = v.y - v.y.clamp(-straight, straight);
+                    Vec3::new(v.x, along, v.z).length() - radius
+                }
+                LimbShape::Box(half) => {
+                    let off = |v: f64, half: f64| v.abs() - half;
+                    let [x, y, z] = [off(v.x, half.x), off(v.y, half.y), off(v.z, half.z)];
+                    let out = Vec3::new(x.max(0.0), y.max(0.0), z.max(0.0)).length();
+                    out + x.max(y).max(z).min(0.0)
+                }
+            }
+        };
+        let all = self.all.iter().zip(shapes).map(away).enumerate();
+        let nearest = all.min_by(|a, b| a.1.total_cmp(&b.1));
+        nearest.map_or(0, |(limb, _)| limb)
+    }
+
+    /// The axis of a knee or an elbow in the space of the figure, and how far it is bent from how
+    /// the model rests. `None` for what does not bend like that.
+    pub fn hinge(&self, limb: usize, shapes: &[Placed]) -> Option<(Vec3, f64)> {
+        let one = self.all.get(limb)?;
+        let (Bend::Hinge { axis, .. }, Some(parent)) = (one.bend, one.parent) else {
+            return None;
+        };
+        let since = |limb: usize| Some(shapes.get(limb)?.0 * self.rest[limb].0.conjugate());
+        let (above, own) = (since(parent)?, since(limb)?);
+        let bent = above.conjugate() * own;
+        let sine = Vec3::new(bent.x, bent.y, bent.z).dot(axis);
+        let angle = 2.0 * (sine * bent.w.signum()).atan2(bent.w.abs());
+        Some((above.rotate_vec3(axis), angle))
     }
 
     /// Turns a pose so that the limbs are at `shapes`. Bones keep their length, so what hangs on

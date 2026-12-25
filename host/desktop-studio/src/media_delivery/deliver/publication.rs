@@ -638,6 +638,7 @@ impl Drop for Staged {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foundation::path::Canonical as _;
 
     const ROLES: [&str; 3] = ["movie", "wav", "manifest"];
 
@@ -657,7 +658,7 @@ mod tests {
                 NEXT_DELIVER_STAGE.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
-            let path = path.canonicalize().unwrap();
+            let path = path.canonical().unwrap();
             if previous {
                 for role in ROLES {
                     fs::write(path.join(role), format!("old {role}")).unwrap();

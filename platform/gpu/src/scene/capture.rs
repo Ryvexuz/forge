@@ -173,7 +173,9 @@ impl SceneCapture {
                 let _ = sender.send(result);
             });
         crate::wait_idle(&ctx.device);
-        match receiver.try_recv() {
+        // Another thread that asks the device at the same moment can be the one that runs the callback,
+        // so it may still be under way here.
+        match receiver.recv() {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(GpuError::BufferMap(e.to_string())),
             Err(e) => return Err(GpuError::BufferMap(e.to_string())),

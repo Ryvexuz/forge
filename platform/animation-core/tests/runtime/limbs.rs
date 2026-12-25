@@ -1,8 +1,11 @@
 //! A person made of boxes, taken apart into limbs for physics.
 
 use animation_core::figure::Figure;
+use animation_core::figure::flinch::Flinch;
+use animation_core::figure::legs::Footwork;
 use animation_core::figure::limbs::{Bend, LimbShape, Limbs, Placed};
 use animation_core::math::{Quat, Transform, Vec3};
+use animation_core::skeleton::Pose;
 use scene::gltf::{GlbDocument, GlbMesh, GlbNode, GlbPlace, GlbPrimitive, GlbSkin, GlbVrmMetadata};
 
 type At = [f64; 3];
@@ -404,6 +407,275 @@ fn a_pose_goes_to_limbs_and_back() {
             assert!((a.translation - b.translation).length() < 1e-6);
             assert!(a.rotation.angle_between(b.rotation) < 1e-6);
         }
+    }
+}
+
+/// Where the end of a limb is that is away from its joint.
+fn tip(limbs: &Limbs, shapes: &[Placed], limb: usize) -> Vec3 {
+    let (turn, middle) = shapes[limb];
+    let LimbShape::Capsule { half, .. } = limbs.all[limb].shape else {
+        return middle;
+    };
+    let ends = [half, -half].map(|y| middle + turn.rotate_vec3(Vec3::Y * y));
+    // The model stands or holds its arms out, so this is the lower or the outer one.
+    let out = |at: Vec3| at.x.abs() * 4.0 - at.y;
+    if out(ends[0]) > out(ends[1]) {
+        ends[0]
+    } else {
+        ends[1]
+    }
+}
+
+#[test]
+fn somebody_who_is_hit_gives_way_and_comes_back() {
+    let (figure, limbs) = limbs(&bones(), 1.0);
+    let rest = figure.skeleton.rest_pose();
+    let shapes = limbs.placed(&figure, &rest).unwrap();
+    let limb = |name: &str| find(&figure, &limbs, name);
+    // Runs until it is over and returns how far each limb got at most, with the steps it took.
+    let hit = |at: Vec3, push: Vec3, stiff: f64| {
+        let mut flinch = Flinch::new(&limbs);
+        assert!(flinch.is_over());
+        flinch.blow(&limbs, &shapes, at, push, stiff);
+        let mut most = vec![Vec3::ZERO; limbs.all.len()];
+        let mut steps = 0;
+        while !flinch.is_over() {
+            flinch.step(1.0 / 60.0);
+            let mut pose = rest.clone();
+            flinch.bend(&limbs, &figure, &mut pose, 1.0).unwrap();
+            let now = limbs.placed(&figure, &pose).unwrap();
+            for (index, most) in most.iter_mut().enumerate() {
+                let way = tip(&limbs, &now, index) - tip(&limbs, &shapes, index);
+                if way.length() > most.length() {
+                    *most = way;
+                }
+            }
+            steps += 1;
+            assert!(steps < 200);
+        }
+        (most, steps)
+    };
+    // A blow from the front on the chest, which would throw a whole body at 1 m/s.
+    let chest = Vec3::new(0.05, 1.42, 0.12);
+    let (loose, long) = hit(chest, -Vec3::Z, 0.0);
+    let head = loose[limb("head")];
+    assert!(head.z < -0.04 && head.x.abs() < 0.1, "{head:?}");
+    for still in ["hips", "calf_l", "foot_r"] {
+        assert!(loose[limb(still)].length() < 1e-9, "{still}");
+    }
+    let (stiff, short) = hit(chest, -Vec3::Z, 1.0);
+    assert!(stiff[limb("head")].length() < 0.7 * head.length());
+    assert!(short < long && long < 150, "{short} {long}");
+
+    // On the left hand, the arm goes along, more than the body and the other arm does.
+    let (arm, _) = hit(Vec3::new(0.76, 1.46, 0.0), -Vec3::Z * 0.2, 0.3);
+    let [hand, body, other] = ["hand_l", "head", "hand_r"].map(|name| arm[limb(name)]);
+    assert!(hand.z < -0.05, "{hand:?}");
+    assert!(body.length() < 0.3 * hand.length(), "{body:?} {hand:?}");
+    assert!(other.length() < 0.6 * hand.length(), "{other:?} {hand:?}");
+
+    // One on the hips from behind leaves the head behind.
+    let (hips, _) = hit(Vec3::new(0.0, 1.0, -0.12), Vec3::Z, 0.0);
+    assert!(hips[limb("head")].z < -0.03, "{:?}", hips[limb("head")]);
+}
+
+#[test]
+fn no_blow_bends_a_knee_or_an_elbow_the_wrong_way() {
+    let (figure, limbs) = limbs(&bones(), 1.0);
+    let shapes = limbs.rest.clone();
+    for (name, at, limits) in [
+        ("calf_l", [0.1, 0.2, 0.0], [-0.06, 0.8]),
+        ("forearm_r", [-0.6, 1.46, 0.0], [-0.06, 0.8]),
+    ] {
+        let limb = find(&figure, &limbs, name);
+        let mut most = [0.0_f64; 2];
+        for push in [Vec3::Z, -Vec3::Z] {
+            let mut flinch = Flinch::new(&limbs);
+            let at = Vec3::new(at[0], at[1], at[2]);
+            flinch.blow(&limbs, &shapes, at, push * 3.0, 0.0);
+            for _ in 0..90 {
+                flinch.step(1.0 / 60.0);
+                let mut pose = figure.skeleton.rest_pose();
+                flinch.bend(&limbs, &figure, &mut pose, 0.5).unwrap();
+                let shapes = limbs.placed(&figure, &pose).unwrap();
+                let (_, angle) = limbs.hinge(limb, &shapes).unwrap();
+                most = [most[0].min(angle), most[1].max(angle)];
+            }
+        }
+        assert!(
+            most[0] >= limits[0] && most[1] < limits[1],
+            "{name} {most:?}"
+        );
+        assert!(most[1] > 0.2, "{name} {most:?}");
+    }
+    assert_eq!(limbs.hinge(find(&figure, &limbs, "head"), &shapes), None);
+}
+
+#[test]
+fn hands_reach_for_the_ground_and_the_head_leans_away() {
+    let (figure, limbs) = limbs(&bones(), 1.0);
+    let trunk = limbs.guard.trunk(&limbs).unwrap();
+    let now = &limbs.rest;
+    // In front of the chest, a little below, and to the side: whichever way it falls.
+    for (x, y, z) in [(0.0, -0.3, 0.9), (0.0, -0.3, -0.9), (0.9, -0.5, 0.2)] {
+        let way = Vec3::new(x, y, z).try_normalize(1e-9).unwrap();
+        let place = now[trunk].1 + way;
+        let turns = limbs.guard.turns(&limbs, now, (place, way), 1.0);
+        let turn = |limb: usize| turns.iter().find(|turn| turn.limb == limb).unwrap();
+        // What a limb is turned by, seen from what it hangs on, which rests.
+        let by = |limb: usize| {
+            let [above, own] = turn(limb).pose;
+            let parent = limbs.all[limb].parent.unwrap();
+            now[parent].0 * above.conjugate() * own * now[limb].0.conjugate()
+        };
+        for side in ["l", "r"] {
+            let [upper, lower] = ["upperarm", "forearm"]
+                .map(|part| find(&figure, &limbs, &format!("{part}_{side}")));
+            let (shoulder, elbow) = (limbs.all[upper].at, limbs.all[lower].at);
+            let hand = tip(&limbs, now, lower);
+            // The elbow is ready to give way, and does not bend backward.
+            let Bend::Hinge { axis, limits } = limbs.all[lower].bend else {
+                panic!("no elbow");
+            };
+            let bent = by(lower);
+            let angle = 2.0 * Vec3::new(bent.x, bent.y, bent.z).dot(axis).atan2(bent.w);
+            assert!(
+                angle > limits[0] + 0.2 && angle < limits[1],
+                "{angle} {limits:?}"
+            );
+            let hand =
+                shoulder + by(upper).rotate_vec3(elbow + bent.rotate_vec3(hand - elbow) - shoulder);
+            let to = |from: Vec3| (hand - from).try_normalize(1e-9).unwrap();
+            assert!(
+                to(shoulder).dot(way) > 0.95,
+                "{side} {:?} {way:?}",
+                to(shoulder)
+            );
+        }
+        let head = find(&figure, &limbs, "head");
+        let leans = by(head).rotate_vec3(Vec3::Y).dot(way);
+        assert!(leans < Vec3::Y.dot(way) - 0.2, "{leans}");
+    }
+}
+
+#[test]
+fn arms_go_out_for_whoever_leans() {
+    let (figure, limbs) = limbs(&bones(), 1.0);
+    let place = |pose: &Pose, name: &str| {
+        let joint = figure.skeleton.joint_index(name).unwrap();
+        figure.skeleton.compute_world_transforms(pose).unwrap()[joint].translation()
+    };
+    // With the arms down.
+    let mut down = figure.skeleton.rest_pose();
+    for (side, turn) in [("l", -1.4), ("r", 1.4)] {
+        let joint = figure
+            .skeleton
+            .joint_index(&format!("upperarm_{side}"))
+            .unwrap();
+        let sign = place(&down, &format!("upperarm_{side}")).x.signum();
+        let turn = if sign > 0.0 {
+            -f64::abs(turn)
+        } else {
+            f64::abs(turn)
+        };
+        let local = &mut down.locals[joint];
+        local.rotation = (Quat::from_axis_angle(Vec3::Z, turn) * local.rotation).normalized();
+    }
+    let arm = |pose: &Pose, side: &str| {
+        let [shoulder, elbow] =
+            ["upperarm", "forearm"].map(|n| place(pose, &format!("{n}_{side}")));
+        (elbow - shoulder).try_normalize(1e-9).unwrap()
+    };
+    for lean in [Vec3::Z * 0.4, Vec3::Z * -0.4, Vec3::X * 0.4] {
+        let mut pose = down.clone();
+        limbs
+            .guard
+            .throw_out(&limbs, &figure, &mut pose, lean)
+            .unwrap();
+        for side in ["l", "r"] {
+            let (was, now) = (arm(&down, side), arm(&pose, side));
+            assert!(was.y < -0.9 && now.y > was.y + 0.25, "{was:?} {now:?}");
+            assert!(
+                now.dot(lean) < was.dot(lean) + 1e-9 || lean.x != 0.0,
+                "{now:?}"
+            );
+        }
+        assert_eq!(place(&pose, "foot_l"), place(&down, "foot_l"));
+    }
+    let mut pose = down.clone();
+    limbs
+        .guard
+        .throw_out(&limbs, &figure, &mut pose, Vec3::ZERO)
+        .unwrap();
+    assert_eq!(pose, down);
+}
+
+#[test]
+fn feet_go_where_a_step_puts_them() {
+    // One is stretched by what is above its joints, and comes out the same.
+    for size in [1.0, 0.01] {
+        let (figure, limbs) = limbs(&bones(), size);
+        let legs = limbs.legs.as_ref().unwrap();
+        let build = legs.build(1.0);
+        assert!((build.height - 1.0).abs() < 0.03, "{build:?}");
+        assert!(build.leg > 0.75 && build.leg < build.height);
+        assert!(build.foot > 0.05 && build.foot < 0.12);
+        let rest = figure.skeleton.rest_pose();
+        let old = legs.soles(&figure, &rest).unwrap();
+        let hips = |pose: &Pose| figure.skeleton.compute_world_transforms(pose).unwrap()[0];
+        for (a, b, up, lean) in [
+            ([0.0, 0.0], [0.0, 0.3], 0.1, [0.0, 0.0]),
+            ([0.0, -0.3], [0.05, 0.55], 0.0, [0.0, 0.4]),
+            ([-0.4, 0.1], [0.1, 0.0], 0.05, [-0.3, 0.1]),
+        ] {
+            let wanted = [
+                old[0] + Vec3::new(a[0], 0.0, a[1]),
+                old[1] + Vec3::new(b[0], 0.0, b[1]),
+            ];
+            let mut work = Footwork {
+                soles: wanted.map(|at| Vec3::new(at.x, 0.0, at.z)),
+                lean: Vec3::new(lean[0], 0.0, lean[1]),
+                part: 1.0,
+            };
+            work.soles[1].y = up;
+            let mut pose = rest.clone();
+            legs.stand(&figure, &mut pose, &work).unwrap();
+            let new = legs.soles(&figure, &pose).unwrap();
+            for (leg, (new, wanted)) in new.iter().zip(wanted).enumerate() {
+                let wanted = wanted + Vec3::Y * work.soles[leg].y;
+                assert!((*new - wanted).length() < 2e-3, "{leg}: {new:?} {wanted:?}");
+            }
+            // Hips only go down, and the soles stay as flat as they were.
+            let sinks = hips(&rest).translation().y - hips(&pose).translation().y;
+            assert!((-1e-9..0.35).contains(&sinks), "{sinks}");
+            for name in ["foot_l", "foot_r"] {
+                let joint = figure.skeleton.joint_index(name).unwrap();
+                let turn = |pose: &Pose| {
+                    let world = figure.skeleton.compute_world_transforms(pose).unwrap();
+                    world[joint].to_rotation_quat()
+                };
+                assert!(turn(&rest).angle_between(turn(&pose)) < 1e-4);
+            }
+            // With nothing of it to be seen nothing changes.
+            work.part = 0.0;
+            let mut pose = rest.clone();
+            legs.stand(&figure, &mut pose, &work).unwrap();
+            assert_eq!(pose, rest);
+        }
+    }
+}
+
+#[test]
+fn the_limb_next_to_a_place_is_found() {
+    let (figure, limbs) = limbs(&bones(), 1.0);
+    for (at, wanted) in [
+        ([0.1, 0.3, 0.3], "calf_l"),
+        ([0.0, 1.95, 0.0], "head"),
+        ([-0.58, 1.6, 0.0], "forearm_r"),
+        ([-0.1, 0.05, 0.05], "foot_r"),
+    ] {
+        let limb = limbs.nearest(&limbs.rest, Vec3::new(at[0], at[1], at[2]));
+        assert_eq!(name(&figure, &limbs, limb), wanted);
     }
 }
 

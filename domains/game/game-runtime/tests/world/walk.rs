@@ -34,7 +34,36 @@ const FLOCK: &str = r#"
         assert(nav.group(world.find_all("flock"), vector.create(10, 0, 0)))
     end
 "#;
-const SCRIPTS: [(&str, &str); 3] = [("goer", GOER), ("jumper", JUMPER), ("flock", FLOCK)];
+/// Asks for one way twice, once without holding up the step.
+const ASKER: &str = r#"
+    function start()
+        task.spawn(function()
+            local from, to = vector.create(-6, 0, 0), vector.create(6, 0, 0)
+            local now, reaches = nav.path(from, to)
+            local later, also = nav.path_async(from, to)
+            local same = #now == #later
+            for i, point in now do same = same and later[i] == point end
+            print(`asked {same} {reaches} {also} {#later > 2}`)
+        end)
+    end
+"#;
+/// Says in every step where to go, to a place that sways, as one that chases does.
+const CHASER: &str = r#"
+    local P = parameters({ to = vector.zero })
+    local t = 0
+    function fixed_update(dt)
+        t += dt
+        entity:walk_to(P.to + vector.create(0, 0, math.sin(t * 3) * 0.6))
+    end
+    function on_unreachable() print(`no way, {entity.walking}`) end
+"#;
+const SCRIPTS: [(&str, &str); 5] = [
+    ("goer", GOER),
+    ("jumper", JUMPER),
+    ("flock", FLOCK),
+    ("asker", ASKER),
+    ("chaser", CHASER),
+];
 
 const NAVIGATION: &str = "navigation radius 0.4 height 1.8 climb 0.35 slope 50";
 
@@ -500,6 +529,41 @@ fn players_see_the_server_walk() {
     assert!(near(&table.guests[0], "W", 6.0, 4.0, 0.3));
     // The guest does not think for it.
     assert_eq!(walking(&table.guests[0], "W"), Walking::Idle);
+}
+
+#[test]
+fn a_walker_told_in_every_step_to_go_where_it_cannot_stands_still() {
+    let body = floor()
+        + &solid(2, "Wall", [0.0, 1.0, 0.0], [0.5, 2.0, 22.0])
+        + &walker(
+            10,
+            "W",
+            [-6.0, 0.0, 0.0],
+            "  script chaser\n  param to vec3 6 0 0\n",
+        );
+    let case = Case::new("chaser", "", &body);
+    let mut game = case.start();
+    wait(&mut game, 300);
+    assert_eq!(walking(&game, "W"), Walking::Unreachable);
+    let stood = position(&game, "W");
+    assert!(stood.x < -0.5 && stood.x > -2.0, "{stood:?}");
+    for _ in 0..300 {
+        step(&mut game);
+        assert_eq!(walking(&game, "W"), Walking::Unreachable);
+    }
+    assert!(position(&game, "W").distance(stood) < 0.05);
+    assert_eq!(net::printed(&mut game), ["no way, unreachable"]);
+}
+
+#[test]
+fn a_script_can_wait_for_a_way_without_holding_up_the_step() {
+    let body = floor()
+        + &solid(2, "Wall", [0.0, 1.0, 0.0], [0.5, 2.0, 12.0])
+        + "entity 3 \"Asker\"\n  script asker\n";
+    let case = Case::new("asked", "", &body);
+    let mut game = case.start();
+    wait(&mut game, 30);
+    assert_eq!(net::printed(&mut game), ["asked true true true true"]);
 }
 
 #[test]

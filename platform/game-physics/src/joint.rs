@@ -1,18 +1,23 @@
 //! Joints and ragdolls.
 
 use crate::load::{held, inertia};
-use crate::shape::{finite, pose, vector};
+use crate::shape::{finite, pose, rotation, vector};
 use crate::types::{
     BrokenJoint, Error, Id, Joining, JointDrive, JointId, JointSettings, JointSpec, JointState,
-    RagdollSpec,
+    Muscle, RagdollSpec,
 };
 use crate::world::World;
+use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use rapier3d::prelude::*;
 use std::f32::consts::TAU;
 
 /// How firmly a motor keeps its speed as long as its force allows it.
 const FIRM: f32 = 1.0e5;
+/// A pose that changes by less than this many radians does not wake anything up.
+const TWITCH: f32 = 2.0e-3;
+/// What a joint can turn about.
+const TURNS: [JointAxis; 3] = [JointAxis::AngX, JointAxis::AngY, JointAxis::AngZ];
 
 pub(crate) struct Joint {
     handle: ImpulseJointHandle,
@@ -22,6 +27,7 @@ pub(crate) struct Joint {
     world: Option<RigidBodyHandle>,
     /// What can move by itself, and what `JointState::position` is about.
     free: Option<JointAxis>,
+    turned_round: bool,
     break_force: f32,
     break_torque: f32,
 }
@@ -100,6 +106,44 @@ fn drive(
     }
 }
 
+fn muscle_ok(muscle: &Muscle) -> bool {
+    let numbers = [muscle.stiffness, muscle.damping, muscle.torque];
+    let turn = |turn: &Quat| (turn.norm() - 1.0).abs() < 1e-3;
+    numbers.into_iter().all(|x| x.is_finite() && x >= 0.0)
+        && muscle.stiffness + muscle.damping > 0.0
+        && muscle.pose.iter().all(turn)
+}
+
+/// Sets what pulls a joint into a pose about each axis that it turns about.
+fn flex(joint: &mut GenericJoint, turned_round: bool, muscle: Option<&Muscle>) {
+    joint.motor_axes = JointAxesMask::empty();
+    let Some(muscle) = muscle else {
+        return;
+    };
+    let [mut a, mut b] = muscle.pose.map(rotation);
+    if turned_round {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let first = a * joint.local_frame1.rotation;
+    let second = b * joint.local_frame2.rotation;
+    let turn = first.inverse() * second;
+    let turn = [turn.x, turn.y, turn.z].map(|part| part * 1_f32.copysign(turn.w));
+    for (axis, part) in TURNS.into_iter().zip(turn) {
+        if joint.locked_axes.contains(axis.into()) {
+            continue;
+        }
+        // Rapier measures each axis like this.
+        let mut target = 2.0 * part.clamp(-1.0, 1.0).asin();
+        if joint.limit_axes.contains(axis.into()) {
+            let limits = joint.limits[axis as usize];
+            target = target.clamp(limits.min, limits.max);
+        }
+        joint.set_motor(axis, target, 0.0, muscle.stiffness, muscle.damping);
+        joint.set_motor_model(axis, MotorModel::ForceBased);
+        joint.set_motor_max_force(axis, muscle.torque);
+    }
+}
+
 fn check(spec: &JointSpec) -> Result<(), Error> {
     let range = |[low, high]: [f32; 2]| low.is_finite() && high.is_finite() && low <= high;
     let axis_ok = |a: Vec3| finite(a) && a != Vec3::ZERO;
@@ -173,14 +217,14 @@ fn build(spec: &JointSpec, a: &Pose, b: &Pose) -> GenericJoint {
         )
         .build(),
         // Swing is limited separately about the two axes across the bone,
-        // which makes a rounded-square cone.
+        // which makes a rounded-square cone. See `turned_round` for the twist.
         JointSpec::SwingTwist {
             anchor,
             axis,
             swing,
             twist,
         } => framed(JointAxesMask::LOCKED_SPHERICAL_AXES, anchor, along(axis))
-            .limits(JointAxis::AngX, twist)
+            .limits(JointAxis::AngX, [-twist[1], -twist[0]])
             .limits(JointAxis::AngY, [-swing, swing])
             .limits(JointAxis::AngZ, [-swing, swing])
             .build(),
@@ -236,6 +280,13 @@ fn build(spec: &JointSpec, a: &Pose, b: &Pose) -> GenericJoint {
     joint
 }
 
+/// Whether Rapier gets the second body of a joint first. It turns bodies about axes that are fixed
+/// in its first one. A limb is much easier to turn about itself than any other way, and only
+/// with axes that go along with it do its muscles not work against each other.
+fn turned_round(spec: &JointSpec) -> bool {
+    matches!(spec, JointSpec::SwingTwist { .. })
+}
+
 /// What can move along or about the first axis of a joint.
 fn free(spec: &JointSpec) -> Option<JointAxis> {
     match spec {
@@ -286,7 +337,12 @@ impl World {
             Some(rest) => rest.map(|at| pose(at.translation, at.rotation)),
             None => [first_pose, second_pose],
         };
-        let mut data = build(spec, &poses[0], &poses[1]);
+        let [near, far] = if turned_round(spec) {
+            [&poses[1], &poses[0]]
+        } else {
+            [&poses[0], &poses[1]]
+        };
+        let mut data = build(spec, near, far);
         data.set_contacts_enabled(settings.collide);
         let free = free(spec);
         let world = first
@@ -299,7 +355,11 @@ impl World {
             let weight = self.weight(&data, first, second);
             drive(&mut data, axis, Some(settings), weight);
         }
-        let handle = self.rapier.insert_impulse_joint(first, second, data);
+        let handle = if turned_round(spec) {
+            self.rapier.insert_impulse_joint(second, first, data)
+        } else {
+            self.rapier.insert_impulse_joint(first, second, data)
+        };
         let id = self.next_joint;
         self.next_joint += 1;
         let joint = Joint {
@@ -308,6 +368,7 @@ impl World {
             b: *b,
             world,
             free,
+            turned_round: turned_round(spec),
             break_force: settings.break_force.unwrap_or(f32::INFINITY),
             break_torque: settings.break_torque.unwrap_or(f32::INFINITY),
         };
@@ -364,6 +425,43 @@ impl World {
         let weight = self.weight(&found.data, found.body1(), found.body2());
         if let Some(found) = self.rapier.impulse_joints.get_mut(joint.handle, true) {
             drive(&mut found.data, axis, change, weight);
+        }
+        for id in joint.a.into_iter().chain([joint.b]) {
+            if let Some(entity) = self.entities.get(&id) {
+                self.rapier.wake_up(entity.body, true);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lets a joint that turns pull itself into a pose from now on, as far as its limits allow, or
+    /// hang without strength. A hinge has either this or a drive.
+    pub fn set_muscle(&mut self, joint: JointId, muscle: Option<&Muscle>) -> Result<(), Error> {
+        if !muscle.is_none_or(muscle_ok) {
+            return Err(Error::Invalid("muscle"));
+        }
+        let joint = self.joints.get(&joint.0).ok_or(Error::UnknownJoint)?;
+        let found = self.rapier.impulse_joints.get(joint.handle);
+        let mut data = found.ok_or(Error::UnknownJoint)?.data;
+        let turns = data.locked_axes.contains(JointAxesMask::LIN_AXES)
+            && !data.locked_axes.contains(JointAxesMask::ANG_AXES);
+        if !turns {
+            return Err(Error::Invalid("joint to have muscles"));
+        }
+        let old = data;
+        flex(&mut data, joint.turned_round, muscle);
+        let changed = |axis: &JointAxis| {
+            let [old, new] = [&old, &data].map(|data| data.motors[*axis as usize]);
+            (old.target_pos - new.target_pos).abs() > TWITCH
+                || (old.stiffness, old.damping, old.max_force)
+                    != (new.stiffness, new.damping, new.max_force)
+        };
+        // What sleeps would wake up for nothing.
+        if data.motor_axes == old.motor_axes && !TURNS.iter().any(changed) {
+            return Ok(());
+        }
+        if let Some(found) = self.rapier.impulse_joints.get_mut(joint.handle, true) {
+            found.data = data;
         }
         for id in joint.a.into_iter().chain([joint.b]) {
             if let Some(entity) = self.entities.get(&id) {

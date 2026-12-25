@@ -169,8 +169,11 @@ world.picture({ exposure = 0 }, 0.5)                        -- fades to black; w
 - A new level begins without a pause, at the usual speed and with the usual picture.
 - **Escape** ends the program unless a running script has `on_quit` or a screen takes it as its way
   back. A script that fails in `on_quit` is stopped like any other, so the next Escape works.
-- Buttons of gamepads have the names of an Xbox controller: `A`, `LB`, `Menu`. Which kind of gamepad it
-  is remains unknown. `control` is the same everywhere and good for choosing a picture.
+- **Buttons of gamepads** have the names of the one in use: `pad:south` is `A` for Xbox, `Cross` for
+  PlayStation, `B` for Nintendo and `Bottom button` for one that nobody knows. It changes when the player
+  takes another one, so ask when you show it, and again in `frame_update` if it stays on the screen.
+  `input.gamepad()` is `"xbox"`, `"playstation"`, `"nintendo"`, `"other"` or nil. Together with `control`,
+  which is the same everywhere, it chooses a picture.
 
 ## Playing together
 
@@ -213,6 +216,7 @@ end
   the script are not. Sounds, texts, prints and animations come only once. `math.random` gives the
   same numbers on both sides. What only the server may do, such as spawning or taking health, goes
   behind `if net.is_server() then`.
+  `animation_state` and `animation_motion` answer as they did in that step.
 - **Calls** are refused before they reach the script if the entity has no such call, the caller is not
   the owner (unless `from = "anyone"`), an argument has another type or is not finite, or they are too
   long or too many. The values themselves are for the script to judge: a player can send any number
@@ -294,6 +298,14 @@ end
   reach)` the closest ground, `nav.random_point(around, radius)` a place to wander to,
   `nav.raycast(from, to)` how far one can walk straight, and `nav.group(walkers, point)` sends
   several to places around a point.
+- A step waits for `nav.path`, which a long way through a large level makes it feel. In a task,
+  `nav.path_async(from, to)` gives the same a step or more later and holds up nothing:
+
+  ```lua
+  task.spawn(function()
+      local corners, reaches = nav.path_async(entity.position, far_away)
+  end)
+  ```
 
 `headless::HeadlessGame` has no ground: its walkers go straight to where they are sent.
 
@@ -331,6 +343,22 @@ end
 
 `headless::HeadlessGame` breaks nothing.
 
+## Pushing things
+
+What has a `dynamic` collider falls by itself. Scripts push and turn it:
+
+- `entity:push(impulse, at)` is a blow in newton seconds, `entity:force(force, at)` pushes in newtons for this step,
+  so call it in every one: a rocket, wind, what holds a boat up. `at` is a point of the world, and pushing beside the
+  middle turns the thing. Without it nothing turns.
+- `entity:torque(torque)` turns it in newton metres for this step, about the axes of the world.
+- `entity.spin` is how fast it turns, in radians per second about the axes of the world, and `entity.velocity` how it
+  moves. Both can be set.
+- `entity.mass` is in kilograms, nil for what neither falls nor walks. `entity:force(up * 9.81 * entity.mass)` holds
+  something in the air.
+
+The `falling` line of a [level](../../core/live-link/docs/LEVEL2.md) has air drag, gravity of its own, the centre of
+mass and axes that it keeps to. In `control` all of this answers its owner at once, also over the network.
+
 ## Joints and vehicles
 
 A `joint` line in the level fastens an entity to another one or to the world. Scripts can move it, ask it
@@ -358,8 +386,29 @@ end
   belongs to another entity, with `of`.
 - `entity:unjoin()` lets go. `on_joint_break` comes only for joints that were pulled apart.
 - `entity.joint_position` is the angle or way, `entity.joint_force` what it holds.
-- `entity:drive(throttle, steer, brake)` drives a `vehicle`. `entity.vehicle_speed` and
-  `entity.wheels_on_ground` say how it goes.
+- `entity:drive(throttle, steer, brake, hand_brake, gear)` drives a `vehicle`. The pedals stay as they are until the
+  next call. In `control` it answers whoever owns the car at once, also in a game over the network.
+  - `hand_brake` holds the wheels that do not steer, which lets the tail swing round.
+  - Without `gear` the vehicle changes gear by itself: throttle below zero brakes it, and then drives it backwards.
+    With one the driver does: -1 is backwards, 0 is none, and throttle is from 0 to 1.
+- `entity.vehicle_speed` and `entity.wheels_on_ground` say how it goes. `entity.vehicle_gear` is the gear, 0 without
+  any. `entity.vehicle_engine` is how fast the engine turns, up to about 1, for the pitch of its sound.
+- `entity:wheels()` says how every wheel stands: `entity`, `on_ground`, `position` and `normal` of the ground below it,
+  `ground` for the entity there, `load` in newtons, and `slides_along` and `slides_across` for the metres per second at
+  which its tyre slides. Skid marks, smoke and squeals come from the last two:
+
+```lua
+function on_update()
+    for _, wheel in car:wheels() or {} do
+        local slides = math.sqrt(wheel.slides_along ^ 2 + wheel.slides_across ^ 2)
+        if wheel.on_ground and slides > 2 then
+            skid(wheel.position, wheel.normal, slides)
+        end
+    end
+end
+```
+
+  It is nil for a vehicle that somebody else drives far away, of which the server only says where it is.
 
 `headless::HeadlessGame` has no joints and no vehicles.
 
@@ -386,10 +435,54 @@ end
   it is another blow. The model can also be on an entity below.
 - The entity goes along and is on the ground below the hips. It has no collider meanwhile: the limbs are what
   others hit. `entity.velocity` and walking do nothing. Rays, explosions and touches name the entity.
+- `stiff`, from 0 to 1, is the strength that is left. The limbs pull toward what the figure plays, and clips and graphs
+  go on meanwhile: at 1 somebody falls like a tree, at 0.3 they sag, and with a clip of somebody who struggles they do
+  that on the ground. `soften = 2` lets the strength go in two seconds. `entity:go_limp({ stiff = 0 })` ends it at once.
+  Nobody keeps their balance by this: [`balance`](#keeping-the-balance) is for those who still stand.
+- `protect = true` lets somebody who falls put their hands out to where they are going to land, and hold their head
+  away from there. The arms do that with up to twice the strength in `stiff`, which is 0.4 with this unless given, and
+  give way in the elbows. It ends when the body lies, and `protect = false` ends it at once. Without strength nobody
+  does it, so give it to who stumbles and not to who is dead.
 - `entity:get_up(seconds)` puts it on its feet near to where it lies, facing the way it will stand, and goes
   back to its animation in that time, 0.5 unless said otherwise. It returns `"back"` or `"front"` for the
   side it lay on, for the right clip, or `nil` if it did not lie there or has no room to stand.
-- Clips and graphs that are told to play meanwhile begin when it is up.
+- Without strength, clips and graphs that are told to play meanwhile begin when it is up.
+
+Somebody who is hit and stays on their feet gives way and comes back, on top of whatever they play:
+
+```lua
+function on_event(name, data)
+    if name == "shot" then
+        local hit = entity:limb_at(data.from, data.way)
+        entity:flinch({ push = data.way * 40, at = hit and hit.point })
+        health -= if hit and hit.limb == "head" then 100 else 30
+    end
+end
+```
+
+- `entity:flinch({ push, at, stiff })` turns the limb that is hit, and less and less of what it hangs on. `push` is
+  as for `go_limp`: 20 to 80 newton seconds suit a grown person. `stiff` is 0.4 unless given. Knees and elbows do not
+  bend the wrong way, and feet and collider stay where they are. On somebody limp it is a push.
+- With `balance = true` it moves them too, see below.
+- `entity:limb_at(origin, direction, distance)` returns the limb that a ray hits first as `{ limb, point, normal,
+  distance }`, or `nil`. `limb` is the name of the joint. It looks at this figure only, as it is now: `world.raycast` says
+  whether anything is in between. The collider of a character is wider than the figure, so a ray can hit one and
+  not the other.
+
+#### Keeping the balance
+
+```lua
+entity:flinch({ push = away * 90, at = shoulder, balance = true })
+```
+
+- A character with two legs, knees and feet then keeps its balance as people do: it leans on its feet, or steps to where
+  it can come to rest, with its arms thrown out, or falls when no step gets there in time. No clip is needed, and feet that
+  stand do not slide.
+- Somebody of 80 kg and 1.8 m gets over 95 newton seconds whichever way they come, and falls at 130, or at 160 straight
+  from behind. Small people stand less. A second push comes on top of the first. Whoever runs takes some of that along.
+- `entity.unsteady` is true for the one or two seconds that it takes. Meanwhile `entity.velocity` and walkers do
+  nothing, and the character goes where it stumbles. Walls stop it, and lifts take it along.
+- Whoever falls is limp, with `stiff = 0.5` and `protect = true`. `entity:go_limp` changes that, and `entity:get_up` ends it.
 
 In `headless::HeadlessGame` nobody falls.
 
@@ -408,10 +501,11 @@ function on_event(name, data)
 end
 ```
 
-- `entity:attach_to(other, { joint, position, rotation, keep })` lets an entity move along with another one, or
+- `entity:attach_to(other, { joint, position, rotation, keep, seconds })` lets an entity move along with another one, or
   with a joint of its figure. `position` and `rotation` in degrees are next to that, and nothing unless they are
   given. With `keep = true` it stays where it is and is carried from there. The model with the joint can also be
-  on an entity below the other one.
+  on an entity below the other one. With `seconds = 0.2` it goes there from where it is instead of jumping, while the
+  hand moves on.
 - What falls or walks by itself has no body while it is carried: it weighs nothing, is in nobody's way and no ray
   hits it. `entity.velocity` says how fast it is carried, and setting it does nothing. Other colliders, such as a
   `sensor` on a blade, go along and touch what they meet. A solid one pushes, also whoever carries it.
@@ -424,6 +518,43 @@ end
 - What is broken, limp or part of a vehicle cannot be carried, and nothing can carry what carries it.
 
 In a level, `parent-joint` starts things on a joint. `headless::HeadlessGame` carries nothing.
+
+## Looking, aiming and holding on
+
+Heads and hands can follow something, whatever the figure plays:
+
+```lua
+function on_event(name, data)
+    if name == "somebody came" then
+        entity:aim({ "neck", "head" }, data.who, { joint = "head" })
+    elseif name == "draw" then
+        data.gun:attach_to(entity, { joint = "hand.r" })
+        entity:aim({ "spine", "upper_arm.r" }, data.foe, { front = vector.create(0, -1, 0), limit = 120 })
+        entity:reach("hand.l", data.gun, { position = vector.create(0, 0, -0.3), rotation = vector.zero })
+    elseif name == "relax" then
+        entity:aim("head", nil)
+        entity:reach("hand.l", nil)
+    end
+end
+```
+
+- `entity:aim(joints, target, { joint, position, limit, front, seconds })` turns joints until the last of them points
+  at the target. Name them from the trunk outwards; they share the turn, and joints between them may be left out.
+  They turn by up to `limit` degrees to each side of what the figure plays, 75 unless said otherwise. If the target passes
+  behind, a head goes over to the other shoulder by the front.
+- `front` is what points, in the space of the entity while the figure is as in its file. Without it that is
+  the way that things face, -z. For an arm that hangs down there it is `vector.create(0, -1, 0)`.
+- `entity:reach(joint, target, { joint, position, rotation, seconds })` brings a hand or a foot to the target. The two
+  joints above it bend, an elbow to the side that it is bent to anyway. What is too far away is only reached for.
+  With `rotation` in degrees the hand is turned like that next to the target, and without as its arm has it.
+- The target is a place or an entity, and with `joint` a joint of its figure. `position` is next to that. It is
+  followed until `nil` takes its place or it goes away. It can also be in the other hand of the same figure:
+  both hands are on a gun or a sword in every picture.
+- It gets there in `seconds`, 0.25 unless said otherwise, also from one target to the next, and comes back in as many. A
+  place may be another one in each step, such as where the player looks: small moves are followed at once.
+- A figure can do several of these at the same time, one of each kind for a joint. Everybody sees them, and saved
+  games keep them. Somebody limp does nothing of it, and goes on when they are up again.
+- What it carries, where a joint is and which limb a shot hits all go by it.
 
 ## Cutscenes
 

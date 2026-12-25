@@ -39,26 +39,7 @@ pub(super) fn exclusive(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 pub(super) fn exclusive(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileW(old: *const u16, new: *const u16) -> i32;
-    }
-    fn wide(path: &Path) -> io::Result<Vec<u16>> {
-        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
-        if units.contains(&0) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        units.push(0);
-        Ok(units)
-    }
-    let old = wide(from)?;
-    let new = wide(to)?;
-    // SAFETY: the two wide strings are terminated and live through MoveFileW.
-    if unsafe { MoveFileW(old.as_ptr(), new.as_ptr()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    foundation::path::rename_folder(from, to)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]

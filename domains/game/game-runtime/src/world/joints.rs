@@ -13,6 +13,7 @@ use game_physics::{Joining, JointDrive, JointId, JointSettings, JointSpec, World
 use game_script::space::place;
 use game_script::{
     EntityId, GameHost as _, JointBreak, JointHost, JointReport, LogLevel, Pedals, VehicleReport,
+    WheelReport,
 };
 use live_link::level_document::{Body, Drive, Guide, Joint, JointKind};
 
@@ -85,6 +86,11 @@ impl Joints {
             let _ = physics.remove_joint(joint);
         }
         Some(held)
+    }
+
+    /// Whether a joint has to do with an entity.
+    pub fn hold(&self, id: EntityId) -> bool {
+        self.ends.contains_key(&id)
     }
 
     /// The body of an entity came, went or is another one now.
@@ -468,5 +474,9 @@ impl JointHost for World {
 
     fn vehicle(&self, entity: EntityId) -> Option<VehicleReport> {
         self.vehicle_report(entity)
+    }
+
+    fn wheels(&self, entity: EntityId) -> Option<Vec<WheelReport>> {
+        self.wheel_reports(entity)
     }
 }

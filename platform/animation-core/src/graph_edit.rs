@@ -2,7 +2,7 @@
 //! to every place that has the old one, and what is still needed is not removed.
 
 use crate::AnimError;
-use crate::graph_def::{GraphDef, MachineDef, MotionDef};
+use crate::graph_def::{GraphDef, MachineDef, MotionDef, SearchDef};
 
 /// Something in a graph that has a name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +10,7 @@ pub enum Part<'a> {
     Parameter(&'a str),
     Clip(&'a str),
     BlendSpace(&'a str),
+    Search(&'a str),
     Machine(&'a str),
     State { machine: &'a str, name: &'a str },
     Layer(&'a str),
@@ -21,6 +22,7 @@ impl<'a> Part<'a> {
             Self::Parameter(name)
             | Self::Clip(name)
             | Self::BlendSpace(name)
+            | Self::Search(name)
             | Self::Machine(name)
             | Self::State { name, .. }
             | Self::Layer(name) => name,
@@ -32,6 +34,7 @@ impl<'a> Part<'a> {
             Self::Parameter(_) => "parameter",
             Self::Clip(_) => "clip",
             Self::BlendSpace(_) => "blend space",
+            Self::Search(_) => "search",
             Self::Machine(_) => "machine",
             Self::State { .. } => "state",
             Self::Layer(_) => "layer",
@@ -66,6 +69,7 @@ impl GraphDef {
             Part::Parameter(_) => self.parameters.iter().map(|p| p.name.as_str()).collect(),
             Part::Clip(_) => self.clips.iter().map(|c| c.name.as_str()).collect(),
             Part::BlendSpace(_) => self.blend_spaces.iter().map(|s| s.name.as_str()).collect(),
+            Part::Search(_) => self.searches.iter().map(|s| s.name.as_str()).collect(),
             Part::Machine(_) => self.machines.iter().map(|m| m.name.as_str()).collect(),
             Part::State { machine, .. } => self
                 .machine(machine)
@@ -121,6 +125,10 @@ impl GraphDef {
                 for space in &mut self.blend_spaces {
                     space.axes.iter_mut().for_each(|axis| swap(axis, from, to));
                 }
+                for search in &mut self.searches {
+                    let names = search.velocity.iter_mut().chain(&mut search.turn);
+                    names.for_each(|name| swap(name, from, to));
+                }
                 for machine in &mut self.machines {
                     let speeds = machine.states.iter_mut();
                     speeds
@@ -151,6 +159,13 @@ impl GraphDef {
                 samples
                     .flat_map(|space| &mut space.samples)
                     .for_each(|sample| swap(&mut sample.clip, from, to));
+                let searches = self.searches.iter_mut();
+                searches
+                    .flat_map(|search| &mut search.clips)
+                    .for_each(|clip| swap(clip, from, to));
+                for warp in &mut self.warps {
+                    swap(&mut warp.clip, from, to);
+                }
                 states(self, &mut |motion| {
                     if let MotionDef::Clip(name) = motion {
                         swap(name, from, to);
@@ -163,6 +178,16 @@ impl GraphDef {
                 }
                 states(self, &mut |motion| {
                     if let MotionDef::BlendSpace(name) = motion {
+                        swap(name, from, to);
+                    }
+                });
+            }
+            Part::Search(_) => {
+                for search in &mut self.searches {
+                    swap(&mut search.name, from, to);
+                }
+                states(self, &mut |motion| {
+                    if let MotionDef::Search(name) = motion {
                         swap(name, from, to);
                     }
                 });
@@ -216,10 +241,17 @@ impl GraphDef {
             let space = self.blend_spaces.iter().find(|space| uses(space))?;
             Some(format!("the blend space \"{}\"", space.name))
         };
+        let search = |uses: &dyn Fn(&SearchDef) -> bool| {
+            let search = self.searches.iter().find(|search| uses(search))?;
+            Some(format!("the search \"{}\"", search.name))
+        };
         match part {
-            Part::Parameter(_) => space(&|space| space.axes.iter().any(|axis| axis == name)),
+            Part::Parameter(_) => space(&|space| space.axes.iter().any(|axis| axis == name))
+                .or_else(|| search(&|search| search.velocity.iter().any(|axis| axis == name))),
             Part::Clip(_) => state(&MotionDef::Clip(name.to_owned()))
-                .or_else(|| space(&|space| space.samples.iter().any(|s| s.clip == name))),
+                .or_else(|| space(&|space| space.samples.iter().any(|s| s.clip == name)))
+                .or_else(|| search(&|search| search.clips.iter().any(|clip| clip == name))),
+            Part::Search(_) => state(&MotionDef::Search(name.to_owned())),
             Part::BlendSpace(_) => state(&MotionDef::BlendSpace(name.to_owned())),
             Part::Machine(_) => {
                 let layer = self.layers.iter().find(|layer| layer.machine == name);
@@ -249,6 +281,9 @@ impl GraphDef {
                 let gone = |place: &mut Option<String>| {
                     place.take_if(|parameter| parameter == name);
                 };
+                for search in &mut self.searches {
+                    gone(&mut search.turn);
+                }
                 for machine in &mut self.machines {
                     for state in &mut machine.states {
                         gone(&mut state.speed_param);
@@ -261,8 +296,13 @@ impl GraphDef {
                     gone(&mut layer.weight_param);
                 }
             }
-            Part::Clip(_) => self.clips.retain(|clip| clip.name != name),
+            Part::Clip(_) => {
+                self.clips.retain(|clip| clip.name != name);
+                // It is a mark on the clip and goes with it.
+                self.warps.retain(|warp| warp.clip != name);
+            }
             Part::BlendSpace(_) => self.blend_spaces.retain(|space| space.name != name),
+            Part::Search(_) => self.searches.retain(|search| search.name != name),
             Part::Machine(_) => self.machines.retain(|machine| machine.name != name),
             Part::State { machine, .. } => {
                 if let Some(machine) = self.machine_mut(machine) {

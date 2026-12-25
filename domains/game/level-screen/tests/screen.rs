@@ -827,7 +827,7 @@ fn moving_a_file_changes_the_open_level_with_it() {
 
 #[test]
 fn an_unsaved_level_keeps_its_files_where_they_are() {
-    let folder = Folder::new("unsaved");
+    let folder = Folder::new("unsaved-files");
     let mut h = open(&folder);
     let id = h.state.screen.session().editor.objects().next().unwrap();
     let editor = &mut h.state.screen.session_mut().editor;
@@ -1201,6 +1201,36 @@ fn effects_go_on_in_the_level_and_hit_what_is_there() {
     editor.delete_selected().unwrap();
     h.settle();
     assert!(h.state.screen.burning().shown().is_empty());
+}
+
+/// Large ground is read around the effect, and particles lie on it as they do in a game.
+#[test]
+fn particles_hit_large_ground_in_the_editor() {
+    let folder = Folder::new("effect-land");
+    let drops = r#"{"format":"particle-effect","version":1,"emitters":[{"name":"drops",
+        "rate":100,"life":3,"speed":0,"gravity":1,"size":0.1,"hits":{"bounce":0,"radius":0}}]}"#;
+    std::fs::write(folder.0.join("drops.bsfx"), drops).unwrap();
+    let mut h = new(&folder, LevelDocument::new("Wide"));
+    let session = h.state.screen.session_mut();
+    session.create_land(8).unwrap();
+    session
+        .place("drops.bsfx", DVec3::new(20.0, 3.0, -30.0))
+        .unwrap();
+    let heights = |h: &Screen| {
+        let mut heights = Vec::new();
+        for shown in h.state.screen.burning().shown() {
+            for batch in shown.running.batches() {
+                batch.draw(1.0, &mut heights, |drawn| drawn.position.y);
+            }
+        }
+        heights
+    };
+    // Those that fell before the ground was read are gone after three seconds.
+    until(&mut h, "drops that lie on the ground", |h| {
+        let all = heights(h);
+        let lying = all.iter().filter(|y| y.abs() < 0.05).count();
+        lying > 100 && all.iter().all(|y| *y > -0.05)
+    });
 }
 
 #[test]

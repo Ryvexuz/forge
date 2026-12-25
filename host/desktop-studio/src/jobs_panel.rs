@@ -9,6 +9,7 @@
 //! All state transitions and cancellation actions are UI-framework agnostic so
 //! `W11-wire` can bind them directly to panel controls.
 
+use foundation::path::Canonical as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
@@ -1249,7 +1250,7 @@ fn resolve_artifacts_metadata(index: &ArtifactIndex, project_root: &Path) -> Vec
     if index.is_empty() {
         return Vec::new();
     }
-    let canon_root = match project_root.canonicalize() {
+    let canon_root = match project_root.canonical() {
         Ok(root) => root,
         Err(error) => {
             let status = match error.kind() {

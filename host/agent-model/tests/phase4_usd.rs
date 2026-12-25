@@ -1,5 +1,6 @@
 //! Phase 4D: pure-Rust OpenUSD assembly export (USDA layer and 64-byte aligned USDZ package).
 
+use foundation::path::Canonical as _;
 mod common;
 
 use agent_api::JsonValue;
@@ -544,7 +545,7 @@ fn usdz_alignment_covers_every_padding_remainder() {
         .unwrap();
         assert_eq!(
             rec.path,
-            root.canonicalize().unwrap().join(format!("{stem}.usdz"))
+            root.canonical().unwrap().join(format!("{stem}.usdz"))
         );
         let z = std::fs::read(&rec.path).unwrap();
         let entries = parse_usdz(&z);
@@ -769,7 +770,7 @@ fn usd_export_fails_closed() {
 #[test]
 fn mcp_export_and_fused_eval_write_usd() {
     let root = scratch("usd-mcp");
-    let canon = root.canonicalize().unwrap();
+    let canon = root.canonical().unwrap();
     let mut c = Client::ready(BrepBackend::Faceted, Some(root.clone()));
     assert!(!c.eval(ASSEMBLY).1);
     for (fmt, part, file) in [

@@ -12,7 +12,7 @@ use foundation::vec::{Vec2, Vec3};
 use crate::geom::{closest_on_segment, flat, flat_distance, side};
 use crate::mesh::NavMesh;
 use crate::orca::{Line, neighbor_line, solve, wall_line};
-use crate::path::{Hop, NavPoint, Path, Step};
+use crate::path::{Hop, NavPoint, Path, PathPoint, Step};
 use crate::query::Search;
 use crate::types::{Error, Filter, usable_point};
 use crate::workers::Workers;
@@ -29,6 +29,12 @@ const ASIDE: (f32, f32) = (0.939_692_6, 0.342_020_14);
 const SEARCHES_AT_ONCE: usize = 8;
 /// A search whose goal has since moved further than this starts again.
 const GOAL_DRIFT: f32 = 4.0;
+/// A way that falls short of its goal must lead this much closer to it, in metres, than where the
+/// walker is already headed. Without this, one that follows something it cannot reach walks to and
+/// fro behind the wall between them.
+const PARTIAL_GAIN: f32 = 0.5;
+/// How far a goal that cannot be reached moves before the walker is said to plan again.
+const WORTH_A_LOOK: f32 = 1.0;
 
 /// A path search of an agent that did not end in the step it began in.
 struct Begun {
@@ -561,6 +567,16 @@ impl Crowd {
         })
     }
 
+    /// The way an agent is going: from the ground it stands on to where its path ends. `None`
+    /// while it has no path.
+    pub fn way(&self, id: u64, surfaces: &[NavMesh]) -> Option<Vec<PathPoint>> {
+        let agent = &self.agents[self.find(id)?];
+        let mesh = surfaces.get(agent.params.surface)?;
+        let ground = agent.ground?;
+        (!agent.corridor.is_empty())
+            .then(|| mesh.straight(ground.position, agent.end, &agent.corridor, true))
+    }
+
     /// Ids in ascending order.
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.agents.iter().map(|agent| agent.id)
@@ -755,17 +771,26 @@ impl Crowd {
         if begun.revision != mesh.revision() {
             // Parts of the way may be gone, and a way that fell short may no
             // longer do so.
-            let broken = path.corridor.iter().any(|s| {
-                !mesh.is_valid(s.poly)
-                    || s.hop
-                        .is_some_and(|hop| mesh.links.get(&hop.link).is_none_or(|l| !l.enabled))
-            });
-            if broken {
+            if !mesh.still_there(&path.corridor) {
                 agent.ask(step);
                 return;
             }
             if !path.complete {
                 agent.ask(step);
+            }
+        }
+        if !path.complete && agent.link.is_none() {
+            let goal = begun.goal.position;
+            let holds = !agent.corridor.is_empty() && !agent.complete;
+            let headed = if holds { agent.end } else { agent.position };
+            if headed.distance(goal) - path.end().distance(goal) < PARTIAL_GAIN {
+                if holds {
+                    agent.status = Status::Moving;
+                } else {
+                    agent.give_up_path();
+                    agent.status = Status::Unreachable;
+                }
+                return;
             }
         }
         // The goal moved while the search ran.
@@ -998,11 +1023,17 @@ fn set_goal(agent: &mut Agent, goal: Vec3, step: u64) {
     if agent.goal.is_some_and(|old| old.distance(goal) < 0.01) {
         return;
     }
+    let moved = agent.goal.map(|old| old.distance(goal));
     agent.goal = Some(goal);
     agent.stalls = 0;
     if agent.corridor.is_empty() || !agent.complete {
         agent.ask(step);
-        if agent.link.is_none() {
+        // One that is under way goes on while it looks again, and one that found no way still has
+        // none until the goal has moved by some distance.
+        let under_way = agent.status == Status::Moving && !agent.corridor.is_empty();
+        let no_way =
+            agent.status == Status::Unreachable && moved.is_some_and(|moved| moved < WORTH_A_LOOK);
+        if agent.link.is_none() && !under_way && !no_way {
             agent.status = Status::Planning;
         }
     } else {
@@ -1019,11 +1050,7 @@ fn locate(agent: &mut Agent, mesh: &NavMesh, step: u64) {
     if agent.revision != mesh.revision() {
         agent.revision = mesh.revision();
         agent.walls_stale = true;
-        let broken = agent.corridor.iter().any(|s| {
-            !mesh.is_valid(s.poly)
-                || s.hop
-                    .is_some_and(|hop| mesh.links.get(&hop.link).is_none_or(|state| !state.enabled))
-        });
+        let broken = !mesh.still_there(&agent.corridor);
         if broken {
             // A link already being crossed is finished.
             agent.corridor.clear();

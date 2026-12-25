@@ -18,6 +18,7 @@ pub mod log;
 pub mod mat;
 pub mod native;
 pub mod octree;
+pub mod path;
 pub mod plugin;
 pub mod quat;
 pub mod rng;

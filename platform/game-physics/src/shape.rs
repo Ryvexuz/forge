@@ -230,6 +230,13 @@ pub(crate) fn validate(spec: &BodySpec) -> Result<(), Error> {
     if !(spec.friction >= 0.0 && spec.bounce >= 0.0 && spec.bounce <= 1.0) {
         return Err(Error::Invalid("friction or bounce"));
     }
+    let slow = [spec.linear_damping, spec.angular_damping];
+    if !spec.gravity_scale.is_finite() || slow.iter().any(|d| !(d.is_finite() && *d >= 0.0)) {
+        return Err(Error::Invalid("gravity or damping"));
+    }
+    if spec.centre.is_some_and(|centre| !finite(centre)) {
+        return Err(Error::Invalid("centre"));
+    }
     if let BodyType::Dynamic { mass } = spec.body
         && !(mass.is_finite() && mass > 0.0)
     {

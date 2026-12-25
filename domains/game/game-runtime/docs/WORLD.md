@@ -109,6 +109,49 @@ end
 - With `"root_motion": { "joint": "hips" }` the figure stays in place, and
   `entity:animation_motion()` says how fast its clips would carry it, for the script to set
   `entity.velocity`. It is one step old.
+- A state can find its movement by itself in long recordings, by what fits best to how the figure stands and to where it is
+  to go. This is known as motion matching. The clips need no names for what happens in them, only starts, stops, turns and
+  walking about at different speeds, with the way that the actor went in the root joint:
+
+  ```json
+  "root_motion": { "joint": "hips" },
+  "searches": [{ "name": "on foot", "clips": ["take 1", "take 2"], "joints": ["foot_l", "foot_r"],
+                 "velocity": ["x", "z"], "turn": "turn" }],
+  "machines": [{ "name": "body", "entry": "moves", "states": [{ "name": "moves", "search": "on foot" }] }]
+  ```
+
+  Scripts set the numbers `x` and `z`, how fast it is to go in its own space, and `turn`, how many degrees it is to turn
+  from where it looks, and move the entity as `entity:animation_motion()` says. `"path"` is how much the way counts against
+  the pose (1), `"half_life"` in how many seconds it is half way to a new speed (0.15), `"every"` how often it looks
+  (0.1 s), `"blend"` how long the old movement fades (0.25 s), and `"steer"` by how many degrees a second its turns are
+  corrected (25). A look through an hour of recordings takes about 0.1 ms, and a step of a figure with 65 joints about 0.03 ms.
+  With `"mirrored": true` it looks through each clip with left and right exchanged as well, so half an hour of recordings is
+  as good as an hour.
+- `"mirror": true` in an entry of `clips` exchanges left and right: `{ "name": "dodge right", "clip": "dodge left", "mirror": true }`.
+  It takes no more memory than the clip itself. Joints know their other side by names like `hand_l` and `hand_r`, `Arm.L`,
+  `LeftFoot` or `lShin`, and the shapes of a face do too. What other names there are goes into the graph as
+  `"sides": { "bone 7": "bone 3" }`. A sword that hangs on the right hand alone stays in the right hand. Events are as the
+  entry has them, and those of a search with `mirrored` change sides by the same names: `step_l` is `step_r` then.
+- A clip in which somebody climbs a wall fits one height. A graph can name a stretch of it, and a script says where that ends:
+
+  ```json
+  "root_motion": { "joint": "hips", "vertical": true },
+  "warps": [{ "name": "ledge", "clip": "climb", "from": 0.3, "to": 0.9, "joint": "hand_r" }]
+  ```
+
+  ```lua
+  entity:warp("ledge", hit.point, 90)  -- the hand is there after 0.9 s, and the figure looks along -x
+  entity.velocity = entity:animation_motion()
+  ```
+
+  This is known as motion warping. `animation_motion` then leads there: more height comes while the clip rises, more width
+  while it goes along, and more turn while it turns. Without `joint` the figure itself arrives, which is where its entity
+  is. The place counts once, and a script can say it anew in every step for something that moves. A stretch should end
+  before the state fades into another one, and its clip cannot loop.
+- Clips with a key in every moment are packed when the model loads, so that the skin is at most a tenth of a millimetre from
+  where it was. An hour of recordings of a figure with 65 joints takes 35 MB instead of 277, and is packed in 3 seconds with
+  half of the processor. What moves the figure itself, shapes, and clips with keys at uneven times or fewer than 24 stay
+  as they are in the file.
 - A shape counts as a joint called `shape NAME` that hangs on the joint that holds most of what it
   moves. So a layer with a `mask` for the head has the face too, and one for `shape smile` nothing
   else. Clips for another figure bring along the shapes that both have. `entity:set_shape("smile", 0.8)`
@@ -118,6 +161,13 @@ end
   the two joints above it bend, and the hips sink. A figure stands on the lower end of the
   character that it belongs to, or else on its own place. In the air the clips alone count. It changes the
   picture only, not where the figure is.
+- `"dangle": [{ "joint": "cape" }, { "joint": "ponytail", "hertz": 2 }]` lets a joint and all that hang on it swing by
+  themselves: capes, hair, tails, straps. They lag behind, fly in the wind of the level with its gusts, and slide off the
+  limbs of the figure, which are those that it falls with. Somebody who stands still looks as in the file. `"hertz"` is how
+  often in a second it would swing back to where the clip has it (1, and 0 is as loose as a rope), `"damping"` how
+  quickly that calms down (0.2), `"gravity"` how much it feels its weight (1), `"air"` how much the air takes it along
+  (1), and `"radius"` how thick it is in metres (0.02). This too is only in the picture: things fastened to such a joint
+  are drawn with it, and in the game they are where the clip has it. 20 such joints cost about 0.02 ms per figure.
 - Studio edits these files: open one from Project Files, or press Make Graph… in the properties of an
   object with an animated model. States and transitions are drawn, a figure follows the graph while
   it changes, and `"at": [x, y]` in a state is where it is drawn.
@@ -128,6 +178,19 @@ end
   them; the pose follows the limbs, and joints without one keep the angle they had. A body that lies still
   sleeps and costs next to nothing. Characters walk through bodies, and everything else hits them.
   Bodies stay as they lie in saved games and in parts of the level that sleep.
+- With `stiff` its joints get muscles: springs toward the pose that the figure would be in, as strong as limbs of that
+  size and weight need, some 100 newton metres in a knee of 70 kg. With `protect` a ray from the chest looks 0.6 seconds ahead
+  along the fall, and arms and head aim for what it finds instead of the pose. In 24 falls of a Foundry worker, to eight
+  sides and with 80 to 220 newton seconds, a hand was always down first, and the hardest knock on the head was 37 to
+  49 % less on average. With `balance`
+  [a pushed character](../../../../platform/game-script/README.md#keeping-the-balance) is a pendulum on its feet, which tells where
+  a foot has to go for it to stop (the capture point), and legs are bent to get there. Physics still moves the character.
+  With several players the server decides who falls, and each computer works out the steps by itself from where the
+  character is. Somebody who stumbles when a game is saved stands when it is loaded. `entity:flinch()` alone needs no bodies. Every limb
+  has a spring about its joint, on top of the clips and graphs. A blow is over in about a second, and no saved game has it.
+- [Heads look at things and hands hold on to them](../../../../platform/game-script/README.md#looking-aiming-and-holding-on)
+  on top of all that. In each step a figure looks where its targets are after everything has moved, first for what aims,
+  then for hands. A hand is put in place after feet and hips are, so it stays on a rail while its owner climbs a stair.
 - [Swords, riders and crates](../../../../platform/game-script/README.md#carrying-things) go along with a joint or
   with a whole entity. After each step they are where the pose has the joint, and in each picture exactly where
   the figure is drawn. What is carried is so in saved games and in parts of the level that sleep, and is loaded where
@@ -168,8 +231,14 @@ builds nothing and pays nothing.
   editor's Play is a played game. A
   walker that is sent beyond what is loaded goes to the nearest loaded place on the way, and on from
   there.
+- [Large ground](STREAMING.md) has surfaces where physics has it: around players and around
+  everything that stands on it, walkers included, also where nobody looks. A tile is cut into 16
+  pieces beside the step, and two of them go into the surfaces per step.
 - A step spends a fixed amount of work on path searches. Walkers that are all sent at once get their
-  ways over the next steps, the longest waiting first, and stand until then.
+  ways over the next steps, the longest waiting first, and stand until then. The ways that scripts
+  wait for with `nav.path_async` have as much again.
+- A walker that cannot get where it is sent goes as close as it can and stands there. While its goal
+  moves about out of reach, it only moves on once that brings it half a metre closer.
 - Walking runs after the graphs and before `fixed_update`, so what a script says in a step wins.
   Walkers turn where they go, unless their script has turned them, and set the number `speed` of
   their graph if it has one.
@@ -182,6 +251,7 @@ builds nothing and pays nothing.
   hollow house has floors, and a closed rock that is high enough has unreachable ground inside.
 - The level editor shows the surfaces over its 3D view (View, Navigation), built by `NavPreview`
   beside the window: everything that is in the level from the start, also for a level in parts.
+  Large ground is shown within about 100 m of what the camera looks at.
   `World::navigation_drawing` gives the surfaces, links and ways of a running game.
 - Platforms that move carry no walkers, and there is no flying or swimming.
 
@@ -197,7 +267,7 @@ goes before the one of the game.
 |---|---|
 | Keys | `a` to `z`, `0` to `9`, `f1` to `f12`, `space`, `enter`, `escape`, `tab`, `backspace`, `delete`, `shift`, `ctrl`, `alt`, `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `minus`, `equals`, `left_bracket`, `right_bracket`, `keypad_plus`, `keypad_minus`, and only on Windows `comma` and `period` |
 | Mouse | `mouse:left`, `mouse:right`, `mouse:middle`, and as movement `mouse:x`, `mouse:y`, `mouse:wheel` |
-| Gamepad buttons | `pad:south` (A on an Xbox controller), `pad:east` (B), `pad:west` (X), `pad:north` (Y), `pad:left_shoulder`, `pad:right_shoulder`, `pad:left_stick`, `pad:right_stick`, `pad:dpad_up`, `pad:dpad_down`, `pad:dpad_left`, `pad:dpad_right`, `pad:start`, `pad:back`, `pad:guide` |
+| Gamepad buttons | `pad:south` (the lower one of the four on the right), `pad:east`, `pad:west`, `pad:north`, `pad:left_shoulder`, `pad:right_shoulder`, `pad:left_stick`, `pad:right_stick`, `pad:dpad_up`, `pad:dpad_down`, `pad:dpad_left`, `pad:dpad_right`, `pad:start`, `pad:back`, `pad:guide` |
 | Gamepad sticks and triggers | `pad:left_x`, `pad:left_y`, `pad:right_x`, `pad:right_y` from -1 to 1, where 1 is right and down, `pad:left_trigger`, `pad:right_trigger` from 0 to 1 |
 
 A `-` before the name turns a control around: `move_x = ["d", "-a", "pad:left_x"]`. Rehearsals use the same names.
@@ -209,8 +279,28 @@ Studio, Escape gives it back until the next click into the game.
 `frame_update` sees all input since the last frame, and none twice.
 
 `input.controls("use")` gives the names of what drives an action on the device that was used last, for
-hints on the screen. Buttons of gamepads are called as on an Xbox controller, because the window layer does
-not say which kind of gamepad it is.
+hints on the screen. The controls above are places, which are the same on every gamepad. The names are those
+of the gamepad that was used last:
+
+| Control | Xbox | PlayStation | Nintendo | Any other |
+|---|---|---|---|---|
+| `pad:south` | A | Cross | B | Bottom button |
+| `pad:east` | B | Circle | A | Right button |
+| `pad:west` | X | Square | Y | Left button |
+| `pad:north` | Y | Triangle | X | Top button |
+| `pad:left_shoulder`, `pad:right_shoulder` | LB, RB | L1, R1 | L, R | Left shoulder, Right shoulder |
+| `pad:left_trigger`, `pad:right_trigger` | LT, RT | L2, R2 | ZL, ZR | Left trigger, Right trigger |
+| `pad:left_stick`, `pad:right_stick` | LS, RS | L3, R3 | Left stick button, Right stick button | the same |
+| `pad:back` | View (360: Back) | Create (4: Share, 3: Select) | - | Select |
+| `pad:start` | Menu (360: Start) | Options (3: Start) | + | Start |
+
+So "accept" is A on an Xbox gamepad and B on a Nintendo one, at the same place. A game that wants A to
+accept on both needs a map of its own for one of them. A GameCube controller and that of a Steam Deck have
+their own names too. When the last gamepad is taken away, hints go back to the keyboard.
+
+Which gamepad it is comes from SDL, by the numbers of its maker. This was tried with gamepads that SDL
+makes up and with made-up events, not with real ones in the hand. Windows has no gamepads yet, and neither
+has a game that is played inside Studio.
 
 `quit` ends the program, unless a script has `on_quit`: then the game decides what Escape does. Closing the
 window always ends it. A computer that is still joining, or whose game with others is over, has no scripts to
@@ -257,6 +347,11 @@ heard. Tints and glows get as far as the picture: `gpu::scene` cannot draw them 
 per level.
 
 ## Sound banks, music, reverb zones and occlusion
+
+Sounds are WAV, FLAC, Ogg Vorbis, Ogg Opus or MP3 files with up to eight channels. The program
+decodes them itself, so nothing has to be installed on the player's computer. Loops have no gap in
+any of them; an MP3 needs the tag that LAME writes for that. For music and long ambience, Vorbis and
+Opus take about a fourteenth of the room of a WAV file.
 
 A level can list JSON sound banks (`asset main sound-bank "audio/main.bsbank"`).
 [SOUND_BANKS.md](SOUND_BANKS.md) describes the format and has an example. Every sound file
@@ -342,17 +437,19 @@ step is 1/60 s.
 | `hold w`, `hold pad:left_x -0.5`, `let go w` | Holds a control until it is let go. Between two uses of the same control at least one step passes |
 | `go Player 3 -4` | Walks an entity to x and z with the left stick, straight ahead. `by camera` after it is for games in which the stick goes the way that the camera looks |
 | `aim 3 1 -4`, `aim Guard`, `aim Guard 1.5` | Turns the camera with the mouse towards a place, an entity, or so many metres above one |
+| `gamepad playstation` | Takes the gamepad away and connects another one, for the names of buttons: `xbox`, `xbox360`, `playstation`, `playstation4`, `playstation3`, `nintendo`, `gamecube`, `other`, or `none`. What was held on the old one is let go. Without it there is one like an Xbox gamepad |
 | `look 40 -5` | Moves the mouse by pixels while the window holds it |
 | `press "Try again"` | Clicks on the part of a menu that has this text or key, and waits up to 60 steps for it to appear |
 | `point 640 360`, `click 640 360` | The mouse at a pixel |
 | `type "Ada"` | Letters, for the text fields of menus |
 | `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given. Takes a step |
+| `listen` | Forgets all sounds until now, for `heard` |
 | `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows` |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
-| `listen` | Forgets all sounds until now, for `heard` |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
+| `picture gate.png navigation` | The same with the walking surface drawn over it, its links and the ways of the walkers, as the editor shows them. The name of a navigation size may follow |
 | `show Player` | Prints where an entity is, and its properties. If there are several of that name, all of them |
-| `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, and the hooks of each script |
+| `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, the hooks of each script, and what the longest steps spent their time on |
 | `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it, without menus |
 | `measure 100 still` | Draws the same moment again and again, to compare one quality or place with another |
 
@@ -404,10 +501,13 @@ drawing needs. `measure` in a rehearsal prints all of it:
    0.140 ms  scripts
    0.109 ms  physics
    0.055 ms  scripts/guard.luau fixed_update, 1.0 calls
+the longest steps:
+  step 412: 0.75 ms = physics 0.31, scripts 0.24, navigation: ways and steering 0.12
 ```
 
 The first lines are parts of the engine and add up to the step. Those with the name of a script belong to
-`scripts`, except `frame_update`, which runs between the steps. What the engine does when a script asks for
+`scripts`, except `frame_update`, which runs between the steps. The longest steps are numbered from
+the first step that was measured; parts under 0.05 ms are left out of them. What the engine does when a script asks for
 it, such as a ray, counts as time of the script. In a window the picture gets smaller by itself when the GPU
 needs more than 8 ms.
 
@@ -416,5 +516,4 @@ needs more than 8 ms.
 A package has the levels, exactly the assets they list, `input.toml`, `network.toml` if the game has
 one, the program, SDL3, the licence notices and a launcher. `export_manifest.json` lists each
 file with size and SHA-256. The folder can be moved. Checks without `--play` read every file and name
-those that changed. Compressed sounds (FLAC and Ogg) need FFmpeg on the player's computer, which
-packages do not have yet. WAV works everywhere.
+those that changed.

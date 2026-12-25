@@ -34,12 +34,18 @@ struct Asked {
     /// The models that are read, to notice when one arrives.
     models: Vec<usize>,
     size: usize,
+    /// Where large ground is looked at.
+    near: Option<[i32; 2]>,
 }
+
+/// The surfaces of large ground follow what is looked at in steps of this many metres.
+const FOLLOWS: f32 = 16.0;
 
 struct Job {
     level: LevelDocument,
     models: BTreeMap<String, Arc<Mesh>>,
     size: usize,
+    near: Vec3,
 }
 
 struct Worker {
@@ -58,9 +64,9 @@ pub struct SurfaceView {
 }
 
 impl SurfaceView {
-    /// Call this once for each frame in which the surfaces show, with the walker size to show.
-    /// It never waits. `true` if what shows changed.
-    pub fn update(&mut self, session: &Session, size: usize) -> bool {
+    /// Call this once for each frame in which the surfaces show, with the walker size to show and
+    /// the place that is looked at: large ground only shows around it. It never waits. `true` if what shows changed.
+    pub fn update(&mut self, session: &Session, size: usize, near: Vec3) -> bool {
         let mut changed = false;
         if let Some(worker) = &self.worker {
             match worker.done.try_recv() {
@@ -85,23 +91,30 @@ impl SurfaceView {
         if self.busy {
             return changed;
         }
+        let terrain = session.editor.level().terrain.as_ref();
+        let near = terrain
+            .filter(|terrain| terrain.land.is_some() && near.is_finite())
+            .map(|_| [near.x, near.z].map(|v| (v / FOLLOWS).round() as i32));
         let asked = Asked {
             revision: session.editor.revision(),
             models: (session.models())
                 .map(|(_, model)| Arc::as_ptr(model) as usize)
                 .collect(),
             size,
+            near,
         };
         if self.asked.as_ref() == Some(&asked) {
             return changed;
         }
         self.asked = Some(asked);
+        let [x, z] = near.unwrap_or_default().map(|n| n as f32 * FOLLOWS);
         let job = Job {
             level: session.editor.level().clone(),
             models: (session.models())
                 .map(|(name, model)| (name.to_owned(), model.solid.clone()))
                 .collect(),
             size,
+            near: Vec3::new(x, 0.0, z),
         };
         let worker = self.worker.get_or_insert_with(start);
         self.busy = worker.jobs.send(job).is_ok();
@@ -140,7 +153,7 @@ fn start() -> Worker {
 }
 
 fn build(preview: &mut NavPreview, job: &Job) -> NavShown {
-    let done = preview.update(&job.level, |asset| job.models.get(asset).cloned());
+    let done = preview.update(&job.level, job.near, |asset| job.models.get(asset).cloned());
     let drawing = preview.drawing(job.size).unwrap_or_default();
     NavShown {
         edges: border(&drawing),

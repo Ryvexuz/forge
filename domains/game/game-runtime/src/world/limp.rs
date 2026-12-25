@@ -1,17 +1,23 @@
 //! Figures without any strength: what is hit too hard falls down as a few limbs that hang together.
+//! They can keep some, and pull their limbs to where an animation has them.
 //!
 //! While an entity is limp, physics has a body for each limb of its figure in place of its own. The
 //! entity stays on the ground under the hips, upright, and the figure is posed after its limbs. In
 //! a game of several players the server lets things fall, and the others move the limbs where it
 //! says.
 
+mod balance;
 mod host;
 
+pub use balance::Unsteady;
 pub use host::KeptLimp;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use animation_core::figure::flinch::Flinch;
+use animation_core::figure::guard::Turn;
+use animation_core::figure::legs::{Footwork, Legs};
 use animation_core::figure::limbs::{Bend, LimbShape, Limbs, Placed};
 use animation_core::math::{Quat as WideQuat, Vec3 as WideVec3};
 use animation_core::skeleton::Pose;
@@ -19,10 +25,10 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_physics::{
-    BodySpec, BodyState, BodyType, ContactEvent, Id, Joining, JointSettings, JointSpec,
-    QueryFilter, RagdollSpec, Shape as Solid, World as Physics, shape_gap,
+    BodySpec, BodyState, BodyType, ContactEvent, Id, Joining, JointId, JointSettings, JointSpec,
+    Muscle, QueryFilter, RagdollSpec, Shape as Solid, World as Physics, shape_gap, shape_ray,
 };
-use game_script::EntityId;
+use game_script::{EntityId, Fall as Falling};
 use scene::gltf::GlbDocument;
 
 use super::breaking::{CHARACTERS, CRUMBS};
@@ -58,6 +64,27 @@ const IN_PLACE: f32 = 0.05;
 const STIFFEST: u32 = 8;
 const STIFFER: [f32; 2] = [0.4, 1.6];
 const STRUCK: f32 = 2.0;
+/// How often a limb that is moved out of its pose swings around it in a second, with the least
+/// strength and with all of it, and how quickly that calms down.
+const FIRM: [f32; 2] = [3.0, 9.0];
+const CALM: f32 = 0.8;
+/// Metres per second in a second that muscles are made to hold against.
+const WEIGHT: f32 = 9.81;
+/// With this and all its strength a knee has some 100 newton metres, and an elbow 50, in somebody of
+/// 70 kilograms.
+const STRONG: f32 = 1.5;
+/// A pose that changes by more than this many radians in a step moves the limbs.
+const STIRS: f32 = 1.0e-3;
+/// Somebody who protects themselves does so when they would hit something within so many seconds, and
+/// moves faster than this, in metres per second.
+const SEES: f32 = 0.6;
+const FALLING: f32 = 0.8;
+/// Seconds in which hands go there, and in which they come back.
+const GUARDS: [f32; 2] = [0.1, 0.5];
+/// How much stronger the limbs are that do it.
+const FRIGHT: f32 = 1.0;
+/// The strength of somebody who is only told to do that.
+const GUARDED: f32 = 0.4;
 /// An animation does not throw limbs any faster, in metres and radians per second.
 const FASTEST: f32 = 12.0;
 const FASTEST_SPIN: f32 = 20.0;
@@ -71,6 +98,17 @@ pub struct Doll {
     through: Vec<(usize, usize)>,
     /// Cubic metres.
     volume: f64,
+    /// For each limb, for a figure of its own size and one kilogram.
+    muscles: Vec<Strength>,
+}
+
+/// What the joint of a limb is up to.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Strength {
+    /// How hard it is to turn what hangs on it, in kilograms and metres squared.
+    inertia: f32,
+    /// The newton metres that it has.
+    torque: f32,
 }
 
 /// Limbs in the space of the model.
@@ -154,12 +192,73 @@ impl Doll {
             }
         }
         let volume = limbs.all.iter().map(|limb| limb.shape.volume()).sum();
+        let muscles = strengths(&limbs);
         Ok(Self {
             rig: rig.clone(),
             limbs,
             through,
             volume,
+            muscles,
         })
+    }
+
+    /// Every limb and where it is in the model at rest.
+    pub fn at_rest(&self) -> Vec<(LimbShape, Placed)> {
+        let shapes = self.limbs.all.iter().map(|limb| limb.shape);
+        shapes.zip(self.limbs.rest.iter().copied()).collect()
+    }
+
+    /// The joints that the limbs move.
+    pub fn joints(&self) -> impl Iterator<Item = usize> {
+        self.limbs.all.iter().map(|limb| limb.joint)
+    }
+
+    /// Kilograms of a figure that is `size` times as large as its model.
+    fn weight(&self, size: f32) -> f32 {
+        (f64::from(size).powi(3) * self.volume * DENSITY) as f32
+    }
+
+    /// A blow on somebody who stands in a pose. `push` is the speed that it would give all of it,
+    /// and `at` the place that it hits, or else the hips. Both are in the space of the model.
+    pub fn blow(
+        &self,
+        flinch: &mut Option<Flinch>,
+        pose: &Pose,
+        (at, push): (Option<Vec3>, Vec3),
+        stiff: f32,
+    ) -> Result<(), String> {
+        let shapes = self.shapes(pose)?;
+        let at = at.map_or(shapes[0].1, wide);
+        let flinch = flinch.get_or_insert_with(|| Flinch::new(&self.limbs));
+        flinch.blow(&self.limbs, &shapes, at, wide(push), stiff.into());
+        Ok(())
+    }
+
+    /// Bends a pose after the blows on it.
+    pub fn bend(&self, flinch: &Flinch, pose: &mut Pose, part: f32) {
+        // Both were made for this figure.
+        let _ = flinch.bend(&self.limbs, self.rig.figure(), pose, part.into());
+    }
+
+    /// The legs of whoever goes on two.
+    fn legs(&self) -> Option<&Legs> {
+        self.limbs.legs.as_ref()
+    }
+
+    /// Puts the feet of a pose somewhere else.
+    pub fn stand(&self, work: &Footwork, pose: &mut Pose) {
+        if let Some(legs) = self.legs() {
+            // Both were made for this figure.
+            let figure = self.rig.figure();
+            let _ = legs.stand(figure, pose, work);
+            let guard = &self.limbs.guard;
+            let _ = guard.throw_out(&self.limbs, figure, pose, work.lean * work.part);
+        }
+    }
+
+    /// The name of a limb.
+    fn name(&self, limb: usize) -> &str {
+        &self.rig.figure().skeleton.joints[self.limbs.all[limb].joint].name
     }
 
     /// Which way the model faces.
@@ -178,6 +277,40 @@ impl Doll {
         let posed = self.limbs.pose(self.rig.figure(), shapes, pose);
         posed.map_err(|e| e.to_string())
     }
+}
+
+/// How strong the joints of a figure are that weighs a kilogram.
+fn strengths(limbs: &Limbs) -> Vec<Strength> {
+    let weight = |of: usize, on: WideVec3| {
+        let limb = &limbs.all[of];
+        let far = (limbs.rest[of].1 - on).length();
+        let own = f64::from(reach(limb.shape)).powi(2) / 3.0;
+        let inertia = limb.share * (far * far + own);
+        (inertia as f32, (limb.share * far) as f32 * WEIGHT)
+    };
+    let sum = |a: (f32, f32), b: (f32, f32)| (a.0 + b.0, a.1 + b.1);
+    let all = 0..limbs.all.len();
+    let (_, whole) = (all.clone())
+        .map(|limb| weight(limb, limbs.all[0].at))
+        .fold((0.0, 0.0), sum);
+    let hangs = |mut limb: usize, on: usize| {
+        // What hangs on something comes after it.
+        while limb > on {
+            limb = limbs.all[limb].parent.unwrap_or(0);
+        }
+        limb == on
+    };
+    let strength = |on: usize| {
+        let at = limbs.all[on].at;
+        let parts = all.clone().filter(|limb| hangs(*limb, on));
+        let (inertia, held) = parts.map(|limb| weight(limb, at)).fold((0.0, 0.0), sum);
+        Strength {
+            inertia,
+            // A knee holds much more than the shin, and a wrist not all of the body.
+            torque: STRONG * (held * whole).sqrt(),
+        }
+    };
+    all.clone().map(strength).collect()
 }
 
 /// How something falls.
@@ -219,6 +352,34 @@ pub struct Limp {
     calm: bool,
     /// How stiff it has become.
     stiff: u32,
+    /// One for each limb but the first.
+    joints: Vec<JointId>,
+    /// `None` hangs without strength.
+    braced: Option<Braced>,
+}
+
+/// The strength that something limp still has.
+#[derive(Clone, Debug)]
+struct Braced {
+    /// From 0 to 1.
+    strength: f32,
+    /// How much of it goes away in a second.
+    fades: f32,
+    /// For each joint: how what hangs on it is to be turned against the limb above.
+    wants: Vec<Quat>,
+    /// `None` does not protect itself.
+    guard: Option<Guarding>,
+    /// Whether that has just changed.
+    stirs: bool,
+}
+
+/// What somebody does who protects themselves in a fall.
+#[derive(Clone, Debug, Default)]
+struct Guarding {
+    /// From 0 to 1.
+    part: f32,
+    /// How limbs are to be turned against what they hang on.
+    aims: Vec<(usize, Quat)>,
 }
 
 /// Everything that lies about without strength.
@@ -283,6 +444,118 @@ impl Limp {
             let [linear, angular] = STIFFER.map(|more| more * stiff as f32);
             for limb in self.ids() {
                 let _ = physics.set_damping(limb, DAMPING + linear, SPIN_DAMPING + angular);
+            }
+        }
+    }
+
+    /// Where the body is going to hit something soon, and which way it goes there.
+    fn lands(&self, physics: &Physics) -> Option<(Vec3, Vec3)> {
+        let trunk = self.doll.limbs.guard.trunk(&self.doll.limbs)?;
+        let body = physics.body(self.first + trunk as Id)?;
+        if body.velocity.length() < FALLING {
+            return None;
+        }
+        // It gets faster on the way.
+        let velocity = body.velocity - Vec3::Y * (WEIGHT * 0.5 * SEES);
+        let filter = QueryFilter {
+            layers: !(1 << CRUMBS.0 | 1 << CHARACTERS.0),
+            ..QueryFilter::default()
+        };
+        let speed = velocity.length();
+        let from = body.transform.translation;
+        let hit = physics.raycast(from, velocity, speed * SEES, &filter)?;
+        Some((hit.point, velocity * (1.0 / speed)))
+    }
+
+    /// Looks whether arms and head have to protect it now, and how.
+    fn guard(&mut self, physics: &Physics) {
+        if self.braced.as_ref().is_none_or(|b| b.guard.is_none()) {
+            return;
+        }
+        let aims = self.lands(physics).map(|(place, way)| {
+            let limbs = self.limbs.iter();
+            let now: Shapes = limbs
+                .map(|limb| (wide_turn(limb.rotation), wide(limb.translation)))
+                .collect();
+            let all = &self.doll.limbs;
+            let to = (wide(place), wide(way));
+            let turns = all.guard.turns(all, &now, to, self.size.into());
+            let aim = |turn: Turn| (turn.limb, bent(turn.pose.map(turn_of)));
+            turns.into_iter().map(aim).collect()
+        });
+        if let Some(guard) = self.braced.as_mut().and_then(|b| b.guard.as_mut()) {
+            let step = STEP as f32;
+            match aims {
+                Some(aims) => {
+                    guard.part = (guard.part + step / GUARDS[0]).min(1.0);
+                    guard.aims = aims;
+                }
+                None => guard.part = (guard.part - step / GUARDS[1]).max(0.0),
+            }
+        }
+    }
+
+    /// Lets its muscles pull toward a pose for the next step.
+    fn flex(&mut self, pose: &Pose, physics: &mut Physics) -> Result<(), String> {
+        self.guard(physics);
+        let Some(braced) = &mut self.braced else {
+            return Ok(());
+        };
+        let shapes = self.doll.shapes(pose)?;
+        let turns: Vec<Quat> = shapes.iter().map(|(turn, _)| turn_of(*turn)).collect();
+        let all = self.doll.limbs.all.iter().enumerate();
+        let hung = all.filter_map(|(limb, one)| Some((one.parent?, limb)));
+        let mut wants = Vec::with_capacity(self.joints.len());
+        for ((parent, limb), joint) in hung.zip(&self.joints) {
+            let mut want = bent([turns[parent], turns[limb]]);
+            let mut strength = braced.strength;
+            if let Some(guard) = &braced.guard
+                && let Some((_, aim)) = guard.aims.iter().find(|(one, _)| *one == limb)
+            {
+                want = want.slerp(*aim, guard.part);
+                strength += (FRIGHT * strength).min(1.0 - strength) * guard.part;
+            }
+            wants.push(want);
+            let hertz = FIRM[0] + (FIRM[1] - FIRM[0]) * strength;
+            let rate = std::f32::consts::TAU * hertz;
+            let Strength { inertia, torque } = self.doll.muscles[limb];
+            let inertia = inertia * self.mass * self.size * self.size;
+            let muscle = Muscle {
+                pose: [Quat::IDENTITY, want],
+                stiffness: inertia * rate * rate,
+                damping: 2.0 * CALM * inertia * rate,
+                torque: torque * self.mass * self.size * strength,
+            };
+            let set = physics.set_muscle(*joint, Some(&muscle));
+            set.map_err(|e| e.to_string())?;
+        }
+        let same = |(old, new): (&Quat, &Quat)| old.angular_distance(*new) <= STIRS;
+        let stirs = braced.wants.len() != wants.len() || !braced.wants.iter().zip(&wants).all(same);
+        braced.stirs = stirs;
+        if stirs {
+            braced.wants = wants;
+        }
+        Ok(())
+    }
+
+    /// Lets some of its strength go. Returns whether it has any left.
+    fn tire(&mut self, physics: &mut Physics) -> bool {
+        let Some(braced) = &mut self.braced else {
+            return false;
+        };
+        braced.strength -= braced.fades * STEP as f32;
+        if braced.strength > 0.0 {
+            return true;
+        }
+        self.slacken(physics);
+        false
+    }
+
+    fn slacken(&mut self, physics: &mut Physics) {
+        if self.braced.take().is_some() {
+            for joint in &self.joints {
+                // They are there as long as the limbs are.
+                let _ = physics.set_muscle(*joint, None);
             }
         }
     }
@@ -358,10 +631,9 @@ impl Limps {
         let count = fall.doll.limbs.all.len();
         let first = FIRST_LIMB + self.made;
         let size = size_of(fall.at.scale);
-        let mass = f64::from(size).powi(3) * fall.doll.volume * DENSITY;
-        let mass = fall.mass.unwrap_or(mass as f32).max(0.01);
+        let mass = fall.mass.unwrap_or(fall.doll.weight(size)).max(0.01);
         let spec = spec_of(&fall, first, mass, size);
-        physics.add_ragdoll(&spec).map_err(|e| e.to_string())?;
+        let joints = physics.add_ragdoll(&spec).map_err(|e| e.to_string())?;
         self.made += count as u64;
         let rest = fall.doll.limbs.rest.iter();
         let rest: Vec<Transform> = rest.map(|limb| into_world(fall.at, *limb)).collect();
@@ -388,6 +660,8 @@ impl Limps {
             jumped: false,
             calm: false,
             stiff: 0,
+            joints,
+            braced: None,
         };
         self.owners.insert(first, id);
         self.all.insert(id, limp);
@@ -420,6 +694,8 @@ impl Limps {
                     struck |= body.velocity.length() > STRUCK;
                 }
             }
+            // Whoever moves by themselves is not stuck.
+            struck |= limp.braced.as_ref().is_some_and(|braced| braced.stirs);
             limp.settle(struck, physics);
         }
     }
@@ -503,6 +779,40 @@ impl Limps {
         thrown.map_err(|e| e.to_string())
     }
 
+    /// Gives a limp entity some strength, or takes it away. What is `None` stays as it is. Returns
+    /// whether it has any.
+    fn brace(&mut self, id: EntityId, how: &Falling, physics: &mut Physics) -> bool {
+        let Some(limp) = self.all.get_mut(&id).filter(|limp| !limp.led) else {
+            return false;
+        };
+        let old = limp.braced.as_ref();
+        let guards = how
+            .protect
+            .unwrap_or(old.is_some_and(|old| old.guard.is_some()));
+        let usual = if guards { GUARDED } else { 0.0 };
+        let strength = (how.stiff).unwrap_or(old.map_or(usual, |old| old.strength));
+        let fades = match how.soften {
+            Some(seconds) => strength / seconds.max(STEP as f32),
+            None => old.map_or(0.0, |old| old.fades),
+        };
+        if strength <= 0.0 {
+            limp.slacken(physics);
+            return false;
+        }
+        let (wants, guard) = match limp.braced.take() {
+            Some(old) => (old.wants, old.guard),
+            None => (Vec::new(), None),
+        };
+        limp.braced = Some(Braced {
+            strength,
+            fades,
+            wants,
+            stirs: true,
+            guard: guards.then(|| guard.unwrap_or_default()),
+        });
+        true
+    }
+
     /// Where the limbs are, for others.
     pub fn limbs(&self, id: EntityId) -> Option<&[Transform]> {
         self.all.get(&id).map(|limp| limp.limbs.as_slice())
@@ -540,6 +850,14 @@ impl Limps {
             out.extend(numbers.flat_map(f32::to_le_bytes));
             out.push(u8::from(body.sleeping));
         }
+        if let Some(braced) = &self.all.get(&id)?.braced {
+            out.extend(
+                [braced.strength, braced.fades]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes),
+            );
+            out.push(u8::from(braced.guard.is_some()));
+        }
         Some(LimpState(out.into()))
     }
 
@@ -552,8 +870,15 @@ impl Limps {
         let Some(limp) = self.all.get_mut(&id) else {
             return Ok(());
         };
-        let bodies = read_state(&state.0).filter(|bodies| bodies.len() == limp.limbs.len());
-        let bodies = bodies.ok_or("it had other limbs")?;
+        let known = read_state(&state.0).filter(|(bodies, _)| bodies.len() == limp.limbs.len());
+        let (bodies, braced) = known.ok_or("it had other limbs")?;
+        limp.braced = braced.map(|([strength, fades], guards)| Braced {
+            strength,
+            fades,
+            wants: Vec::new(),
+            stirs: true,
+            guard: guards.then(Guarding::default),
+        });
         for ((limb, body), id) in limp.limbs.iter_mut().zip(bodies).zip(limp.first..) {
             let at = body.transform;
             *limb = at;
@@ -571,11 +896,24 @@ impl Limps {
 /// Numbers of one limb in a [`LimpState`]: place, turn, velocity and spin.
 const NUMBERS: usize = 13;
 
-fn read_state(bytes: &[u8]) -> Option<Vec<BodyState>> {
+/// The limbs, and how strong they are, how quickly that goes away, and whether they protect
+/// themselves.
+type Kept = (Vec<BodyState>, Option<([f32; 2], bool)>);
+
+fn read_state(bytes: &[u8]) -> Option<Kept> {
     let (limbs, rest) = bytes.as_chunks::<{ NUMBERS * 4 + 1 }>();
-    if !rest.is_empty() {
-        return None;
-    }
+    let braced = match rest.as_chunks::<4>() {
+        ([], []) => None,
+        // Older saved games do not have the last one.
+        ([strength, fades], [] | [0 | 1]) => {
+            let braced = [*strength, *fades].map(f32::from_le_bytes);
+            if !(0.0..=1.0).contains(&braced[0]) || braced[1].is_nan() || braced[1] < 0.0 {
+                return None;
+            }
+            Some((braced, rest.len() == 9 && rest[8] == 1))
+        }
+        _ => return None,
+    };
     let limb = |bytes: &[u8; NUMBERS * 4 + 1]| {
         let (numbers, asleep) = bytes.as_chunks::<4>();
         let mut n = [0.0; NUMBERS];
@@ -591,7 +929,13 @@ fn read_state(bytes: &[u8]) -> Option<Vec<BodyState>> {
             sleeping: asleep == [1],
         })
     };
-    limbs.iter().map(limb).collect()
+    let limbs: Option<Vec<_>> = limbs.iter().map(limb).collect();
+    Some((limbs?, braced))
+}
+
+/// The turn from one limb to another.
+fn bent([from, to]: [Quat; 2]) -> Quat {
+    (from.conjugate() * to).normalize()
 }
 
 /// How far a shape reaches down from its middle.
@@ -692,4 +1036,35 @@ fn spec_of(fall: &Fall, first: Id, mass: f32, size: f32) -> RagdollSpec {
             .collect();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_games_from_before_somebody_protected_themselves_are_read() {
+        let mut limb: Vec<u8> = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+            .into_iter()
+            .chain([0.0; 6])
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        limb.push(0);
+        let strength: Vec<u8> = [0.5_f32, 0.1]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let read = |more: &[u8]| {
+            let bytes = [&limb[..], &limb, more].concat();
+            read_state(&bytes).map(|(limbs, braced)| (limbs.len(), braced))
+        };
+        assert_eq!(read(&[]), Some((2, None)));
+        let with = |last: &[u8]| read(&[&strength[..], last].concat());
+        assert_eq!(with(&[]), Some((2, Some(([0.5, 0.1], false)))));
+        assert_eq!(with(&[0]), Some((2, Some(([0.5, 0.1], false)))));
+        assert_eq!(with(&[1]), Some((2, Some(([0.5, 0.1], true)))));
+        for wrong in [&[2][..], &[1, 0], &[0; 4]] {
+            assert_eq!(with(wrong), None);
+        }
+    }
 }

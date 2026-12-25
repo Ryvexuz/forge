@@ -54,6 +54,7 @@ pub const SDL_EVENT_GAMEPAD_BUTTON_DOWN: u32 = 0x0651;
 pub const SDL_EVENT_GAMEPAD_BUTTON_UP: u32 = 0x0652;
 pub const SDL_EVENT_GAMEPAD_ADDED: u32 = 0x0653;
 pub const SDL_EVENT_GAMEPAD_REMOVED: u32 = 0x0654;
+pub const SDL_EVENT_GAMEPAD_REMAPPED: u32 = 0x0655;
 pub const SDL_EVENT_PEN_PROXIMITY_IN: u32 = 0x1300;
 pub const SDL_EVENT_PEN_PROXIMITY_OUT: u32 = 0x1301;
 pub const SDL_EVENT_PEN_DOWN: u32 = 0x1302;
@@ -149,6 +150,30 @@ pub const SDL_HINT_VIDEO_DRIVER: &CStr = c"SDL_VIDEO_DRIVER";
 pub struct SdlWindow {
     _private: [u8; 0],
 }
+
+/// SDL3 kinds of gamepads (`SDL_GamepadType`). Others are unknown.
+pub const SDL_GAMEPAD_TYPE_XBOX360: c_int = 2;
+pub const SDL_GAMEPAD_TYPE_XBOXONE: c_int = 3;
+pub const SDL_GAMEPAD_TYPE_PS3: c_int = 4;
+pub const SDL_GAMEPAD_TYPE_PS4: c_int = 5;
+pub const SDL_GAMEPAD_TYPE_PS5: c_int = 6;
+pub const SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: c_int = 7;
+pub const SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT: c_int = 8;
+pub const SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: c_int = 9;
+pub const SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: c_int = 10;
+/// Older versions of SDL do not have the last two.
+pub const SDL_GAMEPAD_TYPE_GAMECUBE: c_int = 11;
+pub const SDL_GAMEPAD_TYPE_STEAM: c_int = 12;
+
+/// What SDL3 says is written on a button (`SDL_GamepadButtonLabel`).
+pub const SDL_GAMEPAD_BUTTON_LABEL_A: c_int = 1;
+pub const SDL_GAMEPAD_BUTTON_LABEL_B: c_int = 2;
+pub const SDL_GAMEPAD_BUTTON_LABEL_X: c_int = 3;
+pub const SDL_GAMEPAD_BUTTON_LABEL_Y: c_int = 4;
+pub const SDL_GAMEPAD_BUTTON_LABEL_CROSS: c_int = 5;
+pub const SDL_GAMEPAD_BUTTON_LABEL_CIRCLE: c_int = 6;
+pub const SDL_GAMEPAD_BUTTON_LABEL_SQUARE: c_int = 7;
+pub const SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE: c_int = 8;
 
 /// Opaque SDL3 gamepad handle.
 #[repr(C)]
@@ -573,6 +598,9 @@ pub struct Sdl3Api {
     pub open_gamepad: unsafe extern "C" fn(instance_id: u32) -> *mut SdlGamepad,
     pub close_gamepad: unsafe extern "C" fn(gamepad: *mut SdlGamepad),
     pub get_gamepads: unsafe extern "C" fn(count: *mut c_int) -> *mut u32,
+    pub get_gamepad_type: unsafe extern "C" fn(gamepad: *mut SdlGamepad) -> c_int,
+    pub get_gamepad_button_label:
+        unsafe extern "C" fn(gamepad: *mut SdlGamepad, button: c_int) -> c_int,
     pub free: unsafe extern "C" fn(mem: *mut c_void),
     pub start_text_input: unsafe extern "C" fn(window: *mut SdlWindow) -> bool,
     pub stop_text_input: unsafe extern "C" fn(window: *mut SdlWindow) -> bool,
@@ -607,6 +635,16 @@ pub struct Sdl3Api {
     ) -> bool,
     #[cfg(test)]
     pub text_input_active: unsafe extern "C" fn(window: *mut SdlWindow) -> bool,
+    #[cfg(test)]
+    pub attach_virtual_joystick:
+        unsafe extern "C" fn(desc: *const test_support::SdlVirtualJoystickDesc) -> u32,
+    #[cfg(test)]
+    pub detach_virtual_joystick: unsafe extern "C" fn(instance_id: u32) -> bool,
+    #[cfg(test)]
+    pub get_gamepad_joystick: unsafe extern "C" fn(gamepad: *mut SdlGamepad) -> *mut c_void,
+    #[cfg(test)]
+    pub set_joystick_virtual_button:
+        unsafe extern "C" fn(joystick: *mut c_void, button: c_int, down: bool) -> bool,
     #[cfg(test)]
     pub get_event_description:
         unsafe extern "C" fn(event: *const SdlEvent, buf: *mut c_char, buflen: c_int) -> c_int,
@@ -678,6 +716,8 @@ fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
         open_gamepad: resolve!(c"SDL_OpenGamepad"),
         close_gamepad: resolve!(c"SDL_CloseGamepad"),
         get_gamepads: resolve!(c"SDL_GetGamepads"),
+        get_gamepad_type: resolve!(c"SDL_GetGamepadType"),
+        get_gamepad_button_label: resolve!(c"SDL_GetGamepadButtonLabel"),
         free: resolve!(c"SDL_free"),
         start_text_input: resolve!(c"SDL_StartTextInput"),
         stop_text_input: resolve!(c"SDL_StopTextInput"),
@@ -699,6 +739,14 @@ fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
         convert_pixels: resolve!(c"SDL_ConvertPixels"),
         #[cfg(test)]
         text_input_active: resolve!(c"SDL_TextInputActive"),
+        #[cfg(test)]
+        attach_virtual_joystick: resolve!(c"SDL_AttachVirtualJoystick"),
+        #[cfg(test)]
+        detach_virtual_joystick: resolve!(c"SDL_DetachVirtualJoystick"),
+        #[cfg(test)]
+        get_gamepad_joystick: resolve!(c"SDL_GetGamepadJoystick"),
+        #[cfg(test)]
+        set_joystick_virtual_button: resolve!(c"SDL_SetJoystickVirtualButton"),
         #[cfg(test)]
         get_event_description: resolve!(c"SDL_GetEventDescription"),
         lib,
@@ -851,6 +899,61 @@ pub(crate) mod test_support {
     use std::sync::mpsc;
 
     type Job = Box<dyn FnOnce(&'static SdlVideoRuntime) + Send>;
+
+    /// SDL3 `SDL_VirtualJoystickDesc`.
+    #[repr(C)]
+    pub struct SdlVirtualJoystickDesc {
+        pub version: u32,
+        pub r#type: u16,
+        pub padding: u16,
+        pub vendor_id: u16,
+        pub product_id: u16,
+        pub naxes: u16,
+        pub nbuttons: u16,
+        pub nballs: u16,
+        pub nhats: u16,
+        pub ntouchpads: u16,
+        pub nsensors: u16,
+        pub padding2: [u16; 2],
+        pub button_mask: u32,
+        pub axis_mask: u32,
+        pub name: *const c_char,
+        pub touchpads: *const c_void,
+        pub sensors: *const c_void,
+        pub userdata: *mut c_void,
+        /// None of them is needed.
+        pub callbacks: [Option<unsafe extern "C" fn()>; 8],
+    }
+
+    // The size that SDL_joystick.h asserts, which also tells the version.
+    const _: () = assert!(size_of::<SdlVirtualJoystickDesc>() == 136);
+
+    impl SdlVirtualJoystickDesc {
+        /// A gamepad with every button and axis, made by `vendor`.
+        pub fn gamepad(name: &'static CStr, vendor: u16, product: u16) -> Self {
+            Self {
+                version: size_of::<Self>() as u32,
+                r#type: 1, // SDL_JOYSTICK_TYPE_GAMEPAD
+                padding: 0,
+                vendor_id: vendor,
+                product_id: product,
+                naxes: 6,
+                nbuttons: 15,
+                nballs: 0,
+                nhats: 0,
+                ntouchpads: 0,
+                nsensors: 0,
+                padding2: [0; 2],
+                button_mask: (1 << 15) - 1,
+                axis_mask: (1 << 6) - 1,
+                name: name.as_ptr(),
+                touchpads: core::ptr::null(),
+                sensors: core::ptr::null(),
+                userdata: core::ptr::null_mut(),
+                callbacks: [None; 8],
+            }
+        }
+    }
 
     static DISPATCHER: OnceLock<Result<mpsc::Sender<Job>, String>> = OnceLock::new();
 

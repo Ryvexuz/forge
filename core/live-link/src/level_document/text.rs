@@ -12,11 +12,11 @@ use foundation::vec::Vec3;
 use super::scene::role;
 use super::{
     Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Collider, ComponentKind,
-    Components, Content, Effect, Entity, Fog, GroundLayer, Held, Joint, LEVEL_DOCUMENT_HEADER,
-    LayerMix, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS,
-    MAX_HEIGHTFIELD_SIDE, Model, NavLink, NavSize, NavVolume, Override, Parts, Prefab,
-    PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone, Script, Sequence, Shape, Sound,
-    Sun, Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
+    Components, Content, Effect, Entity, Falling, Fog, GroundLayer, Held, Joint,
+    LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES,
+    MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, NavLink, NavSize, NavVolume, Override, Parts,
+    Prefab, PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone, Script, Sequence, Shape,
+    Sound, Sun, Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -105,6 +105,9 @@ impl Writer {
         }
         if let Some(collider) = &c.collider {
             self.line(&collider_line(collider));
+        }
+        if let Some(falling) = c.falling {
+            self.line(&falling.write());
         }
         if let Some(breakable) = &c.breakable {
             self.breakable(breakable);
@@ -485,6 +488,16 @@ enum Token<'a> {
 pub(super) struct Line<'a> {
     number: usize,
     tokens: std::iter::Peekable<std::vec::IntoIter<Token<'a>>>,
+    /// The words that this line could have so far, in their order, to explain one that is left over.
+    asked: Vec<Asked>,
+}
+
+struct Asked {
+    word: &'static str,
+    /// It can only be there instead of the one before it.
+    or: bool,
+    /// The word that was there, this one or another one that excludes it.
+    found: Option<&'static str>,
 }
 
 pub(super) type Read<T> = Result<T, LevelError>;
@@ -526,6 +539,7 @@ impl<'a> Line<'a> {
         Ok(Self {
             number,
             tokens: tokens.into_iter().peekable(),
+            asked: Vec::new(),
         })
     }
 
@@ -571,27 +585,77 @@ impl<'a> Line<'a> {
     }
 
     /// The next word has to be `word`.
-    pub(super) fn keyword(&mut self, word: &str) -> Read<()> {
+    pub(super) fn keyword(&mut self, word: &'static str) -> Read<()> {
         if self.take(word) {
             Ok(())
         } else {
-            Err(self.error(format!("`{word}` is expected here")))
+            let instead = match self.tokens.peek() {
+                Some(Token::Word(found)) => format!(", not `{}`", found.escape_debug()),
+                _ => String::new(),
+            };
+            Err(self.error(format!("`{word}` is expected here{instead}")))
         }
     }
 
     /// Takes the next word if it is `word`.
-    pub(super) fn take(&mut self, word: &str) -> bool {
-        self.tokens
-            .next_if(|token| matches!(token, Token::Word(found) if *found == word))
-            .is_some()
+    pub(super) fn take(&mut self, word: &'static str) -> bool {
+        self.choose([word]).is_some()
+    }
+
+    /// Takes the next word if it is one of these, of which a line has one at most.
+    pub(super) fn choose<const N: usize>(
+        &mut self,
+        words: [&'static str; N],
+    ) -> Option<&'static str> {
+        let next = self.tokens.peek();
+        let is_next = |word: &&str| matches!(next, Some(Token::Word(found)) if found == word);
+        let found = words.into_iter().find(is_next);
+        if found.is_some() {
+            self.tokens.next();
+        }
+        for (index, word) in words.into_iter().enumerate() {
+            let or = index > 0;
+            self.asked.push(Asked { word, or, found });
+        }
+        found
+    }
+
+    /// Why this word is left over, after everything that the line can have was read.
+    fn left_over(&self, word: &str) -> String {
+        let shown = word.escape_debug();
+        let mut order = String::new();
+        for Asked { word, or, .. } in &self.asked {
+            let word = format!("`{word}`");
+            if !order.contains(&word) {
+                order.push_str(match *or {
+                    _ if order.is_empty() => "",
+                    true => " or ",
+                    false => ", ",
+                });
+                order.push_str(&word);
+            }
+        }
+        let found = |asked: &&Asked| asked.word == word && asked.found.is_some();
+        let asked = self.asked.iter().find(found);
+        match asked.or_else(|| self.asked.iter().find(|asked| asked.word == word)) {
+            None if order.is_empty() => format!("`{shown}` was not expected here"),
+            None => format!(
+                "`{shown}` was not expected here; this line can have {order}, in this order"
+            ),
+            Some(Asked { found: None, .. }) => {
+                format!("`{shown}` comes too late; the order in this line is {order}")
+            }
+            Some(Asked {
+                found: Some(other), ..
+            }) if *other != word => format!("a line has either `{other}` or `{shown}`, not both"),
+            Some(_) => format!("`{shown}` is given twice"),
+        }
     }
 
     pub(super) fn end(mut self) -> Read<()> {
         match self.tokens.next() {
             None => Ok(()),
-            Some(Token::Word(word)) => {
-                Err(self.error(format!("`{}` was not expected here", word.escape_debug())))
-            }
+            Some(Token::Word(word)) => Err(self.error(self.left_over(word))),
             Some(Token::Text(text)) => Err(self.error(format!("{text:?} was not expected here"))),
         }
     }
@@ -735,12 +799,10 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "model" => {
             c.model = Some(Model {
                 asset: line.name("a model asset")?,
-                animation: if line.take("animation") {
-                    Some(Animation::Clip(line.text("a clip name")?))
-                } else if line.take("graph") {
-                    Some(Animation::Graph(line.name("an animation asset")?))
-                } else {
-                    None
+                animation: match line.choose(["animation", "graph"]) {
+                    Some("animation") => Some(Animation::Clip(line.text("a clip name")?)),
+                    Some(_) => Some(Animation::Graph(line.name("an animation asset")?)),
+                    None => None,
                 },
             });
         }
@@ -909,17 +971,19 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "nav-volume" => {
             line.keyword("box")?;
             let size = line.floats("a box size")?;
-            let area = if line.take("area") {
-                Some(line.name("an area name")?)
-            } else {
-                line.keyword("blocked").map_err(|_| {
-                    line.error("a volume needs `area NAME` or `blocked` after its size")
-                })?;
-                None
+            let area = match line.choose(["area", "blocked"]) {
+                Some("area") => Some(line.name("an area name")?),
+                Some(_) => None,
+                None => {
+                    return Err(
+                        line.error("a volume needs `area NAME` or `blocked` after its size")
+                    );
+                }
             };
             c.nav_volume = Some(NavVolume { size, area });
         }
         "joint" => c.joint = Some(Joint::read(line)?),
+        "falling" => c.falling = Some(Falling::read(line)?),
         "vehicle" => c.vehicle = Some(Vehicle::read(line)?),
         "wheel" => c.wheel = Some(Wheel::read(line)?),
         "ragdoll" => c.ragdoll = Some(Ragdoll::read(line)?),

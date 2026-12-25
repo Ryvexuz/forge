@@ -24,13 +24,15 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::{
-    AnimationRequest, EntityId, GraphValue, KeptScript, ScriptValue, WalkOptions, WalkTarget,
+    AnimationRequest, EntityId, Goal, GraphValue, KeptScript, Pedals, ScriptValue, WalkOptions,
+    WalkTarget,
 };
 
 use live_link::level_document::Joint;
 
 use super::breaking::BrokenState;
 use super::entities::Tie;
+use super::goals;
 use super::joints::KeptJoint;
 use super::kept::{Kept, Member};
 use super::limp::{KeptLimp, LimpState};
@@ -278,6 +280,7 @@ fn member(one: &Member) -> ScriptValue {
         ])
     });
     let velocity = one.velocity.map(|v| ScriptValue::Vec3(v.to_array()));
+    let spin = one.spin.map(|v| ScriptValue::Vec3(v.to_array()));
     let values = one.graph_values.iter().filter_map(|(name, value)| {
         let value = match value {
             GraphValue::Number(value) => ScriptValue::Number(*value),
@@ -290,6 +293,8 @@ fn member(one: &Member) -> ScriptValue {
     map([
         ("place", place),
         ("velocity", velocity),
+        ("spin", spin),
+        ("pedals", one.pedals.as_ref().map(pedals)),
         ("clip", clip),
         (
             "graph",
@@ -299,6 +304,7 @@ fn member(one: &Member) -> ScriptValue {
             "life",
             one.life.map(|steps| ScriptValue::Number(f64::from(steps))),
         ),
+        ("goals", goals_of(&one.goals)),
         // They follow, and they are all there are.
         (
             "properties",
@@ -309,6 +315,62 @@ fn member(one: &Member) -> ScriptValue {
         ("tie", one.tie.as_ref().map(tie)),
         ("sequence", one.sequence.as_ref().map(sequence)),
     ])
+}
+
+/// The gear is the last one, if the driver has it.
+fn pedals(pedals: &Pedals) -> ScriptValue {
+    let Pedals {
+        throttle,
+        steer,
+        brake,
+        hand_brake,
+        gear,
+    } = *pedals;
+    let mut all = vec![throttle, steer, brake, hand_brake];
+    all.extend(gear.map(f32::from));
+    numbers(&all)
+}
+
+fn read_pedals(value: ScriptValue) -> Option<Pedals> {
+    let ScriptValue::List(mut all) = value else {
+        return None;
+    };
+    let gear = match all.len() {
+        5 => Some(floats::<1>(ScriptValue::List(all.split_off(4)))?),
+        _ => None,
+    };
+    let [throttle, steer, brake, hand_brake] = floats(ScriptValue::List(all))?;
+    Some(Pedals {
+        throttle,
+        steer,
+        brake,
+        hand_brake,
+        gear: gear.map(|[gear]| gear as i8),
+    })
+}
+
+/// Each with the place in the world that it is at, if it is at one.
+fn goals_of(goals: &[Goal]) -> Option<ScriptValue> {
+    let one = |goal: &Goal| {
+        let place = goals::place_of(goal);
+        ScriptValue::List(
+            std::iter::once(goals::to_value(goal))
+                .chain(place)
+                .collect(),
+        )
+    };
+    (!goals.is_empty()).then(|| ScriptValue::List(goals.iter().map(one).collect()))
+}
+
+fn read_goals(value: ScriptValue) -> Option<Vec<Goal>> {
+    let ScriptValue::List(all) = value else {
+        return None;
+    };
+    let one = |goal: &ScriptValue| match goal {
+        ScriptValue::List(parts) => goals::from_value(parts.first()?, parts.get(1)),
+        _ => None,
+    };
+    all.iter().map(one).collect()
 }
 
 /// An empty one is over.
@@ -550,10 +612,13 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
     Ok(Member {
         place: fields.read("place", place)?,
         velocity: fields.read("velocity", vector)?,
+        spin: fields.read("spin", vector)?,
+        pedals: fields.read("pedals", read_pedals)?,
         properties: fields.take("properties").map(|_| BTreeMap::new()),
         script: None,
         clip,
         graph_values: values.unwrap_or_default(),
+        goals: fields.read("goals", read_goals)?.unwrap_or_default(),
         owner: None,
         rules: None,
         life: fields.read("life", |value| match value {
@@ -592,6 +657,8 @@ fn floats<const N: usize>(value: ScriptValue) -> Option<[f32; N]> {
 
 #[cfg(test)]
 mod tests {
+    use game_script::{How, Mark};
+
     use super::*;
 
     #[test]
@@ -606,6 +673,14 @@ mod tests {
                 Vec3::ONE,
             )),
             velocity: Some(Vec3::new(1.0, 2.0, 3.0)),
+            spin: Some(Vec3::new(0.5, -6.0, 0.0)),
+            pedals: Some(Pedals {
+                throttle: 0.1,
+                steer: -1.0,
+                brake: 0.0,
+                hand_brake: 1.0,
+                gear: Some(-1),
+            }),
             properties: Some(BTreeMap::from([(
                 "$odd \"name\"".to_owned(),
                 ScriptValue::Entity(7),
@@ -625,6 +700,30 @@ mod tests {
                 ("speed".to_owned(), GraphValue::Number(0.1)),
                 ("sits".to_owned(), GraphValue::Switch(true)),
             ]),
+            goals: vec![
+                Goal {
+                    how: How::Aim {
+                        joints: vec!["neck".to_owned(), "head".to_owned()],
+                        limit: 1.25,
+                    },
+                    mark: Mark::Place(Vec3::new(1.0, 2.5, -3.0)),
+                    front: Vec3::Z,
+                    seconds: 0.25,
+                },
+                Goal {
+                    how: How::Reach {
+                        joint: "hand.l".to_owned(),
+                        turn: Some(Quat::new(0.6, 0.8, 0.0, 0.0)),
+                    },
+                    mark: Mark::Thing {
+                        entity: 12,
+                        joint: Some("grip".to_owned()),
+                        at: Vec3::new(0.0, 0.1, 0.0),
+                    },
+                    front: Vec3::X,
+                    seconds: 0.0,
+                },
+            ],
             owner: None,
             rules: None,
             life: Some(90),

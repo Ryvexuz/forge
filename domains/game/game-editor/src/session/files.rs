@@ -334,8 +334,11 @@ fn read(root: &Path, path: &str) -> Read {
             names.map(move |(at, name)| (name, places.get(at)))
         });
         let joints: Joints = joints.collect();
+        let limbs = model.doll.as_ref();
+        let limbs = limbs.map_or_else(|_| Vec::new(), |doll| doll.at_rest());
         Ok(Ready {
-            shape: ModelShape::new(solid.vertices(), solid.indices()).map(Arc::new),
+            shape: ModelShape::new(solid.vertices(), solid.indices())
+                .map(|shape| Arc::new(shape.with_limbs(limbs))),
             alone: (stamps.borrow().len() == 1).then_some(sha256),
             joints: Arc::new(joints),
             model: Arc::new(model),

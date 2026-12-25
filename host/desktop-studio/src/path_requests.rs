@@ -1118,7 +1118,7 @@ pub(crate) fn write_folder_staged<T>(
             fs::remove_dir(path)
                 .map_err(|e| format!("Failed to replace folder {}: {e}", path.display()))?;
         }
-        fs::rename(&staged, path)
+        foundation::path::rename_folder(&staged, path)
             .map_err(|e| format!("Failed to write folder {}: {e}", path.display()))?;
         Ok(value)
     });

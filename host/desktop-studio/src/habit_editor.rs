@@ -1,5 +1,6 @@
 //! A bounded Habit authoring surface in Engine. A saved level pins its own
 //! runner artwork so opening a level never replaces the active paint canvas.
+use foundation::path::Canonical as _;
 use crate::{
     DesktopStudioApp,
     modes_ui::{ModeUiAction, UiRect, resolve_scratch_file},
@@ -275,7 +276,7 @@ impl DesktopStudioApp {
             return Err("Stop playtesting and save the current level first".into());
         }
         crate::audio_mix::local(dir)?;
-        let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+        let dir = dir.canonical().map_err(|e| e.to_string())?;
         crate::audio_mix::local(&dir)?;
         if !dir.is_dir() {
             return Err("Choose a project folder".into());

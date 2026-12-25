@@ -1,10 +1,11 @@
 //! Ground of its own file, that comes in tiles around whoever needs it.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use foundation::vec::Vec3;
-use game_runtime::world::Game;
-use game_script::{GameHost as _, Ray, ScriptValue};
+use game_runtime::world::{Game, GameOptions, Project, STEP};
+use game_script::{GameHost as _, NavHost as _, Ray, ScriptValue, Walking};
 use live_link::land::Land;
 
 use crate::breaking::pieces;
@@ -39,6 +40,10 @@ fn hole(x: f32, z: f32) -> bool {
 
 /// A level of 2 by 2 km on such ground.
 fn level(folder: &Folder, body: &str) -> PathBuf {
+    level_with(folder, "", &[], body)
+}
+
+fn level_with(folder: &Folder, world: &str, files: &[(&str, &str)], body: &str) -> PathBuf {
     folder.write("walker.luau", WALKER.as_bytes());
     let place = |point: usize| point as f32 - SIDE / 2.0;
     Land::build(
@@ -61,7 +66,7 @@ fn level(folder: &Folder, body: &str) -> PathBuf {
     folder.write("drops.luau", DROPS.as_bytes());
     let model = std::fs::read(key_and_door().join("models/player.glb")).unwrap();
     folder.write("figure.glb", &model);
-    let assets = [
+    let own = [
         ("drops", "drops.luau"),
         ("figure", "figure.glb"),
         ("walker", "walker.luau"),
@@ -69,8 +74,9 @@ fn level(folder: &Folder, body: &str) -> PathBuf {
         ("cube", "cube.glb"),
         ("wide", "wide.land"),
     ];
+    let assets = [&own, files].concat();
     let text = format!(
-        "world\n  size {SIDE} 200 {SIDE}\n\
+        "world\n  size {SIDE} 200 {SIDE}\n  {world}\n\
          terrain\n  size {SIDE}\n  file wide\n  layer Grass\n  layer Rock\n{body}"
     );
     folder.level("world", &assets, &text)
@@ -247,4 +253,135 @@ fn a_land_that_does_not_fit_is_refused() {
     bytes[middle] ^= 1;
     folder.write("wide.land", &bytes);
     assert!(problems(&text).contains("SHA-256"));
+}
+
+const NAVIGATION: &str = "navigation radius 0.4 height 1.8 climb 0.35 slope 50";
+const GOER: &str = r#"
+    local P = parameters({ to = vector.zero })
+    function start() entity:walk_to(P.to, { speed = 10 }) end
+"#;
+
+/// One that walks by itself, as a character or as something that only the walk moves.
+fn goer(id: u64, name: &str, body: &str, from: [f32; 2], to: [f32; 2]) -> String {
+    let [from, to] = [from, to].map(|[x, z]| format!("{x} {} {z}", height(x, z) + 0.05));
+    format!(
+        "entity {id} \"{name}\"\n  position {from}\n  \
+         collider capsule 0.3 1.8 {body} offset 0 0.9 0\n  walker speed 10\n  \
+         script goer\n  param to vec3 {to}\n"
+    )
+}
+
+/// The player stands in a corner. Two walkers have to find their own ways, one of them around the
+/// hole, on ground that is there for them alone.
+fn walks(folder: &Folder) -> PathBuf {
+    folder.write("goer.luau", GOER.as_bytes());
+    let body = walker(-900.0, -900.0)
+        + &goer(10, "Around", "character 70", [290.0, 2.0], [470.0, 2.0])
+        + &goer(11, "Gliding", "kinematic", [200.0, -300.0], [170.0, -90.0]);
+    level_with(folder, NAVIGATION, &[("goer", "goer.luau")], &body)
+}
+
+/// Looks at both walkers. Returns whether they are there.
+#[track_caller]
+fn look_after(game: &Game) -> bool {
+    let mut there = true;
+    for (name, to) in [("Around", [470.0, 2.0]), ("Gliding", [170.0, -90.0])] {
+        let at = position(game, name);
+        let off = at.y - height(at.x, at.z);
+        assert!(
+            off.abs() < 0.6,
+            "{name} is {off} m above the ground at {at:?}"
+        );
+        assert!(!hole(at.x, at.z), "{name} is over the hole at {at:?}");
+        let id = game.world().find_by_name(name).unwrap();
+        let state = game.world().walking(id);
+        assert_ne!(state, Walking::Unreachable, "{name} gives up at {at:?}");
+        let far = (at.x - to[0]).hypot(at.z - to[1]);
+        assert!(
+            state != Walking::Arrived || far < 0.5,
+            "{name} stops at {at:?}"
+        );
+        there &= state == Walking::Arrived;
+    }
+    there
+}
+
+#[test]
+fn walkers_find_their_way_on_large_ground_where_nobody_looks() {
+    let folder = Folder::new("land-walkers");
+    let mut game = start(&walks(&folder));
+    let mut steps = 0;
+    while !look_after(&game) {
+        step(&mut game);
+        steps += 1;
+        assert!(steps < 60 * 40, "{:?}", position(&game, "Around"));
+    }
+    println!("{steps} steps");
+    // The longer way is 212 m, which take 1273 steps at 10 m/s in a straight line. Neither the
+    // hills nor waiting for ground may add much.
+    assert!(steps < 1273 * 11 / 10, "{steps} steps");
+    let said = game.world_mut().take_log();
+    assert!(said.is_empty(), "{said:?}");
+}
+
+#[test]
+fn walkers_find_their_way_beside_the_steps_of_a_played_game() {
+    let folder = Folder::new("land-played");
+    let options = GameOptions {
+        smooth: true,
+        ..GameOptions::default()
+    };
+    let mut game = Game::new(Project::open(&walks(&folder)).unwrap(), options).unwrap();
+    let begin = Instant::now();
+    let mut steps = 0;
+    while !look_after(&game) {
+        assert!(begin.elapsed() < Duration::from_secs(120), "{steps} steps");
+        match game.frame(STEP).unwrap() {
+            0 => std::thread::sleep(Duration::from_millis(1)),
+            more => steps += more,
+        }
+        let faults = game.take_faults();
+        assert!(faults.is_empty(), "{}", faults[0]);
+    }
+    println!("{steps} steps");
+}
+
+#[test]
+fn walks_on_large_ground_are_the_same_every_time() {
+    let folder = Folder::new("land-walks-same");
+    let level = walks(&folder);
+    let run = |walk_threads: usize| {
+        let options = GameOptions {
+            walk_threads,
+            ..GameOptions::default()
+        };
+        let mut game = Game::new(Project::open(&level).unwrap(), options).unwrap();
+        wait(&mut game, 300);
+        (game.checksum(), position(&game, "Around"))
+    };
+    let one = run(1);
+    assert!(one.1.x > 310.0, "{one:?}");
+    assert_eq!(one, run(3));
+}
+
+/// Sparks that fall lie on large ground as on any other.
+#[test]
+fn particles_lie_on_large_ground() {
+    let folder = Folder::new("land-sparks");
+    crate::effects::files(&folder);
+    let [x, z] = [-590.0, 24.0];
+    let y = height(x, z) + 3.0;
+    let mut body = walker(-600.0, 20.0);
+    body += &format!("entity 9 \"Torch\"\n  position {x} {y} {z}\n  effect fire amount 0.5\n");
+    let mut game = start(&level_with(&folder, "", &crate::effects::FILES, &body));
+    wait(&mut game, 120);
+    let places = crate::effects::places(&game);
+    assert!(places.len() > 20, "{places:?}");
+    // A spark is 0.05 above the ground when it lies there. The ground is flat between its points,
+    // which are a metre apart.
+    let above = places.iter().map(|at| at.y - height(at.x, at.z));
+    let above: Vec<f32> = above.collect();
+    assert!(above.iter().all(|&up| up > 0.0), "{above:?}");
+    let lying = above.iter().filter(|&&up| up < 0.1).count();
+    assert!(lying >= 5, "{above:?}");
 }

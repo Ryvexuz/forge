@@ -347,7 +347,7 @@ fn threemf_multi_part_assembly() {
     .unwrap();
     assert_eq!(
         rec.path,
-        std::fs::canonicalize(&root).unwrap().join("assembly.3mf")
+        foundation::path::canonicalize(&root).unwrap().join("assembly.3mf")
     );
     assert_eq!(std::fs::read(&rec.path).unwrap(), bytes);
     // "*" is 3MF only.

@@ -384,11 +384,11 @@ impl ArtifactImporter {
             return Err(reject("saved artifact is not a regular file".to_owned()));
         }
         let canon_root =
-            fs::canonicalize(source_root).map_err(|err| ArtifactImportError::InvalidSource {
+            foundation::path::canonicalize(source_root).map_err(|err| ArtifactImportError::InvalidSource {
                 path: source_root.to_owned(),
                 reason: format!("source root is not accessible: {err}"),
             })?;
-        let canon_path = fs::canonicalize(path).map_err(|err| reject(err.to_string()))?;
+        let canon_path = foundation::path::canonicalize(path).map_err(|err| reject(err.to_string()))?;
         if !canon_path.starts_with(&canon_root) {
             return Err(reject(format!(
                 "saved artifact is outside source root '{}'",
@@ -420,8 +420,8 @@ impl ArtifactImporter {
         }
 
         source.check_name().map_err(reject)?;
-        if fs::canonicalize(path).map_err(|err| reject(err.to_string()))? != canon_path
-            || fs::canonicalize(source_root).map_err(|err| reject(err.to_string()))? != canon_root
+        if foundation::path::canonicalize(path).map_err(|err| reject(err.to_string()))? != canon_path
+            || foundation::path::canonicalize(source_root).map_err(|err| reject(err.to_string()))? != canon_root
         {
             return Err(reject("saved artifact moved during import".into()));
         }

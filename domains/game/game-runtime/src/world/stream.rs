@@ -15,7 +15,7 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::{
     EntityId, Event, GameHost as _, GraphValue, KeptScript, LoadCenter, LoadPoint, LogLevel,
-    PlayerId, ScriptBinding, ScriptRuntime,
+    Pedals, PlayerId, ScriptBinding, ScriptRuntime,
 };
 use live_link::level_document::{
     Body, FIRST_RUNTIME_ENTITY_ID, LevelDocument, Parts, PrefabInstance, ResolvedEntity,
@@ -606,7 +606,12 @@ impl World {
                 ahead: at + velocity * SOON,
                 near: None,
             });
-            let standers: Vec<_> = sources.chain(bodies).collect();
+            let walkers = self.walk_standers().map(|at| Stander {
+                at,
+                ahead: at,
+                near: None,
+            });
+            let standers: Vec<_> = sources.chain(bodies).chain(walkers).collect();
             let coming = self.stream.coming.iter().flat_map(|c| &c.stands);
             let waiting: Vec<_> = coming.copied().collect();
             if let Some(solid) = &mut self.solid {
@@ -745,6 +750,13 @@ impl World {
             if let Some(velocity) = member.velocity {
                 self.bodies.set_velocity(*id, velocity)?;
             }
+            if let Some(spin) = member.spin {
+                let velocity = member.velocity.unwrap_or_default();
+                self.bodies.set_fall(*id, velocity, spin)?;
+            }
+            if let Some(pedals) = member.pedals {
+                self.steer_vehicle(*id, pedals)?;
+            }
             if let Some(steps) = member.life {
                 self.lives.leave(*id, steps);
             }
@@ -759,6 +771,9 @@ impl World {
             }
             for (name, value) in &member.graph_values {
                 self.set_graph_value(*id, name, *value, true)?;
+            }
+            for goal in &member.goals {
+                self.goal_as_told(*id, goal.clone(), true, true);
             }
             if let Some(entry) = scripts.iter_mut().find(|(script, ..)| script == id) {
                 entry.2.clone_from(&member.script);
@@ -826,14 +841,17 @@ impl World {
                 kept.at = entity.world().translation;
             }
             // What only frames move is back at its start then.
-            let local = self.place_next_to(id).unwrap_or_default();
+            let local = self.place_at_last(id).unwrap_or_default();
             let tie = entity.tie().cloned();
             let moved = tie.is_some() || local != entity.start();
             let velocity = match self.bodies.kind(id) {
                 Some(Body::Kinematic) => Some(self.bodies.drive(id)),
-                _ if self.bodies.is_lifted(id) => None,
+                // Nobody goes on falling over their feet later.
+                _ if self.bodies.is_lifted(id) || self.bodies.is_unsteady(id) => None,
                 _ => self.bodies.velocity(id),
             };
+            let falls = matches!(self.bodies.kind(id), Some(Body::Dynamic { .. }));
+            let spin = self.bodies.fall(id).filter(|_| falls && velocity.is_some());
             let given = entity.components.properties.iter();
             let same = given.len() == entity.properties.len()
                 && given
@@ -849,12 +867,22 @@ impl World {
             let member = Member {
                 place: moved.then_some(local),
                 velocity: velocity.filter(|v| v.length() > STILL),
+                spin: spin.map(|(_, spin)| spin).filter(|v| v.length() > STILL),
+                pedals: self
+                    .bodies
+                    .vehicles
+                    .pedals(id)
+                    .filter(|pedals| *pedals != Pedals::default()),
                 properties: (!same).then(|| entity.properties.clone()),
                 script: script(id),
                 clip: clip.map(|played| played.request.clone()),
                 graph_values: values
                     .map(|(name, given)| (name.clone(), given.value))
                     .collect(),
+                goals: {
+                    let goals = self.party.goals.get(&id).into_iter().flatten();
+                    goals.map(|(_, (goal, _))| goal.clone()).collect()
+                },
                 owner: self.party.owners.get(&id).copied(),
                 rules: self.party.rules.get(&id).cloned(),
                 life: self.lives.left(id),

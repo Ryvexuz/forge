@@ -173,7 +173,7 @@ impl UserSettings {
 /// Replaces `path` in one step, so a crash cannot leave half a file.
 fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     // A symlinked settings file keeps pointing where the user put it.
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let target = foundation::path::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }

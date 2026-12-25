@@ -1,9 +1,12 @@
 //! Publish all files in a standalone model generation or report a recoverable failure.
 //! Send the same MCP requests as an ordinary client. No Studio or network provider.
+use foundation::path::Canonical as _;
 mod common;
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use agent_api::JsonValue;
 use agent_api::asset_gen::{
@@ -153,7 +156,7 @@ fn write_error(c: &mut Client) -> String {
 }
 
 fn publish(c: &mut Client, out: &Path) {
-    let root = out.canonicalize().unwrap();
+    let root = out.canonical().unwrap();
     let rev = c.server.session().rev();
     let (result, failed) = c.tool(
         TOOL_ASSET_GEN,
@@ -285,11 +288,26 @@ fn a_replaced_parent_during_generation_is_not_a_new_grant() {
     site.old();
     let folder = site.0.join("set");
     let prior = site.0.join("prior");
+    // Windows does not let a folder move while the originals in it are held.
+    let refused = Arc::new(Mutex::new(None));
+    let seen = refused.clone();
     let mut c = client(&site.0, move |_| {
+        if cfg!(windows) {
+            *seen.lock().unwrap() = Some(fs::rename(&folder, &prior).map_err(|e| e.kind()));
+            return;
+        }
         fs::rename(&folder, &prior).unwrap();
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("foreign"), b"keep").unwrap();
     });
+    if cfg!(windows) {
+        publish(&mut c, &site.0);
+        assert_eq!(
+            *refused.lock().unwrap(),
+            Some(Err(ErrorKind::PermissionDenied))
+        );
+        return;
+    }
     let detail = write_error(&mut c);
     assert!(detail.contains("set"), "{detail}");
     assert_eq!(fs::read_dir(site.0.join("set")).unwrap().count(), 1);

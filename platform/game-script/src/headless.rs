@@ -23,7 +23,7 @@ use crate::clock::ClockHost;
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
     LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
-    ScriptBinding, SoundRequest, Spawned, StingerRequest,
+    ScriptBinding, SoundRequest, Spawned, StingerRequest, WarpTo,
 };
 use crate::look::{EffectChange, LightNow, Look, LookHost};
 use crate::meet::MeetHost;
@@ -1182,6 +1182,10 @@ impl GameHost for World {
         } else {
             Err(format!("entity {entity} no longer exists"))
         }
+    }
+
+    fn warp(&mut self, entity: EntityId, _name: &str, _to: Option<WarpTo>) -> Result<(), String> {
+        self.thing(entity).map(|_| ())
     }
 
     fn graph_motion(&self, _entity: EntityId) -> Option<GraphMotion> {

@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::{
-    AnimationRequest, EntityId, GraphValue, KeptScript, NetRules, PlayerId, ScriptValue,
+    AnimationRequest, EntityId, Goal, GraphValue, KeptScript, NetRules, Pedals, PlayerId,
+    ScriptValue,
 };
 
 use super::breaking::BrokenState;
@@ -32,11 +33,17 @@ pub struct Member {
     /// Next to the parent.
     pub place: Option<Transform>,
     pub velocity: Option<Vec3>,
+    /// Of what falls by itself, in radians per second.
+    pub spin: Option<Vec3>,
+    /// How a vehicle is driven, if it is.
+    pub pedals: Option<Pedals>,
     pub properties: Option<BTreeMap<String, ScriptValue>>,
     pub script: Option<KeptScript>,
     pub clip: Option<AnimationRequest>,
     /// What scripts gave its animation graph, except for triggers. The graph begins anew.
     pub graph_values: BTreeMap<String, GraphValue>,
+    /// What its head and hands follow.
+    pub goals: Vec<Goal>,
     pub owner: Option<PlayerId>,
     pub rules: Option<NetRules>,
     /// Steps until it ends.

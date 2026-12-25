@@ -1,4 +1,5 @@
 //! Offline four-strip editor. The sequencer remains a separate document.
+use foundation::path::Canonical as _;
 use crate::{
     DesktopStudioApp,
     modes_ui::{ModeUiAction as A, UiRect, draw_button},
@@ -59,7 +60,7 @@ pub(super) struct AudioMix {
 impl AudioMix {
     fn load(path: &Path) -> Result<Self, String> {
         local(path)?;
-        let path = path.canonicalize().map_err(err)?;
+        let path = path.canonical().map_err(err)?;
         local(&path)?;
         let limit = 34 * 1024 * 1024;
         let meta = fs::metadata(&path).map_err(err)?;

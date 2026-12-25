@@ -1295,7 +1295,10 @@ impl StagedPackage {
         self.target.check_sources(app)?;
         let dir = &self.target.dir;
         if entry(dir)?.is_none() || (cfg!(unix) && self.target.prompt_status.is_some()) {
-            fs::rename(&new, dir).map_err(|e| {
+            if cfg!(windows) {
+                self.stage.close_files()?;
+            }
+            foundation::path::rename_folder(&new, dir).map_err(|e| {
                 format!("failed to move the game package to {}: {e}", dir.display())
             })?;
         } else {

@@ -37,7 +37,7 @@ impl World {
     /// The character that a figure belongs to, or else the figure itself, and how high the ground
     /// is that it stands on when that is level: at the lower end of the character, or else where
     /// the figure is.
-    fn stands(&self, id: EntityId) -> (EntityId, f32) {
+    pub(super) fn stands(&self, id: EntityId) -> (EntityId, f32) {
         let above = |id: &EntityId| self.entities.get(*id).and_then(|entity| entity.parent);
         let character = |id: EntityId| {
             let entity = self.entities.get(id)?;

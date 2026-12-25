@@ -14,7 +14,18 @@ use foundation::vec::Vec3;
 use rapier3d::parry::shape::SharedShape;
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::mpsc;
+use std::sync::{LazyLock, mpsc};
+
+/// A shape of a kind Rapier's continuous collision leaves out, for [`World::attach`].
+static UNSWEPT: LazyLock<SharedShape> =
+    LazyLock::new(|| SharedShape::polyline(vec![Vector::ZERO, Vector::X], None));
+
+/// Rapier's length unit, in metres. It pads the broad-phase box of every
+/// collider that has moved by 0.04 of these on each side, and at one metre a
+/// piece of rubble a few centimetres across took five times the pairs on the
+/// step after it came loose. A power of two, so that what else the unit scales
+/// is given back exactly.
+const LENGTH_UNIT: f32 = 0.25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -52,6 +63,8 @@ pub(crate) struct Entity {
     source: Option<(crate::types::Shape, Vec3)>,
     /// Its mass frame was given, and holds at the size it was added.
     weighed: bool,
+    /// Where its mass is, if not in the middle of its shape.
+    centre: Option<Vec3>,
     /// Where a kinematic body was told to be by the end of the next step.
     target: Option<Pose>,
     /// The velocity a kinematic body was given, which carries it every step.
@@ -70,6 +83,7 @@ impl Entity {
             scale,
             source: None,
             weighed: false,
+            centre: None,
             target: None,
             drive: None,
             spin: None,
@@ -79,6 +93,21 @@ impl Entity {
 
 /// A turn rate without its parts about locked axes, which Rapier would keep
 /// turning.
+/// Gives a collider its mass, about a centre in its own space.
+fn weigh(collider: ColliderBuilder, mass: f32, centre: Option<Vector>) -> ColliderBuilder {
+    let Some(centre) = centre else {
+        return collider.mass(mass);
+    };
+    let mut own = collider.shape.mass_properties(1.0);
+    if own.inv_mass == 0.0 {
+        // Something without a volume, which has no centre to move either.
+        return collider.mass(mass);
+    }
+    own.set_mass(mass, true);
+    own.local_com = centre;
+    collider.mass_properties(own)
+}
+
 fn unlocked(spin: Vec3, locked: [bool; 3]) -> Vector {
     let kept = |locked: bool, value: f32| if locked { 0.0 } else { value };
     Vector::new(
@@ -107,6 +136,8 @@ pub struct World {
     pub(crate) touching: BTreeMap<(Id, Id), bool>,
     /// Pairs of a resized entity, waiting to be found again.
     recheck: BTreeMap<(Id, Id), bool>,
+    /// Bodies with a force on them, until the next step is over.
+    forced: BTreeSet<Id>,
     /// End events caused by removals, delivered by the next step.
     removed: Vec<ContactEvent>,
     /// How each body that can move did so before the step, by the index of its
@@ -140,6 +171,19 @@ impl World {
         };
         rapier.gravity = vector(config.gravity);
         rapier.integration_parameters.num_solver_iterations = config.solver_iterations;
+        // Only the padding is meant to change: the other lengths Rapier counts
+        // in this unit, and each body's sleep speed, stay what they were.
+        let lengths = &mut rapier.integration_parameters;
+        lengths.length_unit = LENGTH_UNIT;
+        for length in [
+            &mut lengths.normalized_allowed_linear_error,
+            &mut lengths.normalized_max_corrective_velocity,
+            &mut lengths.normalized_prediction_distance,
+            &mut lengths.normalized_max_linear_velocity,
+            &mut lengths.normalized_contact_recycle_distance,
+        ] {
+            *length /= LENGTH_UNIT;
+        }
         // Without its own pool Rapier would use every core through Rayon's
         // global one.
         #[cfg(feature = "parallel")]
@@ -159,6 +203,7 @@ impl World {
             broken_joints: Vec::new(),
             touching: BTreeMap::new(),
             recheck: BTreeMap::new(),
+            forced: BTreeSet::new(),
             removed: Vec::new(),
             before: Vec::new(),
             events: Vec::new(),
@@ -210,6 +255,8 @@ impl World {
             .angular_damping(spec.angular_damping);
         let [x, y, z] = spec.locked_rotation;
         body = body.enabled_rotations(!x, !y, !z);
+        let [x, y, z] = spec.locked_translation;
+        body = body.enabled_translations(!x, !y, !z);
         let mut collider = ColliderBuilder::new(geometry)
             .translation(vector(shape::offset(spec)))
             .friction(spec.friction)
@@ -226,19 +273,28 @@ impl World {
                         shape::rotation(frame.axes),
                     ))
                 }
-                None => collider.mass(mass),
+                None => {
+                    let centre = spec.centre.map(|centre| {
+                        let scale = spec.transform.scale;
+                        let scaled =
+                            Vec3::new(centre.x * scale.x, centre.y * scale.y, centre.z * scale.z);
+                        vector(scaled) - vector(shape::offset(spec))
+                    });
+                    weigh(collider, mass, centre)
+                }
             };
         }
         self.insert(id, kind, spec.layer, spec.transform.scale, body, collider);
         let entity = self.entities.get_mut(&id).ok_or(Error::Unknown(id))?;
         entity.source = Some((spec.shape.clone(), spec.offset));
         entity.weighed = spec.mass_frame.is_some();
+        entity.centre = spec.centre;
         if kind == Kind::Dynamic
             && spec.can_sleep
             && let Some(body) = self.rapier.bodies.get_mut(entity.body)
         {
             let activation = body.activation_mut();
-            activation.normalized_linear_threshold = spec.sleep_speed;
+            activation.normalized_linear_threshold = spec.sleep_speed / LENGTH_UNIT;
             activation.time_until_sleep = spec.sleep_after;
         }
         if kind == Kind::Kinematic {
@@ -264,11 +320,44 @@ impl World {
                 ActiveCollisionTypes::KINEMATIC_FIXED | ActiveCollisionTypes::KINEMATIC_KINEMATIC;
         }
         let collider = self.collider(kind, layer, collider);
-        let (body, collider) = self.rapier.insert(body, collider);
+        let mut body = body.build();
+        body.activation_mut().normalized_linear_threshold /= LENGTH_UNIT;
+        let body = self.rapier.bodies.insert(body);
+        let collider = self.attach(body, collider);
         self.entities
             .insert(id, Entity::new(body, collider, kind, scale));
         self.owners.insert(collider, id);
         self.refresh(collider);
+    }
+
+    /// Puts a collider on a body, so that Rapier sweeps the body only if it
+    /// was made `continuous`.
+    ///
+    /// Rapier also sweeps any other fast dynamic body against everything fixed,
+    /// and a compound casts each of its parts at all that the whole body passes,
+    /// which took a fifth of a second for one chunk of a wall. Which bodies are
+    /// fast is judged by the thinnest shape they were ever given at the moment
+    /// of attaching, so a shape that is never swept goes on first.
+    fn attach(&mut self, body: RigidBodyHandle, collider: ColliderBuilder) -> ColliderHandle {
+        let mut collider = collider.build();
+        let unswept = self
+            .rapier
+            .bodies
+            .get(body)
+            .is_some_and(|b| b.is_dynamic() && !b.is_ccd_enabled());
+        if !unswept {
+            return self.rapier.insert_collider(collider, Some(body));
+        }
+        let shape = collider.shared_shape().clone();
+        collider.set_shape(UNSWEPT.clone());
+        let handle = self.rapier.insert_collider(collider, Some(body));
+        if let Some(collider) = self.rapier.colliders.get_mut(handle) {
+            collider.set_shape(shape);
+        }
+        if let Some(body) = self.rapier.bodies.get_mut(body) {
+            body.recompute_mass_properties_from_colliders(&self.rapier.colliders);
+        }
+        handle
     }
 
     /// What every collider of an entity of this kind and layer is given.
@@ -683,6 +772,68 @@ impl World {
         Ok(())
     }
 
+    /// The same at some point of the world, which also turns the body.
+    pub fn apply_impulse_at(&mut self, id: Id, impulse: Vec3, at: Vec3) -> Result<(), Error> {
+        if !finite(impulse) || !finite(at) {
+            return Err(Error::Invalid("impulse"));
+        }
+        let body = self.dynamic(id)?;
+        body.apply_impulse_at_point(vector(impulse), vector(at), true);
+        Ok(())
+    }
+
+    /// Turns a dynamic body about its centre of mass, in newton metre seconds.
+    pub fn apply_turn(&mut self, id: Id, impulse: Vec3) -> Result<(), Error> {
+        if !finite(impulse) {
+            return Err(Error::Invalid("impulse"));
+        }
+        let body = self.dynamic(id)?;
+        body.apply_torque_impulse(vector(impulse), true);
+        Ok(())
+    }
+
+    /// Pushes a dynamic body all through the next step, in newtons, as gravity does. Without a point
+    /// of the world it is at the centre of mass.
+    pub fn add_force(&mut self, id: Id, force: Vec3, at: Option<Vec3>) -> Result<(), Error> {
+        if !finite(force) || at.is_some_and(|at| !finite(at)) {
+            return Err(Error::Invalid("force"));
+        }
+        let body = self.dynamic(id)?;
+        match at {
+            Some(at) => body.add_force_at_point(vector(force), vector(at), true),
+            None => body.add_force(vector(force), true),
+        }
+        self.forced.insert(id);
+        Ok(())
+    }
+
+    /// Turns a dynamic body about its centre of mass all through the next step, in newton metres.
+    pub fn add_torque(&mut self, id: Id, torque: Vec3) -> Result<(), Error> {
+        if !finite(torque) {
+            return Err(Error::Invalid("force"));
+        }
+        self.dynamic(id)?.add_torque(vector(torque), true);
+        self.forced.insert(id);
+        Ok(())
+    }
+
+    /// Forces last for one step.
+    fn end_forces(&mut self) {
+        for id in std::mem::take(&mut self.forced) {
+            let body = self.entities.get(&id).map(|entity| entity.body);
+            if let Some(body) = body.and_then(|body| self.rapier.bodies.get_mut(body)) {
+                body.reset_forces(false);
+                body.reset_torques(false);
+            }
+        }
+    }
+
+    /// Kilograms of a dynamic body.
+    pub fn mass(&self, id: Id) -> Option<f32> {
+        let entity = self.entities.get(&id).filter(|e| e.kind == Kind::Dynamic)?;
+        self.rapier.bodies.get(entity.body).map(RigidBody::mass)
+    }
+
     /// Places an entity. A kinematic body travels there during the next step,
     /// pushing and carrying what is in the way; everything else jumps at once.
     /// The scale given when it was added is kept.
@@ -767,6 +918,7 @@ impl World {
             return Err(Error::Invalid("scale of a body of parts"));
         }
         let (body, collider, kind) = (entity.body, entity.collider, entity.kind);
+        let centre = entity.centre;
         let (geometry, offset, lift) = match &entity.source {
             Some((source, offset)) => {
                 let geometry = shape::build(source, scale, kind != Kind::Dynamic)?;
@@ -796,7 +948,11 @@ impl World {
             .active_events(old.active_events())
             .active_collision_types(old.active_collision_types());
         if kind == Kind::Dynamic {
-            replacement = replacement.mass(old.mass());
+            let centre = centre.map(|centre| {
+                let scaled = Vec3::new(centre.x * scale.x, centre.y * scale.y, centre.z * scale.z);
+                vector(scaled) - vector(offset)
+            });
+            replacement = weigh(replacement, old.mass(), centre);
         }
         self.wake_neighbours(collider);
         if lift != 0.0
@@ -807,7 +963,7 @@ impl World {
             body.set_position(position, true);
         }
         self.rapier.remove_collider(collider);
-        let replacement = self.rapier.insert_collider(replacement, Some(body));
+        let replacement = self.attach(body, replacement);
         self.rapier.wake_up(body, true);
         self.owners.remove(&collider);
         self.owners.insert(replacement, id);
@@ -850,6 +1006,7 @@ impl World {
         let collector = ChannelEventCollector::new(collisions, forces, tears);
         self.rapier.step_with_events(&(), &collector);
         drop(collector);
+        self.end_forces();
         for event in received.try_iter() {
             match event {
                 CollisionEvent::Started(a, b, _) => self.began(a, b),

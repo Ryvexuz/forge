@@ -65,21 +65,35 @@ declare extern type Entity with
 	-- Metres per second the way a vehicle faces, or nil for what is none. Read only.
 	vehicle_speed: number?
 	wheels_on_ground: number?
-	-- Lets a figure with bones fall without strength. `push` is a blow in newton seconds on the limb
-	-- nearest to `at`, or on all of it. One that lies there already is only pushed.
-	function go_limp(self, options: { push: vector?, at: vector? }?): ()
+	-- Lets a figure with bones fall. `push` is a blow in newton seconds on the limb nearest to `at`, or
+	-- on all of it. `stiff`, from 0 to 1 and usually 0, is how firmly its limbs keep to what it plays,
+	-- and `soften` the seconds in which that goes away. One that lies there already is only changed.
+	function go_limp(self, options: { push: vector?, at: vector?, stiff: number?, soften: number? }?): ()
+	-- Gives way to a blow where it stands and comes back, on top of what it plays. `stiff` is from 0
+	-- to 1, usually 0.4.
+	function flinch(self, options: { push: vector, at: vector?, stiff: number? }): ()
+	-- The limb of its figure that a ray hits first, whatever else is in between, or nil.
+	function limb_at(self, origin: vector, direction: vector, distance: number?): LimbHit?
 	-- Stands up near to where it lies, and goes back to its animation in some seconds, usually 0.5.
 	-- Returns the side it lay on, or nil if it did not lie there or has no room.
 	function get_up(self, seconds: number?): ("back" | "front")?
 	-- Whether it lies or falls without strength. Read only.
 	limp: boolean
 	-- Moves along with another entity from now on, or with a joint of its figure. `position` and
-	-- `rotation` are next to that. With `keep` it stays where it is. It is not a child of it.
-	function attach_to(self, to: Entity, options: { joint: string?, position: vector?, rotation: vector?, keep: boolean? }?): ()
+	-- `rotation` are next to that, and it gets there in some `seconds`, usually at once. With `keep` it
+	-- stays where it is. It is not a child of it.
+	function attach_to(self, to: Entity, options: { joint: string?, position: vector?, rotation: vector?, keep: boolean?, seconds: number? }?): ()
 	-- Lets go. What falls goes on as fast as it was carried.
 	function detach(self): ()
 	-- What it moves along with. Read only.
 	carrier: Entity?
+	-- Turns joints, from the trunk outwards, until the last one points at an entity or a place, by up to
+	-- `limit` degrees, usually 75. `front` is what points in the figure at rest, usually -z. `joint` and
+	-- `position` are next to the entity. nil lets the last joint go again.
+	function aim(self, joints: string | {string}, target: (Entity | vector)?, options: { joint: string?, position: vector?, limit: number?, front: vector?, seconds: number? }?): ()
+	-- Brings a hand or a foot to an entity or a place, and turns it by `rotation` next to that if it is
+	-- given. nil lets go. It gets there and back in some `seconds`, usually 0.25.
+	function reach(self, joint: string, target: (Entity | vector)?, options: { joint: string?, position: vector?, rotation: vector?, seconds: number? }?): ()
 	-- Where a joint of the figure is in the world, and how it is turned in degrees.
 	function joint_place(self, joint: string): (vector, vector)
 	-- Plays the cutscene of the level's `sequence` line, or another asset. `from` is seconds from its
@@ -136,6 +150,10 @@ declare extern type Entity with
 	function set_effect(self, change: OwnEffectChange?): ()
 	-- The state that a machine of the animation graph is in or going to.
 	function animation_state(self, machine: string): string?
+	-- Lets the next stretch of a clip that the animation graph calls `name` under "warps" end at a
+	-- place, looking `facing` degrees about y. `animation_motion` leads there. Without a place it is
+	-- as the clip has it again.
+	function warp(self, name: string, place: vector?, facing: number?): ()
 	-- How the animation graph moves the entity: metres per second in world space, and degrees per
 	-- second around the upright axis. For graphs with root motion.
 	function animation_motion(self): (vector, number)
@@ -181,6 +199,8 @@ export type Joint = {
 	touch: boolean?,
 }
 export type RayHit = { entity: Entity, point: vector, normal: vector, distance: number }
+-- `limb` is the name of its joint.
+export type LimbHit = { limb: string, point: vector, normal: vector, distance: number }
 export type Break = {
 	position: vector,
 	-- Newton seconds behind it.
@@ -357,12 +377,16 @@ declare input: {
 	hold_mouse: (held: boolean) -> (),
 	-- Where the pointer is, as shares of the width and height of the picture from its top left
 	-- corner. Nil while the game holds the mouse and when it is outside. For one computer only, like
-	-- the two below, so not in `control`.
+	-- the three below, so not in `control`.
 	mouse: () -> (number?, number?),
 	-- What the player used last.
 	device: () -> "keyboard" | "gamepad",
+	-- Whose gamepad it is that was used last, for pictures of its buttons. `other` works but is
+	-- unknown. Nil without a gamepad.
+	gamepad: () -> ("xbox" | "playstation" | "nintendo" | "other")?,
 	-- What drives an action on a device, by default the one that was used last: a name to read, such
-	-- as `Left mouse button`, and the control as in `input.toml`, such as `mouse:left`.
+	-- as `Left mouse button`, and the control as in `input.toml`, such as `mouse:left`. The names of
+	-- buttons are those on the gamepad in use: `pad:south` is `A`, `Cross`, `B` or `Bottom button`.
 	controls: (
 		action: string,
 		device: ("keyboard" | "gamepad")?
@@ -437,11 +461,6 @@ declare game: {
 	lose: (message: string?) -> (),
 	load_level: (name: string) -> (),
 	restart: () -> (),
-	-- How much work a picture is on this computer, for a menu with settings. "high" at first.
-	set_quality: (level: "low" | "medium" | "high" | "best") -> (),
-	-- How many milliseconds the graphics card may take for a picture before it is drawn with fewer
-	-- pixels. 8 at first, which is half of the time at 60 pictures a second. nil is no limit.
-	set_gpu_time: (ms: number?) -> (),
 	-- The next five are about the program of the player here, so they do not work in `control`.
 	-- Stops time or lets it go on. In a pause menus, events, calls and frame_update still work, while
 	-- fixed_update, timers, physics, animation and particles wait. Returns whether time stands still:
@@ -455,6 +474,11 @@ declare game: {
 	speed: () -> number,
 	-- Ends the program. The game is saved.
 	quit: () -> (),
+	-- How much work a picture is on this computer, for a menu with settings. "high" at first.
+	set_quality: (level: "low" | "medium" | "high" | "best") -> (),
+	-- How many milliseconds the graphics card may take for a picture before it is drawn with fewer
+	-- pixels. 8 at first, which is half of the time at 60 pictures a second. nil is no limit.
+	set_gpu_time: (ms: number?) -> (),
 }
 
 -- Playing together. A player is a number from 1 on.
@@ -505,8 +529,11 @@ declare net: {
 
 -- The ground that walkers walk on. `size` names a navigation size of the level.
 declare nav: {
-	-- Corners of the way, and whether it reaches `to`.
+	-- Corners of the way, and whether it reaches `to`. The step waits for it.
 	path: (from: vector, to: vector, options: { size: string? }?) -> ({ vector }, boolean),
+	-- The same, looked for a piece in each step while the task waits, so that a long way holds up
+	-- nothing. Only inside task.spawn, task.delay or task.every.
+	path_async: (from: vector, to: vector, options: { size: string? }?) -> ({ vector }, boolean),
 	-- The closest point on the ground within `reach` metres, usually 4.
 	nearest: (point: vector, reach: number?, options: { size: string? }?) -> vector?,
 	-- A point that can be walked to, from the seeded random numbers of the script.

@@ -7,6 +7,7 @@ use foundation::hash::Fnv1a64Hasher;
 use foundation::vec::Vec3;
 
 use crate::build::{Grid, Triangle, build_tile};
+use crate::path::Step;
 use crate::tile::{BORDER, NO_NEIGHBOR, PolyRef, Portal, Tile, TileData};
 use crate::types::{
     AREA_COUNT, AgentShape, BuildSettings, Error, Filter, Geometry, Link, MAX_COORDINATE, Volume,
@@ -20,14 +21,118 @@ const MAX_TILES_PER_TRIANGLE: i64 = 1 << 16;
 /// Which side of a tile a border edge is on, and where the tile behind it is.
 const SIDES: [(i32, i32); 4] = [(-1, 0), (0, 1), (1, 0), (0, -1)];
 
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Bucket {
     triangles: Vec<u32>,
     hash: u64,
 }
 
-pub(crate) struct Source {
+/// Geometry sorted into the tiles of a mesh, for [`NavMesh::set_sorted`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sorted {
+    grid: Grid,
     geometry: Arc<Geometry>,
     tiles: BTreeMap<(i32, i32), Bucket>,
+}
+
+/// Sorts geometry for a mesh on any thread. For a large piece of ground this takes much longer
+/// than putting it into the mesh afterwards.
+#[derive(Debug, Clone, Copy)]
+pub struct Sorter(Grid);
+
+impl Sorter {
+    pub fn sort(self, geometry: Arc<Geometry>) -> Result<Sorted, Error> {
+        Ok(Sorted {
+            grid: self.0,
+            tiles: self.tiles(&geometry)?,
+            geometry,
+        })
+    }
+
+    fn tiles(self, geometry: &Geometry) -> Result<BTreeMap<(i32, i32), Bucket>, Error> {
+        if !geometry.areas.is_empty() && geometry.areas.len() != geometry.triangles.len() {
+            return Err(Error::Invalid("geometry: one area per triangle or none"));
+        }
+        if geometry.areas.iter().any(|&area| area >= AREA_COUNT) {
+            return Err(Error::Invalid("geometry: area type"));
+        }
+        let several = !geometry.bodies.is_empty();
+        if several
+            && (geometry.bodies.len() != geometry.triangles.len() || !geometry.bodies.is_sorted())
+        {
+            return Err(Error::Invalid("geometry: bodies in ascending order"));
+        }
+        if !geometry.vertices.iter().all(|&at| usable_point(at)) {
+            return Err(Error::Invalid(
+                "geometry: a vertex is not finite or too far",
+            ));
+        }
+        let size = self.0.tile_size();
+        let margin = self.0.margin();
+        let mut tiles: BTreeMap<(i32, i32), (Vec<u32>, Fnv1a64Hasher)> = BTreeMap::new();
+        for (index, triangle) in geometry.triangles.iter().enumerate() {
+            let mut corners = [Vec3::ZERO; 3];
+            for (corner, &vertex) in corners.iter_mut().zip(triangle) {
+                *corner = *geometry
+                    .vertices
+                    .get(vertex as usize)
+                    .ok_or(Error::Invalid("geometry: index out of range"))?;
+            }
+            let [a, b, c] = corners;
+            let low = a.min(b).min(c);
+            let high = a.max(b).max(c);
+            // No surface at all: a point or a line.
+            let flat_area = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+            let up_x = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
+            let up_z = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+            if flat_area == 0.0 && up_x == 0.0 && up_z == 0.0 {
+                continue;
+            }
+            let first = (
+                ((low.x - margin) / size).floor() as i32,
+                ((low.z - margin) / size).floor() as i32,
+            );
+            let last = (
+                ((high.x + margin) / size).floor() as i32,
+                ((high.z + margin) / size).floor() as i32,
+            );
+            let spread = i64::from(last.0 - first.0 + 1) * i64::from(last.1 - first.1 + 1);
+            if spread > MAX_TILES_PER_TRIANGLE {
+                return Err(Error::Invalid("geometry: a triangle covers too many tiles"));
+            }
+            let area = geometry.areas.get(index).copied().unwrap_or_default();
+            let mut record = [0u8; 42];
+            let values = [a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z];
+            for (slot, value) in record.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                *slot = value.to_bits().to_le_bytes();
+            }
+            record[36] = area;
+            record[37] = u8::from(geometry.solid);
+            let body = geometry.bodies.get(index).copied().unwrap_or_default();
+            record[38..].copy_from_slice(&body.to_le_bytes());
+            for x in first.0..=last.0 {
+                for z in first.1..=last.1 {
+                    let (triangles, hash) = tiles
+                        .entry((x, z))
+                        .or_insert_with(|| (Vec::new(), Fnv1a64Hasher::new()));
+                    triangles.push(index as u32);
+                    hash.update(&record);
+                }
+            }
+        }
+        Ok(tiles
+            .into_iter()
+            .map(|(coord, (triangles, hash))| {
+                (
+                    coord,
+                    Bucket {
+                        triangles,
+                        hash: hash.finish(),
+                    },
+                )
+            })
+            .collect())
+    }
 }
 
 #[derive(Default)]
@@ -117,7 +222,7 @@ pub struct NavMesh {
     pub(crate) shape: AgentShape,
     pub(crate) settings: BuildSettings,
     pub(crate) grid: Grid,
-    sources: BTreeMap<u64, Source>,
+    sources: BTreeMap<u64, Sorted>,
     tile_sources: BTreeMap<(i32, i32), BTreeSet<u64>>,
     volumes: BTreeMap<u64, Volume>,
     dirty: BTreeSet<(i32, i32)>,
@@ -177,10 +282,24 @@ impl NavMesh {
 
     /// Adds geometry, or replaces what `id` had before.
     pub fn set_source(&mut self, id: u64, geometry: Arc<Geometry>) -> Result<(), Error> {
-        let tiles = self.sort_into_tiles(&geometry)?;
+        self.set_sorted(id, self.sorter().sort(geometry)?)
+    }
+
+    /// Does the slow part of [`NavMesh::set_source`] away from the mesh.
+    pub fn sorter(&self) -> Sorter {
+        Sorter(self.grid)
+    }
+
+    /// The same as [`NavMesh::set_source`], with what a [`Sorter`] of this mesh made, or of one
+    /// with the same shape and settings.
+    pub fn set_sorted(&mut self, id: u64, sorted: Sorted) -> Result<(), Error> {
+        if sorted.grid != self.grid {
+            return Err(Error::Invalid("geometry sorted for another surface"));
+        }
+        let tiles = &sorted.tiles;
         let old = self.sources.remove(&id);
         let old_tiles = old.as_ref().map(|source| &source.tiles);
-        for (coord, bucket) in &tiles {
+        for (coord, bucket) in tiles {
             let before = old_tiles.and_then(|tiles| tiles.get(coord));
             if before.is_none_or(|before| before.hash != bucket.hash) {
                 self.dirty.insert(*coord);
@@ -192,7 +311,7 @@ impl NavMesh {
                 self.forget(*coord, id);
             }
         }
-        self.sources.insert(id, Source { geometry, tiles });
+        self.sources.insert(id, sorted);
         Ok(())
     }
 
@@ -215,91 +334,6 @@ impl NavMesh {
             }
         }
         self.dirty.insert(coord);
-    }
-
-    fn sort_into_tiles(&self, geometry: &Geometry) -> Result<BTreeMap<(i32, i32), Bucket>, Error> {
-        if !geometry.areas.is_empty() && geometry.areas.len() != geometry.triangles.len() {
-            return Err(Error::Invalid("geometry: one area per triangle or none"));
-        }
-        if geometry.areas.iter().any(|&area| area >= AREA_COUNT) {
-            return Err(Error::Invalid("geometry: area type"));
-        }
-        let several = !geometry.bodies.is_empty();
-        if several
-            && (geometry.bodies.len() != geometry.triangles.len() || !geometry.bodies.is_sorted())
-        {
-            return Err(Error::Invalid("geometry: bodies in ascending order"));
-        }
-        if !geometry.vertices.iter().all(|&at| usable_point(at)) {
-            return Err(Error::Invalid(
-                "geometry: a vertex is not finite or too far",
-            ));
-        }
-        let size = self.grid.tile_size();
-        let margin = self.grid.margin();
-        let mut tiles: BTreeMap<(i32, i32), (Vec<u32>, Fnv1a64Hasher)> = BTreeMap::new();
-        for (index, triangle) in geometry.triangles.iter().enumerate() {
-            let mut corners = [Vec3::ZERO; 3];
-            for (corner, &vertex) in corners.iter_mut().zip(triangle) {
-                *corner = *geometry
-                    .vertices
-                    .get(vertex as usize)
-                    .ok_or(Error::Invalid("geometry: index out of range"))?;
-            }
-            let [a, b, c] = corners;
-            let low = a.min(b).min(c);
-            let high = a.max(b).max(c);
-            // No surface at all: a point or a line.
-            let flat_area = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
-            let up_x = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
-            let up_z = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-            if flat_area == 0.0 && up_x == 0.0 && up_z == 0.0 {
-                continue;
-            }
-            let first = (
-                ((low.x - margin) / size).floor() as i32,
-                ((low.z - margin) / size).floor() as i32,
-            );
-            let last = (
-                ((high.x + margin) / size).floor() as i32,
-                ((high.z + margin) / size).floor() as i32,
-            );
-            let spread = i64::from(last.0 - first.0 + 1) * i64::from(last.1 - first.1 + 1);
-            if spread > MAX_TILES_PER_TRIANGLE {
-                return Err(Error::Invalid("geometry: a triangle covers too many tiles"));
-            }
-            let area = geometry.areas.get(index).copied().unwrap_or_default();
-            let mut record = [0u8; 42];
-            let values = [a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z];
-            for (slot, value) in record.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-                *slot = value.to_bits().to_le_bytes();
-            }
-            record[36] = area;
-            record[37] = u8::from(geometry.solid);
-            let body = geometry.bodies.get(index).copied().unwrap_or_default();
-            record[38..].copy_from_slice(&body.to_le_bytes());
-            for x in first.0..=last.0 {
-                for z in first.1..=last.1 {
-                    let (triangles, hash) = tiles
-                        .entry((x, z))
-                        .or_insert_with(|| (Vec::new(), Fnv1a64Hasher::new()));
-                    triangles.push(index as u32);
-                    hash.update(&record);
-                }
-            }
-        }
-        Ok(tiles
-            .into_iter()
-            .map(|(coord, (triangles, hash))| {
-                (
-                    coord,
-                    Bucket {
-                        triangles,
-                        hash: hash.finish(),
-                    },
-                )
-            })
-            .collect())
     }
 
     /// Adds a volume, or replaces the one of `id`.
@@ -369,6 +403,17 @@ impl NavMesh {
     /// Tiles that wait to be built, or are being built.
     pub fn pending_tiles(&self) -> usize {
         self.dirty.len() + self.building.len()
+    }
+
+    /// Whether one of those has ground in the upright box between two corners. Elsewhere on a
+    /// large surface tiles may wait all the time.
+    pub fn waits_between(&self, low: Vec3, high: Vec3) -> bool {
+        let size = self.grid.tile_size();
+        let meets = |low: f32, high: f32, tile: i32| {
+            low < (tile + 1) as f32 * size && high >= tile as f32 * size
+        };
+        let mut waiting = self.dirty.iter().chain(&self.building);
+        waiting.any(|&(x, z)| meets(low.x, high.x, x) && meets(low.z, high.z, z))
     }
 
     /// Builds every tile that a change touched.
@@ -562,6 +607,16 @@ impl NavMesh {
     /// Whether the polygon still exists.
     pub fn is_valid(&self, reference: PolyRef) -> bool {
         self.poly(reference).is_some()
+    }
+
+    /// Whether all of a way can still be gone: its ground is there and its links are open.
+    pub(crate) fn still_there(&self, corridor: &[Step]) -> bool {
+        corridor.iter().all(|step| {
+            self.is_valid(step.poly)
+                && step
+                    .hop
+                    .is_none_or(|hop| self.links.get(&hop.link).is_some_and(|link| link.enabled))
+        })
     }
 
     pub(crate) fn reference(&self, slot: u32, poly: usize) -> PolyRef {
