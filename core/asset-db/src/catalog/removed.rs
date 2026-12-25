@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use foundation::json::{JsonValue, parse_json, to_json_pretty};
 
-use super::moves::{change_files, lock, refused};
+use super::moves::{Content, change_files, lock, refused};
 use super::{Catalog, FOLDER, LABELS, Labels, labels_text, own_folder};
 use crate::AssetDbError;
 use crate::store::{atomic_write_file, io_err};
@@ -129,12 +129,16 @@ impl Catalog {
         moves: impl Iterator<Item = (&'a str, &'a str)>,
         labels: Labels,
     ) -> Result<(), AssetDbError> {
-        let mut files: BTreeMap<&str, (&str, Option<&[u8]>)> =
-            moves.map(|(from, to)| (from, (to, None))).collect();
+        let mut files: BTreeMap<&str, (&str, Content<'_>)> = moves
+            .map(|(from, to)| (from, (to, Content::Moved)))
+            .collect();
         let labels_path = format!("{FOLDER}/{LABELS}");
         let text = labels_text(&labels)?;
         if labels != *self.labels {
-            files.insert(&labels_path, (&labels_path, Some(text.as_bytes())));
+            files.insert(
+                &labels_path,
+                (&labels_path, Content::Changed(text.as_bytes())),
+            );
         }
         change_files(&self.root, &files)?;
         self.labels = Arc::new(labels);

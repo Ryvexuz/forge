@@ -9,6 +9,7 @@
 //! delete), and the plan of a move while it is under way. Deleted files stay there too, until
 //! someone brings them back or gives them up.
 
+mod added;
 mod gltf;
 mod json;
 mod media;
@@ -28,6 +29,7 @@ use foundation::json::{JsonValue, parse_json, to_json_pretty};
 use foundation::native::validate_relative_path;
 use rkyv::{Archive, Deserialize, Serialize};
 
+pub use added::Additions;
 pub use gltf::{Gltf, json as gltf_json, relative_uri, resolve_uri};
 pub use json::JsonReferences;
 pub use media::{Image, Sound};
@@ -488,6 +490,11 @@ impl Catalog {
             self.save_labels(labels)?;
         }
         Ok(changed)
+    }
+
+    /// Writes a small file of a program into the catalogue's own folder, all of it or nothing.
+    pub fn keep(&self, name: &str, bytes: &[u8]) -> Result<(), AssetDbError> {
+        atomic_write_file(&own_folder(&self.root)?.join(name), bytes)
     }
 
     fn save_labels(&mut self, labels: Labels) -> Result<(), AssetDbError> {

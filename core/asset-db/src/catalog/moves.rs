@@ -4,7 +4,7 @@
 //! on disk before the first file changes, so a crash halfway is undone at the next start.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -319,10 +319,10 @@ impl Catalog {
             ..Undo::default()
         };
         // From, to, and new content.
-        let mut files: BTreeMap<&str, (&str, Option<&[u8]>)> = plan
+        let mut files: BTreeMap<&str, (&str, Content<'_>)> = plan
             .renames
             .iter()
-            .map(|(from, to)| (from.as_str(), (to.as_str(), None)))
+            .map(|(from, to)| (from.as_str(), (to.as_str(), Content::Moved)))
             .collect();
         for rewrite in &plan.rewrites {
             let full = self.root.join(&rewrite.from);
@@ -336,7 +336,10 @@ impl Catalog {
                 before: sha256_hex(&rewrite.data),
                 data,
             });
-            files.insert(&rewrite.from, (&rewrite.to, Some(&rewrite.data)));
+            files.insert(
+                &rewrite.from,
+                (&rewrite.to, Content::Changed(&rewrite.data)),
+            );
         }
         for (&from, &(to, _)) in &files {
             let find = |path| {
@@ -374,7 +377,10 @@ impl Catalog {
         let labels_path = format!("{FOLDER}/{LABELS}");
         let new_labels = labels_text(&labels)?;
         if labels != *self.labels {
-            files.insert(&labels_path, (&labels_path, Some(new_labels.as_bytes())));
+            files.insert(
+                &labels_path,
+                (&labels_path, Content::Changed(new_labels.as_bytes())),
+            );
         }
 
         let new_folders = self.new_folders(
@@ -425,7 +431,7 @@ impl Catalog {
 }
 
 /// A path that every system takes and that the list shows.
-fn visible_path(path: &str) -> Result<(), AssetDbError> {
+pub(super) fn visible_path(path: &str) -> Result<(), AssetDbError> {
     check_path(path).map_err(AssetDbError::Refused)?;
     if path.split('/').any(|part| part.starts_with('.')) {
         return refused(format!("`{path}` would be hidden from the list"));
@@ -438,10 +444,24 @@ pub(super) fn lock(root: &Path) -> Result<AdvisoryFileLock, AssetDbError> {
     AdvisoryFileLock::acquire(path, "move files", LockPolicy::default())
 }
 
+/// What a file holds after [`change_files`].
+#[derive(Clone, Copy)]
+pub(super) enum Content<'a> {
+    /// The same as before.
+    Moved,
+    /// This, instead of what it was.
+    Changed(&'a [u8]),
+    /// There was no such file.
+    Added(&'a [u8]),
+    /// There was none either, and it becomes the same as this one, which stays.
+    Copied(&'a Path),
+}
+
 /// Every file first goes aside and then to its new place, so two files can also trade names.
+/// New ones are written completely before anything else happens.
 pub(super) fn change_files(
     root: &Path,
-    files: &BTreeMap<&str, (&str, Option<&[u8]>)>,
+    files: &BTreeMap<&str, (&str, Content<'_>)>,
 ) -> Result<(), AssetDbError> {
     if files.is_empty() {
         return Ok(());
@@ -454,15 +474,27 @@ pub(super) fn change_files(
     let mut into_place = Vec::new();
     for (i, (from, (to, data))) in files.iter().enumerate() {
         let aside = format!("{FOLDER}/{WORK}/old-{i}");
-        steps.push(((*from).to_owned(), aside.clone()));
-        let source = match data {
-            Some(data) => {
-                let new = format!("{FOLDER}/{WORK}/new-{i}");
+        let new = format!("{FOLDER}/{WORK}/new-{i}");
+        match data {
+            Content::Moved => {}
+            Content::Changed(data) | Content::Added(data) => {
                 atomic_write_file(&root.join(&new), data)?;
-                new
             }
-            None => aside,
+            Content::Copied(source) => {
+                // Not with the permissions, or a write-protected one stays so forever.
+                let full = root.join(&new);
+                let mut from = File::open(source).map_err(|e| io_err(source, e))?;
+                let mut file = File::create(&full).map_err(|e| io_err(&full, e))?;
+                std::io::copy(&mut from, &mut file).map_err(|e| io_err(&full, e))?;
+                file.sync_all().map_err(|e| io_err(&full, e))?;
+            }
+        }
+        let (first, source) = match data {
+            Content::Moved => ((*from).to_owned(), aside.clone()),
+            Content::Changed(_) => ((*from).to_owned(), new),
+            Content::Added(_) | Content::Copied(_) => (new, aside.clone()),
         };
+        steps.push((first, aside));
         if let Some(folder) = root.join(to).parent() {
             fs::create_dir_all(folder).map_err(|e| io_err(folder, e))?;
         }
