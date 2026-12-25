@@ -21,6 +21,7 @@ use super::pipelines::{
 use super::surroundings::{Blurrer, Panorama, Surroundings};
 use super::texture::{Texture, half, noise};
 use super::timing::{GpuTimes, Part, Timer};
+use super::wide::{LoadedTile, TileLoader, WideGround, WideTile};
 use super::{
     Backdrop, Display, MAX_COVERS, MAX_LIGHTS, Panel, PointLight, Quality, Rows, Sky, Vec3, cross,
     dot, sub, unit,
@@ -775,6 +776,63 @@ impl SceneRenderer {
         guarded(&ctx, || {
             self.grounds.replace(&ctx, layouts, pictures, id, ground);
         })
+    }
+
+    /// Makes room for ground of many kilometres, of which the graphics card gets the tiles near the
+    /// eye. Show it with [`Frame::grounds`] like any other. It is not drawn before every tile of
+    /// its coarsest level is there, and whatever is still missing after that looks coarser.
+    ///
+    /// On every frame, call [`Self::wanted_tiles`], prepare what is missing with a
+    /// [`TileLoader`] on another thread, and give it to [`Self::take_tile`].
+    pub fn add_wide_ground(&mut self, ground: &WideGround) -> Result<GroundId, GpuError> {
+        self.check()?;
+        let limit = self.ctx.limits.max_texture_dimension_2d;
+        ground.check(limit).map_err(GpuError::InvalidInput)?;
+        let (ctx, layouts) = (self.ctx.clone(), &self.layouts);
+        let pictures = self.models.pipelines();
+        guarded(&ctx, || {
+            self.grounds.add_wide(&ctx, layouts, pictures, ground)
+        })
+    }
+
+    /// Prepares tiles of a wide ground on any thread, for as long as it is not removed.
+    pub fn tile_loader(&self, id: GroundId) -> Result<TileLoader, GpuError> {
+        let loader = self.grounds.loader(&self.ctx, id);
+        loader.map_err(GpuError::InvalidInput)
+    }
+
+    /// The tiles of a wide ground that the graphics card lacks for an eye at X and Z, those that
+    /// have to come first at the front.
+    pub fn wanted_tiles(&mut self, id: GroundId, eye: [f32; 2]) -> Result<Vec<WideTile>, GpuError> {
+        let tiles = self.grounds.wanted(id, eye);
+        tiles.map_err(GpuError::InvalidInput)
+    }
+
+    /// Whether the graphics card has a tile of a wide ground.
+    #[must_use]
+    pub fn has_tile(&self, id: GroundId, tile: WideTile) -> bool {
+        self.grounds.has(id, tile)
+    }
+
+    /// Whether there is enough of a ground to draw it.
+    #[must_use]
+    pub fn is_ground_ready(&self, id: GroundId) -> bool {
+        self.grounds.is_whole(id)
+    }
+
+    /// Puts a tile on the graphics card, also in the place of an older state of the same one.
+    /// `budget` goes down by the bytes the card has to copy. Returns whether the tile had a place:
+    /// not if the eye has moved on, or if the coarser tile that covers it is not there yet.
+    pub fn take_tile(&mut self, tile: LoadedTile, budget: &mut u64) -> Result<bool, GpuError> {
+        self.check()?;
+        let bytes = tile.bytes;
+        let ctx = self.ctx.clone();
+        let taken = guarded(&ctx, || self.grounds.take(&ctx, tile))?;
+        let taken = taken.map_err(GpuError::InvalidInput)?;
+        if taken {
+            *budget = budget.saturating_sub(bytes);
+        }
+        Ok(taken)
     }
 
     /// Frees a ground. Its id is never used again, and removing it twice does nothing.

@@ -42,6 +42,9 @@ pub(super) struct Layouts {
     /// The shape of a ground, and the same together with its layers.
     pub land_shape: wgpu::BindGroupLayout,
     pub land: wgpu::BindGroupLayout,
+    /// The same for ground that comes in tiles.
+    pub wide_shape: wgpu::BindGroupLayout,
+    pub wide: wgpu::BindGroupLayout,
     pub mark: wgpu::BindGroupLayout,
 }
 
@@ -99,6 +102,10 @@ impl Layouts {
         finish.extend([filtering; 17]);
         let mut land = vec![uniform, texture(float(false), D2, false)];
         land.extend([image(D2); 3 + 2 * MAX_GROUND_LAYERS]);
+        let whole = texture(wgpu::TextureSampleType::Uint, D2Array, false);
+        let mut wide = vec![uniform, whole];
+        wide.extend([image(D2Array); 3]);
+        wide.extend([image(D2); 2 * MAX_GROUND_LAYERS]);
         Self {
             caster: layout("light", &[uniform]),
             frame: layout(
@@ -136,6 +143,8 @@ impl Layouts {
             holes: layout("holes", &[uniform, image(D2), filtering]),
             land_shape: layout("ground shape", &land[..2]),
             land: layout("ground", &land),
+            wide_shape: layout("wide ground shape", &wide[..2]),
+            wide: layout("wide ground", &wide),
             mark: layout(
                 "mark",
                 &[uniform, depth(D2, true), uniform, image(D2), filtering],
@@ -281,7 +290,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 15] = [
+pub(super) const SHADERS: [(&str, &str); 17] = [
     (
         "scene",
         wgsl!(
@@ -304,6 +313,21 @@ pub(super) const SHADERS: [(&str, &str); 15] = [
             "light.wgsl",
             "shaded.wgsl",
             "land.wgsl",
+            "ground_grid.wgsl",
+            "ground.wgsl"
+        ),
+    ),
+    (
+        "wide ground",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "light.wgsl",
+            "shaded.wgsl",
+            "wide.wgsl",
+            "ground_wide.wgsl",
             "ground.wgsl"
         ),
     ),
@@ -313,7 +337,21 @@ pub(super) const SHADERS: [(&str, &str); 15] = [
     ),
     (
         "land depth",
-        wgsl!("globals.wgsl", "land.wgsl", "land_depth.wgsl"),
+        wgsl!(
+            "globals.wgsl",
+            "land.wgsl",
+            "depth_grid.wgsl",
+            "land_depth.wgsl"
+        ),
+    ),
+    (
+        "wide depth",
+        wgsl!(
+            "globals.wgsl",
+            "wide.wgsl",
+            "land_depth.wgsl",
+            "depth_wide.wgsl"
+        ),
     ),
     ("shadow", wgsl!("shadow.wgsl")),
     (
@@ -1008,15 +1046,25 @@ pub(super) struct GroundPipelines {
     depth: wgpu::RenderPipeline,
     wire: Option<wgpu::RenderPipeline>,
     scene: wgpu::RenderPipeline,
+    /// Shadow and depth of pieces with holes.
+    holed: Option<[wgpu::RenderPipeline; 2]>,
 }
 
 impl GroundPipelines {
+    /// `wide` is for ground that comes in tiles.
     pub(super) fn new(
         device: &wgpu::Device,
         layouts: &Layouts,
         light: wgpu::TextureFormat,
+        wide: bool,
     ) -> Self {
-        let [ground, depth] = ["ground", "land depth"].map(|name| module(device, name));
+        let (names, shape, whole) = if wide {
+            let names = ["wide ground", "wide depth"];
+            (names, &layouts.wide_shape, &layouts.wide)
+        } else {
+            (["ground", "land depth"], &layouts.land_shape, &layouts.land)
+        };
+        let [ground, depth] = names.map(|name| module(device, name));
         let piece = wgpu::vertex_attr_array![0 => Uint32x3];
         let buffers = [wgpu::VertexBufferLayout {
             array_stride: size_of::<Piece>() as u64,
@@ -1025,7 +1073,7 @@ impl GroundPipelines {
         }];
         let scene = Recipe {
             label: "ground",
-            layouts: &[&layouts.frame, &layouts.world, &layouts.land],
+            layouts: &[&layouts.frame, &layouts.world, whole],
             module: &ground,
             vertex: "vs_ground",
             fragment: Some("fs_ground"),
@@ -1040,40 +1088,58 @@ impl GroundPipelines {
             features: None,
             wire: false,
         };
+        let of_light = [&layouts.caster, shape];
+        let of_eye = [&layouts.globals, shape];
+        let shadow = Recipe {
+            label: "ground shadows",
+            layouts: &of_light,
+            module: &depth,
+            vertex: "vs_shadow",
+            fragment: None,
+            depth: shadow_state(),
+            samples: 1,
+            ..scene.clone()
+        };
+        let depth = Recipe {
+            label: "ground depth",
+            layouts: &of_eye,
+            module: &depth,
+            vertex: "vs_depth",
+            fragment: None,
+            depth: depth_state(true, wgpu::CompareFunction::Greater),
+            ..scene.clone()
+        };
+        let holed = |recipe: &Recipe, vertex| {
+            Recipe {
+                vertex,
+                fragment: Some("fs_cut_ground"),
+                ..recipe.clone()
+            }
+            .build(device)
+        };
         Self {
-            shadow: Recipe {
-                label: "ground shadows",
-                layouts: &[&layouts.caster, &layouts.land_shape],
-                module: &depth,
-                vertex: "vs_shadow",
-                fragment: None,
-                depth: shadow_state(),
-                samples: 1,
-                ..scene.clone()
-            }
-            .build(device),
-            depth: Recipe {
-                label: "ground depth",
-                layouts: &[&layouts.globals, &layouts.land_shape],
-                module: &depth,
-                vertex: "vs_depth",
-                fragment: None,
-                depth: depth_state(true, wgpu::CompareFunction::Greater),
-                ..scene.clone()
-            }
-            .build(device),
+            holed: wide.then(|| {
+                [
+                    holed(&shadow, "vs_holed_shadow"),
+                    holed(&depth, "vs_holed_depth"),
+                ]
+            }),
+            shadow: shadow.build(device),
+            depth: depth.build(device),
             wire: wires(device).then(|| scene.clone().wire().build(device)),
             scene: scene.build(device),
         }
     }
 
-    pub(super) const fn get(&self, stage: Stage) -> Option<&wgpu::RenderPipeline> {
-        match stage {
-            Stage::Shadow => Some(&self.shadow),
-            Stage::Depth => Some(&self.depth),
-            Stage::Scene => Some(&self.scene),
-            Stage::Wire => self.wire.as_ref(),
-            Stage::MarkAll | Stage::MarkSeen => None,
+    pub(super) const fn get(&self, stage: Stage, holed: bool) -> Option<&wgpu::RenderPipeline> {
+        match (stage, &self.holed) {
+            (Stage::Shadow, Some([shadow, _])) if holed => Some(shadow),
+            (Stage::Depth, Some([_, depth])) if holed => Some(depth),
+            (Stage::Shadow, _) => Some(&self.shadow),
+            (Stage::Depth, _) => Some(&self.depth),
+            (Stage::Scene, _) => Some(&self.scene),
+            (Stage::Wire, _) => self.wire.as_ref(),
+            (Stage::MarkAll | Stage::MarkSeen, _) => None,
         }
     }
 }
