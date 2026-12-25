@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use animation_core::graph_def::{CompareOp, GraphDef, MotionDef};
+use animation_core::graph_def::{CompareOp, DangleDef, GraphDef, MotionDef};
 use graph_screen::{Chosen, GraphScreen};
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
@@ -403,6 +403,50 @@ fn a_problem_says_where_it_is_and_goes_away() {
     h.state.command("undo");
     h.settle();
     assert_eq!(h.state.trial().problem, None);
+}
+
+#[test]
+fn strands_swing_by_themselves() {
+    let folder = folder("strands");
+    let mut h = open(&folder);
+    h.click(Role::Button, "Graph Figure");
+    h.click(Role::Button, "Add Strand");
+    h.settle();
+    assert_eq!(h.state.trial().problem, None);
+    let made = h.state.graph().dangle.clone();
+    assert_eq!(made, [DangleDef::new(&made[0].joint)]);
+    assert!(!made[0].joint.is_empty(), "one of the figure is taken");
+    for (name, value) in [
+        ("Swings per second", "3"),
+        ("Damping", "0.5"),
+        ("Gravity", "0.25"),
+        ("Air", "2"),
+        ("Radius", "0.1"),
+    ] {
+        fill(&mut h, Role::SpinButton, name, value);
+        h.settle();
+    }
+    let strand = h.state.graph().dangle[0].clone();
+    assert_eq!(
+        (strand.hertz, strand.damping, strand.gravity),
+        (3.0, 0.5, 0.25)
+    );
+    assert_eq!((strand.air, strand.radius), (2.0, 0.1));
+    assert_eq!(h.state.trial().problem, None);
+    // It is in the file, and one step for each change.
+    h.state.save().unwrap();
+    let saved = fs::read_to_string(folder.0.join(PATH)).unwrap();
+    assert_eq!(GraphDef::from_json(&saved).unwrap().dangle, [strand]);
+    for _ in 0..6 {
+        h.state.command("undo");
+    }
+    h.settle();
+    assert_eq!(h.state.graph().dangle, []);
+    h.state.command("redo");
+    h.settle();
+    h.click(Role::Button, "Remove Strand 1");
+    h.settle();
+    assert_eq!(h.state.graph().dangle, []);
 }
 
 #[test]

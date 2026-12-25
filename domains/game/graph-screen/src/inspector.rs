@@ -3,9 +3,9 @@
 use animation_core::AnimError;
 use animation_core::RootMotionDef;
 use animation_core::graph_def::{
-    AdditiveReference, CompareOp, ConditionDef, EaseDef, FootDef, GraphDef, LayerDef, LayerMode,
-    MachineDef, MaskDef, MotionDef, ParameterDef, ParameterKind, StateDef, TransitionBlend,
-    TransitionDef,
+    AdditiveReference, CompareOp, ConditionDef, DangleDef, EaseDef, FootDef, GraphDef, LayerDef,
+    LayerMode, MachineDef, MaskDef, MotionDef, ParameterDef, ParameterKind, StateDef,
+    TransitionBlend, TransitionDef,
 };
 use animation_core::graph_edit::Part;
 use game_runtime::world::Rig;
@@ -199,6 +199,82 @@ pub fn show(ui: &mut Ui, work: &mut Work<'_>) {
         });
 }
 
+/// Hair, capes and tails.
+fn dangles(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef) {
+    type Part = fn(&mut DangleDef) -> &mut f64;
+    let usual = DangleDef::new("");
+    let numbers: [(&str, NumberSpec, f64, Part); 5] = [
+        (
+            "Swings per second",
+            plain().range(0.0, 60.0),
+            usual.hertz,
+            |strand| &mut strand.hertz,
+        ),
+        (
+            "Damping",
+            plain().range(0.0, 10.0),
+            usual.damping,
+            |strand| &mut strand.damping,
+        ),
+        (
+            "Gravity",
+            plain().range(0.0, 10.0),
+            usual.gravity,
+            |strand| &mut strand.gravity,
+        ),
+        ("Air", plain().range(0.0, 100.0), usual.air, |strand| {
+            &mut strand.air
+        }),
+        (
+            "Radius",
+            NumberSpec::length().range(0.0, 10.0),
+            usual.radius,
+            |strand| &mut strand.radius,
+        ),
+    ];
+    for (index, strand) in graph.dangle.iter().enumerate() {
+        let title = format!("Strand {}", index + 1);
+        let gone = rows.removable_section(&title, |rows| {
+            work.joint(rows, "Joint", &strand.joint, |graph, to| {
+                at(&mut graph.dangle, index, |strand| strand.joint = to);
+            });
+            for (name, spec, usual, part) in numbers {
+                let now = *part(&mut strand.clone());
+                work.document
+                    .number(rows, name, spec, Some(usual), now, |graph, to| {
+                        at(&mut graph.dangle, index, |strand| *part(strand) = to);
+                    });
+            }
+        });
+        if gone {
+            work.document.edit("Remove Strand", |graph| {
+                graph.dangle.remove(index);
+                Ok(())
+            });
+        }
+    }
+    if add(rows, "Add Strand") {
+        const LOOSE: [&str; 12] = [
+            "cape", "cloak", "hair", "pony", "braid", "tail", "skirt", "scarf", "cloth", "strap",
+            "chain", "antenna",
+        ];
+        let joints = work.joints();
+        let taken = |joint: &&String| !graph.dangle.iter().any(|d| d.joint == **joint);
+        let loose = |joint: &&String| {
+            let name = joint.to_lowercase();
+            LOOSE.iter().any(|word| name.contains(word))
+        };
+        let mut free = joints.iter().filter(taken);
+        // Everything below a joint swings with it, so an outer one is the safer guess.
+        let last = free.clone().next_back();
+        let joint = free.find(loose).or(last).cloned().unwrap_or_default();
+        work.document.edit("Add Strand", |graph| {
+            graph.dangle.push(DangleDef::new(&joint));
+            Ok(())
+        });
+    }
+}
+
 /// What the graph says about the figure.
 fn whole(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef) {
     rows.section("Movement", |rows| {
@@ -269,6 +345,7 @@ fn whole(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef) {
             });
         }
     });
+    rows.section("What swings by itself", |rows| dangles(rows, work, graph));
     if graph.clips.iter().any(|clip| clip.file.is_some()) || !graph.joints.is_empty() {
         rows.section("Joints of clips from other files", |rows| {
             note(rows, "Only names that differ need a line here.");
