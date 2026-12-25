@@ -527,6 +527,12 @@ pub trait GameHost {
         None
     }
 
+    /// Lights, colours and what is seen, for `entity:set_light`, `entity.visible` and the like. A game
+    /// that shows nothing answers `None`.
+    fn looks(&mut self) -> Option<&mut dyn crate::LookHost> {
+        None
+    }
+
     /// Pausing, the speed of time and the end of the program. Without it time always goes on.
     fn clock(&mut self) -> Option<&mut dyn crate::ClockHost> {
         None

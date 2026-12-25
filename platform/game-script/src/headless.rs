@@ -15,8 +15,8 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_ui::{Node, ScreenDef, When};
 use live_link::level_document::{
-    AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, LevelDocument, PrefabInstance,
-    ResolvedEntity, Shape,
+    AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, LevelDocument, LightKind,
+    PrefabInstance, ResolvedEntity, Shape,
 };
 
 use crate::clock::ClockHost;
@@ -25,6 +25,7 @@ use crate::host::{
     LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
     ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
+use crate::look::{EffectChange, LightNow, Look, LookHost};
 use crate::meet::MeetHost;
 use crate::nav::NavHost;
 use crate::net::{Call, CallTarget, PlayerId, Side};
@@ -117,6 +118,9 @@ pub struct World {
     pub snapshot: Option<String>,
     /// Effects that were started and not stopped, by handle.
     pub effects: BTreeMap<u64, EffectRequest>,
+    /// Looks that scripts gave to entities, and whether everybody is to see them.
+    pub looks: Vec<(EntityId, Look, bool)>,
+    pub effect_changes: Vec<(u64, EffectChange, bool)>,
     /// The last animation each entity was told to play.
     pub animations: BTreeMap<EntityId, AnimationRequest>,
     /// The last value of each kind that each entity gave its animation graph.
@@ -467,6 +471,8 @@ impl World {
             bus_volumes: BTreeMap::new(),
             snapshot: None,
             effects: BTreeMap::new(),
+            looks: Vec::new(),
+            effect_changes: Vec::new(),
             animations: BTreeMap::new(),
             graph_values: BTreeMap::new(),
             shapes: BTreeMap::new(),
@@ -530,6 +536,11 @@ impl World {
         self.things
             .get_mut(&id)
             .ok_or_else(|| format!("entity {id} no longer exists"))
+    }
+
+    fn seen(&self, id: EntityId) -> Result<&Thing, String> {
+        let thing = self.things.get(&id);
+        thing.ok_or_else(|| format!("entity {id} no longer exists"))
     }
 
     fn bounds(&self, id: EntityId) -> Option<Bounds> {
@@ -705,6 +716,43 @@ impl World {
     }
 }
 
+/// Looks are written down and not shown.
+impl LookHost for World {
+    fn set_look(&mut self, entity: EntityId, look: Look, everyone: bool) -> Result<(), String> {
+        self.thing(entity)?;
+        self.looks.push((entity, look, everyone));
+        Ok(())
+    }
+
+    fn is_visible(&self, entity: EntityId) -> Result<bool, String> {
+        self.seen(entity)?;
+        let mut looks = self.looks.iter().rev();
+        let last = looks.find_map(|(id, look, _)| match look {
+            Look::Visible(visible) if *id == entity => Some(*visible),
+            _ => None,
+        });
+        Ok(last.unwrap_or(true))
+    }
+
+    /// As the level has it.
+    fn light(&self, entity: EntityId) -> Result<Option<LightNow>, String> {
+        let light = self.seen(entity)?.components.light.as_ref();
+        Ok(light.map(|light| LightNow {
+            on: true,
+            color: light.color,
+            intensity: light.intensity,
+            range: match light.kind {
+                LightKind::Directional => None,
+                LightKind::Point { range } | LightKind::Spot { range, .. } => Some(range),
+            },
+        }))
+    }
+
+    fn change_effect(&mut self, handle: u64, change: EffectChange, everyone: bool) {
+        self.effect_changes.push((handle, change, everyone));
+    }
+}
+
 impl ClockHost for World {
     fn pause(&mut self, on: bool) -> bool {
         self.paused = on;
@@ -730,6 +778,10 @@ impl ClockHost for World {
 }
 
 impl GameHost for World {
+    fn looks(&mut self) -> Option<&mut dyn LookHost> {
+        Some(self)
+    }
+
     fn clock(&mut self) -> Option<&mut dyn ClockHost> {
         Some(self)
     }

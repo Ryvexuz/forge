@@ -8,6 +8,7 @@ use vfx::Running;
 
 use super::effects::LoadedEffect;
 use super::game::Game;
+use super::look::lit;
 use super::models::{Rows, ShownPose};
 use super::state::{World, forward};
 
@@ -32,6 +33,10 @@ pub struct ShownModel<'a> {
     /// For models that play a clip: one matrix per joint of the skin, from the model at rest to
     /// the model as posed.
     pub pose: Option<ShownPose>,
+    /// Factors for the colours of its materials.
+    pub tint: [f32; 3],
+    /// Linear light that its surface gives off besides that of its materials.
+    pub glow: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,8 +174,13 @@ impl Game {
             if parts.model.is_none() && parts.light.is_none() {
                 continue;
             }
+            let pieces = broken.remove(&entity);
+            if world.is_hidden(entity) {
+                continue;
+            }
             let at = thing.drawn(part);
-            if let Some((model, joints)) = broken.remove(&entity) {
+            let (tint, glow) = world.looks.colors(entity);
+            if let Some((model, joints)) = pieces {
                 models.push(ShownModel {
                     entity,
                     model,
@@ -179,6 +189,8 @@ impl Game {
                         joints,
                         shapes: Vec::new(),
                     }),
+                    tint,
+                    glow,
                 });
             } else if let Some(model) = &parts.model {
                 models.push(ShownModel {
@@ -186,9 +198,12 @@ impl Game {
                     model: &model.asset,
                     place: rows(thing.drawn_model(part)),
                     pose: world.animation(entity).map(|moves| moves.shown(part)),
+                    tint,
+                    glow,
                 });
             }
-            if let Some(light) = &parts.light {
+            let light = parts.light.as_ref();
+            if let Some(light) = light.and_then(|light| lit(world.looks.get(entity), light)) {
                 lights.push(ShownLight {
                     entity: Some(entity),
                     kind: light.kind,
@@ -199,7 +214,9 @@ impl Game {
                 });
             }
         }
-        let effects = world.effects.iter().map(|(effect, running)| ShownEffect {
+        let effects = world.effects.iter();
+        let seen = effects.filter(|(on, ..)| !on.is_some_and(|entity| world.is_hidden(entity)));
+        let effects = seen.map(|(_, effect, running)| ShownEffect {
             effect,
             running,
             part,

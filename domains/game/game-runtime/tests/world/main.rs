@@ -8,6 +8,7 @@ mod graphs;
 mod joints;
 mod key_and_door;
 mod levels;
+mod looks;
 mod moving;
 mod net;
 mod package;

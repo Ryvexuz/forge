@@ -4,7 +4,7 @@ mod common;
 
 use common::{build, cube, fault, no_faults, printed, script, single, steps, warnings};
 use foundation::vec::Vec3;
-use game_script::{ScriptBinding, ScriptValue};
+use game_script::{EffectChange, LightChange, Look, ScriptBinding, ScriptValue};
 use live_link::level_document::{Asset, AssetKind, Body, Components, Value};
 
 #[test]
@@ -299,6 +299,67 @@ end"#;
     assert_eq!((on.entity, on.at), (Some(1), Vec3::Y));
     let up = on.rotation.rotate_vec(Vec3::Y);
     assert!((up + Vec3::Y).length() < 1e-6, "{up:?}");
+}
+
+#[test]
+fn looks_change_for_everybody_or_only_here() {
+    let code = r#"
+function start()
+    entity.visible = false
+    print(entity.visible, entity:light())
+    entity:set_light({ on = false, color = vector.create(1, -1, 0), range = 4 })
+    entity:set_light()
+    entity:set_tint(vector.create(0.5, 1, 1))
+    entity:set_effect({ on = true, amount = 3, opacity = 2 })
+    effects.change(7, { size = 2 })
+    entity:set_glow(nil)
+end
+function frame_update() if not shown then shown = true entity.visible = true end end"#;
+    let mut game = build().script("a", code).entity(1, "a").start();
+    steps(&mut game, 1);
+    no_faults(&mut game);
+    let light = LightChange {
+        on: Some(false),
+        color: Some([1.0, 0.0, 0.0]),
+        intensity: None,
+        range: Some(4.0),
+    };
+    let effect = EffectChange {
+        amount: Some(3.0),
+        opacity: Some(1.0),
+        ..EffectChange::default()
+    };
+    let world = game.world();
+    assert_eq!(
+        world.looks,
+        [
+            (1, Look::Visible(false), true),
+            (1, Look::Light(Some(light)), true),
+            (1, Look::Light(None), true),
+            (1, Look::Tint(Some([0.5, 1.0, 1.0])), true),
+            (1, Look::Effect(Some((Some(true), effect))), true),
+            (1, Look::Glow(None), true),
+            (1, Look::Visible(true), false),
+        ]
+    );
+    let size = EffectChange {
+        size: Some(2.0),
+        ..EffectChange::default()
+    };
+    assert_eq!(world.effect_changes, [(7, size, true)]);
+    for (code, message) in [
+        ("effects.change(7, {})", "say what to change: amount, size"),
+        (
+            "entity:set_light({ colour = 1 })",
+            "there is no option `colour`",
+        ),
+        ("entity:set_tint(vector.create(0/0, 0, 0))", "tint"),
+    ] {
+        let mut game = single(&format!("function start() {code} end"));
+        steps(&mut game, 1);
+        let fault = fault(&mut game);
+        assert!(fault.message.contains(message), "{fault}");
+    }
 }
 
 #[test]

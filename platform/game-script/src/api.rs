@@ -361,9 +361,11 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
             s.change_transform(this.0, "scale", |t| t.scale = v)
         });
         crate::nav::entity_fields(r, shared);
+        crate::look::entity_fields(r, shared);
         crate::breaking::entity_fields(r, shared);
         crate::joints::entity_fields(r, shared);
         crate::nav::entity_methods(r, shared);
+        crate::look::entity_methods(r, shared);
         crate::breaking::entity_methods(r, shared);
         crate::joints::entity_methods(r, shared);
         let s = shared.clone();
@@ -1068,7 +1070,8 @@ fn effects(lib: &Library<'_>) -> Result<()> {
     )?;
     lib.add("stop", |_, s, handle: f64| {
         s.host(|host| host.stop_effect(handle as u64))
-    })
+    })?;
+    crate::look::effects(lib)
 }
 
 fn input(lib: &Library<'_>) -> Result<()> {

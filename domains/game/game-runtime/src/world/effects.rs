@@ -9,7 +9,7 @@ use std::sync::Arc;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_physics::Mesh;
-use game_script::{EffectRequest, EntityId, Ray};
+use game_script::{EffectChange, EffectRequest, EntityId, Ray};
 use live_link::level_document::{self, Collider};
 use vfx::{Air, Effect, EffectDef, Place, Running, Solid, Tuning};
 
@@ -58,6 +58,8 @@ struct Going {
     entity: Option<EntityId>,
     /// In the space of `entity`, or of the level without one.
     at: Transform,
+    /// The level gave it to the entity. No script started it.
+    own: bool,
 }
 
 #[derive(Debug, Default)]
@@ -95,12 +97,7 @@ impl Effects {
             Some(entity) => placed(entity.world(), at),
             None => placed(Transform::IDENTITY, at),
         };
-        let tuning = Tuning {
-            amount: request.amount,
-            size: request.size,
-            speed: request.speed,
-            tint: request.tint,
-        };
+        let tuning = asked(request);
         if self.going.len() >= MOST {
             self.going.pop_first();
         }
@@ -112,9 +109,38 @@ impl Effects {
             running,
             entity: request.entity,
             at,
+            own: false,
         };
         self.going.insert(self.last, going);
         self.last
+    }
+
+    /// Starts what the level gave to an entity.
+    pub fn play_own(
+        &mut self,
+        loaded: &Arc<LoadedEffect>,
+        request: &EffectRequest,
+        entities: &Entities,
+        air: &Air,
+    ) {
+        let handle = self.play(loaded, request, entities, air);
+        if let Some(going) = self.going.get_mut(&handle) {
+            going.own = true;
+        }
+    }
+
+    /// Changes what the level gave to an entity.
+    pub fn tune_own(&mut self, entity: EntityId, tuning: Tuning) {
+        let going = self.going.values_mut();
+        for going in going.filter(|going| going.own && going.entity == Some(entity)) {
+            going.running.tuning = tuning;
+        }
+    }
+
+    pub fn tune(&mut self, handle: u64, change: &EffectChange) {
+        if let Some(going) = self.going.get_mut(&handle) {
+            going.running.tuning = tuned(going.running.tuning, change);
+        }
     }
 
     /// Lets no new particles appear.
@@ -159,10 +185,56 @@ impl Effects {
         });
     }
 
-    /// Everything that has particles.
-    pub fn iter(&self) -> impl Iterator<Item = (&LoadedEffect, &Running)> {
+    /// Everything that has particles, after what it hangs on.
+    pub fn iter(&self) -> impl Iterator<Item = (Option<EntityId>, &LoadedEffect, &Running)> {
         let going = self.going.values();
-        going.map(|going| (&*going.loaded, &going.running))
+        going.map(|going| (going.entity, &*going.loaded, &going.running))
+    }
+}
+
+fn tuned(old: Tuning, change: &EffectChange) -> Tuning {
+    let [r, g, b, a] = old.tint;
+    let [r, g, b] = change.tint.unwrap_or([r, g, b]);
+    Tuning {
+        amount: change.amount.unwrap_or(old.amount),
+        size: change.size.unwrap_or(old.size),
+        speed: change.speed.unwrap_or(old.speed),
+        tint: [r, g, b, change.opacity.unwrap_or(a)],
+    }
+}
+
+fn asked(request: &EffectRequest) -> Tuning {
+    Tuning {
+        amount: request.amount,
+        size: request.size,
+        speed: request.speed,
+        tint: request.tint,
+    }
+}
+
+/// The same change for an effect that others are to hear of.
+pub fn change_request(request: &mut EffectRequest, change: &EffectChange) {
+    let Tuning {
+        amount,
+        size,
+        speed,
+        tint,
+    } = tuned(asked(request), change);
+    request.amount = amount;
+    request.size = size;
+    request.speed = speed;
+    request.tint = tint;
+}
+
+/// A change to all that a request says about the particles.
+pub fn change_to(request: &EffectRequest) -> EffectChange {
+    let [r, g, b, a] = request.tint;
+    EffectChange {
+        amount: Some(request.amount),
+        size: Some(request.size),
+        speed: Some(request.speed),
+        tint: Some([r, g, b]),
+        opacity: Some(a),
     }
 }
 

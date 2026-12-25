@@ -80,8 +80,21 @@ unless the server passes `everyone = true`), and `audio.bus` / `audio.snapshot` 
 
 `effects.play("fire", { on = entity })` lets particles come from an entity until `effects.stop` or until
 the entity is gone, and `effects.play("sparks", { at = hit.point, direction = hit.normal })` from a place.
-`amount`, `size`, `speed`, `tint` and `opacity` change them. Effects only show something, so scripts
-cannot ask about them.
+`amount`, `size`, `speed`, `tint` and `opacity` change them, also later with
+`effects.change(fire, { amount = 0.2 })`. Effects only show something, so scripts cannot ask about them.
+
+How things look can change while the game goes on:
+
+- `entity.visible = false` hides the entity and all that hangs on it.
+- `lamp:set_light({ on = true, color = vector.create(1, 0.4, 0.1), intensity = 40, range = 12 })` changes a
+  light, and `lamp:light()` says what it is like now.
+- `entity:set_tint(color)` multiplies the colours of a model, and `entity:set_glow(color)` lets its surface
+  give off light.
+- `entity:set_effect({ on = false })` changes the effect that the level gave to the entity.
+
+What is left out of a table stays as it is, and a call without a value goes back to what the level has. What
+the server's code changes, everybody sees, and saved games keep it. In `frame_update` and `on_net_change`
+only this computer sees it.
 
 `ui.show("pause", ui.column { ... }, { modal = true })` opens a menu or display made of parts, whose
 functions run when the player uses it. `ui.open("pause", { resume = { on_press = go_on } })` opens one that

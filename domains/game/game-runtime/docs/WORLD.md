@@ -213,6 +213,13 @@ plain data. [Show](../src/world/show.rs) hands the picture to `gpu::scene`,
 not drawn yet, with one warning per level. Nothing is drawn without
 a GPU.
 
+Scripts change lights, tints, glows, effects and whether something is seen with `entity:set_light` and the
+others that the [game-script README](../../../../platform/game-script/README.md) lists. They travel and are
+saved like the values of animation graphs, so whoever joins later sees them, and so does whoever
+comes back to a part of the world. An entity that is not seen hides what hangs on it, still collides, and is
+heard. Tints and glows get as far as the picture: `gpu::scene` cannot draw them yet, and *Show* says so once
+per level.
+
 ## Sound banks, music, reverb zones and occlusion
 
 A level can list JSON sound banks (`asset main sound-bank "audio/main.bsbank"`). Every sound file
@@ -248,7 +255,8 @@ object, and later ones when the level is saved or played.
 `effect fire` in an entity lets particles of an [effect file](../../../../platform/vfx/docs/EFFECTS.md)
 come from it from the start. Its up axis is the way they fly. Scripts start and stop others with
 `effects.play` and `effects.stop`. When the entity is gone, no new ones appear, and those that are out
-there live on. They move in fixed steps with the level's gravity and `wind`, and hit bodies if the
+there live on. `entity:set_effect` changes the entity's own effect and `effects.change` one that a script
+started. They move in fixed steps with the level's gravity and `wind`, and hit bodies if the
 effect says so. The pictures of an effect have to be assets of the level too; the editor adds them.
 
 Studio makes and edits effects ([effect-screen](../../effect-screen/src/lib.rs)): *Create, Particle

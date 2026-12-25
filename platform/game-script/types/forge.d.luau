@@ -91,6 +91,22 @@ declare extern type Entity with
 	function set_shape(self, name: string, weight: number?): ()
 	-- How much there is of each shape of the model now.
 	function shapes(self): { [string]: number }
+	-- Whether it is seen, with all that hangs on it: models, lights and effects. It still collides,
+	-- and its scripts go on.
+	visible: boolean
+	-- Changes its light. What is left out stays, and without a table it is as the level has it.
+	-- `color` is linear, `range` in metres.
+	function set_light(self, change: LightChange?): ()
+	-- Its light as it is now, or nil if it has none.
+	function light(self): { on: boolean, color: vector, intensity: number, range: number? }?
+	-- Factors for the colours of its model, in linear red, green and blue. Without them it is as
+	-- before.
+	function set_tint(self, tint: vector?): ()
+	-- Linear light that the whole surface of its model gives off, besides that of its materials.
+	function set_glow(self, glow: vector?): ()
+	-- Changes the effect that the level gave it. What is left out stays, and without a table it is
+	-- as the level has it. While `on` is false, no new particles appear.
+	function set_effect(self, change: OwnEffectChange?): ()
 	-- The state that a machine of the animation graph is in or going to.
 	function animation_state(self, machine: string): string?
 	-- How the animation graph moves the entity: metres per second in world space, and degrees per
@@ -98,6 +114,15 @@ declare extern type Entity with
 	function animation_motion(self): (vector, number)
 end
 
+export type LightChange = { on: boolean?, color: vector?, intensity: number?, range: number? }
+export type OwnEffectChange = {
+	on: boolean?,
+	amount: number?,
+	size: number?,
+	speed: number?,
+	tint: vector?,
+	opacity: number?,
+}
 export type WalkOptions = { speed: number?, arrive: number?, size: string? }
 -- See "Joints" in the level format. `kind` is "fixed", "ball", "hinge", "slider", "rope" or
 -- "spring".
@@ -270,6 +295,8 @@ declare audio: {
 	snapshot: (name: string, fade: number?) -> (),
 }
 
+export type EffectChange = { amount: number?, size: number?, speed: number?, tint: vector?, opacity: number? }
+
 declare effects: {
 	-- Particles from an effect of the level. With `on` they go along with an entity, and `at` and
 	-- `direction` are in its space. The effect's up points along `direction`.
@@ -286,6 +313,8 @@ declare effects: {
 			opacity: number?,
 		}
 	) -> number,
+	-- Changes an effect that `play` started. What is left out stays.
+	change: (effect: number, change: EffectChange) -> (),
 	-- No new particles appear. Those that are there live on.
 	stop: (effect: number) -> (),
 }

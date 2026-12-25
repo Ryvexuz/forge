@@ -21,7 +21,7 @@ use super::game::Game;
 use super::ground::Ground;
 use super::map::Area;
 use super::models::{Model, Rows};
-use super::picture::Picture;
+use super::picture::{Picture, ShownModel};
 use super::project::LoadedLevel;
 use super::puffs::Puffs;
 
@@ -284,6 +284,12 @@ impl Show {
         std::mem::take(&mut self.notes)
     }
 
+    fn note_once(&mut self, note: &str) {
+        if !self.notes.iter().any(|known| known == note) {
+            self.notes.push(note.to_owned());
+        }
+    }
+
     /// Draws one image with `draw`. `seconds` moves the clouds.
     pub fn frame<R>(
         &mut self,
@@ -292,6 +298,10 @@ impl Show {
         draw: impl FnOnce(&Frame<'_>) -> R,
     ) -> R {
         let before = std::mem::take(&mut self.stood);
+        let changed = |shown: &ShownModel| shown.tint != [1.0; 3] || shown.glow != [0.0; 3];
+        if picture.models.iter().any(changed) {
+            self.note_once("tints and glows of models are not drawn yet");
+        }
         let mut models: Vec<Placed> = picture
             .models
             .iter()
@@ -356,9 +366,7 @@ impl Show {
                 }
                 LightKind::Directional => {
                     let note = "only one directional light is drawn, the sun if the level has one";
-                    if !self.notes.iter().any(|n| n == note) {
-                        self.notes.push(note.to_owned());
-                    }
+                    self.note_once(note);
                 }
             }
         }

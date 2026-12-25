@@ -14,9 +14,9 @@ use game_script::space::{place, unplace};
 use game_script::{
     AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, ClockHost, Contact,
     EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, JointBreak,
-    JointHost, LevelRequest, LoadPoint, LogLevel, MeetHost, Menu, MusicRequest, NavHost, NetRules,
-    PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime,
-    ScriptValue, Side, SightHost, SoundRequest, Spawned, StingerRequest,
+    JointHost, LevelRequest, LoadPoint, LogLevel, LookHost, MeetHost, Menu, MusicRequest, NavHost,
+    NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding,
+    ScriptRuntime, ScriptValue, Side, SightHost, SoundRequest, Spawned, StingerRequest,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -32,6 +32,7 @@ use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::far::Far;
 use super::input::{ActionState, Input};
+use super::look::{LOOK, Looks};
 use super::meet::Meet;
 use super::memory::Memory;
 use super::models::{Animation, Animations, GraphEvent, Rig};
@@ -82,6 +83,7 @@ pub struct World {
     pub(super) saves: Saves,
     pub(super) sounds: Sounds,
     pub(super) effects: Effects,
+    pub(super) looks: Looks,
     pub(super) moment: Moment,
     /// The first win or loss.
     pub(super) outcome: Option<LevelRequest>,
@@ -160,6 +162,7 @@ impl World {
             saves,
             sounds: Sounds::new(seed),
             effects: Effects::default(),
+            looks: Looks::default(),
             moment: Moment::Step,
             outcome: None,
             change: None,
@@ -202,6 +205,7 @@ impl World {
         self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
+        self.looks.clear();
         self.clock.restart();
         self.sight = Sight::default();
         self.breaks.clear();
@@ -357,7 +361,8 @@ impl World {
                 everyone: false,
             };
             let air = effects::air(&level.document.world);
-            self.effects.play(loaded, &request, &self.entities, &air);
+            self.effects
+                .play_own(loaded, &request, &self.entities, &air);
         }
         if let Some(script) = &parts.script {
             let asset = level.document.assets.get(&script.asset);
@@ -814,6 +819,7 @@ impl World {
             self.animations.remove(&id);
             self.sounds.entity_gone(id);
             self.effects.entity_gone(id);
+            self.looks.forget(id);
             self.walk_removed(id);
         }
     }
@@ -879,6 +885,10 @@ impl GameHost for World {
     }
 
     fn meeting(&mut self) -> Option<&mut dyn MeetHost> {
+        Some(self)
+    }
+
+    fn looks(&mut self) -> Option<&mut dyn LookHost> {
         Some(self)
     }
 
@@ -1306,7 +1316,9 @@ impl GameHost for World {
         let known = self.entities.get(entity);
         let known = known.ok_or_else(|| format!("entity {entity} no longer exists"))?;
         let animation = self.animations.get_mut(&entity);
-        if let Some(shape) = name.strip_prefix(SHAPE) {
+        if let Some(look) = name.strip_prefix(LOOK) {
+            self.wear(entity, look, value)?;
+        } else if let Some(shape) = name.strip_prefix(SHAPE) {
             let weight = match value {
                 GraphValue::Number(weight) => Some(weight as f32),
                 _ => None,

@@ -18,6 +18,7 @@ use game_script::{
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, entity_in_file};
 
 use super::super::assets::Need;
+use super::super::effects::change_to;
 use super::super::state::{STEP, World};
 use super::super::stream::{copy_of, needs_of, start_scripts};
 use super::clock::Clock;
@@ -1409,17 +1410,27 @@ impl Client {
             let entity = line.request.entity;
             let here = entity.is_none_or(|entity| world.exists(entity));
             if !here {
-                waiting.push(line.clone());
+                // Changes to it come after it.
+                waiting.insert(0, line.clone());
             }
             here
         });
         for line in std::mem::take(&mut self.effects) {
             let here = (line.request.entity).is_none_or(|entity| world.exists(entity));
             if f64::from(line.step) > view || !here {
+                if f64::from(line.step) <= view {
+                    // What it was like before does not matter any more.
+                    self.effects.retain(|old| old.handle != line.handle);
+                }
                 // The entity may be on its way. What does not go on is over soon.
                 if line.goes_on || f64::from(line.step) + CALL_WAITS > view {
                     self.effects.push(line);
                 }
+                continue;
+            }
+            if let Some((old, here)) = self.fires.get_mut(&line.handle) {
+                world.effects.tune(*here, &change_to(&line.request));
+                *old = line;
                 continue;
             }
             if let Ok(here) = world.play_effect(line.request.clone())

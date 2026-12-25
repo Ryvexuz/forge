@@ -4,6 +4,7 @@ mod breaking;
 mod calls;
 mod coop;
 mod joints;
+mod looks;
 mod menus;
 mod moving;
 mod parts;
