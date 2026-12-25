@@ -33,11 +33,11 @@ fn mirrored(dir: vec3<f32>, roughness: f32) -> vec4<f32> {
     return vec4<f32>(light.rgb * g.surround.z, light.a);
 }
 
-// Fades a lit colour into the sky behind it, so far ground meets the horizon without an edge.
-fn hazed(color: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
+// Colour of the air between the eye and a place, and how much of it there is.
+fn haze_at(pos: vec3<f32>) -> vec4<f32> {
     // A parallel view has no distance.
     if (is_parallel() || is_flat()) {
-        return color;
+        return vec4<f32>(0.0);
     }
     let ray = pos - g.eye.xyz;
     let dist = length(ray);
@@ -45,13 +45,19 @@ fn hazed(color: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
     let thick = 1.0 - exp(-1.15 * x - 0.55 * x * x);
     let amount = g.fog.z * thick / (1.0 + g.fog.w * max(pos.y - g.air.x, 0.0));
     if (amount < 0.002) {
-        return color;
+        return vec4<f32>(0.0);
     }
     let dir = ray / max(dist, 0.001);
     if (g.surround.w > 0.5) {
-        return mix(color, mirrored(dir, 0.6).rgb, amount);
+        return vec4<f32>(mirrored(dir, 0.6).rgb, amount);
     }
-    return mix(color, to_linear(air(dir).rgb), amount);
+    return vec4<f32>(to_linear(air(dir).rgb), amount);
+}
+
+// Fades a lit colour into the sky behind it, so far ground meets the horizon without an edge.
+fn hazed(color: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
+    let haze = haze_at(pos);
+    return mix(color, haze.rgb, haze.a);
 }
 
 // ---- Shadows ------------------------------------------------------------------------------------

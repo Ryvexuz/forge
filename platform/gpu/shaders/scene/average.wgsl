@@ -1,0 +1,20 @@
+// The colour of a pixel from its four samples. Weighs them by brightness first, so an edge against
+// something bright stays smooth after the tone curve instead of taking the bright side.
+fn averaged(texels: array<vec4<f32>, 4>, clip: vec4<f32>) -> vec4<f32> {
+    var sum = vec4<f32>(0.0);
+    var alpha = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let texel = texels[i];
+        let c = clamp(texel.rgb, vec3<f32>(0.0), vec3<f32>(200.0));
+        let w = 1.0 / (1.0 + max(c.r, max(c.g, c.b)));
+        sum = sum + vec4<f32>(c * w, w * texel.a);
+        alpha = alpha + texel.a * 0.25;
+    }
+    if (alpha <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    // Noise of its own: the samples have already been rounded with the noise of this pixel.
+    // Empty samples count towards the alpha and not towards the colour, which is multiplied by it.
+    let light = sum.rgb / sum.a * alpha;
+    return vec4<f32>(stored(light, clip.xy + vec2<f32>(37.0, 17.0)), alpha);
+}
