@@ -7,12 +7,34 @@ use game_script::ScriptCost;
 
 /// Lines about scripts in a report. The rest hardly matters.
 const MOST_SCRIPTS: usize = 8;
+/// The longest steps whose parts are kept, to say what a hitch was.
+const MOST_LONG: usize = 5;
 
 /// Counts while a game runs. Without it, a step only asks whether it is there.
 #[derive(Debug, Default)]
 pub(super) struct Costs {
     parts: Vec<(&'static str, Duration)>,
     steps: Vec<Duration>,
+    /// The parts of the step that is being counted.
+    step: Vec<(&'static str, Duration)>,
+    longest: Vec<LongStep>,
+}
+
+/// What one of the longest steps cost.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LongStep {
+    /// Which of the counted steps it was, the first being 1.
+    pub step: usize,
+    pub time: Duration,
+    /// The most expensive first.
+    pub parts: Vec<(&'static str, Duration)>,
+}
+
+fn add(parts: &mut Vec<(&'static str, Duration)>, part: &'static str, time: Duration) {
+    match parts.iter_mut().find(|(name, _)| *name == part) {
+        Some((_, sum)) => *sum += time,
+        None => parts.push((part, time)),
+    }
 }
 
 /// A step, or none when nobody wants to know.
@@ -31,6 +53,7 @@ impl Costs {
         let now = Instant::now();
         // The first call of a step only looks at the clock.
         let Some(lap) = lap else {
+            costs.step.clear();
             *lap = Some(Lap {
                 begin: now,
                 last: now,
@@ -38,10 +61,8 @@ impl Costs {
             return;
         };
         let passed = now - std::mem::replace(&mut lap.last, now);
-        match costs.parts.iter_mut().find(|(name, _)| *name == part) {
-            Some((_, time)) => *time += passed,
-            None => costs.parts.push((part, passed)),
-        }
+        add(&mut costs.parts, part, passed);
+        add(&mut costs.step, part, passed);
     }
 
     /// So much of the time that belongs to `from` was for `part`.
@@ -49,21 +70,29 @@ impl Costs {
         let Some(costs) = costs else {
             return;
         };
-        let whole = costs.parts.iter_mut().find(|(name, _)| *name == from);
-        let Some((_, whole)) = whole.filter(|_| time > Duration::ZERO) else {
-            return;
-        };
-        let time = time.min(*whole);
-        *whole -= time;
-        match costs.parts.iter_mut().find(|(name, _)| *name == part) {
-            Some((_, sum)) => *sum += time,
-            None => costs.parts.push((part, time)),
+        for parts in [&mut costs.parts, &mut costs.step] {
+            let whole = parts.iter_mut().find(|(name, _)| *name == from);
+            let Some((_, whole)) = whole.filter(|_| time > Duration::ZERO) else {
+                continue;
+            };
+            let time = time.min(*whole);
+            *whole -= time;
+            add(parts, part, time);
         }
     }
 
     pub(super) fn end(costs: &mut Option<Self>, lap: Option<Lap>) {
         if let (Some(costs), Some(lap)) = (costs, lap) {
-            costs.steps.push(lap.last - lap.begin);
+            let time = lap.last - lap.begin;
+            costs.steps.push(time);
+            let longer = costs.longest.partition_point(|long| long.time >= time);
+            if longer < MOST_LONG {
+                let mut parts = costs.step.clone();
+                parts.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
+                let step = costs.steps.len();
+                costs.longest.insert(longer, LongStep { step, time, parts });
+                costs.longest.truncate(MOST_LONG);
+            }
         }
     }
 
@@ -71,6 +100,8 @@ impl Costs {
         let Self {
             mut parts,
             mut steps,
+            longest,
+            ..
         } = self;
         parts.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
         scripts.sort_by_key(|cost| std::cmp::Reverse(cost.time));
@@ -79,6 +110,7 @@ impl Costs {
             steps,
             parts,
             scripts,
+            longest,
         }
     }
 }
@@ -93,6 +125,8 @@ pub struct CostReport {
     /// All steps together, and the frames between them. What the engine does when a script asks
     /// for it, such as a ray, counts here.
     pub scripts: Vec<ScriptCost>,
+    /// The longest steps, the longest first.
+    pub longest: Vec<LongStep>,
 }
 
 impl CostReport {
@@ -208,6 +242,18 @@ impl std::fmt::Display for CostReport {
         if rest > Duration::ZERO {
             write!(f, "\n  {:6.3} ms  other hooks of scripts", each(rest))?;
         }
+        if !self.longest.is_empty() {
+            write!(f, "\nthe longest steps:")?;
+        }
+        for long in &self.longest {
+            write!(f, "\n  step {}: {:.2} ms", long.step, ms(long.time))?;
+            // What hardly matters is left out.
+            let parts = long.parts.iter().filter(|(_, time)| ms(*time) >= 0.05);
+            for (index, (part, time)) in parts.enumerate() {
+                let before = if index == 0 { " =" } else { "," };
+                write!(f, "{before} {part} {:.2}", ms(*time))?;
+            }
+        }
         Ok(())
     }
 }
@@ -233,6 +279,7 @@ mod tests {
                 ("physics", Duration::from_millis(2)),
             ],
             steps: [3, 1, 2, 9].map(Duration::from_millis).to_vec(),
+            ..Costs::default()
         };
         let report = costs.report(vec![cost("a.luau", 40, 4), cost("b.luau", 400, 8)]);
         let text = report.to_string();
@@ -255,7 +302,7 @@ mod tests {
         let ms = Duration::from_millis;
         let mut costs = Some(Costs {
             parts: vec![("loading", ms(5))],
-            steps: Vec::new(),
+            ..Costs::default()
         });
         for time in [0, 2, 1, 9] {
             Costs::split(&mut costs, "loading", "ground", ms(time));
@@ -263,6 +310,38 @@ mod tests {
         Costs::split(&mut costs, "nothing", "ground", ms(1));
         let parts = costs.unwrap().parts;
         assert_eq!(parts, [("loading", ms(0)), ("ground", ms(5))]);
+    }
+
+    #[test]
+    fn the_longest_steps_say_what_each_part_cost() {
+        let mut costs = Some(Costs::default());
+        for step in 1..=20u64 {
+            let mut lap = None;
+            Costs::lap(&mut costs, &mut lap, "");
+            // Steps 7 and 13 are slower than the others.
+            let slow = if step == 7 {
+                30
+            } else if step == 13 {
+                20
+            } else {
+                1
+            };
+            std::thread::sleep(Duration::from_millis(slow));
+            Costs::lap(&mut costs, &mut lap, "physics");
+            Costs::lap(&mut costs, &mut lap, "navigation");
+            Costs::end(&mut costs, lap);
+        }
+        let report = costs.unwrap_or_default().report(Vec::new());
+        assert_eq!(report.longest.len(), MOST_LONG);
+        assert_eq!((report.longest[0].step, report.longest[1].step), (7, 13));
+        assert_eq!(report.longest[0].parts[0].0, "physics");
+        assert!(report.longest[0].time >= Duration::from_millis(30));
+        let text = report.to_string();
+        let long = text.lines().find(|line| line.starts_with("  step 7: "));
+        assert!(
+            long.is_some_and(|line| line.contains(" = physics ")),
+            "{text}"
+        );
     }
 
     #[test]

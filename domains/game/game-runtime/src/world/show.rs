@@ -19,7 +19,7 @@ use super::crew::{Crew, Task};
 use super::floor::Floor;
 use super::game::Game;
 use super::models::{Model, Rows};
-use super::picture::{Picture, ShownModel};
+use super::picture::Picture;
 use super::project::LoadedLevel;
 use super::puffs::Puffs;
 

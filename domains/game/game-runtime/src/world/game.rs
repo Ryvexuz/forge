@@ -488,8 +488,10 @@ impl Game {
             self.step_graphs()?;
             self.lap(&mut lap, "animation");
             // Only for walkers that this computer alone has.
-            self.world.walk_step(&self.scripts)?;
-            self.lap(&mut lap, "navigation");
+            let costs = &mut self.costs;
+            self.world.walk_step(&self.scripts, &mut |part| {
+                Costs::lap(costs, &mut lap, part);
+            })?;
             self.world.step_feet();
             self.lap(&mut lap, "animation");
             self.world.step_effects();
@@ -541,8 +543,10 @@ impl Game {
         self.step_graphs()?;
         self.lap(&mut lap, "animation");
         // After the graphs, so that what scripts say in this step goes before what walkers do.
-        self.world.walk_step(&self.scripts)?;
-        self.lap(&mut lap, "navigation");
+        let costs = &mut self.costs;
+        self.world.walk_step(&self.scripts, &mut |part| {
+            Costs::lap(costs, &mut lap, part);
+        })?;
         self.world.step_feet();
         self.lap(&mut lap, "animation");
         self.world.step_effects();

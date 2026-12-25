@@ -20,6 +20,7 @@ use window_input::events::{GamepadAxis, MouseButton};
 use super::game::{Game, GameOptions, Outcome};
 use super::input::{Binding, Control, WHEEL_NOTCH};
 use super::meet::Doors;
+use super::nav_picture;
 use super::net::{Connection, HostOptions, JoinOptions, Role};
 use super::overlay::Overlay;
 use super::project::Project;
@@ -85,6 +86,9 @@ enum Act {
     Size(u32, u32),
     Quality(Quality),
     Picture(PathBuf),
+    /// A picture with the walking surface of a navigation size drawn over it, and the ways of the
+    /// walkers on it.
+    NavigationPicture(PathBuf, Option<String>),
     Show(String),
     /// So often, to print what it costs.
     Measure(u32, What),
@@ -397,6 +401,10 @@ impl Act {
             ["quality", level] => Self::Quality(quality(level, &[])?),
             ["quality", level, "without", ref parts @ ..] => Self::Quality(quality(level, parts)?),
             ["picture", path] => Self::Picture(path.into()),
+            ["picture", path, "navigation"] => Self::NavigationPicture(path.into(), None),
+            ["picture", path, "navigation", size] => {
+                Self::NavigationPicture(path.into(), Some(size.to_owned()))
+            }
             ["show", name] => Self::Show(name.to_owned()),
             ["serve"] => Self::Serve,
             ["join", name] => Self::Join(name.to_owned()),
@@ -853,7 +861,10 @@ impl Rehearsal<'_> {
                 let network = network.ok_or("nobody joins here, so there is no network")?;
                 network.net.set(conditions);
             }
-            Act::Picture(path) => self.picture(&path)?,
+            Act::Picture(path) => self.picture(&path, None)?,
+            Act::NavigationPicture(path, size) => {
+                self.picture(&path, Some(size.as_deref()))?;
+            }
             Act::Show(name) => self.show(&name),
             Act::Measure(count, what) => self.measure(count, what)?,
         }
@@ -1100,7 +1111,17 @@ impl Rehearsal<'_> {
         out
     }
 
-    fn picture(&mut self, path: &Path) -> Result<(), String> {
+    /// With `navigation`, the walking surface of that size is drawn over what is seen.
+    fn picture(&mut self, path: &Path, navigation: Option<Option<&str>>) -> Result<(), String> {
+        let drawing = match navigation {
+            Some(size) => {
+                let world = self.game().world();
+                let size = world.navigation_size(size)?;
+                let drawing = world.navigation_drawing(size);
+                Some(drawing.ok_or("this level has no walking surface to show (yet)")?)
+            }
+            None => None,
+        };
         let mut image = None;
         for _ in 0..WARM_UP {
             image = Some(self.draw()?);
@@ -1108,6 +1129,10 @@ impl Rehearsal<'_> {
         if let Some(image) = image {
             let (width, height) = self.seats[self.at].size;
             let mut rgba = image.rgba;
+            if let Some(drawing) = &drawing {
+                let view = self.game().picture().view;
+                nav_picture::draw(&mut rgba, width, height, view, drawing);
+            }
             for pixel in rgba.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
@@ -1187,6 +1212,7 @@ impl Rehearsal<'_> {
             }
         }
         self.game_mut().count_costs(true);
+        let from = self.steps;
         for _ in 0..count {
             if plays {
                 self.step()?;
@@ -1198,6 +1224,7 @@ impl Rehearsal<'_> {
         let report = self.game_mut().take_costs();
         self.game_mut().count_costs(false);
         if plays {
+            println!("measured from step {} of the rehearsal on", from + 1);
             println!("{report}");
         }
         let seat = &self.seats[self.at];
@@ -1254,9 +1281,13 @@ mod tests {
     fn instructions_are_read_and_wrong_ones_are_named() {
         let text = "# A remark\n\nwait 60\nhold w\nhold pad:left_x -0.5\nlet go w   # stop\n\
                     tap mouse:wheel\nlook 30 -4\npicture \"out/my picture.png\"\n\
-                    until 90 there \"Big Door\"\nexpect Door open = true\nexpect Door x < 2.5\n";
+                    until 90 there \"Big Door\"\nexpect Door open = true\nexpect Door x < 2.5\n\
+                    picture a.png navigation\npicture b.png navigation \"big ones\"\n";
         let acts = read(text).unwrap();
-        assert_eq!(acts.len(), 10);
+        assert_eq!(acts.len(), 12);
+        assert_eq!(acts[10].2, Act::NavigationPicture("a.png".into(), None));
+        let big = Some("big ones".to_owned());
+        assert_eq!(acts[11].2, Act::NavigationPicture("b.png".into(), big));
         assert_eq!(acts[0], (3, None, Act::Wait(60)));
         assert_eq!(acts[6].2, Act::Picture("out/my picture.png".into()));
         let either = read("until 9 won or gone \"Big Door\"").unwrap();

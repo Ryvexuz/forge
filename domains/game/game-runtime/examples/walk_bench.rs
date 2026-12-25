@@ -10,6 +10,7 @@
 //! - `--driven` leaves out navigation too, and scripts move the characters back and forth, which
 //!   tells what moving them costs
 //! - `--threads 4` for the surfaces and the walkers
+//! - `--costs` says what the parts of a step cost, and what the longest steps spent their time on
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -64,6 +65,7 @@ struct Options {
     still: bool,
     driven: bool,
     threads: Option<usize>,
+    costs: bool,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -77,6 +79,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         still: false,
         driven: false,
         threads: None,
+        costs: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -91,6 +94,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--played" => options.played = true,
             "--still" => options.still = true,
             "--driven" => options.driven = true,
+            "--costs" => options.costs = true,
             _ => return Err(format!("`{arg}` is not known").into()),
         }
     }
@@ -112,6 +116,7 @@ fn run(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let mut game = Game::new(Project::open(level)?, settings)?;
     println!("level is there: {:.2} s", start.elapsed().as_secs_f64());
+    game.count_costs(options.costs);
 
     let count = (options.seconds / STEP).round() as usize;
     let mut times = Vec::with_capacity(count);
@@ -161,6 +166,9 @@ fn run(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
         options.walkers,
         game.checksum()
     );
+    if options.costs {
+        println!("{}", game.take_costs());
+    }
     Ok(())
 }
 
