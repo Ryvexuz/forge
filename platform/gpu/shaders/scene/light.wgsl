@@ -229,7 +229,7 @@ fn slope_of(normal: vec3<f32>, metres: vec2<f32>, depth_per_metre: f32) -> vec2<
 
 // A different angle for each pixel, as a share of a full turn.
 fn turn_at(clip: vec2<f32>) -> f32 {
-    return fract(52.9829189 * fract(dot(floor(clip), vec2<f32>(0.06711056, 0.00583715))));
+    return fract(52.9829189 * fract(dot(floor(clip) + g.shift.z, vec2<f32>(0.06711056, 0.00583715))));
 }
 
 // A place in map `i`, from 0 to 1 across it.

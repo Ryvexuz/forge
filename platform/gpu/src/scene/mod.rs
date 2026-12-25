@@ -36,6 +36,12 @@
 //! with the overlay on top. [`SceneRenderer::set_budget`] trades scene resolution for speed on slow
 //! adapters, and the overlay stays at full size.
 //!
+//! With [`Smoothing::Temporal`] there is one sample for each pixel instead, in another place for each
+//! picture. In the place of the resolve comes how far everything has moved since the last picture,
+//! what of that picture still holds, and then a picture at full size that the new samples add to.
+//! That takes a sequence of pictures: give what moves a [`Placed::key`], and say with [`Frame::cut`]
+//! when the camera jumps. The same sequence always gives the same pictures.
+//!
 //! [`SceneCapture`] renders to memory and [`SceneWindow`] to a native window.
 mod capture;
 mod decals;
@@ -56,6 +62,7 @@ mod pipelines;
 mod plants;
 mod renderer;
 mod surroundings;
+mod temporal;
 mod texture;
 mod timing;
 mod wide;
@@ -70,7 +77,7 @@ pub use describe::{
     Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing, Fog, Frame,
     Grid, Instance, LightVolume, Line, Material, Mesh, Outline, Panel, Particle, ParticleBatch,
     ParticleLook, Placed, PointLight, Post, Projection, Quality, RibbonBatch, RibbonPoint, Sky,
-    Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
+    Smoothing, Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
 };
 pub use grass::Meadow;
 pub use ground::{Ground, GroundId, GroundLayer, GroundMix, MAX_GROUND_LAYERS, Region};

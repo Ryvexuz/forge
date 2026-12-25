@@ -22,6 +22,8 @@ mod models;
 mod particles;
 #[path = "scene/plants.rs"]
 mod plants;
+#[path = "scene/temporal.rs"]
+mod temporal;
 #[path = "scene/views.rs"]
 mod views;
 

@@ -1,0 +1,519 @@
+//! Pictures that add up over time, against pictures with many samples of the same moment.
+use super::models::{File, HERE, at, ball, factors, furthest};
+use super::*;
+use gpu::scene::{
+    Backdrop, Display, Line, Meadow, Model, Outline, Particle, ParticleBatch, ParticleLook, Placed,
+    Rows, Smoothing, Stand, StandCopy, StandLevel, StandPatch,
+};
+
+const SIZE: (u32, u32) = (240, 160);
+const STEP: f32 = 1.0 / 60.0;
+
+fn quality(smoothing: Smoothing) -> Quality {
+    Quality {
+        smoothing,
+        bloom: false,
+        ..Quality::HIGH
+    }
+}
+
+/// From here on its pictures add up, drawn at this share of their size.
+fn add_up(scene: &mut SceneCapture, scale: f32) {
+    let renderer = scene.renderer_mut();
+    renderer.set_stills(false);
+    renderer.set_quality(quality(Smoothing::Temporal));
+    renderer.set_scale(scale);
+}
+
+/// The last of so many pictures of what `show` hands out for each.
+fn clip(
+    scene: &mut SceneCapture,
+    count: u32,
+    mut show: impl FnMut(&mut SceneCapture, u32) -> CapturedImage,
+) -> CapturedImage {
+    let all = (0..count).map(|i| show(scene, i));
+    all.last().expect("some pictures")
+}
+
+fn linear(v: u8) -> f32 {
+    let v = f32::from(v) / 255.0;
+    if v <= 0.040_45 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// One picture on its own with four by four times four samples for each pixel.
+fn truth(scene: &mut SceneCapture, frame: &Frame) -> CapturedImage {
+    let (w, h) = SIZE;
+    let renderer = scene.renderer_mut();
+    renderer.set_stills(true);
+    renderer.set_quality(quality(Smoothing::Samples));
+    renderer.set_scale(1.0);
+    let large = scene.capture(frame, w * 4, h * 4).expect("capture");
+    let mut rgba = Vec::new();
+    for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+        let mut sum = [0.0; 3];
+        for (dx, dy) in (0..4).flat_map(|dy| (0..4).map(move |dx| (dx, dy))) {
+            let p = large.pixel(x * 4 + dx, y * 4 + dy);
+            sum = std::array::from_fn(|k| sum[k] + linear(p[k]) / 16.0);
+        }
+        rgba.extend(sum.map(|v| (srgb(v) * 255.0).round() as u8));
+        rgba.push(255);
+    }
+    CapturedImage {
+        width: w,
+        height: h,
+        rgba,
+    }
+}
+
+fn srgb(v: f32) -> f32 {
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// How far two pictures are apart, as a root of mean squares.
+fn apart(a: &CapturedImage, b: &CapturedImage) -> f32 {
+    let pairs = a.rgba.iter().zip(&b.rgba);
+    let sum: f32 = pairs.map(|(a, b)| f32::from(a.abs_diff(*b)).powi(2)).sum();
+    (sum / (a.width * a.height * 3) as f32).sqrt()
+}
+
+fn shot(scene: &mut SceneCapture, frame: &Frame) -> CapturedImage {
+    scene.capture(frame, SIZE.0, SIZE.1).expect("capture")
+}
+
+/// Wires, posts and tiles, nearer and farther away.
+fn lattice() -> World {
+    let mut instances = vec![Instance::at(0, 0, [0.0, -1.0, 0.0])];
+    for i in 0..9 {
+        let x = -2.0 + 0.5 * i as f32;
+        instances.push(Instance::at(1, 1, [x, 0.0, -1.0]).turned(0.1 * i as f32));
+        instances.push(Instance::at(2, 2, [0.0, -0.4 + 0.2 * i as f32, -2.0]));
+        instances.push(Instance::at(
+            3,
+            1,
+            [x * 1.5, -0.98, 0.5 - 0.6 * (i % 4) as f32],
+        ));
+    }
+    World {
+        meshes: vec![
+            plane(20.0),
+            Mesh::cuboid([0.015, 1.0, 0.015]),
+            Mesh::cuboid([5.0, 0.008, 0.008]),
+            Mesh::cuboid([0.3, 0.02, 0.15]),
+        ],
+        materials: vec![grey(0.3, 1.0), grey(0.8, 0.8), grey(0.02, 0.8)],
+        instances,
+        ..World::default()
+    }
+}
+
+fn day() -> Environment {
+    let mut env = uniform(0.5);
+    env.sun.direction = unit([0.5, 0.8, 0.4]);
+    env.sun.color = [3.0; 3];
+    env.sun.shadow_distance = 20.0;
+    env
+}
+
+fn view(x: f32) -> Camera {
+    Camera::look_at([x, 0.3, 3.0], [x * 0.8, 0.0, -1.0], 0.9)
+}
+
+/// A ball with dark and light stripes, so that one sees where its surface is.
+fn striped(more: impl FnOnce(&mut File, &Mesh)) -> Model {
+    let mesh = ball(24);
+    let mut file = File::new(&mesh, &factors([0.8, 0.5, 0.2], 0.0, 0.8));
+    let stripe = |v: &Vertex| {
+        let light = (v.position[0] * 9.0).sin().mul_add(0.45, 0.55);
+        [light; 3]
+    };
+    file.attribute("COLOR_0", mesh.vertices.iter().map(stripe));
+    more(&mut file, &mesh);
+    file.read()
+}
+
+#[test]
+fn a_still_view_comes_close_to_many_samples() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let frame = Frame::new(view(0.2), day());
+    let truth = truth(&mut scene, &frame);
+    for scale in [1.0, 0.6] {
+        let renderer = scene.renderer_mut();
+        renderer.set_stills(false);
+        renderer.set_quality(quality(Smoothing::Samples));
+        renderer.set_scale(scale);
+        let samples = apart(&shot(&mut scene, &frame), &truth);
+        add_up(&mut scene, scale);
+        let many = clip(&mut scene, 60, |scene, _| shot(scene, &frame));
+        let many = apart(&many, &truth);
+        println!("{scale}: {many} with time, {samples} with samples");
+        assert!(many < 0.75 * samples, "{scale}: {many} {samples}");
+    }
+}
+
+#[test]
+fn the_same_pictures_come_out_every_time() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let model = striped(|_, _| {});
+    let model = scene.renderer_mut().add_model(&model).unwrap();
+    add_up(&mut scene, 0.77);
+    let mut run = |cut: bool| {
+        clip(&mut scene, 12, |scene, i| {
+            let t = i as f32 * STEP;
+            let models = [Placed {
+                key: 5,
+                ..Placed::new(model, at([4.0 * t - 1.0, 0.0, 0.0]))
+            }];
+            let frame = Frame {
+                time: t,
+                cut: cut && i == 0,
+                models: &models,
+                ..Frame::new(view(t), day())
+            };
+            shot(scene, &frame)
+        })
+    };
+    let first = run(false);
+    // Time runs backwards from the end of a clip to its start, which is as good as a cut.
+    assert_eq!(first, run(false));
+    assert_eq!(first, run(true));
+}
+
+#[test]
+fn nothing_is_left_of_what_was_before_a_cut() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let frame = |x: f32, time: f32, cut: bool| Frame {
+        time,
+        cut,
+        ..Frame::new(view(x), day())
+    };
+    add_up(&mut scene, 0.6);
+    let fresh = shot(&mut scene, &frame(0.3, 0.0, false));
+    for i in 1..10 {
+        shot(&mut scene, &frame(0.0, i as f32 * STEP, false));
+    }
+    let after = shot(&mut scene, &frame(0.3, 10.0 * STEP, true));
+    assert_eq!(fresh, after);
+    // Somewhere else altogether nobody has to say so.
+    let away = Frame {
+        time: 11.0 * STEP,
+        ..Frame::new(
+            Camera::look_at([0.0, 0.3, 3.0], [0.0, 0.0, 9.0], 0.9),
+            day(),
+        )
+    };
+    shot(&mut scene, &away);
+    let back = shot(&mut scene, &frame(0.3, 12.0 * STEP, false));
+    assert_eq!(fresh, back);
+}
+
+#[test]
+fn a_model_stays_sharp_however_it_moves() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let renderer = scene.renderer_mut();
+    let rigid = renderer.add_model(&striped(|_, _| {})).unwrap();
+    let morphed = striped(|file, mesh| file.target(mesh.vertices.iter().map(|_| [1.0, 0.0, 0.0])));
+    let morphed = renderer.add_model(&morphed).unwrap();
+    let skinned = striped(|file, mesh| file.skin(mesh.vertices.iter().map(|_| 0.5)));
+    let skinned = renderer.add_model(&skinned).unwrap();
+    const LAST: u32 = 24;
+    // Three metres a second to the side.
+    let x = |i: u32| 3.0 * i as f32 * STEP - 0.8;
+    let mut run = |key: u64, way: u32| {
+        add_up(&mut scene, 0.77);
+        let show = |scene: &mut SceneCapture, i: u32, take: fn(&mut _, &Frame) -> _| {
+            let weights = [x(i)];
+            let pose: [Rows; 2] = [at([x(i), 0.0, 0.0]); 2];
+            let models = [match way {
+                0 => Placed::new(rigid, at([x(i), 0.0, 0.0])),
+                1 => Placed {
+                    weights: &weights,
+                    ..Placed::new(morphed, HERE)
+                },
+                _ => Placed {
+                    joints: &pose,
+                    ..Placed::new(skinned, HERE)
+                },
+            }];
+            let models = models.map(|p| Placed { key, ..p });
+            let frame = Frame {
+                time: i as f32 * STEP,
+                cut: i == 0,
+                models: &models,
+                ..Frame::new(view(0.0), day())
+            };
+            take(scene, &frame)
+        };
+        let last = clip(&mut scene, LAST, |scene, i| show(scene, i, shot));
+        let truth = show(&mut scene, LAST - 1, truth);
+        (apart(&last, &truth), last)
+    };
+    let (unknown, _) = run(0, 0);
+    let (known, by_place) = run(1, 0);
+    println!("{known} when it knows the way, {unknown} when not");
+    assert!(known < 0.9 * unknown, "{known} {unknown}");
+    for way in [1, 2] {
+        let (error, image) = run(1, way);
+        assert!(error < known * 1.05, "{way}: {error} {known}");
+        assert!(furthest(&image, &by_place) <= 12, "{way}");
+    }
+}
+
+#[test]
+fn nothing_trails_behind_what_moves() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let model = striped(|_, _| {});
+    let model = scene.renderer_mut().add_model(&model).unwrap();
+    add_up(&mut scene, 0.77);
+    // Nine metres a second, so far that it is out of view in the end.
+    let mut run = |there: bool, count: u32| {
+        clip(&mut scene, count, |scene, i| {
+            let t = i as f32 * STEP;
+            let models = [Placed {
+                key: 1,
+                visible: there,
+                ..Placed::new(model, at([9.0 * t - 2.0, 0.3, 0.2]))
+            }];
+            let frame = Frame {
+                time: t,
+                cut: i == 0,
+                models: &models,
+                ..Frame::new(view(0.0), day())
+            };
+            shot(scene, &frame)
+        })
+    };
+    // Three pictures after it has left a pixel there is about as much noise as without it.
+    let (with, without) = (run(true, 30), run(false, 30));
+    let mut worst = 0.0_f32;
+    // At 0.45 s it is 2.35 m to the right; the left half has been free for ten pictures or more.
+    for y in (0..SIZE.1 - 8).step_by(8) {
+        for x in (0..SIZE.0 / 2).step_by(8) {
+            let [a, b] = [&with, &without].map(|image| mean(image, x..x + 8, y..y + 8));
+            worst = (0..3).map(|k| (a[k] - b[k]).abs()).fold(worst, f32::max);
+        }
+    }
+    assert!(worst < 4.0, "{worst}");
+}
+
+#[test]
+fn a_slow_camera_keeps_thin_things_steady() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let frame = |i: u32| Frame {
+        time: i as f32 * STEP,
+        cut: i == 0,
+        ..Frame::new(view(0.004 * i as f32), day())
+    };
+    // How far the change from one picture to the next is from the true one.
+    let truths: Vec<_> = (20..28).map(|i| truth(&mut scene, &frame(i))).collect();
+    let mut flicker = |smoothing, scale| {
+        add_up(&mut scene, scale);
+        scene.renderer_mut().set_quality(quality(smoothing));
+        let all: Vec<_> = (0..28).map(|i| shot(&mut scene, &frame(i))).collect();
+        let (mut sum, mut count) = (0.0, 0);
+        for (pair, truth) in all[20..].windows(2).zip(truths.windows(2)) {
+            for i in 0..pair[0].rgba.len() {
+                let change =
+                    |p: &[CapturedImage]| f32::from(p[1].rgba[i]) - f32::from(p[0].rgba[i]);
+                sum += (change(pair) - change(truth)).powi(2);
+                count += 1;
+            }
+        }
+        (sum / count as f32).sqrt()
+    };
+    for scale in [1.0, 0.6] {
+        let samples = flicker(Smoothing::Samples, scale);
+        let temporal = flicker(Smoothing::Temporal, scale);
+        println!("{scale}: {temporal} with time, {samples} with samples");
+        assert!(temporal < 0.8 * samples, "{scale}: {temporal} {samples}");
+    }
+}
+
+#[test]
+fn particles_and_glass_show_at_once_and_go_at_once() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    add_up(&mut scene, 0.77);
+    let puff = [Particle {
+        position: [0.0, 0.2, 1.0],
+        size: 1.2,
+        color: [0.9, 0.2, 0.1, 0.8],
+        ..Particle::default()
+    }];
+    let batches = [ParticleBatch {
+        look: ParticleLook::default(),
+        particles: &puff,
+        bounds: ([0.0, 0.2, 1.0], 1.0),
+    }];
+    let frame = |i: u32, there: bool| Frame {
+        time: i as f32 * STEP,
+        cut: i == 0,
+        particles: if there { &batches } else { &[] },
+        ..Frame::new(view(0.0), day())
+    };
+    let middle = |image: &CapturedImage| mean(image, 114..126, 62..74);
+    let always = clip(&mut scene, 20, |scene, i| shot(scene, &frame(i, true)));
+    let never = clip(&mut scene, 20, |scene, i| shot(scene, &frame(i, false)));
+    let [always, never] = [&always, &never].map(middle);
+    assert!((always[1] - never[1]).abs() > 30.0, "{always:?} {never:?}");
+    let mut seen = Vec::new();
+    for i in 0..28 {
+        let there = (12..20).contains(&i);
+        let now = middle(&shot(&mut scene, &frame(i, there)));
+        seen.push((now[1] - never[1]) / (always[1] - never[1]));
+    }
+    println!("{seen:.2?}");
+    // Most of it in the first picture, and all but a trace in the second.
+    assert!(seen[12] > 0.7 && seen[13] > 0.9, "{seen:.2?}");
+    assert!(seen[20] < 0.35 && seen[21] < 0.12, "{seen:.2?}");
+}
+
+#[test]
+fn another_size_keeps_what_has_been_found() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let frame = Frame::new(view(0.2), day());
+    let truth = truth(&mut scene, &frame);
+    add_up(&mut scene, 0.77);
+    let before = clip(&mut scene, 40, |scene, _| shot(scene, &frame));
+    scene.renderer_mut().set_scale(0.68);
+    let after = shot(&mut scene, &frame);
+    let fresh = Frame { cut: true, ..frame };
+    let fresh = shot(&mut scene, &fresh);
+    let [before, after, fresh] = [before, after, fresh].map(|image| apart(&image, &truth));
+    println!("{before}, then {after}, and {fresh} from nothing");
+    assert!(after < before * 1.25, "{before} {after}");
+    assert!(after < 0.7 * fresh, "{after} {fresh}");
+}
+
+#[test]
+fn wind_moves_grass_and_plants_without_a_blur() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let blades: Vec<Blade> = (0..400)
+        .map(|i| Blade {
+            root: [
+                -1.6 + 0.16 * (i % 20) as f32,
+                -1.0,
+                1.2 - 0.12 * (i / 20) as f32,
+            ],
+            yaw: i as f32,
+            height: 0.8,
+            lean: 0.3,
+            color: [0.2, 0.5, 0.1],
+        })
+        .collect();
+    let meadow = Meadow::new(&blades, 30.0, 1.0).unwrap();
+    let model = striped(|_, _| {});
+    let copies = [StandCopy {
+        place: at([0.6, 0.6, 0.0]),
+        tint: [1.0; 3],
+        sway: 3.0,
+        luck: 0.5,
+    }];
+    let patch = StandPatch::new(&copies, model.bounds()).unwrap();
+    let model = scene.renderer_mut().add_model(&model).unwrap();
+    let levels = [StandLevel { model, from: 0.0 }];
+    let stands = [Stand {
+        patch: &patch,
+        levels: &levels,
+        flat: None,
+        reach: 100.0,
+        shadows: true,
+    }];
+    let meadows = [&meadow];
+    let frame = |i: u32| Frame {
+        time: 3.0 + i as f32 * STEP,
+        cut: i == 0,
+        meadows: &meadows,
+        stands: &stands,
+        ..Frame::new(view(0.0), day())
+    };
+    let truth = truth(&mut scene, &frame(30));
+    add_up(&mut scene, 1.0);
+    let moving = clip(&mut scene, 31, |scene, i| shot(scene, &frame(i)));
+    let halted = clip(&mut scene, 31, |scene, _| shot(scene, &frame(30)));
+    let [moving, halted] = [moving, halted].map(|image| apart(&image, &truth));
+    println!("{moving} in the wind, {halted} without");
+    assert!(moving < 1.6 * halted, "{moving} {halted}");
+}
+
+#[test]
+fn marks_are_as_sharp_as_ever_and_stay_in_place() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let model = striped(|_, _| {});
+    let model = scene.renderer_mut().add_model(&model).unwrap();
+    let models = [Placed::new(model, at([0.5, 0.2, 0.0]))];
+    let lines = [Line {
+        width: 2.0,
+        ..Line::new([-1.0, 0.8, 0.0], [1.5, 0.5, 0.0], [1.0, 0.0, 0.0])
+    }];
+    let outlines = [Outline {
+        models: &[0],
+        color: [0.0, 1.0, 0.0, 1.0],
+        width: 3.0,
+        ..Outline::default()
+    }];
+    let frame = Frame {
+        models: &models,
+        lines: &lines,
+        outlines: &outlines,
+        ..Frame::new(view(0.0), day())
+    };
+    let alone = shot(&mut scene, &frame);
+    let marked = |image: &CapturedImage| -> Vec<bool> {
+        let texels = image.rgba.as_chunks::<4>().0;
+        let is = |p: &[u8; 4]| p[0] > 200 && p[1] < 90 || p[1] > 200 && p[0] < 90;
+        texels.iter().map(is).collect()
+    };
+    let expected = marked(&alone);
+    let all = expected.iter().filter(|m| **m).count();
+    assert!(all > 200, "{all}");
+    add_up(&mut scene, 0.6);
+    for i in 0..10 {
+        let now = marked(&shot(&mut scene, &frame));
+        let other = now.iter().zip(&expected).filter(|(a, b)| a != b).count();
+        assert!(other * 12 < all, "picture {i}: {other} of {all}");
+    }
+}
+
+#[test]
+fn views_that_cannot_add_up_have_samples_instead() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let parallel = Camera::orthographic([0.0, 0.0, 3.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], 3.0);
+    let frames = [
+        Frame::new(parallel, day()),
+        Frame {
+            display: Display::Wire,
+            ..Frame::new(view(0.0), day())
+        },
+        Frame {
+            backdrop: Backdrop::Clear,
+            ..Frame::new(view(0.0), day())
+        },
+    ];
+    let mut run = |smoothing| {
+        let renderer = scene.renderer_mut();
+        renderer.set_stills(false);
+        renderer.set_quality(quality(smoothing));
+        let pictures = frames.iter().map(|frame| shot(&mut scene, frame));
+        pictures.collect::<Vec<_>>()
+    };
+    let samples = run(Smoothing::Samples);
+    assert_eq!(samples, run(Smoothing::Temporal));
+}

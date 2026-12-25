@@ -225,13 +225,7 @@ impl Shapes {
         }
         self.first.push((model, self.slots.len()));
         let (mut parts, mut solids) = (Vec::new(), Vec::new());
-        models.shape(
-            ctx,
-            0,
-            &Placed::new(model, IDENTITY),
-            &mut parts,
-            &mut solids,
-        );
+        models.plain_shape(ctx, &Placed::new(model, IDENTITY), &mut parts, &mut solids);
         // What is seen through would have to be sorted among everything else.
         parts.retain(|part: &Drawn| !part.blended && !part.through);
         let mut groups: Vec<Group> = Vec::new();
@@ -280,9 +274,10 @@ impl Shapes {
         heap
     }
 
-    /// Lines up what is in a heap, and says how to draw it: for the lit pass, and for the others.
-    fn batch(&self, heap: &Heap, rows: &mut Vec<Placement>) -> [Vec<ModelBatch>; 2] {
-        let mut out = [Vec::new(), Vec::new()];
+    /// Lines up what is in a heap, and says how to draw it: for the lit pass, for the others, and the
+    /// part of that which wind visibly moves because it is nearer than `sways`.
+    fn batch(&self, heap: &Heap, sways: f32, rows: &mut Vec<Placement>) -> [Vec<ModelBatch>; 3] {
+        let mut out = [const { Vec::new() }; 3];
         for (groups, copies) in self.slots.iter().zip(&heap.0) {
             if copies.is_empty() {
                 continue;
@@ -296,8 +291,14 @@ impl Shapes {
                     }
                 }
                 let last = rows.len() as u32;
-                for (out, parts) in out.iter_mut().zip([&group.parts, &group.solids]) {
-                    out.extend(parts.iter().map(|&at| ModelBatch::new(at, first..last)));
+                let near = copies.partition_point(|(away, _)| *away < sways);
+                let near = if copies[0].1.bends() { near as u32 } else { 0 };
+                let ends = [last, last, first + near];
+                let lists = [&group.parts, &group.solids, &group.solids];
+                for ((out, parts), end) in out.iter_mut().zip(lists).zip(ends) {
+                    if end > first {
+                        out.extend(parts.iter().map(|&at| ModelBatch::new(at, first..end)));
+                    }
                 }
             }
         }
@@ -310,6 +311,8 @@ impl Shapes {
 pub(super) struct Planted {
     pub lit: Vec<ModelBatch>,
     pub deep: Vec<ModelBatch>,
+    /// What of that is near enough to see it sway.
+    pub swaying: Vec<ModelBatch>,
     /// In the shadow maps that follow the eye.
     pub near: Vec<Vec<ModelBatch>>,
     /// How many copies are in view.
@@ -327,12 +330,13 @@ fn in_reach(stand: &Stand, view: &View) -> bool {
 
 impl Shapes {
     /// What the eye sees of the stands, and the shadows of that in `near`. `height` is that of the
-    /// picture in pixels.
+    /// picture in pixels, and `sways` how far away one still sees plants sway from one picture to the
+    /// next.
     pub(super) fn seen(
         &self,
         stands: &[Stand],
         view: &View,
-        height: f32,
+        (height, sways): (f32, f32),
         (sun, near): (Vec3, &[Cascade]),
         rows: &mut Vec<Placement>,
     ) -> Planted {
@@ -431,14 +435,15 @@ impl Shapes {
         for heap in dark.iter_mut().chain([&mut lit]) {
             heap.sort();
         }
-        let [lit, deep] = self.batch(&lit, rows);
+        let [lit, deep, swaying] = self.batch(&lit, sways, rows);
         Planted {
             lit,
             deep,
+            swaying,
             near: dark
                 .iter()
                 .map(|heap| {
-                    let [_, solids] = self.batch(heap, rows);
+                    let [_, solids, _] = self.batch(heap, 0.0, rows);
                     solids
                 })
                 .collect(),
@@ -468,7 +473,7 @@ impl Shapes {
                 heap.0[slot].extend(copies.map(|copy| (0.0, copy.placement(copy.place))));
             }
         }
-        let [_, solids] = self.batch(&heap, rows);
+        let [_, solids, _] = self.batch(&heap, 0.0, rows);
         solids
     }
 
@@ -486,7 +491,7 @@ impl Shapes {
             let copies = copies.filter(|copy| tile.holds(copy.center, copy.radius));
             heap.0[slot].extend(copies.map(|copy| (0.0, copy.placement(copy.place))));
         }
-        let [_, solids] = self.batch(&heap, rows);
+        let [_, solids, _] = self.batch(&heap, 0.0, rows);
         solids
     }
 }

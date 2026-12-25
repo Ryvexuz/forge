@@ -90,7 +90,7 @@ impl File {
         self.count - 1
     }
 
-    fn attribute<const N: usize>(&mut self, name: &str, values: impl Iterator<Item = [f32; N]>) {
+    pub(super) fn attribute<const N: usize>(&mut self, name: &str, values: impl Iterator<Item = [f32; N]>) {
         let at = self.floats(values);
         let comma = if self.attributes.is_empty() { "" } else { "," };
         write!(self.attributes, r#"{comma}"{name}":{at}"#).unwrap();
@@ -108,13 +108,13 @@ impl File {
         .unwrap();
     }
 
-    fn target(&mut self, moves: impl Iterator<Item = Vec3>) {
+    pub(super) fn target(&mut self, moves: impl Iterator<Item = Vec3>) {
         let at = self.floats(moves);
         self.targets = format!(r#","targets":[{{"POSITION":{at}}}]"#);
     }
 
     /// Two joints at the origin, and how much of the second one each corner follows.
-    fn skin(&mut self, second: impl Iterator<Item = f32>) {
+    pub(super) fn skin(&mut self, second: impl Iterator<Item = f32>) {
         let shares: Vec<f32> = second.collect();
         let joints = shares.iter().flat_map(|_| [0, 1, 0, 0]).collect();
         self.accessor(joints, 5121, "VEC4", shares.len(), "");

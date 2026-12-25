@@ -85,8 +85,8 @@ fn fs_mark_all() -> @location(0) vec4<f32> {
 }
 
 @fragment
-fn fs_mark_seen() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 1.0, 0.0, 0.0);
+fn fs_mark_seen(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, seen_here(clip), 0.0, 0.0);
 }
 
 struct Texel {
@@ -96,8 +96,9 @@ struct Texel {
 
 fn texel(layer: i32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Texel {
     var out: Texel;
-    out.color = textureSampleGrad(colors, tiled, uv, layer, dx, dy);
-    let d = textureSampleGrad(details, tiled, uv, layer, dx, dy);
+    let step = g.past.y;
+    out.color = textureSampleGrad(colors, tiled, uv, layer, dx * step, dy * step);
+    let d = textureSampleGrad(details, tiled, uv, layer, dx * step, dy * step);
     out.detail = vec4<f32>(d.xy * 2.0 - 1.0039216, d.zw);
     return out;
 }
@@ -288,11 +289,12 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
 // ---- Grass --------------------------------------------------------------------------------------
 
 struct BladeOut {
-    @builtin(position) clip: vec4<f32>,
+    // As in moved.wgsl.
+    @invariant @builtin(position) clip: vec4<f32>,
     @location(0) color: vec3<f32>,
 };
 
-// A tapering blade of five vertices. It is lit at the root and the tip, which is ample for
+// A blade is lit at the root and the tip, which is ample for
 // something a few pixels wide.
 @vertex
 fn vs_blade(
@@ -303,7 +305,6 @@ fn vs_blade(
     @location(3) size: vec2<f32>,       // reach and height
 ) -> BladeOut {
     let along = f32(index / 2u) * 0.5;
-    let edge = select(1.0, -1.0, (index & 1u) == 0u) * (1.0 - along);
     let dist = looks_away(distance(g.eye.xyz, root));
     // Every blade has its own reach, so a meadow thins with distance instead of ending.
     let reach = size.x * (0.38 + 0.62 * shape.w);
@@ -315,18 +316,9 @@ fn vs_blade(
         return none;
     }
     let grow = smoothstep(reach, reach * 0.72, dist);
-    let yaw = shape.x * 6.2832;
-    let across = vec3<f32>(cos(yaw), 0.0, sin(yaw));
     let tall = size.y * grow;
-    let gust = sin(g.eye.w * 1.7 + root.x * 0.35 + root.z * 0.22)
-        + 0.5 * sin(g.eye.w * 3.9 + root.x * 1.3 - root.z * 0.9);
-    let lean = vec3<f32>(-across.z, 0.0, across.x) * (shape.z * 2.0 - 1.0) * 0.6
-        + vec3<f32>(g.air.y, 0.0, g.air.z) * ((0.1 * gust + 0.05) * shape.y);
-    // Never much thinner than a pixel, so far blades do not sparkle.
-    let width = max(0.012 + 0.022 * min(size.y, 1.0), widened(dist) * g.right.w * 0.55) * step(0.001, grow);
-    let bend = along * along;
-    let pos = root + across * edge * width
-        + vec3<f32>(lean.x * bend, along - 0.25 * bend * dot(lean, lean), lean.z * bend) * tall;
+    let lean = blade_lean(root, shape, g.eye.w);
+    let pos = blade_at(root, shape, size.y, index, grow, lean);
 
     let up = normalize(vec3<f32>(lean.x * along * 0.5, 1.0, lean.z * along * 0.5));
     let lit = sunlight_at(root + vec3<f32>(0.0, tall * 0.6, 0.0));
@@ -412,7 +404,7 @@ fn vs_sky(@builtin(vertex_index) index: u32) -> SkyOut {
     out.clip = vec4<f32>(uv, 0.0, 1.0);
     out.ray = g.forward.xyz;
     if (!is_parallel()) {
-        out.ray = out.ray + g.right.xyz * uv.x + g.up.xyz * uv.y;
+        out.ray = out.ray + g.right.xyz * (uv.x - g.shift.x) + g.up.xyz * (uv.y - g.shift.y);
     }
     return out;
 }

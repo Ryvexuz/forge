@@ -1,5 +1,5 @@
 @group(0) @binding(0) var<uniform> g: Globals;
-@group(0) @binding(1) var depth: texture_depth_multisampled_2d;
+@group(0) @binding(1) var depth: Depths;
 
 // 1 when the layer has half the size of the picture.
 override features: u32 = 0u;

@@ -32,4 +32,10 @@ struct Globals {
     cells: vec4<f32>,       // from the logarithm of the distance to the slice: factor and offset;
                             // words of each cell
     decals: vec4<f32>,      // the same for decals, how many there are, and which of their layers the ground takes
+    // For pictures that add up over time, see past.wgsl.
+    before: mat4x4<f32>,    // from metres around the eye to where the last picture showed them
+    shift: vec4<f32>,       // how far this picture is moved in clip space, a number that moves noise,
+                            // levels of textures that are added to what the picture asks for
+    past: vec4<f32>,        // seconds at the last picture, how long a pixel is for textures, 1 when the
+                            // last picture is of use, how much the result is sharpened
 };

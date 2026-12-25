@@ -17,16 +17,18 @@ use super::model::{Model, Picture, half_box, pack_direction, sphere, stretch, tu
 use super::models::{Drawn, ModelBatch, ModelId, Models, Order, Shelved};
 use super::particles::{Cloud, Layer, Particles, PictureId, Scene};
 use super::pipelines::{
-    COMPACT, DEPTH, DISTANCE, HDR, Layouts, ModelPipelines, OCCLUSION, Pipelines, SAMPLES, SHADOW,
-    Stage, source, without,
+    COMPACT, DEPTH, DISTANCE, Each, HDR, Layouts, ModelPipelines, OCCLUSION, Pipelines, SHADOW,
+    Sampling, Stage, source, without,
 };
 use super::plants;
 use super::surroundings::{Blurrer, Panorama, Surroundings};
+use super::temporal::{Temporal, Turns};
 use super::texture::{Texture, half, noise};
 use super::timing::{GpuTimes, Part, Timer};
 use super::wide::{LoadedTile, TileLoader, WideGround, WideTile};
 use super::{
-    Backdrop, Display, MAX_COVERS, MAX_LIGHTS, PointLight, Quality, Rows, Sky, Vec3, dot, sub, unit,
+    Backdrop, Display, MAX_COVERS, MAX_LIGHTS, PointLight, Quality, Rows, Sky, Smoothing, Vec3,
+    dot, sub, unit,
 };
 use crate::{GpuContext, GpuError};
 use bytemuck::{Pod, Zeroable, cast_slice};
@@ -72,6 +74,9 @@ struct Globals {
     surround: Vec4,
     cells: Vec4,
     decals: Vec4,
+    before: [f32; 16],
+    shift: Vec4,
+    past: Vec4,
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -294,11 +299,14 @@ struct Targets {
     size: (u32, u32),
     /// Size of the scene before it is enlarged to `size`.
     inner: (u32, u32),
+    sampling: Sampling,
+    color_texture: wgpu::Texture,
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
     distance: wgpu::TextureView,
     occlusion: [wgpu::TextureView; 2],
-    resolved: wgpu::TextureView,
+    /// What the samples add up to when each picture stands alone.
+    resolved: Option<wgpu::TextureView>,
     bloom: Vec<wgpu::TextureView>,
     /// The scene without what lets light through, once something does.
     behind: Option<(wgpu::Texture, wgpu::TextureView)>,
@@ -313,9 +321,15 @@ struct Targets {
     occlusion_from: wgpu::BindGroup,
     blur_from: wgpu::BindGroup,
     resolve_from: wgpu::BindGroup,
-    /// Reads the scene, then each bloom level.
+    /// Reads the finished scene, for each of the textures where it may be.
+    bright_from: Vec<wgpu::BindGroup>,
+    present_from: Vec<wgpu::BindGroup>,
+    /// Reads each bloom level.
     bloom_from: Vec<wgpu::BindGroup>,
-    present_from: wgpu::BindGroup,
+    /// What it takes for pictures to add up.
+    turns: Option<Turns>,
+    /// For the shape of an outline.
+    shape_from: Option<wgpu::BindGroup>,
     overlay: Overlay,
 }
 
@@ -467,10 +481,15 @@ pub struct SceneStats {
 
 /// Draws a [`World`] through the camera of a [`Frame`]. See the [module documentation](super).
 pub struct SceneRenderer {
-    pipelines: Pipelines,
+    pipelines: Each<Pipelines>,
     layouts: Layouts,
     globals: wgpu::Buffer,
     globals_only: wgpu::BindGroup,
+    /// The same without the move of the samples, for marks on the finished picture.
+    steady: wgpu::Buffer,
+    /// Where pictures add up, while they do.
+    temporal: Option<Temporal>,
+    stills: bool,
     /// The matrix of each shadow map that is drawn. There are more when more had to be drawn.
     casters: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     /// All lights, which of them each cell of the view needs, and their shadow maps.
@@ -517,7 +536,7 @@ pub struct SceneRenderer {
     /// How many there were.
     frames: u64,
     stats: SceneStats,
-    encodes_srgb: bool,
+    format: wgpu::TextureFormat,
     /// Format of the scene before tone mapping.
     light: wgpu::TextureFormat,
     ctx: Arc<GpuContext>,
@@ -539,7 +558,6 @@ impl SceneRenderer {
         let renderable = wgpu::Features::RG11B10UFLOAT_RENDERABLE;
         let compact = detail == Detail::Compact && ctx.features.contains(renderable);
         let light = if compact { COMPACT } else { HDR };
-        let pipelines = Pipelines::new(device, &layouts, light, format);
         let uniform = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -631,9 +649,15 @@ impl SceneRenderer {
         let loaded = upload_world(&ctx, &layouts, &World::default(), Vec::new());
         let anisotropy = if compact { 2 } else { 4 };
         let models = ModelPipelines::new(device, &layouts, light);
+        let text = |name| source(Sampling::Four, name);
+        let blurrer = Blurrer::new(device, &text("surroundings"), globals.clone());
+        let quality = Quality::HIGH;
+        models.set_sampling(sampling_of(quality, false));
         let loader = ModelLoader::new(&ctx, &layouts, models, anisotropy);
-        let blurrer = Blurrer::new(device, source("surroundings"), globals.clone());
         Self {
+            steady: uniform("steady globals", size_of::<Globals>() as u64),
+            temporal: None,
+            stills: false,
             globals_only: bind(
                 device,
                 "globals",
@@ -657,7 +681,7 @@ impl SceneRenderer {
             noise,
             split_sum,
             loaded,
-            models: Models::new(device, loader, source("pose")),
+            models: Models::new(device, loader, &text("pose")),
             grass: Grass::default(),
             grounds: Grounds::default(),
             marks: Marks::new(format),
@@ -666,7 +690,7 @@ impl SceneRenderer {
             painted_as: None,
             panorama: None,
             blurrer,
-            quality: Quality::HIGH,
+            quality,
             waits: false,
             nothing,
             targets: None,
@@ -683,9 +707,9 @@ impl SceneRenderer {
             governor: Governor::default(),
             frames: 0,
             stats: SceneStats::default(),
-            encodes_srgb: format.is_srgb(),
+            format,
             light,
-            pipelines,
+            pipelines: Each::default(),
             layouts,
             ctx,
         }
@@ -714,8 +738,19 @@ impl SceneRenderer {
     }
 
     /// Which costly parts to draw. All of them at first.
-    pub const fn set_quality(&mut self, quality: Quality) {
+    pub fn set_quality(&mut self, quality: Quality) {
         self.quality = quality;
+        // Models that are loaded from now on get ready for that.
+        let sampling = sampling_of(quality, self.stills);
+        self.models.pipelines().set_sampling(sampling);
+    }
+
+    /// Whether every picture stands alone, as those of a [`super::SceneCapture`] do. Then
+    /// [`Smoothing::Temporal`] does not count. It takes a sequence of pictures of one thing, each a
+    /// moment after the last.
+    pub fn set_stills(&mut self, stills: bool) {
+        self.stills = stills;
+        self.set_quality(self.quality);
     }
 
     /// Whether a frame waits for the shaders that draw it fastest. Otherwise, as at first, they are
@@ -1081,22 +1116,37 @@ impl SceneRenderer {
     }
 
     fn draw(&mut self, frame: &Frame, target: &wgpu::TextureView, size: (u32, u32)) {
+        // A wire frame and a parallel view gain nothing from the ones before, and what adds up has no
+        // room for how much shows of a backdrop.
+        let alone = frame.display == Display::Wire
+            || frame.camera.parallel.is_some()
+            || frame.backdrop == Backdrop::Clear;
+        let sampling = sampling_of(self.quality, self.stills || alone);
+        let adds = sampling == Sampling::One;
         if let Some(times) = self.timer.as_mut().and_then(Timer::fresh) {
-            self.governor.observe(times);
+            let at_full = [Part::Resolve, Part::Bloom, Part::Present];
+            let steady = at_full.map(|part| times.part_ms[part as usize]);
+            let steady = if adds { steady.iter().sum() } else { 0.0 };
+            self.governor.observe(times, steady);
         }
+        self.set_sampling(sampling);
         self.frames += 1;
         let share = f64::from(self.governor.scale());
         let inner = [size.0, size.1].map(|v| ((f64::from(v) * share).round() as u32).max(1));
         let inner = (inner[0], inner[1]);
         let surrounded = frame.environment.sky.panorama.is_some();
-        if self
-            .targets
-            .as_ref()
-            .is_none_or(|t| (t.size, t.inner, t.surrounded) != (size, inner, surrounded))
-        {
+        if self.targets.as_ref().is_none_or(|t| {
+            (t.size, t.inner, t.surrounded, t.sampling) != (size, inner, surrounded, sampling)
+        }) {
             // Free the previous set first. Two at once would double the peak.
             self.targets = None;
-            self.targets = Some(self.create_targets(size, inner, surrounded));
+            if !adds {
+                self.temporal = None;
+            } else if self.temporal.as_ref().is_none_or(|t| t.size != size) {
+                self.temporal = None;
+                self.temporal = Some(Temporal::new(&self.ctx.device, size));
+            }
+            self.targets = Some(self.create_targets(size, inner, (surrounded, sampling)));
         }
         let ctx = self.ctx.clone();
         let queue = &ctx.queue;
@@ -1122,6 +1172,18 @@ impl SceneRenderer {
 
         // ---- What to draw ----
         let view = View::new(&frame.camera, size.0 as f32 / size.1 as f32);
+        let since = self.temporal.as_ref().and_then(|t| t.since(frame.time));
+        let step = (self.temporal.as_mut()).map(|t| t.begin(&view, frame.time, inner, frame.cut));
+        // So far away the wind moves things by less than a tenth of a pixel from one picture to the
+        // next. Tips of trees and grass get about a fifth of a metre per second out of each metre.
+        let sways = since.map_or(0.0, |since| {
+            let [x, z] = frame.environment.wind;
+            let pixels = 0.5 * size.1 as f32 / view.tan[1];
+            0.2 * x.hypot(z) * since.clamp(0.0, 0.1) * pixels / 0.1
+        });
+        let Some(p) = self.pipelines.get() else {
+            return;
+        };
         let mut moving: Vec<Item> = frame
             .instances
             .iter()
@@ -1146,7 +1208,7 @@ impl SceneRenderer {
         }
 
         let lit = frame.display == Display::Lit;
-        let wire = frame.display == Display::Wire && self.pipelines.wire.is_some();
+        let wire = frame.display == Display::Wire && p.wire.is_some();
         let sun = unit(frame.environment.sun.direction, [0.0, 1.0, 0.0]);
         let spreads = self.grounds.gather(queue, frame.grounds, &view);
         let shadow_distance = frame.environment.sun.shadow_distance;
@@ -1321,7 +1383,8 @@ impl SceneRenderer {
         let near_maps = if lit { &maps[..last] } else { &[] };
         let mut planted = {
             let shades = (sun, near_maps);
-            shapes.seen(frame.stands, &view, size.1 as f32, shades, &mut rows)
+            let height = (size.1 as f32, sways);
+            shapes.seen(frame.stands, &view, height, shades, &mut rows)
         };
         let shadow_draws: Vec<Option<Casters>> = maps
             .iter()
@@ -1395,9 +1458,9 @@ impl SceneRenderer {
         let near = Order::From(view.eye);
         let seen = |wanted: fn(&Drawn) -> bool| seen_by(&placed, &view, wanted);
         let upright = |d: &Drawn| !d.blended && !d.through;
-        let (scene_stage, mesh_pipeline) = match &self.pipelines.wire {
+        let (scene_stage, mesh_pipeline) = match &p.wire {
             Some(pipeline) if wire => (Stage::Wire, pipeline),
-            _ => (Stage::Scene, &self.pipelines.mesh[usize::from(decals)]),
+            _ => (Stage::Scene, &p.mesh[usize::from(decals)]),
         };
         let solid_models =
             self.models
@@ -1407,6 +1470,11 @@ impl SceneRenderer {
             self.models
                 .batch(gpu, Stage::Depth, &solids, seen, near, &mut rows)
         };
+        let movers = {
+            let moved = seen_by(&solids, &view, Drawn::has_moved);
+            self.models.movers(gpu, &solids, moved, &mut rows)
+        };
+        let swayers = self.models.swayers(gpu, &shapes.list, &planted.swaying);
         let clear_models = self.models.batch(
             gpu,
             scene_stage,
@@ -1523,10 +1591,12 @@ impl SceneRenderer {
             })
             .collect();
         self.sprites.write(&self.ctx, &sprites);
+        let lined = frame.grid.is_some() || !frame.lines.is_empty();
+        let marks = lined || outlined.iter().any(Option::is_some);
         let mut globals = pack_globals(frame, &view, sun, &maps, cells.rule, &loaded.volume, inner);
         globals.decals = listed;
         globals.decals[3] = f32::from(frame.ground_takes);
-        globals.finish[2] = f32::from(u8::from(self.encodes_srgb));
+        globals.finish[2] = f32::from(u8::from(self.format.is_srgb()));
         globals.finish[3] = f32::from(u8::from(inner != size));
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
         globals.air[3] = map_size as f32 / MAP_SIZE as f32;
@@ -1539,6 +1609,18 @@ impl SceneRenderer {
         if self.quality.soft_shadows {
             // At zero shadows are not soft.
             globals.tint[2] = frame.environment.sun.size.clamp(1e-4, 0.2).tan();
+        }
+        if let Some(step) = step {
+            (globals.before, globals.shift, globals.past) = (step.before, step.shift, step.past);
+            // The picture has its full size once it is tone mapped.
+            globals.finish[3] = 0.0;
+            if marks {
+                queue.write_buffer(&self.steady, 0, bytemuck::bytes_of(&globals));
+            }
+            for column in globals.view_proj.as_chunks_mut::<4>().0 {
+                column[0] += step.shift[0] * column[3];
+                column[1] += step.shift[1] * column[3];
+            }
         }
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         let sky = Sky {
@@ -1587,6 +1669,15 @@ impl SceneRenderer {
             queue.write_buffer(buffer, 0, bytemuck::bytes_of(&caster));
         }
 
+        if let Some(turns) = &mut targets.turns {
+            if !movers.is_empty() || !swayers.is_empty() || !grass.is_empty() {
+                turns.need_movers(&ctx.device, inner);
+            }
+            if !clear_models.is_empty() || !glass.is_empty() || !sprites.is_empty() {
+                turns.need_solid(&ctx.device, inner, self.light);
+            }
+        }
+
         // ---- Passes ----
         let mut encoder = self
             .ctx
@@ -1602,7 +1693,6 @@ impl SceneRenderer {
         self.grounds
             .refresh(&ctx, &self.layouts, pictures, &spreads, &mut encoder);
         let stamps = Timer::stamps(self.timer.as_ref());
-        let p = &self.pipelines;
         let models = &self.models;
         let draws = std::cell::Cell::new(0);
         let draw_models = |pass: &mut wgpu::RenderPass, stage, batches: &[ModelBatch]| {
@@ -1769,8 +1859,11 @@ impl SceneRenderer {
         let twice = !clear_models.is_empty() && !wire;
         // Particles read the depth that solid things have left, so it must not change any more.
         let apart = !clouds.is_empty();
-        let lined = frame.grid.is_some() || !frame.lines.is_empty();
-        let marked = lined || outlined.iter().any(Option::is_some);
+        // Glass and the like, when what lies behind it has to be known by itself.
+        let covers = !glass.is_empty() || !sprites.is_empty();
+        let split = adds && covers && !twice && !apart && !wire;
+        // Something reads the depth later on.
+        let marked = marks || adds;
         let veils = |pass: &mut wgpu::RenderPass, runs: &[VeilBatch]| {
             for run in runs {
                 if !run.world.is_empty() {
@@ -1815,7 +1908,7 @@ impl SceneRenderer {
             // Grass first: it hides ground that would be expensive to shade.
             if !grass.is_empty() {
                 pass.set_pipeline(&p.blade);
-                for (buffer, count) in &grass {
+                for (buffer, count, _) in &grass {
                     pass.set_vertex_buffer(0, buffer.slice(..));
                     pass.draw(0..5, 0..*count);
                     blades += count;
@@ -1831,10 +1924,33 @@ impl SceneRenderer {
             } else {
                 sky(&mut pass);
             }
-            if !twice && !apart {
+            if !twice && !apart && !split {
                 veils(&mut pass, &glass);
                 last(&mut pass);
             }
+        }
+        let solid_scene = (targets.turns.as_ref()).and_then(|turns| turns.solid.as_ref());
+        let solid_scene = solid_scene.filter(|_| twice || apart || split);
+        if let Some((copy, _)) = solid_scene {
+            enc.copy_texture_to_texture(
+                targets.color_texture.as_image_copy(),
+                copy.as_image_copy(),
+                copy.size(),
+            );
+        }
+        if split {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("see-through"),
+                color_attachments: &[Some(color_target(&targets.color, wgpu::LoadOp::Load))],
+                depth_stencil_attachment: Some(depth_target(&targets.depth, None, true)),
+                timestamp_writes: stamps.pass(Part::Clear),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &targets.frame, &[]);
+            pass.set_bind_group(1, &loaded.bindings, &[]);
+            veils(&mut pass, &glass);
+            last(&mut pass);
         }
         if let (true, Some((copy, first))) = (twice, &targets.behind) {
             let from = &targets.resolve_from;
@@ -1873,7 +1989,7 @@ impl SceneRenderer {
                 at += usize::from(next.is_some());
                 let ends = at == groups.len();
                 // With nothing in front, the layer can wait until the samples become one.
-                let waits = ends && next.is_none() && sprites.is_empty();
+                let waits = ends && next.is_none() && sprites.is_empty() && !adds;
                 if let Some(layer) = layer {
                     draws.set(draws.get() + clouds.len() as u32);
                     let world = [&targets.frame, &loaded.bindings];
@@ -1909,10 +2025,110 @@ impl SceneRenderer {
             }
         }
 
+        let turn = self.temporal.as_ref().map_or(0, Temporal::turn);
+        if let (Some(temporal), Some(turns), Some(adding)) =
+            (&self.temporal, &targets.turns, &p.adding)
         {
+            // Depth, and what else has to be there, is final by now.
+            let moves = grass.iter().any(|(.., away)| *away < sways);
+            let moves = moves || !movers.is_empty() || !swayers.is_empty();
+            let ways = turns.movers.as_ref().filter(|_| moves && !wire);
+            if let Some(ways) = ways {
+                let empty = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("movers"),
+                    color_attachments: &[Some(color_target(ways, empty))],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth,
+                        depth_ops: None,
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: stamps.pass(Part::Resolve),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.globals_only, &[]);
+                if let Some(placements) = &self.placements.buffer {
+                    models.draw_moved(&mut pass, &solids, &movers, placements);
+                    models.draw_moved(&mut pass, &shapes.list, &swayers, placements);
+                }
+                draws.set(draws.get() + (movers.len() + swayers.len()) as u32);
+                pass.set_pipeline(&adding.blade);
+                for (buffer, count, _) in grass.iter().filter(|(.., away)| *away < sways) {
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..5, 0..*count);
+                }
+            }
+            use wgpu::BindingResource::{Sampler, TextureView};
+            let left = &turns.left[turn];
+            let none = &self.nothing;
+            let from = |broad: &wgpu::TextureView, first: bool| {
+                let was = temporal.was.as_ref().filter(|_| !first);
+                let [way, range, blocks] =
+                    was.map_or([none; 3], |was| [&was.way, &was.range, &was.broad]);
+                bind(
+                    &ctx.device,
+                    "past",
+                    &self.layouts.past,
+                    &[
+                        self.globals.as_entire_binding(),
+                        TextureView(&targets.depth),
+                        TextureView(&targets.color),
+                        TextureView(ways.unwrap_or(none)),
+                        TextureView(solid_scene.map_or(none, |(_, view)| view)),
+                        TextureView(broad),
+                        TextureView(way),
+                        TextureView(range),
+                        TextureView(blocks),
+                        Sampler(&self.clamped),
+                    ],
+                )
+            };
+            let part = Part::Resolve;
+            let blocks = from(none, true);
+            full(
+                enc,
+                "broad light",
+                &adding.broad,
+                &blocks,
+                &left.broad,
+                part,
+                clear,
+            );
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("past"),
+                    color_attachments: &[
+                        Some(color_target(&left.way, clear)),
+                        Some(color_target(&left.range, clear)),
+                    ],
+                    timestamp_writes: stamps.pass(part),
+                    ..Default::default()
+                });
+                pass.set_pipeline(&adding.past);
+                pass.set_bind_group(0, &from(&left.broad, false), &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let from = bind(
+                &ctx.device,
+                "upscale",
+                &self.layouts.upscale,
+                &[
+                    self.globals.as_entire_binding(),
+                    TextureView(&targets.color),
+                    TextureView(&left.way),
+                    TextureView(&left.range),
+                    TextureView(&temporal.pictures[1 - turn]),
+                    Sampler(&self.clamped),
+                ],
+            );
+            let to = &temporal.pictures[turn];
+            full(enc, "upscale", &adding.upscale, &from, to, part, clear);
+        }
+        if let Some(resolved) = &targets.resolved {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("resolve"),
-                color_attachments: &[Some(color_target(&targets.resolved, clear))],
+                color_attachments: &[Some(color_target(resolved, clear))],
                 timestamp_writes: stamps.pass(Part::Resolve),
                 ..Default::default()
             });
@@ -1925,17 +2141,18 @@ impl SceneRenderer {
         }
         let blooms = globals.post[1] > 0.0;
         let levels = if blooms { targets.bloom.len() } else { 0 };
-        let steps = targets.bloom_from.iter().zip(&targets.bloom);
+        let sources = std::iter::once(&targets.bright_from[turn]).chain(&targets.bloom_from);
+        let steps = sources.zip(&targets.bloom);
         for (i, (from, to)) in steps.take(levels).enumerate() {
             let pipeline = if i == 0 { &p.bright } else { &p.shrink };
             full(enc, "bloom down", pipeline, from, to, Part::Bloom, clear);
         }
         for i in (1..levels).rev() {
-            let (from, to) = (&targets.bloom_from[i + 1], &targets.bloom[i - 1]);
+            let (from, to) = (&targets.bloom_from[i], &targets.bloom[i - 1]);
             let load = wgpu::LoadOp::Load;
             full(enc, "bloom up", &p.grow, from, to, Part::Bloom, load);
         }
-        let from = &targets.present_from;
+        let from = &targets.present_from[turn];
         full(
             enc,
             "present",
@@ -1946,7 +2163,7 @@ impl SceneRenderer {
             clear,
         );
         let canvas = Canvas {
-            globals: &self.globals,
+            globals: if adds { &self.steady } else { &self.globals },
             depth: &targets.depth,
             nothing: &self.nothing,
             sampler: &self.clamped,
@@ -1964,8 +2181,10 @@ impl SceneRenderer {
                 continue;
             };
             {
-                let mut pass = mask.begin(enc, &targets.depth);
-                pass.set_bind_group(0, &self.globals_only, &[]);
+                let seen = targets.shape_from.as_ref();
+                let depth = seen.is_none().then_some(&targets.depth);
+                let mut pass = mask.begin(enc, depth);
+                pass.set_bind_group(0, seen.unwrap_or(&self.globals_only), &[]);
                 let stages = [Stage::MarkAll, Stage::MarkSeen];
                 for ((pipeline, stage), models) in p.shape.iter().zip(stages).zip(&shape.models) {
                     if !shape.world.is_empty() {
@@ -1987,6 +2206,9 @@ impl SceneRenderer {
         crate::submit(queue, Some(encoder.finish()));
         if let Some(timer) = &mut self.timer {
             timer.submitted();
+        }
+        if let (Some(temporal), Some(turns)) = (&mut self.temporal, &targets.turns) {
+            temporal.end(view, frame.time, turns.left[turn].clone());
         }
         let triangles = |b: &Batch| b.shape.triangles() * b.instances.len() as u64;
         let veiled = glass.iter().flat_map(|run| &run.world);
@@ -2014,7 +2236,12 @@ impl SceneRenderer {
         };
     }
 
-    fn create_targets(&self, size: (u32, u32), inner: (u32, u32), surrounded: bool) -> Targets {
+    fn create_targets(
+        &self,
+        size: (u32, u32),
+        inner: (u32, u32),
+        (surrounded, sampling): (bool, Sampling),
+    ) -> Targets {
         let device = &self.ctx.device;
         let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let read = attach | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -2028,15 +2255,30 @@ impl SceneRenderer {
         let view = |t: wgpu::Texture| t.create_view(&Default::default());
         let full = extent(inner.0, inner.1, 1);
         let half = extent(inner.0.div_ceil(2), inner.1.div_ceil(2), 1);
-        let color = view(make("scene color", full, self.light, SAMPLES, read, 1));
-        let depth = view(make("scene depth", full, DEPTH, SAMPLES, read, 1));
-        let resolved = view(make("scene resolved", full, self.light, 1, read, 1));
+        let samples = sampling.count();
+        let color_texture = make(
+            "scene color",
+            full,
+            self.light,
+            samples,
+            read | wgpu::TextureUsages::COPY_SRC,
+            1,
+        );
+        let color = color_texture.create_view(&Default::default());
+        let depth = view(make("scene depth", full, DEPTH, samples, read, 1));
+        let adds = sampling == Sampling::One;
         let distance = view(make("scene distance", half, DISTANCE, 1, read, 1));
         let occlusion = ["occlusion", "occlusion blurred"]
             .map(|label| view(make(label, half, OCCLUSION, 1, read, 1)));
 
-        let mips = BLOOM_LEVELS.min(half.width.max(half.height).ilog2() + 1);
-        let chain = make("bloom", half, self.light, 1, read, mips);
+        // What has added up has the full size already.
+        let glow = if adds {
+            extent(size.0.div_ceil(2), size.1.div_ceil(2), 1)
+        } else {
+            half
+        };
+        let mips = BLOOM_LEVELS.min(glow.width.max(glow.height).ilog2() + 1);
+        let chain = make("bloom", glow, self.light, 1, read, mips);
         let bloom: Vec<_> = (0..mips)
             .map(|level| {
                 chain.create_view(&wgpu::TextureViewDescriptor {
@@ -2059,9 +2301,26 @@ impl SceneRenderer {
         let globals = self.globals.as_entire_binding();
         let overlay_view = overlay.create_view(&Default::default());
         let l = &self.layouts;
+        let which = sampling as usize;
+        let resolved = (!adds).then(|| view(make("scene resolved", full, self.light, 1, read, 1)));
+        let finished = match (&resolved, &self.temporal) {
+            (Some(resolved), _) => std::slice::from_ref(resolved),
+            (None, Some(temporal)) => &temporal.pictures[..],
+            (None, None) => &[],
+        };
+        let glows = |from: &wgpu::TextureView| {
+            let what = [TextureView(from), Sampler(&self.clamped)];
+            bind(device, "bloom", &l.bloom, &what)
+        };
         Targets {
             size,
             inner,
+            sampling,
+            turns: adds.then(|| Turns::new(device, inner)),
+            shape_from: adds.then(|| {
+                let what = [self.steady.as_entire_binding(), TextureView(&depth)];
+                bind(device, "shape", &l.distance[which], &what)
+            }),
             behind: None,
             mask: None,
             layers: [None, None],
@@ -2076,7 +2335,7 @@ impl SceneRenderer {
             distance_from: bind(
                 device,
                 "distance",
-                &l.distance,
+                &l.distance[which],
                 &[globals.clone(), TextureView(&depth)],
             ),
             blur_from: bind(
@@ -2088,38 +2347,31 @@ impl SceneRenderer {
             resolve_from: bind(
                 device,
                 "resolve",
-                &l.resolve,
+                &l.resolve[which],
                 &[TextureView(&color), globals.clone()],
             ),
-            bloom_from: std::iter::once(&resolved)
-                .chain(&bloom)
-                .map(|from| {
-                    bind(
-                        device,
-                        "bloom",
-                        &l.bloom,
-                        &[TextureView(from), Sampler(&self.clamped)],
-                    )
+            bright_from: finished.iter().map(glows).collect(),
+            bloom_from: bloom.iter().map(glows).collect(),
+            present_from: finished
+                .iter()
+                .map(|finished| {
+                    let what = [
+                        globals.clone(),
+                        TextureView(finished),
+                        TextureView(&bloom[0]),
+                        TextureView(&overlay_view),
+                        Sampler(&self.clamped),
+                    ];
+                    bind(device, "present", &l.present, &what)
                 })
                 .collect(),
-            present_from: bind(
-                device,
-                "present",
-                &l.present,
-                &[
-                    globals,
-                    TextureView(&resolved),
-                    TextureView(&bloom[0]),
-                    TextureView(&overlay_view),
-                    Sampler(&self.clamped),
-                ],
-            ),
             // New textures read as zero, so an empty overlay is already on the GPU.
             overlay: Overlay {
                 texture: overlay,
                 shown: vec![0; size.0 as usize * size.1 as usize * 4],
                 blank: true,
             },
+            color_texture,
             color,
             depth,
             distance,
@@ -2130,7 +2382,31 @@ impl SceneRenderer {
     }
 }
 
+/// How many samples pictures have that may or may not stand alone.
+fn sampling_of(quality: Quality, alone: bool) -> Sampling {
+    match quality.smoothing {
+        Smoothing::Temporal if !alone => Sampling::One,
+        _ => Sampling::Four,
+    }
+}
+
 impl SceneRenderer {
+    /// Has everything made and ready that draws with so many samples.
+    fn set_sampling(&mut self, sampling: Sampling) {
+        let (device, layouts) = (&self.ctx.device, &self.layouts);
+        let (light, format) = (self.light, self.format);
+        self.models.pipelines().set_sampling(sampling);
+        self.models.set_follows(sampling == Sampling::One);
+        self.pipelines.set(sampling);
+        self.pipelines
+            .need(|sampling| Pipelines::new(device, layouts, light, format, sampling));
+        let pictures = self.models.pipelines();
+        self.grounds
+            .set_sampling(device, layouts, pictures, sampling);
+        self.particles.set_sampling(sampling);
+        self.marks.set_sampling(sampling);
+    }
+
     /// What every shader of the scene pass reads.
     fn frame_group(
         &self,
@@ -2702,6 +2978,9 @@ fn pack_globals(
         }),
         cells,
         decals: [0.0; 4],
+        before: [0.0; 16],
+        shift: [0.0; 4],
+        past: [frame.time, 1.0, 0.0, 0.0],
     }
 }
 
