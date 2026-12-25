@@ -252,9 +252,9 @@ impl Particles {
         let mut parts: Vec<Part> = Vec::new();
         let mut order = Vec::new();
         for batch in particles {
-            let Some(area) = seen(batch.bounds, batch.particles.len()) else {
+            if seen(batch.bounds, batch.particles.len()).is_none() {
                 continue;
-            };
+            }
             let from = order.len();
             // Behind the eye there is nothing to draw.
             let (mut covers, mut wide) = (0.0_f32, 0.0_f32);
@@ -283,6 +283,10 @@ impl Particles {
             } else {
                 self.sorter.back_to_front(depths, &mut order);
             }
+            let Some(area) = held(&self.tiler.spots, scene.size) else {
+                order.truncate(from);
+                continue;
+            };
             // The width at the average pixel that they cover.
             let width = wide / covers.max(f32::MIN_POSITIVE);
             let half = width > LARGE_PX;
@@ -536,6 +540,23 @@ struct Spot {
     reach: f32,
 }
 
+/// Pixels that hold all of them: left, top, width and height. `None` when they are out of view.
+fn held(spots: &[Spot], (width, height): (u32, u32)) -> Option<[u32; 4]> {
+    let (mut low, mut high) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+    for spot in spots.iter().filter(|spot| spot.reach > 0.0) {
+        for k in 0..2 {
+            low[k] = low[k].min(spot.at[k] - spot.reach);
+            high[k] = high[k].max(spot.at[k] + spot.reach);
+        }
+    }
+    // Room for the texels of the smaller layer.
+    let size = [width, height];
+    let from = [0, 1].map(|k| (low[k] - 4.0).clamp(0.0, size[k] as f32) as u32);
+    let to = [0, 1].map(|k| (high[k] + 4.0).clamp(0.0, size[k] as f32) as u32);
+    (from[0] < to[0] && from[1] < to[1])
+        .then(|| [from[0], from[1], to[0] - from[0], to[1] - from[1]])
+}
+
 struct Projection<'a> {
     view: &'a View,
     /// Half the size of the picture, and pixels per metre at one metre.
@@ -561,7 +582,7 @@ impl<'a> Projection<'a> {
         if let Facing::Velocity { stretch } = facing {
             tall += dot(p.velocity, p.velocity).sqrt() * stretch.max(0.0);
         }
-        let radius = 0.5 * p.size.hypot(tall);
+        let radius = 0.5 * (p.size * p.size + tall * tall).sqrt();
         if self.view.parallel {
             return Spot {
                 at: [
@@ -577,7 +598,7 @@ impl<'a> Projection<'a> {
             Facing::Camera => away,
             _ => (away - radius).max(self.view.near),
         };
-        let lean = (1.0 / near - 1.0 / away) * x.hypot(y);
+        let lean = (1.0 / near - 1.0 / away) * (x * x + y * y).sqrt();
         Spot {
             at: [
                 self.middle[0] + x / away * self.scale[0],
@@ -593,8 +614,20 @@ impl<'a> Projection<'a> {
 struct Tiler {
     /// For each particle of a batch.
     spots: Vec<Spot>,
+    /// The first and last column, and the first and last row of the tiles that it reaches into.
+    spans: Vec<[u8; 4]>,
     sorted: Vec<u32>,
     starts: Vec<u32>,
+}
+
+/// A span without tiles.
+const NOWHERE: [u8; 4] = [1, 0, 1, 0];
+
+/// The tiles in a span, of a grid with that many columns.
+fn reached([left, right, top, bottom]: [u8; 4], columns: u32) -> impl Iterator<Item = usize> {
+    (top..=bottom).flat_map(move |y| {
+        (left..=right).map(move |x| usize::from(y) * columns as usize + usize::from(x))
+    })
 }
 
 /// Fewer particles than this stay as they are.
@@ -604,6 +637,7 @@ impl Tiler {
     const fn new() -> Self {
         Self {
             spots: Vec::new(),
+            spans: Vec::new(),
             sorted: Vec::new(),
             starts: Vec::new(),
         }
@@ -631,35 +665,32 @@ impl Tiler {
         let side = (width * 4.0).clamp(64.0, 4096.0) as u32;
         let side = side.next_power_of_two();
         let grid = [size.0.div_ceil(side), size.1.div_ceil(side)];
-        if count < TILED || grid[0] * grid[1] < 4 {
+        if count < TILED || grid[0] * grid[1] < 4 || grid.iter().any(|n| *n > 256) {
             return whole(count);
         }
-        let spots = &self.spots;
-        // The first and last column and row, or none out of view.
-        let reached = |i: u32| {
-            let spot = spots[i as usize];
-            // Room for a texel of the smaller layer.
-            let reach = if any_order { 0.0 } else { spot.reach + 2.0 };
-            let span = |k: usize| {
-                let last = grid[k] as f32 - 1.0;
-                let [a, b] = [-reach, reach].map(|r| ((spot.at[k] + r) / side as f32).floor());
-                if any_order {
-                    return Some([a.clamp(0.0, last) as u32; 2]);
-                }
-                (b >= 0.0 && a <= last).then(|| [a.max(0.0) as u32, b.min(last) as u32])
-            };
-            Some((span(0)?, span(1)?))
-        };
-        self.sorted.clear();
-        self.sorted.extend_from_slice(&order[from..]);
+        // Room for a texel of the smaller layer.
+        let room = if half { 2.0 } else { 1.0 };
+        let (scale, last) = (1.0 / side as f32, grid.map(|n| n as f32 - 1.0));
+        self.spans.clear();
         self.starts.clear();
         self.starts.resize((grid[0] * grid[1]) as usize + 1, 0);
-        for ([left, right], [top, bottom]) in self.sorted.iter().filter_map(|i| reached(*i)) {
-            for y in top..=bottom {
-                for x in left..=right {
-                    self.starts[(y * grid[0] + x) as usize + 1] += 1;
+        for spot in &self.spots {
+            let mut span = NOWHERE;
+            if spot.reach > 0.0 {
+                let reach = if any_order { 0.0 } else { spot.reach + room };
+                let ends = [0, 1].map(|k| {
+                    let [a, b] = [-reach, reach].map(|r| (spot.at[k] + r) * scale);
+                    let seen = any_order || (b >= 0.0 && a < last[k] + 1.0);
+                    seen.then(|| [a, b].map(|v| v.clamp(0.0, last[k]) as u8))
+                });
+                if let [Some([left, right]), Some([top, bottom])] = ends {
+                    span = [left, right, top, bottom];
                 }
             }
+            for t in reached(span, grid[0]) {
+                self.starts[t + 1] += 1;
+            }
+            self.spans.push(span);
         }
         let mut sum = 0;
         for start in &mut self.starts {
@@ -670,17 +701,14 @@ impl Tiler {
         if sum as usize > count * 2 {
             return whole(count);
         }
+        self.sorted.clear();
+        self.sorted.extend_from_slice(&order[from..]);
         order.resize(from + sum as usize, 0);
         let mut next = self.starts.clone();
         for i in &self.sorted {
-            if let Some(([left, right], [top, bottom])) = reached(*i) {
-                for y in top..=bottom {
-                    for x in left..=right {
-                        let slot = &mut next[(y * grid[0] + x) as usize];
-                        order[from + *slot as usize] = *i;
-                        *slot += 1;
-                    }
-                }
+            for t in reached(self.spans[*i as usize], grid[0]) {
+                order[from + next[t] as usize] = *i;
+                next[t] += 1;
             }
         }
         if any_order {

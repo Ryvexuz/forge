@@ -247,9 +247,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|p| Particle { size: 2.5, ..*p })
         .collect();
+    // What a layer costs before anything is in it.
+    let few = cloud[..100].to_vec();
     let dots = ParticleLook::default();
     let ways = [
         ("nothing", None, &cloud),
+        ("a hundred dots", Some(dots), &few),
         ("dots", Some(dots), &cloud),
         (
             "dots that add light",
