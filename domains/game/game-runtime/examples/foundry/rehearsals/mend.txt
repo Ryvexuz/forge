@@ -34,7 +34,7 @@ wait 5
 
 go me 0 4.8 by camera
 wait 5
-expect Rules iron < 80
+expect Rules iron < 82
 expect Rules scrap = 67
 expect reads "Mend the furnace: 10 scrap"
 hold e

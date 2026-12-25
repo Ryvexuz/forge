@@ -1296,25 +1296,6 @@ fn missing(
     work: &mut Work<'_>,
     commands: &mut CommandSet,
 ) -> Option<&'static str> {
-    if !work.all(|c| c.model.is_some()) {
-        model_file(rows, work, "Model");
-    }
-    if !work.all(|c| c.effect.is_some()) {
-        effect_file(rows, work, "Effect");
-    }
-    if !work.all(|c| c.decal.is_some()) {
-        decal_file(rows, work, "Decal");
-    }
-    if !work.all(|c| c.sound.is_some()) {
-        sound_file(rows, work, "Sound");
-        sound_bank(rows, work, "Sound bank");
-    }
-    if !work.all(|c| c.sequence.is_some()) {
-        sequence::file(rows, work, "Cutscene");
-    }
-    if !work.all(|c| c.script.is_some()) {
-        script_file(rows, work, "Script");
-    }
     let kinds: [(&'static str, bool); 14] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
         // What breaks falls as its material says.
@@ -1364,6 +1345,25 @@ fn missing(
         rows.row("Other", None, |ui, _, _| {
             picked = menu_button(ui, Icon::Plus, "Add part", commands, &entries);
         });
+    }
+    if !work.all(|c| c.model.is_some()) {
+        model_file(rows, work, "Model");
+    }
+    if !work.all(|c| c.effect.is_some()) {
+        effect_file(rows, work, "Effect");
+    }
+    if !work.all(|c| c.decal.is_some()) {
+        decal_file(rows, work, "Decal");
+    }
+    if !work.all(|c| c.sound.is_some()) {
+        sound_file(rows, work, "Sound");
+        sound_bank(rows, work, "Sound bank");
+    }
+    if !work.all(|c| c.sequence.is_some()) {
+        sequence::file(rows, work, "Cutscene");
+    }
+    if !work.all(|c| c.script.is_some()) {
+        script_file(rows, work, "Script");
     }
     picked
 }

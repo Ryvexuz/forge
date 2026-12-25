@@ -1203,6 +1203,36 @@ fn effects_go_on_in_the_level_and_hit_what_is_there() {
     assert!(h.state.screen.burning().shown().is_empty());
 }
 
+/// Large ground is read around the effect, and particles lie on it as they do in a game.
+#[test]
+fn particles_hit_large_ground_in_the_editor() {
+    let folder = Folder::new("effect-land");
+    let drops = r#"{"format":"particle-effect","version":1,"emitters":[{"name":"drops",
+        "rate":100,"life":3,"speed":0,"gravity":1,"size":0.1,"hits":{"bounce":0,"radius":0}}]}"#;
+    std::fs::write(folder.0.join("drops.bsfx"), drops).unwrap();
+    let mut h = new(&folder, LevelDocument::new("Wide"));
+    let session = h.state.screen.session_mut();
+    session.create_land(8).unwrap();
+    session
+        .place("drops.bsfx", DVec3::new(20.0, 3.0, -30.0))
+        .unwrap();
+    let heights = |h: &Screen| {
+        let mut heights = Vec::new();
+        for shown in h.state.screen.burning().shown() {
+            for batch in shown.running.batches() {
+                batch.draw(1.0, &mut heights, |drawn| drawn.position.y);
+            }
+        }
+        heights
+    };
+    // Those that fell before the ground was read are gone after three seconds.
+    until(&mut h, "drops that lie on the ground", |h| {
+        let all = heights(h);
+        let lying = all.iter().filter(|y| y.abs() < 0.05).count();
+        lying > 100 && all.iter().all(|y| *y > -0.05)
+    });
+}
+
 #[test]
 fn a_decal_is_made_given_to_an_object_and_shows_unsaved() {
     let folder = Folder::new("decal-panel");
@@ -1230,6 +1260,8 @@ fn a_decal_is_made_given_to_an_object_and_shows_unsaved() {
         let shown = h.state.screen.hanging().shown();
         shown.iter().map(|decal| decal.place.scale.x).collect()
     };
+    // Its panel lies over the view, which draws nothing while nobody sees it.
+    h.click(Role::Tab, "The gate");
     until(&mut h, "the decal", |h| sizes(h).len() == 1);
     let before = sizes(&h)[0];
 
@@ -1248,8 +1280,10 @@ fn a_decal_is_made_given_to_an_object_and_shows_unsaved() {
     };
     fill(&mut h, Role::SpinButton, "Width", "3");
     assert!(dirty(&mut h));
+    h.click(Role::Tab, "The gate");
     until(&mut h, "the wider decal", |h| sizes(h)[0] > before * 1.5);
     let wide = sizes(&h)[0];
+    h.click(Role::Tab, "decal.bsdecal");
     h.key_with(ctrl(), Key::S);
     h.settle();
     assert!(!dirty(&mut h));

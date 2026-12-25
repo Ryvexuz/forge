@@ -7,7 +7,7 @@ local tracks: { [number]: number } = {}
 
 -- Marks go along with what is loose. The ground and the walls stay where they are anyway.
 local function mark(decal: string, hit: RayHit)
-	decals.place(decal, { at = hit.position, normal = hit.normal, on = hit.entity })
+	decals.place(decal, { at = hit.point, normal = hit.normal, on = hit.entity })
 end
 
 local function shoot(ahead: vector)
@@ -27,8 +27,8 @@ end
 
 function control(dt: number)
 	entity:drive(-input.value("move_z"), input.value("move_x"), 0, if input.down("hand_brake") then 1 else 0)
-	local yaw = (entity:get("yaw") or 0) - input.value("look_x") * 0.0022 - input.value("turn_x") * dt * 2.4
-	local pitch = (entity:get("pitch") or -0.08) - input.value("look_y") * 0.0022 - input.value("turn_y") * dt * 1.6
+	local yaw = (entity:get("yaw") or 0) - input.value("look_x") * 0.22 - input.value("turn_x") * dt * 2.4
+	local pitch = (entity:get("pitch") or -0.08) - input.value("look_y") * 0.22 - input.value("turn_y") * dt * 1.6
 	pitch = math.clamp(pitch, -0.9, 0.5)
 	entity:set("yaw", yaw)
 	entity:set("pitch", pitch)
@@ -43,7 +43,7 @@ function control(dt: number)
 		local hit = world.raycast(entity.position + vector.create(0, 0.95, 0), ahead, 200, entity)
 		if hit then
 			mark("scorch", hit)
-			world.blast(hit.position, 3, 400, 9)
+			world.blast(hit.point, 3, 400, 9)
 		end
 	end
 end

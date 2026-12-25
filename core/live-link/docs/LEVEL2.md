@@ -181,9 +181,10 @@ nav-area mud cost 4
   it may go without a name. `climb` is the highest step it walks up, `slope` the steepest ground in
   degrees. `cell` is the width of the squares the ground is measured in; without it, half the radius
   and at most 0.25 m. Finer is more exact and takes longer to build.
-- The radius is kept from walls and edges as they really are, to within the cell: it is not rounded
-  up to whole cells. A walker never gets through an opening narrower than twice its radius, and
-  always through a straight one that is twice its radius and two cells wide.
+- The radius is measured from walls and edges as they really are: it is not rounded up to whole
+  cells. A walker never gets through a straight opening narrower than twice its radius, and always
+  through one that is twice its radius and two cells wide. The surface is drawn with straight edges,
+  which at a corner can come up to a cell and a half closer than the radius.
 - `nav-area NAME cost N` is a kind of ground where a metre costs N times as much as ordinary ground,
   from 1 to 1000, so walkers go around it when that is shorter for them. Ordinary ground is called
   `ground`.
