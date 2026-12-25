@@ -60,9 +60,6 @@ the script that makes it, then `make_levels.py`, because levels hold the size an
 machines, `worker.luau` is a player, `display.luau` draws what is on the screen, and all numbers of the
 game are in `scripts/lib/plan.luau`. `scripts/lib/company.luau` hosts and joins. Where the files and sounds come from: `ASSETS.md`.
 
-The walking grids in `make_levels.py` need cells that divide the radius: the engine rounds a radius up
-to whole cells, and a rounded colossus no longer fits between two columns.
-
 ## Rehearsals
 
 ```sh
