@@ -68,10 +68,10 @@ fn vertex(@builtin(vertex_index) corner: u32, @builtin(instance_index) index: u3
 // Distance to the edge of a box with round corners, below zero inside.
 fn edge(at: vec2f, rect: vec4f, radius: vec4f) -> f32 {
     let half = rect.zw * 0.5;
-    let from = at - rect.xy - half;
-    let left = select(radius.yz, radius.xw, from.x < 0.0);
-    let round = select(left.y, left.x, from.y < 0.0);
-    let q = abs(from) - half + round;
+    let away = at - rect.xy - half;
+    let left = select(radius.yz, radius.xw, away.x < 0.0);
+    let round = select(left.y, left.x, away.y < 0.0);
+    let q = abs(away) - half + round;
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2f(0.0))) - round;
 }
 
