@@ -212,10 +212,12 @@ impl World {
 
     /// Lets queries see a collider that was added or moved since the last step.
     fn refresh(&mut self, collider: ColliderHandle) {
-        self.rapier
-            .bodies
-            .propagate_modified_body_positions_to_colliders(&mut self.rapier.colliders);
-        if let Some(c) = self.rapier.colliders.get(collider) {
+        if let Some(c) = self.rapier.colliders.get_mut(collider) {
+            // Only this one: going through all that moved would make adding many things slow.
+            let body = c.parent().and_then(|body| self.rapier.bodies.get(body));
+            if let (Some(body), Some(at)) = (body, c.position_wrt_parent()) {
+                c.set_position(body.position() * at);
+            }
             let aabb = c.compute_aabb();
             self.rapier
                 .broad_phase
