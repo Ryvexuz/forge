@@ -1,10 +1,11 @@
 //! Characters that see, hear and decide, in whole levels.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use foundation::vec::Vec3;
-use game_runtime::world::{Game, GameOptions, NetSettings, Project, STEP, Saves};
+use game_runtime::world::{Game, GameOptions, NetSettings, Project, STEP, Saves, Source, rehearse};
 use game_script::{GameHost as _, MindHost as _, NavHost as _, ScriptValue, Walking};
 
 use crate::net::{self, Table, no_line, printed};
@@ -572,4 +573,29 @@ fn a_crowd_thinks_within_half_a_step_without_optimization() {
     let each = minds.unwrap().1.as_secs_f64() / f64::from(steps);
     println!("400 minds take {:.2} ms of a step", each * 1e3);
     assert!(each < STEP / 2.0, "{each} s");
+}
+
+/// The example: a pebble brings a watchman, and whoever runs into the yard is caught.
+#[test]
+fn the_night_watch_catches_a_loud_thief() {
+    let yard = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/night_watch");
+    let level = yard.join("levels/yard.bslevel");
+    rehearse(Source::Level(&level), &yard.join("rehearsals/caught.txt")).unwrap();
+
+    // While nobody comes, they go about, and what they are at can be watched.
+    let mut game = start(&level);
+    wait(&mut game, 120);
+    let mind = "watchman";
+    let world = game.world();
+    let all = world.who_thinks(mind);
+    assert_eq!(all.len(), 3);
+    let names: BTreeSet<&String> = all.iter().map(|(_, name)| name).collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    for (id, _) in &all {
+        let report = world.watch_mind(*id, mind).unwrap();
+        assert!(report.nodes[0].running, "{:?}", world.doing(*id));
+        assert!(report.known.iter().any(|(name, _)| name == "post"));
+        assert!(report.nodes.iter().filter(|node| node.running).count() > 2);
+    }
+    assert!(world.who_thinks("nothing").is_empty());
 }

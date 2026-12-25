@@ -60,8 +60,8 @@ asset watchman mind "minds/watchman.bsmind"
   bytes 1718
 
 asset watchman_script script "scripts/watchman.luau"
-  sha256 70f58f4eff97a2cce957271f98363e6535c3af576c314880d7c4bc1babae2637
-  bytes 1281
+  sha256 61df67e33772c8b9aa0dee100a7d4172228bb45d0ea31fbba63aa301b45cc963
+  bytes 1378
 
 prefab wall
   node 1 "Wall"

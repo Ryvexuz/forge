@@ -272,6 +272,10 @@ has the trees and [LEVEL2.md](../../../../core/live-link/docs/LEVEL2.md) the lin
 - While a figure lies limp or a cutscene leads it, its mind is stopped, and begins anew afterwards.
 - The server thinks for what everybody sees. Guests get the walks, animations and declared properties.
 - Saved games keep what is known. The tree begins from its root, and the senses look around again.
+- In Studio a double click on a `.bsmind` file opens its tree beside the level, with minds to start from.
+  Objects get minds and senses in the inspector. While the level plays, the tree shows what one of the
+  characters is at, with what they know beside it. `World::watch_mind` gives the same to other tools.
+- [night_watch](../examples/night_watch/README.md) is a small game with three of them.
 
 ## Input
 
