@@ -54,6 +54,7 @@ pub enum Chosen {
     Parameter(String),
     Clip(String),
     BlendSpace(String),
+    Search(String),
     Machine(String),
     Layer(String),
 }
@@ -101,6 +102,7 @@ impl Chosen {
             Self::Parameter(name) => Part::Parameter(name),
             Self::Clip(name) => Part::Clip(name),
             Self::BlendSpace(name) => Part::BlendSpace(name),
+            Self::Search(name) => Part::Search(name),
             Self::Machine(name) => Part::Machine(name),
             Self::Layer(name) => Part::Layer(name),
         })
@@ -112,8 +114,7 @@ impl Chosen {
             Part::Parameter(_) => Self::Parameter(to),
             Part::Clip(_) => Self::Clip(to),
             Part::BlendSpace(_) => Self::BlendSpace(to),
-            // Nothing here shows them yet.
-            Part::Search(_) => Self::Graph,
+            Part::Search(_) => Self::Search(to),
             Part::Machine(_) => Self::Machine(to),
             Part::State { .. } => Self::States([to].into()),
             Part::Layer(_) => Self::Layer(to),
@@ -135,6 +136,15 @@ fn range(graph: &GraphDef, parameter: &str) -> [f64; 2] {
             if name == parameter {
                 values.extend(space.samples.iter().filter_map(|s| s.at.get(axis)));
             }
+        }
+    }
+    for search in &graph.searches {
+        if search.velocity.iter().any(|name| name == parameter) {
+            // From running back to running on, in metres per second.
+            values.extend([-4.0, 4.0]);
+        }
+        if search.turn.as_deref() == Some(parameter) {
+            values.extend([-180.0, 180.0]);
         }
     }
     let tests = graph.machines.iter().flat_map(|m| &m.transitions);
@@ -573,7 +583,7 @@ impl GraphScreen {
         }
     }
 
-    /// Clips and blend spaces from the list become states.
+    /// Clips, blend spaces and searches from the list become states.
     fn dropped(&mut self, ui: &Ui, area: Rect) {
         let carried = studio_ui::egui::DragAndDrop::has_payload_of_type::<Carried>(ui.ctx());
         let at = ui.input(|input| input.pointer.latest_pos());
@@ -669,6 +679,10 @@ impl GraphScreen {
             {
                 trial.restart();
             }
+            let now = trial.playing(&self.machine);
+            let text = now.map(|(clip, time)| format!("{clip}, {time:.1} s"));
+            let text = RichText::new(text.unwrap_or_default()).color(p.text_weak);
+            ui.add(studio_ui::egui::Label::new(text).truncate());
         });
         self.values(ui);
     }

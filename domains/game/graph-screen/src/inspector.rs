@@ -20,6 +20,7 @@ use crate::figure::Trial;
 use crate::{Chosen, words};
 
 mod clip;
+pub mod search;
 mod space;
 
 /// What rows need to show and change parts of the graph.
@@ -184,6 +185,7 @@ pub fn show(ui: &mut Ui, work: &mut Work<'_>) {
                 }
                 Chosen::Clip(name) => clip::show(rows, work, &graph, name),
                 Chosen::BlendSpace(name) => space::show(rows, work, &graph, name),
+                Chosen::Search(name) => search::show(rows, work, &graph, name),
                 Chosen::Machine(name) => {
                     if let Some(found) = graph.machine(name) {
                         one_machine(rows, work, found);
@@ -197,6 +199,21 @@ pub fn show(ui: &mut Ui, work: &mut Work<'_>) {
                 }
             });
         });
+}
+
+/// Whether a joint sounds like a foot.
+fn is_foot(joint: &str) -> bool {
+    let name = joint.to_lowercase();
+    name.contains("foot") || name.contains("ankle")
+}
+
+/// That clips move the figure, by its first joint, which is usually the one.
+fn moves_figure(joints: &[String]) -> Option<RootMotionDef> {
+    Some(RootMotionDef {
+        joint: joints.first()?.clone(),
+        rotation: true,
+        vertical: false,
+    })
 }
 
 /// Hair, capes and tails.
@@ -330,12 +347,11 @@ fn whole(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef) {
         if add(rows, "Add Foot") {
             let joints = work.joints();
             let taken = |joint: &&String| !graph.feet.iter().any(|foot| foot.joint == **joint);
-            let foot = |joint: &&String| {
-                let name = joint.to_lowercase();
-                name.contains("foot") || name.contains("ankle")
-            };
             let free = || joints.iter().filter(taken);
-            let joint = free().find(foot).or_else(|| free().next()).cloned();
+            let joint = free()
+                .find(|joint| is_foot(joint))
+                .or_else(|| free().next())
+                .cloned();
             work.document.edit("Add Foot", |graph| {
                 graph.feet.push(FootDef {
                     joint: joint.unwrap_or_default(),
@@ -346,6 +362,11 @@ fn whole(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef) {
         }
     });
     rows.section("What swings by itself", |rows| dangles(rows, work, graph));
+    let mirrors = graph.clips.iter().any(|clip| clip.mirror)
+        || graph.searches.iter().any(|search| search.mirrored);
+    if mirrors || !graph.sides.is_empty() {
+        rows.section("Left and right", |rows| sides(rows, work, graph));
+    }
     if graph.clips.iter().any(|clip| clip.file.is_some()) || !graph.joints.is_empty() {
         rows.section("Joints of clips from other files", |rows| {
             note(rows, "Only names that differ need a line here.");
@@ -391,6 +412,59 @@ fn whole(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef) {
     }
 }
 
+/// Joints whose names do not tell which is left and which is right.
+fn sides(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef) {
+    note(rows, "Names like hand_l and hand_r need no line here.");
+    for (index, (one, other)) in graph.sides.iter().enumerate() {
+        let title = format!("Pair {}", index + 1);
+        let gone = rows.removable_section(&title, |rows| {
+            let set = |graph: &mut GraphDef, to: String| {
+                if to != *one && (graph.sides.contains_key(&to) || to.trim().is_empty()) {
+                    let why = format!("there is a pair with \"{to}\" already");
+                    return Err(AnimError::InvalidInput(why));
+                }
+                if let Some(other) = graph.sides.remove(one) {
+                    graph.sides.insert(to, other);
+                }
+                Ok(())
+            };
+            let joints = work.joints();
+            if joints.is_empty() {
+                work.document.whole_text(rows, "One side", one, set);
+            } else {
+                let at = joints.iter().position(|joint| joint == one);
+                let options: Vec<&str> = joints.iter().map(String::as_str).collect();
+                work.document
+                    .choice(rows, "One side", &options, at, |graph, to| {
+                        set(graph, joints[to].clone())
+                    });
+            }
+            work.joint(rows, "Other side", other, |graph, to| {
+                graph.sides.insert(one.clone(), to);
+            });
+        });
+        if gone {
+            work.document.edit("Remove Pair", |graph| {
+                graph.sides.remove(one);
+                Ok(())
+            });
+        }
+    }
+    if add(rows, "Add Pair") {
+        let joints = work.joints();
+        let known = |joint: &&String| {
+            let mut pairs = graph.sides.iter();
+            !pairs.any(|(one, other)| one == *joint || other == *joint)
+        };
+        // With itself, which means that it has no other side. That is right until one is chosen.
+        let joint = joints.iter().find(known).cloned().unwrap_or_default();
+        work.document.edit("Add Pair", |graph| {
+            graph.sides.insert(joint.clone(), joint);
+            Ok(())
+        });
+    }
+}
+
 fn state(
     rows: &mut Rows<'_, '_>,
     work: &mut Work<'_>,
@@ -428,7 +502,7 @@ fn state(
             "there is no clip yet",
             "there is no blend space yet",
             "there is no other machine yet",
-            "there is no search in the graph file yet",
+            "there is no search yet",
         ];
         let place = (graph.machines.iter())
             .position(|m| m.name == machine.name)

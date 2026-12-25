@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use animation_core::graph_def::{CompareOp, DangleDef, GraphDef, MotionDef};
+use animation_core::graph_def::{CompareOp, DangleDef, GraphDef, MotionDef, WarpDef};
 use graph_screen::{Chosen, GraphScreen};
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
@@ -447,6 +447,266 @@ fn strands_swing_by_themselves() {
     h.click(Role::Button, "Remove Strand 1");
     h.settle();
     assert_eq!(h.state.graph().dangle, []);
+}
+
+/// What the figure plays, and how many seconds into it.
+fn playing(h: &Screen) -> (String, f64) {
+    let now = h.state.trial().playing("body");
+    let (clip, time) = now.expect("a state plays something");
+    (clip.to_owned(), time)
+}
+
+/// How far the slider of a parameter goes.
+fn reach(h: &Screen, name: &str) -> [Option<f64>; 2] {
+    let slider = h.find(Role::Slider, name).raw;
+    [slider.min_numeric_value(), slider.max_numeric_value()]
+}
+
+/// The matrices of all joints a moment after the graph began.
+fn soon(h: &mut Screen) -> Vec<[[f32; 4]; 3]> {
+    h.click(Role::Button, "Start Over");
+    h.wait(0.2);
+    h.state.trial().pose().expect("a figure").joints
+}
+
+#[test]
+fn a_search_is_made_and_finds_clips() {
+    let folder = folder("search");
+    let mut h = open(&folder);
+    // High enough for all lists.
+    h.resize([1280.0, 1800.0]);
+    h.click(Role::Button, "Add Search");
+    h.settle();
+    let made = h.state.graph().clone();
+    let search = made.searches[0].clone();
+    assert_eq!(*h.state.chosen(), Chosen::Search(search.name.clone()));
+    assert_eq!(search.velocity, ["x", "z"]);
+    assert_eq!(search.clips, ["idle", "walk"]);
+    // All that it needs came with it, in one step.
+    assert_eq!(h.state.trial().problem, None);
+    assert_eq!(made.root_motion.as_ref().unwrap().joint, "hips");
+    assert_eq!(made.parameters.len(), 4);
+    h.state.command("undo");
+    h.settle();
+    assert!(!h.state.is_dirty());
+    h.state.command("redo");
+    h.settle();
+    h.click(Role::Button, "Search search");
+    assert!(h.unnamed_controls().is_empty());
+
+    // It has as much room as people need to go anywhere.
+    assert_eq!(reach(&h, "z"), [Some(-4.0), Some(4.0)]);
+    h.click(Role::Button, "Add Parameter");
+    fill(&mut h, Role::TextInput, "Name", "turn");
+    h.click(Role::Button, "Search search");
+    choose(&mut h, "Degrees to turn", "turn");
+    let turn = h.state.graph().searches[0].turn.clone();
+    assert_eq!(turn.as_deref(), Some("turn"));
+    assert_eq!(reach(&h, "turn"), [Some(-180.0), Some(180.0)]);
+
+    for (name, value) in [
+        ("Way against pose", "2"),
+        ("Half way to a new speed", "0.3"),
+        ("Looks every", "0.05"),
+        ("Blend", "0.4"),
+        ("Turns corrected by", "40"),
+    ] {
+        fill(&mut h, Role::SpinButton, name, value);
+        h.settle();
+    }
+    h.click(Role::Button, "Add Joint");
+    choose(&mut h, "Joint", "leg.l");
+    h.click(Role::CheckBox, "Mirrored as well");
+    h.settle();
+    let now = h.state.graph().searches[0].clone();
+    assert_eq!(
+        (now.path, now.half_life, now.every, now.blend, now.steer),
+        (2.0, 0.3, 0.05, 0.4, 40.0)
+    );
+    assert_eq!(
+        (now.joints.as_slice(), now.mirrored),
+        (&["leg.l".to_owned()][..], true)
+    );
+    assert_eq!(h.state.trial().problem, None);
+
+    // A state plays it, and what it found is shown.
+    h.click(Role::Button, "State stand");
+    choose(&mut h, "Plays a", "Search");
+    let motion = &h.state.graph().machines[0].states[0].motion;
+    assert_eq!(*motion, MotionDef::Search("search".to_owned()));
+    assert_eq!(h.state.trial().problem, None);
+    h.wait(0.3);
+    let (clip, _) = playing(&h);
+    assert!(
+        h.tree_text().contains(&format!("{clip}, ")),
+        "{}",
+        h.tree_text()
+    );
+
+    // With only one clip left it can find no other one.
+    h.click(Role::Button, "Search search");
+    h.click(Role::CheckBox, "idle");
+    h.click(Role::CheckBox, "Mirrored as well");
+    h.settle();
+    assert_eq!(h.state.graph().searches[0].clips, ["walk"]);
+    h.wait(0.3);
+    assert_eq!(playing(&h).0, "walk");
+    // Now it needs the clip, and the state needs it.
+    h.click(Role::Button, "Clip walk");
+    h.state.command("delete");
+    h.settle();
+    assert_eq!(h.state.graph().clips.len(), 2);
+    h.click(Role::Button, "Search search");
+    fill(&mut h, Role::TextInput, "Name", "on foot");
+    assert_eq!(*h.state.chosen(), Chosen::Search("on foot".to_owned()));
+    let motion = &h.state.graph().machines[0].states[0].motion;
+    assert_eq!(*motion, MotionDef::Search("on foot".to_owned()));
+    h.state.command("delete");
+    h.settle();
+    assert_eq!(h.state.graph().searches.len(), 1, "a state plays it");
+    h.state.save().unwrap();
+    let saved = fs::read_to_string(folder.0.join(PATH)).unwrap();
+    assert_eq!(GraphDef::from_json(&saved).unwrap(), *h.state.graph());
+}
+
+#[test]
+fn a_stretch_of_a_clip_ends_where_a_script_says() {
+    let folder = folder("warps");
+    let mut h = open(&folder);
+    // High enough for all lists.
+    h.resize([1280.0, 1800.0]);
+    h.click(Role::Button, "Clip walk");
+    let length = h.state.trial().rig().unwrap().clip_length("walk").unwrap();
+    // It says what is missing, instead of making something that cannot work.
+    assert!(h.try_find(Role::Button, "Add Stretch").is_none());
+    h.click(Role::CheckBox, "Repeats");
+    assert!(h.try_find(Role::Button, "Add Stretch").is_none());
+    h.click(Role::Button, "Graph Figure");
+    h.click(Role::CheckBox, "Clips move it");
+    h.click(Role::Button, "Clip walk");
+    h.click(Role::Button, "Add Stretch");
+    h.settle();
+    let all = WarpDef {
+        name: "place".to_owned(),
+        clip: "walk".to_owned(),
+        from: 0.0,
+        to: length,
+        joint: None,
+    };
+    assert_eq!(h.state.graph().warps, [all]);
+    assert_eq!(h.state.trial().problem, None);
+    assert!(h.try_find(Role::Button, "Add Stretch").is_none(), "no room");
+
+    // One end, then all of it, each in one step.
+    let name = format!("place to {length} s");
+    let end = h.find(Role::Slider, &name).rect.center();
+    let bar = h.find(Role::Group, "Stretches in the clip").rect;
+    let half = vec2(bar.width() / 2.0, 0.0);
+    h.drag(end, end - half);
+    let one = h.state.graph().warps[0].clone();
+    assert!((one.to - length / 2.0).abs() < length * 0.05, "{one:?}");
+    let middle = pos2(bar.left() + bar.width() * 0.25, end.y);
+    h.drag(middle, middle + half / 2.0);
+    let moved = h.state.graph().warps[0].clone();
+    assert!(
+        (moved.from - length / 4.0).abs() < length * 0.05,
+        "{moved:?}"
+    );
+    let long = |warp: &WarpDef| warp.to - warp.from;
+    assert!((long(&moved) - long(&one)).abs() < 2e-3, "{moved:?}");
+    h.state.command("undo");
+    h.settle();
+    assert_eq!(h.state.graph().warps, [one.clone()]);
+
+    // A second one begins where that ends, and is not pulled over it.
+    h.click(Role::Button, "Add Stretch");
+    h.settle();
+    let two = h.state.graph().warps[1].clone();
+    assert_eq!([two.from, two.to], [one.to, length]);
+    let start = pos2(bar.left() + bar.width() * 0.52, end.y);
+    h.drag(start, start - half);
+    assert_eq!(h.state.graph().warps[1].from, one.to);
+    assert_eq!(h.state.trial().problem, None);
+    h.click(Role::Button, "Remove Stretch 2");
+    h.settle();
+    choose(&mut h, "What arrives", "arm.r");
+    // The clip and its event have names too, above this one.
+    let names = h.nodes();
+    let names = names
+        .iter()
+        .filter(|n| n.role == Role::TextInput && n.name == "Name");
+    let name = names
+        .map(|n| n.rect.center())
+        .max_by(|a, b| a.y.total_cmp(&b.y));
+    h.double_click_at(name.unwrap());
+    h.key_with(Modifiers::CTRL, Key::A);
+    h.type_text("ledge");
+    h.key(Key::Enter);
+    fill(&mut h, Role::SpinButton, "From second", "0.1");
+    let warp = &h.state.graph().warps[0];
+    assert_eq!(warp.name, "ledge");
+    assert_eq!(warp.joint.as_deref(), Some("arm.r"));
+    assert_eq!(warp.from, 0.1);
+    assert_eq!(h.state.trial().problem, None);
+    // It goes along with its clip.
+    let kept = h.state.graph().clone();
+    h.state.save().unwrap();
+    let saved = fs::read_to_string(folder.0.join(PATH)).unwrap();
+    assert_eq!(GraphDef::from_json(&saved).unwrap(), kept);
+}
+
+#[test]
+fn a_clip_is_mirrored_at_once() {
+    let folder = folder("mirror");
+    let mut h = open(&folder);
+    // High enough for all lists.
+    h.resize([1280.0, 1800.0]);
+    h.click(Role::Button, "Graph Figure");
+    let pair = h.try_find(Role::Button, "Add Pair");
+    assert!(pair.is_none(), "nothing asks for it");
+    // It walks from the beginning.
+    h.click(Role::Button, "State go");
+    h.state.command("start_here");
+    h.click(Role::Button, "Clip walk");
+    let before = soon(&mut h);
+    h.click(Role::CheckBox, "Left and right exchanged");
+    h.settle();
+    assert!(h.state.graph().clips[1].mirror);
+    assert_eq!(h.state.trial().problem, None);
+    let after = soon(&mut h);
+    // What the left arm did is now done by the right one, in a mirror.
+    let joints = ["hips", "chest", "head", "arm.l", "arm.r", "leg.l", "leg.r"];
+    let rig = h.state.trial().rig().unwrap();
+    assert_eq!(rig.joint_names().collect::<Vec<_>>(), joints);
+    let other = [0, 1, 2, 4, 3, 6, 5];
+    let mut apart = 0.0_f32;
+    for joint in 0..joints.len() {
+        for row in 0..3 {
+            for column in 0..4 {
+                let turned = (row == 0) != (column == 0);
+                let sign = if turned { -1.0 } else { 1.0 };
+                let seen = before[other[joint]][row][column] * sign;
+                let now = after[joint][row][column];
+                assert!((seen - now).abs() < 1e-3, "{}: {seen} {now}", joints[joint]);
+                apart = apart.max((now - before[joint][row][column]).abs());
+            }
+        }
+    }
+    assert!(apart > 0.05, "it walks as before");
+
+    // Joints whose names do not say it are paired by hand.
+    h.click(Role::Button, "Graph Figure");
+    h.click(Role::Button, "Add Pair");
+    h.settle();
+    assert_eq!(h.state.trial().problem, None);
+    choose(&mut h, "One side", "arm.l");
+    choose(&mut h, "Other side", "arm.r");
+    let sides = &h.state.graph().sides;
+    assert_eq!(sides.get("arm.l").map(String::as_str), Some("arm.r"));
+    assert_eq!((sides.len(), &h.state.trial().problem), (1, &None));
+    h.click(Role::Button, "Remove Pair 1");
+    h.settle();
+    assert!(h.state.graph().sides.is_empty());
 }
 
 #[test]
