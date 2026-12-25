@@ -11,6 +11,8 @@ broadsword-game --level game/levels/gate.bslevel                       play in a
 broadsword-game --level game/levels/gate.bslevel --slot second         continue another saved game
 broadsword-game --level game/levels/gate.bslevel --smoke-frames 300    check without a window
 broadsword-game --level game/levels/gate.bslevel --export out/game     write a package
+broadsword-game --level game/levels/gate.bslevel --language de         play in German
+broadsword-game --level game/levels/gate.bslevel --check-words         look for mistakes in texts
 broadsword-game --level game/levels/gate.bslevel --host                play and let others join
 broadsword-game --level game/levels/gate.bslevel --server              let others join, no window
 broadsword-game --level game/levels/gate.bslevel --join <address>      play in the game of another
@@ -324,6 +326,13 @@ whole list of what waits in a pause and what goes on.
 says how. `ui.text` and `ui.menu` are short ways to a line of text and a plain list. Pictures are textures
 of the level and fonts are `font` assets. [Overlay](../src/world/overlay.rs) draws all of it.
 
+## Languages
+
+Texts are in `words/<language>.bswords` below the project folder, and files of a language in
+`words/<language>/`; [WORDS.md](../../../../platform/words/docs/WORDS.md) describes both.
+[languages.rs](../src/world/languages.rs) reads them when the project opens and changes them while the
+game runs. Levels do not list them, so players of one game can have different languages.
+
 ## Saved games
 
 `save.set` writes `saves/<slot>.bssave` in `broadsword-games/<game>` below `~/.local/share` or
@@ -422,8 +431,8 @@ plays a level by a list of instructions, without a window and as fast as the com
 testing a game after every change, and for whoever cannot sit in front of it: a program, or a build
 server. A script error or an expectation that is not met ends it with the line, the step and the
 reason. The last line that it prints has a checksum of the world; the same rehearsal gives the same.
-Nothing is saved. The example game has [three](../../../../platform/game-script/examples/key_and_door/rehearsals):
-one that wins, one that loses and tries again, and one for two players over a bad line.
+Nothing is saved. The example game has [four](../../../../platform/game-script/examples/key_and_door/rehearsals):
+one that wins, one that loses and tries again, one for two players over a bad line, and one in German.
 
 There is one instruction on a line. Quotes hold names with spaces together, and `#` begins a remark. A
 step is 1/60 s.
@@ -444,6 +453,7 @@ step is 1/60 s.
 | `type "Ada"` | Letters, for the text fields of menus |
 | `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given. Takes a step |
 | `listen` | Forgets all sounds until now, for `heard` |
+| `language de` | What the player reads from now on. It is the source of the texts unless given. Takes a step |
 | `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows` |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
@@ -513,7 +523,7 @@ needs more than 8 ms.
 
 ## Packages
 
-A package has the levels, exactly the assets they list, `input.toml`, `network.toml` if the game has
+A package has the levels, exactly the assets they list, the languages with their files, `input.toml`, `network.toml` if the game has
 one, the program, SDL3, the licence notices and a launcher. `export_manifest.json` lists each
 file with size and SHA-256. The folder can be moved. Checks without `--play` read every file and name
 those that changed.

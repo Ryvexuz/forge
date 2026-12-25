@@ -12,8 +12,10 @@ use game_ui::{
 use live_link::level_document::AssetKind;
 use window_input::desktop::DesktopEvent;
 use window_input::events::MouseButton;
+use words::Reader;
 
 use super::input::{ActionState, Input};
+use super::languages::Languages;
 use super::project::{Files, LoadedLevel};
 use super::sequences::Cover;
 
@@ -99,8 +101,11 @@ impl std::fmt::Debug for Screen {
 
 impl Default for Screen {
     fn default() -> Self {
+        let mut ui = Ui::default();
+        // The engine has some texts of its own.
+        ui.set_words(Reader::new(Languages::default().book, None));
         Self {
-            ui: Ui::default(),
+            ui,
             texts: BTreeMap::new(),
             new_texts: false,
             menus: Vec::new(),
@@ -130,14 +135,37 @@ impl Screen {
         self.mouse = false;
         self.paint = Paint::default();
         for (name, bytes) in &level.fonts {
-            if self.fonts.get(name).is_some_and(|has| has == bytes) {
-                continue;
+            if self.fonts.get(name).is_none_or(|has| has != bytes) {
+                self.add_font(name, bytes)?;
             }
-            let added = self.ui.add_font(name, bytes.to_vec());
-            added.map_err(|e| format!("font `{name}`: {e}"))?;
-            self.fonts.insert(name.clone(), bytes.clone());
         }
         Ok(())
+    }
+
+    pub(super) fn has_font(&self, name: &str) -> bool {
+        self.fonts.contains_key(name)
+    }
+
+    pub(super) fn add_font(&mut self, name: &str, bytes: &Arc<[u8]>) -> Result<(), String> {
+        let added = self.ui.add_font(name, bytes.to_vec());
+        added.map_err(|e| format!("font `{name}`: {e}"))?;
+        self.fonts.insert(name.to_owned(), bytes.clone());
+        Ok(())
+    }
+
+    /// Shows everything in another language. What is on the screen follows at once.
+    pub(super) fn set_words(&mut self, words: Reader) {
+        self.ui.set_words(words);
+    }
+
+    /// Pictures of another language can have another size.
+    pub(super) fn change_files(&mut self, level: &LoadedLevel, files: &Files) {
+        for picture in self.pictures.keys() {
+            // One that cannot be read keeps the room that it has. Whoever draws it says why.
+            if let Ok(size) = files.picture_size(&level.document, picture) {
+                self.ui.add_image(picture, size);
+            }
+        }
     }
 
     pub(super) fn hold_mouse(&mut self, held: bool) {
@@ -506,7 +534,12 @@ impl Screen {
             }
             let rows = lines.iter().map(|(who, text)| {
                 let text = match who {
-                    Some(who) => format!("{who}: {text}"),
+                    // Languages put different marks between the two.
+                    Some(who) => {
+                        let values = [("who", who), ("text", text)];
+                        let values = values.map(|(name, v)| (name.to_owned(), v.as_str().into()));
+                        words::live("engine.line", &values.into())
+                    }
                     None => text.clone(),
                 };
                 Node::text(&text).with([

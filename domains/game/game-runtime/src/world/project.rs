@@ -23,6 +23,7 @@ use super::crew::Crew;
 use super::effects::LoadedEffect;
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
+use super::languages::{Instead, Languages, inside};
 use super::map::{Home, Map, places};
 use super::models::{Model, ReadyGraph, size_of_file};
 use super::net::{NETWORK_FILE, NetSettings};
@@ -56,11 +57,12 @@ pub struct Project {
     pub known: BTreeMap<String, Arc<Model>>,
     /// For games that several people play.
     pub network: NetSettings,
+    pub languages: Languages,
 }
 
 /// Everything a level needs to begin, read and checked. In a level with parts that is what is always
 /// there. The rest is read when somebody comes near.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LoadedLevel {
     pub name: String,
     pub document: Arc<LevelDocument>,
@@ -72,9 +74,9 @@ pub struct LoadedLevel {
     /// By asset name, like all of the following.
     pub models: BTreeMap<String, Arc<Model>>,
     /// In a level with parts only those of the sky and of effects.
-    pub textures: BTreeMap<String, Vec<u8>>,
+    pub textures: BTreeMap<String, Arc<[u8]>>,
     /// None in a level with parts.
-    pub sounds: BTreeMap<String, Vec<u8>>,
+    pub sounds: BTreeMap<String, Arc<[u8]>>,
     pub fonts: BTreeMap<String, Arc<[u8]>>,
     /// Sound banks parsed and checked against the level's sound assets.
     pub banks: LevelSoundBanks,
@@ -91,7 +93,9 @@ pub struct LoadedLevel {
     /// Those that are ready for the models they are used with. By asset names, the graph first.
     pub graphs: BTreeMap<(String, String), ReadyGraph>,
     /// Shapes to collide with that are ready for the start.
-    _solids: Vec<Prepared>,
+    _solids: Arc<Vec<Prepared>>,
+    /// The files that it was loaded with.
+    instead: Instead,
     /// What players compare to know that they have the same level, if anybody else plays.
     pub(super) fingerprint: Option<[u8; 32]>,
 }
@@ -110,9 +114,36 @@ fn graph_of(parts: &Components) -> Option<(&str, &str)> {
 pub struct Files {
     root: PathBuf,
     known: BTreeMap<String, Arc<Model>>,
+    /// Files that the language of the player has in the place of others.
+    instead: Instead,
 }
 
 impl Files {
+    /// The same files in another language.
+    pub(super) fn with(&self, instead: Instead) -> Self {
+        Self {
+            root: self.root.clone(),
+            known: self.known.clone(),
+            instead,
+        }
+    }
+
+    pub(super) fn instead(&self) -> &Instead {
+        &self.instead
+    }
+
+    /// Where the file of an asset is.
+    pub(super) fn path(&self, asset: &Asset) -> PathBuf {
+        let own = self.instead.get(&asset.path);
+        self.root.join(own.unwrap_or(&asset.path))
+    }
+
+    /// Reads a file of the project that is no asset of a level.
+    pub(super) fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        let path = inside(&self.root, path).ok_or("it points outside the project")?;
+        std::fs::read(path).map_err(|e| e.to_string())
+    }
+
     /// Reads and decodes a model of a level.
     pub fn model(&self, level: &LevelDocument, name: &str) -> Result<Model, String> {
         let asset = level.assets.get(name);
@@ -122,8 +153,13 @@ impl Files {
         Model::new(bytes, |uri| self.beside(level, asset, uri))
     }
 
-    /// Reads a file and compares it with the size and hash in the level.
+    /// Reads a file and compares it with the size and hash in the level. One that a language has in
+    /// its place is not in the level, so that levels do not change with their translations.
     pub fn bytes(&self, level: &LevelDocument, name: &str) -> Result<Vec<u8>, String> {
+        let asset = level.assets.get(name);
+        if let Some(own) = asset.and_then(|asset| self.instead.get(&asset.path)) {
+            return std::fs::read(self.root.join(own)).map_err(|e| format!("{own}: {e}"));
+        }
         level
             .read_asset(&self.root, name)
             .map_err(|e| e.to_string())
@@ -136,10 +172,11 @@ impl Files {
         let asset = asset.filter(|asset| asset.kind == AssetKind::Texture);
         let asset = asset.ok_or_else(|| format!("the level has no texture `{name}`"))?;
         let shown = |error: std::io::Error| format!("texture `{name}`: {error}");
-        let mut file = std::fs::File::open(self.root.join(&asset.path)).map_err(shown)?;
+        let mut file = std::fs::File::open(self.path(asset)).map_err(shown)?;
+        let all = file.metadata().map_err(shown)?.len();
         // Photos can have a small picture and a lot of text before their size.
         let mut start = Vec::new();
-        for most in [1 << 12, asset.bytes] {
+        for most in [1 << 12, all] {
             let more = most.saturating_sub(start.len() as u64);
             (&mut file)
                 .take(more)
@@ -234,7 +271,8 @@ impl Loader {
             graph_files: BTreeMap::new(),
             graphs: BTreeMap::new(),
             document: document.clone(),
-            _solids: Vec::new(),
+            _solids: Arc::default(),
+            instead: self.files.instead.clone(),
             fingerprint: None,
         };
         // One run shows everything that is wrong.
@@ -269,7 +307,7 @@ impl Loader {
         if !problems.is_empty() {
             return Err(problems.join("\n"));
         }
-        loaded._solids = loaded.prepare();
+        loaded._solids = Arc::new(loaded.prepare());
         if self.linked {
             let text = document.to_text().map_err(|e| e.to_string())?;
             loaded.fingerprint = Some(foundation::sha256::sha256(text.as_bytes()));
@@ -314,10 +352,10 @@ impl Loader {
                     loaded.models.insert(asset_name, model);
                 }
                 Ok(Loaded::Texture(bytes)) => {
-                    loaded.textures.insert(asset_name, bytes);
+                    loaded.textures.insert(asset_name, bytes.into());
                 }
                 Ok(Loaded::Sound(bytes)) => {
-                    loaded.sounds.insert(asset_name, bytes);
+                    loaded.sounds.insert(asset_name, bytes.into());
                 }
                 Ok(Loaded::Font(bytes)) => {
                     loaded.fonts.insert(asset_name, bytes.into());
@@ -348,6 +386,16 @@ impl Loader {
     }
 
     fn file(&self, name: &str, asset: &Asset) -> Result<Loaded, String> {
+        if let Some(own) = self
+            .files
+            .instead
+            .get(&asset.path)
+            .filter(|_| !can_differ(asset.kind))
+        {
+            return Err(format!(
+                "a language cannot have `{own}` instead: only pictures, sounds and screens can differ"
+            ));
+        }
         if let Some(model) = self.files.known.get(&asset.sha256) {
             return Ok(Loaded::Model(model.clone()));
         }
@@ -427,7 +475,47 @@ impl Loader {
     }
 }
 
+/// Whether a language can have its own file for such an asset. What decides how a game goes is the
+/// same for everybody.
+fn can_differ(kind: AssetKind) -> bool {
+    matches!(
+        kind,
+        AssetKind::Texture | AssetKind::Sound | AssetKind::Screen
+    )
+}
+
 impl LoadedLevel {
+    /// The level with the files of another language. Models keep the pictures that they have.
+    pub(super) fn with_files(&self, files: &Arc<Files>) -> Result<Self, String> {
+        let mut out = self.clone();
+        let loader = Loader {
+            files: files.clone(),
+            name: self.name.clone(),
+            document: self.document.clone(),
+            linked: self.fingerprint.is_some(),
+            whole: false,
+        };
+        let mut problems = Vec::new();
+        loader.read(&mut out, &mut problems, |name, asset| {
+            // Reading one that cannot differ says so.
+            let here = !can_differ(asset.kind)
+                || self.textures.contains_key(name)
+                || self.sounds.contains_key(name)
+                || self.screens.contains_key(name);
+            here && loader.files.instead.get(&asset.path) != self.instead.get(&asset.path)
+        });
+        out.instead = files.instead.clone();
+        match problems.is_empty() {
+            true => Ok(out),
+            false => Err(problems.join("\n")),
+        }
+    }
+
+    /// Files that the language of the player has in the place of others.
+    pub(super) fn instead(&self) -> &Instead {
+        &self.instead
+    }
+
     /// The assets that have to be there at the start of a level in parts, besides what is small.
     fn used(&self) -> BTreeSet<String> {
         let mut out: BTreeSet<String> = self.document.world.sky.texture.iter().cloned().collect();
@@ -775,6 +863,7 @@ impl Project {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => NetSettings::default(),
             Err(error) => return Err(shown(&file, &error)),
         };
+        let languages = Languages::read(&root)?;
         Ok(Self {
             root,
             folder,
@@ -783,6 +872,7 @@ impl Project {
             input,
             known: BTreeMap::new(),
             network,
+            languages,
         })
     }
 
@@ -815,6 +905,7 @@ impl Project {
         Files {
             root: self.root.clone(),
             known: self.known.clone(),
+            instead: Instead::new(),
         }
     }
 
@@ -835,7 +926,13 @@ impl Project {
             whole: true,
             ..loader
         };
-        whole.run().map(|_| ())
+        let level = whole.run()?;
+        for language in self.languages.with_files() {
+            let files = Arc::new(self.files_in(language));
+            let read = level.with_files(&files);
+            read.map_err(|e| format!("in {language}: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Reads what a level needs to begin and checks each file against the size and hash in the

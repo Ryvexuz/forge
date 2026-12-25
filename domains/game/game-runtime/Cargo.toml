@@ -26,6 +26,7 @@ sequence = { path = "../../../platform/sequence" }
 text = { path = "../../../platform/text" }
 vfx = { path = "../../../platform/vfx" }
 window-input = { path = "../../../platform/window-input" }
+words = { path = "../../../platform/words" }
 rapier3d = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]

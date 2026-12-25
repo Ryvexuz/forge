@@ -26,6 +26,7 @@ mod ground;
 mod input;
 mod joints;
 mod kept;
+mod languages;
 mod limp;
 mod lives;
 mod look;
@@ -57,6 +58,7 @@ mod sound;
 mod speaker;
 mod state;
 mod stream;
+mod translating;
 mod vehicles;
 mod walk;
 mod window;
@@ -74,6 +76,7 @@ pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimN
 pub use game_physics::Mesh;
 pub use ground::Ground;
 pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
+pub use languages::{LanguageChoice, Languages, WORDS_ENDING, WORDS_FOLDER};
 pub use looks::{GpuTime, Looks};
 pub use meet::Doors;
 pub use models::{Animation, GraphEvent, Model, ReadyGraph, Rig, Rows, ShownPose, Triangles};
@@ -96,6 +99,10 @@ pub use sound::{SoundCommand, Voice};
 pub use speaker::Speaker;
 pub use state::{STEP, TERRAIN_ENTITY, World};
 pub use stream::PartsReport;
+pub use translating::{
+    check_words, export_words, find_uses, import_and_save, import_words, save_table, uses_of,
+    words_report,
+};
 pub use vfx::Air;
 pub use walk::{GoalTo, NavDrawing, NavPreview, WalkGoal};
 pub use window::play;

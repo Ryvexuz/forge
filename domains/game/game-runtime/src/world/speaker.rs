@@ -131,10 +131,16 @@ impl Speaker {
         let mut problems = Vec::new();
         let commands = game.take_sounds();
         let level = &game.world().level;
-        let known = self.level.as_ref();
-        if known.is_none_or(|known| !Rc::ptr_eq(known, level)) {
-            self.level = Some(level.clone());
-            problems = self.read(game);
+        let known = self.level.replace(level.clone());
+        match known {
+            Some(known) if Rc::ptr_eq(&known, level) => {}
+            Some(known)
+                if Arc::ptr_eq(&known.document, &level.document)
+                    && known.instead() != level.instead() =>
+            {
+                problems = self.change_language(game, &known);
+            }
+            _ => problems = self.read(game),
         }
 
         let listener = Listener {
@@ -204,16 +210,8 @@ impl Speaker {
         let level = &game.world().level;
         self.banks = level.banks.clone();
         let mut problems = Vec::new();
-        for (name, bytes) in &level.sounds {
-            let path = game.project().root.join(&level.document.assets[name].path);
-            let clip = match decode(bytes, &path, self.rate_of(name)) {
-                Ok(clip) => Clip::Ready(clip, Instant::now()),
-                Err(error) => {
-                    problems.push(unplayable(name, &error));
-                    Clip::Failed
-                }
-            };
-            self.clips.insert(name.clone(), clip);
+        for name in level.sounds.keys() {
+            problems.extend(self.decode(game, name));
         }
 
         let seed = game.seed();
@@ -236,6 +234,35 @@ impl Speaker {
                 problems.extend(done.err().map(|error| error.to_string()));
             }
             self.music = Some(music);
+        }
+        problems
+    }
+
+    /// Gets a sound ready that the level brings along. Returns what is wrong with it.
+    fn decode(&mut self, game: &Game, name: &str) -> Option<String> {
+        let world = game.world();
+        let bytes = world.level.sounds.get(name)?;
+        let path = world.files.path(&world.level.document.assets[name]);
+        let (clip, problem) = match decode(bytes, &path, self.rate_of(name)) {
+            Ok(clip) => (Clip::Ready(clip, Instant::now()), None),
+            Err(error) => (Clip::Failed, Some(unplayable(name, &error))),
+        };
+        self.clips.insert(name.to_owned(), clip);
+        problem
+    }
+
+    /// Takes the sounds that the language of the player has of its own. What plays goes on, and
+    /// music does not start over.
+    fn change_language(&mut self, game: &Game, before: &LoadedLevel) -> Vec<String> {
+        let level = &game.world().level;
+        let (old, new) = (before.instead(), level.instead());
+        let assets = level.document.assets.iter();
+        let other = assets.filter(|(_, asset)| old.get(&asset.path) != new.get(&asset.path));
+        let mut problems = Vec::new();
+        for (name, _) in other {
+            // Those that are not there are read when somebody wants to hear them.
+            self.clips.remove(name);
+            problems.extend(self.decode(game, name));
         }
         problems
     }
@@ -263,7 +290,7 @@ impl Speaker {
         let Some(asset) = document.assets.get(name) else {
             return;
         };
-        let path = game.project().root.join(&asset.path);
+        let path = files.path(asset);
         let (wanted, rate) = (name.to_owned(), self.rate_of(name));
         let task = world.crew.run(move || {
             let bytes = files.bytes(&document, &wanted)?;
