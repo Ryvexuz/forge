@@ -49,6 +49,11 @@ pub enum Command {
         voice_id: VoiceId,
         occlusion: OcclusionResult,
     },
+    /// Update a playing or virtualized voice's user low-pass cutoff frequency in Hz.
+    SetVoiceLowPass {
+        voice_id: VoiceId,
+        cutoff_hz: Option<f32>,
+    },
     /// Update a playing or virtualized voice's wet reverb send level.
     SetVoiceReverbSend { voice_id: VoiceId, send: f32 },
     /// Update the 3D listener pose and velocity.

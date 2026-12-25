@@ -77,6 +77,8 @@ pub struct PlayParams {
     pub spatial: Option<Source3D>,
     /// Initial acoustic occlusion state.
     pub occlusion: OcclusionResult,
+    /// Optional per-voice user low-pass filter cutoff frequency in Hz (combined with occlusion/cone).
+    pub low_pass_hz: Option<f32>,
     /// Per-voice wet reverb send (`0.0..=1.0`, added on top of bus reverb send).
     pub reverb_send: f32,
     /// Fade-in duration in mixer frames (`0` = immediate start from sample 0).
@@ -106,6 +108,7 @@ impl PlayParams {
             loop_region: None,
             spatial: None,
             occlusion: OcclusionResult::unobstructed(),
+            low_pass_hz: None,
             reverb_send: 0.0,
             fade_in_frames: 0,
             concurrency_group: None,
@@ -256,6 +259,7 @@ pub(crate) struct VirtualVoiceSlot {
     pub user_pitch: f32,
     pub spatial: Option<Source3D>,
     pub occlusion: OcclusionResult,
+    pub user_lpf_hz: Option<f32>,
     pub reverb_send: f32,
     pub audibility: f32,
     pub doppler_ratio: f32,
@@ -287,6 +291,7 @@ impl VirtualVoiceSlot {
             user_pitch: 1.0,
             spatial: None,
             occlusion: OcclusionResult::unobstructed(),
+            user_lpf_hz: None,
             reverb_send: 0.0,
             audibility: 0.0,
             doppler_ratio: 1.0,
@@ -341,6 +346,7 @@ impl VirtualVoiceSlot {
         };
         self.spatial = params.spatial;
         self.occlusion = params.occlusion;
+        self.user_lpf_hz = params.low_pass_hz;
         self.reverb_send = if params.reverb_send.is_finite() {
             params.reverb_send.clamp(0.0, 1.0)
         } else {
@@ -535,6 +541,7 @@ pub(crate) struct VoiceSlot {
     pub spatial_atten: f32,
     pub doppler_ratio: f32,
     pub cone_lpf_hz: Option<f32>,
+    pub user_lpf_hz: Option<f32>,
     pub gain_smoother: Smoother,
     pub fade_smoother: Smoother,
     pub reverb_send: Smoother,
@@ -576,6 +583,7 @@ impl VoiceSlot {
             spatial_atten: 1.0,
             doppler_ratio: 1.0,
             cone_lpf_hz: None,
+            user_lpf_hz: None,
             gain_smoother: Smoother::new(1.0),
             fade_smoother: Smoother::new(1.0),
             reverb_send: Smoother::new(0.0),
@@ -633,6 +641,7 @@ impl VoiceSlot {
         };
         self.spatial = params.spatial;
         self.occlusion = params.occlusion;
+        self.user_lpf_hz = params.low_pass_hz;
         self.markers = params.markers;
         self.marker_count = params.marker_count.min(MAX_MARKERS_PER_CLIP);
         self.last_output = [0.0; MAX_OUTPUT_CHANNELS];
@@ -686,6 +695,7 @@ impl VoiceSlot {
         self.user_pitch = virt.user_pitch;
         self.spatial = virt.spatial;
         self.occlusion = virt.occlusion;
+        self.user_lpf_hz = virt.user_lpf_hz;
         self.markers = virt.markers;
         self.marker_count = virt.marker_count;
         self.last_output = [0.0; MAX_OUTPUT_CHANNELS];
@@ -732,6 +742,7 @@ impl VoiceSlot {
         virt.user_pitch = self.user_pitch;
         virt.spatial = self.spatial;
         virt.occlusion = self.occlusion;
+        virt.user_lpf_hz = self.user_lpf_hz;
         virt.reverb_send = self.reverb_send.target();
         virt.markers = self.markers;
         virt.marker_count = self.marker_count;
@@ -880,6 +891,11 @@ impl VoiceSlot {
         self.apply_voice_lpf(false);
     }
 
+    pub fn set_user_low_pass(&mut self, cutoff_hz: Option<f32>) {
+        self.user_lpf_hz = cutoff_hz.filter(|hz| hz.is_finite());
+        self.apply_voice_lpf(false);
+    }
+
     pub fn set_reverb_send(&mut self, send: f32) {
         let s = if send.is_finite() {
             send.clamp(0.0, 1.0)
@@ -932,12 +948,18 @@ impl VoiceSlot {
     }
 
     fn apply_voice_lpf(&mut self, snap: bool) {
-        let target_hz = match (self.occlusion.lpf_hz, self.cone_lpf_hz) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let mut target_hz: Option<f32> = None;
+        for cand in [self.occlusion.lpf_hz, self.cone_lpf_hz, self.user_lpf_hz]
+            .into_iter()
+            .flatten()
+        {
+            if cand.is_finite() {
+                target_hz = Some(match target_hz {
+                    Some(cur) => cur.min(cand),
+                    None => cand,
+                });
+            }
+        }
         match target_hz {
             Some(hz) if hz.is_finite() => {
                 let clamped = hz.clamp(60.0, (self.sample_rate * 0.45) as f32);

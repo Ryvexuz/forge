@@ -332,6 +332,18 @@ impl AudioEngine {
         })
     }
 
+    /// Updates a playing or virtualized voice's user low-pass cutoff frequency in Hz.
+    pub fn set_voice_low_pass(
+        &mut self,
+        voice_id: VoiceId,
+        cutoff_hz: Option<f32>,
+    ) -> Result<(), AudioError> {
+        self.send(Command::SetVoiceLowPass {
+            voice_id,
+            cutoff_hz,
+        })
+    }
+
     pub fn set_voice_reverb_send(
         &mut self,
         voice_id: VoiceId,

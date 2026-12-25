@@ -765,6 +765,16 @@ impl Mixer {
                     self.virtual_voices[v_idx].refresh_audibility(&listener, &doppler);
                 }
             }
+            Command::SetVoiceLowPass {
+                voice_id,
+                cutoff_hz,
+            } => {
+                if let Some(voice) = self.find_voice_mut(voice_id) {
+                    voice.set_user_low_pass(cutoff_hz);
+                } else if let Some(v_idx) = self.find_virtual_index(voice_id) {
+                    self.virtual_voices[v_idx].user_lpf_hz = cutoff_hz.filter(|hz| hz.is_finite());
+                }
+            }
             Command::SetVoiceReverbSend { voice_id, send } => {
                 if let Some(voice) = self.find_voice_mut(voice_id) {
                     voice.set_reverb_send(send);

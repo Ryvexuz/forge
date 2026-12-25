@@ -29,6 +29,7 @@ pub mod decode;
 pub mod effects;
 pub mod engine;
 pub mod error;
+pub mod events;
 pub mod hrtf;
 pub mod limits;
 pub mod mixer;
@@ -59,6 +60,11 @@ pub use effects::{
 };
 pub use engine::{AudioEngine, EngineConfig};
 pub use error::AudioError;
+pub use events::{
+    AssetRequirement, ClipRef, ContainerNode, EVENT_FORMAT_VERSION, EventAsset, EventBank,
+    EventDef, EventInstanceId, EventParseError, EventParseLimits, EventSystem, LayerNode,
+    NamedConcurrencyGroup, ParamBinding, ParamCurve, ParamDef, ParamTarget,
+};
 pub use hrtf::{HRTF_TAPS, HrtfDataset, HrtfEntry};
 pub use limits::AudioLimits;
 pub use mixer::{
