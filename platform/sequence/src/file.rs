@@ -4,7 +4,7 @@ use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_
 use foundation::json_form::{Fields, Form, Record, read_record, write_record};
 use foundation::{json_record, json_words};
 
-use crate::curve::{Curve, Ease, Handle, Key};
+use crate::curve::{Curve, Ease, Handle, Key, Past};
 use crate::def::*;
 
 /// Value of `format` in a saved sequence.
@@ -13,6 +13,28 @@ pub const SEQUENCE_FORMAT: &str = "sequence";
 pub const SEQUENCE_VERSION: u32 = 1;
 pub const MAX_FILE_BYTES: usize = 16 << 20;
 
+/// The usual values are those of `Default`.
+macro_rules! record {
+    ($type:ident, needs { $($needed:ident)* }, may { $($key:ident)* }) => {
+        impl Record for $type {
+            fn fields(&mut self, f: &mut Fields) -> Result<(), String> {
+                $(f.needed(stringify!($needed), &mut self.$needed)?;)*
+                $(f.field(stringify!($key), &mut self.$key, &Self::default().$key)?;)*
+                Ok(())
+            }
+        }
+        json_record!($type, $type::default());
+    };
+}
+
+json_words!(RoleTrack, "all" => RoleTrack::All, "position" => RoleTrack::Position,
+    "turn" => RoleTrack::Turn, "size" => RoleTrack::Size, "holds" => RoleTrack::Holds,
+    "clips" => RoleTrack::Clips);
+json_words!(Track, "cuts" => Track::Cuts, "shots" => Track::Shots, "sounds" => Track::Sounds,
+    "marks" => Track::Marks, "lines" => Track::Lines, "fade" => Track::Fade,
+    "bars" => Track::Bars);
+json_words!(Past, "stay" => Past::Stay, "on" => Past::On, "again" => Past::Again,
+    "further" => Past::Further, "mirror" => Past::Mirror);
 json_words!(Ends, "back" => Ends::Back, "stay" => Ends::Stay, "again" => Ends::Again);
 
 /// `[seconds, value]`, and how it goes on from there if that is not smooth: `"linear"`, `"hold"`,
@@ -62,17 +84,38 @@ impl Form for Key {
     }
 }
 
-/// Keys, one number for all the time, or `null` for no keys.
+/// Keys that do not end where they end.
+#[derive(Clone, Default, PartialEq)]
+struct Longer {
+    keys: Vec<Key>,
+    before: Past,
+    after: Past,
+}
+record!(Longer, needs { keys }, may { before after });
+
+/// Keys, one number for all the time, or `null` for no keys. With what is before and after the keys
+/// if that is not the usual.
 impl Form for Curve {
     fn read(value: &JsonValue) -> Result<Self, String> {
         match value {
             JsonValue::Null => Ok(Self::default()),
-            JsonValue::Array(_) => Vec::<Key>::read(value).map(Self),
+            JsonValue::Array(_) => Vec::<Key>::read(value).map(Self::new),
+            JsonValue::Object(_) => Longer::read(value).map(|l| Self(l.keys, [l.before, l.after])),
             _ => f32::read(value).map(Self::constant),
         }
     }
 
     fn write(&self) -> JsonValue {
+        if self.1 != [Past::Stay; 2] {
+            let [before, after] = self.1;
+            let keys = self.0.clone();
+            return Longer {
+                keys,
+                before,
+                after,
+            }
+            .write();
+        }
         match &*self.0 {
             [] => JsonValue::Null,
             [only] if *only == Key::new(0.0, only.value) => only.value.write(),
@@ -81,26 +124,13 @@ impl Form for Curve {
     }
 }
 
-/// The usual values are those of `Default`.
-macro_rules! record {
-    ($type:ident, needs { $($needed:ident)* }, may { $($key:ident)* }) => {
-        impl Record for $type {
-            fn fields(&mut self, f: &mut Fields) -> Result<(), String> {
-                $(f.needed(stringify!($needed), &mut self.$needed)?;)*
-                $(f.field(stringify!($key), &mut self.$key, &Self::default().$key)?;)*
-                Ok(())
-            }
-        }
-        json_record!($type, $type::default());
-    };
-}
-
 record!(HoldDef, needs { at to }, may { length joint });
 record!(ClipDef, needs { at length clip }, may { file start speed looping blend_in blend_out });
-record!(ValueDef, needs { of parts }, may {});
+record!(ValueDef, needs { of parts }, may { off locked });
 record!(CutDef, needs { at }, may { camera blend });
-record!(SoundDef, needs { at sound }, may { event from volume length fade });
+record!(SoundDef, needs { at sound }, may { event from start volume length fade });
 record!(MarkDef, needs { at name }, may { to always });
+record!(NoteDef, needs { at text }, may { color });
 record!(LineDef, needs { at length text }, may { who });
 record!(ShotDef, needs { at length sequence }, may { start speed });
 
@@ -115,7 +145,11 @@ impl Record for RoleDef {
         f.field("size", &mut moves.size, &usual.moves.size)?;
         f.field("holds", &mut self.holds, &usual.holds)?;
         f.field("clips", &mut self.clips, &usual.clips)?;
-        f.field("values", &mut self.values, &usual.values)
+        f.field("values", &mut self.values, &usual.values)?;
+        f.field("off", &mut self.off, &usual.off)?;
+        f.field("locked", &mut self.locked, &usual.locked)?;
+        f.field("folder", &mut self.folder, &usual.folder)?;
+        f.field("color", &mut self.color, &usual.color)
     }
 }
 json_record!(RoleDef, RoleDef::default());
@@ -140,7 +174,8 @@ impl Record for SequenceDef {
                 $(f.field(stringify!($key), &mut self.$key, &usual.$key)?;)+
             };
         }
-        fields!(ends roles cuts sounds marks lines shots fade fade_color bars);
+        fields!(frames ends roles cuts sounds marks lines shots fade fade_color bars);
+        fields!(off locked notes);
         Ok(())
     }
 }

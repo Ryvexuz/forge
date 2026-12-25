@@ -56,17 +56,94 @@ impl Key {
     }
 }
 
-/// Keys with rising times. Before the first and after the last one the value stays.
+/// How a curve is before its first key, or after its last one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Past {
+    /// The value stays.
+    #[default]
+    Stay,
+    /// Straight on, the way it goes at that key.
+    On,
+    /// Its keys again and again.
+    Again,
+    /// Again and again, and each time from where it was.
+    Further,
+    /// Again and again, there and back.
+    Mirror,
+}
+
+/// Keys with rising times, and how it is before and after them.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Curve(pub Vec<Key>);
+pub struct Curve(pub Vec<Key>, pub [Past; 2]);
+
+impl From<Vec<Key>> for Curve {
+    fn from(keys: Vec<Key>) -> Self {
+        Self::new(keys)
+    }
+}
 
 impl Curve {
+    pub fn new(keys: Vec<Key>) -> Self {
+        Self(keys, [Past::Stay; 2])
+    }
+
     pub fn constant(value: f32) -> Self {
-        Self(vec![Key::new(0.0, value)])
+        Self::new(vec![Key::new(0.0, value)])
     }
 
     /// `None` without keys.
     pub fn at(&self, time: f64) -> Option<f32> {
+        let (first, last) = (self.0.first()?, self.0.last()?);
+        let (begin, end) = (f64::from(first.at), f64::from(last.at));
+        let past = match time {
+            time if time < begin => self.1[0],
+            time if time > end => self.1[1],
+            _ => Past::Stay,
+        };
+        let length = end - begin;
+        if past == Past::Stay || length <= 0.0 {
+            return self.between_keys(time);
+        }
+        let gone = time - begin;
+        let (round, inside) = ((gone / length).floor(), gone.rem_euclid(length));
+        match past {
+            Past::Stay | Past::Again => self.between_keys(begin + inside),
+            Past::On => {
+                let after = time > end;
+                let (key, from) = if after { (last, end) } else { (first, begin) };
+                let slope = f64::from(self.slope_out(after));
+                Some((f64::from(key.value) + slope * (time - from)) as f32)
+            }
+            Past::Further => {
+                let higher = f64::from(last.value) - f64::from(first.value);
+                let value = f64::from(self.between_keys(begin + inside)?);
+                Some((value + round * higher) as f32)
+            }
+            Past::Mirror => {
+                let back = round.rem_euclid(2.0) == 1.0;
+                let inside = if back { length - inside } else { inside };
+                self.between_keys(begin + inside)
+            }
+        }
+    }
+
+    /// The slope at the first key toward the time before it, or at the last one toward the time
+    /// after it.
+    fn slope_out(&self, after: bool) -> f32 {
+        let last = self.0.len() - 1;
+        let from = if after { last.checked_sub(1) } else { Some(0) };
+        let Some([a, b]) = from.and_then(|at| Some([self.0.get(at)?, self.0.get(at + 1)?])) else {
+            return 0.0;
+        };
+        match a.ease {
+            Ease::Hold => 0.0,
+            Ease::Linear => (b.value - a.value) / (b.at - a.at),
+            _ if after => self.handles(last)[0].slope,
+            _ => self.handles(0)[1].slope,
+        }
+    }
+
+    fn between_keys(&self, time: f64) -> Option<f32> {
         let next = self.0.partition_point(|key| f64::from(key.at) <= time);
         let Some(from) = next.checked_sub(1) else {
             return self.0.first().map(|key| key.value);
@@ -81,7 +158,7 @@ impl Curve {
         let (leave, arrive) = match key.ease {
             Ease::Hold => return Some(key.value),
             Ease::Linear => return Some((a + (b - a) * gone) as f32),
-            Ease::Smooth | Ease::Free { .. } => (self.leaves(from), self.arrives(next)),
+            Ease::Smooth | Ease::Free { .. } => (self.handles(from)[1], self.handles(next)[0]),
         };
         // Four points of a Bézier curve, over time and value.
         let (first, second) = (f64::from(leave.reach), f64::from(arrive.reach));
@@ -92,28 +169,29 @@ impl Curve {
         Some(value as f32)
     }
 
-    fn leaves(&self, at: usize) -> Handle {
+    /// How the curve arrives at a key and leaves it. What is before a key that is linear or holds
+    /// takes no notice of its own handles, nor does what is after one.
+    pub fn handles(&self, at: usize) -> [Handle; 2] {
         match self.0[at].ease {
-            Ease::Free { leave, .. } => leave,
-            _ => Handle::new(self.slope(at)),
-        }
-    }
-
-    fn arrives(&self, at: usize) -> Handle {
-        match self.0[at].ease {
-            Ease::Free { arrive, .. } => arrive,
-            _ => Handle::new(self.slope(at)),
+            Ease::Free { arrive, leave } => [arrive, leave],
+            _ => [Handle::new(self.slope(at)); 2],
         }
     }
 
     /// The slope at a key so that the curve has no corner there, and does not swing further than its
-    /// neighbours. The ends are flat, as is the top of a hill (Fritsch and Butland, 1984).
+    /// neighbours. The top of a hill is flat (Fritsch and Butland, 1984), and so are the
+    /// ends, unless the curve goes straight on there.
     pub fn slope(&self, at: usize) -> f32 {
         let around = at
             .checked_sub(1)
             .and_then(|before| Some([self.0.get(before)?, self.0.get(at)?, self.0.get(at + 1)?]));
         let Some([before, key, after]) = around else {
-            return 0.0;
+            let (first, after) = (at == 0, at > 0);
+            let on = self.1[usize::from(after)] == Past::On;
+            let near = if first { Some(0) } else { at.checked_sub(1) };
+            let near = near.filter(|_| on);
+            let ends = near.and_then(|at| Some([self.0.get(at)?, self.0.get(at + 1)?]));
+            return ends.map_or(0.0, |[a, b]| (b.value - a.value) / (b.at - a.at));
         };
         let (h0, h1) = (
             f64::from(key.at) - f64::from(before.at),
@@ -135,6 +213,78 @@ impl Curve {
             Some(key) if key.at == at => key.value = value,
             _ => self.0.insert(place, Key::new(at, value)),
         }
+    }
+
+    /// Adds a key that leaves the curve as it is, and says which one it is. What the keys around it
+    /// did on their own they do by hand afterwards. Only the way into a key that is linear or holds
+    /// can become a little different. `None` without any keys.
+    pub fn add(&mut self, at: f32) -> Option<usize> {
+        let value = self.at(at.into())?;
+        let place = self.0.partition_point(|key| key.at < at);
+        if self.0.get(place).is_some_and(|key| key.at == at) {
+            return Some(place);
+        }
+        let mut new = Key::new(at, value);
+        let inside = place > 0 && place < self.0.len();
+        if !inside {
+            self.0.insert(place, new);
+            return Some(place);
+        }
+        let (from, to) = (self.0[place - 1], self.0[place]);
+        // Smooth keys look at those beside them, which are others now.
+        for near in [place - 1, place] {
+            if self.0[near].ease == Ease::Smooth {
+                let [arrive, leave] = self.handles(near);
+                self.0[near].ease = Ease::Free { arrive, leave };
+            }
+        }
+        match from.ease {
+            Ease::Hold | Ease::Linear => new.ease = from.ease,
+            Ease::Smooth | Ease::Free { .. } => {
+                let length = f64::from(to.at) - f64::from(from.at);
+                let gone = (f64::from(at) - f64::from(from.at)) / length;
+                let (leave, arrive) = (self.handles(place - 1)[1], self.handles(place)[0]);
+                let (first, second) = (f64::from(leave.reach), f64::from(arrive.reach));
+                let way = [0.0, first, 1.0 - second, 1.0];
+                let u = when(way, gone);
+                let up =
+                    |handle: Handle| f64::from(handle.slope) * f64::from(handle.reach) * length;
+                let (a, b) = (f64::from(from.value), f64::from(to.value));
+                let height = [a, a + up(leave), b - up(arrive), b];
+                // The points of both halves (de Casteljau).
+                let halves = |p: [f64; 4]| {
+                    let mix = |a: f64, b: f64| a + (b - a) * u;
+                    let (p01, p12, p23) = (mix(p[0], p[1]), mix(p[1], p[2]), mix(p[2], p[3]));
+                    let (p012, p123) = (mix(p01, p12), mix(p12, p23));
+                    [p012, p123, mix(p012, p123)]
+                };
+                let ([t0, t1, t], [v0, v1, v]) = (halves(way), halves(height));
+                let share = |part: f64| part.clamp(0.0, 1.0) as f32;
+                let slope = |time: f64, value: f64, other: f32| match time.abs() > 1e-9 {
+                    true => (value / (time * length)) as f32,
+                    false => other,
+                };
+                let level = slope(t1 - t0, v1 - v0, 0.0);
+                new.ease = Ease::Free {
+                    arrive: Handle {
+                        slope: slope(t - t0, v - v0, level),
+                        reach: share((t - t0) / t),
+                    },
+                    leave: Handle {
+                        slope: slope(t1 - t, v1 - v, level),
+                        reach: share((t1 - t) / (1.0 - t)),
+                    },
+                };
+                if let Ease::Free { leave, .. } = &mut self.0[place - 1].ease {
+                    leave.reach = share(u * first / t);
+                }
+                if let Ease::Free { arrive, .. } = &mut self.0[place].ease {
+                    arrive.reach = share((1.0 - u) * second / (1.0 - t));
+                }
+            }
+        }
+        self.0.insert(place, new);
+        Some(place)
     }
 
     /// The last key's time.

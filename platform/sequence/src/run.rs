@@ -192,6 +192,12 @@ impl Sequence {
         if let Some(name) = named.find(|name| !known.contains(*name)) {
             return Err(format!("there is no role `{name}`, here or in a shot"));
         }
+        let def = def.heard();
+        let shots = if def.shots.is_empty() {
+            Vec::new()
+        } else {
+            shots
+        };
         Ok(Self {
             def,
             shots,
@@ -200,6 +206,7 @@ impl Sequence {
         })
     }
 
+    /// Without what is turned off.
     pub fn def(&self) -> &SequenceDef {
         &self.def
     }
