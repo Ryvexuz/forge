@@ -23,6 +23,7 @@ mod catalog;
 mod convert;
 mod expand;
 mod text;
+mod uses;
 mod validate;
 
 pub use assets::{Asset, AssetKind};

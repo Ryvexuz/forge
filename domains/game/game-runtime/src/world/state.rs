@@ -1212,6 +1212,11 @@ impl GameHost for World {
         self.screen.close(name);
     }
 
+    fn screen_file(&self, asset: &str) -> Result<Arc<game_ui::ScreenDef>, String> {
+        let screen = self.level.screens.get(asset).cloned();
+        screen.ok_or_else(|| format!("the level has no screen `{asset}`"))
+    }
+
     fn hold_mouse(&mut self, held: bool) {
         self.screen.hold_mouse(held);
     }

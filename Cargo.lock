@@ -1495,6 +1495,7 @@ dependencies = [
  "foundation",
  "game-runtime",
  "game-script",
+ "game-ui",
  "live-link",
  "vfx",
  "viewport-tools",
@@ -1558,6 +1559,7 @@ dependencies = [
 name = "game-ui"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "taffy",
  "text",
 ]
@@ -2162,9 +2164,11 @@ dependencies = [
  "game-editor",
  "game-runtime",
  "game-script",
+ "game-ui",
  "gpu",
  "graph-screen",
  "live-link",
+ "menu-screen",
  "preview-stage",
  "sound-screen",
  "studio-ui",
@@ -2341,6 +2345,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "menu-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "game-ui",
+ "gpu",
+ "live-link",
+ "preview-stage",
+ "studio-ui",
 ]
 
 [[package]]
@@ -3190,6 +3206,7 @@ name = "preview-stage"
 version = "0.1.0"
 dependencies = [
  "game-runtime",
+ "game-ui",
  "gpu",
  "live-link",
  "studio-ui",

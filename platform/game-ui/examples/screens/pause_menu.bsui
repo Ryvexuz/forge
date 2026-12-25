@@ -1,0 +1,154 @@
+{
+  "format": "game-screen",
+  "looks": {
+    "choice": {
+      "background": "#ffffff14",
+      "border": 1,
+      "border_color": "#ffffff20",
+      "focused": {
+        "background": "#ffb93a",
+        "color": "#1a1206",
+        "offset": [
+          8,
+          0
+        ]
+      },
+      "hover": {
+        "background": "#ffb93a",
+        "color": "#1a1206",
+        "offset": [
+          8,
+          0
+        ]
+      },
+      "justify": "center",
+      "padding": [
+        28,
+        14
+      ],
+      "pressed": {
+        "background": "#e9a020",
+        "scale": 0.98
+      },
+      "radius": 10,
+      "text_size": 32,
+      "transition": 0.14,
+      "weight": 600,
+      "width": 420
+    },
+    "heading": {
+      "text_size": 56,
+      "weight": 700
+    },
+    "panel": {
+      "background": [
+        "#1c222cf2",
+        "#12161df2",
+        90
+      ],
+      "border": 1,
+      "border_color": "#ffffff1f",
+      "ease": "out",
+      "enter": {
+        "opacity": 0,
+        "scale": 0.94
+      },
+      "gap": 18,
+      "leave": {
+        "opacity": 0,
+        "scale": 0.97
+      },
+      "padding": 44,
+      "radius": 22,
+      "shadow": [
+        "#000000a0",
+        60,
+        0,
+        24
+      ],
+      "transition": 0.22
+    }
+  },
+  "modal": true,
+  "root": {
+    "align": "center",
+    "background": "#05070cb0",
+    "children": [
+      {
+        "align": "center",
+        "children": [
+          {
+            "kind": "label",
+            "look": "heading",
+            "margin": [
+              0,
+              0,
+              0,
+              16
+            ],
+            "name": "title",
+            "text": "Paused"
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "text": "Go On"
+              }
+            ],
+            "focus": true,
+            "kind": "button",
+            "look": "choice",
+            "name": "resume"
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "text": "Start Again"
+              }
+            ],
+            "kind": "button",
+            "look": "choice",
+            "name": "restart"
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "text": "Settings"
+              }
+            ],
+            "kind": "button",
+            "look": "choice",
+            "name": "settings"
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "text": "Leave the Game"
+              }
+            ],
+            "kind": "button",
+            "look": "choice",
+            "name": "quit"
+          }
+        ],
+        "kind": "column",
+        "look": "panel",
+        "name": "panel"
+      }
+    ],
+    "enter": {
+      "opacity": 0
+    },
+    "justify": "center",
+    "kind": "column",
+    "leave": {
+      "opacity": 0
+    },
+    "transition": 0.2
+  },
+  "version": 1
+}

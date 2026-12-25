@@ -53,7 +53,7 @@ pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
 pub use models::{Animation, GraphEvent, Model, Rig, Rows, ShownPose, Triangles};
 pub use net::{Connection, HostOptions, JoinOptions, NETWORK_FILE, NetReport, NetSettings, Role};
 pub use online::{Company, Online, USUAL_PORT, invitation, serve};
-pub use overlay::Overlay;
+pub use overlay::{Overlay, draw_paint};
 pub use package::{PACKAGE_MANIFEST, Package, Player, export, is_package};
 pub use picture::{Picture, ShownEffect, ShownLight, ShownModel, View, lamps_of};
 pub use project::{LoadedLevel, Project, is_level};

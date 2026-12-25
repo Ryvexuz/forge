@@ -1,7 +1,7 @@
 # Menus and displays inside games
 
-A script builds a screen out of parts and shows it. It may do that as often as it likes, also in every
-frame: what is still there keeps its focus, its place in a list and its typed text, and only what
+A screen is made in the editor as a `.bsui` file, or a script builds it out of parts, or both. A script
+may show it as often as it likes, also in every frame: what is still there keeps its focus, its place in a list and its typed text, and only what
 changed moves to its new look.
 
 ```lua
@@ -17,6 +17,38 @@ local function pause()
 	}, { modal = true })
 end
 ```
+
+## Screens from files
+
+**Create > Menu or Display…** in the level editor makes a `.bsui` file. Its panel shows the screen as the
+game draws it. Parts are chosen, moved, sized and put in another order right there; double-click a text to
+write. **Try It** gives the mouse and the keys to the screen. Ready-made ones to start from are Main Menu,
+Pause Menu, Settings, Display and Conversation.
+
+```lua
+ui.open("pause", {
+	resume = { on_press = function() ui.close("pause") end },
+	score = { "Score ", points },
+	quit = false,
+})
+```
+
+The first is the asset name of the file (`asset pause screen "menus/pause.bsui"`), which is also the
+screen's name unless the options have another `name`. The table changes parts by their names in the file:
+
+- a text or a number becomes what is inside,
+- a table has the same entries as a part, such as `on_press`, `value` or `color`, over those of the file,
+- a part, such as `ui.label "…"`, goes in its place,
+- `false` leaves it out.
+
+A name that the file does not have is an error that lists those it has. `layer` and `modal` come from the
+file and can be given as with `ui.show`. `ui.part(file, parts)` gives the outermost part of a file for use
+inside others, such as one line of a list, as often as needed.
+
+The file is JSON: `"format": "game-screen"`, `"version": 1`, `layer`, `modal`, `looks` and `root`. A part
+has a `kind`, a `name`, the names below for how it looks, and `children`. `look` names one of the `looks`,
+which parts share; what a part has itself goes over it. Pictures and fonts are paths from the folder of
+the file.
 
 ## Parts
 
@@ -110,4 +142,3 @@ clips and an atlas of letters, which `gpu::flat` draws in one pass per picture.
 - Texts run from left to right or right to left by their letters, but rows do not turn around for
   languages that are written from the right.
 - Input methods for Chinese, Japanese and Korean type only what they have finished.
-- Screens are written by hand. There is no editor for them yet.

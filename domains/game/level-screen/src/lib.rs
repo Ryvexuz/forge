@@ -853,11 +853,11 @@ impl LevelScreen {
                     self.open_file(&path);
                 }
             }
-            "new_bank" | "new_effect" => {
-                let new = if id == "new_bank" {
-                    NEW_BANK
-                } else {
-                    NEW_EFFECT
+            "new_bank" | "new_effect" | "new_menu" => {
+                let new = match id {
+                    "new_bank" => NEW_BANK,
+                    "new_effect" => NEW_EFFECT,
+                    _ => NEW_MENU,
                 };
                 // Beside others of its kind, or what it is made of.
                 let mut others = new
@@ -1344,6 +1344,17 @@ const NEW_EFFECT: NewFile = NewFile {
     stem: "effect",
     near: &[AssetKind::Effect],
     create: effect_screen::create,
+};
+
+const NEW_MENU: NewFile = NewFile {
+    title: "New Menu or Display",
+    button: "Make Screen",
+    about: "What players see over the game: menus, health bars, conversations. Scripts open it \
+            with ui.open and fill in its parts by their names.",
+    ending: menu_screen::ENDING,
+    stem: "menu",
+    near: &[AssetKind::Screen],
+    create: menu_screen::create,
 };
 
 /// What came of the question for the name of a new file.

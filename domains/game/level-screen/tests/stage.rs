@@ -189,6 +189,18 @@ fn keep(image: &Image, name: &str) {
     }
 }
 
+/// The middle of the window without the panels around it.
+fn inside(image: &Image) -> Image {
+    let (width, height) = (780, 700);
+    let rows = (100..100 + height).map(|y| y * image.width + 310);
+    let pixels = rows.flat_map(|row| image.pixels[row..row + width].iter().copied());
+    Image {
+        width,
+        height,
+        pixels: pixels.collect(),
+    }
+}
+
 /// Pixels that clearly differ.
 fn changed(a: &Image, b: &Image) -> usize {
     let far = |(a, b): (&Color32, &Color32)| {
@@ -446,5 +458,32 @@ fn effects_burn_in_the_level_while_it_is_edited() {
     session.editor.delete_selected().unwrap();
     let after = window.settled();
     assert_eq!(window.screen.burning().count(), 0);
-    assert!(changed(&cold, &after) < 200, "it is as cold as before");
+    // The file stays in the level, and its properties list it now.
+    let moved = changed(&inside(&cold), &inside(&after));
+    assert!(moved < 200, "as cold as before, but {moved} pixels differ");
+}
+
+/// Every ready-made screen shows in its panel as a game draws it.
+#[test]
+fn a_menu_shows_in_its_panel() {
+    let _gpu = serial();
+    let folder = Folder::new("menus");
+    for (at, (_, text)) in game_ui::READY_MADE.iter().enumerate() {
+        std::fs::write(folder.0.join(format!("menu{at}.bsui")), text).unwrap();
+    }
+    menu_screen::create(&folder.0, "empty.bsui").unwrap();
+    let mut window = Window::open(&folder);
+    window.screen.open_file("empty.bsui");
+    window.settled();
+    let empty = window.settled();
+    keep(&empty, "menu empty");
+    for (at, (name, _)) in game_ui::READY_MADE.iter().enumerate() {
+        window.screen.open_file(&format!("menu{at}.bsui"));
+        window.settled();
+        let shown = window.settled();
+        keep(&shown, &format!("menu {name}"));
+        let drawn = changed(&empty, &shown);
+        assert!(drawn > 5000, "{name}: only {drawn} pixels differ");
+        assert_eq!(changed(&shown, &window.settled()), 0, "{name} stands still");
+    }
 }

@@ -9,6 +9,7 @@ description = "A small 3D view inside an editor of Studio, drawn by the renderer
 
 [dependencies]
 game-runtime = { path = "../game-runtime" }
+game-ui = { path = "../../../platform/game-ui" }
 gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 studio-ui = { path = "../../../platform/ui" }

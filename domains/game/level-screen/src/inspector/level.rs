@@ -1,13 +1,14 @@
 //! Properties of the level itself: gravity, wind, sky, sun and fog.
 
+use std::collections::BTreeSet;
 use std::f64::consts::FRAC_PI_2;
 
 use game_editor::session::Session;
 use live_link::level_document::{AssetKind, Fog, Sun, WorldSettings};
 use studio_ui::controls::color::ColorSpec;
 use studio_ui::controls::number::NumberSpec;
-use studio_ui::controls::property::{PropertyGrid, Rows};
-use studio_ui::{Edit, Ui};
+use studio_ui::controls::property::{AssetSpec, PropertyGrid, Rows};
+use studio_ui::{Edit, Icon, Ui};
 
 use super::{Files, Steps, asset_path, file_row, from_zero, keep, tidy};
 
@@ -115,6 +116,54 @@ pub fn show(ui: &mut Ui, session: &mut Session, steps: &mut Steps, filter: &str,
         rows.section("Sky", |rows| sky(rows, &mut world, files));
         rows.section("Sun", |rows| sun(rows, &mut world));
         rows.section("Fog", |rows| fog(rows, &mut world));
+        rows.section("Files for Scripts", |rows| others(rows, &mut world, files));
+    });
+}
+
+/// Files that only scripts use, such as menus, effects and sounds that come later. Each has the
+/// name that scripts call it by.
+fn others(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
+    let all = world.session.other_files().to_vec();
+    for file in &all {
+        let ending = |path: &str| path.rsplit('/').next().map(str::to_owned);
+        let short = ending(&file.path).unwrap_or_default();
+        let twice = all
+            .iter()
+            .filter(|other| ending(&other.path).as_ref() == Some(&short));
+        // Two of the same name in different folders.
+        let label = if twice.count() > 1 {
+            &file.path
+        } else {
+            &short
+        };
+        let mut name = file.name.clone();
+        let (edit, gone) = rows.removable_text(label, &mut name);
+        world.steps.apply(world.session, edit, |session, token| {
+            session.rename_file(&file.name, name.trim(), token)
+        });
+        let edit = Edit::instant_if(gone);
+        world.steps.apply(world.session, edit, |session, token| {
+            session.remove_file(&file.name, token)
+        });
+    }
+    let table = &world.session.editor.level().assets;
+    let known: BTreeSet<&str> = table.values().map(|asset| asset.path.as_str()).collect();
+    let mut available: Vec<&str> = (files.values().flatten().map(String::as_str))
+        .filter(|path| !known.contains(path))
+        .collect();
+    available.sort_unstable();
+    let spec = AssetSpec {
+        kind: "",
+        icon: Icon::Plus,
+        available: &available,
+    };
+    let mut new = [None];
+    let edit = rows.asset("Add", &mut new, spec);
+    let [Some(path)] = new else {
+        return;
+    };
+    world.steps.apply(world.session, edit, |session, token| {
+        session.use_file(&path, "Add File", token).map(drop)
     });
 }
 

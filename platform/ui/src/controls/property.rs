@@ -37,7 +37,7 @@ pub struct AssetDrag {
 /// What an asset slot takes and offers.
 #[derive(Clone, Copy, Debug)]
 pub struct AssetSpec<'a> {
-    /// Has to be the same as [`AssetDrag::kind`].
+    /// Has to be the same as [`AssetDrag::kind`]. Empty takes every kind.
     pub kind: &'a str,
     pub icon: Icon,
     /// Everything the slot can be set to, as paths.
@@ -494,29 +494,24 @@ impl<'a> Rows<'_, 'a> {
     /// Text that counts only when it is typed in full, for names and the like
     /// that a half typed one could not be.
     pub fn whole_text(&mut self, name: &str, values: &mut [String]) -> Edit {
-        let same = same(values);
         let mut done = Edit::NONE;
         self.row(name, None, |ui, id, width| {
-            let draft = id.with("draft");
-            let kept: Option<String> = ui.data(|data| data.get_temp(draft));
-            let first = values.first().filter(|_| same).cloned().unwrap_or_default();
-            let mut text = kept.unwrap_or_else(|| first.clone());
-            let out = TextField::new(name)
-                .hint(if same { "" } else { "Mixed" })
-                .width(width)
-                .id(id)
-                .show(ui, &mut text);
-            if out.edit.committed || out.edit.cancelled {
-                ui.data_mut(|data| data.remove::<String>(draft));
-                if out.edit.committed && text != first {
-                    values.fill(text);
-                    done = Edit::INSTANT;
-                }
-            } else if out.response.has_focus() {
-                ui.data_mut(|data| data.insert_temp(draft, text));
-            } else {
-                ui.data_mut(|data| data.remove::<String>(draft));
-            }
+            done = whole_text(ui, id, name, values, width);
+        });
+        done
+    }
+
+    /// The same as [`Self::whole_text`] for one of a list, which can go. The
+    /// second is `true` if it was asked to.
+    pub fn removable_text(&mut self, name: &str, value: &mut String) -> (Edit, bool) {
+        let mut done = (Edit::NONE, false);
+        self.row(name, None, |ui, id, width| {
+            let room = width - size::CONTROL - 2.0;
+            done.0 = whole_text(ui, id, name, std::slice::from_mut(value), room);
+            ui.add_space(2.0);
+            let label = format!("Remove {name}");
+            let button = Button::icon_only(Icon::Trash, &label).size(size::CONTROL);
+            done.1 = ui.add(button).clicked();
         });
         done
     }
@@ -594,6 +589,31 @@ pub fn section_heading(ui: &mut Ui, title: &str, mut open: bool) -> bool {
     open
 }
 
+fn whole_text(ui: &mut Ui, id: Id, name: &str, values: &mut [String], width: f32) -> Edit {
+    let same = same(values);
+    let draft = id.with("draft");
+    let kept: Option<String> = ui.data(|data| data.get_temp(draft));
+    let first = values.first().filter(|_| same).cloned().unwrap_or_default();
+    let mut text = kept.unwrap_or_else(|| first.clone());
+    let out = TextField::new(name)
+        .hint(if same { "" } else { "Mixed" })
+        .width(width)
+        .id(id)
+        .show(ui, &mut text);
+    if out.edit.committed || out.edit.cancelled {
+        ui.data_mut(|data| data.remove::<String>(draft));
+        if out.edit.committed && text != first {
+            values.fill(text);
+            return Edit::INSTANT;
+        }
+    } else if out.response.has_focus() {
+        ui.data_mut(|data| data.insert_temp(draft, text));
+    } else {
+        ui.data_mut(|data| data.remove::<String>(draft));
+    }
+    Edit::NONE
+}
+
 #[derive(Clone, Default)]
 struct SlotState {
     query: String,
@@ -626,8 +646,9 @@ fn asset_slot(
     });
 
     let mut new: Option<Option<String>> = None;
+    let takes = |asset: &AssetDrag| spec.kind.is_empty() || asset.kind == spec.kind;
     let dragged = DragAndDrop::payload::<AssetDrag>(ui.ctx());
-    let mut fits = enabled && dragged.is_some_and(|asset| asset.kind == spec.kind);
+    let mut fits = enabled && dragged.is_some_and(|asset| takes(&asset));
     let mut over = fits && response.contains_pointer();
     if fits && let Some(asset) = response.dnd_release_payload::<AssetDrag>() {
         new = Some(Some(asset.path.clone()));
@@ -635,7 +656,7 @@ fn asset_slot(
     // Of several assets, the first one that fits.
     let fitting = |carried: &drag::Carried| {
         let assets = carried.items::<AssetDrag>()?;
-        assets.iter().find(|asset| asset.kind == spec.kind).cloned()
+        assets.iter().find(|asset| takes(asset)).cloned()
     };
     fits |= enabled && drag::carried(ui.ctx()).is_some_and(|it| fitting(&it).is_some());
     if let Some(held) = drag::quietly_over(ui, &response, |it| fitting(it).is_some()) {

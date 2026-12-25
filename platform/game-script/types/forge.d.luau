@@ -240,6 +240,18 @@ declare ui: {
 	) -> (),
 	close: (name: string) -> (),
 	is_open: (name: string) -> boolean,
+
+	-- Opens a screen that was made in the editor, by its asset name. `parts` says what to change,
+	-- by the names of its parts: a text or number is what is inside, a table has the same entries
+	-- as a part (such as on_press), another part goes in its place, and false leaves it out.
+	-- The layer and whether it is modal are those of the file. The screen is called like the file.
+	open: (
+		file: string,
+		parts: { [string]: UiPart | string | number | boolean }?,
+		options: { name: string?, layer: number?, modal: boolean?, on: Entity?, at: vector? }?
+	) -> (),
+	-- The same as a part, to put it into others, such as one row of a list.
+	part: (file: string, parts: { [string]: UiPart | string | number | boolean }?) -> UiPart,
 }
 
 declare save: {

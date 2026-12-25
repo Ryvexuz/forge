@@ -83,7 +83,8 @@ the entity is gone, and `effects.play("sparks", { at = hit.point, direction = hi
 cannot ask about them.
 
 `ui.show("pause", ui.column { ... }, { modal = true })` opens a menu or display made of parts, whose
-functions run when the player uses it; [SCREENS.md](../game-ui/docs/SCREENS.md) lists the parts.
+functions run when the player uses it. `ui.open("pause", { resume = { on_press = go_on } })` opens one that
+was made in the editor and fills in its parts by name; [SCREENS.md](../game-ui/docs/SCREENS.md) lists the parts.
 
 A game should do this in every fixed step: record input, call `control`, move physics, call
 `fixed_update` with the contacts, then carry out the level request, if any.

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use game_runtime::world::{Ground, Overlay, Show, lamps_of};
 use gpu::scene::{Detail, SceneRenderer};
 use live_link::level_document::Terrain;
-use preview_stage::PreviewStage;
+use preview_stage::{PreviewStage, SheetStage};
 use studio_ui::TextureId;
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::picture::Picture;
@@ -46,6 +46,8 @@ pub struct Stage {
     problems: Vec<String>,
     /// For files beside the level that have a 3D view, by path.
     small: BTreeMap<String, PreviewStage>,
+    /// For the flat pictures of menus.
+    sheets: BTreeMap<String, SheetStage>,
     /// [`GpuOutput::generation`] of the device that all of this is on.
     generation: u64,
 }
@@ -72,6 +74,7 @@ impl Stage {
             level: None,
             problems: Vec::new(),
             small: BTreeMap::new(),
+            sheets: BTreeMap::new(),
             generation: output.generation(),
         })
     }
@@ -85,6 +88,7 @@ impl Stage {
         self.target.renew();
         // Its texture went with the old device.
         self.small.clear();
+        self.sheets.clear();
         self.forget();
         Ok(())
     }
@@ -152,6 +156,21 @@ impl Stage {
                     stage.draw(output, &scene)?;
                     pictures.extend(stage.picture().map(|picture| (path.to_owned(), picture)));
                 }
+            }
+        }
+        if !lost {
+            let shown: Vec<String> = (screen.beside.sheets())
+                .map(|(path, _)| path.to_owned())
+                .collect();
+            let gone = self.sheets.extract_if(.., |path, _| !shown.contains(path));
+            for (_, mut stage) in gone {
+                stage.close(output);
+            }
+            for (path, sheet) in screen.beside.sheets() {
+                let stage =
+                    (self.sheets.entry(path.to_owned())).or_insert_with(|| SheetStage::new(output));
+                stage.draw(output, &sheet)?;
+                pictures.extend(stage.picture().map(|picture| (path.to_owned(), picture)));
             }
         }
         let changed = pictures != screen.beside.pictures;
@@ -289,6 +308,9 @@ impl Stage {
     /// the output goes, too.
     pub fn close(&mut self, output: &mut GpuOutput) {
         self.target.close(output);
+        for mut stage in std::mem::take(&mut self.sheets).into_values() {
+            stage.close(output);
+        }
         for mut stage in std::mem::take(&mut self.small).into_values() {
             stage.close(output);
         }

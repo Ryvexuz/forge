@@ -1,0 +1,266 @@
+{
+  "format": "game-screen",
+  "looks": {
+    "plate": {
+      "background": "#0a0d12a0",
+      "gap": 10,
+      "padding": [
+        22,
+        14
+      ],
+      "radius": 14
+    },
+    "quiet": {
+      "color": "#ffffffa0",
+      "text_size": 20
+    }
+  },
+  "root": {
+    "children": [
+      {
+        "bottom": 48,
+        "children": [
+          {
+            "align": "baseline",
+            "children": [
+              {
+                "kind": "label",
+                "look": "quiet",
+                "text": "Health"
+              },
+              {
+                "kind": "label",
+                "name": "health_text",
+                "text": "75",
+                "weight": 700
+              }
+            ],
+            "justify": "between",
+            "kind": "row"
+          },
+          {
+            "background": "#00000080",
+            "border": 2,
+            "border_color": "#ffffff30",
+            "children": [
+              {
+                "background": [
+                  "#ff5a4d",
+                  "#d92b3a",
+                  90
+                ],
+                "bottom": 0,
+                "kind": "row",
+                "left": 0,
+                "name": "health",
+                "top": 0,
+                "transition": 0.25,
+                "width": "75%"
+              }
+            ],
+            "clip": true,
+            "height": 22,
+            "kind": "stack",
+            "radius": 11,
+            "width": 380
+          },
+          {
+            "align": "baseline",
+            "children": [
+              {
+                "kind": "label",
+                "look": "quiet",
+                "text": "Strength"
+              },
+              {
+                "kind": "label",
+                "name": "strength_text",
+                "text": "60",
+                "weight": 700
+              }
+            ],
+            "justify": "between",
+            "kind": "row"
+          },
+          {
+            "background": "#00000080",
+            "border": 2,
+            "border_color": "#ffffff30",
+            "children": [
+              {
+                "background": [
+                  "#ffd257",
+                  "#eda31b",
+                  90
+                ],
+                "bottom": 0,
+                "kind": "row",
+                "left": 0,
+                "name": "strength",
+                "top": 0,
+                "transition": 0.25,
+                "width": "60%"
+              }
+            ],
+            "clip": true,
+            "height": 22,
+            "kind": "stack",
+            "radius": 11,
+            "width": 380
+          }
+        ],
+        "kind": "column",
+        "left": 48,
+        "look": "plate",
+        "name": "vitals"
+      },
+      {
+        "children": [
+          {
+            "color": "#ffb93a",
+            "kind": "label",
+            "look": "quiet",
+            "text": "Goal",
+            "weight": 700
+          },
+          {
+            "kind": "label",
+            "name": "goal_text",
+            "text": "Find the key to the gate"
+          }
+        ],
+        "kind": "column",
+        "left": 48,
+        "look": "plate",
+        "max_width": 520,
+        "name": "goal",
+        "top": 48
+      },
+      {
+        "align": "center",
+        "children": [
+          {
+            "background": [
+              "#ffe07a",
+              "#e8a117",
+              90
+            ],
+            "border": 2,
+            "border_color": "#fff3c0",
+            "height": 26,
+            "kind": "row",
+            "radius": 13,
+            "width": 26
+          },
+          {
+            "kind": "label",
+            "name": "coins_text",
+            "text": "0",
+            "text_size": 34,
+            "weight": 700
+          }
+        ],
+        "kind": "row",
+        "look": "plate",
+        "name": "coins",
+        "right": 48,
+        "top": 48
+      },
+      {
+        "align": "baseline",
+        "bottom": 48,
+        "children": [
+          {
+            "kind": "label",
+            "name": "ammo_text",
+            "text": "12",
+            "text_size": 64,
+            "weight": 700
+          },
+          {
+            "kind": "label",
+            "look": "quiet",
+            "name": "ammo_left",
+            "text": "/ 48",
+            "text_size": 30
+          }
+        ],
+        "kind": "row",
+        "look": "plate",
+        "name": "ammo",
+        "right": 48
+      },
+      {
+        "background": "#fff",
+        "border": 1,
+        "border_color": "#00000090",
+        "height": 8,
+        "kind": "row",
+        "left": "50%",
+        "margin": [
+          -4,
+          -4,
+          0,
+          0
+        ],
+        "name": "aim",
+        "radius": 4,
+        "top": "50%",
+        "width": 8
+      },
+      {
+        "bottom": 180,
+        "children": [
+          {
+            "align": "center",
+            "children": [
+              {
+                "background": "#fff",
+                "children": [
+                  {
+                    "kind": "label",
+                    "name": "hint_key",
+                    "text": "E",
+                    "weight": 700
+                  }
+                ],
+                "color": "#111",
+                "kind": "row",
+                "padding": [
+                  14,
+                  4
+                ],
+                "radius": 8,
+                "text_shadow": [
+                  "#0000",
+                  0
+                ]
+              },
+              {
+                "kind": "label",
+                "name": "hint_text",
+                "text": "Open the door"
+              }
+            ],
+            "kind": "row",
+            "look": "plate"
+          }
+        ],
+        "justify": "center",
+        "kind": "row",
+        "left": "25%",
+        "name": "hint",
+        "right": "25%"
+      }
+    ],
+    "kind": "stack",
+    "text_shadow": [
+      "#000000c0",
+      6,
+      0,
+      2
+    ],
+    "through": true
+  },
+  "version": 1
+}

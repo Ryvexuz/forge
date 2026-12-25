@@ -908,3 +908,51 @@ fn effects_go_on_in_the_level_and_hit_what_is_there() {
     h.settle();
     assert!(h.state.screen.burning().shown().is_empty());
 }
+
+#[test]
+fn a_menu_is_made_and_put_into_the_level_for_scripts() {
+    let folder = Folder::new("menu-panel");
+    let mut h = open(&folder);
+    pick_menu(&mut h, "Create", "Menu or Display…");
+    h.click(Role::Button, "Make Screen");
+    let path = folder.0.join("menu.bsui");
+    assert!(path.exists(), "{}", text(&h));
+    until(&mut h, "the new file", |h| {
+        !text(h).contains("looking for files")
+    });
+    h.state.screen.session_mut().editor.select([]);
+    h.settle();
+    fill(
+        &mut h,
+        Role::TextInput,
+        "Filter properties",
+        "files for scripts",
+    );
+    let files = level(&h).assets.len();
+    h.click(Role::ComboBox, "Add");
+    h.type_text("bsui");
+    h.key(Key::Enter);
+    assert_eq!(level(&h).assets["menu"].path, "menu.bsui", "{}", text(&h));
+    fill(&mut h, Role::TextInput, "menu.bsui", "start");
+    assert_eq!(level(&h).assets["start"].path, "menu.bsui");
+    assert_eq!(level(&h).assets.len(), files + 1);
+
+    // Its own steps, and saving it tells the level.
+    let hash = level(&h).assets["start"].sha256.clone();
+    h.state.screen.open_file("menu.bsui");
+    h.settle();
+    h.click(Role::Button, "Add Part");
+    h.click(Role::Button, "Text");
+    let Some(Editor::Menu(menu)) = h.state.screen.editor_of("menu.bsui") else {
+        panic!("the menu is open");
+    };
+    assert_eq!(menu.screen().root.children.len(), 1);
+    assert!(menu.is_dirty());
+    h.key_with(ctrl(), Key::S);
+    h.settle();
+    h.state.screen.session_mut().save(false).unwrap();
+    assert_ne!(level(&h).assets["start"].sha256, hash);
+
+    h.click(Role::Button, "Remove menu.bsui");
+    assert_eq!(level(&h).assets.len(), files);
+}

@@ -7,12 +7,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use foundation::hash::Fnv1a64Hasher;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use game_ui::{Node, When};
+use game_ui::{Node, ScreenDef, When};
 use live_link::level_document::{
     AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, LevelDocument, PrefabInstance,
     ResolvedEntity, Shape,
@@ -85,6 +86,9 @@ pub struct World {
     pub texts: BTreeMap<String, ScreenText>,
     pub menus: BTreeMap<String, Menu>,
     pub screens: BTreeMap<String, (Node, ScreenOptions)>,
+    /// Screen files of the level by asset name. Their pictures and fonts are named as they are
+    /// in the files.
+    pub screen_files: BTreeMap<String, Arc<ScreenDef>>,
     pub mouse_held: bool,
     /// Sounds that were started and not stopped, by handle.
     pub sounds: BTreeMap<u64, SoundRequest>,
@@ -123,6 +127,8 @@ pub struct World {
 /// Levels, scripts and the state of one running game.
 pub struct HeadlessGame {
     levels: BTreeMap<String, LevelDocument>,
+    /// By path.
+    screens: BTreeMap<String, Arc<ScreenDef>>,
     world: World,
     scripts: ScriptRuntime,
     seed: u64,
@@ -142,6 +148,7 @@ impl HeadlessGame {
         let shown = |path: &Path, error: String| format!("{}: {error}", path.display());
         let mut levels = BTreeMap::new();
         let mut scripts = BTreeMap::new();
+        let mut screens = BTreeMap::new();
         for entry in std::fs::read_dir(&folder).map_err(|e| shown(&folder, e.to_string()))? {
             let path = entry.map_err(|e| shown(&folder, e.to_string()))?.path();
             if path.extension().is_none_or(|ending| ending != "bslevel") {
@@ -153,22 +160,45 @@ impl HeadlessGame {
                 let bytes = level
                     .read_asset(root, name)
                     .map_err(|e| shown(&path, e.to_string()))?;
-                if asset.kind == AssetKind::Script {
-                    let text = String::from_utf8(bytes)
-                        .map_err(|_| format!("{} is not UTF-8 text", asset.path))?;
-                    scripts.insert(asset.path.clone(), text);
+                let text = || {
+                    let text = String::from_utf8(bytes);
+                    text.map_err(|_| format!("{} is not UTF-8 text", asset.path))
+                };
+                match asset.kind {
+                    AssetKind::Script => {
+                        scripts.insert(asset.path.clone(), text()?);
+                    }
+                    AssetKind::Screen => {
+                        let screen = ScreenDef::from_json(&text()?);
+                        let screen = screen.map_err(|e| format!("{}: {e}", asset.path))?;
+                        screens.insert(asset.path.clone(), Arc::new(screen));
+                    }
+                    _ => {}
                 }
             }
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
             levels.insert(name.into_owned(), level);
         }
-        Self::new(levels, &scripts, first, actions, limits, seed)
+        Self::with_screens(levels, &scripts, screens, first, actions, limits, seed)
     }
 
     /// `scripts` maps paths to source text. `actions` are the input actions scripts may ask for.
     pub fn new(
         levels: BTreeMap<String, LevelDocument>,
         scripts: &BTreeMap<String, String>,
+        first: &str,
+        actions: &[&str],
+        limits: ScriptLimits,
+        seed: u64,
+    ) -> Result<Self, String> {
+        let screens = BTreeMap::new();
+        Self::with_screens(levels, scripts, screens, first, actions, limits, seed)
+    }
+
+    fn with_screens(
+        levels: BTreeMap<String, LevelDocument>,
+        scripts: &BTreeMap<String, String>,
+        screens: BTreeMap<String, Arc<ScreenDef>>,
         first: &str,
         actions: &[&str],
         limits: ScriptLimits,
@@ -190,6 +220,7 @@ impl HeadlessGame {
                 ..World::new(first, LevelDocument::new(first))
             },
             levels,
+            screens,
             scripts: runtime,
             seed,
         };
@@ -216,6 +247,12 @@ impl HeadlessGame {
             player: old.player,
             ..World::new(name, level)
         };
+        let assets = self.world.level.assets.iter();
+        let screens = assets.filter_map(|(name, asset)| {
+            let screen = self.screens.get(&asset.path)?;
+            Some((name.clone(), screen.clone()))
+        });
+        self.world.screen_files = screens.collect();
         for (id, binding) in self.world.add(entities)? {
             self.scripts.attach(id, binding);
         }
@@ -394,6 +431,7 @@ impl World {
             texts: BTreeMap::new(),
             menus: BTreeMap::new(),
             screens: BTreeMap::new(),
+            screen_files: BTreeMap::new(),
             mouse_held: false,
             sounds: BTreeMap::new(),
             sound_params: BTreeMap::new(),
@@ -1055,6 +1093,11 @@ impl GameHost for World {
 
     fn close_screen(&mut self, name: &str) {
         self.screens.remove(name);
+    }
+
+    fn screen_file(&self, asset: &str) -> Result<Arc<ScreenDef>, String> {
+        let file = self.screen_files.get(asset).cloned();
+        file.ok_or_else(|| format!("the level has no screen `{asset}`"))
     }
 
     fn hold_mouse(&mut self, held: bool) {

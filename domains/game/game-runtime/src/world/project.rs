@@ -9,6 +9,7 @@ use animation_core::graph::AnimGraph;
 use animation_core::graph_def::GraphDef;
 use asset_db::catalog::resolve_uri;
 use game_physics::Prepared;
+use game_ui::{FileUse, ScreenDef};
 use live_link::level_document::{
     Animation, Asset, AssetKind, Components, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity,
     Shape,
@@ -74,6 +75,8 @@ pub struct LoadedLevel {
     /// Sound banks parsed and checked against the level's sound assets.
     pub banks: LevelSoundBanks,
     pub effects: BTreeMap<String, Arc<LoadedEffect>>,
+    /// Menus and displays that were made in an editor. They name files as the level does.
+    pub screens: BTreeMap<String, Arc<ScreenDef>>,
     pub ground: Option<Ground>,
     /// Animation graphs as in their files.
     pub(super) graph_files: BTreeMap<String, Arc<GraphDef>>,
@@ -168,6 +171,7 @@ enum Loaded {
     Script(String),
     Graph(GraphDef),
     Effect(LoadedEffect),
+    Screen(ScreenDef),
     Bank(SoundBank),
     Model(Arc<Model>),
     Texture(Vec<u8>),
@@ -214,6 +218,7 @@ impl Loader {
             fonts: BTreeMap::new(),
             banks: LevelSoundBanks::default(),
             effects: BTreeMap::new(),
+            screens: BTreeMap::new(),
             ground: document.terrain.as_ref().map(Ground::new),
             graph_files: BTreeMap::new(),
             graphs: BTreeMap::new(),
@@ -231,6 +236,7 @@ impl Loader {
                     | AssetKind::Script
                     | AssetKind::Animation
                     | AssetKind::Effect
+                    | AssetKind::Screen
                     | AssetKind::SoundBank
             )
         };
@@ -279,6 +285,9 @@ impl Loader {
                 Ok(Loaded::Effect(effect)) => {
                     loaded.effects.insert(asset_name, Arc::new(effect));
                 }
+                Ok(Loaded::Screen(screen)) => {
+                    loaded.screens.insert(asset_name, Arc::new(screen));
+                }
                 Ok(Loaded::Bank(bank)) => {
                     loaded.banks.banks.insert(asset_name, Arc::new(bank));
                 }
@@ -321,6 +330,20 @@ impl Loader {
                     _ => Err(format!("`{file}` is no picture")),
                 }
             })?),
+            AssetKind::Screen => {
+                let mut screen = ScreenDef::from_json(&text()?)?;
+                screen.files_mut(&mut |what, file| {
+                    let (name, found) = neighbour(&self.document, asset, file)?;
+                    match (what, found.kind) {
+                        (FileUse::Picture, AssetKind::Texture)
+                        | (FileUse::Font, AssetKind::Font) => file.clone_from(name),
+                        (FileUse::Picture, _) => return Err(format!("`{file}` is no picture")),
+                        (FileUse::Font, _) => return Err(format!("`{file}` is no font")),
+                    }
+                    Ok(())
+                })?;
+                Loaded::Screen(screen)
+            }
             AssetKind::Model => Loaded::Model(Arc::new(self.files.model(&self.document, name)?)),
             AssetKind::Texture => Loaded::Texture(bytes()?),
             AssetKind::Sound => Loaded::Sound(bytes()?),
@@ -351,7 +374,10 @@ impl LoadedLevel {
     /// The assets that have to be there at the start of a level in parts, besides what is small.
     fn used(&self) -> BTreeSet<String> {
         let mut out: BTreeSet<String> = self.document.world.sky.texture.iter().cloned().collect();
-        // Any script can start an effect at any time.
+        // Any script can open a screen or start an effect at any time.
+        let files = self.screens.values().flat_map(|screen| screen.files());
+        let pictures = files.filter(|(what, _)| *what == FileUse::Picture);
+        out.extend(pictures.map(|(_, name)| name));
         let effects = self.effects.values();
         out.extend(effects.flat_map(|effect| effect.pictures.values().cloned()));
         for entity in &self.entities {

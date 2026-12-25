@@ -289,3 +289,127 @@ fn a_huge_screen_stops_at_the_work_limit() {
     let faults = game.scripts_mut().take_faults();
     assert_eq!(faults[0].kind, game_script::FaultKind::Budget, "{faults:?}");
 }
+
+const PAUSE: &str = r##"{
+  "format": "game-screen", "version": 1, "layer": 5, "modal": true,
+  "looks": { "choice": { "text_size": 32, "hover": { "scale": 1.05, "color": "#f00" } } },
+  "root": { "kind": "column", "children": [
+    { "kind": "label", "name": "score", "text": ["Score ", { "text": "0", "weight": 700 }], "text_size": 40 },
+    { "kind": "button", "name": "resume", "look": "choice",
+      "children": [{ "kind": "label", "name": "resume_text", "text": "Go On" }] },
+    { "kind": "image", "name": "face", "picture": "one" },
+    { "kind": "row", "name": "list" },
+    { "kind": "slider", "name": "volume", "value": 0.5 }
+  ] }
+}"##;
+
+fn with_file(body: &str) -> HeadlessGame {
+    let mut game = show(body);
+    let pause = game_ui::ScreenDef::from_json(PAUSE).unwrap();
+    let world = game.parts().1;
+    world.screen_files.insert("pause".to_owned(), pause.into());
+    game
+}
+
+#[test]
+fn a_screen_from_a_file_opens_as_it_is() {
+    let mut game = with_file(r#"ui.open("pause")"#);
+    steps(&mut game, 1);
+    no_faults(&mut game);
+    let (node, options) = &game.world().screens["pause"];
+    let place = None;
+    assert_eq!(
+        *options,
+        ScreenOptions {
+            layer: 5,
+            modal: true,
+            place
+        }
+    );
+    let file = game_ui::ScreenDef::from_json(PAUSE)
+        .unwrap()
+        .node()
+        .unwrap();
+    assert_eq!(*node, file);
+}
+
+#[test]
+fn scripts_fill_in_the_parts_of_a_file_by_name() {
+    let mut game = with_file(
+        r##"
+        ui.open("pause", {
+            score = { "Score ", 12 },
+            resume = { on_press = function() ui.close("p") print("go on") end, hover = { scale = 2 } },
+            resume_text = "Back to it",
+            face = "two",
+            list = { gap = 4, "a", ui.part("pause", { resume = false, volume = false, score = ui.label "own" }) },
+            volume = { value = 0.75, on_change = function(v) print(v) end },
+        }, { name = "p", modal = false })
+        "##,
+    );
+    steps(&mut game, 1);
+    no_faults(&mut game);
+    let options = game.world().screens["p"].1;
+    assert_eq!((options.layer, options.modal), (5, false));
+    let node = root(&game, "p");
+    let text = |node: &Node| match &node.kind {
+        Kind::Text(spans) => spans.iter().map(|s| &*s.text).collect::<String>(),
+        other => panic!("{other:?}"),
+    };
+    let [score, resume, face, list, volume] = &node.children[..] else {
+        panic!("{node:?}");
+    };
+    assert_eq!(text(score), "Score 12");
+    assert_eq!(score.props, [Prop::TextSize(40.0)]);
+    assert_eq!(text(&resume.children[0]), "Back to it");
+    let (_, hover) = resume
+        .states
+        .iter()
+        .rfind(|(s, _)| *s == State::Hover)
+        .unwrap();
+    assert!(hover.contains(&Prop::Scale(2.0)) && hover.contains(&Prop::Color(RED)));
+    assert!(matches!(&face.kind, Kind::Image { asset, .. } if asset == "two"));
+    assert_eq!(list.props, [Prop::Gap([4.0; 2])]);
+    assert_eq!(text(&list.children[0]), "a");
+    let inner = &list.children[1];
+    assert_eq!(inner.children.len(), 3, "two are left out");
+    assert_eq!(text(&inner.children[0]), "own");
+    assert_eq!(inner.children[0].key.as_deref(), Some("score"));
+    assert!(matches!(volume.kind, Kind::Slider { value, .. } if value == 0.75));
+
+    game.use_screen("p", "volume", When::Change, Some(ScriptValue::Number(0.25)))
+        .unwrap();
+    game.use_screen("p", "resume", When::Press, None).unwrap();
+    steps(&mut game, 1);
+    no_faults(&mut game);
+    assert_eq!(printed(&game), ["0.25", "go on"]);
+    assert!(!game.world().screens.contains_key("p"));
+}
+
+#[test]
+fn mistakes_with_files_say_what_there_is() {
+    let says = |body: &str| {
+        let mut game = with_file(body);
+        steps(&mut game, 1);
+        let faults = game.scripts_mut().take_faults();
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        faults[0].message.clone()
+    };
+    let error = says(r#"ui.open("pause", { resum = false })"#);
+    assert!(
+        error.contains("the screen `pause` has no part `resum`, only `score`, `resume`"),
+        "{error}"
+    );
+    let error = says(r#"ui.open("paus")"#);
+    assert!(error.contains("the level has no screen `paus`"), "{error}");
+    let error = says(r#"ui.open("pause", { resume = { colour = "red" } })"#);
+    assert!(
+        error.contains("in the button `resume`: a button has no `colour`"),
+        "{error}"
+    );
+    let error = says(r#"ui.open("pause", { score = function() end })"#);
+    assert!(
+        error.contains("part `score` cannot become a function"),
+        "{error}"
+    );
+}

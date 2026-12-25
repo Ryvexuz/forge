@@ -114,9 +114,9 @@ and without layers the game chooses a look by `surface`.
 
 Paths are relative to the project folder and use `/`. Refused, each with a message: absolute
 paths, `..`, links that lead out of the folder, names Windows cannot store, two entries for one
-file, files whose size or SHA-256 differs, and files that are too large (scripts and effects 1 MiB,
+file, files whose size or SHA-256 differs, and files that are too large (scripts, effects and screens 1 MiB,
 animation graphs and sound banks 16 MiB, textures and sounds 256 MiB, models and data 1 GiB, 16 GiB per level). A model, animation
-graph or effect that points at other files needs those in the table too.
+graph, effect or screen that points at other files needs those in the table too.
 
 `Asset::from_file` measures a file for the table. `LevelDocument::verify_assets` checks all of
 them. `LevelDocument::read_asset` checks the bytes it returns.

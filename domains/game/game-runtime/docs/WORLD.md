@@ -205,6 +205,19 @@ wind and gravity, and hit its physics shapes. *View, Moving Effects* (P) lets th
 Effects decide nothing. Every computer moves its own particles, a dedicated server has none, and
 whoever joins later sees those that go on.
 
+## Menus and displays
+
+Studio makes and edits them ([menu-screen](../../menu-screen/src/lib.rs)): *Create, Menu or Display…* in
+the level editor, or a double click on a `.bsui` file. A script opens one with `ui.open`;
+[SCREENS.md](../../../../platform/game-ui/docs/SCREENS.md) has the rest.
+
+## Files for scripts
+
+A script can use only files that the level lists. Those that an object names are listed by themselves.
+For menus, sounds, effects and others that only scripts name there is *Files for Scripts* in the
+properties of the level (nothing selected). *Add* takes a file with everything it needs, and the text
+beside it is the name that scripts use. Removing it also removes the parts that nothing else needs.
+
 ## Packages
 
 A package has the levels, exactly the assets they list, `input.toml`, `network.toml` if the game has

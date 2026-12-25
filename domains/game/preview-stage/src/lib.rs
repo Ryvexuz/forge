@@ -7,6 +7,10 @@
 
 use std::sync::Arc;
 
+mod sheet;
+
+pub use sheet::{Sheet, SheetStage};
+
 use game_runtime::world::{
     self, Ground, Model, Show, ShownEffect, ShownModel, ShownPose, lamps_of,
 };

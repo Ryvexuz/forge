@@ -358,6 +358,7 @@ pub fn file_icon(kind: AssetKind) -> Icon {
         AssetKind::Script => Icon::Script,
         AssetKind::Animation => Icon::Curve,
         AssetKind::Effect => Icon::Sparks,
+        AssetKind::Screen => Icon::Select,
         AssetKind::Font => Icon::Letter,
         AssetKind::Data => Icon::File,
     }
