@@ -27,7 +27,7 @@ function fixed_update(dt)
 	state.age += dt
 	local step = state.way * dt
 	local hit = if state.age > 0.12 then world.raycast(entity.position, step, vector.magnitude(step) + 0.2, entity) else nil
-	if hit and not hit.entity:has_tag("machine") then
+	if hit and not mates.is_iron(hit.entity) then
 		burst(hit.point)
 	elseif entity.position.y < 0.05 or state.age > 6 then
 		burst(entity.position)

@@ -318,8 +318,8 @@ asset lost_1 sound "sounds/lost_1.ogg"
   bytes 16740
 
 asset mates_script script "scripts/lib/mates.luau"
-  sha256 5817dcece1c3436c622417f4aadf7ad852d4a1f914acffc6bf72cd36d6a18403
-  bytes 2473
+  sha256 a6a32c867064f94db0209e6efedbebda69544c0f7460bf919aecc0612dce407e
+  bytes 2412
 
 asset melt_color_texture texture "textures/melt_color.jpg"
   sha256 892f0637746de0e392e3d558a63f5f4c453411a1dcbf12b006edbc59d97d5a3b
@@ -441,13 +441,9 @@ asset rivet_4 sound "sounds/rivet_4.wav"
   sha256 847bb12b302c3211150238df987456f99c82f67d0e7a167998ffb6c18df31d90
   bytes 36940
 
-asset rivet_barrel model "models/rivet_barrel.glb"
-  sha256 7bbb9c7125840d4cc7f97b0c9747dd43e2fb6b691760e0fc44df6f7b38c78173
-  bytes 19564
-
 asset rivet_gun model "models/rivet_gun.glb"
-  sha256 04f8cc8681dc4752102cee56b92be2f311c0ef6ce65d870a61c706b22508c9ff
-  bytes 14316
+  sha256 89563450203e558d49f76600c6a90c474400fe280978f2979c6aca76e978a30d
+  bytes 32180
 
 asset saw_1 sound "sounds/saw_1.wav"
   sha256 3e606173cdc146de2a9de704df8da0ad944f74a863ac806ce61d74720eeab8ce
@@ -1314,59 +1310,49 @@ entity 125 "Rivet gun"
   parent 124
   parent-joint "gun"
   model rivet_gun
+  grip "hand.r" at 0 -0.1 0.02
+  grip "hand.l" at 0 -0.08 -0.3
 
-entity 126 "Rivet gun"
-  position 0 0 0
-  parent 124
-  parent-joint "gun"
-  model rivet_barrel
-
-entity 127 "Worker"
+entity 126 "Worker"
   position 1.4 0 5
   rotation-degrees 0 10 0
   model worker_2 animation "work"
 
-entity 128 "Rivet gun"
+entity 127 "Rivet gun"
   position 0 0 0
-  parent 127
+  parent 126
   parent-joint "gun"
   model rivet_gun
+  grip "hand.r" at 0 -0.1 0.02
+  grip "hand.l" at 0 -0.08 -0.3
 
-entity 129 "Rivet gun"
-  position 0 0 0
-  parent 127
-  parent-joint "gun"
-  model rivet_barrel
-
-entity 130 "Worker"
+entity 128 "Worker"
   position -2.6 0 6.6
   rotation-degrees 0 60 0
   model worker_3 animation "loaded"
 
-entity 131 "Rivet gun"
+entity 129 "Rivet gun"
   position 0 0 0
-  parent 130
+  parent 128
   parent-joint "gun"
   model rivet_gun
+  grip "hand.r" at 0 -0.1 0.02
+  grip "hand.l" at 0 -0.08 -0.3
 
-entity 132 "Rivet gun"
+entity 130 "Hod"
   position 0 0 0
-  parent 130
-  parent-joint "gun"
-  model rivet_barrel
-
-entity 133 "Hod"
-  position 0 0 0
-  parent 130
+  parent 128
   parent-joint "load"
   model hod
+  grip "hand.r" at 0.21 0.02 0.04
+  grip "hand.l" at -0.21 0.02 0.04
 
-entity 134 "Fire light"
+entity 131 "Fire light"
   position 0 1.3 -3.6
   light point 9 color 1 0.42 0.12 intensity 14
   tags fire_light
 
-entity 135 "Fire light"
+entity 132 "Fire light"
   position 0 1.3 3.6
   light point 9 color 1 0.42 0.12 intensity 14
   tags fire_light
