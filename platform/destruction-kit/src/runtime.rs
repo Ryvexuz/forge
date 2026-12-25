@@ -8,7 +8,7 @@
 mod state;
 
 use crate::fracture::Bond;
-use crate::mass_props::{MassProps, merge};
+use crate::mass_props::{MassProps, merge_all};
 use crate::material::Breakable;
 use crate::stress::{Check, Joint, Node, Six};
 use crate::support_graph::SupportGraph;
@@ -16,8 +16,11 @@ use foundation::mat::Mat3;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
-use game_physics::{BodySpec, BodyType, ContactEvent, Error, Id, Layer, MassFrame, Shape, World};
+use game_physics::{
+    BodySpec, BodyType, ContactEvent, Error, Id, Layer, MassFrame, ReadyShape, Shape, World,
+};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// A contact closing slower than this, in metres per second, is a push, not a
@@ -30,6 +33,10 @@ const IMPACT_SPEED: f32 = 0.5;
 /// values.
 const SMALL_SLEEP_SPEED: f32 = 0.2;
 const SMALL_SLEEP_AFTER: f32 = 0.3;
+
+/// Faded debris taken from the physics world in one update. All the pieces of
+/// one blow come of age together, and taking a thousand at once is a hitch.
+const FADED_AT_ONCE: usize = 64;
 
 /// How much debris to keep.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -141,13 +148,33 @@ struct Object {
     leaves: Vec<usize>,
     /// How far each chunk gave when its load was last worked out.
     give: Vec<Six>,
+    /// The collision shapes of each piece's hulls, built once per asset.
+    shapes: Arc<Vec<Vec<Shape>>>,
 }
 
 /// A load check under way.
-struct Pending {
-    check: Check,
-    /// The bond behind each of its joints.
+enum Pending {
+    /// The blocks and joints are still being gathered.
+    Gathering(Box<Gather>),
+    Solving {
+        check: Box<Check>,
+        /// The bond behind each of its joints.
+        bonds: Vec<usize>,
+    },
+}
+
+/// What a check is made of, gathered a chunk at a time: first every block,
+/// then the joints between them.
+struct Gather {
+    /// Gravity in the object's own space.
+    down: DVec3,
+    /// The block of each chunk, `usize::MAX` for chunks not in the cluster.
+    node_of: Vec<usize>,
+    nodes: Vec<Node>,
+    joints: Vec<Joint>,
     bonds: Vec<usize>,
+    /// Chunks done, over both passes.
+    done: usize,
 }
 
 struct Cluster {
@@ -156,6 +183,8 @@ struct Cluster {
     chunks: Vec<usize>,
     pieces: Vec<usize>,
     anchored: bool,
+    /// For a standing cluster, which parts of its body are each chunk's.
+    standing: Option<BTreeMap<usize, Range<usize>>>,
     mass: MassProps,
     age: f32,
     /// Opacity once fading.
@@ -213,6 +242,44 @@ fn single(v: DVec3) -> Vec3 {
 
 fn wide(v: Vec3) -> DVec3 {
     DVec3::new(v.x.into(), v.y.into(), v.z.into())
+}
+
+impl Gather {
+    /// The block for chunk `c`, the `n`th of the cluster.
+    fn add_block(&mut self, object: &Object, n: usize, c: usize) {
+        self.node_of[c] = n;
+        let piece = object.chunks[c];
+        let mass = &object.asset.shape.pieces[piece].mass;
+        self.nodes.push(Node {
+            at: DVec3::from_array(mass.centroid),
+            load: self.down * mass.mass,
+            fixed: object.asset.is_anchored(piece),
+        });
+    }
+
+    /// The joints from chunk `c`, block `n`, to those after it.
+    fn add_joints(&mut self, object: &Object, n: usize, c: usize) {
+        for &(bond, other) in &object.links[c] {
+            let m = self.node_of[other];
+            if other < c || m == usize::MAX || object.graph.is_broken(bond) {
+                continue;
+            }
+            let shared = &object.bonds[bond];
+            let forward = shared.a == object.chunks[c];
+            self.joints.push(Joint {
+                a: n,
+                b: m,
+                at: shared.centre,
+                normal: if forward {
+                    shared.normal
+                } else {
+                    -shared.normal
+                },
+                area: shared.area,
+            });
+            self.bonds.push(bond);
+        }
+    }
 }
 
 impl Limits {
@@ -284,28 +351,26 @@ fn mass_frame(mass: &MassProps) -> MassFrame {
 impl Object {
     fn mass(&self, chunks: &[usize]) -> MassProps {
         let pieces = &self.asset.shape.pieces;
-        let mut chunks = chunks.iter();
-        let first = chunks.next().map_or(0, |&c| self.chunks[c]);
-        chunks.fold(pieces[first].mass, |sum, &c| {
-            merge(&sum, &pieces[self.chunks[c]].mass)
-        })
+        merge_all(chunks.iter().map(|&c| &pieces[self.chunks[c]].mass))
     }
 
     /// The fewest pieces that together are these chunks.
     fn cover(&self, chunks: &[usize]) -> Vec<usize> {
         let pieces = &self.asset.shape.pieces;
-        let mut held: BTreeMap<usize, usize> = BTreeMap::new();
+        // Every piece above each chunk, once per chunk under it.
+        let mut above = Vec::with_capacity(chunks.len() * 2);
         for &c in chunks {
             let mut at = Some(self.chunks[c]);
             while let Some(piece) = at {
-                *held.entry(piece).or_default() += 1;
+                above.push(piece);
                 at = pieces[piece].parent;
             }
         }
-        let whole: BTreeSet<usize> = held
-            .iter()
-            .filter(|&(&piece, &count)| self.leaves[piece] == count)
-            .map(|(&piece, _)| piece)
+        above.sort_unstable();
+        let whole: Vec<usize> = above
+            .chunk_by(|a, b| a == b)
+            .filter(|run| self.leaves[run[0]] == run.len())
+            .map(|run| run[0])
             .collect();
         whole
             .iter()
@@ -313,25 +378,29 @@ impl Object {
             .filter(|&p| {
                 pieces[p]
                     .parent
-                    .is_none_or(|parent| !whole.contains(&parent))
+                    .is_none_or(|parent| whole.binary_search(&parent).is_err())
             })
             .collect()
     }
 
     /// Splits chunks into the groups that unbroken bonds still join.
     fn groups(&self, chunks: &[usize]) -> Vec<Vec<usize>> {
-        let mut seen: BTreeSet<usize> = BTreeSet::new();
-        let mine: BTreeSet<usize> = chunks.iter().copied().collect();
+        // Ours, and not yet in a group.
+        let mut open = vec![false; self.chunks.len()];
+        for &c in chunks {
+            open[c] = true;
+        }
         let mut groups = Vec::new();
         for &start in chunks {
-            if !seen.insert(start) {
+            if !std::mem::take(&mut open[start]) {
                 continue;
             }
             let mut group = vec![start];
             let mut next = 0;
             while next < group.len() {
                 for &(bond, other) in &self.links[group[next]] {
-                    if !self.graph.is_broken(bond) && mine.contains(&other) && seen.insert(other) {
+                    if open[other] && !self.graph.is_broken(bond) {
+                        open[other] = false;
                         group.push(other);
                     }
                 }
@@ -412,7 +481,7 @@ impl Destruction {
         if self.objects.contains_key(&object) {
             return Err(Error::Exists(object));
         }
-        let entry = Self::prepare(asset)?;
+        let entry = self.prepare(asset)?;
         let all: Vec<usize> = (0..entry.chunks.len()).collect();
         let groups = entry.groups(&all);
         self.objects.insert(object, entry);
@@ -428,8 +497,28 @@ impl Destruction {
         Ok(())
     }
 
-    /// An object with all its bonds whole.
-    fn prepare(asset: Arc<Breakable>) -> Result<Object, Error> {
+    /// An object with all its bonds whole. The first of an asset builds its
+    /// collision shapes, which takes a few tenths of a second for ten thousand
+    /// pieces; load it before play.
+    fn prepare(&self, asset: Arc<Breakable>) -> Result<Object, Error> {
+        let shapes = match self
+            .objects
+            .values()
+            .find(|o| Arc::ptr_eq(&o.asset, &asset))
+        {
+            Some(other) => other.shapes.clone(),
+            None => {
+                let built = |hull: &Vec<Vec3>| {
+                    ReadyShape::new(&Shape::ConvexHull(hull.clone())).map(Shape::Ready)
+                };
+                let pieces = asset.shape.pieces.iter();
+                Arc::new(
+                    pieces
+                        .map(|p| p.hulls.iter().map(built).collect())
+                        .collect::<Result<Vec<Vec<_>>, _>>()?,
+                )
+            }
+        };
         let chunks: Vec<usize> = asset.shape.leaves().collect();
         let mut chunk_of = BTreeMap::new();
         for (c, &piece) in chunks.iter().enumerate() {
@@ -472,6 +561,7 @@ impl Destruction {
         Ok(Object {
             leaves,
             give: vec![Six::default(); chunks.len()],
+            shapes,
             asset,
             graph,
             chunks,
@@ -551,7 +641,9 @@ impl Destruction {
         Ok(())
     }
 
-    /// The bodies of one object, or of all, for drawing.
+    /// The bodies of one object, or of all, for drawing. A standing cluster
+    /// keeps its body while it is the largest part still standing, so its
+    /// pieces can change under the same id.
     pub fn clusters<'a>(&'a self, world: &'a World) -> impl Iterator<Item = ClusterView<'a>> {
         self.clusters.iter().filter_map(|(&body, cluster)| {
             Some(ClusterView {
@@ -692,7 +784,9 @@ impl Destruction {
                     continue;
                 };
                 for bond in gone {
-                    let impulse = hits.iter().find(|h| h.0 == bond).map_or(0.0, |h| h.1);
+                    // The first of the blows on it.
+                    let first = hits.partition_point(|h| h.0 < bond);
+                    let impulse = hits.get(first).filter(|h| h.0 == bond).map_or(0.0, |h| h.1);
                     broken.push(Broken {
                         object: cluster.object,
                         bond,
@@ -745,21 +839,21 @@ impl Destruction {
 
     /// Forgets a check of a body that has changed, keeping how far it got.
     fn drop_check(&mut self, body: Id) {
-        let Some(pending) = self.checks.remove(&body) else {
+        let Some(Pending::Solving { check, .. }) = self.checks.remove(&body) else {
             return;
         };
         let Some(cluster) = self.clusters.get(&body) else {
             return;
         };
         if let Some(object) = self.objects.get_mut(&cluster.object) {
-            for (&c, &give) in cluster.chunks.iter().zip(pending.check.give()) {
+            for (&c, &give) in cluster.chunks.iter().zip(check.give()) {
                 object.give[c] = give;
             }
         }
     }
 
-    /// Sets up the check of an anchored cluster, or says that it needs none.
-    fn begin_check(&self, world: &World, body: Id, work: &mut usize) -> Option<Pending> {
+    /// Begins the check of an anchored cluster, or says that it needs none.
+    fn begin_check(&self, world: &World, body: Id) -> Option<Pending> {
         let cluster = self.clusters.get(&body)?;
         let object = self.objects.get(&cluster.object)?;
         let state = world.body(body)?;
@@ -768,54 +862,59 @@ impl Destruction {
             return None;
         }
         let gravity = world.config().gravity;
-        let down = wide(state.transform.rotation.conjugate().rotate_vec(gravity));
-        let mut node_of = BTreeMap::new();
-        let nodes: Vec<Node> = cluster
-            .chunks
-            .iter()
-            .enumerate()
-            .map(|(n, &c)| {
-                node_of.insert(c, n);
-                let piece = object.chunks[c];
-                let mass = &object.asset.shape.pieces[piece].mass;
-                Node {
-                    at: DVec3::from_array(mass.centroid),
-                    load: down * mass.mass,
-                    fixed: object.asset.is_anchored(piece),
+        Some(Pending::Gathering(Box::new(Gather {
+            down: wide(state.transform.rotation.conjugate().rotate_vec(gravity)),
+            node_of: vec![usize::MAX; object.chunks.len()],
+            nodes: Vec::with_capacity(cluster.chunks.len()),
+            joints: Vec::new(),
+            bonds: Vec::new(),
+            done: 0,
+        })))
+    }
+
+    /// Takes a check as far as `work` reaches. True once its stresses are in.
+    fn advance(&self, body: Id, pending: &mut Pending, work: &mut usize) -> bool {
+        let Some(cluster) = self.clusters.get(&body) else {
+            return false;
+        };
+        let Some(object) = self.objects.get(&cluster.object) else {
+            return false;
+        };
+        let count = cluster.chunks.len();
+        if let Pending::Gathering(gather) = pending {
+            while gather.done < 2 * count && *work > 0 {
+                let n = gather.done % count;
+                let c = cluster.chunks[n];
+                if gather.done < count {
+                    gather.add_block(object, n, c);
+                    *work = work.saturating_sub(2);
+                } else {
+                    gather.add_joints(object, n, c);
+                    *work = work.saturating_sub(object.links[c].len());
                 }
-            })
-            .collect();
-        let mut joints = Vec::new();
-        let mut bonds = Vec::new();
-        for (n, &c) in cluster.chunks.iter().enumerate() {
-            for &(bond, other) in &object.links[c] {
-                if other < c || object.graph.is_broken(bond) {
-                    continue;
-                }
-                let Some(&m) = node_of.get(&other) else {
-                    continue;
-                };
-                let shared = &object.bonds[bond];
-                let forward = shared.a == object.chunks[c];
-                joints.push(Joint {
-                    a: n,
-                    b: m,
-                    at: shared.centre,
-                    normal: if forward {
-                        shared.normal
-                    } else {
-                        -shared.normal
-                    },
-                    area: shared.area,
-                });
-                bonds.push(bond);
+                gather.done += 1;
             }
+            if gather.done < 2 * count {
+                return false;
+            }
+            let material = &object.asset.material;
+            let give = cluster.chunks.iter().map(|&c| object.give[c]).collect();
+            let check = Check::new(
+                std::mem::take(&mut gather.nodes),
+                std::mem::take(&mut gather.joints),
+                give,
+                material.tension.into(),
+                material.shear.into(),
+            );
+            *pending = Pending::Solving {
+                check: Box::new(check),
+                bonds: std::mem::take(&mut gather.bonds),
+            };
         }
-        let give = cluster.chunks.iter().map(|&c| object.give[c]).collect();
-        Some(Pending {
-            check: Check::new(nodes, joints, give, work),
-            bonds,
-        })
+        match pending {
+            Pending::Solving { check, .. } => check.run(work),
+            Pending::Gathering(_) => false,
+        }
     }
 
     /// Breaks the worst overloaded joints of each anchored cluster that has
@@ -833,6 +932,10 @@ impl Destruction {
             self.drop_check(body);
         }
         let mut work = self.limits.load_work.max(1);
+        // Bodies about to be split take their share of the update.
+        if !shaken.is_empty() {
+            work = (work / 4).max(1);
+        }
         let waiting: Vec<Id> = self
             .unchecked
             .iter()
@@ -846,35 +949,35 @@ impl Destruction {
             let pending = self
                 .checks
                 .remove(&body)
-                .or_else(|| self.begin_check(world, body, &mut work));
+                .or_else(|| self.begin_check(world, body));
             let Some(mut pending) = pending else {
                 self.unchecked.remove(&body);
                 continue;
             };
-            if !pending.check.run(&mut work) {
+            if !self.advance(body, &mut pending, &mut work) {
                 self.checks.insert(body, pending);
                 break;
             }
+            let Pending::Solving { check, bonds } = pending else {
+                continue;
+            };
             let Some(cluster) = self.clusters.get(&body) else {
                 continue;
             };
             let Some(object) = self.objects.get_mut(&cluster.object) else {
                 continue;
             };
-            for (&c, &give) in cluster.chunks.iter().zip(pending.check.give()) {
+            for (&c, &give) in cluster.chunks.iter().zip(check.give()) {
                 object.give[c] = give;
             }
-            let material = &object.asset.material;
-            let loads = pending
-                .check
-                .loading(material.tension.into(), material.shear.into());
+            let loads = check.loading();
             let worst = loads.iter().copied().fold(0.0, f64::max);
             if worst <= 1.0 {
                 self.unchecked.remove(&body);
                 continue;
             }
-            let impulse = pending.check.weight() * f64::from(dt);
-            for (&bond, &load) in pending.bonds.iter().zip(&loads) {
+            let impulse = check.weight() * f64::from(dt);
+            for (&bond, &load) in bonds.iter().zip(loads) {
                 if load > 1.0 && load >= 0.75 * worst && object.graph.break_bond(bond).is_ok() {
                     broken.push(Broken {
                         object: cluster.object,
@@ -890,12 +993,18 @@ impl Destruction {
     }
 
     fn report(&mut self, world: &World, broken: &[Broken]) {
-        // Where each chunk is now, per object.
-        let mut at: BTreeMap<(u64, usize), Id> = BTreeMap::new();
-        if !broken.is_empty() {
-            for (&body, cluster) in &self.clusters {
+        // The body each chunk is now part of, for the objects that broke.
+        let mut at: BTreeMap<u64, Vec<Option<Id>>> = BTreeMap::new();
+        for event in broken {
+            if let Some(object) = self.objects.get(&event.object) {
+                at.entry(event.object)
+                    .or_insert_with(|| vec![None; object.chunks.len()]);
+            }
+        }
+        for (&body, cluster) in &self.clusters {
+            if let Some(bodies) = at.get_mut(&cluster.object) {
                 for &c in &cluster.chunks {
-                    at.insert((cluster.object, c), body);
+                    bodies[c] = Some(body);
                 }
             }
         }
@@ -909,8 +1018,8 @@ impl Destruction {
                 .chunks
                 .binary_search(&bond.a)
                 .ok()
-                .and_then(|c| at.get(&(event.object, c)))
-                .and_then(|&body| world.body(body))
+                .and_then(|c| at.get(&event.object)?[c])
+                .and_then(|body| world.body(body))
             else {
                 continue;
             };
@@ -945,7 +1054,9 @@ impl Destruction {
         );
     }
 
-    /// Replaces a body whose bonds broke by one per group still joined.
+    /// Replaces a body whose bonds broke by one per group still joined. Of a
+    /// standing one, the largest group that still stands keeps the body, and
+    /// only what came off is taken from it.
     fn split(&mut self, world: &mut World, body: Id) -> Result<(), Error> {
         let Some(cluster) = self.clusters.get(&body) else {
             return Ok(());
@@ -953,7 +1064,7 @@ impl Destruction {
         let Some(object) = self.objects.get(&cluster.object) else {
             return Ok(());
         };
-        let groups = object.groups(&cluster.chunks);
+        let mut groups = object.groups(&cluster.chunks);
         if groups.len() < 2 {
             return Ok(());
         }
@@ -966,10 +1077,37 @@ impl Destruction {
             centre,
         };
         let (id, age) = (cluster.object, cluster.age);
-        world.remove(body)?;
-        self.clusters.remove(&body);
+        let keep = cluster.standing.as_ref().and_then(|_| {
+            groups
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| object.anchored(g))
+                // The first of the largest.
+                .max_by_key(|&(i, g)| (g.len(), std::cmp::Reverse(i)))
+                .map(|(i, _)| i)
+        });
         self.unchecked.remove(&body);
         self.checks.remove(&body);
+        if let Some(keep) = keep {
+            let kept = groups.remove(keep);
+            let mass = object.mass(&kept);
+            let pieces = object.cover(&kept);
+            let Some(cluster) = self.clusters.get_mut(&body) else {
+                return Ok(());
+            };
+            let mut gone = Vec::new();
+            if let Some(standing) = &mut cluster.standing {
+                for c in groups.iter().flatten() {
+                    gone.extend(standing.remove(c).into_iter().flatten());
+                }
+            }
+            (cluster.chunks, cluster.mass, cluster.pieces) = (kept, mass, pieces);
+            world.remove_parts(body, &gone)?;
+            self.unchecked.insert(body);
+        } else {
+            world.remove(body)?;
+            self.clusters.remove(&body);
+        }
         for group in groups {
             let spawned = self.spawn(world, id, group, motion)?;
             if let Some(cluster) = self.clusters.get_mut(&spawned) {
@@ -992,30 +1130,51 @@ impl Destruction {
         let mass = entry.mass(&chunks);
         let pieces = entry.cover(&chunks);
         let anchored = entry.anchored(&chunks);
-        let mut hulls: Vec<&Vec<Vec3>> = pieces
-            .iter()
-            .flat_map(|&p| &entry.asset.shape.pieces[p].hulls)
-            .collect();
-        let small = !anchored && self.limits.is_small(entry, &chunks, &mass);
-        let boxed = match hulls[..] {
-            [hull] if small => box_of(hull, mass.volume),
-            _ => None,
-        };
-        let mut offset = Vec3::ZERO;
-        let shape = if let Some((size, middle)) = boxed {
-            offset = middle;
-            Shape::Box(size)
-        } else if hulls.len() == 1 {
-            Shape::ConvexHull(hulls.remove(0).clone())
-        } else {
-            Shape::Compound(
-                hulls
-                    .into_iter()
-                    .map(|h| (Vec3::ZERO, Quat::IDENTITY, Shape::ConvexHull(h.clone())))
-                    .collect(),
-            )
-        };
         let material = &entry.asset.material;
+        let debris = !anchored && mass.volume < entry.volume * f64::from(self.limits.debris_share);
+        let small = !anchored && self.limits.is_small(entry, &chunks, &mass);
+        let mut offset = Vec3::ZERO;
+        let mut standing = None;
+        let at_rest = |shape: &Shape| (Vec3::ZERO, Quat::IDENTITY, shape.clone());
+        let shape = if anchored {
+            // Chunk by chunk, so that any of them can be taken away later.
+            let mut parts = Vec::with_capacity(chunks.len());
+            let mut ranges = BTreeMap::new();
+            for &c in &chunks {
+                let start = parts.len();
+                parts.extend(entry.shapes[entry.chunks[c]].iter().map(at_rest));
+                ranges.insert(c, start..parts.len());
+            }
+            standing = Some(ranges);
+            Shape::Compound(parts)
+        } else {
+            let boxed = match pieces[..] {
+                [piece] if small => match &entry.asset.shape.pieces[piece].hulls[..] {
+                    [hull] => box_of(hull, mass.volume),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let mut shapes = pieces.iter().flat_map(|&p| &entry.shapes[p]);
+            if let Some((size, middle)) = boxed {
+                offset = middle;
+                Shape::Box(size)
+            } else {
+                let first = shapes
+                    .next()
+                    .ok_or(Error::Invalid("piece without a hull"))?;
+                match shapes.next() {
+                    None => first.clone(),
+                    Some(second) => Shape::Compound(
+                        [first, second]
+                            .into_iter()
+                            .chain(shapes)
+                            .map(at_rest)
+                            .collect(),
+                    ),
+                }
+            }
+        };
         let body_type = if anchored {
             BodyType::Static
         } else {
@@ -1023,7 +1182,6 @@ impl Destruction {
                 mass: mass.mass as f32,
             }
         };
-        let debris = !anchored && mass.volume < entry.volume * f64::from(self.limits.debris_share);
         let mut spec = BodySpec::new(shape, body_type, from.transform.translation);
         spec.transform = from.transform;
         spec.offset = offset;
@@ -1046,7 +1204,11 @@ impl Destruction {
             spec.angular_velocity = from.spin;
         }
         let body = self.next;
-        world.add(body, &spec)?;
+        if anchored {
+            world.add_parts(body, &spec)?;
+        } else {
+            world.add(body, &spec)?;
+        }
         self.next += 1;
         self.clusters.insert(
             body,
@@ -1055,6 +1217,7 @@ impl Destruction {
                 chunks,
                 pieces,
                 anchored,
+                standing,
                 mass,
                 age: 0.0,
                 fading: None,
@@ -1110,8 +1273,8 @@ impl Destruction {
             }
             cluster.age += dt;
             if let Some(opacity) = &mut cluster.fading {
-                *opacity -= dt / limits.fade.max(dt);
-                if *opacity <= 0.0 {
+                *opacity = (*opacity - dt / limits.fade.max(dt)).max(0.0);
+                if *opacity <= 0.0 && gone.len() < FADED_AT_ONCE {
                     gone.push(body);
                 }
                 continue;

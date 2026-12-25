@@ -88,7 +88,7 @@ impl Destruction {
         if self.objects.contains_key(&object) {
             return Err(Error::Exists(object).into());
         }
-        let mut entry = Self::prepare(asset)?;
+        let mut entry = self.prepare(asset)?;
         let mut r = Reader::new(saved, MAGIC, VERSION, MAX_BYTES)?;
         let chunks = entry.chunks.len();
         if r.u32()? as usize != chunks || r.u32()? as usize != entry.bonds.len() {
@@ -158,6 +158,9 @@ impl Destruction {
             };
             match self.spawn(world, object, group, motion) {
                 Ok(body) => {
+                    // As it was saved, not scaled to unit length once more. One
+                    // further off than that was never read from a body.
+                    let _ = world.restore_rotation(body, record.transform.rotation);
                     if let Some(cluster) = self.clusters.get_mut(&body) {
                         cluster.age = record.age;
                         cluster.fading = record.fading;
