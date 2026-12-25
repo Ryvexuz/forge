@@ -382,25 +382,28 @@ impl Speaker {
                 self.waiting.insert(handle, (voice, Instant::now()));
                 Ok(())
             }
-            SoundCommand::Move(handle, to) if self.waiting.contains_key(&handle) => {
+            SoundCommand::Move(handle, to, facing) if self.waiting.contains_key(&handle) => {
                 if let Some((voice, _)) = self.waiting.get_mut(&handle) {
                     voice.at = voice.at.map(|_| to);
+                    voice.facing = facing;
                 }
                 Ok(())
             }
-            SoundCommand::Move(handle, to) => match self.active.get_mut(&handle) {
+            SoundCommand::Move(handle, to, facing) => match self.active.get_mut(&handle) {
                 Some(ActiveHandle::Plain {
                     voice_id,
                     source: Some(source),
                     ..
                 }) => {
                     source.position = to.to_array();
+                    source.direction = facing.to_array();
                     self.engine.set_voice_spatial(*voice_id, *source)
                 }
                 Some(ActiveHandle::Event { inst_id, pos, .. }) => {
                     *pos = Some(to);
                     if let Some(ref mut sys) = self.events {
-                        sys.set_instance_position(*inst_id, to.to_array(), &mut self.engine)?;
+                        let (at, facing) = (to.to_array(), facing.to_array());
+                        sys.set_instance_place(*inst_id, at, facing, &mut self.engine)?;
                     }
                     Ok(())
                 }
@@ -530,6 +533,7 @@ impl Speaker {
                 local_params: &voice.params,
                 local_states: &voice.states,
                 seed_override: Some(voice.seed),
+                direction: voice.facing.to_array(),
             };
             let pos = voice.at.map(Vec3::to_array);
             let base_reverb_send = sys

@@ -56,12 +56,20 @@ pub fn show(ui: &mut Ui, document: &Document, trial: &mut Trial, chosen: &Chosen
         meter(ui, trial.loudness);
     });
     PropertyGrid::new("Listen").show(ui, |rows| {
-        if matches!(chosen, Chosen::Event(_)) {
+        if let Chosen::Event(name) = chosen {
             let spec = NumberSpec::length().range(0.0, 100.0).speed(0.1);
             let mut distance = [f64::from(trial.distance)];
             let edit = rows.slider("Distance", &mut distance, spec, Some(0.0));
             if edit.value_changed() {
                 trial.go(distance[0] as f32);
+            }
+            if bank.event(name).is_some_and(|event| event.cone.is_some()) {
+                let spec = NumberSpec::angle().range(0.0, std::f64::consts::PI);
+                let mut turned = [f64::from(trial.turned)];
+                let edit = rows.slider("Turned away", &mut turned, spec, Some(0.0));
+                if edit.value_changed() {
+                    trial.turn(turned[0] as f32);
+                }
             }
         }
         for name in values(bank, chosen) {

@@ -1638,6 +1638,8 @@ pub struct EventPlayOptions<'a> {
     pub local_states: &'a [(String, String)],
     /// Optional per-play deterministic seed overriding the system RNG for this trigger.
     pub seed_override: Option<u64>,
+    /// Where the front of the source points. The cone of the event belongs to that.
+    pub direction: [f32; 3],
 }
 
 impl Default for EventPlayOptions<'_> {
@@ -1650,6 +1652,7 @@ impl Default for EventPlayOptions<'_> {
             local_params: &[],
             local_states: &[],
             seed_override: None,
+            direction: Source3D::default().direction,
         }
     }
 }
@@ -1949,6 +1952,7 @@ impl EventSystem {
             position: pos,
             distance_model,
             cone: def.cone.unwrap_or_default(),
+            direction: options.direction,
             ..Source3D::default()
         });
 
@@ -2045,11 +2049,13 @@ impl EventSystem {
         Ok(inst_id)
     }
 
-    /// Moves every spatial voice owned by `instance_id` to `position`.
-    pub fn set_instance_position(
+    /// Moves every spatial voice owned by `instance_id` to `position`, with its front towards
+    /// `direction`. The cone of the event belongs to that.
+    pub fn set_instance_place(
         &mut self,
         instance_id: EventInstanceId,
         position: [f32; 3],
+        direction: [f32; 3],
         engine: &mut AudioEngine,
     ) -> Result<(), AudioError> {
         let Some(inst) = self.instances.get_mut(&instance_id) else {
@@ -2058,6 +2064,7 @@ impl EventSystem {
         for v in &mut inst.voices {
             if let Some(ref mut src) = v.spatial {
                 src.position = position;
+                src.direction = direction;
                 engine.set_voice_spatial(v.voice_id, *src)?;
             }
         }

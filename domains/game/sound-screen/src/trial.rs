@@ -51,6 +51,8 @@ pub struct Trial {
     revision: Option<u64>,
     /// Metres between the ear and the sound.
     pub distance: f32,
+    /// How far the front of the sound points past the ear, as an angle in radians.
+    pub turned: f32,
     values: BTreeMap<String, f32>,
     states: BTreeMap<String, String>,
     snapshot: Option<(String, SnapshotDef)>,
@@ -200,6 +202,7 @@ impl Trial {
             tune: None,
             revision: None,
             distance: 0.0,
+            turned: 0.0,
             values: BTreeMap::new(),
             states: BTreeMap::new(),
             snapshot: None,
@@ -299,10 +302,20 @@ impl Trial {
     /// Puts the ear at another distance.
     pub fn go(&mut self, distance: f32) {
         self.distance = distance;
+        self.put();
+    }
+
+    /// Turns the front of the sound away from the ear by an angle in radians.
+    pub fn turn(&mut self, angle: f32) {
+        self.turned = angle;
+        self.put();
+    }
+
+    fn put(&mut self) {
+        let (at, facing) = place(self.distance, self.turned);
         if let (Some(playing), Some((_, id))) = (&mut self.playing, &self.event) {
-            let at = [0.0, 0.0, -distance];
             let engine = &mut playing.engine;
-            let done = playing.events.set_instance_position(*id, at, engine);
+            let done = playing.events.set_instance_place(*id, at, facing, engine);
             self.note(done);
         }
     }
@@ -504,6 +517,7 @@ impl Trial {
                     return Ok(());
                 }
                 self.waiting = None;
+                let (at, facing) = place(self.distance, self.turned);
                 let engine = &mut playing.engine;
                 if let Some((_, old)) = self.event.take() {
                     let done = playing.events.stop_instance(old, Some(FADE), engine);
@@ -511,12 +525,12 @@ impl Trial {
                 }
                 let options = EventPlayOptions {
                     loop_override: now.bank.loop_whole_events.contains(name),
+                    direction: facing,
                     ..EventPlayOptions::default()
                 };
-                let at = Some([0.0, 0.0, -self.distance]);
                 let start = engine.frame();
                 let id = (playing.events)
-                    .play_with_options(name, start, at, &options, engine)
+                    .play_with_options(name, start, Some(at), &options, engine)
                     .map_err(shown)?;
                 self.event = Some((name.clone(), id));
             }
@@ -593,4 +607,10 @@ impl Trial {
             ctx.request_repaint();
         }
     }
+}
+
+/// The place of a sound, seen from the ear, and where its front points.
+fn place(distance: f32, turned: f32) -> ([f32; 3], [f32; 3]) {
+    let (sin, cos) = turned.sin_cos();
+    ([0.0, 0.0, -distance], [sin, 0.0, cos])
 }

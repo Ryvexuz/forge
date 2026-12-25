@@ -286,7 +286,7 @@ impl World {
             self.animations.insert(id, animation);
         }
         if let Some(sound) = parts.sound.as_ref().filter(|sound| sound.autoplay) {
-            self.sounds.carry(id, sound, entity.world().translation);
+            self.sounds.carry(id, sound, &entity.world());
         }
         if let Some(effect) = parts.effect.as_ref().filter(|_| self.party.side.shows) {
             let loaded = level.effects.get(&effect.asset);
@@ -864,22 +864,22 @@ impl GameHost for World {
                 "a sound can have {MAX_PARAMS} parameters and states"
             ));
         }
-        let entity_pos = match request.on {
-            Some(id) => Some(self.known(id)?.world().translation),
+        let of = match request.on {
+            Some(id) => Some(self.known(id)?.world()),
             None => None,
         };
         let is_loop = request.looping || self.level.banks.event_loops(&request.sound);
         if !(self.party.tells() && request.everyone) {
-            return Ok(self.sounds.play(request, entity_pos));
+            return Ok(self.sounds.play(request, of.as_ref()));
         }
         // Whoever steers has heard it from their own computer.
         let except = self.party.guest().filter(|_| self.party.steering);
         let mut request = request;
         request.seed = self.sounds.next_seed(request.seed);
-        let handle = self.sounds.play(request.clone(), entity_pos);
+        let handle = self.sounds.play(request.clone(), of.as_ref());
         let mut net_request = request;
         if net_request.at.is_none() {
-            net_request.at = entity_pos;
+            net_request.at = of.map(|of| of.translation);
         }
         self.party.news.sounds.push(NewSound {
             handle,

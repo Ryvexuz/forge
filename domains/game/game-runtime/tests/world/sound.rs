@@ -463,6 +463,42 @@ fn music_begins_with_the_usual_values_and_loops_without_a_seam_at_any_rate() {
 }
 
 #[test]
+fn a_directional_sound_follows_the_front_of_its_object() {
+    let bank = r#"{ "version": 1, "events": { "horn": { "sound": "tone", "loop": true,
+        "attenuation": { "type": "linear", "ref": 5, "max": 50 },
+        "cone": { "inner": 60, "outer": 90, "outer_gain": 0.1 } } } }"#;
+    let folder = Folder::new("horn");
+    folder.write("audio/tone.wav", &wav_sine(480.0, 48_000, 0.5));
+    folder.write("audio/main.bsbank", bank.as_bytes());
+    // It begins with its back to the ear and turns round.
+    let script = "local t = 0\nfunction fixed_update()\n  t += 1\n  \
+                  if t == 30 then entity.rotation = vector.create(0, 180, 0) end\nend\n";
+    folder.write("scripts/turn.luau", script.as_bytes());
+    let level = folder.level(
+        "horn",
+        &[
+            ("tone", "audio/tone.wav"),
+            ("main", "audio/main.bsbank"),
+            ("turn", "scripts/turn.luau"),
+        ],
+        "entity 1 \"Cam\"\n  camera fov 60 near 0.1 far 100 active\n\
+         entity 2 \"Horn\"\n  position 0 0 -4\n  \
+         sound main event \"horn\" volume 1 pitch 1 range 30 loop autoplay\n  script turn\n",
+    );
+    let mut game = start(&level);
+    let mut speaker = offline_speaker(0.0);
+    let pcm = render_steps(&mut game, &mut speaker, 60);
+    let ss = (SR as usize / 60) * 2;
+    let back = goertzel_left(&pcm[10 * ss..25 * ss], 480.0);
+    let front = goertzel_left(&pcm[40 * ss..55 * ss], 480.0);
+    assert!(front > 0.1, "{front}");
+    assert!(
+        (back / front - 0.1).abs() < 0.01,
+        "back {back}, front {front}"
+    );
+}
+
+#[test]
 fn reverb_zones_and_physics_raycast_occlusion_affect_mixed_samples() {
     // 1. Reverb zone: inside the room produces a strong reverb tail after a burst stops; outside is dry.
     let run_reverb = |cam_x: f32| -> f64 {

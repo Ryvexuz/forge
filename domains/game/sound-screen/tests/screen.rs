@@ -384,6 +384,25 @@ fn distance_and_the_mixer_are_heard() {
 }
 
 #[test]
+fn a_directional_sound_faces_the_ear_until_it_is_turned() {
+    let folder = folder("turned");
+    let mut h = open(&folder);
+    choose(&mut h, "Plays", "Again and again");
+    assert!(h.try_find(Role::Slider, "Turned away").is_none());
+    h.click(Role::CheckBox, "In front");
+    h.click(Role::Button, "Play");
+    started(&mut h);
+    h.state.trial().go(1.0);
+    listen(&mut h, 0.2);
+    let front = amount(&listen(&mut h, 0.25), 200.0);
+    h.find(Role::Slider, "Turned away");
+    h.state.trial().turn(std::f32::consts::PI);
+    listen(&mut h, 0.2);
+    let back = amount(&listen(&mut h, 0.25), 200.0);
+    assert!(front > 0.05 && back < 0.6 * front, "{front} {back}");
+}
+
+#[test]
 fn music_goes_over_on_the_beat() {
     let folder = folder("music");
     let mut h = open(&folder);

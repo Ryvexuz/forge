@@ -662,7 +662,7 @@ impl Game {
         let World {
             sounds, entities, ..
         } = &mut self.world;
-        sounds.take(|id| Some(entities.get(id)?.drawn(part).translation))
+        sounds.take(|id| Some(entities.get(id)?.drawn(part)))
     }
 
     /// Two games that got the same steps and input have the same sum.
