@@ -48,7 +48,7 @@ fn game(name: &str, scripts: &[(&str, &str)], body: &str) -> (Folder, Game) {
 }
 
 /// A tenth of a second of silence.
-fn wav() -> Vec<u8> {
+pub fn wav() -> Vec<u8> {
     let samples = 800_u32;
     let mut out = b"RIFF".to_vec();
     out.extend((36 + samples * 2).to_le_bytes());
@@ -74,7 +74,7 @@ fn number(game: &Game, name: &str, key: &str) -> f64 {
 }
 
 /// Where the joints of the pieces of an entity are, if it is drawn in pieces.
-fn pieces(game: &Game, name: &str) -> Option<Vec<Vec3>> {
+pub fn pieces(game: &Game, name: &str) -> Option<Vec<Vec3>> {
     let id = game.world().find_by_name(name).unwrap();
     let picture = game.picture();
     let shown = picture.models.iter().find(|m| m.entity == id)?;
@@ -87,7 +87,7 @@ fn pieces(game: &Game, name: &str) -> Option<Vec<Vec3>> {
     )
 }
 
-fn hits(game: &Game, from: Vec3, to: Vec3) -> Option<String> {
+pub fn hits(game: &Game, from: Vec3, to: Vec3) -> Option<String> {
     let world = game.world();
     let hit = world.raycast(Ray {
         origin: from,
@@ -478,4 +478,32 @@ fn a_wall_looks_the_same_until_it_falls_apart() {
     wait(&mut game, 40);
     let open = draw(&game, "open");
     assert!(differs(&whole.rgba, &open.rgba) > 4000);
+}
+
+#[test]
+fn scripts_hear_what_is_wrong_with_a_blow() {
+    let wrong = "
+        local here = vector.create(0, 0, 0)
+        local function refused(part, run, ...)
+            local fine, why = pcall(run, ...)
+            assert(not fine and string.find(tostring(why), part, 1, true), tostring(why))
+        end
+        function fixed_update()
+            local wall = world.find('Wall')
+            refused('the impulse', wall.strike, wall, 0)
+            refused('the impulse', wall.strike, wall, 0 / 0)
+            refused('the reach', wall.strike, wall, 10, here, -1)
+            refused('the radius', world.blast, here, 0, 10)
+            refused('the radius', world.blast, here, 5000, 10)
+            refused('the speed', world.blast, here, 5, 10, 1 / 0)
+            assert(wall.broken == 0 and entity.broken == nil)
+            entity:set('done', 1)
+        end
+        function frame_update()
+            refused('fixed steps', world.blast, here, 5, 10)
+        end";
+    let body = format!("{WALL}\nentity 2 \"Other\"\n  script wrong\n");
+    let (_folder, mut game) = game("wrong", &[("wrong", wrong)], &body);
+    wait(&mut game, 5);
+    assert_eq!(number(&game, "Other", "done"), 1.0);
 }

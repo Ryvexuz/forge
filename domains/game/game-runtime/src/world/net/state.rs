@@ -16,6 +16,8 @@ use game_physics::CharacterMotion;
 use game_script::{EntityId, PlayerId, ScriptValue};
 use live_link::level_document::FIRST_RUNTIME_ENTITY_ID;
 
+use super::apart::Apart;
+
 /// Counts fixed steps of the server, over all levels.
 pub type Step = u32;
 
@@ -58,7 +60,7 @@ impl Place {
         )
     }
 
-    fn write(&self, out: &mut BitWriter, base: &Self) {
+    pub fn write(&self, out: &mut BitWriter, base: &Self) {
         out.flag(self.at != base.at);
         if self.at != base.at {
             for (now, before) in self.at.into_iter().zip(base.at) {
@@ -74,7 +76,7 @@ impl Place {
         }
     }
 
-    fn read(input: &mut BitReader<'_>, base: &Self) -> Read<Self> {
+    pub fn read(input: &mut BitReader<'_>, base: &Self) -> Read<Self> {
         let mut out = *base;
         if input.flag()? {
             for x in &mut out.at {
@@ -198,6 +200,8 @@ pub struct EntityState {
     pub props: BTreeMap<u16, Prop>,
     /// Only for the outermost entity of a group: what is gone from below it.
     pub missing: BTreeSet<EntityId>,
+    /// How it is broken, if it is.
+    pub apart: Option<Rc<Apart>>,
 }
 
 impl EntityState {
@@ -209,6 +213,7 @@ impl EntityState {
             clip: None,
             props: BTreeMap::new(),
             missing: BTreeSet::new(),
+            apart: None,
         }
     }
 }
@@ -327,6 +332,7 @@ pub fn write_state(out: &mut BitWriter, now: Seen<'_>, base: Seen<'_>, names: &m
         || state.owner != old.owner
         || state.clip != old.clip
         || state.missing != old.missing
+        || state.apart != old.apart
         || !changed.is_empty()
         || !back.is_empty();
     out.flag(rest);
@@ -365,6 +371,13 @@ pub fn write_state(out: &mut BitWriter, now: Seen<'_>, base: Seen<'_>, names: &m
         out.varint(state.missing.len() as u64, 4);
         for id in &state.missing {
             write_id(out, *id);
+        }
+    }
+    out.flag(state.apart != old.apart);
+    if state.apart != old.apart {
+        out.flag(state.apart.is_some());
+        if let Some(apart) = &state.apart {
+            apart.write(out, old.apart.as_deref());
         }
     }
     for name in changed {
@@ -435,6 +448,12 @@ pub fn read_state(
         for _ in 0..input.varint(4)? {
             out.missing.insert(read_id(input)?);
         }
+    }
+    if input.flag()? {
+        out.apart = match input.flag()? {
+            true => Some(Rc::new(Apart::read(input, base.apart.as_deref())?)),
+            false => None,
+        };
     }
     while input.flag()? {
         let name = read_name(input, names)?;

@@ -5,7 +5,10 @@
 //! Call [`Destruction::update`] after every [`World::step`]. Everything is
 //! walked in id order, so the same calls give the same result.
 
+mod follow;
 mod state;
+
+pub use follow::{Marks, Told};
 
 use crate::fracture::Bond;
 use crate::mass_props::{MassProps, merge};
@@ -55,6 +58,8 @@ pub struct Limits {
     /// that keeps the layer from colliding with itself makes rubble far
     /// cheaper: small pieces then meet only the world and large chunks.
     pub debris_layer: Option<Layer>,
+    /// The same for small debris, which need not stop a character.
+    pub small_layer: Option<Layer>,
     /// The most work one update spends on whether standing objects can carry
     /// their weight, counted in joints and pieces passed over. A larger
     /// structure is worked out over several updates. Counted, not timed, so
@@ -73,6 +78,7 @@ impl Default for Limits {
             small_size: 0.25,
             small_lifetime: 10.0,
             debris_layer: None,
+            small_layer: None,
             // 3 to 5 ms on a laptop core of the 2020s.
             load_work: 60_000,
         }
@@ -119,6 +125,8 @@ pub struct SoundEvent {
 pub struct ClusterView<'a> {
     pub body: Id,
     pub object: u64,
+    /// The first of the object's chunks in it, which tells it from the others.
+    pub chunk: usize,
     /// The fewest pieces whose meshes together are this cluster.
     pub pieces: &'a [usize],
     /// Turns and moves the pieces' meshes into the world.
@@ -141,6 +149,9 @@ struct Object {
     leaves: Vec<usize>,
     /// How far each chunk gave when its load was last worked out.
     give: Vec<Six>,
+    /// If it only does what it is told: the first chunks of the clusters that
+    /// are moved from outside.
+    guided: Option<BTreeSet<usize>>,
 }
 
 /// A load check under way.
@@ -156,6 +167,8 @@ struct Cluster {
     chunks: Vec<usize>,
     pieces: Vec<usize>,
     anchored: bool,
+    /// Moved from outside, as something kinematic.
+    guided: bool,
     mass: MassProps,
     age: f32,
     /// Opacity once fading.
@@ -480,6 +493,7 @@ impl Destruction {
         Ok(Object {
             leaves,
             give: vec![Six::default(); chunks.len()],
+            guided: None,
             asset,
             graph,
             chunks,
@@ -592,6 +606,7 @@ impl Destruction {
             Some(ClusterView {
                 body,
                 object: cluster.object,
+                chunk: cluster.chunks.first().copied().unwrap_or(0),
                 pieces: &cluster.pieces,
                 transform: world.body(body)?.transform,
                 anchored: cluster.anchored,
@@ -675,7 +690,11 @@ impl Destruction {
                 let Some(cluster) = self.clusters.get(&body) else {
                     continue;
                 };
-                let material = &self.objects[&cluster.object].asset.material;
+                let object = &self.objects[&cluster.object];
+                if object.guided.is_some() {
+                    continue;
+                }
+                let material = &object.asset.material;
                 if impulse >= material.threshold && closing >= IMPACT_SPEED {
                     self.blows.push(Blow {
                         body: Some(body),
@@ -708,6 +727,9 @@ impl Destruction {
                 else {
                     continue;
                 };
+                if object.guided.is_some() {
+                    continue;
+                }
                 let reach = f64::from(blow.reach.unwrap_or(object.asset.material.reach));
                 let t = state.transform;
                 let at = wide(
@@ -999,14 +1021,7 @@ impl Destruction {
         if groups.len() < 2 {
             return Ok(());
         }
-        let state = world.body(body).ok_or(Error::Unknown(body))?;
-        let centre = to_world(&state.transform, DVec3::from_array(cluster.mass.centroid));
-        let motion = Motion {
-            transform: state.transform,
-            velocity: state.velocity,
-            spin: state.angular_velocity,
-            centre,
-        };
+        let motion = Self::motion(world, body, cluster)?;
         let (id, age) = (cluster.object, cluster.age);
         world.remove(body)?;
         self.clusters.remove(&body);
@@ -1058,8 +1073,14 @@ impl Destruction {
             )
         };
         let material = &entry.asset.material;
+        let first = chunks.first().copied().unwrap_or(0);
+        let told = entry.guided.as_ref();
+        let guided = !anchored && told.is_some_and(|guided| guided.contains(&first));
+        let checked = anchored && told.is_none();
         let body_type = if anchored {
             BodyType::Static
+        } else if guided {
+            BodyType::Kinematic
         } else {
             BodyType::Dynamic {
                 mass: mass.mass as f32,
@@ -1075,12 +1096,11 @@ impl Destruction {
         }
         spec.friction = material.friction;
         spec.bounce = material.bounce;
-        spec.layer = self
-            .limits
-            .debris_layer
-            .filter(|_| debris)
+        let limits = &self.limits;
+        spec.layer = (limits.small_layer.filter(|_| small))
+            .or(limits.debris_layer.filter(|_| debris))
             .unwrap_or(material.layer);
-        if !anchored {
+        if !anchored && !guided {
             let frame = mass_frame(&mass);
             let centre = to_world(&from.transform, wide(frame.centre));
             spec.mass_frame = Some(frame);
@@ -1097,12 +1117,13 @@ impl Destruction {
                 chunks,
                 pieces,
                 anchored,
+                guided,
                 mass,
                 age: 0.0,
                 fading: None,
             },
         );
-        if anchored {
+        if checked {
             self.unchecked.insert(body);
         }
         Ok(body)
@@ -1110,23 +1131,37 @@ impl Destruction {
 
     fn apply_pushes(&mut self, world: &mut World) -> Result<(), Error> {
         for push in std::mem::take(&mut self.pushes) {
-            for (&body, cluster) in &self.clusters {
-                if cluster.anchored {
-                    continue;
-                }
-                let Some(state) = world.body(body) else {
-                    continue;
-                };
-                let centre = to_world(&state.transform, DVec3::from_array(cluster.mass.centroid));
-                let out = sub(centre, push.at);
-                let distance = length(out);
-                if distance >= push.radius || distance <= 1e-6 {
-                    continue;
-                }
-                let speed = push.speed * (1.0 - distance / push.radius);
-                let velocity = add(state.velocity, scale(out, speed / distance));
-                world.set_velocity(body, velocity)?;
+            self.push(world, None, &push)?;
+        }
+        Ok(())
+    }
+
+    /// Throws the loose clusters of one object, or of all that are not told what to do.
+    fn push(&self, world: &mut World, only: Option<u64>, push: &Push) -> Result<(), Error> {
+        for (&body, cluster) in &self.clusters {
+            let told = || {
+                let object = self.objects.get(&cluster.object);
+                object.is_some_and(|object| object.guided.is_some())
+            };
+            let other = match only {
+                Some(only) => cluster.object != only,
+                None => told(),
+            };
+            if cluster.anchored || cluster.guided || other {
+                continue;
             }
+            let Some(state) = world.body(body) else {
+                continue;
+            };
+            let centre = to_world(&state.transform, DVec3::from_array(cluster.mass.centroid));
+            let out = sub(centre, push.at);
+            let distance = length(out);
+            if distance >= push.radius || distance <= 1e-6 {
+                continue;
+            }
+            let speed = push.speed * (1.0 - distance / push.radius);
+            let velocity = add(state.velocity, scale(out, speed / distance));
+            world.set_velocity(body, velocity)?;
         }
         Ok(())
     }
@@ -1161,6 +1196,13 @@ impl Destruction {
             let Some(object) = self.objects.get(&cluster.object) else {
                 continue;
             };
+            if object.guided.is_some() {
+                // It goes when it is told to. Until then what is not guided still counts.
+                if !cluster.guided {
+                    loose.push((cluster.mass.volume, cluster.age, body));
+                }
+                continue;
+            }
             let debris = cluster.mass.volume < object.volume * f64::from(limits.debris_share);
             let small = limits.is_small(object, &cluster.chunks, &cluster.mass);
             let far = self.viewer.is_some_and(|viewer| {

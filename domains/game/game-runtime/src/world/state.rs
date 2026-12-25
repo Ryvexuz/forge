@@ -1,7 +1,7 @@
 //! The running level: the game as its scripts see it.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ use live_link::level_document::{
 use super::assets::Assets;
 use super::bank::MAX_PARAMS;
 use super::bodies::Bodies;
-use super::breaking::Recipe;
+use super::breaking::{News, Recipe};
 use super::crew::Crew;
 use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
@@ -33,6 +33,7 @@ use super::far::Far;
 use super::input::{ActionState, Input};
 use super::memory::Memory;
 use super::models::{Animation, Animations, GraphEvent, Rig};
+use super::net::apart::Apart;
 use super::net::party::{
     GivenValue, NewCall, NewEffect, NewMusic, NewSound, NewSoundParam, NewSoundState, Party,
     PlayedClip,
@@ -94,6 +95,8 @@ pub struct World {
     pub(super) crew: Arc<Crew>,
     /// What scripts are still to hear about things that broke.
     pub(super) breaks: Vec<(EntityId, BreakEvent)>,
+    /// Broken things whose parts moved in the last step.
+    stirred: BTreeSet<EntityId>,
     log: Vec<(LogLevel, String)>,
     next_id: EntityId,
     next_local: EntityId,
@@ -153,6 +156,7 @@ impl World {
             levels,
             party,
             breaks: Vec::new(),
+            stirred: BTreeSet::new(),
             log: Vec::new(),
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_local: FIRST_LOCAL_ID,
@@ -185,6 +189,7 @@ impl World {
         self.sounds.restart();
         self.effects.restart();
         self.breaks.clear();
+        self.stirred.clear();
         self.outcome = None;
         self.change = None;
         self.next_id = FIRST_RUNTIME_ENTITY_ID;
@@ -297,7 +302,8 @@ impl World {
             let pieces = self.assets.model(&name).cloned();
             let pieces = pieces.ok_or("the pieces it breaks into are not loaded")?;
             self.assets.hold(&name);
-            self.bodies.add_pieces(id, &name, pieces);
+            let led = !self.party.side.server && !self.is_local(id);
+            self.bodies.add_pieces(id, &name, pieces, led);
         }
         let model = parts.model.as_ref();
         let animation = match model.and_then(|model| model.animation.as_ref()) {
@@ -382,8 +388,7 @@ impl World {
         }
         let assets = &self.assets;
         let mesh = |name: &str| assets.model(name).map(|model| &model.solid);
-        self.bodies.remove(id);
-        self.bodies.add(id, &collider, entity.world(), mesh)
+        self.bodies.change(id, &collider, entity.world(), mesh)
     }
 
     /// Puts an entity next to its parent, for places that come from the server. `jump` leaves out
@@ -547,7 +552,42 @@ impl World {
             }
         }
         self.come_apart();
+        if self.party.tells() {
+            let now = self.bodies.stirring();
+            // Whatever has just come to rest moved a little before that.
+            let before = std::mem::replace(&mut self.stirred, now.clone());
+            for id in now.union(&before) {
+                self.note(*id);
+            }
+        }
         Ok(contacts)
+    }
+
+    /// Breaks something like the server did. `before` is what was known until now, and `old` says
+    /// that this is no news any more.
+    pub(super) fn come_apart_as_told(
+        &mut self,
+        id: EntityId,
+        now: &Apart,
+        before: Option<&Apart>,
+        old: bool,
+    ) -> Result<(), String> {
+        if self.bodies.broken_share(id).is_none() {
+            return Ok(());
+        }
+        let news = News {
+            joints: now.joints(),
+            gone: now.gone(),
+            main: now.main.map(|piece| piece as usize),
+            guided: &now.guided(),
+            blast: now.new_blast(before),
+            old,
+        };
+        if let Err(why) = self.bodies.follow(id, news) {
+            // The game goes on, with something whole where the others see it broken.
+            self.log(LogLevel::Error, &why);
+        }
+        Ok(())
     }
 
     /// Dust, sound and news for scripts from what broke in this step.
@@ -608,7 +648,9 @@ impl World {
                     Cause::Load => BreakCause::Load,
                 },
             };
-            self.breaks.push((id, event));
+            if self.party.side.server || self.is_local(id) {
+                self.breaks.push((id, event));
+            }
             self.walk_broken(id);
             self.note(id);
         }

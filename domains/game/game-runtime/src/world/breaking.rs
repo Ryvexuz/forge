@@ -6,8 +6,10 @@
 //! [`Breaking`] has a body for every part that still holds together.
 
 mod preview;
+mod shared;
 
 pub use preview::{CutLine, CutPreview, Cuts};
+pub use shared::{Blast, News, Outline};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -21,7 +23,7 @@ use foundation::hash::Fnv1a64Hasher;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
-use game_physics::{ContactEvent, Id, World as Physics};
+use game_physics::{ContactEvent, Id, Layer, World as Physics};
 use game_script::EntityId;
 use live_link::level_document::{Body, BreakPattern, Breakable, Components, Held};
 use scene::gltf::{
@@ -37,8 +39,10 @@ pub const FIRST_PART: Id = 1 << 60;
 const FINER: f32 = 2.5;
 /// Blows closing slower than this are pushes, in metres per second.
 const BLOW: f32 = 0.5;
-/// Walkers step over loose parts smaller than this, in cubic metres.
-const CRUMB: f64 = 0.02;
+/// What crumbs collide with: everything but characters, who would stumble over other ones on each
+/// computer.
+pub const CRUMBS: Layer = Layer(1);
+pub const CHARACTERS: Layer = Layer(2);
 /// The slot of faces that cutting lays open.
 const INSIDE: u32 = u32::MAX;
 /// Threads that cut one model. The pieces are the same with any number.
@@ -732,10 +736,12 @@ const SPOTS: usize = 6;
 
 /// An entity that has pieces.
 #[derive(Clone, Debug)]
-struct Whole {
+pub struct Whole {
     /// The name of its pieces among the models.
     name: Arc<str>,
     model: Arc<Model>,
+    /// A server decides when it breaks.
+    led: bool,
 }
 
 #[derive(Debug)]
@@ -754,31 +760,61 @@ pub struct Breaking {
     /// Where loose parts were a step ago, for pictures between two steps.
     before: BTreeMap<Id, Transform>,
     broke: Vec<Broke>,
+    /// The last explosion that reached each broken entity.
+    blasts: BTreeMap<EntityId, Blast>,
+    /// Where something gave way or was thrown, until others are told.
+    fresh: BTreeSet<EntityId>,
 }
 
 impl Default for Breaking {
     fn default() -> Self {
+        let mut destruction = Destruction::new(FIRST_PART);
+        destruction.limits.small_layer = Some(CRUMBS);
         Self {
             whole: BTreeMap::new(),
             broken: BTreeMap::new(),
-            destruction: Destruction::new(FIRST_PART),
+            destruction,
             before: BTreeMap::new(),
             broke: Vec::new(),
+            blasts: BTreeMap::new(),
+            fresh: BTreeSet::new(),
         }
     }
 }
 
 impl Breaking {
-    pub fn add(&mut self, id: EntityId, name: &str, model: Arc<Model>) {
+    /// `led` says that a server decides when it breaks.
+    pub fn add(&mut self, id: EntityId, name: &str, model: Arc<Model>, led: bool) {
         let name = name.into();
-        self.whole.insert(id, Whole { name, model });
+        self.whole.insert(id, Whole { name, model, led });
+    }
+
+    /// The pieces of an entity that is whole, for [`Self::give`].
+    pub fn take(&mut self, id: EntityId) -> Option<Whole> {
+        self.whole.remove(&id)
+    }
+
+    pub fn give(&mut self, id: EntityId, whole: Whole) {
+        self.whole.insert(id, whole);
+    }
+
+    /// Whether a server decides when an entity breaks.
+    pub fn is_led(&self, id: EntityId) -> bool {
+        self.whole.get(&id).is_some_and(|whole| whole.led)
     }
 
     /// Forgets an entity. Returns whether its body went with it.
     pub fn remove(&mut self, id: EntityId, physics: &mut Physics) -> bool {
         self.whole.remove(&id);
+        self.blasts.remove(&id);
+        self.fresh.remove(&id);
         // It is there: both lists change together.
         self.broken.remove(&id).is_some() && self.destruction.remove(physics, id).is_ok()
+    }
+
+    /// Loose parts smaller than this, in cubic metres, are crumbs. They do not lie about for long.
+    fn crumb(&self) -> f64 {
+        f64::from(self.destruction.limits.small_size).powi(3)
     }
 
     pub fn name(&self, id: EntityId) -> Option<&str> {
@@ -867,7 +903,8 @@ impl Breaking {
                 && !self.whole.is_empty()
             {
                 for id in [a, b] {
-                    let whole = self.whole.get(&id).filter(|_| !self.is_broken(id));
+                    let whole = self.whole.get(&id).filter(|whole| !whole.led);
+                    let whole = whole.filter(|_| !self.is_broken(id));
                     let pieces = whole.and_then(|whole| whole.model.pieces.as_ref());
                     if pieces.is_some_and(|pieces| impulse >= pieces.threshold) {
                         blows.push((id, point, impulse));
@@ -939,7 +976,13 @@ impl Breaking {
             }
         }
         for (id, broken) in &mut self.broken {
-            broken.main = best.get(id).map(|(_, _, body)| *body);
+            if broken.whole.led {
+                // The server says which it is.
+                let there = |body: &Id| self.destruction.object_of(*body).is_some();
+                broken.main = broken.main.filter(there);
+            } else {
+                broken.main = best.get(id).map(|(_, _, body)| *body);
+            }
         }
     }
 
@@ -950,6 +993,7 @@ impl Breaking {
             list.push((event.position, event.normal, event.area));
         }
         for event in self.destruction.sounds() {
+            self.fresh.insert(event.object);
             let mut spots = spots.remove(&event.object).unwrap_or_default();
             spots.sort_by(|a, b| b.2.total_cmp(&a.2));
             spots.truncate(SPOTS);
@@ -970,13 +1014,17 @@ impl Breaking {
         std::mem::take(&mut self.broke)
     }
 
-    /// Strikes one entity in the next step. `None` breaks it completely.
+    /// Strikes one entity in the next step. `None` breaks it completely. What a server leads is
+    /// left to the server.
     pub fn strike(
         &mut self,
         id: EntityId,
         blow: Option<(Vec3, f32, Option<f32>)>,
         physics: &mut Physics,
     ) -> Result<(), String> {
+        if self.is_led(id) {
+            return Ok(());
+        }
         self.crack(id, physics)?;
         match blow {
             Some((at, impulse, reach)) => {
@@ -997,7 +1045,8 @@ impl Breaking {
         physics: &mut Physics,
     ) -> Result<(), String> {
         for &id in near {
-            let whole = self.whole.get(&id).filter(|_| !self.is_broken(id));
+            let whole = self.whole.get(&id).filter(|whole| !whole.led);
+            let whole = whole.filter(|_| !self.is_broken(id));
             let pieces = whole.and_then(|whole| whole.model.pieces.as_ref());
             if pieces.is_some_and(|pieces| impulse >= pieces.threshold) {
                 self.crack(id, physics)?;
@@ -1005,6 +1054,20 @@ impl Breaking {
         }
         if !self.broken.is_empty() {
             self.destruction.blast(at, radius, impulse, speed);
+        }
+        let reached: BTreeSet<EntityId> = near.iter().map(|&body| self.owner(body)).collect();
+        for id in reached {
+            if self.is_broken(id) && !self.is_led(id) {
+                let count = self.blasts.get(&id).map_or(0, |last| last.count) + 1;
+                let blast = Blast {
+                    count,
+                    at,
+                    radius,
+                    speed,
+                };
+                self.blasts.insert(id, blast);
+                self.fresh.insert(id);
+            }
         }
         Ok(())
     }
@@ -1021,7 +1084,7 @@ impl Breaking {
         let still = |body: Id| physics.body(body).is_some_and(|state| state.sleeping);
         let large = |body: Id| {
             let mass = self.destruction.mass_of(body);
-            mass.is_some_and(|mass| mass.volume > CRUMB)
+            mass.is_some_and(|mass| mass.volume >= self.crumb())
         };
         parts
             .filter(|p| p.object == id && (p.anchored || still(p.body)) && large(p.body))

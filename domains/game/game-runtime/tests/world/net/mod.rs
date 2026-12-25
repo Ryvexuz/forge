@@ -1,5 +1,6 @@
 //! Games of several players on a network in memory, step by step and with the same result each time.
 
+mod breaking;
 mod calls;
 mod coop;
 mod moving;

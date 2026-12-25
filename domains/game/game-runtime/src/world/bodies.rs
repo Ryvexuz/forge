@@ -1,6 +1,6 @@
 //! The colliders of a level in the physics world, under the ids of their entities.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use foundation::quat::Quat;
@@ -13,7 +13,7 @@ use game_physics::{
 use game_script::{Contact, ContactKind, EntityId, Ray, RayHit};
 use live_link::level_document::{Body, Collider, Shape};
 
-use super::breaking::{Breaking, Broke, BrokenState};
+use super::breaking::{Breaking, Broke, BrokenState, CHARACTERS, CRUMBS, News, Outline};
 use super::ground::Ground;
 use super::models::{Model, Rows};
 
@@ -35,10 +35,11 @@ impl std::fmt::Debug for Bodies {
 
 impl Bodies {
     pub fn new(gravity: Vec3) -> Result<Self, String> {
-        let config = Config {
+        let mut config = Config {
             gravity,
             ..Config::default()
         };
+        config.layers.set(CRUMBS, CHARACTERS, false);
         Ok(Self {
             physics: Physics::new(config).map_err(|e| e.to_string())?,
             kinds: BTreeMap::new(),
@@ -78,6 +79,7 @@ impl Bodies {
                 height: *height,
                 offset,
                 mass,
+                layer: CHARACTERS,
                 ..CharacterSpec::default()
             };
             let added = self.physics.add_character(id, &spec, at.translation);
@@ -135,9 +137,58 @@ impl Bodies {
         }
     }
 
-    /// Lets an entity come apart into the pieces of `model`, which has this name.
-    pub fn add_pieces(&mut self, id: EntityId, name: &str, model: Arc<Model>) {
-        self.breaking.add(id, name, model);
+    /// Lets an entity come apart into the pieces of `model`, which has this name. `led` says that a
+    /// server decides when.
+    pub fn add_pieces(&mut self, id: EntityId, name: &str, model: Arc<Model>, led: bool) {
+        self.breaking.add(id, name, model, led);
+    }
+
+    /// Makes an entity something else for physics, at the same place. What is broken stays as it is.
+    pub fn change<'a>(
+        &mut self,
+        id: EntityId,
+        collider: &Collider,
+        at: Transform,
+        mesh: impl Fn(&str) -> Option<&'a Arc<Mesh>>,
+    ) -> Result<(), String> {
+        if self.breaking.is_broken(id) {
+            return Ok(());
+        }
+        let pieces = self.breaking.take(id);
+        self.remove(id);
+        self.add(id, collider, at, mesh)?;
+        if let Some(pieces) = pieces {
+            self.breaking.give(id, pieces);
+        }
+        Ok(())
+    }
+
+    /// How a broken entity is for others, see [`Breaking::outline`].
+    pub fn outline(&mut self, id: EntityId) -> Option<Outline> {
+        let carried = !matches!(
+            self.kinds.get(&id),
+            None | Some(Body::Static | Body::Sensor)
+        );
+        self.breaking.outline(id, carried, &self.physics)
+    }
+
+    /// Broken entities with parts that move or vanish.
+    pub fn stirring(&self) -> BTreeSet<EntityId> {
+        self.breaking.stirring(&self.physics)
+    }
+
+    /// Breaks an entity like the server did, see [`Breaking::follow`].
+    pub fn follow(&mut self, id: EntityId, news: News<'_>) -> Result<(), String> {
+        self.breaking.follow(id, news, &mut self.physics)
+    }
+
+    /// Moves parts like the server did, see [`Breaking::guide`].
+    pub fn guide(
+        &mut self,
+        id: EntityId,
+        parts: &BTreeMap<usize, (Transform, bool)>,
+    ) -> Result<(), String> {
+        self.breaking.guide(id, parts, &mut self.physics)
     }
 
     /// The name of the pieces that an entity can break into.
@@ -268,18 +319,22 @@ impl Bodies {
                 matches!(kind, Body::Dynamic { .. }) && !self.breaking.is_broken(**id)
             })
             .filter_map(|(id, _)| Some((*id, self.physics.body(*id)?)))
+            .chain(self.breaking.loose(&self.physics))
             .collect()
     }
 
     pub fn put_back(&mut self, loose: &[(EntityId, BodyState)]) -> Result<(), String> {
         let physics = &mut self.physics;
+        let there: Vec<_> = (loose.iter())
+            .filter(|(id, state)| !state.sleeping && physics.contains(*id))
+            .collect();
         let mut put = |id: EntityId, state: &BodyState| {
             let at = state.transform;
             physics.teleport(id, at.translation, at.rotation)?;
             physics.set_velocity(id, state.velocity)?;
             physics.set_angular_velocity(id, state.angular_velocity)
         };
-        for (id, state) in loose.iter().filter(|(_, state)| !state.sleeping) {
+        for (id, state) in there {
             put(*id, state).map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -397,6 +452,9 @@ impl Bodies {
             // Being put somewhere does not stop what moves by itself.
             let own = self.drives.get(&id).copied().unwrap_or(Vec3::ZERO);
             let to = at.translation + own * seconds;
+            let Some(id) = self.breaking.body(id) else {
+                continue;
+            };
             let placed = self.physics.set_transform(id, to, at.rotation);
             placed.map_err(|e| e.to_string())?;
         }

@@ -166,7 +166,8 @@ Everything after the pattern can be left out, except `held` for what is `static`
 
 The model is cut in the size that the entity has in the level, so scripts cannot give it another one.
 What broke stays broken when its part of the level sleeps, and in saved games. Walkers go through the
-holes and around the pieces that lie still.
+holes and around the pieces that lie still. Characters walk over loose pieces that are smaller than a
+cube of 25 cm, and those vanish after ten seconds.
 
 ## Ground
 
