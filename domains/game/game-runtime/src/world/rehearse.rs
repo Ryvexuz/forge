@@ -256,7 +256,7 @@ impl Check {
             ["open", name] => Self::Open((*name).to_owned()),
             ["closed", name] => Self::Closed((*name).to_owned()),
             ["reads", text] => Self::Reads((*text).to_owned()),
-            [name, key, relation, ref value @ ..] if !value.is_empty() => {
+            [name, key, relation, value @ ..] if !value.is_empty() => {
                 let relation = match *relation {
                     "=" => Relation::Is,
                     "!=" => Relation::IsNot,

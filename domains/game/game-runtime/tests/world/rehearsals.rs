@@ -190,8 +190,8 @@ fn instructions_do_what_somebody_would_do() {
         ),
         (
             "noted",
-            "note Room used\ntap e\nexpect Room used = noted",
-            "used of `Room` is 1",
+            "tap e\nnote Room used\ntap e\nexpect Room used = noted",
+            "used of `Room` is 2",
         ),
         ("unnoted", "expect Room used = noted - 1", "was not noted"),
         ("words", "note Room jump", "only numbers"),
