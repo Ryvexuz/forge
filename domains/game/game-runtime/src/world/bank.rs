@@ -18,7 +18,8 @@ use live_link::level_document::{Asset, AssetKind, LevelDocument};
 
 /// Hard limits guarding untrusted `.bsbank` JSON files.
 const MAX_EVENTS: usize = 1_024;
-const MAX_PARAMS: usize = 256;
+/// Also for what one sound that plays has of its own.
+pub(super) const MAX_PARAMS: usize = 256;
 const MAX_CONCURRENCY: usize = 64;
 const MAX_DEPTH: usize = 8;
 const MAX_CHILDREN: usize = 64;

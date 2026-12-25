@@ -11,19 +11,24 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{
-    AnimationRequest, Call, CallTarget, Contact, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost,
-    GraphMotion, GraphValue, LevelRequest, LogLevel, Menu, MusicRequest, NetRules, PlayerId,
-    PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptValue, Side,
-    SoundRequest, Spawned, StingerRequest,
+    AnimationRequest, Call, CallTarget, Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID,
+    GameHost, GraphMotion, GraphValue, LevelRequest, LoadPoint, LogLevel, Menu, MusicRequest,
+    NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding,
+    ScriptRuntime, ScriptValue, Side, SoundRequest, Spawned, StingerRequest,
 };
 use live_link::level_document::{
-    self, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, PrefabInstance, ResolvedEntity,
+    self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
 };
 
+use super::assets::Assets;
+use super::bank::MAX_PARAMS;
 use super::bodies::Bodies;
+use super::crew::Crew;
 use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
+use super::far::Far;
 use super::input::{ActionState, Input};
+use super::memory::Memory;
 use super::models::{Animation, Animations, GraphEvent, Rig};
 use super::net::party::{
     GivenValue, NewCall, NewEffect, NewMusic, NewSound, NewSoundParam, NewSoundState, Party,
@@ -31,10 +36,11 @@ use super::net::party::{
 };
 use super::net::past::Past;
 use super::net::state::{Motion, MotionBody};
-use super::project::LoadedLevel;
+use super::project::{Files, LoadedLevel};
 use super::saves::Saves;
 use super::screen::Screen;
 use super::sound::Sounds;
+use super::stream::{Scripts, Stream, copy_of, needs_of};
 
 /// Shapes are kept and sent like the values of an animation graph, under names that begin with this
 /// and that no graph has.
@@ -76,31 +82,59 @@ pub struct World {
     /// Every level, with the reason if it cannot be played.
     pub(super) levels: BTreeMap<String, Option<String>>,
     pub(super) party: Party,
+    pub(super) assets: Assets,
+    pub(super) stream: Stream,
+    pub(super) far: Far,
+    pub(super) files: Arc<Files>,
+    pub(super) crew: Arc<Crew>,
     log: Vec<(LogLevel, String)>,
     next_id: EntityId,
     next_local: EntityId,
 }
 
-type Scripts = Vec<(EntityId, ScriptBinding)>;
+/// What a world has whichever level it is in.
+#[derive(Debug)]
+pub(super) struct Setup {
+    /// Every level, with the reason if it cannot be played.
+    pub levels: BTreeMap<String, Option<String>>,
+    pub input: Input,
+    pub saves: Saves,
+    pub party: Party,
+    pub files: Arc<Files>,
+    pub crew: Arc<Crew>,
+    /// See [`Stream`].
+    pub smooth: bool,
+    /// For what a sound leaves to chance.
+    pub seed: u64,
+}
 
 impl World {
     /// Sets up a level and returns the scripts to start.
-    pub(super) fn new(
-        level: Rc<LoadedLevel>,
-        levels: BTreeMap<String, Option<String>>,
-        input: Input,
-        saves: Saves,
-        party: Party,
-    ) -> Result<(Self, Scripts), String> {
+    pub(super) fn new(level: Rc<LoadedLevel>, setup: Setup) -> Result<(Self, Scripts), String> {
+        let Setup {
+            levels,
+            input,
+            saves,
+            party,
+            files,
+            crew,
+            smooth,
+            seed,
+        } = setup;
         let mut world = Self {
             bodies: Bodies::new(Vec3::from_array(level.document.world.gravity))?,
+            assets: Assets::new(files.clone(), crew.clone(), &level),
+            stream: Stream::new(&level.document, smooth),
+            far: Far::new(level.document.world.parts, &level.map),
+            files,
+            crew,
             level,
             entities: Entities::default(),
             animations: Animations::new(),
             input,
             screen: Screen::default(),
             saves,
-            sounds: Sounds::default(),
+            sounds: Sounds::new(seed),
             effects: Effects::default(),
             moment: Moment::Step,
             outcome: None,
@@ -112,6 +146,7 @@ impl World {
             next_local: FIRST_LOCAL_ID,
         };
         world.screen.enter(&world.level)?;
+        world.recall();
         let scripts = world.fill()?;
         Ok((world, scripts))
     }
@@ -125,6 +160,9 @@ impl World {
     /// Goes to a level, or back to the start of this one. Input, saves and the log stay.
     pub(super) fn enter(&mut self, level: Rc<LoadedLevel>, past: Past) -> Result<Scripts, String> {
         self.party.forget_entities(past);
+        self.stream = Stream::new(&level.document, self.stream.is_smooth());
+        self.far = Far::new(level.document.world.parts, &level.map);
+        self.assets = Assets::new(self.files.clone(), self.crew.clone(), &level);
         self.bodies = Bodies::new(Vec3::from_array(level.document.world.gravity))?;
         self.level = level;
         self.entities = Entities::default();
@@ -136,11 +174,54 @@ impl World {
         self.change = None;
         self.next_id = FIRST_RUNTIME_ENTITY_ID;
         self.next_local = FIRST_LOCAL_ID;
+        self.recall();
         self.fill()
     }
 
-    fn fill(&mut self) -> Result<Scripts, String> {
-        let level = self.level.clone();
+    /// Whether the saved game keeps what this level is like.
+    pub(super) fn remembers(&self) -> bool {
+        self.level.document.world.remember && self.party.side.server
+    }
+
+    /// Puts what the level is like now into the saved game. What players own is left out, because
+    /// they get it when they come.
+    pub(super) fn remember(&mut self, scripts: &ScriptRuntime) {
+        if !self.remembers() {
+            return;
+        }
+        let mut groups = self.stream.kept.clone();
+        for (root, entity) in self.entities.iter() {
+            let other = root == TERRAIN_ENTITY || root >= FIRST_LOCAL_ID;
+            if other || entity.parent.is_some() || self.party.owners.contains_key(&root) {
+                continue;
+            }
+            let kept = self.keep(root, |id| scripts.kept(id));
+            if kept.says_something() {
+                groups.insert(root, Arc::new(kept));
+            }
+        }
+        let memory = Memory {
+            next: self.next_id,
+            layers: self.stream.layers.clone(),
+            gone: self.stream.gone.clone(),
+            groups,
+        };
+        self.saves.keep_level(&self.level.name, Some(memory));
+    }
+
+    /// Prepares a new level to be as the saved game has it.
+    fn recall(&mut self) {
+        if let Some(memory) = self
+            .saves
+            .level(&self.level.name)
+            .filter(|_| self.remembers())
+        {
+            self.next_id = memory.next.max(FIRST_RUNTIME_ENTITY_ID);
+            self.stream.recall(&self.level.document, memory);
+        }
+    }
+
+    pub(super) fn add_ground(&mut self, level: &LoadedLevel) -> Result<(), String> {
         if let Some(ground) = &level.ground {
             let entity = ResolvedEntity {
                 id: TERRAIN_ENTITY,
@@ -151,10 +232,10 @@ impl World {
                 prefab: None,
             };
             self.entities.add(vec![entity]);
-            let added = self.bodies.add_ground(TERRAIN_ENTITY, ground.triangles());
+            let added = self.bodies.add_ground(TERRAIN_ENTITY, ground);
             added.map_err(|e| format!("the terrain: {e}"))?;
         }
-        self.add(level.entities.clone())
+        Ok(())
     }
 
     /// Adds entities with everything that belongs to them, or nothing at all.
@@ -167,7 +248,7 @@ impl World {
                 let name = self.name(id).unwrap_or_default();
                 let error = format!("entity {id} `{name}`: {error}");
                 for id in ids {
-                    self.destroy(id);
+                    self.take_out(id);
                 }
                 return Err(error);
             }
@@ -182,18 +263,22 @@ impl World {
             return Ok(());
         };
         let parts = &entity.components;
+        for model in models_of(parts) {
+            self.assets.hold(model);
+        }
         if let Some(collider) = &parts.collider {
-            let mesh = |name: &str| level.models.get(name).map(|model| &model.triangles);
+            let assets = &self.assets;
+            let mesh = |name: &str| assets.model(name).map(|model| &model.solid);
             let collider = self.role(id, collider);
             self.bodies.add(id, &collider, entity.world(), mesh)?;
         }
         let model = parts.model.as_ref();
         let animation = match model.and_then(|model| model.animation.as_ref()) {
             Some(level_document::Animation::Clip(clip)) => {
-                Some(start_clip(level, entity, clip, true, 1.0)?)
+                Some(start_clip(&self.assets, entity, clip, true, 1.0)?)
             }
             Some(level_document::Animation::Graph(graph)) => {
-                Some(start_graph(level, entity, graph)?)
+                Some(start_graph(&self.assets, entity, graph)?)
             }
             None => None,
         };
@@ -228,7 +313,7 @@ impl World {
                 script: asset.path.clone(),
                 params: params.collect(),
             };
-            scripts.push((id, binding));
+            scripts.push((id, binding, None));
         }
         Ok(())
     }
@@ -268,8 +353,8 @@ impl World {
         if self.bodies.kind(id) == Some(collider.body) {
             return Ok(());
         }
-        let level = &self.level;
-        let mesh = |name: &str| level.models.get(name).map(|model| &model.triangles);
+        let assets = &self.assets;
+        let mesh = |name: &str| assets.model(name).map(|model| &model.solid);
         self.bodies.remove(id);
         self.bodies.add(id, &collider, entity.world(), mesh)
     }
@@ -504,8 +589,49 @@ impl World {
 
     fn known(&self, id: EntityId) -> Result<&Entity, String> {
         let entity = self.entities.get(id);
-        entity.ok_or_else(|| format!("entity {id} no longer exists"))
+        entity.ok_or_else(|| self.missing(id))
     }
+
+    fn missing(&self, id: EntityId) -> String {
+        if self.sleeps(id) {
+            format!("entity {id} is in a part of the world that is not loaded")
+        } else {
+            format!("entity {id} no longer exists")
+        }
+    }
+
+    fn has_sound(&self, name: &str) -> bool {
+        let asset = self.level.document.assets.get(name);
+        asset.is_some_and(|asset| asset.kind == AssetKind::Sound)
+    }
+
+    /// Removes an entity and what hangs on it, without a word to anybody.
+    pub(super) fn take_out(&mut self, entity: EntityId) {
+        for id in self.entities.subtree(entity) {
+            if let Some(entity) = self.entities.get(id) {
+                for model in models_of(&entity.components) {
+                    self.assets.release(model);
+                }
+            }
+        }
+        for id in self.entities.remove(entity) {
+            self.party.forget(id);
+            self.bodies.remove(id);
+            self.animations.remove(&id);
+            self.sounds.entity_gone(id);
+            self.effects.entity_gone(id);
+        }
+    }
+}
+
+/// The models that an entity uses, to look at and to collide with.
+fn models_of(parts: &Components) -> impl Iterator<Item = &str> {
+    let look = parts.model.iter().map(|model| model.asset.as_str());
+    let solid = parts.collider.iter().filter_map(|c| match &c.shape {
+        Shape::Mesh(asset) => Some(asset.as_str()),
+        _ => None,
+    });
+    look.chain(solid)
 }
 
 fn body(entity: &Entity) -> Option<Body> {
@@ -520,14 +646,13 @@ fn is_character(entity: &Entity) -> bool {
     matches!(body(entity), Some(Body::Character { .. }))
 }
 
-fn rig_of<'a>(level: &'a LoadedLevel, entity: &Entity) -> Result<(&'a str, &'a Arc<Rig>), String> {
+fn rig_of<'a>(assets: &'a Assets, entity: &'a Entity) -> Result<(&'a str, &'a Arc<Rig>), String> {
     let model = entity.components.model.as_ref();
     let asset = &model
         .ok_or_else(|| format!("`{}` has no model to animate", entity.name))?
         .asset;
-    let (asset, model) = level
-        .models
-        .get_key_value(asset)
+    let model = assets
+        .model(asset)
         .ok_or_else(|| format!("there is no model `{asset}`"))?;
     let rig = model.rig.as_ref();
     let rig = rig.ok_or_else(|| format!("nothing in model `{asset}` can move"))?;
@@ -535,19 +660,19 @@ fn rig_of<'a>(level: &'a LoadedLevel, entity: &Entity) -> Result<(&'a str, &'a A
 }
 
 fn start_clip(
-    level: &LoadedLevel,
+    assets: &Assets,
     entity: &Entity,
     clip: &str,
     looping: bool,
     speed: f32,
 ) -> Result<Animation, String> {
-    let (asset, rig) = rig_of(level, entity)?;
+    let (asset, rig) = rig_of(assets, entity)?;
     Animation::new(rig.clone(), clip, looping, speed).map_err(|e| format!("model `{asset}`: {e}"))
 }
 
-fn start_graph(level: &LoadedLevel, entity: &Entity, graph: &str) -> Result<Animation, String> {
-    let (asset, _) = rig_of(level, entity)?;
-    let ready = level.graphs.get(&(graph.to_owned(), asset.to_owned()));
+fn start_graph(assets: &Assets, entity: &Entity, graph: &str) -> Result<Animation, String> {
+    let (asset, _) = rig_of(assets, entity)?;
+    let ready = assets.graph(graph, asset);
     let (rig, ready) = ready.ok_or_else(|| format!("there is no animation graph `{graph}`"))?;
     Animation::with_graph(rig.clone(), ready.clone())
         .map_err(|e| format!("animation graph `{graph}`: {e}"))
@@ -604,6 +729,7 @@ impl GameHost for World {
         let mut raised = Vec::new();
         self.entities
             .place(entity, transform, |_| false, &mut changed);
+        self.stream.moved(old.translation, transform.translation);
         self.note(entity);
         for id in changed {
             let Some(part) = self.entities.get(id) else {
@@ -656,8 +782,10 @@ impl GameHost for World {
         key: &str,
         value: Option<ScriptValue>,
     ) -> Result<(), String> {
-        let found = self.entities.get_mut(entity);
-        let found = found.ok_or_else(|| format!("entity {entity} no longer exists"))?;
+        self.known(entity)?;
+        let Some(found) = self.entities.get_mut(entity) else {
+            return Ok(());
+        };
         match value {
             Some(value) => found.properties.insert(key.to_owned(), value),
             None => found.properties.remove(key),
@@ -678,22 +806,21 @@ impl GameHost for World {
             false => &mut self.next_local,
         };
         let root = *next_id;
-        let mut next = root + 1;
-        let instance = PrefabInstance {
-            prefab: prefab.to_owned(),
-            overrides: BTreeMap::new(),
-        };
-        let mut child_id = |_| {
-            next += 1;
-            next - 1
-        };
-        let level = self.level.clone();
-        let group = level
-            .document
-            .instantiate(&instance, root, &mut child_id, transform);
-        let group = group.map_err(|e| e.to_string())?;
+        let mut group = copy_of(&self.level.document, root, prefab)?;
+        if let Some(first) = group.first_mut() {
+            first.transform = transform;
+        }
+        let next = root + group.len() as EntityId;
         *next_id = next;
+        for need in needs_of(&group) {
+            // `world.preload` does this ahead of time.
+            self.assets.fetch(&need)?;
+        }
         let scripts = self.add(group)?;
+        let scripts = scripts.into_iter().map(|(id, binding, _)| (id, binding));
+        if everyone {
+            self.stream.was_spawned(root, prefab);
+        }
         if self.party.tells() && everyone {
             self.party.news.spawned.push((root, prefab.to_owned()));
             self.party.news.changed.extend(root..next);
@@ -701,21 +828,23 @@ impl GameHost for World {
         if let Some(root) = self.entities.get_mut(root) {
             root.properties.extend(properties);
         }
-        Ok(Spawned { root, scripts })
+        Ok(Spawned {
+            root,
+            scripts: scripts.collect(),
+        })
     }
 
     fn destroy(&mut self, entity: EntityId) {
+        let Some(found) = self.entities.get(entity) else {
+            self.destroy_asleep(entity);
+            return;
+        };
+        self.stream.destroyed(entity, found.parent.is_none());
         if self.party.tells() && !self.is_local(entity) && self.exists(entity) {
             let root = self.entities.outermost(entity);
             self.party.news.gone.push((entity, root));
         }
-        for id in self.entities.remove(entity) {
-            self.party.forget(id);
-            self.bodies.remove(id);
-            self.animations.remove(&id);
-            self.sounds.entity_gone(id);
-            self.effects.entity_gone(id);
-        }
+        self.take_out(entity);
     }
 
     fn raycast(&self, ray: Ray) -> Option<RayHit> {
@@ -724,12 +853,15 @@ impl GameHost for World {
     }
 
     fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String> {
-        let is_plain = self.level.sounds.contains_key(&request.sound);
-        let is_event = self.level.banks.has_event(&request.sound);
-        if !is_plain && !is_event {
+        if !self.has_sound(&request.sound) && !self.level.banks.has_event(&request.sound) {
             return Err(format!(
                 "the level has no sound or event `{}`",
                 request.sound
+            ));
+        }
+        if request.params.len().max(request.states.len()) > MAX_PARAMS {
+            return Err(format!(
+                "a sound can have {MAX_PARAMS} parameters and states"
             ));
         }
         let entity_pos = match request.on {
@@ -829,7 +961,7 @@ impl GameHost for World {
     }
 
     fn play_stinger(&mut self, request: StingerRequest) -> Result<(), String> {
-        if !self.level.sounds.contains_key(&request.sound) {
+        if !self.has_sound(&request.sound) {
             return Err(format!(
                 "the level has no stinger sound `{}`",
                 request.sound
@@ -919,7 +1051,7 @@ impl GameHost for World {
             }
             (Some(clip), None) => {
                 let known = self.known(entity)?;
-                let animation = start_clip(&self.level, known, clip, *looping, *speed)?;
+                let animation = start_clip(&self.assets, known, clip, *looping, *speed)?;
                 self.animations.insert(entity, animation);
             }
             (None, Some(animation)) if animation.has_graph() => {
@@ -933,7 +1065,7 @@ impl GameHost for World {
                 return Err(format!("`{name}` has no animation graph to go back to"));
             }
         }
-        if self.party.tells() && request.everyone {
+        if self.party.side.server && request.everyone {
             let played = PlayedClip {
                 request,
                 start: self.party.step,
@@ -963,7 +1095,7 @@ impl GameHost for World {
             if let Some(animation) = animation {
                 animation.set_shape(shape, weight)?;
             } else {
-                let (_, rig) = rig_of(&self.level, known)?;
+                let (_, rig) = rig_of(&self.assets, known)?;
                 let mut still = Animation::still(rig.clone());
                 still.set_shape(shape, weight)?;
                 self.animations.insert(entity, still);
@@ -974,7 +1106,7 @@ impl GameHost for World {
                 animation.ok_or_else(|| format!("`{}` has no animation graph", known.name))?;
             animation.set(name, value)?;
         }
-        if self.party.tells() && everyone {
+        if self.party.side.server && everyone {
             let given = GivenValue {
                 value,
                 at: self.party.step,
@@ -1010,7 +1142,7 @@ impl GameHost for World {
         let still;
         let animation = match self.animations.get(&entity) {
             Some(animation) => animation,
-            None => match rig_of(&self.level, known) {
+            None => match rig_of(&self.assets, known) {
                 Ok((_, rig)) => {
                     still = Animation::still(rig.clone());
                     &still
@@ -1072,7 +1204,8 @@ impl GameHost for World {
         node: game_ui::Node,
         options: ScreenOptions,
     ) -> Result<(), String> {
-        self.screen.show(name, node, options, &self.level)
+        self.screen
+            .show(name, node, options, &self.level, &self.files)
     }
 
     fn close_screen(&mut self, name: &str) {
@@ -1116,6 +1249,45 @@ impl GameHost for World {
         self.log.push((level, text.to_owned()));
     }
 
+    fn is_asleep(&self, entity: EntityId) -> bool {
+        self.sleeps(entity)
+    }
+
+    fn keep_event(&mut self, entity: EntityId, event: &Event) -> bool {
+        self.keep_for_later(entity, event)
+    }
+
+    fn load_around(
+        &mut self,
+        by: EntityId,
+        name: &str,
+        around: Option<LoadPoint>,
+    ) -> Result<(), String> {
+        self.set_point(by, name, around);
+        Ok(())
+    }
+
+    fn is_loaded(&self, at: Vec3, reach: f32) -> bool {
+        self.all_loaded(at, reach)
+    }
+
+    fn keep_loaded(&mut self, entity: EntityId, keep: bool) -> Result<(), String> {
+        self.pin(entity, keep)
+    }
+
+    fn preload(&mut self, prefab: &str) -> Result<bool, String> {
+        self.prefab_ready(prefab)
+    }
+
+    fn layer(&self, name: &str) -> Result<bool, String> {
+        let layer = self.stream.layers.get(name).copied();
+        layer.ok_or_else(|| format!("the level has no layer `{name}`"))
+    }
+
+    fn set_layer(&mut self, name: &str, on: bool) -> Result<(), String> {
+        self.switch_layer(name, on)
+    }
+
     fn side(&self) -> Side {
         self.party.side
     }
@@ -1149,6 +1321,7 @@ impl GameHost for World {
             None => owners.remove(&entity),
         };
         if before != player {
+            self.stream.look_soon();
             // Children belong to the same player, who gets to see more of them.
             for id in self.entities.subtree(entity) {
                 self.note(id);

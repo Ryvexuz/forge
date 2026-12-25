@@ -64,6 +64,8 @@ pub struct Picture<'a> {
     pub fog: Option<&'a Fog>,
     /// In ascending entity order.
     pub models: Vec<ShownModel<'a>>,
+    /// Stand-ins for what is too far away to be loaded, by name, and where they are.
+    pub far: Vec<(&'a str, Rows)>,
     pub lights: Vec<ShownLight>,
     /// Particles light their surroundings with `lights`.
     pub effects: Vec<ShownEffect<'a>>,
@@ -170,6 +172,7 @@ impl Game {
             sun: settings.sun.as_ref(),
             fog: settings.fog.as_ref(),
             models,
+            far: world.far.shown().collect(),
             lights,
             effects,
         }

@@ -14,7 +14,8 @@ use mlua::{
 
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, GameHost, GraphMotion, GraphValue, LevelRequest,
-    LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit, ScreenText, SoundRequest, StingerRequest,
+    LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit, ScreenText,
+    SoundRequest, StingerRequest,
 };
 use crate::interface;
 use crate::net;
@@ -256,7 +257,17 @@ impl Options {
 impl Shared {
     fn transform_of(&self, id: EntityId) -> Result<Transform> {
         self.host(|host| host.transform(id))?
-            .ok_or_else(|| Error::runtime(format!("entity {id} no longer exists")))
+            .ok_or_else(|| self.missing(id))
+    }
+
+    /// Why nothing is known about an entity.
+    fn missing(&self, id: EntityId) -> Error {
+        Error::runtime(match self.host(|host| host.is_asleep(id)) {
+            Ok(true) => format!(
+                "entity {id} is in a part of the world that is not loaded; ask `valid` first"
+            ),
+            _ => format!("entity {id} no longer exists"),
+        })
     }
 
     fn change_transform(
@@ -306,9 +317,13 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
             Ok(!s.is_doomed(this.0) && s.host(|host| host.exists(this.0))?)
         });
         let s = shared.clone();
+        r.add_field_method_get("asleep", move |_, this| {
+            Ok(!s.is_doomed(this.0) && s.host(|host| host.is_asleep(this.0))?)
+        });
+        let s = shared.clone();
         r.add_field_method_get("name", move |_, this| {
             s.host(|host| host.name(this.0))?
-                .ok_or_else(|| Error::runtime(format!("entity {} no longer exists", this.0)))
+                .ok_or_else(|| s.missing(this.0))
         });
         let s = shared.clone();
         r.add_field_method_get("parent", move |lua, this| {
@@ -409,10 +424,17 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
             // Its children stop acting at once as well.
             let gone = s.host(|host| match host.exists(this.0) {
                 true => host.subtree(this.0),
+                false if host.is_asleep(this.0) => vec![this.0],
                 false => Vec::new(),
             })?;
             s.doomed.borrow_mut().extend(gone);
             Ok(())
+        });
+        let s = shared.clone();
+        r.add_method("keep_loaded", move |_, this, keep: bool| {
+            s.need_step("entity:keep_loaded")?;
+            s.host(|host| host.keep_loaded(this.0, keep))?
+                .map_err(Error::runtime)
         });
         let s = shared.clone();
         r.add_method("look_at", move |_, this, point: Vector| {
@@ -663,7 +685,52 @@ fn world(lib: &Library<'_>) -> Result<()> {
             let ray = ray(lua, s, origin, direction, distance, ignore)?;
             raycast(lua, s, |host| host.raycast(ray))
         },
-    )
+    )?;
+    lib.add(
+        "load_around",
+        |_, s, (name, center, reach): (String, Value, Option<f64>)| {
+            s.need_step("world.load_around")?;
+            let at = match &center {
+                Value::Nil => None,
+                Value::Vector(at) => Some(LoadCenter::Place(vec3("the place", *at)?)),
+                Value::UserData(it) => Some(LoadCenter::Entity(entity_id(it)?)),
+                other => {
+                    return fail(format_args!(
+                        "world.load_around needs an entity, a vector or nil, not a {}",
+                        kind(other)
+                    ));
+                }
+            };
+            let reach = reach.map(|reach| finite("the reach", reach)).transpose()?;
+            if reach.is_some_and(|reach| reach <= 0.0) {
+                return fail("the reach must be more than zero");
+            }
+            let around = at.map(|at| LoadPoint { at, reach });
+            let me = s.entity.get();
+            s.host(|host| host.load_around(me, &name, around))?
+                .map_err(Error::runtime)
+        },
+    )?;
+    lib.add("is_loaded", |lua, s, (at, reach): (Vector, Option<f64>)| {
+        s.charge(lua, 50)?;
+        let at = vec3("the place", at)?;
+        let reach = finite("the reach", reach.unwrap_or(0.0))?.max(0.0);
+        s.host(|host| host.is_loaded(at, reach))
+    })?;
+    lib.add("preload", |lua, s, prefab: String| {
+        s.need_running("world.preload")?;
+        s.charge(lua, 50)?;
+        s.host(|host| host.preload(&prefab))?
+            .map_err(Error::runtime)
+    })?;
+    lib.add("layer", |_, s, name: String| {
+        s.host(|host| host.layer(&name))?.map_err(Error::runtime)
+    })?;
+    lib.add("set_layer", |_, s, (name, on): (String, bool)| {
+        s.need_step("world.set_layer")?;
+        s.host(|host| host.set_layer(&name, on))?
+            .map_err(Error::runtime)
+    })
 }
 
 /// Checks what a script wants to shoot at.

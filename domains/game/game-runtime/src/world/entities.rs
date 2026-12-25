@@ -49,8 +49,13 @@ impl Entity {
         self.local
     }
 
+    /// Next to the parent, as the level or prefab has it.
     pub fn start(&self) -> Transform {
         self.start
+    }
+
+    pub fn set_start(&mut self, start: Transform) {
+        self.start = start;
     }
 
     /// Where it was one step ago.
@@ -83,6 +88,7 @@ pub struct Entities {
     all: BTreeMap<EntityId, Entity>,
     names: BTreeMap<String, BTreeSet<EntityId>>,
     tags: BTreeMap<String, BTreeSet<EntityId>>,
+    cameras: BTreeSet<EntityId>,
     moved: Vec<EntityId>,
     sliding: BTreeSet<EntityId>,
 }
@@ -117,6 +123,17 @@ impl Entities {
         self.tags.get(tag).into_iter().flatten().copied()
     }
 
+    /// The camera that is marked active, else the first one.
+    pub fn camera(&self) -> Option<&Entity> {
+        let mut all = self.cameras.iter().filter_map(|id| self.all.get(id));
+        let first = all.clone().next();
+        let active = |entity: &&Entity| {
+            let camera = entity.components.camera.as_ref();
+            camera.is_some_and(|camera| camera.active)
+        };
+        all.find(active).or(first)
+    }
+
     /// Adds a group in which parents may come after their children.
     pub fn add(&mut self, group: Vec<ResolvedEntity>) {
         let ids: BTreeSet<EntityId> = group.iter().map(|entity| entity.id).collect();
@@ -131,6 +148,9 @@ impl Entities {
             self.names.entry(name.clone()).or_default().insert(id);
             for tag in &entity.components.tags {
                 self.tags.entry(tag.clone()).or_default().insert(id);
+            }
+            if entity.components.camera.is_some() {
+                self.cameras.insert(id);
             }
             let properties = entity.components.properties.iter();
             let properties = properties.map(|(k, v)| (k.clone(), v.into())).collect();
@@ -221,6 +241,7 @@ impl Entities {
             let Some(entity) = self.all.remove(id) else {
                 continue;
             };
+            self.cameras.remove(id);
             forget(&mut self.names, &entity.name, *id);
             for tag in &entity.components.tags {
                 forget(&mut self.tags, tag, *id);

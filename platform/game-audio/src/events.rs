@@ -218,6 +218,16 @@ pub struct EventDef {
     pub root: ContainerNode,
 }
 
+impl EventDef {
+    /// Every file that the event may play, sorted.
+    #[must_use]
+    pub fn required_paths(&self) -> BTreeSet<String> {
+        let mut set = BTreeSet::new();
+        collect_paths(&self.root, &mut set);
+        set
+    }
+}
+
 /// Asset path and loading mode required by an [`EventBank`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AssetRequirement {
@@ -1709,6 +1719,11 @@ impl EventSystem {
     /// Supplies a decoded in-memory clip for `path`.
     pub fn register_memory(&mut self, path: impl Into<String>, clip: Arc<SoundData>) {
         self.assets.insert(path.into(), EventAsset::Memory(clip));
+    }
+
+    /// Forgets the clip of `path`. What plays goes on.
+    pub fn unregister(&mut self, path: &str) {
+        self.assets.remove(path);
     }
 
     /// Supplies a disk-streamed file path for `path`.

@@ -322,9 +322,9 @@ fn read(root: &Path, path: &str) -> Read {
                 .ok_or_else(|| format!("it points outside the project: `{uri}`"))?;
             bytes(&part, AssetKind::Data)
         })?;
-        let triangles = &model.triangles;
+        let solid = &model.solid;
         Ok(Ready {
-            shape: ModelShape::new(&triangles.vertices, &triangles.indices).map(Arc::new),
+            shape: ModelShape::new(solid.vertices(), solid.indices()).map(Arc::new),
             alone: (stamps.borrow().len() == 1).then_some(sha256),
             model: Arc::new(model),
         })

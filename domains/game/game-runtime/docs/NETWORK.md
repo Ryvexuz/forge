@@ -77,7 +77,8 @@ broadsword-game --level game/levels/gate.bslevel --join 192.0.2.7:7777#5f3c... -
 
 `--host` and `--server` print the address for `--join` and listen at `0.0.0.0:7777` unless `--listen`
 says otherwise. Exported games take the same options. Typing `stop` ends a server and says goodbye;
-players of a server that is just killed notice after 10 seconds. `--net-sim
+players of a server that is just killed notice after about two seconds, and after 10 if its whole
+computer is gone. `--net-sim
 delay=100,jitter=20,loss=5` makes the line of a game worse in both directions, in milliseconds and
 percent; `duplicate` and `reorder` exist as well.
 
@@ -95,7 +96,7 @@ they differ, the player hears it. Levels are not sent over the line.
 | `max_players` | 16 | up to 256, with the one at the server |
 | `snapshots_per_second` | 30 | 5, 6, 10, 12, 15, 20, 30 or 60 |
 | `kilobytes_per_second` | 64 | most that one player gets in snapshots |
-| `distance` | all | metres beyond which entities are not sent |
+| `distance` | all, or the `reach` of a level in parts | metres beyond which entities are not sent |
 | `rewind_ms` | 400 | how far back shots may look |
 | `rejoin_seconds` | 30 | how long the things of a lost player wait |
 
@@ -109,6 +110,7 @@ they differ, the player hears it. Levels are not sent over the line.
   own is always there.
 - A property is sent if the script lists it in `replicate`, to all or to the owner only. What is for
   the owner only never leaves the server for others.
+- In a level with [parts](STREAMING.md) the server has what is around all players.
 - What a client spawns or shows by itself, such as sparks and texts, stays there.
 - Bodies that fall (`dynamic`) are only calculated by the server.
 
@@ -196,5 +198,4 @@ Over 100 ± 20 ms with 5 % loss, from the tests in [tests/world/net](../tests/wo
   the server and back.
 - Voice, matchmaking, finding servers in the local network, and ways through home routers. Whoever
   hosts at home has to open the UDP port.
-- A client that needs more than 10 s to load a level loses the connection.
 - Taking over the server when the host leaves.

@@ -678,3 +678,134 @@ end
         "server-started event must reach every guest once: g1={g1_bells}, g2={g2_bells}"
     );
 }
+
+#[test]
+fn banks_and_music_of_a_world_in_parts_are_read_when_they_are_needed() {
+    let bank = r#"{
+        "format": "sound-bank",
+        "version": 1,
+        "events": {
+            "hum": { "loop": true, "sound": "m800" },
+            "never": { "sound": "bad" }
+        },
+        "music": {
+            "segments": {
+                "explore": { "bpm": 120, "layers": [
+                    { "name": "base", "sound": "m200", "gain": 0.4 },
+                    { "name": "drums", "sound": "m300", "gain": 0.4,
+                      "param": "tension", "curve": [[0, 0], [1, 1]] }
+                ] },
+                "combat": { "bpm": 120, "sound": "m500" }
+            },
+            "transitions": [
+                { "from": "explore", "to": "combat", "sync": "immediate", "fade": 0.01,
+                  "stinger": "sting" }
+            ],
+            "states": {
+                "calm": { "segment": "explore", "params": { "tension": 0.0 } },
+                "tense": { "segment": "explore", "params": { "tension": 1.0 } }
+            }
+        }
+    }"#;
+    let script = r#"
+        function on_event(name)
+            if name == "hum" then audio.post("hum") else audio.music(name, { fade = 0.01 }) end
+        end
+    "#;
+    let folder = Folder::new("sound-parts");
+    let mut assets = vec![
+        ("main".to_owned(), "main.bsbank".to_owned()),
+        ("dj".to_owned(), "dj.luau".to_owned()),
+    ];
+    let tones = [("m200", 200.0), ("m300", 300.0), ("m500", 500.0)];
+    for (name, tone) in [tones.as_slice(), &[("m800", 800.0), ("sting", 1_600.0)]].concat() {
+        folder.write(&format!("{name}.wav"), &wav_sine(tone, 48_000, 0.4));
+        assets.push((name.to_owned(), format!("{name}.wav")));
+    }
+    let tone = wav_sine(100.0, 4_800, 0.4);
+    folder.write("bad.wav", &tone);
+    assets.push(("bad".to_owned(), "bad.wav".to_owned()));
+    folder.write("main.bsbank", bank.as_bytes());
+    folder.write("dj.luau", script.as_bytes());
+    let assets: Vec<_> = assets
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let level = folder.level(
+        "parts",
+        &assets,
+        "world\n  size 1000 100 1000\n  parts 16 reach 48\n\
+         entity 1 \"Camera\"\n  always\n  camera fov 60 near 0.1 far 100\n\
+         entity 2 \"DJ\"\n  always\n  script dj\n\
+         entity 3 \"Radio\"\n  position 0 0 -4\n  sound main event \"hum\" range 20 autoplay\n\
+         entity 4 \"Far\"\n  position 400 0 0\n  sound bad volume 1 range 20 autoplay\n",
+    );
+    // Nobody plays it, so nobody notices.
+    folder.write("bad.wav", &vec![0; tone.len()]);
+
+    let mut game = start(&level);
+    let mut speaker = offline_speaker(0.0);
+    speaker.set_idle(std::time::Duration::from_millis(60));
+    // Files are read beside the game, so it takes as long as it takes.
+    let until = |game: &mut Game, speaker: &mut Speaker, on: &[f32], off: &[f32]| {
+        let mut heard = Vec::new();
+        for _ in 0..400 {
+            let pcm = render_steps(game, speaker, 6);
+            let tones = |tones: &[f32]| -> Vec<f64> {
+                tones
+                    .iter()
+                    .map(|tone| goertzel_left(&pcm, *tone))
+                    .collect()
+            };
+            heard = tones(on);
+            if heard.iter().all(|v| *v > 0.05) && tones(off).iter().all(|v| *v < 0.01) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("{on:?} without {off:?}: {heard:?}");
+    };
+    let ask = |game: &mut Game, name: &str| {
+        let event = game_script::Event {
+            name: name.to_owned(),
+            data: None,
+            sender: None,
+            everywhere: false,
+        };
+        game.send_event(Some(2), event);
+    };
+    until(&mut game, &mut speaker, &[800.0], &[200.0]);
+    ask(&mut game, "calm");
+    until(&mut game, &mut speaker, &[200.0, 800.0], &[300.0]);
+    // What plays stays in memory: another state of the same piece needs no file.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let drums = wav_sine(300.0, 48_000, 0.4);
+    folder.write("m300.wav", &vec![0; drums.len()]);
+    ask(&mut game, "tense");
+    until(&mut game, &mut speaker, &[200.0, 300.0], &[]);
+    folder.write("m300.wav", &drums);
+    ask(&mut game, "combat");
+    until(&mut game, &mut speaker, &[500.0, 1_600.0], &[200.0, 300.0]);
+    // By now the first piece has been forgotten, and is read again.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    render_steps(&mut game, &mut speaker, 2);
+    ask(&mut game, "calm");
+    until(&mut game, &mut speaker, &[200.0], &[300.0, 500.0]);
+
+    // So is the event, whose file is broken now. That is said once.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    render_steps(&mut game, &mut speaker, 2);
+    folder.write("m800.wav", &vec![0; drums.len()]);
+    ask(&mut game, "hum");
+    let mut problems = Vec::new();
+    for _ in 0..100 {
+        step(&mut game);
+        let view = game.picture().view;
+        problems.extend(speaker.play(&mut game, &view));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        problems[0].contains("sound `m800` cannot be played"),
+        "{problems:?}"
+    );
+}

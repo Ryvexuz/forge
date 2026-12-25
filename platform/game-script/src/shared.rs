@@ -132,8 +132,12 @@ impl Timers {
         true
     }
 
-    pub fn remove_entity(&mut self, entity: EntityId) {
-        self.queue.retain(|_, (_, timer)| timer.entity != entity);
+    pub fn remove_entities(&mut self, entities: &BTreeSet<EntityId>) {
+        let before = self.queue.len();
+        (self.queue).retain(|_, (_, timer)| !entities.contains(&timer.entity));
+        if self.queue.len() == before {
+            return;
+        }
         let queue = &self.queue;
         self.keys.retain(|_, key| queue.contains_key(key));
     }

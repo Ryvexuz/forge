@@ -13,7 +13,7 @@ use crate::net::{FLOOR, RULES, Table, own};
 use crate::support::{Folder, glb, key_and_door, position, start, step, stick, tap, wait};
 
 /// Stands or walks by `speed`, and can wave with a trigger. Each half of a walk is a step.
-const GRAPH: &str = r#"{
+pub const GRAPH: &str = r#"{
   "format": "animation-graph", "version": 1,
   "parameters": [
     { "name": "speed", "type": "float" },
@@ -43,12 +43,12 @@ const GRAPH: &str = r#"{
   "layers": [{ "name": "base", "machine": "body" }]
 }"#;
 
-const MODEL: (&str, &str) = ("figure", "player.glb");
-const MOVES: (&str, &str) = ("moves", "moves.bsanim");
+pub const MODEL: (&str, &str) = ("figure", "player.glb");
+pub const MOVES: (&str, &str) = ("moves", "moves.bsanim");
 const SOUND: (&str, &str) = ("tap", "tap.wav");
 
 /// Writes the model, a graph and scripts.
-fn files(folder: &Folder, graph: &str, model: &[u8], scripts: &[(&str, &str)]) {
+pub fn files(folder: &Folder, graph: &str, model: &[u8], scripts: &[(&str, &str)]) {
     folder.write(MODEL.1, model);
     folder.write(MOVES.1, graph.as_bytes());
     let sound = fs::read(key_and_door().join("sounds/pickup.wav")).unwrap();
@@ -58,11 +58,11 @@ fn files(folder: &Folder, graph: &str, model: &[u8], scripts: &[(&str, &str)]) {
     }
 }
 
-fn player() -> Vec<u8> {
+pub fn player() -> Vec<u8> {
     fs::read(key_and_door().join("models/player.glb")).unwrap()
 }
 
-fn state(game: &Game, id: EntityId) -> Option<String> {
+pub fn state(game: &Game, id: EntityId) -> Option<String> {
     game.world().graph_state(id, "body").unwrap()
 }
 
@@ -329,7 +329,7 @@ fn a_door_without_a_skeleton_opens_too() {
     );
     // What it collides with stays where the file has it.
     let model = Model::new(hinged_door(), |_| unreachable!()).unwrap();
-    assert_eq!(model.triangles.vertices[1].to_array(), [1.0, 0.0, 3.0]);
+    assert_eq!(model.solid.vertices()[1].to_array(), [1.0, 0.0, 3.0]);
 }
 
 #[test]

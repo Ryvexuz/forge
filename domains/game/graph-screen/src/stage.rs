@@ -96,6 +96,7 @@ impl FigureStage {
                     ],
                     pose: trial.pose(),
                 }],
+                far: Vec::new(),
                 lights: Vec::new(),
                 effects: Vec::new(),
             };

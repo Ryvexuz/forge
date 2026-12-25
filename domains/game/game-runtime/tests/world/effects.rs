@@ -25,13 +25,13 @@ const PUFF: &str = r#"{
     "bursts": [{ "count": 10 }], "speed": 2, "shape": { "kind": "cone", "angle": 0 }
   }]
 }"#;
-const FILES: [(&str, &str); 3] = [
+pub const FILES: [(&str, &str); 3] = [
     ("fire", "effects/fire.bsfx"),
     ("puff", "effects/puff.bsfx"),
     ("spark", "textures/spark.png"),
 ];
 
-fn files(folder: &Folder) {
+pub fn files(folder: &Folder) {
     folder.write(FILES[0].1, FIRE.as_bytes());
     folder.write(FILES[1].1, PUFF.as_bytes());
     folder.write(FILES[2].1, b"a picture");
@@ -49,7 +49,7 @@ fn shown(game: &Game) -> Vec<(String, usize)> {
         .collect()
 }
 
-fn count(game: &Game, emitter: &str) -> usize {
+pub fn count(game: &Game, emitter: &str) -> usize {
     let all = shown(game).into_iter().filter(|(name, _)| name == emitter);
     all.map(|(_, count)| count).sum()
 }

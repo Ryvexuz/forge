@@ -8,6 +8,7 @@ mod levels;
 mod moving;
 mod net;
 mod package;
+mod parts;
 mod screens;
 mod shapes;
 mod show;
