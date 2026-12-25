@@ -1101,6 +1101,14 @@ fn build_surface_mat(
     return sm;
 }
 
+// Tracing a ray with an infinity or a NaN in it is undefined behaviour. The bits are tested because
+// a compiler may assume that numbers are never NaN.
+fn traceable(orig: vec3<f32>, dir: vec3<f32>) -> bool {
+    let exponent = vec3<u32>(0x7F800000u);
+    return all((bitcast<vec3<u32>>(orig) & exponent) != exponent)
+        && all((bitcast<vec3<u32>>(dir) & exponent) != exponent);
+}
+
 // Area lights have a finite endpoint. Sun and HDRI rays use T_MAX_INF
 // afresh at every continuation, including after a stochastic cutout.
 fn trace_shadow_transmittance(
@@ -1120,6 +1128,7 @@ fn trace_shadow_transmittance(
     var traveled = 0.0;
     for (var step: u32 = 0u; step < 16u; step = step + 1u) {
         if (bounded && rem_t <= EPS_HIT) { break; }
+        if (!traceable(s_orig, wi)) { break; }
         *ray_counter = *ray_counter + 1u;
         rayQueryInitialize(&shadow_rq, tlas, RayDesc(RAY_FLAG_NONE, 0xFFu, 1e-5, rem_t, s_orig, wi));
         while (rayQueryProceed(&shadow_rq)) {}
@@ -1323,6 +1332,7 @@ fn trace_path(
         var hit = HitInfo(false, T_MAX_INF, 0.0, 0.0, 0u, 0u);
         var cur_orig = ray_orig;
         for (var alpha_step: u32 = 0u; alpha_step < 16u; alpha_step = alpha_step + 1u) {
+            if (!traceable(cur_orig, ray_dir)) { break; }
             *ray_counter = *ray_counter + 1u;
             rayQueryInitialize(&rq, tlas, RayDesc(RAY_FLAG_NONE, 0xFFu, 1e-5, T_MAX_INF, cur_orig, ray_dir));
             while (rayQueryProceed(&rq)) {}

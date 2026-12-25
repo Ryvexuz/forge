@@ -184,10 +184,21 @@ impl HardwarePipeline {
         let started = Instant::now();
         let memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let desc = wgpu::ShaderModuleDescriptor {
             label: Some("hw_ray_query.wgsl"),
             source: wgpu::ShaderSource::Wgsl(HW_RAY_QUERY_WGSL.into()),
-        });
+        };
+        // These two, which wgpu added after version 24, make this path tracer up to a third slower.
+        let checks = wgpu::ShaderRuntimeChecks {
+            force_loop_bounding: false,
+            ray_query_initialization_tracking: false,
+            ..wgpu::ShaderRuntimeChecks::checked()
+        };
+        // SAFETY: the shader is ours. Every loop counts to a limit or clears a bit each time, or
+        // proceeds through a query that ends because all geometry is opaque. Both queries are
+        // started right before that loop and read only after it. Each ray passes `traceable`,
+        // which refuses infinities and NaNs, and starts at the constant 1e-5.
+        let shader = unsafe { device.create_shader_module_trusted(desc, checks) };
         let mut entries = Vec::with_capacity(10);
         entries.extend_from_slice(&common_bgl_entries(wgpu::BindGroupLayoutEntry {
             binding: 1,

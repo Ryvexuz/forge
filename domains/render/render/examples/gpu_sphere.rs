@@ -86,6 +86,7 @@ fn main() {
         .expect("cpu render_pbr");
 
     let gpu = GpuPbrRenderer::new().expect("GpuPbrRenderer::new");
+    gpu::require_named_adapter(gpu.adapter_summary()).expect("the adapter named in WGPU_ADAPTER_NAME");
     let gpu_fb_1 = gpu
         .render_pbr(&gpu_scene, &cam, width, height)
         .expect("gpu render_pbr 1");

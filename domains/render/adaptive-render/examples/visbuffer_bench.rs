@@ -170,6 +170,7 @@ fn build_10m_instanced_scene() -> (DagScene, VoxelGiGrid) {
 fn run_instanced_10m_bench(budget_p95_ms: f64) {
     let (scene, gi) = build_10m_instanced_scene();
     let mut renderer = AdaptiveVisRenderer::new().expect("failed to init wgpu renderer");
+    gpu::require_named_adapter(renderer.adapter_name()).expect("the adapter named in WGPU_ADAPTER_NAME");
     renderer
         .upload_instanced_scene(&scene, Some(&gi))
         .expect("failed to upload 10M-tri instanced scene");
@@ -297,6 +298,7 @@ fn main() {
     let (dag, gi) = build_2m_scene();
 
     let mut renderer = AdaptiveVisRenderer::new().expect("failed to init wgpu renderer");
+    gpu::require_named_adapter(renderer.adapter_name()).expect("the adapter named in WGPU_ADAPTER_NAME");
     renderer
         .upload_scene(&dag, Some(&gi))
         .expect("failed to upload 2M scene");
