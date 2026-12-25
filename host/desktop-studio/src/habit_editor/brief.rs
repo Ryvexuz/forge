@@ -205,7 +205,8 @@ pub fn save_level(level: &BriefLevel, dir: &Path) -> Result<(), String> {
                 .and_then(|_| f.sync_all())
                 .map_err(|e| e.to_string())?;
         }
-        fs::rename(&stage, dir).map_err(|e| format!("publish {}: {e}", dir.display()))
+        foundation::path::rename_folder(&stage, dir)
+            .map_err(|e| format!("publish {}: {e}", dir.display()))
     };
     write().inspect_err(|_| {
         let _ = fs::remove_dir_all(&stage);

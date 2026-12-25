@@ -9,42 +9,14 @@ pub(crate) fn dap_path(path: &str) -> &str {
 }
 
 fn windows_path(path: &str) -> &str {
-    let Some(plain) = path.strip_prefix(r"\\?\") else {
-        return path;
-    };
-    // Only ordinary absolute drive paths fit the Win32 namespace. MAX_PATH
-    // includes the terminating NUL and counts UTF-16 code units.
-    if !matches!(
-        plain.as_bytes(),
-        [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\', ..]
-    ) || plain.encode_utf16().count() >= 260
-        || !plain[3..].split('\\').all(ordinary_component)
-    {
-        return path;
+    let plain = foundation::path::plain_windows(path);
+    // LLDB opens source paths without the long-path escape. MAX_PATH includes
+    // the terminating NUL and counts UTF-16 code units.
+    if plain.encode_utf16().count() >= 260 {
+        path
+    } else {
+        plain
     }
-    plain
-}
-
-fn ordinary_component(part: &str) -> bool {
-    if part.is_empty()
-        || part.ends_with([' ', '.'])
-        || part.contains(['<', '>', ':', '"', '/', '|', '?', '*'])
-        || part.chars().any(|c| c < ' ')
-    {
-        return false;
-    }
-    // Win32 interprets device names even with an extension, e.g. NUL.rs.
-    let stem = part.split('.').next().unwrap().trim_end_matches(' ');
-    let upper = stem.to_ascii_uppercase();
-    !matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) && !matches!(
-        upper
-            .strip_prefix("COM")
-            .or_else(|| upper.strip_prefix("LPT")),
-        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
-    )
 }
 
 #[cfg(test)]

@@ -1567,7 +1567,7 @@ mod tests {
                 .and_then(JsonValue::as_str)
                 .unwrap_or_else(|| panic!("{fmt}: {r:?}"))
                 .to_string();
-            let want = std::fs::canonicalize(out.join(agent_model_bridge::OUT_SUBDIR))
+            let want = foundation::path::canonicalize(out.join(agent_model_bridge::OUT_SUBDIR))
                 .unwrap()
                 .join(format!("plate.{ext}"));
             assert_eq!(PathBuf::from(&path), want);

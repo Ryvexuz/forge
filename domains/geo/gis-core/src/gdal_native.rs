@@ -254,6 +254,7 @@ struct GdalApi {
     cpl_get_last_error_type: unsafe extern "C" fn() -> c_int,
     cpl_get_last_error_msg: unsafe extern "C" fn() -> *const c_char,
     vsi_free: unsafe extern "C" fn(*mut c_void),
+    csl_destroy: unsafe extern "C" fn(*mut *mut c_char),
 
     // GDAL driver & dataset lifecycle
     gdal_all_register: unsafe extern "C" fn(),
@@ -275,6 +276,7 @@ struct GdalApi {
         *const *const c_char,
         *const *const c_char,
     ) -> *mut c_void,
+    gdal_get_file_list: unsafe extern "C" fn(*mut c_void) -> *mut *mut c_char,
     gdal_close: unsafe extern "C" fn(*mut c_void) -> c_int,
     gdal_flush_cache: unsafe extern "C" fn(*mut c_void) -> c_int,
 
@@ -817,6 +819,7 @@ fn init_gdal_api() -> Result<GdalApi, GdalNativeError> {
             cpl_get_last_error_type: lib.symbol(c"CPLGetLastErrorType")?,
             cpl_get_last_error_msg: lib.symbol(c"CPLGetLastErrorMsg")?,
             vsi_free: lib.symbol(c"VSIFree")?,
+            csl_destroy: lib.symbol(c"CSLDestroy")?,
 
             gdal_all_register: lib.symbol(c"GDALAllRegister")?,
             gdal_version_info: lib.symbol(c"GDALVersionInfo")?,
@@ -824,6 +827,7 @@ fn init_gdal_api() -> Result<GdalApi, GdalNativeError> {
             gdal_create: lib.symbol(c"GDALCreate")?,
             gdal_open_ex: lib.symbol(c"GDALOpenEx")?,
             gdal_close: lib.symbol(c"GDALClose")?,
+            gdal_get_file_list: lib.symbol(c"GDALGetFileList")?,
             gdal_flush_cache: lib.symbol(c"GDALFlushCache")?,
 
             gdal_get_raster_x_size: lib.symbol(c"GDALGetRasterXSize")?,
@@ -962,6 +966,36 @@ impl GdalDataset {
                 (self.api.gdal_get_raster_x_size)(self.raw.as_ptr()),
                 (self.api.gdal_get_raster_y_size)(self.raw.as_ptr()),
             )
+        }
+    }
+
+    /// Every file the dataset is read from: the one that was opened and any
+    /// companion such as a world file, `.aux.xml` or overview.
+    pub fn file_list(&self) -> Result<Vec<PathBuf>, GdalNativeError> {
+        // SAFETY: `self.raw` is a valid `GDALDatasetH`. The result is null or
+        // a null-terminated string list that the caller owns.
+        let list = unsafe { (self.api.gdal_get_file_list)(self.raw.as_ptr()) };
+        let mut files = Vec::new();
+        let mut valid = true;
+        let mut next = list;
+        // SAFETY: the list ends with a null entry, and every other entry is a
+        // NUL-terminated string that lives until `CSLDestroy`.
+        unsafe {
+            while !next.is_null() && !(*next).is_null() {
+                match std::ffi::CStr::from_ptr(*next).to_str() {
+                    Ok(name) => files.push(PathBuf::from(name)),
+                    Err(_) => valid = false,
+                }
+                next = next.add(1);
+            }
+            (self.api.csl_destroy)(list);
+        }
+        if valid {
+            Ok(files)
+        } else {
+            Err(GdalNativeError::InvalidInput(
+                "dataset file name is not valid UTF-8".into(),
+            ))
         }
     }
 

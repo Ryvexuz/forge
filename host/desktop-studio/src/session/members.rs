@@ -1,6 +1,7 @@
 //! Content-addressed asset members beside a versioned project.
 //! Each member is `assets/<lowercase SHA-256>`. Members are created once and
 //! never replaced or purged, because neighboring projects can share them.
+use foundation::path::Canonical as _;
 use foundation::sha256::sha256_hex;
 use std::{
     fs::{self, File, Metadata},
@@ -44,6 +45,7 @@ use super::storage::is_link;
 use foundation::file_id::FileId;
 
 /// A checked folder held open for the whole operation.
+#[derive(Debug)]
 pub(crate) struct Folder {
     path: PathBuf,
     handle: File,
@@ -118,7 +120,7 @@ impl Folder {
         if !now.is_dir()
             || is_link(&now)
             || FileId::from_file(&self.handle)? != FileId::from_path(&self.path)?
-            || self.path.canonicalize()? != self.path
+            || self.path.canonical()? != self.path
         {
             return Err(self.changed());
         }
@@ -290,7 +292,7 @@ impl Store {
         // would go missing when the project is moved to Linux.
         let _ = regular()?;
         if held_id != FileId::from_path(&path)?
-            || path.canonicalize()? != self.assets.path.join(hash)
+            || path.canonical()? != self.assets.path.join(hash)
         {
             return Err(io::Error::other("asset changed while it was being read"));
         }
@@ -307,7 +309,7 @@ mod tests {
             foundation::native::resolve_scratch_dir(None),
             "session-members",
         )
-        .canonicalize()
+        .canonical()
         .unwrap()
     }
 

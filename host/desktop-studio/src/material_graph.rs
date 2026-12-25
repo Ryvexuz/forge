@@ -736,6 +736,14 @@ pub fn open_graph_in_dir(text: &str, dir: &Path) -> Result<GraphDocument, String
     open_graph_from_source(text, &LibrarySnapshot::new(dir, None))
 }
 
+/// The linked group files that reading `text` from `dir` opens, nested ones
+/// included. A group reads nothing but other groups.
+pub(crate) fn linked_group_files(text: &str, dir: &Path) -> Result<Vec<String>, String> {
+    let snapshot = LibrarySnapshot::new(dir, None);
+    open_graph_from_source(text, &snapshot)?;
+    Ok(snapshot.into_versions().into_keys().collect())
+}
+
 fn open_graph_from_source(text: &str, source: &dyn AssetSource) -> Result<GraphDocument, String> {
     if text.len() > MAX_BYTES
         || !text.starts_with("schema=1\nkind=graph\nnodes\n")

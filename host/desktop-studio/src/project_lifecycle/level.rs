@@ -1,5 +1,6 @@
 //! Saved terrain and entity state for the default level view.
 
+use foundation::path::Canonical as _;
 use crate::DesktopStudioApp;
 use live_link::level::PlayableLevel;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ pub(super) struct SavedLevel {
 }
 
 fn level_path(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+    path.canonical().unwrap_or_else(|_| path.to_owned())
 }
 
 impl DesktopStudioApp {

@@ -1164,7 +1164,7 @@ where
             .into());
         }
 
-        fs::rename(staging_guard.path(), &norm_target).map_err(|err| {
+        foundation::path::rename_folder(staging_guard.path(), &norm_target).map_err(|err| {
             BridgeSupportError::Io(format!(
                 "rename staged directory {} -> {}: {err}",
                 staging_guard.path().display(),

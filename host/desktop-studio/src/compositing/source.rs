@@ -1,3 +1,4 @@
+use foundation::path::Canonical as _;
 use color::linear::srgb_to_linear_f32;
 use compositor::ImageRgba;
 use foundation::{
@@ -65,8 +66,8 @@ pub(super) fn sibling(root: &Path, name: &str, extension: &str) -> Result<PathBu
     }
     let path = root.join(name);
     if path.try_exists().map_err(|e| e.to_string())? {
-        let resolved = path.canonicalize().map_err(|e| e.to_string())?;
-        if resolved.parent() != Some(root.canonicalize().map_err(|e| e.to_string())?.as_path())
+        let resolved = path.canonical().map_err(|e| e.to_string())?;
+        if resolved.parent() != Some(root.canonical().map_err(|e| e.to_string())?.as_path())
             || !path
                 .symlink_metadata()
                 .map_err(|e| e.to_string())?
