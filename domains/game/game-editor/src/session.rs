@@ -8,10 +8,12 @@ use std::sync::Arc;
 use animation_core::graph_def::GraphDef;
 use asset_db::catalog::{gltf_json, resolve_uri};
 use foundation::json::JsonValue;
+use foundation::native::resolve_under_root;
 use foundation::vec::{DVec3, Vec3};
 use game_runtime::world::{Game, GameOptions, Model, Project};
+use live_link::land::{Land, TILE};
 use live_link::level_document::{
-    Asset, AssetKind, Components, Effect, Entity, LevelDocument, Sound,
+    Asset, AssetKind, Components, Effect, Entity, LevelDocument, Sound, Terrain,
 };
 use vfx::EffectDef;
 
@@ -30,6 +32,35 @@ pub struct Session {
     shapes: ModelShapes,
     /// The level file as it was when it was last read or written here.
     file: Option<Stamp>,
+    /// Large ground as its file has it.
+    land: Option<Land>,
+    /// Why that file cannot be used.
+    land_problem: Option<String>,
+}
+
+/// Opens the file of large ground. Tiles are read from it when they are needed.
+fn open_land(root: &Path, level: &mut LevelDocument) -> Result<Option<Land>, String> {
+    let Some(terrain) = &mut level.terrain else {
+        return Ok(None);
+    };
+    let asset = terrain
+        .file
+        .as_ref()
+        .and_then(|name| level.assets.get(name));
+    let Some(asset) = asset else {
+        return Ok(None);
+    };
+    let path = resolve_under_root(root, "level", &asset.path).map_err(|e| e.to_string())?;
+    let land = Land::open(&path)?;
+    if land.layers() != terrain.layers.len() {
+        return Err(format!(
+            "it has {} layers, and the level {}",
+            land.layers(),
+            terrain.layers.len()
+        ));
+    }
+    terrain.land = Some(land.clone());
+    Ok(Some(land))
 }
 
 fn refuse<T>(why: impl Into<String>) -> Result<T, EditError> {
@@ -87,9 +118,16 @@ impl Session {
         Ok(session)
     }
 
-    fn with(path: PathBuf, level: LevelDocument, file: Option<Stamp>) -> Result<Self, EditError> {
+    fn with(
+        path: PathBuf,
+        mut level: LevelDocument,
+        file: Option<Stamp>,
+    ) -> Result<Self, EditError> {
         let root = Project::root_of(&path).to_path_buf();
+        let land = open_land(&root, &mut level);
         Ok(Self {
+            land_problem: land.as_ref().err().cloned(),
+            land: land.unwrap_or_default(),
             editor: LevelEditor::new(level)?,
             files: Files::new(root.clone()),
             shapes: ModelShapes::default(),
@@ -111,10 +149,15 @@ impl Session {
     /// Call this once for each frame. It never waits for a file. `true` if
     /// models, the sky or problems changed.
     pub fn update(&mut self) -> bool {
-        let LevelDocument { assets, world, .. } = self.editor.level();
-        let sky = world.sky.texture.as_ref();
-        let sky = sky.and_then(|name| Some(assets.get(name)?.path.as_str()));
-        let changed = self.files.update(assets, sky);
+        let level = self.editor.level();
+        let assets = &level.assets;
+        let layers = level.terrain.iter().flat_map(|terrain| &terrain.layers);
+        let pictures = layers
+            .flat_map(|layer| [&layer.texture, &layer.normal])
+            .chain([&level.world.sky.texture])
+            .flatten()
+            .filter_map(|name| Some(assets.get(name)?.path.as_str()));
+        let changed = self.files.update(assets, &pictures.collect());
         let models = assets.iter().filter(|(_, a)| a.kind == AssetKind::Model);
         let shapes: BTreeMap<_, _> = models
             .filter_map(|(name, asset)| {
@@ -156,13 +199,24 @@ impl Session {
     /// The file with the picture of the sky, if the level has one and it is
     /// read.
     pub fn sky(&self) -> Option<&Arc<[u8]>> {
-        self.files.sky()
+        self.picture(self.editor.level().world.sky.texture.as_ref()?)
+    }
+
+    /// The file of a picture that the sky or the ground uses, by its asset name, once it is read.
+    pub fn picture(&self, asset: &str) -> Option<&Arc<[u8]>> {
+        let asset = self.editor.level().assets.get(asset)?;
+        self.files.picture(&asset.path)
     }
 
     /// Files of the level that are missing or unusable, by asset name.
     pub fn problems(&self) -> Vec<(&str, &str)> {
-        (self.editor.level().assets.iter())
+        let level = self.editor.level();
+        let ground = level.terrain.as_ref().filter(|t| t.land.is_none());
+        let ground = ground
+            .and_then(|terrain| Some((terrain.file.as_deref()?, self.land_problem.as_deref()?)));
+        (level.assets.iter())
             .filter_map(|(name, asset)| Some((name.as_str(), self.files.problem(&asset.path)?)))
+            .chain(ground)
             .collect()
     }
 
@@ -330,6 +384,98 @@ impl Session {
         viewport.surface(&self.editor, &self.shapes, cursor)
     }
 
+    // --- Large ground ------------------------------------------------------
+
+    /// Give the level flat ground of so many tiles along each side, with one point for each metre.
+    /// Its heights, layers and holes get a file of their own next to the level.
+    pub fn create_land(&mut self, tiles: usize) -> Result<(), EditError> {
+        if self.editor.level().terrain.is_some() {
+            return refuse("the level has ground already");
+        }
+        let land = Land::flat(tiles, 0).map_err(EditError::Refused)?;
+        let path = self.land_path(&self.path)?;
+        let (land, asset) = self.write_land(&land, &path)?;
+        let table = &self.editor.level().assets;
+        let name = free_name(&path, |name| table.contains_key(name));
+        let mut terrain = Terrain::flat((tiles * TILE) as f32);
+        terrain.file = Some(name.clone());
+        terrain.land = Some(land.clone());
+        self.editor.edit("Create Large Ground", |tx| {
+            tx.put_asset(&name, Some(asset));
+            *tx.terrain() = Some(terrain);
+            Ok(())
+        })?;
+        self.land = Some(land);
+        Ok(())
+    }
+
+    /// A free place for the ground of a level, next to it.
+    fn land_path(&self, level: &Path) -> Result<String, EditError> {
+        let inside = level.strip_prefix(&self.root).ok();
+        let inside = inside.and_then(|path| path.with_extension("").to_str().map(str::to_owned));
+        let Some(stem) = inside else {
+            return refuse(format!("{} is not in the project", level.display()));
+        };
+        // Asset paths are the same on every system.
+        let stem = stem.replace(std::path::MAIN_SEPARATOR, "/");
+        let stem = stem.strip_suffix(".level").unwrap_or(&stem);
+        let names = (1..).map(|n| match n {
+            1 => format!("{stem}.land"),
+            _ => format!("{stem}_{n}.land"),
+        });
+        let taken = |path: &String| {
+            let mut assets = self.editor.level().assets.values();
+            self.root.join(path).symlink_metadata().is_ok()
+                || assets.any(|asset| asset.path.eq_ignore_ascii_case(path))
+        };
+        let mut free = names.skip_while(taken);
+        Ok(free.next().unwrap_or_default())
+    }
+
+    /// Writes a land beside its place first, so that there is a whole file at any time. Steps of
+    /// the history go on with the old one, which is gone once they are.
+    fn write_land(&mut self, land: &Land, path: &str) -> Result<(Land, Asset), EditError> {
+        let full = resolve_under_root(&self.root, "level", path);
+        let full = full.map_err(|e| EditError::Refused(e.to_string()))?;
+        let part = full.with_extension("land.part");
+        let written = land.save(&part).and_then(|()| {
+            std::fs::rename(&part, &full).map_err(|e| e.to_string())?;
+            Land::open(&full)
+        });
+        let written = written.map_err(|error| {
+            // Nothing to do if this fails as well.
+            let _ = std::fs::remove_file(&part);
+            wrong(path, &error)
+        })?;
+        let asset = self.files.entry(AssetKind::Ground, path);
+        Ok((written, asset.map_err(EditError::Refused)?))
+    }
+
+    /// Writes large ground if it is not in its file as it is. Another level gets another file.
+    fn save_land(&mut self, level: &mut LevelDocument, path: &Path) -> Result<(), EditError> {
+        let Some(terrain) = &mut level.terrain else {
+            return Ok(());
+        };
+        let (Some(name), Some(land)) = (&terrain.file, &terrain.land) else {
+            return Ok(());
+        };
+        let Some(asset) = level.assets.get_mut(name) else {
+            return Ok(());
+        };
+        let moves = path != self.path && self.path.symlink_metadata().is_ok();
+        if !moves && self.land.as_ref() == Some(land) {
+            return Ok(());
+        }
+        let file = if moves {
+            self.land_path(path)?
+        } else {
+            asset.path.clone()
+        };
+        *asset = self.write_land(land, &file)?.1;
+        self.land = Some(land.clone());
+        Ok(())
+    }
+
     // --- Saving and playing ------------------------------------------------
 
     /// The level with the table made true for the files as they are now, and
@@ -386,7 +532,8 @@ impl Session {
     }
 
     fn write(&mut self, path: &Path) -> Result<(), EditError> {
-        let (level, _) = self.current();
+        let (mut level, _) = self.current();
+        self.save_land(&mut level, path)?;
         level.save_to_path(path)?;
         self.path = path.to_path_buf();
         self.file = Stamp::of(path);
@@ -398,7 +545,11 @@ impl Session {
     /// Read the level file again and forget all changes and steps.
     pub fn reload(&mut self) -> Result<(), EditError> {
         let file = Stamp::of(&self.path);
-        self.editor = LevelEditor::new(LevelDocument::load_from_path(&self.path)?)?;
+        let mut level = LevelDocument::load_from_path(&self.path)?;
+        let land = open_land(&self.root, &mut level);
+        self.editor = LevelEditor::new(level)?;
+        self.land_problem = land.as_ref().err().cloned();
+        self.land = land.unwrap_or_default();
         self.file = file;
         Ok(())
     }

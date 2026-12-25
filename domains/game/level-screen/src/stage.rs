@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use game_runtime::world::{Ground, Overlay, Show};
+use game_runtime::world::{Overlay, Show};
 use gpu::scene::{Detail, SceneRenderer};
 use graph_screen::FigureStage;
 use live_link::level_document::Terrain;
@@ -38,6 +38,8 @@ pub struct Stage {
     drawn: Option<Drawn>,
     /// What the renderer has of the level, outside of a game.
     level: Option<Level>,
+    /// Large ground is still on its way.
+    coming: bool,
     problems: Vec<String>,
     /// For animation graphs, once one is open.
     figure: Option<FigureStage>,
@@ -47,6 +49,8 @@ pub struct Stage {
 
 struct Level {
     terrain: Option<Terrain>,
+    /// The pictures of its layers, as far as they are read.
+    pictures: Vec<Option<Arc<[u8]>>>,
     sky: Option<Arc<[u8]>>,
     changes: u64,
     revision: u64,
@@ -63,6 +67,7 @@ impl Stage {
             current: false,
             drawn: None,
             level: None,
+            coming: false,
             problems: Vec::new(),
             figure: None,
             generation: output.generation(),
@@ -102,7 +107,7 @@ impl Stage {
     /// then the picture and the handles over it belong to the same moment.
     ///
     /// `true` if [`Self::picture`] changed, so that the screen has to be shown
-    /// again. After an error make another stage. While the graphics device is
+    /// again, or if more of the ground will come with the next one. After an error make another stage. While the graphics device is
     /// lost there is no picture, and with the next one it comes back.
     pub fn draw(
         &mut self,
@@ -145,6 +150,7 @@ impl Stage {
     ) -> Result<bool, String> {
         let before = self.picture();
         self.current = false;
+        self.coming = false;
         let lost = output.context().lost().is_some();
         if !lost && self.generation != output.generation() {
             self.renew(output)?;
@@ -171,6 +177,10 @@ impl Stage {
             let Some(picture) = editor.picture(&view) else {
                 return Ok(before.is_some());
             };
+            self.coming = (self.show).follow_ground(picture.view.eye, &mut self.renderer);
+            if self.coming {
+                self.drawn = None;
+            }
             let now = Drawn {
                 view,
                 size,
@@ -196,7 +206,7 @@ impl Stage {
             Err(_) if output.context().lost().is_some() => false,
             Err(error) => return Err(error.to_string()),
         };
-        Ok(self.picture() != before)
+        Ok(self.picture() != before || self.coming)
     }
 
     /// Give the renderer what changed in the level since the last picture.
@@ -216,12 +226,26 @@ impl Stage {
         let old = self.level.take();
 
         let terrain = &session.editor.level().terrain;
-        let known = old.as_ref().map(|old| &old.terrain);
-        let terrain = if known == Some(terrain) {
+        let layers = terrain.iter().flat_map(|terrain| &terrain.layers);
+        let names = layers.flat_map(|layer| [&layer.texture, &layer.normal]);
+        let pictures: Vec<_> = names
+            .map(|name| session.picture(name.as_ref()?).cloned())
+            .collect();
+        let same = |a: &Option<Arc<[u8]>>, b: &Option<Arc<[u8]>>| match (a, b) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let known = old.as_ref().is_some_and(|old| {
+            old.terrain == *terrain
+                && old.pictures.len() == pictures.len()
+                && old.pictures.iter().zip(&pictures).all(|(a, b)| same(a, b))
+        });
+        let terrain = if known {
             old.as_ref().and_then(|old| old.terrain.clone())
         } else {
-            let ground = terrain.as_ref().map(Ground::new);
-            let done = self.show.set_ground(ground.as_ref(), &mut self.renderer);
+            let file = |name: &str| session.picture(name).map(|bytes| &**bytes);
+            let done = (self.show).set_ground(terrain.as_ref(), file, &mut self.renderer);
             self.problems.extend(done.err());
             terrain.clone()
         };
@@ -240,6 +264,7 @@ impl Stage {
         }
         self.level = Some(Level {
             terrain,
+            pictures,
             sky: sky.cloned(),
             changes,
             revision,

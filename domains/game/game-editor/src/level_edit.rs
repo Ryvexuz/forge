@@ -14,11 +14,12 @@ use foundation::transform::{DTransform, Transform};
 use foundation::vec::{DVec3, Vec3};
 use live_link::level::LevelError;
 use live_link::level_document::{
-    Asset, ComponentKind, Components, Content, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID,
+    Asset, AssetKind, ComponentKind, Components, Content, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID,
     Model, Override, Prefab, PrefabNode, Terrain, Value, WorldSettings, prefab_child_id,
 };
 use viewport_tools::Change;
 
+mod land;
 mod marks;
 mod paint;
 mod parts;
@@ -139,15 +140,20 @@ impl Parts {
         self.entities.extend(earlier.entities);
     }
 
-    /// Terrain is the only part that can be large by itself.
-    fn bytes(&self) -> usize {
-        let heights = self
-            .terrain
-            .iter()
-            .flatten()
-            .filter_map(|t| t.heightfield.as_ref());
+    /// Memory that these keep besides the level itself. Terrain is the only part that can be large
+    /// alone.
+    fn bytes(&self, level: &LevelDocument) -> usize {
+        let terrain = self.terrain.iter().flatten();
+        let ground = terrain.map(|t| {
+            let land = t.land.as_ref().map_or(0, |land| {
+                let now = level.terrain.as_ref().and_then(|t| t.land.as_ref());
+                land.bytes_beside(now)
+            });
+            let heights = t.heightfield.as_ref().map_or(0, |h| h.heights.len() * 4);
+            heights + t.mix.as_ref().map_or(0, |mix| mix.shares.len()) + land
+        });
         let nodes: usize = self.prefabs.values().flatten().map(|p| p.nodes.len()).sum();
-        heights.map(|h| h.heights.len() * 4).sum::<usize>()
+        ground.sum::<usize>()
             + (self.entities.len() + self.assets.len() + self.prefabs.len() + nodes + 1) * 512
     }
 }
@@ -316,6 +322,8 @@ struct Step {
     id: u64,
     label: String,
     parts: Parts,
+    /// [`Parts::bytes`] when the step was made.
+    bytes: usize,
     /// The selection on the other side of the step.
     selection: BTreeSet<u64>,
     /// Steps with the same token are one.
@@ -728,6 +736,7 @@ impl LevelEditor {
             id,
             label: label.to_owned(),
             parts: old,
+            bytes: 0,
             selection: before,
             token,
         };
@@ -737,17 +746,18 @@ impl LevelEditor {
             step.parts.merge(last.parts);
             step.selection = last.selection;
         }
+        step.bytes = step.parts.bytes(&self.level);
         self.undo.push(step);
         self.trim();
         Ok(value)
     }
 
     fn trim(&mut self) {
-        let mut bytes: usize = self.undo.iter().map(|step| step.parts.bytes()).sum();
+        let mut bytes: usize = self.undo.iter().map(|step| step.bytes).sum();
         // The newest step always stays.
         while self.undo.len() > 1 && (self.undo.len() > MAX_STEPS || bytes > MAX_BYTES) {
             let oldest = self.undo.remove(0);
-            bytes -= oldest.parts.bytes();
+            bytes -= oldest.bytes;
             self.base = oldest.id;
         }
     }
@@ -823,8 +833,9 @@ impl LevelEditor {
     /// step: the files stay as they are when a step is taken back.
     pub(crate) fn refresh_assets(&mut self, assets: BTreeMap<String, Asset>) {
         for (name, asset) in assets {
+            // Only the ground is written by the editor itself, and maybe to another place.
             if let Some(old) = self.level.assets.get_mut(&name)
-                && old.path == asset.path
+                && (old.path == asset.path || asset.kind == AssetKind::Ground)
             {
                 *old = asset;
             }

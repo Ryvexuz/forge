@@ -7,7 +7,8 @@ use live_link::level_document::{
     GroundLayer, LayerMix, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Terrain,
 };
 
-use super::terrain::{Brush, Grid, Points, Tool, noise};
+use super::land;
+use super::terrain::{Brush, FIXED, Grid, NOT_OPEN, Points, Tool, noise};
 use super::{EditError, LevelEditor, refused};
 
 /// A new mix gets a point for each half metre, up to this many along a side.
@@ -60,8 +61,8 @@ fn band(value: f64, [least, most]: [f64; 2], fade: f64) -> f64 {
 /// Otherwise a slow brush would never get over the first step.
 pub(super) struct Painting {
     pub points: Points,
-    layers: usize,
-    shares: Vec<f32>,
+    pub layers: usize,
+    pub shares: Vec<f32>,
 }
 
 impl Painting {
@@ -168,7 +169,7 @@ fn set_share(point: &mut [f32], layer: usize, share: f32) {
 }
 
 /// Rounds shares so that they add up to exactly 255.
-fn to_bytes(shares: &[f32], out: &mut [u8]) {
+pub(super) fn to_bytes(shares: &[f32], out: &mut [u8]) {
     let sum: f32 = shares.iter().sum();
     let mut parts = [0.0; MAX_GROUND_LAYERS];
     let mut left = 255_u32;
@@ -216,16 +217,27 @@ fn mix_of(terrain: &mut Terrain) -> &mut LayerMix {
     })
 }
 
-/// Rebuild every point of the mix with another number of layers.
-fn change_points(mix: &mut LayerMix, layers: usize, change: impl Fn(&[u8]) -> Vec<f32>) {
-    let mut shares = Vec::new();
-    for point in mix.shares.chunks(layers) {
-        let new = change(point);
-        let start = shares.len();
-        shares.resize(start + new.len(), 0);
-        to_bytes(&new, &mut shares[start..]);
+/// Rebuild every point of the mix, or of large ground, with another number of layers.
+fn change_points(
+    terrain: &mut Terrain,
+    layers: usize,
+    change: impl Fn(&[u8]) -> Vec<f32>,
+) -> Result<(), EditError> {
+    if let Some(land) = &mut terrain.land {
+        let to = |old: &[u8], new: &mut [u8]| to_bytes(&change(old), new);
+        land.change_layers(layers, to).map_err(EditError::Refused)?;
     }
-    mix.shares = shares;
+    if let Some(mix) = &mut terrain.mix {
+        let mut shares = vec![0; mix.ncols * mix.nrows * layers];
+        let old = mix
+            .shares
+            .chunks(mix.shares.len() / (mix.ncols * mix.nrows));
+        for (old, new) in old.zip(shares.chunks_mut(layers)) {
+            to_bytes(&change(old), new);
+        }
+        mix.shares = shares;
+    }
+    Ok(())
 }
 
 impl LevelEditor {
@@ -236,6 +248,7 @@ impl LevelEditor {
         change: impl FnOnce(&mut Terrain) -> Result<R, EditError>,
     ) -> Result<R, EditError> {
         self.edit(label, |tx| match tx.terrain() {
+            Some(terrain) if terrain.file.is_some() && terrain.land.is_none() => refused(NOT_OPEN),
             Some(terrain) => change(terrain),
             None => refused("the level has no terrain"),
         })
@@ -249,12 +262,10 @@ impl LevelEditor {
             if layers == MAX_GROUND_LAYERS {
                 return refused(format!("the ground has at most {MAX_GROUND_LAYERS} layers"));
             }
-            if let Some(mix) = &mut terrain.mix {
-                change_points(mix, layers, |point| {
-                    let old = point.iter().map(|&s| f32::from(s));
-                    old.chain([0.0]).collect()
-                });
-            }
+            change_points(terrain, layers + 1, |point| {
+                let old = point.iter().map(|&s| f32::from(s));
+                old.chain([0.0]).collect()
+            })?;
             terrain.layers.push(layer);
             Ok(layers)
         })
@@ -282,14 +293,11 @@ impl LevelEditor {
             if layers == 1 {
                 terrain.mix = None;
             }
-            if let Some(mix) = &mut terrain.mix {
-                change_points(mix, layers, |point| {
-                    let mut point: Vec<f32> = point.iter().map(|&s| f32::from(s)).collect();
-                    point.remove(index);
-                    point
-                });
-            }
-            Ok(())
+            change_points(terrain, layers - 1, |point| {
+                let mut point: Vec<f32> = point.iter().map(|&s| f32::from(s)).collect();
+                point.remove(index);
+                point
+            })
         })
     }
 
@@ -305,18 +313,41 @@ impl LevelEditor {
             return refused("the rule is out of range");
         }
         let seed = self.next_step;
+        let fits = |grid: &Grid, at: [f64; 2]| {
+            let [x, z] = grid.slope(at);
+            let wobble = rule.wobble * noise(at.map(|v| v / 8.0), seed);
+            band(x.hypot(z).atan(), rule.slope, rule.slope_fade)
+                * band(grid.height(at) + wobble, rule.height, rule.height_fade)
+        };
+        if self
+            .level
+            .terrain
+            .as_ref()
+            .is_some_and(|t| t.file.is_some())
+        {
+            return self.edit_ground("Paint by Shape", |terrain| {
+                if layer >= terrain.layers.len() {
+                    return refused("the ground has no such layer");
+                }
+                let size = f64::from(terrain.size);
+                let Some(land) = &mut terrain.land else {
+                    return refused(NOT_OPEN);
+                };
+                land::paint(land, size, |grid, at, point| {
+                    let fits = fits(grid, at) as f32;
+                    let goal = point[layer] + (rule.amount as f32 - point[layer]) * fits;
+                    set_share(point, layer, goal);
+                })
+                .map_err(EditError::Refused)
+            });
+        }
         // Slopes come from the ground's own points, half a cell apart at most.
         let shape = |points: &Points, places: &mut dyn FnMut(usize, usize, f64)| {
             self.ground(|field, size| {
                 let grid = Grid::new(field, size);
                 for row in 0..points.counts[1] {
                     for column in 0..points.counts[0] {
-                        let at = points.place(column, row);
-                        let [x, z] = grid.slope(at);
-                        let wobble = rule.wobble * noise(at.map(|v| v / 8.0), seed);
-                        let fits = band(x.hypot(z).atan(), rule.slope, rule.slope_fade)
-                            * band(grid.height(at) + wobble, rule.height, rule.height_fade);
-                        places(column, row, fits);
+                        places(column, row, fits(&grid, points.place(column, row)));
                     }
                 }
             })
@@ -359,6 +390,9 @@ impl LevelEditor {
         }
         self.edit_ground("Resample Mix", |terrain| {
             let layers = terrain.layers.len();
+            if terrain.file.is_some() {
+                return refused(FIXED);
+            }
             if layers == 0 {
                 return refused("the ground has no layers");
             }
@@ -385,6 +419,9 @@ impl LevelEditor {
             return Vec::new();
         };
         let layers = terrain.layers.len();
+        if let Some(land) = &terrain.land {
+            return land::shares_at(land, terrain.size.into(), at).unwrap_or_default();
+        }
         match &terrain.mix {
             Some(mix) => shares_at(mix, layers, terrain.size.into(), at),
             None => (0..layers).map(|i| f32::from(u8::from(i == 0))).collect(),

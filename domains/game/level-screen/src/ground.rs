@@ -14,9 +14,24 @@ use crate::inspector::{Files, Steps, asset_path, file_row, tidy};
 /// Side of new ground in metres, unless the level is larger.
 const SIDE: f32 = 200.0;
 
-const TOOLS: [&str; 9] = [
-    "Raise", "Lower", "Smooth", "Flatten", "Bumps", "Rain", "Slide", "Paint", "Blend",
+const TOOLS: [&str; 11] = [
+    "Raise",
+    "Lower",
+    "Smooth",
+    "Flatten",
+    "Bumps",
+    "Rain",
+    "Slide",
+    "Paint",
+    "Blend",
+    "Cut Hole",
+    "Fill Hole",
 ];
+/// The last ones are only for large ground.
+const HOLES: usize = 9;
+
+/// Kilometres along a side of large ground, and its tiles. One is 128 metres wide.
+const LARGE: [(&str, usize); 4] = [("1 km", 8), ("2 km", 16), ("4 km", 32), ("8 km", 64)];
 
 pub struct Ground {
     tool: usize,
@@ -30,6 +45,8 @@ pub struct Ground {
     /// Share of the layer that paint goes to.
     amount: f64,
     layer: usize,
+    /// Which of [`LARGE`] is made next.
+    large: usize,
 }
 
 impl Default for Ground {
@@ -37,11 +54,12 @@ impl Default for Ground {
         Self {
             tool: 0,
             brush: Brush::default(),
-            rates: [4.0, 4.0, 4.0, 4.0, 2.0, 4.0, 4.0, 2.0, 4.0],
+            rates: [4.0, 4.0, 4.0, 4.0, 2.0, 4.0, 4.0, 2.0, 4.0, 0.0, 0.0],
             bump: 6.0,
             steepest: 35f64.to_radians(),
             amount: 1.0,
             layer: 0,
+            large: 1,
         }
     }
 }
@@ -69,7 +87,10 @@ impl Ground {
                 rate,
                 amount: self.amount,
             },
-            _ => Tool::Blend { rate },
+            8 => Tool::Blend { rate },
+            tool => Tool::Hole {
+                open: tool == HOLES,
+            },
         };
         (self.brush, tool)
     }
@@ -88,15 +109,38 @@ impl Ground {
             if ui.add(create_it).clicked() {
                 create(&mut session.editor)?;
             }
+            let mut make = false;
+            PropertyGrid::new("Large Ground").show(ui, |rows| {
+                rows.section("Large Ground", |rows| {
+                    let mut size = [self.large];
+                    let names = LARGE.map(|(name, _)| name);
+                    if rows.choice("Side", &mut size, &names, None).any() {
+                        self.large = size[0];
+                    }
+                    rows.row("", None, |ui, _, _| {
+                        let button = Button::new("Create Large Ground").icon(Icon::Plus);
+                        make = ui.add(button).clicked();
+                    });
+                });
+            });
+            if make {
+                session.create_land(LARGE[self.large].1)?;
+            }
             return Ok(false);
         };
         let layers = ground.layers.clone();
+        let tools = if ground.file.is_some() {
+            &TOOLS[..]
+        } else {
+            &TOOLS[..HOLES]
+        };
+        self.tool = self.tool.min(tools.len() - 1);
         self.layer = self.layer.min(layers.len().saturating_sub(1));
         let mut used = false;
         let mut done = Ok(());
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             PropertyGrid::new("Ground").show(ui, |rows| {
-                rows.section("Brush", |rows| used = self.brush_rows(rows));
+                rows.section("Brush", |rows| used = self.brush_rows(rows, tools));
                 rows.section("Layers", |rows| {
                     done = self.layer_rows(rows, session, steps, files, &layers);
                 });
@@ -105,10 +149,10 @@ impl Ground {
         done.map(|()| used)
     }
 
-    fn brush_rows(&mut self, rows: &mut Rows<'_, '_>) -> bool {
+    fn brush_rows(&mut self, rows: &mut Rows<'_, '_>, tools: &[&str]) -> bool {
         let mut used = false;
         let mut tool = [self.tool];
-        used |= rows.choice("Tool", &mut tool, &TOOLS, None).any();
+        used |= rows.choice("Tool", &mut tool, tools, None).any();
         self.tool = tool[0];
         let mut slide = |name: &str, value: &mut f64, spec: NumberSpec| {
             let mut now = [*value];
@@ -117,6 +161,9 @@ impl Ground {
         };
         let radius = NumberSpec::length().range(0.25, 100.0);
         slide("Radius", &mut self.brush.radius, radius);
+        if self.tool >= HOLES {
+            return used;
+        }
         let part = NumberSpec::percent();
         slide("Hard middle", &mut self.brush.hardness, part);
         let strength = NumberSpec::default().range(0.1, 20.0);

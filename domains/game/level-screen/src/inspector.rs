@@ -337,7 +337,7 @@ pub fn file_icon(kind: AssetKind) -> Icon {
         AssetKind::Animation => Icon::Curve,
         AssetKind::Effect => Icon::Sparks,
         AssetKind::Font => Icon::Letter,
-        AssetKind::Data => Icon::File,
+        AssetKind::Ground | AssetKind::Data => Icon::File,
     }
 }
 

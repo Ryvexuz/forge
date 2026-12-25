@@ -93,8 +93,8 @@ pub(super) struct Files {
     jobs: Sender<Job>,
     done: Receiver<Done>,
     models: BTreeMap<String, Slot>,
-    /// The picture of the sky. Others are dropped, because they can be large.
-    sky: Option<(String, Plain)>,
+    /// The pictures of the sky and of the ground. Others are dropped, because they can be large.
+    pictures: BTreeMap<String, Plain>,
     /// All files of the level as they were at the last look.
     seen: Stamps,
     looking: bool,
@@ -127,7 +127,7 @@ impl Files {
             jobs,
             done,
             models: BTreeMap::new(),
-            sky: None,
+            pictures: BTreeMap::new(),
             seen: Stamps::new(),
             looking: false,
             next_look: Instant::now(),
@@ -144,10 +144,7 @@ impl Files {
         if let Some(problem) = self.models.get(path).and_then(|slot| slot.problem.as_ref()) {
             return Some(problem);
         }
-        if let Some((sky, plain)) = &self.sky
-            && sky == path
-            && let Some(problem) = &plain.problem
-        {
+        if let Some(problem) = self.pictures.get(path).and_then(|p| p.problem.as_ref()) {
             return Some(problem);
         }
         (self.seen.get(path) == Some(&None)).then_some("the file is missing")
@@ -158,9 +155,9 @@ impl Files {
         self.models.values().filter(|slot| slot.reading).count()
     }
 
-    /// The bytes of the sky's file, once they are read.
-    pub fn sky(&self) -> Option<&Arc<[u8]>> {
-        self.sky.as_ref()?.1.bytes.as_ref()
+    /// The bytes of a picture that [`Self::update`] was asked for, once they are read.
+    pub fn picture(&self, path: &str) -> Option<&Arc<[u8]>> {
+        self.pictures.get(path)?.bytes.as_ref()
     }
 
     pub fn known(&self) -> BTreeMap<String, Arc<Model>> {
@@ -171,8 +168,8 @@ impl Files {
     }
 
     /// Take what is finished and start what is needed for `assets` and the
-    /// file `sky`. `true` if a model, the sky or a problem changed.
-    pub fn update(&mut self, assets: &BTreeMap<String, Asset>, sky: Option<&str>) -> bool {
+    /// `pictures`. `true` if a model, a picture or a problem changed.
+    pub fn update(&mut self, assets: &BTreeMap<String, Asset>, pictures: &BTreeSet<&str>) -> bool {
         let mut changed = false;
         loop {
             match self.done.try_recv() {
@@ -192,8 +189,8 @@ impl Files {
                     changed = true;
                 }
                 Ok(Done::Bytes(path, stamp, result)) => {
-                    // Another one may be wanted by now.
-                    if let Some((_, plain)) = self.sky.as_mut().filter(|(sky, _)| *sky == path) {
+                    // It may not be wanted any more.
+                    if let Some(plain) = self.pictures.get_mut(&path) {
                         plain.reading = false;
                         plain.read = Some(stamp);
                         plain.problem = match result {
@@ -223,11 +220,18 @@ impl Files {
                 slot.reading = self.jobs.send(Job::Read(asset.path.clone())).is_ok();
             }
         }
-        if self.sky.as_ref().map(|(path, _)| path.as_str()) != sky {
-            self.sky = sky.map(|path| (path.to_owned(), Plain::default()));
-            changed = true;
+        self.pictures.retain(|path, _| {
+            let wanted = pictures.contains(path.as_str());
+            changed |= !wanted;
+            wanted
+        });
+        for path in pictures {
+            if !self.pictures.contains_key(*path) {
+                self.pictures.insert((*path).to_owned(), Plain::default());
+                changed = true;
+            }
         }
-        if let Some((path, plain)) = &mut self.sky {
+        for (path, plain) in &mut self.pictures {
             let stale = match plain.read {
                 Some(was) => self.seen.get(path).is_some_and(|now| *now != was),
                 None => true,

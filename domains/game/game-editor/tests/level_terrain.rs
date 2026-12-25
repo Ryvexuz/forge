@@ -2,8 +2,11 @@ use foundation::intersect::DRay;
 use foundation::rng::SplitMix64;
 use foundation::vec::DVec3;
 use game_editor::level_edit::{Brush, Falloff, LevelEditor, Tool};
+use live_link::land::Land;
 use live_link::level::{SculptStamp, TerrainHeightfield};
-use live_link::level_document::{LevelDocument, MAX_HEIGHTFIELD_SIDE, Terrain};
+use live_link::level_document::{
+    Asset, AssetKind, GroundLayer, LevelDocument, MAX_HEIGHTFIELD_SIDE, Terrain,
+};
 
 const SIZE: f64 = 60.0;
 
@@ -481,4 +484,241 @@ fn bad_brushes_are_refused_and_other_work_ends_a_stroke() {
     editor.begin_stroke(brush(3.0), raise).unwrap();
     editor.finish_stroke().unwrap();
     assert_eq!(editor.undo_label(), Some("Rename"));
+}
+
+// ---------------------------------------------------------------- large ground
+
+/// 512 metres with a point for each. The brushes work on a window of it.
+const LAND: usize = 512;
+
+fn land(editor: &LevelEditor) -> &Land {
+    let terrain = editor.level().terrain.as_ref().unwrap();
+    terrain.land.as_ref().unwrap()
+}
+
+/// The same hills as large ground and as small, with two layers.
+fn both(height: impl Fn(f64, f64) -> f64) -> [LevelEditor; 2] {
+    let side = LAND + 1;
+    let half = LAND as f64 / 2.0;
+    let heights: Vec<f32> = (0..side * side)
+        .map(|i| height((i % side) as f64 - half, (i / side) as f64 - half) as f32)
+        // As the land keeps them.
+        .map(|h| (h * 512.0).round() / 512.0)
+        .collect();
+    let layers = ["Grass", "Rock"].map(|name| GroundLayer::new(name.to_owned()));
+    let mut small = LevelDocument::new("small");
+    small.terrain = Some(Terrain {
+        heightfield: Some(TerrainHeightfield {
+            ncols: side,
+            nrows: side,
+            heights: heights.clone(),
+        }),
+        layers: layers.to_vec(),
+        ..Terrain::flat(LAND as f32)
+    });
+    let mut land = Land::flat(LAND / live_link::land::TILE, 2).unwrap();
+    let whole = live_link::land::Rect {
+        columns: 0..=LAND,
+        rows: 0..=LAND,
+    };
+    let mut patch = land.patch(whole).unwrap();
+    patch.heights = heights;
+    land.put(&patch).unwrap();
+    let mut large = LevelDocument::new("large");
+    let asset = Asset {
+        kind: AssetKind::Ground,
+        path: "large.land".to_owned(),
+        sha256: "0".repeat(64),
+        bytes: 1,
+    };
+    large.assets.insert("large".to_owned(), asset);
+    large.terrain = Some(Terrain {
+        file: Some("large".to_owned()),
+        land: Some(land),
+        layers: layers.to_vec(),
+        ..Terrain::flat(LAND as f32)
+    });
+    [large, small].map(|level| LevelEditor::new(level).unwrap())
+}
+
+/// The largest difference between the two at places all over the ground.
+fn apart(editors: &[LevelEditor; 2]) -> f64 {
+    // At the points, because the heights between them follow other rules.
+    let half = LAND as i32 / 2;
+    let places = || (-half..=half).flat_map(|z| (-half..=half).map(move |x| [x, z].map(f64::from)));
+    let [large, small] = editors.each_ref().map(|editor| editor.ground_at(places()));
+    let off = large.iter().zip(&small).map(|(a, b)| (a.y - b.y).abs());
+    off.fold(0.0, f64::max)
+}
+
+#[test]
+fn brushes_do_the_same_to_large_ground() {
+    let hills = |x: f64, z: f64| 4.0 * hills(x * 0.3, z * 0.3);
+    let tools = [
+        Tool::Raise { rate: 0.2 },
+        Tool::Raise { rate: -6.0 },
+        Tool::Smooth { rate: 5.0 },
+        Tool::Flatten {
+            rate: 3.0,
+            height: None,
+        },
+        Tool::Noise {
+            rate: 4.0,
+            size: 7.0,
+        },
+        Tool::Slide {
+            rate: 8.0,
+            angle: 0.3,
+        },
+    ];
+    let mut editors = both(hills);
+    assert!(apart(&editors) < 1e-6);
+    for tool in tools {
+        for editor in &mut editors {
+            editor.begin_stroke(brush(14.0), tool).unwrap();
+            // Across tiles and over the edge of the ground.
+            for step in 0..40 {
+                let along = f64::from(step) * 9.0;
+                editor.stroke_to([along - 90.0, 0.4 * along - 20.0], 1.0 / 60.0);
+            }
+            editor.finish_stroke().unwrap();
+        }
+        // Each point is rounded to 1/512 m, and once more each time a brush looks at it.
+        let off = apart(&editors);
+        assert!(off < 0.02, "{tool:?}: {off} m");
+    }
+}
+
+/// Rain is chaotic, so only what it is for can be compared.
+#[test]
+fn rain_keeps_the_amount_of_large_ground() {
+    let [mut editor, _] = both(|x, z| 3.0 * hills(x * 0.3, z * 0.3));
+    let places = || (-80..=80).flat_map(|z| (-80..=80).map(move |x| [x, z].map(f64::from)));
+    let sum = |editor: &LevelEditor| editor.ground_at(places()).iter().map(|p| p.y).sum::<f64>();
+    let before = sum(&editor);
+    let old = land(&editor).clone();
+    hold(
+        &mut editor,
+        brush(40.0),
+        Tool::Rain { rate: 4.0 },
+        [3.0, 5.0],
+        60,
+    );
+    assert!(!land(&editor).differences(&old).is_empty());
+    let off = (sum(&editor) - before).abs() / 26_000.0;
+    assert!(off < 0.002, "{off} m on average");
+}
+
+#[test]
+fn a_slow_brush_gets_on_with_large_ground() {
+    let [mut editor, _] = both(|_, _| 0.0);
+    // Each step is far less than the smallest one in the file.
+    hold(
+        &mut editor,
+        brush(5.0),
+        Tool::Raise { rate: 0.01 },
+        [100.0, 3.0],
+        600,
+    );
+    let height = editor.ground_at([[100.0, 3.0]])[0].y;
+    assert!((height - 0.1).abs() < 0.002, "{height}");
+}
+
+#[test]
+fn large_ground_is_painted_and_undone() {
+    let [mut editor, _] = both(hills);
+    let before = editor.level().clone();
+    let paint = Tool::Paint {
+        layer: 1,
+        rate: 50.0,
+        amount: 1.0,
+    };
+    hold(&mut editor, brush(20.0), paint, [128.0, 0.0], 30);
+    let shares = editor.ground_shares([128.0, 0.0]);
+    assert!(shares[1] > 0.99, "{shares:?}");
+    assert_eq!(editor.ground_shares([170.0, 0.0]), [1.0, 0.0]);
+
+    let third = editor
+        .add_ground_layer(GroundLayer::new("Sand".to_owned()))
+        .unwrap();
+    assert_eq!((third, land(&editor).layers()), (2, 3));
+    assert!(editor.ground_shares([128.0, 0.0])[1] > 0.99);
+    editor.remove_ground_layer(0).unwrap();
+    assert_eq!(land(&editor).layers(), 2);
+    assert!(editor.ground_shares([128.0, 0.0])[0] > 0.99);
+    for _ in 0..3 {
+        assert!(editor.undo());
+    }
+    assert_eq!(*editor.level(), before);
+}
+
+#[test]
+fn holes_are_cut_and_filled_again() {
+    let [mut editor, mut small] = both(|_, _| 2.0);
+    let down = |x: f64, z: f64| DRay::new(DVec3::new(x, 50.0, z), DVec3::new(0.0, -1.0, 0.0));
+    let cut = Tool::Hole { open: true };
+    assert!(small.begin_stroke(brush(4.0), cut).is_err());
+    hold(&mut editor, brush(4.0), cut, [130.0, 7.0], 1);
+    assert_eq!(editor.ground_under(down(130.3, 7.2)), None);
+    // The brush still finds it.
+    assert!(editor.brush_under(down(130.3, 7.2)).is_some());
+    assert!(editor.ground_under(down(135.3, 7.2)).is_some());
+    hold(
+        &mut editor,
+        brush(6.0),
+        Tool::Hole { open: false },
+        [130.0, 7.0],
+        1,
+    );
+    let filled = editor.ground_under(down(130.3, 7.2)).unwrap();
+    assert!((filled.y - 2.0).abs() < 1e-6);
+}
+
+#[test]
+fn rays_meet_large_ground_where_they_meet_small() {
+    let editors = both(|x, z| 5.0 * hills(x * 0.2, z * 0.2));
+    let mut random = SplitMix64::new(11);
+    let mut met = 0;
+    for _ in 0..400 {
+        let mut number = |far: f64| random.range_f64(-far, far);
+        let origin = DVec3::new(number(400.0), number(60.0) + 70.0, number(400.0));
+        let to = DVec3::new(number(250.0), number(10.0), number(250.0));
+        let ray = DRay::new(origin, (to - origin).normalize());
+        let [large, small] = editors.each_ref().map(|editor| editor.ground_under(ray));
+        match (large, small) {
+            (Some(a), Some(b)) => {
+                met += 1;
+                assert!((a - b).length() < 1e-6, "{a:?} and {b:?}");
+            }
+            (a, b) => assert_eq!(a, b),
+        }
+    }
+    assert!(met > 200, "{met}");
+}
+
+#[test]
+fn a_ramp_and_a_rule_work_all_over_large_ground() {
+    let mut editors = both(|x, z| 2.0 * hills(x * 0.2, z * 0.2));
+    let rule = game_editor::level_edit::ShapeRule {
+        slope: [0.2, f64::INFINITY],
+        ..Default::default()
+    };
+    for editor in &mut editors {
+        let from = DVec3::new(-200.0, 5.0, -180.0);
+        let to = DVec3::new(150.0, 25.0, 190.0);
+        editor.ramp(from, to, 12.0, 8.0).unwrap();
+        editor.paint_by_shape(1, &rule).unwrap();
+    }
+    assert!(apart(&editors) < 0.003);
+    // The small one keeps its layers in a grid that is just as fine.
+    let mut painted = 0;
+    for z in (-250..250).step_by(17) {
+        for x in (-250..250).step_by(13) {
+            let [a, b] =
+                (editors.each_ref()).map(|editor| editor.ground_shares([x, z].map(f64::from))[1]);
+            assert!((a - b).abs() < 0.05, "{a} and {b} at {x}, {z}");
+            painted += usize::from(a > 0.9);
+        }
+    }
+    assert!(painted > 50, "{painted}");
 }
