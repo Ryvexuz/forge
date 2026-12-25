@@ -11,8 +11,9 @@ use super::light::{
     cascades, depth_range, one_cascade,
 };
 use super::marks::{Canvas, Marks, Mask, covered};
-use super::model::{Model, half_box, pack_direction, sphere, stretch, turned_box};
+use super::model::{Model, Picture, half_box, pack_direction, sphere, stretch, turned_box};
 use super::models::{Drawn, ModelBatch, ModelId, Models};
+use super::particles::{Cloud, Layer, Particles, PictureId, Scene};
 use super::pipelines::{
     COMPACT, DEPTH, DISTANCE, HDR, Layouts, ModelPipelines, OCCLUSION, Pipelines, SAMPLES, SHADOW,
     Stage, source,
@@ -291,6 +292,8 @@ struct Targets {
     behind: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// Once there is an outline.
     mask: Option<Mask>,
+    /// For particles at full and at half size, once there are any.
+    layers: [Option<Layer>; 2],
     /// Whether `frame` reads the panorama or the painted sky.
     surrounded: bool,
     frame: wgpu::BindGroup,
@@ -376,8 +379,12 @@ impl Stream {
     }
 
     pub(super) fn write<T: Pod>(&mut self, ctx: &GpuContext, items: &[T]) {
-        let bytes: &[u8] = cast_slice(items);
-        let size = bytes.len() as u64;
+        self.write_parts(ctx, &[cast_slice(items)]);
+    }
+
+    /// One after the other. Their lengths have to be multiples of four.
+    pub(super) fn write_parts(&mut self, ctx: &GpuContext, parts: &[&[u8]]) {
+        let size = parts.iter().map(|part| part.len() as u64).sum::<u64>();
         if size == 0 {
             return;
         }
@@ -385,12 +392,18 @@ impl Stream {
             self.buffer = Some(ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(self.label),
                 size: size.next_power_of_two().max(4096),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
         }
         if let Some(buffer) = &self.buffer {
-            ctx.queue.write_buffer(buffer, 0, bytes);
+            let mut at = 0;
+            for part in parts {
+                ctx.queue.write_buffer(buffer, at, part);
+                at += part.len() as u64;
+            }
         }
     }
 }
@@ -448,6 +461,7 @@ pub struct SceneRenderer {
     models: Models,
     grounds: Grounds,
     marks: Marks,
+    particles: Particles,
     quality: Quality,
     blurrer: Blurrer,
     painted: Surroundings,
@@ -620,6 +634,7 @@ impl SceneRenderer {
             models: Models::new(&ctx, models, source("pose"), anisotropy),
             grounds: Grounds::default(),
             marks: Marks::new(format),
+            particles: Particles::new(light),
             painted: blurrer.blank(&ctx),
             painted_as: None,
             panorama: None,
@@ -733,6 +748,24 @@ impl SceneRenderer {
     /// Frees a model. Its id is never used again, and removing it twice does nothing.
     pub fn remove_model(&mut self, id: ModelId) {
         self.models.remove(id);
+    }
+
+    /// Uploads a picture for particles. Its colour is sRGB, and should go on under parts that are
+    /// see-through, or these show as an edge.
+    pub fn add_picture(&mut self, picture: &Picture) -> Result<PictureId, GpuError> {
+        self.check()?;
+        let limit = self.ctx.limits.max_texture_dimension_2d;
+        picture.check(limit).map_err(GpuError::InvalidInput)?;
+        let (ctx, layouts) = (self.ctx.clone(), &self.layouts);
+        let pictures = self.models.pipelines();
+        guarded(&ctx, || {
+            self.particles.add(&ctx, layouts, pictures, picture)
+        })
+    }
+
+    /// Frees a picture. Its id is never used again, and removing it twice does nothing.
+    pub fn remove_picture(&mut self, id: PictureId) {
+        self.particles.remove(id);
     }
 
     /// Uploads a ground. Show it with [`Frame::grounds`].
@@ -884,6 +917,10 @@ impl SceneRenderer {
             {
                 return invalid("an outline around something that is not in the frame".into());
             }
+        }
+        let looks = frame.particles.iter().map(|b| &b.look);
+        for look in looks.chain(frame.ribbons.iter().map(|b| &b.look)) {
+            self.particles.check(look).map_err(GpuError::InvalidInput)?;
         }
         for id in frame.grounds {
             self.grounds.check(*id).map_err(GpuError::InvalidInput)?;
@@ -1152,6 +1189,26 @@ impl SceneRenderer {
                 area,
             }));
         }
+        let clouds = if wire {
+            Vec::new()
+        } else {
+            let seen = Scene {
+                view: &view,
+                size: inner,
+                depth: &targets.depth,
+                distance: &targets.distance,
+                nothing: &self.nothing,
+            };
+            self.particles
+                .gather(&ctx, &self.layouts, &seen, frame.particles, frame.ribbons)
+        };
+        for cloud in &clouds {
+            targets.layers[usize::from(cloud.half)].get_or_insert_with(|| {
+                let from = [&targets.depth, &targets.distance];
+                let (device, layouts) = (&ctx.device, &self.layouts);
+                Layer::new(device, layouts, &self.globals, from, inner, cloud.half)
+            });
+        }
         let glass = {
             let depth = |center| dot(sub(center, view.eye), view.forward);
             let mut all: Vec<(f32, Veil)> = items()
@@ -1160,6 +1217,7 @@ impl SceneRenderer {
                 .collect();
             let models = seen(|d| d.blended);
             all.extend(models.map(|at| (depth(placed[at as usize].center), Veil::Model(at))));
+            all.extend(clouds.iter().map(|c| (c.depth, Veil::Cloud(c))));
             all.sort_by(|(a, _), (b, _)| b.total_cmp(a));
             let mut runs: Vec<VeilBatch> = Vec::new();
             for run in all.chunk_by(|a, b| {
@@ -1170,17 +1228,22 @@ impl SceneRenderer {
             }) {
                 let world = run.iter().filter_map(|(_, v)| match v {
                     Veil::World(item) => Some(*item),
-                    Veil::Model(_) => None,
+                    _ => None,
                 });
                 let models = run.iter().filter_map(|(_, v)| match v {
                     Veil::Model(at) => Some(*at),
-                    Veil::World(_) => None,
+                    _ => None,
+                });
+                let cloud = run.iter().find_map(|(_, v)| match v {
+                    Veil::Cloud(cloud) => Some(*cloud),
+                    _ => None,
                 });
                 runs.push(VeilBatch {
                     world: append(world, &mut stream),
                     models: self
                         .models
                         .batch(gpu, scene_stage, &placed, models, true, &mut rows),
+                    cloud,
                 });
             }
             runs
@@ -1377,17 +1440,12 @@ impl SceneRenderer {
         };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         let enc = &mut encoder;
+        if shades || clouds.iter().any(|c| c.half) {
+            let (from, to) = (&targets.distance_from, &targets.distance);
+            full(enc, "distance", &p.distance, from, to, None, clear);
+        }
         if shades {
             let [rough, smooth] = &targets.occlusion;
-            full(
-                enc,
-                "distance",
-                &p.distance,
-                &targets.distance_from,
-                &targets.distance,
-                None,
-                clear,
-            );
             full(
                 enc,
                 "occlusion",
@@ -1415,17 +1473,21 @@ impl SceneRenderer {
             Backdrop::Clear => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
         };
         let twice = !clear_models.is_empty() && !wire;
+        // Particles read the depth that solid things have left, so it must not change any more.
+        let apart = !clouds.is_empty();
         let lined = frame.grid.is_some() || !frame.lines.is_empty();
         let last_outline = outlined.iter().rposition(Option::is_some);
         let marked = lined || last_outline.is_some();
-        let veils = |pass: &mut wgpu::RenderPass| {
-            for run in &glass {
+        let veils = |pass: &mut wgpu::RenderPass, runs: &[VeilBatch]| {
+            for run in runs {
                 if !run.world.is_empty() {
                     pass.set_pipeline(if wire { mesh_pipeline } else { &p.glass });
                     draw_all(pass, &run.world);
                 }
                 draw_models(pass, scene_stage, &run.models);
             }
+        };
+        let last = |pass: &mut wgpu::RenderPass| {
             if let (Some(buffer), false) = (&self.sprites.buffer, sprites.is_empty() || wire) {
                 pass.set_pipeline(&p.sprite);
                 pass.set_vertex_buffer(0, buffer.slice(..));
@@ -1436,8 +1498,12 @@ impl SceneRenderer {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(color_target(&targets.color, backdrop))],
-                depth_stencil_attachment: Some(depth_target(&targets.depth, None, twice || marked)),
-                timestamp_writes: stamps.pass(Part::Scene, true, !twice),
+                depth_stencil_attachment: Some(depth_target(
+                    &targets.depth,
+                    None,
+                    twice || apart || marked,
+                )),
+                timestamp_writes: stamps.pass(Part::Scene, true, !twice && !apart),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1475,8 +1541,9 @@ impl SceneRenderer {
             } else {
                 sky(&mut pass);
             }
-            if !twice {
-                veils(&mut pass);
+            if !twice && !apart {
+                veils(&mut pass, &glass);
+                last(&mut pass);
             }
         }
         if let (true, Some((copy, first))) = (twice, &targets.behind) {
@@ -1486,15 +1553,61 @@ impl SceneRenderer {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("see-through"),
                 color_attachments: &[Some(color_target(&targets.color, wgpu::LoadOp::Load))],
-                depth_stencil_attachment: Some(depth_target(&targets.depth, None, marked)),
-                timestamp_writes: stamps.pass(Part::Scene, false, true),
+                depth_stencil_attachment: Some(depth_target(&targets.depth, None, apart || marked)),
+                timestamp_writes: stamps.pass(Part::Scene, false, !apart),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &targets.frame, &[]);
             pass.set_bind_group(1, &loaded.bindings, &[]);
             draw_models(&mut pass, Stage::Scene, &clear_models);
-            veils(&mut pass);
+            if !apart {
+                veils(&mut pass, &glass);
+                last(&mut pass);
+            }
+        }
+        if apart {
+            // Neighbours of the same kind: clouds of one size, and everything else.
+            let kind = |run: &VeilBatch| run.cloud.map(|c| c.half);
+            let groups: Vec<_> = glass.chunk_by(|a, b| kind(a) == kind(b)).collect();
+            let mut at = 0;
+            while at < groups.len() {
+                let clouds: Vec<&Cloud> = groups[at].iter().filter_map(|r| r.cloud).collect();
+                let layer = clouds
+                    .first()
+                    .and_then(|c| targets.layers[usize::from(c.half)].as_ref());
+                if let Some(layer) = layer {
+                    draws.set(draws.get() + clouds.len() as u32);
+                    let world = [&targets.frame, &loaded.bindings];
+                    self.particles.fill(enc, layer, world, &clouds);
+                }
+                at += usize::from(!clouds.is_empty());
+                let next = groups.get(at).filter(|g| kind(&g[0]).is_none());
+                at += usize::from(next.is_some());
+                let ends = at == groups.len();
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("see-through"),
+                    color_attachments: &[Some(color_target(&targets.color, wgpu::LoadOp::Load))],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth,
+                        depth_ops: None,
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: stamps.pass(Part::Scene, false, ends),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some(layer) = layer {
+                    self.particles.lay(&mut pass, layer, &clouds);
+                    pass.set_scissor_rect(0, 0, inner.0, inner.1);
+                }
+                pass.set_bind_group(0, &targets.frame, &[]);
+                pass.set_bind_group(1, &loaded.bindings, &[]);
+                veils(&mut pass, next.map_or(&[], |g| *g));
+                if ends {
+                    last(&mut pass);
+                }
+            }
         }
 
         let opens = stamps.pass(Part::Post, true, false);
@@ -1636,6 +1749,7 @@ impl SceneRenderer {
             inner,
             behind: None,
             mask: None,
+            layers: [None, None],
             surrounded,
             frame: self.frame_group(&occlusion[1], &self.nothing, surrounded),
             occlusion_from: bind(
@@ -1775,12 +1889,14 @@ fn seen_by<'a>(
 enum Veil<'a> {
     World(&'a Item),
     Model(u32),
+    Cloud(&'a Cloud),
 }
 
-/// Neighbours in depth that one of the two pipelines can draw together.
-struct VeilBatch {
+/// Neighbours in depth that one of the pipelines can draw together.
+struct VeilBatch<'a> {
     world: Vec<Batch>,
     models: Vec<ModelBatch>,
+    cloud: Option<&'a Cloud>,
 }
 
 impl Loaded {

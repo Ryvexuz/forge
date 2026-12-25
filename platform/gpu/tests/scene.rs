@@ -16,6 +16,8 @@ mod lights;
 mod marks;
 #[path = "scene/models.rs"]
 mod models;
+#[path = "scene/particles.rs"]
+mod particles;
 #[path = "scene/views.rs"]
 mod views;
 

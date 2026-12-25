@@ -17,6 +17,8 @@ pub(super) const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Millimetres over the depth of a scene, which is finer than the texels of the maps.
 pub(super) const SHADOW: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm;
 /// Distance along the view at half size.
+/// Particles add up here before they go over the scene, so that rounding does not add up as well.
+pub(super) const VEIL: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const DISTANCE: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// Open share and view distance of screen-space occlusion.
 pub(super) const OCCLUSION: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
@@ -41,6 +43,10 @@ pub(super) struct Layouts {
     pub land_shape: wgpu::BindGroupLayout,
     pub land: wgpu::BindGroupLayout,
     pub mark: wgpu::BindGroupLayout,
+    /// The look, numbers and order of particles.
+    pub puffs: wgpu::BindGroupLayout,
+    /// A layer of particles, and what tells which surface each of its pixels lies in front of.
+    pub veil: wgpu::BindGroupLayout,
 }
 
 pub(super) fn layout(
@@ -137,6 +143,26 @@ impl Layouts {
             mark: layout(
                 "mark",
                 &[uniform, depth(D2, true), uniform, image(D2), filtering],
+            ),
+            puffs: layout(
+                "particles",
+                &[
+                    uniform,
+                    storage,
+                    storage,
+                    image(D2),
+                    depth(D2, true),
+                    texture(float(false), D2, false),
+                ],
+            ),
+            veil: layout(
+                "veil",
+                &[
+                    uniform,
+                    texture(float(false), D2, false),
+                    texture(float(false), D2, false),
+                    depth(D2, true),
+                ],
             ),
         }
     }
@@ -279,7 +305,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 15] = [
+pub(super) const SHADERS: [(&str, &str); 17] = [
     (
         "scene",
         wgsl!(
@@ -303,6 +329,27 @@ pub(super) const SHADERS: [(&str, &str); 15] = [
             "shaded.wgsl",
             "land.wgsl",
             "ground.wgsl"
+        ),
+    ),
+    (
+        "puffs",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "light.wgsl",
+            "puffs.wgsl"
+        ),
+    ),
+    (
+        "veil",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "lens.wgsl",
+            "fullscreen.wgsl",
+            "veil.wgsl"
         ),
     ),
     (
@@ -1053,6 +1100,70 @@ impl GroundPipelines {
             Stage::Scene => Some(&self.scene),
             Stage::Wire => self.wire.as_ref(),
             Stage::MarkAll | Stage::MarkSeen => None,
+        }
+    }
+}
+
+/// Draw particles and trails.
+pub(super) struct PuffPipelines {
+    pub particles: wgpu::RenderPipeline,
+    pub ribbons: wgpu::RenderPipeline,
+    /// Lay a layer of full and of half size over the scene: inside surfaces, and at their edges.
+    pub veils: [[wgpu::RenderPipeline; 2]; 2],
+}
+
+impl PuffPipelines {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        light: wgpu::TextureFormat,
+    ) -> Self {
+        let puffs = module(device, "puffs");
+        let veil = module(device, "veil");
+        let over = |features, fragment| {
+            Recipe {
+                label: "veil",
+                layouts: &[&layouts.veil],
+                module: &veil,
+                vertex: "vs_full",
+                fragment: Some(fragment),
+                buffers: &[],
+                strip: false,
+                format: light,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                depth: depth_state(false, wgpu::CompareFunction::Always),
+                samples: SAMPLES,
+                cull: None,
+                front: wgpu::FrontFace::Ccw,
+                features: Some(features),
+                wire: false,
+            }
+            .build(device)
+        };
+        let make = |label, vertex| {
+            Recipe {
+                label,
+                layouts: &[&layouts.frame, &layouts.world, &layouts.puffs],
+                module: &puffs,
+                vertex,
+                fragment: Some("fs_puff"),
+                buffers: &[],
+                strip: true,
+                format: VEIL,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                depth: None,
+                samples: 1,
+                cull: None,
+                front: wgpu::FrontFace::Ccw,
+                features: None,
+                wire: false,
+            }
+            .build(device)
+        };
+        Self {
+            particles: make("particles", "vs_particle"),
+            ribbons: make("ribbons", "vs_ribbon"),
+            veils: [0, 1].map(|half| ["fs_veil", "fs_veil_edges"].map(|f| over(half, f))),
         }
     }
 }
