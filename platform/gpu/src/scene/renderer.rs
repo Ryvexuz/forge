@@ -16,7 +16,7 @@ use crate::{GpuContext, GpuError};
 use bytemuck::{Pod, Zeroable, cast_slice};
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use wgpu::util::{DeviceExt, TextureDataOrder};
 
 const BLOOM_LEVELS: u32 = 5;
@@ -434,7 +434,6 @@ pub struct SceneRenderer {
     timer: Option<Timer>,
     governor: Governor,
     stats: SceneStats,
-    lost: Arc<Mutex<Option<String>>>,
     encodes_srgb: bool,
     /// Format of the scene before tone mapping.
     light: wgpu::TextureFormat,
@@ -443,28 +442,18 @@ pub struct SceneRenderer {
 
 impl SceneRenderer {
     /// Builds every pipeline for targets of `format`, with an empty world.
-    ///
-    /// The renderer takes over the device's lost callback. Give it a context of its own when
-    /// other code needs that callback too.
     pub fn new(
         ctx: Arc<GpuContext>,
         format: wgpu::TextureFormat,
         detail: Detail,
     ) -> Result<Self, GpuError> {
-        let lost = Arc::new(Mutex::new(None));
-        let seen = lost.clone();
-        ctx.device.set_device_lost_callback(move |reason, message| {
-            let mut slot = seen.lock().unwrap_or_else(PoisonError::into_inner);
-            slot.get_or_insert(format!("{reason:?}: {message}"));
-        });
-        guarded(&ctx.clone(), || Self::build(ctx, format, detail, lost))
+        guarded(&ctx.clone(), || Self::build(ctx, format, detail))
     }
 
     fn build(
         ctx: Arc<GpuContext>,
         format: wgpu::TextureFormat,
         detail: Detail,
-        lost: Arc<Mutex<Option<String>>>,
     ) -> Self {
         let device = &ctx.device;
         let layouts = Layouts::new(device);
@@ -600,7 +589,6 @@ impl SceneRenderer {
             timer: Timer::new(&ctx),
             governor: Governor::default(),
             stats: SceneStats::default(),
-            lost,
             encodes_srgb: format.is_srgb(),
             light,
             pipelines,
@@ -646,10 +634,7 @@ impl SceneRenderer {
     /// Why the device was lost, once it is. Nothing can be drawn on it any more.
     #[must_use]
     pub fn lost(&self) -> Option<String> {
-        self.lost
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.ctx.lost()
     }
 
     fn check(&self) -> Result<(), GpuError> {

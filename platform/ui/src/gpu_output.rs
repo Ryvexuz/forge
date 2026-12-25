@@ -7,11 +7,19 @@
 //!   interface. This suits every renderer.
 //! - A [`PaintCallback`] draws straight into the interface's own render pass.
 //!   This suits overlays and simple scenes.
+//!
+//! Graphics cards can fail while Studio runs: a driver update, a crash in
+//! another program, a laptop waking up. [`GpuOutput::renew`] moves the interface
+//! to a new device. It keeps a copy of the interface's own textures for that.
+//! Views belong to the application, so it draws them again; see
+//! [`crate::gpu_screens::GpuScreens::on_new_device`].
 
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use egui::epaint::ImageDelta;
+use egui::epaint::textures::TextureOptions;
+use egui::epaint::{ColorImage, ImageData, ImageDelta};
 use egui::{Color32, Rect, TextureId};
 use egui_wgpu::{Renderer, RendererOptions};
 use gpu::{GpuContext, wgpu};
@@ -28,23 +36,96 @@ pub struct GpuOutput {
     ctx: Arc<GpuContext>,
     renderer: Renderer,
     format: wgpu::TextureFormat,
+    /// What the interface's own textures hold, for the next device.
+    images: HashMap<TextureId, (Arc<ColorImage>, TextureOptions)>,
+    /// How many views were ever added, and which are still in use.
+    views_added: u64,
+    views: BTreeSet<u64>,
+    generation: u64,
+}
+
+fn new_renderer(ctx: &GpuContext, format: wgpu::TextureFormat) -> Renderer {
+    let options = RendererOptions {
+        // Noise would blur flat colours and thin lines.
+        dithering: false,
+        ..RendererOptions::default()
+    };
+    Renderer::new(&ctx.device, format, options)
 }
 
 impl GpuOutput {
     /// `format` is that of the pictures it draws into. Take one without `Srgb`
     /// in its name if there is one: the interface blends stored values.
     pub fn new(ctx: Arc<GpuContext>, format: wgpu::TextureFormat) -> Self {
-        let options = RendererOptions {
-            // Noise would blur flat colours and thin lines.
-            dithering: false,
-            ..RendererOptions::default()
-        };
-        let renderer = Renderer::new(&ctx.device, format, options);
+        let renderer = new_renderer(&ctx, format);
         Self {
             ctx,
             renderer,
             format,
+            images: HashMap::new(),
+            views_added: 0,
+            views: BTreeSet::new(),
+            generation: 0,
         }
+    }
+
+    /// Goes on with a new device after the old one was lost. The interface's
+    /// own textures are there again. Views keep their ids and are empty until
+    /// [`Self::replace_view`] fills them; callback resources are gone.
+    pub fn renew(&mut self, ctx: Arc<GpuContext>, format: wgpu::TextureFormat) {
+        let mut renderer = new_renderer(&ctx, format);
+        for (&id, (image, options)) in &self.images {
+            let whole = ImageDelta::full(image.clone(), *options);
+            renderer.update_texture(&ctx.device, &ctx.queue, id, &whole);
+        }
+        if self.views_added > 0 {
+            let empty = ctx
+                .device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("view that was lost"),
+                    size: wgpu::Extent3d::default(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default());
+            // The renderer counts ids up, so this hands out the same ones.
+            for number in 0..self.views_added {
+                let id = renderer.register_native_texture(
+                    &ctx.device,
+                    &empty,
+                    wgpu::FilterMode::Linear,
+                );
+                if !self.views.contains(&number) {
+                    renderer.free_texture(&id);
+                }
+            }
+        }
+        if self.ctx.lost().is_some() {
+            // Closing a context waits for its device, which may never answer
+            // once it is lost. This keeps it open until the process ends.
+            std::mem::forget(self.ctx.clone());
+        }
+        self.renderer = renderer;
+        self.ctx = ctx;
+        self.format = format;
+        self.generation += 1;
+    }
+
+    /// Goes up with every new device. Code that keeps pipelines or textures
+    /// can compare it instead of asking for a call.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Why nothing can be drawn any more, if that is so.
+    pub fn lost(&self) -> Option<String> {
+        // wgpu reports some losses only when it is asked for news.
+        let _ = self.ctx.device.poll(wgpu::PollType::Poll);
+        self.ctx.lost()
     }
 
     pub fn context(&self) -> &Arc<GpuContext> {
@@ -60,8 +141,12 @@ impl GpuOutput {
     /// tone mapping, and allow `TEXTURE_BINDING`.
     pub fn add_view(&mut self, view: &wgpu::TextureView) -> TextureId {
         let filter = wgpu::FilterMode::Linear;
-        self.renderer
-            .register_native_texture(&self.ctx.device, view, filter)
+        let id = self
+            .renderer
+            .register_native_texture(&self.ctx.device, view, filter);
+        self.views.insert(self.views_added);
+        self.views_added += 1;
+        id
     }
 
     /// Puts another picture in the place of an earlier one, for example after
@@ -74,6 +159,9 @@ impl GpuOutput {
 
     /// Call when nothing shows the picture any more.
     pub fn remove_view(&mut self, id: TextureId) {
+        if let TextureId::User(number) = id {
+            self.views.remove(&number);
+        }
         self.renderer.free_texture(&id);
     }
 
@@ -84,6 +172,7 @@ impl GpuOutput {
 
     /// Adds a frame to `encoder`, over a plain `background` or over what is in
     /// the target already. Submit the returned buffers before the encoder.
+    /// On a lost device it only remembers the frame's textures.
     pub fn draw(
         &mut self,
         frame: Tessellated,
@@ -92,6 +181,10 @@ impl GpuOutput {
         size: [u32; 2],
         background: Option<Color32>,
     ) -> Vec<wgpu::CommandBuffer> {
+        if self.lost().is_some() {
+            self.skip(frame);
+            return Vec::new();
+        }
         let mut pass = Pass {
             output: self,
             encoder,
@@ -134,6 +227,7 @@ impl Output for Pass<'_> {
             ctx,
             renderer,
             format,
+            ..
         } = &mut *self.output;
         let screen = ScreenDescriptor {
             size_in_pixels: frame.size,
@@ -178,8 +272,16 @@ impl Output for Textures<'_> {
     type Error = Infallible;
 
     fn set_texture(&mut self, id: TextureId, delta: &ImageDelta) -> Result<(), Infallible> {
-        let GpuOutput { ctx, renderer, .. } = &mut *self.0;
-        renderer.update_texture(&ctx.device, &ctx.queue, id, delta);
+        let GpuOutput {
+            ctx,
+            renderer,
+            images,
+            ..
+        } = &mut *self.0;
+        keep_copy(images, id, delta);
+        if ctx.lost().is_none() {
+            renderer.update_texture(&ctx.device, &ctx.queue, id, delta);
+        }
         Ok(())
     }
 
@@ -188,7 +290,31 @@ impl Output for Textures<'_> {
     }
 
     fn free_texture(&mut self, id: TextureId) {
+        self.0.images.remove(&id);
         self.0.renderer.free_texture(&id);
+    }
+}
+
+/// Shares whole images with the interface and copies only what changes later.
+fn keep_copy(
+    images: &mut HashMap<TextureId, (Arc<ColorImage>, TextureOptions)>,
+    id: TextureId,
+    delta: &ImageDelta,
+) {
+    let ImageData::Color(part) = &delta.image;
+    match (delta.pos, images.get_mut(&id)) {
+        (Some([left, top]), Some((whole, _))) => {
+            let whole = Arc::make_mut(whole);
+            let across = whole.width();
+            let width = part.width();
+            for (row, pixels) in part.pixels().chunks_exact(width.max(1)).enumerate() {
+                let to = (top + row) * across + left;
+                whole.pixels_mut()[to..to + width].copy_from_slice(pixels);
+            }
+        }
+        _ => {
+            images.insert(id, (part.clone(), delta.options));
+        }
     }
 }
 
