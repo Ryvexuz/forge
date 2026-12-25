@@ -24,6 +24,16 @@ declare extern type Entity with
 	-- entities. A character walks at it and jumps when its height part goes up.
 	-- Its old height part, entity.velocity.y, leaves falling to physics.
 	velocity: vector
+	-- What a walker is doing: "idle", "planning", "walking", "arrived", "unreachable" or
+	-- "on_link". Read only.
+	walking: string
+	-- Metres of way a walker still has to go. Read only.
+	path_left: number
+	-- Walkers only. Sends it to a point or an entity, and returns whether it could set off.
+	function walk_to(self, target: vector | Entity, options: WalkOptions?): boolean
+	-- Stays within `distance` metres of another entity, usually 2.
+	function follow(self, other: Entity, distance: number?, options: { speed: number?, size: string? }?): boolean
+	function stop_walking(self): ()
 	function has_tag(self, tag: string): boolean
 	-- Reads a free property from the level or an earlier set.
 	function get(self, key: string): any
@@ -52,6 +62,7 @@ declare extern type Entity with
 	function animation_motion(self): (vector, number)
 end
 
+export type WalkOptions = { speed: number?, arrive: number?, size: string? }
 export type RayHit = { entity: Entity, point: vector, normal: vector, distance: number }
 export type Hit = { point: vector, normal: vector, impulse: number }
 
@@ -242,6 +253,20 @@ declare net: {
 	raycast: (origin: vector, direction: vector, distance: number, ignore: Entity?) -> RayHit?,
 }
 
+-- The ground that walkers walk on. `size` names a navigation size of the level.
+declare nav: {
+	-- Corners of the way, and whether it reaches `to`.
+	path: (from: vector, to: vector, options: { size: string? }?) -> ({ vector }, boolean),
+	-- The closest point on the ground within `reach` metres, usually 4.
+	nearest: (point: vector, reach: number?, options: { size: string? }?) -> vector?,
+	-- A point that can be walked to, from the seeded random numbers of the script.
+	random_point: (around: vector, radius: number, options: { size: string? }?) -> vector?,
+	-- Walks straight from `from` toward `to`: whether something stopped it, and where it ends.
+	raycast: (from: vector, to: vector, options: { size: string? }?) -> (boolean, vector),
+	-- Sends several walkers to places around a point.
+	group: (entities: { Entity }, point: vector, options: WalkOptions?) -> boolean,
+}
+
 declare task: {
 	-- Runs now, up to its first task.wait.
 	spawn: <A...>(run: (A...) -> ...any, A...) -> number,
@@ -276,3 +301,10 @@ declare client_start: () -> ()
 declare on_net_change: (key: string, new: any, old: any) -> ()
 declare on_player_joined: (player: number) -> ()
 declare on_player_left: (player: number) -> ()
+-- A walker got where it was sent, or within its distance of what it follows.
+declare on_arrived: () -> ()
+-- A walker cannot get there now. It goes as close as it can, and on when the ground changes.
+declare on_unreachable: () -> ()
+-- A walker is at the start of a `nav-link`. A script with this hook takes it to `to` itself;
+-- without it the game carries the walker across.
+declare on_link: (from: vector, to: vector) -> ()

@@ -460,4 +460,10 @@ pub trait GameHost {
     ) -> Result<(), String> {
         Ok(())
     }
+
+    /// Walkers and the ground they walk on, for `entity:walk_to`, `nav.path` and the hooks of
+    /// walkers. A game without them answers `None`.
+    fn navigation(&mut self) -> Option<&mut dyn crate::NavHost> {
+        None
+    }
 }
