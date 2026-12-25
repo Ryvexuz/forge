@@ -10,15 +10,15 @@ use game_physics::{
     BodySpec, BodyState, BodyType, CharacterMotion, CharacterSpec, Config, ContactEvent, Hit, Mesh,
     QueryFilter, Shape as Solid, World as Physics,
 };
-use game_script::{Contact, ContactKind, EntityId, Ray, RayHit};
-use live_link::level_document::{Body, Collider, Shape};
+use game_script::{Contact, ContactKind, EntityId, Ray, RayHit, Shove};
+use live_link::level_document::{Body, Collider, Falling, Shape};
 
 use super::breaking::{Breaking, Broke, BrokenState, CHARACTERS, CRUMBS, News, Outline, Whole};
 use super::carry::pace;
 use super::entities::Entity;
 use super::ground::Ground;
 use super::joints::Joints;
-use super::limp::{LimpState, Limps};
+use super::limp::{LimpState, Limps, Unsteady};
 use super::models::{Model, Rows};
 use super::solid::{Arrived, Key, could_fall};
 use super::vehicles::Vehicles;
@@ -26,6 +26,8 @@ use super::vehicles::Vehicles;
 pub struct Bodies {
     pub(super) physics: Physics,
     kinds: BTreeMap<EntityId, Body>,
+    /// What falls in its own way.
+    pub(super) falls: BTreeMap<EntityId, Falling>,
     /// Velocities that kinematic bodies were given. Physics reports how they really move.
     drives: BTreeMap<EntityId, Vec3>,
     /// Where kinematic bodies were put since the last step.
@@ -34,6 +36,8 @@ pub struct Bodies {
     /// What something carries, and has no body until it is let go.
     lifted: BTreeMap<EntityId, Lifted>,
     pub(super) limps: Limps,
+    /// Who is busy keeping their balance.
+    pub(super) unsteady: Unsteady,
     pub(super) joints: Joints,
     pub(super) vehicles: Vehicles,
 }
@@ -71,11 +75,13 @@ impl Bodies {
         Ok(Self {
             physics: Physics::new(config).map_err(|e| e.to_string())?,
             kinds: BTreeMap::new(),
+            falls: BTreeMap::new(),
             drives: BTreeMap::new(),
             puts: BTreeMap::new(),
             breaking: Breaking::default(),
             lifted: BTreeMap::new(),
             limps: Limps::default(),
+            unsteady: Unsteady::new(),
             joints: Joints::default(),
             vehicles: Vehicles::default(),
         })
@@ -181,11 +187,18 @@ impl Bodies {
                 // Levels are checked for this when they load.
                 Body::Character { .. } => return Err("a character needs a capsule".to_owned()),
             };
+            let falling = self.falls.get(&id).copied().unwrap_or_default();
             let spec = BodySpec {
                 transform: at,
                 offset,
                 friction: collider.friction,
                 bounce: collider.bounce,
+                gravity_scale: falling.gravity,
+                linear_damping: falling.drag,
+                angular_damping: falling.spin_drag,
+                locked_translation: falling.hold,
+                locked_rotation: falling.hold_turn,
+                centre: falling.center.map(Vec3::from_array),
                 ..BodySpec::new(shape, body, at.translation)
             };
             self.physics.add(id, &spec).map_err(|e| e.to_string())?;
@@ -285,6 +298,11 @@ impl Bodies {
     /// Whether there is a body that is the entity as a whole.
     pub fn is_whole(&self, id: EntityId) -> bool {
         !self.breaking.is_broken(id) && !self.limps.is_limp(id)
+    }
+
+    /// Whether a joint holds an entity.
+    pub fn is_held(&self, id: EntityId) -> bool {
+        self.joints.hold(id)
     }
 
     /// The body that counts as an entity.
@@ -550,6 +568,55 @@ impl Bodies {
         Ok(())
     }
 
+    /// Velocity and spin of something that falls by itself, zero once it sleeps.
+    pub fn fall(&self, id: EntityId) -> Option<(Vec3, Vec3)> {
+        let state = self.physics.body(id)?;
+        Some(match state.sleeping {
+            true => (Vec3::ZERO, Vec3::ZERO),
+            false => (state.velocity, state.angular_velocity),
+        })
+    }
+
+    pub fn set_fall(&mut self, id: EntityId, velocity: Vec3, spin: Vec3) -> Result<(), String> {
+        let physics = &mut self.physics;
+        physics
+            .set_velocity(id, velocity)
+            .and_then(|()| physics.set_angular_velocity(id, spin))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Pushes and turns something that falls by itself, at once or all through the next step.
+    pub fn push(&mut self, id: EntityId, push: &Shove) -> Result<(), String> {
+        let physics = &mut self.physics;
+        let pushed = match (push.push == Vec3::ZERO, push.lasts, push.at) {
+            (true, ..) => Ok(()),
+            (_, true, at) => physics.add_force(id, push.push, at),
+            (_, false, Some(at)) => physics.apply_impulse_at(id, push.push, at),
+            (_, false, None) => physics.apply_impulse(id, push.push),
+        };
+        let turned = pushed.and_then(|()| match (push.turn == Vec3::ZERO, push.lasts) {
+            (true, _) => Ok(()),
+            (_, true) => physics.add_torque(id, push.turn),
+            (_, false) => physics.apply_turn(id, push.turn),
+        });
+        turned.map_err(|e| e.to_string())
+    }
+
+    /// Whether something falls, rolls or slides.
+    pub fn is_awake(&self, id: EntityId) -> bool {
+        self.physics.body(id).is_some_and(|body| !body.sleeping)
+    }
+
+    /// Everything whose bounds come within `reach` of those of an entity.
+    pub fn near(&self, id: EntityId, reach: f32) -> Vec<EntityId> {
+        self.physics.near(id, reach)
+    }
+
+    /// All pairs of solid things that touch now.
+    pub fn touching(&self) -> impl Iterator<Item = (EntityId, EntityId)> + '_ {
+        self.physics.touching()
+    }
+
     /// The nearest solid thing when some bodies are not where they are now but at `moved`.
     pub fn raycast_moved(
         &self,
@@ -636,8 +703,8 @@ impl Bodies {
     }
 
     pub fn set_velocity(&mut self, id: EntityId, velocity: Vec3) -> Result<(), String> {
-        if self.limps.is_limp(id) || self.is_lifted(id) {
-            // Whoever steers it has no strength to, or is carried.
+        if self.limps.is_limp(id) || self.is_lifted(id) || self.is_unsteady(id) {
+            // Whoever steers it has no strength to, or other things to do, or is carried.
             return Ok(());
         }
         if let Some(body) = self.breaking.body(id) {
@@ -650,9 +717,13 @@ impl Bodies {
         Ok(())
     }
 
+    pub fn is_unsteady(&self, id: EntityId) -> bool {
+        self.unsteady.get(&id).is_some_and(|one| one.is_busy())
+    }
+
     /// Walks a character along the ground. Falling and jumping go on as before.
     pub fn walk(&mut self, id: EntityId, velocity: Vec3) -> Result<(), String> {
-        if self.limps.is_limp(id) || self.is_lifted(id) {
+        if self.limps.is_limp(id) || self.is_lifted(id) || self.is_unsteady(id) {
             return Ok(());
         }
         self.physics.walk(id, velocity).map_err(|e| e.to_string())

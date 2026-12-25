@@ -1,18 +1,30 @@
 //! GPU time per part of the frame, read back without stalling the frame that measured it.
 use crate::GpuContext;
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-const MARKS: u32 = 8;
+/// Two for each pass. Passes beyond that many go without, which only many outlines can cause.
+const MARKS: u32 = 64;
 const BYTES: u64 = MARKS as u64 * 8;
 
-/// A stretch of the frame between two timestamps.
-#[derive(Clone, Copy)]
+/// What a pass of the frame is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
-    Shadow,
+    LampShadows,
+    /// The far shadows of the sun, the middle ones and the near ones.
+    FarShadow,
+    MiddleShadow,
+    NearShadow,
     Depth,
-    Scene,
-    Post,
+    Occlusion,
+    Solid,
+    /// Glass, particles and all else that is drawn over the solid scene.
+    Clear,
+    Resolve,
+    Bloom,
+    Present,
+    Marks,
 }
 
 /// Milliseconds the GPU spent on one frame.
@@ -26,17 +38,60 @@ pub struct GpuTimes {
     pub post_ms: f64,
     /// From the start of the first pass to the end of the last.
     pub total_ms: f64,
+    /// What each of [`Self::PARTS`] adds to that. Passes overlap, so this is the time from the end
+    /// of the pass before to its own.
+    pub part_ms: [f64; Self::PARTS.len()],
+}
+
+impl GpuTimes {
+    /// In the order they are drawn.
+    pub const PARTS: [&str; 12] = [
+        "shadows of lamps",
+        "shadows of the sun, far",
+        "shadows of the sun, middle",
+        "shadows of the sun, near",
+        "depth",
+        "ambient occlusion",
+        "solid surfaces",
+        "particles and glass",
+        "samples to pixels",
+        "bloom",
+        "tone and overlay",
+        "marks",
+    ];
+
+    /// From the start and end of each pass in milliseconds, in the order they were recorded.
+    fn new(passes: &[(Part, [f64; 2])]) -> Self {
+        let mut part_ms = [0.0; Self::PARTS.len()];
+        let start = passes.first().map_or(0.0, |(_, [start, _])| *start);
+        let mut done = start;
+        for (part, [_, end]) in passes {
+            part_ms[*part as usize] += (end - done).max(0.0);
+            done = done.max(*end);
+        }
+        let sum = |from: Part, to: Part| part_ms[from as usize..=to as usize].iter().sum();
+        Self {
+            shadow_ms: sum(Part::LampShadows, Part::NearShadow),
+            depth_ms: sum(Part::Depth, Part::Occlusion),
+            scene_ms: sum(Part::Solid, Part::Clear),
+            post_ms: sum(Part::Resolve, Part::Marks),
+            total_ms: done - start,
+            part_ms,
+        }
+    }
 }
 
 const FREE: u8 = 0;
 const PENDING: u8 = 1;
 const READY: u8 = 2;
 
-struct Slot {
+pub(super) struct Slot {
     queries: wgpu::QuerySet,
     resolved: wgpu::Buffer,
     readback: wgpu::Buffer,
     state: Arc<AtomicU8>,
+    /// The passes that wrote its queries.
+    passes: RefCell<Vec<Part>>,
 }
 
 pub(super) struct Timer {
@@ -49,24 +104,23 @@ pub(super) struct Timer {
 
 /// The queries of the frame being recorded.
 #[derive(Clone, Copy)]
-pub(super) struct Stamps<'a>(Option<&'a wgpu::QuerySet>);
+pub(super) struct Stamps<'a>(Option<&'a Slot>);
 
 impl<'a> Stamps<'a> {
-    /// Timestamps for a pass that opens a part, closes it, or both.
-    pub(super) fn pass(
-        self,
-        part: Part,
-        opens: bool,
-        closes: bool,
-    ) -> Option<wgpu::RenderPassTimestampWrites<'a>> {
-        let first = part as u32 * 2;
-        self.0
-            .filter(|_| opens || closes)
-            .map(|query_set| wgpu::RenderPassTimestampWrites {
-                query_set,
-                beginning_of_pass_write_index: opens.then_some(first),
-                end_of_pass_write_index: closes.then_some(first + 1),
-            })
+    /// Timestamps for the next pass.
+    pub(super) fn pass(self, part: Part) -> Option<wgpu::RenderPassTimestampWrites<'a>> {
+        let slot = self.0?;
+        let mut passes = slot.passes.borrow_mut();
+        let first = passes.len() as u32 * 2;
+        if first >= MARKS {
+            return None;
+        }
+        passes.push(part);
+        Some(wgpu::RenderPassTimestampWrites {
+            query_set: &slot.queries,
+            beginning_of_pass_write_index: Some(first),
+            end_of_pass_write_index: Some(first + 1),
+        })
     }
 }
 
@@ -95,6 +149,7 @@ impl Timer {
                 resolved: buffer(Usage::QUERY_RESOLVE | Usage::COPY_SRC),
                 readback: buffer(Usage::MAP_READ | Usage::COPY_DST),
                 state: Arc::new(AtomicU8::new(FREE)),
+                passes: RefCell::default(),
             })
             .collect();
         Some(Self {
@@ -112,15 +167,19 @@ impl Timer {
         self.collect();
         let free = |slot: &Slot| slot.state.load(Ordering::Acquire) == FREE;
         self.active = self.slots.iter().position(free);
+        if let Some(slot) = self.active {
+            self.slots[slot].passes.get_mut().clear();
+        }
     }
 
     pub(super) fn stamps(timer: Option<&Self>) -> Stamps<'_> {
-        Stamps(timer.and_then(|t| t.active.map(|i| &t.slots[i].queries)))
+        Stamps(timer.and_then(|t| t.active.map(|i| &t.slots[i])))
     }
 
     pub(super) fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {
         if let Some(slot) = self.active.map(|i| &self.slots[i]) {
-            encoder.resolve_query_set(&slot.queries, 0..MARKS, &slot.resolved, 0);
+            let written = slot.passes.borrow().len() as u32 * 2;
+            encoder.resolve_query_set(&slot.queries, 0..written, &slot.resolved, 0);
             encoder.copy_buffer_to_buffer(&slot.resolved, 0, &slot.readback, 0, BYTES);
         }
     }
@@ -160,16 +219,14 @@ impl Timer {
             };
             slot.readback.unmap();
             slot.state.store(FREE, Ordering::Release);
-            let span = |a: usize, b: usize| {
-                ticks[b].saturating_sub(ticks[a]) as f64 * self.period_ns * 1e-6
-            };
-            self.latest = Some(GpuTimes {
-                shadow_ms: span(0, 1),
-                depth_ms: span(2, 3),
-                scene_ms: span(4, 5),
-                post_ms: span(6, 7),
-                total_ms: span(0, 7),
-            });
+            let at =
+                |i: usize| ticks[i].wrapping_sub(ticks[0]) as i64 as f64 * self.period_ns * 1e-6;
+            let passes = slot.passes.borrow();
+            let passes = passes.iter().enumerate();
+            let passes: Vec<_> = passes
+                .map(|(i, part)| (*part, [at(2 * i), at(2 * i + 1)]))
+                .collect();
+            self.latest = Some(GpuTimes::new(&passes));
             self.fresh = self.latest;
         }
     }
@@ -184,5 +241,33 @@ impl Timer {
     pub(super) fn take(&mut self) -> Option<GpuTimes> {
         self.collect();
         self.latest.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_passes_add_up_to_the_whole() {
+        let times = GpuTimes::new(&[
+            (Part::NearShadow, [0.0, 2.0]),
+            // Begins before the shadows are done.
+            (Part::Depth, [1.0, 3.0]),
+            // Ends before the depth does.
+            (Part::Solid, [2.0, 2.5]),
+            (Part::Bloom, [3.0, 4.0]),
+            (Part::Bloom, [4.5, 5.0]),
+        ]);
+        assert_eq!(times.shadow_ms, 2.0);
+        assert_eq!(
+            (times.depth_ms, times.scene_ms, times.post_ms),
+            (1.0, 0.0, 2.0)
+        );
+        assert_eq!(times.total_ms, 5.0);
+        assert_eq!(times.part_ms.iter().sum::<f64>(), times.total_ms);
+        assert_eq!(times.part_ms[Part::Bloom as usize], 2.0);
+        assert_eq!(GpuTimes::PARTS[Part::Marks as usize], "marks");
+        assert_eq!(GpuTimes::new(&[]), GpuTimes::default());
     }
 }

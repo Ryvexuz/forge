@@ -58,7 +58,7 @@ fn refused((v, error): (JsonValue, bool)) {
 
 fn verify_record(record: &JsonValue, root: &Path, name: &str) -> Vec<u8> {
     let path = Path::new(get(record, &["path"]).as_str().unwrap());
-    assert_eq!(path, fs::canonicalize(root).unwrap().join(name));
+    assert_eq!(path, foundation::path::canonicalize(root).unwrap().join(name));
     let bytes = fs::read(path).unwrap();
     assert_eq!(get(record, &["bytes"]).as_i64(), Some(bytes.len() as i64));
     assert_eq!(
@@ -70,7 +70,7 @@ fn verify_record(record: &JsonValue, root: &Path, name: &str) -> Vec<u8> {
 
 fn verify_preview(diff: &JsonValue, root: &Path) {
     let path = Path::new(get(diff, &["preview_path"]).as_str().unwrap());
-    assert_eq!(path, fs::canonicalize(root).unwrap().join("preview.png"));
+    assert_eq!(path, foundation::path::canonicalize(root).unwrap().join("preview.png"));
     let bytes = fs::read(path).unwrap();
     assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert_eq!(

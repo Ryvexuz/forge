@@ -10,15 +10,17 @@ use foundation::hash::Fnv1a64Hasher;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
+use game_physics::VehicleMotion;
 use game_script::space::{place, unplace};
 use game_script::{
-    AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost, ClockHost,
-    Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
-    JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel, LookHost, MeetHost, Menu,
-    MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText,
-    ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost, Side, SightHost, SoundRequest,
-    Spawned, StingerRequest,
+    AimHost, AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost,
+    ClockHost, Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion,
+    GraphValue, JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel, LookHost,
+    MeetHost, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
+    ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost, Shove,
+    Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo,
 };
+use gpu::scene::Quality;
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
 };
@@ -38,7 +40,7 @@ use super::lives::Lives;
 use super::look::{LOOK, Looks};
 use super::meet::Meet;
 use super::memory::Memory;
-use super::models::{Animation, Animations, GraphEvent, Rig};
+use super::models::{Animation, Animations, GraphEvent, GraphSaid, Mark, Rig};
 use super::net::apart::Apart;
 use super::net::party::{
     GivenValue, NewCall, NewEffect, NewMusic, NewSound, NewSoundParam, NewSoundState, Party,
@@ -88,6 +90,8 @@ pub struct World {
     pub(super) screen: Screen,
     pub(super) saves: Saves,
     pub(super) sounds: Sounds,
+    /// What the player has chosen, for all levels.
+    pub(super) quality: Quality,
     pub(super) effects: Effects,
     pub(super) looks: Looks,
     pub(super) lives: Lives,
@@ -179,6 +183,7 @@ impl World {
             screen: Screen::default(),
             saves,
             sounds: Sounds::new(seed),
+            quality: Quality::default(),
             effects: Effects::default(),
             looks: Looks::default(),
             lives: Lives::default(),
@@ -348,6 +353,9 @@ impl World {
         for model in models_of(parts) {
             self.assets.hold(model);
         }
+        if let Some(falling) = parts.falling {
+            self.bodies.falls.insert(id, falling);
+        }
         if let Some(collider) = &parts.collider {
             let assets = &self.assets;
             let mesh = |name: &str| assets.model(name).map(|model| &model.solid);
@@ -446,7 +454,34 @@ impl World {
 
     /// Whether physics and scripts of this computer decide where an entity goes.
     pub(super) fn moves_here(&self, id: EntityId) -> bool {
-        self.party.side.server || self.is_local(id) || self.party.predicted.contains(&id)
+        let ahead = self.party.predicted.contains(&id) || self.party.pushed.contains(&id);
+        self.party.side.server || self.is_local(id) || ahead
+    }
+
+    /// Whether an entity falls by itself wherever it is calculated.
+    pub(super) fn falls(&self, id: EntityId) -> bool {
+        let entity = self.entities.get(id);
+        entity.is_some_and(|entity| matches!(body(entity), Some(Body::Dynamic { .. })))
+    }
+
+    /// Whether an entity is a body of its own that nothing holds, on wheels or not. Where the parts
+    /// of something broken or limp go, and what is carried or held by a joint, only the server
+    /// knows. What a cutscene leads goes where the cutscene says.
+    pub(super) fn is_free(&self, id: EntityId) -> bool {
+        let held = self.is_carried(id) || self.bodies.is_held(id);
+        self.bodies.is_whole(id) && !held && !self.sequences.is_led(id)
+    }
+
+    /// Lets something of the server fall here as well, or not any more.
+    pub(super) fn let_fall(&mut self, id: EntityId, here: bool) -> Result<(), String> {
+        let changed = match here {
+            true => self.party.pushed.insert(id),
+            false => self.party.pushed.remove(&id),
+        };
+        match changed {
+            true => self.fit_body(id),
+            false => Ok(()),
+        }
     }
 
     /// Says whether this computer moves an entity ahead of the server from now on.
@@ -528,6 +563,21 @@ impl World {
         }
     }
 
+    /// Whether something falls by itself now, or an error if it never does.
+    fn can_push(&self, id: EntityId) -> Result<bool, String> {
+        let found = self.known(id)?;
+        let collider = found.components.collider.as_ref();
+        if !collider.is_some_and(|c| matches!(c.body, Body::Dynamic { .. })) {
+            let name = &found.name;
+            return Err(format!(
+                "`{name}` cannot be pushed; it needs a dynamic collider"
+            ));
+        }
+        let led = self.sequences.is_led(id) || self.bodies.is_broken(id);
+        let falls = matches!(self.bodies.kind(id), Some(Body::Dynamic { .. }));
+        Ok(falls && !led && !self.is_carried(id) && self.bodies.is_whole(id))
+    }
+
     /// How an entity that a player steers moves.
     pub(super) fn motion(&self, id: EntityId) -> Option<Motion> {
         let entity = self.entities.get(id)?;
@@ -549,6 +599,15 @@ impl World {
             Some(Body::Kinematic) => MotionBody::Kinematic {
                 velocity: self.bodies.drive(id),
             },
+            Some(Body::Dynamic { .. }) => {
+                let (velocity, spin) = self.bodies.fall(id)?;
+                MotionBody::Loose {
+                    velocity,
+                    spin,
+                    pedals: self.bodies.vehicles.pedals(id),
+                    rolls: self.bodies.physics.vehicle_motion(id).cloned(),
+                }
+            }
             _ => MotionBody::None,
         };
         let local = entity.local();
@@ -558,7 +617,7 @@ impl World {
     /// Puts an entity back into a motion, on top of the ground as it is here.
     pub(super) fn set_motion(&mut self, id: EntityId, motion: &Motion) -> Result<(), String> {
         let mut local = motion.local;
-        let mut body = motion.body;
+        let mut body = motion.body.clone();
         if let MotionBody::Character { motion, ride } = &mut body
             && let Some(ride) = ride
             && let Some(ground) = motion.ground.and_then(|ground| self.bodies.stand(ground))
@@ -584,6 +643,34 @@ impl World {
                     self.bodies.set_velocity(id, velocity)?;
                 }
             }
+            MotionBody::Loose {
+                velocity,
+                spin,
+                pedals,
+                rolls,
+            } => {
+                if matches!(self.bodies.kind(id), Some(Body::Dynamic { .. })) {
+                    self.bodies.set_fall(id, velocity, spin)?;
+                }
+                if let Some(pedals) = pedals.filter(|_| self.bodies.vehicles.has(id)) {
+                    self.steer_vehicle(id, pedals)?;
+                }
+                if let Some(here) = self.bodies.physics.vehicle_motion(id) {
+                    let (count, gear, shift) = (here.wheels.len(), here.gear, here.shift);
+                    let mut rolls = rolls.unwrap_or(VehicleMotion {
+                        wheels: Vec::new(),
+                        gear,
+                        shift,
+                    });
+                    // Nobody says how fast the wheels of others turn, and one may not have come yet.
+                    if rolls.wheels.len() != count {
+                        rolls.wheels.clear();
+                    }
+                    let physics = &mut self.bodies.physics;
+                    let set = physics.set_vehicle_motion(id, &rolls);
+                    set.map_err(|e| e.to_string())?;
+                }
+            }
             MotionBody::None => {}
         }
         Ok(())
@@ -595,6 +682,12 @@ impl World {
         let solid = moved.filter(|(id, _)| self.bodies.kind(*id).is_some());
         let ways = solid.map(|(id, entity)| (id, entity.before(), entity.world()));
         self.party.past.record(step, ways);
+    }
+
+    /// What the animation graphs say of all that this computer moves ahead of the server.
+    pub(super) fn predicted_graphs(&self) -> BTreeMap<EntityId, GraphSaid> {
+        let said = |id: &EntityId| Some((*id, self.animations.get(id)?.said()?));
+        self.party.predicted.iter().filter_map(said).collect()
     }
 
     /// Notes that others may have to hear about an entity.
@@ -617,6 +710,7 @@ impl World {
             events.extend(animation.take_events().into_iter().map(|event| (id, event)));
         }
         self.carry()?;
+        self.follow_goals()?;
         Ok(events)
     }
 
@@ -914,6 +1008,7 @@ impl World {
             self.remove_joint(id);
             self.waiting.remove(&id);
             self.bodies.vehicles.remove(id);
+            self.bodies.falls.remove(&id);
             self.bodies.remove(id);
             self.animations.remove(&id);
             self.sequences.entity_gone(id);
@@ -944,7 +1039,7 @@ fn body(entity: &Entity) -> Option<Body> {
         .map(|collider| collider.body)
 }
 
-fn is_character(entity: &Entity) -> bool {
+pub(super) fn is_character(entity: &Entity) -> bool {
     matches!(body(entity), Some(Body::Character { .. }))
 }
 
@@ -975,9 +1070,8 @@ fn start_clip(
 fn start_graph(assets: &Assets, entity: &Entity, graph: &str) -> Result<Animation, String> {
     let (asset, _) = rig_of(assets, entity)?;
     let ready = assets.graph(graph, asset);
-    let (rig, ready) = ready.ok_or_else(|| format!("there is no animation graph `{graph}`"))?;
-    Animation::with_graph(rig.clone(), ready.clone())
-        .map_err(|e| format!("animation graph `{graph}`: {e}"))
+    let ready = ready.ok_or_else(|| format!("there is no animation graph `{graph}`"))?;
+    Animation::with_graph(ready).map_err(|e| format!("animation graph `{graph}`: {e}"))
 }
 
 impl GameHost for World {
@@ -1006,6 +1100,10 @@ impl GameHost for World {
     }
 
     fn limp(&mut self) -> Option<&mut dyn LimpHost> {
+        Some(self)
+    }
+
+    fn aiming(&mut self) -> Option<&mut dyn AimHost> {
         Some(self)
     }
 
@@ -1119,6 +1217,36 @@ impl GameHost for World {
             return Ok(());
         }
         self.bodies.set_velocity(entity, velocity)
+    }
+
+    fn spin(&self, entity: EntityId) -> Option<Vec3> {
+        match self.bodies.kind(entity)? {
+            Body::Dynamic { .. } => self.bodies.fall(entity).map(|(_, spin)| spin),
+            _ => None,
+        }
+    }
+
+    fn mass(&self, entity: EntityId) -> Option<f32> {
+        match self.bodies.kind(entity)? {
+            Body::Dynamic { mass } => Some(self.bodies.physics.mass(entity).unwrap_or(mass)),
+            Body::Character { mass } => Some(mass),
+            _ => None,
+        }
+    }
+
+    fn set_spin(&mut self, entity: EntityId, spin: Vec3) -> Result<(), String> {
+        if !self.can_push(entity)? {
+            return Ok(());
+        }
+        let (velocity, _) = self.bodies.fall(entity).unwrap_or_default();
+        self.bodies.set_fall(entity, velocity, spin)
+    }
+
+    fn push(&mut self, entity: EntityId, push: &Shove) -> Result<(), String> {
+        if !self.can_push(entity)? {
+            return Ok(());
+        }
+        self.bodies.push(entity, push)
     }
 
     fn property(&self, entity: EntityId, key: &str) -> Option<ScriptValue> {
@@ -1340,6 +1468,14 @@ impl GameHost for World {
         Ok(())
     }
 
+    fn set_quality(&mut self, level: &str) -> Result<(), String> {
+        self.quality = Quality::named(level).ok_or_else(|| {
+            let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
+            format!("unknown quality `{level}` (expected {known})")
+        })?;
+        Ok(())
+    }
+
     fn apply_snapshot(&mut self, name: &str, fade: Option<f32>) -> Result<(), String> {
         if !self.level.banks.snapshots.contains_key(name) {
             return Err(format!("the level has no audio snapshot `{name}`"));
@@ -1514,12 +1650,33 @@ impl GameHost for World {
         let animation = self.animations.get(&entity);
         let animation = animation.filter(|animation| animation.has_graph());
         let animation = animation.ok_or_else(|| format!("`{known}` has no animation graph"))?;
-        Ok(animation.state(machine).map(str::to_owned))
+        let state = match self.party.said.get(&entity) {
+            Some(said) => said.state(machine),
+            None => animation.state(machine),
+        };
+        Ok(state.map(str::to_owned))
+    }
+
+    fn warp(&mut self, entity: EntityId, name: &str, to: Option<WarpTo>) -> Result<(), String> {
+        let known = self.known(entity)?.name.clone();
+        let mark = to.map(|WarpTo { place, facing }| Mark {
+            place,
+            facing: facing.map(f32::to_radians),
+        });
+        let animation = self.animations.get_mut(&entity);
+        let done = match animation {
+            Some(animation) => animation.warp(name, mark),
+            None => Err("it has no animation graph".to_owned()),
+        };
+        done.map_err(|e| format!("`{known}`: {e}"))
     }
 
     fn graph_motion(&self, entity: EntityId) -> Option<GraphMotion> {
-        let (way, turn) = self.animations.get(&entity)?.motion()?;
         let at = self.entities.get(entity)?.world();
+        let (way, turn) = match self.party.said.get(&entity) {
+            Some(said) => said.motion(at),
+            None => self.animations.get(&entity)?.said()?.motion(at),
+        };
         let way = Vec3::new(way.x * at.scale.x, way.y * at.scale.y, way.z * at.scale.z);
         Some(GraphMotion {
             velocity: at.rotation.rotate_vec(way) * (1.0 / STEP as f32),
@@ -1702,13 +1859,33 @@ impl GameHost for World {
 
     fn raycast_seen_by(&self, player: Option<PlayerId>, late: u32, ray: Ray) -> Option<RayHit> {
         let player = player.filter(|_| self.party.side.server);
-        let Some(sight) = player.and_then(|player| self.party.sights.get(&player)) else {
+        let known = player.and_then(|player| Some((player, self.party.sights.get(&player)?)));
+        let Some((player, sight)) = known else {
             return self.raycast(ray);
         };
         let ignored = ray.ignore.map(|id| self.own_things(id));
         let mut sight = *sight;
         sight.step -= f64::from(late);
-        let moved = self.party.past.poses(sight);
+        let mut moved = self.party.past.poses(sight);
+        let rivals = self.party.rivals.get(&player);
+        if let Some(rivals) = rivals.filter(|rivals| !rivals.is_empty()) {
+            // Those are on the screen of the player where they are when the shot falls, and so is
+            // whoever sits in them.
+            moved.retain_mut(|(id, pose)| {
+                let mut above = Some(*id);
+                while let Some(up) = above.filter(|up| !rivals.contains(up)) {
+                    above = self.entities.get(up).and_then(Entity::base);
+                }
+                if above.is_none() {
+                    return true;
+                }
+                let then = self.party.past.before(*id, late);
+                then.is_some_and(|then| {
+                    *pose = then;
+                    true
+                })
+            });
+        }
         self.bodies
             .raycast_moved(ray, &ignored.unwrap_or_default(), &moved)
     }

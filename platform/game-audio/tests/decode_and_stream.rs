@@ -1,4 +1,4 @@
-//! Asset decoding (WAV, FLAC, Ogg Vorbis, Ogg Opus), background disk streaming,
+//! Asset decoding (WAV, FLAC, Ogg Vorbis, Ogg Opus, MP3), background disk streaming,
 //! safety limits, and damaged-file refusal tests.
 
 use std::f32::consts::TAU;
@@ -314,5 +314,115 @@ fn damaged_files_and_limit_violations_are_refused_cleanly() {
         Err(AudioError::LimitsExceeded(_))
     ));
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// What a loop of the tune streamed from disk gives is what the whole tune in memory gives.
+#[test]
+fn a_loop_from_disk_has_no_gap_in_any_format() {
+    let quiet = || EngineConfig {
+        mixer: MixerConfig {
+            sample_rate: 48_000,
+            layout: SpeakerLayout::Stereo,
+            reverb: ReverbParams {
+                wet_level: 0.0,
+                ..ReverbParams::default()
+            },
+            limiter: LimiterConfig {
+                enabled: false,
+                lookahead_ms: 0.0,
+                ..LimiterConfig::default()
+            },
+            ..MixerConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let (start, end) = (30_011_usize, 77_777_usize);
+    for file in ["tune.flac", "tune_vorbis.ogg", "tune_opus.ogg", "tune.mp3"] {
+        let path = fixture_path(file);
+        let whole = load_file(&path, &AudioLimits::for_memory()).unwrap();
+        assert_eq!(whole.frames(), 96_123, "{file}");
+        let mut engine = AudioEngine::new_offline(quiet());
+        let mut params = PlayParams::new(engine.alloc_voice_id());
+        params.bus = BusId::Music;
+        engine
+            .play_stream(
+                &path,
+                &AudioLimits::for_stream(),
+                LoopRegion::new(start as u64, end as u64),
+                params,
+            )
+            .unwrap();
+        let mut heard = Vec::new();
+        while heard.len() < 2 * 170_000 {
+            engine.sync_streams();
+            heard.extend(engine.render_frames(1_000).unwrap());
+        }
+        let level = heard[2 * 20_000] / whole.samples()[2 * 20_000];
+        let mut worst = 0.0_f32;
+        for (i, frame) in heard.as_chunks::<2>().0.iter().enumerate().skip(1_000) {
+            let there = if i < end {
+                i
+            } else {
+                start + (i - start) % (end - start)
+            };
+            for (a, b) in frame.iter().zip(&whole.samples()[2 * there..]) {
+                worst = worst.max((a - b * level).abs());
+            }
+        }
+        assert!(worst < 1e-4, "{file}: {worst}");
+    }
+}
+
+#[test]
+fn damaged_compressed_sounds_are_an_error_and_never_worse() {
+    let dir = temp_test_dir("flipped");
+    let limits = AudioLimits::for_memory();
+    let path = dir.join("sound");
+    for file in [
+        "tune.flac",
+        "tune_vorbis.ogg",
+        "tune_opus.ogg",
+        "tune.mp3",
+        "six_opus.ogg",
+        "six_vorbis.ogg",
+    ] {
+        let whole = fs::read(fixture_path(file)).unwrap();
+        let mut seed = 0x9E37_79B9_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        for turn in 0..40 {
+            let mut bytes = whole.clone();
+            if turn % 4 == 0 {
+                bytes.truncate(12 + next() % (whole.len() - 12));
+            }
+            for _ in 0..turn % 7 {
+                // The headers more often than the sound.
+                let room = if turn % 2 == 0 { 400 } else { bytes.len() };
+                let at = next() % room.min(bytes.len());
+                bytes[at] ^= 1 << (next() % 8);
+            }
+            fs::write(&path, &bytes).unwrap();
+            if let Ok(sound) = load_file(&path, &limits) {
+                assert!(sound.samples().iter().all(|s| s.is_finite()));
+            }
+        }
+        // Found by trying thousands of damaged files: its header makes the library panic.
+        assert!(matches!(
+            load_file(&fixture_path("broken_vorbis.ogg"), &limits),
+            Err(AudioError::DamagedFile(_))
+        ));
+        if file == "tune.flac" {
+            fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+            assert!(matches!(
+                load_file(&path, &limits),
+                Err(AudioError::DamagedFile(_))
+            ));
+        }
+    }
     let _ = fs::remove_dir_all(&dir);
 }

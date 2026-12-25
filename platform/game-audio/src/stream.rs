@@ -1,7 +1,7 @@
 //! Background disk streaming worker thread for long music and ambience tracks.
 //!
-//! - Decodes WAV directly in chunks via a pure-Rust frame reader, and FLAC / Ogg Vorbis / Ogg Opus
-//!   via `mediaio::pipeline::AudioStreamReader` (LGPL-2.1+ FFmpeg 9.1 royalty-free decoders).
+//! - Decodes WAV directly in chunks, and FLAC / Ogg Vorbis / Ogg Opus / MP3 via
+//!   [`crate::compressed`].
 //! - Streams decoded interleaved `f32` samples into a pre-allocated lock-free `SpscRing<f32>`.
 //! - Handles seamless loop seeking on the worker thread; the audio callback only pops from the
 //!   lock-free ring into a pre-allocated sliding staging window and NEVER touches disk, locks, or
@@ -18,9 +18,8 @@ use std::time::Duration;
 
 use audio_device::ring::{SpscConsumer, SpscProducer, SpscRing};
 use mediaio::audio::{AudioBuffer, AudioSampleFormat};
-use mediaio::codec::{AudioCodec, CodecRegistry};
-use mediaio::pipeline::{AudioStreamReader, StreamReaderOptions};
 
+use crate::compressed::CompressedReader;
 use crate::decode::{AudioFileFormat, append_audio_buffer_as_f32, probe_audio_file};
 use crate::error::AudioError;
 use crate::limits::AudioLimits;
@@ -368,12 +367,8 @@ impl WavStreamDecoder {
 
 enum BackendStreamDecoder {
     Wav(WavStreamDecoder),
-    Mediaio {
-        reader: Box<AudioStreamReader>,
-        chunk: AudioBuffer,
-        sample_rate: u32,
-        channels: u16,
-        current_frame: u64,
+    Compressed {
+        reader: Box<CompressedReader>,
         limits: AudioLimits,
     },
 }
@@ -384,45 +379,8 @@ impl BackendStreamDecoder {
         if fmt == AudioFileFormat::Wav {
             return Ok(Self::Wav(WavStreamDecoder::open(path, limits)?));
         }
-
-        let mediaio_limits = limits.to_mediaio_limits();
-        let registry = CodecRegistry::royalty_free_only();
-        let reader = AudioStreamReader::open_with_registry(
-            &registry,
-            path,
-            &mediaio_limits,
-            StreamReaderOptions::default(),
-        )
-        .map_err(|e| match e {
-            mediaio::codec::CodecError::LimitsExceeded(msg) => AudioError::LimitsExceeded(msg),
-            mediaio::codec::CodecError::Unavailable { guidance, .. } => {
-                AudioError::UnsupportedFormat(guidance)
-            }
-            other => AudioError::DamagedFile(other.to_string()),
-        })?;
-
-        let cfg = reader.config().clone();
-        match cfg.codec {
-            AudioCodec::Flac | AudioCodec::Vorbis | AudioCodec::Opus => {}
-            other => {
-                return Err(AudioError::UnsupportedFormat(format!(
-                    "codec `{other}` is not supported for game-audio streaming"
-                )));
-            }
-        }
-        limits.check_format(cfg.sample_rate, cfg.channels)?;
-        let chunk = AudioBuffer {
-            sample_rate: cfg.sample_rate,
-            channels: cfg.channels,
-            format: cfg.sample_format,
-            data: Vec::new(),
-        };
-        Ok(Self::Mediaio {
-            reader: Box::new(reader),
-            chunk,
-            sample_rate: cfg.sample_rate,
-            channels: cfg.channels,
-            current_frame: 0,
+        Ok(Self::Compressed {
+            reader: Box::new(CompressedReader::open(path, limits)?),
             limits: *limits,
         })
     }
@@ -430,44 +388,28 @@ impl BackendStreamDecoder {
     fn sample_rate(&self) -> u32 {
         match self {
             Self::Wav(w) => w.sample_rate,
-            Self::Mediaio { sample_rate, .. } => *sample_rate,
+            Self::Compressed { reader, .. } => reader.sample_rate(),
         }
     }
 
     fn channels(&self) -> u16 {
         match self {
             Self::Wav(w) => w.channels,
-            Self::Mediaio { channels, .. } => *channels,
+            Self::Compressed { reader, .. } => reader.channels(),
         }
     }
 
     fn current_frame(&self) -> u64 {
         match self {
             Self::Wav(w) => w.current_frame,
-            Self::Mediaio { current_frame, .. } => *current_frame,
+            Self::Compressed { reader, .. } => reader.at(),
         }
     }
 
     fn seek_frame(&mut self, frame: u64) -> Result<(), AudioError> {
         match self {
             Self::Wav(w) => w.seek_frame(frame),
-            Self::Mediaio {
-                reader,
-                current_frame,
-                ..
-            } => {
-                if frame == 0 {
-                    reader
-                        .rewind()
-                        .map_err(|e| AudioError::DamagedFile(e.to_string()))?;
-                } else {
-                    reader
-                        .seek_to_sample(i64::try_from(frame).unwrap_or(i64::MAX))
-                        .map_err(|e| AudioError::DamagedFile(e.to_string()))?;
-                }
-                *current_frame = frame;
-                Ok(())
-            }
+            Self::Compressed { reader, .. } => reader.seek(frame),
         }
     }
 
@@ -478,32 +420,10 @@ impl BackendStreamDecoder {
     ) -> Result<usize, AudioError> {
         match self {
             Self::Wav(w) => w.read_frames(max_frames, out_f32),
-            Self::Mediaio {
-                reader,
-                chunk,
-                sample_rate,
-                channels,
-                current_frame,
-                limits,
-            } => {
-                let got = reader.read_audio_into(chunk).map_err(|e| match e {
-                    mediaio::codec::CodecError::LimitsExceeded(msg) => {
-                        AudioError::LimitsExceeded(msg)
-                    }
-                    other => AudioError::DamagedFile(other.to_string()),
-                })?;
-                if !got {
-                    return Ok(0);
-                }
-                if chunk.channels != *channels || chunk.sample_rate != *sample_rate {
-                    return Err(AudioError::DamagedFile(
-                        "mid-stream audio format change".into(),
-                    ));
-                }
-                let frames = append_audio_buffer_as_f32(chunk, out_f32)?;
-                *current_frame = current_frame.saturating_add(frames as u64);
-                let dur = *current_frame as f64 / f64::from(*sample_rate);
-                if *current_frame > limits.max_frames || dur > limits.max_duration_secs {
+            Self::Compressed { reader, limits } => {
+                let frames = reader.read(out_f32)?;
+                let dur = reader.at() as f64 / f64::from(reader.sample_rate());
+                if reader.at() > limits.max_frames || dur > limits.max_duration_secs {
                     return Err(AudioError::LimitsExceeded(
                         "stream exceeded configured frame/duration limit".into(),
                     ));

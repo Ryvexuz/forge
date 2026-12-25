@@ -11,13 +11,15 @@
 
 use crate::AnimError;
 use crate::blend_space::BlendWeights;
-use crate::graph::{AnimGraph, Easing, EventId, Machine, Motion, ParamId, Transition};
+use crate::graph::{AnimGraph, Easing, EventId, Machine, Motion, ParamId, Search, Transition};
 use crate::graph_def::{AdditiveReference, CompareOp, LayerMode, ParameterKind, TransitionBlend};
 use crate::inertial::Decay;
 use crate::math::{Quat, Transform, Vec3};
 use crate::motion::{BoundClip, RootMotion};
+use crate::seek::{Going, Now, Room};
 use crate::skeleton::Pose;
 use crate::spring_damper;
+use crate::warp::Warping;
 use std::sync::Arc;
 
 /// Cross-fades that can be in flight in one machine. A further transition waits
@@ -53,6 +55,9 @@ struct Entry {
     weight: f64,
     speed: f64,
     blend: BlendWeights,
+    /// For a search: the clip that it plays, by its place in the search, and seconds until it looks
+    /// again. `None` has not looked yet.
+    found: Option<(u16, f64)>,
 }
 
 impl Entry {
@@ -68,6 +73,7 @@ impl Entry {
             weight: 1.0,
             speed: 1.0,
             blend: BlendWeights::EMPTY,
+            found: None,
         }
     }
 }
@@ -86,8 +92,12 @@ struct Head {
 
 impl Head {
     fn restart(&mut self) {
-        self.from = 0.0;
-        self.to = 0.0;
+        self.start_at(0.0);
+    }
+
+    fn start_at(&mut self, phase: f64) {
+        self.from = phase;
+        self.to = phase;
         self.fresh = true;
         self.leader = None;
         self.fired.fill(i64::MIN);
@@ -139,9 +149,39 @@ pub struct Animator {
     runs: Vec<Run>,
     layers: Vec<LayerRun>,
     pool: Vec<Vec<Transform>>,
+    room: Room,
     pose: Pose,
     root: RootMotion,
     events: Vec<AnimEvent>,
+}
+
+/// What an [`Animator`] said after an update, for a game that plays a step again later.
+#[derive(Debug, Clone)]
+pub struct Said {
+    graph: Arc<AnimGraph>,
+    /// The state of each machine.
+    states: Box<[usize]>,
+    root: RootMotion,
+    warping: Option<Warping>,
+}
+
+impl Said {
+    /// As [`Animator::state`].
+    pub fn state(&self, machine: &str) -> Option<&str> {
+        let machines = self.graph.machines.iter().zip(&self.states);
+        let (machine, state) = machines.into_iter().find(|(m, _)| m.name == machine)?;
+        Some(&machine.states[*state].name)
+    }
+
+    /// As [`Animator::root_motion`].
+    pub fn root_motion(&self) -> RootMotion {
+        self.root
+    }
+
+    /// As [`Animator::warping`].
+    pub fn warping(&self) -> Option<&Warping> {
+        self.warping.as_ref()
+    }
 }
 
 fn reset_machine(graph: &AnimGraph, runs: &mut [Run], m: usize) {
@@ -240,14 +280,80 @@ fn take_transition(
     inertial.then_some(t.duration)
 }
 
-/// Transitions, fade clocks and weights for a machine and what it holds.
+/// Lets a search look for something better than what it plays. Returns whether it jumped there from
+/// something else that it played.
+fn look(
+    graph: &AnimGraph,
+    search: &Search,
+    (entry, head): (&mut Entry, &mut Head),
+    params: &Params,
+    (seen, room): (&Inertia, &mut Room),
+    dt: f64,
+) -> bool {
+    let moments = &search.moments;
+    let playing = entry.found.map(|(clip, wait)| {
+        let map = &graph.clips[moments.clip(usize::from(clip))].map;
+        let time = map.time(head.to);
+        let time = if map.looping {
+            time.rem_euclid(map.duration)
+        } else {
+            time
+        };
+        let ends = !map.looping && head.to >= 1.0 - 1e-9;
+        (clip, wait - dt, time, ends)
+    });
+    if let Some((clip, wait, _, false)) = playing
+        && wait > 1e-9
+    {
+        entry.found = Some((clip, wait));
+        return false;
+    }
+    let [x, _, z, spin] = seen.root_velocity;
+    let way = search.wish(|param| params.smooth[param].0);
+    let way = way.way(Vec3::new(x, 0.0, z), spin);
+    let now = match playing {
+        Some((clip, _, time, _)) => Now::Moment(usize::from(clip), time),
+        None if seen.history < 2 || seen.previous_dt <= 0.0 => Now::Nothing,
+        None => Now::Pose(Going {
+            now: &seen.previous[0],
+            before: &seen.previous[1],
+            root: RootMotion {
+                translation: Vec3::new(x, 0.0, z) * seen.previous_dt,
+                yaw: spin * seen.previous_dt,
+            },
+            seconds: seen.previous_dt,
+        }),
+    };
+    moments.wanted(way, &now, &mut room.wanted);
+    let near = playing.filter(|playing| !playing.3);
+    let near = near.map(|(clip, _, time, _)| (usize::from(clip), time));
+    let most = near.map_or(f32::INFINITY, |playing| moments.cost(&room.wanted, playing));
+    let better = moments.find(room, most, near);
+    let clip = match (better, playing) {
+        (Some(better), _) => {
+            let map = &graph.clips[moments.clip(better.clip)].map;
+            head.start_at(map.phase_of(better.time));
+            better.clip as u16
+        }
+        (None, Some((clip, ..))) => clip,
+        // Every clip has a moment that can be entered.
+        (None, None) => 0,
+    };
+    entry.found = Some((clip, search.every));
+    better.is_some() && playing.is_some()
+}
+
+/// Transitions, fade clocks and weights for a machine and what it holds. `seen` is what the layer
+/// has shown until now.
 fn control(
     graph: &AnimGraph,
     runs: &mut [Run],
     params: &mut Params,
     m: usize,
+    seen: (&Inertia, &mut Room),
     dt: f64,
 ) -> Option<f64> {
+    let (seen, room) = seen;
     let mut inertial = take_transition(graph, runs, params, m);
     let machine = &graph.machines[m];
     let run = &mut runs[m];
@@ -266,6 +372,7 @@ fn control(
     run.len -= done;
 
     let mut above = 1.0;
+    let heads = &mut run.heads;
     for e in run.entries[..run.len].iter_mut().rev() {
         e.weight = e.alpha * above;
         above *= 1.0 - e.alpha;
@@ -275,6 +382,15 @@ fn control(
                 .speed_param
                 .map_or(1.0, |p| params.smooth[p].0.max(0.0));
         e.blend = match state.motion {
+            Motion::Search(s) => {
+                let search = &graph.searches[s];
+                let head = &mut heads[e.head];
+                let place = (&mut *e, head);
+                if look(graph, search, place, params, (seen, &mut *room), dt) {
+                    inertial = Some(inertial.map_or(search.blend, |a: f64| a.max(search.blend)));
+                }
+                BlendWeights::single(e.found.map_or(0, |(clip, _)| clip))
+            }
             Motion::Space(s) => {
                 let space = &graph.spaces[s];
                 let x = params.smooth[space.axes[0]].0;
@@ -291,7 +407,7 @@ fn control(
     for i in 0..runs[m].len {
         let e = runs[m].entries[i];
         if let Motion::Machine(child) = machine.states[e.state].motion {
-            let below = control(graph, runs, params, child, dt * e.speed);
+            let below = control(graph, runs, params, child, (seen, &mut *room), dt * e.speed);
             inertial = match (inertial, below) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
@@ -334,6 +450,19 @@ fn advance_phase(clips: &[BoundClip], mix: &[(usize, f64)], from: f64, dt: f64) 
         phase = next;
     }
     phase
+}
+
+/// The search in the state that a machine is in, if that is one.
+fn searches<'a>(graph: &'a AnimGraph, runs: &[Run], mut machine: usize) -> Option<&'a Search> {
+    loop {
+        let run = &runs[machine];
+        let state = run.entries[run.len - 1].state;
+        match graph.machines[machine].states[state].motion {
+            Motion::Machine(child) => machine = child,
+            Motion::Search(search) => return Some(&graph.searches[search]),
+            Motion::Clip(_) | Motion::Space(_) => return None,
+        }
+    }
 }
 
 struct EventSink<'a> {
@@ -432,6 +561,7 @@ fn advance(
                 let clip = match machine.states[e.state].motion {
                     Motion::Clip(c) => c,
                     Motion::Space(s) => graph.spaces[s].clips[usize::from(sample)],
+                    Motion::Search(s) => graph.searches[s].moments.clip(usize::from(sample)),
                     Motion::Machine(_) => continue,
                 };
                 let w = own * w;
@@ -522,6 +652,10 @@ impl Evaluator<'_> {
         let head = &run.heads[e.head];
         match graph.machines[m].states[e.state].motion {
             Motion::Clip(c) => self.clip(c, head, out),
+            Motion::Search(s) => {
+                let clip = e.found.map_or(0, |(clip, _)| usize::from(clip));
+                self.clip(graph.searches[s].moments.clip(clip), head, out)
+            }
             Motion::Machine(child) => self.machine(child, out),
             Motion::Space(s) => {
                 let clips = &graph.spaces[s].clips;
@@ -720,6 +854,7 @@ impl Animator {
             pool: (0..graph.machines.len() + 2)
                 .map(|_| vec![Transform::IDENTITY; joints])
                 .collect(),
+            room: Room::default(),
             pose: Pose {
                 locals: vec![Transform::IDENTITY; joints],
             },
@@ -833,8 +968,16 @@ impl Animator {
                 LayerMode::Override => None,
                 LayerMode::Additive(reference) => Some(reference),
             };
-            let request = control(graph, &mut self.runs, &mut self.params, layer.machine, dt)
-                .filter(|_| run.inertia.history > 0);
+            let seen = (&run.inertia, &mut self.room);
+            let request = control(
+                graph,
+                &mut self.runs,
+                &mut self.params,
+                layer.machine,
+                seen,
+                dt,
+            )
+            .filter(|_| run.inertia.history > 0);
             if request.is_some() {
                 // Playheads have not moved yet: this is the new motion's start.
                 Evaluator {
@@ -864,6 +1007,9 @@ impl Animator {
             run.inertia.remember(&run.pose, root, dt);
 
             if index == 0 {
+                if let Some(search) = searches(graph, &self.runs, layer.machine) {
+                    root.yaw += search.steer(|param| self.params.smooth[param].0, root, dt);
+                }
                 self.root = root;
                 self.pose.locals.copy_from_slice(&run.pose);
                 continue;
@@ -914,6 +1060,45 @@ impl Animator {
         self.root
     }
 
+    /// What it says now, to keep.
+    pub fn said(&self) -> Said {
+        let now = |run: &Run| run.entries[run.len - 1].state;
+        Said {
+            graph: self.graph.clone(),
+            states: self.runs.iter().map(now).collect(),
+            root: self.root,
+            warping: self.warping(),
+        }
+    }
+
+    /// The stretch of a clip that the first layer went through in the last update, if the graph says
+    /// that it can end where the game wants. While one state fades into another the new one counts.
+    pub fn warping(&self) -> Option<Warping> {
+        let graph = &*self.graph;
+        let mut machine = graph.layers.first()?.machine;
+        let head = loop {
+            let run = &self.runs[machine];
+            let entry = &run.entries[run.len - 1];
+            match graph.machines[machine].states[entry.state].motion {
+                Motion::Machine(child) => machine = child,
+                _ => break &run.heads[entry.head],
+            }
+        };
+        let leader = head.leader?;
+        let clip = &graph.clips[leader];
+        let step = [head.from, head.to].map(|phase| clip.map.time(phase));
+        let warp = graph
+            .warps
+            .iter()
+            .position(|warp| warp.clip == leader && warp.is_between(step[0], step[1]))?;
+        Some(Warping {
+            graph: self.graph.clone(),
+            warp,
+            step,
+            root: self.root,
+        })
+    }
+
     /// Events of the last update in the order they happened.
     pub fn events(&self) -> &[AnimEvent] {
         &self.events
@@ -928,6 +1113,21 @@ impl Animator {
     pub fn state(&self, machine: &str) -> Option<&str> {
         let (m, run) = self.run(machine)?;
         Some(&m.states[run.entries[run.len - 1].state].name)
+    }
+
+    /// The clip that leads in the state that a machine is in, and how many seconds into it that is.
+    /// In a search this is what it found.
+    pub fn playing(&self, machine: &str) -> Option<(&str, f64)> {
+        let (_, run) = self.run(machine)?;
+        let head = &run.heads[run.entries[run.len - 1].head];
+        let clip = &self.graph.clips[head.leader?];
+        let time = clip.map.time(head.to);
+        let time = if clip.map.looping {
+            time.rem_euclid(clip.map.duration)
+        } else {
+            time
+        };
+        Some((&clip.name, time))
     }
 
     /// Every state still contributing to a machine, oldest first, with its

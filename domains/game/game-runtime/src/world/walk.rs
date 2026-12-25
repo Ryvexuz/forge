@@ -3,15 +3,17 @@
 //! The surfaces are built from the terrain and from the colliders that are static, or kinematic
 //! and at rest; everything else that is solid is walked around. A level without parts is built as
 //! a whole when it is entered. A level in parts has surfaces where something is loaded, built a
-//! few tiles per step. A [smooth](super::GameOptions::smooth) game builds beside the step and
-//! takes what is done; otherwise the game waits, so that the same input gives the same game.
+//! few tiles per step. Large ground is there where physics has it. A
+//! [smooth](super::GameOptions::smooth) game builds beside the step and takes what is done;
+//! otherwise the game waits, so that the same input gives the same game.
 
 mod ground;
 mod preview;
+mod wide;
 
 pub use preview::NavPreview;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use foundation::hash::Fnv1a64Hasher;
@@ -28,18 +30,33 @@ use live_link::level_document::{
 };
 use navigation::{
     AgentParams, AgentShape, BuildSettings, BuiltTile, Crowd, CrowdSettings, Filter, Geometry,
-    Link, NavMesh, Status, Volume,
+    Link, NavMesh, Path, PathError, PathQuery, Sorted, Sorter, Status, Volume,
 };
 
 use self::ground::Bounds;
+use self::wide::{Wide, Work};
 use super::crew::Task;
 use super::entities::Entity;
 use super::ground::Ground;
 use super::map::{Area, Cell, cell_of};
 use super::state::{STEP, TERRAIN_ENTITY, World};
 
+/// The polygons that the ways scripts wait for may look at in one step, all together.
+const ASKED_PER_STEP: usize = 2048;
+/// More ways than this are not waited for at once, and no more are kept to be fetched.
+const MOST_ASKED: usize = 1024;
+/// A goal that moves less than this from one time to the next is the same walk, in metres.
+const A_LITTLE_WAY: f32 = 1.0;
+
 /// Tiles of each size built per step for what changes while the game runs.
 const TILES_PER_STEP: usize = 8;
+/// Pieces of large ground that go into the surfaces of a played game per step.
+const PIECES_PER_STEP: usize = 2;
+/// How far beside the straight way a walker expects a way that it cannot see yet, in metres.
+const AROUND_WAY: f32 = 48.0;
+/// How exactly a walker sees where large ground ends, in metres. Its own ground comes from further
+/// away than this.
+const GROUND_STEP: f32 = 4.0;
 /// Steps that something kinematic has to stand still before it counts as ground.
 const REST_STEPS: u32 = 10;
 /// Steps between two looks at where the ground has to be.
@@ -86,6 +103,16 @@ enum Change {
 }
 
 type Batch = Vec<(usize, Vec<BuiltTile>)>;
+
+/// Ground that is ready to go into the surfaces, sorted for each of them.
+type Laid = Vec<Sorted>;
+
+fn sort(sorters: &[Sorter], geometry: Geometry) -> Result<Laid, String> {
+    let geometry = Arc::new(geometry);
+    let all = sorters.iter().map(|sorter| sorter.sort(geometry.clone()));
+    all.collect::<Result<_, _>>()
+        .map_err(|e| format!("navigation of the ground: {e}"))
+}
 
 #[derive(Default)]
 enum Surfaces {
@@ -164,7 +191,71 @@ struct Walker {
     /// A script turned it since, so it faces where the script says.
     turned: bool,
     ride: Option<Ride>,
+    /// Sent to a place on the way, because the rest of it is not loaded.
+    partial: bool,
     speed_given: f32,
+}
+
+/// Ways that scripts asked for without waiting.
+#[derive(Default)]
+struct Asked {
+    /// Looked for one after the other: the number to fetch it with, its navigation size.
+    waiting: VecDeque<(u64, usize, PathQuery)>,
+    found: BTreeMap<u64, NavPath>,
+    /// The number given out last.
+    tickets: u64,
+}
+
+impl Asked {
+    fn answer(&mut self, ticket: u64, path: NavPath) {
+        self.found.insert(ticket, path);
+        // Whoever asked for the oldest is not coming back for it.
+        while self.found.len() > MOST_ASKED {
+            self.found.pop_first();
+        }
+    }
+
+    fn look(&mut self, meshes: &[NavMesh]) {
+        let mut left = ASKED_PER_STEP;
+        while left > 0 {
+            let Some((ticket, size, query)) = self.waiting.front_mut() else {
+                break;
+            };
+            let ticket = *ticket;
+            let (used, found) = match meshes.get(*size) {
+                Some(mesh) => mesh.advance_path(query, left),
+                None => (1, Some(Err(PathError::StartOffMesh))),
+            };
+            left = left.saturating_sub(used.max(1));
+            if let Some(found) = found {
+                self.waiting.pop_front();
+                self.answer(ticket, nav_path(found));
+            }
+        }
+    }
+}
+
+/// A way as scripts get it. Without ground at an end there is none.
+fn nav_path(found: Result<Path, PathError>) -> NavPath {
+    match found {
+        Ok(path) => NavPath {
+            points: path.points.iter().map(|point| point.position).collect(),
+            complete: path.complete,
+        },
+        Err(_) => NavPath::default(),
+    }
+}
+
+/// Whether a new goal is the old one again, or a place that is a little way off it.
+fn goes_on(old: GoalTo, new: GoalTo) -> bool {
+    match (old, new) {
+        (GoalTo::Target(WalkTarget::Point(old)), GoalTo::Target(WalkTarget::Point(new))) => {
+            old.distance(new) < A_LITTLE_WAY
+        }
+        (GoalTo::Target(WalkTarget::Entity(old)), GoalTo::Target(WalkTarget::Entity(new)))
+        | (GoalTo::Follow(old, _), GoalTo::Follow(new, _)) => old == new,
+        _ => false,
+    }
 }
 
 /// The walking of one level.
@@ -187,8 +278,10 @@ pub(super) struct Walk {
     squares: BTreeSet<Cell>,
     /// The terrain of a level in parts, and the square of it that is being cut beside the game.
     terrain: Option<Arc<Ground>>,
-    cutting: Option<(Cell, Task<Geometry>)>,
+    cutting: Option<(Cell, Task<Result<Laid, String>>)>,
+    wide: Option<Wide>,
     events: Vec<(EntityId, WalkEvent)>,
+    asked: Asked,
     steps: u32,
     threads: usize,
 }
@@ -356,13 +449,20 @@ impl Walk {
         }
     }
 
-    /// Whether tiles are still to come, so that there may be a way that cannot be seen yet.
-    fn pending(&self) -> bool {
-        match &self.surfaces {
-            Surfaces::None => false,
-            Surfaces::Collecting(_) | Surfaces::Building(..) => true,
-            Surfaces::Ready(meshes, _) => meshes.iter().any(|mesh| mesh.pending_tiles() > 0),
-        }
+    /// Whether tiles are still to come around the way of a walker, so that there may be one that
+    /// cannot be seen yet. Elsewhere in a large level there are always some.
+    fn pending(&self, walker: &Walker, feet: Vec3) -> bool {
+        let Surfaces::Ready(meshes, _) = &self.surfaces else {
+            return !self.off();
+        };
+        let mesh = meshes.get(walker.params.as_ref().map_or(0, |params| params.surface));
+        let to = walker.sent.unwrap_or(feet);
+        let around = Vec3::splat(AROUND_WAY);
+        mesh.is_some_and(|mesh| mesh.waits_between(feet.min(to) - around, feet.max(to) + around))
+    }
+
+    fn sorters(&self) -> Vec<Sorter> {
+        self.meshes().iter().map(NavMesh::sorter).collect()
     }
 
     fn size_index(&self, name: Option<&str>) -> Result<usize, String> {
@@ -379,6 +479,7 @@ impl Walk {
     fn is_loaded(&self, at: Vec3) -> bool {
         self.cell
             .is_none_or(|size| self.squares.contains(&cell_of(at, size)))
+            && self.wide.as_ref().is_none_or(|wide| wide.holds(at))
     }
 
     /// The goal of a walker, to keep it while the walker sleeps.
@@ -420,11 +521,25 @@ impl Walk {
     }
 
     fn set_goal(&mut self, id: EntityId, goal: WalkGoal, group: bool) {
-        self.halt(id);
+        // A script may say where to go in every step, to what moves. The walker then goes on as
+        // it was, and what it knows about the way stays: whether there is one, too.
+        let goes_on = !group
+            && self.walkers.get(&id).is_some_and(|walker| {
+                !walker.group
+                    && walker
+                        .goal
+                        .as_ref()
+                        .is_some_and(|old| goes_on(old.to, goal.to))
+            });
+        if !goes_on {
+            self.halt(id);
+        }
         if let Some(walker) = self.walkers.get_mut(&id) {
             walker.goal = Some(goal);
             walker.group = group;
-            walker.state = Walking::Planning;
+            if !goes_on {
+                walker.state = Walking::Planning;
+            }
             walker.driving = true;
             walker.faced = None;
             walker.turned = false;
@@ -438,10 +553,8 @@ impl World {
         let Surfaces::Collecting(changes) = std::mem::take(&mut self.walk.surfaces) else {
             return Ok(());
         };
-        if self.level.land.is_some() {
-            let text =
-                "navigation: large ground is not among the surfaces yet, only what stands on it";
-            self.log(game_script::LogLevel::Warning, text);
+        if let (Some(land), Some(terrain)) = (&self.level.land, &self.level.document.terrain) {
+            self.walk.wide = Some(Wide::new(land.clone(), terrain.size));
         }
         let (sizes, threads) = (self.walk.sizes.clone(), self.walk.threads);
         if self.walk.cell.is_some() {
@@ -528,6 +641,7 @@ impl World {
                         faced: None,
                         turned: false,
                         ride: None,
+                        partial: false,
                         speed_given: -1.0,
                     },
                 );
@@ -688,14 +802,21 @@ impl World {
     }
 
     /// One step of walking. What scripts say in this step comes after it and wins.
-    pub(super) fn walk_step(&mut self, scripts: &ScriptRuntime) -> Result<(), String> {
+    /// `done` is told what each part of the work was, for a count of what a step costs.
+    pub(super) fn walk_step(
+        &mut self,
+        scripts: &ScriptRuntime,
+        done: &mut dyn FnMut(&'static str),
+    ) -> Result<(), String> {
         if self.walk.off() {
             return Ok(());
         }
         self.walk_settle();
         self.walk_rubble();
         self.walk_load()?;
+        self.walk_ground();
         self.walk_build()?;
+        done("navigation: surfaces");
         self.walk_obstacles();
         let ids: Vec<EntityId> = self.walk.walkers.keys().copied().collect();
         for &id in &ids {
@@ -706,10 +827,16 @@ impl World {
         {
             crowd.step(meshes, STEP as f32);
         }
+        done("navigation: ways and steering");
+        if let Surfaces::Ready(meshes, _) = &self.walk.surfaces {
+            self.walk.asked.look(meshes);
+        }
+        done("navigation: ways scripts asked for");
         for &id in &ids {
             self.walk_apply(id, scripts)?;
         }
         self.walk.steps = self.walk.steps.wrapping_add(1);
+        done("navigation: walkers");
         Ok(())
     }
 
@@ -780,9 +907,9 @@ impl World {
         }
         if let Some((cell, cut)) = &self.walk.cutting {
             let cell = *cell;
-            if let Some(geometry) = cut.poll() {
+            if let Some(laid) = cut.poll() {
                 self.walk.cutting = None;
-                self.walk_square(cell, geometry?);
+                self.walk_square(cell, laid??);
             }
             return Ok(());
         }
@@ -802,22 +929,79 @@ impl World {
         let Some((_, cell)) = next else {
             return Ok(());
         };
-        let cut = move || ground::terrain(&terrain, Some(Area::of_cell(cell, size)));
+        let sorters = self.walk.sorters();
+        let cut = move || {
+            let ground = ground::terrain(&terrain, Some(Area::of_cell(cell, size)));
+            sort(&sorters, ground)
+        };
         if self.stream.is_smooth() {
             self.walk.cutting = Some((cell, self.crew.run(cut)));
         } else {
-            self.walk_square(cell, cut());
+            self.walk_square(cell, cut()?);
         }
         Ok(())
     }
 
-    fn walk_square(&mut self, cell: Cell, geometry: Geometry) {
+    /// Large ground is in the surfaces where it is there to stand on.
+    fn walk_ground(&mut self) {
+        let (Some(solid), Surfaces::Ready(meshes, _)) = (&self.solid, &self.walk.surfaces) else {
+            return;
+        };
+        let Some(wide) = &mut self.walk.wide else {
+            return;
+        };
+        let walkers = self.walk.walkers.keys();
+        let walkers = walkers.filter_map(|&id| Some(self.entities.get(id)?.world().translation));
+        let seen = self.stream.seen_from().map(|(at, _)| at);
+        let places: Vec<Vec3> = walkers.chain(seen).collect();
+        let away = |key| {
+            let ways = places.iter().map(|&at| solid.away(key, at));
+            ways.fold(f32::MAX, f32::min)
+        };
+        let run = |work: Work| self.crew.run(work);
+        let sorters: Vec<Sorter> = meshes.iter().map(NavMesh::sorter).collect();
+        let next = if self.stream.is_smooth() {
+            wide.follow(solid.there(), PIECES_PER_STEP, away, &sorters, Some(&run))
+        } else {
+            wide.follow(solid.there(), usize::MAX, away, &sorters, None)
+        };
+        for piece in next.gone {
+            self.walk_change(Change::Source(square_source(piece), None));
+        }
+        for (piece, laid) in next.new {
+            self.walk_lay(square_source(piece), laid);
+        }
+        if let Some(problem) = next.problem {
+            let text = format!("navigation: {problem}");
+            self.log(game_script::LogLevel::Error, &text);
+        }
+    }
+
+    /// Where walkers need ground that would not fall without it.
+    pub(super) fn walk_standers(&self) -> impl Iterator<Item = Vec3> {
+        let walkers = self.walk.walkers.iter();
+        let own = walkers
+            .filter(|(id, walker)| walker.collider.body == Body::Kinematic && self.thinks(**id));
+        own.filter_map(|(id, _)| Some(self.entities.get(*id)?.world().translation))
+    }
+
+    fn walk_square(&mut self, cell: Cell, laid: Laid) {
         self.walk.squares.insert(cell);
-        if !geometry.triangles.is_empty() {
-            self.walk_change(Change::Source(
-                square_source(cell),
-                Some(Arc::new(geometry)),
-            ));
+        self.walk_lay(square_source(cell), laid);
+    }
+
+    /// Puts ground into the surfaces it was sorted for.
+    fn walk_lay(&mut self, id: u64, laid: Laid) {
+        let Surfaces::Ready(meshes, _) = &mut self.walk.surfaces else {
+            return;
+        };
+        let mut done = Ok(());
+        for (mesh, sorted) in meshes.iter_mut().zip(laid) {
+            done = done.and(mesh.set_sorted(id, sorted));
+        }
+        if let Err(error) = done {
+            let text = format!("navigation of the ground: {error}");
+            self.log(game_script::LogLevel::Error, &text);
         }
     }
 
@@ -951,27 +1135,43 @@ impl World {
 
     /// The nearest place to `to` that is loaded on the way there, and whether it is not `to`.
     fn towards(&self, size: usize, from: Vec3, to: Vec3) -> (Vec3, bool) {
-        let Some(cell) = self.walk.cell else {
-            return (to, false);
+        let wide = self.walk.wide.as_ref();
+        let (step, reach) = match (self.walk.cell, wide) {
+            // On a slope as steep as walkers can walk, that is still as high as wide.
+            (_, Some(_)) => (GROUND_STEP, Vec3::new(4.0, 6.0, 4.0) * GROUND_STEP),
+            (Some(cell), None) => {
+                let step = (cell / 4.0).max(1.0);
+                (step, Vec3::new(step, cell, step))
+            }
+            (None, None) => return (to, false),
         };
-        if self.walk.is_loaded(to) {
+        // Two tiles of large ground may be there and nothing between them.
+        if wide.is_none() && self.walk.is_loaded(to) {
             return (to, false);
         }
         let way = to - from;
-        let step = (cell / 4.0).max(1.0);
         let count = (way.length() / step).ceil() as u32;
         let mut last = from;
+        let mut whole = true;
         for n in 1..=count {
             let next = from + way * (n as f32 / count as f32);
             if !self.walk.is_loaded(next) {
+                whole = false;
                 break;
             }
             last = next;
         }
-        let ground = self.walk.meshes().get(size).and_then(|mesh| {
-            let reach = Vec3::new(step, cell, step);
-            mesh.nearest(last, reach, &self.walk.filter)
-        });
+        if whole {
+            return (to, false);
+        }
+        if let Some(height) = wide.and_then(|wide| wide.height(last)) {
+            last.y = height;
+        }
+        let ground = self
+            .walk
+            .meshes()
+            .get(size)
+            .and_then(|mesh| mesh.nearest(last, reach, &self.walk.filter));
         (ground.map_or(last, |found| found.position), true)
     }
 
@@ -1090,7 +1290,20 @@ impl World {
             GoalTo::Target(WalkTarget::Point(_)) => target,
             _ => self.ground_beside(size, target, wide),
         };
-        let (spot, partial) = self.towards(size, feet, spot);
+        let (mut spot, partial) = self.towards(size, feet, spot);
+        if let Some(walker) = self.walk.walkers.get_mut(&id) {
+            walker.partial = partial;
+            // The end of the ground is only roughly known, and looks a little different from
+            // everywhere. That is no reason to look for another way.
+            if self.walk.wide.is_some()
+                && partial
+                && let Some(sent) = walker.sent
+                && sent.distance(spot) < 2.0 * GROUND_STEP
+                && across(sent, feet) > 3.0 * GROUND_STEP
+            {
+                spot = sent;
+            }
+        }
         let level = (feet.y - target.y).abs() < height;
         let reach = match goal.to {
             GoalTo::Target(WalkTarget::Point(_)) => arrive.unwrap_or(ARRIVE),
@@ -1122,7 +1335,6 @@ impl World {
         if !self.thinks(id) {
             return Ok(());
         }
-        let pending = self.walk.pending();
         let Some(state) = self.walk.crowd.as_ref().and_then(|c| c.state(id)) else {
             return Ok(());
         };
@@ -1130,23 +1342,20 @@ impl World {
             return Ok(());
         };
         let goal = walker.goal.clone();
+        let feet = self.entities.get(id);
+        let feet = feet.map(|entity| self.feet_of(walker, entity));
+        let lost = matches!(state.status, Status::Unreachable | Status::OffMesh);
         // It may stand where its own ground has not come yet.
-        let waiting = self
-            .entities
-            .get(id)
-            .is_some_and(|entity| !self.walk.is_loaded(self.feet_of(walker, entity)));
+        let waiting = feet.is_some_and(|feet| {
+            lost && (!self.walk.is_loaded(feet) || self.walk.pending(walker, feet))
+        });
         // Before the surfaces are there, the crowd cannot tell anything.
         let ready = matches!(self.walk.surfaces, Surfaces::Ready(..));
         if let Some(goal) = &goal
             && ready
             && walker.sent.is_some()
         {
-            let partial = match goal.to {
-                GoalTo::Target(WalkTarget::Point(point)) => !self.walk.is_loaded(point),
-                GoalTo::Target(WalkTarget::Entity(other)) | GoalTo::Follow(other, _) => self
-                    .target_of(other)
-                    .is_some_and(|(point, _)| !self.walk.is_loaded(point)),
-            };
+            let partial = walker.partial;
             let now = match state.status {
                 Status::Idle => None,
                 Status::Planning => Some(Walking::Planning),
@@ -1160,7 +1369,7 @@ impl World {
                     }
                     Some(Walking::Arrived)
                 }
-                Status::Unreachable | Status::OffMesh if pending || partial || waiting => {
+                Status::Unreachable | Status::OffMesh if partial || waiting => {
                     Some(Walking::Planning)
                 }
                 Status::Unreachable | Status::OffMesh => Some(Walking::Unreachable),
@@ -1424,6 +1633,11 @@ impl World {
         }))
     }
 
+    /// The number of a navigation size. Without a name, the first.
+    pub(super) fn navigation_size(&self, name: Option<&str>) -> Result<usize, String> {
+        self.walk.size_index(name)
+    }
+
     /// The surfaces of one navigation size, their links, and the ways of the walkers on them.
     pub fn navigation_drawing(&self, size: usize) -> Option<NavDrawing> {
         let mesh = self.walk.meshes().get(size)?;
@@ -1447,16 +1661,14 @@ impl World {
             }
         }
         for (&id, walker) in &self.walk.walkers {
-            let (Some(to), Some(entity)) = (walker.sent, self.entities.get(id)) else {
-                continue;
-            };
             let used = walker.params.as_ref().map_or(0, |params| params.surface);
             if used != size || walker.goal.is_none() {
                 continue;
             }
-            let feet = self.feet_of(walker, entity);
-            if let Ok(path) = mesh.find_path(feet, to, &self.walk.filter) {
-                let points = path.points.iter().map(|point| point.position).collect();
+            // The way it is going, which a new search would not always find again.
+            let crowd = self.walk.crowd.as_ref();
+            if let Some(way) = crowd.and_then(|crowd| crowd.way(id, self.walk.meshes())) {
+                let points = way.iter().map(|point| point.position).collect();
                 drawing.paths.push((id, points));
             }
         }
@@ -1566,13 +1778,42 @@ impl NavHost for World {
         let Some((mesh, _)) = self.ground_near(from, size)? else {
             return Ok(NavPath::default());
         };
-        Ok(match mesh.find_path(from, to, &self.walk.filter) {
-            Ok(path) => NavPath {
-                points: path.points.iter().map(|point| point.position).collect(),
-                complete: path.complete,
-            },
-            Err(_) => NavPath::default(),
-        })
+        Ok(nav_path(mesh.find_path(from, to, &self.walk.filter)))
+    }
+
+    fn request_path(&mut self, from: Vec3, to: Vec3, size: Option<&str>) -> Result<u64, String> {
+        let size = match self.walk.off() {
+            true => None,
+            false => Some(self.walk.size_index(size)?),
+        };
+        let filter = self.walk.filter.clone();
+        let asked = &mut self.walk.asked;
+        if asked.waiting.len() >= MOST_ASKED {
+            return Err(format!("{MOST_ASKED} paths are being looked for already"));
+        }
+        asked.tickets += 1;
+        let ticket = asked.tickets;
+        match size {
+            Some(size) => {
+                let query = PathQuery::new(from, to, filter);
+                asked.waiting.push_back((ticket, size, query));
+            }
+            None => asked.answer(ticket, NavPath::default()),
+        }
+        Ok(ticket)
+    }
+
+    fn take_path(&mut self, ticket: u64) -> Result<Option<NavPath>, String> {
+        let asked = &mut self.walk.asked;
+        if let Some(path) = asked.found.remove(&ticket) {
+            return Ok(Some(path));
+        }
+        // They are looked for in the order of their numbers.
+        let first = asked.waiting.front().map(|(first, ..)| *first);
+        if first.is_some_and(|first| (first..=asked.tickets).contains(&ticket)) {
+            return Ok(None);
+        }
+        Err("this path was fetched before, or was left lying for too long".to_owned())
     }
 
     fn nearest(&self, point: Vec3, reach: f32, size: Option<&str>) -> Result<Option<Vec3>, String> {

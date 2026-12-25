@@ -1,26 +1,33 @@
 //! Tests that play whole levels: real files, scripts, physics and input events.
 
+mod aim;
+mod balance;
 mod banks;
 mod breaking;
 mod carry;
 mod effects;
 mod feet;
 mod graphs;
+mod ground;
 mod joints;
 mod key_and_door;
 mod land;
 mod levels;
 mod limp;
 mod looks;
+mod loose;
 mod moving;
 mod net;
 mod package;
 mod parts;
+mod pushes;
+mod quality;
 mod rehearsals;
 mod screens;
 mod sequences;
 mod shapes;
 mod show;
+mod sky;
 mod sound;
 mod support;
 mod time;

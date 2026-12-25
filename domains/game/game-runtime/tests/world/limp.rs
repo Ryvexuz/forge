@@ -2,12 +2,13 @@
 
 use foundation::vec::Vec3;
 use game_runtime::world::{Game, GameOptions, Model, Project, Saves};
-use game_script::{EntityId, GameHost as _, LimpHost as _, Ray};
+use game_script::{CarryHost as _, EntityId, GameHost as _, LimpHost as _, Ray};
 
 use crate::parts::{WALKER, plates, walk};
 use crate::support::{Folder, cube, key_and_door, position, start, step, wait};
 
-const FLOOR: &str = "entity 100 \"Floor\"\n  position 0 -0.5 0\n  collider box 200 1 200 static\n";
+pub const FLOOR: &str =
+    "entity 100 \"Floor\"\n  position 0 -0.5 0\n  collider box 200 1 200 static\n";
 
 /// How somebody stands: the origin is in the middle of the body.
 pub const GUY: &str = "  model figure animation \"idle\"\n  \
@@ -500,6 +501,147 @@ fn whoever_struggles_follows_what_is_played() {
     wait(&mut game, 30);
     let at = position(&game, "Lively");
     assert!((at.y - 0.9).abs() < 0.1, "{at:?}");
+}
+
+/// Bodies of a worker from the example game, which has elbows, and the script `catches`.
+const WORKER: &str =
+    "  collider capsule 0.35 1.8 character 80 friction 0 bounce 0\n  script catches\n";
+
+/// The model `worker`, with its pictures.
+pub fn worker_model(folder: &Folder) -> Vec<(String, String)> {
+    let foundry = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/foundry");
+    let mut assets = vec![("worker".to_owned(), "models/worker_1.glb".to_owned())];
+    for cloth in ["cloth", "metal", "iron", "paint"] {
+        assets.extend(["color", "rough", "normal"].map(|kind| {
+            let name = format!("{cloth}_{kind}");
+            let file = format!("textures/{name}.jpg");
+            (name, file)
+        }));
+    }
+    for (_, file) in &assets {
+        folder.write(file, &std::fs::read(foundry.join(file)).unwrap());
+    }
+    assets
+}
+
+/// A level with workers whose script is `catches`.
+pub fn workers(name: &str, script: &str, body: &str) -> (Folder, Game) {
+    let folder = Folder::new(name);
+    let mut assets = worker_model(&folder);
+    folder.write("catches.luau", script.as_bytes());
+    assets.push(("catches".to_owned(), "catches.luau".to_owned()));
+    let assets: Vec<(&str, &str)> = assets.iter().map(|(n, p)| (&**n, &**p)).collect();
+    let game = start(&folder.level("catch", &assets, body));
+    (folder, game)
+}
+
+/// Worker N, and their figure as entity 200 + N.
+pub fn worker(n: u64, at: &str, rest: &str) -> String {
+    format!(
+        "entity {n} \"Worker {n}\"\n  position {at}\n{WORKER}{rest}\
+         entity {} \"Figure {n}\"\n  parent {n}\n  position 0 -0.9 0\n  model worker animation \"idle\"\n",
+        n + 200,
+    )
+}
+
+const CATCHES: &str = r#"
+function on_event(name)
+    local how = { stiff = 0.6, protect = entity:get("protects") }
+    how.push = vector.create(math.sin(entity:get("way")), 0, math.cos(entity:get("way"))) * 130
+    how.at = entity.position + vector.create(0, 0.45, 0)
+    entity:go_limp(how)
+end
+"#;
+
+#[test]
+fn hands_go_ahead_of_somebody_who_falls_and_the_head_stays_behind() {
+    // All around, from behind on.
+    let ways: Vec<f32> = (0..8)
+        .map(|n| n as f32 * std::f32::consts::FRAC_PI_4)
+        .collect();
+    let mut body = FLOOR.to_owned();
+    let mut number: u64 = 0;
+    for way in &ways {
+        for protects in [false, true] {
+            number += 1;
+            body += &format!(
+                "entity {number} \"Worker {number}\"\n  position {} 0.9 0\n{WORKER}  property protects bool {protects}\n  property way number {way}\n\
+                 entity {} \"Figure {number}\"\n  parent {number}\n  position 0 -0.9 0\n  model worker animation \"idle\"\n",
+                number * 4,
+                number + 200,
+            );
+        }
+    }
+    let (_folder, mut game) = workers("limp-catch", CATCHES, &body);
+    wait(&mut game, 20);
+    for n in 1..=number {
+        tell(&mut game, &format!("Worker {n}"), "fall");
+    }
+    let heads = |game: &Game| -> Vec<Vec3> {
+        let head = |n| {
+            game.world()
+                .joint_place(n + 200, "head")
+                .unwrap()
+                .translation
+        };
+        (1..=number).map(head).collect()
+    };
+    let mut lowest = vec![9.0_f32; number as usize];
+    let mut blow = vec![0.0_f32; number as usize];
+    // Where the hands end, seen from the elbows of the model at rest.
+    let tips = [
+        ("fore.l", Vec3::new(0.32, 0.0, -0.4)),
+        ("fore.r", Vec3::new(-0.22, -0.04, -0.27)),
+    ];
+    let hand = |game: &Game, n: u64| {
+        let low = tips.map(|(name, tip)| {
+            let elbow = game.world().joint_place(n + 200, name).unwrap();
+            (elbow.translation + elbow.rotation.rotate_vec(tip)).y
+        });
+        low[0].min(low[1])
+    };
+    let mut before = [heads(&game), heads(&game)];
+    let mut landed = vec![None; number as usize];
+    let mut late = Vec::new();
+    for i in 0..150 {
+        step(&mut game);
+        let now = heads(&game);
+        for n in 0..number as usize {
+            lowest[n] = lowest[n].min(now[n].y);
+            // The ground stops what falls.
+            let change = now[n] - before[1][n] * 2.0 + before[0][n];
+            blow[n] = blow[n].max(change.y * 60.0);
+            if landed[n].is_none() && hand(&game, n as u64 + 1) < 0.08 {
+                landed[n] = Some((i, now[n].y));
+            }
+        }
+        let [_, old] = before;
+        before = [old, now];
+        if i == 40 {
+            late = lowest.clone();
+        }
+    }
+    println!("{late:.2?}\n{blow:.2?}\n{landed:.2?}");
+    // Every second one protects themselves. Whichever way they fall, a hand is on the ground while
+    // the head is still far from it.
+    for (_, head) in landed.iter().skip(1).step_by(2).map(|at| at.unwrap()) {
+        assert!(head > 0.7, "{head}");
+    }
+    let mean = |of: &[f32], first| of.iter().skip(first).step_by(2).sum::<f32>() / 8.0;
+    // The ground hits their heads about half as hard, and later.
+    assert!(mean(&blow, 1) < 0.65 * mean(&blow, 0));
+    assert!(mean(&late, 1) > mean(&late, 0) + 0.12);
+    // Then they do not go on with it: they lie there and stir as little as the others, who also
+    // play somebody who stands.
+    wait(&mut game, 200);
+    let lie = heads(&game);
+    wait(&mut game, 60);
+    let now = heads(&game);
+    assert!(now.iter().all(|head| head.y < 0.5), "{now:?}");
+    let stirs: Vec<f32> = (lie.iter().zip(&now))
+        .map(|(was, now)| (*was - *now).length())
+        .collect();
+    assert!(mean(&stirs, 1) < 1.3 * mean(&stirs, 0), "{stirs:?}");
 }
 
 #[test]

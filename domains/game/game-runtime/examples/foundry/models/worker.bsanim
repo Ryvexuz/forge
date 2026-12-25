@@ -21,10 +21,6 @@
    "type": "bool"
   },
   {
-   "name": "down",
-   "type": "bool"
-  },
-  {
    "name": "shot",
    "type": "trigger"
   }
@@ -84,10 +80,6 @@
      "time": 0.46
     }
    ]
-  },
-  {
-   "name": "fall",
-   "looping": false
   },
   {
    "name": "armed"
@@ -157,36 +149,9 @@
     {
      "name": "moves",
      "blend_space": "moves"
-    },
-    {
-     "name": "fall",
-     "clip": "fall"
     }
    ],
-   "transitions": [
-    {
-     "from": "moves",
-     "to": "fall",
-     "duration": 0.12,
-     "when": [
-      {
-       "param": "down",
-       "op": "is_true"
-      }
-     ]
-    },
-    {
-     "from": "fall",
-     "to": "moves",
-     "duration": 0.35,
-     "when": [
-      {
-       "param": "down",
-       "op": "is_false"
-      }
-     ]
-    }
-   ]
+   "transitions": []
   },
   {
    "name": "hands",

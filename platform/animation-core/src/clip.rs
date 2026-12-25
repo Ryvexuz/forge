@@ -2,6 +2,7 @@
 
 use crate::AnimError;
 use crate::math::{Quat, Transform, Vec3};
+use crate::recording::Recording;
 use crate::skeleton::{Pose, Skeleton};
 
 /// Per-joint TRS keyframe channels.
@@ -318,6 +319,8 @@ pub struct SampledClip {
     pub name: String,
     pub duration: f64,
     pub tracks: Vec<SampledJointTrack>,
+    /// Tracks that were packed, for one skeleton. See [`crate::recording`].
+    pub recording: Option<Recording>,
 }
 
 impl SampledClip {
@@ -345,6 +348,7 @@ impl SampledClip {
             name: clip.name.clone(),
             duration: clip.duration,
             tracks,
+            recording: None,
         })
     }
 
@@ -358,6 +362,12 @@ impl SampledClip {
             time.clamp(0.0, self.duration.max(0.0))
         };
         let t = if t.is_finite() { t } else { 0.0 };
+
+        if let Some(recording) = &self.recording
+            && recording.fits(pose.locals.len())
+        {
+            recording.sample(t, &mut pose.locals);
+        }
 
         // Tracks mostly come in the order of the joints, so the search goes on where the last one
         // ended.

@@ -159,6 +159,7 @@ fn about(motion: &MotionDef) -> (&'static str, &str) {
         MotionDef::Clip(name) => ("Clip", name),
         MotionDef::BlendSpace(name) => ("Blend space", name),
         MotionDef::Machine(name) => ("Machine", name),
+        MotionDef::Search(name) => ("Search", name),
     }
 }
 

@@ -4,22 +4,30 @@ use super::keymap::{VK_CONTROL, VK_MENU, VK_SHIFT, sdl_key_to_vk, vk_to_scancode
 use super::sdl3::{
     SDL_BUTTON_LEFT, SDL_BUTTON_LMASK, SDL_BUTTON_MIDDLE, SDL_BUTTON_MMASK, SDL_BUTTON_RIGHT,
     SDL_BUTTON_RMASK, SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_AXIS_MOTION,
-    SDL_EVENT_GAMEPAD_BUTTON_DOWN, SDL_EVENT_GAMEPAD_BUTTON_UP, SDL_EVENT_GAMEPAD_REMOVED,
-    SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP,
-    SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_PEN_AXIS, SDL_EVENT_PEN_DOWN,
-    SDL_EVENT_PEN_MOTION, SDL_EVENT_PEN_PROXIMITY_IN, SDL_EVENT_PEN_PROXIMITY_OUT,
-    SDL_EVENT_PEN_UP, SDL_EVENT_QUIT, SDL_EVENT_TEXT_INPUT, SDL_EVENT_WINDOW_CLOSE_REQUESTED,
-    SDL_EVENT_WINDOW_FOCUS_GAINED, SDL_EVENT_WINDOW_FOCUS_LOST, SDL_GAMEPAD_AXIS_LEFT_TRIGGER,
-    SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER,
-    SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, SDL_GAMEPAD_BUTTON_BACK,
-    SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
-    SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_GUIDE,
-    SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_NORTH,
-    SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_STICK, SDL_GAMEPAD_BUTTON_SOUTH,
-    SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_WEST, SDL_INIT_GAMEPAD, SDL_INIT_LOCK,
-    SDL_KMOD_ALT, SDL_KMOD_CTRL, SDL_KMOD_SHIFT, SDL_MOUSEWHEEL_FLIPPED, SDL_PEN_AXIS_PRESSURE,
-    SDL_PEN_AXIS_ROTATION, SDL_PEN_AXIS_XTILT, SDL_PEN_AXIS_YTILT, SDL_PEN_INPUT_DOWN,
-    SDL_PEN_MOUSEID, SDL_PIXELFORMAT_ABGR8888, SDL_PIXELFORMAT_ARGB8888, SDL_PIXELFORMAT_BGRA8888,
+    SDL_EVENT_GAMEPAD_BUTTON_DOWN, SDL_EVENT_GAMEPAD_BUTTON_UP, SDL_EVENT_GAMEPAD_REMAPPED,
+    SDL_EVENT_GAMEPAD_REMOVED, SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_EVENT_MOUSE_BUTTON_DOWN,
+    SDL_EVENT_MOUSE_BUTTON_UP, SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_PEN_AXIS,
+    SDL_EVENT_PEN_DOWN, SDL_EVENT_PEN_MOTION, SDL_EVENT_PEN_PROXIMITY_IN,
+    SDL_EVENT_PEN_PROXIMITY_OUT, SDL_EVENT_PEN_UP, SDL_EVENT_QUIT, SDL_EVENT_TEXT_INPUT,
+    SDL_EVENT_WINDOW_CLOSE_REQUESTED, SDL_EVENT_WINDOW_FOCUS_GAINED, SDL_EVENT_WINDOW_FOCUS_LOST,
+    SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY,
+    SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY,
+    SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT,
+    SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_EAST,
+    SDL_GAMEPAD_BUTTON_GUIDE, SDL_GAMEPAD_BUTTON_LABEL_A, SDL_GAMEPAD_BUTTON_LABEL_B,
+    SDL_GAMEPAD_BUTTON_LABEL_CIRCLE, SDL_GAMEPAD_BUTTON_LABEL_CROSS,
+    SDL_GAMEPAD_BUTTON_LABEL_SQUARE, SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE, SDL_GAMEPAD_BUTTON_LABEL_X,
+    SDL_GAMEPAD_BUTTON_LABEL_Y, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_LEFT_STICK,
+    SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_STICK,
+    SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_WEST,
+    SDL_GAMEPAD_TYPE_GAMECUBE, SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT,
+    SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR, SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT,
+    SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO, SDL_GAMEPAD_TYPE_PS3, SDL_GAMEPAD_TYPE_PS4,
+    SDL_GAMEPAD_TYPE_PS5, SDL_GAMEPAD_TYPE_STEAM, SDL_GAMEPAD_TYPE_XBOX360,
+    SDL_GAMEPAD_TYPE_XBOXONE, SDL_INIT_GAMEPAD, SDL_INIT_LOCK, SDL_KMOD_ALT, SDL_KMOD_CTRL,
+    SDL_KMOD_SHIFT, SDL_MOUSEWHEEL_FLIPPED, SDL_PEN_AXIS_PRESSURE, SDL_PEN_AXIS_ROTATION,
+    SDL_PEN_AXIS_XTILT, SDL_PEN_AXIS_YTILT, SDL_PEN_INPUT_DOWN, SDL_PEN_MOUSEID,
+    SDL_PIXELFORMAT_ABGR8888, SDL_PIXELFORMAT_ARGB8888, SDL_PIXELFORMAT_BGRA8888,
     SDL_PIXELFORMAT_BGRX32, SDL_PIXELFORMAT_BGRX8888, SDL_PIXELFORMAT_RGBA8888,
     SDL_PIXELFORMAT_RGBX8888, SDL_PIXELFORMAT_UNKNOWN, SDL_PIXELFORMAT_XBGR8888,
     SDL_PIXELFORMAT_XRGB8888, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
@@ -33,6 +41,7 @@ use super::sdl3::{
 };
 use crate::desktop::{DesktopEvent, DesktopPlacement, DesktopWindowOptions, NativeWindowHandle};
 use crate::events::{GamepadAxis, GamepadButton, MouseButton};
+use crate::gamepad::{GamepadFace, GamepadKind, GamepadModel};
 use crate::latency::{Clock, QpcClock};
 use crate::pen::{PenPhase, PenSample, PenTimeSource, normalize_pen_rotation_degrees};
 use core::ffi::{CStr, c_int};
@@ -103,6 +112,84 @@ thread_local! {
     static GAMEPADS: RefCell<HashMap<u32, NonNull<SdlGamepad>>> = RefCell::default();
 }
 
+fn gamepad_face(label: c_int) -> Option<GamepadFace> {
+    Some(match label {
+        SDL_GAMEPAD_BUTTON_LABEL_A => GamepadFace::A,
+        SDL_GAMEPAD_BUTTON_LABEL_B => GamepadFace::B,
+        SDL_GAMEPAD_BUTTON_LABEL_X => GamepadFace::X,
+        SDL_GAMEPAD_BUTTON_LABEL_Y => GamepadFace::Y,
+        SDL_GAMEPAD_BUTTON_LABEL_CROSS => GamepadFace::Cross,
+        SDL_GAMEPAD_BUTTON_LABEL_CIRCLE => GamepadFace::Circle,
+        SDL_GAMEPAD_BUTTON_LABEL_SQUARE => GamepadFace::Square,
+        SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE => GamepadFace::Triangle,
+        _ => return None,
+    })
+}
+
+/// What SDL knows of a gamepad: its type and what is on the lower, right, left and upper button.
+fn gamepad_kind(r#type: c_int, labels: [c_int; 4]) -> GamepadKind {
+    let model = match r#type {
+        SDL_GAMEPAD_TYPE_XBOX360 => GamepadModel::Xbox360,
+        SDL_GAMEPAD_TYPE_XBOXONE => GamepadModel::Xbox,
+        SDL_GAMEPAD_TYPE_PS3 => GamepadModel::PlayStation3,
+        SDL_GAMEPAD_TYPE_PS4 => GamepadModel::PlayStation4,
+        SDL_GAMEPAD_TYPE_PS5 => GamepadModel::PlayStation5,
+        SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR => {
+            GamepadModel::Switch
+        }
+        // SDL's letters are those of an upright controller, but one alone is held on its side.
+        SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT
+        | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT => return GamepadModel::JoyCon.into(),
+        SDL_GAMEPAD_TYPE_GAMECUBE => GamepadModel::GameCube,
+        SDL_GAMEPAD_TYPE_STEAM => GamepadModel::Steam,
+        _ => GamepadModel::Other,
+    };
+    let [Some(a), Some(b), Some(c), Some(d)] = labels.map(gamepad_face) else {
+        return GamepadKind { model, faces: None };
+    };
+    let faces = [a, b, c, d];
+    // The letters of an Xbox are also what SDL says of a gamepad that it does not know.
+    let guess = model == GamepadModel::Other
+        && faces
+            == [
+                GamepadFace::A,
+                GamepadFace::B,
+                GamepadFace::X,
+                GamepadFace::Y,
+            ];
+    GamepadKind {
+        model,
+        faces: (!guess).then_some(faces),
+    }
+}
+
+/// Every window hears of every gamepad.
+fn announce_gamepad(
+    api: &Sdl3Api,
+    which: u32,
+    gamepad: NonNull<SdlGamepad>,
+    queues: &mut HashMap<u32, Vec<PendingEvent>>,
+) {
+    let kind = open_gamepad_kind(api, gamepad);
+    for queue in queues.values_mut() {
+        queue.push(PendingEvent::GamepadConnected(which, kind));
+    }
+}
+
+fn open_gamepad_kind(api: &Sdl3Api, gamepad: NonNull<SdlGamepad>) -> GamepadKind {
+    let faces = [
+        SDL_GAMEPAD_BUTTON_SOUTH,
+        SDL_GAMEPAD_BUTTON_EAST,
+        SDL_GAMEPAD_BUTTON_WEST,
+        SDL_GAMEPAD_BUTTON_NORTH,
+    ];
+    // SAFETY: Everything in `GAMEPADS` is open, and this is SDL's owning thread.
+    unsafe {
+        let label = |button| (api.get_gamepad_button_label)(gamepad.as_ptr(), c_int::from(button));
+        gamepad_kind((api.get_gamepad_type)(gamepad.as_ptr()), faces.map(label))
+    }
+}
+
 fn open_connected_gamepads(api: &Sdl3Api) {
     let mut count: c_int = 0;
     // SAFETY: `count` is a valid writable out-pointer on the SDL owning thread.
@@ -157,6 +244,8 @@ enum PendingEvent {
     PenMotion(SdlPenMotionEvent),
     GamepadAxis(SdlGamepadAxisEvent),
     GamepadButton(SdlGamepadButtonEvent),
+    GamepadConnected(u32, GamepadKind),
+    GamepadRemoved(u32),
 }
 
 fn dispatch_events(api: &Sdl3Api, queues: &mut HashMap<u32, Vec<PendingEvent>>) {
@@ -204,13 +293,17 @@ fn dispatch_events(api: &Sdl3Api, queues: &mut HashMap<u32, Vec<PendingEvent>>) 
                 SDL_EVENT_PEN_AXIS => (ev.paxis.window_id, Axis(ev.paxis)),
                 SDL_EVENT_PEN_DOWN | SDL_EVENT_PEN_UP => (ev.ptouch.window_id, Touch(ev.ptouch)),
                 SDL_EVENT_PEN_MOTION => (ev.pmotion.window_id, PenMotion(ev.pmotion)),
-                SDL_EVENT_GAMEPAD_ADDED => {
+                SDL_EVENT_GAMEPAD_ADDED | SDL_EVENT_GAMEPAD_REMAPPED => {
                     let which = ev.gdevice.which;
                     GAMEPADS.with_borrow_mut(|gamepads| {
-                        if !gamepads.contains_key(&which)
+                        if ev.r#type == SDL_EVENT_GAMEPAD_ADDED
+                            && !gamepads.contains_key(&which)
                             && let Some(gp) = NonNull::new((api.open_gamepad)(which))
                         {
                             gamepads.insert(which, gp);
+                        }
+                        if let Some(gp) = gamepads.get(&which) {
+                            announce_gamepad(api, which, *gp, queues);
                         }
                     });
                     continue;
@@ -220,6 +313,9 @@ fn dispatch_events(api: &Sdl3Api, queues: &mut HashMap<u32, Vec<PendingEvent>>) 
                     GAMEPADS.with_borrow_mut(|gamepads| {
                         if let Some(gp) = gamepads.remove(&which) {
                             (api.close_gamepad)(gp.as_ptr());
+                            for queue in queues.values_mut() {
+                                queue.push(GamepadRemoved(which));
+                            }
                         }
                     });
                     continue;
@@ -382,7 +478,14 @@ impl LinuxDesktopWindow {
         let focused =
             (unsafe { (api.get_window_flags)(window.as_ptr()) } & SDL_WINDOW_INPUT_FOCUS) != 0;
 
-        QUEUES.with_borrow_mut(|queues| queues.insert(window_id, Vec::new()));
+        // Gamepads that other windows know already are not announced again by SDL.
+        let connected = GAMEPADS.with_borrow(|gamepads| {
+            let event = |(which, gp): (&u32, &NonNull<SdlGamepad>)| {
+                PendingEvent::GamepadConnected(*which, open_gamepad_kind(api, *gp))
+            };
+            gamepads.iter().map(event).collect()
+        });
+        QUEUES.with_borrow_mut(|queues| queues.insert(window_id, connected));
         Ok(Self {
             api,
             window,
@@ -842,6 +945,10 @@ impl LinuxDesktopWindow {
                     t0_us: self.event_timestamp_us(b.timestamp),
                 });
             }
+            GamepadConnected(gamepad, kind) => {
+                out.push(DesktopEvent::GamepadConnected { gamepad, kind });
+            }
+            GamepadRemoved(gamepad) => out.push(DesktopEvent::GamepadRemoved { gamepad }),
         }
     }
 
@@ -1132,7 +1239,7 @@ mod tests {
         SdlGamepadButtonEvent, SdlGamepadDeviceEvent, SdlKeyboardEvent, SdlMouseButtonEvent,
         SdlMouseMotionEvent, SdlMouseWheelEvent, SdlPenAxisEvent, SdlPenMotionEvent,
         SdlPenProximityEvent, SdlPenTouchEvent, SdlTextInputEvent, SdlWindowEvent,
-        test_support::on_dummy_sdl_thread,
+        test_support::{SdlVirtualJoystickDesc, on_dummy_sdl_thread},
     };
 
     fn push_event(api: &Sdl3Api, mut ev: SdlEvent) {
@@ -1141,12 +1248,18 @@ mod tests {
         assert!(pushed, "SDL_PushEvent failed: {}", api.last_error());
     }
 
+    fn open_window(
+        rt: &'static SdlVideoRuntime,
+        placement: DesktopPlacement,
+    ) -> LinuxDesktopWindow {
+        LinuxDesktopWindow::open_with_runtime(rt, c"DummyTest", 64, 48, placement).unwrap()
+    }
+
     fn open_dummy_window(
         rt: &'static SdlVideoRuntime,
         placement: DesktopPlacement,
     ) -> LinuxDesktopWindow {
-        let mut win =
-            LinuxDesktopWindow::open_with_runtime(rt, c"DummyTest", 64, 48, placement).unwrap();
+        let mut win = open_window(rt, placement);
         // Drain any initial window-creation events from SDL's queue.
         let _ = win.pump_events();
         win
@@ -2096,6 +2209,104 @@ mod tests {
             assert_eq!(zero_source, PenTimeSource::DispatchMonotonic);
             assert!(zero_us >= samples[7].t0_us);
         });
+    }
+
+    /// SDL makes these gamepads up. Their numbers are what real ones of these makers have.
+    #[test]
+    fn a_window_hears_which_gamepads_come_and_go() {
+        on_dummy_sdl_thread(|rt| {
+            let api = rt.api().unwrap();
+            let mut win = open_dummy_window(rt, DesktopPlacement::Normal);
+            let attach = |vendor, product| {
+                let desc = SdlVirtualJoystickDesc::gamepad(c"Made up", vendor, product);
+                // SAFETY: `desc` is complete, and this is SDL's owning thread.
+                let which = unsafe { (api.attach_virtual_joystick)(&desc) };
+                assert_ne!(which, 0, "{}", api.last_error());
+                which
+            };
+            // SAFETY: This is SDL's owning thread.
+            let detach = |which| assert!(unsafe { (api.detach_virtual_joystick)(which) });
+            let connected = |events: &[DesktopEvent], which| {
+                let kinds = events.iter().filter_map(|event| match *event {
+                    DesktopEvent::GamepadConnected { gamepad, kind } if gamepad == which => {
+                        Some(kind)
+                    }
+                    _ => None,
+                });
+                let kinds: Vec<_> = kinds.collect();
+                assert!(!kinds.is_empty(), "nothing of {which} in {events:?}");
+                assert!(kinds.iter().all(|kind| *kind == kinds[0]), "{kinds:?}");
+                kinds[0]
+            };
+            let mut known = Vec::new();
+            for (vendor, product, model) in [
+                (0x045e, 0x028e, GamepadModel::Xbox360),
+                (0x045e, 0x0b12, GamepadModel::Xbox),
+                (0x054c, 0x0268, GamepadModel::PlayStation3),
+                (0x054c, 0x09cc, GamepadModel::PlayStation4),
+                (0x054c, 0x0ce6, GamepadModel::PlayStation5),
+                (0x057e, 0x2009, GamepadModel::Switch),
+                (0x057e, 0x2006, GamepadModel::JoyCon),
+                (0x057e, 0x2007, GamepadModel::JoyCon),
+                (0x1209, 0x0001, GamepadModel::Other),
+            ] {
+                let which = attach(vendor, product);
+                let kind = connected(&win.pump_events(), which);
+                assert_eq!(kind, model.into(), "{vendor:04x}:{product:04x}");
+                known.push((which, kind));
+            }
+
+            // A window that opens later hears of all that are there.
+            let mut later = open_window(rt, DesktopPlacement::Minimised);
+            let events = later.pump_events();
+            for (which, kind) in &known {
+                assert_eq!(connected(&events, *which), *kind);
+            }
+            drop(later);
+
+            // Its buttons come with the same number, and then it goes.
+            let (switch, _) = known[5];
+            let gamepad = GAMEPADS.with_borrow(|gamepads| gamepads[&switch]);
+            // SAFETY: The gamepad is open, so it has a joystick, which SDL made up.
+            unsafe {
+                let joystick = (api.get_gamepad_joystick)(gamepad.as_ptr());
+                let south = c_int::from(SDL_GAMEPAD_BUTTON_SOUTH);
+                assert!((api.set_joystick_virtual_button)(joystick, south, true));
+            }
+            // SDL reads made-up gamepads once per round.
+            let pressed: Vec<_> = (0..2).flat_map(|_| win.pump_events()).collect();
+            let of_switch = pressed.iter().any(|event| {
+                matches!(event, DesktopEvent::GamepadButton { gamepad, button: GamepadButton::South, down: true, .. } if *gamepad == switch)
+            });
+            assert!(of_switch, "{pressed:?}");
+            for (which, _) in known {
+                detach(which);
+                let removed = DesktopEvent::GamepadRemoved { gamepad: which };
+                let events = win.pump_events();
+                assert_eq!(events.iter().filter(|e| **e == removed).count(), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn letters_that_sdl_guesses_are_not_taken_for_known() {
+        let xbox = [1, 2, 3, 4];
+        assert_eq!(gamepad_kind(1, xbox), GamepadModel::Other.into());
+        assert_eq!(gamepad_kind(99, [0; 4]), GamepadModel::Other.into());
+        assert_eq!(
+            gamepad_kind(SDL_GAMEPAD_TYPE_XBOXONE, xbox),
+            GamepadKind::default()
+        );
+        assert_eq!(
+            gamepad_kind(SDL_GAMEPAD_TYPE_STEAM, xbox),
+            GamepadModel::Steam.into()
+        );
+        let cube = gamepad_kind(SDL_GAMEPAD_TYPE_GAMECUBE, [1, 3, 2, 4]);
+        assert_eq!(cube, GamepadModel::GameCube.into());
+        // A mapping can say what is on the buttons of a gamepad without a name.
+        let crosses = gamepad_kind(1, [5, 6, 7, 8]);
+        assert_eq!(crosses.model, GamepadModel::Other);
+        assert_eq!(crosses.button(GamepadButton::East), "Circle");
     }
 
     #[test]

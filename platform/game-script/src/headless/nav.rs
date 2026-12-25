@@ -30,6 +30,9 @@ struct Walk {
 pub(super) struct Walks {
     all: BTreeMap<EntityId, Walk>,
     events: Vec<(EntityId, WalkEvent)>,
+    /// Ways that were asked for and not fetched yet.
+    asked: BTreeMap<u64, NavPath>,
+    tickets: u64,
 }
 
 impl Walks {
@@ -224,6 +227,19 @@ impl NavHost for World {
             points: vec![from, to],
             complete: true,
         })
+    }
+
+    fn request_path(&mut self, from: Vec3, to: Vec3, size: Option<&str>) -> Result<u64, String> {
+        let path = self.path(from, to, size)?;
+        self.walks.tickets += 1;
+        self.walks.asked.insert(self.walks.tickets, path);
+        Ok(self.walks.tickets)
+    }
+
+    fn take_path(&mut self, ticket: u64) -> Result<Option<NavPath>, String> {
+        let path = self.walks.asked.remove(&ticket);
+        path.map(Some)
+            .ok_or_else(|| "this path was fetched before or never asked for".to_owned())
     }
 
     fn nearest(&self, point: Vec3, _: f32, size: Option<&str>) -> Result<Option<Vec3>, String> {

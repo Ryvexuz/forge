@@ -827,7 +827,7 @@ fn moving_a_file_changes_the_open_level_with_it() {
 
 #[test]
 fn an_unsaved_level_keeps_its_files_where_they_are() {
-    let folder = Folder::new("unsaved");
+    let folder = Folder::new("unsaved-files");
     let mut h = open(&folder);
     let id = h.state.screen.session().editor.objects().next().unwrap();
     let editor = &mut h.state.screen.session_mut().editor;

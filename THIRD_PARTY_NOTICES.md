@@ -15,9 +15,9 @@ This document provides machine-verified third-party license notices, copyright a
 
 ## 1. Forge Workspace Resolved Third-Party Rust Crates
 
-Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **465**.
+Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **474**.
 
-Key adopted libraries include `rerecast` (`1.0.0`, `MIT OR Apache-2.0`; its `navigation` use follows the stages of Recast, Zlib, by Mikko Mononen), `egui` (`0.38.1`, `MIT OR Apache-2.0`), `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`), `wgpu` (`30.0.2`, `MIT OR Apache-2.0`), `rapier3d` (`0.36.1`, `Apache-2.0`), `parry3d` (`0.31.1`, `Apache-2.0`), `robust` (`1.2.0`, `MIT/Apache-2.0`), `meshopt` (`0.7.0`, `MIT`), `rkyv` (`0.8.18`, `MIT`), `lz4_flex` (`0.14.2`, `MIT`), `rustfft` (`6.4.1`, `MIT OR Apache-2.0`), `tree-sitter` (`0.27.2`, `MIT`), `wasmi` (`2.0.5`, `MIT OR Apache-2.0`), `exr` (`1.74.3`, `BSD-3-Clause`), `png` (`0.17.16`, `MIT OR Apache-2.0`), `rustybuzz` (`0.20.1`, `MIT`), `ttf-parser` (`0.25.1`, `MIT OR Apache-2.0`), and `openusd` / `openusd-schemas` (`0.9.0`, `MIT OR Apache-2.0`). The local avoidance in `platform/navigation` is our own code after the published ORCA method, as in RVO2 (Apache-2.0).
+Key adopted libraries include `rerecast` (`1.0.0`, `MIT OR Apache-2.0`; its `navigation` use follows the stages of Recast, Zlib, by Mikko Mononen), `egui` (`0.38.1`, `MIT OR Apache-2.0`), `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`), `wgpu` (`30.0.2`, `MIT OR Apache-2.0`), `rapier3d` (`0.36.1`, `Apache-2.0`), `parry3d` (`0.31.1`, `Apache-2.0`), `robust` (`1.2.0`, `MIT/Apache-2.0`), `meshopt` (`0.7.0`, `MIT`), `rkyv` (`0.8.18`, `MIT`), `lz4_flex` (`0.14.2`, `MIT`), `rustfft` (`6.4.1`, `MIT OR Apache-2.0`), `tree-sitter` (`0.27.2`, `MIT`), `wasmi` (`2.0.5`, `MIT OR Apache-2.0`), `exr` (`1.74.3`, `BSD-3-Clause`), `png` (`0.17.16`, `MIT OR Apache-2.0`), `rustybuzz` (`0.20.1`, `MIT`), `ttf-parser` (`0.25.1`, `MIT OR Apache-2.0`), and `openusd` / `openusd-schemas` (`0.9.0`, `MIT OR Apache-2.0`). The local avoidance in `platform/navigation` is our own code after the published ORCA method, as in RVO2 (Apache-2.0). Games decode FLAC, Vorbis and MP3 with Symphonia (`MPL-2.0`, unchanged; its source is at the address below) and Opus with `rusty-opus` (`BSD-3-Clause`).
 
 | Crate | Version | SPDX License | Repository / Source | Authors |
 |---|---|---|---|---|
@@ -325,6 +325,7 @@ Key adopted libraries include `rerecast` (`1.0.0`, `MIT OR Apache-2.0`; its `nav
 | `rustls-pki-types` | `1.16.0` | `MIT OR Apache-2.0` | https://github.com/rustls/pki-types | — |
 | `rustls-webpki` | `0.103.17` | `ISC` | https://github.com/rustls/webpki | — |
 | `rustversion` | `1.0.23` | `MIT OR Apache-2.0` | https://github.com/dtolnay/rustversion | David Tolnay <dtolnay@gmail.com> |
+| `rusty-opus` | `1.2.2` | `BSD-3-Clause` | https://github.com/Remade-With-Rust/rusty-opus | Remade-With-Rust contributors |
 | `rustybuzz` | `0.20.1` | `MIT` | https://github.com/harfbuzz/rustybuzz | Caleb Maclennan <caleb@alerque.com>, Laurenz Stampfl <laurenz.stampfl@gmail.com>, Yevhenii Reizner <razrfalcon@gmail.com> (+1 more) |
 | `safe_arch` | `1.2.0` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/Lokathor/safe_arch | Lokathor <zefria@gmail.com> |
 | `same-file` | `1.0.6` | `Unlicense/MIT` | https://github.com/BurntSushi/same-file | Andrew Gallant <jamslam@gmail.com> |
@@ -359,6 +360,14 @@ Key adopted libraries include `rerecast` (`1.0.0`, `MIT OR Apache-2.0`; its `nav
 | `strum` | `0.28.0` | `MIT` | https://github.com/Peternator7/strum | Peter Glotfelty <peter.glotfelty@microsoft.com> |
 | `strum_macros` | `0.28.0` | `MIT` | https://github.com/Peternator7/strum | Peter Glotfelty <peter.glotfelty@microsoft.com> |
 | `subtle` | `2.6.1` | `BSD-3-Clause` | https://github.com/dalek-cryptography/subtle | Isis Lovecruft <isis@patternsinthevoid.net>, Henry de Valence <hdevalence@hdevalence.ca> |
+| `symphonia` | `0.6.1` | `MPL-2.0` | https://github.com/pdeljanov/Symphonia/tree/a0fded45fa47152393f544ce1a65fa56c9b3a46a | Philip Deljanov <philip.deljanov@gmail.com> |
+| `symphonia-bundle-flac` | `0.6.1` | `MPL-2.0` | https://github.com/pdeljanov/Symphonia/tree/a0fded45fa47152393f544ce1a65fa56c9b3a46a | Philip Deljanov <philip.deljanov@gmail.com> |
+| `symphonia-bundle-mp3` | `0.6.1` | `MPL-2.0` | https://github.com/pdeljanov/Symphonia/tree/a0fded45fa47152393f544ce1a65fa56c9b3a46a | Philip Deljanov <philip.deljanov@gmail.com> |
+| `symphonia-codec-vorbis` | `0.6.1` | `MPL-2.0` | https://github.com/pdeljanov/Symphonia/tree/a0fded45fa47152393f544ce1a65fa56c9b3a46a | Philip Deljanov <philip.deljanov@gmail.com> |
+| `symphonia-common` | `0.6.1` | `MPL-2.0` | https://github.com/pdeljanov/Symphonia/tree/a0fded45fa47152393f544ce1a65fa56c9b3a46a | Philip Deljanov <philip.deljanov@gmail.com> |
+| `symphonia-core` | `0.6.1` | `MPL-2.0` | https://github.com/pdeljanov/Symphonia/tree/a0fded45fa47152393f544ce1a65fa56c9b3a46a | Philip Deljanov <philip.deljanov@gmail.com> |
+| `symphonia-format-ogg` | `0.6.1` | `MPL-2.0` | https://github.com/pdeljanov/Symphonia/tree/a0fded45fa47152393f544ce1a65fa56c9b3a46a | Philip Deljanov <philip.deljanov@gmail.com> |
+| `symphonia-metadata` | `0.6.1` | `MPL-2.0` | https://github.com/pdeljanov/Symphonia/tree/a0fded45fa47152393f544ce1a65fa56c9b3a46a | Philip Deljanov <philip.deljanov@gmail.com> |
 | `syn` | `1.0.109` | `MIT OR Apache-2.0` | https://github.com/dtolnay/syn | David Tolnay <dtolnay@gmail.com> |
 | `syn` | `2.0.119` | `MIT OR Apache-2.0` | https://github.com/dtolnay/syn | David Tolnay <dtolnay@gmail.com> |
 | `syn` | `3.0.10` | `MIT OR Apache-2.0` | https://github.com/dtolnay/syn | David Tolnay <dtolnay@gmail.com> |
@@ -507,6 +516,15 @@ All native C/C++ dependencies follow ADR 0003 Option B2 / ADR 0005 (**zero GPL l
 | `openusd-native` | `26.08-py313` | `TOST-1.0 AND Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause AND JSON AND BSL-1.0` | `dynamic-permissive` | `shared/native/openusd-26.08` | `72ba0c0f2999cb8a09cfd9990dd837e1126db84e985e8be51b2ed07616d9cea9 (8 components)` | `licenses/openusd/LICENSE.txt`, `licenses/tbb/LICENSE.txt`, `licenses/tbb/third-party-programs.txt`, `licenses/tbb-devel/LICENSE.txt`, `licenses/libmaterialx/LICENSE.txt`, `licenses/libmaterialx/THIRD-PARTY.md`, `info/licenses/LICENSE.txt`, `licenses/libhwloc/COPYING`, `licenses/python/LICENSE`, `licenses/libzlib/LICENSE` |
 | `oidn` | `2.5.1` | `Apache-2.0` | `dynamic-permissive` | `shared/native/oidn-2.5.1` | `f11f91bc072a5e3a564515724cb72ab8fcfbc445c84a84c197ff9b16cc01396f` | `doc/LICENSE.txt`, `doc/third-party-programs.txt` |
 | `embree` | `4.5.0` | `Apache-2.0` | `dynamic-permissive` | `shared/native/embree-4.5.0` | `06771c1463008e2fac2c9ae165902de302946f70b1b0fd21f91c55a4c88683f6` | `share/doc/Embree_superbuild/LICENSE.txt`, `share/doc/Embree_superbuild/third-party-programs.txt`, `share/doc/Embree_superbuild/third-party-programs-TBB.txt` |
+
+### Vendored C++ Headers
+
+Unmodified, compiled into `platform/clip-pack`. Their licence texts are next to them.
+
+| Library | Version | SPDX License | Copyright | Repository | Path |
+|---|---|---|---|---|---|
+| Animation Compression Library | `2.2.0` | `MIT` | 2017 Nicholas Frechette & Animation Compression Library contributors | https://github.com/nfrechette/acl | `platform/clip-pack/vendor/acl` |
+| Realtime Math | `2.4.0` | `MIT` | 2018 Nicholas Frechette | https://github.com/nfrechette/rtm | `platform/clip-pack/vendor/rtm` |
 
 ### FFmpeg Zero-GPL Codec Verification (`ffmpeg-lgpl`)
 

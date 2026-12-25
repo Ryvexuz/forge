@@ -7,7 +7,10 @@
 //! from 0 to 1 along x. So they are blended, masked and faded like everything else. Each hangs on
 //! the joint that holds most of what it moves, which is why a layer for the head has the face too.
 
+pub mod balance;
 pub mod flinch;
+pub mod guard;
+pub mod legs;
 pub mod limbs;
 
 use std::collections::BTreeMap;
@@ -17,6 +20,7 @@ use scene::gltf::{GlbDocument, GlbInterpolation, GlbMesh, GlbTrack, GlbTrackValu
 use crate::AnimError;
 use crate::clip::{CubicKey, SampledClip, SampledJointTrack, TrackKeys};
 use crate::math::{Mat4, Quat, Transform, Vec3};
+use crate::recording::pack_clips;
 use crate::retarget::Retargeter;
 use crate::skeleton::{Joint, Pose, Skeleton};
 
@@ -42,6 +46,9 @@ struct Shape {
     name: String,
     joint: usize,
 }
+
+/// What the names of joints that stand for shapes begin with.
+pub(crate) const SHAPE: &str = "shape ";
 
 /// The joint that holds most of what a shape moves, as a node.
 fn holder(document: &GlbDocument, node: usize, target: usize) -> Option<usize> {
@@ -246,7 +253,7 @@ impl Figure {
             let mut parts = mesh.iter().flat_map(|mesh| &mesh.primitives);
             let written = parts.find_map(|part| part.morph_targets.get(target)?.name.clone());
             let name = written.unwrap_or_else(|| format!("shape {target}"));
-            let base = format!("shape {name}");
+            let base = format!("{SHAPE}{name}");
             let mut joint = base.clone();
             let mut copy = 2;
             while !taken.insert(joint.clone()) {
@@ -341,6 +348,7 @@ impl Figure {
                 name,
                 duration,
                 tracks: tracks.into_iter().flatten().collect(),
+                recording: None,
             });
         }
         Ok(Some(Self {
@@ -492,6 +500,12 @@ impl Plain {
 }
 
 impl Figure {
+    /// Keeps the clips in little memory from now on, a tenth of a millimetre from where they were.
+    pub fn pack(&mut self) -> Result<(), AnimError> {
+        let bones = self.bones().len();
+        pack_clips(&mut self.clips, &self.skeleton, bones)
+    }
+
     /// Takes a clip of another figure over to this one. `joints` pairs names of joints there with
     /// those here; what is not in it goes by [`GraphDef::joints`](crate::graph_def::GraphDef).
     pub fn adopt(
@@ -506,6 +520,8 @@ impl Figure {
             // What this figure does not have hangs on nothing here.
             let known = |track: &SampledJointTrack| ours.iter().any(|j| j.name == track.joint_name);
             out.tracks.retain(known);
+            let recording = clip.recording.as_ref();
+            out.recording = recording.map(|r| r.over(&from.skeleton, &self.skeleton));
             out.tracks.extend(self.adopt_shapes(clip, from, joints));
             return Ok(out);
         }
@@ -553,6 +569,7 @@ impl Figure {
                 name: clip.name.clone(),
                 duration: clip.duration,
                 tracks: shapes,
+                recording: None,
             });
         }
         let hips = mapped()
@@ -625,6 +642,7 @@ impl Figure {
             name: clip.name.clone(),
             duration: clip.duration,
             tracks: tracks.chain(shapes).collect(),
+            recording: None,
         })
     }
 

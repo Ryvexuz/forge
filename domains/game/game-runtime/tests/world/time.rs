@@ -3,6 +3,7 @@
 use game_runtime::world::{Finishing, Game, STEP, rehearse, smoke};
 use game_script::{GameHost as _, LogLevel};
 use window_input::desktop::DesktopEvent;
+use window_input::gamepad::GamepadModel;
 
 use crate::support::{Folder, key, position, start, step, stick, wait};
 
@@ -205,6 +206,7 @@ fn the_pointer_reaches_into_the_level_and_the_device_is_known() {
             local x, y = input.mouse()
             local use = input.controls("use")[1]
             local line = `{input.device()} {use.label} {use.control}`
+            if input.gamepad() == "nintendo" then line ..= " nintendo" end
             if x then
                 local from, way = world.screen_ray(x, y)
                 -- On the plane where the script is.
@@ -240,6 +242,18 @@ fn the_pointer_reaches_into_the_level_and_the_device_is_known() {
     stick(&mut game, 1.0, 0.0);
     step(&mut game);
     assert_eq!(printed(&mut game), ["gamepad X pad:west"]);
+    // The player takes another gamepad.
+    for event in [
+        DesktopEvent::GamepadConnected {
+            gamepad: 2,
+            kind: GamepadModel::Switch.into(),
+        },
+        DesktopEvent::GamepadRemoved { gamepad: 1 },
+    ] {
+        game.event(&event);
+        step(&mut game);
+    }
+    assert_eq!(printed(&mut game), ["gamepad Y pad:west nintendo"]);
     game.event(&mouse(800, 400));
     let event = |name: &str| game_script::Event {
         name: name.to_owned(),
@@ -249,7 +263,7 @@ fn the_pointer_reaches_into_the_level_and_the_device_is_known() {
     };
     game.send_event(None, event("hold"));
     wait(&mut game, 2);
-    assert_eq!(printed(&mut game).last().unwrap(), "keyboard E e");
+    assert_eq!(printed(&mut game).last().unwrap(), "keyboard E e nintendo");
 }
 
 #[test]

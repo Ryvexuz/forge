@@ -37,7 +37,8 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let turn = turn_at(clip.xy);
     var lit = 0.0;
     let facing = dot(b.face, g.sun_dir.xyz);
-    if (facing > -0.05 || b.thin > 0.0) {
+    let shines = max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) > 0.0;
+    if (shines && ((facing > -0.05 && faces(s.normal, sun_ray())) || b.thin > 0.0)) {
         lit = sunlight(pos, b.face * select(1.0, -1.0, facing < 0.0), turn);
     }
     let sun = g.sun_color.rgb * lit;
@@ -46,18 +47,21 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let behind = clamp(0.35 - 0.65 * dot(s.normal, g.sun_dir.xyz), 0.0, 1.0);
     color = color + sun * s.albedo * sqrt(max(b.base, vec3<f32>(0.0))) * (b.thin * behind / PI);
     let mirror_dir = reflect(-s.view, s.normal);
-    for (var i = 0; i < i32(g.air.w); i = i + 1) {
-        let ray = local_light(g.lights[i], pos, mirror_dir, s.alpha);
-        if (ray.power > 0.0) {
-            let reach = ray.power * lamplight(g.lights[i], pos, b.face, turn);
-            color = color + g.lights[i].color.rgb * reach * reflect_light(s, ray, boost);
+    var walk = lamps_at(pos);
+    for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
+        let light = lights[i];
+        let ray = local_light(light, pos, mirror_dir, s.alpha);
+        if (ray.power > 0.0 && faces(s.normal, ray)) {
+            let reach = ray.power * lamplight(light, pos, b.face, turn);
+            color = color + light.color.rgb * reach * reflect_light(s, ray, boost);
         }
     }
 
     let indirect = baked(pos, b.face);
     let open = b.open * crevices(clip, pos);
     let around = (hemisphere(s.normal, indirect.open) + indirect.bounce) * open;
-    let mirror = reflected(mirror_dir, roughness, indirect.open)
+    let lobe = above(leaning(mirror_dir, s, roughness, table), b.face);
+    let mirror = reflected(lobe, roughness, indirect.open)
         * narrowed(s.n_dot_v, open, roughness);
     let once = s.f0 * table.x + table.y;
     let again = scattered_again(s.f0, table);

@@ -257,6 +257,48 @@ fn a_walker_that_cannot_get_there_says_so_and_goes_on_when_it_can() {
 }
 
 #[test]
+fn a_goal_out_of_reach_that_moves_about_does_not_make_a_walker_pace() {
+    let mut geometry = floor_only(20.0, 20.0);
+    solid(&mut geometry, v(9.8, 0.0, -0.2), v(10.2, 2.5, 20.2));
+    let surfaces = [build(geometry)];
+    let mut crowd = crowd_of(&[(3.0, 10.0)]);
+    // Behind the wall the goal sways by a metre to either side, as something that is chased.
+    let sway = |step: u32, middle: f32| v(15.0, 0.0, middle + (step as f32 * 0.05).sin());
+    for step in 0..300 {
+        crowd.move_to(1, sway(step, 10.0));
+        tick(&mut crowd, &surfaces);
+    }
+    let stood = crowd.state(1).unwrap().position;
+    assert!(stood.x > 8.5 && stood.x < 9.8, "{stood:?}");
+    for step in 300..900 {
+        crowd.move_to(1, sway(step, 10.0));
+        tick(&mut crowd, &surfaces);
+        let state = crowd.state(1).unwrap();
+        assert_eq!(state.status, Status::Unreachable, "step {step}");
+        assert!(
+            state.position.distance(stood) < 0.05,
+            "step {step}: {state:?}"
+        );
+    }
+    // Far along the wall, another place is much closer to it.
+    for step in 0..600 {
+        crowd.move_to(1, sway(step, 17.0));
+        tick(&mut crowd, &surfaces);
+    }
+    let state = crowd.state(1).unwrap();
+    assert_eq!(state.status, Status::Unreachable);
+    assert!(
+        state.position.z > 15.0 && state.position.x > 8.5,
+        "{state:?}"
+    );
+    crowd.move_to(1, v(3.0, 0.0, 3.0));
+    for _ in 0..600 {
+        tick(&mut crowd, &surfaces);
+    }
+    assert_eq!(status(&crowd, 1), Status::Arrived);
+}
+
+#[test]
 fn a_follower_keeps_its_distance_and_stop_stops() {
     let surfaces = [build(floor_only(30.0, 30.0))];
     let mut crowd = crowd_of(&[(10.0, 5.0), (3.0, 5.0)]);

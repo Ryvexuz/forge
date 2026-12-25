@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+clip-pack = { path = "../clip-pack" }
 foundation = { path = "../../core/foundation" }
 scene = { path = "../../core/scene", default-features = false }
 

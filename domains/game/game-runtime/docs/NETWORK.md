@@ -140,7 +140,8 @@ is.
   the owner only never leaves the server for others.
 - In a level with [parts](STREAMING.md) the server has what is around all players.
 - What a client spawns or shows by itself, such as sparks and texts, stays there.
-- Bodies that fall (`dynamic`) are only calculated by the server.
+- Bodies that fall (`dynamic`) belong to the server. What a player pushes also falls on the player's
+  own computer, see [below](#things-that-players-push).
 - Only the server decides what [breaks](../../../../core/live-link/docs/LEVEL2.md#breaking). It says which
   joints have given way, which takes one or two bytes for each, and the computers of players break the
   same ones, with dust and sound. The 100 largest loose parts of a thing go where the server says.
@@ -172,6 +173,8 @@ loss a client is 17 to 19 steps ahead and shows the others 4 to 6 steps behind t
 
 - A snapshot has only what differs from the newest state that this client has confirmed, entity by
   entity. Lost packets are not repeated; the next one has what is still missing.
+- What begins to move comes with how long it stood still, again and again until the client has
+  confirmed that. So it starts from rest there too, also if the first packets are lost.
 - Places are rounded to 1/512 m. A turn takes 12 bits, or 32 if it is not upright. What nothing
   moved costs nothing.
 - If not everything fits, urgency decides: it grows with every snapshot that something waits, faster
@@ -187,6 +190,74 @@ picture slides to the new place instead of jumping. On moving platforms the plac
 compared, because the platform is shown late.
 
 Input of a step that comes too late is replaced by that of the step before.
+
+### Things that players push
+
+A crate moves on the screen of whoever pushes it in the same step as they touch it. For this, up to 16
+bodies fall on the player's computer as well, ahead of the server like the own character: those that
+stand within 1.5 m of the character, those that it touches, and those next to one of them that moves.
+Both computers then calculate the same push for the same step.
+
+The server says in every snapshot how such bodies move, about 20 bytes for each that moves and 5 for
+each that rests. If place, turn, speed and spin are within 2 cm, 2°, 25 cm/s and 0.5 rad/s of what
+happened here, nothing happens. If not, the body is corrected together with the character: put where the
+server had it, with all steps since then played again. The picture slides and turns to the new place,
+half of the way in four steps.
+
+- What somebody else moves is shown like everything of others, a little late, so that a crate stays in
+  front of whoever pushes it. Only once the own character touches it does it fall here.
+- It goes back to the server when it rests where the server has it and the character is more than 3 m
+  away, or when the server has said nothing about it for three quarters of a second.
+- A body with a script that has `fixed_update` or `control` is left to the server, because nobody else
+  knows what the script will do. A script that throws a body now and then is fine: that is corrected.
+- So is what is broken, carried, held by a joint or in a cutscene.
+
+Measured with 100 ± 20 ms each way and 5 % loss, December 2026, in the tests of
+[pushing](../tests/world/net/pushing.rs), debug build:
+
+| | |
+| --- | --- |
+| The crate moves after the touch, for whoever pushes it | 1 step |
+| The same at the server | 12 steps |
+| Corrections while a crate of 20 kg is pushed for two seconds and slides on | 2 of 59 comparisons, the largest 4.0 cm |
+| The same with three crates in a row | 1 of 485, the largest 1.3 cm |
+| A ball that is kicked and rolls 20 m to a wall | none of 387 |
+| The server throws the crate aside at 4 m/s meanwhile | 1 correction of 9.8 cm |
+| How much more a crate jerks from frame to frame than it does at the server | less than 1 cm |
+
+### Driving
+
+A body that falls and has `control` is calculated ahead like a character: a car with `entity:drive`, a ball or a
+boat with `entity.velocity`. So a car answers the wheel in the same step. The server says in every snapshot exactly
+how it moves, where its pedals are, how fast its wheels turn and which gear is in, at most 94 bytes. What the car pushes falls on the player's computer as well,
+from further away the faster it is, also cars in which nobody sits.
+
+Cars that others drive near to the player's are calculated ahead too, up to 12 of them from 60 m on, or everybody
+would see themselves metres in front: at 100 km/h and 100 ms to the server that is a lead of ten metres. What the
+others do in the meantime nobody knows, so their cars go on with the pedals and the gear as they last were. If the server says
+that one is more than 10 cm, 2°, 0.5 m/s or 0.3 rad/s off, all of that is played again with the new pedals, and the
+picture slides there. `net.raycast` looks for these cars, and for whoever sits in them, where they are when the shot
+falls, because that is where the shooter sees them.
+
+- This goes for `vehicle`s that are driven in `control` or by events. One with a script that has `fixed_update` is
+  shown late, like everything of others.
+- A car that a joint holds, such as one with a trailer, is left to the server.
+- Whoever walks sees all cars late. So does everybody who only looks on.
+
+Measured with 100 ± 20 ms each way and 5 % loss, December 2026, in the tests of
+[driving](../tests/world/net/driving.rs):
+
+| | |
+| --- | --- |
+| A car answers the pedal, for whoever drives it | 3 steps, which is how long it takes to move 1 cm |
+| The same at the server | 15 steps |
+| Corrections in 20 s with up to 91 km/h over bumps and a ramp | none in 582 comparisons |
+| The same into a parked car that hits another | 3, of 4 cm at most, and 1 of those cars |
+| Through a wall of 12 crates at 50 km/h | none of the car, 5 in 601 comparisons of the crates, 10 cm at most |
+| Another car with gears next to the own at 85 km/h, straight on | 2 cm from where it is at the server |
+| The same while both weave | 28 cm; 20 corrections in 266 comparisons, 54 cm at most |
+| The same while one hits the other | 8 cm |
+| Shots at the other car at that speed | 39 of 40 hit |
 
 ### Hits
 
@@ -240,8 +311,11 @@ Over 100 ± 20 ms with 5 % loss, from the tests in [tests/world/net](../tests/wo
 
 ## Not there yet
 
-- Prediction of bodies that fall: a crate or a loose part of a wall that a player pushes moves on their
-  screen after the way to the server and back.
+- Prediction of parts: a loose piece of something broken that a player pushes moves on their screen
+  after the way to the server and back. Whole things answer at once.
+- Two players who push the same crate at once see it corrected again and again, because each sees the
+  other late.
+- What others drive without wheels, such as boats, is shown late. So is a car with a trailer for whoever drives it.
 - Voice, matchmaking beyond the local network, and ways through home routers. Whoever hosts at home for
   others outside has to open the UDP port.
 - Taking over the server when the host leaves.

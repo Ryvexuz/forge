@@ -75,11 +75,13 @@ and stretched unevenly this leaves out the skew that an exact product would have
 ## Components
 
 What is in `[ ]` can be left out. **The words of a line come in the order given here**: `offset 0 1 0 friction 1`
-is refused at `friction`, because `friction` comes before `offset`. That holds for every line of the format.
+is refused at `friction`, because `friction` comes before `offset`, and the message gives the order of that line. That
+holds for every line of the format.
 
 ```components
 model ASSET [animation "CLIP" | graph ASSET]
 collider SHAPE BODY [friction F] [bounce B] [offset X Y Z]
+falling [drag D] [spin-drag D] [gravity G] [center X Y Z] [hold AXES] [hold-turn AXES]
 breakable PATTERN [again N] [strength S] [density D] [bears PASCALS] [held HOW] [seed N] [inside TEXTURE] [color R G B] [dust EFFECT] [sound SOUND]
 light directional [color R G B] [intensity I] [shadows]
 light point RANGE [color R G B] [intensity I] [shadows]
@@ -93,7 +95,7 @@ walker speed S [acceleration A] [priority N] [size NAME]
 nav-link end X Y Z [one-way] [area NAME] [cost N]
 nav-volume box X Y Z (area NAME | blocked)
 joint KIND ...
-vehicle [force N] [top S] [brake N] [steer DEGREES] [grip G] [drag D]
+vehicle [force N] [top S] [brake N] [steer DEGREES] [grip G] [drag D] [down D] [stabilizer S] [lock L] [roll R] [gears N]
 wheel [radius R] [travel METRES] [hertz H] [damping D] [steered] [driven] [braked]
 ragdoll [mass KILOGRAMS] [limp]
 sequence ASSET [speed S] [start]
@@ -107,6 +109,7 @@ property NAME TYPE VALUE
 |---|---|
 | `model` | `animation` plays a clip of the model over and over, `graph` an animation graph |
 | `collider` | SHAPE is `box X Y Z` (whole sides), `sphere RADIUS`, `capsule RADIUS HEIGHT` (with both round ends) or `mesh MODEL`. BODY is `static`, `dynamic KILOGRAMS`, `kinematic`, `character KILOGRAMS` or `sensor`. `friction` is 0.5 and `bounce` 0 without the word. A `character` has to be a capsule. It stays upright, and its game moves it |
+| `falling` | How something `dynamic` moves, where it differs. `drag` and `spin-drag` slow it down, in parts of its speed per second. `gravity` is 1 without the word, 0 floats and less rises. `center` is where its weight is, next to its middle: low makes it hard to tip over. `hold` and `hold-turn` with some of `x y z` keep it from moving along or turning about these axes of the world |
 | `breakable` | See [Breaking](#breaking) |
 | `light` | Shines along -Z. Angles are from the middle to the side: full within INNER, nothing beyond OUTER. The colour is linear and 1 1 1 without the word, `intensity` 1 |
 | `effect` | Particles from the start. All numbers are factors, 1 without the word |
@@ -172,6 +175,9 @@ nav-area mud cost 4
   it may go without a name. `climb` is the highest step it walks up, `slope` the steepest ground in
   degrees. `cell` is the width of the squares the ground is measured in; without it, half the radius
   and at most 0.25 m. Finer is more exact and takes longer to build.
+- The radius is kept from walls and edges as they really are, to within the cell: it is not rounded
+  up to whole cells. A walker never gets through an opening narrower than twice its radius, and
+  always through a straight one that is twice its radius and two cells wide.
 - `nav-area NAME cost N` is a kind of ground where a metre costs N times as much as ordinary ground,
   from 1 to 1000, so walkers go around it when that is shorter for them. Ordinary ground is called
   `ground`.
@@ -273,9 +279,19 @@ entity 9 "Front left"
   wheel radius 0.35 travel 0.2 hertz 1.6 damping 0.5 steered braked
 ```
 
-- `vehicle [force NEWTONS] [top M/S] [brake NEWTONS] [steer DEGREES] [grip FRICTION] [drag D]` drives on the
+- `vehicle [force NEWTONS] [top M/S] [brake NEWTONS] [steer DEGREES] [grip FRICTION] [drag D] ...` drives on the
   wheels right below it. It faces -Z. The force pushes it from standing still and is gone at `top`. `drag` is
-  the newtons of air at 1 m/s, and grows with the square of the speed.
+  the newtons of air at 1 m/s, and grows with the square of the speed. A vehicle has more of these:
+  - `down D` presses it onto the road, in newtons at 1 m/s like `drag`. A racing car has some.
+  - `stabilizer S` holds its axles level, in parts of the strength of its springs.
+  - `lock L` from 0 to 1 is how firmly two driven wheels of an axle turn together. With 0 one of them spins on ice
+    while the other stands on dry road, with 1 it cannot.
+  - `roll R` from 0 to 1 is how far it leans in bends and dives as it brakes. 1 is what its height does by itself,
+    which turns over a tall one.
+  - `gears N` gives it an engine with up to 12 gears. The first one has the whole `force`, the last one ends at `top`.
+    Without gears the force falls evenly.
+- Tyres hold best while they slip a little and less once they slide, and share what they hold between turning,
+  driving and braking. The `friction` of the ground counts too: 0.5 is a dry road, 0.05 is ice.
 - `wheel [radius R] [travel METRES] [hertz H] [damping D] [steered] [driven] [braked]` belongs in the middle of
   the wheel, where it is while the vehicle stands, and can move up by `travel` from there. It has no collider
   and finds the ground by itself. `hertz`
@@ -283,7 +299,8 @@ entity 9 "Front left"
 - A script drives it with `entity:drive`. The engine moves and turns the wheels. Its model rolls, but what hangs
   on the wheel does not, such as the brakes.
 
-Numbers that are not there are those of the example.
+Numbers that are not there are those of the example, `down 0`, `stabilizer 0.3`, `lock 0.5`, `roll 0.3` and
+`gears 0`.
 
 ## Ragdolls
 
@@ -329,6 +346,22 @@ say who plays the roles of the file. Those that the file brings itself need no l
 the moment the entity is there, without it a script has to say `entity:play_sequence()`. On a copy of a
 prefab, `override NODE sequence ...` and `override NODE role ...` set it as a whole. What such a file can hold is
 described in [SEQUENCES.md](../../../platform/sequence/docs/SEQUENCES.md).
+
+## Lamps
+
+A picture shows up to 512 lamps, those that can reach something in view, nearest first. Each part of
+the picture only pays for the lamps that reach it, so a `range` no longer than needed keeps a level
+fast. With `shadows` a lamp casts shadows, which takes six shadow maps for a `point` and one for a
+`spot` whose outer angle is below 68 degrees. The maps stay until something in reach of the lamp
+moves. There is room for 42 point lamps with shadows at once, and beyond that the least important
+ones go without.
+
+## Sky
+
+`sky-texture ASSET` surrounds the level with a picture that is twice as wide as high, and lights it.
+A Radiance `.hdr` file can be brighter than white, so its sun or lamps give as much light as they did
+where it was taken. In a `.png` or `.jpg` nothing is brighter than 1. Without a picture the sky is
+painted from `sky-top` and `sky-horizon`.
 
 ## Ground
 

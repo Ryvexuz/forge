@@ -36,6 +36,7 @@ mod describe;
 mod governor;
 mod grass;
 mod ground;
+mod lamps;
 mod light;
 mod loading;
 mod marks;
@@ -58,7 +59,7 @@ pub use describe::{
     Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
 };
 pub use ground::{Ground, GroundId, GroundLayer, GroundMix, MAX_GROUND_LAYERS, Region};
-pub use light::MAX_LAMP_TILES;
+pub use lamps::MAX_LIGHTS;
 pub use loading::{LoadedModel, ModelLoader};
 pub use model::{Model, Picture};
 pub use models::ModelId;
@@ -77,8 +78,6 @@ pub(crate) type Vec3 = [f32; 3];
 /// Rows of an affine matrix. The last column moves.
 pub type Rows = [[f32; 4]; 3];
 
-/// Lights beyond this many are dropped, farthest from the camera first.
-pub const MAX_LIGHTS: usize = 16;
 /// Covers one [`Material`] can carry over its base surface.
 pub const MAX_COVERS: usize = 3;
 

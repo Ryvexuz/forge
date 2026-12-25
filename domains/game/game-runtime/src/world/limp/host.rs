@@ -8,8 +8,8 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_physics::{QueryFilter, Shape as Solid};
 use game_script::{
-    EntityId, Fall as Falling, GameHost as _, LimbHit, LimpHost, LogLevel, LyingOn, NavHost as _,
-    Push, Ray,
+    Blow, EntityId, Fall as Falling, GameHost as _, LimbHit, LimpHost, LogLevel, LyingOn,
+    NavHost as _, Push, Ray,
 };
 use live_link::level_document::{Body, Collider, Shape};
 
@@ -114,7 +114,7 @@ impl World {
         let shapes = [doll.shapes(&poses[0]), doll.shapes(&poses[1])];
         let [before, now] = shapes;
         let fall = Fall {
-            doll,
+            doll: doll.clone(),
             figure,
             at: place,
             shapes: [before.map_err(&wrong)?, now.map_err(&wrong)?],
@@ -128,7 +128,7 @@ impl World {
         self.bodies.fell(id);
         let [_, now] = poses;
         if let Some(animation) = self.animations.get_mut(&figure) {
-            animation.fall(now, over);
+            animation.fall(&doll, now, over);
         }
         self.stop_walking(id)?;
         self.note(id);
@@ -142,7 +142,7 @@ impl World {
     /// Gives something limp some strength, or takes it away.
     fn brace(&mut self, id: EntityId, how: &Falling) -> Result<(), String> {
         let bodies = &mut self.bodies;
-        let strong = (bodies.limps).brace(id, how.stiff, how.soften, &mut bodies.physics);
+        let strong = (bodies.limps).brace(id, how, &mut bodies.physics);
         self.flex_now(id, strong)
     }
 
@@ -163,7 +163,8 @@ impl World {
     }
 
     /// Lets somebody who stands take a blow.
-    fn sway(&mut self, id: EntityId, push: &Push, stiff: f32) -> Result<(), String> {
+    fn sway(&mut self, id: EntityId, blow: &Blow) -> Result<(), String> {
+        let Blow { push, stiff, .. } = blow;
         let entity = self.known(id)?;
         let name = entity.name.clone();
         let wrong = |why: String| format!("`{name}` cannot flinch: {why}");
@@ -181,13 +182,21 @@ impl World {
         let rig = doll.rig.clone();
         let animation = self.animations.entry(figure);
         let animation = animation.or_insert_with(|| Animation::still(rig));
-        animation.flinch(&doll, (at, gained), stiff).map_err(&wrong)
+        animation
+            .flinch(&doll, (at, gained), *stiff)
+            .map_err(&wrong)?;
+        if blow.balance {
+            let gained = push.impulse * (1.0 / mass);
+            self.lose_balance(id, (figure, doll), gained)
+                .map_err(wrong)?;
+        }
+        Ok(())
     }
 
     /// A blow that the server says somebody took.
-    pub(in super::super) fn sway_as_told(&mut self, id: EntityId, push: &Push, stiff: f32) {
+    pub(in super::super) fn sway_as_told(&mut self, id: EntityId, blow: &Blow) {
         if !self.is_limp(id)
-            && let Err(why) = self.sway(id, push, stiff)
+            && let Err(why) = self.sway(id, blow)
         {
             self.log(LogLevel::Error, &why);
         }
@@ -368,7 +377,7 @@ impl World {
 impl LimpHost for World {
     fn go_limp(&mut self, entity: EntityId, fall: Falling) -> Result<(), String> {
         self.fall(entity, false, 0.0)?;
-        if fall.stiff.is_some() || fall.soften.is_some() {
+        if fall.stiff.is_some() || fall.soften.is_some() || fall.protect.is_some() {
             self.brace(entity, &fall)?;
         }
         if let Some(Push { impulse, at }) = fall.push {
@@ -378,14 +387,19 @@ impl LimpHost for World {
         Ok(())
     }
 
-    fn flinch(&mut self, entity: EntityId, push: Push, stiff: f32) -> Result<(), String> {
+    fn is_unsteady(&self, entity: EntityId) -> bool {
+        self.bodies.is_unsteady(entity)
+    }
+
+    fn flinch(&mut self, entity: EntityId, blow: Blow) -> Result<(), String> {
         if self.is_limp(entity) {
+            let push = blow.push;
             let physics = &mut self.bodies.physics;
             return (self.bodies.limps).push(entity, push.impulse, push.at, physics);
         }
-        self.sway(entity, &push, stiff)?;
+        self.sway(entity, &blow)?;
         if self.party.tells() && !self.is_local(entity) {
-            self.party.news.blows.push((entity, push, stiff));
+            self.party.news.blows.push((entity, blow));
         }
         Ok(())
     }

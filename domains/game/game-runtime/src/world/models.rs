@@ -6,13 +6,14 @@ use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use animation_core::animator::Animator;
+use animation_core::animator::{Animator, Said};
 use animation_core::clip::{SampledClip, blend_poses};
 use animation_core::feet::{Feet, Footing};
 use animation_core::figure::Figure;
 use animation_core::figure::flinch::Flinch;
+use animation_core::figure::legs::Footwork;
 use animation_core::graph::AnimGraph;
-use animation_core::graph_def::GraphDef;
+use animation_core::graph_def::{ClipDef, GraphDef};
 use animation_core::math::Mat4;
 use animation_core::skeleton::Pose;
 use foundation::json::{JsonValue, parse_json};
@@ -21,11 +22,14 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
 use game_physics::Mesh;
-use game_script::GraphValue;
+use game_script::{Goal, GraphValue};
 use scene::gltf::{GlbDocument, import_gltf_file};
+use vfx::Air;
 
 use super::breaking::Pieces;
+use super::goals::Followers;
 use super::limp::Doll;
+use super::loose::Loose;
 use super::state::STEP;
 
 /// So many joints are named when one is not there.
@@ -91,7 +95,10 @@ impl Model {
         }
         let Triangles { vertices, indices } = triangles;
         document.skin_moving_parts();
-        let rig = Figure::from_gltf(&document).map_err(|e| e.to_string())?;
+        let mut rig = Figure::from_gltf(&document).map_err(|e| e.to_string())?;
+        if let Some(figure) = &mut rig {
+            figure.pack().map_err(|e| e.to_string())?;
+        }
         let rig = rig.map(|figure| Arc::new(Rig(figure)));
         let doll = match &rig {
             Some(rig) => Doll::of(rig, &document).map(Arc::new),
@@ -280,6 +287,63 @@ struct Running {
     events: Vec<GraphEvent>,
     /// The ground under each foot of the graph, after the step before the last and after the last.
     ground: Vec<[Footing; 2]>,
+    /// Where stretches of clips are to end, by the names that the graph has for them.
+    marks: BTreeMap<String, Mark>,
+}
+
+/// Where a figure or a joint of it is to arrive, in world space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mark {
+    pub place: Vec3,
+    /// Which way the figure is to look then, in radians about the upright axis.
+    pub facing: Option<f32>,
+}
+
+/// What an animation graph said after a step.
+#[derive(Clone, Debug)]
+pub struct GraphSaid {
+    said: Said,
+    /// Where the stretch of a clip ends that it went through then.
+    mark: Option<Mark>,
+}
+
+impl GraphSaid {
+    /// The state that a machine was in or going to.
+    pub fn state(&self, machine: &str) -> Option<&str> {
+        self.said.state(machine)
+    }
+
+    /// How far it moved the figure in that step, in metres in the figure's own space, and how far
+    /// it turned it, in radians about the upright axis. `at` is where the figure was before.
+    pub fn motion(&self, at: Transform) -> (Vec3, f32) {
+        let bent = self.said.warping().zip(self.mark).map(|(warping, mark)| {
+            let away = at
+                .rotation
+                .conjugate()
+                .rotate_vec(mark.place - at.translation);
+            let part = |way: f32, size: f32| {
+                if size == 0.0 {
+                    0.0
+                } else {
+                    f64::from(way / size)
+                }
+            };
+            let place = DVec3::new(
+                part(away.x, at.scale.x),
+                part(away.y, at.scale.y),
+                part(away.z, at.scale.z),
+            );
+            let ahead = at.rotation.rotate_vec(Vec3::Z);
+            let facing = mark
+                .facing
+                .map(|facing| f64::from(facing - ahead.x.atan2(ahead.z)));
+            warping.toward(place, facing)
+        });
+        let motion = bent.unwrap_or_else(|| self.said.root_motion());
+        let v = motion.translation;
+        let way = Vec3::new(v.x as f32, v.y as f32, v.z as f32);
+        (way, motion.yaw as f32)
+    }
 }
 
 /// Something that a clip of an animation graph marks, such as a foot on the ground.
@@ -290,6 +354,30 @@ pub struct GraphEvent {
     pub weight: f32,
 }
 
+/// An animation graph that is ready for a figure.
+#[derive(Clone, Debug)]
+pub struct ReadyGraph {
+    /// With the clips of the graph.
+    pub rig: Arc<Rig>,
+    pub graph: Arc<AnimGraph>,
+    /// Its hair, tails and capes, before they swing.
+    loose: Option<Loose>,
+}
+
+impl ReadyGraph {
+    /// `document` is the model that the figure was made of.
+    pub fn new(rig: Arc<Rig>, graph: &GraphDef, document: &GlbDocument) -> Result<Self, String> {
+        let graph = AnimGraph::compile(graph, &rig.0.skeleton, &rig.0.clips);
+        let graph = graph.map_err(|e| e.to_string())?;
+        let loose = graph.dangles().map(|d| Loose::new(d, &rig, document));
+        Ok(Self {
+            loose: loose.transpose()?,
+            graph,
+            rig,
+        })
+    }
+}
+
 /// How a figure moves.
 pub struct Animation {
     rig: Arc<Rig>,
@@ -298,8 +386,14 @@ pub struct Animation {
     from: Option<(Motion, f64, f64)>,
     graph: Option<Box<Running>>,
     limp: Option<Box<Hanging>>,
+    /// Its hair, tails and capes.
+    loose: Option<Box<Loose>>,
     /// Blows that it has not got over yet.
     hit: Option<(Arc<Doll>, Flinch)>,
+    /// Where the feet are a step ago and now, of somebody who keeps their balance with them.
+    footed: Option<(Arc<Doll>, [Footwork; 2])>,
+    /// What its head and hands follow.
+    goals: Followers,
     /// Shapes that scripts have taken over from the clips, by their place in the figure: how much
     /// of each there was after the step before, and is now.
     shapes: BTreeMap<usize, [f32; 2]>,
@@ -344,7 +438,10 @@ impl Animation {
             from: None,
             graph: None,
             limp: None,
+            loose: None,
             hit: None,
+            footed: None,
+            goals: Followers::default(),
             shapes: BTreeMap::new(),
             told: Default::default(),
         })
@@ -358,14 +455,18 @@ impl Animation {
             from: None,
             graph: None,
             limp: None,
+            loose: None,
             hit: None,
+            footed: None,
+            goals: Followers::default(),
             shapes: BTreeMap::new(),
             told: Default::default(),
         }
     }
 
-    /// Follows an animation graph that was made for the same skeleton.
-    pub fn with_graph(rig: Arc<Rig>, graph: Arc<AnimGraph>) -> Result<Self, String> {
+    /// Follows an animation graph.
+    pub fn with_graph(ready: &ReadyGraph) -> Result<Self, String> {
+        let ReadyGraph { rig, graph, loose } = ready.clone();
         let feet = graph.feet().map_or(0, Feet::len);
         let mut animator = Animator::new(graph);
         // The first picture shows the beginning and not the skeleton at rest.
@@ -375,6 +476,7 @@ impl Animation {
             ground: vec![[Footing::LEVEL; 2]; feet],
             animator,
             events: Vec::new(),
+            marks: BTreeMap::new(),
         });
         running.collect();
         Ok(Self {
@@ -383,7 +485,10 @@ impl Animation {
             from: None,
             graph: Some(running),
             limp: None,
+            loose: loose.map(Box::new),
             hit: None,
+            footed: None,
+            goals: Followers::default(),
             shapes: BTreeMap::new(),
             told: Default::default(),
         })
@@ -445,7 +550,11 @@ impl Animation {
             (Motion::Clip(playing), None) => {
                 let mut before = *playing;
                 before.time -= seconds * before.speed;
-                self.shaken(self.pose_of(&Motion::Clip(before), 1.0), 0.0)
+                let mut pose = self.pose_of(&Motion::Clip(before), 1.0);
+                self.goals.apply(&self.rig, &mut pose, true, 0.0);
+                pose = self.shaken(pose, 0.0);
+                self.goals.apply(&self.rig, &mut pose, false, 0.0);
+                pose
             }
             (Motion::Graph, None) => self.pose(0.0),
             _ => now.clone(),
@@ -457,15 +566,20 @@ impl Animation {
         self.limp.is_some()
     }
 
-    /// From now on it is posed by [`Self::hang`] alone.
-    pub fn fall(&mut self, pose: Pose, blend: f64) {
+    /// From now on it is posed by [`Self::hang`] alone, as `doll` falls.
+    pub fn fall(&mut self, doll: &Doll, pose: Pose, blend: f64) {
         if self.limp.is_some() {
             return;
+        }
+        if let Some(loose) = &mut self.loose {
+            loose.leave(doll.joints().collect());
         }
         let then = self.now.clone();
         self.change(Motion::Limp, blend);
         let poses = [pose.clone(), pose];
         self.hit = None;
+        self.footed = None;
+        self.goals.rest();
         self.limp = Some(Box::new(Hanging {
             poses,
             then,
@@ -512,6 +626,31 @@ impl Animation {
         if let Some((doll, flinch)) = &self.hit {
             doll.bend(flinch, &mut pose, part);
         }
+        if let Some((doll, [before, now])) = &self.footed {
+            doll.stand(&before.toward(*now, part.into()), &mut pose);
+        }
+        pose
+    }
+
+    /// Puts the feet somewhere else for the next step, or not any more.
+    pub fn stand(&mut self, doll: &Arc<Doll>, work: Option<Footwork>) {
+        self.footed = work.map(|work| {
+            // Nothing of it was to be seen before, where it is now.
+            let begins = Footwork { part: 0.0, ..work };
+            let before = match &self.footed {
+                Some((known, [_, now])) if Arc::ptr_eq(known, doll) => *now,
+                _ => begins,
+            };
+            (doll.clone(), [before, work])
+        });
+    }
+
+    /// The pose without what the feet do to keep the balance.
+    pub fn pose_before_balance(&self) -> Pose {
+        let mut pose = self.played(1.0);
+        if let Some((doll, flinch)) = &self.hit {
+            doll.bend(flinch, &mut pose, 1.0);
+        }
         pose
     }
 
@@ -544,6 +683,9 @@ impl Animation {
             ..
         } = *limp;
         let followed = follow(&mut pose);
+        if let Some(loose) = &mut self.loose {
+            loose.leave(Vec::new());
+        }
         self.now = then;
         self.from = (blend > 0.0).then(|| (Motion::Pose(pose), 0.0, blend.into()));
         followed
@@ -614,6 +756,11 @@ impl Animation {
             .before
             .locals
             .clone_from(&graph.animator.pose().locals);
+        if !graph.marks.is_empty()
+            && let Some(over) = graph.animator.warping().filter(|warping| warping.ends())
+        {
+            graph.marks.remove(over.name());
+        }
         let done = graph.animator.update(seconds).map_err(|e| e.to_string());
         graph.collect();
         done
@@ -637,6 +784,33 @@ impl Animation {
             GraphValue::Trigger => animator.set_trigger(id),
         }
         .map_err(|e| e.to_string())
+    }
+
+    /// Lets the stretches of clips that the graph calls `name` end at a mark, once, or with `None`
+    /// where the clips end.
+    pub fn warp(&mut self, name: &str, mark: Option<Mark>) -> Result<(), String> {
+        let graph = self.graph.as_mut().ok_or("it has no animation graph")?;
+        let all = graph.animator.graph();
+        if !all.warps().any(|known| known == name) {
+            let mut names: Vec<_> = all.warps().map(|name| format!("`{name}`")).collect();
+            names.dedup();
+            return Err(match names.len() {
+                0 => "its animation graph has no `warps`".to_owned(),
+                _ => format!(
+                    "its animation graph has no warp `{name}`, only {}",
+                    names.join(", ")
+                ),
+            });
+        }
+        match mark {
+            Some(mark) => {
+                graph.marks.insert(name.to_owned(), mark);
+            }
+            None => {
+                graph.marks.remove(name);
+            }
+        }
+        Ok(())
     }
 
     /// Sets how much there is of a shape, whatever is played, or gives it back with `None`.
@@ -742,13 +916,15 @@ impl Animation {
         (self.graph.as_mut()).map_or_else(Vec::new, |graph| std::mem::take(&mut graph.events))
     }
 
-    /// How far the graph moved the figure in the last step, in metres in the figure's own space,
-    /// and how far it turned it, in radians about the upright axis. `None` without a graph.
-    pub fn motion(&self) -> Option<(Vec3, f32)> {
-        let motion = self.graph.as_ref()?.animator.root_motion();
-        let v = motion.translation;
-        let way = Vec3::new(v.x as f32, v.y as f32, v.z as f32);
-        Some((way, motion.yaw as f32))
+    /// What its graph says after the last step. `None` without a graph.
+    pub fn said(&self) -> Option<GraphSaid> {
+        let graph = self.graph.as_ref()?;
+        let said = graph.animator.said();
+        let mark = said
+            .warping()
+            .and_then(|warping| graph.marks.get(warping.name()));
+        let mark = mark.copied();
+        Some(GraphSaid { said, mark })
     }
 
     /// Whether an animation graph belongs to it.
@@ -785,12 +961,69 @@ impl Animation {
 
     /// `part` is how far the picture is on the way from the last step but one to the last.
     pub fn pose(&self, part: f32) -> Pose {
+        let mut pose = self.pose_without_hands(part);
+        if self.limp.is_none() {
+            self.goals.apply(&self.rig, &mut pose, false, part);
+        }
+        pose
+    }
+
+    /// Before the hands go to what they hold on to.
+    fn pose_without_hands(&self, part: f32) -> Pose {
+        let mut pose = self.played(part);
+        if self.limp.is_none() {
+            self.goals.apply(&self.rig, &mut pose, true, part);
+        }
+        self.shaken(pose, part)
+    }
+
+    /// What clips, graphs and cutscenes make of it.
+    fn played(&self, part: f32) -> Pose {
         let pose = self.own_pose(part);
-        let pose = match self.told[1].is_empty() || self.limp.is_some() {
+        match self.told[1].is_empty() || self.limp.is_some() {
             true => pose,
             false => self.follow_told(pose, part),
+        }
+    }
+
+    /// Whether something of it follows a goal. Nothing does while it is limp.
+    pub fn has_goals(&self) -> bool {
+        self.limp.is_none() && !self.goals.is_empty()
+    }
+
+    /// Whether a hand of it reaches for something.
+    pub fn reaches(&self) -> bool {
+        self.limp.is_none() && self.goals.reach()
+    }
+
+    pub fn followers(&self) -> &Followers {
+        &self.goals
+    }
+
+    /// Gives it a goal instead of the one with the same key. With `there` it has been at it for a
+    /// while.
+    pub fn set_goal(&mut self, goal: &Goal, there: bool) -> Result<(), String> {
+        self.goals.set(&self.rig, goal, there)
+    }
+
+    pub fn end_goal(&mut self, key: &str) {
+        self.goals.end(key);
+    }
+
+    /// Lets the head, or else the hands, follow their goals by a step. `marks` says where these are
+    /// in the space of the figure.
+    pub fn follow(
+        &mut self,
+        aims: bool,
+        marks: &BTreeMap<String, Transform>,
+    ) -> Result<(), String> {
+        let pose = if aims {
+            self.played(1.0)
+        } else {
+            self.pose_without_hands(1.0)
         };
-        self.shaken(pose, part)
+        let done = self.goals.step(&self.rig, pose, aims, marks);
+        done.map_err(|e| e.to_string())
     }
 
     /// Without what a cutscene says.
@@ -869,9 +1102,32 @@ impl Animation {
         }
     }
 
-    /// The pose as it is drawn, with the feet on the ground.
+    /// Whether it has hair, a tail or a cape that swings.
+    pub fn has_loose(&self) -> bool {
+        self.loose.is_some()
+    }
+
+    /// Lets hair, tails and capes swing by a step. `at` is where the figure is before and after it.
+    pub fn swing_loose(&mut self, at: [Transform; 2], air: Air, seconds: f64) {
+        if let Some(mut loose) = self.loose.take() {
+            loose.step(&self.rig, &self.held(1.0), at, air, seconds);
+            self.loose = Some(loose);
+        }
+    }
+
+    /// The pose as it is drawn.
     fn drawn(&self, part: f32) -> Pose {
-        let mut pose = self.pose(part);
+        let mut pose = self.held(part);
+        if let Some(loose) = &self.loose {
+            loose.apply(&self.rig, &mut pose, part);
+        }
+        pose
+    }
+
+    /// With the feet on the ground and the hands where they belong, but hair and capes as the clips
+    /// have them.
+    fn held(&self, part: f32) -> Pose {
+        let mut pose = self.pose_without_hands(part);
         if let Some(graph) = self.graph.as_ref().filter(|_| self.limp.is_none())
             && let Some(feet) = graph.animator.graph().feet()
         {
@@ -880,6 +1136,9 @@ impl Animation {
             // They were counted when the graph began.
             let above = self.rig.0.above(feet.hips());
             let _ = feet.place(&self.rig.0.skeleton, above, &mut pose, &ground);
+        }
+        if self.limp.is_none() {
+            self.goals.apply(&self.rig, &mut pose, false, part);
         }
         pose
     }
@@ -977,8 +1236,19 @@ impl Rig {
         mut other: impl FnMut(&str) -> Result<Arc<Self>, String>,
     ) -> Result<Self, String> {
         let mut out = self.clone();
-        for def in &graph.clips {
+        // A clip that is used twice, such as once mirrored, is in memory once.
+        let mut again: Vec<(&str, &str)> = Vec::new();
+        for (i, def) in graph.clips.iter().enumerate() {
             let named = def.clip.as_ref().unwrap_or(&def.name);
+            let same = |other: &&ClipDef| {
+                other.file == def.file && other.clip.as_ref().unwrap_or(&other.name) == named
+            };
+            if let Some(first) = graph.clips[..i].iter().find(same)
+                && def.name != *named
+            {
+                again.push((&first.name, &def.name));
+                continue;
+            }
             let in_clip = |e: String| format!("clip `{}`: {e}", def.name);
             let from = match &def.file {
                 Some(file) => other(file).map_err(in_clip)?,
@@ -993,12 +1263,14 @@ impl Rig {
             out.0.clips.retain(|known| known.name != def.name);
             out.0.clips.push(clip);
         }
+        out.0.pack().map_err(|e| e.to_string())?;
+        for (first, name) in again {
+            let mut clip = out.0.clips[out.find(first)?].clone();
+            name.clone_into(&mut clip.name);
+            out.0.clips.retain(|known| known.name != name);
+            out.0.clips.push(clip);
+        }
         Ok(out)
-    }
-
-    /// Makes an animation graph ready for figures with this skeleton.
-    pub fn compile(&self, graph: &GraphDef) -> Result<Arc<AnimGraph>, String> {
-        AnimGraph::compile(graph, &self.0.skeleton, &self.0.clips).map_err(|e| e.to_string())
     }
 
     /// The names of the clips, in the order of the file.

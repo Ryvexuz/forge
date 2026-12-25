@@ -3,6 +3,7 @@
 use super::{MAX_FILE_BYTES, StudioSessionData, archive};
 use crate::agent_studio_tools::access::FilePolicy;
 use foundation::file_id::FileId;
+use foundation::path::Canonical as _;
 use foundation::sha256::sha256;
 use std::{
     cell::RefCell,
@@ -127,7 +128,7 @@ impl ProjectPath {
                 return Err(io::Error::other("project folder changed or became a link"));
             }
             let directory_id = FileId::from_path(&folder)?;
-            let folder = folder.canonicalize()?;
+            let folder = folder.canonical()?;
             crate::audio_mix::local(&folder).map_err(io::Error::other)?;
             if directory_id != FileId::from_path(&folder)? {
                 return Err(io::Error::other("project folder changed"));
@@ -151,7 +152,7 @@ impl ProjectPath {
         if !meta.is_dir()
             || is_link(&meta)
             || FileId::from_path(parent)? != self.directory
-            || parent.canonicalize()? != parent
+            || parent.canonical()? != parent
         {
             return Err(io::Error::other("project folder changed or became a link"));
         }
@@ -461,7 +462,7 @@ mod tests {
             foundation::native::resolve_scratch_dir(None),
             "session-commit",
         )
-        .canonicalize()
+        .canonical()
         .unwrap()
     }
 
@@ -634,7 +635,10 @@ mod tests {
 
         let project = ProjectPath::resolve(&target, false).unwrap();
         let err = projects
-            .save(project, &StudioSessionData::default())
+            .save(
+                project,
+                &StudioSessionData::from_text("BSSESSION 1\n").unwrap(),
+            )
             .unwrap_err();
         assert!(err.contains(CHANGED), "{err}");
         assert_eq!(fs::read(&target).unwrap(), payload);

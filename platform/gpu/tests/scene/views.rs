@@ -184,3 +184,34 @@ fn a_parallel_view_needs_a_height() {
         assert!(matches!(result, Err(GpuError::InvalidInput(_))));
     }
 }
+
+#[test]
+fn the_first_picture_is_like_all_that_follow() {
+    let _gpu = serial();
+    let world = World {
+        meshes: vec![plane(60.0), plane(1.0)],
+        materials: vec![grey(0.5, 1.0), grey(0.7, 0.3)],
+        instances: vec![
+            Instance::at(0, 0, [0.0; 3]),
+            Instance::at(1, 1, [0.5, 0.5, 0.0]),
+        ],
+        ..World::default()
+    };
+    let mut dusk = Environment::default();
+    dusk.sun.color = [0.0; 3];
+    for environment in [Environment::default(), dusk] {
+        let mut scene = capture(&world);
+        let camera = Camera::look_at([4.0, 3.0, 6.0], [0.0; 3], 0.9);
+        let frame = Frame::new(camera, environment);
+        let first = scene.capture(&frame, 128, 128).unwrap();
+        for i in 1..4 {
+            let next = scene.capture(&frame, 128, 128).unwrap();
+            let gaps = first
+                .rgba
+                .iter()
+                .zip(&next.rgba)
+                .map(|(a, b)| a.abs_diff(*b));
+            assert_eq!(gaps.max(), Some(0), "picture {i}");
+        }
+    }
+}

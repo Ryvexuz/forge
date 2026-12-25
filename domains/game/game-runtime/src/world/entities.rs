@@ -12,10 +12,38 @@ use game_script::space::{place, unplace};
 use game_script::{EntityId, ScriptValue};
 use live_link::level_document::{Components, ResolvedEntity};
 
-/// The part of a slide that is left after a step: half of it is gone after four.
-const SLIDE_KEPT: f32 = 0.84;
-/// Too little to be seen, in metres.
+/// Too little to be seen, in metres and in radians.
 const SLIDE_END: f32 = 0.001;
+
+/// How far something is drawn from where it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Slide {
+    by: Vec3,
+    turn: Quat,
+    /// The part that is left of it after a step.
+    kept: f32,
+}
+
+impl Slide {
+    const NONE: Self = Self {
+        by: Vec3::ZERO,
+        turn: Quat::IDENTITY,
+        kept: 0.0,
+    };
+
+    /// What is left of it after a step.
+    fn fade(self) -> Self {
+        let turned = self.turn.angular_distance(Quat::IDENTITY);
+        if self.by.length() < SLIDE_END && turned < SLIDE_END {
+            return Self::NONE;
+        }
+        Self {
+            by: self.by * self.kept,
+            turn: Quat::IDENTITY.slerp(self.turn, self.kept),
+            ..self
+        }
+    }
+}
 
 /// What something moves along with, when that is not as the level has it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -78,7 +106,7 @@ pub struct Entity {
     start: Transform,
     /// Where it is drawn away from where it is, after the step before and now. A correction by the
     /// server fades out like this.
-    slide: [Vec3; 2],
+    slide: [Slide; 2],
     /// A wheel has rolled about this axis of its own by so many radians, after the step before and
     /// now. That is for its model only.
     pub(super) roll: Option<(Vec3, [f32; 2])>,
@@ -142,16 +170,24 @@ impl Entity {
         if let Some(shown) = self.shown {
             return shown;
         }
-        let slide = self.slide[0].lerp(self.slide[1], part);
-        if !self.moved {
-            let at = self.world;
-            return Transform::new(at.translation + slide, at.rotation, at.scale);
+        let at = if self.moved {
+            let (from, to) = (self.before, self.world);
+            Transform::new(
+                from.translation.lerp(to.translation, part),
+                from.rotation.slerp(to.rotation, part),
+                from.scale.lerp(to.scale, part),
+            )
+        } else {
+            self.world
+        };
+        if self.slide == [Slide::NONE; 2] {
+            return at;
         }
-        let (from, to) = (self.before, self.world);
+        let [from, to] = self.slide;
         Transform::new(
-            from.translation.lerp(to.translation, part) + slide,
-            from.rotation.slerp(to.rotation, part),
-            from.scale.lerp(to.scale, part),
+            at.translation + from.by.lerp(to.by, part),
+            from.turn.slerp(to.turn, part) * at.rotation,
+            at.scale,
         )
     }
 }
@@ -270,7 +306,7 @@ impl Entities {
                     by_frame: false,
                     stepped: None,
                     start: entity.transform,
-                    slide: [Vec3::ZERO; 2],
+                    slide: [Slide::NONE; 2],
                     roll: None,
                     components: entity.components,
                     properties,
@@ -305,7 +341,7 @@ impl Entities {
             by_frame: false,
             stepped: None,
             start: Transform::IDENTITY,
-            slide: [Vec3::ZERO; 2],
+            slide: [Slide::NONE; 2],
             roll: None,
             components: Components::default(),
             properties: BTreeMap::new(),
@@ -537,19 +573,32 @@ impl Entities {
         for id in self.riders(id) {
             if let Some(entity) = self.all.get_mut(&id) {
                 entity.before = entity.world;
-                entity.slide = [Vec3::ZERO; 2];
+                entity.slide = [Slide::NONE; 2];
             }
         }
     }
 
-    /// Draws something and what hangs on it this far from where it is, and less with every step.
-    pub fn slide(&mut self, id: EntityId, by: Vec3) {
+    /// Goes on drawing something and what hangs on it where it was drawn until now, and with every
+    /// step nearer to where it is. `kept` is the part of the way that is left after a step.
+    pub fn slide(&mut self, id: EntityId, drawn: Transform, kept: f32) {
+        let Some(now) = self.all.get(&id).map(Entity::world) else {
+            return;
+        };
+        let turn = drawn.rotation * now.rotation.conjugate();
         for id in self.riders(id) {
             if let Some(entity) = self.all.get_mut(&id) {
-                entity.slide = [by; 2];
+                let at = entity.world.translation;
+                let there = drawn.translation + turn.rotate_vec(at - now.translation);
+                let by = there - at;
+                entity.slide = [Slide { by, turn, kept }; 2];
                 self.sliding.insert(id);
             }
         }
+    }
+
+    /// How slowly it still [slides](Self::slide) to where it is, or 0.
+    pub fn slides(&self, id: EntityId) -> f32 {
+        self.all.get(&id).map_or(0.0, |entity| entity.slide[1].kept)
     }
 
     /// Everything counts as having arrived where it is.
@@ -561,13 +610,8 @@ impl Entities {
                 return false;
             };
             let now = entity.slide[1];
-            let next = if now.length() < SLIDE_END {
-                Vec3::ZERO
-            } else {
-                now * SLIDE_KEPT
-            };
-            entity.slide = [now, next];
-            now != Vec3::ZERO
+            entity.slide = [now, now.fade()];
+            now != Slide::NONE
         });
         for id in self.moved.drain(..) {
             if let Some(entity) = self.all.get_mut(&id) {

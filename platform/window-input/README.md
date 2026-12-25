@@ -28,6 +28,15 @@ and `DispatchMonotonic` when a timestamp is absent or out of bounds). Gamepad
 hotplug, axis motion, and button events are decoded through SDL3's gamepad
 subsystem when available.
 
+`GamepadConnected` says which gamepad came, and a new window hears of all that
+are there. `gamepad::GamepadKind` turns buttons into the names that are printed
+on it: `A` or `Cross`, `LB`, `L1` or `ZL`. It takes the type and the letters
+from SDL. SDL says A, B, X and Y also of a gamepad it does not know, so such a
+one gets names by place (`Bottom button`). One Joy-Con alone does too, because
+it is held on its side. The tests attach virtual gamepads with the numbers of
+real ones. None of it was tried with real hardware. Interface windows and
+Windows report no gamepads.
+
 Software presentation requires an exact pixel-size match. A compositor that
 overrides the requested size causes `present_bgra` to return an error with both
 sizes. Propagate it to the host, and stop software presentation once a GPU

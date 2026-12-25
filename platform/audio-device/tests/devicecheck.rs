@@ -27,7 +27,10 @@ fn example() -> PathBuf {
     } else {
         "release"
     };
-    let path = target.join(profile).join("examples").join("devicecheck");
+    let path = target
+        .join(profile)
+        .join("examples")
+        .join(format!("devicecheck{}", std::env::consts::EXE_SUFFIX));
     assert!(path.is_file(), "build examples first: {}", path.display());
     path
 }

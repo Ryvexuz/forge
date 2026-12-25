@@ -1,3 +1,4 @@
+use foundation::path::Canonical as _;
 use super::{
     CompositeProject,
     source::{Asset, directory, read, sibling},
@@ -44,8 +45,8 @@ impl CompositeProject {
     /// Save to a .comp file in the same project folder. Outputs are recomputed on demand.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let (root, file) = location(path)?;
-        if root.canonicalize().map_err(|e| e.to_string())?
-            != self.root.canonicalize().map_err(|e| e.to_string())?
+        if root.canonical().map_err(|e| e.to_string())?
+            != self.root.canonical().map_err(|e| e.to_string())?
         {
             return Err("save beside the source assets".into());
         }

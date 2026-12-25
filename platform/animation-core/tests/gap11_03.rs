@@ -548,6 +548,7 @@ fn step_interpolation_holds_previous_keyframe_and_clamps() {
             rotation: Some(TrackKeys::Step(vec![(0.0, r0), (1.0, r1), (2.0, r2)])),
             scale: Some(TrackKeys::Step(vec![(0.0, s0), (1.0, s1), (2.0, s2)])),
         }],
+        recording: None,
     };
     assert_eq!(
         clip.tracks[0].translation.as_ref().unwrap().mode(),
@@ -1211,6 +1212,7 @@ fn sampled_clip_linear_handles_non_finite_times() {
             rotation: Some(TrackKeys::Linear(vec![(0.0, r0), (1.0, r1), (2.0, r2)])),
             scale: Some(TrackKeys::Linear(vec![(0.0, s0), (1.0, s1), (2.0, s2)])),
         }],
+        recording: None,
     };
 
     for (time, looping) in [
