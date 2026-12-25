@@ -330,10 +330,10 @@ fn hundreds_of_lamps_each_light_their_own_place() {
             a.abs_diff(b)
         });
         assert!(gap.max().unwrap() <= 1);
-        // The light of one lamp on the floor, summed up by hand and spread over its 16 square
-        // metres, is a radiance of 0.0496, which the Neutral curve shows as 33.
+        // Added up by hand over the picture: for each point the falloff of every lamp in range,
+        // times 0.6 * 0.96 / pi for the matte floor, through the Neutral curve and sRGB.
         let light = mean(&all, 0..256, 0..256)[1];
-        assert!((light - 33.2).abs() < 1.0, "{light} at {at:?}");
+        assert!((light - 29.9).abs() < 1.0, "{light} at {at:?}");
     }
 }
 
