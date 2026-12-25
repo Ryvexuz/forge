@@ -35,6 +35,8 @@ const CATCH_UP: u32 = 120;
 const GOODBYE: Duration = Duration::from_millis(400);
 /// Steps between two writes of a saved game that keeps changing.
 const SAVE_EVERY: u32 = 60;
+/// The same with a level that is remembered, which is more work.
+const REMEMBER_EVERY: u32 = 600;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -196,7 +198,8 @@ impl Game {
         self.begin_level()
     }
 
-    /// Goes to the start of a level. Saved values stay. In a game that joined another one, the
+    /// Goes to a level. Saved values stay, and a level that says `remember` is as it was left. The
+    /// level that is being played starts over, as if nothing had happened in it. In a game that joined another one, the
     /// server says where to go.
     pub fn start_level(&mut self, name: &str) -> Result<(), String> {
         if matches!(self.line, Line::Client(_)) {
@@ -207,8 +210,10 @@ impl Game {
 
     fn go_to(&mut self, name: &str) -> Result<(), String> {
         let level = if name == self.level_name() {
+            self.world.saves.keep_level(name, None);
             self.world.level.clone()
         } else {
+            self.world.remember(&self.scripts);
             let linked = !matches!(self.line, Line::None);
             let files = self.world.files.clone();
             Rc::new(self.project.loader(name, files, linked)?.run()?)
@@ -368,19 +373,48 @@ impl Game {
         }
         let change = self.world.change.take();
         self.since_save += 1;
-        if self.world.saves.changed()
-            && (self.since_save >= SAVE_EVERY || change.is_some())
-            && let Err(error) = self.save()
-        {
-            // The values are still in memory. Later attempts may work, so the game goes on.
-            self.world.log(LogLevel::Error, &error);
-        }
+        let moves_on = change.is_some();
         match change {
-            Some(LevelRequest::Restart) => self.enter(self.world.level.clone())?,
+            Some(LevelRequest::Restart) => {
+                let name = self.level_name().to_owned();
+                self.start_level(&name)?;
+            }
             Some(LevelRequest::Load(name)) => self.start_level(&name)?,
             _ => {}
         }
+        if let Err(error) = self.save_sometimes(moves_on) {
+            // The values are still in memory. Later attempts may work, so the game goes on.
+            self.world.log(LogLevel::Error, &error);
+        }
         Ok(true)
+    }
+
+    /// Writes the saved game if it is time to.
+    fn save_sometimes(&mut self, now: bool) -> Result<(), String> {
+        let world = &mut self.world;
+        world.saves.outcome()?;
+        if now {
+            // The level is new and has nothing to remember yet.
+            self.since_save = 0;
+            return world.saves.write();
+        }
+        // Values and level belong together: what was taken out of a chest is not in it any more.
+        let remembers = world.remembers();
+        let every = if remembers {
+            REMEMBER_EVERY
+        } else {
+            SAVE_EVERY
+        };
+        if self.since_save < every || !(remembers || world.saves.changed()) {
+            return Ok(());
+        }
+        self.since_save = 0;
+        world.remember(&self.scripts);
+        match world.stream.is_smooth() {
+            true => world.saves.write_beside(&world.crew),
+            false => world.saves.write()?,
+        }
+        Ok(())
     }
 
     fn use_menu(&mut self) {
@@ -420,6 +454,7 @@ impl Game {
     /// Writes the saved game now. A game that ends should do this.
     pub fn save(&mut self) -> Result<(), String> {
         self.since_save = 0;
+        self.world.remember(&self.scripts);
         self.world.saves.write()
     }
 

@@ -17,6 +17,7 @@ mod input;
 mod kept;
 mod letters;
 mod map;
+mod memory;
 mod models;
 mod net;
 mod online;

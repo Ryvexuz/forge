@@ -24,6 +24,7 @@ use live_link::level_document::{
 use super::assets::{Need, needs};
 use super::kept::{Kept, Member};
 use super::map::{Area, Cell, Home, cell_of, places};
+use super::memory::Memory;
 use super::state::{STEP, World};
 
 /// Steps between two looks at what is near.
@@ -159,6 +160,30 @@ impl Stream {
 
     pub fn is_smooth(&self) -> bool {
         self.smooth
+    }
+
+    /// Everything is as it was. The groups are put into the world with the others.
+    pub fn recall(&mut self, document: &LevelDocument, memory: &Memory) {
+        for (name, on) in &memory.layers {
+            if let Some(layer) = self.layers.get_mut(name) {
+                *layer = *on;
+            }
+        }
+        self.gone.clone_from(&memory.gone);
+        for (root, kept) in &memory.groups {
+            let exists = match &kept.prefab {
+                Some(prefab) => document.prefabs.contains_key(prefab),
+                None => document.entities.contains_key(root),
+            };
+            if !exists {
+                continue;
+            }
+            self.kept.insert(*root, kept.clone());
+            if kept.prefab.is_some() {
+                let home = self.home(None, kept.at, kept.at);
+                self.lay_down(*root, home);
+            }
+        }
     }
 
     /// Whether anything ever sleeps.

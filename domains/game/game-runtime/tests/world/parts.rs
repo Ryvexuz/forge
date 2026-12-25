@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use foundation::vec::Vec3;
-use game_runtime::world::{Game, GameOptions, Project, STEP};
-use game_script::GameHost as _;
+use game_runtime::world::{Game, GameOptions, Project, STEP, Saves};
+use game_script::{GameHost as _, ScriptValue};
 
 use crate::support::{Folder, key_and_door, position, start, step, wait};
 
@@ -37,8 +37,7 @@ fn plates(world: &str, rest: &str) -> String {
 }
 
 struct Case {
-    /// Gone with the case.
-    _folder: Folder,
+    folder: Folder,
     level: PathBuf,
 }
 
@@ -56,10 +55,7 @@ impl Case {
             assets.push((*name, path.as_str()));
         }
         let level = folder.level("world", &assets, body);
-        Self {
-            _folder: folder,
-            level,
-        }
+        Self { folder, level }
     }
 
     fn start(&self) -> Game {
@@ -71,7 +67,7 @@ fn walk(game: &mut Game, metres: f32) {
     let speed = 40.0;
     let id = game.world().find_by_name("Walker").unwrap();
     let from = position(game, "Walker").x;
-    let way = |x: f32| game_script::ScriptValue::Vec3([x, 0.0, 0.0]);
+    let way = |x: f32| ScriptValue::Vec3([x, 0.0, 0.0]);
     let world = game.world_mut();
     let toward = way(speed * metres.signum());
     world.set_property(id, "way", Some(toward)).unwrap();
@@ -235,8 +231,124 @@ fn what_was_changed_stays_so() {
     assert_eq!(lines, expected);
     assert_eq!(
         game.world().property(11, "lid"),
-        Some(game_script::ScriptValue::Text("knock".to_owned()))
+        Some(ScriptValue::Text("knock".to_owned()))
     );
+}
+
+/// Plays, ends and goes on, with and without parts.
+#[test]
+fn a_level_that_remembers_goes_on_where_it_was() {
+    let keeper = r#"
+        local state = persist({ visits = 0 })
+        function start() print("start") end
+        function on_return() state.visits += 1 print("return", state.visits) end
+        function on_event(name)
+            if name == "away" then game.load_level("other") return end
+            if name == "again" then game.restart() return end
+            entity:set("open", true)
+            local coin = world.find("Coin")
+            if coin then coin:destroy() end
+            world.set_layer("night", true)
+            world.spawn("sack", vector.create(28, 1, 3), { properties = { coins = 7 } })
+            save.set("coins", 1)
+        end
+    "#;
+    for parts in ["parts 16 reach 48", "gravity 0 -9.81 0"] {
+        let case = Case::new(
+            "remember",
+            &[("keeper", keeper)],
+            &format!(
+                "prefab sack\n  node 1 \"Sack\"\n{}",
+                plates(
+                    &format!("{parts}\n  remember\n  layer night off"),
+                    "entity 11 \"Chest\"\n  always\n  script keeper\n\
+                     entity 12 \"Coin\"\n  position 24 0 0\n\
+                     entity 13 \"Ghost\"\n  position 24 0 0\n  layer night\n"
+                )
+            ),
+        );
+        let keeper = [("keeper", "keeper.luau")];
+        let back = "entity 11 \"Chest\"\n  script keeper\n";
+        case.folder.level("other", &keeper, back);
+        let data = case.folder.0.join("data");
+        let play = || {
+            let options = GameOptions {
+                saves: Saves::open(&data, "one").unwrap(),
+                ..GameOptions::default()
+            };
+            let mut game = Game::new(Project::open(&case.level).unwrap(), options).unwrap();
+            wait(&mut game, 12);
+            game
+        };
+        let tell = |game: &mut Game, name: &str| {
+            let event = game_script::Event {
+                name: name.to_owned(),
+                data: None,
+                sender: None,
+            };
+            game.send_event(Some(11), event);
+            wait(game, 12);
+        };
+        let said = |game: &mut Game| {
+            let log = game.world_mut().take_log();
+            let lines = log
+                .iter()
+                .map(|(_, l)| l.split_once(": ").unwrap().1.to_owned());
+            lines.collect::<Vec<_>>()
+        };
+        let as_left = |game: &Game, far: bool| {
+            assert_eq!(
+                game.world().property(11, "open"),
+                Some(ScriptValue::Bool(true))
+            );
+            assert!(!has(game, "Coin") && has(game, "Walker"));
+            assert_eq!(has(game, "Sack"), !far || parts.starts_with("gravity"));
+            assert_eq!(has(game, "Ghost"), !far || parts.starts_with("gravity"));
+        };
+
+        let mut game = play();
+        assert!(has(&game, "Coin") && !has(&game, "Ghost"));
+        tell(&mut game, "open");
+        as_left(&game, false);
+        walk(&mut game, 400.0);
+        let at = position(&game, "Walker");
+        game.save().unwrap();
+        drop(game);
+
+        let mut game = play();
+        assert_eq!(said(&mut game), ["return 1"]);
+        assert!((position(&game, "Walker") - at).length() < 0.01);
+        as_left(&game, true);
+        walk(&mut game, -390.0);
+        as_left(&game, false);
+        let sack = game.world().find_by_name("Sack").unwrap();
+        assert_eq!(
+            game.world().property(sack, "coins"),
+            Some(ScriptValue::Number(7.0))
+        );
+        // Something new gets a number of its own.
+        tell(&mut game, "open");
+        let entities = game.world().entities().iter();
+        let sacks = entities.filter(|(_, entity)| entity.name == "Sack").count();
+        assert_eq!(sacks, 2);
+
+        // Another level in between, and a crash right after.
+        tell(&mut game, "away");
+        assert_eq!(game.level_name(), "other");
+        drop(game);
+        let mut game = play();
+        as_left(&game, false);
+        assert_eq!(game.level_name(), "world");
+        assert_eq!(said(&mut game), ["return 2"]);
+
+        // To start over is to forget.
+        tell(&mut game, "again");
+        assert_eq!(said(&mut game), ["start"]);
+        assert!(has(&game, "Coin") && !has(&game, "Sack") && !has(&game, "Ghost"));
+        assert_eq!(game.world().saved("coins"), Some(&ScriptValue::Number(1.0)));
+        drop(game);
+        assert!(has(&play(), "Coin"));
+    }
 }
 
 #[test]

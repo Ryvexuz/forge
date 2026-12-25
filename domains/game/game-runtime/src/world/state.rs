@@ -13,7 +13,7 @@ use game_script::space::{place, unplace};
 use game_script::{
     AnimationRequest, Call, CallTarget, Contact, EntityId, Event, FIRST_LOCAL_ID, GameHost,
     LevelRequest, LoadPoint, LogLevel, Menu, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
-    ScreenText, ScriptBinding, ScriptValue, Side, SoundRequest, Spawned,
+    ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, Side, SoundRequest, Spawned,
 };
 use live_link::level_document::{
     AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -24,6 +24,7 @@ use super::bodies::Bodies;
 use super::crew::Crew;
 use super::entities::{Entities, Entity};
 use super::input::{ActionState, Input};
+use super::memory::Memory;
 use super::models::{Animation, Animations};
 use super::net::party::{NewCall, NewSound, Party, PlayedClip};
 use super::net::past::Past;
@@ -131,6 +132,7 @@ impl World {
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_local: FIRST_LOCAL_ID,
         };
+        world.recall();
         let scripts = world.fill()?;
         Ok((world, scripts))
     }
@@ -155,7 +157,51 @@ impl World {
         self.change = None;
         self.next_id = FIRST_RUNTIME_ENTITY_ID;
         self.next_local = FIRST_LOCAL_ID;
+        self.recall();
         self.fill()
+    }
+
+    /// Whether the saved game keeps what this level is like.
+    pub(super) fn remembers(&self) -> bool {
+        self.level.document.world.remember && self.party.side.server
+    }
+
+    /// Puts what the level is like now into the saved game. What players own is left out, because
+    /// they get it when they come.
+    pub(super) fn remember(&mut self, scripts: &ScriptRuntime) {
+        if !self.remembers() {
+            return;
+        }
+        let mut groups = self.stream.kept.clone();
+        for (root, entity) in self.entities.iter() {
+            let other = root == TERRAIN_ENTITY || root >= FIRST_LOCAL_ID;
+            if other || entity.parent.is_some() || self.party.owners.contains_key(&root) {
+                continue;
+            }
+            let kept = self.keep(root, |id| scripts.kept(id));
+            if kept.says_something() {
+                groups.insert(root, Arc::new(kept));
+            }
+        }
+        let memory = Memory {
+            next: self.next_id,
+            layers: self.stream.layers.clone(),
+            gone: self.stream.gone.clone(),
+            groups,
+        };
+        self.saves.keep_level(&self.level.name, Some(memory));
+    }
+
+    /// Prepares a new level to be as the saved game has it.
+    fn recall(&mut self) {
+        if let Some(memory) = self
+            .saves
+            .level(&self.level.name)
+            .filter(|_| self.remembers())
+        {
+            self.next_id = memory.next.max(FIRST_RUNTIME_ENTITY_ID);
+            self.stream.recall(&self.level.document, memory);
+        }
     }
 
     pub(super) fn add_ground(&mut self, level: &LoadedLevel) -> Result<(), String> {
