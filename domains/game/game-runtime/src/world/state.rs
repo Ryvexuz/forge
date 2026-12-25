@@ -365,6 +365,7 @@ impl GameHost for World {
             return Ok(());
         }
         let mut changed = Vec::new();
+        let mut raised = Vec::new();
         self.entities
             .place(entity, transform, |_| false, &mut changed);
         for id in changed {
@@ -372,17 +373,20 @@ impl GameHost for World {
                 continue;
             };
             let at = part.world();
-            if transform.scale == old.scale {
-                self.bodies.place(id, at)?;
-            } else if let Some(collider) = &part.components.collider {
-                // Colliders cannot change their size, so a new one takes over.
-                let velocity = self.bodies.velocity(id);
-                self.bodies.remove(id);
-                let models = &self.level.models;
-                let mesh = |name: &str| models.get(name).map(|model| &model.triangles);
-                self.bodies.add(id, collider, at, mesh)?;
-                if let Some(velocity) = velocity {
-                    self.bodies.set_velocity(id, velocity)?;
+            self.bodies.place(id, at)?;
+            if transform.scale != old.scale
+                && let Some(feet) = self.bodies.resize(id, at.scale)?
+                && feet != at.translation
+            {
+                raised.push((id, Transform::new(feet, at.rotation, at.scale)));
+            }
+        }
+        for (id, at) in raised {
+            let mut above = Vec::new();
+            self.entities.place(id, at, |_| false, &mut above);
+            for child in above.into_iter().filter(|child| *child != id) {
+                if let Some(child_at) = self.entities.get(child).map(Entity::world) {
+                    self.bodies.place(child, child_at)?;
                 }
             }
         }

@@ -38,7 +38,9 @@ computer that would need more than eight steps in a frame plays in slow motion i
 | `kinematic` | moves by its velocity, or to where a script or its parent puts it, and pushes others |
 | `character MASS` | a capsule that stays upright, climbs steps and rides platforms |
 
-Setting the velocity of a character walks it. It jumps when the height part is more than before.
+Setting the velocity of a character walks it. The height part counts too: more than before is a jump
+or a ladder, while the old value, `entity.velocity.y`, leaves falling to physics. On the ground, 0
+does the same. A character that changes its size keeps its feet where they are.
 Children go with their parents, except `dynamic` ones, which only start there.
 
 ## Input
