@@ -26,6 +26,7 @@
 
 mod character;
 mod joint;
+mod mesh;
 mod query;
 mod shape;
 mod sweep;
@@ -33,5 +34,6 @@ mod types;
 mod vehicle;
 mod world;
 
+pub use mesh::{Mesh, Prepared};
 pub use types::*;
 pub use world::World;

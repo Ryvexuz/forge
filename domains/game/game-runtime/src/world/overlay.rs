@@ -9,6 +9,7 @@ use gpu::flat::{FlatClip, FlatFrame, FlatQuad, FlatRenderer, FlatSource, Letters
 use gpu::scene::Picture;
 use gpu::{GpuContext, GpuError, wgpu};
 
+use super::crew::Task;
 use super::game::Game;
 use super::project::LoadedLevel;
 
@@ -16,10 +17,18 @@ use super::project::LoadedLevel;
 #[derive(Default)]
 pub struct Overlay {
     flat: Option<FlatRenderer>,
-    /// Textures of the level by name, `None` for those that cannot be shown.
-    pictures: BTreeMap<String, Option<u32>>,
+    /// Textures of the level by name.
+    pictures: BTreeMap<String, Shown>,
     level: Option<Rc<LoadedLevel>>,
     notes: Vec<String>,
+}
+
+/// A texture of the level.
+enum Shown {
+    /// In a level with parts, files are read when they are needed, beside the game.
+    Loading(Task<Result<Picture, String>>),
+    Ready(u32),
+    Failed,
 }
 
 impl Overlay {
@@ -39,27 +48,45 @@ impl Overlay {
         }
         let flat = (self.flat).get_or_insert_with(|| FlatRenderer::new(ctx.clone(), format));
         if !(self.level.as_ref()).is_some_and(|level| Rc::ptr_eq(level, &world.level)) {
-            for picture in std::mem::take(&mut self.pictures).into_values().flatten() {
-                flat.remove_picture(picture);
+            for picture in std::mem::take(&mut self.pictures).into_values() {
+                if let Shown::Ready(picture) = picture {
+                    flat.remove_picture(picture);
+                }
             }
             self.level = Some(world.level.clone());
         }
         let pictures = paint.images.iter().map(|name| {
-            if let Some(known) = self.pictures.get(name) {
-                return *known;
-            }
-            let file = world.level.textures.get(name);
-            let added = file.ok_or_else(|| "it is not loaded".to_owned());
-            let added = added
-                .and_then(|file| Picture::from_file(file))
-                .and_then(|picture| {
-                    let added = flat.add_picture(picture.width, picture.height, &picture.rgba);
-                    added.map_err(|e| e.to_string())
-                });
-            let added =
-                added.map_err(|error| self.notes.push(format!("texture `{name}`: {error}")));
-            self.pictures.insert(name.clone(), added.ok());
-            added.ok()
+            let read = match self.pictures.get(name) {
+                Some(Shown::Ready(known)) => return Some(*known),
+                Some(Shown::Failed) => return None,
+                Some(Shown::Loading(task)) => task.poll()?.and_then(|read| read),
+                None => match world.level.textures.get(name) {
+                    Some(file) => Picture::from_file(file),
+                    None => {
+                        let (files, name) = (world.files.clone(), name.clone());
+                        let level = world.level.document.clone();
+                        let asked = name.clone();
+                        let task = world
+                            .crew
+                            .run(move || Picture::from_file(&files.bytes(&level, &asked)?));
+                        self.pictures.insert(name, Shown::Loading(task));
+                        return None;
+                    }
+                },
+            };
+            let added = read.and_then(|picture| {
+                let added = flat.add_picture(picture.width, picture.height, &picture.rgba);
+                added.map_err(|e| e.to_string())
+            });
+            let (shown, id) = match added {
+                Ok(id) => (Shown::Ready(id), Some(id)),
+                Err(error) => {
+                    self.notes.push(format!("texture `{name}`: {error}"));
+                    (Shown::Failed, None)
+                }
+            };
+            self.pictures.insert(name.clone(), shown);
+            id
         });
         let pictures: Vec<Option<u32>> = pictures.collect();
         let quads = paint.quads.iter().filter_map(|quad| {

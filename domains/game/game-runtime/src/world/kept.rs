@@ -1,0 +1,42 @@
+//! What a group of entities was like when it was put away, as far as it differs from the level.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+use game_script::{
+    AnimationRequest, EntityId, GraphValue, KeptScript, NetRules, PlayerId, ScriptValue,
+};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Kept {
+    /// For what was spawned.
+    pub prefab: Option<String>,
+    /// Where the outermost entity is.
+    pub at: Vec3,
+    pub members: BTreeMap<EntityId, Member>,
+    /// What was destroyed while the outermost entity stayed.
+    pub missing: BTreeSet<EntityId>,
+}
+
+/// One entity. What is not said is as in the level.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Member {
+    /// Next to the parent.
+    pub place: Option<Transform>,
+    pub velocity: Option<Vec3>,
+    pub properties: Option<BTreeMap<String, ScriptValue>>,
+    pub script: Option<KeptScript>,
+    pub clip: Option<AnimationRequest>,
+    /// What scripts gave its animation graph, except for triggers. The graph begins anew.
+    pub graph_values: BTreeMap<String, GraphValue>,
+    pub owner: Option<PlayerId>,
+    pub rules: Option<NetRules>,
+}
+
+impl Kept {
+    /// Whether there is anything that the level does not know.
+    pub fn says_something(&self) -> bool {
+        self.prefab.is_some() || !self.members.is_empty() || !self.missing.is_empty()
+    }
+}

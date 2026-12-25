@@ -1,6 +1,6 @@
 //! Screens that scripts build out of tables, and what happens when the player uses them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use game_ui::{Fit, Kind, Node, Prop, Span, State, When};
@@ -84,18 +84,18 @@ impl Screens {
         self.old.clear();
     }
 
-    /// Closes what an entity has shown.
-    pub fn leave(&mut self, entity: EntityId) {
+    /// Closes what some entities have shown.
+    pub fn leave(&mut self, entities: &BTreeSet<EntityId>) {
         let closing = &mut self.closing;
         self.owners.retain(|name, owner| {
-            let gone = *owner == entity;
+            let gone = entities.contains(owner);
             if gone {
                 closing.push(name.clone());
             }
             !gone
         });
-        self.handlers.retain(|_, h| h.entity != entity);
-        self.old.retain(|_, h| h.entity != entity);
+        self.handlers.retain(|_, h| !entities.contains(&h.entity));
+        self.old.retain(|_, h| !entities.contains(&h.entity));
     }
 }
 

@@ -79,7 +79,7 @@ pub fn export(
         return Err(format!("{} is already there", target.display()));
     }
     for name in project.levels.keys() {
-        project.load(name)?;
+        project.check(name)?;
     }
     let name = target
         .file_name()

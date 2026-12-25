@@ -1,22 +1,24 @@
 //! Plays a level's [`SoundCommand`]s with `game-audio`: plain sounds, event banks, interactive
 //! music, mixer buses/snapshots, reverb zones, and physics raycast occlusion.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use foundation::vec::Vec3;
 use game_audio::{
-    AudioEngine, AudioLimits, BridgeSegment, BusId, DistanceModel, EngineConfig, EventInstanceId,
-    EventPlayOptions, EventSystem, Listener, LoopRegion, MusicPlaylist, MusicSegment,
-    MusicSegmentLayer, MusicSystem, OcclusionResult, PlayParams, ReverbParams, ReverbZone,
-    ReverbZoneManager, SoundData, Source3D, SyncPoint, TransitionMode, TransitionRule, VoiceId,
+    AudioEngine, AudioLimits, BusId, DistanceModel, EngineConfig, EventInstanceId,
+    EventPlayOptions, EventSystem, Listener, LoopRegion, MusicSystem, OcclusionResult, PlayParams,
+    ReverbParams, ReverbZone, ReverbZoneManager, SoundData, Source3D, SyncPoint, VoiceId,
     ZoneBounds,
 };
 use game_script::{EntityId, GameHost as _, MusicRequest, MusicSync, Ray, StingerRequest};
 use live_link::level_document::ReverbShape;
 
-use super::bank::LevelSoundBanks;
+use super::bank::{LevelSoundBanks, MusicSegmentDef, MusicStart};
+use super::crew::Task;
 use super::game::Game;
 use super::picture::View;
 use super::project::LoadedLevel;
@@ -29,6 +31,24 @@ const BUS: BusId = BusId::Effects;
 const NEAR: f32 = 1.0;
 /// Default frames in which a stopped sound fades, so that it does not click.
 const FADE: u32 = 480;
+/// A sound that has to be read first and is later than this is left out, unless it goes on and on.
+const LATE: Duration = Duration::from_millis(500);
+/// How long a sound that was read stays without being played.
+const IDLE: Duration = Duration::from_secs(60);
+
+/// A sound file. In a level that is loaded in parts it is read when it is needed.
+enum Clip {
+    Loading(Task<Result<Arc<SoundData>, String>>),
+    /// With when it was last needed.
+    Ready(Arc<SoundData>, Instant),
+    Failed,
+}
+
+/// What goes on in the music system, which may have to wait for files.
+enum Score {
+    Music(MusicRequest),
+    Stinger(StingerRequest),
+}
 
 enum ActiveHandle {
     Plain {
@@ -47,15 +67,20 @@ enum ActiveHandle {
 pub struct Speaker {
     engine: AudioEngine,
     level: Option<Rc<LoadedLevel>>,
-    clips: BTreeMap<String, Arc<SoundData>>,
+    clips: BTreeMap<String, Clip>,
+    /// What to play as soon as its files have been read.
+    waiting: BTreeMap<u64, (Voice, Instant)>,
+    /// Music that waits in the same way, in order.
+    scores: VecDeque<(Score, Instant)>,
     banks: LevelSoundBanks,
     events: Option<EventSystem>,
     music: Option<MusicSystem>,
+    /// Whether the music system knows how one piece follows another.
+    linked: bool,
     active: BTreeMap<u64, ActiveHandle>,
     /// Tracks whether physics raycast occlusion is enabled (on by default).
     occlusion_enabled: bool,
-    /// Approximate mixer frame counter for live mode (offline mode queries the mixer directly).
-    live_frame: u64,
+    idle: Duration,
 }
 
 impl Speaker {
@@ -73,12 +98,15 @@ impl Speaker {
             engine,
             level: None,
             clips: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            scores: VecDeque::new(),
             banks: LevelSoundBanks::default(),
             events: None,
             music: None,
+            linked: false,
             active: BTreeMap::new(),
             occlusion_enabled: true,
-            live_frame: 0,
+            idle: IDLE,
         }
     }
 
@@ -89,6 +117,12 @@ impl Speaker {
     /// Enables or disables physics raycast sound occlusion (enabled by default).
     pub fn set_occlusion_enabled(&mut self, enabled: bool) {
         self.occlusion_enabled = enabled;
+    }
+
+    /// How long a sound of a level in parts stays in memory without being played. A minute, if
+    /// nothing else is said.
+    pub fn set_idle(&mut self, idle: Duration) {
+        self.idle = idle;
     }
 
     /// Carries out what the game asked for since the last frame, as heard from `view`. Returns what
@@ -116,10 +150,18 @@ impl Speaker {
         };
         failed(self.engine.set_listener(listener));
 
-        let now_frame = self.now_frame();
+        let now_frame = self.engine.frame();
         for command in commands {
-            failed(self.carry_out(command, now_frame));
+            failed(self.carry_out(game, command, now_frame));
         }
+        for error in self.collect(game, now_frame) {
+            problems.push(error);
+        }
+        let mut failed = |result: Result<(), game_audio::AudioError>| {
+            if let Err(error) = result {
+                problems.push(error.to_string());
+            }
+        };
 
         // Advance scheduled music transitions / playlists.
         let lookahead = u64::from(self.engine.sample_rate()) / 15;
@@ -145,121 +187,181 @@ impl Speaker {
                 });
             }
         }
-        self.live_frame = self
-            .live_frame
-            .saturating_add(u64::from(self.engine.sample_rate()) / 60);
         problems
     }
 
-    fn now_frame(&self) -> u64 {
-        self.engine.offline_frame().unwrap_or(self.live_frame)
-    }
-
-    /// Decodes the sounds of the level and prepares its event and music systems.
+    /// Prepares the event and music systems of the level, and decodes its sounds, unless it is
+    /// loaded in parts.
     fn read(&mut self, game: &Game) -> Vec<String> {
         self.clips.clear();
+        self.waiting.clear();
+        self.scores.clear();
         self.active.clear();
         self.events = None;
         self.music = None;
+        self.linked = false;
 
         let level = &game.world().level;
         self.banks = level.banks.clone();
         let mut problems = Vec::new();
-        let limits = AudioLimits::for_memory();
         for (name, bytes) in &level.sounds {
-            let clip = if bytes.starts_with(b"RIFF") {
-                AudioEngine::load_wav_bytes(bytes, &limits)
-            } else {
-                // The other decoders read files only.
-                let path = &level.document.assets[name].path;
-                AudioEngine::load_file(&game.project().root.join(path), &limits)
-            };
-            match clip {
-                Ok(clip) => {
-                    self.clips.insert(name.clone(), clip);
+            let path = game.project().root.join(&level.document.assets[name].path);
+            let clip = match decode(bytes, &path, self.rate_of(name)) {
+                Ok(clip) => Clip::Ready(clip, Instant::now()),
+                Err(error) => {
+                    problems.push(unplayable(name, &error));
+                    Clip::Failed
                 }
-                Err(error) => problems.push(format!("sound `{name}` cannot be played: {error}")),
-            }
+            };
+            self.clips.insert(name.clone(), clip);
         }
 
         let seed = game.seed();
         if let Some(ref merged) = self.banks.merged_events {
             match EventSystem::new(merged.clone(), seed, &mut self.engine) {
-                Ok(mut sys) => {
-                    for (name, clip) in &self.clips {
-                        sys.register_memory(name.clone(), Arc::clone(clip));
-                    }
-                    self.events = Some(sys);
-                }
+                Ok(sys) => self.events = Some(sys),
                 Err(error) => problems.push(format!("sound bank init failed: {error}")),
             }
         }
-
         if !self.banks.music.segments.is_empty() {
-            let mut music = MusicSystem::new(self.engine.sample_rate(), seed ^ 0x4D55_5349_4300);
-            for (id, seg_def) in &self.banks.music.segments {
-                let mut layers = Vec::with_capacity(seg_def.layers.len());
-                let mut first_len = 0_u64;
-                let mut ok = true;
-                for ldef in &seg_def.layers {
-                    let Some(clip) = self.clips.get(&ldef.sound) else {
-                        ok = false;
-                        break;
-                    };
-                    if first_len == 0 {
-                        first_len = clip.frames() as u64;
-                    }
-                    let mut layer =
-                        MusicSegmentLayer::new(ldef.name.clone(), Arc::clone(clip), ldef.gain);
-                    if let Some((ref pname, ref curve)) = ldef.param_curve {
-                        layer = layer.with_param_curve(pname.clone(), curve.clone());
-                    }
-                    layers.push(layer);
-                }
-                if !ok || layers.is_empty() {
-                    continue;
-                }
-                let length = seg_def.length_frames.unwrap_or(first_len).max(1);
-                let mut seg =
-                    MusicSegment::new(id.clone(), seg_def.bpm, seg_def.time_sig, length, layers);
-                seg.markers.extend(seg_def.markers.iter().copied());
-                music.add_segment(seg);
-            }
-            let sr = self.engine.sample_rate() as f32;
-            for t in &self.banks.music.transitions {
-                let fade_frames = (t.fade_secs * sr).round() as u32;
-                let mode = if fade_frames == 0 {
-                    TransitionMode::Cut
-                } else {
-                    TransitionMode::Crossfade { fade_frames }
-                };
-                let stinger = t
-                    .stinger
-                    .as_deref()
-                    .and_then(|s| self.clips.get(s).cloned());
-                let bridge = t.bridge.as_ref().and_then(|(s, gain)| {
-                    let clip = self.clips.get(s)?.clone();
-                    let len = clip.frames() as u64;
-                    Some(BridgeSegment {
-                        clip,
-                        length_frames: len,
-                        gain: *gain,
-                    })
-                });
-                music.add_transition_rule(TransitionRule {
-                    from: t.from.clone(),
-                    to: t.to.clone(),
-                    sync: t.sync,
-                    mode,
-                    stinger,
-                    bridge,
-                    match_position: t.match_position,
-                });
+            let seed = seed ^ 0x4D55_5349_4300;
+            let mut music = MusicSystem::new(self.engine.sample_rate(), seed);
+            let params = self
+                .banks
+                .merged_events
+                .iter()
+                .flat_map(|bank| &bank.params);
+            for (name, param) in params {
+                let done = music.set_param(name, param.default, None, &mut self.engine);
+                problems.extend(done.err().map(|error| error.to_string()));
             }
             self.music = Some(music);
         }
-
         problems
+    }
+
+    /// Reads those of the sounds that are not here, beside the game. Tells whether nothing has to
+    /// be waited for. What cannot be read is not waited for: that has been reported.
+    fn have(&mut self, game: &Game, sounds: &BTreeSet<String>) -> bool {
+        let mut all = true;
+        for name in sounds {
+            if !self.clips.contains_key(name) {
+                self.fetch(game, name);
+            }
+            match self.clips.get_mut(name) {
+                Some(Clip::Ready(_, used)) => *used = Instant::now(),
+                Some(Clip::Loading(_)) => all = false,
+                Some(Clip::Failed) | None => {}
+            }
+        }
+        all
+    }
+
+    fn fetch(&mut self, game: &Game, name: &str) {
+        let world = game.world();
+        let (files, document) = (world.files.clone(), world.level.document.clone());
+        let Some(asset) = document.assets.get(name) else {
+            return;
+        };
+        let path = game.project().root.join(&asset.path);
+        let (wanted, rate) = (name.to_owned(), self.rate_of(name));
+        let task = world.crew.run(move || {
+            let bytes = files.bytes(&document, &wanted)?;
+            decode(&bytes, &path, rate)
+        });
+        self.clips.insert(name.to_owned(), Clip::Loading(task));
+    }
+
+    /// The sample rate that a sound has to have, if it is music: its bars are counted in frames of
+    /// the engine.
+    fn rate_of(&self, sound: &str) -> Option<u32> {
+        let segments = self.banks.music.segments.values();
+        let mut layers = segments.flat_map(|segment| &segment.layers);
+        let music = layers.any(|layer| layer.sound == sound);
+        music.then_some(self.engine.sample_rate())
+    }
+
+    fn clip(&self, name: &str) -> Option<Arc<SoundData>> {
+        match self.clips.get(name)? {
+            Clip::Ready(clip, _) => Some(clip.clone()),
+            _ => None,
+        }
+    }
+
+    /// The files behind the name of a sound, which may be an event of a bank.
+    fn files_of(&self, sound: &str) -> BTreeSet<String> {
+        let events = self.events.iter().flat_map(|sys| &sys.bank().events);
+        let mut events = events.filter(|(name, _)| *name == sound);
+        match events.next() {
+            Some((_, event)) => event.required_paths(),
+            None => BTreeSet::from([sound.to_owned()]),
+        }
+    }
+
+    /// Takes in what was read, plays what waited for it and frees what nobody hears.
+    fn collect(&mut self, game: &Game, now_frame: u64) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (name, clip) in &mut self.clips {
+            if let Clip::Loading(task) = clip
+                && let Some(result) = task.poll()
+            {
+                *clip = match result.and_then(|result| result) {
+                    Ok(data) => Clip::Ready(data, Instant::now()),
+                    Err(error) => {
+                        problems.push(unplayable(name, &error));
+                        Clip::Failed
+                    }
+                };
+            }
+        }
+        for (handle, (voice, since)) in std::mem::take(&mut self.waiting) {
+            let endless = voice.looping || self.banks.event_loops(&voice.sound);
+            if !self.have(game, &self.files_of(&voice.sound)) {
+                self.waiting.insert(handle, (voice, since));
+            } else if (endless || since.elapsed() < LATE)
+                && let Err(error) = self.start(handle, &voice, now_frame)
+            {
+                problems.push(error.to_string());
+            }
+        }
+        if let Err(error) = self.play_scores(game, now_frame) {
+            problems.push(error.to_string());
+        }
+        let parts = |level: &Rc<LoadedLevel>| level.document.world.parts.is_some();
+        if self.level.as_ref().is_some_and(parts) {
+            self.forget();
+        }
+        problems
+    }
+
+    /// Frees what has not been needed for a while. What still plays keeps its sound.
+    fn forget(&mut self) {
+        let segments = &self.banks.music.segments;
+        for id in self.music.iter().flat_map(MusicSystem::in_use) {
+            for layer in segments.get(id).iter().flat_map(|segment| &segment.layers) {
+                if let Some(Clip::Ready(_, used)) = self.clips.get_mut(&layer.sound) {
+                    *used = Instant::now();
+                }
+            }
+        }
+        self.clips.retain(|name, clip| {
+            let keep = !matches!(clip, Clip::Ready(_, used) if used.elapsed() >= self.idle);
+            if !keep {
+                if let Some(events) = &mut self.events {
+                    events.unregister(name);
+                }
+                if let Some(music) = &mut self.music {
+                    let with = |segment: &MusicSegmentDef| {
+                        let mut layers = segment.layers.iter();
+                        layers.any(|layer| layer.sound == *name)
+                    };
+                    for (id, _) in segments.iter().filter(|(_, segment)| with(segment)) {
+                        music.remove_segment(id);
+                    }
+                }
+            }
+            keep
+        });
     }
 
     fn secs_to_frames(&self, secs: Option<f32>) -> Option<u32> {
@@ -268,11 +370,24 @@ impl Speaker {
 
     fn carry_out(
         &mut self,
+        game: &Game,
         command: SoundCommand,
         now_frame: u64,
     ) -> Result<(), game_audio::AudioError> {
         match command {
-            SoundCommand::Start(handle, voice) => self.start(handle, &voice, now_frame),
+            SoundCommand::Start(handle, voice) => {
+                if self.have(game, &self.files_of(&voice.sound)) {
+                    return self.start(handle, &voice, now_frame);
+                }
+                self.waiting.insert(handle, (voice, Instant::now()));
+                Ok(())
+            }
+            SoundCommand::Move(handle, to) if self.waiting.contains_key(&handle) => {
+                if let Some((voice, _)) = self.waiting.get_mut(&handle) {
+                    voice.at = voice.at.map(|_| to);
+                }
+                Ok(())
+            }
             SoundCommand::Move(handle, to) => match self.active.get_mut(&handle) {
                 Some(ActiveHandle::Plain {
                     voice_id,
@@ -302,7 +417,9 @@ impl Speaker {
                 handle,
             } => {
                 if let Some(h) = handle {
-                    if let Some(ActiveHandle::Event { inst_id, .. }) = self.active.get(&h)
+                    if let Some((voice, _)) = self.waiting.get_mut(&h) {
+                        voice.params.push((name, value));
+                    } else if let Some(ActiveHandle::Event { inst_id, .. }) = self.active.get(&h)
                         && let Some(ref mut sys) = self.events
                     {
                         sys.set_instance_param(*inst_id, name, value, &mut self.engine)?;
@@ -327,15 +444,23 @@ impl Speaker {
                 }
                 Ok(())
             }
-            SoundCommand::Music(req) => self.handle_music(req, now_frame),
+            SoundCommand::Music(req) => {
+                self.scores.push_back((Score::Music(req), Instant::now()));
+                self.play_scores(game, now_frame)
+            }
             SoundCommand::StopMusic(fade) => {
+                self.scores
+                    .retain(|(score, _)| matches!(score, Score::Stinger(_)));
                 let frames = self.secs_to_frames(fade).or(Some(FADE));
                 if let Some(ref mut music) = self.music {
                     music.stop(frames, &mut self.engine)?;
                 }
                 Ok(())
             }
-            SoundCommand::Stinger(req) => self.handle_stinger(req, now_frame),
+            SoundCommand::Stinger(req) => {
+                self.scores.push_back((Score::Stinger(req), Instant::now()));
+                self.play_scores(game, now_frame)
+            }
             SoundCommand::BusVolume { bus, volume, fade } => {
                 if let Some(id) = self.engine.bus_id_by_name(&bus) {
                     let frames = self.secs_to_frames(fade);
@@ -343,8 +468,13 @@ impl Speaker {
                 }
                 Ok(())
             }
-            SoundCommand::Snapshot { name, fade } => self.handle_snapshot(&name, fade),
+            SoundCommand::Snapshot { name, fade } => match self.banks.snapshots.get(&name) {
+                Some(snapshot) => snapshot.apply(fade, &mut self.engine),
+                None => Ok(()),
+            },
             SoundCommand::StopAll => {
+                self.waiting.clear();
+                self.scores.clear();
                 self.active.clear();
                 if let Some(ref mut music) = self.music {
                     let _ = music.stop(Some(FADE), &mut self.engine);
@@ -359,6 +489,7 @@ impl Speaker {
         handle: u64,
         fade_frames: Option<u32>,
     ) -> Result<(), game_audio::AudioError> {
+        self.waiting.remove(&handle);
         match self.active.remove(&handle) {
             Some(ActiveHandle::Plain { voice_id, .. }) => {
                 self.engine.stop_voice(voice_id, fade_frames)
@@ -380,6 +511,11 @@ impl Speaker {
         now_frame: u64,
     ) -> Result<(), game_audio::AudioError> {
         // 1. Prefer an event from the level's sound banks if defined.
+        for name in self.files_of(&voice.sound) {
+            if let (Some(clip), Some(sys)) = (self.clip(&name), &mut self.events) {
+                sys.register_memory(name, clip);
+            }
+        }
         if self.banks.has_event(&voice.sound)
             && let Some(ref mut sys) = self.events
         {
@@ -416,8 +552,8 @@ impl Speaker {
         }
 
         // 2. Fall back to plain sound asset.
-        let Some(clip) = self.clips.get(&voice.sound) else {
-            // Reported when the level was read.
+        let Some(clip) = self.clip(&voice.sound) else {
+            // Reported when it was read.
             return Ok(());
         };
         let place = |at: Vec3| Source3D {
@@ -446,96 +582,86 @@ impl Speaker {
                 entity: voice.entity,
             },
         );
-        self.engine.play_memory_with_params(clip.clone(), params)?;
+        self.engine.play_memory_with_params(clip, params)?;
         Ok(())
     }
 
-    fn handle_music(
-        &mut self,
-        req: MusicRequest,
-        now_frame: u64,
-    ) -> Result<(), game_audio::AudioError> {
-        let Some(ref mut music) = self.music else {
-            return Ok(());
-        };
-        let fade_frames = req
-            .fade
-            .map(|s| (s.max(0.0) * self.engine.sample_rate() as f32).round() as u32);
-        let sync_override = req.sync.map(to_sync_point);
-        let stinger_override = req
-            .stinger
-            .as_deref()
-            .and_then(|s| self.clips.get(s).cloned());
-
-        // 1. Named music state (sets layer params and optionally switches segment/playlist).
-        if let Some(state) = self.banks.music.states.get(&req.name).cloned() {
-            for (pname, val) in &state.params {
-                music.set_param(
-                    pname.clone(),
-                    *val,
-                    fade_frames.or(Some(FADE)),
-                    &mut self.engine,
-                )?;
-            }
-            if let Some(ref seg) = state.segment {
-                if music.current_segment_id() != Some(seg.as_str()) {
-                    music.request_segment_with_override(
-                        seg,
-                        now_frame,
-                        sync_override,
-                        fade_frames,
-                        stinger_override,
-                        &mut self.engine,
-                    )?;
+    /// Plays music and stingers whose files are here. Those after one that waits wait with it.
+    fn play_scores(&mut self, game: &Game, now_frame: u64) -> Result<(), game_audio::AudioError> {
+        while let Some((score, since)) = self.scores.pop_front() {
+            let (mut files, segments) = match &score {
+                Score::Music(req) => (
+                    req.stinger.iter().cloned().collect(),
+                    self.banks.music.segments_of(&req.name),
+                ),
+                Score::Stinger(req) => (BTreeSet::from([req.sound.clone()]), Vec::new()),
+            };
+            let music = &self.banks.music;
+            let pieces = segments.iter().filter_map(|id| music.segments.get(id));
+            files.extend(pieces.flat_map(|piece| piece.layers.iter().map(|l| l.sound.clone())));
+            if !segments.is_empty() && !self.linked {
+                for link in &music.transitions {
+                    files.extend(link.stinger.iter().cloned());
+                    files.extend(link.bridge.iter().map(|(sound, _)| sound.clone()));
                 }
-            } else if let Some(ref pl_name) = state.playlist
-                && let Some(pl) = self.banks.music.playlists.get(pl_name)
-            {
-                music.start_playlist(
-                    MusicPlaylist {
-                        entries: pl.segments.clone(),
-                        mode: pl.mode,
-                    },
-                    now_frame,
-                    &mut self.engine,
-                )?;
             }
-            return Ok(());
-        }
-
-        // 2. Named playlist.
-        if let Some(pl) = self.banks.music.playlists.get(&req.name) {
-            music.start_playlist(
-                MusicPlaylist {
-                    entries: pl.segments.clone(),
-                    mode: pl.mode,
-                },
-                now_frame,
-                &mut self.engine,
-            )?;
-            return Ok(());
-        }
-
-        // 3. Named segment.
-        if self.banks.music.segments.contains_key(&req.name) {
-            music.request_segment_with_override(
-                &req.name,
-                now_frame,
-                sync_override,
-                fade_frames,
-                stinger_override,
-                &mut self.engine,
-            )?;
+            if !self.have(game, &files) {
+                self.scores.push_front((score, since));
+                break;
+            }
+            match score {
+                Score::Music(req) => {
+                    self.add_segments(&segments);
+                    self.handle_music(&req)?;
+                }
+                Score::Stinger(req) if since.elapsed() < LATE => {
+                    self.handle_stinger(&req, now_frame)?;
+                }
+                Score::Stinger(_) => {}
+            }
         }
         Ok(())
+    }
+
+    /// Tells the music system about pieces whose files are here.
+    fn add_segments(&mut self, ids: &[String]) {
+        let Some(mut music) = self.music.take() else {
+            return;
+        };
+        let rate = self.engine.sample_rate();
+        for id in ids {
+            let def = self.banks.music.segments.get(id);
+            // A file that cannot be read has been reported.
+            if let Some(piece) = def.and_then(|def| def.piece(rate, |sound| self.clip(sound))) {
+                music.add_segment(piece);
+            }
+        }
+        if !ids.is_empty() && !std::mem::replace(&mut self.linked, true) {
+            for link in &self.banks.music.transitions {
+                music.add_transition_rule(link.rule(rate, |sound| self.clip(sound)));
+            }
+        }
+        self.music = Some(music);
+    }
+
+    fn handle_music(&mut self, req: &MusicRequest) -> Result<(), game_audio::AudioError> {
+        let how = MusicStart {
+            sync: req.sync.map(to_sync_point),
+            fade_frames: self.secs_to_frames(req.fade),
+            stinger: req.stinger.as_deref().and_then(|sound| self.clip(sound)),
+        };
+        let Some(music) = &mut self.music else {
+            return Ok(());
+        };
+        (self.banks.music).play(&req.name, how, music, &mut self.engine)
     }
 
     fn handle_stinger(
         &mut self,
-        req: StingerRequest,
+        req: &StingerRequest,
         now_frame: u64,
     ) -> Result<(), game_audio::AudioError> {
-        let Some(clip) = self.clips.get(&req.sound).cloned() else {
+        let Some(clip) = self.clip(&req.sound) else {
             return Ok(());
         };
         let sync = to_sync_point(req.sync);
@@ -548,36 +674,6 @@ impl Speaker {
             p.gain = req.volume;
             p.start_frame = now_frame;
             self.engine.play_memory_with_params(clip, p)?;
-        }
-        Ok(())
-    }
-
-    fn handle_snapshot(
-        &mut self,
-        name: &str,
-        fade_override: Option<f32>,
-    ) -> Result<(), game_audio::AudioError> {
-        let Some(snap) = self.banks.snapshots.get(name).cloned() else {
-            return Ok(());
-        };
-        let fade_secs = fade_override.unwrap_or(snap.default_fade_secs);
-        let fade_frames = self.secs_to_frames(Some(fade_secs));
-        for (bus_name, settings) in &snap.buses {
-            let Some(bus) = self.engine.bus_id_by_name(bus_name) else {
-                continue;
-            };
-            if let Some(vol) = settings.volume {
-                self.engine.set_bus_volume(bus, vol, fade_frames)?;
-            }
-            if let Some(mute) = settings.mute {
-                self.engine.set_bus_mute(bus, mute, fade_frames)?;
-            }
-            if let Some(lpf) = settings.low_pass_hz {
-                self.engine.set_bus_low_pass(bus, lpf)?;
-            }
-            if let Some(send) = settings.reverb_send {
-                self.engine.set_bus_reverb_send(bus, send)?;
-            }
         }
         Ok(())
     }
@@ -692,6 +788,26 @@ impl Speaker {
             }
         }
     }
+}
+
+/// Music loops, so it is converted to its `rate` without a seam.
+fn decode(bytes: &[u8], path: &Path, rate: Option<u32>) -> Result<Arc<SoundData>, String> {
+    let limits = AudioLimits::for_memory();
+    let clip = if bytes.starts_with(b"RIFF") {
+        AudioEngine::load_wav_bytes(bytes, &limits)
+    } else {
+        // The other decoders read files only.
+        AudioEngine::load_file(path, &limits)
+    };
+    let clip = clip.map_err(|e| e.to_string())?;
+    Ok(match rate {
+        Some(rate) => clip.at_rate(rate, true),
+        None => clip,
+    })
+}
+
+fn unplayable(name: &str, error: &str) -> String {
+    format!("sound `{name}` cannot be played: {error}")
 }
 
 fn to_sync_point(sync: MusicSync) -> SyncPoint {

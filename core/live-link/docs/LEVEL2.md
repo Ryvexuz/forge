@@ -57,11 +57,12 @@ entity 1 "First coin"
 
 | Block | Lines |
 |---|---|
-| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `property` |
+| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `parts`, `layer`, `remember`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `stamp`, `heights`, `row`, `layer`, `mix`, `mix-row` |
 | `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `font`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below |
+| `entity` | also `always` and `layer NAME`, see [Parts and layers](#parts-and-layers) |
 | `entity` that is a copy | `copy-of PREFAB`, then `override NODE ...` with any component line, a placement, `param`, or `without COMPONENT` |
 
 A child is placed in its parent's space, and the scales are multiplied along the child's own axes. Under a parent that is both turned
@@ -77,6 +78,28 @@ its game moves it.
 
 `property` and `param` values have a type: `bool`, `number`, `text`, `vec3`, `entity` or `asset`.
 Inside a prefab, `entity 2` means node 2 of the same prefab.
+
+## Parts and layers
+
+A level that says nothing about this is loaded as a whole. In the `world` block:
+
+```text
+parts 128 reach 384 far 2000 memory 1024
+layer market
+layer night off
+remember
+```
+
+- `parts CELL [reach METRES] [far METRES] [memory MIB]` cuts the level into squares of `CELL` metres.
+  The engine does that by itself, from the places of the entities, so the file stays one list in the
+  order of ids. Everything within `reach` of a player is loaded (usually three cells). Up to `far`,
+  simple stand-ins are drawn; without it there are none. `memory` is what models and sounds may take
+  before those that nothing uses are freed (usually 1024 MiB).
+- `layer NAME [off]` names a group of entities that scripts switch on and off.
+- `remember` keeps what changes in the level in the saved game.
+
+In an `entity` block, `always` keeps the entity loaded wherever the players are, and `layer NAME` puts
+it into a layer. Both count for the outermost entity. What hangs on it is loaded together with it.
 
 ## Ground
 
@@ -99,6 +122,8 @@ graph or effect that points at other files needs those in the table too.
 them. `LevelDocument::read_asset` checks the bytes it returns.
 
 ## Limits
+
+Cells at least 8 m wide, a `reach` of at most 32 cells, 64 layers of entities.
 
 100,000 entities in the file, 400,000 after prefabs are unfolded, 1,000 nodes per prefab, 64
 parents above an entity, 64 MiB per file. A prefab cannot contain another prefab.

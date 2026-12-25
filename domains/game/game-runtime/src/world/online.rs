@@ -201,6 +201,7 @@ pub fn serve(source: Source<'_>, slot: &str, online: &Online) -> Result<(), Stri
         saves: Saves::open(&folder, slot)?,
         seed: seed(),
         role: Role::Host(online.host(at, &folder, None)?),
+        smooth: true,
         ..GameOptions::default()
     };
     let mut game = Game::new(project, options)?;

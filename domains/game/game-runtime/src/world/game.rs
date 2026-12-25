@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use foundation::hash::Fnv1a64Hasher;
@@ -12,6 +13,7 @@ use game_script::{
 };
 use window_input::desktop::DesktopEvent;
 
+use super::crew::Task;
 use super::input::{ActionState, Input};
 use super::models::GraphEvent;
 use super::net::client::{Client, Wish};
@@ -23,7 +25,8 @@ use super::project::{LoadedLevel, Project};
 use super::saves::Saves;
 use super::screen::{Choice, Used};
 use super::sound::SoundCommand;
-use super::state::{Moment, STEP, World};
+use super::state::{Moment, STEP, Setup, World};
+use super::stream::start_scripts;
 
 /// Steps one frame may catch up on. A computer that is slower than that plays in slow motion.
 const MAX_STEPS: u32 = 8;
@@ -31,8 +34,12 @@ const MAX_STEPS: u32 = 8;
 const CATCH_UP: u32 = 120;
 /// Time to say goodbye when the program ends.
 const GOODBYE: Duration = Duration::from_millis(400);
+/// Players hear of a server that says nothing for this long.
+const SILENT: Duration = Duration::from_secs(2);
 /// Steps between two writes of a saved game that keeps changing.
 const SAVE_EVERY: u32 = 60;
+/// The same with a level that is remembered, which is more work.
+const REMEMBER_EVERY: u32 = 600;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -48,6 +55,10 @@ pub struct GameOptions {
     pub saves: Saves,
     /// Whether others take part.
     pub role: Role,
+    /// For a level that is loaded in parts: whether the game goes on while files far away are
+    /// still being read, as somebody who plays wants it. Without it the game waits for them, so
+    /// that it does not depend on how fast the computer is.
+    pub smooth: bool,
 }
 
 impl Default for GameOptions {
@@ -57,6 +68,7 @@ impl Default for GameOptions {
             seed: 1,
             saves: Saves::in_memory(),
             role: Role::Alone,
+            smooth: false,
         }
     }
 }
@@ -84,6 +96,8 @@ pub struct Game {
     /// A screen used the button that would end the game otherwise.
     back: bool,
     quit: bool,
+    /// The next level while it is being read, in a game that goes on meanwhile.
+    loading: Option<Task<Result<LoadedLevel, String>>>,
 }
 
 impl std::fmt::Debug for Game {
@@ -102,8 +116,12 @@ impl Game {
             seed,
             saves,
             role,
+            smooth,
         } = options;
-        let level = Rc::new(project.load(&project.first)?);
+        let files = Arc::new(project.files());
+        let linked = !matches!(role, Role::Alone);
+        let level = project.loader(&project.first, files.clone(), linked)?;
+        let level = Rc::new(level.run()?);
         let levels = project.levels.iter();
         let levels = levels.map(|(name, level)| (name.clone(), level.as_ref().err().cloned()));
         let input = Input::new(project.input.clone());
@@ -119,9 +137,17 @@ impl Game {
                 (Line::Client(Box::new(client)), party)
             }
         };
-        let (mut world, scripts) =
-            World::new(level.clone(), levels.collect(), input, saves, party)?;
-        world.sounds.set_seed(seed);
+        let setup = Setup {
+            levels: levels.collect(),
+            input,
+            saves,
+            party,
+            files,
+            crew: Arc::default(),
+            smooth,
+            seed,
+        };
+        let (world, scripts) = World::new(level.clone(), setup)?;
         let mut game = Self {
             scripts: ScriptRuntime::new(limits, seed),
             script_files: BTreeMap::new(),
@@ -134,11 +160,10 @@ impl Game {
             since_save: 0,
             back: false,
             quit: false,
+            loading: None,
         };
         game.add_scripts(&level)?;
-        for (id, binding) in scripts {
-            game.scripts.attach(id, binding);
-        }
+        start_scripts(&mut game.scripts, scripts);
         game.begin_level()?;
         Ok(game)
     }
@@ -172,14 +197,17 @@ impl Game {
     fn enter(&mut self, level: Rc<LoadedLevel>) -> Result<(), String> {
         self.scripts.restart(self.seed);
         self.add_scripts(&level)?;
-        for (id, binding) in self.world.enter(level, Past::default())? {
-            self.scripts.attach(id, binding);
-        }
+        let scripts = self.world.enter(level, Past::default())?;
+        start_scripts(&mut self.scripts, scripts);
         self.begin_level()
     }
 
-    /// Goes to the start of a level. Saved values stay. In a game that joined another one, the
+    /// Goes to a level. Saved values stay, and a level that says `remember` is as it was left. The
+    /// level that is being played starts over, as if nothing had happened in it. In a game that joined another one, the
     /// server says where to go.
+    ///
+    /// In a [smooth](GameOptions::smooth) game the level is there some frames later. It stands
+    /// still until then.
     pub fn start_level(&mut self, name: &str) -> Result<(), String> {
         if matches!(self.line, Line::Client(_)) {
             return Err("only the server can go to another level".to_owned());
@@ -188,12 +216,41 @@ impl Game {
     }
 
     fn go_to(&mut self, name: &str) -> Result<(), String> {
+        // Whatever was on its way is not wanted any more.
+        self.loading = None;
         let level = if name == self.level_name() {
+            self.world.saves.keep_level(name, None);
             self.world.level.clone()
         } else {
-            Rc::new(self.project.load(name)?)
+            self.world.remember(&self.scripts);
+            let linked = !matches!(self.line, Line::None);
+            let files = self.world.files.clone();
+            let loader = self.project.loader(name, files, linked)?;
+            if self.world.stream.is_smooth() {
+                self.loading = Some(self.world.crew.run(move || loader.run()));
+                return Ok(());
+            }
+            Rc::new(loader.run()?)
         };
         self.enter(level)
+    }
+
+    /// Enters the next level if it has been read.
+    fn arrive(&mut self) -> Result<(), String> {
+        let Some(result) = self.loading.as_ref().and_then(Task::poll) else {
+            return Ok(());
+        };
+        self.loading = None;
+        self.rest = 0.0;
+        let level = result.and_then(|result| result);
+        let entered = level.and_then(|level| self.enter(Rc::new(level)));
+        match &mut self.line {
+            Line::Client(client) => {
+                client.entered(&mut self.world, entered);
+                Ok(())
+            }
+            _ => entered,
+        }
     }
 
     /// Tells the size of the window, which pointer positions are measured by.
@@ -212,7 +269,9 @@ impl Game {
     /// Lets `seconds` pass and gets everything ready to be drawn. Returns how many steps it took.
     pub fn frame(&mut self, seconds: f64) -> Result<u32, String> {
         self.clock += Duration::try_from_secs_f64(seconds).unwrap_or_default();
+        self.world.stream.new_frame();
         self.receive()?;
+        self.arrive()?;
         let passed = seconds.clamp(0.0, f64::from(MAX_STEPS) * STEP);
         let (passed, most) = match &mut self.line {
             // A client that is far behind has more to make up for.
@@ -221,10 +280,14 @@ impl Game {
         };
         self.rest += passed;
         let mut steps = 0;
-        while self.rest >= STEP {
+        while self.rest >= STEP && self.loading.is_none() {
             self.rest -= STEP;
             if steps < most {
-                self.step()?;
+                if !self.try_step()? {
+                    // Time stands still until what is near has been read.
+                    self.rest = 0.0;
+                    break;
+                }
                 steps += 1;
             }
         }
@@ -238,12 +301,15 @@ impl Game {
             self.world.sounds.silence();
             return Ok(steps);
         }
+        self.world.look_far();
         let part = self.part();
         if let Line::Client(client) = &mut self.line {
             client.draws(part);
         }
         self.world.moment = Moment::Frame(part);
-        self.scripts.frame_update(&mut self.world, seconds);
+        if self.loading.is_none() {
+            self.scripts.frame_update(&mut self.world, seconds);
+        }
         self.world.moment = Moment::Step;
         let quit = self.world.input.frame_state("quit");
         let back = std::mem::take(&mut self.back);
@@ -291,6 +357,9 @@ impl Game {
                 if let Some(Wish::Enter(name)) = client.receive(self.clock, &mut self.world) {
                     let entered = self.go_to(&name);
                     self.rest = 0.0;
+                    if self.loading.is_some() {
+                        return Ok(());
+                    }
                     if let Line::Client(client) = &mut self.line {
                         client.entered(&mut self.world, entered);
                     }
@@ -305,6 +374,12 @@ impl Game {
     ///
     /// With other computers it takes [`Self::frame`], which also receives and sends.
     pub fn step(&mut self) -> Result<(), String> {
+        self.world.stream.new_frame();
+        self.try_step().map(|_| ())
+    }
+
+    /// Returns whether there was a step. There is none while something near is still being read.
+    fn try_step(&mut self) -> Result<bool, String> {
         if let Line::Client(client) = &mut self.line {
             let rest = self.rest;
             client.step(&mut self.world, &mut self.scripts, rest)?;
@@ -312,8 +387,12 @@ impl Game {
             self.world.step_feet();
             self.world.step_effects();
             self.use_screens();
-            return Ok(());
+            return Ok(true);
         }
+        if !self.world.stream(&mut self.scripts) {
+            return Ok(false);
+        }
+        self.world.deliver_kept(&mut self.scripts);
         self.world.begin_step();
         let mut time = self.scripts.time() + STEP;
         if let Line::Server(server) = &mut self.line {
@@ -343,18 +422,48 @@ impl Game {
         }
         let change = self.world.change.take();
         self.since_save += 1;
-        if self.world.saves.changed()
-            && (self.since_save >= SAVE_EVERY || change.is_some())
-            && let Err(error) = self.save()
-        {
+        let moves_on = change.is_some();
+        match change {
+            Some(LevelRequest::Restart) => {
+                let name = self.level_name().to_owned();
+                self.start_level(&name)?;
+            }
+            Some(LevelRequest::Load(name)) => self.start_level(&name)?,
+            _ => {}
+        }
+        if let Err(error) = self.save_sometimes(moves_on) {
             // The values are still in memory. Later attempts may work, so the game goes on.
             self.world.log(LogLevel::Error, &error);
         }
-        match change {
-            Some(LevelRequest::Restart) => self.enter(self.world.level.clone()),
-            Some(LevelRequest::Load(name)) => self.start_level(&name),
-            _ => Ok(()),
+        Ok(true)
+    }
+
+    /// Writes the saved game if it is time to.
+    fn save_sometimes(&mut self, now: bool) -> Result<(), String> {
+        let world = &mut self.world;
+        world.saves.outcome()?;
+        if now {
+            // The level is new and has nothing to remember yet.
+            self.since_save = 0;
+            return world.saves.write();
         }
+        // Values and level belong together: what was taken out of a chest is not in it any more.
+        let remembers = world.remembers();
+        let every = if remembers {
+            REMEMBER_EVERY
+        } else {
+            SAVE_EVERY
+        };
+        if self.since_save < every || !(remembers || world.saves.changed()) {
+            return Ok(());
+        }
+        self.since_save = 0;
+        world.remember(&self.scripts);
+        match world.stream.is_smooth() {
+            true => world.saves.write_beside(&world.crew),
+            false => world.saves.write()?,
+        }
+        Ok(())
     }
 
     /// Animation graphs go on, and scripts hear of what their clips mark.
@@ -413,6 +522,7 @@ impl Game {
     /// Writes the saved game now. A game that ends should do this.
     pub fn save(&mut self) -> Result<(), String> {
         self.since_save = 0;
+        self.world.remember(&self.scripts);
         self.world.saves.write()
     }
 
@@ -436,10 +546,20 @@ impl Game {
 
     /// What the player should know about the connection, if there is something.
     pub fn notice(&self) -> Option<String> {
+        if self.loading.is_some() {
+            return Some("Loading...".to_owned());
+        }
         match self.connection() {
             Connection::Joining => Some("Connecting...".to_owned()),
             Connection::Ended(why) => Some(format!("The connection has ended: {why}")),
-            Connection::Alone | Connection::Hosting | Connection::Playing => None,
+            Connection::Playing => {
+                let silent = match &self.line {
+                    Line::Client(client) => client.silence(),
+                    _ => Duration::ZERO,
+                };
+                (silent > SILENT).then(|| "Waiting for the server...".to_owned())
+            }
+            Connection::Alone | Connection::Hosting => None,
         }
     }
 

@@ -90,10 +90,6 @@ impl Sounds {
         }
     }
 
-    pub fn set_seed(&mut self, seed: u64) {
-        self.seed = seed;
-    }
-
     pub fn restart(&mut self) {
         self.attached.clear();
         // Nobody heard what was asked for since the last frame.

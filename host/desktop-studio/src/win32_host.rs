@@ -910,6 +910,8 @@ impl Win32Window {
                         is_pen: true,
                     });
                 }
+                // Only a window that holds the mouse sends it, and this one never does.
+                DesktopEvent::MouseMotion { .. } => {}
                 DesktopEvent::PointerUp => {
                     out.push(HostEvent::PenPressure {
                         pressure: 1.0,
