@@ -1,0 +1,380 @@
+//! Many agents together, moved exactly as the crowd wants them to.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use navigation::{AgentParams, Crowd, CrowdSettings, Geometry, Link, NavMesh, Status};
+
+fn crowd_of(places: &[(f32, f32)]) -> Crowd {
+    let mut crowd = Crowd::new(CrowdSettings::default());
+    for (id, &(x, z)) in places.iter().enumerate() {
+        crowd
+            .add(id as u64 + 1, AgentParams::default(), v(x, 0.0, z))
+            .unwrap();
+    }
+    crowd
+}
+
+#[test]
+fn an_agent_walks_around_a_box_and_stops_at_the_goal() {
+    let mut geometry = floor_only(20.0, 20.0);
+    solid(&mut geometry, v(8.0, 0.0, 6.0), v(12.0, 3.0, 13.0));
+    let surfaces = [build(geometry)];
+    let mut crowd = crowd_of(&[(4.0, 10.0)]);
+    crowd.move_to(1, v(16.0, 0.0, 10.0));
+    assert_eq!(status(&crowd, 1), Status::Planning);
+    let mut walked = 0.0;
+    for _ in 0..600 {
+        let before = crowd.state(1).unwrap().position;
+        tick(&mut crowd, &surfaces);
+        let state = crowd.state(1).unwrap();
+        walked += before.distance(state.position);
+        assert!(state.wanted.length() <= 3.5 + 1.0e-3);
+        let p = state.position;
+        assert!(
+            !(p.x > 7.7 && p.x < 12.3 && p.z > 5.7 && p.z < 13.3),
+            "in the box: {p:?}"
+        );
+    }
+    let state = crowd.state(1).unwrap();
+    assert_eq!(state.status, Status::Arrived);
+    assert!(
+        state.position.distance(v(16.0, 0.0, 10.0)) < 0.2,
+        "{state:?}"
+    );
+    assert!((walked - 14.7).abs() < 0.6, "{walked}");
+    assert_eq!(state.wanted, v(0.0, 0.0, 0.0));
+}
+
+/// Two groups that change places in a corridor 6 m wide.
+fn crossing(threads: usize) -> (Crowd, [NavMesh; 1], f32) {
+    let mut geometry = floor_only(30.0, 6.8);
+    solid(&mut geometry, v(-0.2, 0.0, -0.4), v(30.2, 2.5, 0.0));
+    solid(&mut geometry, v(-0.2, 0.0, 6.8), v(30.2, 2.5, 7.2));
+    let surfaces = [build(geometry)];
+    let mut places = Vec::new();
+    for column in 0..3u8 {
+        for row in 0..5u8 {
+            let z = 1.0 + f32::from(row) * 1.2;
+            places.push((2.0 + f32::from(column) * 1.2, z));
+            places.push((28.0 - f32::from(column) * 1.2, z));
+        }
+    }
+    let mut crowd = Crowd::new(CrowdSettings {
+        threads,
+        ..CrowdSettings::default()
+    });
+    for (id, &(x, z)) in places.iter().enumerate() {
+        let id = id as u64 + 1;
+        crowd.add(id, AgentParams::default(), v(x, 0.0, z)).unwrap();
+        crowd.move_to(id, v(30.0 - x, 0.0, z));
+    }
+    let mut closest = f32::MAX;
+    for _ in 0..1500 {
+        tick(&mut crowd, &surfaces);
+        closest = closest.min(closest_pair(&crowd));
+        for id in crowd.ids() {
+            let p = crowd.state(id).unwrap().position;
+            assert!(p.z > 0.3 && p.z < 6.5, "agent {id} in the wall: {p:?}");
+        }
+    }
+    (crowd, surfaces, closest)
+}
+
+#[test]
+fn two_groups_cross_in_a_corridor_and_all_arrive_without_overlap() {
+    let (crowd, _, closest) = crossing(1);
+    for id in crowd.ids() {
+        let state = crowd.state(id).unwrap();
+        assert_eq!(state.status, Status::Arrived, "agent {id}: {state:?}");
+    }
+    // Radius 0.4 each; 2 cm of give for the step they take towards each other.
+    assert!(closest > 0.78, "came as close as {closest}");
+}
+
+#[test]
+fn the_same_steps_give_the_same_crowd_with_any_number_of_threads() {
+    let positions = |crowd: &Crowd| -> Vec<[u32; 3]> {
+        crowd
+            .ids()
+            .map(|id| {
+                crowd
+                    .state(id)
+                    .unwrap()
+                    .position
+                    .to_array()
+                    .map(f32::to_bits)
+            })
+            .collect()
+    };
+    // Enough agents that the passes really are split between threads.
+    let run = |threads| {
+        let surfaces = [build(floor_only(40.0, 40.0))];
+        let mut crowd = Crowd::new(CrowdSettings {
+            threads,
+            ..CrowdSettings::default()
+        });
+        for i in 0..200u64 {
+            let (column, row) = ((i % 20) as f32, (i / 20) as f32);
+            let at = v(2.0 + column * 1.8, 0.0, 2.0 + row * 3.6);
+            crowd.add(i, AgentParams::default(), at).unwrap();
+            crowd.move_to(i, v(38.0 - column * 1.8, 0.0, 38.0 - row * 3.6));
+        }
+        for _ in 0..240 {
+            tick(&mut crowd, &surfaces);
+        }
+        positions(&crowd)
+    };
+    let one = run(1);
+    assert_eq!(one, run(4));
+    assert_eq!(one, run(1));
+}
+
+#[test]
+fn a_group_gets_through_a_doorway_and_spreads_out_behind_it() {
+    let mut geometry = floor_only(24.0, 12.0);
+    solid(&mut geometry, v(11.8, 0.0, -0.2), v(12.2, 2.5, 5.0));
+    solid(&mut geometry, v(11.8, 0.0, 7.0), v(12.2, 2.5, 12.2));
+    let surfaces = [build(geometry)];
+    let mut places = Vec::new();
+    for column in 0..5u8 {
+        for row in 0..6u8 {
+            places.push((2.0 + f32::from(column), 3.0 + f32::from(row)));
+        }
+    }
+    let mut crowd = crowd_of(&places);
+    let ids: Vec<u64> = crowd.ids().collect();
+    assert!(crowd.move_group(&ids, v(19.0, 0.0, 6.0), &surfaces));
+    let mut closest = f32::MAX;
+    for _ in 0..1800 {
+        tick(&mut crowd, &surfaces);
+        closest = closest.min(closest_pair(&crowd));
+    }
+    for id in crowd.ids() {
+        let state = crowd.state(id).unwrap();
+        assert_eq!(state.status, Status::Arrived, "agent {id}: {state:?}");
+        assert!(state.position.x > 13.0, "agent {id}: {state:?}");
+    }
+    assert!(closest > 0.78, "came as close as {closest}");
+}
+
+#[test]
+fn agents_sent_to_one_spot_settle_around_it() {
+    let surfaces = [build(floor_only(20.0, 20.0))];
+    let places: Vec<(f32, f32)> = (0..12u8)
+        .map(|i| (3.0 + f32::from(i % 4) * 4.0, 3.0 + f32::from(i / 4) * 6.0))
+        .collect();
+    let mut crowd = crowd_of(&places);
+    for id in 1..=12 {
+        crowd.move_to(id, v(10.0, 0.0, 10.0));
+    }
+    for _ in 0..900 {
+        tick(&mut crowd, &surfaces);
+    }
+    for id in crowd.ids() {
+        let state = crowd.state(id).unwrap();
+        assert_eq!(state.status, Status::Arrived, "agent {id}: {state:?}");
+        assert!(
+            state.position.distance(v(10.0, 0.0, 10.0)) < 3.0,
+            "{state:?}"
+        );
+    }
+    assert!(closest_pair(&crowd) > 0.78);
+}
+
+#[test]
+fn a_door_that_closes_sends_the_walkers_the_other_way() {
+    let mut geometry = floor_only(20.0, 20.0);
+    for (z0, z1) in [(-0.2, 4.0), (6.0, 14.0), (16.0, 20.2)] {
+        solid(&mut geometry, v(9.8, 0.0, z0), v(10.2, 2.5, z1));
+    }
+    let mut surfaces = [build(geometry)];
+    let mut crowd = crowd_of(&[(3.0, 4.4), (3.0, 5.6), (2.0, 5.0), (1.2, 4.6)]);
+    for id in 1..=4 {
+        crowd.move_to(id, v(17.0, 0.0, 3.0 + id as f32));
+    }
+    for _ in 0..30 {
+        tick(&mut crowd, &surfaces);
+    }
+    let mut door = Geometry::default();
+    solid(&mut door, v(9.9, 0.0, 4.0), v(10.1, 2.5, 6.0));
+    surfaces[0].set_source(100, Arc::new(door)).unwrap();
+    let report = surfaces[0].rebuild();
+    assert!(report.built > 0 && report.built <= 2, "{report:?}");
+    let mut furthest = 0.0f32;
+    for _ in 0..1200 {
+        tick(&mut crowd, &surfaces);
+        for id in crowd.ids() {
+            let p = crowd.state(id).unwrap().position;
+            assert!(
+                !(p.x > 9.5 && p.x < 10.5 && p.z > 3.0 && p.z < 7.0),
+                "agent {id} at the closed door: {p:?}"
+            );
+            furthest = furthest.max(p.z);
+        }
+    }
+    assert!(furthest > 13.5, "{furthest}");
+    for id in crowd.ids() {
+        assert_eq!(status(&crowd, id), Status::Arrived);
+    }
+}
+
+#[test]
+fn a_walker_that_cannot_get_there_says_so_and_goes_on_when_it_can() {
+    let mut geometry = floor_only(8.0, 8.0);
+    floor(&mut geometry, 12.0, 0.0, 20.0, 8.0, 0.0);
+    let mut surfaces = [build(geometry)];
+    let mut crowd = crowd_of(&[(2.0, 4.0)]);
+    crowd.move_to(1, v(18.0, 0.0, 4.0));
+    for _ in 0..300 {
+        tick(&mut crowd, &surfaces);
+    }
+    let state = crowd.state(1).unwrap();
+    assert_eq!(state.status, Status::Unreachable);
+    // The floor ends at x = 8. The surface stops the agent's radius and one
+    // voxel (the ledge) before that, and it is done 0.15 m before the end.
+    assert!(state.partial && state.position.x > 7.2, "{state:?}");
+
+    surfaces[0]
+        .set_link(3, Link::new(v(7.2, 0.0, 4.0), v(12.8, 0.0, 4.0)))
+        .unwrap();
+    let mut crossed = false;
+    for _ in 0..600 {
+        tick(&mut crowd, &surfaces);
+        let state = crowd.state(1).unwrap();
+        if let Some(hop) = state.link {
+            assert_eq!((hop.link, state.status), (3, Status::OnLink));
+            crossed = true;
+        }
+    }
+    assert!(crossed);
+    let state = crowd.state(1).unwrap();
+    assert_eq!(state.status, Status::Arrived, "{state:?}");
+    assert!(!state.partial);
+    assert!(state.position.distance(v(18.0, 0.0, 4.0)) < 0.2);
+}
+
+#[test]
+fn a_follower_keeps_its_distance_and_stop_stops() {
+    let surfaces = [build(floor_only(30.0, 30.0))];
+    let mut crowd = crowd_of(&[(10.0, 5.0), (3.0, 5.0)]);
+    assert!(crowd.follow(2, 1, 2.0));
+    assert!(!crowd.follow(2, 2, 2.0));
+    assert!(!crowd.follow(2, 99, 2.0));
+    crowd.move_to(1, v(25.0, 0.0, 25.0));
+    for _ in 0..900 {
+        tick(&mut crowd, &surfaces);
+    }
+    let (leader, follower) = (crowd.state(1).unwrap(), crowd.state(2).unwrap());
+    assert_eq!(leader.status, Status::Arrived);
+    assert_eq!(follower.status, Status::Arrived);
+    let gap = leader.position.distance(follower.position);
+    assert!(gap > 0.78 && gap <= 2.05, "{gap}");
+    crowd.move_to(1, v(5.0, 0.0, 25.0));
+    for _ in 0..120 {
+        tick(&mut crowd, &surfaces);
+    }
+    assert_eq!(status(&crowd, 2), Status::Moving);
+    assert!(crowd.stop(2));
+    for _ in 0..30 {
+        tick(&mut crowd, &surfaces);
+    }
+    assert_eq!(status(&crowd, 2), Status::Idle);
+    assert_eq!(crowd.state(2).unwrap().wanted.length(), 0.0);
+}
+
+#[test]
+fn a_goal_that_moves_is_followed_without_a_new_search_each_step() {
+    let surfaces = [build(floor_only(30.0, 30.0))];
+    let mut crowd = crowd_of(&[(3.0, 3.0)]);
+    for step in 0..600 {
+        let goal = v(10.0 + step as f32 * 0.02, 0.0, 15.0);
+        crowd.move_to(1, goal);
+        tick(&mut crowd, &surfaces);
+        if step > 0 {
+            assert_ne!(status(&crowd, 1), Status::Planning, "step {step}");
+        }
+    }
+    let end = crowd.state(1).unwrap().position;
+    assert!(end.distance(v(22.0, 0.0, 15.0)) < 0.3, "{end:?}");
+}
+
+#[test]
+fn walkers_go_around_a_moving_obstacle_and_unusable_input_changes_nothing() {
+    let surfaces = [build(floor_only(20.0, 10.0))];
+    let mut crowd = crowd_of(&[(2.0, 5.0)]);
+    crowd.move_to(1, v(18.0, 0.0, 5.0));
+    let mut obstacle = v(14.0, 0.0, 5.1);
+    let velocity = v(-1.5, 0.0, 0.0);
+    let mut closest = f32::MAX;
+    for _ in 0..600 {
+        assert!(crowd.set_obstacle(7, obstacle, velocity, 0.6, 1.8));
+        tick(&mut crowd, &surfaces);
+        obstacle += velocity * STEP;
+        closest = closest.min(crowd.state(1).unwrap().position.distance(obstacle));
+    }
+    assert_eq!(status(&crowd, 1), Status::Arrived);
+    assert!(closest > 0.98, "{closest}");
+    assert!(crowd.remove_obstacle(7));
+
+    let nan = v(f32::NAN, 0.0, 0.0);
+    assert!(!crowd.move_to(1, nan));
+    assert!(!crowd.set_state(1, nan, nan));
+    assert!(!crowd.set_obstacle(1, nan, nan, 1.0, 1.0));
+    assert!(crowd.add(2, AgentParams::default(), nan).is_err());
+    let bad = AgentParams {
+        radius: f32::NAN,
+        ..AgentParams::default()
+    };
+    assert!(crowd.add(2, bad, v(1.0, 0.0, 1.0)).is_err());
+    crowd.step(&surfaces, f32::NAN);
+    crowd.step(&surfaces, 0.0);
+    assert_eq!(crowd.len(), 1);
+
+    // No ground, or no such surface.
+    crowd
+        .add(3, AgentParams::default(), v(100.0, 0.0, 100.0))
+        .unwrap();
+    let nowhere = AgentParams {
+        surface: 4,
+        ..AgentParams::default()
+    };
+    crowd.add(4, nowhere, v(5.0, 0.0, 5.0)).unwrap();
+    crowd.move_to(3, v(5.0, 0.0, 5.0));
+    crowd.move_to(4, v(8.0, 0.0, 5.0));
+    crowd.step(&surfaces, STEP);
+    for id in [3, 4] {
+        let state = crowd.state(id).unwrap();
+        assert_eq!(
+            (state.status, state.wanted),
+            (Status::OffMesh, v(0.0, 0.0, 0.0))
+        );
+    }
+}
+
+#[test]
+fn many_searches_take_turns() {
+    let surfaces = [build(floor_only(30.0, 30.0))];
+    let mut crowd = Crowd::new(CrowdSettings {
+        paths_per_step: 2,
+        ..CrowdSettings::default()
+    });
+    for i in 0..7u64 {
+        crowd
+            .add(i, AgentParams::default(), v(2.0 + i as f32 * 2.0, 0.0, 2.0))
+            .unwrap();
+        crowd.move_to(i, v(2.0 + i as f32 * 2.0, 0.0, 25.0));
+    }
+    let planning = |crowd: &Crowd| {
+        crowd
+            .ids()
+            .filter(|&id| status(crowd, id) == Status::Planning)
+            .count()
+    };
+    for left in [5, 3, 1, 0] {
+        tick(&mut crowd, &surfaces);
+        assert_eq!(planning(&crowd), left);
+    }
+}

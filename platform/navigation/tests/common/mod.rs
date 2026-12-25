@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use foundation::vec::Vec3;
-use navigation::{AgentShape, BuildSettings, Filter, Geometry, NavMesh, Path};
+use navigation::{AgentShape, BuildSettings, Crowd, Filter, Geometry, NavMesh, Path, Status};
 
 pub fn v(x: f32, y: f32, z: f32) -> Vec3 {
     Vec3::new(x, y, z)
@@ -98,4 +98,56 @@ pub fn build(geometry: Geometry) -> NavMesh {
 
 pub fn path(mesh: &NavMesh, from: Vec3, to: Vec3) -> Path {
     mesh.find_path(from, to, &Filter::default()).unwrap()
+}
+
+pub const STEP: f32 = 1.0 / 60.0;
+
+/// Moves every agent exactly as the crowd wants it to, which is what a body
+/// that nothing stops would do, and carries it over links at once.
+pub fn tick(crowd: &mut Crowd, surfaces: &[NavMesh]) {
+    crowd.step(surfaces, STEP);
+    let ids: Vec<u64> = crowd.ids().collect();
+    for id in ids {
+        let state = crowd.state(id).unwrap();
+        let (mut position, mut velocity) = (state.position + state.wanted * STEP, state.wanted);
+        if state.status == Status::OnLink
+            && let Some(hop) = state.link
+        {
+            // A jump of 4 metres a second.
+            let way = hop.to - state.position;
+            let most = 4.0 * STEP;
+            velocity = way * (4.0 / way.length().max(most * 4.0));
+            position = if way.length() <= most {
+                hop.to
+            } else {
+                state.position + way.normalize() * most
+            };
+        } else if let Some(mesh) = surfaces.first()
+            && let Some(ground) = mesh.nearest(position, mesh.default_extent(), &Filter::default())
+        {
+            position.y = ground.position.y;
+        }
+        assert!(crowd.set_state(id, position, velocity));
+    }
+}
+
+/// The smallest distance between the centres of any two agents, on the ground.
+pub fn closest_pair(crowd: &Crowd) -> f32 {
+    let positions: Vec<Vec3> = crowd
+        .ids()
+        .map(|id| crowd.state(id).unwrap().position)
+        .collect();
+    let mut closest = f32::MAX;
+    for (i, a) in positions.iter().enumerate() {
+        for b in &positions[i + 1..] {
+            if (a.y - b.y).abs() < 1.0 {
+                closest = closest.min(((a.x - b.x).powi(2) + (a.z - b.z).powi(2)).sqrt());
+            }
+        }
+    }
+    closest
+}
+
+pub fn status(crowd: &Crowd, id: u64) -> Status {
+    crowd.state(id).unwrap().status
 }

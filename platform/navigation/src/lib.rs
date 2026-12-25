@@ -3,7 +3,9 @@
 //! A [`NavMesh`] turns triangles into the surface one [`AgentShape`] can walk
 //! on, in tiles that are built again only when what lies over them changes, and
 //! answers questions about it: the closest walkable point, paths with area
-//! costs and links, straight walks, random points.
+//! costs and links, straight walks, random points. A [`Crowd`] leads many
+//! agents over such surfaces and keeps them out of each other's way; it says
+//! how fast each wants to go and leaves the moving to the game.
 //!
 //! +Y is up and the units are metres and seconds. The same calls with the same
 //! input give the same results on the same build, with any number of threads.
@@ -40,8 +42,10 @@
 #![forbid(unsafe_code)]
 
 mod build;
+mod crowd;
 mod geom;
 mod mesh;
+mod orca;
 mod path;
 mod query;
 mod save;
@@ -49,6 +53,7 @@ mod tile;
 mod types;
 mod workers;
 
+pub use crowd::{AgentParams, AgentState, Crowd, CrowdSettings, Status};
 pub use mesh::{BuildReport, NavMesh};
 pub use path::{Hop, NavPoint, Path, PathError, PathPoint, Step, Wall};
 pub use tile::PolyRef;
