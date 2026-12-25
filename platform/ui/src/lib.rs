@@ -14,6 +14,7 @@ pub mod access;
 pub mod app;
 pub mod commands;
 pub mod controls;
+pub mod document;
 pub mod edit;
 mod focus;
 pub mod fonts;

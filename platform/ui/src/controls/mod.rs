@@ -16,6 +16,8 @@ pub mod grid;
 pub mod menu;
 pub mod number;
 pub mod palette;
+pub mod parts;
+pub mod points;
 pub mod progress;
 pub mod property;
 pub mod ruler;
