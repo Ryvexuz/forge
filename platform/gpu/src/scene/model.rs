@@ -1,0 +1,617 @@
+//! Reads glTF models into what the GPU takes. All of the slow work happens here, away from the
+//! renderer, so a model can be prepared on another thread.
+use super::{Rows, Vec3, cross, dot, sub, unit};
+use mediaio::image::{Image, SampleFormat};
+use mediaio::limits::DecodeLimits;
+use mediaio::{jpeg::decode_jpeg, png::decode_png};
+use scene::gltf::{GlbDocument, GlbMaterial, GlbPrimitive, GlbSampler, GlbTextureInfo};
+use std::collections::BTreeMap;
+
+/// Largest pictures a model may bring.
+const LIMITS: DecodeLimits = DecodeLimits {
+    max_width: 16384,
+    max_height: 16384,
+    max_pixels: 1 << 28,
+    max_bytes: 1 << 30,
+    ..DecodeLimits::standard_4k()
+};
+
+/// A model that is ready to be uploaded with [`super::SceneRenderer::add_model`].
+///
+/// Everything of a glTF 2.0 file is kept that bears on how it looks: all core maps, both sets of
+/// texture coordinates, vertex colours, skins, morph targets and the `KHR` material extensions
+/// that [`GlbMaterial`] lists. Cameras, lights and animations are left to the caller.
+#[derive(Clone, Debug)]
+pub struct Model {
+    pub(super) positions: Vec<Vec3>,
+    /// Normal and tangent.
+    pub(super) frames: Vec<[u32; 2]>,
+    pub(super) looks: Vec<PackedLook>,
+    pub(super) indices: Vec<u32>,
+    /// Joints and weights, or empty when nothing bends.
+    pub(super) skin: Vec<[u16; 8]>,
+    /// Nine numbers for each vertex of each morph target: position, normal, tangent.
+    pub(super) deltas: Vec<f32>,
+    pub(super) parts: Vec<Part>,
+    pub(super) materials: Vec<GlbMaterial>,
+    pub(super) samplers: Vec<GlbSampler>,
+    /// For each texture, its picture in `images`.
+    pub(super) textures: Vec<Option<usize>>,
+    pub(super) images: Vec<Option<Picture>>,
+    /// Where the file itself puts each joint.
+    pub(super) rest: Vec<Rows>,
+}
+
+/// Two sets of texture coordinates and a colour.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct PackedLook {
+    pub uv: [f32; 4],
+    pub color: u32,
+}
+
+/// A decoded picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    /// Four bytes for each pixel, top row first.
+    pub rgba: Vec<u8>,
+}
+
+impl Picture {
+    /// Reads a PNG or JPEG file.
+    pub fn from_file(bytes: &[u8]) -> Result<Self, String> {
+        decode_picture(bytes).map_err(|e| format!("the picture {e}"))
+    }
+
+    pub(super) fn check(&self, limit: u32) -> Result<(), String> {
+        let (width, height) = (self.width, self.height);
+        if width.min(height) == 0 || width.max(height) > limit {
+            return Err(format!("a picture of {width} by {height} pixels"));
+        }
+        if self.rgba.len() != width as usize * height as usize * 4 {
+            let count = self.rgba.len();
+            return Err(format!("{count} bytes for {width} by {height} pixels"));
+        }
+        Ok(())
+    }
+}
+
+/// Triangles with one material at one place in the model.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Part {
+    pub geometry: Geometry,
+    pub material: usize,
+    /// From the part to the model. The skeleton alone places what hangs on it.
+    pub transform: Rows,
+    pub skinned: bool,
+    pub weights: Vec<f32>,
+}
+
+/// Triangles that several parts may share.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Geometry {
+    pub first_index: u32,
+    pub indices: u32,
+    pub first_vertex: u32,
+    pub vertices: u32,
+    pub targets: u32,
+    /// Where its morph targets start in `Model::deltas`.
+    pub deltas: u32,
+    pub center: Vec3,
+    pub radius: f32,
+    pub half: Vec3,
+    /// How far each morph target moves any vertex.
+    pub reach: Vec<f32>,
+    /// Joints with the sphere of vertices that hang on each.
+    pub joints: Vec<(u32, Vec3, f32)>,
+    pub tangents: bool,
+}
+
+pub(super) const IDENTITY: Rows = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+];
+
+/// The matrix that does what `first` does and then what `then` does.
+pub(super) fn after(then: &Rows, first: &Rows) -> Rows {
+    std::array::from_fn(|r| {
+        std::array::from_fn(|c| {
+            let turned: f32 = (0..3).map(|k| then[r][k] * first[k][c]).sum();
+            turned + if c == 3 { then[r][3] } else { 0.0 }
+        })
+    })
+}
+
+pub(super) fn moved(rows: &Rows, p: Vec3) -> Vec3 {
+    rows.map(|[x, y, z, w]| x * p[0] + y * p[1] + z * p[2] + w)
+}
+
+/// The most that a matrix lengthens anything.
+pub(super) fn stretch(rows: &Rows) -> f32 {
+    let column = |k: usize| [rows[0][k], rows[1][k], rows[2][k]];
+    let [x, y, z] = [column(0), column(1), column(2)];
+    let square = [x, y, z].map(|c| dot(c, c));
+    let longest = square.into_iter().fold(0.0, f32::max);
+    let skew = dot(x, y).abs() + dot(y, z).abs() + dot(z, x).abs();
+    // Without shear the longest axis bounds the stretch. Otherwise their sum does.
+    if skew < 1e-3 * longest {
+        longest.sqrt()
+    } else {
+        square.iter().sum::<f32>().sqrt()
+    }
+}
+
+/// Whether a matrix turns things inside out.
+pub(super) fn mirrors(rows: &Rows) -> bool {
+    let [x, y, z] = rows.map(|[a, b, c, _]| [a, b, c]);
+    dot(x, cross(y, z)) < 0.0
+}
+
+fn narrow(rows: &[[f64; 4]; 4]) -> Rows {
+    std::array::from_fn(|r| rows[r].map(|v| v as f32))
+}
+
+/// Eight faces of an octahedron, unfolded into a square. packed.wgsl undoes it.
+pub(super) fn pack_direction(v: Vec3) -> u32 {
+    let n = unit(v, [0.0, 1.0, 0.0]);
+    let len = n[0].abs() + n[1].abs() + n[2].abs();
+    let (mut x, mut z) = (n[0] / len, n[2] / len);
+    if n[1] < 0.0 {
+        (x, z) = ((1.0 - z.abs()).copysign(x), (1.0 - x.abs()).copysign(z));
+    }
+    let snorm = |v: f32| u32::from((v.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16);
+    snorm(x) | snorm(z) << 16
+}
+
+fn pack_tangent([x, y, z, w]: [f32; 4]) -> u32 {
+    pack_direction([x, y, z]) & !1 | u32::from(w < 0.0)
+}
+
+/// Sphere around the middle of the bounding box.
+pub(super) fn sphere(points: impl Iterator<Item = Vec3> + Clone) -> (Vec3, f32) {
+    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for p in points.clone() {
+        lo = std::array::from_fn(|k| lo[k].min(p[k]));
+        hi = std::array::from_fn(|k| hi[k].max(p[k]));
+    }
+    if lo[0] > hi[0] {
+        return ([0.0; 3], 0.0);
+    }
+    let center: Vec3 = std::array::from_fn(|k| 0.5 * (lo[k] + hi[k]));
+    let far = points
+        .map(|p| dot(sub(p, center), sub(p, center)))
+        .fold(0.0, f32::max);
+    (center, far.sqrt())
+}
+
+/// How far points reach from the middle of the box around them, along each axis.
+pub(super) fn half_box(points: impl Iterator<Item = Vec3>, center: Vec3) -> Vec3 {
+    points.fold([0.0; 3], |far, p| {
+        std::array::from_fn(|k| far[k].max((p[k] - center[k]).abs()))
+    })
+}
+
+/// The same for the box around that box after a transform.
+pub(super) fn turned_box(rows: &Rows, half: Vec3) -> Vec3 {
+    rows.map(|r| (0..3).map(|k| r[k].abs() * half[k]).sum())
+}
+
+impl Model {
+    /// Reads a binary or text glTF. `read` returns the files it keeps beside itself, by the path
+    /// written in it.
+    pub fn from_gltf(
+        bytes: &[u8],
+        read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<Self, String> {
+        let document = scene::gltf::import_gltf_file(bytes, read).map_err(|e| e.to_string())?;
+        Self::from_document(&document)
+    }
+
+    /// Takes the nodes that [`GlbDocument::shown`] marks.
+    pub fn from_document(document: &GlbDocument) -> Result<Self, String> {
+        let mut model = Self {
+            positions: Vec::new(),
+            frames: Vec::new(),
+            looks: Vec::new(),
+            indices: Vec::new(),
+            skin: Vec::new(),
+            deltas: Vec::new(),
+            parts: Vec::new(),
+            materials: document.materials.clone(),
+            samplers: document.samplers.clone(),
+            textures: document.textures.clone(),
+            images: Vec::new(),
+            rest: Vec::new(),
+        };
+        // For primitives without a material.
+        model.materials.push(GlbMaterial::default());
+
+        let mut first_joint = Vec::new();
+        for skin in &document.skins {
+            first_joint.push(model.rest.len());
+            for (&joint, bind) in skin.joints.iter().zip(&skin.inverse_bind) {
+                let place = narrow(&document.nodes[joint].world_matrix);
+                model.rest.push(after(&place, &narrow(bind)));
+            }
+        }
+
+        let mut known = BTreeMap::new();
+        let nodes = document.nodes.iter().zip(&document.shown);
+        for (at_node, (node, _)) in nodes.enumerate().filter(|(_, (_, shown))| **shown) {
+            let Some(index) = node.mesh else { continue };
+            let mesh = &document.meshes[index];
+            for (at, primitive) in mesh.primitives.iter().enumerate() {
+                if primitive.indices.is_empty() {
+                    continue;
+                }
+                let place = || format!("mesh {index}, primitive {at}");
+                let skinned = node.skin.is_some() && !primitive.joints.is_empty();
+                let skin = node.skin.filter(|_| skinned);
+                // Morph weights differ from node to node, so what they change is not shared.
+                let own = (!primitive.morph_targets.is_empty()).then_some(at_node);
+                let geometry = match known.get(&(index, at, skin, own)) {
+                    Some(geometry) => Geometry::clone(geometry),
+                    None => {
+                        let joints = skin.map(|s| (first_joint[s], document.skins[s].joints.len()));
+                        let added = model
+                            .add_geometry(primitive, joints)
+                            .map_err(|e| format!("{}: {e}", place()))?;
+                        known.insert((index, at, skin, own), added.clone());
+                        added
+                    }
+                };
+                let weights = node.morph_weights.as_ref().unwrap_or(&mesh.morph_weights);
+                let mut weights = weights.clone();
+                weights.resize(geometry.targets as usize, 0.0);
+                model.parts.push(Part {
+                    material: primitive.material.unwrap_or(document.materials.len()),
+                    transform: if skinned {
+                        IDENTITY
+                    } else {
+                        narrow(&node.world_matrix)
+                    },
+                    skinned,
+                    weights,
+                    geometry,
+                });
+            }
+        }
+        model.images = model.decode(document)?;
+        Ok(model)
+    }
+
+    /// Centre and radius of a sphere that holds the model as the file poses it.
+    #[must_use]
+    pub fn bounds(&self) -> (Vec3, f32) {
+        let corners = self.parts.iter().flat_map(|part| {
+            part.spheres(&self.rest).into_iter().flat_map(|(c, r)| {
+                [-r, r].into_iter().flat_map(move |d| {
+                    (0..3).map(move |k| {
+                        let mut p = c;
+                        p[k] += d;
+                        p
+                    })
+                })
+            })
+        });
+        sphere(corners.collect::<Vec<_>>().into_iter())
+    }
+
+    /// How many joints [`super::Placed::joints`] has to have. The skins of the file follow each
+    /// other, each in its own order.
+    #[must_use]
+    pub const fn joints(&self) -> usize {
+        self.rest.len()
+    }
+
+    pub(super) fn largest_picture(&self) -> u32 {
+        let sides = self.images.iter().flatten().map(|p| p.width.max(p.height));
+        sides.max().unwrap_or(0)
+    }
+
+    pub(super) fn largest_buffer(&self) -> u64 {
+        let bytes = [
+            size_of_val(&self.positions[..]),
+            size_of_val(&self.looks[..]),
+            size_of_val(&self.indices[..]),
+            size_of_val(&self.deltas[..]),
+        ];
+        bytes.into_iter().max().unwrap_or(0) as u64
+    }
+
+    fn add_geometry(
+        &mut self,
+        primitive: &GlbPrimitive,
+        joints: Option<(usize, usize)>,
+    ) -> Result<Geometry, String> {
+        let flat;
+        let primitive = if primitive.normals.is_empty() {
+            flat = faceted(primitive);
+            &flat
+        } else {
+            primitive
+        };
+        let count = primitive.positions.len();
+        let whole = |name: &str, len: usize| match len {
+            0 => Ok(false),
+            _ if len == count => Ok(true),
+            _ => Err(format!("{len} {name} for {count} positions")),
+        };
+        whole("normals", primitive.normals.len())?;
+        let tangents = whole("tangents", primitive.tangents.len())?;
+        whole("texture coordinates", primitive.texcoords.len())?;
+        whole("second texture coordinates", primitive.texcoords_1.len())?;
+        whole("colours", primitive.colors.len())?;
+
+        let first_vertex = self.positions.len() as u32;
+        self.positions.extend(&primitive.positions);
+        for i in 0..count {
+            let tangent = primitive.tangents.get(i).copied();
+            self.frames.push([
+                pack_direction(primitive.normals[i]),
+                pack_tangent(tangent.unwrap_or([1.0, 0.0, 0.0, 1.0])),
+            ]);
+            let [a, b] = [&primitive.texcoords, &primitive.texcoords_1]
+                .map(|set| set.get(i).copied().unwrap_or_default());
+            let [r, g, b2, alpha] = primitive.colors.get(i).copied().unwrap_or([1.0; 4]);
+            self.looks.push(PackedLook {
+                uv: [a[0], a[1], b[0], b[1]],
+                color: super::renderer::tint([r, g, b2], alpha),
+            });
+        }
+        let first_index = self.indices.len() as u32;
+        self.indices.extend(&primitive.indices);
+
+        let mut around: BTreeMap<u32, Vec<Vec3>> = BTreeMap::new();
+        if let Some((first, held)) = joints {
+            if primitive.joints.len() != count || primitive.weights.len() != count {
+                return Err(format!(
+                    "joints or weights for {count} positions are missing"
+                ));
+            }
+            self.skin.resize(first_vertex as usize, [0; 8]);
+            for i in 0..count {
+                let (bound, mut weights) = (primitive.joints[i], primitive.weights[i]);
+                let total: f32 = weights.iter().sum();
+                if total <= 0.0 {
+                    weights = [1.0, 0.0, 0.0, 0.0];
+                } else {
+                    weights = weights.map(|w| w / total);
+                }
+                let mut packed = [0; 8];
+                for (k, (&joint, weight)) in bound.iter().zip(weights).enumerate() {
+                    if weight <= 0.0 {
+                        continue;
+                    }
+                    if usize::from(joint) >= held {
+                        return Err(format!("joint {joint} of {held}"));
+                    }
+                    let joint = first + usize::from(joint);
+                    packed[k] =
+                        u16::try_from(joint).map_err(|_| "more than 65536 joints".to_owned())?;
+                    packed[4 + k] = (weight * 65535.0).round() as u16;
+                    around
+                        .entry(joint as u32)
+                        .or_default()
+                        .push(primitive.positions[i]);
+                }
+                self.skin.push(packed);
+            }
+        }
+
+        let deltas = self.deltas.len() as u32;
+        let mut reach = Vec::new();
+        for target in &primitive.morph_targets {
+            let at = |set: &[Vec3], i: usize| set.get(i).copied().unwrap_or_default();
+            for i in 0..count {
+                self.deltas.extend(at(&target.positions, i));
+                self.deltas.extend(at(&target.normals, i));
+                self.deltas.extend(at(&target.tangents, i));
+            }
+            let far = target.positions.iter().map(|d| dot(*d, *d));
+            reach.push(far.fold(0.0, f32::max).sqrt());
+        }
+        let used = primitive.indices.iter();
+        let used = used.map(|&i| primitive.positions[i as usize]);
+        let (center, radius) = sphere(used.clone());
+        Ok(Geometry {
+            first_index,
+            indices: primitive.indices.len() as u32,
+            first_vertex,
+            vertices: count as u32,
+            targets: primitive.morph_targets.len() as u32,
+            deltas,
+            center,
+            radius,
+            half: half_box(used, center),
+            reach,
+            joints: around
+                .into_iter()
+                .map(|(joint, points)| {
+                    let (center, radius) = sphere(points.into_iter());
+                    (joint, center, radius)
+                })
+                .collect(),
+            tangents,
+        })
+    }
+
+    /// Decodes the pictures that a material uses.
+    fn decode(&self, document: &GlbDocument) -> Result<Vec<Option<Picture>>, String> {
+        let mut wanted = vec![false; document.images.len()];
+        for part in &self.parts {
+            let maps = maps_of(&self.materials[part.material]);
+            for image in maps.iter().flatten().filter_map(|m| self.textures[m.index]) {
+                wanted[image] = true;
+            }
+        }
+        let jobs: Vec<usize> = (0..wanted.len()).filter(|&i| wanted[i]).collect();
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            let mut done = Vec::new();
+            while let Some(&i) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let image = &document.images[i];
+                let picture = decode_picture(&image.data);
+                let name = image.name.as_deref().or(image.uri.as_deref()).unwrap_or("");
+                done.push((i, picture.map_err(|e| format!("image {i} {name}: {e}"))));
+            }
+            done
+        };
+        let mut out: Vec<Option<Picture>> = vec![None; wanted.len()];
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..workers.min(jobs.len()))
+                .map(|_| scope.spawn(work))
+                .collect();
+            for thread in threads {
+                let done = thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                for (i, picture) in done {
+                    out[i] = Some(picture?);
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
+impl Part {
+    /// Spheres that together hold the part in the space of the model, at the weights it is
+    /// drawn with.
+    pub(super) fn spheres(&self, joints: &[Rows]) -> Vec<(Vec3, f32)> {
+        self.spheres_at(joints, &self.weights)
+    }
+
+    pub(super) fn spheres_at(&self, joints: &[Rows], weights: &[f32]) -> Vec<(Vec3, f32)> {
+        let shape = &self.geometry;
+        let grown = shape.reach.iter().zip(weights).map(|(r, w)| r * w.abs());
+        let grown: f32 = grown.sum();
+        let place = |rows: &Rows, center, radius: f32| {
+            (moved(rows, center), (radius + grown) * stretch(rows))
+        };
+        if self.skinned {
+            let held = shape.joints.iter();
+            held.map(|(joint, c, r)| place(&joints[*joint as usize], *c, *r))
+                .collect()
+        } else {
+            vec![place(&self.transform, shape.center, shape.radius)]
+        }
+    }
+}
+
+/// The textures of a material in the order the shader binds them.
+pub(super) fn maps_of(m: &GlbMaterial) -> [Option<GlbTextureInfo>; 17] {
+    let (specular, coat, sheen) = (&m.specular, &m.clearcoat, &m.sheen);
+    let film = &m.iridescence;
+    [
+        m.base_color_texture,
+        m.metallic_roughness_texture,
+        m.normal_texture,
+        m.occlusion_texture,
+        m.emissive_texture,
+        specular.and_then(|s| s.texture),
+        specular.and_then(|s| s.color_texture),
+        coat.and_then(|c| c.texture),
+        coat.and_then(|c| c.roughness_texture),
+        coat.and_then(|c| c.normal_texture),
+        sheen.and_then(|s| s.color_texture),
+        sheen.and_then(|s| s.roughness_texture),
+        m.transmission.and_then(|t| t.texture),
+        m.volume.and_then(|v| v.texture),
+        m.anisotropy.and_then(|a| a.texture),
+        film.and_then(|f| f.texture),
+        film.and_then(|f| f.thickness_texture),
+    ]
+}
+
+/// Which of [`maps_of`] hold colours, stored in sRGB. The rest are plain numbers.
+pub(super) const COLORED: [bool; 17] = {
+    let mut out = [false; 17];
+    (out[0], out[4], out[6], out[10]) = (true, true, true, true);
+    out
+};
+
+/// A copy in which every triangle has corners and a normal of its own, as glTF asks for when a
+/// file has no normals.
+fn faceted(from: &GlbPrimitive) -> GlbPrimitive {
+    fn pick<T: Copy>(set: &[T], order: &[u32]) -> Vec<T> {
+        if set.is_empty() {
+            return Vec::new();
+        }
+        order.iter().map(|&i| set[i as usize]).collect()
+    }
+    let order = &from.indices;
+    let mut out = GlbPrimitive {
+        positions: pick(&from.positions, order),
+        normals: Vec::with_capacity(order.len()),
+        texcoords: pick(&from.texcoords, order),
+        texcoords_1: pick(&from.texcoords_1, order),
+        colors: pick(&from.colors, order),
+        // Tangents belong to the normals that are missing.
+        tangents: Vec::new(),
+        joints: pick(&from.joints, order),
+        weights: pick(&from.weights, order),
+        indices: (0..order.len() as u32).collect(),
+        material: from.material,
+        morph_targets: from
+            .morph_targets
+            .iter()
+            .map(|t| scene::gltf::GlbMorphTarget {
+                positions: pick(&t.positions, order),
+                ..Default::default()
+            })
+            .collect(),
+    };
+    for [a, b, c] in out.positions.as_chunks::<3>().0 {
+        let face = unit(cross(sub(*b, *a), sub(*c, *a)), [0.0, 1.0, 0.0]);
+        out.normals.extend([face; 3]);
+    }
+    out
+}
+
+pub(super) fn decode_picture(bytes: &[u8]) -> Result<Picture, String> {
+    let image = if bytes.starts_with(b"\x89PNG") {
+        decode_png(bytes, &LIMITS).map_err(|e| e.to_string())?
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        decode_jpeg(bytes, &LIMITS).map_err(|e| e.to_string())?
+    } else if bytes.is_empty() {
+        return Err("has no data".into());
+    } else {
+        return Err("is neither PNG nor JPEG".into());
+    };
+    let Image {
+        width,
+        height,
+        channels,
+        sample,
+        data,
+        ..
+    } = image;
+    let narrow: Vec<u8> = match sample {
+        SampleFormat::U8 => data,
+        // The high byte of each number.
+        SampleFormat::U16 => data.as_chunks::<2>().0.iter().map(|v| v[1]).collect(),
+        other => return Err(format!("has samples of {other:?}")),
+    };
+    let rgba = match channels {
+        1 => narrow.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+        2 => {
+            let pairs = narrow.as_chunks::<2>().0.iter();
+            pairs.flat_map(|&[v, a]| [v, v, v, a]).collect()
+        }
+        3 => {
+            let texels = narrow.as_chunks::<3>().0.iter();
+            texels.flat_map(|&[r, g, b]| [r, g, b, 255]).collect()
+        }
+        _ => narrow,
+    };
+    Ok(Picture {
+        width,
+        height,
+        rgba,
+    })
+}

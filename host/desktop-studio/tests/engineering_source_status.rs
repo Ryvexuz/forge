@@ -87,6 +87,7 @@ fn panel(app: &App, studio: StudioId, expected: &str) {
         proc_graph_evals: 0,
         proc_graph_undo_len: 0,
         proc_graph_redo_len: 0,
+        imported_geo_overlays: None,
     };
     let mut fb = StudioFramebuffer::new(336, 420);
     render_mode_panel(&mut fb, &view, rgb(120, 200, 230));

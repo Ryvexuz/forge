@@ -10,10 +10,11 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
 use super::{
-    Asset, AssetKind, Body, Camera, Collider, ComponentKind, Components, Content, Entity, Fog,
-    LEVEL_DOCUMENT_HEADER, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES,
-    MAX_HEIGHTFIELD_SIDE, Model, Override, Prefab, PrefabInstance, PrefabNode, Script, Shape,
-    Sound, Sun, Terrain, Value, WorldSettings,
+    Animation, Asset, AssetKind, Body, Camera, Collider, ComponentKind, Components, Content,
+    Effect, Entity, Fog, GroundLayer, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light,
+    LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, Override,
+    Prefab, PrefabInstance, PrefabNode, ReverbShape, ReverbZone, Script, Shape, Sound, Sun,
+    Terrain, Value, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -89,8 +90,14 @@ impl Writer {
     fn components(&mut self, c: &Components) {
         if let Some(model) = &c.model {
             let mut line = format!("model {}", model.asset);
-            if let Some(clip) = &model.animation {
-                let _ = write!(line, " animation {}", quoted(clip));
+            match &model.animation {
+                Some(Animation::Clip(clip)) => {
+                    let _ = write!(line, " animation {}", quoted(clip));
+                }
+                Some(Animation::Graph(asset)) => {
+                    let _ = write!(line, " graph {asset}");
+                }
+                None => {}
             }
             self.line(&line);
         }
@@ -118,16 +125,53 @@ impl Writer {
             line.push_str(if light.shadows { " shadows" } else { "" });
             self.line(&line);
         }
+        if let Some(effect) = &c.effect {
+            let mut line = format!("effect {}", effect.asset);
+            for (word, value) in [
+                ("amount", effect.amount),
+                ("size", effect.size),
+                ("speed", effect.speed),
+            ] {
+                if value != 1.0 {
+                    let _ = write!(line, " {word} {}", number(value));
+                }
+            }
+            if effect.tint != [1.0; 4] {
+                let _ = write!(line, " tint {}", numbers(&effect.tint));
+            }
+            self.line(&line);
+        }
         if let Some(sound) = &c.sound {
-            let mut line = format!(
-                "sound {} volume {} pitch {} range {}",
-                sound.asset,
+            let mut line = format!("sound {}", sound.asset);
+            if let Some(event) = &sound.event {
+                let _ = write!(line, " event {}", quoted(event));
+            }
+            let _ = write!(
+                line,
+                " volume {} pitch {} range {}",
                 number(sound.volume),
                 number(sound.pitch),
                 number(sound.range)
             );
             line.push_str(if sound.looping { " loop" } else { "" });
             line.push_str(if sound.autoplay { " autoplay" } else { "" });
+            self.line(&line);
+        }
+        if let Some(reverb) = &c.reverb {
+            let mut line = match reverb.shape {
+                ReverbShape::Sphere { radius } => format!("reverb sphere {}", number(radius)),
+                ReverbShape::Box(size) => format!("reverb box {}", numbers(&size)),
+            };
+            let _ = write!(
+                line,
+                " decay {} damping {} wet {} send {} fade {} priority {}",
+                number(reverb.decay),
+                number(reverb.damping),
+                number(reverb.wet),
+                number(reverb.send),
+                number(reverb.fade),
+                reverb.priority
+            );
             self.line(&line);
         }
         if let Some(camera) = &c.camera {
@@ -180,6 +224,9 @@ impl Writer {
         self.start("world");
         self.line(&format!("size {}", numbers(&world.size)));
         self.line(&format!("gravity {}", numbers(&world.gravity)));
+        if world.wind != [0.0; 3] {
+            self.line(&format!("wind {}", numbers(&world.wind)));
+        }
         self.line(&format!("sky-top {}", numbers(&world.sky.top)));
         self.line(&format!("sky-horizon {}", numbers(&world.sky.horizon)));
         self.line(&format!("sky-ambient {}", number(world.sky.ambient)));
@@ -225,7 +272,37 @@ impl Writer {
                 self.line(&format!("row {index} {}", numbers(row)));
             }
         }
+        for layer in &terrain.layers {
+            let mut line = format!(
+                "layer {} tile {} color {} roughness {}",
+                layer.name,
+                number(layer.tile),
+                numbers(&layer.color),
+                number(layer.roughness)
+            );
+            for (word, asset) in [("texture", &layer.texture), ("normal", &layer.normal)] {
+                if let Some(asset) = asset {
+                    let _ = write!(line, " {word} {asset}");
+                }
+            }
+            self.line(&line);
+        }
+        if let Some(mix) = &terrain.mix {
+            self.line(&format!("mix {} {}", mix.ncols, mix.nrows));
+            let row = mix.ncols * terrain.layers.len();
+            for (index, row) in mix.shares.chunks(row.max(1)).enumerate() {
+                self.line(&format!("mix-row {index} {}", hex(row)));
+            }
+        }
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let digit = |n: u8| char::from(b"0123456789abcdef"[usize::from(n)]);
+    bytes
+        .iter()
+        .flat_map(|&byte| [digit(byte >> 4), digit(byte & 15)])
+        .collect()
 }
 
 fn collider_line(collider: &Collider) -> String {
@@ -243,6 +320,9 @@ fn collider_line(collider: &Collider) -> String {
             let _ = write!(line, " dynamic {}", number(mass));
         }
         Body::Kinematic => line.push_str(" kinematic"),
+        Body::Character { mass } => {
+            let _ = write!(line, " character {}", number(mass));
+        }
         Body::Sensor => line.push_str(" sensor"),
     }
     let _ = write!(
@@ -417,7 +497,7 @@ enum Block {
     /// Only at the top of the file, before the first block.
     None,
     World,
-    Terrain(Terrain, Option<Rows>),
+    Terrain(Terrain, Option<Rows>, Option<MixRows>),
     Asset(String, Asset),
     Prefab(String),
     Node(String, u32, Box<PrefabNode>),
@@ -428,6 +508,12 @@ struct Rows {
     columns: usize,
     rows: usize,
     heights: Vec<f32>,
+}
+
+struct MixRows {
+    columns: usize,
+    rows: usize,
+    shares: Vec<u8>,
 }
 
 struct Reader {
@@ -445,9 +531,12 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "model" => {
             c.model = Some(Model {
                 asset: line.name("a model asset")?,
-                animation: match line.take("animation") {
-                    true => Some(line.text("a clip name")?),
-                    false => None,
+                animation: if line.take("animation") {
+                    Some(Animation::Clip(line.text("a clip name")?))
+                } else if line.take("graph") {
+                    Some(Animation::Graph(line.name("an animation asset")?))
+                } else {
+                    None
                 },
             });
         }
@@ -488,15 +577,35 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             light.shadows = line.take("shadows");
             c.light = Some(light);
         }
+        "effect" => {
+            let mut effect = Effect::new(line.name("an effect asset")?);
+            for (word, slot) in [
+                ("amount", &mut effect.amount),
+                ("size", &mut effect.size),
+                ("speed", &mut effect.speed),
+            ] {
+                if line.take(word) {
+                    *slot = line.parse(word)?;
+                }
+            }
+            if line.take("tint") {
+                effect.tint = line.floats("a tint")?;
+            }
+            c.effect = Some(effect);
+        }
         "sound" => {
             let mut sound = Sound {
-                asset: line.name("a sound asset")?,
+                asset: line.name("a sound asset or event")?,
+                event: None,
                 volume: 1.0,
                 pitch: 1.0,
                 range: 0.0,
                 looping: false,
                 autoplay: false,
             };
+            if line.take("event") {
+                sound.event = Some(line.text("an event name")?);
+            }
             for (word, slot) in [
                 ("volume", &mut sound.volume),
                 ("pitch", &mut sound.pitch),
@@ -509,6 +618,39 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             sound.looping = line.take("loop");
             sound.autoplay = line.take("autoplay");
             c.sound = Some(sound);
+        }
+        "reverb" => {
+            let shape = match line.word("a reverb shape")? {
+                "sphere" => ReverbShape::Sphere {
+                    radius: line.parse("a radius")?,
+                },
+                "box" => ReverbShape::Box(line.floats("a box size")?),
+                other => {
+                    return Err(line.error(format!(
+                        "`{}` is not a reverb shape (sphere or box)",
+                        other.escape_debug()
+                    )));
+                }
+            };
+            let mut reverb = ReverbZone {
+                shape,
+                ..ReverbZone::default()
+            };
+            for (word, slot) in [
+                ("decay", &mut reverb.decay),
+                ("damping", &mut reverb.damping),
+                ("wet", &mut reverb.wet),
+                ("send", &mut reverb.send),
+                ("fade", &mut reverb.fade),
+            ] {
+                if line.take(word) {
+                    *slot = line.parse(word)?;
+                }
+            }
+            if line.take("priority") {
+                reverb.priority = line.parse("a priority")?;
+            }
+            c.reverb = Some(reverb);
         }
         "camera" => {
             let mut camera = Camera {
@@ -577,10 +719,13 @@ fn collider(line: &mut Line<'_>) -> Read<Collider> {
             mass: line.parse("a mass")?,
         },
         "kinematic" => Body::Kinematic,
+        "character" => Body::Character {
+            mass: line.parse("a mass")?,
+        },
         "sensor" => Body::Sensor,
         other => {
             return Err(line.error(format!(
-                "`{}` is not a body type (static, dynamic, kinematic or sensor)",
+                "`{}` is not a body type (static, dynamic, kinematic, character or sensor)",
                 other.escape_debug()
             )));
         }
@@ -661,7 +806,7 @@ fn once_key(key: &str) -> &str {
 fn repeats(key: &str) -> bool {
     matches!(
         key,
-        "property" | "param" | "override" | "stamp" | "row" | "without"
+        "property" | "param" | "override" | "stamp" | "row" | "layer" | "mix-row" | "without"
     )
 }
 
@@ -685,7 +830,10 @@ impl Reader {
                 )));
             }
             Block::World => world_line(key, &mut line, &mut self.doc.world)?,
-            Block::Terrain(terrain, rows) => terrain_line(key, &mut line, terrain, rows)?,
+            Block::Terrain(terrain, rows, mix) => {
+                terrain_line(key, &mut line, terrain, rows)?
+                    || ground_line(key, &mut line, terrain, mix)?
+            }
             Block::Asset(_, asset) => match key {
                 "sha256" => {
                     asset.sha256 = line.name("a SHA-256")?;
@@ -740,16 +888,7 @@ impl Reader {
                 self.doc.world.sun = None;
                 Block::World
             }
-            "terrain" => Block::Terrain(
-                Terrain {
-                    size: self.doc.world.size[0],
-                    height_scale: 1.0,
-                    surface: "default".to_owned(),
-                    heightfield: None,
-                    stamps: Vec::new(),
-                },
-                None,
-            ),
+            "terrain" => Block::Terrain(Terrain::flat(self.doc.world.size[0]), None, None),
             "asset" => {
                 let name = line.name("an asset name")?;
                 let word = line.word("an asset kind")?;
@@ -811,7 +950,7 @@ impl Reader {
         let twice = |what: String| Err(LevelError::Malformed(format!("{what} is given twice")));
         match std::mem::replace(&mut self.block, Block::None) {
             Block::None | Block::World | Block::Prefab(_) => {}
-            Block::Terrain(mut terrain, rows) => {
+            Block::Terrain(mut terrain, rows, mix) => {
                 if let Some(rows) = rows {
                     if rows.heights.len() != rows.columns * rows.rows {
                         return Err(LevelError::Malformed(format!(
@@ -824,6 +963,21 @@ impl Reader {
                         ncols: rows.columns,
                         nrows: rows.rows,
                         heights: rows.heights,
+                    });
+                }
+                if let Some(mix) = mix {
+                    let row = mix.columns * terrain.layers.len();
+                    if mix.shares.len() != row * mix.rows {
+                        return Err(LevelError::Malformed(format!(
+                            "the terrain has {} of its {} mix rows",
+                            mix.shares.len() / row,
+                            mix.rows
+                        )));
+                    }
+                    terrain.mix = Some(LayerMix {
+                        ncols: mix.columns,
+                        nrows: mix.rows,
+                        shares: mix.shares,
                     });
                 }
                 if self.doc.terrain.replace(terrain).is_some() {
@@ -856,6 +1010,7 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
     match key {
         "size" => world.size = line.floats("a size")?,
         "gravity" => world.gravity = line.floats("a gravity")?,
+        "wind" => world.wind = line.floats("a wind")?,
         "sky-top" => world.sky.top = line.floats("a colour")?,
         "sky-horizon" => world.sky.horizon = line.floats("a colour")?,
         "sky-ambient" => world.sky.ambient = line.parse("a strength")?,
@@ -950,6 +1105,96 @@ fn terrain_line(
             for _ in 0..rows.columns {
                 rows.heights.push(line.parse("a height")?);
             }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// The lines about what the ground is made of.
+fn ground_line(
+    key: &str,
+    line: &mut Line<'_>,
+    terrain: &mut Terrain,
+    mix: &mut Option<MixRows>,
+) -> Read<bool> {
+    match key {
+        "layer" => {
+            if mix.is_some() {
+                return Err(line.error("every `layer` belongs above `mix`"));
+            }
+            if terrain.layers.len() == MAX_GROUND_LAYERS {
+                return Err(
+                    line.error(format!("the ground has at most {MAX_GROUND_LAYERS} layers"))
+                );
+            }
+            let mut layer = GroundLayer::new(line.name("a layer name")?);
+            if line.take("tile") {
+                layer.tile = line.parse("a size")?;
+            }
+            if line.take("color") {
+                layer.color = line.floats("a colour")?;
+            }
+            if line.take("roughness") {
+                layer.roughness = line.parse("a roughness")?;
+            }
+            if line.take("texture") {
+                layer.texture = Some(line.name("a texture asset")?);
+            }
+            if line.take("normal") {
+                layer.normal = Some(line.name("a texture asset")?);
+            }
+            terrain.layers.push(layer);
+        }
+        "mix" => {
+            let columns: usize = line.parse("a column count")?;
+            let rows: usize = line.parse("a row count")?;
+            let sides = 2..=MAX_HEIGHTFIELD_SIDE;
+            if !sides.contains(&columns) || !sides.contains(&rows) {
+                return Err(line.error(format!(
+                    "a mix has 2 to {MAX_HEIGHTFIELD_SIDE} columns and rows"
+                )));
+            }
+            if terrain.layers.is_empty() {
+                return Err(line.error("`mix` needs a `layer` line above it"));
+            }
+            *mix = Some(MixRows {
+                columns,
+                rows,
+                shares: Vec::new(),
+            });
+        }
+        "mix-row" => {
+            let index: usize = line.parse("a row number")?;
+            let Some(mix) = mix else {
+                return Err(line.error("`mix-row` needs a `mix` line above it"));
+            };
+            let length = mix.columns * terrain.layers.len();
+            let expected = mix.shares.len() / length;
+            if index != expected || index >= mix.rows {
+                return Err(line.error(format!(
+                    "mix-row {index} is out of order, there are {} rows and {expected} came before",
+                    mix.rows
+                )));
+            }
+            let text = line.word("the shares")?.as_bytes();
+            let digit = |byte: u8| char::from(byte).to_digit(16);
+            let shares: Option<Vec<u8>> = text
+                .chunks(2)
+                .map(|pair| match pair {
+                    &[high, low] => Some((digit(high)? * 16 + digit(low)?) as u8),
+                    _ => None,
+                })
+                .collect();
+            let shares = shares
+                .filter(|shares| shares.len() == length)
+                .ok_or_else(|| {
+                    line.error(format!(
+                        "a mix-row has {} hexadecimal digits here",
+                        length * 2
+                    ))
+                })?;
+            mix.shares.extend(shares);
         }
         _ => return Ok(false),
     }

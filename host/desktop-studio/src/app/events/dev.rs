@@ -43,9 +43,13 @@ impl DesktopStudioApp {
             Some(HostEvent::TextEnter) if review.overflow => {
                 Err("Name exceeds the Dev query limit. Backspace to correct it".into())
             }
-            Some(HostEvent::TextEnter) => self
-                .dev_rename_root()
-                .and_then(|root| review.advance(&mut self.workspace.interactive.dev, &root)),
+            Some(HostEvent::TextEnter) => self.dev_rename_root().and_then(|root| {
+                review.advance(
+                    &mut self.workspace.interactive.dev,
+                    &root,
+                    &mut self.bg_pool,
+                )
+            }),
             Some(HostEvent::TextChar(ch)) if !ch.is_control() => {
                 review.type_char(ch).map(|()| None)
             }
@@ -171,7 +175,9 @@ impl RenameReview {
             RenameStep::Current => &mut self.old,
             RenameStep::Replacement => &mut self.new,
             RenameStep::Preview(view) if ch == ' ' => return view.toggle(),
-            RenameStep::Preview(_) => return Ok(()),
+            RenameStep::Planning(_) | RenameStep::Unverified(_) | RenameStep::Preview(_) => {
+                return Ok(());
+            }
         };
         if self.overflow || field.len() + ch.len_utf8() > MAX_QUERY_BYTES {
             self.overflow = true;
@@ -191,6 +197,10 @@ impl RenameReview {
                 self.new.pop();
             }
             RenameStep::Replacement => self.step = RenameStep::Current,
+            // Leaving drops the job, which cancels it.
+            RenameStep::Planning(_) | RenameStep::Unverified(_) => {
+                self.step = RenameStep::Replacement;
+            }
             RenameStep::Preview(view) if view.confirming => view.confirming = false,
             RenameStep::Preview(_) => self.step = RenameStep::Replacement,
         }

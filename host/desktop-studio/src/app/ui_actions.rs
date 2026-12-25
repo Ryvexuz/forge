@@ -111,6 +111,12 @@ impl DesktopStudioApp {
                 self.open_daw_workspace()?;
                 String::new()
             }
+            A::ImportGeoOverlay => {
+                if self.imported_geo_dataset.is_none() {
+                    return Err("Import a GeoTIFF DEM first before adding an overlay".into());
+                }
+                String::new()
+            }
             A::ImportFootage
             | A::ImportPicture
             | A::OpenEdaBoard
@@ -189,7 +195,11 @@ impl DesktopStudioApp {
             PathRequestKind::ExportCadStl => format!("{solid}.stl"),
             PathRequestKind::ExportCadGcode => format!("{solid}.nc"),
             PathRequestKind::ExportGeoSvg => {
-                format!("{}_map.svg", self.workspace.interactive.geo.preset_name())
+                if let Some(dataset) = self.imported_geo_dataset.as_ref() {
+                    format!("{}_map.svg", dataset.name)
+                } else {
+                    format!("{}_map.svg", self.workspace.interactive.geo.preset_name())
+                }
             }
             PathRequestKind::ExportImagePng => "hero_albedo.png".into(),
             PathRequestKind::ExportDccHeroGlb => "hero.glb".into(),
@@ -394,7 +404,11 @@ impl DesktopStudioApp {
                 let _ = self.apply_geo_dem_to_terrain()?;
             }
             ModeUiAction::GeoExportSvg => {
-                let _ = self.export_geo_svg_to_scratch()?;
+                if self.imported_geo_dataset.is_some() {
+                    self.request_path(PathRequestKind::ExportGeoSvg)?;
+                } else {
+                    let _ = self.export_geo_svg_to_scratch()?;
+                }
             }
             ModeUiAction::GeoCycleBiome => {
                 let _ = self.cycle_biome();
@@ -405,6 +419,9 @@ impl DesktopStudioApp {
                     "no real GeoTIFF fixture found in domains/geo/gis-core/test_data".to_string()
                 })?;
                 let _ = self.import_real_geo_and_export_map(&cfg)?;
+            }
+            ModeUiAction::GeoPrintSetup => {
+                self.open_geo_print_setup_prompt();
             }
             ModeUiAction::ImagePaintStart { u, v } => self.ui_image_paint_start(u, v)?,
             ModeUiAction::ImagePaintDrag { u, v } => self.ui_image_paint_drag(u, v)?,
@@ -543,6 +560,17 @@ impl DesktopStudioApp {
                 }
                 self.start_dev_cargo(repo_root, dev_jobs::DevCargoKind::Clippy)?;
             }
+            ModeUiAction::DevDeadCode => {
+                let Some((_, repo_root)) = resolve_forge_and_repo_roots() else {
+                    return Err("could not locate repository root for dead code".to_string());
+                };
+                // Reported lines come from disk, so the editor must match it.
+                self.workspace.interactive.dev.require_clean_buffers()?;
+                if self.workspace.interactive.dev.crates.is_empty() {
+                    let _ = self.scan_dev_workspace()?;
+                }
+                self.start_dev_cargo(repo_root, dev_jobs::DevCargoKind::DeadCode)?;
+            }
             ModeUiAction::DevToggleEdit => {
                 self.workspace.interactive.dev.toggle_editing();
                 self.mode_status = if self.workspace.interactive.dev.editing {
@@ -585,10 +613,14 @@ impl DesktopStudioApp {
             ModeUiAction::AudioAdjustBpm(delta) => self.ui_audio_adjust_bpm(delta)?,
             ModeUiAction::AudioToggleMute(track) => self.ui_audio_toggle_mute(track)?,
             ModeUiAction::AudioSelectNextTrack => self.ui_audio_select_next_track()?,
-            ModeUiAction::AudioAdjustSelectedGain(delta) => self.ui_audio_adjust_selected_gain(delta)?,
+            ModeUiAction::AudioAdjustSelectedGain(delta) => {
+                self.ui_audio_adjust_selected_gain(delta)?
+            }
             ModeUiAction::AudioCycleMasterFx => self.ui_audio_cycle_master_fx()?,
             ModeUiAction::AudioToggleStereo => self.ui_audio_toggle_stereo()?,
-            ModeUiAction::AudioToggleStep { track, step } => self.ui_audio_toggle_step(track, step)?,
+            ModeUiAction::AudioToggleStep { track, step } => {
+                self.ui_audio_toggle_step(track, step)?
+            }
             ModeUiAction::AudioPublishWav => self.ui_audio_publish_wav()?,
             ModeUiAction::MediaOpenCut
             | ModeUiAction::MediaCloseCut

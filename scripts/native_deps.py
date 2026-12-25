@@ -94,6 +94,7 @@ OPTIONAL_NATIVE_DIR_KEYS = frozenset({
     "native_openusd_dir",
     "native_oidn_dir",
     "native_embree_dir",
+    "native_sdl3_dir",
 })
 
 BROADSWORD_NATIVE_DIR_KEYS = (
@@ -107,6 +108,7 @@ BROADSWORD_NATIVE_DIR_KEYS = (
     "native_openusd_dir",
     "native_oidn_dir",
     "native_embree_dir",
+    "native_sdl3_dir",
 )
 
 RECEIPT_NAME = ".broadsword-native.json"
@@ -821,6 +823,19 @@ def verify_manifest(
             if "platform" in entry:
                 declared_plat = validate_platform(f"package {pkg_id!r}:platform", entry["platform"])
                 if declared_plat != "any" and declared_plat != selected_platform:
+                    if optional:
+                        # Still check the entry, so a bad one fails on every platform.
+                        _parse_target_spec(
+                            pkg_id=pkg_id,
+                            rel_dir=rel_dir,
+                            broadsword_key=broadsword_key,
+                            optional=optional,
+                            base_entry=entry,
+                            target_entry=entry,
+                            resolved_platform=declared_plat,
+                            allow_local_urls=allow_local_urls,
+                        )
+                        continue
                     raise NativeDepsError(
                         f"package {pkg_id!r}: target platform {declared_plat!r} does not match "
                         f"host platform {selected_platform!r}"

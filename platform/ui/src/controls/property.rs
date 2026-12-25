@@ -69,6 +69,8 @@ pub struct Rows<'u, 'a> {
 }
 
 const RESET: f32 = 20.0;
+/// A panel narrower than this cuts rows off, because controls need some room.
+const NARROWEST: f32 = 160.0;
 
 impl<'a> PropertyGrid<'a> {
     pub fn new(name: &'a str) -> Self {
@@ -84,7 +86,7 @@ impl<'a> PropertyGrid<'a> {
     pub fn show<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Rows<'_, 'a>) -> R) -> R {
         let id = ui.scope_id().with(self.name).with("property grid");
         let mut split: f32 = ui.data(|data| data.get_temp(id)).unwrap_or(0.36);
-        let width = ui.available_width();
+        let width = ui.available_width().max(NARROWEST);
         let top = ui.cursor().top();
         let builder = UiBuilder::new()
             .id_salt(self.name)
@@ -185,6 +187,28 @@ impl<'a> Rows<'_, 'a> {
         }
         self.section = outer;
         self.section_open = outer_open;
+    }
+
+    /// A section for something that can be taken away, with a button for that
+    /// in its heading. Returns whether the button was pressed.
+    pub fn removable_section(&mut self, title: &str, add: impl FnOnce(&mut Self)) -> bool {
+        let heading = self.ui.cursor().left_top();
+        let filtering = !self.filter.is_empty();
+        self.section(title, add);
+        if filtering {
+            return false;
+        }
+        let area = Rect::from_min_size(
+            pos2(heading.x + self.width - RESET - 2.0, heading.y + 2.0),
+            vec2(RESET, RESET),
+        );
+        let builder = UiBuilder::new()
+            .id_salt(self.id.with("remove").with(title))
+            .max_rect(area)
+            .layout(egui::Layout::left_to_right(egui::Align::Center));
+        let name = format!("Remove {title}");
+        let button = Button::icon_only(Icon::Trash, &name).size(RESET);
+        self.ui.new_child(builder).add(button).clicked()
     }
 
     /// One row. `add` gets the space right of the name and an id for the row.

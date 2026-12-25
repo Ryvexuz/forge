@@ -19,12 +19,14 @@ use foundation::vec::Vec3;
 use crate::level::{LevelError, SculptStamp, TerrainHeightfield};
 
 mod assets;
+mod catalog;
 mod convert;
 mod expand;
 mod text;
 mod validate;
 
 pub use assets::{Asset, AssetKind};
+pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, prefab_child_id};
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
@@ -37,6 +39,7 @@ pub const MAX_DOCUMENT_ENTITIES: usize = 100_000;
 pub const MAX_RESOLVED_ENTITIES: usize = 400_000;
 pub const MAX_PARENT_DEPTH: usize = 64;
 pub const MAX_HEIGHTFIELD_SIDE: usize = 1_025;
+pub const MAX_GROUND_LAYERS: usize = 8;
 
 /// Largest id a level file may give an entity. Larger ids belong to prefab children
 /// ([`prefab_child_id`]) and to entities a game creates while it runs
@@ -92,6 +95,8 @@ pub struct WorldSettings {
     pub size: [f32; 3],
     /// Metres per second squared.
     pub gravity: [f32; 3],
+    /// Metres per second. It carries smoke and other particles along.
+    pub wind: [f32; 3],
     pub sky: Sky,
     pub sun: Option<Sun>,
     pub fog: Option<Fog>,
@@ -103,6 +108,7 @@ impl Default for WorldSettings {
         Self {
             size: [100.0, 100.0, 100.0],
             gravity: [0.0, -9.81, 0.0],
+            wind: [0.0; 3],
             sky: Sky::default(),
             sun: Some(Sun::default()),
             fog: None,
@@ -171,6 +177,94 @@ pub struct Terrain {
     pub surface: String,
     pub heightfield: Option<TerrainHeightfield>,
     pub stamps: Vec<SculptStamp>,
+    /// What the ground is made of. Without any, the game chooses by `surface`.
+    pub layers: Vec<GroundLayer>,
+    /// How the layers are mixed. Without it, the first layer covers everything.
+    pub mix: Option<LayerMix>,
+}
+
+impl Terrain {
+    /// Flat ground with a look the game chooses.
+    pub fn flat(size: f32) -> Self {
+        Self {
+            size,
+            height_scale: 1.0,
+            surface: "default".to_owned(),
+            heightfield: None,
+            stamps: Vec::new(),
+            layers: Vec::new(),
+            mix: None,
+        }
+    }
+
+    /// Turns the round strokes into heights, later ones on top of earlier ones. Ground without
+    /// heights of its own gets a fine flat grid first.
+    pub fn settle(&mut self) -> &mut TerrainHeightfield {
+        const PLAIN_SIDE: usize = 257;
+        let field = self.heightfield.get_or_insert_with(|| TerrainHeightfield {
+            ncols: PLAIN_SIDE,
+            nrows: PLAIN_SIDE,
+            heights: vec![0.0; PLAIN_SIDE * PLAIN_SIDE],
+        });
+        let size = f64::from(self.size);
+        let cell = [field.ncols, field.nrows].map(|n| size / (n - 1) as f64);
+        for stamp in self.stamps.drain(..) {
+            let radius = f64::from(stamp.radius);
+            let away = |index: usize, axis: usize| {
+                let centre = f64::from(stamp.center[axis * 2]);
+                (index as f64 * cell[axis] - size * 0.5 - centre) / radius
+            };
+            for (row, heights) in field.heights.chunks_exact_mut(field.ncols).enumerate() {
+                let z = away(row, 1);
+                for (column, height) in heights.iter_mut().enumerate() {
+                    let near = 1.0 - away(column, 0).powi(2) - z * z;
+                    if near > 0.0 {
+                        let to = f64::from(*height) + f64::from(stamp.delta_y) * near * near;
+                        *height = to as f32;
+                    }
+                }
+            }
+        }
+        field
+    }
+}
+
+/// One material of the ground, such as grass or rock.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroundLayer {
+    pub name: String,
+    /// Colour picture from the asset table, repeated every `tile` metres.
+    pub texture: Option<String>,
+    /// Normal map from the asset table.
+    pub normal: Option<String>,
+    pub tile: f32,
+    /// Linear RGB, multiplied with the texture.
+    pub color: [f32; 3],
+    /// 0 is a mirror, 1 is chalk.
+    pub roughness: f32,
+}
+
+impl GroundLayer {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            texture: None,
+            normal: None,
+            tile: 4.0,
+            color: [1.0; 3],
+            roughness: 0.9,
+        }
+    }
+}
+
+/// The share of every layer at a grid of points that spans the terrain like the heights do. The
+/// two grids can have different numbers of points.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerMix {
+    pub ncols: usize,
+    pub nrows: usize,
+    /// Row by row, and at each point one byte for every layer. They add up to 255.
+    pub shares: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -247,7 +341,9 @@ pub enum ComponentKind {
     Model,
     Collider,
     Light,
+    Effect,
     Sound,
+    Reverb,
     Camera,
     Spawn,
     Script,
@@ -256,11 +352,13 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Model,
         Self::Collider,
         Self::Light,
+        Self::Effect,
         Self::Sound,
+        Self::Reverb,
         Self::Camera,
         Self::Spawn,
         Self::Script,
@@ -273,7 +371,9 @@ impl ComponentKind {
             Self::Model => "model",
             Self::Collider => "collider",
             Self::Light => "light",
+            Self::Effect => "effect",
             Self::Sound => "sound",
+            Self::Reverb => "reverb",
             Self::Camera => "camera",
             Self::Spawn => "spawn",
             Self::Script => "script",
@@ -288,7 +388,9 @@ pub struct Components {
     pub model: Option<Model>,
     pub collider: Option<Collider>,
     pub light: Option<Light>,
+    pub effect: Option<Effect>,
     pub sound: Option<Sound>,
+    pub reverb: Option<ReverbZone>,
     pub camera: Option<Camera>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,
@@ -301,8 +403,16 @@ pub struct Components {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub asset: String,
-    /// Clip of the model to play from the start.
-    pub animation: Option<String>,
+    /// How it moves from the start.
+    pub animation: Option<Animation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Animation {
+    /// A clip of the model, over and over.
+    Clip(String),
+    /// An animation graph from the asset table. Scripts give it its values.
+    Graph(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -353,6 +463,11 @@ pub enum Body {
     },
     /// Moved by the game, pushes others.
     Kinematic,
+    /// An upright capsule that walks: it never tips over, climbs steps and slopes, falls, and
+    /// pushes what `mass` allows. Its velocity is where it wants to go.
+    Character {
+        mass: f32,
+    },
     /// Reports overlaps, blocks nothing.
     Sensor,
 }
@@ -380,15 +495,83 @@ pub enum LightKind {
     },
 }
 
+/// Particles that come from here from the start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Effect {
+    pub asset: String,
+    /// Changes to the effect in this place. 1 leaves everything as it is.
+    pub amount: f32,
+    pub size: f32,
+    pub speed: f32,
+    /// Linear red, green and blue, and opacity.
+    pub tint: [f32; 4],
+}
+
+impl Effect {
+    pub fn new(asset: impl Into<String>) -> Self {
+        Self {
+            asset: asset.into(),
+            amount: 1.0,
+            size: 1.0,
+            speed: 1.0,
+            tint: [1.0; 4],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sound {
+    /// Sound asset name, event name in a sound bank, or bank asset name when `event` is set.
     pub asset: String,
+    /// Event name inside the sound bank named by `asset`.
+    pub event: Option<String>,
     pub volume: f32,
     pub pitch: f32,
     /// Distance in metres at which it falls silent. Zero plays it everywhere.
     pub range: f32,
     pub looping: bool,
     pub autoplay: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReverbShape {
+    Sphere {
+        radius: f32,
+    },
+    /// Full side lengths in metres.
+    Box([f32; 3]),
+}
+
+/// Environmental reverb room/zone picked up by the listener.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReverbZone {
+    pub shape: ReverbShape,
+    /// Higher priority wins when zones overlap.
+    pub priority: i32,
+    /// Fade distance in metres outside the zone boundary.
+    pub fade: f32,
+    /// RT60 decay time in seconds.
+    pub decay: f32,
+    /// High-frequency damping (`0..=1`).
+    pub damping: f32,
+    /// Wet return mix (`0..=1`).
+    pub wet: f32,
+    /// Extra reverb send for voices inside the zone (`0..=1`).
+    pub send: f32,
+}
+
+impl Default for ReverbZone {
+    fn default() -> Self {
+        Self {
+            shape: ReverbShape::Box([10.0, 4.0, 10.0]),
+            priority: 0,
+            fade: 2.0,
+            decay: 2.0,
+            damping: 0.35,
+            wet: 0.35,
+            send: 0.5,
+        }
+    }
 }
 
 /// Looks along the entity's -Z axis, as in glTF.

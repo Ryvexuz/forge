@@ -73,6 +73,8 @@ pub(super) fn surroundings(terrain: &SourceMesh, theme: &BiomeTheme) -> SourceMe
         LevelBiome::Forest => 9.,
         LevelBiome::Volcanic => 16.,
     };
+    // Every ring keeps the same distance from the ground on all sides.
+    let [half_x, _, half_z] = terrain.positions[terrain.positions.len() - 1];
     // A continuous foothill shelf, then two interleaved ridgelines.
     for (ring, radius) in [WORLD_HALF, WORLD_HALF + 7., WORLD_HALF + 10., 76., 111.]
         .into_iter()
@@ -94,8 +96,9 @@ pub(super) fn surroundings(terrain: &SourceMesh, theme: &BiomeTheme) -> SourceMe
                 3 => relief * 0.65 * peak,
                 _ => relief * (0.35 + peak),
             };
-            let scale = radius / WORLD_HALF;
-            mesh.positions.push([x * scale, y + rise, z * scale]);
+            let out = |half: f32| (half + (radius - WORLD_HALF)) / half;
+            mesh.positions
+                .push([x * out(half_x), y + rise, z * out(half_z)]);
             let color = if ring < 3 {
                 terrain.colors[j]
             } else {
@@ -267,11 +270,20 @@ mod tests {
 
     #[test]
     fn scenery_meets_the_authored_boundary_and_stays_outside_play() {
-        let terrain = SourceMesh::terrain_grid(N, N, 2. * WORLD_HALF, 9.);
+        let square = SourceMesh::terrain_grid(N, N, 2. * WORLD_HALF, 9.);
+        let mut narrow = square.clone();
+        for p in &mut narrow.positions {
+            p[0] *= 0.1;
+        }
+        stays_outside(&square, WORLD_HALF);
+        stays_outside(&narrow, WORLD_HALF * 0.1);
+    }
+
+    fn stays_outside(terrain: &SourceMesh, half_x: f32) {
         for biome in [LevelBiome::Alpine, LevelBiome::Forest, LevelBiome::Volcanic] {
             let theme = BiomeTheme::from_biome(biome);
-            let mesh = surroundings(&terrain, &theme);
-            assert_eq!(mesh.positions, surroundings(&terrain, &theme).positions);
+            let mesh = surroundings(terrain, &theme);
+            assert_eq!(mesh.positions, surroundings(terrain, &theme).positions);
             for i in 0..LOOP {
                 assert_eq!(mesh.positions[i], terrain.positions[boundary(i)]);
                 assert_eq!(mesh.colors[i], terrain.colors[boundary(i)]);
@@ -280,7 +292,7 @@ mod tests {
             assert!(
                 mesh.positions
                     .iter()
-                    .all(|[x, _, z]| x.abs().max(z.abs()) >= WORLD_HALF)
+                    .all(|[x, _, z]| x.abs() >= half_x || z.abs() >= WORLD_HALF)
             );
             assert_eq!(mesh.positions.len(), mesh.colors.len());
             assert_eq!(mesh.positions.len(), mesh.normals.len());

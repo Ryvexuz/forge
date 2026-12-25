@@ -18,7 +18,7 @@ use self::gpu::RendererChoice;
 use crate::audio_fx::{GameAudioEngine, GameAudioKind};
 use crate::physics::{
     BodyDrive, BodyId, KinematicFallback, PhysicsSettings, PhysicsWorld, RapierPhysicsWorld,
-    TerrainField, sample_terrain_height,
+    TerrainField, sample_terrain_height, sample_terrain_height_rect,
 };
 use crate::GameRuntime;
 use crate::NavGrid;
@@ -315,6 +315,8 @@ pub struct PlayableGame {
     pub cut_config: CutConfig,
     pub last_cut: CutSelection,
     terrain_heights: Vec<f32>,
+    terrain_world_size_x: f32,
+    terrain_world_size_z: f32,
 
     pub player_entity_id: u64,
     pub player_pos: [f32; 3],
@@ -409,13 +411,27 @@ impl PlayableGame {
         self.player_body
     }
 
+    /// Horizontal terrain span `(world_size_x, world_size_z)` in metres.
+    pub fn terrain_world_extent(&self) -> (f32, f32) {
+        (self.terrain_world_size_x, self.terrain_world_size_z)
+    }
+
     /// A copy of the current level's ground heightfield.
     pub fn terrain_field(&self) -> TerrainField {
-        TerrainField::new(
-            TERRAIN_GRID_N,
-            TERRAIN_WORLD_SIZE,
-            self.terrain_heights.clone(),
-        )
+        if self.terrain_world_size_x == self.terrain_world_size_z {
+            TerrainField::new(
+                TERRAIN_GRID_N,
+                self.terrain_world_size_x,
+                self.terrain_heights.clone(),
+            )
+        } else {
+            TerrainField::new_rect(
+                TERRAIN_GRID_N,
+                self.terrain_world_size_x,
+                self.terrain_world_size_z,
+                self.terrain_heights.clone(),
+            )
+        }
         .expect("level terrain is a finite 64x64 grid")
     }
 
@@ -445,7 +461,11 @@ impl PlayableGame {
     pub fn validate_habit(level: &PlayableLevel) -> Result<(), String> {
         use LevelEntityKind::*;
         level.validate().map_err(|e| e.to_string())?;
-        if level.terrain_world_size != TERRAIN_WORLD_SIZE || level.terrain_height_scale != TERRAIN_HEIGHT_SCALE
+        if level.terrain_world_size != TERRAIN_WORLD_SIZE
+            || level
+                .terrain_world_size_z
+                .is_some_and(|size_z| size_z != TERRAIN_WORLD_SIZE)
+            || level.terrain_height_scale != TERRAIN_HEIGHT_SCALE
             || level.heightfield.is_some()
             || level.entities.len() > 256 || level.sculpt_stamps.len() > 256
         {
@@ -511,7 +531,8 @@ impl PlayableGame {
             Some(level) => BiomeTheme::from_level(level),
             None => BiomeTheme::default(),
         };
-        let (dag, gi_grid, terrain_heights) = build_level_scene(level, &biome_theme, habit);
+        let (dag, gi_grid, terrain_heights, terrain_world_size_x, terrain_world_size_z) =
+            build_level_scene(level, &biome_theme, habit);
 
         let cut_config = CutConfig {
             target_err_px: 1.5,
@@ -553,6 +574,8 @@ impl PlayableGame {
             cut_config,
             last_cut: CutSelection::default(),
             terrain_heights,
+            terrain_world_size_x,
+            terrain_world_size_z,
             player_entity_id: 0,
             player_pos: [0.0; 3],
             player_vel: [0.0; 3],
@@ -642,11 +665,14 @@ impl PlayableGame {
     pub fn reload_level(&mut self, level: &PlayableLevel) {
         self.biome_theme = BiomeTheme::from_level(level);
         self.habit = false;
-        let (dag, gi_grid, terrain_heights) = build_level_scene(Some(level), &self.biome_theme, false);
+        let (dag, gi_grid, terrain_heights, terrain_world_size_x, terrain_world_size_z) =
+            build_level_scene(Some(level), &self.biome_theme, false);
         self.dag = dag;
         self.gi_grid = gi_grid;
         self.terrain_heights = terrain_heights;
         self.scene_id = next_scene_id();
+        self.terrain_world_size_x = terrain_world_size_x;
+        self.terrain_world_size_z = terrain_world_size_z;
         self.authored_level = Some(level.clone());
         self.reset();
         self.hot_reload_toast = Some(format!("RELOADED: {}", level.name.to_ascii_uppercase()));
@@ -676,6 +702,16 @@ impl PlayableGame {
             [-30.0, 3.5],
             [31.5, 22.0],
         ];
+        // Laid out for the standard square, so shrink the layout with the ground.
+        let default_crystals: Vec<[f32; 2]> = default_crystals
+            .into_iter()
+            .map(|[x, z]| {
+                [
+                    x * (self.terrain_world_size_x / TERRAIN_WORLD_SIZE),
+                    z * (self.terrain_world_size_z / TERRAIN_WORLD_SIZE),
+                ]
+            })
+            .collect();
 
         let default_loops: Vec<(Vec<(usize, usize)>, f32)> = vec![
             (vec![(11, 19), (14, 24), (9, 25), (8, 20)], 5.6),
@@ -684,9 +720,15 @@ impl PlayableGame {
             (vec![(21, 20), (26, 22), (24, 26), (19, 24)], 6.5),
         ];
 
-        let (spawn_xz, crystal_xz, drone_specs, prop_specs) = if let Some(ref lvl) = self.authored_level {
-            let sx = lvl.player_spawn[0].clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
-            let sz = lvl.player_spawn[2].clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
+        let clamp_edge = |val: f32, size: f32| {
+            let half = size * 0.5;
+            let lo = -half + 2.0;
+            let hi = half - 2.0;
+            if lo <= hi { val.clamp(lo, hi) } else { 0.0 }
+        };
+        let (spawn_xz, crystal_xz, mut drone_specs, prop_specs) = if let Some(ref lvl) = self.authored_level {
+            let sx = clamp_edge(lvl.player_spawn[0], self.terrain_world_size_x);
+            let sz = clamp_edge(lvl.player_spawn[2], self.terrain_world_size_z);
             let mut crystals: Vec<[f32; 2]> = lvl
                 .entities
                 .iter()
@@ -724,6 +766,15 @@ impl PlayableGame {
             ([0.0, 0.0], default_crystals, default_loops, Vec::new())
         };
 
+        // Patrols turn back at the edge of the ground.
+        for waypoint in drone_specs.iter_mut().flat_map(|(waypoints, _)| waypoints) {
+            let [x, z] = cell_to_world(waypoint.0, waypoint.1);
+            *waypoint = world_to_cell(
+                clamp_edge(x, self.terrain_world_size_x),
+                clamp_edge(z, self.terrain_world_size_z),
+            );
+        }
+
         let (prop_radius_default, prop_height_default) = prop_dimensions(self.biome_theme.prop_kind);
 
         // Demo layouts can carve paths. Authored Habit levels must stand on their own.
@@ -736,6 +787,14 @@ impl PlayableGame {
         for (loop_wps, _) in &drone_specs {
             for &wp in loop_wps {
                 unblock_pad(&mut nav, wp);
+            }
+        }
+        // Nothing walks where there is no ground.
+        for (c, r) in (0..NAV_SIZE).flat_map(|r| (0..NAV_SIZE).map(move |c| (c, r))) {
+            let [x, z] = cell_to_world(c, r);
+            let off = |v: f32, size: f32| v.abs() >= (size + NAV_CELL_M as f32) * 0.5;
+            if off(x, self.terrain_world_size_x) || off(z, self.terrain_world_size_z) {
+                nav.set_blocked(c, r, true);
             }
         }
 
@@ -918,9 +977,15 @@ impl PlayableGame {
         self.drones.iter().filter(|d| d.dist_moved > 0.25).count()
     }
 
-    /// Exact barycentric heightfield lookup matching `SourceMesh::terrain_grid(64, 64, 96.0, 10.0)`.
+    /// Exact barycentric heightfield lookup matching the active terrain grid.
     pub fn terrain_height_at(&self, x: f32, z: f32) -> f32 {
-        sample_heights_at(&self.terrain_heights, x, z)
+        sample_heights_at_extent(
+            &self.terrain_heights,
+            self.terrain_world_size_x,
+            self.terrain_world_size_z,
+            x,
+            z,
+        )
     }
 
     pub fn terrain_normal_at(&self, x: f32, z: f32) -> [f32; 3] {
@@ -1146,10 +1211,16 @@ impl PlayableGame {
                     } else {
                         (1.0, 0.0)
                     };
-                    self.player_pos[0] = (prop.pos[0] + nx * min_dist)
-                        .clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
-                    self.player_pos[2] = (prop.pos[2] + nz * min_dist)
-                        .clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
+                    let clamp_axis = |v: f32, size: f32| {
+                        let half = size * 0.5;
+                        let lo = -half + 2.0;
+                        let hi = half - 2.0;
+                        if lo <= hi { v.clamp(lo, hi) } else { 0.0 }
+                    };
+                    self.player_pos[0] =
+                        clamp_axis(prop.pos[0] + nx * min_dist, self.terrain_world_size_x);
+                    self.player_pos[2] =
+                        clamp_axis(prop.pos[2] + nz * min_dist, self.terrain_world_size_z);
                     let v_dot = self.player_vel[0] * nx + self.player_vel[2] * nz;
                     if v_dot < 0.0 {
                         self.player_vel[0] -= v_dot * nx;
@@ -2256,8 +2327,18 @@ fn prop_dimensions(kind: BiomePropKind) -> (f32, f32) {
     }
 }
 
-fn sample_heights_at(heights: &[f32], x: f32, z: f32) -> f32 {
-    sample_terrain_height(heights, TERRAIN_GRID_N, TERRAIN_WORLD_SIZE, x, z)
+fn sample_heights_at_extent(
+    heights: &[f32],
+    world_size_x: f32,
+    world_size_z: f32,
+    x: f32,
+    z: f32,
+) -> f32 {
+    if world_size_x == world_size_z {
+        sample_terrain_height(heights, TERRAIN_GRID_N, world_size_x, x, z)
+    } else {
+        sample_terrain_height_rect(heights, TERRAIN_GRID_N, world_size_x, world_size_z, x, z)
+    }
 }
 
 fn next_scene_id() -> u64 {
@@ -2268,6 +2349,8 @@ fn next_scene_id() -> u64 {
 
 /// The meshes a level is made of, before the CPU renderer clusters them.
 struct LevelMeshes {
+    /// Metres across the ground, along x and z.
+    size: (f32, f32),
     terrain: SourceMesh,
     terrain_heights: Vec<f32>,
     props: SourceMesh,
@@ -2275,6 +2358,14 @@ struct LevelMeshes {
 }
 
 fn level_meshes(level: Option<&PlayableLevel>, theme: &BiomeTheme, habit: bool) -> LevelMeshes {
+    let (world_size_x, world_size_z) = match level {
+        // Older levels name a size but always played on the standard square.
+        Some(lvl) if !habit && lvl.heightfield.is_some() => match lvl.terrain_world_size_z {
+            Some(size_z) => (lvl.terrain_world_size, size_z),
+            None => (TERRAIN_WORLD_SIZE, TERRAIN_WORLD_SIZE),
+        },
+        _ => (TERRAIN_WORLD_SIZE, TERRAIN_WORLD_SIZE),
+    };
     let mut terrain = if habit {
         let n = TERRAIN_GRID_N + 1;
         SourceMesh::from_heightfield(n, n, &vec![0.0; n * n], TERRAIN_WORLD_SIZE, TERRAIN_HEIGHT_SCALE)
@@ -2292,11 +2383,12 @@ fn level_meshes(level: Option<&PlayableLevel>, theme: &BiomeTheme, habit: bool) 
                 sampled.push(hf.sample_bilinear(nx, nz));
             }
         }
-        SourceMesh::from_heightfield(
+        SourceMesh::from_heightfield_rect(
             vx,
             vz,
             &sampled,
-            TERRAIN_WORLD_SIZE,
+            world_size_x,
+            world_size_z,
             lvl.terrain_height_scale.max(TERRAIN_HEIGHT_SCALE),
         )
         .expect("valid resampled level heightfield")
@@ -2309,7 +2401,7 @@ fn level_meshes(level: Option<&PlayableLevel>, theme: &BiomeTheme, habit: bool) 
         )
     };
     if let Some(lvl) = level {
-        apply_sculpt_stamps(&mut terrain, &lvl.sculpt_stamps);
+        apply_sculpt_stamps(&mut terrain, &lvl.sculpt_stamps, world_size_x, world_size_z);
     }
 
     let terrain_heights: Vec<f32> = terrain.positions.iter().map(|p| p[1]).collect();
@@ -2340,18 +2432,30 @@ fn level_meshes(level: Option<&PlayableLevel>, theme: &BiomeTheme, habit: bool) 
         }
     }
 
-    let props_mesh = scenery::build_level_props(level, theme, &terrain_heights, habit);
+    let props_mesh = scenery::build_level_props(
+        level,
+        theme,
+        &terrain_heights,
+        (world_size_x, world_size_z),
+        habit,
+    );
 
     let surroundings = (!habit).then(|| landscape::surroundings(&terrain, theme));
-    LevelMeshes { terrain, terrain_heights, props: props_mesh, surroundings }
+    LevelMeshes {
+        size: (world_size_x, world_size_z),
+        terrain,
+        terrain_heights,
+        props: props_mesh,
+        surroundings,
+    }
 }
 
 fn build_level_scene(
     level: Option<&PlayableLevel>,
     theme: &BiomeTheme,
     habit: bool,
-) -> (ClusterDag, VoxelGiGrid, Vec<f32>) {
-    let LevelMeshes { terrain, terrain_heights, props, surroundings } =
+) -> (ClusterDag, VoxelGiGrid, Vec<f32>, f32, f32) {
+    let LevelMeshes { size, terrain, terrain_heights, props, surroundings } =
         level_meshes(level, theme, habit);
     let mut meshes = vec![&terrain];
     meshes.extend(&surroundings);
@@ -2383,33 +2487,37 @@ fn build_level_scene(
             2,
         );
     }
-    (dag, gi_grid, terrain_heights)
+    (dag, gi_grid, terrain_heights, size.0, size.1)
 }
 
 fn apply_sculpt_stamps(
     terrain: &mut adaptive_geom::SourceMesh,
     stamps: &[live_link::level::SculptStamp],
+    world_size_x: f32,
+    world_size_z: f32,
 ) {
     if stamps.is_empty() || terrain.positions.is_empty() {
         return;
     }
     let vx = TERRAIN_GRID_N + 1;
     let vz = TERRAIN_GRID_N + 1;
-    let cell = TERRAIN_WORLD_SIZE / TERRAIN_GRID_N as f32;
-    let half = WORLD_HALF;
+    let cell_x = world_size_x / TERRAIN_GRID_N as f32;
+    let cell_z = world_size_z / TERRAIN_GRID_N as f32;
+    let half_x = world_size_x * 0.5;
+    let half_z = world_size_z * 0.5;
 
     for st in stamps {
         let r2_max = st.radius * st.radius;
         if r2_max <= 1e-8 {
             continue;
         }
-        let ix_min = (((st.center[0] - st.radius + half) / cell).floor() as isize)
+        let ix_min = (((st.center[0] - st.radius + half_x) / cell_x).floor() as isize)
             .clamp(0, TERRAIN_GRID_N as isize) as usize;
-        let ix_max = (((st.center[0] + st.radius + half) / cell).ceil() as isize)
+        let ix_max = (((st.center[0] + st.radius + half_x) / cell_x).ceil() as isize)
             .clamp(0, TERRAIN_GRID_N as isize) as usize;
-        let iz_min = (((st.center[2] - st.radius + half) / cell).floor() as isize)
+        let iz_min = (((st.center[2] - st.radius + half_z) / cell_z).floor() as isize)
             .clamp(0, TERRAIN_GRID_N as isize) as usize;
-        let iz_max = (((st.center[2] + st.radius + half) / cell).ceil() as isize)
+        let iz_max = (((st.center[2] + st.radius + half_z) / cell_z).ceil() as isize)
             .clamp(0, TERRAIN_GRID_N as isize) as usize;
 
         for iz in iz_min..=iz_max {
@@ -2435,11 +2543,11 @@ fn apply_sculpt_stamps(
     for iz in 0..vz {
         let iz_d = iz.saturating_sub(1);
         let iz_u = (iz + 1).min(TERRAIN_GRID_N);
-        let dz_span = ((iz_u - iz_d) as f32 * cell).max(1e-4);
+        let dz_span = ((iz_u - iz_d) as f32 * cell_z).max(1e-4);
         for ix in 0..vx {
             let ix_l = ix.saturating_sub(1);
             let ix_r = (ix + 1).min(TERRAIN_GRID_N);
-            let dx_span = ((ix_r - ix_l) as f32 * cell).max(1e-4);
+            let dx_span = ((ix_r - ix_l) as f32 * cell_x).max(1e-4);
             let hl = terrain.positions[iz * vx + ix_l][1];
             let hr = terrain.positions[iz * vx + ix_r][1];
             let hd = terrain.positions[iz_d * vx + ix][1];

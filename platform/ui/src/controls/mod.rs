@@ -5,6 +5,7 @@
 
 mod band;
 pub mod button;
+pub mod card;
 pub mod choice;
 pub mod color;
 pub mod curve;

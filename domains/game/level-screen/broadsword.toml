@@ -1,0 +1,4 @@
+[crate]
+name = "level-screen"
+group = "game"
+node = "4.2"

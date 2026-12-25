@@ -517,13 +517,18 @@ fn the_nearest_box_under_the_cursor_is_picked() {
             &view,
             cursor,
             [
-                ("far", unit, far),
-                ("near", unit, nearer),
-                ("flat", unit, at(1.0, 0.0, DVec3::ZERO)),
+                ("far", unit, far.to_mat4()),
+                ("near", unit, nearer.to_mat4()),
+                ("flat", unit, at(1.0, 0.0, DVec3::ZERO).to_mat4()),
             ],
         );
         assert_eq!(hit.unwrap().0, "near");
-        assert_eq!(pick(&view, cursor, [("far", unit, far)]).unwrap().0, "far");
+        assert_eq!(
+            pick(&view, cursor, [("far", unit, far.to_mat4())])
+                .unwrap()
+                .0,
+            "far"
+        );
         // A thin turned plank is hit on its length and missed beside it.
         let plank = DTransform::new(
             v(1.0, 0.5, 0.0),
@@ -532,8 +537,22 @@ fn the_nearest_box_under_the_cursor_is_picked() {
         );
         let end = plank.transform_point(v(0.45, 0.0, 0.0));
         let beside = end + v(0.0, 0.6, 0.0);
-        assert!(pick(&view, view.project(end).unwrap(), [((), unit, plank)]).is_some());
-        assert!(pick(&view, view.project(beside).unwrap(), [((), unit, plank)]).is_none());
-        assert!(pick(&view, [3.0, 3.0], [((), unit, far)]).is_none());
+        assert!(
+            pick(
+                &view,
+                view.project(end).unwrap(),
+                [((), unit, plank.to_mat4())]
+            )
+            .is_some()
+        );
+        assert!(
+            pick(
+                &view,
+                view.project(beside).unwrap(),
+                [((), unit, plank.to_mat4())]
+            )
+            .is_none()
+        );
+        assert!(pick(&view, [3.0, 3.0], [((), unit, far.to_mat4())]).is_none());
     }
 }

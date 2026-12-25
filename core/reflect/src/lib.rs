@@ -1,7 +1,6 @@
 //! Standard-library-only reflection crate skeleton.
 
 pub mod abi;
-pub mod base64_codec;
 pub mod change;
 pub mod crc32;
 pub mod desc;

@@ -1,5 +1,6 @@
-//! Real Cargo workspace rename: CST-planned edits across a library, two
-//! binaries, unit tests and an integration test, verified by `cargo test`.
+//! Real Cargo workspace rename: rust-analyzer resolved edits across a library,
+//! two binaries, unit tests and an integration test, verified by `cargo test`.
+//! Needs a working `rust-analyzer`; without one the rename tests fail.
 
 use std::{
     collections::BTreeMap,
@@ -341,30 +342,48 @@ fn cargo_workspace_rename_preserves_comments_and_strings_and_builds() {
 
     // Rejections.
     let widget_at = offset_of(&idx, main, "w: Widget", 4);
-    let err = idx.plan_rename(main, widget_at, "summary").unwrap_err();
+    let rejected = |file: &str, at: usize, new_name: &str| {
+        idx.plan_rename(file, at, new_name).unwrap_err().to_string()
+    };
+    let err = rejected(main, widget_at, "summary");
     assert!(err.contains("already used"), "{err}");
-    let err = idx.plan_rename(main, widget_at, "height").unwrap_err();
+    let err = rejected(main, widget_at, "height");
     assert!(err.contains("already used"), "{err}");
     for keyword in ["fn", "struct", "Self", "async", "gen", "_", "9lives", "a-b"] {
-        let err = idx.plan_rename(main, widget_at, keyword).unwrap_err();
+        let err = rejected(main, widget_at, keyword);
         assert!(err.contains("invalid destination"), "{keyword}: {err}");
     }
-    let err = idx
-        .plan_rename(lib, offset_of(&idx, lib, "pub fn describe", 7), "explain")
-        .unwrap_err();
-    assert!(err.contains("ambiguous"), "{err}");
-    let err = idx
-        .plan_rename(lib, offset_of(&idx, lib, "pub fn start", 7), "begin")
-        .unwrap_err();
-    assert!(err.contains("field"), "{err}");
-    let err = idx
-        .plan_rename(lib, offset_of(&idx, lib, "pub fn swap", 7), "exchange")
-        .unwrap_err();
-    assert!(err.contains("std::mem"), "{err}");
-    let err = idx
-        .plan_rename(lib, offset_of(&idx, lib, "pub width", 4), "w2")
-        .unwrap_err();
+    let err = rejected(lib, offset_of(&idx, lib, "pub width", 4), "w2");
     assert!(err.contains("not supported"), "{err}");
+
+    // Names alone cannot tell these apart, so the syntax-only plan refuses.
+    // rust-analyzer can, and changes only the chosen item.
+    for (needle, new_name, reason, edits, kept) in [
+        (
+            "pub fn describe",
+            "explain",
+            "ambiguous",
+            2,
+            "Gizmo.describe(), \"Gizmo\"",
+        ),
+        ("pub fn start", "begin", "field", 2, "r.start"),
+        (
+            "pub fn swap",
+            "exchange",
+            "std::mem",
+            2,
+            "std::mem::swap(a, b)",
+        ),
+    ] {
+        let at = offset_of(&idx, lib, needle, 7);
+        let err = idx.plan_rename_syntax_only(lib, at, new_name).unwrap_err();
+        assert!(err.contains(reason), "{err}");
+        let plan = idx.plan_rename(lib, at, new_name).unwrap();
+        assert_eq!(plan.edits.keys().collect::<Vec<_>>(), [lib], "{needle}");
+        assert_eq!(plan.edits[lib].len(), edits, "{needle}");
+        let preview = plan.preview(&idx).unwrap();
+        assert!(preview[lib].contains(kept), "{kept}\n{}", preview[lib]);
+    }
 
     // Stale apply: the file changes on disk after planning.
     let plan = idx.plan_rename(main, widget_at, "Gadget").unwrap();
@@ -515,9 +534,15 @@ fn load_reports_root_package_and_rejects_missing_manifest() {
     assert_eq!(def.item, WorkspaceItemKind::Method);
     assert_eq!(def.container.as_deref(), Some("<>"));
     let err = idx
-        .plan_rename("src/lib.rs", impl_label, "tag")
+        .plan_rename_syntax_only("src/lib.rs", impl_label, "tag")
         .unwrap_err();
     assert!(err.contains("trait"), "{err}");
+    // Resolved, a trait method renames with its declaration.
+    let plan = idx.plan_rename("src/lib.rs", impl_label, "tag").unwrap();
+    assert_eq!(
+        plan.preview(&idx).unwrap()["src/lib.rs"],
+        lib_src.replace("fn label", "fn tag")
+    );
     assert!(RustWorkspaceIndex::load(&root.join("src")).is_err());
     fs::remove_dir_all(&root).unwrap();
 }

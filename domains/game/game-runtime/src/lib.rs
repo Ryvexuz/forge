@@ -6,6 +6,7 @@ pub mod physics;
 pub mod play;
 pub mod replication;
 pub mod win32_game;
+pub mod world;
 
 #[cfg(target_os = "linux")]
 pub use audio_device::backend::Playback as GameAudioOut;

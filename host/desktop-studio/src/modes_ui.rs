@@ -86,6 +86,7 @@ pub enum ModeUiAction {
     GeoCycleBiome,
     GeoPackageGame,
     GeoImportRealDem,
+    GeoPrintSetup,
     // Image
     ImagePaintStart {
         u: f32,
@@ -142,6 +143,7 @@ pub enum ModeUiAction {
     /// Review a workspace rename in Studio. Explicit programmatic execution
     /// retains the caller-supplied FIND destination for compatibility.
     DevSafeRename,
+    DevDeadCode,
     // Audio
     AudioOpenMix,
     AudioRenderMix,
@@ -293,6 +295,7 @@ pub struct ModePanelView<'a> {
     pub game_visible: bool,
     pub interactive: &'a StudioInteractiveState,
     pub is_imported_mesh: bool,
+    pub imported_geo_overlays: Option<usize>,
     pub sculpt_stamp_count: usize,
     pub mode_status: &'a str,
     pub active_biome_label: &'a str,
@@ -533,6 +536,8 @@ pub const fn document_buttons(studio: StudioId) -> &'static [DocumentButton] {
         StudioId::Geo => {
             const {
                 &[
+                    authoring_button(HEAD_A, "OVERLAY", A::ImportGeoOverlay),
+                    document_button(HEAD_B, "SHEET", ModeUiAction::GeoPrintSetup),
                     document_button(
                         HEAD_C,
                         "IMPORT",
@@ -608,6 +613,7 @@ const DEV_BOOKMARK: UiRect = UiRect::new(32, 385, 136, 22);
 const DEV_REOPEN: UiRect = UiRect::new(172, 385, 138, 22);
 pub const DEV_GOTO_DEF: UiRect = UiRect::new(32, 336, 136, 20);
 pub const DEV_RENAME: UiRect = UiRect::new(172, 336, 138, 20);
+pub const DEV_DEAD_CODE: UiRect = UiRect::new(32, 412, 278, 22);
 pub const DEV_CRATE_PREV_BTN: UiRect = UiRect::new(204, 142, 26, 20);
 pub const DEV_CRATE_NEXT_BTN: UiRect = UiRect::new(234, 142, 26, 20);
 pub const DEV_SCAN_BTN: UiRect = UiRect::new(264, 142, 46, 20);
@@ -845,6 +851,7 @@ fn panel_hitboxes(studio: StudioId) -> Vec<UiRect> {
             DEV_REOPEN,
             DEV_GOTO_DEF,
             DEV_RENAME,
+            DEV_DEAD_CODE,
         ],
         StudioId::Media => vec![
             MEDIA_TIMELINE_RECT,
@@ -1111,6 +1118,8 @@ pub fn hit_test_mode_ui_in(
                 Some(ModeUiAction::DevGoToDefinition)
             } else if f.rect(DEV_RENAME).contains(x, y) {
                 Some(ModeUiAction::DevSafeRename)
+            } else if f.rect(DEV_DEAD_CODE).contains(x, y) {
+                Some(ModeUiAction::DevDeadCode)
             } else {
                 None
             }
@@ -1558,7 +1567,7 @@ pub const fn document_authoring_requests(studio: StudioId) -> &'static [Authorin
         StudioId::ImageTexture => &[A::ImportPicture],
         StudioId::Eda => &[A::OpenEdaBoard, A::SaveEdaBoard, A::ExportEdaGerber],
         StudioId::Dcc => &[A::OpenModel, A::SaveModel, A::ExportGamePackage],
-        StudioId::Geo => &[A::ExportGamePackage],
+        StudioId::Geo => &[A::ImportGeoOverlay, A::ExportGamePackage],
         StudioId::SimAnalysis => &[A::ImportMshMesh],
         StudioId::DevSelfHost => &[],
     }

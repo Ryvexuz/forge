@@ -4,8 +4,9 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-use foundation::json::{JsonOptions, JsonValue, parse_json_with_options};
-use foundation::native::{resolve_under_root, validate_relative_path};
+use asset_db::catalog::{check_path, gltf_json, resolve_uri};
+use foundation::json::JsonValue;
+use foundation::native::resolve_under_root;
 use foundation::sha256::{sha256_hex, sha256_reader};
 
 use super::LevelDocument;
@@ -15,24 +16,35 @@ use crate::level::LevelError;
 const MIB: u64 = 1024 * 1024;
 /// Every file of one level together.
 const MAX_TOTAL_BYTES: u64 = 16 * 1024 * MIB;
-const MAX_GLTF_JSON_BYTES: u64 = 64 * MIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AssetKind {
     Model,
     Texture,
     Sound,
+    /// A JSON sound bank: events, containers, parameters, music and snapshots.
+    SoundBank,
     Script,
+    /// An animation graph: how a figure goes from one movement to another.
+    Animation,
+    /// A particle effect, such as fire or smoke.
+    Effect,
+    /// A TrueType or OpenType font for texts in the game.
+    Font,
     /// Files that only other assets read, such as the buffers of a `.gltf`.
     Data,
 }
 
 impl AssetKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::Model,
         Self::Texture,
         Self::Sound,
+        Self::SoundBank,
         Self::Script,
+        Self::Animation,
+        Self::Effect,
+        Self::Font,
         Self::Data,
     ];
 
@@ -41,7 +53,11 @@ impl AssetKind {
             Self::Model => "model",
             Self::Texture => "texture",
             Self::Sound => "sound",
+            Self::SoundBank => "sound-bank",
             Self::Script => "script",
+            Self::Animation => "animation",
+            Self::Effect => "effect",
+            Self::Font => "font",
             Self::Data => "data",
         }
     }
@@ -51,7 +67,11 @@ impl AssetKind {
             Self::Model => &["glb", "gltf"],
             Self::Texture => &["png", "jpg", "jpeg"],
             Self::Sound => &["wav", "ogg", "flac", "mp3"],
+            Self::SoundBank => &["bsbank"],
             Self::Script => &["luau"],
+            Self::Animation => &["bsanim"],
+            Self::Effect => &["bsfx"],
+            Self::Font => &["ttf", "otf"],
             Self::Data => &["bin"],
         }
     }
@@ -60,7 +80,10 @@ impl AssetKind {
         match self {
             Self::Model | Self::Data => 1024 * MIB,
             Self::Texture | Self::Sound => 256 * MIB,
-            Self::Script => MIB,
+            Self::Script | Self::Effect => MIB,
+            Self::SoundBank | Self::Animation => 16 * MIB,
+            // Fonts for Chinese and Japanese are the largest.
+            Self::Font => 64 * MIB,
         }
     }
 }
@@ -77,44 +100,6 @@ pub struct Asset {
 
 fn refuse(message: String) -> LevelError {
     LevelError::Asset(message)
-}
-
-/// Accepts only paths that mean the same file on Linux, Windows and macOS.
-fn check_path(path: &str) -> Result<(), String> {
-    let clean = validate_relative_path("asset table", path).map_err(|e| e.to_string())?;
-    let parts: Vec<_> = clean.iter().filter_map(|part| part.to_str()).collect();
-    if parts.join("/") != path {
-        return Err(format!(
-            "path `{path}` must be written `{}`",
-            parts.join("/")
-        ));
-    }
-    if path.len() > 200 {
-        return Err(format!("path `{path}` is longer than 200 bytes"));
-    }
-    for part in parts {
-        if part.contains(['<', '>', ':', '"', '|', '?', '*']) || part.contains(char::is_control) {
-            return Err(format!(
-                "path `{path}` has a character Windows does not allow"
-            ));
-        }
-        if part.ends_with(['.', ' ']) || part.starts_with(' ') {
-            return Err(format!(
-                "path `{path}` has a name that starts or ends with a space or dot"
-            ));
-        }
-        let stem = part.split('.').next().unwrap_or(part).to_ascii_lowercase();
-        let numbered = ["com", "lpt"].iter().any(|device| {
-            stem.strip_prefix(device)
-                .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
-        });
-        if numbered || matches!(stem.as_str(), "con" | "prn" | "aux" | "nul") {
-            return Err(format!(
-                "path `{path}` uses the reserved Windows name `{part}`"
-            ));
-        }
-    }
-    Ok(())
 }
 
 impl Asset {
@@ -140,7 +125,7 @@ impl Asset {
         }
         if self.bytes > self.kind.max_bytes() {
             return Err(format!(
-                "{} bytes is too large, a {} may have {}",
+                "{} bytes is too large, {} files may have {}",
                 self.bytes,
                 self.kind.as_str(),
                 self.kind.max_bytes()
@@ -323,62 +308,4 @@ impl LevelDocument {
         }
         Ok(())
     }
-}
-
-/// The JSON part of a `.gltf` or `.glb` file.
-fn gltf_json(path: &str, data: &[u8]) -> Result<JsonValue, String> {
-    let word = |at: usize| {
-        data.get(at..at + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    let json = if path.ends_with(".glb") {
-        let json_len = word(12).unwrap_or(0) as usize;
-        let is_glb = data.starts_with(b"glTF")
-            && word(4) == Some(2)
-            && word(8).is_some_and(|len| len as usize == data.len())
-            && data.get(16..20) == Some(b"JSON");
-        data.get(20..20_usize.saturating_add(json_len))
-            .filter(|_| is_glb)
-            .ok_or("not a glTF 2 binary file")?
-    } else {
-        data
-    };
-    let options = JsonOptions::strict(
-        MAX_GLTF_JSON_BYTES as usize,
-        foundation::json::MAX_JSON_DEPTH,
-    );
-    let text = std::str::from_utf8(json).map_err(|_| "the glTF JSON is not UTF-8")?;
-    parse_json_with_options(text.trim_end_matches('\0'), options)
-        .map_err(|e| format!("the glTF JSON is broken: {e}"))
-}
-
-/// The project path a glTF `uri` means, or `None` if it leaves the project.
-fn resolve_uri(folder: &str, uri: &str) -> Option<String> {
-    let mut bytes = Vec::with_capacity(uri.len());
-    let mut rest = uri.as_bytes();
-    while let [first, tail @ ..] = rest {
-        rest = tail;
-        if *first == b'%' {
-            let digits = std::str::from_utf8(tail.get(..2)?).ok()?;
-            bytes.push(u8::from_str_radix(digits, 16).ok()?);
-            rest = &tail[2..];
-        } else {
-            bytes.push(*first);
-        }
-    }
-    let decoded = String::from_utf8(bytes).ok()?;
-    if decoded.starts_with('/') || decoded.contains([':', '\\']) {
-        return None;
-    }
-    let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
-    for part in decoded.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            name => parts.push(name),
-        }
-    }
-    Some(parts.join("/"))
 }

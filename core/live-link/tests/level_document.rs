@@ -22,6 +22,7 @@ level "Key \"and\" door"
 world
   size 40 12 40
   gravity 0 -9.81 0
+  wind 2 0 -0.5
   sky-top 0.1 0.2 0.3
   sky-horizon 0.4 0.5 0.6
   sky-ambient 0.25
@@ -39,6 +40,10 @@ terrain
   row 0 0 0.1 0.2
   row 1 1e-7 -0.25 0.333
 
+asset blaze effect "effects/blaze.bsfx"
+  sha256 {zero}
+  bytes 11
+
 asset ding sound "sounds/ding.wav"
   sha256 {zero}
   bytes 12
@@ -55,6 +60,10 @@ asset gate model "models/gate.glb"
   sha256 {zero}
   bytes 78
 
+asset swing animation "models/swing.bsanim"
+  sha256 {zero}
+  bytes 90
+
 prefab door
   node 1 "Door"
     collider box 2 3 0.25 static friction 0.5 bounce 0
@@ -68,6 +77,7 @@ prefab door
     position 0.5 1 0
     model gate animation "Turn"
     light spot 5 20 35 color 1 0.5 0 intensity 2 shadows
+    effect blaze amount 2 size 0.5 speed 1.5 tint 1 0.5 0.25 0.75
     sound ding volume 0.5 pitch 1 range 8 loop autoplay
 
 entity 1 "Spieler Größe"
@@ -81,6 +91,7 @@ entity 1 "Spieler Größe"
 entity 2 "Eye"
   parent 1
   position 0 1.6 0
+  collider capsule 0.3 1.7 character 70 friction 0.5 bounce 0
   camera fov 70 near 0.1 far 500 active
 
 entity 3 "Blue door"
@@ -89,13 +100,16 @@ entity 3 "Blue door"
   override 1 param key text "red"
   override 1 param speed number 2
   override 2 without light
+  override 2 without effect
   override 2 position 0 2 0
   override 2 collider sphere 0.5 dynamic 2 friction 0.5 bounce 0.25
   override 2 tags shiny
 
 entity 9 "Rock"
+  model gate graph swing
   collider mesh gate static friction 0.5 bounce 0
   light point 4 color 1 1 1 intensity 1
+  effect blaze
   property look asset gate
   property note text "two\nlines # not a comment"
   property opens entity 3
@@ -130,6 +144,26 @@ fn text_round_trips_without_loss_and_is_stable() {
         })
         .collect();
     assert_eq!(LevelDocument::from_text(&loose).unwrap(), doc);
+}
+
+#[test]
+fn ground_layers_and_their_mix_are_kept_exactly() {
+    let text = "BSLEVEL 2\n\nlevel \"Ground\"\n\nterrain\n  size 30\n  layer grass\n  layer rock tile 2.5 color 0.5 0.4 0.3 roughness 0.7 texture rock normal rock_n\n  mix 3 2\n  mix-row 0 ff0000FF807f\n  mix-row 1 ff00ff00ff00\n\nasset rock texture \"rock.png\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n\nasset rock_n texture \"rock_n.png\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n";
+    let doc = LevelDocument::from_text(text).unwrap();
+    let terrain = doc.terrain.as_ref().unwrap();
+    assert_eq!(terrain.layers[0], GroundLayer::new("grass"));
+    let rock = &terrain.layers[1];
+    assert_eq!((rock.tile, rock.color), (2.5, [0.5, 0.4, 0.3]));
+    assert_eq!(rock.normal.as_deref(), Some("rock_n"));
+    let mix = terrain.mix.as_ref().unwrap();
+    assert_eq!((mix.ncols, mix.nrows), (3, 2));
+    assert_eq!(
+        mix.shares,
+        [255, 0, 0, 255, 128, 127, 255, 0, 255, 0, 255, 0]
+    );
+    let saved = doc.to_text().unwrap();
+    assert_eq!(LevelDocument::from_text(&saved).unwrap(), doc);
+    assert!(saved.contains("mix-row 0 ff0000ff807f\n"), "{saved}");
 }
 
 #[test]
@@ -578,6 +612,11 @@ fn broken_levels_are_refused_with_the_line_or_the_reason() {
         ),
         ("entity 1 \"a\"\ncollider mesh m dynamic 1", "dynamic mesh"),
         (
+            "entity 1 \"a\"\ncollider box 1 1 1 character 70",
+            "needs a capsule",
+        ),
+        ("entity 1 \"a\"\ncollider capsule 1 3 character 0", "mass"),
+        (
             "entity 1 \"a\"\ncollider capsule 1 1 static",
             "at least twice the radius",
         ),
@@ -639,6 +678,35 @@ fn broken_levels_are_refused_with_the_line_or_the_reason() {
         ("terrain\nheights 2 2\nrow 1 1 2", "out of order"),
         ("terrain\nheights 9999 9999", "columns and rows"),
         ("terrain\nterrain", "terrain is given twice"),
+        ("terrain\nmix 2 2", "needs a `layer`"),
+        ("terrain\nmix-row 0 ff", "needs a `mix`"),
+        ("terrain\nlayer a\nlayer a", "given twice"),
+        ("terrain\nlayer a tile 0", "tile"),
+        ("terrain\nlayer a roughness 2", "0 to 1"),
+        ("terrain\nlayer a texture none", "not listed"),
+        ("terrain\nlayer a\nmix 1 2", "columns and rows"),
+        ("terrain\nlayer a\nmix 2 2\nlayer b", "above `mix`"),
+        (
+            "terrain\nlayer a\nmix 2 2\nmix-row 0 ffff",
+            "1 of its 2 mix rows",
+        ),
+        ("terrain\nlayer a\nmix 2 2\nmix-row 1 ffff", "out of order"),
+        (
+            "terrain\nlayer a\nmix 2 2\nmix-row 0 fff",
+            "4 hexadecimal digits",
+        ),
+        (
+            "terrain\nlayer a\nmix 2 2\nmix-row 0 ffxf",
+            "4 hexadecimal digits",
+        ),
+        (
+            "terrain\nlayer a\nmix 2 2\nmix-row 0 ffff\nmix-row 1 fffe",
+            "add up to 255",
+        ),
+        (
+            "terrain\nlayer a\nlayer b\nlayer c\nlayer d\nlayer e\nlayer f\nlayer g\nlayer h\nlayer i",
+            "at most 8",
+        ),
         ("world\nsize 1 1 0", "greater than zero"),
         ("world\nsun 0 0 0", "must not be zero"),
         ("asset s script \"t.luau\"", "asset `s` is given twice"),
@@ -706,6 +774,9 @@ fn random_damage_never_crashes_the_reader() {
     for _ in 0..4_000 {
         let mut lines: Vec<String> = clean.lines().map(str::to_owned).collect();
         for _ in 0..=rng.gen_range_usize(3) {
+            if lines.len() < 2 {
+                break;
+            }
             let at = 1 + rng.gen_range_usize(lines.len() - 1);
             match rng.gen_range_usize(6) {
                 0 => {
@@ -804,4 +875,52 @@ fn random_levels_round_trip_exactly() {
             assert_eq!(LevelDocument::from_text(&text).unwrap(), doc, "{text}");
         }
     }
+}
+
+#[test]
+fn sound_bank_events_and_reverb_zones_round_trip_and_validate() {
+    let text = format!(
+        r#"BSLEVEL 2
+
+level "Audio Hall"
+
+asset main sound-bank "audio/main.bsbank"
+  sha256 {h}
+  bytes 128
+
+asset hum sound "audio/hum.wav"
+  sha256 {h}
+  bytes 44
+
+entity 1 "Explicit event"
+  sound main event "torch" volume 0.8 pitch 1.1 range 15 loop autoplay
+
+entity 2 "Bare event"
+  sound footsteps volume 1 pitch 1 range 12
+
+entity 3 "Plain sound"
+  sound hum volume 0.5 pitch 1 range 0 loop autoplay
+
+entity 4 "Cave"
+  reverb sphere 12 decay 3.2 damping 0.3 wet 0.45 send 0.6 fade 2.5 priority 2
+
+entity 5 "Hall"
+  reverb box 10 4 14 decay 1.8 damping 0.4 wet 0.3 send 0.4 fade 1 priority 1
+"#,
+        h = "a".repeat(64)
+    );
+    let doc = LevelDocument::from_text(&text).unwrap();
+    let written = doc.to_text().unwrap();
+    let again = LevelDocument::from_text(&written).unwrap();
+    assert_eq!(doc, again);
+    assert_eq!(doc.assets["main"].kind, AssetKind::SoundBank);
+
+    // Without any sound-bank asset, a bare missing sound name is still refused.
+    let no_bank =
+        "BSLEVEL 2\nlevel \"No bank\"\nentity 1 \"X\"\n  sound missing volume 1 pitch 1 range 5\n";
+    assert!(LevelDocument::from_text(no_bank).is_err());
+
+    // Reverb with out-of-range damping (> 1) is refused.
+    let bad_reverb = "BSLEVEL 2\nlevel \"Bad\"\nentity 1 \"X\"\n  reverb sphere 5 damping 1.5\n";
+    assert!(LevelDocument::from_text(bad_reverb).is_err());
 }

@@ -33,6 +33,8 @@ impl LevelDocument {
             surface: level.biome.as_str().to_owned(),
             heightfield: level.heightfield.clone(),
             stamps: level.sculpt_stamps.clone(),
+            layers: Vec::new(),
+            mix: None,
         });
 
         let taken: BTreeSet<u64> = level.entities.iter().map(|e| e.id).collect();

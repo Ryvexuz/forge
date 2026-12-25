@@ -1,0 +1,54 @@
+//! Plays version 2 levels: entities, physics, scripts, input, sound, screens and saves.
+//!
+//! [`Project::open`] finds the files that belong to a level and [`Game::new`] starts it. A game
+//! takes window events with [`Game::event`], lets time pass with [`Game::frame`], and then says
+//! what to show ([`Game::picture`]) and what to play ([`Game::take_sounds`]) as plain data.
+//! [`Show`] hands the one to `gpu::scene` and [`Speaker`] the other to `game-audio`.
+//!
+//! Steps have a fixed length, frames do not. What is drawn lies between the last two steps.
+
+mod bank;
+mod bodies;
+mod effects;
+mod entities;
+mod game;
+mod ground;
+mod input;
+mod models;
+mod net;
+mod online;
+mod overlay;
+mod package;
+mod picture;
+mod project;
+mod run;
+mod saves;
+mod screen;
+mod show;
+mod sound;
+mod speaker;
+mod state;
+mod window;
+
+pub use bank::{LevelSoundBanks, SoundBank};
+pub use effects::LoadedEffect;
+pub use entities::{Entities, Entity};
+pub use game::{Game, GameOptions, Outcome};
+pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimNet, UdpLink};
+pub use ground::Ground;
+pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
+pub use models::{Animation, GraphEvent, Model, Rig, Rows, Triangles};
+pub use net::{Connection, HostOptions, JoinOptions, NETWORK_FILE, NetReport, NetSettings, Role};
+pub use online::{Company, Online, USUAL_PORT, invitation, serve};
+pub use overlay::Overlay;
+pub use package::{PACKAGE_MANIFEST, Package, Player, export, is_package};
+pub use picture::{Picture, ShownEffect, ShownLight, ShownModel, View};
+pub use project::{LoadedLevel, Project, is_level};
+pub use run::{SmokeReport, Source, smoke};
+pub use saves::{Saves, user_folder};
+pub use screen::{Choice, Screen};
+pub use show::Show;
+pub use sound::{SoundCommand, Voice};
+pub use speaker::Speaker;
+pub use state::{STEP, TERRAIN_ENTITY, World};
+pub use window::play;

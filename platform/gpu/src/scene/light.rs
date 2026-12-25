@@ -17,10 +17,15 @@ pub(super) struct View {
     pub right: Vec3,
     pub up: Vec3,
     pub forward: Vec3,
-    /// Tangents of the half angles.
+    /// Half the width and height of the view one metre away, or anywhere in a parallel view.
     pub tan: [f32; 2],
     pub near: f32,
+    /// Its rays do not meet in the eye.
+    pub parallel: bool,
 }
+
+/// How far a parallel view shows things before and behind the eye.
+pub(super) const PARALLEL_REACH_M: f32 = 10_000.0;
 
 impl View {
     pub(super) fn new(camera: &super::Camera, aspect: f32) -> Self {
@@ -32,7 +37,10 @@ impl View {
         } else {
             unit(cross(forward, [0.0, 0.0, 1.0]), [1.0, 0.0, 0.0])
         };
-        let tan_y = (camera.fov_y.clamp(0.02, 3.0) * 0.5).tan();
+        let tan_y = match camera.parallel {
+            Some(height) => 0.5 * height.max(1e-3),
+            None => (camera.fov_y.clamp(0.02, 3.0) * 0.5).tan(),
+        };
         Self {
             eye: camera.eye,
             right,
@@ -40,12 +48,28 @@ impl View {
             forward,
             tan: [tan_y * aspect, tan_y],
             near: camera.near.max(1e-3),
+            parallel: camera.parallel.is_some(),
         }
+    }
+
+    /// How far away something looks, by how large it is in the picture. In a parallel view that is
+    /// the same everywhere.
+    pub(super) fn looks_away(&self, p: Vec3) -> f32 {
+        if self.parallel {
+            return 2.0 * self.tan[1];
+        }
+        let away = super::sub(p, self.eye);
+        dot(away, away).sqrt()
     }
 
     pub(super) fn sees(&self, center: Vec3, radius: f32) -> bool {
         let rel = super::sub(center, self.eye);
         let z = dot(rel, self.forward);
+        if self.parallel {
+            return z.abs() < PARALLEL_REACH_M + radius
+                && dot(rel, self.right).abs() < self.tan[0] + radius
+                && dot(rel, self.up).abs() < self.tan[1] + radius;
+        }
         // Distance outside a side plane, along the normal of that plane.
         let outside = |axis: Vec3, tan: f32| (dot(rel, axis).abs() - z * tan) / tan.hypot(1.0);
         z > -radius
@@ -66,10 +90,131 @@ pub(super) struct Cascade {
 }
 
 impl Cascade {
+    /// `depths` are the lowest and highest point along the sun.
+    fn new(axes: [Vec3; 3], center: [f32; 2], reach: f32, [lo, hi]: [f32; 2]) -> Self {
+        let (lo, hi) = if lo < hi { (lo, hi) } else { (0.0, 1.0) };
+        let (lo, hi) = (
+            ((lo - 1.0) / 8.0).floor() * 8.0,
+            ((hi + 1.0) / 8.0).ceil() * 8.0,
+        );
+        let mut m = [0.0; 16];
+        for k in 0..3 {
+            m[k * 4] = axes[0][k] / (2.0 * reach);
+            m[k * 4 + 1] = -axes[1][k] / (2.0 * reach);
+            m[k * 4 + 2] = -axes[2][k] / (hi - lo);
+        }
+        m[12] = 0.5 - center[0] / (2.0 * reach);
+        m[13] = 0.5 + center[1] / (2.0 * reach);
+        m[14] = hi / (hi - lo);
+        m[15] = 1.0;
+        Self {
+            matrix: m,
+            texel: 2.0 * reach / MAP_SIZE as f32,
+            axes,
+            center,
+            reach,
+            floor: lo,
+        }
+    }
+
     /// Whether a sphere can cast a shadow onto anything in this cascade.
     pub(super) fn holds(&self, center: Vec3, radius: f32) -> bool {
         (0..2).all(|k| (dot(center, self.axes[k]) - self.center[k]).abs() < self.reach + radius)
             && dot(center, self.axes[2]) + radius > self.floor
+    }
+}
+
+/// How many shadow maps local lights share.
+pub const MAX_LAMP_TILES: usize = 8;
+/// Four of them make one layer of the shadow texture.
+pub(super) const LAMP_LAYERS: usize = MAX_LAMP_TILES / 4;
+
+/// The view of one shadow map of a local light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Tile {
+    /// World to texture coordinates and depth, before the division.
+    pub matrix: [f32; 16],
+    /// Metres per texel at one metre.
+    pub texel: f32,
+    eye: Vec3,
+    axes: [Vec3; 3],
+    tan: f32,
+    range: f32,
+}
+
+impl Tile {
+    fn new(light: &super::PointLight, forward: Vec3, up: Vec3, tan: f32) -> Self {
+        let right = unit(cross(forward, up), [1.0, 0.0, 0.0]);
+        let up = cross(right, forward);
+        let far = light.range.max(0.01);
+        // light.wgsl knows this one too.
+        let near = far * 0.01;
+        let (a, b) = (far / (far - near), far * near / (far - near));
+        let mut m = [0.0; 16];
+        for k in 0..3 {
+            m[k * 4] = 0.5 * forward[k] + right[k] / (2.0 * tan);
+            m[k * 4 + 1] = 0.5 * forward[k] - up[k] / (2.0 * tan);
+            m[k * 4 + 2] = a * forward[k];
+            m[k * 4 + 3] = forward[k];
+        }
+        for row in 0..4 {
+            m[12 + row] = -(0..3)
+                .map(|k| m[k * 4 + row] * light.position[k])
+                .sum::<f32>();
+        }
+        m[14] -= b;
+        Self {
+            matrix: m,
+            texel: 2.0 * tan / (MAP_SIZE / 2) as f32,
+            eye: light.position,
+            axes: [right, up, forward],
+            tan,
+            range: far,
+        }
+    }
+
+    /// The maps that a light needs: one for each side it shines to.
+    pub(super) fn all(light: &super::PointLight) -> Vec<Self> {
+        let upright = |v: Vec3| {
+            if v[1].abs() > 0.99 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            }
+        };
+        if let Some(panel) = light.panel {
+            let forward = unit(cross(panel.across, panel.along), [0.0, -1.0, 0.0]);
+            // What it lights at more grazing angles than 72 degrees gets hardly any light.
+            return vec![Self::new(light, forward, upright(forward), 3.0)];
+        }
+        match light.cone {
+            Some(cone) if cone.outer < 1.2 => {
+                let forward = unit(cone.direction, [0.0, -1.0, 0.0]);
+                let tan = cone.outer.max(0.01).tan() * 1.03;
+                vec![Self::new(light, forward, upright(forward), tan)]
+            }
+            // A little overlap leaves room for soft edges.
+            _ => [0, 1, 2]
+                .into_iter()
+                .flat_map(|axis| [1.0, -1.0].map(|side| (axis, side)))
+                .map(|(axis, side)| {
+                    let mut forward = [0.0; 3];
+                    forward[axis] = side;
+                    Self::new(light, forward, upright(forward), 1.03)
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether a sphere can cast a shadow in this map.
+    pub(super) fn holds(&self, center: Vec3, radius: f32) -> bool {
+        let rel = super::sub(center, self.eye);
+        let [x, y, z] = self.axes.map(|axis| dot(rel, axis));
+        let slack = radius * self.tan.hypot(1.0);
+        z > -radius
+            && dot(rel, rel) < (self.range + radius).powi(2)
+            && x.abs() < z * self.tan + slack
+            && y.abs() < z * self.tan + slack
     }
 }
 
@@ -84,6 +229,106 @@ pub(super) fn depth_range(spheres: impl Iterator<Item = (Vec3, f32)>, sun: Vec3)
     )
 }
 
+/// Two directions across the light of the sun, and the one towards it.
+fn sun_axes(sun: Vec3) -> [Vec3; 3] {
+    let side = if sun[1].abs() > 0.99 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let right = unit(cross(side, sun), [1.0, 0.0, 0.0]);
+    [right, cross(sun, right), sun]
+}
+
+/// How far from and to where a parallel view goes through a box, along its way from the eye. A wide
+/// floor reaches far to all sides, and only what is in the picture counts.
+fn depth_in_view(view: &View, center: Vec3, half: Vec3) -> Option<[f32; 2]> {
+    let mut range = None;
+    // Every place where the box or the view ends lies on a side of the box.
+    for side in 0..6 {
+        let (axis, u, v) = (side / 2, (side / 2 + 1) % 3, (side / 2 + 2) % 3);
+        let mut shape: Vec<Vec3> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            .map(|(a, b)| {
+                let mut p = center;
+                p[axis] += half[axis] * if side % 2 == 0 { -1.0 } else { 1.0 };
+                p[u] += half[u] * a;
+                p[v] += half[v] * b;
+                super::sub(p, view.eye)
+            })
+            .to_vec();
+        for (across, reach) in [(view.right, view.tan[0]), (view.up, view.tan[1])] {
+            for sign in [-1.0, 1.0] {
+                let inside = |p: Vec3| reach - dot(p, across) * sign;
+                let mut kept = Vec::with_capacity(shape.len() + 1);
+                for (i, &b) in shape.iter().enumerate() {
+                    let a = shape[(i + shape.len() - 1) % shape.len()];
+                    let (from, to) = (inside(a), inside(b));
+                    if (from < 0.0) != (to < 0.0) {
+                        let t = from / (from - to);
+                        kept.push(std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t));
+                    }
+                    if to >= 0.0 {
+                        kept.push(b);
+                    }
+                }
+                shape = kept;
+            }
+        }
+        for p in shape {
+            let z = dot(p, view.forward);
+            let [lo, hi] = range.unwrap_or([z; 2]);
+            range = Some([z.min(lo), z.max(hi)]);
+        }
+    }
+    range
+}
+
+/// For a parallel view, whose picture is equally fine everywhere: the first map covers all that it
+/// shows of the scene, and the others are empty. Each part of the scene comes as a sphere and half
+/// the size of a box around its center.
+pub(super) fn one_cascade(
+    view: &View,
+    sun: Vec3,
+    parts: &[(Vec3, f32, Vec3)],
+) -> [Cascade; CASCADES] {
+    let axes = sun_axes(sun);
+    let seen = parts.iter().filter(|(c, r, _)| view.sees(*c, *r));
+    let deep = seen.filter_map(|(c, _, half)| depth_in_view(view, *c, *half));
+    let deep = deep.reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])]);
+    let deep = deep.unwrap_or([0.0; 2]);
+    let mut bounds = [[f32::INFINITY, f32::NEG_INFINITY]; 2];
+    for i in 0..8 {
+        let side = |bit: usize| if i >> bit & 1 == 0 { -1.0 } else { 1.0 };
+        let (x, y) = (side(0) * view.tan[0], side(1) * view.tan[1]);
+        let z = deep[i >> 2];
+        let corner: Vec3 = std::array::from_fn(|k| {
+            view.eye[k] + view.right[k] * x + view.up[k] * y + view.forward[k] * z
+        });
+        for (bound, axis) in bounds.iter_mut().zip(&axes) {
+            let at = dot(corner, *axis);
+            *bound = [bound[0].min(at), bound[1].max(at)];
+        }
+    }
+    let half = bounds
+        .iter()
+        .map(|b| 0.5 * (b[1] - b[0]))
+        .fold(0.0, f32::max);
+    // In steps, so that shadows keep still while the view moves a little.
+    let half = ((half.max(0.01).log2() * 4.0).ceil() / 4.0).exp2();
+    let reach = half * (1.0 + 12.0 / MAP_SIZE as f32);
+    let texel = 2.0 * reach / MAP_SIZE as f32;
+    let center = bounds.map(|b| (0.5 * (b[0] + b[1]) / texel).round() * texel);
+    let inside = parts
+        .iter()
+        .map(|(c, r, _)| (*c, *r))
+        .filter(|(c, r)| (0..2).all(|k| (dot(*c, axes[k]) - center[k]).abs() < reach + r));
+    let depths = depth_range(inside, sun);
+    let nowhere = Cascade::new(axes, [1e7; 2], 1.0, [0.0, 1.0]);
+    let mut out = [nowhere; CASCADES];
+    out[0] = Cascade::new(axes, center, reach, depths);
+    out
+}
+
 /// `still` and `all` are depth ranges of what never moves and of the whole scene.
 pub(super) fn cascades(
     view: &View,
@@ -92,13 +337,7 @@ pub(super) fn cascades(
     still: [f32; 2],
     all: [f32; 2],
 ) -> [Cascade; CASCADES] {
-    let side = if sun[1].abs() > 0.99 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let right = unit(cross(side, sun), [1.0, 0.0, 0.0]);
-    let axes = [right, cross(sun, right), sun];
+    let axes = sun_axes(sun);
     let distance = distance.max(1.0);
     std::array::from_fn(|i| {
         let start = if i == 0 {
@@ -126,30 +365,7 @@ pub(super) fn cascades(
         let middle: Vec3 = std::array::from_fn(|k| view.eye[k] + view.forward[k] * ahead);
         let center = [0, 1].map(|k| (dot(middle, axes[k]) / step).round() * step);
 
-        let [lo, hi] = if last { still } else { all };
-        let (lo, hi) = if lo < hi { (lo, hi) } else { (0.0, 1.0) };
-        let (lo, hi) = (
-            ((lo - 1.0) / 8.0).floor() * 8.0,
-            ((hi + 1.0) / 8.0).ceil() * 8.0,
-        );
-        let mut m = [0.0; 16];
-        for k in 0..3 {
-            m[k * 4] = axes[0][k] / (2.0 * reach);
-            m[k * 4 + 1] = -axes[1][k] / (2.0 * reach);
-            m[k * 4 + 2] = -axes[2][k] / (hi - lo);
-        }
-        m[12] = 0.5 - center[0] / (2.0 * reach);
-        m[13] = 0.5 + center[1] / (2.0 * reach);
-        m[14] = hi / (hi - lo);
-        m[15] = 1.0;
-        Cascade {
-            matrix: m,
-            texel,
-            axes,
-            center,
-            reach,
-            floor: lo,
-        }
+        Cascade::new(axes, center, reach, if last { still } else { all })
     })
 }
 
@@ -211,6 +427,47 @@ mod tests {
             }
             before = Some(now);
         }
+    }
+
+    #[test]
+    fn one_cascade_covers_all_that_a_parallel_view_shows() {
+        let sun = unit([0.45, 0.35, 0.30], [0.0; 3]);
+        let camera = Camera::orthographic([3.0, 9.0, 2.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], 30.0);
+        let view = View::new(&camera, 1.5);
+        // The last one is out of view and casts a shadow into it.
+        let spheres = [
+            ([0.0, 5.0, -50.0], 4.0),
+            ([10.0, 0.0, 20.0], 2.0),
+            ([25.0 + 18.0, 9.0 + 20.0, -50.0 + 12.0], 1.0),
+        ];
+        let parts = spheres.map(|(center, radius)| (center, radius, [radius; 3]));
+        let [all, rest @ ..] = one_cascade(&view, sun, &parts);
+        for (center, radius) in spheres {
+            assert!(all.holds(center, radius));
+            assert!(rest.iter().all(|c| !c.holds(center, radius)));
+        }
+        for (center, radius) in &spheres[..2] {
+            for k in 0..3 {
+                let mut p = *center;
+                p[k] += radius;
+                let at = project(&all, p);
+                assert!(at.iter().all(|v| (0.0..=1.0).contains(v)), "{at:?}");
+            }
+        }
+        // Fine enough for the size of the view.
+        assert!(all.texel < 0.12, "{}", all.texel);
+
+        // A floor of a kilometre does not make them coarse, from above or at an angle.
+        let floor = [([0.0; 3], 710.0, [500.0, 0.1, 500.0])];
+        for forward in [[0.0, -1.0, 0.0], unit([0.3, -0.8, -0.5], [0.0; 3])] {
+            let camera = Camera::orthographic([3.0, 9.0, 2.0], forward, [0.0, 0.0, -1.0], 4.0);
+            let [all, ..] = one_cascade(&View::new(&camera, 1.5), sun, &floor);
+            assert!(all.texel < 0.012, "{}", all.texel);
+        }
+        let camera = Camera::orthographic([0.0, 9.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0], 4.0);
+        let deep = depth_in_view(&View::new(&camera, 1.5), [0.0; 3], [500.0, 0.1, 500.0]);
+        let [near, far] = deep.unwrap();
+        assert!((near - 8.9).abs() < 1e-4 && (far - 9.1).abs() < 1e-4);
     }
 
     #[test]

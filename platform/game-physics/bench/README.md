@@ -1,0 +1,50 @@
+# Rapier and Jolt on the same scenes
+
+`scene.rs` defines each scene once. The Rapier harness
+(`../examples/parity_bench.rs`) builds it directly and writes it out as text for
+the Jolt harness (`jolt_bench.cpp`). One Rust analyser judges both engines'
+poses, so penetration, joint error and drift are measured the same way.
+
+| Scene | Contents | Step | Simulated |
+| --- | --- | --- | --- |
+| column | 1,000 boxes in one column | 1/120 s | 60 s |
+| pyramid | 1,015 boxes, one connected island | 1/60 s | 60 s |
+| rain | 10,000 boxes into a walled yard | 1/60 s | 5 s |
+| hulls | 1,000 mixed convex hulls on a bumpy triangle mesh | 1/60 s | 10 s |
+| ragdolls | 100 ragdolls of 11 capsules and 10 limited joints | 1/60 s | 5 s |
+| vehicle | one four-wheeled vehicle on a triangle mesh | 1/60 s | 10 s |
+
+A run stops after 60 s of wall time and reports how many steps it reached.
+Sleeping is off and damping is zero in both engines.
+
+## Jolt
+
+Not part of the repository or of any build of it. Version 5.7.0, MIT licence,
+commit `cf16769bb0ede9c45d57d06068ff0689e9702f5c`, from
+`https://github.com/jrouwe/JoltPhysics/archive/cf16769bb0ede9c45d57d06068ff0689e9702f5c.tar.gz`,
+sha256 `4a6b3fed152fd0fa3d9a855f0e8ed06e74ecd5fa1021ae2e1fc3249c30d769bd`.
+Leave out its `Assets` folder, which the benchmark does not use.
+
+## Running
+
+    cargo build --release -p game-physics --example parity_bench
+    cmake -S platform/game-physics/bench -B <build> -DCMAKE_BUILD_TYPE=Release -DJOLT_DIR=<jolt>
+    cmake --build <build> -j 6
+
+    parity_bench dump <scenes>
+    parity_bench run <scene> <threads> <solver-iterations> <poses-file>
+    jolt_bench <scenes>/<scene>.scene <threads> 10 2 <slop> <poses-file>
+    parity_bench judge <scene> <poses-file>
+
+`<solver-iterations>` 0 keeps Rapier's defaults. Jolt's 10 velocity and 2
+position iterations and 0.02 m penetration slop are its defaults.
+
+The column falls over in both engines: a single stack 1 km tall does not stand
+with these settings. Its penetration and drift show how it fell, not how well
+either engine stacks; the pyramid is the stacking comparison.
+
+Variants measured: `--features rapier3d/simd8` with
+`RUSTFLAGS="-C target-feature=+avx2,+fma"` (needs AVX2, and cannot be combined
+with cross-platform determinism),
+`--features cross-platform-determinism`, and Jolt with
+`-DCROSS_PLATFORM_DETERMINISTIC=ON`.

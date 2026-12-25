@@ -19,7 +19,7 @@ use vector2d::stroke::{LineCap, LineJoin, StrokeStyle, stroke};
 
 // Studio Grid uses the project’s Timeline 5×7 alphabet with ASCII punctuation.
 // The shaping fixtures intentionally use placeholder outlines for most letters.
-const LATIN_REGULAR_TTF: &[u8] = include_bytes!("../assets/studio.ttf");
+const LATIN_REGULAR_TTF: &[u8] = text::UI_FONT;
 const LATIN_BOLD_TTF: &[u8] = include_bytes!("../assets/studio-bold.ttf");
 
 /// Non-overlapping studio workspace rectangles computed via `editor_shell::dock::DockTree`.
@@ -260,7 +260,7 @@ pub struct StudioTextEngine {
 impl StudioTextEngine {
     pub fn new() -> Self {
         let regular = FontFace::from_bytes(LATIN_REGULAR_TTF.to_vec(), 0)
-            .expect("embedded studio.ttf is valid SFNT");
+            .expect("the built-in font is valid SFNT");
         let bold = FontFace::from_bytes(LATIN_BOLD_TTF.to_vec(), 0)
             .expect("embedded studio-bold.ttf is valid SFNT");
         Self {
@@ -325,6 +325,48 @@ impl StudioTextEngine {
         let (px, bold) = Self::scale_to_px_and_bold(scale);
         let layout = self.get_or_layout(text, px, bold);
         layout.width.ceil() as i32
+    }
+
+    pub fn measure_width_px(&mut self, text: &str, font_size_px: f32, bold: bool) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        self.get_or_layout(text, font_size_px, bold).width
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_px(
+        &mut self,
+        pixels: &mut [u32],
+        fb_w: usize,
+        fb_h: usize,
+        x: f32,
+        y_top: f32,
+        font_size_px: f32,
+        bold: bool,
+        text_str: &str,
+        rgba: [u8; 4],
+        clip: [i32; 4],
+    ) {
+        if text_str.is_empty() {
+            return;
+        }
+        let mut layout = self.get_or_layout(text_str, font_size_px, bold);
+        for line in &mut layout.lines {
+            for run in &mut line.runs {
+                run.color = rgba;
+            }
+        }
+        self.glyph_cache.draw_layout_into_bgra_u32(
+            &layout,
+            &self.fonts,
+            x,
+            y_top,
+            pixels,
+            fb_w,
+            fb_h,
+            clip,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

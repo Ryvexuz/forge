@@ -36,6 +36,7 @@ icons! {
     Select, Move, Rotate, Scale, Keyframe, Curve,
     Info, Warning, Error, Success,
     SortUp, SortDown, Dock, Grid,
+    Flag, Zone, Sparks, Letter,
 }
 
 /// Maps the 16 by 16 grid onto the screen.
@@ -386,6 +387,38 @@ impl Icon {
             Self::SkipForward => {
                 p.rect_filled(11.0, 3.0, 2.0, 10.0, 0.0);
                 p.filled(&[(3.0, 3.0), (10.0, 8.0), (3.0, 13.0)]);
+            }
+            Self::Flag => {
+                p.line(&[(4.0, 14.0), (4.0, 2.0)]);
+                p.filled(&[(4.0, 2.0), (13.0, 5.0), (4.0, 9.0)]);
+            }
+            Self::Zone => {
+                for (x, dx) in [(2.0, 1.0), (14.0, -1.0)] {
+                    for (y, dy) in [(2.0, 1.0), (14.0, -1.0)] {
+                        p.line(&[(x + 4.0 * dx, y), (x, y), (x, y + 4.0 * dy)]);
+                    }
+                }
+            }
+            Self::Letter => {
+                p.line(&[(3.5, 13.0), (8.0, 3.0), (12.5, 13.0)]);
+                p.line(&[(5.3, 9.0), (10.7, 9.0)]);
+            }
+            Self::Sparks => {
+                // One large and one small star with four points.
+                for (x, y, long) in [(6.5, 9.5, 4.0), (11.5, 4.5, 2.0)] {
+                    let short = long * 0.36;
+                    let points = [
+                        (x, y - long),
+                        (x + short, y - short),
+                        (x + long, y),
+                        (x + short, y + short),
+                        (x, y + long),
+                        (x - short, y + short),
+                        (x - long, y),
+                        (x - short, y - short),
+                    ];
+                    p.closed(&points);
+                }
             }
             Self::Record => p.dot(8.0, 8.0, 5.0),
             Self::Select => p.closed(&[

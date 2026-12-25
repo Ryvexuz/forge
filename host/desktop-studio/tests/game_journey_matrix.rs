@@ -37,8 +37,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Payload files in a package. Linux adds SDL3 and its licence.
-const FILES: usize = if cfg!(target_os = "linux") { 9 } else { 7 };
+/// Payload files in a package, with SDL3 and its licence.
+const FILES: usize = 9;
 const HERO: &str = "textures://hero/painted_albedo.png";
 const NOTE: &str = "UNRELATED_STUDIO_DRAFT_94211";
 const OUTPUTS: [(&str, &str); 3] = [
@@ -497,8 +497,7 @@ fn move_the_verified_stage_then_run_its_real_launcher_from_another_folder() {
     let stage = deferred_package(&mut app, &dest, game);
     assert_eq!(verify_portable_game_package(&stage).unwrap(), FILES);
     let files = contents(&stage);
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut names = BTreeSet::from([
+    let names = BTreeSet::from([
         "assets",
         "assets/level.bslevel",
         "assets/hero_albedo.png",
@@ -509,9 +508,6 @@ fn move_the_verified_stage_then_run_its_real_launcher_from_another_folder() {
         "PACKAGE_MANIFEST.txt",
         LAUNCHER_SCRIPT_NAME,
         GAME_EXE_PACKAGE_NAME,
-    ]);
-    #[cfg(target_os = "linux")]
-    names.extend([
         desktop_studio::PACKAGED_SDL3,
         desktop_studio::PACKAGED_SDL3_LICENSE,
     ]);

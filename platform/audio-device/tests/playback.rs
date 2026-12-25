@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use audio_device::backend::{
     BackendError, PLAYBACK_RING_MAX_BYTES, Playback, Request, select, verify_loopback_endpoints,
@@ -206,15 +206,22 @@ fn confined_sdk() {
     fs::remove_dir(&empty_sdk).unwrap();
     let dir = std::env::temp_dir().join(format!("forge-audio-links-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let link = dir.join("libSDL3.so.0");
-    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link).unwrap();
+    #[cfg(target_os = "linux")]
+    let link = {
+        let link = dir.join("libSDL3.so.0");
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link).unwrap();
+        assert!(
+            child(case, "dummy")
+                .env("FORGE_SDL3_DIR", dir.as_os_str())
+                .env("SDL_DYNAMIC_API", "")
+                .env("EXPECTED_AUDIO_ERROR", "outside FORGE_SDL3_DIR")
+                .status()
+                .unwrap()
+                .success()
+        );
+        link
+    };
     for (path, key, redirect, message) in [
-        (
-            dir.as_os_str(),
-            "SDL_DYNAMIC_API",
-            "",
-            "outside FORGE_SDL3_DIR",
-        ),
         (
             dir.as_os_str(),
             "SDL_DYNAMIC_API",
@@ -244,6 +251,7 @@ fn confined_sdk() {
                 .success()
         );
     }
+    #[cfg(target_os = "linux")]
     fs::remove_file(link).unwrap();
     fs::remove_dir(dir).unwrap();
 }

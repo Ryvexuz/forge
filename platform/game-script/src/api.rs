@@ -13,8 +13,11 @@ use mlua::{
 };
 
 use crate::host::{
-    AnimationRequest, EntityId, LevelRequest, LogLevel, Menu, ScreenText, SoundRequest,
+    AnimationRequest, EffectRequest, EntityId, GameHost, GraphMotion, GraphValue, LevelRequest,
+    LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit, ScreenText, SoundRequest, StingerRequest,
 };
+use crate::interface;
+use crate::net;
 use crate::runtime::Event;
 use crate::shared::{Action, Phase, Shared, Timer};
 use crate::value::{MAX_DEPTH, MAX_ITEMS, ScriptValue};
@@ -35,7 +38,12 @@ pub(crate) fn entity_or_nil(lua: &Lua, id: Option<EntityId>) -> Result<Value> {
     id.map_or(Ok(Value::Nil), |id| entity(lua, id).map(Value::UserData))
 }
 
-fn fail<T>(message: impl std::fmt::Display) -> Result<T> {
+/// The entity a script handed over.
+pub(crate) fn entity_id(value: &AnyUserData) -> Result<EntityId> {
+    Ok(value.borrow::<EntityRef>()?.0)
+}
+
+pub(crate) fn fail<T>(message: impl std::fmt::Display) -> Result<T> {
     Err(Error::runtime(message))
 }
 
@@ -43,7 +51,7 @@ pub(crate) fn vector(v: Vec3) -> Vector {
     Vector::new(v.x, v.y, v.z)
 }
 
-fn vec3(what: &str, v: Vector) -> Result<Vec3> {
+pub(crate) fn vec3(what: &str, v: Vector) -> Result<Vec3> {
     let v = Vec3::new(v.x(), v.y(), v.z());
     if v.is_finite() {
         return Ok(v);
@@ -93,7 +101,11 @@ pub(crate) fn from_lua(lua: &Lua, shared: &Shared, value: &Value) -> Result<Scri
 }
 
 /// Like [`from_lua`], with `nil` as `None`.
-fn from_lua_or_nil(lua: &Lua, shared: &Shared, value: &Value) -> Result<Option<ScriptValue>> {
+pub(crate) fn from_lua_or_nil(
+    lua: &Lua,
+    shared: &Shared,
+    value: &Value,
+) -> Result<Option<ScriptValue>> {
     match value {
         Value::Nil => Ok(None),
         value => from_lua(lua, shared, value).map(Some),
@@ -174,7 +186,7 @@ pub(crate) fn kind(value: &Value) -> &'static str {
 }
 
 /// The message of an error without the traceback.
-fn plain(error: &Error) -> String {
+pub(crate) fn plain(error: &Error) -> String {
     match error {
         Error::RuntimeError(text) => text.lines().next().unwrap_or("").to_owned(),
         other => other.to_string(),
@@ -182,7 +194,7 @@ fn plain(error: &Error) -> String {
 }
 
 /// Text for `print`. Tables and functions show no address, because that differs from run to run.
-fn show(value: &Value) -> Result<String> {
+pub(crate) fn show(value: &Value) -> Result<String> {
     Ok(match value {
         Value::Table(table) => {
             let custom = table
@@ -201,10 +213,10 @@ fn show(value: &Value) -> Result<String> {
 }
 
 /// A table of named options, checked for typing mistakes.
-struct Options(Option<Table>);
+pub(crate) struct Options(Option<Table>);
 
 impl Options {
-    fn new(table: Option<Table>, known: &[&str]) -> Result<Self> {
+    pub fn new(table: Option<Table>, known: &[&str]) -> Result<Self> {
         if let Some(table) = &table {
             for pair in table.pairs::<Value, Value>() {
                 let (key, _) = pair?;
@@ -220,7 +232,7 @@ impl Options {
         Ok(Self(table))
     }
 
-    fn get<T: mlua::FromLua>(&self, key: &str) -> Result<Option<T>> {
+    pub fn get<T: mlua::FromLua>(&self, key: &str) -> Result<Option<T>> {
         let Some(table) = &self.0 else {
             return Ok(None);
         };
@@ -229,12 +241,12 @@ impl Options {
             .map_err(|e| Error::runtime(format!("option `{key}`: {e}")))
     }
 
-    fn number(&self, key: &str, default: f32) -> Result<f32> {
+    pub fn number(&self, key: &str, default: f32) -> Result<f32> {
         self.get::<f64>(key)?
             .map_or(Ok(default), |value| finite(key, value))
     }
 
-    fn flag(&self, key: &str) -> Result<bool> {
+    pub fn flag(&self, key: &str) -> Result<bool> {
         Ok(self.get::<bool>(key)?.unwrap_or(false))
     }
 }
@@ -253,7 +265,12 @@ impl Shared {
         what: &str,
         change: impl FnOnce(&mut Transform),
     ) -> Result<()> {
-        self.need_running(what)?;
+        // Frames may place anything, because that is only for the eye.
+        match self.phase.get() {
+            Phase::Frame => {}
+            Phase::Load => self.need_running(what)?,
+            _ => self.need_control(what, id)?,
+        }
         let mut transform = self.transform_of(id)?;
         change(&mut transform);
         self.host(|host| host.set_transform(id, transform))?
@@ -339,7 +356,7 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         });
         let s = shared.clone();
         r.add_field_method_set("velocity", move |_, this, v: Vector| {
-            s.need_step("velocity")?;
+            s.need_control("velocity", this.0)?;
             let v = vec3("velocity", v)?;
             s.host(|host| host.set_velocity(this.0, v))?
                 .map_err(Error::runtime)
@@ -358,18 +375,37 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         });
         let s = shared.clone();
         r.add_method("set", move |lua, this, (key, value): (String, Value)| {
-            s.need_step("entity:set")?;
+            s.need_control("entity:set", this.0)?;
             let value = from_lua_or_nil(lua, &s, &value)?;
+            let seen = s.side.get().shows
+                && s.nets.borrow().get(&this.0).is_some_and(|net| {
+                    net.replicated.as_ref().is_some_and(|keys| keys.contains_key(&key))
+                });
+            let old = match seen {
+                true => s.host(|host| host.property(this.0, &key))?,
+                false => None,
+            };
+            let changed = seen && old != value;
             s.host(|host| host.set_property(this.0, &key, value))?
-                .map_err(Error::runtime)
+                .map_err(Error::runtime)?;
+            if changed && !s.is_replay() {
+                s.changes.borrow_mut().push((this.0, key, old));
+            }
+            Ok(())
         });
         let s = shared.clone();
         r.add_method("send", move |lua, this, (name, data): (String, Value)| {
             send(lua, &s, "entity:send", Some(this.0), name, &data)
         });
         let s = shared.clone();
+        r.add_method("call", move |lua, this, args: (String, Variadic<Value>)| {
+            net::call(lua, &s, this.0, args)
+        });
+        let s = shared.clone();
         r.add_method("destroy", move |_, this, ()| {
-            s.need_step("entity:destroy")?;
+            if s.phase.get() != Phase::Client || !s.host(|host| host.is_local(this.0))? {
+                s.need_step("entity:destroy")?;
+            }
             // Its children stop acting at once as well.
             let gone = s.host(|host| match host.exists(this.0) {
                 true => host.subtree(this.0),
@@ -391,15 +427,73 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                 s.need_running("entity:play_animation")?;
                 let options = Options::new(options, &["loop", "speed", "blend"])?;
                 let request = AnimationRequest {
-                    clip,
+                    clip: Some(clip),
                     looping: options.flag("loop")?,
                     speed: options.number("speed", 1.0)?,
                     blend: options.number("blend", 0.2)?.max(0.0),
+                    everyone: s.is_for_everyone(),
                 };
+                if s.is_replay() {
+                    return Ok(());
+                }
                 s.host(|host| host.play_animation(this.0, request))?
                     .map_err(Error::runtime)
             },
         );
+        let s = shared.clone();
+        r.add_method("stop_animation", move |_, this, blend: Option<f64>| {
+            s.need_running("entity:stop_animation")?;
+            let request = AnimationRequest {
+                clip: None,
+                looping: false,
+                speed: 1.0,
+                blend: finite("blend", blend.unwrap_or(0.2))?.max(0.0),
+                everyone: s.is_for_everyone(),
+            };
+            if s.is_replay() {
+                return Ok(());
+            }
+            s.host(|host| host.play_animation(this.0, request))?
+                .map_err(Error::runtime)
+        });
+        let s = shared.clone();
+        r.add_method(
+            "animate",
+            move |_, this, (name, value): (String, Option<Value>)| {
+                s.need_running("entity:animate")?;
+                let value = match value {
+                    None | Some(Value::Nil) => GraphValue::Trigger,
+                    Some(Value::Boolean(value)) => GraphValue::Switch(value),
+                    Some(Value::Integer(value)) => GraphValue::Number(value as f64),
+                    Some(Value::Number(value)) => GraphValue::Number(value),
+                    Some(other) => {
+                        return Err(Error::runtime(format!(
+                            "an animation graph takes numbers and booleans, not a {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                if s.is_replay() {
+                    return Ok(());
+                }
+                let everyone = s.is_for_everyone();
+                s.host(|host| host.set_graph_value(this.0, &name, value, everyone))?
+                    .map_err(Error::runtime)
+            },
+        );
+        let s = shared.clone();
+        r.add_method("animation_state", move |_, this, machine: String| {
+            s.host(|host| host.graph_state(this.0, &machine))?
+                .map_err(Error::runtime)
+        });
+        let s = shared.clone();
+        r.add_method("animation_motion", move |_, this, ()| {
+            let motion = s.host(|host| host.graph_motion(this.0))?;
+            let GraphMotion { velocity, turn } = motion.ok_or_else(|| {
+                Error::runtime("the entity has no animation graph, so nothing moves it")
+            })?;
+            Ok((vector(velocity), turn.to_degrees()))
+        });
 
         r.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
             Ok(other.borrow::<EntityRef>().is_ok_and(|other| other.0 == this.0))
@@ -433,12 +527,15 @@ fn send(
     name: String,
     data: &Value,
 ) -> Result<()> {
-    shared.need_step(what)?;
+    if shared.phase.get() != Phase::Client {
+        shared.need_step(what)?;
+    }
     let data = from_lua_or_nil(lua, shared, data)?;
     let event = Event {
         name,
         data,
         sender: Some(shared.entity.get()),
+        everywhere: false,
     };
     shared.events.borrow_mut().push((target, event));
     Ok(())
@@ -447,7 +544,7 @@ fn send(
 // ---------------------------------------------------------------- libraries
 
 /// Collects the functions of one library table.
-struct Library<'a> {
+pub(crate) struct Library<'a> {
     lua: &'a Lua,
     shared: &'a Rc<Shared>,
     table: Table,
@@ -460,7 +557,7 @@ impl<'a> Library<'a> {
         Ok(Self { lua, shared, table })
     }
 
-    fn add<A, R>(
+    pub fn add<A, R>(
         &self,
         name: &str,
         function: impl Fn(&Lua, &Rc<Shared>, A) -> Result<R> + 'static,
@@ -482,10 +579,12 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     globals(lua, shared)?;
     world(&Library::new(lua, shared, "world")?)?;
     audio(&Library::new(lua, shared, "audio")?)?;
+    effects(&Library::new(lua, shared, "effects")?)?;
     input(&Library::new(lua, shared, "input")?)?;
     ui(&Library::new(lua, shared, "ui")?)?;
     save(&Library::new(lua, shared, "save")?)?;
     game(&Library::new(lua, shared, "game")?)?;
+    net::library(&Library::new(lua, shared, "net")?)?;
     let tasks = Library::new(lua, shared, "task")?;
     task(&tasks)?;
     lua.load(include_str!("prelude.luau"))
@@ -510,7 +609,9 @@ fn world(lib: &Library<'_>) -> Result<()> {
     lib.add(
         "spawn",
         |lua, s, (prefab, position, options): (String, Vector, Option<Table>)| {
-            s.need_step("world.spawn")?;
+            if s.phase.get() != Phase::Client {
+                s.need_step("world.spawn")?;
+            }
             s.charge(lua, 500)?;
             let options = Options::new(options, &["rotation", "scale", "properties"])?;
             let mut transform = Transform::IDENTITY;
@@ -529,7 +630,7 @@ fn world(lib: &Library<'_>) -> Result<()> {
                 },
             };
             let spawned = s
-                .host(|host| host.spawn(&prefab, transform, properties))?
+                .host(|host| host.spawn(&prefab, transform, properties, s.is_for_everyone()))?
                 .map_err(Error::runtime)?;
             s.spawned.borrow_mut().extend(spawned.scripts);
             entity(lua, spawned.root)
@@ -541,48 +642,336 @@ fn world(lib: &Library<'_>) -> Result<()> {
     lib.add(
         "raycast",
         |lua, s, (origin, direction, distance, ignore): (Vector, Vector, f64, Option<AnyUserData>)| {
-            s.charge(lua, 50)?;
-            let origin = vec3("origin", origin)?;
-            let direction = vec3("direction", direction)?
-                .try_normalize_scaled()
-                .ok_or_else(|| Error::runtime("the direction must not be zero"))?;
-            let distance = finite("the distance", distance)?.max(0.0);
-            let ignore = match ignore {
-                Some(entity) => Some(entity.borrow::<EntityRef>()?.0),
-                None => None,
-            };
-            let hit = s.host(|host| host.raycast(origin, direction, distance, ignore))?;
-            let Some(hit) = hit else {
-                return Ok(None);
-            };
-            let table = lua.create_table_with_capacity(0, 4)?;
-            table.raw_set("entity", entity(lua, hit.entity)?)?;
-            table.raw_set("point", vector(hit.point))?;
-            table.raw_set("normal", vector(hit.normal))?;
-            table.raw_set("distance", hit.distance)?;
-            Ok(Some(table))
+            let ray = ray(lua, s, origin, direction, distance, ignore)?;
+            raycast(lua, s, |host| host.raycast(ray))
         },
     )
 }
 
+/// Checks what a script wants to shoot at.
+pub(crate) fn ray(
+    lua: &Lua,
+    shared: &Shared,
+    origin: Vector,
+    direction: Vector,
+    distance: f64,
+    ignore: Option<AnyUserData>,
+) -> Result<Ray> {
+    shared.charge(lua, 50)?;
+    Ok(Ray {
+        origin: vec3("origin", origin)?,
+        direction: vec3("direction", direction)?
+            .try_normalize_scaled()
+            .ok_or_else(|| Error::runtime("the direction must not be zero"))?,
+        max_distance: finite("the distance", distance)?.max(0.0),
+        ignore: ignore.as_ref().map(entity_id).transpose()?,
+    })
+}
+
+pub(crate) fn raycast(
+    lua: &Lua,
+    shared: &Shared,
+    cast: impl FnOnce(&mut dyn GameHost) -> Option<RayHit>,
+) -> Result<Option<Table>> {
+    let Some(hit) = shared.host(cast)? else {
+        return Ok(None);
+    };
+    let table = lua.create_table_with_capacity(0, 4)?;
+    table.raw_set("entity", entity(lua, hit.entity)?)?;
+    table.raw_set("point", vector(hit.point))?;
+    table.raw_set("normal", vector(hit.normal))?;
+    table.raw_set("distance", hit.distance)?;
+    Ok(Some(table))
+}
+
+fn parse_number_map(table: Option<Table>) -> Result<Vec<(String, f32)>> {
+    let Some(table) = table else {
+        return Ok(Vec::new());
+    };
+    let mut out = BTreeMap::new();
+    for pair in table.pairs::<String, f64>() {
+        let (key, value) = pair?;
+        out.insert(key.clone(), finite(&key, value)?);
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn parse_text_map(table: Option<Table>) -> Result<Vec<(String, String)>> {
+    let Some(table) = table else {
+        return Ok(Vec::new());
+    };
+    let mut out = BTreeMap::new();
+    for pair in table.pairs::<String, String>() {
+        let (key, value) = pair?;
+        out.insert(key, value);
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn parse_music_sync(
+    sync: Option<String>,
+    grid: Option<u32>,
+    marker: Option<u32>,
+) -> Result<Option<MusicSync>> {
+    if let Some(id) = marker {
+        return Ok(Some(MusicSync::Marker(id)));
+    }
+    let Some(word) = sync else {
+        return Ok(grid.map(|div| MusicSync::Grid(div.max(1))));
+    };
+    match word.as_str() {
+        "immediate" => Ok(Some(MusicSync::Immediate)),
+        "beat" => Ok(Some(MusicSync::NextBeat)),
+        "bar" => Ok(Some(MusicSync::NextBar)),
+        "grid" => Ok(Some(MusicSync::Grid(grid.unwrap_or(4).max(1)))),
+        "end" => Ok(Some(MusicSync::SegmentEnd)),
+        other => fail(format_args!(
+            "sync `{other}` is unknown; use immediate, beat, bar, grid or end"
+        )),
+    }
+}
+
+fn play_or_post(s: &Shared, sound: String, options: Option<Table>, what: &str) -> Result<f64> {
+    s.need_running(what)?;
+    let options = Options::new(
+        options,
+        &["at", "on", "volume", "pitch", "loop", "params", "state"],
+    )?;
+    let on = options
+        .get::<AnyUserData>("on")?
+        .as_ref()
+        .map(entity_id)
+        .transpose()?;
+    let request = SoundRequest {
+        sound,
+        at: options.get("at")?.map(|at| vec3("at", at)).transpose()?,
+        on,
+        volume: options.number("volume", 1.0)?.max(0.0),
+        pitch: options.number("pitch", 1.0)?.max(0.01),
+        looping: options.flag("loop")?,
+        params: parse_number_map(options.get("params")?)?,
+        states: parse_text_map(options.get("state")?)?,
+        seed: s.rng.borrow_mut().next_u64(),
+        everyone: s.is_for_everyone(),
+    };
+    if s.is_replay() {
+        return Ok(0.0);
+    }
+    let handle = s
+        .host(|host| host.play_sound(request))?
+        .map_err(Error::runtime)?;
+    Ok(handle as f64)
+}
+
 fn audio(lib: &Library<'_>) -> Result<()> {
     lib.add("play", |_, s, (sound, options): (String, Option<Table>)| {
-        s.need_running("audio.play")?;
-        let options = Options::new(options, &["at", "volume", "pitch", "loop"])?;
-        let request = SoundRequest {
-            sound,
-            at: options.get("at")?.map(|at| vec3("at", at)).transpose()?,
-            volume: options.number("volume", 1.0)?.max(0.0),
-            pitch: options.number("pitch", 1.0)?.max(0.01),
-            looping: options.flag("loop")?,
-        };
-        let handle = s
-            .host(|host| host.play_sound(request))?
-            .map_err(Error::runtime)?;
-        Ok(handle as f64)
+        play_or_post(s, sound, options, "audio.play")
     })?;
+    lib.add("post", |_, s, (event, options): (String, Option<Table>)| {
+        play_or_post(s, event, options, "audio.post")
+    })?;
+    lib.add("stop", |_, s, (handle, fade): (f64, Option<f64>)| {
+        let fade = fade
+            .map(|v| finite("fade", v))
+            .transpose()?
+            .map(|v| v.max(0.0));
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.stop_sound(handle as u64, fade))
+    })?;
+    lib.add(
+        "set_param",
+        |_, s, (name, value, handle): (String, f64, Option<f64>)| {
+            s.need_running("audio.set_param")?;
+            let value = finite("value", value)?;
+            if s.is_replay() {
+                return Ok(());
+            }
+            let handle = handle.map(|h| h as u64);
+            let everyone = s.is_for_everyone();
+            s.host(|host| host.set_sound_param(&name, value, handle, everyone))?
+                .map_err(Error::runtime)
+        },
+    )?;
+    lib.add(
+        "set_state",
+        |_, s, (name, value, handle): (String, String, Option<f64>)| {
+            s.need_running("audio.set_state")?;
+            if s.is_replay() {
+                return Ok(());
+            }
+            let handle = handle.map(|h| h as u64);
+            let everyone = s.is_for_everyone();
+            s.host(|host| host.set_sound_state(&name, &value, handle, everyone))?
+                .map_err(Error::runtime)
+        },
+    )?;
+    lib.add("music", |_, s, (name, options): (String, Option<Table>)| {
+        s.need_running("audio.music")?;
+        let options = Options::new(
+            options,
+            &["fade", "sync", "grid", "marker", "stinger", "everyone"],
+        )?;
+        let fade = options
+            .get::<f64>("fade")?
+            .map(|v| finite("fade", v))
+            .transpose()?
+            .map(|v| v.max(0.0));
+        let grid = options.get::<u32>("grid")?;
+        let marker = options.get::<u32>("marker")?;
+        let sync = parse_music_sync(options.get("sync")?, grid, marker)?;
+        let stinger = options.get::<String>("stinger")?;
+        let everyone = options.flag("everyone")? && s.is_for_everyone();
+        if s.is_replay() {
+            return Ok(());
+        }
+        let request = MusicRequest {
+            name,
+            fade,
+            sync,
+            stinger,
+            everyone,
+        };
+        s.host(|host| host.play_music(request))?
+            .map_err(Error::runtime)
+    })?;
+    lib.add(
+        "stop_music",
+        |_, s, (fade, everyone): (Option<f64>, Option<bool>)| {
+            s.need_running("audio.stop_music")?;
+            let fade = fade
+                .map(|v| finite("fade", v))
+                .transpose()?
+                .map(|v| v.max(0.0));
+            let everyone = everyone.unwrap_or(false) && s.is_for_everyone();
+            if s.is_replay() {
+                return Ok(());
+            }
+            s.host(|host| host.stop_music(fade, everyone))?
+                .map_err(Error::runtime)
+        },
+    )?;
+    lib.add(
+        "stinger",
+        |_, s, (sound, options): (String, Option<Table>)| {
+            s.need_running("audio.stinger")?;
+            let options = Options::new(options, &["sync", "grid", "volume", "everyone"])?;
+            let grid = options.get::<u32>("grid")?;
+            let sync =
+                parse_music_sync(options.get("sync")?, grid, None)?.unwrap_or(MusicSync::NextBeat);
+            let volume = options.number("volume", 1.0)?.max(0.0);
+            let everyone = options.flag("everyone")? && s.is_for_everyone();
+            if s.is_replay() {
+                return Ok(());
+            }
+            let request = StingerRequest {
+                sound,
+                sync,
+                volume,
+                everyone,
+            };
+            s.host(|host| host.play_stinger(request))?
+                .map_err(Error::runtime)
+        },
+    )?;
+    lib.add(
+        "bus",
+        |_, s, (name, volume, fade): (String, f64, Option<f64>)| {
+            s.need_running("audio.bus")?;
+            let volume = finite("volume", volume)?.max(0.0);
+            let fade = fade
+                .map(|v| finite("fade", v))
+                .transpose()?
+                .map(|v| v.max(0.0));
+            if s.is_replay() {
+                return Ok(());
+            }
+            s.host(|host| host.set_bus_volume(&name, volume, fade))?
+                .map_err(Error::runtime)
+        },
+    )?;
+    lib.add("snapshot", |_, s, (name, fade): (String, Option<f64>)| {
+        s.need_running("audio.snapshot")?;
+        let fade = fade
+            .map(|v| finite("fade", v))
+            .transpose()?
+            .map(|v| v.max(0.0));
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.apply_snapshot(&name, fade))?
+            .map_err(Error::runtime)
+    })
+}
+
+/// The shortest turn that points up along `direction`.
+fn up_along(direction: Vec3) -> Result<Quat> {
+    let to = direction
+        .try_normalize_scaled()
+        .ok_or_else(|| Error::runtime("the direction must not be zero"))?;
+    if to.y < -0.999_999 {
+        return Ok(Quat::from_axis_angle(Vec3::X, std::f32::consts::PI));
+    }
+    let across = Vec3::Y.cross(to);
+    Ok(Quat::new(1.0 + to.y, across.x, across.y, across.z).normalize())
+}
+
+fn effects(lib: &Library<'_>) -> Result<()> {
+    lib.add(
+        "play",
+        |lua, s, (effect, options): (String, Option<Table>)| {
+            s.need_running("effects.play")?;
+            // A burst of particles costs more than a call.
+            s.charge(lua, 20)?;
+            let options = Options::new(
+                options,
+                &[
+                    "at",
+                    "on",
+                    "direction",
+                    "amount",
+                    "size",
+                    "speed",
+                    "tint",
+                    "opacity",
+                ],
+            )?;
+            let entity = options.get::<AnyUserData>("on")?;
+            let tint = match options.get("tint")? {
+                Some(tint) => vec3("tint", tint)?.max(Vec3::ZERO),
+                None => Vec3::ONE,
+            };
+            let opacity = options.number("opacity", 1.0)?.clamp(0.0, 1.0);
+            let request = EffectRequest {
+                effect,
+                entity: entity.as_ref().map(entity_id).transpose()?,
+                at: match options.get("at")? {
+                    Some(at) => vec3("at", at)?,
+                    None if entity.is_some() => Vec3::ZERO,
+                    None => return fail("say where with `at` or on which entity with `on`"),
+                },
+                rotation: match options.get("direction")? {
+                    Some(direction) => up_along(vec3("direction", direction)?)?,
+                    None => Quat::IDENTITY,
+                },
+                amount: options.number("amount", 1.0)?.max(0.0),
+                size: options.number("size", 1.0)?.max(0.0),
+                speed: options.number("speed", 1.0)?.max(0.0),
+                tint: [tint.x, tint.y, tint.z, opacity],
+                everyone: s.is_for_everyone(),
+            };
+            if s.is_replay() {
+                return Ok(0.0);
+            }
+            let handle = s
+                .host(|host| host.play_effect(request))?
+                .map_err(Error::runtime)?;
+            Ok(handle as f64)
+        },
+    )?;
     lib.add("stop", |_, s, handle: f64| {
-        s.host(|host| host.stop_sound(handle as u64))
+        s.host(|host| host.stop_effect(handle as u64))
     })
 }
 
@@ -612,6 +1001,9 @@ fn ui(lib: &Library<'_>) -> Result<()> {
         "text",
         |_, s, (id, text, options): (String, String, Option<Table>)| {
             s.need_running("ui.text")?;
+            if s.is_replay() {
+                return Ok(());
+            }
             let options = Options::new(options, &["x", "y", "size", "color", "opacity"])?;
             let color = match options.get("color")? {
                 Some(color) => vec3("color", color)?,
@@ -644,12 +1036,15 @@ fn ui(lib: &Library<'_>) -> Result<()> {
     lib.add("close_menu", |_, s, id: String| {
         s.need_running("ui.close_menu")?;
         s.host(|host| host.close_menu(&id))
-    })
+    })?;
+    interface::library(lib)
 }
 
 fn save(lib: &Library<'_>) -> Result<()> {
     lib.add("set", |lua, s, (key, value): (String, Value)| {
-        s.need_step("save.set")?;
+        if s.phase.get() != Phase::Client {
+            s.need_step("save.set")?;
+        }
         let value = from_lua_or_nil(lua, s, &value)?;
         s.host(|host| host.save_value(&key, value))?
             .map_err(Error::runtime)
@@ -691,10 +1086,20 @@ fn game(lib: &Library<'_>) -> Result<()> {
 }
 
 fn task(lib: &Library<'_>) -> Result<()> {
+    fn need_task(s: &Shared, what: &str) -> Result<()> {
+        match s.phase.get() {
+            Phase::Client => Ok(()),
+            Phase::Control => fail(format_args!(
+                "`{what}` does not work in `control`, which may run a step again"
+            )),
+            _ => s.need_step(what),
+        }
+    }
+
     lib.add(
         "spawn",
         |lua, s, (function, args): (Function, Variadic<Value>)| {
-            s.need_step("task.spawn")?;
+            need_task(s, "task.spawn")?;
             let id = s.timers.borrow_mut().new_id();
             s.run_task(id, lua.create_thread(function)?, args.into())?;
             Ok(id as f64)
@@ -709,6 +1114,7 @@ fn task(lib: &Library<'_>) -> Result<()> {
         let timer = Timer {
             id,
             entity: s.entity.get(),
+            phase: s.phase.get(),
             action,
         };
         timers.add(s.time.get() + seconds.max(0.0), timer);
@@ -717,12 +1123,12 @@ fn task(lib: &Library<'_>) -> Result<()> {
     lib.add(
         "delay",
         |_, s, (seconds, function, args): (f64, Function, Variadic<Value>)| {
-            s.need_step("task.delay")?;
+            need_task(s, "task.delay")?;
             later(s, seconds, Action::Call(function, args.into()))
         },
     )?;
     lib.add("every", |_, s, (seconds, function): (f64, Function)| {
-        s.need_step("task.every")?;
+        need_task(s, "task.every")?;
         let seconds = seconds.max(MIN_INTERVAL);
         later(s, seconds, Action::Repeat(function, seconds))
     })?;
@@ -740,6 +1146,9 @@ fn globals(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     for (name, level) in [("print", LogLevel::Info), ("warn", LogLevel::Warning)] {
         let s = shared.clone();
         let log = lua.create_function(move |_, values: Variadic<Value>| {
+            if s.is_replay() {
+                return Ok(());
+            }
             let line = format!(
                 "{} #{}: {}",
                 s.script.borrow(),
@@ -808,6 +1217,19 @@ fn globals(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         Ok(defaults)
     })?;
     globals.raw_set("persist", persist)?;
+
+    let s = shared.clone();
+    let replicate = lua.create_function(move |_, keys: Table| {
+        only_while_loading(&s, "replicate")?;
+        net::replicate(&s, &keys)
+    })?;
+    globals.raw_set("replicate", replicate)?;
+    let s = shared.clone();
+    let calls = lua.create_function(move |_, table: Table| {
+        only_while_loading(&s, "calls")?;
+        net::calls(&s, &table)
+    })?;
+    globals.raw_set("calls", calls)?;
 
     // Random numbers come from the engine, one stream per entity, so that replays repeat them.
     let math: Table = globals.raw_get("math")?;

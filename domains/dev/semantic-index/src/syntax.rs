@@ -10,7 +10,7 @@
 //! [`crate::RustWorkspaceIndex::load_with_backend`] without touching
 //! `tree-sitter`.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 
 use crate::lexer::Lang;
 
@@ -81,20 +81,55 @@ fn byte_to_row_col(src: &str, offset: usize) -> (usize, usize) {
     (row, prefix.len() - line_start)
 }
 
-#[derive(Debug, Clone)]
+/// No node, in the `u32` links of [`SyntaxNodeData`].
+const NONE: u32 = u32::MAX;
+const NAMED: u8 = 1;
+const EXTRA: u8 = 2;
+const ERROR: u8 = 4;
+const MISSING: u8 = 8;
+
+/// One stored node. A large workspace holds tens of millions, so kinds and
+/// field names are table indexes and positions and links are `u32`.
+#[derive(Debug, Clone, Copy)]
 struct SyntaxNodeData {
-    kind: Cow<'static, str>,
-    field_name: Option<Cow<'static, str>>,
-    span: SyntaxSpan,
-    is_named: bool,
-    is_extra: bool,
-    is_error: bool,
-    is_missing: bool,
-    parent: Option<usize>,
-    first_child: Option<usize>,
-    last_child: Option<usize>,
-    prev_sibling: Option<usize>,
-    next_sibling: Option<usize>,
+    kind: u16,
+    /// One more than the field name's table index; zero for none.
+    field: u16,
+    flags: u8,
+    start_byte: u32,
+    end_byte: u32,
+    start_row: u32,
+    start_column: u32,
+    end_row: u32,
+    end_column: u32,
+    parent: u32,
+    first_child: u32,
+    last_child: u32,
+    prev_sibling: u32,
+    next_sibling: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<SyntaxNodeData>() <= 52);
+
+/// The distinct kind and field names of one tree.
+#[derive(Debug, Clone, Default)]
+struct Names {
+    list: Vec<Cow<'static, str>>,
+    ids: HashMap<Cow<'static, str>, u16>,
+}
+
+impl Names {
+    fn id(&mut self, name: Cow<'static, str>) -> Option<u16> {
+        if let Some(&id) = self.ids.get(&name) {
+            return Some(id);
+        }
+        let id = u16::try_from(self.list.len())
+            .ok()
+            .filter(|&id| id < u16::MAX)?;
+        self.list.push(name.clone());
+        self.ids.insert(name, id);
+        Some(id)
+    }
 }
 
 /// Parameters describing one node pushed into a [`SyntaxTreeBuilder`].
@@ -169,7 +204,10 @@ impl SyntaxNodeSpec {
 pub struct SyntaxTreeBuilder {
     backend_name: Cow<'static, str>,
     nodes: Vec<SyntaxNodeData>,
+    names: Names,
     stack: Vec<usize>,
+    /// A position, node or name count did not fit its stored width.
+    too_large: bool,
 }
 
 impl SyntaxTreeBuilder {
@@ -179,7 +217,9 @@ impl SyntaxTreeBuilder {
         Self {
             backend_name: backend_name.into(),
             nodes: Vec::new(),
+            names: Names::default(),
             stack: Vec::new(),
+            too_large: false,
         }
     }
 
@@ -187,33 +227,55 @@ impl SyntaxTreeBuilder {
     /// Must be paired with [`finish_node`](Self::finish_node).
     pub fn start_node(&mut self, spec: SyntaxNodeSpec) -> usize {
         let idx = self.nodes.len();
+        let id = self.narrow(idx);
         let parent = self.stack.last().copied();
-        let prev_sibling = parent.and_then(|p| self.nodes[p].last_child);
-        if let Some(prev) = prev_sibling {
-            self.nodes[prev].next_sibling = Some(idx);
+        let prev_sibling = parent.map_or(NONE, |p| self.nodes[p].last_child);
+        if prev_sibling != NONE {
+            self.nodes[prev_sibling as usize].next_sibling = id;
         }
         if let Some(p) = parent {
-            if self.nodes[p].first_child.is_none() {
-                self.nodes[p].first_child = Some(idx);
+            if self.nodes[p].first_child == NONE {
+                self.nodes[p].first_child = id;
             }
-            self.nodes[p].last_child = Some(idx);
+            self.nodes[p].last_child = id;
         }
-        self.nodes.push(SyntaxNodeData {
-            kind: spec.kind,
-            field_name: spec.field_name,
-            span: spec.span,
-            is_named: spec.is_named,
-            is_extra: spec.is_extra,
-            is_error: spec.is_error,
-            is_missing: spec.is_missing,
-            parent,
-            first_child: None,
-            last_child: None,
+        let kind = self.names.id(spec.kind);
+        let field = spec.field_name.map(|name| self.names.id(name));
+        self.too_large |= kind.is_none() || field == Some(None);
+        let span = spec.span;
+        let flag = |on: bool, bit: u8| if on { bit } else { 0 };
+        let node = SyntaxNodeData {
+            kind: kind.unwrap_or(0),
+            field: field.flatten().map_or(0, |id| id + 1),
+            flags: flag(spec.is_named, NAMED)
+                | flag(spec.is_extra, EXTRA)
+                | flag(spec.is_error, ERROR)
+                | flag(spec.is_missing, MISSING),
+            start_byte: self.narrow(span.start_byte),
+            end_byte: self.narrow(span.end_byte),
+            start_row: self.narrow(span.start_row),
+            start_column: self.narrow(span.start_column),
+            end_row: self.narrow(span.end_row),
+            end_column: self.narrow(span.end_column),
+            parent: parent.map_or(NONE, |p| self.narrow(p)),
+            first_child: NONE,
+            last_child: NONE,
             prev_sibling,
-            next_sibling: None,
-        });
+            next_sibling: NONE,
+        };
+        self.nodes.push(node);
         self.stack.push(idx);
         idx
+    }
+
+    fn narrow(&mut self, value: usize) -> u32 {
+        match u32::try_from(value) {
+            Ok(value) if value != NONE => value,
+            _ => {
+                self.too_large = true;
+                0
+            }
+        }
     }
 
     /// Closes the most recently started node.
@@ -229,7 +291,10 @@ impl SyntaxTreeBuilder {
     }
 
     /// Finalizes the tree. Fails if no root node was added or any node was left unclosed.
-    pub fn finish(self) -> Result<SyntaxTree, String> {
+    pub fn finish(mut self) -> Result<SyntaxTree, String> {
+        if self.too_large {
+            return Err("source is too large for a SyntaxTree".into());
+        }
         if self.nodes.is_empty() {
             return Err("cannot build empty SyntaxTree".into());
         }
@@ -239,9 +304,11 @@ impl SyntaxTreeBuilder {
                 self.stack.len()
             ));
         }
+        self.nodes.shrink_to_fit();
         Ok(SyntaxTree {
             backend_name: self.backend_name,
             nodes: self.nodes,
+            names: self.names.list,
         })
     }
 }
@@ -251,6 +318,7 @@ impl SyntaxTreeBuilder {
 pub struct SyntaxTree {
     backend_name: Cow<'static, str>,
     nodes: Vec<SyntaxNodeData>,
+    names: Vec<Cow<'static, str>>,
 }
 
 impl SyntaxTree {
@@ -277,7 +345,7 @@ impl SyntaxTree {
     pub fn error_count(&self) -> usize {
         self.nodes
             .iter()
-            .filter(|n| n.is_error || n.is_missing)
+            .filter(|n| n.flags & (ERROR | MISSING) != 0)
             .count()
     }
 
@@ -321,49 +389,58 @@ impl<'a> SyntaxNode<'a> {
     /// Grammar node kind (e.g. `"function_item"`, `"identifier"`).
     #[must_use]
     pub fn kind(self) -> &'a str {
-        &self.data().kind
+        &self.tree.names[usize::from(self.data().kind)]
     }
 
     /// Parent-relative grammar field name, if any.
     #[must_use]
     pub fn field_name(self) -> Option<&'a str> {
-        self.data().field_name.as_deref()
+        let field = usize::from(self.data().field).checked_sub(1)?;
+        Some(&self.tree.names[field])
     }
 
     /// Byte and `(row, column)` span of this node.
     #[must_use]
     pub fn span(self) -> SyntaxSpan {
-        self.data().span
+        let data = self.data();
+        SyntaxSpan {
+            start_byte: data.start_byte as usize,
+            end_byte: data.end_byte as usize,
+            start_row: data.start_row as usize,
+            start_column: data.start_column as usize,
+            end_row: data.end_row as usize,
+            end_column: data.end_column as usize,
+        }
     }
 
     #[must_use]
     pub fn start_byte(self) -> usize {
-        self.data().span.start_byte
+        self.data().start_byte as usize
     }
 
     #[must_use]
     pub fn end_byte(self) -> usize {
-        self.data().span.end_byte
+        self.data().end_byte as usize
     }
 
     #[must_use]
     pub fn start_row(self) -> usize {
-        self.data().span.start_row
+        self.data().start_row as usize
     }
 
     #[must_use]
     pub fn start_column(self) -> usize {
-        self.data().span.start_column
+        self.data().start_column as usize
     }
 
     #[must_use]
     pub fn end_row(self) -> usize {
-        self.data().span.end_row
+        self.data().end_row as usize
     }
 
     #[must_use]
     pub fn end_column(self) -> usize {
-        self.data().span.end_column
+        self.data().end_column as usize
     }
 
     /// Slice of `src` covered by this node's byte range.
@@ -374,54 +451,49 @@ impl<'a> SyntaxNode<'a> {
 
     #[must_use]
     pub fn is_named(self) -> bool {
-        self.data().is_named
+        self.data().flags & NAMED != 0
     }
 
     #[must_use]
     pub fn is_extra(self) -> bool {
-        self.data().is_extra
+        self.data().flags & EXTRA != 0
     }
 
     #[must_use]
     pub fn is_error(self) -> bool {
-        self.data().is_error
+        self.data().flags & ERROR != 0
     }
 
     #[must_use]
     pub fn is_missing(self) -> bool {
-        self.data().is_missing
+        self.data().flags & MISSING != 0
+    }
+
+    fn linked(self, id: u32) -> Option<Self> {
+        (id != NONE).then_some(Self {
+            tree: self.tree,
+            id: id as usize,
+        })
     }
 
     #[must_use]
     pub fn parent(self) -> Option<Self> {
-        self.data().parent.map(|id| Self {
-            tree: self.tree,
-            id,
-        })
+        self.linked(self.data().parent)
     }
 
     #[must_use]
     pub fn prev_sibling(self) -> Option<Self> {
-        self.data().prev_sibling.map(|id| Self {
-            tree: self.tree,
-            id,
-        })
+        self.linked(self.data().prev_sibling)
     }
 
     #[must_use]
     pub fn next_sibling(self) -> Option<Self> {
-        self.data().next_sibling.map(|id| Self {
-            tree: self.tree,
-            id,
-        })
+        self.linked(self.data().next_sibling)
     }
 
     #[must_use]
     pub fn first_child(self) -> Option<Self> {
-        self.data().first_child.map(|id| Self {
-            tree: self.tree,
-            id,
-        })
+        self.linked(self.data().first_child)
     }
 
     /// Returns the `index`-th direct child (including anonymous tokens).
@@ -435,7 +507,7 @@ impl<'a> SyntaxNode<'a> {
     pub fn children(self) -> SyntaxChildren<'a> {
         SyntaxChildren {
             tree: self.tree,
-            next: self.data().first_child,
+            next: self.first_child().map(|child| child.id),
         }
     }
 
@@ -495,12 +567,12 @@ impl<'a> Iterator for SyntaxChildren<'a> {
     type Item = SyntaxNode<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let id = self.next?;
-        self.next = self.tree.nodes[id].next_sibling;
-        Some(SyntaxNode {
+        let node = SyntaxNode {
             tree: self.tree,
-            id,
-        })
+            id: self.next?,
+        };
+        self.next = node.next_sibling().map(|next| next.id);
+        Some(node)
     }
 }
 

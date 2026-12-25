@@ -247,6 +247,29 @@ impl<K: Copy + Eq + Hash> TreeState<K> {
         self.go_to(key);
     }
 
+    /// Selects these items and nothing else, as when they were picked in a 3D
+    /// view. Opens everything above them and brings the first into view.
+    pub fn select_all<S: TreeSource<Key = K>>(
+        &mut self,
+        source: &S,
+        keys: impl IntoIterator<Item = K>,
+    ) {
+        self.selected.clear();
+        self.anchor = None;
+        for key in keys.into_iter().filter(|&key| source.contains(key)) {
+            let mut parent = source.parent(key);
+            while let Some(above) = parent {
+                self.set_expanded(above, true);
+                parent = source.parent(above);
+            }
+            self.selected.insert(key);
+            if self.anchor.is_none() {
+                self.anchor = Some(key);
+                self.go_to(key);
+            }
+        }
+    }
+
     pub fn clear_selection(&mut self) {
         self.selected.clear();
     }

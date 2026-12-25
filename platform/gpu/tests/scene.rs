@@ -8,6 +8,17 @@ use gpu::scene::{
 use std::f32::consts::PI;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[path = "scene/ground.rs"]
+mod ground;
+#[path = "scene/lights.rs"]
+mod lights;
+#[path = "scene/marks.rs"]
+mod marks;
+#[path = "scene/models.rs"]
+mod models;
+#[path = "scene/views.rs"]
+mod views;
+
 type Vec3 = [f32; 3];
 
 /// Error scopes belong to the device, which all tests share, and one GPU job at a time is plenty.
@@ -78,6 +89,7 @@ fn overhead(x: f32, z: f32, height: f32) -> Camera {
         up: [0.0, 0.0, -1.0],
         fov_y: 2.0 * 0.5_f32.atan(),
         near: 0.1,
+        parallel: None,
     }
 }
 
@@ -134,10 +146,23 @@ fn shown(light: Vec3) -> Vec3 {
 }
 
 /// glTF 2.0 Appendix B with height-correlated Smith masking, written independently of the shader.
+/// One bounce off the facets.
 fn reflect(n: Vec3, v: Vec3, l: Vec3, base: Vec3, metallic: f32, roughness: f32) -> Vec3 {
+    let (matte, shine) = reflect_apart(n, v, l, base, metallic, roughness);
+    std::array::from_fn(|k| matte[k] + shine[k])
+}
+
+fn reflect_apart(
+    n: Vec3,
+    v: Vec3,
+    l: Vec3,
+    base: Vec3,
+    metallic: f32,
+    roughness: f32,
+) -> (Vec3, Vec3) {
     let (nl, nv) = (dot(n, l), dot(n, v));
     if nl <= 0.0 {
-        return [0.0; 3];
+        return ([0.0; 3], [0.0; 3]);
     }
     let h = unit(std::array::from_fn(|k| l[k] + v[k]));
     let (nh, vh) = (dot(n, h), dot(v, h));
@@ -145,11 +170,39 @@ fn reflect(n: Vec3, v: Vec3, l: Vec3, base: Vec3, metallic: f32, roughness: f32)
     let d = a2 / (PI * (nh * nh * (a2 - 1.0) + 1.0).powi(2));
     let lambda = |c: f32| (c * c * (1.0 - a2) + a2).sqrt();
     let vis = 0.5 / (nl * lambda(nv) + nv * lambda(nl));
-    std::array::from_fn(|k| {
+    let f: Vec3 = std::array::from_fn(|k| {
         let f0 = 0.04 + (base[k] - 0.04) * metallic;
-        let f = f0 + (1.0 - f0) * (1.0 - vh).powi(5);
-        ((1.0 - f) * base[k] * (1.0 - metallic) / PI + f * d * vis) * nl
-    })
+        f0 + (1.0 - f0) * (1.0 - vh).powi(5)
+    });
+    (
+        std::array::from_fn(|k| (1.0 - f[k]) * base[k] * (1.0 - metallic) / PI * nl),
+        f.map(|f| f * d * vis * nl),
+    )
+}
+
+/// Share of even light that one bounce off facets without any loss sends towards `v`. The rest
+/// meets more facets and leaves later.
+fn first_bounce(n: Vec3, v: Vec3, roughness: f32) -> f32 {
+    let (tall, round) = (200, 200);
+    let side = unit(std::array::from_fn(|k| {
+        v[k] - n[k] * dot(n, v) + 1e-4 * n[(k + 1) % 3]
+    }));
+    let up = [
+        n[1] * side[2] - n[2] * side[1],
+        n[2] * side[0] - n[0] * side[2],
+        n[0] * side[1] - n[1] * side[0],
+    ];
+    let mut sum = 0.0;
+    for i in 0..tall {
+        let z = (i as f32 + 0.5) / tall as f32;
+        let s = (1.0 - z * z).sqrt();
+        for j in 0..round {
+            let (sin, cos) = ((j as f32 + 0.5) / round as f32 * 2.0 * PI).sin_cos();
+            let l = std::array::from_fn(|k| n[k] * z + (side[k] * cos + up[k] * sin) * s);
+            sum += reflect(n, v, l, [1.0; 3], 1.0, roughness)[0];
+        }
+    }
+    sum * 2.0 * PI / (tall * round) as f32
 }
 
 #[test]
@@ -191,8 +244,14 @@ fn a_lit_sphere_matches_the_reference_brdf() {
             let b = dot(eye, ray);
             let t = -b - (b * b - dot(eye, eye) + 1.0).sqrt();
             let n: Vec3 = std::array::from_fn(|k| eye[k] + ray[k] * t);
-            let radiance = reflect(n, ray.map(|v| -v), light, base, metallic, roughness);
-            let expected = shown(radiance.map(|v| v * 2.0));
+            let v = ray.map(|v| -v);
+            let (matte, shine) = reflect_apart(n, v, light, base, metallic, roughness);
+            // Later bounces lose what the metal absorbs each time (Turquin 2019).
+            let later = 1.0 / first_bounce(n, v, roughness) - 1.0;
+            let expected = shown(std::array::from_fn(|k| {
+                let f0 = 0.04 + (base[k] - 0.04) * metallic;
+                2.0 * (matte[k] + shine[k] * (1.0 + f0 * later))
+            }));
             let got = image.pixel(x, y).map(f32::from);
             for k in 0..3 {
                 assert!(
@@ -229,49 +288,23 @@ fn an_even_environment_lights_a_sphere_evenly() {
             .expect("render")
     };
     let sky = shown([0.5; 3])[0];
-    // A white mirror disappears into an even environment. Nothing may come out brighter.
-    let mirror = render(1.0, 0.05);
-    for (x, y) in [(5, 5), (100, 100), (120, 90), (70, 110)] {
-        assert!(
-            (f32::from(mirror.pixel(x, y)[0]) - sky).abs() < 3.0,
-            "{x},{y}"
-        );
-    }
-    // Seen head on, a surface reflects the integral of its BRDF over the hemisphere.
-    let expected = |metallic: f32, roughness: f32| {
-        let (n, steps) = ([0.0, 0.0, 1.0], 20_000);
-        let sum: f32 = (0..steps)
-            .map(|i| {
-                let z = (i as f32 + 0.5) / steps as f32;
-                let l = [(1.0 - z * z).sqrt(), 0.0, z];
-                // The Lambert part uses Fresnel at the view angle in an environment.
-                let shine = reflect(n, n, l, [1.0; 3], 1.0, roughness)[0];
-                let half = unit([l[0], 0.0, 1.0 + z]);
-                let f0 = 0.04 + 0.96 * metallic;
-                shine * (f0 + (1.0 - f0) * (1.0 - half[2]).powi(5))
-            })
-            .sum();
-        let diffuse = (1.0 - metallic) * 0.96;
-        shown([0.5 * (diffuse + sum * 2.0 * PI / steps as f32); 3])[0]
-    };
-    for (metallic, roughness) in [(1.0, 0.5), (1.0, 1.0), (0.0, 0.5), (0.0, 1.0)] {
+    // What absorbs nothing disappears into an even environment, however rough it is.
+    for (metallic, roughness) in [
+        (1.0, 0.05),
+        (1.0, 0.5),
+        (1.0, 1.0),
+        (0.0, 0.05),
+        (0.0, 0.5),
+        (0.0, 1.0),
+    ] {
         let image = render(metallic, roughness);
-        assert!(
-            image
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|p| f32::from(p[0]) < sky + 4.0)
-        );
-        let (got, want) = (
-            f32::from(image.pixel(100, 100)[0]),
-            expected(metallic, roughness),
-        );
-        assert!(
-            (got - want).abs() < 4.0,
-            "metallic {metallic} roughness {roughness}: {got} not {want}"
-        );
+        for p in image.rgba.as_chunks::<4>().0 {
+            assert!(
+                (f32::from(p[0]) - sky).abs() < 4.0,
+                "metallic {metallic} roughness {roughness}: {} not {sky}",
+                p[0]
+            );
+        }
     }
 }
 

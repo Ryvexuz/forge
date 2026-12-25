@@ -1,6 +1,17 @@
 --!strict
+-- Opens when the players have enough keys together.
 local settings = parameters({ keys = 1, rise = 3, seconds = 1.5 })
 local state = persist({ open = false })
+
+calls({
+	hint = {
+		to = "player",
+		run = function()
+			ui.text("hint", "The door is locked. Find the key.", { x = 0.35, y = 0.8 })
+			task.delay(2, ui.clear, "hint")
+		end,
+	},
+})
 
 local function open()
 	state.open = true
@@ -18,10 +29,14 @@ function on_collision(other: Entity)
 	if state.open or not other:has_tag("player") then
 		return
 	end
-	if other:get("keys") >= settings.keys then
+	local keys = 0
+	for _, player in world.find_all("player") do
+		keys += player:get("keys") or 0
+	end
+	local owner = net.owner(other)
+	if keys >= settings.keys then
 		task.spawn(open)
-	else
-		ui.text("hint", "The door is locked. Find the key.", { x = 0.35, y = 0.8 })
-		task.delay(2, ui.clear, "hint")
+	elseif owner then
+		entity:call("hint", owner)
 	end
 end

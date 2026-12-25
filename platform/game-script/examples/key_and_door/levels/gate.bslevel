@@ -8,18 +8,23 @@ world
   sky-top 0.18 0.36 0.72
   sky-horizon 0.62 0.74 0.88
   sky-ambient 0.3
+  sun -0.4 -1 -0.3 color 1 0.96 0.9 intensity 3 shadows
 
 asset alarm sound "sounds/alarm.wav"
   sha256 62a1031d53ac726f48e8e446d85b82511362b18e462c6c5a98454bebcd27c143
   bytes 8864
 
 asset camera script "scripts/camera.luau"
-  sha256 bd9d1d58a92ba8c5aeae7a2910a9b50b785b76dc9fe3b818dc558f6406dce554
-  bytes 274
+  sha256 484c71e41f57e4e4bc6d0ff89f2093ffddfe4502eafa974c6b086c65a3399d4e
+  bytes 345
 
 asset door script "scripts/door.luau"
-  sha256 8b080bf6b8afc4d851046c8ea6e235afe2932931fd123c556086c5f275010596
-  bytes 765
+  sha256 a09a926541372e7f51a386ecbe1a8f22e46bea1720696205d1d6f8fc131c52ae
+  bytes 1051
+
+asset door_model model "models/door.glb"
+  sha256 887c1e5830ea49288918abe68685a104b96f347ec9027668de406380be0688fc
+  bytes 22272
 
 asset door_open sound "sounds/door_open.wav"
   sha256 d0673376880bbf3071debbcb6954ee7b9be2be4abc535160734eb39b28765e6c
@@ -29,45 +34,73 @@ asset exit script "scripts/exit.luau"
   sha256 584b91353941ece197be503e24964c29cfb124ed02c13688d5c856fd2801a91a
   bytes 127
 
+asset floor_model model "models/floor.glb"
+  sha256 ba52fc499ad3ff4e935d7d72da089a7b9d1bbb276adfcfebd08934054981c405
+  bytes 249520
+
+asset gate_wall_model model "models/gate_wall.glb"
+  sha256 342960f5a4d76a806383d106b218dca959a5f9894d0b1fe95b63153a191c1e93
+  bytes 40032
+
 asset guard script "scripts/guard.luau"
-  sha256 7a412ed50753125dd3729f6622f81491863bcd2eb47844dfc49083989aa1f3f9
-  bytes 1433
+  sha256 e16e45147ec71ef357a36a8752d4187a706d5d523c66cd4c33f0ffa9e50f7ce5
+  bytes 1879
+
+asset guard_model model "models/guard.glb"
+  sha256 b3827f4c993bc0e95fdab21e8c52654f650105c30b6c68f78c7c056650eebfba
+  bytes 222804
 
 asset key script "scripts/key.luau"
   sha256 4dfb4fa2417f4267529498407be7a32d037fd5197069a879e9c1175689c196e5
   bytes 355
+
+asset key_model model "models/key.glb"
+  sha256 1f11053ab63a682e39caf773ef57f0a7c618abade66dc5489657abae6643f2a0
+  bytes 25976
 
 asset pickup sound "sounds/pickup.wav"
   sha256 c7866514f2e4672341fc862cca927797c76a2ba13e3b409bf003bb81ffb3597c
   bytes 7982
 
 asset player script "scripts/player.luau"
-  sha256 d87118a83d2ce6dc9470f56c41d67a3820dab0fefba8d51d3455c3a2783e0809
-  bytes 658
+  sha256 a74914577f5af4289ea63e892d8c731e8fc9b853e8045605386cc7593b6a021e
+  bytes 757
+
+asset player_model model "models/player.glb"
+  sha256 f735459478d1a4c33c58c5e7ae90152b145b7a3d1f87815b5ab089fc67069439
+  bytes 217300
 
 asset rules script "scripts/rules.luau"
-  sha256 eb5f07ac12e5f4231fdf35c8749b21dad63486f2718d665641e6e1dab30a4eed
-  bytes 1289
+  sha256 e10e44c584dc73243d97b21479d3a0f9155807063bc436d96d47f879e5435bf5
+  bytes 2444
 
 asset steer script "scripts/lib/steer.luau"
-  sha256 934a9368e0c63a1f66cd4d9e6be62b9b189a39c23cb4da8c329e574752cc3d25
-  bytes 473
+  sha256 1d29ebfa120d734e1730ab84b9b776a5bfd3d3f023452d86424f809333b1d454
+  bytes 926
+
+asset wall_model model "models/wall.glb"
+  sha256 7824a9f108009d96194467980fd9f48ad0827d7c67f06ab18995deafc4f41221
+  bytes 78544
 
 prefab guard
   node 1 "Guard"
+    model guard_model animation "idle"
     collider capsule 0.4 1.8 kinematic friction 0.5 bounce 0
     script guard
     tags guard
 
 prefab key
   node 1 "Key"
+    model key_model
     collider sphere 0.4 sensor friction 0.5 bounce 0
+    light point 3 color 1 0.75 0.3 intensity 1.5
     script key
     tags pickup
 
 prefab player
   node 1 "Player"
-    collider capsule 0.4 1.8 dynamic 70 friction 0 bounce 0
+    model player_model animation "idle"
+    collider capsule 0.4 1.8 character 70 friction 0 bounce 0
     script player
     tags player
 
@@ -79,7 +112,6 @@ entity 1 "Rules"
 entity 2 "Camera"
   camera fov 60 near 0.1 far 1000
   script camera
-  param target entity 3
 
 entity 3 "Player"
   position 0 0.91 9
@@ -87,14 +119,17 @@ entity 3 "Player"
 
 entity 10 "Floor"
   position 0 -0.5 0
+  model floor_model
   collider box 24 1 24 static friction 0.5 bounce 0
 
 entity 11 "North wall"
   position 0 1.5 -12
+  model wall_model
   collider box 24 3 0.5 static friction 0.5 bounce 0
 
 entity 12 "South wall"
   position 0 1.5 12
+  model wall_model
   collider box 24 3 0.5 static friction 0.5 bounce 0
 
 entity 13 "West wall"
@@ -107,14 +142,27 @@ entity 14 "East wall"
 
 entity 15 "Gate wall left"
   position -6.5 1.5 -4
+  model gate_wall_model
   collider box 11 3 0.5 static friction 0.5 bounce 0
 
 entity 16 "Gate wall right"
   position 6.5 1.5 -4
+  model gate_wall_model
   collider box 11 3 0.5 static friction 0.5 bounce 0
+
+entity 17 "West wall stones"
+  parent 13
+  rotation 0 0.7071068 0 0.7071068
+  model wall_model
+
+entity 18 "East wall stones"
+  parent 14
+  rotation 0 0.7071068 0 0.7071068
+  model wall_model
 
 entity 20 "Door"
   position 0 1.5 -4
+  model door_model
   collider box 2 3 0.4 static friction 0.5 bounce 0
   script door
 

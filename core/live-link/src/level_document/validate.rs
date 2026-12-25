@@ -7,10 +7,11 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 
 use super::{
-    AssetKind, Body, Collider, ComponentKind, Components, Content, LevelDocument, LightKind,
-    MAX_AUTHORED_ENTITY_ID, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES, MAX_DOCUMENT_PREFABS,
-    MAX_HEIGHTFIELD_SIDE, MAX_PARENT_DEPTH, MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, Override, Prefab,
-    PrefabInstance, Shape, Terrain, Value, WorldSettings, prefab_child_id,
+    Animation, AssetKind, Body, Collider, ComponentKind, Components, Content, LevelDocument,
+    LightKind, MAX_AUTHORED_ENTITY_ID, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES,
+    MAX_DOCUMENT_PREFABS, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PARENT_DEPTH,
+    MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, Override, Prefab, PrefabInstance, ReverbShape, Shape,
+    Terrain, Value, WorldSettings, prefab_child_id,
 };
 use crate::level::{LevelError, MAX_LEVEL_STAMPS};
 
@@ -118,6 +119,12 @@ impl LevelDocument {
         self.check_world(&self.world)?;
         if let Some(terrain) = &self.terrain {
             check_terrain(terrain)?;
+            for layer in &terrain.layers {
+                for asset in [&layer.texture, &layer.normal].into_iter().flatten() {
+                    let at = format!("terrain layer `{}`", layer.name);
+                    self.check_asset(&at, asset, AssetKind::Texture)?;
+                }
+            }
         }
         for (name, prefab) in &self.prefabs {
             identifier("prefab name", name)?;
@@ -214,6 +221,7 @@ impl LevelDocument {
     fn check_world(&self, world: &WorldSettings) -> Checked {
         positive("world size", &world.size)?;
         finite("world gravity", &world.gravity)?;
+        finite("world wind", &world.wind)?;
         at_least_zero("sky colour", &world.sky.top)?;
         at_least_zero("sky colour", &world.sky.horizon)?;
         at_least_zero("sky ambient", &[world.sky.ambient])?;
@@ -243,7 +251,13 @@ impl LevelDocument {
     ) -> Checked {
         if let Some(model) = &c.model {
             self.check_asset(at, &model.asset, AssetKind::Model)?;
-            model.animation.as_deref().map_or(Ok(()), display_name)?;
+            match &model.animation {
+                Some(Animation::Clip(clip)) => display_name(clip)?,
+                Some(Animation::Graph(asset)) => {
+                    self.check_asset(at, asset, AssetKind::Animation)?;
+                }
+                None => {}
+            }
         }
         if let Some(collider) = &c.collider {
             self.check_collider(at, collider)?;
@@ -269,13 +283,61 @@ impl LevelDocument {
                 }
             }
         }
+        if let Some(effect) = &c.effect {
+            self.check_asset(at, &effect.asset, AssetKind::Effect)?;
+            at_least_zero(
+                format_args!("{at} effect amount, size and speed"),
+                &[effect.amount, effect.size, effect.speed],
+            )?;
+            at_least_zero(format_args!("{at} effect tint"), &effect.tint)?;
+        }
         if let Some(sound) = &c.sound {
-            self.check_asset(at, &sound.asset, AssetKind::Sound)?;
+            if let Some(event) = &sound.event {
+                self.check_asset(at, &sound.asset, AssetKind::SoundBank)?;
+                display_name(event)?;
+            } else if self.assets.contains_key(&sound.asset)
+                || !self
+                    .assets
+                    .values()
+                    .any(|asset| asset.kind == AssetKind::SoundBank)
+            {
+                self.check_asset(at, &sound.asset, AssetKind::Sound)?;
+            } else {
+                // Event name inside one of the level's sound banks; checked when the banks load.
+                identifier("sound event name", &sound.asset)?;
+            }
             at_least_zero(
                 format_args!("{at} sound volume and range"),
                 &[sound.volume, sound.range],
             )?;
             positive(format_args!("{at} sound pitch"), &[sound.pitch])?;
+        }
+        if let Some(reverb) = &c.reverb {
+            match reverb.shape {
+                ReverbShape::Sphere { radius } => {
+                    positive(format_args!("{at} reverb radius"), &[radius])?;
+                }
+                ReverbShape::Box(size) => {
+                    positive(format_args!("{at} reverb size"), &size)?;
+                }
+            }
+            at_least_zero(format_args!("{at} reverb fade"), &[reverb.fade])?;
+            positive(format_args!("{at} reverb decay"), &[reverb.decay])?;
+            finite(
+                format_args!("{at} reverb mix"),
+                &[reverb.damping, reverb.wet, reverb.send],
+            )?;
+            for (label, value) in [
+                ("damping", reverb.damping),
+                ("wet", reverb.wet),
+                ("send", reverb.send),
+            ] {
+                if !(0.0..=1.0).contains(&value) {
+                    return Err(range(format!(
+                        "{at} reverb {label} must be between 0 and 1"
+                    )));
+                }
+            }
         }
         if let Some(camera) = &c.camera {
             positive(
@@ -320,7 +382,14 @@ impl LevelDocument {
                 }
             }
         }
-        if let Body::Dynamic { mass } = collider.body {
+        if matches!(collider.body, Body::Character { .. })
+            && !matches!(collider.shape, Shape::Capsule { .. })
+        {
+            return Err(malformed(format!(
+                "{at} is a character, which needs a capsule"
+            )));
+        }
+        if let Body::Dynamic { mass } | Body::Character { mass } = collider.body {
             positive(format_args!("{at} mass"), &[mass])?;
         }
         finite(format_args!("{at} collider offset"), &collider.offset)?;
@@ -447,6 +516,43 @@ fn check_terrain(terrain: &Terrain) -> Checked {
             )));
         }
         finite("heightfield", &field.heights)?;
+    }
+    limit("terrain layers", terrain.layers.len(), MAX_GROUND_LAYERS)?;
+    for (i, layer) in terrain.layers.iter().enumerate() {
+        identifier("terrain layer", &layer.name)?;
+        if terrain.layers[..i].iter().any(|l| l.name == layer.name) {
+            return Err(malformed(format!(
+                "terrain layer `{}` is given twice",
+                layer.name
+            )));
+        }
+        positive("terrain layer tile", &[layer.tile])?;
+        at_least_zero("terrain layer color", &layer.color)?;
+        if !(0.0..=1.0).contains(&layer.roughness) {
+            return Err(range("terrain layer roughness must be 0 to 1"));
+        }
+    }
+    if let Some(mix) = &terrain.mix {
+        let sides = 2..=MAX_HEIGHTFIELD_SIDE;
+        if !sides.contains(&mix.ncols) || !sides.contains(&mix.nrows) {
+            return Err(range(format!(
+                "terrain mix {}x{} must be 2 to {MAX_HEIGHTFIELD_SIDE} on each side",
+                mix.ncols, mix.nrows
+            )));
+        }
+        let layers = terrain.layers.len();
+        if layers == 0 || mix.shares.len() != mix.ncols * mix.nrows * layers {
+            return Err(malformed(format!(
+                "terrain mix {}x{} of {layers} layers holds {} shares",
+                mix.ncols,
+                mix.nrows,
+                mix.shares.len()
+            )));
+        }
+        let full = |point: &[u8]| point.iter().map(|&s| u32::from(s)).sum::<u32>() == 255;
+        if !mix.shares.chunks(layers).all(full) {
+            return Err(range("the shares of a terrain mix must add up to 255"));
+        }
     }
     Ok(())
 }

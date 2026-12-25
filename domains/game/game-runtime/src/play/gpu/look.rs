@@ -5,7 +5,7 @@ use super::super::{BiomeTheme, LevelBiome};
 use super::{ALERT, Vec3, linear};
 use gpu::scene::{
     Clouds, Cover, Environment, Fog, Material, Post, Projection, Sky, Sun, Surface, SurfaceTexture,
-    Texture,
+    Texture, Tone,
 };
 use std::f32::consts::PI;
 use std::sync::OnceLock;
@@ -308,6 +308,8 @@ impl Look {
                 // The CPU renderer has no 1/pi in its diffuse term.
                 color: self.sun.map(|v| v * PI),
                 shadow_distance: 110.0,
+                // As wide as it looks.
+                size: 0.0227,
             },
             sky: Sky {
                 zenith: shown(theme.sky_top),
@@ -323,6 +325,8 @@ impl Look {
                 }),
                 ground: self.bounce.map(|v| v * 1.3),
                 ambient: self.ambient,
+                tint: 1.0,
+                panorama: None,
             },
             fog: Fog {
                 start,
@@ -333,6 +337,7 @@ impl Look {
             },
             post: Post {
                 exposure: 1.0,
+                tone: Tone::Neutral,
                 bloom,
                 saturation,
                 contrast,

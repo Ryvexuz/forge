@@ -210,11 +210,13 @@ Component arguments give watts and height in mm. Supply each component. Net argu
 
 ### Work with your own raster
 
-Save the current level first. In Geo Studio choose **IMPORT** and select a GeoTIFF elevation raster. This path needs the native GDAL and PROJ libraries and their data. Check the reported coordinate reference system (CRS), grid size and height assumption. The importer tries to write `<name>_print.svg` and `<name>_print.png` in scratch. Check that both files actually exist. **REAL GEOTIFF** looks for a bundled example dataset on disk. Its mountain names and geographic frame accompany synthetic data.
+Save the current level first. In Geo Studio choose **IMPORT** and select a GeoTIFF elevation raster. This path needs the native GDAL and PROJ libraries and their data. Check the reported coordinate reference system (CRS), grid size and height assumption. **OVERLAY** (or **FILES** → **Add Geo overlay**) lets you add an OpenStreetMap (`.osm`), GeoJSON or GeoPackage file onto the open imported terrain; a damaged, empty or non-overlapping file reports an error and leaves the open map unchanged. **REAL GEOTIFF** loads a bundled example dataset on disk. Its mountain names and geographic frame accompany synthetic data.
+
+With imported terrain open, **SHEET** lets you set a custom map title, subtitle, data credit and export resolution (300 dpi by default; when no custom title is set, Studio uses the open project or scene name). **EXPORT PRINT MAP (.SVG + .PNG)** asks for a destination path and writes both an A4 Landscape SVG in physical millimetres (with all lettering stored as Inter vector outlines) and a companion anti-aliased PNG at the chosen resolution using the imported terrain and its deduplicated overlays. The sheet includes a stated paper size, a true 1:N scale matching the drawn scale bar and page millimetres, labelled major contours, a legend for the classes drawn, a WGS84 graticule grid, a north arrow and a data credit line. Any file write failure is reported instead of ignored.
 
 The importer uses raw metres. An absent unit is labelled as an assumption. A declared unit such as feet, a scale other than 1 or a nonzero offset calls for an independently prepared metre raster. Keep the original and document the conversion. The diagnostic raw and calibrated ranges do not imply that a conversion was applied.
 
-The game handoff resamples the outer cell centres onto **65 × 65 samples over a 96 m square**. In the game, X runs east, increasing Z runs south and Y carries elevation with zero datum offset. Missing grid samples can be filled from neighbours. The square can stretch a rectangular scene. Keep the raster, its reference information and the project alongside the exported level. `BSLEVEL 1` alone cannot reconstruct the survey frame.
+The game handoff resamples the outer cell centres onto **65 × 65 samples** with the longer horizontal side fitted to 96 m and the shorter side scaled to preserve the raster's aspect ratio (recorded as `world_size_z` in `BSLEVEL 1` for non-square terrain; older saved square levels open unchanged). In the game, X runs east, increasing Z runs south and Y carries elevation with zero datum offset. Missing grid samples can be filled from neighbours. Keep the raster, its reference information and the project alongside the exported level. `BSLEVEL 1` alone cannot reconstruct the survey frame.
 
 ### Check an export against a known file
 
@@ -237,7 +239,7 @@ This live export requires a supported projected metre grid with square pixels, 2
 
 ### Recognise the two synthetic examples
 
-**PRESET** and **ELEV SCALE** control a generated landscape. **APPLY DEM -> TERRAIN + BSLEVEL** replaces the level from that preset and writes `geo-terrain.bslevel` in scratch. **EXPORT CONTOUR MAP (.SVG)** writes `<preset>_map.svg` from the preset, even after a file import. The map generator uses a 33 × 33 grid with 30 m cells and a synthetic geographic anchor.
+**PRESET** and **ELEV SCALE** control a generated landscape. **APPLY DEM -> TERRAIN + BSLEVEL** replaces the level from that preset (clearing any open imported print map) and writes `geo-terrain.bslevel` in scratch. With no imported terrain open, **EXPORT CONTOUR MAP (.SVG)** writes `<preset>_map.svg` from the preset. The map generator uses a 33 × 33 grid with 30 m cells and a synthetic geographic anchor.
 
 With **no** remembered import and no filename, `geo_live_terrain` uses a different 33 × 33 generator with 10 m spacing. Look for `origin=synthetic` and `cellsize_m=10`. Its projected anchor is illustrative. Changing the relief scale leaves the horizontal spacing alone. Read each saved artifact's own spacing, including older outputs.
 
@@ -415,3 +417,14 @@ The sandbox returns a report at `physics://sandbox/contacts/report.json` in the 
 The provider examples also have distinct scopes. `builtin_pgs` and `rapier3d` perform a rigid-body drop. `nedo_soft_body` runs a cloth example. `pure_xpbd` checks a profile. None of these actions automatically simulates an arbitrary open part or game scene.
 
 **Treat crash results as experimental.** Repeatability checks software behaviour. Physical accuracy needs separate evidence for the exact model, input, time step and measured quantity. The [reference pulses](../../../domains/physics/crash-sim/validation/README.md) use test A (7504) for calibration and test B (7751) as a check. B has already been examined. In the [recorded node-beam comparison](../../../domains/physics/crash-sim/validation/CALIBRATION.md) the B score was 0.4244, a failure. The [M5 study](../../../domains/physics/crash-sim/docs/STAGE6-M4-M5.md) found no passing grid point on A. Halving the time step changed the reported pulse duration by about 67.5% against a 2% criterion. Those findings belong to those models. A replay match, a different solver's test or a race result cannot establish vehicle safety or design fitness.
+
+## Rename and check unused code
+
+In the Dev workspace, save your work, put the cursor on a function, struct or method name and select **REVIEW RENAME**. Type the current name, then the new one. Studio asks rust-analyzer which uses belong to that item and shows each change before writing. It works in the background and shows its progress; **ESC** cancels, and a file saved while it runs refuses the preview. If a use cannot be checked, the rename is refused and says why.
+
+A large workspace needs several gigabytes. When too little memory is free, Studio does not start rust-analyzer, or stops it, and says so. Close other programs and try again.
+
+Install it with `rustup component add rust-analyzer rust-src`. Without rust-analyzer, Studio says the rename is unverified. Pressing ENTER again builds a syntax-only preview that matches by name. It can list unrelated locals and methods, so check every line.
+
+**DEAD CODE (WORKSPACE)** builds the workspace in the background and lists unused items with file and line. **JMP** opens the first one. Use it only on code you trust, because build scripts and proc macros run.
+

@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 foundation = { path = "../../core/foundation" }
+scene = { path = "../../core/scene", default-features = false }
 
 [lints]
 workspace = true

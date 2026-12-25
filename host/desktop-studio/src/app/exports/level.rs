@@ -11,6 +11,7 @@ impl DesktopStudioApp {
         let mut lvl = PlayableLevel::new(name);
         lvl.biome = self.active_biome;
         (lvl.terrain_world_size, lvl.terrain_height_scale) = self.level_dimensions();
+        lvl.terrain_world_size_z = self.level_world_size_z();
         lvl.player_spawn = self.level_spawn();
         lvl.sculpt_stamps = self.sculpt_stamps.clone();
         lvl.entities = self.placed_entities.clone();

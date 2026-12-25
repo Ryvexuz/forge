@@ -1,0 +1,438 @@
+//! What a game hands to the simulation and reads back. Shapes, sizes and body
+//! kinds follow `live_link::level_document`, so a level converts field by field.
+
+use foundation::quat::Quat;
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+
+/// The caller's id for a body, character or vehicle: an entity id.
+pub type Id = u64;
+
+/// One of 32 collision layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct Layer(pub u8);
+
+impl Layer {
+    pub(crate) fn bit(self) -> u32 {
+        1 << u32::from(self.0 & 31)
+    }
+}
+
+/// Which pairs of layers collide. Every pair collides until told otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerMatrix {
+    rows: [u32; 32],
+}
+
+impl Default for LayerMatrix {
+    fn default() -> Self {
+        Self {
+            rows: [u32::MAX; 32],
+        }
+    }
+}
+
+impl LayerMatrix {
+    /// Sets whether `a` and `b` collide, in both directions.
+    pub fn set(&mut self, a: Layer, b: Layer, collide: bool) {
+        for (from, to) in [(a, b), (b, a)] {
+            let row = &mut self.rows[usize::from(from.0 & 31)];
+            if collide {
+                *row |= to.bit();
+            } else {
+                *row &= !to.bit();
+            }
+        }
+    }
+
+    pub fn collides(&self, a: Layer, b: Layer) -> bool {
+        self.row(a) & b.bit() != 0
+    }
+
+    pub(crate) fn row(&self, layer: Layer) -> u32 {
+        self.rows[usize::from(layer.0 & 31)]
+    }
+}
+
+/// Collision geometry, centred on the body's `offset`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    /// Full side lengths.
+    Box(Vec3),
+    Sphere {
+        radius: f32,
+    },
+    /// Upright capsule. `height` includes both round ends.
+    Capsule {
+        radius: f32,
+        height: f32,
+    },
+    Cylinder {
+        radius: f32,
+        height: f32,
+    },
+    ConvexHull(Vec<Vec3>),
+    /// A surface without volume. A dynamic body cannot be hollow, so it
+    /// collides as the convex hull of these vertices.
+    TriMesh {
+        vertices: Vec<Vec3>,
+        indices: Vec<[u32; 3]>,
+    },
+    /// Ground given by heights on a regular grid, centred on the body. Static
+    /// bodies only.
+    Heightfield {
+        /// `columns` values along x for each of the rows along z.
+        heights: Vec<f32>,
+        columns: usize,
+        /// Extent along x, factor on the heights, extent along z.
+        size: Vec3,
+    },
+    /// Several shapes rigidly joined, each placed in the body's space.
+    Compound(Vec<(Vec3, Quat, Shape)>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum BodyType {
+    #[default]
+    Static,
+    /// Moved by physics. Mass in kilograms.
+    Dynamic { mass: f32 },
+    /// Moved by the game, pushes dynamic bodies and carries characters.
+    Kinematic,
+    /// Reports overlaps, blocks nothing.
+    Sensor,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BodySpec {
+    pub shape: Shape,
+    pub body: BodyType,
+    /// World pose of the entity. Its scale resizes the shape and offset.
+    pub transform: Transform,
+    /// Centre of the shape in the entity's own space.
+    pub offset: Vec3,
+    pub friction: f32,
+    /// 0 stops dead, 1 bounces back at full speed. Two touching bodies use the
+    /// average of their values, as they do for friction.
+    pub bounce: f32,
+    pub layer: Layer,
+    /// Metres per second, for dynamic and kinematic bodies.
+    pub velocity: Vec3,
+    /// Radians per second about each world axis, for dynamic bodies.
+    pub angular_velocity: Vec3,
+    /// Let a resting body stop being simulated until something touches it.
+    pub can_sleep: bool,
+    /// Sweep the body each step so it cannot pass through thin geometry.
+    pub continuous: bool,
+    /// World axes (x, y, z) a dynamic body may not turn about.
+    pub locked_rotation: [bool; 3],
+    pub gravity_scale: f32,
+    pub linear_damping: f32,
+    pub angular_damping: f32,
+}
+
+impl BodySpec {
+    pub fn new(shape: Shape, body: BodyType, position: Vec3) -> Self {
+        Self {
+            shape,
+            body,
+            transform: Transform::new(position, Quat::IDENTITY, Vec3::ONE),
+            offset: Vec3::ZERO,
+            friction: 0.5,
+            bounce: 0.0,
+            layer: Layer::default(),
+            velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            can_sleep: true,
+            continuous: false,
+            locked_rotation: [false; 3],
+            gravity_scale: 1.0,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BodyState {
+    /// World pose of the entity, at the scale it was added with.
+    pub transform: Transform,
+    pub velocity: Vec3,
+    pub angular_velocity: Vec3,
+    pub sleeping: bool,
+}
+
+/// Two bodies beginning or ending to touch. With `sensor`, `a` is the sensor
+/// and `b` what entered or left it; otherwise `a < b`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ContactEvent {
+    Begin {
+        a: Id,
+        b: Id,
+        sensor: bool,
+        /// World space. Zero for sensors.
+        point: Vec3,
+        /// Unit vector from `a` towards `b`. Zero for sensors.
+        normal: Vec3,
+        /// Newton seconds along the normal during the step it began.
+        impulse: f32,
+    },
+    End {
+        a: Id,
+        b: Id,
+        sensor: bool,
+    },
+}
+
+impl ContactEvent {
+    pub fn pair(&self) -> (Id, Id) {
+        match *self {
+            ContactEvent::Begin { a, b, .. } | ContactEvent::End { a, b, .. } => (a, b),
+        }
+    }
+}
+
+/// What a ray, shape cast or overlap may hit.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryFilter<'a> {
+    pub ignore: &'a [Id],
+    /// Bit `n` set means layer `n` can be hit.
+    pub layers: u32,
+    pub sensors: bool,
+}
+
+impl Default for QueryFilter<'_> {
+    fn default() -> Self {
+        Self {
+            ignore: &[],
+            layers: u32::MAX,
+            sensors: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hit {
+    pub id: Id,
+    pub point: Vec3,
+    /// Surface normal of what was hit.
+    pub normal: Vec3,
+    /// Distance travelled along the unit direction before touching.
+    pub distance: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterSpec {
+    pub radius: f32,
+    /// Includes both round ends.
+    pub height: f32,
+    /// Centre of the capsule in the entity's own space.
+    pub offset: Vec3,
+    /// Steepest slope it can walk up, in radians. Steeper ground makes it slide.
+    pub max_slope: f32,
+    /// Tallest ledge it steps onto.
+    pub step_height: f32,
+    /// Walking off a drop no deeper than this keeps it on the ground.
+    pub snap_distance: f32,
+    /// Used when it pushes dynamic bodies, in kilograms.
+    pub mass: f32,
+    pub layer: Layer,
+}
+
+impl Default for CharacterSpec {
+    fn default() -> Self {
+        Self {
+            radius: 0.3,
+            height: 1.8,
+            offset: Vec3::ZERO,
+            max_slope: 50f32.to_radians(),
+            step_height: 0.35,
+            snap_distance: 0.35,
+            mass: 75.0,
+            layer: Layer::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterState {
+    /// Position of the entity.
+    pub position: Vec3,
+    /// How fast it actually moved in the last step.
+    pub velocity: Vec3,
+    pub grounded: bool,
+    /// What it stands on.
+    pub ground: Option<Id>,
+}
+
+/// How a character is moving, for saving it and for playing steps again. See
+/// [`crate::World::motion`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterMotion {
+    /// Position of the entity.
+    pub position: Vec3,
+    /// The horizontal velocity it was told to walk at.
+    pub walk: Vec3,
+    /// How it moved in the last step, without the ground.
+    pub own: Vec3,
+    /// Speed up, or down, from jumping and falling.
+    pub rise: f32,
+    /// Vertical speed that it was given for the next step.
+    pub vertical: Option<f32>,
+    /// A jump that is due in the next step.
+    pub jump: Option<f32>,
+    pub grounded: bool,
+    pub ground: Option<Id>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WheelSpec {
+    /// Where the suspension is fixed, in chassis space. The chassis faces +z.
+    pub attach: Vec3,
+    pub radius: f32,
+    /// Suspension length with no load.
+    pub rest_length: f32,
+    /// How far the suspension may move either side of rest.
+    pub travel: f32,
+    /// Spring rate per kilogram of chassis, in 1/s².
+    pub stiffness: f32,
+    /// Damping per kilogram of chassis, in 1/s.
+    pub damping: f32,
+    pub steered: bool,
+    pub driven: bool,
+    pub braked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleSpec {
+    pub wheels: Vec<WheelSpec>,
+    /// Drive force at standstill, in newtons, shared by the driven wheels.
+    pub drive_force: f32,
+    /// Speed at which the drive force has fallen to nothing, in m/s.
+    pub top_speed: f32,
+    /// Brake force at full pedal, in newtons, shared by the braked wheels.
+    pub brake_force: f32,
+    /// Front wheel angle at full lock, in radians.
+    pub max_steer: f32,
+    /// Tyre grip as a friction coefficient.
+    pub grip: f32,
+    /// Aerodynamic drag, newtons per (m/s)².
+    pub drag: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VehicleInput {
+    /// -1 (reverse) to 1.
+    pub throttle: f32,
+    /// -1 (left) to 1 (right).
+    pub steer: f32,
+    /// 0 to 1.
+    pub brake: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WheelState {
+    /// Wheel centre in world space.
+    pub position: Vec3,
+    /// Angle rolled about the axle, in radians.
+    pub spin: f32,
+    /// Angle steered from straight ahead, positive to the right.
+    pub steer: f32,
+    pub on_ground: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleState {
+    /// Speed along the chassis's forward axis, negative in reverse.
+    pub speed: f32,
+    /// In the order of the spec.
+    pub wheels: Vec<WheelState>,
+}
+
+/// A joint between two bodies. Anchors and axes are in world space at the
+/// moment the joint is made. Jointed bodies do not collide with each other.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JointSpec {
+    Fixed {
+        anchor: Vec3,
+    },
+    Ball {
+        anchor: Vec3,
+    },
+    /// A shoulder or hip: swings up to `swing` radians each way from how it was
+    /// built and twists about `axis` within `twist`.
+    SwingTwist {
+        anchor: Vec3,
+        axis: Vec3,
+        swing: f32,
+        twist: [f32; 2],
+    },
+    /// A knee, elbow or door. The angle is zero as built.
+    Hinge {
+        anchor: Vec3,
+        axis: Vec3,
+        limits: Option<[f32; 2]>,
+    },
+    /// Keeps two points within `length` of each other.
+    Rope {
+        anchor_a: Vec3,
+        anchor_b: Vec3,
+        length: f32,
+    },
+}
+
+/// Handle to a joint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct JointId(pub(crate) u64);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RagdollSpec {
+    pub bones: Vec<(Id, BodySpec)>,
+    /// Two bone ids and the joint between them.
+    pub joints: Vec<(Id, Id, JointSpec)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub gravity: Vec3,
+    pub layers: LayerMatrix,
+    /// Solver threads. The result is the same for any number.
+    pub threads: usize,
+    /// Solver substeps: more is stiffer and slower.
+    pub solver_iterations: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            layers: LayerMatrix::default(),
+            threads: 1,
+            solver_iterations: 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The id already names something.
+    Exists(Id),
+    /// No body, character or vehicle has this id, or not of the needed kind.
+    Unknown(Id),
+    UnknownJoint,
+    /// A value the simulation cannot use.
+    Invalid(&'static str),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Exists(id) => write!(f, "id {id} is already in the physics world"),
+            Error::Unknown(id) => write!(f, "no physics object with id {id}"),
+            Error::UnknownJoint => write!(f, "no such joint"),
+            Error::Invalid(what) => write!(f, "invalid {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}

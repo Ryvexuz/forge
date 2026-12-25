@@ -12,17 +12,21 @@ use foundation::hash::Fnv1a64Hasher;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
+use game_ui::{Node, When};
 use live_link::level_document::{
     AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, LevelDocument, PrefabInstance,
     ResolvedEntity, Shape,
 };
 
 use crate::host::{
-    AnimationRequest, EntityId, GameHost, LevelRequest, LogLevel, Menu, RayHit, ScreenText,
-    ScriptBinding, SoundRequest, Spawned,
+    AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
+    LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
+    ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
+use crate::net::{Call, CallTarget, PlayerId, Side};
 use crate::runtime::{Contact, ContactKind, Event, ScriptRuntime};
 use crate::shared::ScriptLimits;
+use crate::space::{place, scaled, unplace};
 use crate::value::ScriptValue;
 
 /// Length of a fixed step in seconds.
@@ -72,6 +76,7 @@ pub struct World {
     things: BTreeMap<EntityId, Thing>,
     next_id: EntityId,
     next_sound: u64,
+    next_effect: u64,
     /// Now and at the step before.
     actions: BTreeMap<String, (f32, f32)>,
     contacts: BTreeSet<(EntityId, EntityId)>,
@@ -79,13 +84,37 @@ pub struct World {
     change: Option<LevelRequest>,
     pub texts: BTreeMap<String, ScreenText>,
     pub menus: BTreeMap<String, Menu>,
+    pub screens: BTreeMap<String, (Node, ScreenOptions)>,
     /// Sounds that were started and not stopped, by handle.
     pub sounds: BTreeMap<u64, SoundRequest>,
+    /// Global sound parameters set by scripts.
+    pub sound_params: BTreeMap<String, f32>,
+    /// Global switch states set by scripts.
+    pub sound_states: BTreeMap<String, String>,
+    /// Last music request, or `None` if stopped.
+    pub music: Option<MusicRequest>,
+    /// Musical stingers requested since the level started.
+    pub stingers: Vec<StingerRequest>,
+    /// Bus volumes set by scripts.
+    pub bus_volumes: BTreeMap<String, f32>,
+    /// Last applied mixer snapshot.
+    pub snapshot: Option<String>,
+    /// Effects that were started and not stopped, by handle.
+    pub effects: BTreeMap<u64, EffectRequest>,
     /// The last animation each entity was told to play.
     pub animations: BTreeMap<EntityId, AnimationRequest>,
+    /// The last value of each kind that each entity gave its animation graph.
+    pub graph_values: BTreeMap<(EntityId, String), GraphValue>,
     /// Survives restarts and level changes.
     pub saved: BTreeMap<String, ScriptValue>,
     pub log: Vec<(LogLevel, String)>,
+    /// What this computer is. Tests can make it one that only shows a game.
+    pub side: Side,
+    pub player: Option<PlayerId>,
+    pub owners: BTreeMap<EntityId, PlayerId>,
+    /// Calls to other computers, with whether they have to arrive.
+    pub sent: Vec<(Call, CallTarget, bool)>,
+    next_local: EntityId,
 }
 
 /// Levels, scripts and the state of one running game.
@@ -180,10 +209,15 @@ impl HeadlessGame {
             actions: std::mem::take(&mut old.actions),
             saved: std::mem::take(&mut old.saved),
             log: std::mem::take(&mut old.log),
+            side: old.side,
+            player: old.player,
             ..World::new(name, level)
         };
         for (id, binding) in self.world.add(entities)? {
             self.scripts.attach(id, binding);
+        }
+        if let Some(player) = self.world.player.filter(|_| self.world.side.server) {
+            self.scripts.player_changed(player, true);
         }
         Ok(())
     }
@@ -197,6 +231,15 @@ impl HeadlessGame {
 
     /// Plays one fixed step and one frame, then carries out what the scripts asked of the level.
     pub fn step(&mut self) -> Result<(), String> {
+        let time = self.scripts.time() + STEP;
+        let ids: Vec<EntityId> = self.world.things.keys().copied().collect();
+        for id in ids {
+            let owner = GameHost::owner(&self.world, id);
+            if owner.is_none() || owner == self.world.player {
+                self.scripts
+                    .control(&mut self.world, id, (time, STEP), false);
+            }
+        }
         let contacts = self.world.simulate(STEP as f32);
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
         self.scripts.frame_update(&mut self.world, STEP);
@@ -231,8 +274,33 @@ impl HeadlessGame {
             name: "menu".to_owned(),
             data: Some(ScriptValue::Map(data)),
             sender: None,
+            everywhere: false,
         };
         self.scripts.send_event(None, event);
+        Ok(())
+    }
+
+    /// Uses the part `key` of a screen, as a player does. `value` is for controls.
+    pub fn use_screen(
+        &mut self,
+        screen: &str,
+        key: &str,
+        when: When,
+        value: Option<ScriptValue>,
+    ) -> Result<(), String> {
+        fn find<'a>(node: &'a Node, key: &str) -> Option<&'a Node> {
+            if node.key.as_deref() == Some(key) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| find(child, key))
+        }
+        let shown = self.world.screens.get(screen);
+        let (root, _) = shown.ok_or_else(|| format!("no screen `{screen}` is open"))?;
+        let node = find(root, key).ok_or_else(|| format!("`{screen}` has no part `{key}`"))?;
+        let handler = node.handlers.iter().find(|(known, _)| *known == when);
+        let (_, handler) =
+            handler.ok_or_else(|| format!("`{key}` in `{screen}` does not listen to that"))?;
+        self.scripts.screen_used(*handler, value);
         Ok(())
     }
 
@@ -281,42 +349,10 @@ impl HeadlessGame {
             for x in t.rotation.to_xyzw() {
                 hash.update(&x.to_bits().to_le_bytes());
             }
-            ScriptValue::Map(thing.properties.clone()).hash(&mut hash);
+            ScriptValue::Map(thing.properties.clone()).add_to_hash(&mut hash);
         }
         hash.finish()
     }
-}
-
-/// Places `local` in the space of `parent`. Unlike an exact product this also works for stretched
-/// and rotated parents, by leaving the shear out.
-fn place(parent: Transform, local: Transform) -> Transform {
-    Transform::new(
-        parent.transform_point(local.translation),
-        (parent.rotation * local.rotation).normalize(),
-        multiply(parent.scale, local.scale),
-    )
-}
-
-/// The opposite of [`place`].
-fn unplace(parent: Transform, world: Transform) -> Transform {
-    let back = parent.rotation.conjugate();
-    let scale = Vec3::new(
-        1.0 / parent.scale.x,
-        1.0 / parent.scale.y,
-        1.0 / parent.scale.z,
-    );
-    Transform::new(
-        multiply(
-            back.rotate_vec(world.translation - parent.translation),
-            scale,
-        ),
-        (back * world.rotation).normalize(),
-        multiply(world.scale, scale),
-    )
-}
-
-fn multiply(a: Vec3, b: Vec3) -> Vec3 {
-    Vec3::new(a.x * b.x, a.y * b.y, a.z * b.z)
 }
 
 /// Half the size of the upright box around a turned box.
@@ -326,7 +362,10 @@ fn turned_half(half: Vec3, rotation: Quat) -> Vec3 {
 }
 
 const fn moves(collider: &Collider) -> bool {
-    matches!(collider.body, Body::Dynamic { .. } | Body::Kinematic)
+    matches!(
+        collider.body,
+        Body::Dynamic { .. } | Body::Kinematic | Body::Character { .. }
+    )
 }
 
 fn unit(axis: usize, sign: f32) -> Vec3 {
@@ -344,16 +383,34 @@ impl World {
             things: BTreeMap::new(),
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_sound: 0,
+            next_effect: 0,
             actions: BTreeMap::new(),
             contacts: BTreeSet::new(),
             outcome: None,
             change: None,
             texts: BTreeMap::new(),
             menus: BTreeMap::new(),
+            screens: BTreeMap::new(),
             sounds: BTreeMap::new(),
+            sound_params: BTreeMap::new(),
+            sound_states: BTreeMap::new(),
+            music: None,
+            stingers: Vec::new(),
+            bus_volumes: BTreeMap::new(),
+            snapshot: None,
+            effects: BTreeMap::new(),
             animations: BTreeMap::new(),
+            graph_values: BTreeMap::new(),
             saved: BTreeMap::new(),
             log: Vec::new(),
+            side: Side {
+                server: true,
+                shows: true,
+            },
+            player: Some(1),
+            owners: BTreeMap::new(),
+            sent: Vec::new(),
+            next_local: FIRST_LOCAL_ID,
         }
     }
 
@@ -410,12 +467,12 @@ impl World {
         let world = self.transform(id)?;
         let half = match &collider.shape {
             Shape::Box([x, y, z]) => turned_half(
-                multiply(Vec3::new(*x, *y, *z) * 0.5, world.scale.abs()),
+                scaled(Vec3::new(*x, *y, *z) * 0.5, world.scale.abs()),
                 world.rotation,
             ),
             Shape::Sphere { radius } => world.scale.abs() * *radius,
             Shape::Capsule { radius, height } => turned_half(
-                multiply(Vec3::new(*radius, height * 0.5, *radius), world.scale.abs()),
+                scaled(Vec3::new(*radius, height * 0.5, *radius), world.scale.abs()),
                 world.rotation,
             ),
             Shape::Mesh(_) => return None,
@@ -445,7 +502,10 @@ impl World {
         let movers: Vec<EntityId> = self.colliders(moves).iter().map(|(id, _)| *id).collect();
         let mut speeds = BTreeMap::new();
         for id in movers {
-            let dynamic = matches!(self.body(id), Some(Body::Dynamic { .. }));
+            let dynamic = matches!(
+                self.body(id),
+                Some(Body::Dynamic { .. } | Body::Character { .. })
+            );
             let Some(thing) = self.things.get_mut(&id) else {
                 continue;
             };
@@ -538,11 +598,11 @@ impl World {
                     let normal = unit(axis, sign);
                     let speed = |id| speeds.get(id).copied().unwrap_or(Vec3::ZERO);
                     let mass = match self.body(*a) {
-                        Some(Body::Dynamic { mass }) => mass,
+                        Some(Body::Dynamic { mass } | Body::Character { mass }) => mass,
                         _ => 1.0,
                     };
                     ContactKind::Collision {
-                        point: mover.center - multiply(normal, mover.half),
+                        point: mover.center - scaled(normal, mover.half),
                         normal,
                         impulse: (-(speed(a) - speed(b)).dot(normal)).max(0.0) * mass,
                     }
@@ -576,6 +636,39 @@ impl World {
 }
 
 impl GameHost for World {
+    fn side(&self) -> Side {
+        self.side
+    }
+
+    fn local_player(&self) -> Option<PlayerId> {
+        self.player
+    }
+
+    fn owner(&self, entity: EntityId) -> Option<PlayerId> {
+        let up = |id: &EntityId| self.things.get(id)?.parent;
+        std::iter::successors(Some(entity), up).find_map(|id| self.owners.get(&id).copied())
+    }
+
+    fn set_owner(&mut self, entity: EntityId, player: Option<PlayerId>) -> Result<(), String> {
+        self.thing(entity)?;
+        match player {
+            Some(player) => self.owners.insert(entity, player),
+            None => self.owners.remove(&entity),
+        };
+        Ok(())
+    }
+
+    fn send_call(
+        &mut self,
+        call: &Call,
+        to: CallTarget,
+        reliable: bool,
+        _max_bytes: usize,
+    ) -> Result<(), String> {
+        self.sent.push((call.clone(), to, reliable));
+        Ok(())
+    }
+
     fn exists(&self, entity: EntityId) -> bool {
         self.things.contains_key(&entity)
     }
@@ -652,7 +745,7 @@ impl GameHost for World {
         let thing = self.thing(entity)?;
         if !thing.components.collider.as_ref().is_some_and(moves) {
             return Err(format!(
-                "`{}` cannot have a velocity; it needs a dynamic or kinematic collider",
+                "`{}` cannot have a velocity; it needs a dynamic, kinematic or character collider",
                 thing.name
             ));
         }
@@ -683,8 +776,13 @@ impl GameHost for World {
         prefab: &str,
         transform: Transform,
         properties: BTreeMap<String, ScriptValue>,
+        everyone: bool,
     ) -> Result<Spawned, String> {
-        let root = self.next_id;
+        let next_id = match everyone {
+            true => &mut self.next_id,
+            false => &mut self.next_local,
+        };
+        let root = *next_id;
         let mut next = root + 1;
         let instance = PrefabInstance {
             prefab: prefab.to_owned(),
@@ -698,7 +796,7 @@ impl GameHost for World {
             .level
             .instantiate(&instance, root, &mut child_id, transform)
             .map_err(|e| e.to_string())?;
-        self.next_id = next;
+        *next_id = next;
         let scripts = self.add(entities)?;
         self.thing(root)?.properties.extend(properties);
         Ok(Spawned { root, scripts })
@@ -708,16 +806,17 @@ impl GameHost for World {
         for id in self.subtree(entity) {
             self.things.remove(&id);
             self.animations.remove(&id);
+            self.graph_values.retain(|(entity, _), _| *entity != id);
         }
     }
 
-    fn raycast(
-        &self,
-        origin: Vec3,
-        direction: Vec3,
-        max_distance: f32,
-        ignore: Option<EntityId>,
-    ) -> Option<RayHit> {
+    fn raycast(&self, ray: Ray) -> Option<RayHit> {
+        let Ray {
+            origin,
+            direction,
+            max_distance,
+            ignore,
+        } = ray;
         let ignored = ignore.map(|id| self.subtree(id)).unwrap_or_default();
         let mut nearest: Option<RayHit> = None;
         for (id, bounds) in self.colliders(|c| !matches!(c.body, Body::Sensor)) {
@@ -741,7 +840,12 @@ impl GameHost for World {
 
     fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String> {
         let asset = self.level.assets.get(&request.sound);
-        if asset.is_none_or(|asset| asset.kind != AssetKind::Sound) {
+        let has_bank = self
+            .level
+            .assets
+            .values()
+            .any(|asset| asset.kind == AssetKind::SoundBank);
+        if asset.is_none_or(|asset| asset.kind != AssetKind::Sound) && !has_bank {
             return Err(format!("the level has no sound `{}`", request.sound));
         }
         self.next_sound += 1;
@@ -749,8 +853,92 @@ impl GameHost for World {
         Ok(self.next_sound)
     }
 
-    fn stop_sound(&mut self, handle: u64) {
+    fn stop_sound(&mut self, handle: u64, _fade: Option<f32>) {
         self.sounds.remove(&handle);
+    }
+
+    fn set_sound_param(
+        &mut self,
+        name: &str,
+        value: f32,
+        handle: Option<u64>,
+        _everyone: bool,
+    ) -> Result<(), String> {
+        if let Some(handle) = handle {
+            if let Some(sound) = self.sounds.get_mut(&handle) {
+                if let Some((_, slot)) = sound.params.iter_mut().find(|(k, _)| k == name) {
+                    *slot = value;
+                } else {
+                    sound.params.push((name.to_owned(), value));
+                }
+            }
+        } else {
+            self.sound_params.insert(name.to_owned(), value);
+        }
+        Ok(())
+    }
+
+    fn set_sound_state(
+        &mut self,
+        name: &str,
+        value: &str,
+        handle: Option<u64>,
+        _everyone: bool,
+    ) -> Result<(), String> {
+        if let Some(handle) = handle {
+            if let Some(sound) = self.sounds.get_mut(&handle) {
+                if let Some((_, slot)) = sound.states.iter_mut().find(|(k, _)| k == name) {
+                    *slot = value.to_owned();
+                } else {
+                    sound.states.push((name.to_owned(), value.to_owned()));
+                }
+            }
+        } else {
+            self.sound_states.insert(name.to_owned(), value.to_owned());
+        }
+        Ok(())
+    }
+
+    fn play_music(&mut self, request: MusicRequest) -> Result<(), String> {
+        self.music = Some(request);
+        Ok(())
+    }
+
+    fn stop_music(&mut self, _fade: Option<f32>, _everyone: bool) -> Result<(), String> {
+        self.music = None;
+        Ok(())
+    }
+
+    fn play_stinger(&mut self, request: StingerRequest) -> Result<(), String> {
+        self.stingers.push(request);
+        Ok(())
+    }
+
+    fn set_bus_volume(&mut self, bus: &str, volume: f32, _fade: Option<f32>) -> Result<(), String> {
+        self.bus_volumes.insert(bus.to_owned(), volume);
+        Ok(())
+    }
+
+    fn apply_snapshot(&mut self, name: &str, _fade: Option<f32>) -> Result<(), String> {
+        self.snapshot = Some(name.to_owned());
+        Ok(())
+    }
+
+    fn play_effect(&mut self, request: EffectRequest) -> Result<u64, String> {
+        let asset = self.level.assets.get(&request.effect);
+        if asset.is_none_or(|asset| asset.kind != AssetKind::Effect) {
+            return Err(format!("the level has no effect `{}`", request.effect));
+        }
+        if let Some(entity) = request.entity {
+            self.thing(entity)?;
+        }
+        self.next_effect += 1;
+        self.effects.insert(self.next_effect, request);
+        Ok(self.next_effect)
+    }
+
+    fn stop_effect(&mut self, handle: u64) {
+        self.effects.remove(&handle);
     }
 
     fn play_animation(
@@ -764,6 +952,30 @@ impl GameHost for World {
         }
         self.animations.insert(entity, request);
         Ok(())
+    }
+
+    fn set_graph_value(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        value: GraphValue,
+        _everyone: bool,
+    ) -> Result<(), String> {
+        self.thing(entity)?;
+        self.graph_values.insert((entity, name.to_owned()), value);
+        Ok(())
+    }
+
+    fn graph_state(&self, entity: EntityId, _machine: &str) -> Result<Option<String>, String> {
+        if self.exists(entity) {
+            Ok(None)
+        } else {
+            Err(format!("entity {entity} no longer exists"))
+        }
+    }
+
+    fn graph_motion(&self, _entity: EntityId) -> Option<GraphMotion> {
+        None
     }
 
     fn action(&self, action: &str) -> Result<f32, String> {
@@ -799,6 +1011,20 @@ impl GameHost for World {
 
     fn close_menu(&mut self, id: &str) {
         self.menus.remove(id);
+    }
+
+    fn show_screen(
+        &mut self,
+        name: &str,
+        node: Node,
+        options: ScreenOptions,
+    ) -> Result<(), String> {
+        self.screens.insert(name.to_owned(), (node, options));
+        Ok(())
+    }
+
+    fn close_screen(&mut self, name: &str) {
+        self.screens.remove(name);
     }
 
     fn save_value(&mut self, key: &str, value: Option<ScriptValue>) -> Result<(), String> {

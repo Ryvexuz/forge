@@ -74,9 +74,13 @@ impl DevWorkspaceState {
     }
 
     pub(crate) fn require_clean_buffers(&self) -> Result<(), String> {
-        if self.dirty || !self.drafts.is_empty() || self.loaded.as_ref().is_some_and(|(_, original)| {
-            self.edit_text().as_ref() != Some(original)
-        }) {
+        if self.dirty
+            || !self.drafts.is_empty()
+            || self
+                .loaded
+                .as_ref()
+                .is_some_and(|(_, original)| self.edit_text().as_ref() != Some(original))
+        {
             return Err("Save all source drafts first".into());
         }
         Ok(())
@@ -85,13 +89,23 @@ impl DevWorkspaceState {
     pub(crate) fn saved_source(&self, root: &Path) -> Result<(&Path, &str), String> {
         self.require_clean_buffers()?;
         let (file, original) = self.loaded.as_ref().ok_or("Select a complete saved file")?;
-        let package = self.crates.get(self.selected_crate_idx).ok_or("Select a crate")?;
-        let name = self.files.get(self.selected_file_idx).ok_or("Select a file")?;
+        let package = self
+            .crates
+            .get(self.selected_crate_idx)
+            .ok_or("Select a crate")?;
+        let name = self
+            .files
+            .get(self.selected_file_idx)
+            .ok_or("Select a file")?;
         let base = root.canonicalize().map_err(|e| e.to_string())?;
-        if !Path::new(package).components().chain(Path::new(name).components())
+        if !Path::new(package)
+            .components()
+            .chain(Path::new(name).components())
             .all(|p| matches!(p, std::path::Component::Normal(_)))
             || *file != root.join(package).join(name)
-            || !file.canonicalize().is_ok_and(|p| p == base.join(package).join(name))
+            || !file
+                .canonicalize()
+                .is_ok_and(|p| p == base.join(package).join(name))
             || !fs::read(file).is_ok_and(|bytes| bytes == original.as_bytes())
         {
             return Err("Source changed on disk or outside workspace. Reload first".into());
@@ -322,7 +336,9 @@ impl DevWorkspaceState {
     pub fn toggle_output_view(&mut self) {
         self.show_output = !self.show_output;
         if self.show_output {
-            self.output_scroll = self.output_scroll.min(self.last_output_lines.len().saturating_sub(1));
+            self.output_scroll = self
+                .output_scroll
+                .min(self.last_output_lines.len().saturating_sub(1));
         }
     }
 
@@ -368,7 +384,10 @@ impl DevWorkspaceState {
     }
 
     /// Opens the source file & 1-based `(line, col)` referenced by the first rustc diagnostic.
-    pub fn jump_to_first_error(&mut self, forge_root: &Path) -> Result<(String, usize, usize), String> {
+    pub fn jump_to_first_error(
+        &mut self,
+        forge_root: &Path,
+    ) -> Result<(String, usize, usize), String> {
         let (raw_path, line, col) = Self::parse_rustc_error_location(&self.last_output_lines)
             .ok_or_else(|| "no rustc '--> file:line:col' location in Dev output".to_string())?;
         if self.crates.is_empty() {
@@ -482,6 +501,21 @@ impl DevWorkspaceState {
             .join(format!("broadsword{}", std::env::consts::EXE_SUFFIX))
     }
 
+    /// The Cargo workspace Dev commands run in.
+    pub(crate) fn forge_workspace_dir(repo_root: &Path) -> Result<PathBuf, String> {
+        let nested = repo_root.join("projects").join("forge");
+        if nested.join("Cargo.toml").is_file() {
+            Ok(nested)
+        } else if repo_root.join("Cargo.toml").is_file() {
+            Ok(repo_root.to_path_buf())
+        } else {
+            Err(format!(
+                "invalid repo_root '{}': could not locate forge workspace",
+                repo_root.display()
+            ))
+        }
+    }
+
     pub(crate) fn cargo_command(
         &self,
         repo_root: &Path,
@@ -499,21 +533,7 @@ impl DevWorkspaceState {
             ));
         }
 
-        let forge_dir = if repo_root
-            .join("projects")
-            .join("forge")
-            .join("Cargo.toml")
-            .is_file()
-        {
-            repo_root.join("projects").join("forge")
-        } else if repo_root.join("Cargo.toml").is_file() {
-            repo_root.to_path_buf()
-        } else {
-            return Err(format!(
-                "invalid repo_root '{}': could not locate forge workspace",
-                repo_root.display()
-            ));
-        };
+        let forge_dir = Self::forge_workspace_dir(repo_root)?;
 
         let crate_dir = forge_dir.join(&rel_crate);
         let pkg_name = read_cargo_package_name(&crate_dir).ok_or_else(|| {

@@ -1,0 +1,207 @@
+//! The particle effects of a level: which are going on, and where.
+//!
+//! They only show something. Nothing that decides the game depends on them, so each computer has
+//! its own particles, and one that nobody looks at has none.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+use game_script::{EffectRequest, EntityId, Ray};
+use live_link::level_document;
+use vfx::{Air, Effect, EffectDef, Place, Running, Solid, Tuning};
+
+use super::bodies::Bodies;
+use super::entities::{Entities, Entity};
+
+/// Effects going on at a time. The oldest that scripts started make room for new ones.
+const MOST: usize = 500;
+
+/// An effect of the level, ready to start.
+#[derive(Debug)]
+pub struct LoadedEffect {
+    pub effect: Arc<Effect>,
+    /// Asset names of its pictures, by what the effect calls them.
+    pub pictures: BTreeMap<String, String>,
+}
+
+impl LoadedEffect {
+    /// Reads an effect file. `picture` finds the asset for a path from the folder of the effect.
+    pub fn new(
+        bytes: Vec<u8>,
+        picture: impl Fn(&str) -> Result<String, String>,
+    ) -> Result<Self, String> {
+        let text = String::from_utf8(bytes).map_err(|_| "is not UTF-8 text".to_owned())?;
+        let def = EffectDef::from_json(&text)?;
+        let pictures = def.pictures().into_iter();
+        let pictures = pictures.map(|path| Ok((path.to_owned(), picture(path)?)));
+        let pictures = pictures.collect::<Result<_, String>>()?;
+        let effect = Arc::new(Effect::new(def)?);
+        Ok(Self { effect, pictures })
+    }
+
+    /// Whether it goes on until it is stopped.
+    pub fn goes_on(&self) -> bool {
+        let mut emitters = self.effect.def().emitters.iter();
+        emitters.any(|emitter| emitter.after.is_none() && emitter.looping)
+    }
+}
+
+#[derive(Debug)]
+struct Going {
+    loaded: Arc<LoadedEffect>,
+    running: Running,
+    entity: Option<EntityId>,
+    /// In the space of `entity`, or of the level without one.
+    at: Transform,
+}
+
+#[derive(Debug, Default)]
+pub struct Effects {
+    /// Handles never come back, not even in the next level.
+    last: u64,
+    going: BTreeMap<u64, Going>,
+}
+
+impl Effects {
+    pub fn restart(&mut self) {
+        self.going.clear();
+    }
+
+    /// A handle for an effect that nobody sees here.
+    pub fn unseen(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    pub fn play(
+        &mut self,
+        loaded: &Arc<LoadedEffect>,
+        request: &EffectRequest,
+        entities: &Entities,
+        air: &Air,
+    ) -> u64 {
+        self.last += 1;
+        let at = Transform {
+            translation: request.at,
+            rotation: request.rotation,
+            scale: Vec3::ONE,
+        };
+        let place = match request.entity.and_then(|id| entities.get(id)) {
+            Some(entity) => placed(entity.world(), at),
+            None => placed(Transform::IDENTITY, at),
+        };
+        let tuning = Tuning {
+            amount: request.amount,
+            size: request.size,
+            speed: request.speed,
+            tint: request.tint,
+        };
+        if self.going.len() >= MOST {
+            self.going.pop_first();
+        }
+        // Another number for each, so that no two look the same.
+        let seed = (self.last as u32).wrapping_mul(0x9e37_79b9);
+        let running = Running::new(loaded.effect.clone(), seed, place, tuning, air);
+        let going = Going {
+            loaded: loaded.clone(),
+            running,
+            entity: request.entity,
+            at,
+        };
+        self.going.insert(self.last, going);
+        self.last
+    }
+
+    /// Lets no new particles appear.
+    pub fn stop(&mut self, handle: u64) {
+        if let Some(going) = self.going.get_mut(&handle) {
+            going.running.stop();
+        }
+    }
+
+    pub fn entity_gone(&mut self, entity: EntityId) {
+        for going in self.going.values_mut() {
+            if going.entity == Some(entity) {
+                going.entity = None;
+                going.running.stop();
+            }
+        }
+    }
+
+    /// Goes on by one step, after everything has moved.
+    pub fn step(&mut self, seconds: f32, entities: &Entities, bodies: &Bodies, air: &Air) {
+        self.going.retain(|_, going| {
+            let Going {
+                running,
+                entity,
+                at,
+                ..
+            } = going;
+            let carrier = entity.and_then(|id| entities.get(id));
+            let place = match carrier {
+                Some(entity) => placed(entity.world(), *at),
+                None => running.place(),
+            };
+            if carrier.is_some_and(jumped) {
+                running.jump(place);
+            }
+            let around = Around {
+                bodies,
+                except: *entity,
+            };
+            running.step(seconds, place, air, Some(&around));
+            !running.finished()
+        });
+    }
+
+    /// Everything that has particles.
+    pub fn iter(&self) -> impl Iterator<Item = (&LoadedEffect, &Running)> {
+        let going = self.going.values();
+        going.map(|going| (&*going.loaded, &going.running))
+    }
+}
+
+/// What the level does to particles.
+pub fn air(world: &level_document::WorldSettings) -> Air {
+    Air {
+        gravity: Vec3::from_array(world.gravity),
+        wind: Vec3::from_array(world.wind),
+    }
+}
+
+/// Whether it was put where it is instead of moving there.
+fn jumped(entity: &Entity) -> bool {
+    entity.before() == entity.world()
+}
+
+fn placed(entity: Transform, at: Transform) -> Place {
+    let scale = entity.scale.abs();
+    Place {
+        position: entity.transform_point(at.translation),
+        rotation: (entity.rotation * at.rotation).normalize(),
+        // Particles are round, so one number has to do.
+        scale: scale.x.max(scale.y).max(scale.z),
+    }
+}
+
+/// The level as something that particles hit.
+struct Around<'a> {
+    bodies: &'a Bodies,
+    /// What the effect hangs on. Particles that start inside would never get out.
+    except: Option<EntityId>,
+}
+
+impl Solid for Around<'_> {
+    fn ray(&self, from: Vec3, way: Vec3, reach: f32) -> Option<(f32, Vec3)> {
+        let ray = Ray {
+            origin: from,
+            direction: way,
+            max_distance: reach,
+            ignore: None,
+        };
+        let hit = self.bodies.raycast(ray, self.except.as_slice())?;
+        Some((hit.distance, hit.normal))
+    }
+}

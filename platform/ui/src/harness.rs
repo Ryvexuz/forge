@@ -15,6 +15,9 @@ use egui::{
     Pos2, RawInput, Rect, TextureId, Ui, Vec2, ViewportId, pos2, vec2,
 };
 
+use window_input::events::EventKind;
+
+use crate::input::put_window_events;
 use crate::output::{FrameData, Output as _, Tessellated, discard};
 use crate::software::{Image, SoftwareRenderer};
 use crate::theme::Theme;
@@ -56,6 +59,7 @@ pub struct Harness<S = ()> {
     modifiers: Modifiers,
     pointer: Pos2,
     events: Vec<Event>,
+    window_events: Vec<EventKind>,
     raw: RawInput,
     nodes: Vec<Node>,
     renderer: SoftwareRenderer,
@@ -97,6 +101,7 @@ impl<S> Harness<S> {
             modifiers: Modifiers::NONE,
             pointer: pos2(-1.0, -1.0),
             events: vec![Event::WindowFocused(true)],
+            window_events: Vec::new(),
             raw: RawInput::default(),
             nodes: Vec::new(),
             renderer: SoftwareRenderer::new(theme.palette().window),
@@ -128,6 +133,8 @@ impl<S> Harness<S> {
             .entry(ViewportId::ROOT)
             .or_default()
             .native_pixels_per_point = Some(self.scale);
+        let window_events = std::mem::take(&mut self.window_events);
+        put_window_events(&self.ctx, ViewportId::ROOT, window_events);
         self.run(raw);
     }
 
@@ -192,6 +199,12 @@ impl<S> Harness<S> {
 
     pub fn event(&mut self, event: Event) {
         self.events.push(event);
+    }
+
+    /// Adds an event for what reads [`window_events`](crate::input::window_events),
+    /// such as a game. The interface itself does not see it.
+    pub fn window_event(&mut self, event: EventKind) {
+        self.window_events.push(event);
     }
 
     /// Adds anything else to the next frame's input, such as dropped files.

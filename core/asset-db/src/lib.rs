@@ -1,6 +1,7 @@
 //! Unified versioned asset database (`core/asset-db`, Node 5.1).
 
 mod cache;
+pub mod catalog;
 pub mod cdc;
 pub mod codec;
 pub mod graph;
@@ -205,6 +206,8 @@ pub enum AssetDbError {
     LockContention { path: PathBuf, holder: String },
     JournalCorrupt(String),
     InvalidKey(String),
+    /// Not possible as asked, with the reason for the user.
+    Refused(String),
 }
 
 impl fmt::Display for AssetDbError {
@@ -236,6 +239,7 @@ impl fmt::Display for AssetDbError {
             ),
             Self::JournalCorrupt(msg) => write!(f, "corrupt write-ahead journal: {msg}"),
             Self::InvalidKey(msg) => write!(f, "invalid cache key: {msg}"),
+            Self::Refused(msg) => f.write_str(msg),
         }
     }
 }

@@ -4,9 +4,11 @@ Gameplay scripts in [Luau](https://luau.org), sandboxed and repeatable. A game i
 `GameHost` and drives a `ScriptRuntime`. The crate knows nothing about rendering, physics or files.
 
 - `types/forge.d.luau` lists every function scripts can use. Editors read it for completion.
-- `examples/key_and_door` is a complete game of two levels, eight scripts and three sounds.
-  `tests/key_and_door.rs` plays it to a win and to both ways of losing.
-- `HeadlessGame` is the in-memory host those tests use.
+- `examples/key_and_door` is a complete game of two levels with scripts, sounds and models.
+  `make_models.py` in it writes the models. `tests/key_and_door.rs` plays it to a win and to both
+  ways of losing.
+- `HeadlessGame` is the in-memory host those tests use. `game_runtime::world` is the one that games
+  run on, with physics, sound and a picture.
 
 ## A script
 
@@ -45,20 +47,95 @@ luau-lsp analyze --platform=standard --definitions=types/forge.d.luau --base-lua
 One fixed step, `ScriptRuntime::fixed_update`. Entities always go by ascending id.
 
 1. Time advances. Work limits start anew.
-2. New scripts load, all of them. Then `start` runs for each.
-3. Contacts from physics: exits, then enters, then collisions, by ids. Both sides are told.
-4. Events sent before this step, oldest first. Events sent during the step wait for the next.
-5. Timers and waiting tasks that are due, by due time and then by age.
-6. `fixed_update`.
-7. Destroyed entities: `on_destroy` for each and its children, then the game removes them.
+2. New scripts load, all of them. Then `start` runs for each, and then `client_start`.
+3. `on_player_left` and `on_player_joined`, in the order it happened.
+4. Contacts from physics: exits, then enters, then collisions, by ids. Both sides are told.
+5. Calls from players, then functions of screens that the player used, then events sent before this step, oldest first. Events sent during the step
+   wait for the next.
+6. Timers and waiting tasks that are due, by due time and then by age.
+7. `fixed_update`.
+8. Destroyed entities: `on_destroy` for each and its children, then the game removes them.
+9. `on_net_change` for replicated values that changed, and calls for players.
+
+`control` of each steered entity runs before physics moves, through `ScriptRuntime::control`.
 
 One drawn frame, `ScriptRuntime::frame_update`: `frame_update` of each entity. It is for things
 that are only seen or heard, such as cameras and texts. Moving an entity is allowed, because
-cameras need it; spawning, destroying, velocities, properties, events, timers, saves and level
+cameras need it; the host may show places between two steps then. Spawning, destroying, velocities, properties, events, timers, saves and level
 changes are errors there.
 
-A game should do this in every fixed step: record input, move physics, call `fixed_update` with the
-contacts, then carry out the level request, if any.
+`entity:play_animation` can be called in every step with `loop = true`: a looping clip that already
+plays goes on. Without `loop` the clip starts from its beginning each time. An entity with an
+animation graph gets values with `entity:animate`; [WORLD.md](../../domains/game/game-runtime/docs/WORLD.md)
+shows how.
+
+`audio.play` and `audio.post` play plain sound assets or events from a level's sound banks (`.bsbank`),
+at a place (`at = vec`) or following an entity (`on = entity`), with deterministic seeds for replays.
+`audio.set_param` and `audio.set_state` drive curves and switch containers, `audio.stop(h, fade)` stops
+with a fade, `audio.music` / `audio.stinger` / `audio.stop_music` drive interactive music (per computer
+unless the server passes `everyone = true`), and `audio.bus` / `audio.snapshot` control mixer buses.
+
+`effects.play("fire", { on = entity })` lets particles come from an entity until `effects.stop` or until
+the entity is gone, and `effects.play("sparks", { at = hit.point, direction = hit.normal })` from a place.
+`amount`, `size`, `speed`, `tint` and `opacity` change them. Effects only show something, so scripts
+cannot ask about them.
+
+`ui.show("pause", ui.column { ... }, { modal = true })` opens a menu or display made of parts, whose
+functions run when the player uses it; [SCREENS.md](../game-ui/docs/SCREENS.md) lists the parts.
+
+A game should do this in every fixed step: record input, call `control`, move physics, call
+`fixed_update` with the contacts, then carry out the level request, if any.
+
+## Playing together
+
+One computer, the server, decides what happens. The others show it. Somebody who plays alone, or who
+hosts a game with a window, is server and player at once, so scripts are the same in all cases, and
+most mistakes already show up alone.
+
+| Runs | Hooks |
+|---|---|
+| on the server | `start`, `fixed_update`, contacts, timers, `on_player_joined`, `on_player_left`, `on_destroy` |
+| on the computer of every player | `client_start`, `frame_update`, `on_net_change` |
+| on the server, and earlier on the computer of the owner | `control` |
+| where the event was sent | `on_event`; menus send theirs on the computer that shows them, and animation graphs on every computer |
+
+Places, turns, sizes, owners and animations of entities, and sounds and effects that server code plays,
+reach the players by themselves. The rest is for scripts to say:
+
+```lua
+replicate({ health = "all", ammo = "owner" })      -- entity:get("health") works for every player
+
+calls({
+    use = {                                        -- a player asks the server
+        to = "server", from = "anyone", args = { "entity" }, per_second = 4,
+        run = function(from, tool) ... end,
+    },
+    shake = { to = "all", args = { "number" }, reliable = false, run = function(strength) ... end },
+})
+
+function control(dt)                               -- steered by the owner, without delay
+    local way = vector.create(input.value("move_x"), 0, input.value("move_z"))
+    entity.velocity = way * 5 + vector.create(0, entity.velocity.y, 0)
+end
+```
+
+- **Owners.** `net.set_owner(entity, player)` gives an entity to a player. Its children belong to them
+  too. `input` in `control` is the input of the owner. An entity without an owner is steered by the
+  player at the server, if there is one.
+- **`control` may run a step again** when the server saw it differently. Whatever it remembers from
+  one step to the next belongs into replicated properties, which are turned back too; variables of
+  the script are not. Sounds, texts, prints and animations come only once. `math.random` gives the
+  same numbers on both sides. What only the server may do, such as spawning or taking health, goes
+  behind `if net.is_server() then`.
+- **Calls** are refused before they reach the script if the entity has no such call, the caller is not
+  the owner (unless `from = "anyone"`), an argument has another type or is not finite, or they are too
+  long or too many. The values themselves are for the script to judge: a player can send any number
+  and any entity. A call that fails does not stop the script. All calls of one player in a step
+  together get a quarter of `work_per_step`.
+- **Players' computers** cannot change what the server decides. They can spawn entities that only they
+  have, such as sparks, and move those.
+- **Hits.** `net.raycast` on the server finds things where the player saw them who called or whose
+  entity is controlled.
 
 ## Replays
 

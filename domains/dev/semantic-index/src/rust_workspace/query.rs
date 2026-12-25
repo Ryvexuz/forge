@@ -104,7 +104,7 @@ impl RustWorkspaceIndex {
     /// count as calls of `f`, and two functions sharing a name share one
     /// node. Unknown symbols yield an empty `Vec`.
     pub fn callers_of(&self, symbol: &str) -> Vec<String> {
-        self.index
+        self.semantic_index()
             .call_edges
             .iter()
             .filter(|(_, callees)| callees.contains(symbol))
@@ -116,7 +116,7 @@ impl RustWorkspaceIndex {
     /// `symbol`, sorted and deduplicated. Same bare-name edge model as
     /// [`Self::callers_of`]. Unknown symbols yield an empty `Vec`.
     pub fn callees_of(&self, symbol: &str) -> Vec<String> {
-        self.index
+        self.semantic_index()
             .call_edges
             .get(symbol)
             .map(|callees| callees.iter().cloned().collect())

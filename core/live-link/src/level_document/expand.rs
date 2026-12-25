@@ -154,6 +154,65 @@ impl Prefab {
 }
 
 impl Override {
+    /// Changes what this does to the components so that `original`, the ones of the prefab with
+    /// their links already on this copy, become `wanted`. The placement stays as it is.
+    pub fn turn_into(&mut self, original: &Components, wanted: &Components) {
+        type Map = std::collections::BTreeMap<String, Value>;
+        /// What to add to `old` to get `new`, or nothing if something has to go.
+        fn added(old: &Map, new: &Map) -> Option<Map> {
+            let more = new
+                .iter()
+                .filter(|(key, value)| old.get(*key) != Some(value));
+            old.keys()
+                .all(|key| new.contains_key(key))
+                .then(|| more.map(|(k, v)| (k.clone(), v.clone())).collect())
+        }
+        let mut remove = std::collections::BTreeSet::new();
+        let mut set = Components::default();
+        macro_rules! whole {
+            ($($field:ident $kind:ident),*) => { $(
+                if original.$field != wanted.$field {
+                    set.$field.clone_from(&wanted.$field);
+                    if wanted.$field.is_none() {
+                        remove.insert(ComponentKind::$kind);
+                    }
+                }
+            )* };
+        }
+        whole!(model Model, collider Collider, light Light, sound Sound, camera Camera, spawn Spawn);
+
+        self.params.clear();
+        if let Some(new) = &wanted.script {
+            let old = original.script.as_ref();
+            let same = old.filter(|old| old.asset == new.asset);
+            if let Some(more) = same.and_then(|old| added(&old.params, &new.params)) {
+                self.params = more;
+            } else {
+                set.script = Some(Script {
+                    asset: new.asset.clone(),
+                    params: Map::new(),
+                });
+                self.params.clone_from(&new.params);
+            }
+        } else if original.script.is_some() {
+            remove.insert(ComponentKind::Script);
+        }
+        if original.tags.is_subset(&wanted.tags) {
+            set.tags = wanted.tags.difference(&original.tags).cloned().collect();
+        } else {
+            remove.insert(ComponentKind::Tags);
+            set.tags.clone_from(&wanted.tags);
+        }
+        if let Some(more) = added(&original.properties, &wanted.properties) {
+            set.properties = more;
+        } else {
+            remove.insert(ComponentKind::Properties);
+            set.properties.clone_from(&wanted.properties);
+        }
+        self.remove = remove;
+        self.set = set;
+    }
+
     fn apply(&self, transform: &mut Transform, components: &mut Components) {
         if let Some(position) = self.position {
             transform.translation = Vec3::from_array(position);
@@ -176,7 +235,9 @@ impl Override {
         replace(&mut components.model, &set.model);
         replace(&mut components.collider, &set.collider);
         replace(&mut components.light, &set.light);
+        replace(&mut components.effect, &set.effect);
         replace(&mut components.sound, &set.sound);
+        replace(&mut components.reverb, &set.reverb);
         replace(&mut components.camera, &set.camera);
         replace(&mut components.spawn, &set.spawn);
         replace(&mut components.script, &set.script);
@@ -194,7 +255,9 @@ impl Components {
             ComponentKind::Model => self.model = None,
             ComponentKind::Collider => self.collider = None,
             ComponentKind::Light => self.light = None,
+            ComponentKind::Effect => self.effect = None,
             ComponentKind::Sound => self.sound = None,
+            ComponentKind::Reverb => self.reverb = None,
             ComponentKind::Camera => self.camera = None,
             ComponentKind::Spawn => self.spawn = None,
             ComponentKind::Script => self.script = None,

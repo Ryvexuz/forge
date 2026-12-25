@@ -3,21 +3,21 @@
 //! Qualification never substitutes software loopback or opens uncalibrated endpoints.
 //! Explicit playback opens only the default output and cannot qualify a loopback.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod sdl;
-#[cfg(target_os = "linux")]
-pub use sdl::{Capture, Playback, Sdl3Backend};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use sdl::{Capture, Playback, Sdl3Backend, sdl3_files, sdl3_library_file};
 
 use std::fmt;
 
 use crate::config::AudioDeviceConfig;
 
-/// Conservative byte ceiling for the Linux SDL3 playback ring buffer (64 MiB).
+/// Conservative byte ceiling for the SDL3 playback ring buffer (64 MiB).
 /// Kept distinct from `cfg.capture_max_bytes` (which bounds measurement capture
 /// recordings) and strictly within SDL3's signed `c_int` byte-count range.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub const PLAYBACK_RING_MAX_BYTES: usize = 64 * 1024 * 1024;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 const _: () = assert!(PLAYBACK_RING_MAX_BYTES <= i32::MAX as usize);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,11 +55,11 @@ pub enum Request {
     Configured,
     Synthetic,
     /// Ordinary output only. Never opens the configured measurement endpoints.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     Playback,
     /// Ordinary default input only. Never opens the configured measurement
     /// endpoints and cannot qualify a loopback.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     Capture,
 }
 
@@ -102,7 +102,7 @@ pub fn select(cfg: &AudioDeviceConfig, request: Request) -> Result<Backend, Back
                 "memory-render",
             ));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         Request::Playback => {
             // SDL3 supports 1..=8 channels and takes signed int byte counts.
             // Playback intentionally reuses `cfg.ring_capacity_frames` (4096 frames
@@ -122,7 +122,7 @@ pub fn select(cfg: &AudioDeviceConfig, request: Request) -> Result<Backend, Back
             }
             return Ok(route("sdl3-playback", "none", "default"));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         Request::Capture => {
             // Same SDL3 channel, rate and byte-count limits as playback.
             let bytes = cfg
@@ -228,15 +228,16 @@ pub trait AudioDeviceBackend {
     fn open_capture(&self, cfg: &AudioDeviceConfig) -> Result<Self::Capture, String>;
 }
 
-/// Lists endpoints through the platform backend. On Linux this is SDL3
-/// (PipeWire, PulseAudio, ALSA, or a headless `dummy`/`disk` driver selected via
-/// `SDL_AUDIO_DRIVER`). Other platforms report an unsupported backend.
+/// Lists endpoints through the platform backend. On Linux and Windows this is
+/// SDL3 (PipeWire, PulseAudio, ALSA, WASAPI, DirectSound, or a headless
+/// `dummy`/`disk` driver selected via `SDL_AUDIO_DRIVER`). Other platforms
+/// report an unsupported backend.
 pub fn enumerate_devices() -> Result<Inventory, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         Sdl3Backend.enumerate()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         Err(BackendError::UnsupportedBackend("sdl3".into()).to_string())
     }

@@ -1,0 +1,58 @@
+{
+  "format": "particle-effect",
+  "version": 1,
+  "warm_up": 4,
+  "emitters": [
+    {
+      "name": "flames",
+      "rate": 70,
+      "life": [0.45, 0.95],
+      "shape": { "kind": "cone", "angle": 12, "radius": 0.22 },
+      "speed": [0.5, 1.1],
+      "gravity": -0.18,
+      "drag": 1.2,
+      "turbulence": { "speed": 0.7, "size": 0.35, "drift": 1.4 },
+      "size": [0.28, 0.48],
+      "size_over": [[0, 0.35], [0.25, 1], [1, 0.1]],
+      "aspect": 1.5,
+      "angle": [-15, 15],
+      "color": [[1, 0.42, 0.09, 0.5], [1, 0.26, 0.04, 0.5]],
+      "color_over": [[0, 1, 1, 1, 0], [0.12, 1, 1, 1, 1], [0.6, 1, 0.5, 0.3, 0.7], [1, 0.8, 0.15, 0.05, 0]],
+      "glow": 5,
+      "look": { "blend": "add", "soft": 0.15 },
+      "lamp": { "intensity": 1.2, "range": 7, "most": 1 }
+    },
+    {
+      "name": "smoke",
+      "rate": 9,
+      "life": [3, 4.5],
+      "shape": { "kind": "cone", "angle": 8, "radius": 0.12 },
+      "speed": [0.7, 1.1],
+      "gravity": -0.06,
+      "drag": 0.5,
+      "turbulence": { "speed": 0.45, "size": 1.2, "drift": 0.6 },
+      "size": [0.7, 1.1],
+      "size_over": [[0, 0.3], [1, 2.2]],
+      "angle": [0, 360],
+      "spin": [-20, 20],
+      "color": [[0.12, 0.11, 0.1, 0.3], [0.2, 0.19, 0.18, 0.3]],
+      "color_over": [[0, 1, 1, 1, 0], [0.2, 1, 1, 1, 1], [1, 1, 1, 1, 0]],
+      "look": { "lit": 1, "soft": 0.5 }
+    },
+    {
+      "name": "embers",
+      "rate": 14,
+      "life": [1, 2.4],
+      "shape": { "kind": "cone", "angle": 25, "radius": 0.18 },
+      "speed": [1, 2.4],
+      "gravity": 0.05,
+      "drag": 1.1,
+      "turbulence": { "speed": 1.4, "size": 0.6, "drift": 1 },
+      "size": [0.01, 0.022],
+      "color": [1, 0.35, 0.06, 1],
+      "color_over": [[0, 1, 1, 1, 1], [0.7, 1, 0.6, 0.4, 1], [1, 0.4, 0.1, 0, 0]],
+      "glow": 25,
+      "look": { "blend": "add", "facing": { "kind": "velocity", "stretch": 0.02 } }
+    }
+  ]
+}

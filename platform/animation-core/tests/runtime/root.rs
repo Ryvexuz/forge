@@ -189,6 +189,7 @@ fn vertical_root_motion_leaves_the_joint_at_its_rest_height() {
                 vertical,
                 rotation: true,
             }),
+            joints: Default::default(),
             ..GraphDef::default()
         };
         let graph = AnimGraph::compile(&def, &skeleton, std::slice::from_ref(&climb)).unwrap();

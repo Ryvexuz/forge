@@ -1,44 +1,68 @@
 //! Real-time renderer for a level, a viewport or any other three-dimensional scene.
 //!
-//! A scene comes in two parts. A [`World`] holds what stays on the GPU: meshes, materials,
-//! textures and everything that never moves. It is uploaded once by [`SceneRenderer::load`]. A
-//! [`Frame`] holds what may differ on every image: the camera, the [`Environment`], lights,
-//! moving instances, sprites and an overlay.
+//! What stays on the GPU comes in pieces that can be changed one by one:
+//!
+//! - A [`Model`] is a glTF file with its own materials and textures. [`SceneRenderer::add_model`]
+//!   returns a [`ModelId`] that stays valid until the model is removed.
+//! - A [`Ground`] is a grid of heights covered with up to eight layers. A brush can change any
+//!   rectangle of it on every frame, with [`SceneRenderer::set_heights`] and
+//!   [`SceneRenderer::set_ground_mix`].
+//! - A [`Panorama`] is a picture of the surroundings that lights the scene, set with
+//!   [`SceneRenderer::set_panorama`].
+//! - A [`World`] is one batch of generated meshes and materials, replaced as a whole by
+//!   [`SceneRenderer::load`].
+//!
+//! A [`Frame`] holds what may differ on every image: the camera, the [`Environment`], where each
+//! model stands and in which pose, lights, moving instances, sprites and an overlay, and for editors
+//! [`Line`]s, [`Outline`]s and a [`Grid`] that know what is in front of them.
 //!
 //! Units are metres, the world is right-handed with +Y up, and every colour is linear.
 //! Materials follow glTF metallic-roughness with the same GGX terms, split-sum table and Khronos
 //! PBR Neutral tone curve as the reference renderer in `domains/render/render`, so light colours
 //! are irradiance: a white matte surface facing a light of π reflects a radiance of one.
 //!
-//! The picture is made in this order: three stabilised shadow cascades, a multisampled depth
-//! pass, ambient occlusion from that depth, the lit scene in half floats, a weighted resolve,
-//! bloom, then tone mapping with the overlay on top. [`SceneRenderer::set_budget`] trades scene
-//! resolution for speed on slow adapters, and the overlay stays at full size.
+//! The picture is made in this order: poses, three stabilised shadow cascades, a multisampled depth
+//! pass, ambient occlusion from that depth, the lit scene in half floats, then once more what
+//! lets light through, in front of a copy of the rest, a weighted resolve, bloom, then tone mapping
+//! with the overlay on top. [`SceneRenderer::set_budget`] trades scene resolution for speed on slow
+//! adapters, and the overlay stays at full size.
 //!
 //! [`SceneCapture`] renders to memory and [`SceneWindow`] to a native window.
 mod capture;
 mod describe;
 mod governor;
 mod grass;
+mod ground;
 mod light;
+mod marks;
+mod model;
+mod models;
 mod pipelines;
 mod renderer;
+mod surroundings;
 mod texture;
 mod timing;
 mod window;
 
 pub use capture::{CapturedImage, SceneCapture};
 pub use describe::{
-    Blade, Camera, Clouds, Cone, Cover, Environment, Fog, Frame, Instance, LightVolume, Material,
-    Mesh, PointLight, Post, Projection, Sky, Soup, Sprite, Sun, Surface, SurfaceTexture, Vertex,
-    World,
+    Backdrop, Blade, Camera, Clouds, Cone, Cover, Display, Environment, Fog, Frame, Grid, Instance,
+    LightVolume, Line, Material, Mesh, Outline, Panel, Placed, PointLight, Post, Projection,
+    Quality, Sky, Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
 };
+pub use ground::{Ground, GroundId, GroundLayer, GroundMix, MAX_GROUND_LAYERS, Region};
+pub use light::MAX_LAMP_TILES;
+pub use model::{Model, Picture};
+pub use models::ModelId;
 pub use renderer::{Detail, SceneRenderer, SceneStats};
+pub use surroundings::Panorama;
 pub use texture::{Texture, noise};
 pub use timing::GpuTimes;
 pub use window::SceneWindow;
 
 pub(crate) type Vec3 = [f32; 3];
+/// Rows of an affine matrix. The last column moves.
+pub type Rows = [[f32; 4]; 3];
 
 /// Lights beyond this many are dropped, farthest from the camera first.
 pub const MAX_LIGHTS: usize = 16;
