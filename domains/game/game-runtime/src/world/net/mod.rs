@@ -10,6 +10,7 @@ mod clock;
 mod hostile;
 pub(super) mod party;
 pub(super) mod past;
+mod pushed;
 pub(super) mod server;
 mod settings;
 mod slack;
@@ -89,8 +90,13 @@ pub struct NetReport {
     /// By how many metres, all together and at most.
     pub corrected: f64,
     pub worst: f64,
-    /// Steps that were played again for that.
+    /// Steps that were played again for that and for what follows.
     pub replayed: u64,
+    /// The same for things that the own player pushes, which fall here ahead of the server.
+    pub pushed_compared: u64,
+    pub pushed_corrections: u64,
+    pub pushed_corrected: f64,
+    pub pushed_worst: f64,
 }
 
 /// Both sides need the same files, so both sides say what theirs are. A level lists the size and

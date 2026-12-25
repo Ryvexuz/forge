@@ -46,6 +46,10 @@ impl Vehicles {
         self.waiting.insert(id);
     }
 
+    pub fn has(&self, id: EntityId) -> bool {
+        self.all.contains_key(&id)
+    }
+
     pub fn remove(&mut self, id: EntityId) {
         self.all.remove(&id);
     }

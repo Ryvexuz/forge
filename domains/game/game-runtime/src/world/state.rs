@@ -450,7 +450,34 @@ impl World {
 
     /// Whether physics and scripts of this computer decide where an entity goes.
     pub(super) fn moves_here(&self, id: EntityId) -> bool {
-        self.party.side.server || self.is_local(id) || self.party.predicted.contains(&id)
+        let ahead = self.party.predicted.contains(&id) || self.party.pushed.contains(&id);
+        self.party.side.server || self.is_local(id) || ahead
+    }
+
+    /// Whether an entity falls by itself wherever it is calculated.
+    pub(super) fn falls(&self, id: EntityId) -> bool {
+        let entity = self.entities.get(id);
+        entity.is_some_and(|entity| matches!(body(entity), Some(Body::Dynamic { .. })))
+    }
+
+    /// Whether an entity is a body of its own that nothing holds. Where the parts of something
+    /// broken or limp go, and what is carried, held by a joint or on wheels, only the server knows.
+    /// What a cutscene leads goes where the cutscene says.
+    pub(super) fn is_free(&self, id: EntityId) -> bool {
+        let held = self.is_carried(id) || self.bodies.is_held(id);
+        self.bodies.is_whole(id) && !held && !self.sequences.is_led(id)
+    }
+
+    /// Lets something of the server fall here as well, or not any more.
+    pub(super) fn let_fall(&mut self, id: EntityId, here: bool) -> Result<(), String> {
+        let changed = match here {
+            true => self.party.pushed.insert(id),
+            false => self.party.pushed.remove(&id),
+        };
+        match changed {
+            true => self.fit_body(id),
+            false => Ok(()),
+        }
     }
 
     /// Says whether this computer moves an entity ahead of the server from now on.
@@ -553,6 +580,10 @@ impl World {
             Some(Body::Kinematic) => MotionBody::Kinematic {
                 velocity: self.bodies.drive(id),
             },
+            Some(Body::Dynamic { .. }) => {
+                let (velocity, spin) = self.bodies.fall(id)?;
+                MotionBody::Loose { velocity, spin }
+            }
             _ => MotionBody::None,
         };
         let local = entity.local();
@@ -586,6 +617,11 @@ impl World {
             MotionBody::Kinematic { velocity } => {
                 if matches!(self.bodies.kind(id), Some(Body::Kinematic)) {
                     self.bodies.set_velocity(id, velocity)?;
+                }
+            }
+            MotionBody::Loose { velocity, spin } => {
+                if matches!(self.bodies.kind(id), Some(Body::Dynamic { .. })) {
+                    self.bodies.set_fall(id, velocity, spin)?;
                 }
             }
             MotionBody::None => {}

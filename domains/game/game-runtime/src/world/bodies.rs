@@ -287,6 +287,11 @@ impl Bodies {
         !self.breaking.is_broken(id) && !self.limps.is_limp(id)
     }
 
+    /// Whether a joint holds an entity, or it drives.
+    pub fn is_held(&self, id: EntityId) -> bool {
+        self.joints.hold(id) || self.vehicles.has(id)
+    }
+
     /// The body that counts as an entity.
     fn body(&self, id: EntityId) -> Option<u64> {
         self.limps.body(id).or_else(|| self.breaking.body(id))
@@ -548,6 +553,38 @@ impl Bodies {
             put(*id, state).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// Velocity and spin of something that falls by itself, zero once it sleeps.
+    pub fn fall(&self, id: EntityId) -> Option<(Vec3, Vec3)> {
+        let state = self.physics.body(id)?;
+        Some(match state.sleeping {
+            true => (Vec3::ZERO, Vec3::ZERO),
+            false => (state.velocity, state.angular_velocity),
+        })
+    }
+
+    pub fn set_fall(&mut self, id: EntityId, velocity: Vec3, spin: Vec3) -> Result<(), String> {
+        let physics = &mut self.physics;
+        physics
+            .set_velocity(id, velocity)
+            .and_then(|()| physics.set_angular_velocity(id, spin))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether something falls, rolls or slides.
+    pub fn is_awake(&self, id: EntityId) -> bool {
+        self.physics.body(id).is_some_and(|body| !body.sleeping)
+    }
+
+    /// Everything whose bounds come within `reach` of those of an entity.
+    pub fn near(&self, id: EntityId, reach: f32) -> Vec<EntityId> {
+        self.physics.near(id, reach)
+    }
+
+    /// All pairs of solid things that touch now.
+    pub fn touching(&self) -> impl Iterator<Item = (EntityId, EntityId)> + '_ {
+        self.physics.touching()
     }
 
     /// The nearest solid thing when some bodies are not where they are now but at `moved`.

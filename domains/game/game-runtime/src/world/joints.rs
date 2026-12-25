@@ -87,6 +87,11 @@ impl Joints {
         Some(held)
     }
 
+    /// Whether a joint has to do with an entity.
+    pub fn hold(&self, id: EntityId) -> bool {
+        self.ends.contains_key(&id)
+    }
+
     /// The body of an entity came, went or is another one now.
     pub fn touched(&mut self, id: EntityId) {
         if let Some(owners) = self.ends.get(&id) {

@@ -725,10 +725,34 @@ pub enum MotionBody {
     Kinematic {
         velocity: Vec3,
     },
+    /// It falls by itself, and a player pushes it or may do so soon.
+    Loose {
+        velocity: Vec3,
+        /// In radians per second.
+        spin: Vec3,
+    },
     None,
 }
 
+/// Steps of a speed that are told of a loose body, in one metre or radian per second. What it does
+/// here and at the server differs by more than this.
+const PER_SPEED: f32 = 256.0;
+const SPEED_BITS: u32 = 6;
+
+/// The place of a loose body is left out, because the state next to it says as much.
 pub fn write_motion(out: &mut BitWriter, motion: &Motion) {
+    let loose = matches!(motion.body, MotionBody::Loose { .. });
+    out.flag(loose);
+    if let MotionBody::Loose { velocity, spin } = motion.body {
+        let rests = velocity == Vec3::ZERO && spin == Vec3::ZERO;
+        out.flag(rests);
+        if !rests {
+            for speed in velocity.to_array().into_iter().chain(spin.to_array()) {
+                out.signed((speed * PER_SPEED).round() as i64, SPEED_BITS);
+            }
+        }
+        return;
+    }
     let Transform {
         translation,
         rotation: turn,
@@ -755,7 +779,7 @@ pub fn write_motion(out: &mut BitWriter, motion: &Motion) {
     };
     write_vec(out, translation);
     match &motion.body {
-        MotionBody::None => out.bits(0, 2),
+        MotionBody::None | MotionBody::Loose { .. } => out.bits(0, 2),
         MotionBody::Kinematic { velocity } => {
             out.bits(1, 2);
             some(out, *velocity);
@@ -795,7 +819,24 @@ pub fn write_motion(out: &mut BitWriter, motion: &Motion) {
     }
 }
 
-pub fn read_motion(input: &mut BitReader<'_>) -> Read<Motion> {
+/// `place` is where the state that came along has it.
+pub fn read_motion(input: &mut BitReader<'_>, place: &Place) -> Read<Motion> {
+    if input.flag()? {
+        let mut speeds = [0.0; 6];
+        if !input.flag()? {
+            for speed in &mut speeds {
+                *speed = input.signed(SPEED_BITS)? as f32 / PER_SPEED;
+            }
+        }
+        let [x, y, z, a, b, c] = speeds;
+        return Ok(Motion {
+            local: place.transform(),
+            body: MotionBody::Loose {
+                velocity: Vec3::new(x, y, z),
+                spin: Vec3::new(a, b, c),
+            },
+        });
+    }
     let upright = input.flag()?;
     let (mut x, mut z) = (0.0, 0.0);
     if !upright {
@@ -1077,8 +1118,43 @@ mod tests {
                 let mut out = BitWriter::new();
                 write_motion(&mut out, &motion);
                 let bytes = out.into_bytes();
-                assert_eq!(read_motion(&mut BitReader::new(&bytes)), Ok(motion));
+                let place = Place::new(motion.local);
+                assert_eq!(read_motion(&mut BitReader::new(&bytes), &place), Ok(motion));
             }
+        }
+    }
+
+    #[test]
+    fn a_loose_body_is_told_as_precisely_as_it_needs() {
+        let mut rng = Rng::from_seed(SplitMix64::new(9).next_u64());
+        for round in 0..2_000 {
+            let mut part = |most: f32| (rng.next_f32_unit() * 2.0 - 1.0) * most;
+            let velocity = Vec3::new(part(40.0), part(40.0), part(40.0));
+            let spin = Vec3::new(part(20.0), part(20.0), part(20.0));
+            let rests = round % 3 == 0;
+            let (velocity, spin) = if rests {
+                (Vec3::ZERO, Vec3::ZERO)
+            } else {
+                (velocity, spin)
+            };
+            let at = Vec3::new(part(300.0), part(20.0), part(300.0));
+            let local = Transform::new(at, Quat::IDENTITY, Vec3::ONE);
+            let body = MotionBody::Loose { velocity, spin };
+            let mut out = BitWriter::new();
+            write_motion(&mut out, &Motion { local, body });
+            let bytes = out.into_bytes();
+            assert!(bytes.len() <= if rests { 1 } else { 16 }, "{}", bytes.len());
+            let place = Place::new(local);
+            let back = read_motion(&mut BitReader::new(&bytes), &place).unwrap();
+            assert_eq!(back.local, place.transform());
+            let MotionBody::Loose {
+                velocity: v,
+                spin: s,
+            } = back.body
+            else {
+                panic!("{back:?}");
+            };
+            assert!((v - velocity).length() < 0.004 && (s - spin).length() < 0.004);
         }
     }
 }
