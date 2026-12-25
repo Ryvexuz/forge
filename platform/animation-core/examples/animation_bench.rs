@@ -188,6 +188,7 @@ fn graph() -> GraphDef {
             vertical: false,
             rotation: true,
         }),
+        feet: Vec::new(),
         joints: Default::default(),
     }
 }

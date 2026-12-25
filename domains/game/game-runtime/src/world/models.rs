@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use animation_core::animator::Animator;
 use animation_core::clip::blend_poses;
+use animation_core::feet::{Feet, Footing};
 use animation_core::figure::Figure;
 use animation_core::graph::AnimGraph;
 use animation_core::graph_def::GraphDef;
@@ -119,6 +120,8 @@ struct Running {
     before: Pose,
     /// Events that scripts have not heard of yet.
     events: Vec<GraphEvent>,
+    /// The ground under each foot of the graph, after the step before the last and after the last.
+    ground: Vec<[Footing; 2]>,
 }
 
 /// Something that a clip of an animation graph marks, such as a foot on the ground.
@@ -181,11 +184,13 @@ impl Animation {
 
     /// Follows an animation graph that was made for the same skeleton.
     pub fn with_graph(rig: Arc<Rig>, graph: Arc<AnimGraph>) -> Result<Self, String> {
+        let feet = graph.feet().map_or(0, Feet::len);
         let mut animator = Animator::new(graph);
         // The first picture shows the beginning and not the skeleton at rest.
         animator.update(0.0).map_err(|e| e.to_string())?;
         let mut running = Box::new(Running {
             before: animator.pose().clone(),
+            ground: vec![[Footing::LEVEL; 2]; feet],
             animator,
             events: Vec::new(),
         });
@@ -430,9 +435,54 @@ impl Animation {
         }
     }
 
+    pub fn has_feet(&self) -> bool {
+        self.graph
+            .as_ref()
+            .is_some_and(|graph| !graph.ground.is_empty())
+    }
+
+    /// Where the feet are on level ground, in the space of the figure, and how far up and down
+    /// each can go.
+    pub fn feet(&self) -> Vec<(Vec3, f32)> {
+        let feet = self.graph.as_ref().and_then(|g| g.animator.graph().feet());
+        let spots = feet.map(|feet| {
+            let above = self.rig.0.above(feet.hips());
+            feet.spots(&self.rig.0.skeleton, above, &self.pose(1.0))
+        });
+        let spots = spots.and_then(Result::ok).unwrap_or_default().into_iter();
+        let spot = |(at, reach): (animation_core::math::Vec3, f64)| {
+            let at = at.to_array().map(|v| v as f32);
+            (Vec3::from_array(at), reach as f32)
+        };
+        spots.map(spot).collect()
+    }
+
+    /// Lets the feet go a part of the way to the ground under them. Without any the figure is in
+    /// the air.
+    pub fn follow_ground(&mut self, ground: &[Footing], part: f64) {
+        let feet = self.graph.iter_mut().flat_map(|graph| &mut graph.ground);
+        for (foot, now) in feet.enumerate() {
+            let to = ground.get(foot).copied().unwrap_or(Footing::LEVEL);
+            now[0] = now[1];
+            now[1] = now[0].toward(to, part);
+            if now[1].lift.abs() < 1e-4 && now[1].normal.y > 0.999_999 {
+                now[1] = Footing::LEVEL;
+            }
+        }
+    }
+
     /// What the renderer needs to know. `part` is as in [`Self::pose`].
     pub fn shown(&self, part: f32) -> ShownPose {
-        let pose = self.pose(part);
+        let mut pose = self.pose(part);
+        if let Some(graph) = &self.graph
+            && let Some(feet) = graph.animator.graph().feet()
+        {
+            let ground = graph.ground.iter();
+            let ground: Vec<_> = ground.map(|[a, b]| a.toward(*b, part.into())).collect();
+            // They were counted when the graph began.
+            let above = self.rig.0.above(feet.hips());
+            let _ = feet.place(&self.rig.0.skeleton, above, &mut pose, &ground);
+        }
         // A pose always has the joints of its skeleton.
         let all = self.rig.0.skin_matrices(&pose);
         let rows = |m: Mat4| {

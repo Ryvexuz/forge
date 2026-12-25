@@ -4,6 +4,7 @@
 mod blend;
 mod data;
 mod events;
+mod feet;
 mod figure;
 mod layers;
 mod machine;

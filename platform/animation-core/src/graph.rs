@@ -5,6 +5,7 @@ use crate::AnimError;
 use crate::blend_space::BlendGeometry;
 use crate::clip::SampledClip;
 use crate::easing::{CubicBezier, Ease};
+use crate::feet::Feet;
 use crate::graph_def::{
     CompareOp, EaseDef, GraphDef, LayerMode, MotionDef, ParameterKind, TransitionBlend,
 };
@@ -121,6 +122,7 @@ pub struct AnimGraph {
     pub(crate) layers: Vec<Layer>,
     pub(crate) events: Vec<String>,
     pub(crate) event_keys: usize,
+    feet: Option<Feet>,
 }
 
 fn invalid(path: impl std::fmt::Display, message: impl std::fmt::Display) -> AnimError {
@@ -247,6 +249,7 @@ impl AnimGraph {
             layers,
             events,
             event_keys,
+            feet: Feet::new(skeleton, &def.feet)?,
         }))
     }
 
@@ -266,6 +269,11 @@ impl AnimGraph {
             .iter()
             .position(|e| e == name)
             .map(|i| EventId(i as u16))
+    }
+
+    /// The feet that are to stand on uneven ground, if there are any.
+    pub fn feet(&self) -> Option<&Feet> {
+        self.feet.as_ref()
     }
 
     pub fn event_name(&self, id: EventId) -> &str {

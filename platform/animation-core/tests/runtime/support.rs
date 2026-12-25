@@ -261,7 +261,7 @@ pub fn locomotion(
         )],
         layers: vec![layer("base", "main")],
         root_motion: root_motion(),
-        joints: Default::default(),
+        ..GraphDef::default()
     };
     (def, clips)
 }

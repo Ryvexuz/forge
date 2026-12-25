@@ -108,6 +108,11 @@ end
   moves. So a layer with a `mask` for the head has the face too, and one for `shape smile` nothing
   else. Clips for another figure bring along the shapes that both have. `entity:set_shape("smile", 0.8)`
   goes before what clips do, for all parts of the model with that shape, until it is `nil`.
+- `"feet": [{ "joint": "foot_l" }, { "joint": "foot_r" }]` puts feet on the ground where it is not
+  level: on steps and slopes each goes up or down by up to `"reach"`, 0.4 m unless said otherwise,
+  the two joints above it bend, and the hips sink. A figure stands on the lower end of the
+  character that it belongs to, or else on its own place. In the air the clips alone count. It changes the
+  picture only, not where the figure is.
 - Graphs move in steps, and pictures lie between two of them. Events come to `on_event` in the next
   step.
 - With several players each computer plays the graphs by itself, from the values the server sends.

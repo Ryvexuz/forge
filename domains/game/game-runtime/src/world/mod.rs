@@ -11,6 +11,7 @@ mod bank;
 mod bodies;
 mod effects;
 mod entities;
+mod feet;
 mod game;
 mod ground;
 mod input;

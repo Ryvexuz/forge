@@ -99,7 +99,11 @@ fn everything() -> (GraphDef, Vec<SampledClip>) {
 
 #[test]
 fn a_saved_graph_reads_back_unchanged() {
-    let (def, _) = everything();
+    let (mut def, _) = everything();
+    def.feet = vec![FootDef {
+        joint: "foot_l".into(),
+        reach: 0.3,
+    }];
     let json = def.to_json().unwrap();
     assert!(json.contains("\"animation-graph\""));
     assert_eq!(GraphDef::from_json(&json).unwrap(), def);
