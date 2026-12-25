@@ -28,6 +28,7 @@ mod menus;
 mod models;
 mod pictures;
 mod previews;
+mod saved;
 mod scenes;
 mod screen;
 mod shelf;
@@ -41,7 +42,7 @@ pub use librarian::{By, Files, Show, Wanted};
 
 use details::About;
 use dialogs::Question;
-use folders::key;
+use folders::{key, new_place};
 use librarian::{Librarian, Listed, News, Order, Project, Task};
 use previews::Previews;
 
@@ -70,6 +71,9 @@ pub enum Pick {
     /// A file with an editor of its own to open: an animation graph, a sound bank, a
     /// particle effect or a menu.
     Edit(String),
+    /// Files from elsewhere. Ask for them with a dialog of the system and give them to
+    /// [`ProjectScreen::bring_in`].
+    BringIn,
 }
 
 /// Files that have changed because something was moved. Whoever has them open should read them
@@ -110,6 +114,16 @@ enum Part {
     Folders,
 }
 
+/// Something in the list below the folders.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Kept {
+    #[default]
+    Nothing,
+    /// All files with a label.
+    Collection(String),
+    Search(String),
+}
+
 pub struct ProjectScreen {
     root: PathBuf,
     librarian: Option<Librarian>,
@@ -146,8 +160,15 @@ pub struct ProjectScreen {
     about: Option<About>,
     /// Being typed.
     new_label: String,
-    /// Files that wait for a folder to be moved to.
+    /// The collection or search that a menu is open for.
+    kept: Kept,
+    /// Files that wait for a folder to be moved or copied to.
     cut: Vec<String>,
+    copying: bool,
+    /// Files from elsewhere that wait to be brought in, and the folder for them.
+    arriving: Vec<PathBuf>,
+    arriving_in: String,
+    more_arrive: bool,
     notices: Vec<Notice>,
     moved: Moved,
     /// Of the files, the list and the tree.
@@ -186,7 +207,12 @@ impl Default for ProjectScreen {
             part: Part::Files,
             about: None,
             new_label: String::new(),
+            kept: Kept::default(),
             cut: Vec::new(),
+            copying: false,
+            arriving: Vec::new(),
+            arriving_in: String::new(),
+            more_arrive: false,
             notices: Vec::new(),
             moved: Moved::default(),
             ids: [None; 3],
@@ -240,7 +266,7 @@ impl ProjectScreen {
 
     /// Whether files are being changed at the moment.
     pub fn busy(&self) -> bool {
-        self.busy
+        self.busy || !self.arriving.is_empty()
     }
 
     /// Whether any picture is still being made.
@@ -373,6 +399,9 @@ impl ProjectScreen {
                     if !done.show.is_empty() {
                         self.arrived(done.show);
                     }
+                    if let Some(report) = done.report {
+                        self.question = Some(Question::Report(report));
+                    }
                 }
                 News::Failed(problem) => {
                     self.busy = false;
@@ -383,6 +412,7 @@ impl ProjectScreen {
                 News::Looked(number) => self.looked = number,
             }
         }
+        self.take_arrivals(ctx);
         if let Some(previews) = &mut self.previews {
             previews.update(ctx);
         }
@@ -464,16 +494,7 @@ impl ProjectScreen {
             return;
         };
         for folder in &mut self.history {
-            if project.catalog.has_folder(folder) {
-                continue;
-            }
-            // Where a file that was in it has gone tells where the folder is.
-            let start = format!("{folder}/");
-            let new = moved.iter().find_map(|(from, to)| {
-                let rest = &from.strip_prefix(&start)?;
-                let new = to.strip_suffix(rest)?.strip_suffix('/')?;
-                project.catalog.has_folder(new).then(|| new.to_owned())
-            });
+            let new = new_place(&project.catalog, folder, moved);
             if let Some(new) = new {
                 *folder = new;
             }
@@ -601,6 +622,49 @@ impl ProjectScreen {
         if !moves.is_empty() {
             self.plan(Task::Move(moves));
         }
+    }
+
+    /// Copy files and folders into a folder.
+    fn copy_into(&mut self, paths: Vec<String>, folder: &str) {
+        if !self.busy && !paths.is_empty() {
+            self.busy = true;
+            let task = Task::Copy(paths, folder.to_owned());
+            self.order(Order::Go(task, None));
+        }
+    }
+
+    /// Bring files and folders from anywhere on the disk into the folder that shows. What they
+    /// need comes along.
+    pub fn bring_in(&mut self, paths: Vec<PathBuf>) {
+        let folder = self.wanted.folder.clone();
+        self.bring_into(paths, &folder);
+    }
+
+    fn bring_into(&mut self, paths: Vec<PathBuf>, folder: &str) {
+        if paths.is_empty() {
+            return;
+        }
+        // Those that wait already are for the folder that showed then.
+        if self.arriving.is_empty() {
+            folder.clone_into(&mut self.arriving_in);
+        }
+        self.arriving.extend(paths);
+        self.more_arrive = true;
+    }
+
+    /// Many files that were dropped together can arrive over several frames.
+    fn take_arrivals(&mut self, ctx: &Context) {
+        if self.arriving.is_empty() || self.busy {
+            return;
+        }
+        if std::mem::take(&mut self.more_arrive) {
+            ctx.request_repaint();
+            return;
+        }
+        self.busy = true;
+        let paths = std::mem::take(&mut self.arriving);
+        let task = Task::Import(paths, std::mem::take(&mut self.arriving_in));
+        self.order(Order::Go(task, None));
     }
 
     /// Make a folder where the person is, and let them type its name.

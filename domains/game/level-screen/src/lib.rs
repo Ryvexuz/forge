@@ -86,6 +86,9 @@ pub enum Request {
     Open(PathBuf),
     /// Ask the person for another level. This one stays open until then.
     Choose,
+    /// Ask the person for files to bring into the project, and give them to
+    /// [`LevelScreen::bring_in`].
+    Files,
     /// Close the screen. Everything here is saved or given up.
     Close,
     /// End the application. Everything here is saved or given up.
@@ -422,6 +425,12 @@ impl LevelScreen {
     /// first. The answer comes as a [`Request`] in a later frame.
     pub fn leave(&mut self, request: Request) {
         self.next(Next::Leave(request));
+    }
+
+    /// Bring files and folders from anywhere on the disk into the folder that
+    /// shows among the files.
+    pub fn bring_in(&mut self, paths: Vec<PathBuf>) {
+        self.files.bring_in(paths);
     }
 
     /// Show the screen in all the space of `ui`. `picture` comes from a

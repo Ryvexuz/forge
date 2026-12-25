@@ -149,8 +149,8 @@ impl Studio {
     pub fn show(&mut self, ui: &mut Ui, output: Option<&Output>) {
         let ctx = ui.ctx().clone();
         self.closing(&ctx);
-        if let Some((question, path)) = self.files.answer() {
-            self.answered(question, path);
+        if let Some((question, paths)) = self.files.answer() {
+            self.answered(question, paths);
         }
         match &mut self.level {
             Some(screen) => {
@@ -191,6 +191,10 @@ impl Studio {
         match request {
             Request::Open(path) => self.open(&path),
             Request::Choose => self.files.ask(ctx, Question::OpenLevel, self.folder()),
+            Request::Files => {
+                // Not in the project, where they are already.
+                self.files.ask(ctx, Question::BringIn, None);
+            }
             Request::Close => self.leave(),
             Request::Quit => {
                 self.leave();
@@ -222,8 +226,18 @@ impl Studio {
         project.parent().filter(|p| p.is_dir()).map(Path::to_owned)
     }
 
-    fn answered(&mut self, question: Question, path: PathBuf) {
+    fn answered(&mut self, question: Question, paths: Vec<PathBuf>) {
+        if question == Question::BringIn {
+            if let Some(screen) = &mut self.level {
+                screen.bring_in(paths);
+            }
+            return;
+        }
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
         match question {
+            Question::BringIn => {}
             Question::OpenLevel => match &mut self.level {
                 // It may have changes to save first.
                 Some(screen) => screen.leave(Request::Open(path)),

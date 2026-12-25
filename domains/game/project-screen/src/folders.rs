@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use asset_db::catalog::natural_order;
+use asset_db::catalog::{Catalog, natural_order};
 use studio_ui::Icon;
 use studio_ui::controls::tree::TreeSource;
 
@@ -15,6 +15,19 @@ pub fn key(path: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     path.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Where a folder is now that is not there any more. A file that was in it tells.
+pub fn new_place(catalog: &Catalog, folder: &str, moved: &[(String, String)]) -> Option<String> {
+    if catalog.has_folder(folder) {
+        return None;
+    }
+    let start = format!("{folder}/");
+    moved.iter().find_map(|(from, to)| {
+        let rest = from.strip_prefix(&start)?;
+        let new = to.strip_suffix(rest)?.strip_suffix('/')?;
+        catalog.has_folder(new).then(|| new.to_owned())
+    })
 }
 
 struct Folder {

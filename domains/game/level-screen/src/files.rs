@@ -42,6 +42,7 @@ impl LevelScreen {
         match pick {
             Pick::Level(path) => self.open_level(&path),
             Pick::Edit(path) => self.open_file(&path),
+            Pick::BringIn => self.request = Some(Request::Files),
             Pick::Place(path) => {
                 let at = self.viewport.camera.pivot;
                 let done = self.session.place(&path, at).map(|_| ());

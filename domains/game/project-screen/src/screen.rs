@@ -7,24 +7,26 @@ use studio_ui::controls::button::{Button, ButtonKind};
 use studio_ui::controls::choice::choice;
 use studio_ui::controls::drag::{self, Carried};
 use studio_ui::controls::grid::Grid;
-use studio_ui::controls::menu::{context_menu, menu_button};
+use studio_ui::controls::menu::{MenuEntry, context_menu, menu_button};
+use studio_ui::controls::parts::{heading, line};
 use studio_ui::controls::property::AssetDrag;
 use studio_ui::controls::table::{Table, TableSource};
 use studio_ui::controls::text::TextField;
 use studio_ui::controls::tree::{Tree, TreeChange, TreeSource};
 use studio_ui::{
-    Align, CentralPanel, Context, Frame, Icon, Layout, Margin, Palette, Panel, Response, RichText,
-    Ui, theme,
+    Align, CentralPanel, Context, Frame, Icon, Key, Layout, Margin, Palette, Panel, Response,
+    RichText, ScrollArea, Ui, theme,
 };
 
-use crate::commands::{MORE, ON_FILES};
+use crate::commands::{MORE, ON_COLLECTION, ON_FILES, ON_SEARCH};
 use crate::details::{self, About, Act};
-use crate::dialogs::Question;
+use crate::dialogs::{Naming, Question};
 use crate::folders::key;
 use crate::kinds::{FileKind, asset_kind, drag_kind};
-use crate::librarian::{By, Listed, Order, Project, Row, Show, Task, is_in, now};
+use crate::librarian::{By, Listed, Order, Project, Row, Show, Task, Wanted, is_in, now};
+use crate::saved::Saved;
 use crate::sources::{COLUMNS, FileGrid, FileTable, by_column, check_name, counted, sorting};
-use crate::{Notice, Part, Pick, ProjectScreen, folder_of, name_of};
+use crate::{Kept, Notice, Part, Pick, ProjectScreen, folder_of, name_of};
 
 /// Below these widths the folders and the details make room for the files.
 const WITH_FOLDERS: f32 = 420.0;
@@ -84,7 +86,16 @@ impl ProjectScreen {
                 .frame(side())
                 .default_size(170.0)
                 .size_range(100.0..=width * 0.4)
-                .show(ui, |ui| self.folders(ui, &project, &mut picked));
+                .show(ui, |ui| {
+                    let height = ui.available_height();
+                    Panel::bottom("project collections")
+                        .frame(Frame::new())
+                        .resizable(true)
+                        .default_size(height * 0.35)
+                        .size_range(60.0..=(height * 0.7).max(61.0))
+                        .show(ui, |ui| self.collections(ui, &project, &mut picked));
+                    self.folders(ui, &project, &mut picked);
+                });
         }
         if width >= WITH_DETAILS && with_details {
             Panel::right("project details")
@@ -120,7 +131,12 @@ impl ProjectScreen {
             ("rename", targets == 1),
             ("delete", targets > 0),
             ("cut", targets > 0),
+            ("copy", targets > 0),
+            ("duplicate", targets > 0),
             ("paste", !self.cut.is_empty()),
+            ("collect", targets > 0),
+            ("save_search", self.wanted.searches()),
+            ("kept_update", self.wanted.searches()),
             ("users", targets == 1),
             ("copy_path", targets > 0),
             ("undo", undo.is_some()),
@@ -132,6 +148,14 @@ impl ProjectScreen {
             if let Some(command) = self.commands.get_mut(id) {
                 command.enabled = enabled;
             }
+        }
+        if let Some(paste) = self.commands.get_mut("paste") {
+            let title = if self.copying {
+                "Copy Here"
+            } else {
+                "Move Here"
+            };
+            title.clone_into(&mut paste.title);
         }
         for (id, name, step) in [("undo", "Undo", undo), ("redo", "Redo", redo)] {
             if let Some(command) = self.commands.get_mut(id) {
@@ -358,6 +382,134 @@ impl ProjectScreen {
         picked.extend(menu);
     }
 
+    /// Labels and saved searches, to get to their files with a click.
+    fn collections(&mut self, ui: &mut Ui, project: &Project, picked: &mut Vec<&'static str>) {
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let add = "New Collection from the Selected Files";
+            let (open, new) = heading(ui, "Collections", add);
+            if new.clicked() {
+                match self.targets() {
+                    none if none.is_empty() => {
+                        let text = "Select the files for the new collection first";
+                        self.notices.push(Notice::Failed(text.to_owned()));
+                    }
+                    _ => picked.push("collect"),
+                }
+            }
+            for (label, files) in project.labels.iter().filter(|_| open) {
+                let kept = Kept::Collection(label.clone());
+                let mut wanted = Wanted {
+                    label: Some(label.clone()),
+                    ..Wanted::default()
+                };
+                (wanted.order, wanted.descending) = (self.wanted.order, self.wanted.descending);
+                let on = self.wanted == wanted;
+                let count = files.to_string();
+                let row = line(ui, Icon::Folder, "Collection", label, &count, on);
+                let into = |carried: &Carried| carried.items::<AssetDrag>().is_some();
+                if let Some(over) = drag::over(ui, &row, into).filter(|over| over.dropped)
+                    && let Some(assets) = over.carried.items::<AssetDrag>()
+                {
+                    let paths = assets.iter().map(|asset| asset.path.clone()).collect();
+                    self.label(paths, label, true);
+                }
+                self.keep(&row, kept, &wanted, picked);
+            }
+            ui.add_space(theme::space::S);
+            let (open, new) = heading(ui, "Saved Searches", "Save This Search");
+            if new.clicked() {
+                match self.wanted.searches() {
+                    true => picked.push("save_search"),
+                    false => {
+                        let text = "Search for something first, or set a filter";
+                        self.notices.push(Notice::Failed(text.to_owned()));
+                    }
+                }
+            }
+            for Saved { name, wanted } in project.searches.iter().filter(|_| open) {
+                let on = self.wanted == *wanted;
+                let row = line(ui, Icon::Search, "Search", name, "", on);
+                self.keep(&row, Kept::Search(name.clone()), wanted, picked);
+            }
+        });
+    }
+
+    /// What a click on a collection or a search does.
+    fn keep(
+        &mut self,
+        row: &Response,
+        kept: Kept,
+        wanted: &Wanted,
+        picked: &mut Vec<&'static str>,
+    ) {
+        if row.clicked() {
+            self.go_to(&wanted.folder);
+            self.wanted = wanted.clone();
+            self.part = Part::Files;
+        }
+        if row.secondary_clicked() || row.has_focus() {
+            self.kept.clone_from(&kept);
+            if row.has_focus() && row.ctx.input(|input| input.key_pressed(Key::Delete)) {
+                picked.push("kept_delete");
+            }
+        }
+        if self.kept == kept {
+            let entries: &[MenuEntry] = match kept {
+                Kept::Search(_) => &ON_SEARCH,
+                _ => &ON_COLLECTION,
+            };
+            picked.extend(context_menu(row, &mut self.commands, entries));
+        }
+    }
+
+    fn change_kept(&mut self, id: &str) {
+        let Some(project) = self.project.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        let mut list = project.searches.clone();
+        match (id, self.kept.clone()) {
+            ("kept_delete", Kept::Collection(label)) => {
+                let entries = project.catalog.entries().iter();
+                let has = |path: &str| project.catalog.labels_of(path).any(|it| it == label);
+                let files = entries.filter(|entry| has(&entry.path));
+                let paths = files.map(|entry| entry.path.clone()).collect();
+                self.label(paths, &label, false);
+            }
+            ("kept_delete", Kept::Search(name)) => {
+                list.retain(|it| it.name != name);
+                self.busy = true;
+                let said = format!("Deleted the search {name}");
+                self.order(Order::Go(Task::Save(list, said), None));
+            }
+            ("kept_update", Kept::Search(name)) => {
+                for saved in &mut list {
+                    if saved.name == name {
+                        saved.wanted = self.wanted.clone();
+                    }
+                }
+                self.busy = true;
+                let said = format!("Changed the search {name}");
+                self.order(Order::Go(Task::Save(list, said), None));
+            }
+            ("kept_rename", Kept::Search(name)) => {
+                self.question = Some(Question::Name {
+                    what: Naming::Again(name.clone()),
+                    text: name,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn label(&mut self, paths: Vec<String>, label: &str, on: bool) {
+        if !self.busy {
+            self.busy = true;
+            let label = label.to_owned();
+            self.order(Order::Go(Task::Label { paths, label, on }, None));
+        }
+    }
+
     fn details(&mut self, ui: &mut Ui, project: &Project) {
         if self.about.is_none() {
             // The folder that was gone to is no selection of files, but it has facts, too.
@@ -382,11 +534,7 @@ impl ProjectScreen {
             Some(Act::Repair(missing, found)) => self.plan(Task::Repair(missing, found)),
             Some(Act::Label(label, on)) => {
                 let paths = about.files.clone();
-                if !self.busy {
-                    self.busy = true;
-                    let task = Task::Label { paths, label, on };
-                    self.order(Order::Go(task, None));
-                }
+                self.label(paths, &label, on);
             }
         }
     }
@@ -476,6 +624,7 @@ impl ProjectScreen {
             carry_rows(ui, &out.response, listed, &rows);
         }
         self.drop_on(listed, out.dropped);
+        self.take_drop(ui, &out.response);
         if let Some((item, name)) = out.renamed {
             self.rename(listed.rows[item].path(), &name);
         }
@@ -532,6 +681,7 @@ impl ProjectScreen {
             carry_rows(ui, &out.response, listed, &rows);
         }
         self.drop_on(listed, out.dropped);
+        self.take_drop(ui, &out.response);
         if let Some(change) = out.change.filter(|change| change.column == 0) {
             let row = &listed.rows[change.row];
             let name = change.text.trim();
@@ -549,6 +699,15 @@ impl ProjectScreen {
             if let Some(paths) = moving_into(&carried, folder) {
                 self.move_into(&paths, folder);
             }
+        }
+    }
+
+    /// Files from a file manager go into the folder that shows.
+    fn take_drop(&mut self, ui: &Ui, response: &Response) {
+        if let Some(files) = drag::files_over(ui, response, |_| true)
+            && !files.dropped.is_empty()
+        {
+            self.bring_in(files.dropped);
         }
     }
 
@@ -634,7 +793,37 @@ impl ProjectScreen {
             "rename" => self.start_rename(listed),
             "delete" if !targets.is_empty() => self.plan(Task::Delete(targets)),
             "new_folder" => self.new_folder(),
-            "cut" => self.cut = targets,
+            "cut" | "copy" => {
+                self.cut = targets;
+                self.copying = id == "copy";
+            }
+            "paste" if self.copying => {
+                // They stay, for the next folder.
+                let folder = self.wanted.folder.clone();
+                self.copy_into(self.cut.clone(), &folder);
+            }
+            "duplicate" => {
+                // Beside the first one, which is where all of them are, except for a search.
+                let folder = targets
+                    .first()
+                    .map_or("", |path| folder_of(path))
+                    .to_owned();
+                self.copy_into(targets, &folder);
+            }
+            "bring_in" => return Some(Pick::BringIn),
+            "collect" if !targets.is_empty() => {
+                self.question = Some(Question::Name {
+                    what: Naming::Collection(targets),
+                    text: String::new(),
+                });
+            }
+            "save_search" => {
+                self.question = Some(Question::Name {
+                    what: Naming::Search,
+                    text: self.wanted.text.trim().to_owned(),
+                });
+            }
+            "kept_rename" | "kept_update" | "kept_delete" => self.change_kept(id),
             "paste" => {
                 let folder = self.wanted.folder.clone();
                 let paths = std::mem::take(&mut self.cut);

@@ -12,12 +12,14 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel}
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asset_db::AssetDbError;
-use asset_db::catalog::{Catalog, Entry, Found, Missing, Moves, Query, Removed, Sort};
+use asset_db::catalog::{Additions, Catalog, Entry, Found, Missing, Moves, Query, Removed, Sort};
 use live_link::level_document::AssetKind;
 use studio_ui::Context;
 
 use crate::folders::{Folders, key};
 use crate::kinds::{FileKind, asset_kind};
+use crate::saved::{Saved, Searches};
+use crate::sources::counted;
 use crate::{folder_of, formats, name_of};
 
 /// Files that a level can use, by kind.
@@ -125,6 +127,10 @@ pub enum Task {
     /// Use another file instead of a missing one, missing path first.
     Repair(String, String),
     NewFolder(String),
+    /// Copies of files and folders in a folder.
+    Copy(Vec<String>, String),
+    /// Files and folders from anywhere on the disk, into a folder.
+    Import(Vec<PathBuf>, String),
     Delete(Vec<String>),
     /// What was deleted, by its id.
     Restore(String),
@@ -133,6 +139,8 @@ pub enum Task {
         label: String,
         on: bool,
     },
+    /// Other saved searches than before, and what was done to them.
+    Save(Vec<Saved>, String),
 }
 
 /// What a [`Task`] would do.
@@ -184,6 +192,36 @@ pub struct Done {
     pub moved: Vec<(String, String)>,
     /// Files with new content, by their new path.
     pub changed: Vec<String>,
+    /// What people should know about new files.
+    pub report: Option<Box<Report>>,
+}
+
+/// What happened when files were added, if that was not simply all of them.
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub title: String,
+    /// Whether there is something to take back.
+    pub added: bool,
+    /// Its lists. The files are not in it.
+    pub about: Additions,
+}
+
+impl Report {
+    fn new(title: &str, about: &Additions) -> Option<Box<Self>> {
+        let worth_it = !about.renamed.is_empty()
+            || !about.same.is_empty()
+            || !about.brought.is_empty()
+            || !about.skipped.is_empty()
+            || !about.missing.is_empty()
+            || !about.damaged.is_empty();
+        worth_it.then(|| {
+            Box::new(Self {
+                title: title.to_owned(),
+                added: !about.is_empty(),
+                about: about.clone().without_files(),
+            })
+        })
+    }
 }
 
 pub enum News {
@@ -215,6 +253,7 @@ pub struct Project {
     pub by_kind: Files,
     /// Labels in use, with the number of files.
     pub labels: Vec<(String, usize)>,
+    pub searches: Vec<Saved>,
     pub missing: Vec<Missing>,
     pub unused: usize,
     pub deleted: Vec<Removed>,
@@ -275,6 +314,7 @@ impl Librarian {
             orders: orders.clone(),
             news: outbox,
             catalog: None,
+            searches: Searches::default(),
             generation: 0,
             looking: false,
             look_again: false,
@@ -317,6 +357,7 @@ enum Step {
         label: String,
         on: bool,
     },
+    Save(Vec<Saved>),
 }
 
 struct Undoable {
@@ -339,6 +380,7 @@ struct Work {
     orders: Sender<Order>,
     news: Sender<News>,
     catalog: Option<Catalog>,
+    searches: Searches,
     /// Raised by every own change. A look that began before knows nothing of it.
     generation: u64,
     looking: bool,
@@ -424,6 +466,7 @@ impl Work {
         match Catalog::open(&self.root, formats::formats(&self.root)) {
             Ok(catalog) => {
                 self.catalog = Some(catalog);
+                self.searches.look(&self.root);
                 self.publish = true;
                 self.list = true;
             }
@@ -488,9 +531,9 @@ impl Work {
         });
         match applied {
             Ok(changed) => {
-                self.publish |= changed;
+                self.publish |= changed | self.searches.look(&self.root);
                 self.list |= changed;
-                self.tell_problem(None);
+                self.tell_problem(self.searches.problem.clone());
             }
             Err(problem) => self.tell_problem(Some(problem)),
         }
@@ -516,7 +559,8 @@ impl Work {
         };
         if std::mem::take(&mut self.publish) {
             self.revision += 1;
-            let project = project(self.revision, catalog, &self.undo, &self.redo);
+            let searches = self.searches.list();
+            let project = project(self.revision, catalog, searches, &self.undo, &self.redo);
             self.tell(News::Project(Arc::new(project)));
         }
         if std::mem::take(&mut self.list) {
@@ -569,24 +613,37 @@ impl Work {
                 plan.files = files.len();
                 plan.bytes = files.iter().map(|file| file.bytes).sum();
             }
-            Task::Restore(_) | Task::Label { .. } => {}
+            Task::Restore(_)
+            | Task::Label { .. }
+            | Task::Copy(..)
+            | Task::Import(..)
+            | Task::Save(..) => {}
         }
         Ok(plan)
     }
 
     fn go(&mut self, task: Task, planned: Option<Moves>) {
+        if matches!(task, Task::Copy(..) | Task::Import(..)) {
+            return self.add(&task);
+        }
         let done = opened(&mut self.catalog).and_then(|catalog| {
             let said = said(catalog, &task);
             let step = match task {
                 Task::Delete(paths) => Step::Remove(paths),
                 Task::Restore(id) => Step::Restore(id),
-                Task::Label { paths, label, on } => Step::Label { paths, label, on },
+                Task::Label { paths, label, on } => {
+                    // Folders stand for all files in them.
+                    let files = files_of(catalog, &paths);
+                    let paths = files.iter().map(|file| file.path.clone()).collect();
+                    Step::Label { paths, label, on }
+                }
+                Task::Save(list, _) => Step::Save(list),
                 task => Step::Moves(match planned {
                     Some(moves) => moves,
                     None => moves(catalog, &task)?,
                 }),
             };
-            let (back, done) = take(catalog, step)?;
+            let (back, done) = take(catalog, &mut self.searches, step)?;
             let fresh = true;
             Ok((
                 back,
@@ -612,6 +669,65 @@ impl Work {
         }
     }
 
+    fn add(&mut self, task: &Task) {
+        let done = opened(&mut self.catalog).and_then(|catalog| {
+            catalog.refresh()?;
+            let (plan, word, folder) = match task {
+                Task::Import(paths, folder) => {
+                    (catalog.plan_import(paths, folder)?, "Brought in", folder)
+                }
+                Task::Copy(paths, folder) => {
+                    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+                    (catalog.plan_copy(&paths, folder)?, "Copied", folder)
+                }
+                _ => return Err(AssetDbError::Refused("nothing is added by this".to_owned())),
+            };
+            let files = plan.files().len();
+            let what = match plan.files().next() {
+                None if plan.is_empty() => "nothing".to_owned(),
+                Some(one) if files == 1 => name_of(one).to_owned(),
+                _ => counted(files, "file", "files"),
+            };
+            let said = match folder.as_str() {
+                _ if plan.is_empty() => format!("{word} nothing"),
+                "" => format!("{word} {what} to the project folder"),
+                folder => format!("{word} {what} to {folder}"),
+            };
+            let mut done = Done {
+                report: match task {
+                    // People see the new names of copies anyway.
+                    Task::Copy(..) if plan.missing.is_empty() && plan.damaged.is_empty() => None,
+                    _ => Report::new(&said, &plan),
+                },
+                said,
+                ..Done::default()
+            };
+            if !plan.is_empty() {
+                done.show = catalog.add(plan)?;
+                done.fresh = true;
+            }
+            Ok(done)
+        });
+        self.generation += 1;
+        match done {
+            Ok(done) => {
+                if done.fresh {
+                    let step = Step::Remove(done.show.clone());
+                    let title = done.said.clone();
+                    self.undo.push(Undoable { title, step });
+                    self.redo.clear();
+                }
+                self.finished(done);
+            }
+            Err(error) => {
+                self.publish = true;
+                self.list = true;
+                self.next_look = Instant::now();
+                self.tell(News::Failed(error.to_string()));
+            }
+        }
+    }
+
     /// Undo the last change, or do it again.
     fn back(&mut self, undo: bool) {
         let stack = if undo { &mut self.undo } else { &mut self.redo };
@@ -619,7 +735,8 @@ impl Work {
             return;
         };
         self.generation += 1;
-        match opened(&mut self.catalog).and_then(|catalog| take(catalog, step)) {
+        let done = opened(&mut self.catalog);
+        match done.and_then(|catalog| take(catalog, &mut self.searches, step)) {
             Ok((step, mut done)) => {
                 let word = if undo { "Undone" } else { "Done again" };
                 done.said = format!("{word}: {title}");
@@ -686,7 +803,11 @@ fn moves(catalog: &Catalog, task: &Task) -> Result<Moves, AssetDbError> {
 }
 
 /// Do a step. Returns its opposite and what it did.
-fn take(catalog: &mut Catalog, step: Step) -> Result<(Step, Done), AssetDbError> {
+fn take(
+    catalog: &mut Catalog,
+    searches: &mut Searches,
+    step: Step,
+) -> Result<(Step, Done), AssetDbError> {
     let mut done = Done::default();
     let back = match step {
         Step::Moves(moves) => {
@@ -703,7 +824,11 @@ fn take(catalog: &mut Catalog, step: Step) -> Result<(Step, Done), AssetDbError>
             done.changed = moves.updated().map(new_path).collect();
             done.moved = moves.renames().to_vec();
             done.show = shown_after(&moves);
-            Step::Moves(catalog.carry_out(moves)?)
+            let back = catalog.carry_out(moves)?;
+            // The files are where they belong, so this is no reason to call it a failure. The
+            // search shows that its folder is gone.
+            let _ = searches.follow(catalog, &done.moved);
+            Step::Moves(back)
         }
         Step::Remove(paths) => {
             let list: Vec<&str> = paths.iter().map(String::as_str).collect();
@@ -724,6 +849,7 @@ fn take(catalog: &mut Catalog, step: Step) -> Result<(Step, Done), AssetDbError>
                 on: !on,
             }
         }
+        Step::Save(list) => Step::Save(searches.set(catalog, list)?),
     };
     Ok((back, done))
 }
@@ -808,6 +934,8 @@ fn said(catalog: &Catalog, task: &Task) -> String {
             format!("Used {} instead of {}", found, name_of(missing))
         }
         Task::NewFolder(path) => format!("Made the folder {}", name_of(path)),
+        // These say how many files it were, and that shows only later.
+        Task::Copy(..) | Task::Import(..) => String::new(),
         Task::Delete(paths) => format!("Deleted {}", what(&mut paths.iter())),
         Task::Restore(id) => {
             let removed = catalog.removed().unwrap_or_default();
@@ -819,10 +947,17 @@ fn said(catalog: &Catalog, task: &Task) -> String {
             let word = if *on { "Added" } else { "Removed" };
             format!("{word} the label {label}")
         }
+        Task::Save(_, said) => said.clone(),
     }
 }
 
-fn project(revision: u64, catalog: &Catalog, undo: &[Undoable], redo: &[Undoable]) -> Project {
+fn project(
+    revision: u64,
+    catalog: &Catalog,
+    searches: &[Saved],
+    undo: &[Undoable],
+    redo: &[Undoable],
+) -> Project {
     let mut by_kind = Files::new();
     for entry in catalog.entries() {
         if let Some(kind) = asset_kind(&entry.path) {
@@ -844,7 +979,7 @@ fn project(revision: u64, catalog: &Catalog, undo: &[Undoable], redo: &[Undoable
                 (touches.collect(), Vec::new())
             }
             Step::Remove(paths) => (Vec::new(), paths.clone()),
-            Step::Restore(_) | Step::Label { .. } => Default::default(),
+            Step::Restore(_) | Step::Label { .. } | Step::Save(_) => Default::default(),
         };
         Some(NextStep {
             title: title.clone(),
@@ -862,6 +997,7 @@ fn project(revision: u64, catalog: &Catalog, undo: &[Undoable], redo: &[Undoable
         labels: labels
             .map(|(name, files)| (name.to_owned(), files))
             .collect(),
+        searches: searches.to_vec(),
         missing: catalog.missing(),
         unused: unused.unwrap_or(0),
         // Without it only the way back is missing, and the files are still there.

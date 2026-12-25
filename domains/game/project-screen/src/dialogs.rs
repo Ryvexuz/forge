@@ -2,9 +2,11 @@
 
 use studio_ui::controls::button::Button;
 use studio_ui::controls::dialog::{Answer, Dialog};
+use studio_ui::controls::text::TextField;
 use studio_ui::{Align, Context, Icon, Layout, Palette, RichText, ScrollArea, Ui, theme};
 
-use crate::librarian::{Order, Plan, Task, is_in, now};
+use crate::librarian::{Order, Plan, Report, Task, is_in, now};
+use crate::saved::{self, Saved};
 use crate::sources::{ago, counted, named, size};
 use crate::{Notice, OpenFile, ProjectScreen, folder_of, name_of};
 
@@ -14,9 +16,27 @@ const MOST: usize = 200;
 pub enum Question {
     /// Whether to do this.
     Do(Box<Plan>),
+    /// What happened when files were added.
+    Report(Box<Report>),
+    /// The name of a new collection, or another one for something that is kept.
+    Name {
+        what: Naming,
+        text: String,
+    },
     Deleted,
     /// Whether to delete for good what has this id. The names are for people.
     GiveUp(String, String),
+}
+
+/// What gets a name.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Naming {
+    /// A collection of these files.
+    Collection(Vec<String>),
+    /// What is searched for now.
+    Search,
+    /// A saved search that has a name already.
+    Again(String),
 }
 
 /// Why open files do not let others be deleted, moved or rewritten.
@@ -86,6 +106,12 @@ impl ProjectScreen {
                     Some(_) => {}
                 }
             }
+            Question::Report(report) => match tell(ctx, &report) {
+                None => self.question = Some(Question::Report(report)),
+                Some(Answer::Button(0)) if report.added => self.undo(),
+                Some(_) => {}
+            },
+            Question::Name { what, text } => self.ask_name(ctx, what, text),
             Question::Deleted => {
                 let mut open = true;
                 if let Some(act) = self.ask_deleted(ctx, &mut open) {
@@ -121,6 +147,88 @@ impl ProjectScreen {
                 }
             }
         }
+    }
+
+    fn ask_name(&mut self, ctx: &Context, what: Naming, mut text: String) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let (title, button, note) = match &what {
+            Naming::Collection(paths) => (
+                "New Collection",
+                "Collect",
+                match paths.len() {
+                    1 => format!("With {}, wherever it is.", name_of(&paths[0])),
+                    many => format!("With these {many}, wherever they are."),
+                },
+            ),
+            Naming::Search => (
+                "Save This Search",
+                "Save",
+                "It finds its files again each time.".to_owned(),
+            ),
+            Naming::Again(_) => ("Rename Search", "Rename", String::new()),
+        };
+        let names = &project.searches;
+        let problem = saved::check(text.trim(), |name| match &what {
+            // More files for one that is there are welcome.
+            Naming::Collection(_) => false,
+            Naming::Search => names.iter().any(|it| it.name == name),
+            Naming::Again(old) => old != name && names.iter().any(|it| it.name == name),
+        })
+        .err();
+        // Nobody needs to hear that before typing.
+        let shown = problem.as_deref().filter(|_| !text.is_empty());
+        let answer = Dialog::new(title, &["Cancel", button])
+            .width(360.0)
+            .show(ctx, |ui| {
+                if !note.is_empty() {
+                    ui.label(&note);
+                    ui.add_space(theme::space::S);
+                }
+                let _ = TextField::new("Name")
+                    .hint("Name")
+                    .width(ui.available_width())
+                    .invalid(shown)
+                    .show(ui, &mut text);
+            });
+        match answer {
+            None => self.question = Some(Question::Name { what, text }),
+            Some(Answer::Button(1)) if problem.is_none() && !self.busy => {
+                let name = text.trim().to_owned();
+                self.give_name(&project.searches, what, name);
+            }
+            Some(Answer::Button(1)) => self.question = Some(Question::Name { what, text }),
+            Some(_) => {}
+        }
+    }
+
+    fn give_name(&mut self, searches: &[Saved], what: Naming, name: String) {
+        let mut list = searches.to_vec();
+        let task = match what {
+            Naming::Collection(paths) => Task::Label {
+                paths,
+                label: name,
+                on: true,
+            },
+            Naming::Search => {
+                let said = format!("Saved the search {name}");
+                let wanted = self.wanted.clone();
+                list.push(Saved { name, wanted });
+                Task::Save(list, said)
+            }
+            Naming::Again(old) => {
+                let said = format!("Renamed the search {old} to {name}");
+                for saved in &mut list {
+                    if saved.name == old {
+                        saved.name.clone_from(&name);
+                    }
+                }
+                Task::Save(list, said)
+            }
+        };
+        self.busy = true;
+        self.order(Order::Go(task, None));
     }
 
     fn ask_deleted(&self, ctx: &Context, open: &mut bool) -> Option<Way> {
@@ -255,6 +363,74 @@ fn ask_plan(ctx: &Context, plan: &Plan, blocked: &[String]) -> Option<Answer> {
                 let broken = plan.broken.iter();
                 let broken = broken.map(|(path, reason)| (path.as_str(), reason.as_str()));
                 list(ui, "broken", broken);
+            }
+        })
+}
+
+/// Everything about new files that people may not expect.
+fn tell(ctx: &Context, report: &Report) -> Option<Answer> {
+    let buttons: &[&str] = match report.added {
+        true => &["Take It Back", "Fine"],
+        false => &["Fine"],
+    };
+    Dialog::new(&report.title, buttons)
+        .width(480.0)
+        .show(ctx, |ui| {
+            let p = Palette::of(ui);
+            let about = &report.about;
+            let lists = [
+                (
+                    &about.skipped,
+                    "These cannot be added:",
+                    Some(p.error),
+                    false,
+                ),
+                (
+                    &about.damaged,
+                    "Something is wrong with these:",
+                    Some(p.warning),
+                    false,
+                ),
+                (
+                    &about.missing,
+                    "These need something that is not there:",
+                    Some(p.warning),
+                    false,
+                ),
+                (
+                    &about.renamed,
+                    "The names of these were taken, so they have new ones:",
+                    None,
+                    true,
+                ),
+                (
+                    &about.brought,
+                    "These came along, because others need them:",
+                    None,
+                    true,
+                ),
+                (
+                    &about.same,
+                    "These were in the project already:",
+                    None,
+                    true,
+                ),
+            ];
+            for (at, (files, text, color, second_first)) in lists.into_iter().enumerate() {
+                if files.is_empty() {
+                    continue;
+                }
+                ui.add_space(theme::space::S);
+                let text = RichText::new(text);
+                ui.label(match color {
+                    Some(color) => text.color(color),
+                    None => text,
+                });
+                let files = files.iter().map(|(a, b)| match second_first {
+                    true => (b.as_str(), name_of(a)),
+                    false => (a.as_str(), b.as_str()),
+                });
+                list(ui, &format!("added {at}"), files);
             }
         })
 }
