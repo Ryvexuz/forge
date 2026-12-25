@@ -8,8 +8,8 @@ use foundation::vec::Vec3;
 use game_editor::session::Session;
 use level_screen::{Editor, LevelScreen, Request, ScreenOutput};
 use live_link::level_document::{
-    Animation, Body, BreakPattern, Collider, Components, Content, Effect, Entity, Held,
-    LevelDocument, LightKind, Shape, Terrain,
+    Animation, Body, BreakPattern, Collider, Components, Content, Drive, Effect, Entity, Guide,
+    Held, JointKind, LevelDocument, LightKind, Shape, Terrain,
 };
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
@@ -1166,4 +1166,83 @@ fn a_model_is_made_to_break() {
 
     h.click(Role::Button, "Remove Breaking");
     assert!(parts(&h).breakable.is_none() && parts(&h).collider.is_some());
+}
+
+#[test]
+fn a_door_and_a_car_are_made_and_set() {
+    let folder = Folder::new("moving");
+    let mut h = new(&folder, yard());
+    h.click(Role::TreeItem, "Guard");
+    h.hold(ctrl());
+    h.click(Role::TreeItem, "Wall");
+    h.hold(Modifiers::NONE);
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Joint");
+    let joint = |h: &Screen| {
+        let editor = &h.state.screen.session().editor;
+        editor.joint(1).cloned().or(editor.joint(2).cloned())
+    };
+    // The wall stands, so both fall now or one hangs on the other.
+    assert!(joint(&h).is_some());
+    h.click(Role::TreeItem, "Guard");
+    h.key_with(ctrl(), Key::Z);
+    assert!(joint(&h).is_none());
+
+    h.click(Role::TreeItem, "Guard");
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Joint");
+    filter(&mut h, "joint");
+    h.click(Role::ComboBox, "Kind");
+    h.click(Role::ListBoxOption, "Hinge");
+    let guide = |h: &Screen| match joint(h).unwrap().kind {
+        JointKind::Hinge(guide) => guide,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(guide(&h), Guide::new([0.0, 1.0, 0.0]));
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+    fill(&mut h, Role::TextInput, "Fastened to", "Wall");
+    assert_eq!(joint(&h).unwrap().to, Some(2));
+    fill(&mut h, Role::SpinButton, "Joint at X", "-0.5");
+    assert_eq!(joint(&h).unwrap().at, [-0.5, 0.0, 0.0]);
+    h.click(Role::CheckBox, "Has limits");
+    fill(&mut h, Role::SpinButton, "From", "-110");
+    fill(&mut h, Role::SpinButton, "To", "0");
+    assert_eq!(guide(&h).limits, Some([-110.0, 0.0]));
+    h.click(Role::ComboBox, "Moved by");
+    h.click(Role::ListBoxOption, "Spring");
+    fill(&mut h, Role::SpinButton, "Goes to", "-90");
+    let drive = Drive::Spring {
+        target: -90.0,
+        hertz: 1.0,
+        damping: 1.0,
+        force: None,
+    };
+    assert_eq!(guide(&h).drive, Some(drive));
+    h.click(Role::CheckBox, "Can break");
+    fill(&mut h, Role::SpinButton, "Breaks at", "500");
+    assert_eq!(joint(&h).unwrap().break_force, Some(500.0));
+    fill(&mut h, Role::TextInput, "Fastened to", "World");
+    assert_eq!(joint(&h).unwrap().to, None);
+    filter(&mut h, "");
+    h.click(Role::Button, "Remove Joint");
+    assert!(joint(&h).is_none());
+
+    // Four wheels come with a vehicle, and go with it.
+    h.click(Role::TreeItem, "Wall");
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Vehicle");
+    let wheels = |h: &Screen| {
+        let editor = &h.state.screen.session().editor;
+        let all = editor.objects().filter(|&id| editor.wheel(id).is_some());
+        all.count()
+    };
+    assert_eq!(wheels(&h), 4);
+    filter(&mut h, "vehicle");
+    fill(&mut h, Role::SpinButton, "Top speed", "55");
+    let editor = &h.state.screen.session().editor;
+    assert_eq!(editor.vehicle(2).unwrap().top, 55.0);
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+    filter(&mut h, "");
+    h.click(Role::Button, "Remove Vehicle");
+    assert_eq!(wheels(&h), 0);
 }

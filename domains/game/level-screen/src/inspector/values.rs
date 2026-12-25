@@ -140,7 +140,7 @@ fn value_rows(
 }
 
 /// The only object of this name.
-fn named(editor: &LevelEditor, name: &str) -> Result<u64, String> {
+pub(super) fn named(editor: &LevelEditor, name: &str) -> Result<u64, String> {
     let mut all = editor.objects().filter(|&id| editor.name(id) == Some(name));
     match (all.next(), all.next()) {
         (Some(id), None) => Ok(id),

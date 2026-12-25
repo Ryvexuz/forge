@@ -13,6 +13,7 @@ mod fault;
 pub mod headless;
 mod host;
 mod interface;
+mod joints;
 mod nav;
 mod net;
 mod runtime;
@@ -28,6 +29,7 @@ pub use host::{
     LevelRequest, LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit,
     ScreenOptions, ScreenPlace, ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
+pub use joints::{JointBreak, JointHost, JointReport, Pedals, VehicleReport};
 pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
 pub use runtime::{

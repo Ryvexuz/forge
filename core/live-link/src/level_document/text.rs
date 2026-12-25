@@ -11,17 +11,18 @@ use foundation::vec::Vec3;
 
 use super::{
     Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Collider, ComponentKind,
-    Components, Content, Effect, Entity, Fog, GroundLayer, Held, LEVEL_DOCUMENT_HEADER, LayerMix,
-    LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE,
-    Model, NavLink, NavSize, NavVolume, Override, Parts, Prefab, PrefabInstance, PrefabNode,
-    ReverbShape, ReverbZone, Script, Shape, Sound, Sun, Terrain, Value, Walker, WorldSettings,
+    Components, Content, Effect, Entity, Fog, GroundLayer, Held, Joint, LEVEL_DOCUMENT_HEADER,
+    LayerMix, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS,
+    MAX_HEIGHTFIELD_SIDE, Model, NavLink, NavSize, NavVolume, Override, Parts, Prefab,
+    PrefabInstance, PrefabNode, ReverbShape, ReverbZone, Script, Shape, Sound, Sun, Terrain, Value,
+    Vehicle, Walker, Wheel, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
 // ---------------------------------------------------------------- writing
 
 /// The shortest text that reads back as the same number.
-fn number(value: impl std::fmt::Debug) -> String {
+pub(super) fn number(value: impl std::fmt::Debug) -> String {
     let text = format!("{value:?}");
     match text.strip_suffix(".0") {
         Some(whole) => whole.to_owned(),
@@ -29,7 +30,7 @@ fn number(value: impl std::fmt::Debug) -> String {
     }
 }
 
-fn numbers(values: &[f32]) -> String {
+pub(super) fn numbers(values: &[f32]) -> String {
     let all: Vec<_> = values.iter().map(number).collect();
     all.join(" ")
 }
@@ -221,6 +222,15 @@ impl Writer {
                 None => line.push_str(" blocked"),
             }
             self.line(&line);
+        }
+        if let Some(joint) = &c.joint {
+            self.line(&format!("joint {}", joint.write()));
+        }
+        if let Some(vehicle) = c.vehicle {
+            self.line(&vehicle.write());
+        }
+        if let Some(wheel) = c.wheel {
+            self.line(&wheel.write());
         }
         if let Some(group) = &c.spawn {
             self.line(&format!("spawn {group}"));
@@ -503,7 +513,7 @@ impl<'a> Line<'a> {
         })
     }
 
-    fn error(&self, message: impl std::fmt::Display) -> LevelError {
+    pub(super) fn error(&self, message: impl std::fmt::Display) -> LevelError {
         LevelError::Malformed(format!("line {}: {message}", self.number))
     }
 
@@ -536,7 +546,7 @@ impl<'a> Line<'a> {
     }
 
     /// Accepts every float Rust does. Validation refuses the ones that are not finite.
-    fn floats<const N: usize>(&mut self, what: &str) -> Read<[f32; N]> {
+    pub(super) fn floats<const N: usize>(&mut self, what: &str) -> Read<[f32; N]> {
         let mut out = [0.0; N];
         for slot in &mut out {
             *slot = self.parse(what)?;
@@ -545,7 +555,7 @@ impl<'a> Line<'a> {
     }
 
     /// The next word has to be `word`.
-    fn keyword(&mut self, word: &str) -> Read<()> {
+    pub(super) fn keyword(&mut self, word: &str) -> Read<()> {
         if self.take(word) {
             Ok(())
         } else {
@@ -554,13 +564,13 @@ impl<'a> Line<'a> {
     }
 
     /// Takes the next word if it is `word`.
-    fn take(&mut self, word: &str) -> bool {
+    pub(super) fn take(&mut self, word: &str) -> bool {
         self.tokens
             .next_if(|token| matches!(token, Token::Word(found) if *found == word))
             .is_some()
     }
 
-    fn end(mut self) -> Read<()> {
+    pub(super) fn end(mut self) -> Read<()> {
         match self.tokens.next() {
             None => Ok(()),
             Some(Token::Word(word)) => {
@@ -893,6 +903,9 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             };
             c.nav_volume = Some(NavVolume { size, area });
         }
+        "joint" => c.joint = Some(Joint::read(line)?),
+        "vehicle" => c.vehicle = Some(Vehicle::read(line)?),
+        "wheel" => c.wheel = Some(Wheel::read(line)?),
         "spawn" => c.spawn = Some(line.name("a spawn group")?),
         "script" => {
             c.script = Some(Script {

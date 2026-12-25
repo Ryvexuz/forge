@@ -13,10 +13,10 @@ use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{
     AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, Contact, EffectRequest,
-    EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, LevelRequest, LoadPoint,
-    LogLevel, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
-    ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, Side, SoundRequest,
-    Spawned, StingerRequest,
+    EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, JointBreak, JointHost,
+    LevelRequest, LoadPoint, LogLevel, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo,
+    Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, Side,
+    SoundRequest, Spawned, StingerRequest,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -95,6 +95,8 @@ pub struct World {
     pub(super) crew: Arc<Crew>,
     /// What scripts are still to hear about things that broke.
     pub(super) breaks: Vec<(EntityId, BreakEvent)>,
+    /// What they are still to hear about joints that gave way.
+    pub(super) joint_breaks: Vec<(EntityId, JointBreak)>,
     /// Broken things whose parts moved in the last step.
     stirred: BTreeSet<EntityId>,
     log: Vec<(LogLevel, String)>,
@@ -156,6 +158,7 @@ impl World {
             levels,
             party,
             breaks: Vec::new(),
+            joint_breaks: Vec::new(),
             stirred: BTreeSet::new(),
             log: Vec::new(),
             next_id: FIRST_RUNTIME_ENTITY_ID,
@@ -189,6 +192,7 @@ impl World {
         self.sounds.restart();
         self.effects.restart();
         self.breaks.clear();
+        self.joint_breaks.clear();
         self.stirred.clear();
         self.outcome = None;
         self.change = None;
@@ -305,6 +309,10 @@ impl World {
             let led = !self.party.side.server && !self.is_local(id);
             self.bodies.add_pieces(id, &name, pieces, led);
         }
+        if parts.vehicle.is_some() {
+            self.bodies.vehicles.add(id);
+        }
+        let joint = parts.joint.clone();
         let model = parts.model.as_ref();
         let animation = match model.and_then(|model| model.animation.as_ref()) {
             Some(level_document::Animation::Clip(clip)) => {
@@ -347,6 +355,9 @@ impl World {
                 params: params.collect(),
             };
             scripts.push((id, binding, None));
+        }
+        if let Some(joint) = joint {
+            self.add_joint(id, joint);
         }
         Ok(())
     }
@@ -517,6 +528,8 @@ impl World {
 
     /// Moves everything by one step and returns what began or stopped touching.
     pub(super) fn simulate(&mut self) -> Result<Vec<Contact>, String> {
+        self.mend_joints();
+        self.mend_vehicles();
         let contacts = self.bodies.step(STEP as f32)?;
         let mut moved: Vec<(usize, EntityId, Transform)> = Vec::new();
         for (id, at) in self.bodies.moved() {
@@ -552,6 +565,8 @@ impl World {
             }
         }
         self.come_apart();
+        self.part_joints();
+        self.turn_wheels();
         if self.party.tells() {
             let now = self.bodies.stirring();
             // Whatever has just come to rest moved a little before that.
@@ -734,7 +749,7 @@ impl World {
         }
     }
 
-    fn known(&self, id: EntityId) -> Result<&Entity, String> {
+    pub(super) fn known(&self, id: EntityId) -> Result<&Entity, String> {
         let entity = self.entities.get(id);
         entity.ok_or_else(|| self.missing(id))
     }
@@ -764,8 +779,15 @@ impl World {
                 }
             }
         }
+        let above = self.entities.get(entity).and_then(|entity| entity.parent);
+        if let Some(above) = above {
+            // It may have been a wheel.
+            self.bodies.vehicles.touched(above);
+        }
         for id in self.entities.remove(entity) {
             self.party.forget(id);
+            self.remove_joint(id);
+            self.bodies.vehicles.remove(id);
             self.bodies.remove(id);
             self.animations.remove(&id);
             self.sounds.entity_gone(id);
@@ -835,6 +857,10 @@ impl GameHost for World {
     }
 
     fn breaking(&mut self) -> Option<&mut dyn BreakHost> {
+        Some(self)
+    }
+
+    fn joints(&mut self) -> Option<&mut dyn JointHost> {
         Some(self)
     }
 

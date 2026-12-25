@@ -25,6 +25,7 @@ use studio_ui::{CommandSet, Edit, Icon, Palette, RichText, ScrollArea, Ui};
 
 mod breakable;
 mod level;
+mod moving;
 mod navigation;
 mod shape;
 mod values;
@@ -596,12 +597,14 @@ fn place(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, turns: &mut HashMap<u64, 
     });
 }
 
+const VEHICLE: &str = "Vehicle";
+
 /// The sections of all parts that every selected object has.
 fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 13] = [
+    let sections: [(&str, Has, Take, Show); 16] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -614,6 +617,24 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.breakable.is_some(),
             |c| c.breakable = None,
             breakable::breakable,
+        ),
+        (
+            "Joint",
+            |c| c.joint.is_some(),
+            |c| c.joint = None,
+            moving::joint,
+        ),
+        (
+            VEHICLE,
+            |c| c.vehicle.is_some(),
+            |c| c.vehicle = None,
+            moving::vehicle,
+        ),
+        (
+            "Wheel",
+            |c| c.wheel.is_some(),
+            |c| c.wheel = None,
+            moving::wheel,
         ),
         ("Light", |c| c.light.is_some(), |c| c.light = None, light),
         (
@@ -668,6 +689,12 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     ];
     for (title, has, take, show) in sections {
         if work.all(has) && rows.removable_section(title, |rows| show(rows, work)) {
+            if title == VEHICLE {
+                // Its wheels are nothing without it.
+                let done = work.session.editor.remove_vehicles();
+                work.steps.problem = done.err().map(|e| e.to_string());
+                continue;
+            }
             let label = format!("Remove {title}");
             work.apply(&label, Edit::INSTANT, |_, parts| take(parts));
         }
@@ -1121,12 +1148,24 @@ fn missing(
     if !work.all(|c| c.script.is_some()) {
         script_file(rows, work, "Script");
     }
-    let kinds: [(&'static str, bool); 9] = [
+    let kinds: [(&'static str, bool); 12] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
         // Only a model can break.
         (
             "part_breakable",
             work.all(|c| c.breakable.is_some()) || !work.all(|c| c.model.is_some()),
+        ),
+        ("part_joint", work.all(|c| c.joint.is_some())),
+        ("part_vehicle", work.all(|c| c.vehicle.is_some())),
+        // A wheel hangs on a vehicle.
+        (
+            "part_wheel",
+            work.all(|c| c.wheel.is_some())
+                || !work.ids.iter().all(|&id| {
+                    let editor = &work.session.editor;
+                    let above = editor.parent(id);
+                    above.is_some_and(|above| editor.vehicle(above).is_some())
+                }),
         ),
         ("part_light", work.all(|c| c.light.is_some())),
         ("part_reverb", work.all(|c| c.reverb.is_some())),
@@ -1163,6 +1202,12 @@ pub fn add_part(
     };
     if let Some(kind) = navigation {
         return editor.add_navigation_part(kind);
+    }
+    match part {
+        "part_joint" => return editor.join_selected(shapes),
+        "part_vehicle" => return editor.make_vehicles(shapes),
+        "part_wheel" => return editor.make_wheels(shapes),
+        _ => {}
     }
     let ids: Vec<u64> = editor.selection().iter().copied().collect();
     editor.change_components("Add Part", None, &ids, |_, parts| match part {

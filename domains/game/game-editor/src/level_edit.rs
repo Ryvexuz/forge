@@ -20,6 +20,7 @@ use live_link::level_document::{
 use viewport_tools::Change;
 
 mod marks;
+mod moving;
 mod navigation;
 mod paint;
 mod parts;
@@ -262,8 +263,8 @@ impl Tx<'_> {
         }
     }
 
-    /// Change what every entity value of the level points at. `None` removes
-    /// the value. Returns how many were removed.
+    /// Change what every entity value and joint of the level points at. `None`
+    /// removes the value or joint. Returns how many were removed.
     fn retarget(&mut self, to: &dyn Fn(u64) -> Option<u64>) -> usize {
         fn wants(value: &Value, to: &dyn Fn(u64) -> Option<u64>) -> bool {
             matches!(value, Value::Entity(id) if to(*id) != Some(*id))
@@ -291,10 +292,13 @@ impl Tx<'_> {
             let Some(entity) = self.level.entities.get_mut(&id) else {
                 continue;
             };
-            if Self::values_mut(entity)
-                .iter()
-                .any(|map| map.values().any(|value| wants(value, to)))
-            {
+            let values = Self::values_mut(entity);
+            let mut values = values.iter().flat_map(|map| map.values());
+            let mut changes = values.any(|value| wants(value, to));
+            let joints = moving::joints_mut(entity);
+            let mut links = joints.iter().flat_map(|joint| joint.iter());
+            changes |= links.any(|joint| joint.links().any(|id| to(id) != Some(id)));
+            if changes {
                 self.keep_entity(id);
                 let Some(entity) = self.level.entities.get_mut(&id) else {
                     continue;
@@ -303,6 +307,15 @@ impl Tx<'_> {
                     .into_iter()
                     .map(|map| change(map, to))
                     .sum::<usize>();
+                for joint in moving::joints_mut(entity) {
+                    let follows = |id: &mut u64| to(*id).map(|new| *id = new).is_some();
+                    let links = joint.as_mut().map(|joint| joint.links_mut().all(follows));
+                    if links == Some(false) {
+                        // Half a joint holds nothing.
+                        *joint = None;
+                        removed += 1;
+                    }
+                }
                 if let Content::Instance(instance) = &mut entity.content {
                     instance
                         .overrides

@@ -5,6 +5,7 @@ mod breaking;
 mod effects;
 mod feet;
 mod graphs;
+mod joints;
 mod key_and_door;
 mod levels;
 mod moving;

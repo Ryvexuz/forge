@@ -328,6 +328,7 @@ impl ViewPanel {
                 Role::Sound => p.accent,
                 Role::Camera | Role::Facing => p.text,
                 Role::Navigation => p.warning,
+                Role::Moving => p.accent,
             };
             pen.lines(&mark.lines, Stroke::new(1.0, color));
         }

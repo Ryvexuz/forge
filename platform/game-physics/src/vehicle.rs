@@ -89,6 +89,12 @@ impl World {
         Ok(())
     }
 
+    /// Takes the wheels off again. The body stays.
+    pub fn remove_vehicle(&mut self, chassis: Id) -> Result<(), Error> {
+        let gone = self.vehicles.remove(&chassis);
+        gone.map(|_| ()).ok_or(Error::Unknown(chassis))
+    }
+
     /// Sets the pedals and wheel, which stay where put.
     pub fn drive(&mut self, chassis: Id, input: VehicleInput) -> Result<(), Error> {
         let VehicleInput {
@@ -122,7 +128,12 @@ impl World {
                 .wheels()
                 .iter()
                 .map(|w| WheelState {
-                    position: vec3(w.center()),
+                    // The controller has it for the place before the last step.
+                    position: vec3(
+                        body.position()
+                            * (w.chassis_connection_point_cs
+                                + w.direction_cs * w.raycast_info().suspension_length),
+                    ),
                     spin: w.rotation,
                     steer: -w.steering,
                     on_ground: w.raycast_info().is_in_contact,

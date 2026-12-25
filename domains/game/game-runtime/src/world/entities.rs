@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
@@ -35,6 +36,9 @@ pub struct Entity {
     /// Where it is drawn away from where it is, after the step before and now. A correction by the
     /// server fades out like this.
     slide: [Vec3; 2],
+    /// A wheel has rolled about this axis of its own by so many radians, after the step before and
+    /// now. That is for its model only.
+    pub(super) roll: Option<(Vec3, [f32; 2])>,
     pub components: Components,
     pub properties: BTreeMap<String, ScriptValue>,
 }
@@ -80,6 +84,24 @@ impl Entity {
             from.rotation.slerp(to.rotation, part),
             from.scale.lerp(to.scale, part),
         )
+    }
+}
+
+impl Entity {
+    /// How far it has rolled, in radians, if it is a wheel.
+    pub fn rolled(&self) -> Option<f32> {
+        self.roll.map(|(_, [_, now])| now)
+    }
+
+    /// Where to show its model: where it is [drawn](Self::drawn), and rolled if it is a wheel.
+    pub fn drawn_model(&self, part: f32) -> Transform {
+        let mut at = self.drawn(part);
+        if let Some((axis, [before, now])) = self.roll {
+            let rolled = before + (now - before) * part;
+            let rolled = Quat::from_axis_angle(axis, rolled.rem_euclid(std::f32::consts::TAU));
+            at.rotation = (at.rotation * rolled).normalize();
+        }
+        at
     }
 }
 
@@ -169,6 +191,7 @@ impl Entities {
                     by_frame: false,
                     start: entity.transform,
                     slide: [Vec3::ZERO; 2],
+                    roll: None,
                     components: entity.components,
                     properties,
                 },
@@ -195,6 +218,7 @@ impl Entities {
             by_frame: false,
             start: Transform::IDENTITY,
             slide: [Vec3::ZERO; 2],
+            roll: None,
             components: Components::default(),
             properties: BTreeMap::new(),
         });
@@ -357,6 +381,12 @@ impl Entities {
         if let Some(entity) = self.all.get_mut(&id) {
             entity.local = local;
         }
+    }
+
+    /// What hangs right on an entity, in ascending order.
+    pub fn children(&self, id: EntityId) -> impl Iterator<Item = EntityId> + use<'_> {
+        let entity = self.all.get(&id);
+        entity.into_iter().flat_map(|e| e.children.iter().copied())
     }
 
     /// The outermost entity that this one hangs on, or itself.

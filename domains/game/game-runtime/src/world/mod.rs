@@ -20,6 +20,7 @@ mod feet;
 mod game;
 mod ground;
 mod input;
+mod joints;
 mod kept;
 mod map;
 mod memory;
@@ -41,6 +42,7 @@ mod sound;
 mod speaker;
 mod state;
 mod stream;
+mod vehicles;
 mod walk;
 mod window;
 

@@ -22,6 +22,7 @@ mod assets;
 mod catalog;
 mod convert;
 mod expand;
+mod moving;
 mod refresh;
 mod text;
 mod uses;
@@ -30,6 +31,7 @@ mod validate;
 pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
+pub use moving::{BallLimits, Drive, Guide, Joint, JointKind, Vehicle, Wheel};
 pub use refresh::Refreshed;
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
@@ -421,6 +423,9 @@ pub enum ComponentKind {
     Walker,
     NavLink,
     NavVolume,
+    Joint,
+    Vehicle,
+    Wheel,
     Spawn,
     Script,
     Tags,
@@ -428,7 +433,7 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 18] = [
         Self::Model,
         Self::Collider,
         Self::Breakable,
@@ -440,6 +445,9 @@ impl ComponentKind {
         Self::Walker,
         Self::NavLink,
         Self::NavVolume,
+        Self::Joint,
+        Self::Vehicle,
+        Self::Wheel,
         Self::Spawn,
         Self::Script,
         Self::Tags,
@@ -459,6 +467,9 @@ impl ComponentKind {
             Self::Walker => "walker",
             Self::NavLink => "nav-link",
             Self::NavVolume => "nav-volume",
+            Self::Joint => "joint",
+            Self::Vehicle => "vehicle",
+            Self::Wheel => "wheel",
             Self::Spawn => "spawn",
             Self::Script => "script",
             Self::Tags => "tags",
@@ -480,6 +491,9 @@ pub struct Components {
     pub walker: Option<Walker>,
     pub nav_link: Option<NavLink>,
     pub nav_volume: Option<NavVolume>,
+    pub joint: Option<Joint>,
+    pub vehicle: Option<Vehicle>,
+    pub wheel: Option<Wheel>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,
     pub script: Option<Script>,

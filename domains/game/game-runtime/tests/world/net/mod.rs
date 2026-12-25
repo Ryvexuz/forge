@@ -3,6 +3,7 @@
 mod breaking;
 mod calls;
 mod coop;
+mod joints;
 mod moving;
 mod parts;
 mod party;

@@ -36,7 +36,7 @@ icons! {
     Select, Move, Rotate, Scale, Keyframe, Curve,
     Info, Warning, Error, Success,
     SortUp, SortDown, Dock, Grid,
-    Flag, Zone, Sparks, Letter,
+    Flag, Zone, Sparks, Letter, Wheel,
 }
 
 /// Maps the 16 by 16 grid onto the screen.
@@ -289,6 +289,11 @@ impl Icon {
             Self::Material => {
                 p.circle(8.0, 8.0, 5.6);
                 p.arc(8.0, 8.0, 3.2, 180.0, 270.0);
+            }
+            Self::Wheel => {
+                p.circle(8.0, 8.0, 5.8);
+                p.circle(8.0, 8.0, 2.4);
+                p.dot(8.0, 8.0, 0.9);
             }
             Self::Sound => {
                 p.filled(&[
