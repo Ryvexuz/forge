@@ -1,9 +1,13 @@
 //! What a game hands to the simulation and reads back. Shapes, sizes and body
 //! kinds follow `live_link::level_document`, so a level converts field by field.
 
+use std::sync::Arc;
+
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
+
+use crate::mesh::Mesh;
 
 /// The caller's id for a body, character or vehicle: an entity id.
 pub type Id = u64;
@@ -78,6 +82,8 @@ pub enum Shape {
         vertices: Vec<Vec3>,
         indices: Vec<[u32; 3]>,
     },
+    /// The same, shared between bodies.
+    Mesh(Arc<Mesh>),
     /// Ground given by heights on a regular grid, centred on the body. Static
     /// bodies only.
     Heightfield {
