@@ -7,7 +7,7 @@ This document provides machine-verified third-party license notices, copyright a
 ## Supply-Chain Zero-GPL Summary
 
 - **Root Harness (`crates/broadsword`):** `1` workspace crate, `0` external third-party crates (pure Rust `std`-only).
-- **Forge Workspace (`projects/forge`):** `65` workspace crates, `330` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`).
+- **Forge Workspace (`projects/forge`):** `66` workspace crates, `333` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`).
 - **Native C/C++ Bundles (`shared/native/`):** `10` staged bundles (`0` GPL-linked libraries; dynamic unmodified LGPL only for `ffmpeg-lgpl`, `occt`, `proj-gdal`; `libx264`/`libx265`/`xvid` excluded; `libopenh264` enabled).
 - **Automated Gate:** `python -I -B scripts/check_licenses.py` and `python -I -B scripts/native_deps.py verify-manifest`.
 
@@ -15,9 +15,9 @@ This document provides machine-verified third-party license notices, copyright a
 
 ## 1. Forge Workspace Resolved Third-Party Rust Crates
 
-Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **330**.
+Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **333**.
 
-Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`), `wgpu` (`24.0.5`, `MIT OR Apache-2.0`), `rapier3d` (`0.36.1`, `Apache-2.0`), `parry3d` (`0.31.1`, `Apache-2.0`), `robust` (`1.2.0`, `MIT/Apache-2.0`), `meshopt` (`0.7.0`, `MIT`), `rkyv` (`0.8.18`, `MIT`), `lz4_flex` (`0.14.2`, `MIT`), `rustfft` (`6.4.1`, `MIT OR Apache-2.0`), `tree-sitter` (`0.27.2`, `MIT`), `wasmi` (`2.0.5`, `MIT OR Apache-2.0`), `exr` (`1.74.3`, `BSD-3-Clause`), `png` (`0.17.16`, `MIT OR Apache-2.0`), `rustybuzz` (`0.20.1`, `MIT`), `ttf-parser` (`0.25.1`, `MIT OR Apache-2.0`), and `openusd` / `openusd-schemas` (`0.9.0`, `MIT OR Apache-2.0`).
+Key adopted libraries include `rerecast` (`1.0.0`, `MIT OR Apache-2.0`; its `navigation` use follows the stages of Recast, Zlib, by Mikko Mononen), `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`), `wgpu` (`24.0.5`, `MIT OR Apache-2.0`), `rapier3d` (`0.36.1`, `Apache-2.0`), `parry3d` (`0.31.1`, `Apache-2.0`), `robust` (`1.2.0`, `MIT/Apache-2.0`), `meshopt` (`0.7.0`, `MIT`), `rkyv` (`0.8.18`, `MIT`), `lz4_flex` (`0.14.2`, `MIT`), `rustfft` (`6.4.1`, `MIT OR Apache-2.0`), `tree-sitter` (`0.27.2`, `MIT`), `wasmi` (`2.0.5`, `MIT OR Apache-2.0`), `exr` (`1.74.3`, `BSD-3-Clause`), `png` (`0.17.16`, `MIT OR Apache-2.0`), `rustybuzz` (`0.20.1`, `MIT`), `ttf-parser` (`0.25.1`, `MIT OR Apache-2.0`), and `openusd` / `openusd-schemas` (`0.9.0`, `MIT OR Apache-2.0`). The local avoidance in `platform/navigation` is our own code after the published ORCA method, as in RVO2 (Apache-2.0).
 
 | Crate | Version | SPDX License | Repository / Source | Authors |
 |---|---|---|---|---|
@@ -228,6 +228,7 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `regex-syntax` | `0.8.12` | `MIT OR Apache-2.0` | https://github.com/rust-lang/regex | The Rust Project Developers, Andrew Gallant <jamslam@gmail.com> |
 | `rend` | `0.5.4` | `MIT` | https://github.com/djkoloski/rend | David Koloski <djkoloski@gmail.com> |
 | `renderdoc-sys` | `1.1.0` | `MIT OR Apache-2.0` | https://github.com/ebkalderon/renderdoc-rs | Eyal Kalderon <ebkalderon@gmail.com> |
+| `rerecast` | `1.0.0` | `MIT OR Apache-2.0` | https://github.com/janhohenheim/rerecast | Jan Hohenheim |
 | `rkyv` | `0.8.18` | `MIT` | https://github.com/rkyv/rkyv | David Koloski <djkoloski@gmail.com> |
 | `rkyv_derive` | `0.8.18` | `MIT` | https://github.com/rkyv/rkyv | David Koloski <djkoloski@gmail.com> |
 | `robust` | `1.2.0` | `MIT OR Apache-2.0` | https://github.com/georust/robust | The Spade Developers, The GeoRust Developers |
@@ -280,6 +281,8 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `thiserror-impl` | `2.0.21` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror | David Tolnay <dtolnay@gmail.com> |
 | `tinyvec` | `1.13.3` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/Lokathor/tinyvec | Lokathor <zefria@gmail.com> |
 | `tokio` | `1.54.1` | `MIT` | https://github.com/tokio-rs/tokio | Tokio Contributors <team@tokio.rs> |
+| `tracing` | `0.1.45` | `MIT` | https://github.com/tokio-rs/tracing | Eliza Weisman <eliza@buoyant.io>, Tokio Contributors <team@tokio.rs> |
+| `tracing-core` | `0.1.37` | `MIT` | https://github.com/tokio-rs/tracing | Tokio Contributors <team@tokio.rs> |
 | `transpose` | `0.2.3` | `MIT OR Apache-2.0` | https://github.com/ejmahler/transpose | Elliott Mahler <join.together@gmail.com> |
 | `tree-sitter` | `0.27.2` | `MIT` | https://github.com/tree-sitter/tree-sitter | Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com> |
 | `tree-sitter-json` | `0.24.8` | `MIT` | https://github.com/tree-sitter/tree-sitter-json | Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com> |

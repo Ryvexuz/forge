@@ -1,0 +1,55 @@
+//! Navigation for computer-controlled characters.
+//!
+//! A [`NavMesh`] turns triangles into the surface one [`AgentShape`] can walk
+//! on, in tiles that are built again only when what lies over them changes, and
+//! answers questions about it: the closest walkable point, paths with area
+//! costs and links, straight walks, random points.
+//!
+//! +Y is up and the units are metres and seconds. The same calls with the same
+//! input give the same results on the same build, with any number of threads.
+//!
+//! The polygons of a tile come from [rerecast](https://crates.io/crates/rerecast),
+//! a Rust port of Recast.
+//!
+//! ```
+//! use std::sync::Arc;
+//! use foundation::vec::Vec3;
+//! use navigation::{AgentShape, BuildSettings, Filter, Geometry, NavMesh};
+//!
+//! // A floor of 10 m by 10 m, counter-clockwise seen from above.
+//! let floor = Geometry {
+//!     vertices: vec![
+//!         Vec3::new(0.0, 0.0, 0.0),
+//!         Vec3::new(0.0, 0.0, 10.0),
+//!         Vec3::new(10.0, 0.0, 10.0),
+//!         Vec3::new(10.0, 0.0, 0.0),
+//!     ],
+//!     triangles: vec![[0, 1, 2], [0, 2, 3]],
+//!     areas: Vec::new(),
+//! };
+//! let mut mesh = NavMesh::new(AgentShape::default(), BuildSettings::default()).unwrap();
+//! mesh.set_source(1, Arc::new(floor)).unwrap();
+//! mesh.rebuild();
+//! let path = mesh
+//!     .find_path(Vec3::new(1.0, 0.0, 1.0), Vec3::new(9.0, 0.0, 9.0), &Filter::default())
+//!     .unwrap();
+//! assert!(path.complete);
+//! assert!((path.length() - 11.31).abs() < 0.1);
+//! ```
+
+#![forbid(unsafe_code)]
+
+mod build;
+mod geom;
+mod mesh;
+mod path;
+mod query;
+mod save;
+mod tile;
+mod types;
+mod workers;
+
+pub use mesh::{BuildReport, NavMesh};
+pub use path::{Hop, NavPoint, Path, PathError, PathPoint, Step, Wall};
+pub use tile::PolyRef;
+pub use types::*;
