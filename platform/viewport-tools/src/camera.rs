@@ -24,6 +24,16 @@ pub enum Side {
     Bottom,
 }
 
+impl Up {
+    /// The way ahead of a camera that is not turned, and the way to the sky.
+    fn ground(self) -> (DVec3, DVec3) {
+        match self {
+            Self::Y => (-DVec3::Z, DVec3::Y),
+            Self::Z => (DVec3::Y, DVec3::Z),
+        }
+    }
+}
+
 /// A camera that looks at a point from a distance and never rolls.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Camera {
@@ -67,6 +77,22 @@ impl Camera {
         }
     }
 
+    /// Stands at `eye` and looks along `forward`, at a pivot that is `distance` away. It does not
+    /// lean to a side.
+    pub fn standing(up: Up, eye: DVec3, forward: DVec3, distance: f64) -> Self {
+        let mut camera = Self::new(up);
+        let (ahead, sky) = up.ground();
+        let forward = forward.try_normalize(1e-12).unwrap_or(ahead);
+        camera.distance = distance.clamp(NEAREST, FARTHEST);
+        camera.pitch = forward.dot(sky).clamp(-1.0, 1.0).asin();
+        camera.yaw = forward
+            .dot(DVec3::X)
+            .atan2(forward.dot(ahead))
+            .rem_euclid(TAU);
+        camera.pivot = eye + camera.forward() * camera.distance;
+        camera
+    }
+
     pub fn distance(&self) -> f64 {
         self.distance
     }
@@ -74,10 +100,7 @@ impl Camera {
     /// Right, up and forward, each of length one. Defined even when looking
     /// straight down.
     fn axes(&self) -> [DVec3; 3] {
-        let (ahead, sky) = match self.up {
-            Up::Y => (-DVec3::Z, DVec3::Y),
-            Up::Z => (DVec3::Y, DVec3::Z),
-        };
+        let (ahead, sky) = self.up.ground();
         let (turn, tilt) = (self.yaw.sin_cos(), self.pitch.sin_cos());
         let level = DVec3::X * turn.0 + ahead * turn.1;
         [
@@ -152,10 +175,7 @@ impl Camera {
     /// Move by world units to the right, up towards the sky, and forward.
     pub fn fly(&mut self, by: [f64; 3]) {
         let [right, _, forward] = self.axes();
-        let sky = match self.up {
-            Up::Y => DVec3::Y,
-            Up::Z => DVec3::Z,
-        };
+        let (_, sky) = self.up.ground();
         self.pivot += right * by[0] + sky * by[1] + forward * by[2];
     }
 
