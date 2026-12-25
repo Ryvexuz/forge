@@ -14,6 +14,7 @@ use game_script::{Contact, ContactKind, EntityId, Ray, RayHit};
 use live_link::level_document::{Body, Collider, Shape};
 
 use super::ground::Ground;
+use super::solid::{Arrived, Key, could_fall};
 
 pub struct Bodies {
     physics: Physics,
@@ -57,6 +58,40 @@ impl Bodies {
         self.physics.add(id, &spec).map_err(|e| e.to_string())?;
         self.kinds.insert(id, Body::Static);
         Ok(())
+    }
+
+    /// The same for ground that comes in tiles.
+    pub fn add_wide_ground(&mut self, id: EntityId) -> Result<(), String> {
+        self.physics.add_ground(id).map_err(|e| e.to_string())?;
+        self.kinds.insert(id, Body::Static);
+        Ok(())
+    }
+
+    /// Changes the tiles of such ground.
+    pub fn change_ground(
+        &mut self,
+        id: EntityId,
+        gone: &[Key],
+        new: &Arrived,
+    ) -> Result<(), String> {
+        let shown = |e: game_physics::Error| e.to_string();
+        for key in gone {
+            self.physics.take_ground_tile(id, *key).map_err(shown)?;
+        }
+        for (key, tile, at) in new {
+            let put = self.physics.put_ground_tile(id, *key, tile, *at);
+            put.map_err(shown)?;
+        }
+        Ok(())
+    }
+
+    /// Place and velocity of everything that would fall without ground.
+    pub fn standers(&self) -> impl Iterator<Item = (Vec3, Vec3)> {
+        let kinds = self.kinds.iter().filter(|(_, kind)| could_fall(**kind));
+        kinds.filter_map(|(id, _)| {
+            let state = self.physics.body(*id)?;
+            Some((state.transform.translation, state.velocity))
+        })
     }
 
     /// `mesh` finds the shape of a model.

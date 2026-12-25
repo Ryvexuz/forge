@@ -7,6 +7,8 @@
 //! - `--whole` loads the level without parts, for comparison
 //! - `--far 2000` draws stand-ins up to so many metres
 //! - `--ground` adds hills
+//! - `--land` adds hills with a point for each metre, in a file of their own. The size becomes a
+//!   multiple of 128 metres
 //! - `--gpu` draws every frame, 1280 by 720; `--picture FILE` writes the last one as PPM
 
 use std::error::Error;
@@ -17,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use game_runtime::world::{Game, GameOptions, Project, STEP};
 use game_script::GameHost as _;
+use live_link::land::{Land, TILE};
 use live_link::level_document::{Asset, AssetKind};
 
 const RUNNER: &str = "
@@ -44,6 +47,7 @@ struct Options {
     paced: bool,
     whole: bool,
     ground: bool,
+    land: bool,
     gpu: bool,
     picture: Option<PathBuf>,
 }
@@ -58,6 +62,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         paced: false,
         whole: false,
         ground: false,
+        land: false,
         gpu: false,
         picture: None,
     };
@@ -73,10 +78,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--paced" => options.paced = true,
             "--whole" => options.whole = true,
             "--ground" => options.ground = true,
+            "--land" => options.land = true,
             "--gpu" => options.gpu = true,
             "--picture" => options.picture = Some(value()?.into()),
             _ => return Err(format!("`{arg}` is not known").into()),
         }
+    }
+    if options.land {
+        let tiles = (options.size / TILE as f32).round().clamp(1.0, 256.0);
+        options.size = tiles * TILE as f32;
     }
     let folder = std::env::temp_dir().join(format!("forge-stream-bench-{}", std::process::id()));
     let result = make(&folder, &options).and_then(|level| cross(&level, &options));
@@ -131,7 +141,7 @@ fn cross(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     let begin = Instant::now();
     for n in 0..count {
         let frame = Instant::now();
-        let queued = queued();
+        let before = Thread::now();
         still += usize::from(game.frame(STEP)? == 0);
         let mut spent = Spent {
             game: frame.elapsed().as_secs_f64() * 1000.0,
@@ -149,7 +159,10 @@ fn cross(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
         } else {
             std::hint::black_box(game.picture());
         }
-        spent.queued = self::queued() - queued;
+        let (after, all) = (Thread::now(), frame.elapsed().as_secs_f64() * 1000.0);
+        spent.queued = after.queued - before.queued;
+        spent.blocked = (all - spent.queued - (after.ran - before.ran)).max(0.0);
+        spent.pages = after.pages - before.pages;
         frames.push(spent);
         if n % 60 == 0 {
             most_memory = most_memory.max(memory());
@@ -206,6 +219,11 @@ struct Spent {
     waiting: f64,
     /// Of all this, while other programs had the processor.
     queued: f64,
+    /// Of all this, until something else was done, the waiting for the card among it. The system
+    /// counts in steps, so this is a few milliseconds off.
+    blocked: f64,
+    /// Pages of memory that had to be read from the disk.
+    pages: u64,
 }
 
 /// Says how much longer frames are than those around them, a second to each side, and whether that
@@ -248,11 +266,13 @@ fn compare(frames: &[Spent]) {
             models,
             waiting,
             queued,
+            blocked,
+            pages,
         } = frames[*n];
         println!(
             "  frame {n:>5}: {more:>5.1} ms more. Game {game:.1} with {groups:.1} for groups, \
              drawing {drawing:.1} with {models:.1} for models and {waiting:.1} of waiting, \
-             {queued:.1} without a processor"
+             {queued:.1} without a processor, {blocked:.1} blocked, {pages} pages from the disk"
         );
     }
 }
@@ -270,11 +290,31 @@ fn tell(what: &str, times: &mut [f64]) {
     );
 }
 
-/// Milliseconds that this thread has waited for a processor so far, if the system says.
-fn queued() -> f64 {
-    let stat = fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
-    let number = stat.split(' ').nth(1).and_then(|n| n.parse::<f64>().ok());
-    number.unwrap_or(0.0) / 1e6
+/// What the system says of this thread so far, or nothing where it does not.
+struct Thread {
+    /// Milliseconds on a processor.
+    ran: f64,
+    /// Milliseconds that it waited for one.
+    queued: f64,
+    /// Pages that had to be read from the disk.
+    pages: u64,
+}
+
+impl Thread {
+    fn now() -> Self {
+        let read = |file| fs::read_to_string(file).unwrap_or_default();
+        let times = read("/proc/thread-self/schedstat");
+        let mut times = times.split(' ').map(|n| n.parse().unwrap_or(0.0) / 1e6);
+        let stat = read("/proc/thread-self/stat");
+        // The name before this may have spaces. Then come the state and eight more numbers.
+        let numbers = stat.rsplit(')').next().unwrap_or_default();
+        let pages = numbers.split_whitespace().nth(9);
+        Self {
+            ran: times.next().unwrap_or(0.0),
+            queued: times.next().unwrap_or(0.0),
+            pages: pages.and_then(|n| n.parse().ok()).unwrap_or(0),
+        }
+    }
 }
 
 /// What this process has in memory, in MiB, as far as the system says.
@@ -315,7 +355,35 @@ fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
         fs::write(folder.join(&file), rock(&mut random)?)?;
         add(&mut text, folder, &name, AssetKind::Model, &file)?;
     }
-    if options.ground {
+    if options.land {
+        let start = Instant::now();
+        let tiles = (size / TILE as f32) as usize;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+        let place = |point: usize| point as f32 - size / 2.0;
+        Land::build(&folder.join("hills.land"), tiles, 3, threads, |x, z, to| {
+            let height = hill(place(x), place(z));
+            *to.height = height;
+            // Rock on the heights, earth in the valleys, and grass between them.
+            let rock = ((height - 12.0) * 16.0).clamp(0.0, 255.0) as u8;
+            let earth = ((-height - 12.0) * 16.0).clamp(0.0, 255.0) as u8;
+            to.shares
+                .copy_from_slice(&[255 - rock - earth, rock, earth]);
+        })?;
+        let made = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        add(&mut text, folder, "hills", AssetKind::Ground, "hills.land")?;
+        println!(
+            "{0} by {0} points of ground, {1} MiB, made in {made:.1} s, hashed in {2:.2} s",
+            tiles * TILE + 1,
+            fs::metadata(folder.join("hills.land"))?.len() / (1024 * 1024),
+            start.elapsed().as_secs_f64()
+        );
+        let _ = write!(
+            text,
+            "terrain\n  size {size}\n  file hills\n  layer Grass color 0.20 0.28 0.10\n  \
+             layer Rock color 0.35 0.33 0.30\n  layer Earth color 0.30 0.20 0.12\n"
+        );
+    } else if options.ground {
         let _ = write!(text, "terrain\n  size {size}\n  heights 1025 1025\n");
         for z in 0..1025 {
             let _ = write!(text, "  row {z}");
@@ -332,11 +400,13 @@ fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
             "entity 5 \"Floor\"\n  position 0 -0.5 0\n  always\n  collider box {size} 1 {size} static\n"
         );
     }
+    let ground = |x: f32, z: f32| if options.land { hill(x, z) } else { 0.0 };
     let edge = size / 2.0;
     let from = -edge + 20.0;
+    let height = ground(from, 0.0) + 10.0;
     let _ = write!(
         text,
-        "entity 1 \"Runner\"\n  position {from} 10 0\n  always\n  script runner\n  \
+        "entity 1 \"Runner\"\n  position {from} {height} 0\n  always\n  script runner\n  \
          collider capsule 0.4 1.8 character 70 offset 0 0.9 0\n\
          entity 2 \"Eye\"\n  parent 1\n  position 0 1.7 0\n  rotation 0 -0.7071068 0 0.7071068\n  \
          camera fov 60 near 0.1 far 2000 active\n"
@@ -360,9 +430,10 @@ fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
             n if n % 4 == 0 => format!("collider mesh model{model} static"),
             _ => "collider box 1.5 2 1.5 static".to_owned(),
         };
+        let y = ground(x, z) + 1.0;
         let _ = write!(
             text,
-            "entity {} \"Thing {n}\"\n  position {x:.2} 1 {z:.2}\n  rotation 0 {turn} 0 {rest_of_turn}\n  \
+            "entity {} \"Thing {n}\"\n  position {x:.2} {y:.2} {z:.2}\n  rotation 0 {turn} 0 {rest_of_turn}\n  \
              scale {scale} {scale} {scale}\n  model model{model}\n  {rest}\n",
             n + 10
         );
@@ -377,6 +448,13 @@ fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
     );
     fs::write(&level, text)?;
     Ok(level)
+}
+
+/// Metres above zero of hills up to 40 m high, with small bumps.
+fn hill(x: f32, z: f32) -> f32 {
+    let wave =
+        |wide: f32, turn: f32| ((x + z * turn) / wide).sin() * ((z - x * turn) / wide + turn).cos();
+    26.0 * wave(210.0, 0.3) + 9.0 * wave(61.0, -0.7) + 0.6 * wave(9.0, 1.3)
 }
 
 fn add(

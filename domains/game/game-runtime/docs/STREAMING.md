@@ -70,8 +70,14 @@ collide with, animation graphs with the clips they take from other files, models
 sounds. Scripts, sound banks,
 fonts, graph files, effects and the pictures of effects are small and read at the start. Pictures on
 screens are read when they are first shown, and are missing from the screen until then. What is left for the main thread, putting entities
-into the world and starting their scripts, gets 2 ms per frame, the nearest first. A single group is
-not split, so one with very many entities can take longer.
+into the world and starting their scripts, gets 1 ms per frame, the nearest first. A single group is
+not split, so one with very many entities can take longer. Physics has room from the start for the most
+that one player can have around them, because making room later copies everything that is there.
+
+Models for the graphics card are made ready beside the game, too: their buffers, the smaller sizes of
+their pictures, tangents, groups of triangles, and the commands that copy all of it. The main thread
+only submits these, some megabytes per frame, so a large model arrives over several frames and is drawn
+once all of it is there. Until then, whatever stands in for it stays.
 
 If something to collide with is missing within 48 m of a player, time stands still until it is there,
 because they would fall through the ground. Pictures go on. In a level whose disk keeps up, this
@@ -121,9 +127,68 @@ They have no picture of their own, change without a fade, and cast shadows like 
 
 ### Ground
 
-`terrain` is a height field for physics and drawn in tiles of 64 by 64 squares with three levels of
-detail. All of it is in memory. Its grid ends at 1,025 by 1,025 points, which is one point every 9.8 m
-on 10 km. Finer ground on large worlds needs height files for each tile. That does not exist yet.
+`terrain` with `heights` in the level file is a height field for physics and drawn in tiles of 64 by 64
+squares with three levels of detail. All of it is in memory. Its grid ends at 1,025 by 1,025 points.
+
+`terrain` with `file` takes the ground from a `.land` file instead, whose format is described in
+[land.rs](../../../../core/live-link/src/land.rs). It holds up to 32,768 by 32,768 squares with
+heights in steps of 1/512 m, the shares of up to 8 layers and holes, in tiles of 128 by 128 squares.
+Next to the finest level there are coarser ones of every second point, up to one with at most 8 by 8
+tiles. Each tile is read and decoded by itself, beside the game. The level keeps
+one checksum for the whole file.
+
+- **To look at.** The graphics card holds 8 by 8 tiles of every level around the eye, and all of the
+  coarsest one. The ground is drawn in pieces of 32 by 32 squares, larger ones further away, and the
+  shader looks up each point in the finest level that has it. What is still on its way is taken from a
+  coarser level, so there is always ground everywhere. Points that two levels share have the same
+  height in both, and with the distance points move gradually to where the coarser piece has them, so
+  there is no crack. Holes are left out by the shader.
+- **To stand on.** Physics gets the finest tiles around everything that could fall, a height field for
+  each. Shapes that slide over the border of two tiles do not notice it. What nobody is near has no
+  ground, but nothing moves there either. If a tile is missing below somebody, time stands still until
+  it is there, as for other things to collide with.
+- **To edit.** The level editor makes such ground of 1, 2, 4 or 8 km, and its tools work on the part
+  around the brush: raise, lower, smooth, flatten, noise, ramps, painting, and cutting and filling
+  holes. Changes stay in memory as tiles until the level is saved, and each step can be undone.
+
+Compared with the documentation of Unreal Landscape and Unity Terrain, read in December 2026:
+
+| | Unreal Landscape | Unity Terrain | Here |
+|---|---|---|---|
+| Largest | 8,129 by 8,129 points in the recommended sizes; more with World Partition | 4,097 by 4,097 points for each terrain, any number side by side | 32,769 by 32,769 points in the format; 8,193 by 8,193 measured |
+| Heights | 16 bit, ±256 m times the scale | 16 bit over the chosen height | 1/512 m, up to 16,000 m, whatever the range |
+| Loaded in parts | Proxies by World Partition; mip levels of the pictures | One scene for each terrain, by the game | Tiles, without work by hand |
+| Levels of detail | Points move gradually | By error on the screen, neighbours are joined | Points move gradually |
+| Layers | As many as the material allows, joined by component | Any number, four to a pass | 8 |
+| Holes | In the material | A picture of holes, also for the collider | One for each square, also for physics |
+| Collision | Own, coarser if wished | The heights | The finest heights, near what can fall |
+
+What the two have and this does not:
+
+- Reading and writing height pictures (PNG, R16, RAW) for large ground.
+- Edit layers, which keep changes apart and can be switched off, and splines for roads and rivers that
+  shape the ground.
+- Grass, trees and small things that grow by layer.
+- A physical material for each layer, for sounds and friction.
+- Slopes at full precision on far tiles: here they are as coarse as the tile, so far mountains look
+  smoother.
+- Rays and bodies far away from everybody: what is not loaded cannot be hit.
+- Changing the number of points of ground that exists, or ground that is not a square.
+- Painting by rule, such as rock on slopes, over more than 1,024 tiles at once.
+- Erosion and copying of a region.
+
+The number of points and of layers in Unity are from general knowledge.
+
+A `.land` file that another program changes while the editor or the game is running is not read again.
+Ground in the level file itself has no holes.
+
+Sources: Unreal [Landscape Technical Guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/landscape-technical-guide-in-unreal-engine),
+[Overview](https://dev.epicgames.com/documentation/en-us/unreal-engine/landscape-overview),
+[Edit Layers](https://dev.epicgames.com/documentation/en-us/unreal-engine/landscape-edit-layers-in-unreal-engine)
+and [Splines](https://dev.epicgames.com/documentation/en-us/unreal-engine/landscape-splines-in-unreal-engine);
+Unity [Terrain settings](https://docs.unity3d.com/Manual/terrain-OtherSettings.html),
+[Holes](https://docs.unity3d.com/Manual/terrain-PaintHoles.html) and
+[Neighbours](https://docs.unity3d.com/Manual/terrain-CreateNeighborTerrains.html).
 
 ### Several players
 
@@ -185,15 +250,54 @@ With pictures of 1280 by 720 on the Radeon 740M in the processor:
 | 99 % | 2.9 ms | 3.5 ms | 18.9 ms |
 | Longest | 33 ms, at the start | 30 ms, at the start | 82 ms |
 
-This is the time of the main thread, not of the graphics card. Of the 82 ms, 72 were one model that was
-handed to the renderer. That usually takes up to 12 ms for one of these models and cannot be split from
-here.
+This is the time of the main thread, not of the graphics card. Both tables are from before models were
+made ready beside the game, and only the dense world was measured again since:
+
+### Without hitches
+
+The dense world, 3.2 by 3.2 km with `far 2000`, for 25 seconds of the game or 1,500 frames. A frame
+counts as longer when it takes over 4 ms more than the median of the two seconds around it, and because
+of loading when it would not without the time spent on that.
+
+| | Not drawn | Drawn, two runs | Drawn, 60 frames per second |
+|---|---|---|---|
+| Game, median | 0.72 ms | 1.34 and 1.41 ms | – |
+| Game, longest | 3.4 ms | up to 4.2 ms | – |
+| Drawing, median | – | 14.2 and 14.3 ms | – |
+| Drawing, longest | – | up to 18.5 ms | – |
+| Loading in one frame, longest | 1.6 ms | up to 2.7 ms | 2.7 ms |
+| Longer frames | 0 | 0 and 0 | 42 |
+| Because of loading | 0 | 0 and 0 | 15 |
+
+With 60 frames per second it is not reached yet: the graphics card needs nearly all of a frame for this
+world, so the main thread waits for it, and a little loading on top is enough.
+
+Before, about 200 frames were longer because of loading. Most of that was physics adding up the mass of
+models that never move.
+
+### Large ground
+
+`--land --size 8192 --far 2000 --entities 20000 --seconds 25`: 8,193 by 8,193 points at 1 m with three
+layers, 89 MiB in the file, made in 1.5 to 3.1 s. Somebody crosses 1.25 km of it.
+
+| | Not drawn | Drawn |
+|---|---|---|
+| From opening to the first step | 0.35 to 0.49 s | 0.55 to 0.67 s, once 2.7 s |
+| Memory, most | 91 MiB | 178 to 184 MiB |
+| Game, median | 0.13 to 0.44 ms | 0.41 to 0.74 ms |
+| Drawing, median | – | 6.9 to 7.7 ms |
+| Longer frames of 1,500 | 0 and 6 | 0, 4, 5, 7 and 18 |
+| Because of loading | 0 and 1 | 0, 1, 4, 2 and 2 |
+
+The runs differ because other programs used the computer at the same time. In the quiet ones no frame
+was longer. The bench says for each long frame whether it waited for a processor or for the graphics
+card, which explains most of them. In one run four frames spent 29 to 36 ms on groups that came in,
+without waiting for a processor. That did not happen again in three more runs, and its cause is not
+known; the computer was short of memory then.
 
 ## Not there yet
 
-- Models that reach the graphics card without the main thread, see above. The renderer would need a
-  way to prepare them on another thread.
-- Ground from files for each tile, and layers of the ground on it.
+- What large ground lacks compared with others, see [above](#ground).
 - More than 100,000 entities in the file of a level (400,000 with those of prefabs). The file is read
   as a whole and stays in memory; only what it describes is loaded in parts.
 - Places beyond 16 km.
