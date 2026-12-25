@@ -1089,6 +1089,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         wheel: None,
         ragdoll: None,
         parent_joint: None,
+        grips: Some([("hand.r".to_owned(), Grip::default())].into()),
         sequence: Some(Sequence {
             start: true,
             roles: [("Guard".to_owned(), 1)].into(),

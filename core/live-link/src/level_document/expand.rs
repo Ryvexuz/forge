@@ -216,6 +216,7 @@ impl Override {
             wheel: _,
             ragdoll: _,
             parent_joint: _,
+            grips: _,
             sequence: _,
             spawn: _,
             script: _,
@@ -239,6 +240,7 @@ impl Override {
             wheel Wheel,
             ragdoll Ragdoll,
             parent_joint ParentJoint,
+            grips Grips,
             sequence Sequence,
             spawn Spawn
         );
@@ -310,6 +312,7 @@ impl Override {
         replace(&mut components.wheel, &set.wheel);
         replace(&mut components.ragdoll, &set.ragdoll);
         replace(&mut components.parent_joint, &set.parent_joint);
+        replace(&mut components.grips, &set.grips);
         replace(&mut components.sequence, &set.sequence);
         replace(&mut components.spawn, &set.spawn);
         replace(&mut components.script, &set.script);
@@ -340,6 +343,7 @@ impl Components {
             ComponentKind::Wheel => self.wheel = None,
             ComponentKind::Ragdoll => self.ragdoll = None,
             ComponentKind::ParentJoint => self.parent_joint = None,
+            ComponentKind::Grips => self.grips = None,
             ComponentKind::Sequence => self.sequence = None,
             ComponentKind::Spawn => self.spawn = None,
             ComponentKind::Script => self.script = None,

@@ -9,6 +9,7 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
+use super::grips::{grip, grip_lines};
 use super::scene::role;
 use super::{
     Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Collider, ComponentKind,
@@ -238,6 +239,9 @@ impl Writer {
         }
         if let Some(joint) = &c.parent_joint {
             self.line(&format!("parent-joint {}", quoted(joint)));
+        }
+        for grip in c.grips.iter().flat_map(grip_lines) {
+            self.line(&grip);
         }
         if let Some(sequence) = &c.sequence {
             self.line(&sequence.write());
@@ -984,6 +988,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "wheel" => c.wheel = Some(Wheel::read(line)?),
         "ragdoll" => c.ragdoll = Some(Ragdoll::read(line)?),
         "parent-joint" => c.parent_joint = Some(line.text("the name of a joint")?),
+        "grip" => grip(line, &mut c.grips)?,
         "sequence" => c.sequence = Some(Sequence::read(line)?),
         "spawn" => c.spawn = Some(line.name("a spawn group")?),
         "script" => {
@@ -1124,6 +1129,7 @@ fn repeats(key: &str) -> bool {
         "property"
             | "param"
             | "role"
+            | "grip"
             | "override"
             | "stamp"
             | "row"

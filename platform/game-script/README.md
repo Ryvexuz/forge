@@ -486,6 +486,10 @@ end
 - `entity.carrier` is what it moves along with. `parent` and `children` do not change by any of this, so what was
   picked up is not destroyed with who has it. For something that is a child in the level, `detach` makes
   it stay behind, and `attach_to` can bring it back.
+- What is carried can say where hands go, with `grip` lines in the level or its prefab (see
+  [LEVEL2.md](../../core/live-link/docs/LEVEL2.md#on-a-joint)). Then `attach_to` brings the hands there as well, in
+  the same seconds, and `detach` lets them go. After a fall they hold it again. A script that says
+  `entity:reach` for a hand meanwhile has its way.
 - `entity:joint_place("hand.r")` returns where a joint is and how it is turned, such as for a shot from a muzzle.
 - What is broken, limp or part of a vehicle cannot be carried, and nothing can carry what carries it.
 

@@ -97,6 +97,7 @@ joint KIND ...
 vehicle [force N] [top S] [brake N] [steer DEGREES] [grip G] [drag D]
 wheel [radius R] [travel METRES] [hertz H] [damping D] [steered] [driven] [braked]
 ragdoll [mass KILOGRAMS] [limp]
+grip "JOINT" at X Y Z [degrees X Y Z]
 sequence ASSET [speed S] [start]
 spawn GROUP
 script ASSET
@@ -116,6 +117,7 @@ property NAME TYPE VALUE
 | `camera` | Looks along -Z. `fov` is upright, 60 degrees; `near` 0.1 and `far` 1000. The level starts with the `active` one, or else the first |
 | `walker`, `nav-link`, `nav-volume` | See [Navigation](#navigation) |
 | `joint`, `vehicle`, `wheel`, `ragdoll` | See [Joints](#joints), [Vehicles](#vehicles) and [Ragdolls](#ragdolls) |
+| `grip` | Where a hand goes while something is carried, one line for each. See [On a joint](#on-a-joint) |
 | `sequence` | See [Cutscenes](#cutscenes). `role "NAME" ENTITY` lines after it say who plays |
 | `script` | `param NAME TYPE VALUE` lines after it set its parameters |
 | `tags` | For `world.find_all` |
@@ -316,6 +318,22 @@ The child hangs on that joint of its parent's figure, or of a figure on an entit
 place is next to the joint. It moves with every pose, also when the figure falls. What is `dynamic` or a
 `character` has no body until a script lets go of it with `entity:detach()`. Vehicles and wheels cannot hang like
 this, and neither can the root of a prefab.
+
+What people carry says itself where their hands go:
+
+```text
+prefab rifle
+  node 1 "Rifle"
+    model rifle
+    collider box 0.1 0.2 0.9 dynamic 4
+    grip "hand.r" at 0 -0.1 0
+    grip "hand.l" at 0 -0.05 -0.4 degrees 0 0 90
+```
+
+`grip "JOINT" at X Y Z` is a place on this thing. As long as somebody carries it, by `parent-joint` or because a
+script says `entity:attach_to`, that joint of their figure holds on there. With `degrees` the hand is also turned
+like that next to the thing. Two things can both have a grip for the same hand: it holds what was taken last,
+and goes back to the other one when that is gone. Joints that the figure does not have are left out.
 
 ## Cutscenes
 

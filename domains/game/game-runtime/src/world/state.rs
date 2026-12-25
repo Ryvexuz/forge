@@ -1257,6 +1257,9 @@ impl GameHost for World {
             return;
         };
         self.stream.destroyed(entity, found.parent.is_none());
+        for id in self.entities.subtree(entity) {
+            self.release(id);
+        }
         if self.party.tells() && !self.is_local(entity) && self.exists(entity) {
             let root = self.entities.outermost(entity);
             self.party.news.gone.push((entity, root));
@@ -1514,12 +1517,12 @@ impl GameHost for World {
         let animation = self.animations.get_mut(&entity);
         if let Some(look) = name.strip_prefix(LOOK) {
             self.wear(entity, look, value)?;
-        } else if let Some(shape) = name.strip_prefix(SHAPE) {
-            let weight = match value {
-                GraphValue::Number(weight) => Some(weight as f32),
         } else if let Some(tag) = name.strip_prefix(TAG) {
             let on = value == GraphValue::Switch(true);
             self.entities.set_tag(entity, tag, on);
+        } else if let Some(shape) = name.strip_prefix(SHAPE) {
+            let weight = match value {
+                GraphValue::Number(weight) => Some(weight as f32),
                 _ => None,
             };
             if let Some(animation) = animation {

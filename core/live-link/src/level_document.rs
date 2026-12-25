@@ -23,6 +23,7 @@ mod assets;
 mod catalog;
 mod convert;
 mod expand;
+mod grips;
 mod moving;
 mod refresh;
 mod scene;
@@ -33,12 +34,13 @@ mod validate;
 pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
+pub use grips::{Grip, Grips};
 pub use moving::{BallLimits, Drive, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
 pub use refresh::Refreshed;
 pub use scene::Sequence;
+pub use validate::is_identifier;
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
-pub use validate::is_identifier;
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DOCUMENT_ASSETS: usize = 16_384;
 pub const MAX_DOCUMENT_PREFABS: usize = 4_096;
@@ -47,6 +49,8 @@ pub const MAX_DOCUMENT_ENTITIES: usize = 100_000;
 /// Entities after every prefab has been unfolded.
 pub const MAX_RESOLVED_ENTITIES: usize = 400_000;
 pub const MAX_PARENT_DEPTH: usize = 64;
+/// Hands and feet that hold on to one thing.
+pub const MAX_GRIPS: usize = 16;
 pub const MAX_HEIGHTFIELD_SIDE: usize = 1_025;
 pub const MAX_GROUND_LAYERS: usize = 8;
 pub const MAX_WORLD_LAYERS: usize = 64;
@@ -438,6 +442,7 @@ pub enum ComponentKind {
     Wheel,
     Ragdoll,
     ParentJoint,
+    Grips,
     Sequence,
     Spawn,
     Script,
@@ -446,7 +451,7 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::Model,
         Self::Collider,
         Self::Breakable,
@@ -463,6 +468,7 @@ impl ComponentKind {
         Self::Wheel,
         Self::Ragdoll,
         Self::ParentJoint,
+        Self::Grips,
         Self::Sequence,
         Self::Spawn,
         Self::Script,
@@ -488,6 +494,7 @@ impl ComponentKind {
             Self::Wheel => "wheel",
             Self::Ragdoll => "ragdoll",
             Self::ParentJoint => "parent-joint",
+            Self::Grips => "grip",
             Self::Sequence => "sequence",
             Self::Spawn => "spawn",
             Self::Script => "script",
@@ -516,6 +523,8 @@ pub struct Components {
     pub ragdoll: Option<Ragdoll>,
     /// A joint in the model of its parent that it hangs on, instead of the parent as a whole.
     pub parent_joint: Option<String>,
+    /// Where the hands of whoever carries it go.
+    pub grips: Option<Grips>,
     pub sequence: Option<Sequence>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,

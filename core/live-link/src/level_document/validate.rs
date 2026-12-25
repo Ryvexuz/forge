@@ -450,6 +450,9 @@ impl LevelDocument {
         if let Some(joint) = &c.parent_joint {
             display_name(joint)?;
         }
+        if let Some(grips) = &c.grips {
+            super::grips::check(at, grips)?;
+        }
         if let Some(sequence) = &c.sequence {
             self.check_asset(at, &sequence.asset, AssetKind::Sequence)?;
             sequence.check(at, entity_exists)?;
