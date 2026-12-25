@@ -267,6 +267,8 @@ impl World {
             reach.since += STEP as f32;
             reach.now = reach.place();
             self.put(id, reach.now, false)?;
+            // The others see it on its way, too.
+            self.note(id);
             if reach.since < reach.seconds {
                 self.reaching.insert(id, reach);
             }
