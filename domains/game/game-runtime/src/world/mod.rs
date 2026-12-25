@@ -30,6 +30,7 @@ mod kept;
 mod limp;
 mod lives;
 mod look;
+mod looks;
 mod loose;
 mod map;
 mod meet;
@@ -76,6 +77,7 @@ pub use game_physics::Mesh;
 pub use ground::Ground;
 pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
 pub use look::{SceneDress, scene_looks};
+pub use looks::{GpuTime, Looks};
 pub use meet::Doors;
 pub use models::{
     Animation, GraphEvent, Model, ReadyGraph, Rig, Rows, ShownPose, ToldClip, Triangles,
@@ -96,6 +98,7 @@ pub use saves::{Saves, user_folder};
 pub use screen::{Choice, Screen};
 pub use sequences::{Cover, Rest, degrees, has_place, next_to};
 pub use show::Show;
+pub use solid::GroundAround;
 pub use sound::{SCRIPT_RANGE, SoundCommand, Voice};
 pub use speaker::Speaker;
 pub use state::{STEP, TERRAIN_ENTITY, World};

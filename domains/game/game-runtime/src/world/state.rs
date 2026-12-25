@@ -17,8 +17,8 @@ use game_script::{
     ClockHost, Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion,
     GraphValue, JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel, LookHost,
     MeetHost, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
-    ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost, Side,
-    SightHost, SoundRequest, Spawned, StingerRequest, WarpTo,
+    ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost, Shove,
+    Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo,
 };
 use gpu::scene::Quality;
 use live_link::level_document::{
@@ -38,6 +38,7 @@ use super::far::Far;
 use super::input::{ActionState, Input};
 use super::lives::Lives;
 use super::look::{LOOK, Looks};
+use super::looks;
 use super::meet::Meet;
 use super::memory::Memory;
 use super::models::{Animation, Animations, GraphEvent, GraphSaid, Mark, Rig};
@@ -92,6 +93,7 @@ pub struct World {
     pub(super) sounds: Sounds,
     /// What the player has chosen, for all levels.
     pub(super) quality: Quality,
+    pub(super) gpu_ms: Option<f64>,
     pub(super) effects: Effects,
     pub(super) looks: Looks,
     pub(super) lives: Lives,
@@ -184,6 +186,7 @@ impl World {
             saves,
             sounds: Sounds::new(seed),
             quality: Quality::default(),
+            gpu_ms: Some(looks::GPU_MS),
             effects: Effects::default(),
             looks: Looks::default(),
             lives: Lives::default(),
@@ -352,6 +355,9 @@ impl World {
         let parts = &entity.components;
         for model in models_of(parts) {
             self.assets.hold(model);
+        }
+        if let Some(falling) = parts.falling {
+            self.bodies.falls.insert(id, falling);
         }
         if let Some(collider) = &parts.collider {
             let assets = &self.assets;
@@ -558,6 +564,21 @@ impl World {
         if let Err(why) = self.put(id, local, jump) {
             self.complain(&format!("entity {id} cannot be there: {why}"));
         }
+    }
+
+    /// Whether something falls by itself now, or an error if it never does.
+    fn can_push(&self, id: EntityId) -> Result<bool, String> {
+        let found = self.known(id)?;
+        let collider = found.components.collider.as_ref();
+        if !collider.is_some_and(|c| matches!(c.body, Body::Dynamic { .. })) {
+            let name = &found.name;
+            return Err(format!(
+                "`{name}` cannot be pushed; it needs a dynamic collider"
+            ));
+        }
+        let led = self.sequences.is_led(id) || self.bodies.is_broken(id);
+        let falls = matches!(self.bodies.kind(id), Some(Body::Dynamic { .. }));
+        Ok(falls && !led && !self.is_carried(id) && self.bodies.is_whole(id))
     }
 
     /// How an entity that a player steers moves.
@@ -991,6 +1012,7 @@ impl World {
             self.remove_joint(id);
             self.waiting.remove(&id);
             self.bodies.vehicles.remove(id);
+            self.bodies.falls.remove(&id);
             self.bodies.remove(id);
             self.animations.remove(&id);
             self.sequences.entity_gone(id);
@@ -1199,6 +1221,36 @@ impl GameHost for World {
             return Ok(());
         }
         self.bodies.set_velocity(entity, velocity)
+    }
+
+    fn spin(&self, entity: EntityId) -> Option<Vec3> {
+        match self.bodies.kind(entity)? {
+            Body::Dynamic { .. } => self.bodies.fall(entity).map(|(_, spin)| spin),
+            _ => None,
+        }
+    }
+
+    fn mass(&self, entity: EntityId) -> Option<f32> {
+        match self.bodies.kind(entity)? {
+            Body::Dynamic { mass } => Some(self.bodies.physics.mass(entity).unwrap_or(mass)),
+            Body::Character { mass } => Some(mass),
+            _ => None,
+        }
+    }
+
+    fn set_spin(&mut self, entity: EntityId, spin: Vec3) -> Result<(), String> {
+        if !self.can_push(entity)? {
+            return Ok(());
+        }
+        let (velocity, _) = self.bodies.fall(entity).unwrap_or_default();
+        self.bodies.set_fall(entity, velocity, spin)
+    }
+
+    fn push(&mut self, entity: EntityId, push: &Shove) -> Result<(), String> {
+        if !self.can_push(entity)? {
+            return Ok(());
+        }
+        self.bodies.push(entity, push)
     }
 
     fn property(&self, entity: EntityId, key: &str) -> Option<ScriptValue> {
@@ -1425,6 +1477,11 @@ impl GameHost for World {
             let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
             format!("unknown quality `{level}` (expected {known})")
         })?;
+        Ok(())
+    }
+
+    fn set_gpu_time(&mut self, ms: Option<f64>) -> Result<(), String> {
+        self.gpu_ms = looks::checked(ms)?;
         Ok(())
     }
 

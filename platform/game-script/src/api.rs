@@ -392,6 +392,8 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                 .map_err(Error::runtime)
         });
 
+        crate::forces::entity_methods(r, shared);
+
         let s = shared.clone();
         r.add_method("has_tag", move |_, this, tag: String| {
             s.host(|host| host.has_tag(this.0, &tag))
@@ -1232,6 +1234,14 @@ fn game(lib: &Library<'_>) -> Result<()> {
             return Ok(());
         }
         s.host(|host| host.set_quality(&level))?
+            .map_err(Error::runtime)
+    })?;
+    lib.add("set_gpu_time", |_, s, ms: Option<f64>| {
+        s.need_running("game.set_gpu_time")?;
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.set_gpu_time(ms))?
             .map_err(Error::runtime)
     })?;
     crate::clock::library(lib)

@@ -1315,3 +1315,90 @@ fn a_parked_vehicle_sleeps_until_its_ground_moves() {
     run(&mut w, 1.0);
     assert!(at(&w, 10).y < stood - 1.0);
 }
+
+#[test]
+fn a_low_centre_of_mass_rights_what_stands_on_a_round_foot() {
+    // Two balls lie on their side. One has its weight near its bottom.
+    let mut world = World::new(Config::default()).unwrap();
+    world
+        .add(0, &fixed(cube(v(20.0, 1.0, 20.0)), v(0.0, -0.5, 0.0)))
+        .unwrap();
+    let side = Quat::from_axis_angle(Vec3::X, 1.4);
+    for (id, centre) in [(1, None), (2, Some(Vec3::new(0.0, -0.3, 0.0)))] {
+        let at = Vec3::new(id as f32 * 3.0, 0.5 * id as f32, 0.0);
+        let mut spec = dynamic(Shape::Sphere { radius: 0.5 }, 2.0, at);
+        spec.transform.rotation = side;
+        spec.centre = centre;
+        spec.angular_damping = 0.5;
+        world.add(id, &spec).unwrap();
+    }
+    // The weight stays where it is in the ball as it grows.
+    world.set_scale(2, Vec3::new(2.0, 2.0, 2.0)).unwrap();
+    let mass = |world: &World| world.mass(2).unwrap();
+    assert!((mass(&world) - 2.0).abs() < 1e-4, "{}", mass(&world));
+    for _ in 0..900 {
+        world.step(1.0 / 60.0).unwrap();
+    }
+    let up = |id| {
+        world
+            .body(id)
+            .unwrap()
+            .transform
+            .rotation
+            .rotate_vec(Vec3::Y)
+            .y
+    };
+    assert!(up(1) < 0.5 && up(2) > 0.98, "{} {}", up(1), up(2));
+}
+
+#[test]
+fn a_push_beside_the_middle_turns_and_axes_hold() {
+    let mut world = World::new(Config {
+        gravity: Vec3::ZERO,
+        ..Config::default()
+    })
+    .unwrap();
+    let cube = |at| dynamic(Shape::Box(Vec3::ONE), 6.0, at);
+    world.add(1, &cube(Vec3::ZERO)).unwrap();
+    let mut held = cube(Vec3::new(5.0, 0.0, 0.0));
+    held.locked_translation = [false, true, false];
+    held.locked_rotation = [true, false, true];
+    world.add(2, &held).unwrap();
+    let push = Vec3::new(0.0, 3.0, 6.0);
+    world
+        .apply_impulse_at(1, push, Vec3::new(0.5, 0.0, 0.0))
+        .unwrap();
+    world
+        .apply_impulse_at(2, push, Vec3::new(5.5, 0.0, 0.0))
+        .unwrap();
+    // Six newton seconds on six kilograms. A cube of a metre has an inertia of one here.
+    let state = world.body(1).unwrap();
+    assert!((state.velocity - Vec3::new(0.0, 0.5, 1.0)).length() < 1e-4);
+    let spin = Vec3::new(0.0, -3.0, 1.5);
+    assert!((state.angular_velocity - spin).length() < 1e-3, "{state:?}");
+    world.apply_turn(1, -spin).unwrap();
+    assert!(world.body(1).unwrap().angular_velocity.length() < 1e-3);
+    world.step(1.0 / 60.0).unwrap();
+    let state = world.body(2).unwrap();
+    assert!(state.velocity.y.abs() < 1e-6 && (state.velocity.z - 1.0).abs() < 1e-3);
+    let turned = state.angular_velocity;
+    assert!(turned.x.abs() < 1e-6 && turned.z.abs() < 1e-6 && (turned.y + 3.0).abs() < 0.05);
+    assert_eq!(world.apply_turn(7, spin), Err(Error::Unknown(7)));
+}
+
+#[test]
+fn a_force_as_strong_as_gravity_holds_something_exactly() {
+    let mut world = World::new(Config::default()).unwrap();
+    world
+        .add(1, &dynamic(cube(v(1.0, 1.0, 1.0)), 6.0, v(0.0, 5.0, 0.0)))
+        .unwrap();
+    for _ in 0..600 {
+        world.add_force(1, v(0.0, 6.0 * 9.81, 0.0), None).unwrap();
+        world.step(1.0 / 60.0).unwrap();
+    }
+    assert!((at(&world, 1).y - 5.0).abs() < 1e-3, "{:?}", at(&world, 1));
+    // It lasts for one step.
+    world.step(1.0 / 60.0).unwrap();
+    let fallen = world.body(1).unwrap().velocity.y;
+    assert!((fallen + 9.81 / 60.0).abs() < 1e-3, "{fallen}");
+}

@@ -129,6 +129,7 @@ pub fn all() -> CommandSet {
             .icon(Icon::StepForward)
             .shortcut(plain(Key::F7)),
         new("part_collider", "Add Part", "Physics Shape").icon(Icon::Zone),
+        new("part_falling", "Add Part", "Falling").icon(Icon::Zone),
         new("part_breakable", "Add Part", "Breaking").icon(Icon::Grid),
         new("part_joint", "Add Part", "Joint").icon(Icon::Link),
         new("part_vehicle", "Add Part", "Vehicle").icon(Icon::Wheel),

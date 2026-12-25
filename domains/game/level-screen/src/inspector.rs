@@ -690,7 +690,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 18] = [
+    let sections: [(&str, Has, Take, Show); 19] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -703,6 +703,12 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.breakable.is_some(),
             |c| c.breakable = None,
             breakable::breakable,
+        ),
+        (
+            "Falling",
+            |c| c.falling.is_some(),
+            |c| c.falling = None,
+            moving::falling,
         ),
         (
             "Joint",
@@ -1249,8 +1255,17 @@ fn missing(
     if !work.all(|c| c.script.is_some()) {
         script_file(rows, work, "Script");
     }
-    let kinds: [(&'static str, bool); 13] = [
+    let kinds: [(&'static str, bool); 14] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
+        // What breaks falls as its material says.
+        (
+            "part_falling",
+            !work.all(|c| {
+                let falls = |c: &Collider| matches!(c.body, Body::Dynamic { .. });
+                let falls = c.collider.as_ref().is_some_and(falls);
+                falls && c.falling.is_none() && c.breakable.is_none()
+            }),
+        ),
         // Only a model can break, and what breaks has no limbs.
         (
             "part_breakable",
@@ -1325,6 +1340,9 @@ pub fn add_part(
             parts.collider.get_or_insert_with(new);
         }
         "part_breakable" => breakable::add(parts, shapes),
+        "part_falling" => {
+            parts.falling.get_or_insert_default();
+        }
         "part_ragdoll" => {
             parts.ragdoll.get_or_insert_default();
         }

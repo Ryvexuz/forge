@@ -98,6 +98,36 @@ pub enum Drive {
     },
 }
 
+/// How something with a dynamic collider moves, as far as it differs from any other thing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Falling {
+    /// How fast air or water slows it down, in parts of its speed per second.
+    pub drag: f32,
+    /// The same for how it turns.
+    pub spin_drag: f32,
+    /// Times the gravity of the level. 0 floats, below that it rises.
+    pub gravity: f32,
+    /// Axes of the world along which it does not move.
+    pub hold: [bool; 3],
+    /// Axes of the world about which it does not turn.
+    pub hold_turn: [bool; 3],
+    /// Where its weight is, next to its middle. Without it the shape says so.
+    pub center: Option<[f32; 3]>,
+}
+
+impl Default for Falling {
+    fn default() -> Self {
+        Self {
+            drag: 0.0,
+            spin_drag: 0.0,
+            gravity: 1.0,
+            hold: [false; 3],
+            hold_turn: [false; 3],
+            center: None,
+        }
+    }
+}
+
 /// Drives on the wheels that hang on it. It needs a dynamic collider and faces its -Z.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vehicle {
@@ -487,6 +517,84 @@ impl Guide {
     }
 }
 
+const AXES: [&str; 3] = ["x", "y", "z"];
+
+impl Falling {
+    pub(super) fn write(self) -> String {
+        let mut line = "falling".to_owned();
+        for (word, value, usual) in [
+            ("drag", self.drag, 0.0),
+            ("spin-drag", self.spin_drag, 0.0),
+            ("gravity", self.gravity, 1.0),
+        ] {
+            if value != usual {
+                let _ = write!(line, " {word} {}", number(value));
+            }
+        }
+        if let Some([x, y, z]) = self.center {
+            let _ = write!(line, " center {} {} {}", number(x), number(y), number(z));
+        }
+        for (word, held) in [("hold", self.hold), ("hold-turn", self.hold_turn)] {
+            if held != [false; 3] {
+                line.push(' ');
+                line.push_str(word);
+                let axes = AXES.into_iter().zip(held).filter(|(_, held)| *held);
+                for (axis, _) in axes {
+                    line.push(' ');
+                    line.push_str(axis);
+                }
+            }
+        }
+        line
+    }
+
+    pub(super) fn read(line: &mut Line<'_>) -> Read<Self> {
+        let mut falling = Self::default();
+        for (word, value) in [
+            ("drag", &mut falling.drag),
+            ("spin-drag", &mut falling.spin_drag),
+            ("gravity", &mut falling.gravity),
+        ] {
+            if line.take(word) {
+                *value = line.parse(word)?;
+            }
+        }
+        if line.take("center") {
+            falling.center = Some(line.floats("a centre")?);
+        }
+        for (word, held) in [
+            ("hold", &mut falling.hold),
+            ("hold-turn", &mut falling.hold_turn),
+        ] {
+            if !line.take(word) {
+                continue;
+            }
+            for (axis, held) in AXES.into_iter().zip(held.iter_mut()) {
+                *held = line.take(axis);
+            }
+            if *held == [false; 3] {
+                return Err(line.error(format!("`{word}` needs some of x y z, in this order")));
+            }
+        }
+        Ok(falling)
+    }
+
+    pub(super) fn check(&self, at: &str) -> Checked {
+        at_least_zero(
+            format_args!("{at} falling drag and spin-drag"),
+            &[self.drag, self.spin_drag],
+        )?;
+        let center = self.center.unwrap_or_default();
+        let all = [self.gravity, center[0], center[1], center[2]];
+        match all.iter().all(|value| value.is_finite()) {
+            true => Ok(()),
+            false => Err(malformed(format!(
+                "{at} falling gravity and center must be finite"
+            ))),
+        }
+    }
+}
+
 impl Vehicle {
     /// Every vehicle writes the first ones, and the others only if they are not what they would be.
     const ALWAYS: usize = 6;
@@ -647,6 +755,16 @@ pub(super) fn check_whole(at: &str, c: &Components) -> Checked {
     {
         return Err(malformed(format!(
             "{at} has a joint, which needs a collider to hold, or the entity that it is `of`"
+        )));
+    }
+    if c.falling.is_some() && !matches!(body, Some(Body::Dynamic { .. })) {
+        return Err(malformed(format!(
+            "{at} says how it is falling, which needs a dynamic collider"
+        )));
+    }
+    if c.falling.is_some() && c.breakable.is_some() {
+        return Err(malformed(format!(
+            "{at} breaks, so its material says how it falls: it cannot have `falling`"
         )));
     }
     if c.vehicle.is_some() && !matches!(body, Some(Body::Dynamic { .. })) {

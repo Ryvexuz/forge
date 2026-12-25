@@ -350,6 +350,49 @@ fn leaning(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     }
 }
 
+pub(super) fn falling(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    let drag = from_zero(NumberSpec::default());
+    work.number(rows, "Air drag", drag, None, |c| {
+        Some(&mut c.falling.as_mut()?.drag)
+    });
+    work.number(rows, "Drag as it turns", drag, None, |c| {
+        Some(&mut c.falling.as_mut()?.spin_drag)
+    });
+    work.number(rows, "Gravity", NumberSpec::default(), None, |c| {
+        Some(&mut c.falling.as_mut()?.gravity)
+    });
+    let own = |c: &Components| c.falling.is_some_and(|falling| falling.center.is_some());
+    let before = work.values(|c| Some(own(c)));
+    let mut on = before.clone();
+    let edit = rows.toggle("Own centre of mass", &mut on, None);
+    work.apply("Own centre of mass", edit, |at, parts| {
+        if on[at] != before[at]
+            && let Some(falling) = &mut parts.falling
+        {
+            falling.center = on[at].then_some([0.0; 3]);
+        }
+    });
+    if work.all(own) {
+        work.vector(rows, "Centre", NumberSpec::default(), None, |c| {
+            c.falling.as_mut()?.center.as_mut()
+        });
+    }
+    let moves = ["Stays along X", "Stays along Y", "Stays along Z"];
+    let turns = [
+        "Does not turn about X",
+        "Does not turn about Y",
+        "Does not turn about Z",
+    ];
+    for (axis, name) in moves.into_iter().enumerate() {
+        work.toggle(rows, name, move |c| c.falling.as_mut()?.hold.get_mut(axis));
+    }
+    for (axis, name) in turns.into_iter().enumerate() {
+        work.toggle(rows, name, move |c| {
+            c.falling.as_mut()?.hold_turn.get_mut(axis)
+        });
+    }
+}
+
 pub(super) fn vehicle(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     let force = from_zero(NumberSpec::default());
     work.number(rows, "Drive force", force, None, |c| {

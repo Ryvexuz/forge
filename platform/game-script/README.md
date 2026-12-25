@@ -343,6 +343,22 @@ end
 
 `headless::HeadlessGame` breaks nothing.
 
+## Pushing things
+
+What has a `dynamic` collider falls by itself. Scripts push and turn it:
+
+- `entity:push(impulse, at)` is a blow in newton seconds, `entity:force(force, at)` pushes in newtons for this step,
+  so call it in every one: a rocket, wind, what holds a boat up. `at` is a point of the world, and pushing beside the
+  middle turns the thing. Without it nothing turns.
+- `entity:torque(torque)` turns it in newton metres for this step, about the axes of the world.
+- `entity.spin` is how fast it turns, in radians per second about the axes of the world, and `entity.velocity` how it
+  moves. Both can be set.
+- `entity.mass` is in kilograms, nil for what neither falls nor walks. `entity:force(up * 9.81 * entity.mass)` holds
+  something in the air.
+
+The `falling` line of a [level](../../core/live-link/docs/LEVEL2.md) has air drag, gravity of its own, the centre of
+mass and axes that it keeps to. In `control` all of this answers its owner at once, also over the network.
+
 ## Joints and vehicles
 
 A `joint` line in the level fastens an entity to another one or to the world. Scripts can move it, ask it

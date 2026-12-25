@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use effect_screen::{Pictures, picture_paths, read_picture};
+use foundation::vec::Vec3;
 use game_editor::session::Session;
 use game_runtime::world::{
-    Ground, LoadedEffect, STEP, ShownEffect, Surroundings, air, place_of, tuning_of,
+    Ground, GroundAround, LoadedEffect, STEP, ShownEffect, Surroundings, air, place_of, tuning_of,
 };
 use live_link::level_document::Terrain;
 use studio_ui::Context;
@@ -81,7 +82,7 @@ struct Wanted {
 /// What particles hit, and the state of the level that it was made from.
 struct Things {
     solid: Surroundings,
-    from: (u64, u64),
+    from: (u64, u64, u64),
     built: f64,
 }
 
@@ -96,6 +97,8 @@ pub struct Burning {
     going: BTreeMap<u64, Going>,
     things: Option<Things>,
     ground: Option<(Terrain, Ground)>,
+    /// Large ground where particles can hit it.
+    around: GroundAround,
     /// The pictures of all effects, by path.
     shown: BTreeMap<String, Arc<gpu::scene::Picture>>,
     /// Grows with each change of `shown`.
@@ -123,6 +126,7 @@ impl Burning {
             going: BTreeMap::new(),
             things: None,
             ground: None,
+            around: GroundAround::default(),
             shown: BTreeMap::new(),
             pictured: 0,
             changes: 0,
@@ -214,10 +218,19 @@ impl Burning {
             return;
         }
         ctx.request_repaint_after(PICTURE);
-        if self.going.values().any(|going| hits(&going.loaded)) {
-            self.surround(session, (editor.revision(), changes));
-        } else {
+        let places: Vec<Vec3> = (self.going.values())
+            .filter(|going| hits(&going.loaded))
+            .map(|going| going.running.place().position)
+            .collect();
+        if places.is_empty() {
             self.things = None;
+        } else {
+            self.around.follow(editor.level().terrain.as_ref(), &places);
+            let problems = self.around.take_problems();
+            let problems = problems.iter().map(|why| format!("the ground: {why}"));
+            self.problems.extend(problems);
+            let from = (editor.revision(), changes, self.around.revision());
+            self.surround(session, from);
         }
         self.left += passed;
         let begin = Instant::now();
@@ -352,7 +365,7 @@ impl Burning {
     }
 
     /// Know what particles hit, if that has changed.
-    fn surround(&mut self, session: &Session, from: (u64, u64)) {
+    fn surround(&mut self, session: &Session, from: (u64, u64, u64)) {
         let fresh = |things: &Things| things.from == from || self.time - things.built < BEHIND;
         if self.things.as_ref().is_some_and(fresh) {
             return;
@@ -361,7 +374,6 @@ impl Burning {
         let terrain = &editor.level().terrain;
         if self.ground.as_ref().map(|(known, _)| known) != terrain.as_ref() {
             let make = |terrain: &Terrain| (terrain.clone(), Ground::new(terrain));
-            // Particles fall through large ground here. In a game they hit it.
             let small = terrain.as_ref().filter(|terrain| terrain.file.is_none());
             self.ground = small.map(make);
         }
@@ -371,7 +383,7 @@ impl Burning {
         });
         let ground = self.ground.as_ref().map(|(_, ground)| ground);
         let mesh = |asset: &str| session.model(asset).map(|model| &model.solid);
-        match Surroundings::new(things, ground, mesh) {
+        match Surroundings::new(things, ground, &self.around, mesh) {
             Ok(solid) => {
                 let built = self.time;
                 self.things = Some(Things { solid, from, built });
