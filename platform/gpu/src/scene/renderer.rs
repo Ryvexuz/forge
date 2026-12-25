@@ -1042,7 +1042,7 @@ impl SceneRenderer {
         let still_models: Vec<_> = frame
             .models
             .iter()
-            .filter(|p| p.still)
+            .filter(|p| p.still && p.visible)
             .map(|p| (p.model, p.transform))
             .collect();
         let still_grounds = self.grounds.revisions(frame.grounds);

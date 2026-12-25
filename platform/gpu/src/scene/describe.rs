@@ -251,6 +251,12 @@ pub struct Placed<'a> {
     /// drawn again when something that is still changes. What moves has no shadow beyond a third
     /// of [`Sun::shadow_distance`].
     pub still: bool,
+    /// Multiplies the base colour of all its materials.
+    pub tint: [f32; 3],
+    /// Multiplies the light that its materials give off. Zero switches it off.
+    pub glow: f32,
+    /// Otherwise it is not there, and neither is its shadow.
+    pub visible: bool,
 }
 
 impl Placed<'_> {
@@ -262,6 +268,9 @@ impl Placed<'_> {
             joints: &[],
             weights: &[],
             still: false,
+            tint: [1.0; 3],
+            glow: 1.0,
+            visible: true,
         }
     }
 }

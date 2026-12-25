@@ -774,6 +774,66 @@ fn still_models_shade_the_distance_until_they_are_gone() {
 }
 
 #[test]
+fn each_placement_has_its_own_tint_and_glow_and_can_be_hidden() {
+    let _gpu = serial();
+    let mesh = ball(16);
+    let mut scene = capture(&World::default());
+    let env = lamp([0.0, 0.0, 1.0]);
+    let camera = front(6.0);
+    let paint = |base: Vec3, glow: Vec3| {
+        let pbr = factors(base, 0.0, 0.6);
+        let glow = format!(
+            r#","emissiveFactor":[{},{},{}]}}"#,
+            glow[0], glow[1], glow[2]
+        );
+        File::new(&mesh, &(pbr.trim_end_matches('}').to_owned() + "}" + &glow)).read()
+    };
+    let renderer = scene.renderer_mut();
+    let plain = renderer
+        .add_model(&paint([0.8; 3], [0.4, 0.2, 0.0]))
+        .unwrap();
+    let red = renderer
+        .add_model(&paint([0.8, 0.2, 0.4], [0.1, 0.05, 0.0]))
+        .unwrap();
+    // Two of one model, and only one of them is changed.
+    let [left, right] = [-1.2, 1.2].map(|x| at([x, 0.0, 0.0]));
+    let changed = Placed {
+        tint: [1.0, 0.25, 0.5],
+        glow: 0.25,
+        ..Placed::new(plain, left)
+    };
+    let one = shot(
+        &mut scene,
+        camera,
+        &env,
+        &[changed, Placed::new(plain, right)],
+    );
+    let other = [Placed::new(red, left), Placed::new(plain, right)];
+    let other = shot(&mut scene, camera, &env, &other);
+    assert!(furthest(&one, &other) <= 2, "{}", furthest(&one, &other));
+    let untouched = shot(
+        &mut scene,
+        camera,
+        &env,
+        &[left, right].map(|p| Placed::new(plain, p)),
+    );
+    assert!(furthest(&one, &untouched) > 40);
+
+    let hidden = Placed {
+        visible: false,
+        ..Placed::new(plain, left)
+    };
+    let gone = shot(
+        &mut scene,
+        camera,
+        &env,
+        &[hidden, Placed::new(plain, right)],
+    );
+    let alone = shot(&mut scene, camera, &env, &[Placed::new(plain, right)]);
+    assert_eq!(furthest(&gone, &alone), 0);
+}
+
+#[test]
 fn mirrored_models_keep_their_outside() {
     let _gpu = serial();
     let mut scene = capture(&World::default());

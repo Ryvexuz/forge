@@ -4,6 +4,7 @@ use super::model::{
 };
 use super::pipelines::{Faces, Layouts, ModelKey, ModelPipelines, Stage};
 use super::renderer::{bind, extent, texture};
+use super::texture::half;
 use super::{Placed, Rows, Vec3};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
@@ -121,6 +122,15 @@ struct Posed {
     version: u64,
 }
 
+/// What a model part has for each place it is drawn at.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct Placement {
+    transform: Rows,
+    /// Tint and glow in half floats.
+    finish: [u16; 4],
+}
+
 /// One part of one placed model, ready to draw.
 #[derive(Clone, Copy)]
 pub(super) struct Drawn {
@@ -131,7 +141,7 @@ pub(super) struct Drawn {
     posed: Option<u32>,
     /// Of the pose, if it has one.
     version: u64,
-    transform: Rows,
+    placement: Placement,
     pub center: Vec3,
     pub radius: f32,
     /// Half the size of a box around the center.
@@ -168,7 +178,7 @@ impl Drawn {
     pub(super) fn sign(&self, placed: &[Placed], hash: &mut impl Hasher) {
         placed[self.of as usize].model.hash(hash);
         (self.part, self.version).hash(hash);
-        hash.write(cast_slice(self.transform.as_flattened()));
+        hash.write(cast_slice(self.placement.transform.as_flattened()));
     }
 }
 
@@ -526,7 +536,7 @@ impl Models {
             posed.idle < 8
         });
         let mut out = Vec::new();
-        for (of, p) in (0..).zip(placed) {
+        for (of, p) in (0..).zip(placed).filter(|(_, p)| p.visible) {
             let posed = self.pose(ctx, p);
             let version = posed.map_or(0, |i| self.posed[i as usize].version);
             let Some(model) = self.get(p.model) else {
@@ -557,7 +567,10 @@ impl Models {
                     part: i as u32,
                     posed: posed.filter(|_| bends),
                     version: if bends { version } else { 0 },
-                    transform,
+                    placement: Placement {
+                        transform,
+                        finish: [p.tint[0], p.tint[1], p.tint[2], p.glow].map(|v| half(v.max(0.0))),
+                    },
                     center,
                     radius,
                     half: if bends {
@@ -696,7 +709,7 @@ impl Models {
         all: &[Drawn],
         chosen: impl Iterator<Item = u32>,
         ordered: bool,
-        stream: &mut Vec<Rows>,
+        stream: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
         let same = |d: &Drawn| (d.key, d.slot, d.part, d.posed);
         let mut chosen: Vec<u32> = chosen.collect();
@@ -707,7 +720,7 @@ impl Models {
         for i in chosen {
             let drawn = &all[i as usize];
             let at = stream.len() as u32;
-            stream.push(drawn.transform);
+            stream.push(drawn.placement);
             match out.last_mut() {
                 Some(last) if same(&all[last.drawn as usize]) == same(drawn) => {
                     last.instances.end = at + 1;
