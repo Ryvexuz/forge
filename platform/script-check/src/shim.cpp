@@ -686,7 +686,13 @@ struct Checker
                 if (isHookName(name, lint.location))
                     continue;
                 if (lint.code == LintWarning::Code_FunctionUnused)
+                {
+                    // Others call global functions by their names, such as the mind of a character. What
+                    // looks like a hook and is none has a mistake in its name.
+                    if (lint.text.rfind("Function 'on_", 0) != 0)
+                        continue;
                     severity = 3;
+                }
                 break;
             case LintWarning::Code_LocalUnused:
             case LintWarning::Code_ImportUnused:

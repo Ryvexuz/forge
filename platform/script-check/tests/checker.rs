@@ -217,6 +217,10 @@ fn lints_warn_and_unused_names_are_told_apart() {
     assert_eq!(of("ForRange").severity, Severity::Warning);
     assert_eq!(found.len(), 2, "{found:?}");
     assert_eq!(problems("--!nolint LocalUnused\nlocal unused = 1"), []);
+    // The mind of a character calls functions by their names. No hook has this one.
+    assert_eq!(problems("function catch()\nend"), []);
+    let wrong = problems("function on_triger_enter()\nend");
+    assert_eq!(wrong[0].code, "FunctionUnused");
 }
 
 #[test]
