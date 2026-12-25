@@ -31,3 +31,4 @@ mod sound;
 mod support;
 mod time;
 mod walk;
+mod tags;

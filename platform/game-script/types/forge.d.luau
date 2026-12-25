@@ -108,6 +108,9 @@ declare extern type Entity with
 	sequence_length: number?
 	function has_tag(self, tag: string): boolean
 	-- Reads a free property from the level or an earlier set.
+	-- Gives it a tag or takes one away, for everybody. `world.find_all` knows at once.
+	function add_tag(self, tag: string): ()
+	function remove_tag(self, tag: string): ()
 	function get(self, key: string): any
 	function set(self, key: string, value: any): ()
 	-- Calls on_event of this entity in the next fixed step, or when it is loaded again.

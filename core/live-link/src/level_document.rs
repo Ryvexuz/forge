@@ -38,6 +38,7 @@ pub use refresh::Refreshed;
 pub use scene::Sequence;
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
+pub use validate::is_identifier;
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DOCUMENT_ASSETS: usize = 16_384;
 pub const MAX_DOCUMENT_PREFABS: usize = 4_096;

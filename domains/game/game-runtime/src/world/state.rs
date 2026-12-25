@@ -60,6 +60,8 @@ use super::walk::Walk;
 /// Shapes are kept and sent like the values of an animation graph, under names that begin with this
 /// and that no graph has.
 const SHAPE: &str = "\u{2}";
+/// And a tag that a script gave or took away is one with this before it.
+const TAG: &str = "\u{4}";
 
 /// Length of a step in seconds.
 pub const STEP: f64 = 1.0 / 60.0;
@@ -1083,6 +1085,14 @@ impl GameHost for World {
         let entity = self.entities.get(entity);
         entity.is_some_and(|entity| entity.components.tags.contains(tag))
     }
+    fn set_tag(&mut self, entity: EntityId, tag: &str, on: bool) -> Result<(), String> {
+        let known = self.known(entity)?;
+        if known.components.tags.contains(tag) == on {
+            return Ok(());
+        }
+        self.set_graph_value(entity, &format!("{TAG}{tag}"), GraphValue::Switch(on), true)
+    }
+
 
     fn parent(&self, entity: EntityId) -> Option<EntityId> {
         self.entities.get(entity)?.parent
@@ -1507,6 +1517,9 @@ impl GameHost for World {
             };
             if let Some(animation) = animation {
                 animation.set_shape(shape, weight)?;
+        } else if let Some(tag) = name.strip_prefix(TAG) {
+            let on = value == GraphValue::Switch(true);
+            self.entities.set_tag(entity, tag, on);
             } else {
                 let (_, rig) = rig_of(&self.assets, known)?;
                 let mut still = Animation::still(rig.clone());
@@ -1523,7 +1536,8 @@ impl GameHost for World {
             let given = GivenValue {
                 value,
                 at: self.party.step,
-                steered: self.party.steering,
+                // Only the server gives tags, also in `control`.
+                steered: self.party.steering && !name.starts_with(TAG),
             };
             let values = self.party.graph_values.entry(entity).or_default();
             let same = values.get(name).is_some_and(|old| {

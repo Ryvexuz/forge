@@ -30,6 +30,11 @@ end
 
 Each entity gets its own copy of the global variables. All entities with the same script share one
 interpreter; different scripts have separate ones and talk through events and properties.
+Entities find each other by tags. The level gives them, and `entity:add_tag("broken")` and
+`entity:remove_tag("machine")` change them for everybody. `world.find_all` and `has_tag` know that at once,
+other players with the next message, and saved games keep it. A guest's script can only do that with what is
+on their own computer alone.
+
 `require("./lib/x")` starts at the file's folder, `require("lib/x")` at the project folder. Every
 module has to be in the asset table of the level.
 

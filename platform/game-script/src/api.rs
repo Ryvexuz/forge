@@ -7,6 +7,7 @@ use std::rc::Rc;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
+use live_link::level_document::is_identifier;
 use mlua::{
     AnyUserData, Error, Function, Lua, MetaMethod, MultiValue, Table, UserDataFields,
     UserDataMethods, Value, Variadic, Vector,
@@ -396,6 +397,23 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         r.add_method("has_tag", move |_, this, tag: String| {
             s.host(|host| host.has_tag(this.0, &tag))
         });
+        for (name, on) in [("add_tag", true), ("remove_tag", false)] {
+            let s = shared.clone();
+            r.add_method(name, move |_, this, tag: String| {
+                // Guests can do that with what is only on their own computer.
+                let own = s.phase.get() == Phase::Client && s.host(|host| host.is_local(this.0))?;
+                if !own {
+                    s.need_step(&format!("entity:{name}"))?;
+                }
+                if !is_identifier(&tag) {
+                    return fail(format_args!(
+                        "a tag has 1 to 64 letters, digits, `_`, `-` or `.`, and starts with a letter or `_`"
+                    ));
+                }
+                s.host(|host| host.set_tag(this.0, &tag, on))?
+                    .map_err(Error::runtime)
+            });
+        }
         let s = shared.clone();
         r.add_method("get", move |lua, this, key: String| {
             match s.host(|host| host.property(this.0, &key))? {

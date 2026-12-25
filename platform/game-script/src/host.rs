@@ -248,6 +248,8 @@ pub trait GameHost {
     fn exists(&self, entity: EntityId) -> bool;
     fn name(&self, entity: EntityId) -> Option<String>;
     fn has_tag(&self, entity: EntityId, tag: &str) -> bool;
+    /// Gives an entity a tag or takes it away, for everybody. It may be so already.
+    fn set_tag(&mut self, entity: EntityId, tag: &str, on: bool) -> Result<(), String>;
     fn parent(&self, entity: EntityId) -> Option<EntityId>;
     /// The entity with that name, the lowest id if several share it.
     fn find_by_name(&self, name: &str) -> Option<EntityId>;

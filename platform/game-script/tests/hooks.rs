@@ -378,6 +378,43 @@ fn mistakes_in_names_are_reported() {
             "there is no option `volum`",
         ),
         ("audio.play('ding')", "the level has no sound `ding`"),
+#[test]
+fn tags_come_and_go() {
+    let code = r#"
+function start()
+    print(entity:has_tag("ill"), #world.find_all("ill"))
+    entity:add_tag("ill")
+    entity:add_tag("ill")
+    print(entity:has_tag("ill"), #world.find_all("ill"))
+    entity:remove_tag("ill")
+    entity:remove_tag("never.had")
+    print(entity:has_tag("ill"), #world.find_all("ill"))
+end"#;
+    let mut game = build().script("a", code).entity(1, "a").start();
+    steps(&mut game, 1);
+    no_faults(&mut game);
+    assert_eq!(printed(&game), ["false 0", "true 1", "false 0"]);
+    for (code, message) in [
+        (
+            "function start() entity:add_tag('two words') end",
+            "a tag has 1 to 64 letters",
+        ),
+        (
+            "function start() entity:remove_tag('') end",
+            "a tag has 1 to 64 letters",
+        ),
+        (
+            "function frame_update() entity:add_tag('ill') end",
+            "entity:add_tag",
+        ),
+    ] {
+        let mut game = single(code);
+        steps(&mut game, 1);
+        let fault = fault(&mut game);
+        assert!(fault.message.contains(message), "{fault}");
+    }
+}
+
         (
             "effects.play('dust', { on = entity })",
             "the level has no effect `dust`",

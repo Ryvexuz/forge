@@ -250,6 +250,19 @@ impl Entities {
         self.tags.get(tag).into_iter().flatten().copied()
     }
 
+    pub fn set_tag(&mut self, id: EntityId, tag: &str, on: bool) {
+        let Some(entity) = self.all.get_mut(&id) else {
+            return;
+        };
+        let tags = &mut entity.components.tags;
+        if on {
+            tags.insert(tag.to_owned());
+            self.tags.entry(tag.to_owned()).or_default().insert(id);
+        } else if tags.remove(tag) {
+            forget(&mut self.tags, tag, id);
+        }
+    }
+
     /// The camera that is marked active, else the first one.
     pub fn camera(&self) -> Option<&Entity> {
         let mut all = self.cameras.iter().filter_map(|id| self.all.get(id));

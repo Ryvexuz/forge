@@ -856,6 +856,15 @@ impl GameHost for World {
         Some(self.things.get(&entity)?.name.clone())
     }
 
+    fn set_tag(&mut self, entity: EntityId, tag: &str, on: bool) -> Result<(), String> {
+        let tags = &mut self.thing(entity)?.components.tags;
+        match on {
+            true => tags.insert(tag.to_owned()),
+            false => tags.remove(tag),
+        };
+        Ok(())
+    }
+
     fn has_tag(&self, entity: EntityId, tag: &str) -> bool {
         let thing = self.things.get(&entity);
         thing.is_some_and(|thing| thing.components.tags.contains(tag))
