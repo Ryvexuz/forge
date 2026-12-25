@@ -31,6 +31,9 @@ pub struct GraphDef {
     /// figure that move like them. Names that differ only in capitals, spaces,
     /// `_`, `-`, `.` or a part before `:` need no entry.
     pub joints: BTreeMap<String, String>,
+    /// For what is mirrored: joints and their other sides. Those with names like `hand_l` and
+    /// `hand_r`, or `LeftFoot` and `RightFoot`, need no entry.
+    pub sides: BTreeMap<String, String>,
 }
 
 /// A foot. The two joints above it are its knee and its leg.
@@ -109,6 +112,8 @@ pub struct ClipDef {
     pub file: Option<String>,
     pub clip: Option<String>,
     pub looping: bool,
+    /// Left and right are exchanged. Events and markers are as they are here.
+    pub mirror: bool,
     pub events: Vec<NamedTime>,
     /// Clips with the same marker names, in the same cyclic order, are kept in
     /// step segment by segment; without markers, by normalised time.
@@ -136,6 +141,9 @@ pub struct BlendSpaceDef {
 pub struct SearchDef {
     pub name: String,
     pub clips: Vec<String>,
+    /// Looks through each clip also with left and right exchanged. Then what is recorded to one side
+    /// is there for both. Events with names for a side have that of the other.
+    pub mirrored: bool,
     /// What has to fit when it goes from one moment to another, such as the feet.
     pub joints: Vec<String>,
     /// Float parameters: where it is to go, along x and z of the figure, in metres per second.
@@ -174,6 +182,7 @@ impl SearchDef {
         Self {
             name: name.to_owned(),
             clips: Vec::new(),
+            mirrored: false,
             joints: Vec::new(),
             velocity: velocity.map(str::to_owned),
             turn: None,
@@ -489,7 +498,15 @@ fn parse_clip_def(path: String, value: &JsonValue) -> Result<ClipDef, AnimError>
     let o = Object::new(
         value,
         path,
-        &["name", "file", "clip", "looping", "events", "sync_markers"],
+        &[
+            "name",
+            "file",
+            "clip",
+            "looping",
+            "mirror",
+            "events",
+            "sync_markers",
+        ],
     )?;
     let times = |key| -> Result<Vec<NamedTime>, AnimError> {
         o.list(key)?
@@ -502,6 +519,7 @@ fn parse_clip_def(path: String, value: &JsonValue) -> Result<ClipDef, AnimError>
         file: o.optional_string("file")?,
         clip: o.optional_string("clip")?,
         looping: o.flag_or("looping", true)?,
+        mirror: o.flag_or("mirror", false)?,
         events: times("events")?,
         sync_markers: times("sync_markers")?,
     })
@@ -734,6 +752,7 @@ fn parse_search(path: String, value: &JsonValue) -> Result<SearchDef, AnimError>
     let known = [
         "name",
         "clips",
+        "mirrored",
         "joints",
         "velocity",
         "turn",
@@ -755,6 +774,7 @@ fn parse_search(path: String, value: &JsonValue) -> Result<SearchDef, AnimError>
     let usual = SearchDef::new(&o.string("name")?, ["", ""]);
     Ok(SearchDef {
         clips: names("clips")?,
+        mirrored: o.flag_or("mirrored", false)?,
         joints: names("joints")?,
         velocity,
         turn: o.optional_string("turn")?,
@@ -861,6 +881,9 @@ fn write_clip_def(c: &ClipDef) -> JsonValue {
             o.insert(key.into(), text(value));
         }
     }
+    if c.mirror {
+        o.insert("mirror".into(), flag(true));
+    }
     JsonValue::Object(o)
 }
 
@@ -892,6 +915,9 @@ fn write_search(s: &SearchDef) -> JsonValue {
     ]);
     if let Some(turn) = &s.turn {
         o.insert("turn".into(), text(turn));
+    }
+    if s.mirrored {
+        o.insert("mirrored".into(), flag(true));
     }
     JsonValue::Object(o)
 }
@@ -1046,6 +1072,7 @@ impl GraphDef {
                 "feet",
                 "dangle",
                 "joints",
+                "sides",
             ],
         )?;
         macro_rules! items {
@@ -1056,17 +1083,17 @@ impl GraphDef {
                     .collect::<Result<Vec<_>, _>>()?
             };
         }
-        let joints = match o.map.get("joints") {
-            None | Some(JsonValue::Null) => BTreeMap::new(),
+        let names = |key: &str| match o.map.get(key) {
+            None | Some(JsonValue::Null) => Ok(BTreeMap::new()),
             Some(value) => {
-                let path = o.at("joints");
+                let path = o.at(key);
                 let names = value
                     .as_object()
                     .ok_or_else(|| bad(&path, "expected an object"))?;
-                let names = names.iter().map(|(theirs, ours)| {
-                    Ok((theirs.clone(), string(ours, &format!("{path}.{theirs}"))?))
-                });
-                names.collect::<Result<_, AnimError>>()?
+                let names = names
+                    .iter()
+                    .map(|(from, to)| Ok((from.clone(), string(to, &format!("{path}.{from}"))?)));
+                names.collect::<Result<_, AnimError>>()
             }
         };
         let root_motion = match o.map.get("root_motion") {
@@ -1095,7 +1122,8 @@ impl GraphDef {
             root_motion,
             feet: items!("feet", parse_foot),
             dangle: items!("dangle", parse_dangle),
-            joints,
+            joints: names("joints")?,
+            sides: names("sides")?,
         })
     }
 
@@ -1143,9 +1171,11 @@ impl GraphDef {
             };
             o.insert("dangle".into(), array(&self.dangle, strand));
         }
-        if !self.joints.is_empty() {
-            let names = self.joints.iter().map(|(k, v)| (k.clone(), text(v)));
-            o.insert("joints".into(), JsonValue::Object(names.collect()));
+        for (key, names) in [("joints", &self.joints), ("sides", &self.sides)] {
+            if !names.is_empty() {
+                let names = names.iter().map(|(k, v)| (k.clone(), text(v)));
+                o.insert(key.into(), JsonValue::Object(names.collect()));
+            }
         }
         to_json_pretty(&JsonValue::Object(o)).map_err(|e| AnimError::MalformedFormat(e.0))
     }

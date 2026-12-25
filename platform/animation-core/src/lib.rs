@@ -24,6 +24,7 @@ pub mod graph_edit;
 pub mod ik;
 mod inertial;
 pub mod math;
+mod mirror;
 mod motion;
 pub mod recording;
 pub mod retarget;

@@ -119,7 +119,10 @@ fn a_saved_graph_reads_back_unchanged() {
     def.searches = vec![search.clone()];
     search.name = "turns".into();
     search.turn = Some("speed".into());
+    search.mirrored = true;
     def.searches.push(search);
+    def.clips[1].mirror = true;
+    def.sides = [("ear".to_owned(), "other ear".to_owned())].into();
     let mut finds = state("finds", MotionDef::Search("turns".into()));
     finds.at = Some([1.0, 2.0]);
     def.machines[0].states.push(finds);

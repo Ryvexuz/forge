@@ -95,6 +95,7 @@ fn graph() -> GraphDef {
             file: None,
             clip: None,
             looping: true,
+            mirror: false,
             events: contacts.clone(),
             sync_markers: contacts,
         }
@@ -195,6 +196,7 @@ fn graph() -> GraphDef {
         warps: Vec::new(),
         dangle: Vec::new(),
         joints: Default::default(),
+        sides: Default::default(),
     }
 }
 

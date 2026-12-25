@@ -177,6 +177,7 @@ pub fn beginning(clips: &[String]) -> Option<GraphDef> {
                 file: None,
                 clip: None,
                 looping: true,
+                mirror: false,
                 events: Vec::new(),
                 sync_markers: Vec::new(),
             })

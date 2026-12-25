@@ -4,9 +4,11 @@
 use crate::AnimError;
 use crate::clip::{SampledClip, TrackKeys, sample_track_quat, sample_track_vec3};
 use crate::math::{Quat, Transform, Vec3};
+use crate::mirror::Mirror;
 use crate::recording::Recording;
 use crate::skeleton::Skeleton;
 use std::f64::consts::{PI, TAU};
+use std::sync::Arc;
 
 /// Planar rigid motion of a character: a translation in its own frame followed
 /// by a turn about `+Y`.
@@ -335,6 +337,14 @@ struct RootTrack {
     cycle: RootMotion,
 }
 
+/// What a clip knows of the joints of a skeleton. A clip and its mirrored one share it.
+#[derive(Debug)]
+pub(crate) struct Keys {
+    recording: Option<Recording>,
+    takes: Vec<Takes>,
+    channels: Vec<(usize, Channels)>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct BoundClip {
     pub name: String,
@@ -343,9 +353,8 @@ pub(crate) struct BoundClip {
     pub signature: Vec<String>,
     pub events: Vec<ClipEvent>,
     pub rest: Vec<Transform>,
-    recording: Option<Recording>,
-    takes: Vec<Takes>,
-    channels: Vec<(usize, Channels)>,
+    keys: Arc<Keys>,
+    mirror: Option<Arc<Mirror>>,
     root: Option<RootTrack>,
     /// Pose at time 0, the reference for clip-relative additive layers.
     pub start_pose: Vec<Transform>,
@@ -396,23 +405,14 @@ fn wrap_angle(a: f64) -> f64 {
     a - TAU * ((a - PI) / TAU).ceil()
 }
 
-impl BoundClip {
-    /// `markers` is `(name, time)` in time order; `looping` and markers come
-    /// from the graph data, the keys from the imported clip.
+impl Keys {
+    /// `root` is the joint for root motion, whose keys stay as exact as they are.
     pub fn new(
         source: &SampledClip,
         skeleton: &Skeleton,
-        looping: bool,
-        markers: &[(String, f64)],
-        root_def: Option<&RootMotionDef>,
-    ) -> Result<Self, AnimError> {
-        let name = source.name.clone();
-        let duration = source.duration;
-        if !duration.is_finite() || duration <= 0.0 {
-            return Err(AnimError::InvalidInput(format!(
-                "clip '{name}': duration must be positive, got {duration}"
-            )));
-        }
+        root: Option<&RootMotionDef>,
+    ) -> Result<Arc<Self>, AnimError> {
+        let name = &source.name;
         if let Some(recording) = &source.recording
             && !recording.fits(skeleton.joints.len())
         {
@@ -444,6 +444,39 @@ impl BoundClip {
                 },
             ));
         }
+        let root = root.and_then(|def| skeleton.joint_index(&def.joint));
+        let takes = Takes::gather(&mut channels, root);
+        channels.retain(|(_, channel)| {
+            channel.translation.is_some() || channel.rotation.is_some() || channel.scale.is_some()
+        });
+        Ok(Arc::new(Self {
+            recording: source.recording.clone(),
+            takes,
+            channels,
+        }))
+    }
+}
+
+/// How a graph uses the keys of a clip.
+pub(crate) struct Use<'a> {
+    pub name: &'a str,
+    pub duration: f64,
+    pub looping: bool,
+    /// `(name, time)` in time order.
+    pub markers: &'a [(String, f64)],
+    pub root: Option<&'a RootMotionDef>,
+    pub mirror: Option<&'a Arc<Mirror>>,
+}
+
+impl BoundClip {
+    pub fn new(keys: &Arc<Keys>, skeleton: &Skeleton, usage: &Use) -> Result<Self, AnimError> {
+        let name = usage.name.to_owned();
+        let (duration, markers) = (usage.duration, usage.markers);
+        if !duration.is_finite() || duration <= 0.0 {
+            return Err(AnimError::InvalidInput(format!(
+                "clip '{name}': duration must be positive, got {duration}"
+            )));
+        }
 
         // Start the marker cycle at the lexicographically smallest rotation, so
         // every clip with the same markers agrees on where phase 0 is.
@@ -455,25 +488,19 @@ impl BoundClip {
         let signature: Vec<String> = rotated(start).cloned().collect();
         let marker_times: Vec<f64> = (0..count).map(|i| markers[(start + i) % count].1).collect();
 
-        let root = root_def.and_then(|def| skeleton.joint_index(&def.joint));
-        let takes = Takes::gather(&mut channels, root);
-        channels.retain(|(_, channel)| {
-            channel.translation.is_some() || channel.rotation.is_some() || channel.scale.is_some()
-        });
         let mut clip = Self {
             name,
-            map: PhaseMap::new(duration, looping, &marker_times),
+            map: PhaseMap::new(duration, usage.looping, &marker_times),
             signature,
             events: Vec::new(),
             rest: skeleton.joints.iter().map(|j| j.rest).collect(),
-            recording: source.recording.clone(),
-            takes,
-            channels,
+            keys: keys.clone(),
+            mirror: usage.mirror.cloned(),
             root: None,
             start_pose: Vec::new(),
         };
 
-        if let Some(def) = root_def {
+        if let Some(def) = usage.root {
             let joint = skeleton.joint_index(&def.joint).ok_or_else(|| {
                 AnimError::InvalidInput(format!(
                     "root_motion: the skeleton has no joint '{}'",
@@ -483,6 +510,12 @@ impl BoundClip {
             if skeleton.joints[joint].parent.is_some() {
                 return Err(AnimError::InvalidInput(format!(
                     "root_motion: joint '{}' has a parent; root motion needs a root joint",
+                    def.joint
+                )));
+            }
+            if (usage.mirror).is_some_and(|mirror| mirror.other(joint) != joint) {
+                return Err(AnimError::InvalidInput(format!(
+                    "root_motion: joint '{}' has another side, so it cannot be mirrored",
                     def.joint
                 )));
             }
@@ -496,6 +529,7 @@ impl BoundClip {
 
     fn bind_root(&mut self, joint: usize, vertical: bool, rotation: bool) {
         let keys = self
+            .keys
             .channels
             .iter()
             .filter(|(j, _)| *j == joint)
@@ -505,8 +539,10 @@ impl BoundClip {
             Some(TrackKeys::CubicSpline(k)) => k.iter().map(|&(t, v)| (t, v.value)).collect(),
             None => vec![(0.0, self.rest[joint].rotation)],
         };
+        let mirror = self.mirror.as_ref();
         let mut yaw_keys: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
         for (t, q) in raw {
+            let q = mirror.map_or(q, |mirror| mirror.rotation(joint, q));
             let h = heading(q.normalized());
             let unwrapped = yaw_keys
                 .last()
@@ -529,14 +565,18 @@ impl BoundClip {
         }
     }
 
-    fn joint_local(&self, joint: usize, time: f64) -> Transform {
+    fn root_local(&self, joint: usize, time: f64) -> Transform {
         let mut local = self.rest[joint];
-        for (j, c) in &self.channels {
+        for (j, c) in &self.keys.channels {
             if *j == joint {
                 apply(c, time, &mut local);
             }
         }
-        local
+        // The root is its own other side.
+        match &self.mirror {
+            Some(mirror) => mirror.joint(joint, local),
+            None => local,
+        }
     }
 
     /// The part of the root joint that moves the character, at a clip time in
@@ -545,7 +585,7 @@ impl BoundClip {
         let Some(root) = &self.root else {
             return RootMotion::ZERO;
         };
-        let local = self.joint_local(root.joint, time);
+        let local = self.root_local(root.joint, time);
         let y = if root.vertical {
             local.translation.y
         } else {
@@ -605,14 +645,17 @@ impl BoundClip {
             time.clamp(0.0, d)
         };
         out.copy_from_slice(&self.rest);
-        if let Some(recording) = &self.recording {
+        if let Some(recording) = &self.keys.recording {
             recording.sample(t, out);
         }
-        for takes in &self.takes {
+        for takes in &self.keys.takes {
             takes.sample(t, out);
         }
-        for (joint, c) in &self.channels {
+        for (joint, c) in &self.keys.channels {
             apply(c, t, &mut out[*joint]);
+        }
+        if let Some(mirror) = &self.mirror {
+            mirror.pose(out);
         }
         if let Some(root) = &self.root {
             let frame = self.root_frame(t);

@@ -8,14 +8,17 @@ use crate::dangle::Dangles;
 use crate::easing::{CubicBezier, Ease};
 use crate::feet::Feet;
 use crate::graph_def::{
-    CompareOp, EaseDef, GraphDef, LayerMode, MotionDef, ParameterKind, TransitionBlend,
+    ClipDef, CompareOp, EaseDef, GraphDef, LayerMode, MotionDef, NamedTime, ParameterKind,
+    TransitionBlend,
 };
 use crate::math::{Transform, Vec3};
-use crate::motion::{BoundClip, ClipEvent, RootMotion};
+use crate::mirror::{Mirror, other_side};
+use crate::motion::{BoundClip, ClipEvent, Keys, RootMotion, Use};
 use crate::seek::{Moments, Weights, Wish};
 use crate::skeleton::Skeleton;
 use crate::spring_damper::SpringParams;
 use crate::warp::Warp;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Handle to a parameter of one graph.
@@ -382,20 +385,73 @@ fn compile_parameters(def: &GraphDef) -> Result<Vec<Parameter>, AnimError> {
 
 type CompiledClips = (Vec<BoundClip>, Vec<String>, usize);
 
+/// What a clip that a search mirrors is called.
+fn mirrored_name(name: &str) -> String {
+    format!("{name} (mirrored)")
+}
+
+/// The clips that searches look through mirrored, with the place of the one that each is made of.
+fn mirrored_clips(def: &GraphDef) -> Vec<(usize, ClipDef)> {
+    let searches = def.searches.iter().filter(|search| search.mirrored);
+    let wanted: Vec<&String> = searches.flat_map(|search| &search.clips).collect();
+    let events = def.clips.iter().flat_map(|clip| &clip.events);
+    let markers = def.clips.iter().flat_map(|clip| &clip.sync_markers);
+    let names: BTreeSet<&str> = events.chain(markers).map(|at| at.name.as_str()).collect();
+    let exchanged = |all: &[NamedTime]| -> Vec<NamedTime> {
+        let other = |at: &NamedTime| {
+            let other = other_side(&at.name, |name| names.contains(name));
+            NamedTime {
+                name: other.unwrap_or_else(|| at.name.clone()),
+                time: at.time,
+            }
+        };
+        all.iter().map(other).collect()
+    };
+    let clips = def.clips.iter().enumerate();
+    clips
+        .filter(|(_, clip)| wanted.contains(&&clip.name))
+        .map(|(place, clip)| {
+            let other = ClipDef {
+                name: mirrored_name(&clip.name),
+                mirror: !clip.mirror,
+                events: exchanged(&clip.events),
+                sync_markers: exchanged(&clip.sync_markers),
+                ..clip.clone()
+            };
+            (place, other)
+        })
+        .collect()
+}
+
 fn compile_clips(
     def: &GraphDef,
     skeleton: &Skeleton,
     sources: &[SampledClip],
 ) -> Result<CompiledClips, AnimError> {
-    unique("clips", def.clips.iter().map(|c| c.name.as_str()))?;
-    let mut clips = Vec::with_capacity(def.clips.len());
+    let mirrored = mirrored_clips(def);
+    let own = def.clips.iter().enumerate();
+    let all = own.chain(mirrored.iter().map(|(place, clip)| (*place, clip)));
+    let count = def.clips.len() + mirrored.len();
+    if count > usize::from(u16::MAX) {
+        return Err(invalid("clips", "too many entries"));
+    }
+    unique("clips", all.clone().map(|(_, clip)| clip.name.as_str()))?;
+    let mirror = if all.clone().any(|(_, clip)| clip.mirror) {
+        let mirror = Mirror::new(skeleton, &def.sides);
+        Some(Arc::new(mirror.map_err(|e| invalid("clips", e))?))
+    } else {
+        None
+    };
+    // Those of the clips as they are written, for the ones that are made of them.
+    let mut known: Vec<Arc<Keys>> = Vec::with_capacity(def.clips.len());
+    let mut clips = Vec::with_capacity(count);
     let mut names: Vec<String> = Vec::new();
     let mut keys: Vec<(u16, f64)> = Vec::new();
-    for c in &def.clips {
+    for (place, c) in all {
         let path = format!("clips.{}", c.name);
         let source = sources
             .iter()
-            .find(|s| s.name == c.name)
+            .find(|s| s.name == def.clips[place].name)
             .ok_or_else(|| invalid(&path, "no imported clip has this name"))?;
         if !c.looping && !c.sync_markers.is_empty() {
             return Err(invalid(&path, "sync markers need a looping clip"));
@@ -432,13 +488,18 @@ fn compile_clips(
         if markers.windows(2).any(|w| w[0].1 == w[1].1) {
             return Err(invalid(&path, "two sync markers share a time"));
         }
-        let mut clip = BoundClip::new(
-            source,
-            skeleton,
-            c.looping,
-            &markers,
-            def.root_motion.as_ref(),
-        )?;
+        if place == known.len() {
+            known.push(Keys::new(source, skeleton, def.root_motion.as_ref())?);
+        }
+        let usage = Use {
+            name: &c.name,
+            duration: source.duration,
+            looping: c.looping,
+            markers: &markers,
+            root: def.root_motion.as_ref(),
+            mirror: mirror.as_ref().filter(|_| c.mirror),
+        };
+        let mut clip = BoundClip::new(&known[place], skeleton, &usage)?;
         let mut events: Vec<(u16, f64)> = Vec::with_capacity(c.events.len());
         for e in &c.events {
             let name = names.iter().position(|n| *n == e.name).unwrap_or_else(|| {
@@ -564,11 +625,15 @@ fn compile_searches(
                 "needs \"root_motion\" to know where clips go",
             ));
         }
-        if s.clips.is_empty() || s.clips.len() > usize::from(u16::MAX) {
+        let mirrored = s.clips.iter().filter(|_| s.mirrored);
+        let mirrored: Vec<String> = mirrored.map(|name| mirrored_name(name)).collect();
+        let count = s.clips.len() + mirrored.len();
+        if count == 0 || count > usize::from(u16::MAX) {
             return Err(invalid(&path, "needs at least one clip"));
         }
         let names = clips.iter().map(|c| c.name.as_str());
-        let members = s.clips.iter();
+        // The clips as they are come first, so what is missing has the name that was written.
+        let members = s.clips.iter().chain(&mirrored);
         let members = members.map(|name| find(names.clone(), name, &path, "clip"));
         let members = members.collect::<Result<Vec<_>, _>>()?;
         let joint = |name: &String| {

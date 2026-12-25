@@ -125,6 +125,13 @@ end
   the pose (1), `"half_life"` in how many seconds it is half way to a new speed (0.15), `"every"` how often it looks
   (0.1 s), `"blend"` how long the old movement fades (0.25 s), and `"steer"` by how many degrees a second its turns are
   corrected (25). A look through an hour of recordings takes about 0.1 ms, and a step of a figure with 65 joints about 0.03 ms.
+  With `"mirrored": true` it looks through each clip with left and right exchanged as well, so half an hour of recordings is
+  as good as an hour.
+- `"mirror": true` in an entry of `clips` exchanges left and right: `{ "name": "dodge right", "clip": "dodge left", "mirror": true }`.
+  It takes no more memory than the clip itself. Joints know their other side by names like `hand_l` and `hand_r`, `Arm.L`,
+  `LeftFoot` or `lShin`, and the shapes of a face do too. What other names there are goes into the graph as
+  `"sides": { "bone 7": "bone 3" }`. A sword that hangs on the right hand alone stays in the right hand. Events are as the
+  entry has them, and those of a search with `mirrored` change sides by the same names: `step_l` is `step_r` then.
 - A clip in which somebody climbs a wall fits one height. A graph can name a stretch of it, and a script says where that ends:
 
   ```json
