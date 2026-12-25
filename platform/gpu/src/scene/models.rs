@@ -241,6 +241,32 @@ pub(super) struct Drawn {
     key: ModelKey,
 }
 
+/// Which draws come first. What lies behind the ones before it costs the card little.
+#[derive(Clone, Copy)]
+pub(super) enum Order {
+    AsGiven,
+    /// What is all within the shortest way from a place, so large things come after what stands
+    /// before them.
+    From(Vec3),
+    /// The same from far away in this direction.
+    Toward(Vec3),
+}
+
+impl Order {
+    /// Less for what comes first.
+    fn rank(self, d: &Drawn) -> f32 {
+        let gap = match self {
+            Self::AsGiven => return 0.0,
+            Self::From(eye) => {
+                let gap = super::sub(d.center, eye);
+                super::dot(gap, gap).sqrt()
+            }
+            Self::Toward(light) => -super::dot(d.center, light),
+        };
+        gap + d.radius
+    }
+}
+
 pub(super) struct ModelBatch {
     drawn: u32,
     pub instances: Range<u32>,
@@ -565,13 +591,18 @@ impl Models {
         stage: Stage,
         all: &[Drawn],
         chosen: impl Iterator<Item = u32>,
-        ordered: bool,
+        order: Order,
         stream: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
         let same = |d: &Drawn| (d.key, d.slot, d.part, d.indices, d.posed);
         let mut chosen: Vec<u32> = chosen.collect();
-        if !ordered {
-            chosen.sort_by_key(|&i| same(&all[i as usize]));
+        let grouped = !matches!(order, Order::AsGiven);
+        if grouped {
+            chosen.sort_by(|&a, &b| {
+                let (a, b) = (&all[a as usize], &all[b as usize]);
+                let nearer = || order.rank(a).total_cmp(&order.rank(b));
+                same(a).cmp(&same(b)).then_with(nearer)
+            });
         }
         let mut out: Vec<ModelBatch> = Vec::new();
         for i in chosen {
@@ -592,6 +623,10 @@ impl Models {
                     });
                 }
             }
+        }
+        if grouped {
+            let rank = |batch: &ModelBatch| order.rank(&all[batch.drawn as usize]);
+            out.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
         }
         out
     }
