@@ -974,3 +974,65 @@ fn a_ready_shape_collides_as_the_shape_it_was_made_from() {
     let mut w = World::new(Config::default()).unwrap();
     assert!(w.add(1, &scaled).is_err());
 }
+
+/// Two cubes of side 0.2, side by side as one body.
+fn pair() -> Shape {
+    let half = v(0.2, 0.2, 0.2);
+    Shape::Compound(vec![
+        (v(0.0, 0.0, -0.15), Quat::IDENTITY, cube(half)),
+        (v(0.0, 0.0, 0.15), Quat::IDENTITY, cube(half)),
+    ])
+}
+
+/// Rapier by itself sweeps any fast body against what is fixed, which for a
+/// compound costs every part times all it passes. This also notices an upgrade
+/// of Rapier that judges which bodies are fast some other way.
+#[test]
+fn only_a_continuous_body_is_swept() {
+    let mut w = World::new(Config {
+        gravity: Vec3::ZERO,
+        ..Config::default()
+    })
+    .unwrap();
+    w.add(1, &fixed(cube(v(0.05, 20.0, 20.0)), Vec3::ZERO))
+        .unwrap();
+    // Each would be 1.7 m on after one step, clear of the wall it started before.
+    let shapes = [cube(v(0.2, 0.2, 0.2)), pair(), pair()];
+    for (i, shape) in shapes.into_iter().enumerate() {
+        for continuous in [false, true] {
+            let id = 2 + 2 * i as Id + Id::from(continuous);
+            let mut spec = dynamic(shape.clone(), 1.0, v(-1.0, id as f32, 0.0));
+            spec.velocity = v(100.0, 0.0, 0.0);
+            spec.continuous = continuous;
+            w.add(id, &spec).unwrap();
+            // The last pair is rebuilt at another size before it moves.
+            if i == 2 {
+                w.set_scale(id, v(1.5, 1.5, 1.5)).unwrap();
+            }
+        }
+    }
+    run(&mut w, 0.1);
+    for id in [2, 4, 6] {
+        assert!(at(&w, id).x > 1.0, "{id} was held at {}", at(&w, id).x);
+    }
+    for id in [3, 5, 7] {
+        assert!(at(&w, id).x < 0.0, "{id} passed to {}", at(&w, id).x);
+    }
+}
+
+#[test]
+fn being_continuous_does_not_change_how_a_slow_body_moves() {
+    let after = |continuous| {
+        let mut w = world();
+        floor(&mut w, 1);
+        // Set down on one corner, to tip over too gently for any sweep.
+        let mut spec = dynamic(pair(), 3.0, v(0.0, 0.26, 0.0));
+        spec.transform.rotation = Quat::from_axis_angle(v(1.0, 0.0, 0.3), 0.7);
+        spec.continuous = continuous;
+        w.add(2, &spec).unwrap();
+        w.apply_impulse(2, v(0.6, 0.0, 0.3)).unwrap();
+        run(&mut w, 1.5);
+        w.body(2).unwrap()
+    };
+    assert_eq!(after(false), after(true));
+}

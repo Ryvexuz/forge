@@ -14,7 +14,11 @@ use foundation::vec::Vec3;
 use rapier3d::parry::shape::SharedShape;
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::mpsc;
+use std::sync::{LazyLock, mpsc};
+
+/// A shape of a kind Rapier's continuous collision leaves out, for [`World::attach`].
+static UNSWEPT: LazyLock<SharedShape> =
+    LazyLock::new(|| SharedShape::polyline(vec![Vector::ZERO, Vector::X], None));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -246,11 +250,42 @@ impl World {
                 ActiveCollisionTypes::KINEMATIC_FIXED | ActiveCollisionTypes::KINEMATIC_KINEMATIC;
         }
         let collider = self.collider(kind, layer, collider);
-        let (body, collider) = self.rapier.insert(body, collider);
+        let body = self.rapier.bodies.insert(body);
+        let collider = self.attach(body, collider);
         self.entities
             .insert(id, Entity::new(body, collider, kind, scale));
         self.owners.insert(collider, id);
         self.refresh(collider);
+    }
+
+    /// Puts a collider on a body, so that Rapier sweeps the body only if it
+    /// was made `continuous`.
+    ///
+    /// Rapier also sweeps any other fast dynamic body against everything fixed,
+    /// and a compound casts each of its parts at all that the whole body passes,
+    /// which took a fifth of a second for one chunk of a wall. Which bodies are
+    /// fast is judged by the thinnest shape they were ever given at the moment
+    /// of attaching, so a shape that is never swept goes on first.
+    fn attach(&mut self, body: RigidBodyHandle, collider: ColliderBuilder) -> ColliderHandle {
+        let mut collider = collider.build();
+        let unswept = self
+            .rapier
+            .bodies
+            .get(body)
+            .is_some_and(|b| b.is_dynamic() && !b.is_ccd_enabled());
+        if !unswept {
+            return self.rapier.insert_collider(collider, Some(body));
+        }
+        let shape = collider.shared_shape().clone();
+        collider.set_shape(UNSWEPT.clone());
+        let handle = self.rapier.insert_collider(collider, Some(body));
+        if let Some(collider) = self.rapier.colliders.get_mut(handle) {
+            collider.set_shape(shape);
+        }
+        if let Some(body) = self.rapier.bodies.get_mut(body) {
+            body.recompute_mass_properties_from_colliders(&self.rapier.colliders);
+        }
+        handle
     }
 
     /// What every collider of an entity of this kind and layer is given.
@@ -768,7 +803,7 @@ impl World {
             body.set_position(position, true);
         }
         self.rapier.remove_collider(collider);
-        let replacement = self.rapier.insert_collider(replacement, Some(body));
+        let replacement = self.attach(body, replacement);
         self.rapier.wake_up(body, true);
         self.owners.remove(&collider);
         self.owners.insert(replacement, id);
