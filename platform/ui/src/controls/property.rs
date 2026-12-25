@@ -588,6 +588,7 @@ fn asset_slot(
     let mut over = fits && response.contains_pointer();
     if fits && let Some(asset) = response.dnd_release_payload::<AssetDrag>() {
         new = Some(Some(asset.path.clone()));
+        response.request_focus();
     }
     // Of several assets, the first one that fits.
     let fitting = |carried: &drag::Carried| {
@@ -599,6 +600,8 @@ fn asset_slot(
         over = true;
         if held.dropped {
             new = fitting(&held.carried).map(|asset| Some(asset.path));
+            // Undo is meant for this now, and not for the list it came from.
+            response.request_focus();
         }
     }
 

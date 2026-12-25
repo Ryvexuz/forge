@@ -5,6 +5,8 @@
 //! clicked or had the keyboard last, forwards and backwards. The clicked control
 //! itself does not take the keyboard, so Space and Enter still belong to the
 //! application after a click on a toolbar.
+//!
+//! When a dialog closes, the keyboard goes back to what had it before.
 
 use egui::{Context, Event, Id, Key, Modifiers, Plugin, Ui, ViewportIdMap};
 
@@ -23,6 +25,14 @@ struct Place {
 struct KeepPlace {
     /// Per window, the latest place last.
     places: ViewportIdMap<Vec<Place>>,
+    behind: ViewportIdMap<Behind>,
+}
+
+#[derive(Default)]
+struct Behind {
+    /// What had the keyboard last while no dialog was open.
+    id: Option<Id>,
+    dialog: bool,
 }
 
 impl Plugin for KeepPlace {
@@ -32,6 +42,7 @@ impl Plugin for KeepPlace {
 
     fn on_begin_pass(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx();
+        self.leave_dialogs(ctx);
         let moves = ctx.input(|input| {
             input.events.iter().any(|event| {
                 matches!(
@@ -76,16 +87,36 @@ impl Plugin for KeepPlace {
                 });
             }
         }
-        if self.places.len() > 1 {
+        if self.behind.len() > 1 {
             ctx.input(|input| {
-                self.places
-                    .retain(|id, _| input.raw.viewports.contains_key(id));
+                let open = &input.raw.viewports;
+                self.places.retain(|id, _| open.contains_key(id));
+                self.behind.retain(|id, _| open.contains_key(id));
             });
         }
     }
 }
 
 impl KeepPlace {
+    /// Give the keyboard back after the last dialog of a window.
+    fn leave_dialogs(&mut self, ctx: &Context) {
+        let (dialog, focused) =
+            ctx.memory(|memory| (memory.top_modal_layer().is_some(), memory.focused()));
+        let behind = self.behind.entry(ctx.viewport_id()).or_default();
+        if dialog {
+            behind.dialog = true;
+            return;
+        }
+        let closed = std::mem::take(&mut behind.dialog);
+        if closed && focused.is_none() {
+            if let Some(id) = behind.id.filter(|&id| takes_keyboard(ctx, id)) {
+                ctx.memory_mut(|memory| memory.request_focus(id));
+            }
+        } else {
+            behind.id = focused;
+        }
+    }
+
     fn last(&self, ctx: &Context) -> Option<Id> {
         Some(self.places.get(&ctx.viewport_id())?.last()?.id)
     }
