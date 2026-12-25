@@ -103,6 +103,18 @@ pub enum BodyType {
     Sensor,
 }
 
+/// How a dynamic body's mass is spread, measured from what it really is rather
+/// than from its collision shape. Given in the entity's space, at scale 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MassFrame {
+    /// Centre of mass.
+    pub centre: Vec3,
+    /// Moments of inertia about the principal axes through it, in kg·m².
+    pub moments: Vec3,
+    /// Turns the entity's axes onto the principal ones.
+    pub axes: Quat,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BodySpec {
     pub shape: Shape,
@@ -126,6 +138,8 @@ pub struct BodySpec {
     pub continuous: bool,
     /// World axes (x, y, z) a dynamic body may not turn about.
     pub locked_rotation: [bool; 3],
+    /// Without one the mass is spread as if the collision shape were solid.
+    pub mass_frame: Option<MassFrame>,
     pub gravity_scale: f32,
     pub linear_damping: f32,
     pub angular_damping: f32,
@@ -146,6 +160,7 @@ impl BodySpec {
             can_sleep: true,
             continuous: false,
             locked_rotation: [false; 3],
+            mass_frame: None,
             gravity_scale: 1.0,
             linear_damping: 0.0,
             angular_damping: 0.0,

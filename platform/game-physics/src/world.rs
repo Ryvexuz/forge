@@ -33,6 +33,8 @@ pub(crate) struct Entity {
     /// The shape and offset as given, for scaling again. Characters keep
     /// their own.
     source: Option<(crate::types::Shape, Vec3)>,
+    /// Its mass frame was given, and holds at the size it was added.
+    weighed: bool,
     /// Where a kinematic body was told to be by the end of the next step.
     target: Option<Pose>,
     /// The velocity a kinematic body was given, which carries it every step.
@@ -156,13 +158,25 @@ impl World {
             .friction(spec.friction)
             .restitution(spec.bounce);
         if let BodyType::Dynamic { mass } = spec.body {
-            collider = collider.mass(mass);
+            collider = match spec.mass_frame {
+                Some(frame) => {
+                    // In the collider's space, which the offset moves.
+                    let centre = vector(frame.centre) - vector(shape::offset(spec));
+                    collider.mass_properties(MassProperties::with_principal_inertia_frame(
+                        centre,
+                        mass,
+                        vector(frame.moments),
+                        shape::rotation(frame.axes),
+                    ))
+                }
+                None => collider.mass(mass),
+            };
         }
         self.insert(id, kind, spec.layer, spec.transform.scale, body, collider);
-        self.entities.get_mut(&id).ok_or(Error::Unknown(id))?.source =
-            Some((spec.shape.clone(), spec.offset));
+        let entity = self.entities.get_mut(&id).ok_or(Error::Unknown(id))?;
+        entity.source = Some((spec.shape.clone(), spec.offset));
+        entity.weighed = spec.mass_frame.is_some();
         if kind == Kind::Kinematic {
-            let entity = self.entities.get_mut(&id).ok_or(Error::Unknown(id))?;
             entity.drive = Some(spec.velocity).filter(|&v| v != Vec3::ZERO);
             entity.spin = Some(spec.angular_velocity).filter(|&v| v != Vec3::ZERO);
         }
@@ -198,6 +212,7 @@ impl World {
                 kind,
                 scale,
                 source: None,
+                weighed: false,
                 target: None,
                 drive: None,
                 spin: None,
@@ -436,6 +451,9 @@ impl World {
             return Err(Error::Invalid("scale"));
         }
         let entity = self.entities.get(&id).ok_or(Error::Unknown(id))?;
+        if entity.weighed {
+            return Err(Error::Invalid("scale of a body with a mass frame"));
+        }
         let (body, collider, kind) = (entity.body, entity.collider, entity.kind);
         let (geometry, offset, lift) = match &entity.source {
             Some((source, offset)) => {
