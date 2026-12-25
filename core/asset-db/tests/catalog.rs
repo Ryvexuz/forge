@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use asset_db::catalog::{
-    Catalog, Changes, Details, FOLDER, Fact, Format, NewFile, Query, Sort, natural_order,
+    Catalog, Changes, Details, FOLDER, Fact, Format, JsonReferences, NewFile, Query, Sort,
+    natural_order,
 };
 use asset_db::{AssetDbError, AssetKind, sha256_hex};
 
@@ -327,6 +328,8 @@ fn a_scan_reports_what_changed_and_reads_nothing_twice() {
             changed: vec!["textures/spare.png".into()],
             removed: vec!["models/tree.bin".into()],
             moved: vec![],
+            folders: false,
+            labels: false,
         }
     );
     assert_eq!(catalog.missing().len(), 2);
@@ -833,6 +836,7 @@ fn a_move_that_fails_halfway_puts_everything_back() {
     let before = project.files();
     let locked = project.0.join("locked");
     fs::create_dir(&locked).unwrap();
+    catalog.refresh().unwrap();
     let plan = catalog
         .plan_move(&[("textures", "art"), ("models/tree.bin", "locked/tree.bin")])
         .unwrap();
@@ -882,4 +886,220 @@ fn kinds_match_the_project_files_people_have() {
             ("none", AssetKind::Generic),
         ]
     );
+}
+
+#[test]
+fn empty_folders_are_listed_moved_and_undone() {
+    let project = Project::new();
+    project.write("a/x.txt", "x");
+    let mut catalog = project.open();
+    let undo_make = {
+        let plan = catalog.plan_folder("a/new/deep").unwrap();
+        assert_eq!(plan.folders(), ["a/new/deep"]);
+        catalog.carry_out(plan).unwrap()
+    };
+    assert_eq!(catalog.folders_inside(""), ["a", "a/new", "a/new/deep"]);
+    assert_eq!(catalog.list("a").0, ["a/new"]);
+    assert!(catalog.has_folder("a/new/deep") && !catalog.has_folder("a/x.txt"));
+
+    // The next start knows them too, and one that someone else makes is a change.
+    let mut again = Catalog::open(&project.0, vec![Arc::new(Room)]).unwrap();
+    assert_eq!(again.folders_inside(""), catalog.folders_inside(""));
+    assert!(!again.scan().run().unwrap().changed);
+    fs::create_dir(project.0.join("b")).unwrap();
+    assert!(again.scan().run().unwrap().changed);
+    let changes = again.refresh().unwrap();
+    assert!(changes.folders && changes.added.is_empty());
+    fs::remove_dir(project.0.join("b")).unwrap();
+
+    let plan = catalog.plan_move(&[("a", "c/d")]).unwrap();
+    let undo_move = catalog.carry_out(plan).unwrap();
+    assert_eq!(
+        catalog.folders_inside(""),
+        ["c", "c/d", "c/d/new", "c/d/new/deep"]
+    );
+    catalog.carry_out(undo_move).unwrap();
+    assert_eq!(
+        catalog.folders_inside(""),
+        ["a", "a/new", "a/new/deep"],
+        "the folder made for the move is gone as well"
+    );
+    let redo_make = catalog.carry_out(undo_make).unwrap();
+    assert_eq!(catalog.folders_inside(""), ["a"]);
+    catalog.carry_out(redo_make).unwrap();
+    assert!(catalog.has_folder("a/new/deep"));
+
+    for (path, reason) in [
+        ("a", "already a folder"),
+        ("A", "already a folder"),
+        ("a/X.txt", "already a file"),
+        ("../b", "not allowed"),
+        (".b", "hidden"),
+    ] {
+        let error = catalog.plan_folder(path).unwrap_err().to_string();
+        assert!(error.contains(reason), "{path}: {error}");
+    }
+    let error = catalog.plan_move(&[("a/x.txt", "a/new")]).unwrap_err();
+    assert!(error.to_string().contains("already a folder"), "{error}");
+}
+
+#[test]
+fn deleted_files_come_back_with_their_labels() {
+    let project = forest();
+    let mut catalog = project.open();
+    let label = ["textures/oak bark.png"];
+    catalog.set_label(&label, "hero", true).unwrap();
+    fs::create_dir(project.0.join("textures/empty")).unwrap();
+    catalog.refresh().unwrap();
+    let before = project.files();
+    let folders = catalog.folders_inside("").to_vec();
+
+    let id = catalog.remove(&["textures", "models/tree.bin"]).unwrap();
+    assert!(!project.0.join("textures").exists());
+    assert_eq!(find(&catalog, "label:hero"), Vec::<String>::new());
+    assert_eq!(
+        catalog.missing().len(),
+        3,
+        "who needs them is known at once"
+    );
+    let removed = catalog.removed().unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].id, id);
+    let names: Vec<_> = removed[0].files.iter().map(|(p, _)| p.as_str()).collect();
+    assert!(names.contains(&"textures/oak bark.png") && names.contains(&"models/tree.bin"));
+    assert_eq!(removed[0].folders, ["textures", "textures/empty"]);
+    assert!(removed[0].bytes() > 0);
+
+    // A new file in an old place is not replaced, and nothing comes back halfway.
+    project.write("models/tree.bin", "new");
+    let error = catalog.restore(&id).unwrap_err();
+    assert!(error.to_string().contains("already a file"));
+    assert!(!project.0.join("textures").exists());
+    fs::remove_file(project.0.join("models/tree.bin")).unwrap();
+
+    // It outlives the program.
+    let mut catalog = project.open();
+    catalog.restore(&id).unwrap();
+    assert_eq!(project.files(), before);
+    assert_eq!(catalog.folders_inside(""), folders);
+    assert_eq!(find(&catalog, "label:hero"), label);
+    assert!(catalog.removed().unwrap().is_empty());
+
+    let first = catalog.remove(&["models/tree.bin"]).unwrap();
+    let second = catalog.remove(&["textures/spare.png"]).unwrap();
+    let ids: Vec<String> = catalog
+        .removed()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(ids, [second.clone(), first.clone()], "the newest first");
+    catalog.give_up(&first).unwrap();
+    assert_eq!(catalog.removed().unwrap().len(), 1);
+    assert!(matches!(
+        catalog.restore(&first),
+        Err(AssetDbError::NotFound(_))
+    ));
+    for odd in ["..", "", "../../models", "00000000000000000000"] {
+        assert!(matches!(
+            catalog.give_up(odd),
+            Err(AssetDbError::NotFound(_))
+        ));
+    }
+    assert!(matches!(
+        catalog.remove(&["none"]),
+        Err(AssetDbError::NotFound(_))
+    ));
+    assert!(matches!(
+        catalog.remove(&[""]),
+        Err(AssetDbError::NotFound(_))
+    ));
+    assert!(catalog.remove(&[]).is_err());
+}
+
+#[test]
+fn labels_that_another_program_writes_are_taken_over() {
+    let project = forest();
+    let mut catalog = project.open();
+    catalog
+        .set_label(&["models/tree.bin"], "mine", true)
+        .unwrap();
+    assert!(!catalog.scan().run().unwrap().changed);
+    project.write(
+        ".broadsword/labels.json",
+        r#"{"models/tree.bin": ["mine", "theirs"]}"#,
+    );
+    let changes = catalog.refresh().unwrap();
+    assert!(changes.labels);
+    assert_eq!(find(&catalog, "label:theirs"), ["models/tree.bin"]);
+
+    // Half a file does not take labels away. Saving one makes it whole again.
+    project.write(".broadsword/labels.json", r#"{"models/tr"#);
+    catalog.refresh().unwrap();
+    assert_eq!(catalog.skipped().len(), 1);
+    assert_eq!(find(&catalog, "label:theirs"), ["models/tree.bin"]);
+    catalog
+        .set_label(&["models/tree.bin"], "more", true)
+        .unwrap();
+    catalog.refresh().unwrap();
+    assert_eq!(find(&project.open(), "label:theirs label:more").len(), 1);
+}
+
+#[test]
+fn references_in_plain_json_follow_moves() {
+    let project = Project::new();
+    let graph = r#"{ "clips": [ {"name": "walk.glb", "file" : "walk%20fast.glb", "at": 1.50},
+      {"name": "idle", "clip": {"file": "../b/idle.glb"}}, {"file": null} ] }"#;
+    let bank = r#"{"sounds": ["b/not_a_reference.wav"], "events": {"path": {"sound": "torch"},
+      "a": {"sound": "b/drip.wav"}, "b": {"path": "drip.wav"}, "c": {"sound": "gone.wav"}}}"#;
+    project.write("a/moves.graph", graph);
+    project.write("b/main.bank", bank);
+    for path in ["a/walk fast.glb", "b/idle.glb", "b/drip.wav"] {
+        project.write(path, path);
+    }
+    let graphs = JsonReferences {
+        extensions: &["graph"],
+        keys: &["file"],
+        project: None,
+    };
+    let banks = JsonReferences {
+        extensions: &["bank"],
+        keys: &["sound", "path"],
+        project: Some(project.0.clone()),
+    };
+    let mut catalog = Catalog::open(&project.0, vec![Arc::new(graphs), Arc::new(banks)]).unwrap();
+    catalog.refresh().unwrap();
+    assert_eq!(
+        catalog.uses("a/moves.graph"),
+        ["a/walk fast.glb", "b/idle.glb"]
+    );
+    assert_eq!(catalog.uses("b/main.bank"), ["b/drip.wav", "b/gone.wav"]);
+
+    let moves = [
+        ("a/walk fast.glb", "c/walk.glb"),
+        ("b/drip.wav", "b/drop.wav"),
+        ("b/idle.glb", "a/idle.glb"),
+    ];
+    let undo = catalog
+        .carry_out(catalog.plan_move(&moves).unwrap())
+        .unwrap();
+    assert_eq!(
+        project.read("a/moves.graph"),
+        graph
+            .replace("walk%20fast.glb", "../c/walk.glb")
+            .replace("../b/idle.glb", "idle.glb")
+    );
+    assert_eq!(
+        project.read("b/main.bank"),
+        bank.replace("b/drip.wav", "b/drop.wav")
+            .replace(r#""drip.wav""#, r#""drop.wav""#)
+    );
+    catalog.carry_out(undo).unwrap();
+    assert_eq!(project.read("a/moves.graph"), graph);
+    // A file that moves keeps finding the others.
+    let plan = catalog
+        .plan_move(&[("b/main.bank", "c/main.bank")])
+        .unwrap();
+    catalog.carry_out(plan).unwrap();
+    assert_eq!(catalog.uses("c/main.bank"), ["b/drip.wav", "b/gone.wav"]);
 }
