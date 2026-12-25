@@ -203,9 +203,26 @@ impl Scripts {
         }
     }
 
+    /// Closes all scripts whose editors are gone.
+    pub fn close_others(&mut self, open: impl Fn(&str) -> bool) {
+        let gone: Vec<String> = (self.open.iter())
+            .filter(|path| !open(path))
+            .cloned()
+            .collect();
+        for path in gone {
+            self.close(&path);
+        }
+    }
+
     /// Scripts whose files were written, here or by another program, since the last call.
     pub fn take_changed(&mut self) -> Vec<String> {
         std::mem::take(&mut self.changed)
+    }
+
+    /// A line of a script, as it is in its file.
+    pub fn line(&self, path: &str, line: usize) -> String {
+        let text = std::fs::read_to_string(self.root.join(path)).unwrap_or_default();
+        text.lines().nth(line).unwrap_or_default().to_owned()
     }
 
     /// Asks about a place in a script. The number is that of the answer.

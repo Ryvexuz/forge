@@ -771,7 +771,8 @@ impl ProjectScreen {
                     AssetKind::Animation
                     | AssetKind::SoundBank
                     | AssetKind::Effect
-                    | AssetKind::Screen,
+                    | AssetKind::Screen
+                    | AssetKind::Script,
                 ),
             ) => Some(Pick::Edit(path)),
             (_, Some(_)) => Some(Pick::Place(path)),

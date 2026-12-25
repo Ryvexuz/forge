@@ -528,6 +528,21 @@ impl Inspector {
                             picked = picked.or(rows.ui().add(button).clicked().then_some(id));
                         });
                     }
+                    // Every object can have one, so there is no question to ask first.
+                    let script = [
+                        ("edit_script", "Edit Script"),
+                        ("new_script", "New Script…"),
+                    ];
+                    let has = offered("edit_script");
+                    if let Some((id, name)) = script
+                        .into_iter()
+                        .find(|(id, _)| has == (*id == "edit_script"))
+                    {
+                        rows.section("Script text", |rows| {
+                            let button = Button::new(name).icon(Icon::Script);
+                            picked = picked.or(rows.ui().add(button).clicked().then_some(id));
+                        });
+                    }
                     rows.section("Add Part", |rows| {
                         picked = picked.or(missing(rows, &mut work, commands));
                     });

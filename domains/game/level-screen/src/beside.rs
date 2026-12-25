@@ -1,5 +1,5 @@
 //! Files with an editor of their own that are open beside the level, each in a
-//! panel: animation graphs, sound banks, particle effects and menus.
+//! panel: animation graphs, sound banks, particle effects, menus and scripts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -10,6 +10,7 @@ use graph_screen::GraphScreen;
 use live_link::level_document::AssetKind;
 use menu_screen::{Available, MenuScreen};
 use preview_stage::{Scene, Sheet};
+use script_screen::{ScriptScreen, Scripts, Wish};
 use sound_screen::{SoundScreen, Sounds};
 use studio_ui::{Icon, TextureId, Ui};
 
@@ -24,6 +25,7 @@ pub enum Editor {
     Bank(Box<SoundScreen>),
     Effect(Box<EffectScreen>),
     Menu(Box<MenuScreen>),
+    Script(Box<ScriptScreen>),
 }
 
 /// Calls the same function of every kind of editor.
@@ -34,6 +36,7 @@ macro_rules! each {
             Editor::Bank($screen) => $call,
             Editor::Effect($screen) => $call,
             Editor::Menu($screen) => $call,
+            Editor::Script($screen) => $call,
         }
     };
 }
@@ -54,6 +57,9 @@ impl Editor {
             }
             Some(AssetKind::Screen) => {
                 Self::Menu(Box::new(MenuScreen::open(session.root(), path)?))
+            }
+            Some(AssetKind::Script) => {
+                Self::Script(Box::new(ScriptScreen::open(session.root(), path)?))
             }
             _ => return Err(format!("`{path}` has no editor here")),
         })
@@ -87,7 +93,7 @@ impl Editor {
     fn scene(&self) -> Option<Scene<'_>> {
         match self {
             Self::Graph(graph) => graph.trial().scene(),
-            Self::Bank(_) | Self::Menu(_) => None,
+            Self::Bank(_) | Self::Menu(_) | Self::Script(_) => None,
             Self::Effect(effect) => effect.trial().scene(),
         }
     }
@@ -200,6 +206,17 @@ impl Beside {
         open.try_for_each(Editor::save)
     }
 
+    /// Where scripts lead, and from which one.
+    pub fn take_wishes(&mut self) -> Vec<(String, Wish)> {
+        let wishes = self.open.iter_mut().filter_map(|(path, editor)| {
+            let Editor::Script(script) = editor else {
+                return None;
+            };
+            Some((path.clone(), script.take_wish()?))
+        });
+        wishes.collect()
+    }
+
     /// Another program may have changed files.
     pub fn refresh(&mut self) {
         self.open.values_mut().for_each(Editor::refresh);
@@ -214,7 +231,13 @@ impl Beside {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, path: &str, session: &Session, files: &Files) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        path: &str,
+        session: &Session,
+        (files, scripts): (&Files, &mut Scripts),
+    ) {
         let Some(editor) = self.open.get_mut(path) else {
             return;
         };
@@ -224,6 +247,7 @@ impl Beside {
         ui.push_id(path, |ui| match editor {
             Editor::Graph(graph) => graph.show(ui, of(AssetKind::Model), picture),
             Editor::Effect(effect) => effect.show(ui, of(AssetKind::Texture), picture),
+            Editor::Script(script) => script.show(ui, scripts),
             Editor::Menu(menu) => {
                 let available = Available {
                     pictures: of(AssetKind::Texture),

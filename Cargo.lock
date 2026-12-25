@@ -3908,6 +3908,7 @@ name = "script-screen"
 version = "0.1.0"
 dependencies = [
  "game-script",
+ "regex",
  "script-check",
  "studio-ui",
 ]

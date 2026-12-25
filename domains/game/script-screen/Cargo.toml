@@ -10,6 +10,7 @@ description = "The editor for game scripts as a panel of Studio, and the scripts
 [dependencies]
 game-script = { path = "../../../platform/game-script" }
 script-check = { path = "../../../platform/script-check" }
+regex = "1"
 studio-ui = { path = "../../../platform/ui" }
 
 [lints]
