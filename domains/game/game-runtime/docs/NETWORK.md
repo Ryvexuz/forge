@@ -210,7 +210,7 @@ half of the way in four steps.
   away, or when the server has said nothing about it for three quarters of a second.
 - A body with a script that has `fixed_update` or `control` is left to the server, because nobody else
   knows what the script will do. A script that throws a body now and then is fine: that is corrected.
-- So is what is broken, carried, held by a joint, on wheels or in a cutscene.
+- So is what is broken, carried, held by a joint or in a cutscene.
 
 Measured with 100 ± 20 ms each way and 5 % loss, December 2026, in the tests of
 [pushing](../tests/world/net/pushing.rs), debug build:
@@ -224,6 +224,40 @@ Measured with 100 ± 20 ms each way and 5 % loss, December 2026, in the tests of
 | A ball that is kicked and rolls 20 m to a wall | none of 387 |
 | The server throws the crate aside at 4 m/s meanwhile | 1 correction of 9.8 cm |
 | How much more a crate jerks from frame to frame than it does at the server | less than 1 cm |
+
+### Driving
+
+A body that falls and has `control` is calculated ahead like a character: a car with `entity:drive`, a ball or a
+boat with `entity.velocity`. So a car answers the wheel in the same step. The server says in every snapshot exactly
+how it moves, where its pedals are, how fast its wheels turn and which gear is in, at most 94 bytes. What the car pushes falls on the player's computer as well,
+from further away the faster it is, also cars in which nobody sits.
+
+Cars that others drive near to the player's are calculated ahead too, up to 12 of them from 60 m on, or everybody
+would see themselves metres in front: at 100 km/h and 100 ms to the server that is a lead of ten metres. What the
+others do in the meantime nobody knows, so their cars go on with the pedals and the gear as they last were. If the server says
+that one is more than 10 cm, 2°, 0.5 m/s or 0.3 rad/s off, all of that is played again with the new pedals, and the
+picture slides there. `net.raycast` looks for these cars, and for whoever sits in them, where they are when the shot
+falls, because that is where the shooter sees them.
+
+- This goes for `vehicle`s that are driven in `control` or by events. One with a script that has `fixed_update` is
+  shown late, like everything of others.
+- A car that a joint holds, such as one with a trailer, is left to the server.
+- Whoever walks sees all cars late. So does everybody who only looks on.
+
+Measured with 100 ± 20 ms each way and 5 % loss, December 2026, in the tests of
+[driving](../tests/world/net/driving.rs):
+
+| | |
+| --- | --- |
+| A car answers the pedal, for whoever drives it | 3 steps, which is how long it takes to move 1 cm |
+| The same at the server | 15 steps |
+| Corrections in 20 s with up to 91 km/h over bumps and a ramp | none in 582 comparisons |
+| The same into a parked car that hits another | 3, of 4 cm at most, and 1 of those cars |
+| Through a wall of 12 crates at 50 km/h | none of the car, 5 in 601 comparisons of the crates, 10 cm at most |
+| Another car with gears next to the own at 85 km/h, straight on | 2 cm from where it is at the server |
+| The same while both weave | 28 cm; 20 corrections in 266 comparisons, 54 cm at most |
+| The same while one hits the other | 8 cm |
+| Shots at the other car at that speed | 39 of 40 hit |
 
 ### Hits
 
@@ -282,7 +316,7 @@ Over 100 ± 20 ms with 5 % loss, from the tests in [tests/world/net](../tests/wo
   after the way to the server and back. Whole things answer at once.
 - Two players who push the same crate at once see it corrected again and again, because each sees the
   other late.
-- Vehicles and other things that a script drives through physics are not calculated ahead.
+- What others drive without wheels, such as boats, is shown late. So is a car with a trailer for whoever drives it.
 - Voice, matchmaking beyond the local network, and ways through home routers. Whoever hosts at home for
   others outside has to open the UDP port.
 - Taking over the server when the host leaves.

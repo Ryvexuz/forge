@@ -117,7 +117,10 @@ fn capi_round_trip_through_extern_c() {
     let rc_ver = unsafe { mediaio_h264_version(ver_buf.as_mut_ptr(), ver_buf.len(), &mut ver_len) };
     assert_eq!(rc_ver, MEDIAIO_OK);
     let ver_str = std::str::from_utf8(&ver_buf[..ver_len]).unwrap();
-    assert!(ver_str.starts_with("ffmpeg 9.1"), "unexpected C API version {ver_str}");
+    assert!(
+        ver_str.starts_with("ffmpeg 9.1"),
+        "unexpected C API version {ver_str}"
+    );
 
     // 4. Error handling: NULL pointers, buffer too small, zero length, bad format
     // SAFETY: Testing explicit null input pointer handling in `mediaio_png_decode_rgba8`.
@@ -435,8 +438,14 @@ mod codec_abi {
                 v.swresample
             )
         );
+        // Builds of FFmpeg's release branch report `n9.1-...`, which the
+        // pinned Windows package is and the command line check accepts too.
+        let release = s.strip_prefix("ffmpeg ").expect("ffmpeg prefix");
         assert!(
-            s.starts_with("ffmpeg 9.1"),
+            release
+                .strip_prefix('n')
+                .unwrap_or(release)
+                .starts_with("9.1"),
             "unexpected FFmpeg release: {s}"
         );
         assert!(s.contains(" avcodec=63."), "unexpected avcodec major: {s}");

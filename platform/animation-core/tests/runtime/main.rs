@@ -2,6 +2,7 @@
 //! clips are built, not read back from the code under test.
 
 mod aim;
+mod balance;
 mod blend;
 mod dangle;
 mod data;

@@ -1,5 +1,6 @@
 //! Sim's bounded Matrix Lang editor. Only source and cursor positions enter
 //! history. Results belong to one successful, whole-document evaluation.
+use foundation::path::Canonical as _;
 use crate::{
     DesktopStudioApp, audio_mix::local, modes_ui::ModeUiAction, studio_shell::StudioMode,
     win32_host::HostEvent as Event,
@@ -77,7 +78,7 @@ fn read(path: &Path) -> Result<String, String> {
     if !info.is_file() || info.len() > MAX_BYTES {
         return Err("Expected a regular .book file up to 16 KiB".into());
     }
-    local(&path.canonicalize().map_err(err)?)?;
+    local(&path.canonical().map_err(err)?)?;
     let mut text = String::new();
     File::open(path)
         .map_err(err)?

@@ -80,8 +80,8 @@ const DIAGNOSTIC_EXTENSIONS: &[&str] = &["rs", "py", "pyi", "json", "ll", "toml"
 /// `path` relative to `root` with `/` separators, or the full path when it is
 /// not below `root`. Both sides are compared as given and canonicalized.
 pub(crate) fn rel_path(root: &Path, path: &Path) -> String {
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let canon_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canon_root = foundation::path::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_path = foundation::path::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let stripped = canon_path
         .strip_prefix(&canon_root)
         .or_else(|_| path.strip_prefix(root));

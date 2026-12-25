@@ -1005,7 +1005,7 @@ impl WorkflowExecutionReport {
             });
         }
 
-        let canonical_root = fs::canonicalize(root).map_err(|e| {
+        let canonical_root = foundation::path::canonicalize(root).map_err(|e| {
             WorkflowReportError::Io(format!(
                 "cannot canonicalize sandbox root '{}': {e}",
                 root.display()
@@ -1096,7 +1096,7 @@ impl WorkflowExecutionReport {
                 path: relative_path.to_owned(),
                 reason: "target path has no parent directory".to_owned(),
             })?;
-        let canonical_parent = fs::canonicalize(parent).map_err(|e| {
+        let canonical_parent = foundation::path::canonicalize(parent).map_err(|e| {
             WorkflowReportError::Io(format!(
                 "failed to canonicalize parent for '{relative_path}': {e}"
             ))

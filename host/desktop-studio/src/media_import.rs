@@ -13,6 +13,7 @@
 //!   [`DesktopStudioApp::media_footage`] reports it, its frames fail with the
 //!   same message, and exports are refused until it is fixed.
 
+use foundation::path::Canonical as _;
 use crate::{DesktopStudioApp, audio_mix::local, studio_shell::MediaClip};
 use mediaio::{
     audio::{AudioBuffer, AudioSampleFormat, Pcm16StereoResampler},
@@ -349,7 +350,7 @@ impl ExportSources {
             return Ok(());
         }
         let resolve = |path: &Path| {
-            path.canonicalize()
+            path.canonical()
                 .or_else(|err| match err.kind() {
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
                         // An unsaved or removed file may still have a real
@@ -357,7 +358,7 @@ impl ExportSources {
                         let absolute = std::path::absolute(path)?;
                         if let (Some(parent), Some(name)) =
                             (absolute.parent(), absolute.file_name())
-                            && let Ok(folder) = parent.canonicalize()
+                            && let Ok(folder) = parent.canonical()
                         {
                             return Ok(folder.join(name));
                         }
@@ -527,6 +528,41 @@ pub(crate) fn check_video_header(path: &Path, access: &MediaAccess) -> Result<()
     probe(path, false, access)
         .map(|_| ())
         .map_err(|error| error.report().to_string())
+}
+
+/// Refuses footage that names other files, such as a playlist. A copy of it
+/// alone would not play.
+pub(crate) fn check_self_contained(path: &Path) -> Result<(), String> {
+    const NAMES_OTHER_FILES: [&str; 8] = [
+        "applehttp",
+        "avisynth",
+        "concat",
+        "dash",
+        "hls",
+        "imf",
+        "sdp",
+        "vapoursynth",
+    ];
+    local(path)?;
+    ffmpeg(path).map_err(|e| e.to_string())?;
+    let format = match probe_file(path, &LIMITS) {
+        Ok(info) => info.format_name,
+        // The WAV files FFmpeg's demuxer refuses are read by `read_wav`.
+        Err(e) => match read_wav(path, &MediaAccess::default(), None) {
+            Ok(Some(_)) => return Ok(()),
+            _ => return Err(unusable(path, e).to_string()),
+        },
+    };
+    let numbered = path.to_string_lossy().contains('%');
+    if format
+        .split(',')
+        .any(|name| NAMES_OTHER_FILES.contains(&name) || (name == "image2" && numbered))
+    {
+        return Err(format!(
+            "it is a {format} list of other files. Bind the clip to the media file itself"
+        ));
+    }
+    Ok(())
 }
 
 /// Read the file's header without decoding it.

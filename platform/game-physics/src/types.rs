@@ -154,6 +154,11 @@ pub struct BodySpec {
     pub continuous: bool,
     /// World axes (x, y, z) a dynamic body may not turn about.
     pub locked_rotation: [bool; 3],
+    /// World axes a dynamic body may not move along.
+    pub locked_translation: [bool; 3],
+    /// Where the mass of a dynamic body is, in the entity's space at scale 1. How hard it is to
+    /// turn about that still goes by the shape. `None` is the middle of the shape.
+    pub centre: Option<Vec3>,
     /// Without one the mass is spread as if the collision shape were solid.
     pub mass_frame: Option<MassFrame>,
     pub gravity_scale: f32,
@@ -178,6 +183,8 @@ impl BodySpec {
             sleep_after: 0.5,
             continuous: false,
             locked_rotation: [false; 3],
+            locked_translation: [false; 3],
+            centre: None,
             mass_frame: None,
             gravity_scale: 1.0,
             linear_damping: 0.0,
@@ -355,6 +362,20 @@ pub struct VehicleSpec {
     pub grip: f32,
     /// Aerodynamic drag, newtons per (m/s)².
     pub drag: f32,
+    /// How hard the air presses it down, newtons per (m/s)².
+    pub down_force: f32,
+    /// How much harder an axle is to tilt than its springs are to press, from
+    /// 0 for none.
+    pub stabilizer: f32,
+    /// How firmly the driven wheels of an axle turn together: 0 lets one spin
+    /// alone, 1 not at all.
+    pub lock: f32,
+    /// How far the tyres tilt it in bends and when it brakes: 0 leaves it
+    /// level, 1 is all that its shape and mass do.
+    pub roll: f32,
+    /// Forward gears. The first gives the full drive force, the last ends at
+    /// top speed. With none the force falls evenly.
+    pub gears: u8,
     /// It faces the -z of its body instead of +z.
     pub backwards: bool,
 }
@@ -367,6 +388,23 @@ pub struct VehicleInput {
     pub steer: f32,
     /// 0 to 1.
     pub brake: f32,
+    /// Holds the wheels that are not steered, or all if every one is. 0 to 1.
+    pub hand_brake: f32,
+    /// -1 for reverse, 0 for none, or from 1. Without it the gears change by
+    /// themselves, and throttle against the way it goes brakes.
+    pub gear: Option<i8>,
+}
+
+/// What of a vehicle goes on by itself, next to its body and input: for saving
+/// it and for playing steps again.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct VehicleMotion {
+    /// How fast each wheel turns, forwards, in radians per second.
+    pub wheels: Vec<f32>,
+    /// -1 for reverse, 0 for none.
+    pub gear: i8,
+    /// Seconds until the gear is in.
+    pub shift: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -378,6 +416,14 @@ pub struct WheelState {
     /// Angle steered from straight ahead, positive to the right.
     pub steer: f32,
     pub on_ground: bool,
+    /// What it stands on, if that has an id.
+    pub ground: Option<Id>,
+    /// Where it touches that, and which way is up there.
+    pub contact: Option<(Vec3, Vec3)>,
+    /// In newtons.
+    pub load: f32,
+    /// How the tyre slides over the ground along and across, in m/s.
+    pub slides: [f32; 2],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -386,6 +432,10 @@ pub struct VehicleState {
     pub speed: f32,
     /// In the order of the spec.
     pub wheels: Vec<WheelState>,
+    /// -1 for reverse, 0 without gears.
+    pub gear: i8,
+    /// How fast the engine turns, in parts of the most.
+    pub turns: f32,
 }
 
 /// A joint between two bodies. Anchors and axes are in world space, with the

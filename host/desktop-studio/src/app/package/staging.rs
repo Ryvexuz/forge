@@ -79,6 +79,12 @@ impl PackageStage {
             .map_err(|e| io_error(path, e))
     }
 
+    /// Lets go of every staged file before the tree moves as one folder.
+    pub(super) fn close_files(&mut self) -> Result<(), String> {
+        self.check_dirs()?;
+        self.files.close("game package")
+    }
+
     pub(super) fn published(&mut self) -> Result<(), String> {
         // The new files are now live. Do not look for them in the stage.
         self.files = StagedFiles::default();

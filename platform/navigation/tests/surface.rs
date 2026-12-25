@@ -8,7 +8,7 @@ use common::*;
 use foundation::rng::Rng;
 use foundation::vec::Vec3;
 use navigation::{
-    AgentShape, BuildSettings, Error, Filter, Geometry, Link, NavMesh, PathError, Volume,
+    AgentShape, BuildSettings, Error, Filter, Geometry, Link, NavMesh, PathError, PathQuery, Volume,
 };
 
 #[test]
@@ -719,6 +719,43 @@ fn nothing_walks_inside_a_solid_body() {
     assert!(mesh.rebuild().failed.is_empty());
     let ground = |z| mesh.nearest(v(6.0, 0.0, z), extent, &Filter::default());
     assert!(ground(2.5).is_none() && ground(6.0).is_some() && ground(9.5).is_none());
+}
+
+#[test]
+fn a_way_looked_for_a_piece_at_a_time_is_the_same_way() {
+    let mut geometry = floor_only(40.0, 40.0);
+    solid(&mut geometry, v(20.0, 0.0, -1.0), v(21.0, 3.0, 35.0));
+    let mut mesh = build(geometry);
+    let (from, to) = (v(2.0, 0.0, 2.0), v(38.0, 0.0, 2.0));
+    let filter = Filter::default();
+    let pieces = |mesh: &NavMesh, query: &mut PathQuery| {
+        for piece in 1..1000 {
+            let (used, found) = mesh.advance_path(query, 4);
+            if let Some(found) = found {
+                return (piece, found);
+            }
+            assert!(used <= 4, "{used}");
+        }
+        panic!("it never ended");
+    };
+    let mut query = PathQuery::new(from, to, filter.clone());
+    let (taken, found) = pieces(&mesh, &mut query);
+    assert!(taken > 2, "{taken}");
+    assert_eq!(found.unwrap(), mesh.find_path(from, to, &filter).unwrap());
+
+    // The wall grows while it is looked for: what comes out goes around the wall as it is then.
+    let mut query = PathQuery::new(from, to, filter.clone());
+    assert!(mesh.advance_path(&mut query, 4).1.is_none());
+    let mut more = Geometry::default();
+    solid(&mut more, v(20.0, 0.0, 34.0), v(21.0, 3.0, 41.0));
+    mesh.set_source(100, Arc::new(more)).unwrap();
+    mesh.rebuild();
+    let found = pieces(&mesh, &mut query).1.unwrap();
+    assert!(!found.complete, "{found:?}");
+
+    let mut query = PathQuery::new(v(2.0, 30.0, 2.0), to, filter);
+    let found = pieces(&mesh, &mut query).1;
+    assert_eq!(found, Err(PathError::StartOffMesh));
 }
 
 #[test]

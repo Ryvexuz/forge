@@ -377,12 +377,16 @@ declare input: {
 	hold_mouse: (held: boolean) -> (),
 	-- Where the pointer is, as shares of the width and height of the picture from its top left
 	-- corner. Nil while the game holds the mouse and when it is outside. For one computer only, like
-	-- the two below, so not in `control`.
+	-- the three below, so not in `control`.
 	mouse: () -> (number?, number?),
 	-- What the player used last.
 	device: () -> "keyboard" | "gamepad",
+	-- Whose gamepad it is that was used last, for pictures of its buttons. `other` works but is
+	-- unknown. Nil without a gamepad.
+	gamepad: () -> ("xbox" | "playstation" | "nintendo" | "other")?,
 	-- What drives an action on a device, by default the one that was used last: a name to read, such
-	-- as `Left mouse button`, and the control as in `input.toml`, such as `mouse:left`.
+	-- as `Left mouse button`, and the control as in `input.toml`, such as `mouse:left`. The names of
+	-- buttons are those on the gamepad in use: `pad:south` is `A`, `Cross`, `B` or `Bottom button`.
 	controls: (
 		action: string,
 		device: ("keyboard" | "gamepad")?
@@ -470,6 +474,11 @@ declare game: {
 	speed: () -> number,
 	-- Ends the program. The game is saved.
 	quit: () -> (),
+	-- How much work a picture is on this computer, for a menu with settings. "high" at first.
+	set_quality: (level: "low" | "medium" | "high" | "best") -> (),
+	-- How many milliseconds the graphics card may take for a picture before it is drawn with fewer
+	-- pixels. 8 at first, which is half of the time at 60 pictures a second. nil is no limit.
+	set_gpu_time: (ms: number?) -> (),
 }
 
 -- Playing together. A player is a number from 1 on.
@@ -520,8 +529,11 @@ declare net: {
 
 -- The ground that walkers walk on. `size` names a navigation size of the level.
 declare nav: {
-	-- Corners of the way, and whether it reaches `to`.
+	-- Corners of the way, and whether it reaches `to`. The step waits for it.
 	path: (from: vector, to: vector, options: { size: string? }?) -> ({ vector }, boolean),
+	-- The same, looked for a piece in each step while the task waits, so that a long way holds up
+	-- nothing. Only inside task.spawn, task.delay or task.every.
+	path_async: (from: vector, to: vector, options: { size: string? }?) -> ({ vector }, boolean),
 	-- The closest point on the ground within `reach` metres, usually 4.
 	nearest: (point: vector, reach: number?, options: { size: string? }?) -> vector?,
 	-- A point that can be walked to, from the seeded random numbers of the script.

@@ -5,6 +5,7 @@ pub mod desktop;
 #[cfg(any(windows, test))]
 mod dib;
 pub mod events;
+pub mod gamepad;
 pub mod host;
 pub mod latency;
 #[cfg(target_os = "linux")]

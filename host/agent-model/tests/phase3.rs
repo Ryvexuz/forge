@@ -142,7 +142,7 @@ fn preview_through_eval_export_and_cli() {
         let path = get(&d, &["preview_path"]).as_str().unwrap().to_string();
         assert_eq!(
             std::path::Path::new(&path),
-            std::fs::canonicalize(&out).unwrap().join("preview.png")
+            foundation::path::canonicalize(&out).unwrap().join("preview.png")
         );
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(png_dims(&bytes), (512, 512));

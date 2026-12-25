@@ -14,6 +14,8 @@ function on_event(name)
     local crate = world.find("Crate")
     if name == "take" then
         crate:attach_to(entity, { joint = "arm.r", position = vector.create(0, -0.4, 0) })
+    elseif name == "reach" then
+        crate:attach_to(entity, { joint = "arm.r", position = vector.create(0, -0.4, 0), seconds = 0.5 })
     elseif name == "throw" then
         crate:detach()
         -- Away from the hero, who looks along x.
@@ -99,6 +101,36 @@ fn everybody_sees_the_crate_in_the_hand_and_who_comes_later_does_too() {
     for guest in &table.guests {
         assert_eq!(guest.world().carrier(2), None);
         same_world(&table.server, guest);
+    }
+}
+
+#[test]
+fn everybody_sees_it_get_into_the_hand() {
+    let mut table = table("carry-reach");
+    table.join(1);
+    table.join(2);
+    table.all_playing();
+    table.wait(60);
+    let me = table.guests[0].world().local_player().unwrap();
+    let hero = own(&table.server, me).unwrap();
+    let hand = Vec3::new(0.0, -0.4, 0.0);
+    let far = |guest: &Game| (drawn(guest, 2) - at_arm(guest, hero, hand)).length();
+    let whole = far(&table.guests[0]);
+    assert!(whole > 1.0, "{whole}");
+    table.server.send_event(Some(hero), event("reach"));
+    // Nobody sees it jump there, and it does not stop on the way.
+    let mut middle = [0; 2];
+    for _ in 0..120 {
+        table.frame();
+        for (guest, middle) in table.guests.iter().zip(&mut middle) {
+            let part = far(guest) / whole;
+            *middle += usize::from((0.1..0.9).contains(&part));
+        }
+    }
+    assert!(middle.iter().all(|n| (10..40).contains(n)), "{middle:?}");
+    for guest in &table.guests {
+        assert_eq!(guest.world().carrier(2), Some(hero));
+        near(drawn(guest, 2), at_arm(guest, hero, hand), 2e-3);
     }
 }
 

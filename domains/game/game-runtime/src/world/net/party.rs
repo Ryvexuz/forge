@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use game_script::{
-    AnimationRequest, Call, CallTarget, EffectChange, EffectRequest, EntityId, Goal, GraphValue,
-    MusicRequest, NetRules, PlayerId, PlayerInfo, Push, Side, SoundRequest, StingerRequest,
+    AnimationRequest, Blow, Call, CallTarget, EffectChange, EffectRequest, EntityId, Goal,
+    GraphValue, MusicRequest, NetRules, PlayerId, PlayerInfo, Side, SoundRequest, StingerRequest,
 };
 
 use super::super::models::GraphSaid;
@@ -123,8 +123,8 @@ pub struct News {
     pub tuned: Vec<(u64, EffectChange)>,
     /// Effects that were stopped.
     pub ended: Vec<u64>,
-    /// Blows on those who stood, and how stiff they were.
-    pub blows: Vec<(EntityId, Push, f32)>,
+    /// Blows on those who stood.
+    pub blows: Vec<(EntityId, Blow)>,
     pub calls: Vec<NewCall>,
 }
 
@@ -161,6 +161,8 @@ pub struct Party {
     pub risen: BTreeMap<EntityId, f32>,
     pub past: Past,
     pub sights: BTreeMap<PlayerId, Sight>,
+    /// Cars that a player sees at the same time as their own, and not later.
+    pub rivals: BTreeMap<PlayerId, BTreeSet<EntityId>>,
     /// Entities of players who left for good. They are nobody's once scripts have heard of it.
     pub leaving: Vec<(EntityId, PlayerId)>,
 }
@@ -208,6 +210,7 @@ impl Party {
             risen: BTreeMap::new(),
             past: Past::default(),
             sights: BTreeMap::new(),
+            rivals: BTreeMap::new(),
             leaving: Vec::new(),
         }
     }
@@ -223,6 +226,7 @@ impl Party {
         self.rules.clear();
         self.predicted.clear();
         self.pushed.clear();
+        self.rivals.clear();
         self.clips.clear();
         self.graph_values.clear();
         self.goals.clear();

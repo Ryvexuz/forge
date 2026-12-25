@@ -90,8 +90,9 @@ pub(super) struct Cascade {
 }
 
 impl Cascade {
-    /// `depths` are the lowest and highest point along the sun.
-    fn new(axes: [Vec3; 3], center: [f32; 2], reach: f32, [lo, hi]: [f32; 2]) -> Self {
+    /// The range is from the lowest to the highest point along the sun, and `size` how many texels
+    /// the map has along a side.
+    fn new(axes: [Vec3; 3], center: [f32; 2], reach: f32, [lo, hi]: [f32; 2], size: u32) -> Self {
         let (lo, hi) = if lo < hi { (lo, hi) } else { (0.0, 1.0) };
         let (lo, hi) = (
             ((lo - 1.0) / 8.0).floor() * 8.0,
@@ -109,7 +110,7 @@ impl Cascade {
         m[15] = 1.0;
         Self {
             matrix: m,
-            texel: 2.0 * reach / MAP_SIZE as f32,
+            texel: 2.0 * reach / size as f32,
             axes,
             center,
             reach,
@@ -123,11 +124,6 @@ impl Cascade {
             && dot(center, self.axes[2]) + radius > self.floor
     }
 }
-
-/// How many shadow maps local lights share.
-pub const MAX_LAMP_TILES: usize = 8;
-/// Four of them make one layer of the shadow texture.
-pub(super) const LAMP_LAYERS: usize = MAX_LAMP_TILES / 4;
 
 /// The view of one shadow map of a local light.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,7 +139,7 @@ pub(super) struct Tile {
 }
 
 impl Tile {
-    fn new(light: &super::PointLight, forward: Vec3, up: Vec3, tan: f32) -> Self {
+    fn new(light: &super::PointLight, [forward, up]: [Vec3; 2], tan: f32, size: u32) -> Self {
         let right = unit(cross(forward, up), [1.0, 0.0, 0.0]);
         let up = cross(right, forward);
         let far = light.range.max(0.01);
@@ -165,7 +161,7 @@ impl Tile {
         m[14] -= b;
         Self {
             matrix: m,
-            texel: 2.0 * tan / (MAP_SIZE / 2) as f32,
+            texel: 2.0 * tan / size as f32,
             eye: light.position,
             axes: [right, up, forward],
             tan,
@@ -173,8 +169,18 @@ impl Tile {
         }
     }
 
-    /// The maps that a light needs: one for each side it shines to.
-    pub(super) fn all(light: &super::PointLight) -> Vec<Self> {
+    /// How many maps a light needs: one for each side it shines to.
+    pub(super) fn count(light: &super::PointLight) -> usize {
+        let narrow = light.cone.is_some_and(|cone| cone.outer < 1.2);
+        if light.panel.is_some() || narrow {
+            1
+        } else {
+            6
+        }
+    }
+
+    /// Those maps, `size` texels wide.
+    pub(super) fn all(light: &super::PointLight, size: u32) -> Vec<Self> {
         let upright = |v: Vec3| {
             if v[1].abs() > 0.99 {
                 [0.0, 0.0, 1.0]
@@ -185,13 +191,13 @@ impl Tile {
         if let Some(panel) = light.panel {
             let forward = unit(cross(panel.across, panel.along), [0.0, -1.0, 0.0]);
             // What it lights at more grazing angles than 72 degrees gets hardly any light.
-            return vec![Self::new(light, forward, upright(forward), 3.0)];
+            return vec![Self::new(light, [forward, upright(forward)], 3.0, size)];
         }
         match light.cone {
-            Some(cone) if cone.outer < 1.2 => {
+            Some(cone) if Self::count(light) == 1 => {
                 let forward = unit(cone.direction, [0.0, -1.0, 0.0]);
                 let tan = cone.outer.max(0.01).tan() * 1.03;
-                vec![Self::new(light, forward, upright(forward), tan)]
+                vec![Self::new(light, [forward, upright(forward)], tan, size)]
             }
             // A little overlap leaves room for soft edges.
             _ => [0, 1, 2]
@@ -200,7 +206,7 @@ impl Tile {
                 .map(|(axis, side)| {
                     let mut forward = [0.0; 3];
                     forward[axis] = side;
-                    Self::new(light, forward, upright(forward), 1.03)
+                    Self::new(light, [forward, upright(forward)], 1.03, size)
                 })
                 .collect(),
         }
@@ -290,6 +296,7 @@ pub(super) fn one_cascade(
     view: &View,
     sun: Vec3,
     parts: &[(Vec3, f32, Vec3)],
+    size: u32,
 ) -> [Cascade; CASCADES] {
     let axes = sun_axes(sun);
     let seen = parts.iter().filter(|(c, r, _)| view.sees(*c, *r));
@@ -315,27 +322,29 @@ pub(super) fn one_cascade(
         .fold(0.0, f32::max);
     // In steps, so that shadows keep still while the view moves a little.
     let half = ((half.max(0.01).log2() * 4.0).ceil() / 4.0).exp2();
-    let reach = half * (1.0 + 12.0 / MAP_SIZE as f32);
-    let texel = 2.0 * reach / MAP_SIZE as f32;
+    let reach = half * (1.0 + 12.0 / size as f32);
+    let texel = 2.0 * reach / size as f32;
     let center = bounds.map(|b| (0.5 * (b[0] + b[1]) / texel).round() * texel);
     let inside = parts
         .iter()
         .map(|(c, r, _)| (*c, *r))
         .filter(|(c, r)| (0..2).all(|k| (dot(*c, axes[k]) - center[k]).abs() < reach + r));
     let depths = depth_range(inside, sun);
-    let nowhere = Cascade::new(axes, [1e7; 2], 1.0, [0.0, 1.0]);
+    let nowhere = Cascade::new(axes, [1e7; 2], 1.0, [0.0, 1.0], size);
     let mut out = [nowhere; CASCADES];
-    out[0] = Cascade::new(axes, center, reach, depths);
+    out[0] = Cascade::new(axes, center, reach, depths, size);
     out
 }
 
-/// `still` and `all` are depth ranges of what never moves and of the whole scene.
+/// `still` and `all` are depth ranges of what never moves and of the whole scene. Each map is `size`
+/// texels wide.
 pub(super) fn cascades(
     view: &View,
     sun: Vec3,
     distance: f32,
     still: [f32; 2],
     all: [f32; 2],
+    size: u32,
 ) -> [Cascade; CASCADES] {
     let axes = sun_axes(sun);
     let distance = distance.max(1.0);
@@ -354,10 +363,10 @@ pub(super) fn cascades(
         let last = i == CASCADES - 1;
         let radius = (radius * 16.0).ceil() / 16.0 * if last { 1.0 + SLACK } else { 1.0 };
         // Room for the filter at the border.
-        let reach = radius * (1.0 + 12.0 / MAP_SIZE as f32);
-        let texel = 2.0 * reach / MAP_SIZE as f32;
+        let reach = radius * (1.0 + 12.0 / size as f32);
+        let texel = 2.0 * reach / size as f32;
         let step = if last {
-            texel * (0.5 * SLACK * MAP_SIZE as f32).floor()
+            texel * (0.5 * SLACK * size as f32).floor()
         } else {
             texel
         };
@@ -365,7 +374,7 @@ pub(super) fn cascades(
         let middle: Vec3 = std::array::from_fn(|k| view.eye[k] + view.forward[k] * ahead);
         let center = [0, 1].map(|k| (dot(middle, axes[k]) / step).round() * step);
 
-        Cascade::new(axes, center, reach, if last { still } else { all })
+        Cascade::new(axes, center, reach, if last { still } else { all }, size)
     })
 }
 
@@ -393,7 +402,7 @@ mod tests {
                 1.05,
             );
             let view = View::new(&camera, 16.0 / 9.0);
-            let now = cascades(&view, sun, 100.0, range, range);
+            let now = cascades(&view, sun, 100.0, range, range, MAP_SIZE);
             for (i, c) in now.iter().enumerate() {
                 let start = if i == 0 {
                     view.near
@@ -441,7 +450,7 @@ mod tests {
             ([25.0 + 18.0, 9.0 + 20.0, -50.0 + 12.0], 1.0),
         ];
         let parts = spheres.map(|(center, radius)| (center, radius, [radius; 3]));
-        let [all, rest @ ..] = one_cascade(&view, sun, &parts);
+        let [all, rest @ ..] = one_cascade(&view, sun, &parts, MAP_SIZE);
         for (center, radius) in spheres {
             assert!(all.holds(center, radius));
             assert!(rest.iter().all(|c| !c.holds(center, radius)));
@@ -461,7 +470,7 @@ mod tests {
         let floor = [([0.0; 3], 710.0, [500.0, 0.1, 500.0])];
         for forward in [[0.0, -1.0, 0.0], unit([0.3, -0.8, -0.5], [0.0; 3])] {
             let camera = Camera::orthographic([3.0, 9.0, 2.0], forward, [0.0, 0.0, -1.0], 4.0);
-            let [all, ..] = one_cascade(&View::new(&camera, 1.5), sun, &floor);
+            let [all, ..] = one_cascade(&View::new(&camera, 1.5), sun, &floor, MAP_SIZE);
             assert!(all.texel < 0.012, "{}", all.texel);
         }
         let camera = Camera::orthographic([0.0, 9.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0], 4.0);
@@ -474,7 +483,7 @@ mod tests {
     fn depth_grows_away_from_the_sun() {
         let sun = [0.0, 1.0, 0.0];
         let view = View::new(&Camera::look_at([0.0, 5.0, 10.0], [0.0; 3], 1.0), 1.0);
-        for c in cascades(&view, sun, 50.0, [0.0, 30.0], [0.0, 30.0]) {
+        for c in cascades(&view, sun, 50.0, [0.0, 30.0], [0.0, 30.0], MAP_SIZE) {
             let [high, low] = [30.0, 0.0].map(|y| project(&c, [0.0, y, 0.0])[2]);
             assert!(high >= 0.0 && high < low && low <= 1.0, "{high} {low}");
         }

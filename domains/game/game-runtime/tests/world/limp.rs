@@ -7,7 +7,8 @@ use game_script::{CarryHost as _, EntityId, GameHost as _, LimpHost as _, Ray};
 use crate::parts::{WALKER, plates, walk};
 use crate::support::{Folder, cube, key_and_door, position, start, step, wait};
 
-const FLOOR: &str = "entity 100 \"Floor\"\n  position 0 -0.5 0\n  collider box 200 1 200 static\n";
+pub const FLOOR: &str =
+    "entity 100 \"Floor\"\n  position 0 -0.5 0\n  collider box 200 1 200 static\n";
 
 /// How somebody stands: the origin is in the middle of the body.
 pub const GUY: &str = "  model figure animation \"idle\"\n  \
@@ -506,6 +507,43 @@ fn whoever_struggles_follows_what_is_played() {
 const WORKER: &str =
     "  collider capsule 0.35 1.8 character 80 friction 0 bounce 0\n  script catches\n";
 
+/// The model `worker`, with its pictures.
+pub fn worker_model(folder: &Folder) -> Vec<(String, String)> {
+    let foundry = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/foundry");
+    let mut assets = vec![("worker".to_owned(), "models/worker_1.glb".to_owned())];
+    for cloth in ["cloth", "metal", "iron", "paint"] {
+        assets.extend(["color", "rough", "normal"].map(|kind| {
+            let name = format!("{cloth}_{kind}");
+            let file = format!("textures/{name}.jpg");
+            (name, file)
+        }));
+    }
+    for (_, file) in &assets {
+        folder.write(file, &std::fs::read(foundry.join(file)).unwrap());
+    }
+    assets
+}
+
+/// A level with workers whose script is `catches`.
+pub fn workers(name: &str, script: &str, body: &str) -> (Folder, Game) {
+    let folder = Folder::new(name);
+    let mut assets = worker_model(&folder);
+    folder.write("catches.luau", script.as_bytes());
+    assets.push(("catches".to_owned(), "catches.luau".to_owned()));
+    let assets: Vec<(&str, &str)> = assets.iter().map(|(n, p)| (&**n, &**p)).collect();
+    let game = start(&folder.level("catch", &assets, body));
+    (folder, game)
+}
+
+/// Worker N, and their figure as entity 200 + N.
+pub fn worker(n: u64, at: &str, rest: &str) -> String {
+    format!(
+        "entity {n} \"Worker {n}\"\n  position {at}\n{WORKER}{rest}\
+         entity {} \"Figure {n}\"\n  parent {n}\n  position 0 -0.9 0\n  model worker animation \"idle\"\n",
+        n + 200,
+    )
+}
+
 const CATCHES: &str = r#"
 function on_event(name)
     local how = { stiff = 0.6, protect = entity:get("protects") }
@@ -534,25 +572,7 @@ fn hands_go_ahead_of_somebody_who_falls_and_the_head_stays_behind() {
             );
         }
     }
-    let folder = Folder::new("limp-catch");
-    let foundry = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/foundry");
-    let mut assets = vec![
-        ("worker".to_owned(), "models/worker_1.glb".to_owned()),
-        ("catches".to_owned(), "catches.luau".to_owned()),
-    ];
-    for cloth in ["cloth", "metal", "iron", "paint"] {
-        assets.extend(["color", "rough", "normal"].map(|kind| {
-            let name = format!("{cloth}_{kind}");
-            let file = format!("textures/{name}.jpg");
-            (name, file)
-        }));
-    }
-    folder.write("catches.luau", CATCHES.as_bytes());
-    for (_, file) in assets.iter().filter(|(name, _)| name != "catches") {
-        folder.write(file, &std::fs::read(foundry.join(file)).unwrap());
-    }
-    let assets: Vec<(&str, &str)> = assets.iter().map(|(n, p)| (&**n, &**p)).collect();
-    let mut game = start(&folder.level("catch", &assets, &body));
+    let (_folder, mut game) = workers("limp-catch", CATCHES, &body);
     wait(&mut game, 20);
     for n in 1..=number {
         tell(&mut game, &format!("Worker {n}"), "fall");

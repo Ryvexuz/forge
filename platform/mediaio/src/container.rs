@@ -18,6 +18,7 @@ use crate::codec::{
 };
 use crate::ffmpeg_native::{FfmpegError, FfmpegNative, ffi};
 use crate::limits::DecodeLimits;
+use crate::shared_input::SharedInput;
 
 /// Errors returned by container demuxing, muxing, probing, and bitstream filtering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -640,9 +641,12 @@ pub struct Demuxer {
     bsfs: Vec<Option<BitstreamFilter>>,
     pending: VecDeque<OwnedPacket>,
     eof: bool,
+    /// Set where FFmpeg reads through our own handle. Dropped after `fmt_ctx`
+    /// is closed.
+    _input: Option<SharedInput>,
 }
 
-// SAFETY: `Demuxer` uniquely owns `fmt_ctx`, `pkt`, and `bsfs`; `ff` is `&'static`.
+// SAFETY: `Demuxer` uniquely owns `fmt_ctx`, `pkt`, `bsfs`, and `_input`; `ff` is `&'static`.
 unsafe impl Send for Demuxer {}
 
 impl Demuxer {
@@ -656,6 +660,17 @@ impl Demuxer {
         path: &Path,
         limits: &DecodeLimits,
         options: DemuxerOptions,
+    ) -> Result<Self, ContainerError> {
+        // A decoder can stay open, and on Windows FFmpeg's own file access
+        // would then keep the user from renaming or deleting the file.
+        Self::open_reading(path, limits, options, cfg!(windows))
+    }
+
+    pub(crate) fn open_reading(
+        path: &Path,
+        limits: &DecodeLimits,
+        options: DemuxerOptions,
+        own_handle: bool,
     ) -> Result<Self, ContainerError> {
         if !path.is_file() {
             return Err(ContainerError::InvalidInput(format!(
@@ -676,16 +691,24 @@ impl Demuxer {
         let ff = FfmpegNative::global()?;
         let c_path = path_to_cstring(path)?;
 
+        let mut input = None;
         let mut fmt_ctx: *mut ffi::AVFormatContext = null_mut();
-        // SAFETY: Opens input container via `avformat_open_input`.
-        let open_rc = unsafe {
-            (ff.api().avformat_open_input)(&mut fmt_ctx, c_path.as_ptr(), null(), null_mut())
-        };
-        if open_rc < 0 || fmt_ctx.is_null() {
-            return Err(ContainerError::Ffmpeg(format!(
-                "avformat_open_input failed ({open_rc}): {}",
-                ff.strerror(open_rc)
-            )));
+        if own_handle {
+            let (shared, context) =
+                SharedInput::open(ff, path, &c_path).map_err(ContainerError::Ffmpeg)?;
+            input = Some(shared);
+            fmt_ctx = context;
+        } else {
+            // SAFETY: Opens input container via `avformat_open_input`.
+            let open_rc = unsafe {
+                (ff.api().avformat_open_input)(&mut fmt_ctx, c_path.as_ptr(), null(), null_mut())
+            };
+            if open_rc < 0 || fmt_ctx.is_null() {
+                return Err(ContainerError::Ffmpeg(format!(
+                    "avformat_open_input failed ({open_rc}): {}",
+                    ff.strerror(open_rc)
+                )));
+            }
         }
 
         // SAFETY: Allocates reusable `AVPacket` for demuxing.
@@ -711,6 +734,7 @@ impl Demuxer {
             bsfs: Vec::new(),
             pending: VecDeque::new(),
             eof: false,
+            _input: input,
         };
 
         // SAFETY: Populates stream info on opened input `AVFormatContext`.

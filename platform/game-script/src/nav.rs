@@ -118,6 +118,14 @@ pub trait NavHost {
 
     fn path(&self, from: Vec3, to: Vec3, size: Option<&str>) -> Result<NavPath, String>;
 
+    /// Asks for a way without waiting for it: it is looked for a piece in each step. Returns the
+    /// number to fetch it with.
+    fn request_path(&mut self, from: Vec3, to: Vec3, size: Option<&str>) -> Result<u64, String>;
+
+    /// The way that was asked for, once it is there; then it is forgotten. An error for a number
+    /// that was never given out, was fetched before or was left lying for too long.
+    fn take_path(&mut self, ticket: u64) -> Result<Option<NavPath>, String>;
+
     /// The closest point on the ground within `reach`.
     fn nearest(&self, point: Vec3, reach: f32, size: Option<&str>) -> Result<Option<Vec3>, String>;
 
@@ -254,6 +262,30 @@ pub(crate) fn library(lib: &Library<'_>) -> mlua::Result<()> {
             Ok((points, path.complete))
         },
     )?;
+    // The two halves of `nav.path_async`, which the prelude keeps to itself.
+    lib.add(
+        "request_path",
+        |lua, s, (from, to, opts): (Vector, Vector, Option<Table>)| {
+            s.need_running("nav.path_async")?;
+            let (from, to) = (point("from", from)?, point("to", to)?);
+            let size = options(opts, &["size"])?.size;
+            s.charge(lua, QUERY_WORK)?;
+            let ticket = result(navigate(s, Ok(0), |nav| {
+                nav.request_path(from, to, size.as_deref())
+            })?)?;
+            Ok(ticket as f64)
+        },
+    )?;
+    lib.add("path_result", |lua, s, ticket: f64| {
+        let path = result(navigate(s, Ok(Some(NavPath::default())), |nav| {
+            nav.take_path(ticket as u64)
+        })?)?;
+        let Some(path) = path else {
+            return Ok((None, false));
+        };
+        let points = lua.create_sequence_from(path.points.into_iter().map(vector))?;
+        Ok((Some(points), path.complete))
+    })?;
     lib.add(
         "nearest",
         |lua, s, (at, reach, opts): (Vector, Option<f64>, Option<Table>)| {

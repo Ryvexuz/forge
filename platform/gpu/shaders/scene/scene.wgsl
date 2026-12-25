@@ -325,9 +325,10 @@ fn vs_blade(
     let sun = g.sun_color.rgb * (lit / PI)
         * (max(dot(up, g.sun_dir.xyz), 0.0) * 0.75 + back * along * 0.9) * (0.4 + 0.6 * along);
     var color = sun + (hemisphere(up, indirect.open) + indirect.bounce) * (0.45 + 0.55 * along);
-    for (var i = 0; i < i32(g.air.w); i = i + 1) {
-        let ray = local_light(g.lights[i], root, up, 1.0);
-        color = color + g.lights[i].color.rgb * (ray.power * (0.3 + 0.7 * max(ray.matte.y, 0.0)) / PI);
+    var walk = lamps_at(root);
+    for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
+        let ray = local_light(lights[i], root, up, 1.0);
+        color = color + lights[i].color.rgb * (ray.power * (0.3 + 0.7 * max(ray.matte.y, 0.0)) / PI);
     }
 
     var out: BladeOut;

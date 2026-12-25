@@ -95,6 +95,9 @@ const ROOM: &str = r#"
         end)
     end
     function fixed_update()
+        entity:set("jump", input.controls("jump")[1].label)
+        entity:set("held", input.down("jump"))
+        entity:set("made_by", input.gamepad() or "nobody")
         if input.pressed("use") then
             entity:set("used", entity:get("used") + 1)
             audio.play("one")
@@ -195,6 +198,44 @@ fn instructions_do_what_somebody_would_do() {
         let error = play_room(&format!("rehearse_room_{name}"), instructions).unwrap_err();
         assert!(error.contains(reason), "{error}");
     }
+}
+
+#[test]
+fn a_player_changes_the_gamepad() {
+    let play = "
+        wait 2
+        expect Room jump = Space
+        expect Room made_by = nobody
+        tap pad:south
+        expect Room jump = A
+        expect Room made_by = xbox
+        gamepad playstation
+        expect Room jump = Cross
+        hold pad:south
+        wait 1
+        expect Room held = true
+        gamepad nintendo
+        expect Room held = false
+        expect Room jump = B
+        expect Room made_by = nintendo
+        tap pad:south
+        expect Room jump = B
+        gamepad other
+        expect Room jump = \"Bottom button\"
+        gamepad none
+        expect Room jump = Space
+        expect Room made_by = nobody
+        gamepad xbox360
+        expect Room jump = Space
+        tap pad:south
+        expect Room jump = A
+    ";
+    play_room("rehearse_gamepad", play).unwrap();
+    let error = play_room("rehearse_no_gamepad", "gamepad none\ntap pad:south").unwrap_err();
+    assert!(
+        error.contains("line 2") && error.contains("no gamepad"),
+        "{error}"
+    );
 }
 
 #[test]

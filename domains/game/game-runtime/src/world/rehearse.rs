@@ -11,15 +11,18 @@ use std::path::{Path, PathBuf};
 
 use foundation::vec::Vec3;
 use game_net::{Conditions, PublicKey, ServerKey, SimNet};
-use game_script::{EntityId, GameHost as _, HostWish, ScriptValue};
+use game_script::{Device, EntityId, GameHost as _, HostWish, ScriptValue};
 use game_ui::Shown;
-use gpu::scene::{CapturedImage, GpuTimes, SceneCapture};
+use gpu::scene::{CapturedImage, Detail, GpuTimes, Quality, SceneCapture};
 use window_input::desktop::DesktopEvent;
 use window_input::events::{GamepadAxis, MouseButton};
+use window_input::gamepad::GamepadModel;
 
 use super::game::{Game, GameOptions, Outcome};
 use super::input::{Binding, Control, WHEEL_NOTCH};
+use super::looks::{GpuTime, keep_to};
 use super::meet::Doors;
+use super::nav_picture;
 use super::net::{Connection, HostOptions, JoinOptions, Role};
 use super::overlay::Overlay;
 use super::project::Project;
@@ -30,6 +33,8 @@ use super::state::STEP;
 
 /// Images drawn before one that is kept, for what builds up over several.
 const WARM_UP: usize = 4;
+/// Pictures until a size that fits the time has been found.
+const FITTING: u32 = 120;
 const JOIN_STEPS: u32 = 1_800;
 const FIGURE_STEPS: u32 = 120;
 /// Steps that a single instruction may take, which is an hour.
@@ -45,6 +50,16 @@ const AIMED: f32 = 0.01;
 const PRESS_STEPS: u32 = 60;
 /// How long `until` goes on after the game was lost, for what comes then, such as a menu.
 const LOST_STEPS: u32 = 300;
+
+/// What `measure` does over and over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum What {
+    Steps,
+    /// A step, then a picture of it.
+    Both,
+    /// Pictures of the same moment.
+    Pictures,
+}
 
 /// One line of a rehearsal.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,11 +87,19 @@ enum Act {
     },
     /// Turns the camera towards a place with the mouse.
     Aim(Target),
+    /// Puts another gamepad in the place of the one that there was, or none.
+    Gamepad(Option<GamepadModel>),
     Size(u32, u32),
+    Quality(Quality),
+    /// How long the GPU may take for a picture from now on.
+    GpuTime(Option<f64>),
     Picture(PathBuf),
+    /// A picture with the walking surface of a navigation size drawn over it, and the ways of the
+    /// walkers on it.
+    NavigationPicture(PathBuf, Option<String>),
     Show(String),
-    /// Steps whose cost is printed. With `true` each is drawn, too.
-    Measure(u32, bool),
+    /// So often, to print what it costs.
+    Measure(u32, What),
     /// Nobody plays at the computer that decides. Only as the first instruction.
     Serve,
     /// Somebody comes in from another computer.
@@ -373,6 +396,7 @@ impl Act {
             ["aim", name] => Self::Aim(Target::Entity(name.to_owned(), 0.0)),
             ["aim", name, above] => Self::Aim(Target::Entity(name.to_owned(), number(above)?)),
             ["aim", x, y, z] => Self::Aim(Target::Place([number(x)?, number(y)?, number(z)?])),
+            ["gamepad", name] => Self::Gamepad(gamepad(name)?),
             ["listen"] => Self::Listen,
             ["press", name] => Self::Press(name.to_owned()),
             ["type", text] => Self::Type(text.to_owned()),
@@ -383,18 +407,69 @@ impl Act {
                 }
                 Self::Size(width, height)
             }
+            ["quality", level] => Self::Quality(quality(level, &[])?),
+            ["quality", level, "without", ref parts @ ..] => Self::Quality(quality(level, parts)?),
+            ["gpu-time", ms] => Self::GpuTime(ms.parse::<GpuTime>()?.0),
             ["picture", path] => Self::Picture(path.into()),
+            ["picture", path, "navigation"] => Self::NavigationPicture(path.into(), None),
+            ["picture", path, "navigation", size] => {
+                Self::NavigationPicture(path.into(), Some(size.to_owned()))
+            }
             ["show", name] => Self::Show(name.to_owned()),
             ["serve"] => Self::Serve,
             ["join", name] => Self::Join(name.to_owned()),
             ["computer", name] => Self::Computer(name.to_owned()),
             ["leave", name] => Self::Leave(name.to_owned()),
             ["network", conditions] => Self::Network(conditions.parse()?),
-            ["measure", count] => Self::Measure(steps(count)?.max(1), false),
-            ["measure", count, "drawn"] => Self::Measure(steps(count)?.max(1), true),
+            ["measure", count] => Self::Measure(steps(count)?.max(1), What::Steps),
+            ["measure", count, "drawn"] => Self::Measure(steps(count)?.max(1), What::Both),
+            ["measure", count, "still"] => Self::Measure(steps(count)?.max(1), What::Pictures),
             [first, ..] => return Err(format!("`{first}` is not an instruction, or lacks words")),
         }))
     }
+}
+
+const GAMEPADS: [(&str, Option<GamepadModel>); 9] = [
+    ("xbox", Some(GamepadModel::Xbox)),
+    ("xbox360", Some(GamepadModel::Xbox360)),
+    ("playstation", Some(GamepadModel::PlayStation5)),
+    ("playstation4", Some(GamepadModel::PlayStation4)),
+    ("playstation3", Some(GamepadModel::PlayStation3)),
+    ("nintendo", Some(GamepadModel::Switch)),
+    ("gamecube", Some(GamepadModel::GameCube)),
+    ("other", Some(GamepadModel::Other)),
+    ("none", None),
+];
+
+fn gamepad(name: &str) -> Result<Option<GamepadModel>, String> {
+    let known = GAMEPADS.iter().find(|(known, _)| *known == name);
+    let model = known.map(|(_, model)| *model);
+    model.ok_or_else(|| {
+        let names = GAMEPADS.map(|(name, _)| name).join(", ");
+        format!("there is no gamepad `{name}`, only {names}")
+    })
+}
+
+/// A level of quality without some of its parts, to see what they cost.
+fn quality(level: &str, without: &[&str]) -> Result<Quality, String> {
+    let mut quality = Quality::named(level).ok_or_else(|| {
+        let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
+        format!("`{level}` is not one of {known}")
+    })?;
+    for part in without {
+        match *part {
+            "soft-shadows" => quality.soft_shadows = false,
+            "occlusion" => quality.occlusion = false,
+            "bloom" => quality.bloom = false,
+            "lamp-shadows" => quality.lamp_shadows = 0,
+            _ => {
+                return Err(format!(
+                    "`{part}` is not one of soft-shadows, occlusion, bloom, lamp-shadows"
+                ));
+            }
+        }
+    }
+    Ok(quality)
 }
 
 /// A control that can be held.
@@ -445,6 +520,8 @@ struct Stage {
     capture: SceneCapture,
     show: Show,
     overlay: Overlay,
+    /// Pictures get fewer pixels when they take too long.
+    limited: bool,
 }
 
 /// A computer with somebody who plays, or the server.
@@ -458,6 +535,10 @@ struct Seat {
     /// Controls that were pressed or let go since the last step.
     touched: Vec<Binding>,
     pointer: (i32, i32),
+    /// Its number. The first is there without a word, and counts as an Xbox one.
+    gamepad: Option<u32>,
+    /// How many there were.
+    gamepads: u32,
     /// Opened for the first picture, so that rehearsals without any need no GPU.
     stage: Option<Stage>,
 }
@@ -481,6 +562,8 @@ impl Seat {
             heard: BTreeSet::new(),
             touched: Vec::new(),
             pointer: (0, 0),
+            gamepad: Some(0),
+            gamepads: 1,
             stage: None,
         };
         seat.resize(seat.size);
@@ -490,6 +573,21 @@ impl Seat {
     fn resize(&mut self, size: (u32, u32)) {
         self.size = size;
         self.game.set_window(size.0 as usize, size.1 as usize);
+    }
+
+    fn change_gamepad(&mut self, model: Option<GamepadModel>) {
+        // The new one comes first, so that there is always one and the player stays with it.
+        let new = model.map(|model| {
+            let gamepad = self.gamepads;
+            self.gamepads += 1;
+            let kind = model.into();
+            let event = DesktopEvent::GamepadConnected { gamepad, kind };
+            self.game.event(&event);
+            gamepad
+        });
+        if let Some(gamepad) = std::mem::replace(&mut self.gamepad, new) {
+            self.game.event(&DesktopEvent::GamepadRemoved { gamepad });
+        }
     }
 }
 
@@ -802,7 +900,19 @@ impl Rehearsal<'_> {
                 // Menus find their new places.
                 self.step()?;
             }
+            Act::Gamepad(model) => {
+                self.seats[self.at].change_gamepad(model);
+                self.step()?;
+            }
             Act::Listen => self.seats[self.at].heard.clear(),
+            Act::Quality(quality) => self.game_mut().set_quality(quality),
+            Act::GpuTime(ms) => {
+                self.draw()?;
+                let stage = self.seats[self.at].stage.as_mut();
+                let stage = stage.ok_or("there is no picture to keep the time for")?;
+                keep_to(stage.capture.renderer_mut(), ms);
+                stage.limited = ms.is_some();
+            }
             Act::Serve => {}
             Act::Join(name) => self.join(&name)?,
             Act::Computer(name) => {
@@ -816,15 +926,21 @@ impl Rehearsal<'_> {
                 let network = network.ok_or("nobody joins here, so there is no network")?;
                 network.net.set(conditions);
             }
-            Act::Picture(path) => self.picture(&path)?,
+            Act::Picture(path) => self.picture(&path, None)?,
+            Act::NavigationPicture(path, size) => {
+                self.picture(&path, Some(size.as_deref()))?;
+            }
             Act::Show(name) => self.show(&name),
-            Act::Measure(count, drawn) => self.measure(count, drawn)?,
+            Act::Measure(count, what) => self.measure(count, what)?,
         }
         Ok(())
     }
 
     /// What was just done with a control has to be seen by the game before it is used again.
     fn finish(&mut self, binding: Binding) -> Result<(), String> {
+        if binding.control.device() == Device::Gamepad && self.seats[self.at].gamepad.is_none() {
+            return Err("there is no gamepad since `gamepad none`".to_owned());
+        }
         if self.seats[self.at].touched.contains(&binding) {
             self.step()?;
         }
@@ -979,6 +1095,8 @@ impl Rehearsal<'_> {
     fn control(&mut self, binding: Binding, value: Option<f32>) {
         let down = value.is_some();
         let pointer = self.seats[self.at].pointer;
+        // `finish` has seen to it that there is one.
+        let gamepad = self.seats[self.at].gamepad.unwrap_or_default();
         let signed = value.unwrap_or(0.0) * if binding.reversed { -1.0 } else { 1.0 };
         let event = match binding.control {
             Control::Key(vk) if down => DesktopEvent::KeyDown {
@@ -998,13 +1116,13 @@ impl Rehearsal<'_> {
                 t0_us: 0,
             },
             Control::Pad(button) => DesktopEvent::GamepadButton {
-                gamepad: 0,
+                gamepad,
                 button,
                 down,
                 t0_us: 0,
             },
             Control::PadAxis(axis) => DesktopEvent::GamepadAxis {
-                gamepad: 0,
+                gamepad,
                 axis,
                 value: (signed * f32::from(i16::MAX)) as i16,
                 normalized: signed,
@@ -1063,7 +1181,17 @@ impl Rehearsal<'_> {
         out
     }
 
-    fn picture(&mut self, path: &Path) -> Result<(), String> {
+    /// With `navigation`, the walking surface of that size is drawn over what is seen.
+    fn picture(&mut self, path: &Path, navigation: Option<Option<&str>>) -> Result<(), String> {
+        let drawing = match navigation {
+            Some(size) => {
+                let world = self.game().world();
+                let size = world.navigation_size(size)?;
+                let drawing = world.navigation_drawing(size);
+                Some(drawing.ok_or("this level has no walking surface to show (yet)")?)
+            }
+            None => None,
+        };
         let mut image = None;
         for _ in 0..WARM_UP {
             image = Some(self.draw()?);
@@ -1071,6 +1199,10 @@ impl Rehearsal<'_> {
         if let Some(image) = image {
             let (width, height) = self.seats[self.at].size;
             let mut rgba = image.rgba;
+            if let Some(drawing) = &drawing {
+                let view = self.game().picture().view;
+                nav_picture::draw(&mut rgba, width, height, view, drawing);
+            }
             for pixel in rgba.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
@@ -1091,11 +1223,17 @@ impl Rehearsal<'_> {
         let seat = &mut self.seats[self.at];
         let stage = match &mut seat.stage {
             Some(stage) => stage,
-            empty => empty.insert(Stage {
-                capture: SceneCapture::new().map_err(wrong)?,
-                show: Show::default(),
-                overlay: Overlay::default(),
-            }),
+            empty => {
+                // As a window on this computer would draw it.
+                let ctx = gpu::shared_context().map_err(wrong)?;
+                let detail = Detail::suited_to(&ctx);
+                empty.insert(Stage {
+                    capture: SceneCapture::with_context(ctx, detail).map_err(wrong)?,
+                    show: Show::default(),
+                    overlay: Overlay::default(),
+                    limited: false,
+                })
+            }
         };
         let (width, height) = seat.size;
         let game = &seat.game;
@@ -1135,7 +1273,8 @@ impl Rehearsal<'_> {
         Ok(capture.renderer_mut().take_gpu_times())
     }
 
-    fn measure(&mut self, count: u32, drawn: bool) -> Result<(), String> {
+    fn measure(&mut self, count: u32, what: What) -> Result<(), String> {
+        let (plays, drawn) = (what != What::Pictures, what != What::Steps);
         let mut pictures = Vec::new();
         if drawn {
             // Loading is not what a player sees over and over.
@@ -1143,21 +1282,33 @@ impl Rehearsal<'_> {
                 self.draw()?;
             }
         }
+        let limited = |seat: &Seat| seat.stage.as_ref().is_some_and(|s| s.limited);
+        if drawn && limited(&self.seats[self.at]) {
+            for _ in 0..FITTING {
+                self.draw_unread()?;
+            }
+        }
         self.game_mut().count_costs(true);
+        let from = self.steps;
         for _ in 0..count {
-            self.step()?;
+            if plays {
+                self.step()?;
+            }
             if drawn {
                 pictures.extend(self.draw_unread()?);
             }
         }
         let report = self.game_mut().take_costs();
         self.game_mut().count_costs(false);
-        println!("{report}");
+        if plays {
+            println!("measured from step {} of the rehearsal on", from + 1);
+            println!("{report}");
+        }
         let seat = &self.seats[self.at];
         let Some(stage) = seat.stage.as_ref().filter(|_| drawn) else {
             return Ok(());
         };
-        let middle = |of: fn(&GpuTimes) -> f64| {
+        let middle = |of: &dyn Fn(&GpuTimes) -> f64| {
             let mut all: Vec<f64> = pictures.iter().map(of).collect();
             all.sort_by(f64::total_cmp);
             let at = |share: f64| all.get(((all.len() as f64 - 1.0) * share) as usize);
@@ -1165,18 +1316,22 @@ impl Rehearsal<'_> {
         };
         let (width, height) = seat.size;
         let stats = stage.capture.renderer().stats();
-        let [median, most] = middle(|t| t.total_ms);
+        let [median, most] = middle(&|t| t.total_ms);
         println!(
             "{} pictures of {width} x {height}: the GPU took {median:.2} ms, 95 % below {most:.2} ms",
             pictures.len()
         );
-        let print = |name: &str, of: fn(&GpuTimes) -> f64| {
-            println!("  {:6.3} ms  {name}", middle(of)[0]);
-        };
-        print("shadows", |t| t.shadow_ms);
-        print("depth and ambient occlusion", |t| t.depth_ms);
-        print("scene", |t| t.scene_ms);
-        print("everything after", |t| t.post_ms);
+        let scale = stage.capture.renderer().scale();
+        if scale < 1.0 {
+            let [width, height] = [width, height].map(|v| (v as f32 * scale).round());
+            println!("  drawn with {width} x {height} pixels to fit the time");
+        }
+        for (i, name) in GpuTimes::PARTS.iter().enumerate() {
+            let [ms, _] = middle(&|t| t.part_ms[i]);
+            if ms > 0.0 {
+                println!("  {ms:6.3} ms  {name}");
+            }
+        }
         println!("  {} triangles, {} draws", stats.triangles, stats.draws);
         Ok(())
     }
@@ -1208,9 +1363,13 @@ mod tests {
     fn instructions_are_read_and_wrong_ones_are_named() {
         let text = "# A remark\n\nwait 60\nhold w\nhold pad:left_x -0.5\nlet go w   # stop\n\
                     tap mouse:wheel\nlook 30 -4\npicture \"out/my picture.png\"\n\
-                    until 90 there \"Big Door\"\nexpect Door open = true\nexpect Door x < 2.5\n";
+                    until 90 there \"Big Door\"\nexpect Door open = true\nexpect Door x < 2.5\n\
+                    picture a.png navigation\npicture b.png navigation \"big ones\"\n";
         let acts = read(text).unwrap();
-        assert_eq!(acts.len(), 10);
+        assert_eq!(acts.len(), 12);
+        assert_eq!(acts[10].2, Act::NavigationPicture("a.png".into(), None));
+        let big = Some("big ones".to_owned());
+        assert_eq!(acts[11].2, Act::NavigationPicture("b.png".into(), big));
         assert_eq!(acts[0], (3, None, Act::Wait(60)));
         assert_eq!(acts[6].2, Act::Picture("out/my picture.png".into()));
         let either = read("until 9 won or gone \"Big Door\"").unwrap();
@@ -1226,6 +1385,10 @@ mod tests {
             ("hold hyper", "no control `hyper`"),
             ("hold mouse:x", "cannot be held"),
             ("hold pad:left_x 3", "-1 to 1"),
+            (
+                "gamepad sega",
+                "no gamepad `sega`, only xbox, xbox360, playstation",
+            ),
             ("expect", "expected won"),
             ("expect Door x ~ 3", "not one of"),
             ("expect Door x > wide", "not a number"),
@@ -1233,6 +1396,7 @@ mod tests {
             ("press", "lacks words"),
             ("expect won or", "expected won"),
             ("aim Door high", "not a number"),
+            ("gpu-time soon", "unlimited"),
             ("go Me 1 2 by foot", "by camera"),
             ("show \"Door", "not closed"),
         ] {

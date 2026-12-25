@@ -19,6 +19,7 @@ pub mod pattern;
 pub mod play;
 pub mod pipeline;
 pub mod png;
+mod shared_input;
 pub mod tiled;
 pub mod upscale;
 pub mod video;

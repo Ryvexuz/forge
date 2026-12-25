@@ -7,6 +7,7 @@ use foundation::hash::Fnv1a64Hasher;
 use foundation::vec::Vec3;
 
 use crate::build::{Grid, Triangle, build_tile};
+use crate::path::Step;
 use crate::tile::{BORDER, NO_NEIGHBOR, PolyRef, Portal, Tile, TileData};
 use crate::types::{
     AREA_COUNT, AgentShape, BuildSettings, Error, Filter, Geometry, Link, MAX_COORDINATE, Volume,
@@ -606,6 +607,16 @@ impl NavMesh {
     /// Whether the polygon still exists.
     pub fn is_valid(&self, reference: PolyRef) -> bool {
         self.poly(reference).is_some()
+    }
+
+    /// Whether all of a way can still be gone: its ground is there and its links are open.
+    pub(crate) fn still_there(&self, corridor: &[Step]) -> bool {
+        corridor.iter().all(|step| {
+            self.is_valid(step.poly)
+                && step
+                    .hop
+                    .is_none_or(|hop| self.links.get(&hop.link).is_some_and(|link| link.enabled))
+        })
     }
 
     pub(crate) fn reference(&self, slot: u32, poly: usize) -> PolyRef {

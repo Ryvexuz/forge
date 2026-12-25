@@ -7,8 +7,10 @@
 //! from 0 to 1 along x. So they are blended, masked and faded like everything else. Each hangs on
 //! the joint that holds most of what it moves, which is why a layer for the head has the face too.
 
+pub mod balance;
 pub mod flinch;
 pub mod guard;
+pub mod legs;
 pub mod limbs;
 
 use std::collections::BTreeMap;

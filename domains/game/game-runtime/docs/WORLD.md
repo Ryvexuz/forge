@@ -182,7 +182,11 @@ end
   size and weight need, some 100 newton metres in a knee of 70 kg. With `protect` a ray from the chest looks 0.6 seconds ahead
   along the fall, and arms and head aim for what it finds instead of the pose. In 24 falls of a Foundry worker, to eight
   sides and with 80 to 220 newton seconds, a hand was always down first, and the hardest knock on the head was 37 to
-  49 % less on average. `entity:flinch()` needs no bodies. Every limb
+  49 % less on average. With `balance`
+  [a pushed character](../../../../platform/game-script/README.md#keeping-the-balance) is a pendulum on its feet, which tells where
+  a foot has to go for it to stop (the capture point), and legs are bent to get there. Physics still moves the character.
+  With several players the server decides who falls, and each computer works out the steps by itself from where the
+  character is. Somebody who stumbles when a game is saved stands when it is loaded. `entity:flinch()` alone needs no bodies. Every limb
   has a spring about its joint, on top of the clips and graphs. A blow is over in about a second, and no saved game has it.
 - [Heads look at things and hands hold on to them](../../../../platform/game-script/README.md#looking-aiming-and-holding-on)
   on top of all that. In each step a figure looks where its targets are after everything has moved, first for what aims,
@@ -231,7 +235,10 @@ builds nothing and pays nothing.
   everything that stands on it, walkers included, also where nobody looks. A tile is cut into 16
   pieces beside the step, and two of them go into the surfaces per step.
 - A step spends a fixed amount of work on path searches. Walkers that are all sent at once get their
-  ways over the next steps, the longest waiting first, and stand until then.
+  ways over the next steps, the longest waiting first, and stand until then. The ways that scripts
+  wait for with `nav.path_async` have as much again.
+- A walker that cannot get where it is sent goes as close as it can and stands there. While its goal
+  moves about out of reach, it only moves on once that brings it half a metre closer.
 - Walking runs after the graphs and before `fixed_update`, so what a script says in a step wins.
   Walkers turn where they go, unless their script has turned them, and set the number `speed` of
   their graph if it has one.
@@ -260,7 +267,7 @@ goes before the one of the game.
 |---|---|
 | Keys | `a` to `z`, `0` to `9`, `f1` to `f12`, `space`, `enter`, `escape`, `tab`, `backspace`, `delete`, `shift`, `ctrl`, `alt`, `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `minus`, `equals`, `left_bracket`, `right_bracket`, `keypad_plus`, `keypad_minus`, and only on Windows `comma` and `period` |
 | Mouse | `mouse:left`, `mouse:right`, `mouse:middle`, and as movement `mouse:x`, `mouse:y`, `mouse:wheel` |
-| Gamepad buttons | `pad:south` (A on an Xbox controller), `pad:east` (B), `pad:west` (X), `pad:north` (Y), `pad:left_shoulder`, `pad:right_shoulder`, `pad:left_stick`, `pad:right_stick`, `pad:dpad_up`, `pad:dpad_down`, `pad:dpad_left`, `pad:dpad_right`, `pad:start`, `pad:back`, `pad:guide` |
+| Gamepad buttons | `pad:south` (the lower one of the four on the right), `pad:east`, `pad:west`, `pad:north`, `pad:left_shoulder`, `pad:right_shoulder`, `pad:left_stick`, `pad:right_stick`, `pad:dpad_up`, `pad:dpad_down`, `pad:dpad_left`, `pad:dpad_right`, `pad:start`, `pad:back`, `pad:guide` |
 | Gamepad sticks and triggers | `pad:left_x`, `pad:left_y`, `pad:right_x`, `pad:right_y` from -1 to 1, where 1 is right and down, `pad:left_trigger`, `pad:right_trigger` from 0 to 1 |
 
 A `-` before the name turns a control around: `move_x = ["d", "-a", "pad:left_x"]`. Rehearsals use the same names.
@@ -272,8 +279,28 @@ Studio, Escape gives it back until the next click into the game.
 `frame_update` sees all input since the last frame, and none twice.
 
 `input.controls("use")` gives the names of what drives an action on the device that was used last, for
-hints on the screen. Buttons of gamepads are called as on an Xbox controller, because the window layer does
-not say which kind of gamepad it is.
+hints on the screen. The controls above are places, which are the same on every gamepad. The names are those
+of the gamepad that was used last:
+
+| Control | Xbox | PlayStation | Nintendo | Any other |
+|---|---|---|---|---|
+| `pad:south` | A | Cross | B | Bottom button |
+| `pad:east` | B | Circle | A | Right button |
+| `pad:west` | X | Square | Y | Left button |
+| `pad:north` | Y | Triangle | X | Top button |
+| `pad:left_shoulder`, `pad:right_shoulder` | LB, RB | L1, R1 | L, R | Left shoulder, Right shoulder |
+| `pad:left_trigger`, `pad:right_trigger` | LT, RT | L2, R2 | ZL, ZR | Left trigger, Right trigger |
+| `pad:left_stick`, `pad:right_stick` | LS, RS | L3, R3 | Left stick button, Right stick button | the same |
+| `pad:back` | View (360: Back) | Create (4: Share, 3: Select) | - | Select |
+| `pad:start` | Menu (360: Start) | Options (3: Start) | + | Start |
+
+So "accept" is A on an Xbox gamepad and B on a Nintendo one, at the same place. A game that wants A to
+accept on both needs a map of its own for one of them. A GameCube controller and that of a Steam Deck have
+their own names too. When the last gamepad is taken away, hints go back to the keyboard.
+
+Which gamepad it is comes from SDL, by the numbers of its maker. This was tried with gamepads that SDL
+makes up and with made-up events, not with real ones in the hand. Windows has no gamepads yet, and neither
+has a game that is played inside Studio.
 
 `quit` ends the program, unless a script has `on_quit`: then the game decides what Escape does. Closing the
 window always ends it. A computer that is still joining, or whose game with others is over, has no scripts to
@@ -320,6 +347,11 @@ heard. Tints and glows get as far as the picture: `gpu::scene` cannot draw them 
 per level.
 
 ## Sound banks, music, reverb zones and occlusion
+
+Sounds are WAV, FLAC, Ogg Vorbis, Ogg Opus or MP3 files with up to eight channels. The program
+decodes them itself, so nothing has to be installed on the player's computer. Loops have no gap in
+any of them; an MP3 needs the tag that LAME writes for that. For music and long ambience, Vorbis and
+Opus take about a fourteenth of the room of a WAV file.
 
 A level can list JSON sound banks (`asset main sound-bank "audio/main.bsbank"`).
 [SOUND_BANKS.md](SOUND_BANKS.md) describes the format and has an example. Every sound file
@@ -405,16 +437,21 @@ step is 1/60 s.
 | `hold w`, `hold pad:left_x -0.5`, `let go w` | Holds a control until it is let go. Between two uses of the same control at least one step passes |
 | `go Player 3 -4` | Walks an entity to x and z with the left stick, straight ahead. `by camera` after it is for games in which the stick goes the way that the camera looks |
 | `aim 3 1 -4`, `aim Guard`, `aim Guard 1.5` | Turns the camera with the mouse towards a place, an entity, or so many metres above one |
+| `gamepad playstation` | Takes the gamepad away and connects another one, for the names of buttons: `xbox`, `xbox360`, `playstation`, `playstation4`, `playstation3`, `nintendo`, `gamecube`, `other`, or `none`. What was held on the old one is let go. Without it there is one like an Xbox gamepad |
 | `look 40 -5` | Moves the mouse by pixels while the window holds it |
 | `press "Try again"` | Clicks on the part of a menu that has this text or key, and waits up to 60 steps for it to appear |
 | `point 640 360`, `click 640 360` | The mouse at a pixel |
 | `type "Ada"` | Letters, for the text fields of menus |
 | `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given. Takes a step |
 | `listen` | Forgets all sounds until now, for `heard` |
+| `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows` |
+| `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
+| `picture gate.png navigation` | The same with the walking surface drawn over it, its links and the ways of the walkers, as the editor shows them. The name of a navigation size may follow |
 | `show Player` | Prints where an entity is, and its properties. If there are several of that name, all of them |
-| `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, and the hooks of each script |
+| `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, the hooks of each script, and what the longest steps spent their time on |
 | `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it, without menus |
+| `measure 100 still` | Draws the same moment again and again, to compare one quality or place with another |
 
 Controls have the [names that `input.toml` uses](#input). `me` as the name of an entity is the one that belongs to
 the player. If several have the same name, `Crate` is the oldest of them and `Crate#2` the second oldest.
@@ -464,10 +501,13 @@ drawing needs. `measure` in a rehearsal prints all of it:
    0.140 ms  scripts
    0.109 ms  physics
    0.055 ms  scripts/guard.luau fixed_update, 1.0 calls
+the longest steps:
+  step 412: 0.75 ms = physics 0.31, scripts 0.24, navigation: ways and steering 0.12
 ```
 
 The first lines are parts of the engine and add up to the step. Those with the name of a script belong to
-`scripts`, except `frame_update`, which runs between the steps. What the engine does when a script asks for
+`scripts`, except `frame_update`, which runs between the steps. The longest steps are numbered from
+the first step that was measured; parts under 0.05 ms are left out of them. What the engine does when a script asks for
 it, such as a ray, counts as time of the script. In a window the picture gets smaller by itself when the GPU
 needs more than 8 ms.
 
@@ -476,5 +516,4 @@ needs more than 8 ms.
 A package has the levels, exactly the assets they list, `input.toml`, `network.toml` if the game has
 one, the program, SDL3, the licence notices and a launcher. `export_manifest.json` lists each
 file with size and SHA-256. The folder can be moved. Checks without `--play` read every file and name
-those that changed. Compressed sounds (FLAC and Ogg) need FFmpeg on the player's computer, which
-packages do not have yet. WAV works everywhere.
+those that changed.

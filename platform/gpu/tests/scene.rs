@@ -2,8 +2,8 @@
 use gpu::GpuError;
 use gpu::scene::{
     Blade, Camera, CapturedImage, Clouds, Cone, Cover, Detail, Environment, Frame, Instance,
-    LightVolume, Material, Mesh, PointLight, Projection, SceneCapture, Soup, Sprite, Surface,
-    SurfaceTexture, Texture, Vertex, World,
+    LightVolume, Material, Mesh, PointLight, Projection, Quality, SceneCapture, Soup, Sprite,
+    Surface, SurfaceTexture, Texture, Vertex, World,
 };
 use std::f32::consts::PI;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -185,6 +185,12 @@ fn reflect_apart(
 /// Share of even light that one bounce off facets without any loss sends towards `v`. The rest
 /// meets more facets and leaves later.
 fn first_bounce(n: Vec3, v: Vec3, roughness: f32) -> f32 {
+    let whole = |l| reflect(n, v, l, [1.0; 3], 1.0, roughness)[0];
+    over_all(n, v, whole)
+}
+
+/// The sum over all directions above a surface.
+fn over_all(n: Vec3, v: Vec3, sent: impl Fn(Vec3) -> f32) -> f32 {
     let (tall, round) = (200, 200);
     let side = unit(std::array::from_fn(|k| {
         v[k] - n[k] * dot(n, v) + 1e-4 * n[(k + 1) % 3]
@@ -201,7 +207,7 @@ fn first_bounce(n: Vec3, v: Vec3, roughness: f32) -> f32 {
         for j in 0..round {
             let (sin, cos) = ((j as f32 + 0.5) / round as f32 * 2.0 * PI).sin_cos();
             let l = std::array::from_fn(|k| n[k] * z + (side[k] * cos + up[k] * sin) * s);
-            sum += reflect(n, v, l, [1.0; 3], 1.0, roughness)[0];
+            sum += sent(l);
         }
     }
     sum * 2.0 * PI / (tall * round) as f32
@@ -370,7 +376,12 @@ fn every_cascade_casts_shadows() {
         ..World::default()
     };
     let mut scene = capture(&world);
-    for height in [6.0, 15.0, 35.0] {
+    let sizes = [Quality::LOW, Quality::HIGH];
+    for (height, quality) in [6.0, 15.0, 35.0]
+        .into_iter()
+        .flat_map(|h| sizes.map(|q| (h, q)))
+    {
+        scene.renderer_mut().set_quality(quality);
         let frame = Frame::new(overhead(0.0, 0.0, height), sunny([1.0, 1.0, 0.0], 3.0));
         let image = scene.capture(&frame, 300, 300).expect("render");
         let at = |x: f32| {
@@ -380,7 +391,7 @@ fn every_cascade_casts_shadows() {
         // The shadow of the two metre post covers x from -2.5 to -0.5.
         assert!(
             at(-1.6) < 0.3 * at(-3.2),
-            "height {height}: {} {}",
+            "height {height}, {quality:?}: {} {}",
             at(-1.6),
             at(-3.2)
         );

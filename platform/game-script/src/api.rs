@@ -392,6 +392,8 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                 .map_err(Error::runtime)
         });
 
+        crate::forces::entity_methods(r, shared);
+
         let s = shared.clone();
         r.add_method("has_tag", move |_, this, tag: String| {
             s.host(|host| host.has_tag(this.0, &tag))
@@ -662,12 +664,13 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     let together = Library::new(lua, shared, "net")?;
     net::library(&together)?;
     crate::meet::library(&together)?;
-    crate::nav::library(&Library::new(lua, shared, "nav")?)?;
+    let nav = Library::new(lua, shared, "nav")?;
+    crate::nav::library(&nav)?;
     let tasks = Library::new(lua, shared, "task")?;
     task(&tasks)?;
     lua.load(include_str!("prelude.luau"))
         .set_name("=engine")
-        .call::<()>(tasks.table)
+        .call::<()>((tasks.table, nav.table))
 }
 
 fn world(lib: &Library<'_>) -> Result<()> {
@@ -1223,6 +1226,22 @@ fn game(lib: &Library<'_>) -> Result<()> {
     })?;
     lib.add("restart", |_, s, ()| {
         request(s, "game.restart", LevelRequest::Restart)
+    })?;
+    lib.add("set_quality", |_, s, level: String| {
+        s.need_running("game.set_quality")?;
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.set_quality(&level))?
+            .map_err(Error::runtime)
+    })?;
+    lib.add("set_gpu_time", |_, s, ms: Option<f64>| {
+        s.need_running("game.set_gpu_time")?;
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.set_gpu_time(ms))?
+            .map_err(Error::runtime)
     })?;
     crate::clock::library(lib)
 }

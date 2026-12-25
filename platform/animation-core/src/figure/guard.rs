@@ -1,13 +1,21 @@
 //! How somebody who falls protects themselves: the hands go to where the body is going to land, with
 //! elbows that are ready to give way, and the head goes away from there.
 
-use super::limbs::{Bend, Limb, Limbs, Placed};
+use super::Figure;
+use super::limbs::{Bend, Limb, Limbs, Placed, placed};
+use crate::AnimError;
 use crate::math::{Quat, Vec3};
+use crate::skeleton::Pose;
 
 /// How far elbows are bent, in radians, for arms that catch a body and do not break.
 const ELBOW: f64 = 0.45;
 /// How much the head leans away: 1 would be as much away from the ground as along the neck.
 const TUCK: f64 = 0.7;
+/// Whoever leans this far, as a sine, throws their arms out as far as it goes.
+const THROWN: f64 = 0.3;
+/// How much of the way there that is, and how much they go against the lean instead of aside.
+const OUT: f64 = 0.65;
+const AGAINST: f64 = 0.6;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Arm {
@@ -80,6 +88,53 @@ impl Guard {
     pub fn trunk(&self, limbs: &Limbs) -> Option<usize> {
         let first = self.arms.first().map(|arm| arm.upper).or(self.head)?;
         limbs.all[first].parent
+    }
+
+    /// Throws the arms of a pose out to the sides and against `lean`, which is how far the body
+    /// leans over the ground, as a sine.
+    pub fn throw_out(
+        &self,
+        limbs: &Limbs,
+        figure: &Figure,
+        pose: &mut Pose,
+        lean: Vec3,
+    ) -> Result<(), AnimError> {
+        let part = (lean.length() / THROWN).min(1.0);
+        let Some(way) = lean.try_normalize(1e-4) else {
+            return Ok(());
+        };
+        let joints = placed(figure, pose)?;
+        let middle = self.arms.iter().fold(Vec3::ZERO, |sum, arm| {
+            sum + joints[limbs.all[arm.upper].joint].1
+        }) * (1.0 / self.arms.len().max(1) as f64);
+        for arm in &self.arms {
+            let limb = &limbs.all[arm.upper];
+            let (turn, at) = joints[limb.joint];
+            let elbow = arm.lower.map_or(arm.tip, |(lower, _)| limbs.all[lower].at);
+            let along =
+                (turn * limbs.turned_at_rest(arm.upper).conjugate()).rotate_vec3(elbow - limb.at);
+            let aside = Vec3::new(at.x - middle.x, 0.0, at.z - middle.z);
+            let Some(aside) = aside.try_normalize(1e-6) else {
+                continue;
+            };
+            // Part of the way there, about the axis that is across both.
+            let (from, to) = (
+                along * (1.0 / along.length().max(1e-9)),
+                aside - way * AGAINST,
+            );
+            let across = from.cross(to);
+            let angle = across.length().atan2(from.dot(to));
+            let Some(axis) = across.try_normalize(1e-6) else {
+                continue;
+            };
+            let thrown = Quat::from_axis_angle(axis, angle * OUT * part);
+            let above = figure.skeleton.joints[limb.joint].parent;
+            let above = above.map_or(Quat::IDENTITY, |above| joints[above].0);
+            let local = &mut pose.locals[limb.joint];
+            let turned = above.conjugate() * thrown * above;
+            local.rotation = (turned * local.rotation).normalized();
+        }
+        Ok(())
     }
 
     /// How the limbs of a figure turn that is about to hit something at `place`, which it gets to by

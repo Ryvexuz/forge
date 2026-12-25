@@ -5,7 +5,7 @@ local plan = require("./lib/plan")
 local mates = require("./lib/mates")
 
 local settings = parameters({ kind = "scrapper" })
-replicate({ hp = "all", hp_most = "all", armoured = "all", middle = "all" })
+replicate({ hp = "all", hp_most = "all", armoured = "all", middle = "all", winding = "all" })
 
 local me = plan.machines[settings.kind]
 local state = persist({
@@ -230,6 +230,7 @@ local function breaker(dt)
 	elseif state.mode == "turn" then
 		if face(state.goal, dt, 80) < 3 or state.since > 3 then
 			enter("wind")
+			entity:set("winding", true)
 			show("wind", true)
 			audio.play("wind_up", { at = entity.position })
 			effects.play("wind_up", { on = entity, at = vector.create(0, 1.36, 1.1), direction = vector.create(0, 0.2, 1) })
@@ -237,6 +238,7 @@ local function breaker(dt)
 	elseif state.mode == "wind" then
 		if state.since > 0.95 then
 			enter("charge")
+			entity:set("winding", false)
 			state.last = entity.position
 			show("walk")
 		end
@@ -453,9 +455,30 @@ function fixed_update(dt)
 	minds[settings.kind](dt)
 end
 
-local function die(by)
-	state.dead = true
-	local at = entity.position + vector.create(0, entity:get("middle"), 0)
+-- Hurt machines are hot, and so is a breaker that is about to run. What lies there gets hotter until
+-- it bursts.
+local hot = 0
+function frame_update(dt)
+	local hp, most = entity:get("hp"), entity:get("hp_most")
+	if not hp or not most then
+		return
+	end
+	local goal = if hp <= 0 then 1 elseif entity:get("winding") then 0.6 else 0.3 * (1 - hp / most)
+	local before = hot
+	hot += (goal - hot) * (1 - math.exp(-dt * (if hp <= 0 then 1.6 else 5)))
+	if math.abs(goal - before) > 0.004 then
+		entity:set_glow(vector.create(0.32, 0.042, 0.004) * hot * hot)
+		entity:set_tint(vector.one * (1 - 0.35 * hot))
+	end
+end
+
+-- Seconds that a machine lies there before it bursts.
+local lies = { scrapper = 1.3, breaker = 2.0, spitter = 1.6, colossus = 3.0 }
+-- What a rivet pushes, by what they weigh.
+local weight = { scrapper = 1, breaker = 5, spitter = 2, colossus = 18 }
+
+local function burst()
+	local at = entity.position + vector.create(0, 0.5, 0)
 	local big = settings.kind ~= "scrapper"
 	effects.play(if settings.kind == "colossus" then "big_boom" else "boom", { at = at, size = if big then 1.3 else 0.9 })
 	audio.play(if settings.kind == "colossus" then "big_boom" else "boom", { at = at })
@@ -465,12 +488,30 @@ local function die(by)
 		local side = vector.create(math.random() - 0.5, 0, math.random() - 0.5) * (if pieces > 1 then 2 else 0.4)
 		world.spawn("scrap", entity.position + side + vector.create(0, 0.15, 0), { properties = { worth = me.scrap // pieces } })
 	end
-	mates.rules():send("machine_down", { kind = settings.kind })
 	entity:destroy()
 end
 
+local function die(way, at)
+	state.dead = true
+	entity:set("winding", false)
+	entity:stop_walking()
+	effects.play("strong_sparks", { at = at, direction = vector.create(0, 1, 0) - way * 0.5 })
+	effects.play("steam", { on = entity, at = vector.create(0, entity:get("middle"), 0) })
+	audio.play("ram", { at = at })
+	entity:go_limp({ push = (way * 160 + vector.create(0, 60, 0)) * weight[settings.kind], at = at, stiff = 0.35, soften = 0.8 })
+	mates.rules():send("machine_down", { kind = settings.kind })
+	task.delay(lies[settings.kind], burst)
+end
+
 function on_event(name, data)
-	if name ~= "hit" or state.dead then
+	if name ~= "hit" then
+		return
+	end
+	local way = mates.unit(entity.position - (data.from or data.at) + vector.create(0, 0.5, 0))
+	local push = { push = way * math.min(12, data.amount) * 4 * weight[settings.kind], at = data.at }
+	if state.dead then
+		-- It lies there, and is only pushed around.
+		entity:go_limp(push)
 		return
 	end
 	local amount = data.amount
@@ -491,6 +532,8 @@ function on_event(name, data)
 		mates.rules():set("boss", math.max(0, hp / entity:get("hp_most")))
 	end
 	if hp <= 0 then
-		die(data.by)
+		die(way, data.at)
+	else
+		entity:flinch(push)
 	end
 end

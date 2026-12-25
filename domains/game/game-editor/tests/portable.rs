@@ -60,10 +60,23 @@ fn sample() -> (HabitProject, LiveDocument) {
         doc,
     )
 }
-fn scratch(label: &str) -> PathBuf {
+/// A folder of a test's own, gone when the test is over.
+struct Scratch(PathBuf);
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn scratch(label: &str) -> Scratch {
     let p = std::env::temp_dir().join(format!("habit-{label}-{}", std::process::id()));
     fs::create_dir(&p).unwrap();
-    p
+    Scratch(p)
 }
 fn invoke(player: &Path, args: &[&Path], success: bool) -> String {
     let output = Command::new(player).args(args).output().unwrap();

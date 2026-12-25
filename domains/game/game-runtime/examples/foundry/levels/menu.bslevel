@@ -233,6 +233,10 @@ asset hit_stone_4 sound "sounds/hit_stone_4.wav"
   sha256 07d17a9c8075994ee7a84589cc784a4784680c14f9cf4e42e0a4f30583b82354
   bytes 15374
 
+asset hod model "models/hod.glb"
+  sha256 1aa85a4f381fcb47c821f75ed086a4a4c933feefb443ef2302e109b6f273ad00
+  bytes 19932
+
 asset horn_1 sound "sounds/horn_1.wav"
   sha256 4eed6378d599a7e3484de885c56f52ec91c5b58d9abcb705491e07cd4f6c9aea
   bytes 105230
@@ -314,8 +318,8 @@ asset lost_1 sound "sounds/lost_1.wav"
   bytes 150138
 
 asset mates_script script "scripts/lib/mates.luau"
-  sha256 411661ebb83f424c1a0be6f3a684dbf769d072be2f78ddf2dd62cd70ec000f8e
-  bytes 2215
+  sha256 5817dcece1c3436c622417f4aadf7ad852d4a1f914acffc6bf72cd36d6a18403
+  bytes 2473
 
 asset melt_color_texture texture "textures/melt_color.jpg"
   sha256 892f0637746de0e392e3d558a63f5f4c453411a1dcbf12b006edbc59d97d5a3b
@@ -436,6 +440,14 @@ asset rivet_3 sound "sounds/rivet_3.wav"
 asset rivet_4 sound "sounds/rivet_4.wav"
   sha256 847bb12b302c3211150238df987456f99c82f67d0e7a167998ffb6c18df31d90
   bytes 36940
+
+asset rivet_barrel model "models/rivet_barrel.glb"
+  sha256 7bbb9c7125840d4cc7f97b0c9747dd43e2fb6b691760e0fc44df6f7b38c78173
+  bytes 19564
+
+asset rivet_gun model "models/rivet_gun.glb"
+  sha256 04f8cc8681dc4752102cee56b92be2f311c0ef6ce65d870a61c706b22508c9ff
+  bytes 14316
 
 asset saw_1 sound "sounds/saw_1.wav"
   sha256 3e606173cdc146de2a9de704df8da0ad944f74a863ac806ce61d74720eeab8ce
@@ -646,16 +658,16 @@ asset wood_rough_texture texture "textures/wood_rough.jpg"
   bytes 44038
 
 asset worker_1 model "models/worker_1.glb"
-  sha256 e5f9d8b08421c31579801e4ffa31421e17c0acbff12d298fa5b52584aa061fd9
-  bytes 427796
+  sha256 ba3b367ca5b38e18fc5b0e2d927c980a2a84d25259a253b41343f9ae003e94c8
+  bytes 348996
 
 asset worker_2 model "models/worker_2.glb"
-  sha256 9c95ae28403053be96d67a0205548a808a8e3d76642f9a4c8190404f9b1b0f2d
-  bytes 427796
+  sha256 b6aca880288f5795ede353a4278f3d4daf41645b9db4ad2356fc0b4d87a8852e
+  bytes 348996
 
 asset worker_3 model "models/worker_3.glb"
-  sha256 4c35821eaacb680af4ffda65d29879cc812dc24d62be68d84a790ae13d6ef62d
-  bytes 427796
+  sha256 737fc4fd6c3f02777bfea21fa9fefa1a4b2dfd1ac68538662fcf1b55c0cbcf88
+  bytes 348996
 
 asset yard_air_1 sound "sounds/yard_air_1.wav"
   sha256 fd3256863971e68e72a423b1e173bdf8074007c66ede65523fc0f298aad95ab2
@@ -1297,22 +1309,64 @@ entity 124 "Worker"
   rotation-degrees 0 40 0
   model worker_1 animation "idle"
 
-entity 125 "Worker"
+entity 125 "Rivet gun"
+  position 0 0 0
+  parent 124
+  parent-joint "gun"
+  model rivet_gun
+
+entity 126 "Rivet gun"
+  position 0 0 0
+  parent 124
+  parent-joint "gun"
+  model rivet_barrel
+
+entity 127 "Worker"
   position 1.4 0 5
   rotation-degrees 0 10 0
   model worker_2 animation "work"
 
-entity 126 "Worker"
+entity 128 "Rivet gun"
+  position 0 0 0
+  parent 127
+  parent-joint "gun"
+  model rivet_gun
+
+entity 129 "Rivet gun"
+  position 0 0 0
+  parent 127
+  parent-joint "gun"
+  model rivet_barrel
+
+entity 130 "Worker"
   position -2.6 0 6.6
   rotation-degrees 0 60 0
   model worker_3 animation "loaded"
 
-entity 127 "Fire light"
+entity 131 "Rivet gun"
+  position 0 0 0
+  parent 130
+  parent-joint "gun"
+  model rivet_gun
+
+entity 132 "Rivet gun"
+  position 0 0 0
+  parent 130
+  parent-joint "gun"
+  model rivet_barrel
+
+entity 133 "Hod"
+  position 0 0 0
+  parent 130
+  parent-joint "load"
+  model hod
+
+entity 134 "Fire light"
   position 0 1.3 -3.6
   light point 9 color 1 0.42 0.12 intensity 14
   tags fire_light
 
-entity 128 "Fire light"
+entity 135 "Fire light"
   position 0 1.3 3.6
   light point 9 color 1 0.42 0.12 intensity 14
   tags fire_light

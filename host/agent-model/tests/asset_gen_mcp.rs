@@ -567,7 +567,7 @@ fn path_traversal_and_symlink_escapes_are_rejected() {
 #[test]
 fn full_deterministic_mock_workflow_and_provider_override() {
     let out = scratch("asset-gen-workflow");
-    let out_canon = std::fs::canonicalize(&out).unwrap();
+    let out_canon = foundation::path::canonicalize(&out).unwrap();
 
     let mut reg = AssetGenRegistry::with_offline_default();
     reg.register(Box::new(DeterministicMockProvider::new(MockProviderConfig {
@@ -949,7 +949,7 @@ fn oversized_source_path_is_rejected_with_invalid_params() {
 #[test]
 fn multiplexed_asset_gen_dispatch_policy_and_validation() {
     let out = scratch("asset-gen-mux");
-    let out_canon = std::fs::canonicalize(&out).unwrap();
+    let out_canon = foundation::path::canonicalize(&out).unwrap();
     let tiny_b64 = base64_encode(b"pixels");
 
     // 1. ReadOnly scope via multiplexed `asset_gen`.

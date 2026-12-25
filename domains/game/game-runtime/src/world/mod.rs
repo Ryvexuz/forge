@@ -29,11 +29,13 @@ mod kept;
 mod limp;
 mod lives;
 mod look;
+mod looks;
 mod loose;
 mod map;
 mod meet;
 mod memory;
 mod models;
+mod nav_picture;
 mod nearby;
 mod net;
 mod online;
@@ -64,7 +66,7 @@ pub use bank::{
     MusicSegmentDef, MusicStart, MusicStateDef, MusicTransitionDef, SnapshotDef, SoundBank,
 };
 pub use breaking::{CutLine, CutPreview, Cuts};
-pub use costs::CostReport;
+pub use costs::{CostReport, LongStep};
 pub use effects::{LoadedEffect, Surroundings, air, place_of, tuning_of};
 pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};
@@ -72,8 +74,10 @@ pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimN
 pub use game_physics::Mesh;
 pub use ground::Ground;
 pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
+pub use looks::{GpuTime, Looks};
 pub use meet::Doors;
 pub use models::{Animation, GraphEvent, Model, ReadyGraph, Rig, Rows, ShownPose, Triangles};
+pub use nav_picture::{NAV_AREA_COLORS, nav_area_color};
 pub use net::{Connection, HostOptions, JoinOptions, NETWORK_FILE, NetReport, NetSettings, Role};
 pub use online::{Company, Online, USUAL_PORT, attend, invitation, serve};
 pub use overlay::{Overlay, draw_paint};

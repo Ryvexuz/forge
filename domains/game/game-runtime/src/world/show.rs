@@ -19,7 +19,7 @@ use super::crew::{Crew, Task};
 use super::floor::Floor;
 use super::game::Game;
 use super::models::{Model, Rows};
-use super::picture::{Picture, ShownModel};
+use super::picture::Picture;
 use super::project::LoadedLevel;
 use super::puffs::Puffs;
 
@@ -90,8 +90,10 @@ pub struct Show {
 }
 
 impl Show {
-    /// Uploads the level the game is in, if it is not there yet.
+    /// Uploads the level the game is in, if it is not there yet, and sets the quality that the
+    /// player has chosen.
     pub fn sync(&mut self, game: &Game, renderer: &mut SceneRenderer) -> Result<(), String> {
+        renderer.set_quality(game.quality());
         let level = &game.world().level;
         let known = self.level.take();
         let world = game.world();
@@ -319,10 +321,6 @@ impl Show {
         draw: impl FnOnce(&Frame<'_>) -> R,
     ) -> R {
         let before = std::mem::take(&mut self.stood);
-        let changed = |shown: &ShownModel| shown.tint != [1.0; 3] || shown.glow != [0.0; 3];
-        if picture.models.iter().any(changed) {
-            self.note_once("tints and glows of models are not drawn yet");
-        }
         let mut models: Vec<Placed> = picture
             .models
             .iter()
@@ -340,6 +338,8 @@ impl Show {
                     joints: pose.map_or(&[], |pose| &pose.joints),
                     weights: pose.map_or(&[], |pose| &pose.shapes),
                     still: images >= SETTLED && pose.is_none(),
+                    tint: shown.tint,
+                    glow: shown.glow,
                     ..Placed::new(id, shown.place)
                 })
             })
@@ -362,6 +362,7 @@ impl Show {
                 color,
                 range,
                 radius: LAMP,
+                shadow: light.shadows,
                 cone,
                 ..PointLight::default()
             };

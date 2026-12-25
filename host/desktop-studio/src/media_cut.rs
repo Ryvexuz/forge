@@ -1,5 +1,6 @@
 //! Offline edit of a trusted local Glass Orchard directory. The regular EDL
 //! timeline, transport and undo history remain a separate document.
+use foundation::path::Canonical as _;
 use crate::{
     DesktopStudioApp,
     audio_mix::local,
@@ -30,7 +31,7 @@ fn destination(path: &Path) -> Result<PathBuf, String> {
     let parent = path
         .parent()
         .ok_or("Missing output directory")?
-        .canonicalize()
+        .canonical()
         .map_err(err)?;
     local(&parent)?;
     if path.try_exists().map_err(err)? {
@@ -41,7 +42,7 @@ fn destination(path: &Path) -> Result<PathBuf, String> {
 
 fn load(dir: &Path) -> Result<(Cut, String), String> {
     local(dir)?;
-    local(&dir.canonicalize().map_err(err)?)?;
+    local(&dir.canonical().map_err(err)?)?;
     // Only the ten fixed regular files are inputs, never paths from the manifest.
     for file in ["cut.txt", "opening.title", "score.daw"]
         .map(String::from)

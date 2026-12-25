@@ -151,6 +151,11 @@ fn car_facing(w: &mut World, backwards: bool) {
         max_steer: 0.3,
         grip: 1.2,
         drag: 1.0,
+        down_force: 0.0,
+        stabilizer: 0.0,
+        lock: 0.0,
+        roll: 0.3,
+        gears: 0,
         backwards,
     };
     w.add_vehicle(10, &spec).unwrap();
@@ -166,12 +171,16 @@ fn a_vehicle_that_faces_the_other_way_drives_the_same() {
             throttle: 0.5,
             steer: 0.5,
             brake: 0.0,
+            ..VehicleInput::default()
         };
         w.drive(10, input).unwrap();
         run(&mut w, 2.5);
         let state = w.vehicle(10).unwrap();
         assert!(state.wheels.iter().all(|w| w.on_ground && w.spin > 5.0));
-        close(state.wheels[0].steer, 0.15, 1.0e-6);
+        // The wheel on the inside of the bend turns further.
+        let steers = [0, 1].map(|wheel: usize| state.wheels[wheel].steer);
+        close((steers[0] + steers[1]) * 0.5, 0.15, 1.0e-3);
+        assert!((steers[0] - steers[1]).abs() > 0.01, "{steers:?}");
         (at(&w, 10), state.speed)
     };
     let (there, speed) = trip(false);
@@ -221,6 +230,7 @@ fn a_vehicle_turns_on_its_steering_radius_to_the_right() {
         throttle: 0.12,
         steer: 1.0,
         brake: 0.0,
+        ..VehicleInput::default()
     };
     w.drive(10, input).unwrap();
     run(&mut w, 8.0);
@@ -881,6 +891,7 @@ fn busy(threads: usize) -> u64 {
         throttle: 0.6,
         steer: -0.4,
         brake: 0.0,
+        ..VehicleInput::default()
     };
     w.drive(10, input).unwrap();
     run(&mut w, 5.0);
@@ -1269,4 +1280,125 @@ fn a_body_sleeps_below_twice_its_sleep_speed_and_not_above() {
     run(&mut w, 2.0);
     assert!(w.body(1).unwrap().sleeping);
     assert!(!w.body(2).unwrap().sleeping);
+}
+
+/// Nothing touches a car that stands but the rays of its wheels.
+#[test]
+fn a_parked_vehicle_sleeps_until_its_ground_moves() {
+    let mut w = world();
+    let deck = BodySpec::new(
+        cube(v(6.0, 1.0, 10.0)),
+        BodyType::Kinematic,
+        v(0.0, -0.5, 0.0),
+    );
+    w.add(1, &deck).unwrap();
+    car(&mut w);
+    let brake = VehicleInput {
+        brake: 1.0,
+        ..VehicleInput::default()
+    };
+    w.drive(10, brake).unwrap();
+    run(&mut w, 3.0);
+    assert!(w.body(10).unwrap().sleeping);
+    let stood = at(&w, 10).y;
+    for step in 1..=120 {
+        let to = v(0.0, -0.5 + step as f32 * DT, 0.0);
+        w.set_transform(1, to, Quat::IDENTITY).unwrap();
+        w.step(DT).unwrap();
+    }
+    run(&mut w, 2.0);
+    close(at(&w, 10).y, stood + 2.0, 0.02);
+    // It falls once there is no deck any more.
+    run(&mut w, 2.0);
+    assert!(w.body(10).unwrap().sleeping);
+    w.remove(1).unwrap();
+    run(&mut w, 1.0);
+    assert!(at(&w, 10).y < stood - 1.0);
+}
+
+#[test]
+fn a_low_centre_of_mass_rights_what_stands_on_a_round_foot() {
+    // Two balls lie on their side. One has its weight near its bottom.
+    let mut world = World::new(Config::default()).unwrap();
+    world
+        .add(0, &fixed(cube(v(20.0, 1.0, 20.0)), v(0.0, -0.5, 0.0)))
+        .unwrap();
+    let side = Quat::from_axis_angle(Vec3::X, 1.4);
+    for (id, centre) in [(1, None), (2, Some(Vec3::new(0.0, -0.3, 0.0)))] {
+        let at = Vec3::new(id as f32 * 3.0, 0.5 * id as f32, 0.0);
+        let mut spec = dynamic(Shape::Sphere { radius: 0.5 }, 2.0, at);
+        spec.transform.rotation = side;
+        spec.centre = centre;
+        spec.angular_damping = 0.5;
+        world.add(id, &spec).unwrap();
+    }
+    // The weight stays where it is in the ball as it grows.
+    world.set_scale(2, Vec3::new(2.0, 2.0, 2.0)).unwrap();
+    let mass = |world: &World| world.mass(2).unwrap();
+    assert!((mass(&world) - 2.0).abs() < 1e-4, "{}", mass(&world));
+    for _ in 0..900 {
+        world.step(1.0 / 60.0).unwrap();
+    }
+    let up = |id| {
+        world
+            .body(id)
+            .unwrap()
+            .transform
+            .rotation
+            .rotate_vec(Vec3::Y)
+            .y
+    };
+    assert!(up(1) < 0.5 && up(2) > 0.98, "{} {}", up(1), up(2));
+}
+
+#[test]
+fn a_push_beside_the_middle_turns_and_axes_hold() {
+    let mut world = World::new(Config {
+        gravity: Vec3::ZERO,
+        ..Config::default()
+    })
+    .unwrap();
+    let cube = |at| dynamic(Shape::Box(Vec3::ONE), 6.0, at);
+    world.add(1, &cube(Vec3::ZERO)).unwrap();
+    let mut held = cube(Vec3::new(5.0, 0.0, 0.0));
+    held.locked_translation = [false, true, false];
+    held.locked_rotation = [true, false, true];
+    world.add(2, &held).unwrap();
+    let push = Vec3::new(0.0, 3.0, 6.0);
+    world
+        .apply_impulse_at(1, push, Vec3::new(0.5, 0.0, 0.0))
+        .unwrap();
+    world
+        .apply_impulse_at(2, push, Vec3::new(5.5, 0.0, 0.0))
+        .unwrap();
+    // Six newton seconds on six kilograms. A cube of a metre has an inertia of one here.
+    let state = world.body(1).unwrap();
+    assert!((state.velocity - Vec3::new(0.0, 0.5, 1.0)).length() < 1e-4);
+    let spin = Vec3::new(0.0, -3.0, 1.5);
+    assert!((state.angular_velocity - spin).length() < 1e-3, "{state:?}");
+    world.apply_turn(1, -spin).unwrap();
+    assert!(world.body(1).unwrap().angular_velocity.length() < 1e-3);
+    world.step(1.0 / 60.0).unwrap();
+    let state = world.body(2).unwrap();
+    assert!(state.velocity.y.abs() < 1e-6 && (state.velocity.z - 1.0).abs() < 1e-3);
+    let turned = state.angular_velocity;
+    assert!(turned.x.abs() < 1e-6 && turned.z.abs() < 1e-6 && (turned.y + 3.0).abs() < 0.05);
+    assert_eq!(world.apply_turn(7, spin), Err(Error::Unknown(7)));
+}
+
+#[test]
+fn a_force_as_strong_as_gravity_holds_something_exactly() {
+    let mut world = World::new(Config::default()).unwrap();
+    world
+        .add(1, &dynamic(cube(v(1.0, 1.0, 1.0)), 6.0, v(0.0, 5.0, 0.0)))
+        .unwrap();
+    for _ in 0..600 {
+        world.add_force(1, v(0.0, 6.0 * 9.81, 0.0), None).unwrap();
+        world.step(1.0 / 60.0).unwrap();
+    }
+    assert!((at(&world, 1).y - 5.0).abs() < 1e-3, "{:?}", at(&world, 1));
+    // It lasts for one step.
+    world.step(1.0 / 60.0).unwrap();
+    let fallen = world.body(1).unwrap().velocity.y;
+    assert!((fallen + 9.81 / 60.0).abs() < 1e-3, "{fallen}");
 }

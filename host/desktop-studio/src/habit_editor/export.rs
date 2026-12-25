@@ -174,7 +174,7 @@ impl DesktopStudioApp {
             return Err("Game files changed during export".into());
         }
         check_destination()?;
-        fs::rename(&packed, &dest).map_err(err)?;
+        foundation::path::rename_folder(&packed, &dest).map_err(err)?;
         Ok(format!(
             "Verified {name} in project folder. Open habit-player to play."
         ))
@@ -230,7 +230,7 @@ mod tests {
             foundation::native::resolve_scratch_dir(None),
             "habit-package",
         )
-        .canonicalize()
+        .canonical()
         .unwrap();
         let mut app = DesktopStudioApp::new_cpu_preview();
         app.execute_mode_ui_action(ModeUiAction::ImageApplyProcGraph)
@@ -287,7 +287,7 @@ mod tests {
             .find(|p| p.ends_with("debug") || p.ends_with("release"))
             .expect("Cargo test profile");
         let player = profile.join(format!("habit-player{}", std::env::consts::EXE_SUFFIX));
-        // Match the real-sibling fallback in tests/package_transaction.rs.
+        // Match the real-sibling fallback in tests/project/package_transaction.rs.
         if !player.is_file() {
             let mut build = Command::new(env!("CARGO"));
             build

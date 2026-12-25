@@ -45,6 +45,7 @@
 
 mod build;
 mod crowd;
+mod erode;
 mod geom;
 mod mesh;
 mod orca;
@@ -59,5 +60,6 @@ mod workers;
 pub use crowd::{AgentParams, AgentState, Crowd, CrowdSettings, Status};
 pub use mesh::{BuildReport, BuiltTile, NavMesh, Sorted, Sorter, TileJob};
 pub use path::{Hop, NavPoint, Path, PathError, PathPoint, Step, Wall};
+pub use query::PathQuery;
 pub use tile::PolyRef;
 pub use types::*;

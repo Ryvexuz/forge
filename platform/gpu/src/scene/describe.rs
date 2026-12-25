@@ -258,6 +258,13 @@ pub struct Placed<'a> {
     /// drawn again when something that is still changes. What moves has no shadow beyond a third
     /// of [`Sun::shadow_distance`].
     pub still: bool,
+    /// Linear. Multiplies the base colour of all its materials.
+    pub tint: [f32; 3],
+    /// Linear light that all of its surface gives off, on top of what its materials do and in the
+    /// same unit.
+    pub glow: [f32; 3],
+    /// Otherwise it is not there, and neither is its shadow.
+    pub visible: bool,
 }
 
 impl Placed<'_> {
@@ -269,6 +276,9 @@ impl Placed<'_> {
             joints: &[],
             weights: &[],
             still: false,
+            tint: [1.0; 3],
+            glow: [0.0; 3],
+            visible: true,
         }
     }
 }
@@ -552,8 +562,10 @@ pub struct PointLight {
     pub radius: f32,
     pub cone: Option<Cone>,
     pub panel: Option<Panel>,
-    /// Up to [`super::MAX_LAMP_TILES`] shadow maps go to the nearest lights that ask for them:
-    /// one for a cone or a panel, six for a light that shines all around.
+    /// Things in the way of it cast shadows. That takes a shadow map, or six for a light that
+    /// shines all around. They stay from frame to frame, and only those that something moves in
+    /// are drawn again. There is room for 256 small ones, or fewer for lights that are large in
+    /// the picture. When there are more, the least important lights go without.
     pub shadow: bool,
 }
 
@@ -828,13 +840,63 @@ pub struct Quality {
     /// Shadows get softer with distance from what casts them. Otherwise they all have the same
     /// narrow edge.
     pub soft_shadows: bool,
+    /// Corners and narrow gaps get less light from the sky, as far as [`Post::occlusion`] says.
+    pub occlusion: bool,
+    /// Bright parts shine over their edges as far as [`Post::bloom`] says.
+    pub bloom: bool,
+    /// Side of a shadow map of the sun in texels, at most 2048. There are three, and two of them are
+    /// drawn in every frame.
+    pub sun_shadows: u32,
+    /// Sides of the largest shadow maps of lamps in texels: 256, 512 or 1024. With zero lamps cast
+    /// no shadows.
+    pub lamp_shadows: u32,
+    /// How many shadow maps of lamps are drawn again in one frame because something in them has
+    /// moved. The others wait their turn. A lamp that shines all around has six.
+    pub lamp_updates: u32,
 }
 
 impl Quality {
     pub const LOW: Self = Self {
         soft_shadows: false,
+        occlusion: false,
+        bloom: false,
+        sun_shadows: 1024,
+        lamp_shadows: 256,
+        lamp_updates: 2,
     };
-    pub const HIGH: Self = Self { soft_shadows: true };
+    pub const MEDIUM: Self = Self {
+        soft_shadows: false,
+        occlusion: true,
+        bloom: true,
+        sun_shadows: 1536,
+        lamp_shadows: 512,
+        lamp_updates: 6,
+    };
+    pub const HIGH: Self = Self {
+        soft_shadows: true,
+        sun_shadows: 2048,
+        lamp_shadows: 1024,
+        lamp_updates: 24,
+        ..Self::MEDIUM
+    };
+    pub const BEST: Self = Self {
+        lamp_updates: u32::MAX,
+        ..Self::HIGH
+    };
+    /// Names for menus, from the fastest on.
+    pub const LEVELS: [(&'static str, Self); 4] = [
+        ("low", Self::LOW),
+        ("medium", Self::MEDIUM),
+        ("high", Self::HIGH),
+        ("best", Self::BEST),
+    ];
+
+    /// The level with this name.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        let mut levels = Self::LEVELS.into_iter();
+        levels.find(|(n, _)| *n == name).map(|(_, level)| level)
+    }
 }
 
 impl Default for Quality {
@@ -913,10 +975,7 @@ mod tests {
             let mut areas = 0;
             for corners in mesh.indices.as_chunks::<3>().0 {
                 let [a, b, c] = corners.map(|i| mesh.vertices[i as usize]);
-                let (u, v) = (
-                    minus(b.position, a.position),
-                    minus(c.position, a.position),
-                );
+                let (u, v) = (minus(b.position, a.position), minus(c.position, a.position));
                 let front = [
                     u[1] * v[2] - u[2] * v[1],
                     u[2] * v[0] - u[0] * v[2],

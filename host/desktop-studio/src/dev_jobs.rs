@@ -4,6 +4,7 @@
 //! They now run on a pool worker against a snapshot of the Dev selection. The
 //! live editor stays responsive and receives the log, command and exit code when
 //! the frame loop polls a finished job. One Dev Cargo job runs at a time.
+use foundation::path::Canonical as _;
 mod dead_code;
 mod output;
 mod process;
@@ -148,8 +149,8 @@ impl Input {
         if loaded != path
             || !path.is_file()
             || !root
-                .canonicalize()
-                .is_ok_and(|root| path.canonicalize().is_ok_and(|p| p.starts_with(root)))
+                .canonical()
+                .is_ok_and(|root| path.canonical().is_ok_and(|p| p.starts_with(root)))
         {
             return false;
         }

@@ -26,11 +26,11 @@ function fixed_update(dt)
 	if state.look <= 0 then
 		state.look = 0.25
 		state.prey = mates.nearest("machine", entity.position, 16, function(machine)
-			return (sees(machine))
+			return machine:get("hp") > 0 and (sees(machine))
 		end)
 	end
 	local prey = state.prey
-	if not prey or not prey.valid then
+	if not prey or not prey.valid or prey:get("hp") <= 0 then
 		-- Looks around.
 		state.yaw += 14 * dt
 		entity.rotation = vector.create(0, state.yaw, 0)

@@ -6,8 +6,10 @@
 //! a game of several players the server lets things fall, and the others move the limbs where it
 //! says.
 
+mod balance;
 mod host;
 
+pub use balance::Unsteady;
 pub use host::KeptLimp;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +17,7 @@ use std::sync::Arc;
 
 use animation_core::figure::flinch::Flinch;
 use animation_core::figure::guard::Turn;
+use animation_core::figure::legs::{Footwork, Legs};
 use animation_core::figure::limbs::{Bend, LimbShape, Limbs, Placed};
 use animation_core::math::{Quat as WideQuat, Vec3 as WideVec3};
 use animation_core::skeleton::Pose;
@@ -235,6 +238,22 @@ impl Doll {
     pub fn bend(&self, flinch: &Flinch, pose: &mut Pose, part: f32) {
         // Both were made for this figure.
         let _ = flinch.bend(&self.limbs, self.rig.figure(), pose, part.into());
+    }
+
+    /// The legs of whoever goes on two.
+    fn legs(&self) -> Option<&Legs> {
+        self.limbs.legs.as_ref()
+    }
+
+    /// Puts the feet of a pose somewhere else.
+    pub fn stand(&self, work: &Footwork, pose: &mut Pose) {
+        if let Some(legs) = self.legs() {
+            // Both were made for this figure.
+            let figure = self.rig.figure();
+            let _ = legs.stand(figure, pose, work);
+            let guard = &self.limbs.guard;
+            let _ = guard.throw_out(&self.limbs, figure, pose, work.lean * work.part);
+        }
     }
 
     /// The name of a limb.
