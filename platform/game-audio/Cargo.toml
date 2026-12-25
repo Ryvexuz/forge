@@ -8,6 +8,7 @@ description = "Real-time lock-free 3D game audio mixer, asset decoder, disk stre
 [dependencies]
 audio-device = { path = "../audio-device" }
 mediaio = { path = "../mediaio" }
+rustfft = { workspace = true }
 
 [lints]
 workspace = true

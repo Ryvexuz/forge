@@ -575,7 +575,6 @@ The `core/numerics` crate (behind the opt-in `nedo` feature) embeds pretrained N
 
 ```text
 Broadsword NeDO Weight Assets & Kernel Attribution Notice
-==========================================================
 
 This directory contains pretrained weight binaries and layout metadata for the
 Neural Deformable Optimizer (NeDO), acquired under the Apache License 2.0.
@@ -620,6 +619,7 @@ integrity on load in pure Rust (`std`).
 | Synthetic Test Fonts (`ForgeLatin`, `ForgeLatinBold`, `ForgeArabic`, `ForgeHebrew`, `ForgeDevanagari`) | `projects/forge/platform/text/tests/fonts/*.ttf` | `CC0-1.0 / MIT / Apache-2.0` | Project-authored OpenType/TrueType fixtures generated deterministically by `tests/common/sfnt_builder.rs` |
 | Sounds of the key-and-door example game | `projects/forge/platform/game-script/examples/key_and_door/sounds/` | Same as the project | Project-authored sine tones |
 | Models of the key-and-door example game | `projects/forge/platform/game-script/examples/key_and_door/models/` | Same as the project | Project-authored, written by `make_models.py` in the same example |
+| Headphone measurements `sadie2_d2_kemar_48k.hrtf` | `projects/forge/platform/game-audio/data/hrtf/` | `Apache-2.0` | Derived from the SADIE II Database v2-2, subject D2, Copyright 2018 University of York (https://zenodo.org/records/12092466); source hashes and steps in `PROVENANCE.md` beside the file |
 | Vector2D Conformance Suite PNGs | `projects/forge/platform/vector2d/tests/suite/` | `MIT / Apache-2.0` | Self-authored Broadsword / Forge conformance suite |
 
 ---
