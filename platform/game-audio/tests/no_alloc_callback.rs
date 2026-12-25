@@ -430,7 +430,14 @@ fn audio_callback_never_allocates_with_partitioned_convolution_reverb() {
     .unwrap()
     .into_shared();
 
-    let ir1 = PreparedIr::from_mono(&vec![0.01_f32; 16_384], sr).unwrap();
+    let ir1 = PreparedIr::from_true_stereo(
+        &vec![0.01_f32; 16_384],
+        &vec![0.005_f32; 16_384],
+        &vec![-0.005_f32; 16_384],
+        &vec![0.01_f32; 16_384],
+        sr,
+    )
+    .unwrap();
     let ir2 = PreparedIr::from_mono(&vec![-0.01_f32; 16_384], sr).unwrap();
 
     let (mut cmd_tx, cmd_rx) = spsc_queue(64);
@@ -443,6 +450,10 @@ fn audio_callback_never_allocates_with_partitioned_convolution_reverb() {
         max_voices: 128,
         max_virtual_voices: 16,
         max_block_frames: 256,
+        hdr: game_audio::HdrConfig {
+            enabled: true,
+            ..game_audio::HdrConfig::default()
+        },
         convolution_reverb: Some(ConvolutionReverbConfig {
             max_ir_frames: 32_768,
             wet_level: 0.8,
@@ -455,6 +466,23 @@ fn audio_callback_never_allocates_with_partitioned_convolution_reverb() {
     let mut p = PlayParams::new(VoiceId(1));
     p.loop_region = LoopRegion::new(0, 2_048);
     p.reverb_send = 0.8;
+    p.hdr_loudness_db = 12.0;
+    p.modulation = game_audio::VoiceModConfig {
+        lfo: Some(game_audio::VoiceLfo {
+            waveform: game_audio::LfoWaveform::Sine,
+            rate_hz: 6.0,
+            depth: 0.3,
+            target: game_audio::VoiceModTarget::Gain,
+        }),
+        envelope: Some(game_audio::VoiceEnvelope {
+            attack_ms: 10.0,
+            decay_ms: 20.0,
+            sustain: 0.7,
+            release_ms: 30.0,
+            depth: 1.0,
+            target: game_audio::VoiceModTarget::Gain,
+        }),
+    };
     cmd_tx
         .try_push(Command::PlayMemory {
             params: p,

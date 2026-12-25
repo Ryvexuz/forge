@@ -55,8 +55,9 @@ pub use decode::{
     AudioFileFormat, MAX_MARKERS_PER_CLIP, MarkerDef, SoundData, load_file, load_wav_bytes,
 };
 pub use effects::{
-    BusId, DuckingConfig, FdnReverb, LimiterConfig, LookaheadLimiter, ReverbParams,
-    SidechainDucker, db_to_linear, linear_to_db,
+    BusId, DuckingConfig, FdnReverb, HdrConfig, HdrWindow, LfoWaveform, LimiterConfig,
+    LookaheadLimiter, ReverbParams, SidechainDucker, VoiceEnvelope, VoiceLfo, VoiceModConfig,
+    VoiceModTarget, db_to_linear, linear_to_db,
 };
 pub use engine::{AudioEngine, EngineConfig};
 pub use error::AudioError;

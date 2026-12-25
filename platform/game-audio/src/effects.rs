@@ -957,3 +957,367 @@ impl LookaheadLimiter {
         }
     }
 }
+
+/// Waveform shape for a per-voice low-frequency oscillator ([`VoiceLfo`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LfoWaveform {
+    #[default]
+    Sine,
+    Triangle,
+    Square,
+    Saw,
+}
+
+/// Voice parameter driven by a per-voice LFO or ADSR envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoiceModTarget {
+    /// Linear amplitude modulation (`depth` in `[0.0, 1.0]` for LFO tremolo / envelope scaling).
+    #[default]
+    Gain,
+    /// Pitch modulation in semitones (`depth` = peak semitone offset).
+    PitchSemitones,
+    /// Additive low-pass cutoff modulation in Hz (`depth` = peak Hz offset around base cutoff).
+    LowPassHz,
+}
+
+/// Per-voice bipolar LFO (`[-1.0, +1.0] * depth`) running directly on the audio thread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiceLfo {
+    pub waveform: LfoWaveform,
+    /// Oscillation rate in Hz (`0.05..=40.0`).
+    pub rate_hz: f32,
+    /// Modulation depth (units depend on [`VoiceModTarget`]).
+    pub depth: f32,
+    pub target: VoiceModTarget,
+}
+
+/// Per-voice unipolar ADSR envelope (`[0.0, 1.0]`) running directly on the audio thread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiceEnvelope {
+    pub attack_ms: f32,
+    pub decay_ms: f32,
+    /// Sustain level in `[0.0, 1.0]`.
+    pub sustain: f32,
+    pub release_ms: f32,
+    /// Modulation depth (for `Gain`, `1.0` scales gain directly by envelope; for `PitchSemitones`
+    /// or `LowPassHz`, sets the peak offset at envelope = `1.0`).
+    pub depth: f32,
+    pub target: VoiceModTarget,
+}
+
+/// Zero-allocation (`Copy`) per-voice modulation configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VoiceModConfig {
+    pub lfo: Option<VoiceLfo>,
+    pub envelope: Option<VoiceEnvelope>,
+}
+
+impl VoiceModConfig {
+    #[inline]
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.lfo.is_some() || self.envelope.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvStage {
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+    Done,
+}
+
+/// Evaluated per-sample modulation outputs applied inside [`crate::voice::VoiceSlot`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VoiceModSample {
+    pub gain_mult: f32,
+    pub pitch_st: f32,
+    pub lpf_hz_offset: f32,
+    pub drives_lpf: bool,
+}
+
+/// Pre-allocated (`Copy`) runtime state for per-voice LFO and ADSR modulation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VoiceModState {
+    config: VoiceModConfig,
+    sample_rate: f64,
+    lfo_phase: f64,
+    env_stage: EnvStage,
+    env_level: f32,
+}
+
+impl VoiceModState {
+    #[must_use]
+    pub const fn new(sample_rate: u32) -> Self {
+        Self {
+            config: VoiceModConfig {
+                lfo: None,
+                envelope: None,
+            },
+            sample_rate: sample_rate as f64,
+            lfo_phase: 0.0,
+            env_stage: EnvStage::Done,
+            env_level: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self, config: VoiceModConfig) {
+        self.config = config;
+        self.lfo_phase = 0.0;
+        if let Some(env) = config.envelope {
+            if env.attack_ms <= 0.0 {
+                self.env_level = 1.0;
+                self.env_stage = if env.decay_ms <= 0.0 {
+                    self.env_level = env.sustain.clamp(0.0, 1.0);
+                    EnvStage::Sustain
+                } else {
+                    EnvStage::Decay
+                };
+            } else {
+                self.env_level = 0.0;
+                self.env_stage = EnvStage::Attack;
+            }
+        } else {
+            self.env_level = 0.0;
+            self.env_stage = EnvStage::Done;
+        }
+    }
+
+    pub fn set_config(&mut self, config: VoiceModConfig) {
+        let env_changed = self.config.envelope != config.envelope;
+        self.config = config;
+        if env_changed {
+            self.reset(config);
+        }
+    }
+
+    pub fn trigger_release(&mut self) {
+        if self.config.envelope.is_some() && self.env_stage != EnvStage::Done {
+            self.env_stage = EnvStage::Release;
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.config.is_active()
+    }
+
+    #[inline]
+    pub fn next_sample(&mut self) -> VoiceModSample {
+        let mut gain_mult = 1.0_f32;
+        let mut pitch_st = 0.0_f32;
+        let mut lpf_hz_offset = 0.0_f32;
+        let mut drives_lpf = false;
+
+        if let Some(lfo) = self.config.lfo {
+            let p = self.lfo_phase as f32;
+            let raw = match lfo.waveform {
+                LfoWaveform::Sine => (std::f32::consts::TAU * p).sin(),
+                LfoWaveform::Triangle => 1.0 - 4.0 * ((p + 0.25).fract() - 0.5).abs(),
+                LfoWaveform::Square => {
+                    if p < 0.5 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                }
+                LfoWaveform::Saw => 2.0 * p - 1.0,
+            };
+            let rate = f64::from(lfo.rate_hz.clamp(0.01, 60.0));
+            self.lfo_phase = (self.lfo_phase + rate / self.sample_rate.max(1.0)).fract();
+
+            let val = raw * lfo.depth;
+            match lfo.target {
+                VoiceModTarget::Gain => gain_mult *= (1.0 + val).clamp(0.0, 4.0),
+                VoiceModTarget::PitchSemitones => pitch_st += val,
+                VoiceModTarget::LowPassHz => {
+                    lpf_hz_offset += val;
+                    drives_lpf = true;
+                }
+            }
+        }
+
+        if let Some(env) = self.config.envelope {
+            let sr = self.sample_rate.max(1.0) as f32;
+            let sustain = env.sustain.clamp(0.0, 1.0);
+            match self.env_stage {
+                EnvStage::Attack => {
+                    let frames = (env.attack_ms.max(0.0) * 1e-3 * sr).max(1.0);
+                    self.env_level += 1.0 / frames;
+                    if self.env_level >= 1.0 {
+                        self.env_level = 1.0;
+                        self.env_stage = if env.decay_ms <= 0.0 {
+                            self.env_level = sustain;
+                            EnvStage::Sustain
+                        } else {
+                            EnvStage::Decay
+                        };
+                    }
+                }
+                EnvStage::Decay => {
+                    let frames = (env.decay_ms.max(0.0) * 1e-3 * sr).max(1.0);
+                    self.env_level -= (1.0 - sustain) / frames;
+                    if self.env_level <= sustain {
+                        self.env_level = sustain;
+                        self.env_stage = EnvStage::Sustain;
+                    }
+                }
+                EnvStage::Sustain => {
+                    self.env_level = sustain;
+                }
+                EnvStage::Release => {
+                    let frames = (env.release_ms.max(0.0) * 1e-3 * sr).max(1.0);
+                    self.env_level -= 1.0 / frames;
+                    if self.env_level <= 0.0 {
+                        self.env_level = 0.0;
+                        self.env_stage = EnvStage::Done;
+                    }
+                }
+                EnvStage::Done => {
+                    self.env_level = 0.0;
+                }
+            }
+
+            let e = self.env_level;
+            match env.target {
+                VoiceModTarget::Gain => {
+                    let d = env.depth.clamp(0.0, 1.0);
+                    gain_mult *= (1.0 + (e - 1.0) * d).clamp(0.0, 4.0);
+                }
+                VoiceModTarget::PitchSemitones => pitch_st += e * env.depth,
+                VoiceModTarget::LowPassHz => {
+                    lpf_hz_offset += e * env.depth;
+                    drives_lpf = true;
+                }
+            }
+        }
+
+        VoiceModSample {
+            gain_mult,
+            pitch_st,
+            lpf_hz_offset,
+            drives_lpf,
+        }
+    }
+}
+
+/// Configuration for the High Dynamic Range (HDR) loudness window.
+///
+/// When enabled, the window top smoothly tracks the loudest active voice above `threshold_db`,
+/// pushing quieter sounds down by up to `window_db` so explosions/gunfire preserve punch without
+/// clipping the master mix, and smoothly releasing back when loud sounds end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HdrConfig {
+    pub enabled: bool,
+    /// Dynamic window width in dB (`1.0..=48.0`, default `12.0` dB).
+    pub window_db: f32,
+    /// Minimum loudness floor in dB where the window begins lifting (default `0.0` dB).
+    pub threshold_db: f32,
+    /// Attack time constant in ms for lifting the window when a loud sound enters.
+    pub attack_ms: f32,
+    /// Release time constant in ms for lowering the window back after loud sounds end.
+    pub release_ms: f32,
+}
+
+impl Default for HdrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            window_db: 12.0,
+            threshold_db: 0.0,
+            attack_ms: 10.0,
+            release_ms: 250.0,
+        }
+    }
+}
+
+/// Zero-allocation runtime tracker for the mixer's HDR loudness window.
+#[derive(Debug, Clone, Copy)]
+pub struct HdrWindow {
+    config: HdrConfig,
+    sample_rate: f32,
+    window_top_db: f32,
+}
+
+impl HdrWindow {
+    #[must_use]
+    pub fn new(sample_rate: u32, config: HdrConfig) -> Self {
+        Self {
+            config,
+            sample_rate: sample_rate.max(1) as f32,
+            window_top_db: config.threshold_db,
+        }
+    }
+
+    pub fn set_config(&mut self, config: HdrConfig) {
+        self.config = HdrConfig {
+            enabled: config.enabled,
+            window_db: config.window_db.clamp(1.0, 48.0),
+            threshold_db: config.threshold_db.clamp(-96.0, 96.0),
+            attack_ms: config.attack_ms.clamp(0.5, 500.0),
+            release_ms: config.release_ms.clamp(5.0, 5_000.0),
+        };
+        if self.window_top_db < self.config.threshold_db {
+            self.window_top_db = self.config.threshold_db;
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn window_top_db(&self) -> f32 {
+        self.window_top_db
+    }
+
+    /// Advances the smoothed HDR window top across a block of `frames` samples toward
+    /// `max(threshold_db, peak_voice_db)`.
+    pub fn update_block(&mut self, peak_voice_db: f32, frames: usize) {
+        if !self.config.enabled {
+            self.window_top_db = self.config.threshold_db;
+            return;
+        }
+        let target = if peak_voice_db.is_finite() {
+            peak_voice_db.max(self.config.threshold_db)
+        } else {
+            self.config.threshold_db
+        };
+        let dt_ms = (frames as f32 / self.sample_rate) * 1_000.0;
+        let tau_ms = if target > self.window_top_db {
+            self.config.attack_ms
+        } else {
+            self.config.release_ms
+        };
+        let coeff = if tau_ms <= 0.0 {
+            0.0
+        } else {
+            (-dt_ms / tau_ms).exp()
+        };
+        self.window_top_db = target + coeff * (self.window_top_db - target);
+    }
+
+    /// Returns the linear gain multiplier (`<= 1.0`) applied to a voice whose effective HDR
+    /// loudness is `voice_db`. Loudest sounds at `window_top_db` receive `1.0` (`0 dB`); quieter
+    /// sounds are pushed down by up to `min(window_rise_db, window_db)` dB.
+    #[inline]
+    #[must_use]
+    pub fn voice_gain_linear(&self, voice_db: f32) -> f32 {
+        if !self.config.enabled {
+            return 1.0;
+        }
+        let rise_db = (self.window_top_db - self.config.threshold_db).max(0.0);
+        if rise_db <= 1e-4 {
+            return 1.0;
+        }
+        let max_push = rise_db.min(self.config.window_db);
+        let drop_below_top = (self.window_top_db - voice_db).clamp(0.0, max_push);
+        db_to_linear(-drop_below_top)
+    }
+}

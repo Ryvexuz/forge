@@ -10,7 +10,9 @@ use crate::concurrency::{ConcurrencyGroupConfig, ConcurrencyGroupId};
 use crate::convolver::PreparedIr;
 use crate::cue::{DeterministicRng, ResolvedCue, SoundCue};
 use crate::decode::{SoundData, load_file, load_wav_bytes};
-use crate::effects::{BusId, DuckingConfig, LimiterConfig, ReverbParams, db_to_linear};
+use crate::effects::{
+    BusId, DuckingConfig, HdrConfig, LimiterConfig, ReverbParams, VoiceModConfig, db_to_linear,
+};
 use crate::error::AudioError;
 use crate::limits::AudioLimits;
 use crate::mixer::{Mixer, MixerConfig};
@@ -357,6 +359,23 @@ impl AudioEngine {
             voice_id,
             cutoff_hz,
         })
+    }
+
+    /// Updates a playing or virtualized voice's per-voice LFO / ADSR modulation config.
+    pub fn set_voice_modulation(
+        &mut self,
+        voice_id: VoiceId,
+        modulation: VoiceModConfig,
+    ) -> Result<(), AudioError> {
+        self.send(Command::SetVoiceModulation {
+            voice_id,
+            modulation,
+        })
+    }
+
+    /// Updates the mixer's HDR loudness window configuration.
+    pub fn set_hdr_config(&mut self, config: HdrConfig) -> Result<(), AudioError> {
+        self.send(Command::SetHdrConfig(config))
     }
 
     pub fn set_voice_reverb_send(

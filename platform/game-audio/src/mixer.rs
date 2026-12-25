@@ -13,8 +13,8 @@ use crate::command::{AudioEvent, Command, RetiredResource};
 use crate::concurrency::{ConcurrencyRule, ConcurrencyTable};
 use crate::convolver::{ConvolutionReverbConfig, DualZoneConvolver};
 use crate::effects::{
-    BusId, DEFAULT_SMOOTH_MS, DuckingConfig, FdnReverb, LimiterConfig, LookaheadLimiter,
-    ReverbParams, SidechainDucker,
+    BusId, DEFAULT_SMOOTH_MS, DuckingConfig, FdnReverb, HdrConfig, HdrWindow, LimiterConfig,
+    LookaheadLimiter, ReverbParams, SidechainDucker,
 };
 use crate::error::AudioError;
 use crate::hrtf::HrtfDataset;
@@ -78,6 +78,8 @@ pub struct MixerConfig {
     pub convolution_reverb: Option<ConvolutionReverbConfig>,
     /// Master brick-wall limiter settings.
     pub limiter: LimiterConfig,
+    /// HDR loudness window settings (disabled by default).
+    pub hdr: HdrConfig,
     /// Optional override for default click-free gain/stop smoothing ramp length in frames.
     pub smooth_frames: Option<u32>,
     /// Forces the portable scalar resampler path instead of runtime-detected AVX2+FMA.
@@ -104,6 +106,7 @@ impl Default for MixerConfig {
             reverb: ReverbParams::default(),
             convolution_reverb: None,
             limiter: LimiterConfig::default(),
+            hdr: HdrConfig::default(),
             smooth_frames: None,
             force_scalar_resampler: false,
             submix_graph: None,
@@ -133,6 +136,7 @@ pub struct Mixer {
     ducker: SidechainDucker,
     reverb: FdnReverb,
     convolver: Option<DualZoneConvolver>,
+    hdr: HdrWindow,
     limiter: LookaheadLimiter,
     cmd_rx: QueueConsumer<Command>,
     retire_tx: QueueProducer<RetiredResource>,
@@ -213,6 +217,7 @@ impl Mixer {
             ducker: SidechainDucker::new(config.sample_rate, config.ducking),
             reverb: FdnReverb::new(config.sample_rate, config.reverb),
             convolver,
+            hdr: HdrWindow::new(config.sample_rate, config.hdr),
             limiter: LookaheadLimiter::new(config.sample_rate, channels, config.limiter),
             cmd_rx,
             retire_tx,
@@ -355,6 +360,40 @@ impl Mixer {
                             mixer_frame,
                         });
                     });
+                }
+            }
+        }
+
+        // 4b. Evaluate HDR loudness window across active real voices and update per-voice
+        //     smoothed HDR gain (no allocation, O(voices)).
+        if self.hdr.is_enabled() {
+            let mut max_db = f32::NEG_INFINITY;
+            for voice in self.voices.iter() {
+                if voice.lifecycle == VoiceLifecycle::Active {
+                    let db = voice.effective_hdr_db();
+                    if db > max_db {
+                        max_db = db;
+                    }
+                }
+            }
+            self.hdr.update_block(max_db, frames);
+            let ramp = self.smooth_frames.min(frames.max(64) as u32);
+            for voice in self.voices.iter_mut() {
+                if matches!(
+                    voice.lifecycle,
+                    VoiceLifecycle::Active
+                        | VoiceLifecycle::Stopping
+                        | VoiceLifecycle::Virtualizing
+                ) {
+                    let g = self.hdr.voice_gain_linear(voice.effective_hdr_db());
+                    voice.set_hdr_gain(g, ramp);
+                }
+            }
+        } else {
+            let ramp = self.smooth_frames.min(frames.max(64) as u32);
+            for voice in self.voices.iter_mut() {
+                if voice.lifecycle != VoiceLifecycle::Free {
+                    voice.set_hdr_gain(1.0, ramp);
                 }
             }
         }
@@ -794,6 +833,19 @@ impl Mixer {
                 } else if let Some(v_idx) = self.find_virtual_index(voice_id) {
                     self.virtual_voices[v_idx].user_lpf_hz = cutoff_hz.filter(|hz| hz.is_finite());
                 }
+            }
+            Command::SetVoiceModulation {
+                voice_id,
+                modulation,
+            } => {
+                if let Some(voice) = self.find_voice_mut(voice_id) {
+                    voice.set_modulation(modulation);
+                } else if let Some(v_idx) = self.find_virtual_index(voice_id) {
+                    self.virtual_voices[v_idx].modulation = modulation;
+                }
+            }
+            Command::SetHdrConfig(hdr_cfg) => {
+                self.hdr.set_config(hdr_cfg);
             }
             Command::SetVoiceReverbSend { voice_id, send } => {
                 if let Some(voice) = self.find_voice_mut(voice_id) {
