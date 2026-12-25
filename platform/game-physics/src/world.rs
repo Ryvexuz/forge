@@ -79,6 +79,7 @@ pub struct World {
     pub(crate) vehicles: BTreeMap<Id, Vehicle>,
     pub(crate) joints: BTreeMap<u64, Joint>,
     pub(crate) next_joint: u64,
+    pub(crate) broken_joints: Vec<BrokenJoint>,
     /// Pairs now in contact, keyed as their events report them, with whether
     /// the first is a sensor.
     pub(crate) touching: BTreeMap<(Id, Id), bool>,
@@ -119,6 +120,7 @@ impl World {
             vehicles: BTreeMap::new(),
             joints: BTreeMap::new(),
             next_joint: 0,
+            broken_joints: Vec::new(),
             touching: BTreeMap::new(),
             recheck: BTreeMap::new(),
             removed: Vec::new(),
@@ -300,6 +302,7 @@ impl World {
     pub fn remove(&mut self, id: Id) -> Result<(), Error> {
         let entity = self.entities.remove(&id).ok_or(Error::Unknown(id))?;
         self.wake_neighbours(entity.collider);
+        self.part(id);
         self.rapier.remove_body(entity.body);
         self.owners.remove(&entity.collider);
         self.characters.remove(&id);
@@ -307,7 +310,6 @@ impl World {
             character.lose_ground(id);
         }
         self.vehicles.remove(&id);
-        self.joints.retain(|_, j| j.a != id && j.b != id);
         let removed = &mut self.removed;
         self.recheck.retain(|&(a, b), &mut sensor| {
             let involved = a == id || b == id;
@@ -580,6 +582,7 @@ impl World {
             self.events.push(ContactEvent::End { a, b, sensor });
         }
         self.character_contacts();
+        self.break_joints();
         // Threads may report pairs in any order; each pair's own events keep
         // theirs.
         self.events.sort_by_key(ContactEvent::pair);

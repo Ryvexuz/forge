@@ -27,6 +27,7 @@
 mod character;
 mod gap;
 mod joint;
+mod load;
 mod mesh;
 mod query;
 mod shape;
