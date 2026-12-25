@@ -11,7 +11,12 @@ broadsword-game --level game/levels/gate.bslevel                       play in a
 broadsword-game --level game/levels/gate.bslevel --slot second         continue another saved game
 broadsword-game --level game/levels/gate.bslevel --smoke-frames 300    check without a window
 broadsword-game --level game/levels/gate.bslevel --export out/game     write a package
+broadsword-game --level game/levels/gate.bslevel --host                play and let others join
+broadsword-game --level game/levels/gate.bslevel --server              let others join, no window
+broadsword-game --level game/levels/gate.bslevel --join <address>      play in the game of another
 ```
+
+[NETWORK.md](NETWORK.md) explains playing together.
 
 [key_and_door](../../../../platform/game-script/examples/key_and_door) is a complete example.
 
@@ -49,7 +54,7 @@ Children go with their parents, except `dynamic` ones, which only start there.
 [input.rs](../src/world/input.rs) describes the form. Without the file these defaults hold:
 `move_x`, `move_z`, `look_x`, `look_y`, `jump`, `run`, `use`, `fire`, `aim`, `pause`, `menu_up`,
 `menu_down`, `menu_accept` and `quit`. A player's own `input.toml` in the folder of the saved games
-goes before the one of the game.
+goes before the one of the game. `frame_update` sees all input since the last frame, and none twice.
 
 ## Saved games
 
@@ -68,8 +73,8 @@ have the characters of ASCII only. Nothing is drawn without a GPU.
 
 ## Packages
 
-A package has the levels, exactly the assets they list, `input.toml`, the program, SDL3 on Linux, the
-licence notices and a launcher. `export_manifest.json` lists each file with size and SHA-256. The
-folder can be moved. Checks without `--play` read every file and name those that changed. Compressed
-sounds (FLAC and Ogg) need FFmpeg on the player's computer, which packages do not have yet. WAV works
-everywhere.
+A package has the levels, exactly the assets they list, `input.toml`, `network.toml` if the game has
+one, the program, SDL3 on Linux, the licence notices and a launcher. `export_manifest.json` lists each
+file with size and SHA-256. The folder can be moved. Checks without `--play` read every file and name
+those that changed. Compressed sounds (FLAC and Ogg) need FFmpeg on the player's computer, which
+packages do not have yet. WAV works everywhere.
