@@ -22,7 +22,8 @@
 //!
 //! Dragging over rows selects them with a rectangle; with Ctrl it adds to the
 //! selection. If [`rows can be dragged`](Table::drag_rows), a drag that begins
-//! on a name or on a selected row takes the selected rows along instead.
+//! on a name or on a selected row takes the selected rows along instead. Rows
+//! can take what is dropped on them, see [`Table::accept`].
 //!
 //! Tab goes to the column headers. There Enter sorts, Alt+Left and Alt+Right
 //! change the width, and Alt+Shift+Left and Alt+Shift+Right move the column. The
@@ -33,14 +34,14 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use egui::accesskit::{Action, Orientation, Role, SortDirection};
+use egui::accesskit::{Action, ActionData, Orientation, Role, SortDirection};
 use egui::{
     Align, CursorIcon, Id, Key, Modifiers, PointerButton, Rect, Response, Sense, Stroke,
     StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 
 use super::band::Band;
-use super::drag;
+use super::drag::{self, Carried};
 use super::scroll::{RowScroll, Rows, scroll_at_edges, scrollbar, show_rows};
 use super::sorting::Sorting;
 use super::text::{TextField, select_all};
@@ -561,9 +562,14 @@ pub struct TableOutput {
     /// A drag of these source rows began, in the order they show. Call
     /// [`drag::carry`] to let other controls and 3D views take them.
     pub drag_started: Option<Vec<usize>>,
+    /// Something was dropped on this source row. See [`Table::accept`].
+    pub dropped: Option<(Carried, usize)>,
     /// The source row under the pointer.
     pub hovered: Option<usize>,
 }
+
+/// Whether something may be dropped on this source row.
+type Accept<'a> = &'a dyn Fn(&Carried, usize) -> bool;
 
 /// Shows a [`TableSource`].
 #[must_use = "show it with .show(ui, state, source)"]
@@ -574,6 +580,7 @@ pub struct Table<'a> {
     empty: &'a str,
     editable: bool,
     drag_rows: bool,
+    accept: Option<Accept<'a>>,
 }
 
 const ROW: f32 = size::CONTROL;
@@ -590,6 +597,7 @@ impl<'a> Table<'a> {
             empty: "Nothing here yet",
             editable: false,
             drag_rows: false,
+            accept: None,
         }
     }
 
@@ -604,6 +612,14 @@ impl<'a> Table<'a> {
     /// [`TableOutput::drag_started`].
     pub fn drag_rows(mut self) -> Self {
         self.drag_rows = true;
+        self
+    }
+
+    /// Takes things that are dragged onto a row, from this table or from
+    /// another control, such as files onto a folder. `accept` says which source
+    /// row takes them. With the keyboard, that is the current row.
+    pub fn accept(mut self, accept: Accept<'a>) -> Self {
+        self.accept = Some(accept);
         self
     }
 
@@ -749,6 +765,7 @@ impl<'a> Table<'a> {
             ROW,
             |ui, rows| {
                 self.pointer(ui, &response, rows, left, state, source, &mut out);
+                self.guest(ui, &response, rows, state, &mut out);
                 self.rows(ui, id, rows, left, focused, state, source, &mut out);
             },
         );
@@ -787,7 +804,35 @@ impl<'a> Table<'a> {
             edit: Edit::instant_if(out.change.is_some()),
             change: out.change,
             drag_started: out.drag_started.then(|| state.selected()),
+            dropped: out.dropped,
             hovered: out.under_pointer.map(|position| state.source_row(position)),
+        }
+    }
+
+    /// Something is held over a row that takes it.
+    fn guest(
+        &self,
+        ui: &Ui,
+        response: &Response,
+        rows: &Rows,
+        state: &TableState,
+        out: &mut Happened,
+    ) {
+        let Some(accept) = self.accept else {
+            return;
+        };
+        let position = match drag::pointer(ui) {
+            Some(pos) => rows.at(pos.y).filter(|_| rows.view.contains(pos)),
+            None => state.cursor,
+        };
+        let Some(position) = position else {
+            return;
+        };
+        let row = state.source_row(position);
+        match drag::quietly_over(ui, response, |carried| accept(carried, row)) {
+            Some(over) if over.dropped => out.dropped = Some((over.carried, row)),
+            Some(_) => out.taking = Some(position),
+            None => {}
         }
     }
 
@@ -1052,6 +1097,7 @@ impl<'a> Table<'a> {
             .filter(|&pos| ui.rect_contains_pointer(rows.view) && rows.view.contains(pos))
             .and_then(|pos| rows.at(pos.y));
         let mut asked = None;
+        let mut given = None;
         for position in rows.visible.clone() {
             let row = state.source_row(position);
             let rect = rows.rect(position);
@@ -1109,12 +1155,19 @@ impl<'a> Table<'a> {
                 let text = source.cell(row, index);
                 let cell_id = row_id.with(index);
                 row_ui.interact(cell, cell_id, Sense::hover());
+                let changeable = self.editable && enabled && source.can_edit(row, index);
                 describe(row_ui.ctx(), cell_id, cell, |node| {
                     node.set_role(Role::GridCell);
                     node.set_label(text.as_ref());
                     node.set_column_index(place);
                     node.set_row_index(position + 1);
+                    if changeable {
+                        node.add_action(Action::SetValue);
+                    }
                 });
+                if changeable && let Some(text) = asked_text(ui, cell_id) {
+                    given = Some((position, place, text));
+                }
                 let current = state.cursor == Some(position) && state.place == place;
                 if self.editable && current {
                     out.cursor_node = Some(cell_id);
@@ -1158,7 +1211,10 @@ impl<'a> Table<'a> {
                 };
                 text_at(painter, at, rect.center().y, galley);
             }
-            if focused && state.cursor == Some(position) {
+            if out.taking == Some(position) {
+                let line = Stroke::new(2.0, p.accent);
+                painter.rect_stroke(rect, 0.0, line, StrokeKind::Inside);
+            } else if focused && state.cursor == Some(position) {
                 painter.rect_stroke(rect, 0.0, Stroke::new(1.0, p.focus), StrokeKind::Inside);
             }
         }
@@ -1172,7 +1228,38 @@ impl<'a> Table<'a> {
             out.selection_changed = true;
             out.take_focus = true;
         }
+        if let Some((position, place, text)) = given {
+            let (row, column) = (state.source_row(position), state.columns[place]);
+            let wrong = source.check(row, column, &text).is_err();
+            if state.editing.is_some() {
+                finish_edit(state, source, true, out);
+            }
+            if wrong {
+                // The field opens with the text and says why it cannot be.
+                state.edit(source, row, column);
+                if let Some(editing) = &mut state.editing {
+                    editing.text = text;
+                }
+                out.edit_shown = true;
+                ui.request_repaint();
+            } else if out.change.is_none() && text != source.edit_text(row, column) {
+                out.change = Some(CellChange { row, column, text });
+            }
+        }
     }
+}
+
+/// The new text that a screen reader gives a cell.
+fn asked_text(ui: &Ui, cell: Id) -> Option<String> {
+    ui.input(|input| {
+        let requests = input.accesskit_action_requests(cell, Action::SetValue);
+        let text = requests.filter_map(|request| match &request.data {
+            Some(ActionData::Value(text)) => Some(text.to_string()),
+            Some(ActionData::NumericValue(number)) => Some(number.to_string()),
+            _ => None,
+        });
+        text.last()
+    })
 }
 
 #[derive(Default)]
@@ -1186,6 +1273,9 @@ struct Happened {
     change: Option<CellChange>,
     edit_shown: bool,
     drag_started: bool,
+    dropped: Option<(Carried, usize)>,
+    /// The row that would take what is dragged, counted as it shows.
+    taking: Option<usize>,
     under_pointer: Option<usize>,
     /// The source column the keyboard is in.
     column: Option<usize>,

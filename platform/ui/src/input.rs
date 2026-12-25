@@ -202,7 +202,7 @@ fn window_events_id(window: ViewportId) -> Id {
 
 /// A file that was dragged in from a file manager.
 #[derive(Debug)]
-struct FileOnDisk(PathBuf);
+pub(crate) struct FileOnDisk(pub PathBuf);
 
 impl DroppedFile for FileOnDisk {
     fn path(&self) -> &Path {

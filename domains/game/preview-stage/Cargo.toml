@@ -8,11 +8,13 @@ publish = false
 description = "A small 3D view inside an editor of Studio, drawn by the renderer of the game"
 
 [dependencies]
+foundation = { path = "../../../core/foundation" }
 game-runtime = { path = "../game-runtime" }
 game-ui = { path = "../../../platform/game-ui" }
 gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 studio-ui = { path = "../../../platform/ui" }
+vfx = { path = "../../../platform/vfx" }
 viewport-tools = { path = "../../../platform/viewport-tools" }
 
 [lints]

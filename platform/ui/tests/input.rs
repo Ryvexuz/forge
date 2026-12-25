@@ -605,6 +605,42 @@ fn a_middle_click_pastes_what_is_selected_where_it_points() {
 }
 
 #[test]
+fn a_middle_click_puts_a_selected_number_into_a_number_field() {
+    let h = Harness::new([400.0, 200.0], (2.0, 0), |ui, (value, steps)| {
+        let mut values = [*value];
+        let spec = NumberSpec {
+            max: 100.0,
+            ..NumberSpec::default()
+        };
+        let out = NumberField::new("Mass", spec).show(ui, &mut values);
+        assert_eq!(out.edit.began, out.edit.committed, "one step");
+        *steps += usize::from(out.edit.committed);
+        *value = values[0];
+    });
+    let mut s = Session::new(h, (400, 200), 1.0);
+    let field = s.h.find(Role::SpinButton, "Mass").rect;
+    let (x, y) = s.pixel(field.center());
+    let click = |s: &mut Session<(f64, usize)>, text: &str| {
+        s.clipboard.selected = Some(text.into());
+        s.send(EventKind::MouseMove { x, y });
+        s.frame();
+        for down in [true, false] {
+            let button = MouseButton::Middle;
+            s.send(EventKind::MouseButton { button, down, x, y });
+            s.frame();
+        }
+        s.frame();
+    };
+    click(&mut s, "12.5");
+    assert_eq!(s.h.state, (12.5, 1));
+    // Not above its limit, and nothing that is no number.
+    click(&mut s, "4000");
+    assert_eq!(s.h.state, (100.0, 2));
+    click(&mut s, "a door");
+    assert_eq!(s.h.state, (100.0, 2));
+}
+
+#[test]
 fn files_show_where_they_would_go_and_only_what_fits_arrives() {
     use studio_ui::controls::drag::{FilesOver, files_over};
     #[derive(Default)]

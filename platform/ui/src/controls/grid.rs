@@ -13,12 +13,16 @@
 //! | Space, Ctrl+Space | select this item, add or remove it |
 //! | Ctrl+A | select all items |
 //! | Enter | open the item |
+//! | F2 | rename in place, where [`GridSource::can_rename`] allows it |
 //! | Ctrl+Shift+D | pick the selected items up, to drop them on another control |
 //! | letters | go to the next item that starts with them |
 //!
 //! Ctrl and the wheel change the size of the pictures, and so does
 //! [`GridState::size_slider`], which the keyboard reaches. Dragging from the
 //! space between the pictures selects with a rectangle.
+//!
+//! While a name is typed, Enter and a click elsewhere keep it and Escape brings
+//! the old one back.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -31,10 +35,12 @@ use egui::{
 };
 
 use super::band::Band;
+use super::drag::Carried;
 use super::number::NumberSpec;
 use super::scroll::{RowScroll, Rows, scroll_at_edges, show_rows};
 use super::slider::slider;
 use super::table::RowSet;
+use super::text::{TextField, select_first};
 use super::{
     Outcome, TypeAhead, describe, drag, elided, focus_ring, keep_keys, starts_with, take_key,
     text_at,
@@ -63,6 +69,19 @@ pub trait GridSource {
     fn icon(&self, _item: usize) -> Icon {
         Icon::File
     }
+    fn can_rename(&self, _item: usize) -> bool {
+        false
+    }
+    /// How many characters at the start of the name are selected when renaming
+    /// begins, such as those in front of the ending of a file. Defaults to all.
+    fn rename_part(&self, item: usize) -> usize {
+        self.label(item).chars().count()
+    }
+    /// Says what is wrong with a new name. It shows at the field, and Enter
+    /// does not take the name.
+    fn check_name(&self, _item: usize, _name: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The smallest and largest pictures, in points.
@@ -80,6 +99,14 @@ struct Pulling {
     /// What was selected before.
     before: RowSet,
     under_way: bool,
+}
+
+/// A name being typed.
+#[derive(Clone, Debug)]
+struct Renaming {
+    item: usize,
+    text: String,
+    started: bool,
 }
 
 /// How the person set the grid up. Belongs to the application; the size is
@@ -102,6 +129,7 @@ pub struct GridState {
     pressed: Option<usize>,
     grabbed: bool,
     pulling: Option<Pulling>,
+    renaming: Option<Renaming>,
     typed: TypeAhead,
 }
 
@@ -120,6 +148,7 @@ impl Default for GridState {
             pressed: None,
             grabbed: false,
             pulling: None,
+            renaming: None,
             typed: TypeAhead::default(),
         }
     }
@@ -147,6 +176,20 @@ impl GridState {
         self.go_to(item);
     }
 
+    /// Starts typing a new name for an item, as F2 does.
+    pub fn rename<S: GridSource>(&mut self, source: &S, item: usize) {
+        self.renaming = Some(Renaming {
+            item,
+            text: source.label(item).into_owned(),
+            started: false,
+        });
+        self.go_to(item);
+    }
+
+    pub fn is_renaming(&self) -> bool {
+        self.renaming.is_some()
+    }
+
     /// Call this after adding, removing or sorting items, so the selection
     /// stays on the same things. `new_place` says where an old item is now.
     pub fn items_moved(&mut self, new_place: impl Fn(usize) -> Option<usize>) {
@@ -157,6 +200,10 @@ impl GridState {
         self.selection = selection;
         self.cursor = self.cursor.and_then(&new_place);
         self.anchor = self.cursor;
+        self.renaming = self.renaming.take().and_then(|mut renaming| {
+            renaming.item = new_place(renaming.item)?;
+            Some(renaming)
+        });
         self.pulling = None;
         self.count = usize::MAX;
     }
@@ -219,6 +266,11 @@ pub struct GridOutput {
     /// A drag of these items began. Call [`drag::carry`] to let other controls
     /// and 3D views take them.
     pub drag_started: Option<Vec<usize>>,
+    /// A new name for an item, for the application to put into its source. It
+    /// is one undo step.
+    pub renamed: Option<(usize, String)>,
+    /// Something was dropped on this item. See [`Grid::accept`].
+    pub dropped: Option<(Carried, usize)>,
     /// The item under the pointer.
     pub hovered: Option<usize>,
     /// The items that show at least in part.
@@ -281,6 +333,9 @@ impl Cells {
     }
 }
 
+/// Whether something may be dropped on this item.
+type Accept<'a> = &'a dyn Fn(&Carried, usize) -> bool;
+
 /// Shows a [`GridSource`].
 #[must_use = "show it with .show(ui, state, source)"]
 pub struct Grid<'a> {
@@ -288,6 +343,7 @@ pub struct Grid<'a> {
     height: Option<f32>,
     empty: &'a str,
     drag_items: bool,
+    accept: Option<Accept<'a>>,
 }
 
 impl<'a> Grid<'a> {
@@ -297,6 +353,7 @@ impl<'a> Grid<'a> {
             height: None,
             empty: "Nothing here yet",
             drag_items: false,
+            accept: None,
         }
     }
 
@@ -317,6 +374,14 @@ impl<'a> Grid<'a> {
         self
     }
 
+    /// Takes things that are dragged onto an item, from this grid or from
+    /// another control, such as files onto a folder. `accept` says which item
+    /// takes them. With the keyboard, that is the current item.
+    pub fn accept(mut self, accept: Accept<'a>) -> Self {
+        self.accept = Some(accept);
+        self
+    }
+
     pub fn show<S: GridSource>(self, ui: &mut Ui, state: &mut GridState, source: &S) -> GridOutput {
         let id = ui.make_persistent_id(self.name);
         let height = self.height.unwrap_or_else(|| ui.available_height());
@@ -329,6 +394,7 @@ impl<'a> Grid<'a> {
                 state.selection.clear();
                 state.cursor = None;
                 state.anchor = None;
+                state.renaming = None;
             }
             state.pulling = None;
             state.count = count;
@@ -407,6 +473,7 @@ impl<'a> Grid<'a> {
                     (rows.start * cells.columns).min(count)..(rows.end * cells.columns).min(count)
                 };
                 visible = shown(rows.visible.clone());
+                self.guest(ui, &response, state, &mut out);
                 for item in visible.clone() {
                     let cell = cells.rect(rows, item);
                     paint(
@@ -432,6 +499,13 @@ impl<'a> Grid<'a> {
         state.columns = cells.columns;
         state.height = cells.height;
 
+        if state.renaming.is_some() && !out.rename_shown {
+            // It was scrolled away. What was typed counts.
+            finish_rename(state, source, true, &mut out);
+        }
+        if out.take_focus {
+            response.request_focus();
+        }
         if let Some(item) = out.asked {
             state.move_to(item, Modifiers::NONE);
             out.selection_changed = true;
@@ -461,9 +535,32 @@ impl<'a> Grid<'a> {
             size_changed: out.size_changed,
             activated: out.activated,
             drag_started: out.drag_started.then(|| state.selection.iter().collect()),
+            renamed: out.renamed,
+            dropped: out.dropped,
             hovered: out.hovered,
             visible,
             wanted,
+        }
+    }
+
+    /// Something is held over an item that takes it.
+    fn guest(&self, ui: &Ui, response: &Response, state: &GridState, out: &mut Happened) {
+        let Some(accept) = self.accept else {
+            return;
+        };
+        let item = if drag::pointer(ui).is_some() {
+            out.hovered
+        } else {
+            state.cursor
+        };
+        let Some(item) = item else {
+            return;
+        };
+        let over = drag::quietly_over(ui, response, |carried| accept(carried, item));
+        match over {
+            Some(over) if over.dropped => out.dropped = Some((over.carried, item)),
+            Some(_) => out.taking = Some(item),
+            None => {}
         }
     }
 
@@ -522,7 +619,11 @@ impl<'a> Grid<'a> {
                 input.pointer.button_pressed(PointerButton::Secondary),
             )
         });
-        if (primary || secondary) && inside {
+        let in_field = state.renaming.as_ref().is_some_and(|renaming| {
+            let (_, field) = picture_and_name(cells.rect(rows, renaming.item), picture);
+            field.contains(pos)
+        });
+        if (primary || secondary) && inside && !in_field {
             response.request_focus();
             state.pressed = None;
             state.pulling = None;
@@ -574,7 +675,7 @@ impl<'a> Grid<'a> {
             state.pressed = None;
             out.drag_started = !state.selection.is_empty();
         }
-        if response.double_clicked() && !modifiers.any() {
+        if response.double_clicked() && !modifiers.any() && !in_field {
             out.activated = item;
         }
 
@@ -617,6 +718,12 @@ struct Happened {
     asked: Option<usize>,
     /// Of the item under the pointer, if it had no room.
     full_name: Option<String>,
+    renamed: Option<(usize, String)>,
+    rename_shown: bool,
+    take_focus: bool,
+    /// The item that would take what is held over it.
+    taking: Option<usize>,
+    dropped: Option<(Carried, usize)>,
 }
 
 fn picture_and_name(cell: Rect, picture: f32) -> (Rect, Rect) {
@@ -638,7 +745,7 @@ fn paint<S: GridSource>(
     cell: Rect,
     picture: f32,
     focused: bool,
-    state: &GridState,
+    state: &mut GridState,
     source: &S,
     out: &mut Happened,
 ) {
@@ -646,7 +753,7 @@ fn paint<S: GridSource>(
     let label = source.label(item);
     let selected = state.selection.contains(item);
     let item_id = id.with(("item", item));
-    let item_ui = ui.new_child(
+    let mut item_ui = ui.new_child(
         UiBuilder::new()
             .scope_id(item_id)
             .max_rect(cell)
@@ -666,7 +773,7 @@ fn paint<S: GridSource>(
         out.cursor_node = Some(item_id);
     }
 
-    let painter = item_ui.painter();
+    let painter = &item_ui.painter().clone();
     let (above, below) = picture_and_name(cell, picture);
     let frame = cell.shrink(PAD / 2.0);
     let mut ink = if ui.is_enabled() {
@@ -705,6 +812,14 @@ fn paint<S: GridSource>(
             source.icon(item).paint(painter, at, ink);
         }
     }
+    if out.taking == Some(item) {
+        let line = Stroke::new(2.0, p.accent);
+        painter.rect_stroke(frame, RADIUS, line, StrokeKind::Inside);
+    }
+    if state.renaming.as_ref().is_some_and(|it| it.item == item) {
+        rename(&mut item_ui, id, below, state, source, out);
+        return;
+    }
     let galley = elided(
         painter,
         label.as_ref(),
@@ -720,6 +835,77 @@ fn paint<S: GridSource>(
     if focused && state.cursor == Some(item) {
         let line = Stroke::new(1.0, p.focus);
         painter.rect_stroke(frame, RADIUS, line, StrokeKind::Inside);
+    }
+}
+
+/// The field for a new name, in the place of the old one.
+fn rename<S: GridSource>(
+    ui: &mut Ui,
+    id: Id,
+    place: Rect,
+    state: &mut GridState,
+    source: &S,
+    out: &mut Happened,
+) {
+    let Some(renaming) = &mut state.renaming else {
+        return;
+    };
+    out.rename_shown = true;
+    let field_id = id.with("rename");
+    let mut child = ui.new_child(UiBuilder::new().max_rect(place));
+    // The click that opened the field would take the keyboard away from it
+    // again, so it waits for the next frame.
+    let clicked = child.input(|input| input.pointer.any_click());
+    if clicked && !renaming.started {
+        child.request_repaint();
+    } else if !renaming.started {
+        renaming.started = true;
+        select_first(&child, field_id, source.rename_part(renaming.item));
+        child.memory_mut(|memory| memory.request_focus(field_id));
+    }
+    let item = renaming.item;
+    let wrong = |text: &str| {
+        let same = text.trim() == source.label(item);
+        (!same)
+            .then(|| source.check_name(item, text.trim()).err())
+            .flatten()
+    };
+    let shown = wrong(&renaming.text);
+    let outcome = TextField::new("Name")
+        .id(field_id)
+        .invalid(shown.as_deref())
+        .show(&mut child, &mut renaming.text);
+    if !outcome.response.lost_focus() {
+        return;
+    }
+    let (enter, escape) = child.input(|input| {
+        (
+            input.key_pressed(Key::Enter),
+            input.key_pressed(Key::Escape),
+        )
+    });
+    if enter && wrong(&renaming.text).is_some() {
+        // It stays open and says why.
+        child.memory_mut(|memory| memory.request_focus(field_id));
+        return;
+    }
+    finish_rename(state, source, !escape, out);
+    // The keyboard goes back to the grid.
+    out.take_focus |= enter || escape;
+}
+
+fn finish_rename<S: GridSource>(state: &mut GridState, source: &S, keep: bool, out: &mut Happened) {
+    let Some(Renaming { item, text, .. }) = state.renaming.take() else {
+        return;
+    };
+    let name = text.trim();
+    if keep
+        && !name.is_empty()
+        && item < source.count()
+        && name != source.label(item)
+        && source.check_name(item, name).is_ok()
+    {
+        out.renamed = Some((item, name.to_owned()));
     }
 }
 
@@ -797,6 +983,9 @@ fn keyboard<S: GridSource>(
         }
         if take_key(ctx, Modifiers::NONE, Key::Enter) > 0 {
             out.activated = Some(item);
+        }
+        if source.can_rename(item) && take_key(ctx, Modifiers::NONE, Key::F2) > 0 {
+            state.rename(source, item);
         }
     }
     let from = state.cursor.unwrap_or(last);

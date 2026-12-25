@@ -609,6 +609,35 @@ impl Session {
         Ok(())
     }
 
+    /// Goes on after files of the project were moved, and maybe the level with them. `new_path`
+    /// says where a file is now. The steps to undo stay.
+    ///
+    /// `false` if that cannot be done, because the level has unsaved changes or its file has
+    /// changed in other ways as well. Nothing has happened then, and the level can be read again.
+    pub fn follow(&mut self, new_path: &dyn Fn(&str) -> Option<String>) -> Result<bool, EditError> {
+        if self.editor.is_dirty() {
+            return Ok(false);
+        }
+        let old = self.path.strip_prefix(&self.root).ok();
+        let old = old.and_then(Path::to_str);
+        let old = old.map(|path| path.replace(std::path::MAIN_SEPARATOR, "/"));
+        let path = match old.and_then(|old| new_path(&old)) {
+            Some(new) => self.root.join(new),
+            None => self.path.clone(),
+        };
+        if Project::root_of(&path) != self.root {
+            return Ok(false);
+        }
+        let file = Stamp::of(&path);
+        let now = LevelDocument::load_from_path(&path)?;
+        if !self.editor.follow(&now, new_path) {
+            return Ok(false);
+        }
+        self.path = path;
+        self.file = file;
+        Ok(true)
+    }
+
     /// Read the level file again and forget all changes and steps.
     pub fn reload(&mut self) -> Result<(), EditError> {
         let file = Stamp::of(&self.path);

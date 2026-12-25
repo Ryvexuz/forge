@@ -799,6 +799,25 @@ fn enter_and_escape_answer_a_dialog() {
 }
 
 #[test]
+fn after_a_dialog_the_keyboard_is_back_where_it_was() {
+    let mut h = dialog();
+    h.state.0 = false;
+    h.settle();
+    h.key(Key::Tab);
+    assert_eq!(h.focused().unwrap().name, "Behind");
+    for answer in [Key::Escape, Key::Enter] {
+        h.state.0 = true;
+        h.settle();
+        assert_ne!(h.focused().map(|node| node.name).as_deref(), Some("Behind"));
+        h.key(answer);
+        assert!(!h.state.0);
+        assert_eq!(h.focused().expect("the keyboard is lost").name, "Behind");
+    }
+    // Enter answered the dialog, and pressed nothing behind it.
+    assert_eq!(h.state.2, 0);
+}
+
+#[test]
 fn messages_go_away_except_errors() {
     let state = (Toasts::default(), Vec::new());
     let mut h = Harness::new([500.0, 400.0], state, |ui, (toasts, ran)| {

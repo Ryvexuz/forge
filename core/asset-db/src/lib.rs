@@ -62,6 +62,11 @@ pub enum AssetKind {
     Scene,
     Script,
     Audio,
+    SoundBank,
+    Animation,
+    Effect,
+    /// A menu or display of a game.
+    Screen,
     Generic,
 }
 
@@ -75,6 +80,10 @@ impl AssetKind {
             Self::Scene => "scene",
             Self::Script => "script",
             Self::Audio => "audio",
+            Self::SoundBank => "sound_bank",
+            Self::Animation => "animation",
+            Self::Effect => "effect",
+            Self::Screen => "screen",
             Self::Generic => "generic",
         }
     }
@@ -98,6 +107,10 @@ impl FromStr for AssetKind {
             "scene" => Ok(Self::Scene),
             "script" => Ok(Self::Script),
             "audio" => Ok(Self::Audio),
+            "sound_bank" | "sound-bank" | "soundbank" => Ok(Self::SoundBank),
+            "animation" => Ok(Self::Animation),
+            "effect" => Ok(Self::Effect),
+            "screen" => Ok(Self::Screen),
             "generic" => Ok(Self::Generic),
             other => Err(AssetDbError::CorruptStore(format!(
                 "unknown asset kind '{other}'"

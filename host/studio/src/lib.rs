@@ -149,8 +149,8 @@ impl Studio {
     pub fn show(&mut self, ui: &mut Ui, output: Option<&Output>) {
         let ctx = ui.ctx().clone();
         self.closing(&ctx);
-        if let Some((question, path)) = self.files.answer() {
-            self.answered(question, path);
+        if let Some((question, paths)) = self.files.answer() {
+            self.answered(question, paths);
         }
         match &mut self.level {
             Some(screen) => {
@@ -166,11 +166,29 @@ impl Studio {
                 }
             }
         }
+        self.follow_level();
         self.toasts.show(&ctx);
         self.name_window(&ctx);
         if self.files.waiting() {
             // The dialog is another program and does not wake this one.
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// The level can get another place while it is open.
+    fn follow_level(&mut self) {
+        let Some(path) = self.level.as_ref().map(|level| level.session().path()) else {
+            return;
+        };
+        if self.settings.recent.first().is_none_or(|last| last != path) {
+            let path = path.to_owned();
+            if let Some(last) = self.settings.recent.first().cloned()
+                && !last.exists()
+            {
+                self.settings.forget(&last);
+            }
+            self.settings.opened(&path);
+            self.save_settings();
         }
     }
 
@@ -191,6 +209,10 @@ impl Studio {
         match request {
             Request::Open(path) => self.open(&path),
             Request::Choose => self.files.ask(ctx, Question::OpenLevel, self.folder()),
+            Request::Files => {
+                // Not in the project, where they are already.
+                self.files.ask(ctx, Question::BringIn, None);
+            }
             Request::Close => self.leave(),
             Request::Quit => {
                 self.leave();
@@ -222,8 +244,18 @@ impl Studio {
         project.parent().filter(|p| p.is_dir()).map(Path::to_owned)
     }
 
-    fn answered(&mut self, question: Question, path: PathBuf) {
+    fn answered(&mut self, question: Question, paths: Vec<PathBuf>) {
+        if question == Question::BringIn {
+            if let Some(screen) = &mut self.level {
+                screen.bring_in(paths);
+            }
+            return;
+        }
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
         match question {
+            Question::BringIn => {}
             Question::OpenLevel => match &mut self.level {
                 // It may have changes to save first.
                 Some(screen) => screen.leave(Request::Open(path)),

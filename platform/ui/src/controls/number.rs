@@ -3,6 +3,7 @@
 //! - Drag sideways to change. Shift is ten times finer, Ctrl ten times coarser.
 //! - Click, press Enter or start typing to enter a value or a small sum.
 //!   `+=5` adds to every selected object, see [`crate::units`].
+//! - On Linux the middle mouse button puts in the text that is selected.
 //! - Up and Down change by one step. Backspace goes back to the default.
 //!
 //! A field edits one value or the same property of many objects. When they
@@ -11,12 +12,13 @@
 use egui::accesskit::{Action, ActionData, Role};
 use egui::text_edit::TextEditState;
 use egui::{
-    Color32, CursorIcon, Event, Id, Key, Modifiers, Response, Sense, Stroke, StrokeKind, TextEdit,
-    Ui, WidgetInfo, vec2,
+    Color32, CursorIcon, Event, Id, Key, Modifiers, PointerButton, Response, Sense, Stroke,
+    StrokeKind, TextEdit, Ui, WidgetInfo, vec2,
 };
 
 use super::text::{caret_to_end, select_all};
 use super::{Edit, Outcome, elided, focus_ring, keep_keys, load, store, take_key, text_at};
+use crate::input::middle_click_paste;
 use crate::theme::{Palette, RADIUS, body, size};
 use crate::units::{Unit, format, parse};
 
@@ -216,6 +218,13 @@ impl<'a> NumberField<'a> {
             } else if state.stepping {
                 state.stepping = false;
                 edit.committed = true;
+            }
+            if response.contains_pointer()
+                && ui.input(|input| input.pointer.button_pressed(PointerButton::Middle))
+                && let Some(text) = middle_click_paste(ui.ctx())
+                && let Ok(entry) = parse(&text, &self.spec.unit)
+            {
+                edit |= set_all(values, |value| self.spec.clamp(entry.apply(value)));
             }
             if response.clicked() && state.typing.is_none() {
                 self.start_typing(ui, id, state, values, None);

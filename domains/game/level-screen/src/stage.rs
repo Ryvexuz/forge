@@ -122,6 +122,8 @@ impl Stage {
         screen: &mut LevelScreen,
         size: [u32; 2],
     ) -> Result<bool, String> {
+        // For the pictures of models.
+        screen.files.set_card(output.context());
         let small = self.draw_small(output, screen)?;
         Ok(self.draw_level(output, screen, size)? || small)
     }
