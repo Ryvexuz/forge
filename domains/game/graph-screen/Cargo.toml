@@ -13,9 +13,9 @@ asset-db = { path = "../../../core/asset-db" }
 foundation = { path = "../../../core/foundation" }
 game-runtime = { path = "../game-runtime" }
 game-script = { path = "../../../platform/game-script" }
-gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 nodegraph = { path = "../../../platform/nodegraph" }
+preview-stage = { path = "../preview-stage" }
 studio-ui = { path = "../../../platform/ui" }
 viewport-tools = { path = "../../../platform/viewport-tools" }
 

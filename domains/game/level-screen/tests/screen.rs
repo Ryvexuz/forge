@@ -458,7 +458,8 @@ fn an_effect_is_placed_with_its_picture_and_tuned() {
     let row = h.find(Role::TreeItem, "effects");
     h.double_click_at(row.rect.center());
     let row = h.find(Role::TreeItem, "fire.bsfx").rect.center();
-    h.double_click_at(row);
+    let to = view(&h).center();
+    h.drag(row, to);
     let id = *h.state.screen.session().editor.selection().first().unwrap();
     let effect = |h: &Screen| h.state.screen.session().editor.effect(id).cloned();
     let now = effect(&h).expect("an effect");
@@ -470,6 +471,9 @@ fn an_effect_is_placed_with_its_picture_and_tuned() {
         let there = h.nodes().iter().any(|node| node.name.contains(row));
         assert!(there, "no {row}\n{}", text(&h));
     }
+    let row = h.find(Role::TreeItem, "fire.bsfx").rect.center();
+    h.double_click_at(row);
+    assert!(h.state.screen.editor_of("effects/fire.bsfx").is_some());
 }
 
 #[test]
@@ -795,4 +799,54 @@ fn a_sound_bank_is_made_filled_and_used_by_an_object() {
     assert!(h.state.screen.editor_of("sounds/sounds.bsbank").is_none());
     h.click(Role::Button, "Edit Bank");
     assert_eq!(bank(&mut h).0.len(), 2);
+}
+
+#[test]
+fn a_particle_effect_is_made_and_given_to_an_object() {
+    let folder = Folder::new("effect-panel");
+    let mut h = open(&folder);
+    pick_menu(&mut h, "Create", "Particle Effect…");
+    h.click(Role::Button, "Make Effect");
+    let path = folder.0.join("effect.bsfx");
+    assert!(path.exists(), "{}", text(&h));
+    until(&mut h, "the new file", |h| {
+        !text(h).contains("looking for files")
+    });
+    let key = (h.state.screen.session().editor.objects())
+        .find(|&id| h.state.screen.session().editor.name(id) == Some("Key"))
+        .expect("there is a key");
+    h.state.screen.session_mut().editor.select([key]);
+    h.settle();
+    fill(&mut h, Role::TextInput, "Filter properties", "effect");
+    h.click(Role::ComboBox, "Effect");
+    h.type_text("bsfx");
+    h.key(Key::Enter);
+    let editor = &h.state.screen.session().editor;
+    let effect = editor.components(key).unwrap().into_owned().effect;
+    let effect = effect.unwrap_or_else(|| panic!("no effect\n{}", text(&h)));
+    assert_eq!(level(&h).assets[&effect.asset].path, "effect.bsfx");
+
+    // A change is saved, and the level knows what is in the file now.
+    let hash = level(&h).assets[&effect.asset].sha256.clone();
+    h.state.screen.session_mut().save(false).unwrap();
+    h.settle();
+    h.click(Role::Button, "Close effect.bsfx");
+    assert!(h.state.screen.editor_of("effect.bsfx").is_none());
+    h.click(Role::Button, "Edit Effect");
+    let rate = |h: &mut Screen| {
+        let Some(Editor::Effect(screen)) = h.state.screen.editor_of("effect.bsfx") else {
+            panic!("the effect is open");
+        };
+        (screen.effect().emitters[0].rate, screen.is_dirty())
+    };
+    fill(&mut h, Role::SpinButton, "Per second", "33");
+    assert_eq!(rate(&mut h), (33.0, true));
+    h.key_with(ctrl(), Key::S);
+    h.settle();
+    assert_eq!(rate(&mut h), (33.0, false));
+    until(&mut h, "the level to know the file", |h| {
+        level(h).assets[&effect.asset].sha256 != hash
+    });
+    let game = game_runtime::world::Project::open(&folder.level());
+    assert!(game.is_ok(), "{:?}", game.err());
 }

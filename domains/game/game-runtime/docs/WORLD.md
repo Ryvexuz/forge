@@ -195,6 +195,12 @@ come from it from the start. Its up axis is the way they fly. Scripts start and 
 there live on. They move in fixed steps with the level's gravity and `wind`, and hit bodies if the
 effect says so. The pictures of an effect have to be assets of the level too; the editor adds them.
 
+Studio makes and edits effects ([effect-screen](../../effect-screen/src/lib.rs)): *Create, Particle
+Effect…* in the level editor, or a double click on the file. New emitters can come from ready-made
+effects. The effect goes on in its panel while it is changed, standing still or moving, in wind and at
+day or night. An effect file dragged into the level becomes an object, and *Effect* in the properties
+of an object gives it one.
+
 Effects decide nothing. Every computer moves its own particles, a dedicated server has none, and
 whoever joins later sees those that go on.
 

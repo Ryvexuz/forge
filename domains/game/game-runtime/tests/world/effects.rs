@@ -325,5 +325,8 @@ fn the_gpu_draws_particles_with_their_pictures_and_trails() {
     assert_eq!(notes.len(), 1);
     assert!(notes[0].contains("texture `picture`"), "{notes:?}");
     let [r, g, b] = image.pixel(40, 55);
-    assert!(r > 60 && r.abs_diff(g) < 12 && r.abs_diff(b) < 12, "{r} {g} {b}");
+    assert!(
+        r > 60 && r.abs_diff(g) < 12 && r.abs_diff(b) < 12,
+        "{r} {g} {b}"
+    );
 }

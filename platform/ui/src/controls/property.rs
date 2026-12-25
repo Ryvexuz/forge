@@ -385,6 +385,49 @@ impl<'a> Rows<'_, 'a> {
         })
     }
 
+    /// The least and the most that something can be. The least never passes the
+    /// most: it takes it along.
+    pub fn between(
+        &mut self,
+        name: &str,
+        values: &mut [[f64; 2]],
+        spec: NumberSpec,
+        default: Option<[f64; 2]>,
+    ) -> Edit {
+        self.value_row(name, values, default, |ui, id, width, values| {
+            let gap = 14.0;
+            let each = (width - gap) / 2.0;
+            let mut edit = Edit::NONE;
+            for (end, word) in ["least", "most"].into_iter().enumerate() {
+                if end > 0 {
+                    let (rect, _) = ui.allocate_exact_size(vec2(gap, 1.0), Sense::hover());
+                    let weak = Stroke::new(1.0, Palette::of(ui).text_weak);
+                    let middle = ui.painter().round_to_pixel_center(rect.center().y);
+                    let dash = rect.shrink2(vec2(4.0, 0.0)).x_range();
+                    ui.painter().hline(dash, middle, weak);
+                }
+                let mut numbers: Vec<f64> = values.iter().map(|value| value[end]).collect();
+                let part = NumberField::new(&format!("{name} {word}"), spec)
+                    .default_value(default.map(|default| default[end]))
+                    .width(each)
+                    .id(id.with(end))
+                    .show(ui, &mut numbers)
+                    .edit;
+                if part.value_changed() {
+                    for (value, number) in values.iter_mut().zip(&numbers) {
+                        value[end] = *number;
+                        value[1 - end] = match end {
+                            0 => value[1].max(*number),
+                            _ => value[0].min(*number),
+                        };
+                    }
+                }
+                edit |= part;
+            }
+            edit
+        })
+    }
+
     pub fn color(
         &mut self,
         name: &str,

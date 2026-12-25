@@ -357,3 +357,52 @@ fn a_figure_tries_the_animation_graph() {
     let moved = changed(&part(&first), &part(&second));
     assert!(moved > 100, "it walks, but only {moved} pixels differ");
 }
+
+/// The effect burns in its panel, and the next file that shows takes over its
+/// part of the graphics card.
+#[test]
+fn a_particle_effect_burns_in_its_panel() {
+    let _gpu = serial();
+    let folder = Folder::new("burning");
+    std::fs::write(folder.0.join("models/guard.bsanim"), GRAPH).unwrap();
+    let campfire = vfx::READY_MADE[0].1;
+    for name in ["fire", "other"] {
+        std::fs::write(folder.0.join(format!("{name}.bsfx")), campfire).unwrap();
+    }
+    let mut window = Window::open(&folder);
+    // The middle of the panel in the middle.
+    let part = |image: &Image| {
+        let rows = (200..600).map(|y| y * image.width);
+        let pixels: Vec<Color32> = rows
+            .flat_map(|row| image.pixels[row + 560..row + 860].iter().copied())
+            .collect();
+        Image {
+            width: 300,
+            height: 400,
+            pixels,
+        }
+    };
+    let bright = |image: &Image| {
+        let hot = |c: &&Color32| c.r() > 200 && i32::from(c.r()) > i32::from(c.b()) + 60;
+        part(image).pixels.iter().filter(hot).count()
+    };
+    window.screen.open_file("fire.bsfx");
+    window.settled();
+    let first = window.settled();
+    keep(&first, "effect");
+    assert!(bright(&first) > 200, "{} pixels burn", bright(&first));
+    let second = window.settled();
+    let moved = changed(&part(&first), &part(&second));
+    keep(&second, "effect later");
+    assert!(moved > 1000, "it burns, but only {moved} pixels differ");
+
+    window.screen.open_file("models/guard.bsanim");
+    let graph = window.settled();
+    keep(&graph, "graph after effect");
+    assert!(bright(&graph) < 50, "{} pixels burn", bright(&graph));
+    window.screen.open_file("other.bsfx");
+    window.settled();
+    let again = window.settled();
+    keep(&again, "effect after graph");
+    assert!(bright(&again) > 200, "{} pixels burn", bright(&again));
+}

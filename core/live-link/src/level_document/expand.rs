@@ -195,7 +195,24 @@ impl Override {
                 }
             )* };
         }
-        whole!(model Model, collider Collider, light Light, sound Sound, camera Camera, spawn Spawn);
+        // Named one by one, so that a new kind of part cannot be forgotten here.
+        let Components {
+            model: _,
+            collider: _,
+            light: _,
+            effect: _,
+            sound: _,
+            reverb: _,
+            camera: _,
+            spawn: _,
+            script: _,
+            tags: _,
+            properties: _,
+        } = wanted;
+        whole!(
+            model Model, collider Collider, light Light, effect Effect, sound Sound,
+            reverb Reverb, camera Camera, spawn Spawn
+        );
 
         self.params.clear();
         if let Some(new) = &wanted.script {

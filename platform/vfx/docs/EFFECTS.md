@@ -78,7 +78,7 @@ number or points `[when, value]` with `when` from 0 to 1, colour curves points
 | `facing` | camera | `{ "kind": "camera" }`, `upright`, `flat`, or `velocity` with `stretch`, the extra metres for each metre per second |
 | `lit` | 0 | 0 shows the colour as it is, 1 lights it like a puff of smoke |
 | `soft` | 0 | fades over this distance where it meets a surface |
-| `shadows` | false | |
+| `shadows` | false | kept for later: the renderer does not draw shadows of particles yet |
 
 ## How it moves
 

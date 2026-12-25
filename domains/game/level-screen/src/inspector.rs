@@ -465,11 +465,21 @@ impl Inspector {
                     let mut picked = None;
                     let graph = [("edit_graph", "Edit Graph"), ("new_graph", "Make Graph…")];
                     let offered = |id: &str| commands.get(id).is_some_and(|c| c.enabled);
-                    if offered("edit_bank") {
-                        rows.section("Sound bank file", |rows| {
-                            let button = Button::new("Edit Bank").icon(Icon::Sound);
-                            picked = rows.ui().add(button).clicked().then_some("edit_bank");
-                        });
+                    for (id, title, name, icon) in [
+                        ("edit_bank", "Sound bank file", "Edit Bank", Icon::Sound),
+                        (
+                            "edit_effect",
+                            "Particle effect",
+                            "Edit Effect",
+                            Icon::Sparks,
+                        ),
+                    ] {
+                        if offered(id) {
+                            rows.section(title, |rows| {
+                                let button = Button::new(name).icon(icon);
+                                picked = picked.or(rows.ui().add(button).clicked().then_some(id));
+                            });
+                        }
                     }
                     if let Some((id, name)) = graph.into_iter().find(|(id, _)| offered(id)) {
                         rows.section("Animation graph", |rows| {

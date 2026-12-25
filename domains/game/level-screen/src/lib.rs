@@ -122,7 +122,8 @@ enum Question {
         name: String,
         problem: Option<String>,
     },
-    NewBank {
+    New {
+        new: NewFile,
         name: String,
         problem: Option<String>,
     },
@@ -347,12 +348,14 @@ impl LevelScreen {
         self.changes
     }
 
-    /// The animation graph that shows, for making the picture of its figure.
+    /// The animation graph that shows.
     pub fn graph(&self) -> Option<&graph_screen::GraphScreen> {
-        match self.beside.get(self.beside.showing.as_deref()?)? {
-            Editor::Graph(graph) => Some(graph),
-            Editor::Bank(_) => None,
-        }
+        self.beside.showing.iter().find_map(|path| {
+            let Editor::Graph(graph) = self.beside.get(path)? else {
+                return None;
+            };
+            Some(&**graph)
+        })
     }
 
     /// The editor of an open file, for work on it that does not come from the
@@ -361,7 +364,8 @@ impl LevelScreen {
         self.beside.get_mut(path)
     }
 
-    /// Open an animation graph or a sound bank of the project in a panel.
+    /// Open an animation graph, a sound bank or a particle effect of the
+    /// project in a panel.
     pub fn open_file(&mut self, path: &str) {
         match self.beside.open(&self.session, path) {
             Ok(()) => {
@@ -448,7 +452,7 @@ impl LevelScreen {
             beside: &mut self.beside,
             game: Ok(true),
         };
-        panels.beside.showing = None;
+        panels.beside.showing.clear();
         let closed = CentralPanel::default()
             .frame(Frame::new().fill(p.window))
             .show(ui, |ui| self.dock.show(ui, &mut panels).closed)
@@ -598,6 +602,7 @@ impl LevelScreen {
             ("edit_graph", graphs::of_selection(session).is_some()),
             ("new_graph", graphs::figure_of_selection(session).is_some()),
             ("edit_bank", bank_of_selection(session).is_some()),
+            ("edit_effect", effect_of_selection(session).is_some()),
             ("step", playing.as_ref().is_some_and(|game| game.paused)),
         ] {
             set(id, enabled, None);
@@ -822,15 +827,29 @@ impl LevelScreen {
                     self.open_file(&path);
                 }
             }
-            "new_bank" => {
-                let sounds = self.files.by_kind.get(&AssetKind::Sound);
-                let first = sounds.and_then(|sounds| sounds.first()?.rsplit_once('/'));
-                let stem = first.map_or("sounds".to_owned(), |(folder, _)| {
-                    format!("{folder}/sounds")
+            "edit_effect" => {
+                if let Some(path) = effect_of_selection(&self.session) {
+                    self.open_file(&path);
+                }
+            }
+            "new_bank" | "new_effect" => {
+                let new = if id == "new_bank" {
+                    NEW_BANK
+                } else {
+                    NEW_EFFECT
+                };
+                // Beside others of its kind, or what it is made of.
+                let mut others = new
+                    .near
+                    .iter()
+                    .filter_map(|kind| self.files.by_kind.get(kind));
+                let folder = others.find_map(|files| files.first()?.rsplit_once('/'));
+                let stem = folder.map_or(new.stem.to_owned(), |(folder, _)| {
+                    format!("{folder}/{}", new.stem)
                 });
-                let ending = sound_screen::ENDING;
-                self.question = Some(Question::NewBank {
-                    name: beside::free_path(self.session.root(), &stem, ending),
+                self.question = Some(Question::New {
+                    name: beside::free_path(self.session.root(), &stem, new.ending),
+                    new,
                     problem: None,
                 });
             }
@@ -1095,22 +1114,17 @@ impl LevelScreen {
                     Named::Cancelled => {}
                 }
             }
-            Question::NewBank { name, problem } => {
-                let about = "It holds sound events, music and mixer settings. Objects play \
-                             its events, and scripts play all of it.";
-                let what = ("New Sound Bank", "Make Bank", about);
-                let ending = sound_screen::ENDING;
-                match new_file(ctx, what, ending, name, problem.as_deref()) {
-                    Named::Open(name) => self.question = Some(Question::NewBank { name, problem }),
-                    Named::Done(name, path) => {
-                        match sound_screen::create(self.session.root(), &path) {
-                            Ok(()) => self.open_new(ctx, &path),
-                            Err(error) => {
-                                let problem = Some(error);
-                                self.question = Some(Question::NewBank { name, problem });
-                            }
+            Question::New { new, name, problem } => {
+                let words = (new.title, new.button, new.about);
+                match new_file(ctx, words, new.ending, name, problem.as_deref()) {
+                    Named::Open(name) => self.question = Some(Question::New { new, name, problem }),
+                    Named::Done(name, path) => match (new.create)(self.session.root(), &path) {
+                        Ok(()) => self.open_new(ctx, &path),
+                        Err(error) => {
+                            let problem = Some(error);
+                            self.question = Some(Question::New { new, name, problem });
                         }
-                    }
+                    },
                     Named::Cancelled => {}
                 }
             }
@@ -1266,6 +1280,49 @@ fn bank_of_selection(session: &Session) -> Option<String> {
     let sound = parts.sound.as_ref().filter(|sound| sound.event.is_some())?;
     Some(inspector::asset_path(editor.level(), &sound.asset))
 }
+
+/// The particle effect of the selected object.
+fn effect_of_selection(session: &Session) -> Option<String> {
+    let editor = &session.editor;
+    let parts = editor.components(*editor.selection().first()?)?;
+    let effect = parts.effect.as_ref()?;
+    Some(inspector::asset_path(editor.level(), &effect.asset))
+}
+
+/// A kind of file that can be made here.
+#[derive(Clone, Copy)]
+struct NewFile {
+    title: &'static str,
+    button: &'static str,
+    about: &'static str,
+    ending: &'static str,
+    /// What it is called if nobody says otherwise.
+    stem: &'static str,
+    /// It goes into the folder of the first file of these kinds.
+    near: &'static [AssetKind],
+    create: fn(&Path, &str) -> Result<(), String>,
+}
+
+const NEW_BANK: NewFile = NewFile {
+    title: "New Sound Bank",
+    button: "Make Bank",
+    about: "It holds sound events, music and mixer settings. Objects play its events, and \
+            scripts play all of it.",
+    ending: sound_screen::ENDING,
+    stem: "sounds",
+    near: &[AssetKind::Sound],
+    create: sound_screen::create,
+};
+
+const NEW_EFFECT: NewFile = NewFile {
+    title: "New Particle Effect",
+    button: "Make Effect",
+    about: "Fire, smoke, sparks, rain and the like. Objects have effects, and scripts start them.",
+    ending: effect_screen::ENDING,
+    stem: "effect",
+    near: &[AssetKind::Effect],
+    create: effect_screen::create,
+};
 
 /// What came of the question for the name of a new file.
 enum Named {

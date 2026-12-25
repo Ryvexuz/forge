@@ -986,6 +986,20 @@ name = "editor-shell"
 version = "0.1.0"
 
 [[package]]
+name = "effect-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "foundation",
+ "game-runtime",
+ "gpu",
+ "live-link",
+ "preview-stage",
+ "studio-ui",
+ "vfx",
+]
+
+[[package]]
 name = "egui"
 version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1870,9 +1884,9 @@ dependencies = [
  "foundation",
  "game-runtime",
  "game-script",
- "gpu",
  "live-link",
  "nodegraph",
+ "preview-stage",
  "studio-ui",
  "viewport-tools",
 ]
@@ -2143,6 +2157,7 @@ name = "level-screen"
 version = "0.1.0"
 dependencies = [
  "asset-db",
+ "effect-screen",
  "foundation",
  "game-editor",
  "game-runtime",
@@ -2150,8 +2165,10 @@ dependencies = [
  "gpu",
  "graph-screen",
  "live-link",
+ "preview-stage",
  "sound-screen",
  "studio-ui",
+ "vfx",
  "viewport-tools",
  "window-input",
 ]
@@ -3166,6 +3183,17 @@ checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
 dependencies = [
  "proc-macro2",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "preview-stage"
+version = "0.1.0"
+dependencies = [
+ "game-runtime",
+ "gpu",
+ "live-link",
+ "studio-ui",
+ "viewport-tools",
 ]
 
 [[package]]

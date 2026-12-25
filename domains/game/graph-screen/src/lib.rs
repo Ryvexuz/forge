@@ -18,11 +18,9 @@ use live_link::level_document::AssetKind;
 use studio_ui::controls::button::{Button, checkbox_with};
 use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::{AssetSpec, PropertyGrid};
-use studio_ui::egui::WidgetInfo;
 use studio_ui::{
-    Align2, CentralPanel, Color32, Command, CommandSet, Frame, Icon, Key, Margin, Palette, Panel,
-    PointerButton, Pos2, Rect, RichText, Sense, Shortcut, TextureId, Ui, accesskit, pos2, theme,
-    vec2,
+    Align2, CentralPanel, Command, CommandSet, Frame, Icon, Key, Margin, Palette, Panel, Pos2,
+    Rect, RichText, Shortcut, TextureId, Ui, theme, vec2,
 };
 
 mod canvas;
@@ -30,11 +28,9 @@ mod document;
 mod figure;
 mod inspector;
 mod outline;
-mod stage;
 mod words;
 
 pub use figure::Trial;
-pub use stage::FigureStage;
 
 use canvas::Canvas;
 use document::{Document, GraphFormat};
@@ -221,8 +217,6 @@ pub struct GraphScreen {
     chosen: Chosen,
     canvas: Canvas,
     commands: CommandSet,
-    /// Size of the picture of the figure.
-    pixels: [u32; 2],
 }
 
 impl GraphScreen {
@@ -235,7 +229,7 @@ impl GraphScreen {
         Ok(Self {
             machine: first.unwrap_or_default(),
             document,
-            library: Library::new(root),
+            library: Library::new(root, figure::read),
             trial: Trial::default(),
             chosen: Chosen::Graph,
             canvas: Canvas::default(),
@@ -254,7 +248,6 @@ impl GraphScreen {
                     .icon(Icon::Trash)
                     .shortcut(Shortcut::plain(Key::Delete)),
             ]),
-            pixels: [1, 1],
         })
     }
 
@@ -277,11 +270,6 @@ impl GraphScreen {
     /// The model that tries the graph, by its path in the project.
     pub fn try_on(&mut self, figure: Option<String>) {
         self.trial.choose(figure);
-    }
-
-    /// Size in pixels that the picture of the figure should have.
-    pub fn pixels(&self) -> [u32; 2] {
-        self.pixels
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -518,7 +506,7 @@ impl GraphScreen {
     }
 
     /// Show the editor in all the space of `ui`. `models` are the paths of the
-    /// models in the project, and `picture` comes from a [`FigureStage`].
+    /// models in the project, and `picture` is of [`Trial::scene`].
     pub fn show(&mut self, ui: &mut Ui, models: &[String], picture: Option<TextureId>) {
         self.check();
         let ctx = ui.ctx().clone();
@@ -650,42 +638,15 @@ impl GraphScreen {
             ui.available_width(),
             (ui.available_width() * 0.85).min(300.0),
         );
-        let (area, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-        response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Canvas, true, "Figure"));
-        let scale = ui.pixels_per_point();
-        self.pixels = [area.width(), area.height()].map(|side| (side * scale).round() as u32);
-        let by = response.drag_delta();
-        let by = [f64::from(by.x), f64::from(by.y)];
-        let points = [f64::from(area.width()), f64::from(area.height())];
         let trial = &mut self.trial;
-        if response.dragged_by(PointerButton::Middle) {
-            trial.camera.pan(by, points);
-            trial.changes += 1;
-        } else if response.dragged() {
-            trial.camera.orbit(by);
-            trial.changes += 1;
-        }
+        let picture = picture.filter(|_| trial.model().is_some());
+        let response = trial.view.show(ui, "Figure", size, picture);
         if response.double_clicked() {
             trial.look_at_figure();
         }
-        if response.contains_pointer() {
-            let steps = ui.input_mut(|input| {
-                let scroll = std::mem::take(&mut input.smooth_scroll_delta).y;
-                f64::from(scroll) / 50.0
-            });
-            if steps != 0.0 {
-                let middle = points.map(|side| side / 2.0);
-                trial.camera.zoom(steps, middle, points);
-                trial.changes += 1;
-            }
-        }
+        let area = response.rect;
         let p = Palette::of(ui);
         let painter = ui.painter().with_clip_rect(area);
-        painter.rect_filled(area, 3.0, p.window);
-        if let Some(picture) = picture.filter(|_| trial.model().is_some()) {
-            let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            painter.image(picture, area, whole, Color32::WHITE);
-        }
         for (line, (name, since)) in trial.events.iter().rev().enumerate() {
             let fade = (1.0 - since / EVENT) as f32;
             let at = area.left_bottom() + vec2(8.0, -6.0 - 16.0 * line as f32);

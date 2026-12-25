@@ -1,12 +1,13 @@
 //! Draws the picture for the 3D view with the renderer of the game, so that a
 //! level looks the same here as it does when it is played.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use game_runtime::world::{Ground, Overlay, Show};
 use gpu::scene::{Detail, SceneRenderer};
-use graph_screen::FigureStage;
 use live_link::level_document::Terrain;
+use preview_stage::PreviewStage;
 use studio_ui::TextureId;
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::picture::Picture;
@@ -17,6 +18,8 @@ use crate::LevelScreen;
 /// GPU time for one image. The renderer lowers its resolution to stay below, so
 /// that half of the graphics card stays free.
 const BUDGET_MS: f64 = 8.0;
+/// The same for the small 3D view of a file beside the level.
+const SMALL_MS: f64 = 5.0;
 
 /// What a picture of the level depends on. The same again is not drawn again.
 #[derive(PartialEq)]
@@ -39,8 +42,8 @@ pub struct Stage {
     /// What the renderer has of the level, outside of a game.
     level: Option<Level>,
     problems: Vec<String>,
-    /// For animation graphs, once one is open.
-    figure: Option<FigureStage>,
+    /// For files beside the level that have a 3D view, by path.
+    small: BTreeMap<String, PreviewStage>,
     /// [`GpuOutput::generation`] of the device that all of this is on.
     generation: u64,
 }
@@ -64,7 +67,7 @@ impl Stage {
             drawn: None,
             level: None,
             problems: Vec::new(),
-            figure: None,
+            small: BTreeMap::new(),
             generation: output.generation(),
         })
     }
@@ -77,7 +80,7 @@ impl Stage {
         self.generation = output.generation();
         self.target.renew();
         // Its texture went with the old device.
-        self.figure = None;
+        self.small.clear();
         self.forget();
         Ok(())
     }
@@ -92,8 +95,9 @@ impl Stage {
     pub fn take_problems(&mut self) -> Vec<String> {
         self.problems.extend(self.show.take_notes());
         self.problems.extend(self.overlay.take_notes());
-        let figure = self.figure.as_mut().map(FigureStage::take_problems);
-        self.problems.extend(figure.unwrap_or_default());
+        let small = self.small.values_mut();
+        self.problems
+            .extend(small.flat_map(PreviewStage::take_problems));
         std::mem::take(&mut self.problems)
     }
 
@@ -110,31 +114,45 @@ impl Stage {
         screen: &mut LevelScreen,
         size: [u32; 2],
     ) -> Result<bool, String> {
-        let figure = self.draw_figure(output, screen)?;
-        Ok(self.draw_level(output, screen, size)? || figure)
+        let small = self.draw_small(output, screen)?;
+        Ok(self.draw_level(output, screen, size)? || small)
     }
 
-    /// The figure of the animation graph that shows.
-    fn draw_figure(
+    /// The small 3D views of the files beside the level that show.
+    fn draw_small(
         &mut self,
         output: &mut GpuOutput,
         screen: &mut LevelScreen,
     ) -> Result<bool, String> {
         let lost = output.context().lost().is_some() || self.generation != output.generation();
-        let before = screen.beside.picture;
-        let now = match screen.graph().filter(|_| !lost) {
-            Some(graph) => {
-                let stage = match &mut self.figure {
-                    Some(stage) => stage,
-                    none => none.insert(FigureStage::new(output)?),
-                };
-                stage.draw(output, graph)?;
-                stage.picture()
+        let mut pictures = BTreeMap::new();
+        if !lost {
+            let shown: Vec<String> = (screen.beside.scenes())
+                .map(|(path, _)| path.to_owned())
+                .collect();
+            for (path, scene) in screen.beside.scenes() {
+                if !self.small.contains_key(path) {
+                    // Take over from a file that does not show, for that is quicker.
+                    let free = self.small.keys().find(|known| !shown.contains(known));
+                    let free = free.cloned().and_then(|known| self.small.remove(&known));
+                    let stage = match free {
+                        Some(mut stage) => {
+                            stage.forget();
+                            stage
+                        }
+                        None => PreviewStage::new(output, SMALL_MS)?,
+                    };
+                    self.small.insert(path.to_owned(), stage);
+                }
+                if let Some(stage) = self.small.get_mut(path) {
+                    stage.draw(output, &scene)?;
+                    pictures.extend(stage.picture().map(|picture| (path.to_owned(), picture)));
+                }
             }
-            None => None,
-        };
-        screen.beside.picture = now;
-        Ok(now != before)
+        }
+        let changed = pictures != screen.beside.pictures;
+        screen.beside.pictures = pictures;
+        Ok(changed)
     }
 
     fn draw_level(
@@ -257,8 +275,8 @@ impl Stage {
     /// the output goes, too.
     pub fn close(&mut self, output: &mut GpuOutput) {
         self.target.close(output);
-        if let Some(mut figure) = self.figure.take() {
-            figure.close(output);
+        for mut stage in std::mem::take(&mut self.small).into_values() {
+            stage.close(output);
         }
         self.current = false;
         self.drawn = None;

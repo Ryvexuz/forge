@@ -142,9 +142,9 @@ fn the_figure_follows_the_values() {
     // Trying is not a change.
     assert!(!h.state.is_dirty());
     h.click(Role::Button, "Pause Figure");
-    let changes = h.state.trial().changes;
+    let changes = h.state.trial().view.changes;
     h.wait(0.2);
-    assert_eq!(h.state.trial().changes, changes);
+    assert_eq!(h.state.trial().view.changes, changes);
 }
 
 #[test]

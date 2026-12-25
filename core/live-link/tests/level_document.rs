@@ -939,3 +939,85 @@ entity 5 "Hall"
     let bad_reverb = "BSLEVEL 2\nlevel \"Bad\"\nentity 1 \"X\"\n  reverb sphere 5 damping 1.5\n";
     assert!(LevelDocument::from_text(bad_reverb).is_err());
 }
+
+#[test]
+fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
+    let full = Components {
+        model: Some(Model {
+            asset: "door.glb".into(),
+            animation: None,
+        }),
+        collider: Some(Collider::new(Shape::Sphere { radius: 1.0 }, Body::Static)),
+        light: Some(Light {
+            kind: LightKind::Point { range: 3.0 },
+            color: [1.0; 3],
+            intensity: 1.0,
+            shadows: false,
+        }),
+        effect: Some(Effect::new("fire.bsfx")),
+        sound: Some(Sound {
+            asset: "wind.wav".into(),
+            event: None,
+            volume: 1.0,
+            pitch: 1.0,
+            range: 20.0,
+            looping: false,
+            autoplay: false,
+        }),
+        reverb: Some(ReverbZone::default()),
+        camera: Some(Camera {
+            fov: 60.0,
+            near: 0.1,
+            far: 100.0,
+            active: false,
+        }),
+        spawn: Some("player".into()),
+        script: Some(Script {
+            asset: "door.luau".into(),
+            params: BTreeMap::new(),
+        }),
+        tags: ["one".to_owned()].into(),
+        properties: [("speed".to_owned(), Value::Number(5.0))].into(),
+    };
+    for (original, wanted) in [
+        (Components::default(), full.clone()),
+        (full, Components::default()),
+    ] {
+        let mut level = LevelDocument::new("Copies");
+        for (kind, path) in [
+            (AssetKind::Model, "door.glb"),
+            (AssetKind::Effect, "fire.bsfx"),
+            (AssetKind::Sound, "wind.wav"),
+            (AssetKind::Script, "door.luau"),
+        ] {
+            let asset = Asset {
+                kind,
+                path: path.into(),
+                sha256: "0".repeat(64),
+                bytes: 1,
+            };
+            level.assets.insert(path.into(), asset);
+        }
+        let root = PrefabNode {
+            name: "Root".into(),
+            parent: None,
+            transform: Transform::IDENTITY,
+            components: original.clone(),
+        };
+        let prefab = Prefab {
+            nodes: [(1, root)].into(),
+        };
+        level.prefabs.insert("thing".into(), prefab);
+        let mut change = Override::default();
+        change.turn_into(&original, &wanted);
+        let copy = Entity {
+            content: Content::Instance(PrefabInstance {
+                prefab: "thing".into(),
+                overrides: [(1, change)].into(),
+            }),
+            ..Entity::new("Copy", Components::default())
+        };
+        level.entities.insert(1, copy);
+        assert_eq!(level.resolve().unwrap()[0].components, wanted);
+    }
+}

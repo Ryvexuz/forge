@@ -1,10 +1,8 @@
 //! A figure that follows the graph while it is made.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::SystemTime;
 
 use animation_core::graph_def::{ClipDef, GraphDef, ParameterKind};
 use asset_db::catalog::resolve_uri;
@@ -12,102 +10,22 @@ use foundation::aabb::DAabb3;
 use foundation::vec::DVec3;
 use game_runtime::world::{Animation, Model, Rig, STEP, ShownPose};
 use game_script::GraphValue;
+use live_link::level_document::{Sky, Sun};
+use preview_stage::{Figure, Scene, View};
 use studio_ui::Context;
-use viewport_tools::{Camera, Up};
+use viewport_tools::Camera;
 
-type Read = Result<Arc<Model>, String>;
+/// Models of the project.
+pub type Library = studio_ui::loading::Library<Model>;
 
-struct Known {
-    model: Option<Read>,
-    changed: Option<SystemTime>,
-}
-
-/// Models of the project, read on other threads.
-pub struct Library {
-    root: PathBuf,
-    known: HashMap<String, Known>,
-    send: Sender<(String, Read)>,
-    receive: Receiver<(String, Read)>,
-    /// Changes when a model is there or gone.
-    version: u64,
-}
-
-fn changed(file: &Path) -> Option<SystemTime> {
-    file.metadata().ok()?.modified().ok()
-}
-
-fn read(root: &Path, path: &str) -> Read {
-    let shown = |e: std::io::Error| e.to_string();
-    let bytes = std::fs::read(root.join(path)).map_err(shown)?;
+pub fn read(root: &Path, path: &str) -> Result<Model, String> {
+    let bytes = std::fs::read(root.join(path)).map_err(|e| e.to_string())?;
     let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-    // A broken file may surprise the code that reads it. That must not take
-    // the editor with it.
-    let made = std::panic::catch_unwind(|| {
-        Model::new(bytes, |uri| {
-            let part = resolve_uri(folder, uri)
-                .ok_or_else(|| format!("it points outside the project: `{uri}`"))?;
-            std::fs::read(root.join(&part)).map_err(|e| format!("`{part}`: {e}"))
-        })
-    });
-    let made = made.unwrap_or_else(|_| Err("the file cannot be read".to_owned()));
-    made.map(Arc::new)
-}
-
-impl Library {
-    pub fn new(root: &Path) -> Self {
-        let (send, receive) = channel();
-        Self {
-            root: root.to_path_buf(),
-            known: HashMap::new(),
-            send,
-            receive,
-            version: 0,
-        }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    fn update(&mut self) {
-        for (path, model) in self.receive.try_iter() {
-            if let Some(known) = self.known.get_mut(&path) {
-                known.model = Some(model);
-                self.version += 1;
-            }
-        }
-    }
-
-    /// Read files again that changed.
-    pub fn refresh(&mut self) {
-        let (root, before) = (&self.root, self.known.len());
-        let same = |path: &String, known: &mut Known| changed(&root.join(path)) == known.changed;
-        self.known.retain(same);
-        if self.known.len() != before {
-            self.version += 1;
-        }
-    }
-
-    /// `None` as long as it is being read.
-    fn get(&mut self, ctx: &Context, path: &str) -> Option<Read> {
-        if let Some(known) = self.known.get(path) {
-            return known.model.clone();
-        }
-        let known = Known {
-            model: None,
-            changed: changed(&self.root.join(path)),
-        };
-        self.known.insert(path.to_owned(), known);
-        let (root, path) = (self.root.clone(), path.to_owned());
-        let (send, ctx) = (self.send.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let model = read(&root, &path);
-            // Nobody listens any more if the graph was closed.
-            let _ = send.send((path, model));
-            ctx.request_repaint();
-        });
-        None
-    }
+    Model::new(bytes, |uri| {
+        let part = resolve_uri(folder, uri)
+            .ok_or_else(|| format!("it points outside the project: `{uri}`"))?;
+        std::fs::read(root.join(&part)).map_err(|e| format!("`{part}`: {e}"))
+    })
 }
 
 /// The clips of a graph and how joints are paired: what a rig depends on.
@@ -134,9 +52,7 @@ pub struct Trial {
     left: f64,
     /// Events that just happened, with the seconds since then.
     pub events: Vec<(String, f64)>,
-    pub camera: Camera,
-    /// Counts what a picture depends on.
-    pub changes: u64,
+    pub view: View,
 }
 
 /// How long an event shows.
@@ -159,8 +75,7 @@ impl Default for Trial {
             paused: false,
             left: 0.0,
             events: Vec::new(),
-            camera: Camera::new(Up::Y),
-            changes: 0,
+            view: View::default(),
         }
     }
 }
@@ -172,11 +87,13 @@ impl Trial {
 
     pub fn choose(&mut self, figure: Option<String>) {
         if figure != self.figure {
+            let mut view = View::default();
+            view.changes = self.view.changes + 1;
             *self = Self {
                 figure,
                 values: std::mem::take(&mut self.values),
                 paused: self.paused,
-                changes: self.changes + 1,
+                view,
                 ..Self::default()
             };
         }
@@ -212,7 +129,7 @@ impl Trial {
     /// Try the graph again if it, or a file, changed.
     pub fn update(&mut self, ctx: &Context, library: &mut Library, graph: &GraphDef, now: Now<'_>) {
         library.update();
-        let looked = (now.revision, library.version);
+        let looked = (now.revision, library.version());
         if self.looked == Some(looked) {
             return;
         }
@@ -223,7 +140,7 @@ impl Trial {
         for state in machines.flat_map(|machine| &mut machine.states) {
             state.at = None;
         }
-        let tried = (graph, library.version);
+        let tried = (graph, library.version());
         if self.tried.as_ref() == Some(&tried) {
             return;
         }
@@ -236,7 +153,7 @@ impl Trial {
             plain.map(str::to_owned).unwrap_or(problem)
         });
         self.tried = Some(tried);
-        self.changes += 1;
+        self.view.changes += 1;
     }
 
     /// `false` if a file is still being read.
@@ -257,7 +174,7 @@ impl Trial {
         if !(self.model.as_ref()).is_some_and(|old| Arc::ptr_eq(old, &model)) {
             self.rig = None;
             self.animation = None;
-            frame(&mut self.camera, &model);
+            frame(&mut self.view.camera, &model);
             self.model = Some(model.clone());
         }
         let Some(own) = &model.rig else {
@@ -348,7 +265,7 @@ impl Trial {
                 self.events.push((event.name, 0.0));
             }
         }
-        self.changes += 1;
+        self.view.changes += 1;
         ctx.request_repaint();
     }
 
@@ -357,10 +274,26 @@ impl Trial {
         Some(self.animation.as_ref()?.shown(part as f32))
     }
 
+    /// What there is to see, once the figure is there.
+    pub fn scene(&self) -> Option<Scene<'_>> {
+        Some(Scene {
+            view: &self.view,
+            sky: Sky::default(),
+            sun: Some(Sun::default()),
+            ground: None,
+            figure: Some(Figure {
+                model: self.model.as_ref()?,
+                pose: self.pose(),
+            }),
+            effects: Vec::new(),
+            pictures: Vec::new(),
+        })
+    }
+
     pub fn look_at_figure(&mut self) {
         if let Some(model) = &self.model {
-            frame(&mut self.camera, model);
-            self.changes += 1;
+            frame(&mut self.view.camera, model);
+            self.view.changes += 1;
         }
     }
 }

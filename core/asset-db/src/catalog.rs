@@ -25,7 +25,7 @@ use foundation::json::{JsonValue, parse_json, to_json_pretty};
 use foundation::native::validate_relative_path;
 use rkyv::{Archive, Deserialize, Serialize};
 
-pub use gltf::{Gltf, json as gltf_json, resolve_uri};
+pub use gltf::{Gltf, json as gltf_json, relative_uri, resolve_uri};
 pub use media::{Image, Sound};
 pub use moves::{Moves, NewContent, NewFile, Undo};
 pub use search::{Query, Sort, natural_order};
