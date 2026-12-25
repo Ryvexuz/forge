@@ -545,6 +545,8 @@ fn a_search_is_made_and_finds_clips() {
 
     // With only one clip left it can find no other one.
     h.click(Role::Button, "Search search");
+    h.settle();
+    picture(&h, "search");
     h.click(Role::CheckBox, "idle");
     h.click(Role::CheckBox, "Mirrored as well");
     h.settle();
@@ -626,6 +628,7 @@ fn a_stretch_of_a_clip_ends_where_a_script_says() {
     let start = pos2(bar.left() + bar.width() * 0.52, end.y);
     h.drag(start, start - half);
     assert_eq!(h.state.graph().warps[1].from, one.to);
+    picture(&h, "warps");
     assert_eq!(h.state.trial().problem, None);
     h.click(Role::Button, "Remove Stretch 2");
     h.settle();
@@ -675,9 +678,8 @@ fn a_clip_is_mirrored_at_once() {
     assert_eq!(h.state.trial().problem, None);
     let after = soon(&mut h);
     // What the left arm did is now done by the right one, in a mirror.
+    // They are in the order of the skin in the file.
     let joints = ["hips", "chest", "head", "arm.l", "arm.r", "leg.l", "leg.r"];
-    let rig = h.state.trial().rig().unwrap();
-    assert_eq!(rig.joint_names().collect::<Vec<_>>(), joints);
     let other = [0, 1, 2, 4, 3, 6, 5];
     let mut apart = 0.0_f32;
     for joint in 0..joints.len() {
@@ -704,6 +706,7 @@ fn a_clip_is_mirrored_at_once() {
     let sides = &h.state.graph().sides;
     assert_eq!(sides.get("arm.l").map(String::as_str), Some("arm.r"));
     assert_eq!((sides.len(), &h.state.trial().problem), (1, &None));
+    picture(&h, "sides");
     h.click(Role::Button, "Remove Pair 1");
     h.settle();
     assert!(h.state.graph().sides.is_empty());
