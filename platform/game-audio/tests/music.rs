@@ -427,3 +427,87 @@ fn the_level_meter_shows_the_loudest_sample_since_last_time() {
     assert!((peak - 0.3).abs() < 0.01, "{peak}");
     assert_eq!(engine.take_peak(), 0.0);
 }
+
+#[test]
+fn an_edited_piece_goes_on_with_its_new_volumes_and_says_when_its_sounds_are_others() {
+    const SR: u32 = 48_000;
+    let (low, high) = (
+        make_const_stereo(0.2, 9_600, SR),
+        make_const_stereo(0.4, 9_600, SR),
+    );
+    let piece = |gains: [f32; 2], clips: [&Arc<SoundData>; 2], length| {
+        let layers = ["low", "high"].into_iter().zip(clips).zip(gains);
+        let layers = layers.map(|((name, clip), gain)| {
+            let curve = ParamCurve {
+                points: vec![(0.0, 0.0), (1.0, 1.0)],
+            };
+            let layer = MusicSegmentLayer::new(name, clip.clone(), gain);
+            layer.with_param_curve("heat", curve)
+        });
+        MusicSegment::new(
+            "calm",
+            120.0,
+            TimeSignature::FOUR_FOUR,
+            length,
+            layers.collect(),
+        )
+    };
+    let mut engine = offline_music_engine(SR, 0);
+    let mut music = MusicSystem::new(SR, 1);
+    music.add_segment(piece([1.0, 0.0], [&low, &high], 9_600));
+    music.set_param("heat", 0.5, Some(0), &mut engine).unwrap();
+    music.play_segment("calm", 0, &mut engine).unwrap();
+    let level = |engine: &mut AudioEngine| {
+        engine.render_frames(480).unwrap();
+        *engine.render_frames(480).unwrap().last().unwrap()
+    };
+    assert!((level(&mut engine) - 0.1).abs() < 1e-3);
+
+    let new = piece([0.5, 1.0], [&low, &high], 9_600);
+    assert!(music.follow_segment(new, Some(0), &mut engine).unwrap());
+    let now = level(&mut engine);
+    assert!((now - 0.25).abs() < 1e-3, "{now}");
+    assert_eq!(music.position(engine.frame()), Some(("calm", 1_920)));
+    // The curve belongs to the new piece, too.
+    music.set_param("heat", 1.0, Some(0), &mut engine).unwrap();
+    let now = level(&mut engine);
+    assert!((now - 0.5).abs() < 1e-3, "{now}");
+
+    // Neither can be heard without a new start, and what plays is left alone.
+    for new in [
+        piece([1.0, 1.0], [&high, &high], 9_600),
+        piece([1.0, 1.0], [&low, &high], 4_800),
+    ] {
+        assert!(!music.follow_segment(new, Some(0), &mut engine).unwrap());
+    }
+    let now = level(&mut engine);
+    assert!((now - 0.5).abs() < 1e-3, "{now}");
+}
+
+#[test]
+fn a_playlist_that_plays_once_is_over_at_the_end_of_its_last_piece() {
+    const SR: u32 = 48_000;
+    let mut engine = offline_music_engine(SR, 0);
+    let mut music = MusicSystem::new(SR, 1);
+    for (name, level) in [("one", 0.2), ("two", 0.4)] {
+        let layer = MusicSegmentLayer::new("all", make_const_stereo(level, 4_800, SR), 1.0);
+        let piece = MusicSegment::new(name, 120.0, TimeSignature::FOUR_FOUR, 4_800, vec![layer]);
+        music.add_segment(piece);
+    }
+    let list = MusicPlaylist::new(vec!["one".into(), "two".into()], PlaylistMode::Sequential);
+    music.start_playlist(list, 0, &mut engine).unwrap();
+    let mut heard = Vec::new();
+    let mut names = Vec::new();
+    for _ in 0..24 {
+        music.update(engine.frame(), 960, &mut engine).unwrap();
+        names.push(music.current_segment_id().map(str::to_owned));
+        heard.extend(engine.render_frames(480).unwrap());
+    }
+    let name = |at: usize| names[at].as_deref();
+    assert_eq!([name(0), name(9)], [Some("one"); 2]);
+    assert_eq!([name(10), name(19)], [Some("two"); 2]);
+    assert_eq!([name(20), name(23)], [None; 2], "nothing plays any more");
+    assert_eq!(music.position(engine.frame()), None);
+    assert!((heard[2 * 9_590] - 0.4).abs() < 1e-3);
+    assert_eq!(heard[2 * 9_610], 0.0);
+}

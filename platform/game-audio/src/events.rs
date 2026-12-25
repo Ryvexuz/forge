@@ -1617,6 +1617,10 @@ pub enum EventAsset {
 
 struct InstanceVoice {
     voice_id: VoiceId,
+    path: String,
+    /// Its place among all files of the event.
+    file: Option<usize>,
+    start_frame: u64,
     layer_name: Option<String>,
     base_gain_linear: f32,
     base_pitch: f32,
@@ -1712,8 +1716,8 @@ impl EventSystem {
     }
 
     /// Lets what plays follow a bank that was swapped in, for editors: volume, pitch, distance,
-    /// direction and curves change at once. An event whose sounds are others now goes on as it
-    /// was, and so does one that is gone.
+    /// direction and curves change at once, for the event and for each of its files. An event
+    /// whose files are others now goes on as it was, and so does one that is gone.
     pub fn follow_bank(&mut self, engine: &mut AudioEngine) -> Result<(), AudioError> {
         let middle = |(low, high): (f32, f32)| (low + high) / 2.0;
         let mut followed = Vec::new();
@@ -1721,14 +1725,26 @@ impl EventSystem {
             let Some(new) = self.bank.events.get(&inst.def.name) else {
                 continue;
             };
-            if new.root != inst.def.root {
+            let (mut was, mut now) = (Vec::new(), Vec::new());
+            files_of(&inst.def.root, None, 0.0, &mut was);
+            files_of(&new.root, None, 0.0, &mut now);
+            let paths = |files: &[File<'_>]| -> Vec<_> {
+                files.iter().map(|file| file.clip.path.clone()).collect()
+            };
+            if paths(&was) != paths(&now) {
                 continue;
             }
-            let louder = db_to_linear(middle(new.volume_db) - middle(inst.def.volume_db));
-            let higher = 2.0_f32.powf((middle(new.pitch_st) - middle(inst.def.pitch_st)) / 12.0);
+            let louder = middle(new.volume_db) - middle(inst.def.volume_db);
+            let higher = middle(new.pitch_st) - middle(inst.def.pitch_st);
             for voice in &mut inst.voices {
-                voice.base_gain_linear *= louder;
-                voice.base_pitch *= higher;
+                let (mut louder, mut higher) = (louder, higher);
+                if let Some(at) = voice.file {
+                    louder += now[at].volume_db - was[at].volume_db;
+                    higher += now[at].clip.pitch_st - was[at].clip.pitch_st;
+                    voice.layer_name = now[at].layer.map(str::to_owned);
+                }
+                voice.base_gain_linear *= db_to_linear(louder);
+                voice.base_pitch *= 2.0_f32.powf(higher / 12.0);
                 if let Some(source) = &mut voice.spatial {
                     source.distance_model = new.attenuation.unwrap_or_default();
                     source.cone = new.cone.unwrap_or_default();
@@ -1944,6 +1960,8 @@ impl EventSystem {
 
         let eval = evaluate_bindings(&def, &bank_params, &self.global_params, &local_params);
         let mut voices = Vec::with_capacity(leaves.len());
+        let mut files = Vec::new();
+        files_of(&def.root, None, 0.0, &mut files);
 
         for leaf in leaves {
             let asset = self.assets.get(&leaf.clip.path).cloned().ok_or_else(|| {
@@ -1996,8 +2014,16 @@ impl EventSystem {
                 }
             }
 
+            let volume_db = leaf.layer_gain_db + leaf.clip.gain_db;
+            let same = |file: &File<'_>| {
+                let layer = leaf.layer_name.as_deref();
+                *file.clip == leaf.clip && file.layer == layer && file.volume_db == volume_db
+            };
             voices.push(InstanceVoice {
                 voice_id: vid,
+                file: files.iter().position(same),
+                path: leaf.clip.path,
+                start_frame,
                 layer_name: leaf.layer_name,
                 base_gain_linear: base_gain,
                 base_pitch,
@@ -2068,6 +2094,16 @@ impl EventSystem {
             .get(&instance_id)
             .map(|inst| inst.voices.iter().map(|v| v.voice_id).collect())
             .unwrap_or_default()
+    }
+
+    /// The files that a running instance plays, and the frames they start at.
+    pub fn instance_sounds(
+        &self,
+        instance_id: EventInstanceId,
+    ) -> impl Iterator<Item = (&str, u64)> {
+        let voices = self.instances.get(&instance_id).into_iter();
+        let voices = voices.flat_map(|instance| &instance.voices);
+        voices.map(|voice| (voice.path.as_str(), voice.start_frame))
     }
 
     fn sync_concurrency_groups(&mut self, engine: &mut AudioEngine) -> Result<(), AudioError> {
@@ -2222,6 +2258,45 @@ impl EventSystem {
                     let child_key = fnv1a_str(node_key, state_name);
                     self.resolve_container(child, child_key, layer_name, layer_gain_db, out);
                 }
+            }
+        }
+    }
+}
+
+/// A file in the tree of an event, with the layer it is in and all that makes it louder.
+struct File<'a> {
+    clip: &'a ClipRef,
+    layer: Option<&'a str>,
+    volume_db: f32,
+}
+
+/// All files of an event, whether they are chosen or not, in the order they are written.
+fn files_of<'a>(
+    node: &'a ContainerNode,
+    layer: Option<&'a str>,
+    volume_db: f32,
+    out: &mut Vec<File<'a>>,
+) {
+    match node {
+        ContainerNode::Clip(clip) => out.push(File {
+            clip,
+            layer,
+            volume_db: volume_db + clip.gain_db,
+        }),
+        ContainerNode::Random { children, .. } | ContainerNode::Sequence { children } => {
+            for child in children {
+                files_of(child, layer, volume_db, out);
+            }
+        }
+        ContainerNode::Layered { layers } => {
+            for part in layers {
+                let volume_db = volume_db + part.gain_db;
+                files_of(&part.child, Some(&part.name), volume_db, out);
+            }
+        }
+        ContainerNode::Switch { cases, default, .. } => {
+            for child in cases.values().chain(default.as_deref()) {
+                files_of(child, layer, volume_db, out);
             }
         }
     }
