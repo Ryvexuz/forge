@@ -403,7 +403,8 @@ fn main() {
             20,
             |i| {
                 let mut events = Vec::new();
-                if i % 10 == 0 {
+                // Once: more letters within a second would go on with the word.
+                if i == 0 {
                     events = key(Key::Home, Modifiers::NONE);
                     events.push(Event::Text("asset 099999".into()));
                 }
