@@ -8,6 +8,7 @@ use foundation::transform::Transform;
 use game_runtime::world::ShownPose;
 use game_script::space::unplace;
 use live_link::level_document::{Camera, Entity, Light};
+use vfx::Tuning;
 
 use super::LevelEditor;
 use super::hanging::Joints;
@@ -29,9 +30,22 @@ pub struct Acted {
     /// What it moves along with, and the joint if it hangs on one.
     pub tie: Option<(u64, Option<String>)>,
     pub light: Option<Light>,
+    /// Everything else about how it looks.
+    pub look: Option<Look>,
     pub camera: Option<Camera>,
     /// Of its own model.
     pub pose: Option<Arc<Posed>>,
+}
+
+/// What a cutscene changes about how an object looks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// Whether it and everything below it can be seen.
+    pub visible: bool,
+    pub lit: bool,
+    pub tint: [f32; 3],
+    pub glow: [f32; 3],
+    pub effect: Option<Tuning>,
 }
 
 /// A figure in the middle of a movement.
@@ -160,6 +174,32 @@ impl LevelEditor {
 
     pub(super) fn acted(&self, id: u64) -> Option<&Acted> {
         self.act.objects.get(&id)
+    }
+
+    /// What a cutscene changes about how an object looks.
+    pub fn look(&self, id: u64) -> Option<&Look> {
+        self.acted(id)?.look.as_ref()
+    }
+
+    /// Whether a cutscene hides an object, or something that it is below or hangs on.
+    pub fn is_unseen(&self, id: u64) -> bool {
+        let hides = |acted: &Acted| acted.look.is_some_and(|look| !look.visible);
+        if !self.act.objects.values().any(hides) {
+            return false;
+        }
+        let mut seen = Vec::new();
+        let mut next = Some(id);
+        // Two figures can hang on each other.
+        while let Some(id) = next.filter(|id| !seen.contains(id)) {
+            seen.push(id);
+            let acted = self.acted(id);
+            if acted.is_some_and(hides) {
+                return true;
+            }
+            let tie = acted.and_then(|acted| acted.tie.as_ref());
+            next = tie.map(|(to, _)| *to).or_else(|| self.parent(id));
+        }
+        false
     }
 
     pub(super) fn put_by_hand(&mut self, id: u64, to: Transform, gesture: u64) {

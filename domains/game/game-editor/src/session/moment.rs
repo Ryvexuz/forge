@@ -9,17 +9,18 @@ use animation_core::graph::AnimGraph;
 use animation_core::graph_def::GraphDef;
 use foundation::transform::Transform;
 use game_runtime::world::{
-    Animation, Model, Rest, Rig, STEP, ToldClip, View, has_place, looking, next_to, seen_by,
+    Animation, Model, Rest, Rig, STEP, SceneDress, ToldClip, View, has_place, looking, next_to,
+    scene_looks, seen_by,
 };
 use game_script::GraphValue;
 use game_script::space::{place, unplace};
 use live_link::level_document::{
-    self, AssetKind, Content, Entity, LightKind, MAX_AUTHORED_ENTITY_ID, PrefabInstance,
+    self, AssetKind, Content, Entity, MAX_AUTHORED_ENTITY_ID, PrefabInstance,
 };
 use sequence::{PartNow, Sequence};
 
 use super::Session;
-use crate::level_edit::{Act, Acted, EditError, LevelEditor, Posed};
+use crate::level_edit::{Act, Acted, EditError, LevelEditor, Look, Posed};
 
 /// Seconds before something changes hands at which everything still is as before.
 const JUST: f64 = 1e-4;
@@ -399,8 +400,9 @@ impl Work<'_> {
     }
 
     /// Where a role is without keys: as in the level, or where it was when it last took hold of
-    /// something or let go. The game does that in the first step at or after this time, with
-    /// everything still as the step before left it.
+    /// something or let go. The game does that in the first step at or after this time. Everything
+    /// is still as the step before left it then, but for the roles whose names come first: those
+    /// have made the step already.
     fn rest(&mut self, role: &str, id: u64, since: Option<f64>) -> Rest {
         let key = (role.to_owned(), since.unwrap_or(-1.0).to_bits());
         if let Some(rest) = self.known.rests.get(&key) {
@@ -416,6 +418,7 @@ impl Work<'_> {
                 }
             }
             Some(since) => {
+                let step = (since / STEP - 1e-3).ceil() * STEP;
                 let sequence = self.stage.sequence.clone();
                 let held = sequence
                     .part(role, (since + JUST).min(sequence.length()))
@@ -427,7 +430,7 @@ impl Work<'_> {
                 let begins = since < JUST;
                 let mut act = match begins {
                     true => self.guests.clone(),
-                    false => self.at((since - STEP).max(0.0)),
+                    false => self.at((step - STEP).max(0.0)),
                 };
                 let mut before = self.with(&mut act, |editor| editor.stands(id));
                 if begins && self.guests.guests.contains_key(&id) {
@@ -435,7 +438,11 @@ impl Work<'_> {
                 }
                 match to {
                     Some((holder, to, joint)) => {
-                        if begins {
+                        if holder.as_str() < role && !begins {
+                            // Whoever holds it does not ask where it is, so any place will do.
+                            self.known.rests.insert(key.clone(), Rest::new(before));
+                            act = self.at(step.min(sequence.length()));
+                        } else if begins {
                             // The cutscene has not moved the figure yet.
                             let part = PartNow::default();
                             self.pose(&mut act, &holder, to, &part, 0.0, true);
@@ -458,39 +465,36 @@ impl Work<'_> {
 
     /// Gives a role what the cutscene changes about it, as far as it shows in a picture.
     fn values(&mut self, act: &mut Act, id: u64, part: &PartNow<'_>) {
-        for (name, value) in &part.values {
-            let (light, camera) = (name.starts_with("light."), *name == "camera.fov");
-            if !light && !camera {
-                continue;
-            }
-            let (own_light, own_camera) =
-                self.in_level(|editor| (editor.light(id).cloned(), editor.camera(id).cloned()));
-            let acted = act.objects.entry(id).or_default();
-            if camera {
-                let known = acted.camera.take().or(own_camera);
-                if let (Some(mut camera), [fov]) = (known, value.as_slice()) {
-                    camera.fov = fov.clamp(1.0, 179.0);
-                    acted.camera = Some(camera);
-                }
-                continue;
-            }
-            let Some(mut light) = acted.light.take().or(own_light) else {
-                continue;
-            };
-            match (*name, value.as_slice()) {
-                ("light.intensity", [now]) => light.intensity = now.max(0.0),
-                ("light.color", [r, g, b]) => light.color = [r, g, b].map(|v| v.max(0.0)),
-                ("light.range", [now]) => {
-                    if let LightKind::Point { range } | LightKind::Spot { range, .. } =
-                        &mut light.kind
-                    {
-                        *range = now.max(0.001);
-                    }
-                }
-                _ => {}
-            }
-            acted.light = Some(light);
+        let looks = || {
+            let known = |name: &str| scene_looks().any(|(look, _)| look == name);
+            part.values.iter().filter(move |(name, _)| known(name))
+        };
+        let fov = part.values.iter().find(|(name, _)| *name == "camera.fov");
+        if fov.is_none() && looks().next().is_none() {
+            return;
         }
+        let (dress, own_light, camera) = self.in_level(|editor| {
+            let light = editor.light(id);
+            let values = looks().map(|(name, value)| (*name, value.as_slice()));
+            let dress = SceneDress::new(light, editor.effect(id), values);
+            (dress, light.cloned(), editor.camera(id).cloned())
+        });
+        let acted = act.objects.entry(id).or_default();
+        if let (Some(mut camera), Some(&[fov])) = (camera, fov.map(|(_, value)| value.as_slice())) {
+            camera.fov = fov.clamp(1.0, 179.0);
+            acted.camera = Some(camera);
+        }
+        if looks().next().is_none() {
+            return;
+        }
+        acted.look = Some(Look {
+            visible: dress.visible,
+            lit: own_light.is_none() || dress.light.is_some(),
+            tint: dress.tint,
+            glow: dress.glow,
+            effect: dress.effect,
+        });
+        acted.light = dress.light.or(own_light);
     }
 
     /// Moves the figure of a role. With `always` also if the cutscene has nothing to say of it.

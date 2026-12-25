@@ -295,6 +295,72 @@ fn values_and_those_who_are_only_there_for_it_show() {
     assert_eq!(stage.session.editor.light(2).unwrap().intensity, 2.0);
 }
 
+/// What of a picture has to do with looks, as lines that say what differs.
+fn looks(picture: &game_runtime::world::Picture<'_>) -> Vec<String> {
+    let models = picture.models.iter();
+    let models = models.map(|m| format!("{} tint {:.3?} glow {:.3?}", m.entity, m.tint, m.glow));
+    let mut lights: Vec<String> = (picture.lights.iter())
+        .map(|l| {
+            format!(
+                "{:?} {:.3?} color {:.3?}",
+                l.entity,
+                l.kind,
+                l.color.to_array()
+            )
+        })
+        .collect();
+    lights.sort();
+    models.chain(lights).collect()
+}
+
+#[test]
+fn looks_are_those_of_the_game() {
+    let roles = r#""length": 2, "roles": [
+        { "name": "Lamp", "values": [
+            { "of": "light", "parts": [[[0, 1, "linear"], [1, 0, "linear"], [2, 1]]] },
+            { "of": "light.intensity", "parts": [[[0, -1, "linear"], [2, 8]]] },
+            { "of": "light.color", "parts": [1, 0, [[0, 1, "linear"], [2, 0]]] },
+            { "of": "light.range", "parts": [[[0, 0, "linear"], [2, 5]]] }] },
+        { "name": "Box", "values": [
+            { "of": "tint", "parts": [[[0, 0, "linear"], [2, 1]], 1, 0.5] },
+            { "of": "glow", "parts": [0, [[0, -1, "linear"], [2, 4]], 0] }] },
+        { "name": "Group", "values": [
+            { "of": "visible", "parts": [[[0, 1, "hold"], [0.6, 0, "hold"], [1.4, 1, "hold"]]] }] },
+        { "name": "Hung", "holds": [{ "at": 0.2, "to": "Below" }] },
+        { "name": "Below" }]"#;
+    let body = "entity 2 \"Lamp\"\n  position 0 3 0\n  light point 9 color 0.5 0.5 0.5 intensity 2\n\
+                entity 3 \"Box\"\n  position 0 1 5\n  model key\n\
+                entity 4 \"Group\"\n  position 3 1 5\n\
+                entity 5 \"Below\"\n  parent 4\n  model key\n\
+                entity 6 \"Shine\"\n  parent 5\n  light spot 9 10 20 color 1 1 1 intensity 1\n\
+                entity 7 \"Hung\"\n  position 0 0 5\n  model key\n";
+    let cast = [
+        ("Lamp", 2),
+        ("Box", 3),
+        ("Group", 4),
+        ("Hung", 7),
+        ("Below", 5),
+    ];
+    let mut stage = stage("looks", roles, &cast, body);
+    let mut viewport = Viewport::default();
+    viewport.camera.orthographic = false;
+    viewport.frame(&stage.session.editor, stage.session.shapes());
+    let view = viewport.view().unwrap();
+    let before = looks(&stage.session.editor.picture(&view).unwrap());
+    let known = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    stage.against_the_game(|stage, game, time| {
+        let mine = looks(&stage.session.editor.picture(&view).unwrap());
+        assert_eq!(mine, looks(&game.picture()), "at {time}");
+        known.borrow_mut().insert(mine.len());
+    });
+    // All of them, without the lamp, without the group and what hangs on it, and without both.
+    assert_eq!(before.len(), 5);
+    assert!(known.into_inner().len() >= 3);
+    stage.hide();
+    let after = looks(&stage.session.editor.picture(&view).unwrap());
+    assert_eq!(after, before, "nothing of it stays");
+}
+
 #[test]
 fn moving_what_it_leads_is_told_and_leaves_the_level_alone() {
     let roles = r#""length": 2, "roles": [
@@ -414,4 +480,39 @@ fn who_plays_is_a_step_of_the_level() {
     let owner = stage.session.scene_of(SCENE).unwrap();
     assert_eq!(stage.at(owner).translation, Vec3::from(DVec3::ZERO));
     assert_eq!(stage.session.players_of(SCENE).get("Lift"), Some(&2));
+}
+
+#[test]
+fn zz_debug() {
+    let roles = r#""length": 3, "roles": [
+        { "name": "Guard", "position": [[[0, 0, "linear"], [3, 4]], null, null],
+          "clips": [{ "at": 0, "length": 1.5, "clip": "walk", "looping": true }] },
+        { "name": "Sword", "holds": [{ "at": 0.5, "length": 1, "to": "Guard", "joint": "arm.r" }] }]"#;
+    let body = "entity 2 \"Guard\"\n  position 0 0.9 0\n  model figure animation \"idle\"\n\
+                entity 3 \"Sword\"\n  position 5 1 5\n  model key\n";
+    let mut stage = stage("debug", roles, &[("Guard", 2), ("Sword", 3)], body);
+    let mut game = stage.session.play(GameOptions::default()).unwrap();
+    for _ in 0..50 {
+        game.step().unwrap();
+        let Some(now) = game.world().sequence(1) else {
+            continue;
+        };
+        stage.show(now.time);
+        let pose = stage.session.editor.act().objects[&2].pose.clone().unwrap();
+        let arm = pose
+            .joints
+            .iter()
+            .find(|(name, _)| *name == "arm.r")
+            .unwrap()
+            .1;
+        println!(
+            "{:.4} arm {:.4} game {:?} {:.4} mine {:?} {:.4}",
+            now.time,
+            arm.rotation.x,
+            in_game(&game, 3).translation,
+            in_game(&game, 3).rotation.x,
+            stage.at(3).translation,
+            stage.at(3).rotation.x
+        );
+    }
 }

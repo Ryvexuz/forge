@@ -7,7 +7,7 @@ use foundation::vec::DVec3;
 use game_editor::session::Session;
 use level_screen::{Editor, LevelScreen, Request, ScreenOutput};
 use live_link::level_document::{
-    Asset, AssetKind, Camera, Components, Entity, LevelDocument, Sequence,
+    Asset, AssetKind, Camera, Components, Entity, LevelDocument, Light, LightKind, Sequence,
 };
 use sequence::SequenceDef;
 use sequence_screen::SequenceScreen;
@@ -47,13 +47,22 @@ const INTRO: &str = r#"{
 
 /// A level with a cutscene, in the folder of the example game.
 fn open(folder: &Folder) -> Screen {
+    open_with(folder, INTRO, Components::default())
+}
+
+/// `guard` is what the guard has.
+fn open_with(folder: &Folder, intro: &str, guard: Components) -> Screen {
     fs::create_dir_all(folder.0.join("scenes")).unwrap();
-    fs::write(folder.0.join(FILE), INTRO).unwrap();
+    fs::write(folder.0.join(FILE), intro).unwrap();
     let mut level = LevelDocument::new("Scene");
     let asset = Asset::from_file(&folder.0, AssetKind::Sequence, FILE).unwrap();
     level.assets.insert("intro".into(), asset);
     for (id, x) in [(1, -4.0), (GUARD, 0.0), (3, 4.0)] {
-        let entity = Entity::new(format!("Post {id}"), Components::default());
+        let parts = match id {
+            GUARD => guard.clone(),
+            _ => Components::default(),
+        };
+        let entity = Entity::new(format!("Post {id}"), parts);
         level.entities.insert(id, entity.at([x, 0.0, 0.0]));
     }
     let mut scene = Sequence::new("intro");
@@ -290,6 +299,90 @@ fn the_camera_of_a_cutscene_is_looked_through_and_flown() {
     h.settle();
     assert!(h.state.screen.viewport().through.is_none());
     assert_eq!(h.state.screen.viewport().camera, own);
+}
+
+#[test]
+fn a_camera_that_leans_to_its_side_keeps_that_while_it_is_flown() {
+    let folder = Folder::new("cut-lean");
+    let leans = INTRO.replace("[0, 1, 6]}", r#"[0, 1, 6], "turn": [0, 0, 20]}"#);
+    let mut h = open_with(&folder, &leans, Components::default());
+    edit(&mut h);
+    h.click(Role::Button, "Look Through the Camera");
+    h.click(Role::Button, "Key What Is Moved");
+    h.settle();
+    let lean = |h: &Screen| {
+        let eye = h.state.screen.viewport().through.expect("a camera");
+        let right = eye.forward.cross(DVec3::Y).try_normalize(1e-9).unwrap();
+        let sky = right.cross(eye.forward);
+        eye.up.dot(right).atan2(eye.up.dot(sky)).to_degrees()
+    };
+    assert!((lean(&h) + 20.0).abs() < 0.01, "{}", lean(&h));
+    let middle = view(&h).center();
+    h.move_to(middle);
+    h.button(PointerButton::Secondary, true);
+    for step in 1..5 {
+        h.move_to(middle + vec2(30.0, 15.0) * step as f32);
+        h.frame();
+    }
+    h.button(PointerButton::Secondary, false);
+    h.settle();
+    let turned = def(&mut h).roles[1].moves.turn[1].at(0.0).unwrap();
+    assert!(turned.abs() > 1.0, "{turned}");
+    assert!((lean(&h) + 20.0).abs() < 0.01, "{}", lean(&h));
+}
+
+#[test]
+fn a_role_offers_what_the_game_can_change_of_it() {
+    let folder = Folder::new("cut-looks");
+    let light = Light {
+        kind: LightKind::Point { range: 9.0 },
+        color: [1.0; 3],
+        intensity: 2.0,
+        shadows: false,
+    };
+    let guard = Components {
+        light: Some(light),
+        ..Components::default()
+    };
+    let mut h = open_with(&folder, INTRO, guard);
+    edit(&mut h);
+    let offered = |h: &mut Screen, role: &str| {
+        h.click(Role::TreeItem, role);
+        h.settle();
+        h.click(Role::ComboBox, "New Track For");
+        h.settle();
+        let options = h.nodes().iter().filter(|n| n.role == Role::ListBoxOption);
+        let known = |name: &&str| *name != "Choose…";
+        let names: Vec<String> = (options.map(|node| node.name.as_str()))
+            .filter(|name| !name.contains(' '))
+            .filter(known)
+            .map(str::to_owned)
+            .collect();
+        h.key(Key::Escape);
+        h.settle();
+        names
+    };
+    let lamp = offered(&mut h, "Guard");
+    assert_eq!(
+        lamp,
+        [
+            "visible",
+            "light",
+            "light.color",
+            "light.intensity",
+            "light.range"
+        ]
+    );
+    assert_eq!(offered(&mut h, "Eye"), ["visible", "camera.fov"]);
+
+    // It begins with what the level has.
+    h.click(Role::TreeItem, "Guard");
+    h.click(Role::ComboBox, "New Track For");
+    h.settle();
+    h.click(Role::ListBoxOption, "light.intensity");
+    h.settle();
+    let value = h.find(Role::SpinButton, "Guard light.intensity").number;
+    assert_eq!(value, Some(2.0));
 }
 
 #[test]

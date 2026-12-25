@@ -12,12 +12,12 @@ use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
 use game_editor::level_edit::{EditError, Eye, LevelEditor, Viewport};
 use game_editor::session::{Moment, Reads, Session};
-use game_runtime::world::{Cover, Model, View, degrees};
+use game_runtime::world::{Cover, Model, View, degrees, scene_looks};
 use game_script::space::{place, unplace};
 use graph_screen::{Models, read_model};
 use live_link::level_document::{Animation, AssetKind, Components, Entity, LightKind, Value};
 use sequence::Sequence;
-use sequence_screen::{Moved, Now, Place, Stage, ValueKind};
+use sequence_screen::{Ear, Moved, Now, Place, Stage, ValueKind};
 use studio_ui::Context;
 use studio_ui::loading::Library;
 
@@ -268,7 +268,7 @@ impl LevelStage<'_> {
         let seen = view.and_then(|view| {
             let now = self.view_of(view.camera)?;
             Some(match view.from {
-                Some((before, share)) => self.view_of(before)?.toward(&now, share),
+                Some((before, share)) => self.view_of(before)?.mixed(&now, share),
                 None => now,
             })
         });
@@ -303,10 +303,24 @@ impl LevelStage<'_> {
         let (Some(id), Some(seen)) = (self.staging.camera, self.staging.seen) else {
             return;
         };
+        // Whoever flies stays upright. A camera that leans to its side keeps that.
+        let upright = |forward: Vec3| {
+            let right = forward.cross(Vec3::Y);
+            let right = if right.length() < 1e-4 {
+                Vec3::X
+            } else {
+                right.normalize()
+            };
+            (right, right.cross(forward))
+        };
+        let (right, up) = upright(seen.forward);
+        let lean = seen.up.dot(right).atan2(seen.up.dot(up));
+        let forward: Vec3 = eye.forward.into();
+        let (right, up) = upright(forward);
         let to = stands(&View {
             eye: eye.at.into(),
-            forward: eye.forward.into(),
-            up: eye.up.into(),
+            forward,
+            up: up * lean.cos() + right * lean.sin(),
             ..seen
         });
         // The camera may be below the object that is moved. It keeps its place there.
@@ -432,12 +446,22 @@ impl Stage for LevelStage<'_> {
         let id = self.player(role)?;
         let editor = &self.session.editor;
         match of {
+            "visible" => Some(vec![1.0]),
+            "light" => editor.light(id).map(|_| vec![1.0]),
             "light.intensity" => Some(vec![editor.light(id)?.intensity]),
             "light.color" => Some(editor.light(id)?.color.to_vec()),
             "light.range" => match editor.light(id)?.kind {
                 LightKind::Point { range } | LightKind::Spot { range, .. } => Some(vec![range]),
                 LightKind::Directional => None,
             },
+            "tint" => editor.model(id).map(|_| vec![1.0; 3]),
+            "glow" => editor.model(id).map(|_| vec![0.0; 3]),
+            "effect" => editor.effect(id).map(|_| vec![1.0]),
+            "effect.amount" => Some(vec![editor.effect(id)?.amount]),
+            "effect.size" => Some(vec![editor.effect(id)?.size]),
+            "effect.speed" => Some(vec![editor.effect(id)?.speed]),
+            "effect.color" => Some(editor.effect(id)?.tint[..3].to_vec()),
+            "effect.opacity" => Some(vec![editor.effect(id)?.tint[3]]),
             "camera.fov" => Some(vec![editor.camera(id)?.fov]),
             _ => {
                 let key = of.strip_prefix("property.")?;
@@ -459,11 +483,19 @@ impl Stage for LevelStage<'_> {
         };
         let graph = self.graph(role);
         let editor = &self.session.editor;
-        if let Some(light) = editor.light(id) {
-            add("light.intensity".to_owned(), 1);
-            add("light.color".to_owned(), 3);
-            if !matches!(light.kind, LightKind::Directional) {
-                add("light.range".to_owned(), 1);
+        for (look, parts) in scene_looks() {
+            // The game only takes those that it finds something for.
+            let light = editor.light(id);
+            let has = match look.split('.').next() {
+                Some("light") => light.is_some_and(|light| {
+                    look != "light.range" || !matches!(light.kind, LightKind::Directional)
+                }),
+                Some("tint" | "glow") => editor.model(id).is_some(),
+                Some("effect") => editor.effect(id).is_some(),
+                _ => true,
+            };
+            if has {
+                add(look.to_owned(), parts);
             }
         }
         if editor.camera(id).is_some() {
@@ -584,6 +616,22 @@ impl Stage for LevelStage<'_> {
         let view = self.staging.seen.or_else(|| self.view_here())?;
         let base = self.session.scene_place(self.file);
         Some(self.place_of(unplace(base, stands(&view))))
+    }
+
+    fn ear(&mut self) -> Option<Ear> {
+        let view = self.staging.seen.or_else(|| self.view_here())?;
+        Some(Ear {
+            at: view.eye.to_array(),
+            forward: view.forward.to_array(),
+            up: view.up.to_array(),
+        })
+    }
+
+    fn sounds_at(&mut self, role: &str) -> Option<[f32; 3]> {
+        let id = self.player(role)?;
+        let editor = &self.session.editor;
+        let known = editor.exists(id);
+        known.then(|| editor.stands(id).translation.to_array())
     }
 }
 

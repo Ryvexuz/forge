@@ -36,7 +36,7 @@ mod structure;
 mod terrain;
 mod viewport;
 
-pub use acting::{Act, Acted, ByHand, Posed};
+pub use acting::{Act, Acted, ByHand, Look, Posed};
 pub use hanging::Joints;
 pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
 pub use navigation::{NavKind, NavShape, WALKER_SIZE};

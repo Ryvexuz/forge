@@ -63,6 +63,7 @@ struct Going {
     loaded: Arc<LoadedEffect>,
     running: Running,
     seed: u32,
+    unseen: bool,
     /// Seconds since nothing was there any more.
     over: f64,
 }
@@ -72,6 +73,8 @@ struct Wanted {
     id: u64,
     path: String,
     tuning: Tuning,
+    /// It goes on, but is not to be seen.
+    unseen: bool,
     place: Place,
 }
 
@@ -151,7 +154,7 @@ impl Burning {
 
     pub fn shown(&self) -> Vec<ShownEffect<'_>> {
         let part = (self.left / STEP).clamp(0.0, 1.0) as f32;
-        let going = self.going.values();
+        let going = self.going.values().filter(|going| !going.unseen);
         going
             .map(|going| ShownEffect {
                 effect: &going.loaded,
@@ -193,10 +196,12 @@ impl Burning {
         let mut wanted: Vec<Wanted> = (editor.objects())
             .filter_map(|id| {
                 let effect = editor.effect(id)?;
+                let acted = editor.look(id).and_then(|look| look.effect);
                 Some(Wanted {
                     id,
                     path: asset_path(editor.level(), &effect.asset),
-                    tuning: tuning_of(effect),
+                    tuning: acted.unwrap_or_else(|| tuning_of(effect)),
+                    unseen: editor.is_unseen(id),
                     place: place_of(editor.stands(id)),
                 })
             })
@@ -297,6 +302,7 @@ impl Burning {
             id,
             path,
             tuning,
+            unseen,
             place,
         } in wanted
         {
@@ -315,6 +321,7 @@ impl Burning {
                         loaded: loaded.clone(),
                         running: Running::new(effect, seed, *place, *tuning, air),
                         seed,
+                        unseen: *unseen,
                         over: 0.0,
                     };
                     self.going.insert(*id, going);
@@ -324,6 +331,10 @@ impl Burning {
                     if !Arc::ptr_eq(&going.loaded, loaded) {
                         going.running.change(loaded.effect.clone());
                         going.loaded = loaded.clone();
+                        changed = true;
+                    }
+                    if going.unseen != *unseen {
+                        going.unseen = *unseen;
                         changed = true;
                     }
                     if going.running.tuning != *tuning {
