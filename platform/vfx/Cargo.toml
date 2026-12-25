@@ -1,0 +1,13 @@
+[package]
+name = "vfx"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Particle effects for games: effect files, a fast simulation and what a renderer needs to draw it."
+
+[dependencies]
+foundation = { path = "../../core/foundation" }
+
+[lints]
+workspace = true

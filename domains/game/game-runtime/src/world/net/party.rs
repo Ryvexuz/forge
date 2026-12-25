@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use game_script::{
-    AnimationRequest, Call, CallTarget, EntityId, GraphValue, NetRules, PlayerId, PlayerInfo, Side,
-    SoundRequest,
+    AnimationRequest, Call, CallTarget, EffectRequest, EntityId, GraphValue, NetRules, PlayerId,
+    PlayerInfo, Side, SoundRequest,
 };
 
 use super::past::{Past, Sight};
@@ -32,6 +32,17 @@ pub struct NewSound {
     pub handle: u64,
     pub request: SoundRequest,
     /// Whoever hears it already, because their own computer played it.
+    pub except: Option<PlayerId>,
+}
+
+/// Particles that others should see.
+#[derive(Clone, Debug)]
+pub struct NewEffect {
+    pub handle: u64,
+    pub request: EffectRequest,
+    /// Whether it goes on until it is stopped.
+    pub goes_on: bool,
+    /// As in [`NewSound`].
     pub except: Option<PlayerId>,
 }
 
@@ -68,6 +79,9 @@ pub struct News {
     pub gone: Vec<(EntityId, EntityId)>,
     pub sounds: Vec<NewSound>,
     pub silenced: Vec<u64>,
+    pub effects: Vec<NewEffect>,
+    /// Effects that were stopped.
+    pub ended: Vec<u64>,
     pub calls: Vec<NewCall>,
 }
 

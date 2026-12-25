@@ -20,6 +20,7 @@ live-link = { path = "../../../core/live-link" }
 mediaio = { path = "../../../platform/mediaio" }
 scene = { path = "../../../core/scene", default-features = false }
 text = { path = "../../../platform/text" }
+vfx = { path = "../../../platform/vfx" }
 window-input = { path = "../../../platform/window-input" }
 rapier3d = { workspace = true }
 

@@ -12,6 +12,7 @@ asset-db = { path = "../../../core/asset-db" }
 foundation = { path = "../../../core/foundation" }
 live-link = { path = "../../../core/live-link" }
 game-runtime = { path = "../game-runtime" }
+vfx = { path = "../../../platform/vfx" }
 viewport-tools = { path = "../../../platform/viewport-tools" }
 
 [dev-dependencies]

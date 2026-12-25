@@ -24,8 +24,8 @@ use super::state::{
     write_motion, write_state,
 };
 use super::wire::{
-    Command, Commands, FromPlayer, FromServer, Identity, Loose, PlayerLine, SnapshotHead,
-    SoundLine, Steering, VERSION, clean_name, read_loose, start_loose, write_args,
+    Command, Commands, EffectLine, FromPlayer, FromServer, Identity, Loose, PlayerLine,
+    SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose, write_args,
 };
 use super::{HostOptions, fingerprint, take_first};
 
@@ -317,6 +317,8 @@ pub struct Server {
     groups: BTreeMap<EntityId, Group>,
     /// Sounds that go on until they are stopped, for whoever joins later.
     loops: BTreeMap<u64, SoundLine>,
+    /// Effects that go on in the same way.
+    effects: BTreeMap<u64, EffectLine>,
     outcome: Option<LevelRequest>,
     /// Properties that are too long to be sent were reported once.
     too_long: BTreeSet<(EntityId, String)>,
@@ -376,6 +378,7 @@ impl Server {
             tracked: BTreeMap::new(),
             groups: BTreeMap::new(),
             loops: BTreeMap::new(),
+            effects: BTreeMap::new(),
             outcome: None,
             too_long: BTreeSet::new(),
             players_due: 0,
@@ -420,6 +423,7 @@ impl Server {
         self.tracked.clear();
         self.groups.clear();
         self.loops.clear();
+        self.effects.clear();
         self.too_long.clear();
         self.outcome = None;
         self.level = FromServer::Level {
@@ -641,6 +645,9 @@ impl Server {
                 }
                 for line in self.loops.values().cloned().collect::<Vec<_>>() {
                     self.tell(peer, &FromServer::Sound(line));
+                }
+                for line in self.effects.values().cloned().collect::<Vec<_>>() {
+                    self.tell(peer, &FromServer::Effect(line));
                 }
                 if let Some(outcome) = self.outcome_message() {
                     self.tell(peer, &outcome);
@@ -914,7 +921,7 @@ impl Server {
             .collect()
     }
 
-    /// Sends calls, sounds and the end of the level.
+    /// Sends calls, sounds, effects and the end of the level.
     fn tell_news(&mut self, world: &mut World) {
         let ready = self.ready();
         for new in std::mem::take(&mut world.party.news.sounds) {
@@ -945,6 +952,42 @@ impl Server {
                 let round = self.round;
                 for (peer, _) in &ready {
                     self.tell(*peer, &FromServer::StopSound { round, handle });
+                }
+            }
+        }
+        // What an effect hangs on may be gone, and the effect with it.
+        self.effects.retain(|_, line| {
+            let entity = line.request.entity;
+            entity.is_none_or(|id| world.exists(id))
+        });
+        for new in std::mem::take(&mut world.party.news.effects) {
+            let line = EffectLine {
+                round: self.round,
+                handle: new.handle,
+                step: self.step,
+                goes_on: new.goes_on,
+                request: new.request,
+            };
+            if new.goes_on {
+                self.effects.insert(new.handle, line.clone());
+            }
+            let message = FromServer::Effect(line);
+            for (peer, player) in &ready {
+                if new.except == Some(*player) {
+                    continue;
+                }
+                if new.goes_on {
+                    self.tell(*peer, &message);
+                } else {
+                    self.tell_loosely(*peer, &message);
+                }
+            }
+        }
+        for handle in std::mem::take(&mut world.party.news.ended) {
+            if self.effects.remove(&handle).is_some() {
+                let round = self.round;
+                for (peer, _) in &ready {
+                    self.tell(*peer, &FromServer::StopEffect { round, handle });
                 }
             }
         }

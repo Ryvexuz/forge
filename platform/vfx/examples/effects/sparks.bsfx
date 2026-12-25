@@ -1,0 +1,36 @@
+{
+  "format": "particle-effect",
+  "version": 1,
+  "emitters": [
+    {
+      "name": "sparks",
+      "looping": false,
+      "rate": 0,
+      "bursts": [{ "count": [35, 55] }],
+      "life": [0.5, 1.4],
+      "shape": { "kind": "cone", "angle": 55 },
+      "speed": [2, 8],
+      "gravity": 1,
+      "drag": 0.4,
+      "hits": { "bounce": 0.45, "friction": 0.15, "wear": 0.1, "radius": 0.5 },
+      "size": [0.008, 0.02],
+      "color": [[1, 0.6, 0.2, 1], [1, 0.4, 0.1, 1]],
+      "color_over": [[0, 1, 1, 1, 1], [0.5, 1, 0.6, 0.35, 1], [1, 0.5, 0.1, 0.02, 0]],
+      "glow": 40,
+      "look": { "blend": "add", "facing": { "kind": "velocity", "stretch": 0.03 } },
+      "lamp": { "intensity": 0.4, "range": 4, "most": 1 }
+    },
+    {
+      "name": "flash",
+      "looping": false,
+      "rate": 0,
+      "bursts": [{ "count": 1 }],
+      "life": 0.07,
+      "speed": 0,
+      "size": 0.5,
+      "color": [1, 0.75, 0.45, 0.8],
+      "glow": 12,
+      "look": { "blend": "add", "soft": 0.1 }
+    }
+  ]
+}

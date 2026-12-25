@@ -1,0 +1,43 @@
+{
+  "format": "particle-effect",
+  "version": 1,
+  "warm_up": 2,
+  "emitters": [
+    {
+      "name": "motes",
+      "rate": 26,
+      "life": [1.4, 2.2],
+      "shape": { "kind": "ring", "radius": 0.9, "width": 0.1 },
+      "speed": 0,
+      "velocity": [0, [0.5, 0.9], 0],
+      "drag": 0.8,
+      "swirl": { "around": 3.2, "inwards": 2.6 },
+      "size": [0.03, 0.06],
+      "color": [[0.25, 0.5, 1, 1], [0.6, 0.25, 1, 1]],
+      "color_over": [[0, 1, 1, 1, 0], [0.15, 1, 1, 1, 1], [0.7, 1, 1, 1, 1], [1, 1, 1, 1, 0]],
+      "glow": 10,
+      "look": { "blend": "add" },
+      "trail": {
+        "seconds": 0.8,
+        "points": 24,
+        "width_over": [[0, 0.7], [1, 0]],
+        "color_over": [[0, 0.6, 0.6, 0.6, 0.8], [1, 0.2, 0.2, 0.5, 0]],
+        "look": { "blend": "add" }
+      },
+      "lamp": { "intensity": 0.3, "range": 3, "most": 3 }
+    },
+    {
+      "name": "glow",
+      "rate": 6,
+      "local": true,
+      "life": 0.8,
+      "shape": { "kind": "sphere", "radius": 0.05 },
+      "speed": 0,
+      "size": [1.2, 1.6],
+      "color": [0.25, 0.35, 1, 0.12],
+      "color_over": [[0, 1, 1, 1, 0], [0.5, 1, 1, 1, 1], [1, 1, 1, 1, 0]],
+      "glow": 2,
+      "look": { "blend": "add", "soft": 0.4 }
+    }
+  ]
+}

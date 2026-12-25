@@ -273,7 +273,7 @@ fn a_graph_takes_clips_from_other_files() {
     let project = Project::open(&level).unwrap();
     let error = Game::new(project, GameOptions::default()).unwrap_err();
     assert!(
-        error.contains("clip `walk`: `others/guard.glb` is no asset of the level"),
+        error.contains("clip `walk`: it needs `others/guard.glb`, which is no asset of the level"),
         "{error}"
     );
 }

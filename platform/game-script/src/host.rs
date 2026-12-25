@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
@@ -58,6 +59,26 @@ pub struct SoundRequest {
     pub pitch: f32,
     pub looping: bool,
     /// Asked for by what decides the game, so every player hears it. Otherwise only the one here.
+    pub everyone: bool,
+}
+
+/// Particles from an effect file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectRequest {
+    /// Asset name of the effect.
+    pub effect: String,
+    /// What it goes along with. When that is gone, no new particles appear.
+    pub entity: Option<EntityId>,
+    /// In the space of `entity`, or of the level without one.
+    pub at: Vec3,
+    pub rotation: Quat,
+    /// Changes to the effect in this place. 1 leaves everything as it is.
+    pub amount: f32,
+    pub size: f32,
+    pub speed: f32,
+    /// Linear red, green and blue, and opacity.
+    pub tint: [f32; 4],
+    /// As in [`SoundRequest`].
     pub everyone: bool,
 }
 
@@ -179,6 +200,10 @@ pub trait GameHost {
     /// Returns a handle for [`GameHost::stop_sound`].
     fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String>;
     fn stop_sound(&mut self, handle: u64);
+    /// Returns a handle for [`GameHost::stop_effect`].
+    fn play_effect(&mut self, request: EffectRequest) -> Result<u64, String>;
+    /// Lets no new particles appear. Those that are there live on.
+    fn stop_effect(&mut self, handle: u64);
     fn play_animation(&mut self, entity: EntityId, request: AnimationRequest)
     -> Result<(), String>;
     /// Gives a value to the animation graph of an entity. `everyone` is as in [`SoundRequest`].

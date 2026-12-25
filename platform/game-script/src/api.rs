@@ -13,8 +13,8 @@ use mlua::{
 };
 
 use crate::host::{
-    AnimationRequest, EntityId, GameHost, GraphMotion, GraphValue, LevelRequest, LogLevel, Menu,
-    Ray, RayHit, ScreenText, SoundRequest,
+    AnimationRequest, EffectRequest, EntityId, GameHost, GraphMotion, GraphValue, LevelRequest,
+    LogLevel, Menu, Ray, RayHit, ScreenText, SoundRequest,
 };
 use crate::net;
 use crate::runtime::Event;
@@ -578,6 +578,7 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     globals(lua, shared)?;
     world(&Library::new(lua, shared, "world")?)?;
     audio(&Library::new(lua, shared, "audio")?)?;
+    effects(&Library::new(lua, shared, "effects")?)?;
     input(&Library::new(lua, shared, "input")?)?;
     ui(&Library::new(lua, shared, "ui")?)?;
     save(&Library::new(lua, shared, "save")?)?;
@@ -704,6 +705,76 @@ fn audio(lib: &Library<'_>) -> Result<()> {
     })?;
     lib.add("stop", |_, s, handle: f64| {
         s.host(|host| host.stop_sound(handle as u64))
+    })
+}
+
+/// The shortest turn that points up along `direction`.
+fn up_along(direction: Vec3) -> Result<Quat> {
+    let to = direction
+        .try_normalize_scaled()
+        .ok_or_else(|| Error::runtime("the direction must not be zero"))?;
+    if to.y < -0.999_999 {
+        return Ok(Quat::from_axis_angle(Vec3::X, std::f32::consts::PI));
+    }
+    let across = Vec3::Y.cross(to);
+    Ok(Quat::new(1.0 + to.y, across.x, across.y, across.z).normalize())
+}
+
+fn effects(lib: &Library<'_>) -> Result<()> {
+    lib.add(
+        "play",
+        |lua, s, (effect, options): (String, Option<Table>)| {
+            s.need_running("effects.play")?;
+            // A burst of particles costs more than a call.
+            s.charge(lua, 20)?;
+            let options = Options::new(
+                options,
+                &[
+                    "at",
+                    "on",
+                    "direction",
+                    "amount",
+                    "size",
+                    "speed",
+                    "tint",
+                    "opacity",
+                ],
+            )?;
+            let entity = options.get::<AnyUserData>("on")?;
+            let tint = match options.get("tint")? {
+                Some(tint) => vec3("tint", tint)?.max(Vec3::ZERO),
+                None => Vec3::ONE,
+            };
+            let opacity = options.number("opacity", 1.0)?.clamp(0.0, 1.0);
+            let request = EffectRequest {
+                effect,
+                entity: entity.as_ref().map(entity_id).transpose()?,
+                at: match options.get("at")? {
+                    Some(at) => vec3("at", at)?,
+                    None if entity.is_some() => Vec3::ZERO,
+                    None => return fail("say where with `at` or on which entity with `on`"),
+                },
+                rotation: match options.get("direction")? {
+                    Some(direction) => up_along(vec3("direction", direction)?)?,
+                    None => Quat::IDENTITY,
+                },
+                amount: options.number("amount", 1.0)?.max(0.0),
+                size: options.number("size", 1.0)?.max(0.0),
+                speed: options.number("speed", 1.0)?.max(0.0),
+                tint: [tint.x, tint.y, tint.z, opacity],
+                everyone: s.is_for_everyone(),
+            };
+            if s.is_replay() {
+                return Ok(0.0);
+            }
+            let handle = s
+                .host(|host| host.play_effect(request))?
+                .map_err(Error::runtime)?;
+            Ok(handle as f64)
+        },
+    )?;
+    lib.add("stop", |_, s, handle: f64| {
+        s.host(|host| host.stop_effect(handle as u64))
     })
 }
 

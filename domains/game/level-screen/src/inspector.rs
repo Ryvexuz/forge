@@ -10,8 +10,8 @@ use foundation::vec::Vec3;
 use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, Shapes};
 use game_editor::session::Session;
 use live_link::level_document::{
-    Animation, AssetKind, Body, Camera, Collider, Components, LevelDocument, Light, LightKind,
-    MAX_AUTHORED_ENTITY_ID, Model, Script, Shape, Sound, Value,
+    Animation, AssetKind, Body, Camera, Collider, Components, Effect, LevelDocument, Light,
+    LightKind, MAX_AUTHORED_ENTITY_ID, Model, Script, Shape, Sound, Value,
 };
 use studio_ui::controls::color::ColorSpec;
 use studio_ui::controls::menu::{MenuEntry, menu_button};
@@ -363,6 +363,7 @@ pub fn file_icon(kind: AssetKind) -> Icon {
         AssetKind::Sound => Icon::Sound,
         AssetKind::Script => Icon::Script,
         AssetKind::Animation => Icon::Curve,
+        AssetKind::Effect => Icon::Sparks,
         AssetKind::Data => Icon::File,
     }
 }
@@ -576,7 +577,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 7] = [
+    let sections: [(&str, Has, Take, Show); 8] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -585,6 +586,12 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             collider,
         ),
         ("Light", |c| c.light.is_some(), |c| c.light = None, light),
+        (
+            "Effect",
+            |c| c.effect.is_some(),
+            |c| c.effect = None,
+            effect,
+        ),
         ("Sound", |c| c.sound.is_some(), |c| c.sound = None, sound),
         (
             "Camera",
@@ -764,6 +771,42 @@ pub fn spot(range: f32) -> LightKind {
     }
 }
 
+fn effect(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    effect_file(rows, work, "Effect file");
+    let share = || NumberSpec::percent().range(0.0, 10.0);
+    work.number(rows, "Amount", share(), Some(1.0), |c| {
+        Some(&mut c.effect.as_mut()?.amount)
+    });
+    work.number(rows, "Size", share(), Some(1.0), |c| {
+        Some(&mut c.effect.as_mut()?.size)
+    });
+    work.number(rows, "Speed", share(), Some(1.0), |c| {
+        Some(&mut c.effect.as_mut()?.speed)
+    });
+    work.color(rows, "Tint", |c| {
+        c.effect.as_mut()?.tint.first_chunk_mut::<3>()
+    });
+    let opacity = NumberSpec::percent().range(0.0, 1.0);
+    work.number(rows, "Opacity", opacity, Some(1.0), |c| {
+        c.effect.as_mut()?.tint.last_mut()
+    });
+}
+
+fn effect_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
+    work.file(
+        rows,
+        name,
+        AssetKind::Effect,
+        |parts| parts.effect.as_ref().map(|effect| &effect.asset),
+        |parts, asset| {
+            parts.effect = asset.map(|asset| match parts.effect.take() {
+                Some(effect) => Effect { asset, ..effect },
+                None => Effect::new(asset),
+            });
+        },
+    );
+}
+
 fn sound(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     sound_file(rows, work, "Sound file");
     let loud = NumberSpec::percent().range(0.0, 4.0);
@@ -841,6 +884,9 @@ fn missing(
 ) -> Option<&'static str> {
     if !work.all(|c| c.model.is_some()) {
         model_file(rows, work, "Model");
+    }
+    if !work.all(|c| c.effect.is_some()) {
+        effect_file(rows, work, "Effect");
     }
     if !work.all(|c| c.sound.is_some()) {
         sound_file(rows, work, "Sound");

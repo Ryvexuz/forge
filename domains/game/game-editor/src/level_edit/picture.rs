@@ -40,7 +40,7 @@ impl LevelEditor {
             }
             if let Some(light) = light {
                 lights.push(ShownLight {
-                    entity,
+                    entity: Some(entity),
                     kind: light.kind,
                     position: at.translation.into(),
                     direction: at.rotation.rotate_vec(-DVec3::Z).into(),
@@ -65,6 +65,7 @@ impl LevelEditor {
             fog: fog.as_ref(),
             models,
             lights,
+            effects: Vec::new(),
             lines: Vec::new(),
         })
     }

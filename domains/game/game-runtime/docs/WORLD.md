@@ -129,9 +129,20 @@ it is.
 
 `Game::picture` lists what a frame shows and `Game::take_sounds` what starts, moves and stops, as
 plain data. [Show](../src/world/show.rs) hands the picture to `gpu::scene`,
-[Speaker](../src/world/speaker.rs) the sounds to `game-audio`. Not drawn yet, each with one warning
-per level: textures of models, sky panoramas, and directional lights besides the sun. Screen texts
-have the characters of ASCII only. Nothing is drawn without a GPU.
+[Speaker](../src/world/speaker.rs) the sounds to `game-audio`. Directional lights besides the sun are
+not drawn yet, with one warning per level. Screen texts have the characters of ASCII only. Nothing is
+drawn without a GPU.
+
+## Particle effects
+
+`effect fire` in an entity lets particles of an [effect file](../../../../platform/vfx/docs/EFFECTS.md)
+come from it from the start. Its up axis is the way they fly. Scripts start and stop others with
+`effects.play` and `effects.stop`. When the entity is gone, no new ones appear, and those that are out
+there live on. They move in fixed steps with the level's gravity and `wind`, and hit bodies if the
+effect says so. The pictures of an effect have to be assets of the level too; the editor adds them.
+
+Effects decide nothing. Every computer moves its own particles, a dedicated server has none, and
+whoever joins later sees those that go on.
 
 ## Packages
 

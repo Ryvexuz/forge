@@ -11,6 +11,7 @@ use live_link::level_document::{
     Animation, Asset, AssetKind, Components, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity,
 };
 
+use super::effects::LoadedEffect;
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
 use super::models::{Model, Rig};
@@ -57,6 +58,7 @@ pub struct LoadedLevel {
     pub models: BTreeMap<String, Arc<Model>>,
     pub textures: BTreeMap<String, Vec<u8>>,
     pub sounds: BTreeMap<String, Vec<u8>>,
+    pub effects: BTreeMap<String, Arc<LoadedEffect>>,
     pub ground: Option<Ground>,
     /// Animation graphs, made ready for the models they are used with, and those models with the
     /// clips of the graph. By asset names, the graph first.
@@ -189,6 +191,7 @@ impl Project {
             models: BTreeMap::new(),
             textures: BTreeMap::new(),
             sounds: BTreeMap::new(),
+            effects: BTreeMap::new(),
             ground: document.terrain.as_ref().map(Ground::new),
             graphs: BTreeMap::new(),
             document,
@@ -222,6 +225,17 @@ impl Project {
                         let text = text.map_err(|_| "is not UTF-8 text".to_owned())?;
                         let graph = GraphDef::from_json(&text).map_err(|e| e.to_string())?;
                         graphs.insert(asset_name, graph);
+                    }
+                    AssetKind::Effect => {
+                        let picture = |file: &str| {
+                            let (name, picture) = neighbour(document, asset, file)?;
+                            match picture.kind {
+                                AssetKind::Texture => Ok(name.clone()),
+                                _ => Err(format!("`{file}` is no picture")),
+                            }
+                        };
+                        let effect = LoadedEffect::new(bytes, picture)?;
+                        loaded.effects.insert(asset_name, Arc::new(effect));
                     }
                     AssetKind::Texture => {
                         loaded.textures.insert(asset_name, bytes);
@@ -288,16 +302,9 @@ impl Project {
         file: &str,
         models: &BTreeMap<String, Arc<Model>>,
     ) -> Result<Arc<Rig>, String> {
-        let path = |asset: &Asset| {
-            let folder = asset.path.rsplit_once('/').map_or("", |(folder, _)| folder);
-            resolve_uri(folder, file)
-        };
-        let path = level.assets.get(graph).and_then(path);
-        let known = path.and_then(|path| {
-            let mut assets = level.assets.iter();
-            assets.find(|(_, asset)| asset.path == path)
-        });
-        let (name, _) = known.ok_or_else(|| format!("`{file}` is no asset of the level"))?;
+        let graph = level.assets.get(graph);
+        let graph = graph.ok_or_else(|| "it is no asset of the level".to_owned())?;
+        let (name, _) = neighbour(level, graph, file)?;
         let model = models.get(name);
         let model = model.ok_or_else(|| format!("`{file}` is no model in the level"))?;
         let rig = model.rig.clone();
@@ -306,13 +313,7 @@ impl Project {
 
     /// Reads a file that a model names, which has to be an asset of the level too.
     fn beside(&self, level: &LevelDocument, model: &Asset, uri: &str) -> Result<Vec<u8>, String> {
-        let folder = model.path.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let path = resolve_uri(folder, uri)
-            .ok_or_else(|| format!("it points outside the project: `{uri}`"))?;
-        let mut assets = level.assets.iter();
-        let (name, _) = assets
-            .find(|(_, asset)| asset.path == path)
-            .ok_or_else(|| format!("it needs `{path}`, which is no asset of the level"))?;
+        let (name, _) = neighbour(level, model, uri)?;
         level
             .read_asset(&self.root, name)
             .map_err(|e| e.to_string())
@@ -327,6 +328,21 @@ impl Project {
         }
         Ok(paths)
     }
+}
+
+/// The asset that another one names by its path from there.
+fn neighbour<'a>(
+    level: &'a LevelDocument,
+    asset: &Asset,
+    file: &str,
+) -> Result<(&'a String, &'a Asset), String> {
+    let folder = asset.path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let path = resolve_uri(folder, file)
+        .ok_or_else(|| format!("it points outside the project: `{file}`"))?;
+    let mut assets = level.assets.iter();
+    assets
+        .find(|(_, asset)| asset.path == path)
+        .ok_or_else(|| format!("it needs `{path}`, which is no asset of the level"))
 }
 
 fn stem(path: &Path) -> Option<String> {

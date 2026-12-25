@@ -11,19 +11,20 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{
-    AnimationRequest, Call, CallTarget, Contact, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion,
-    GraphValue, LevelRequest, LogLevel, Menu, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
-    ScreenText, ScriptBinding, ScriptValue, Side, SoundRequest, Spawned,
+    AnimationRequest, Call, CallTarget, Contact, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost,
+    GraphMotion, GraphValue, LevelRequest, LogLevel, Menu, NetRules, PlayerId, PlayerInfo, Ray,
+    RayHit, ScreenText, ScriptBinding, ScriptValue, Side, SoundRequest, Spawned,
 };
 use live_link::level_document::{
     self, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, PrefabInstance, ResolvedEntity,
 };
 
 use super::bodies::Bodies;
+use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::input::{ActionState, Input};
 use super::models::{Animation, Animations, GraphEvent, Rig};
-use super::net::party::{GivenValue, NewCall, NewSound, Party, PlayedClip};
+use super::net::party::{GivenValue, NewCall, NewEffect, NewSound, Party, PlayedClip};
 use super::net::past::Past;
 use super::net::state::{Motion, MotionBody};
 use super::project::LoadedLevel;
@@ -58,6 +59,7 @@ pub struct World {
     pub(super) screen: Screen,
     pub(super) saves: Saves,
     pub(super) sounds: Sounds,
+    pub(super) effects: Effects,
     pub(super) moment: Moment,
     /// The first win or loss.
     pub(super) outcome: Option<LevelRequest>,
@@ -91,6 +93,7 @@ impl World {
             screen: Screen::default(),
             saves,
             sounds: Sounds::default(),
+            effects: Effects::default(),
             moment: Moment::Step,
             outcome: None,
             change: None,
@@ -104,6 +107,12 @@ impl World {
         Ok((world, scripts))
     }
 
+    /// Particles go on by one step.
+    pub(super) fn step_effects(&mut self) {
+        let air = effects::air(&self.level.document.world);
+        (self.effects).step(STEP as f32, &self.entities, &self.bodies, &air);
+    }
+
     /// Goes to a level, or back to the start of this one. Input, saves and the log stay.
     pub(super) fn enter(&mut self, level: Rc<LoadedLevel>, past: Past) -> Result<Scripts, String> {
         self.party.forget_entities(past);
@@ -113,6 +122,7 @@ impl World {
         self.animations.clear();
         self.screen = Screen::default();
         self.sounds.restart();
+        self.effects.restart();
         self.outcome = None;
         self.change = None;
         self.next_id = FIRST_RUNTIME_ENTITY_ID;
@@ -183,6 +193,23 @@ impl World {
         }
         if let Some(sound) = parts.sound.as_ref().filter(|sound| sound.autoplay) {
             self.sounds.carry(id, sound, entity.world().translation);
+        }
+        if let Some(effect) = parts.effect.as_ref().filter(|_| self.party.side.shows) {
+            let loaded = level.effects.get(&effect.asset);
+            let loaded = loaded.ok_or_else(|| format!("there is no effect `{}`", effect.asset))?;
+            let request = EffectRequest {
+                effect: effect.asset.clone(),
+                entity: Some(id),
+                at: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                amount: effect.amount,
+                size: effect.size,
+                speed: effect.speed,
+                tint: effect.tint,
+                everyone: false,
+            };
+            let air = effects::air(&level.document.world);
+            self.effects.play(loaded, &request, &self.entities, &air);
         }
         if let Some(script) = &parts.script {
             let asset = level.document.assets.get(&script.asset);
@@ -675,6 +702,7 @@ impl GameHost for World {
             self.bodies.remove(id);
             self.animations.remove(&id);
             self.sounds.entity_gone(id);
+            self.effects.entity_gone(id);
         }
     }
 
@@ -706,6 +734,41 @@ impl GameHost for World {
             self.party.news.silenced.push(handle);
         }
         self.sounds.stop(handle);
+    }
+
+    fn play_effect(&mut self, request: EffectRequest) -> Result<u64, String> {
+        let effect = self.level.effects.get(&request.effect);
+        let effect =
+            effect.ok_or_else(|| format!("the level has no effect `{}`", request.effect))?;
+        if let Some(entity) = request.entity {
+            self.known(entity)?;
+        }
+        let handle = match self.party.side.shows {
+            true => {
+                let air = effects::air(&self.level.document.world);
+                (self.effects).play(effect, &request, &self.entities, &air)
+            }
+            false => self.effects.unseen(),
+        };
+        if self.party.tells() && request.everyone {
+            let goes_on = effect.goes_on();
+            // Whoever steers has seen it on their own computer.
+            let except = self.party.guest().filter(|_| self.party.steering);
+            self.party.news.effects.push(NewEffect {
+                handle,
+                request,
+                goes_on,
+                except,
+            });
+        }
+        Ok(handle)
+    }
+
+    fn stop_effect(&mut self, handle: u64) {
+        if self.party.tells() {
+            self.party.news.ended.push(handle);
+        }
+        self.effects.stop(handle);
     }
 
     fn play_animation(
