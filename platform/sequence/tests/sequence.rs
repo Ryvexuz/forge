@@ -609,3 +609,63 @@ fn the_documented_file_is_a_sequence() {
         (0.0, play.fade(0.05).0)
     );
 }
+
+#[test]
+fn a_jump_is_told_from_a_quick_way() {
+    let mut role = RoleDef {
+        name: "Camera".into(),
+        ..RoleDef::default()
+    };
+    let key = |at, value, ease| Key { at, value, ease };
+    role.moves.position[0] = Curve::new(vec![
+        key(0.0, 0.0, Ease::Hold),
+        key(1.0, 5.0, Ease::Linear),
+        key(1.01, 50.0, Ease::Hold),
+        key(2.0, 50.0, Ease::Hold),
+    ]);
+    let inner = Arc::new(alone(SequenceDef {
+        length: 4.0,
+        roles: vec![role],
+        ..SequenceDef::default()
+    }));
+    let jumps = |from, to| inner.jumps("Camera", from, to);
+    assert!(jumps(0.99, 1.0) && jumps(1.0, 0.99) && !jumps(1.0, 1.1));
+    // It stays at the same value there.
+    assert!(!jumps(1.5, 2.5) && !inner.jumps("Guard", 0.0, 4.0));
+
+    let shot = |at, start| ShotDef {
+        at,
+        length: 2.0,
+        sequence: "in".into(),
+        start,
+        speed: 1.0,
+    };
+    let outer = SequenceDef {
+        length: 6.0,
+        shots: vec![shot(0.0, 0.0), shot(2.0, 1.5)],
+        ..SequenceDef::default()
+    };
+    let outer = Sequence::new(outer, |_| Ok(inner.clone())).unwrap();
+    assert!(outer.jumps("Camera", 0.99, 1.01) && outer.jumps("Camera", 1.99, 2.01));
+    assert!(!outer.jumps("Camera", 2.5, 3.0) && !outer.jumps("Guard", 1.9, 2.1));
+}
+
+#[test]
+fn what_repeats_jumps_again() {
+    let key = |at, value, ease| Key { at, value, ease };
+    let keys = vec![
+        key(1.0, 0.0, Ease::Hold),
+        key(2.0, 5.0, Ease::Linear),
+        key(3.0, 6.0, Ease::Linear),
+    ];
+    let mut curve = Curve::new(keys);
+    assert!(!curve.jumps(3.9, 4.1));
+    // At 4 its second key comes again, and at 5 its first one.
+    curve.1 = [Past::Again; 2];
+    assert!(curve.jumps(3.9, 4.1) && curve.jumps(4.9, 5.1) && curve.jumps(-0.1, 0.1));
+    assert!(!curve.jumps(4.2, 4.8) && !curve.jumps(-0.9, -0.1) && curve.jumps(3.5, 9.0));
+    // There and back it is at the same place when it turns.
+    curve.1 = [Past::Mirror; 2];
+    assert!(!curve.jumps(2.9, 3.1) && !curve.jumps(4.9, 5.1) && curve.jumps(3.9, 4.1));
+    assert!(curve.jumps(5.9, 6.1));
+}

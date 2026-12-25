@@ -1,9 +1,11 @@
 //! What one frame shows, as plain data. Nothing here knows how it is drawn.
 
+use foundation::mat::Mat3;
+use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::EntityId;
-use live_link::level_document::{Fog, LightKind, Sky, Sun};
+use live_link::level_document::{Camera, Fog, LightKind, Sky, Sun};
 use vfx::Running;
 
 use super::effects::LoadedEffect;
@@ -71,7 +73,45 @@ pub struct Picture<'a> {
     pub effects: Vec<ShownEffect<'a>>,
 }
 
+/// From a place, along the way it faces.
+fn looking(at: Transform) -> View {
+    View {
+        eye: at.translation,
+        forward: forward(at.rotation),
+        up: at.rotation.rotate_vec(Vec3::Y),
+        fov_y: 1.0,
+        near: 0.1,
+        far: 1000.0,
+    }
+}
+
+fn seen_by(camera: &Camera, at: Transform) -> View {
+    View {
+        fov_y: camera.fov.to_radians(),
+        near: camera.near,
+        far: camera.far,
+        ..looking(at)
+    }
+}
+
 impl View {
+    /// The view this part of the way to another one.
+    fn toward(&self, to: &Self, part: f32) -> Self {
+        let turn = |view: &Self| {
+            let right = view.forward.cross(view.up).normalize();
+            Quat::from_mat3(Mat3::from_cols(right, view.up, view.forward * -1.0))
+        };
+        let turned = turn(self).slerp(turn(to), part).normalize();
+        let between = |a: f32, b: f32| a + (b - a) * part;
+        let at = Transform::new(self.eye.lerp(to.eye, part), turned, Vec3::ONE);
+        Self {
+            fov_y: between(self.fov_y, to.fov_y),
+            near: between(self.near, to.near),
+            far: between(self.far, to.far),
+            ..looking(at)
+        }
+    }
+
     /// Where a point is in a picture that is `aspect` times as wide as high, as shares of its
     /// width and height. `None` behind the camera.
     pub fn project(&self, point: Vec3, aspect: f32) -> Option<[f32; 2]> {
@@ -90,24 +130,51 @@ impl View {
 }
 
 impl Game {
-    /// Where the picture is taken from: the camera that is marked active, else the first one.
+    /// Where the picture is taken from: the camera of a cutscene, or that of the game.
     pub fn view(&self) -> View {
+        let part = self.part();
+        let own = self.own_view();
+        let Some(scene) = self.world().sequences.view(part) else {
+            return own;
+        };
+        let of = |camera: Option<EntityId>| {
+            let shown = camera.and_then(|id| self.view_of(id, part, &own));
+            shown.unwrap_or(own)
+        };
+        let now = of(scene.camera);
+        match scene.from {
+            Some((before, share)) => of(before).toward(&now, share),
+            None => now,
+        }
+    }
+
+    /// What the camera on an entity or below it sees. Without one it looks the way the entity
+    /// faces, with the lens of `usual`.
+    fn view_of(&self, id: EntityId, part: f32, usual: &View) -> Option<View> {
+        let entities = self.world().entities();
+        let parts = entities.subtree(id).into_iter();
+        let mut parts = parts.filter_map(|id| entities.get(id));
+        let camera = parts.find_map(|thing| Some((thing, thing.components.camera.as_ref()?)));
+        Some(match camera {
+            Some((thing, camera)) => seen_by(camera, thing.drawn(part)),
+            None => View {
+                fov_y: usual.fov_y,
+                near: usual.near,
+                far: usual.far,
+                ..looking(entities.get(id)?.drawn(part))
+            },
+        })
+    }
+
+    /// The camera that is marked active, else the first one.
+    fn own_view(&self) -> View {
         let part = self.part();
         let mut view: Option<(bool, View)> = None;
         for (_, thing) in self.world().entities().iter() {
             if let Some(camera) = &thing.components.camera
                 && view.is_none_or(|(active, _)| camera.active && !active)
             {
-                let at = thing.drawn(part);
-                let shown = View {
-                    eye: at.translation,
-                    forward: forward(at.rotation),
-                    up: at.rotation.rotate_vec(Vec3::Y),
-                    fov_y: camera.fov.to_radians(),
-                    near: camera.near,
-                    far: camera.far,
-                };
-                view = Some((camera.active, shown));
+                view = Some((camera.active, seen_by(camera, thing.drawn(part))));
             }
         }
         let size = self.world().level.document.world.size;

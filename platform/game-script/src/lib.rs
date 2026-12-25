@@ -19,6 +19,7 @@ mod limp;
 mod nav;
 mod net;
 mod runtime;
+mod sequence;
 mod shared;
 pub mod space;
 mod value;
@@ -39,6 +40,7 @@ pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
 pub use runtime::{
     Contact, ContactKind, Event, KeptScript, ReloadReport, ScriptCost, ScriptRuntime,
 };
+pub use sequence::{SequenceHost, SequenceNow, SequenceRequest};
 pub use shared::ScriptLimits;
 pub use value::ScriptValue;
 

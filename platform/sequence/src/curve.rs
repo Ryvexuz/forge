@@ -91,6 +91,51 @@ impl Curve {
         Self::new(vec![Key::new(0.0, value)])
     }
 
+    /// Whether it jumps to another value after `from` and up to `to`.
+    pub fn jumps(&self, from: f64, to: f64) -> bool {
+        if self.jumps_at_key(from, to) {
+            return true;
+        }
+        let (Some(first), Some(last)) = (self.0.first(), self.0.last()) else {
+            return false;
+        };
+        let (begin, end) = (f64::from(first.at), f64::from(last.at));
+        let (length, middle) = (end - begin, (from + to) / 2.0);
+        let past = if middle < begin { self.1[0] } else { self.1[1] };
+        let inside = middle >= begin && middle <= end;
+        if inside || length <= 0.0 || matches!(past, Past::Stay | Past::On) {
+            return false;
+        }
+        // It repeats its keys, and with them their jumps.
+        let (a, b) = ((from - begin) / length, (to - begin) / length);
+        let (first_round, last_round) = (a.floor(), b.floor());
+        if past == Past::Again && first_round != last_round && first.value != last.value {
+            return true;
+        }
+        let rounds = last_round - first_round;
+        if rounds > 1.0 {
+            return self.jumps_at_key(begin, end);
+        }
+        (0..=rounds as i32).any(|round| {
+            let round = first_round + f64::from(round);
+            let (a, b) = ((a - round).clamp(0.0, 1.0), (b - round).clamp(0.0, 1.0));
+            let back = past == Past::Mirror && round.rem_euclid(2.0) == 1.0;
+            let (a, b) = if back { (1.0 - b, 1.0 - a) } else { (a, b) };
+            self.jumps_at_key(begin + a * length, begin + b * length)
+        })
+    }
+
+    fn jumps_at_key(&self, from: f64, to: f64) -> bool {
+        let pairs = self.0.windows(2);
+        pairs.into_iter().any(|pair| {
+            let at = f64::from(pair[1].at);
+            matches!(pair[0].ease, Ease::Hold)
+                && pair[0].value != pair[1].value
+                && from < at
+                && at <= to
+        })
+    }
+
     /// `None` without keys.
     pub fn at(&self, time: f64) -> Option<f32> {
         let (first, last) = (self.0.first()?, self.0.last()?);

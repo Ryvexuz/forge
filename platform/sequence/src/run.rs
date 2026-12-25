@@ -228,6 +228,17 @@ impl Sequence {
 
     /// The shot at this time, and what time it is there.
     fn shot(&self, time: f64) -> Option<(&Self, f64)> {
+        let shot = self.shot_number(time)?;
+        Some((&self.shots[shot], self.inside(shot, time)))
+    }
+
+    /// The time in a shot.
+    fn inside(&self, shot: usize, time: f64) -> f64 {
+        let shot = &self.def.shots[shot];
+        f64::from(shot.start) + (time - f64::from(shot.at)) * f64::from(shot.speed)
+    }
+
+    fn shot_number(&self, time: f64) -> Option<usize> {
         let shots = self.def.shots.iter().enumerate();
         // At the very end the last one still shows.
         let last = self.def.shots.len().checked_sub(1);
@@ -235,9 +246,7 @@ impl Sequence {
             let end = f64::from(shot.at) + f64::from(shot.length);
             over(shot.at, shot.length, time) || Some(i) == last && time == end
         };
-        let (i, shot) = shots.rev().find(plays)?;
-        let inside = f64::from(shot.start) + (time - f64::from(shot.at)) * f64::from(shot.speed);
-        Some((&self.shots[i], inside))
+        shots.rev().find(plays).map(|(i, _)| i)
     }
 
     /// How a role is at some time.
@@ -248,6 +257,45 @@ impl Sequence {
             Some((shot, inside)) => own.or(shot.part(role, inside)),
             None => own,
         }
+    }
+
+    /// Whether a role is suddenly somewhere else after `from` and up to `to`, so that there is no
+    /// way between the two places.
+    pub fn jumps(&self, role: &str, from: f64, to: f64) -> bool {
+        let (from, to) = (from.min(to), from.max(to));
+        let own = self.def.role(role);
+        if own.is_some_and(|role| role.moves.curves().any(|curve| curve.jumps(from, to))) {
+            return true;
+        }
+        match (self.shot_number(from), self.shot_number(to)) {
+            (None, None) => false,
+            (Some(a), Some(b)) if a == b => {
+                let there = |time| self.inside(a, time);
+                self.shots[a].jumps(role, there(from), there(to))
+            }
+            // Another shot has other places for it.
+            (a, b) => {
+                let has = |shot: usize| self.shots[shot].roles.iter().any(|name| name == role);
+                a.is_some_and(has) || b.is_some_and(has)
+            }
+        }
+    }
+
+    /// Every clip of a role, with the file that it is in, also of its shots.
+    pub fn clips(&self, role: &str) -> Vec<(Option<&str>, &str)> {
+        let own = self.def.role(role).into_iter().flat_map(|r| &r.clips);
+        let below = self.shots.iter().flat_map(|shot| shot.clips(role));
+        own.map(|clip| (clip.file.as_deref(), clip.clip.as_str()))
+            .chain(below)
+            .collect()
+    }
+
+    /// Whether it says anywhere what the picture shows: by a camera, a fade, bars or lines.
+    pub fn shows(&self) -> bool {
+        let def = &self.def;
+        !(def.cuts.is_empty() && def.lines.is_empty())
+            || !(def.fade.0.is_empty() && def.bars.0.is_empty())
+            || self.shots.iter().any(|shot| shot.shows())
     }
 
     /// Whose camera the picture is from. `None` if the sequence does not say.

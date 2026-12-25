@@ -17,6 +17,7 @@ mod package;
 mod parts;
 mod rehearsals;
 mod screens;
+mod sequences;
 mod shapes;
 mod show;
 mod sound;

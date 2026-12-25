@@ -63,7 +63,7 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 |---|---|
 | `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `mix`, `mix-row` |
-| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `font`, `ground`, `data` |
+| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `sequence`, `screen`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below. `parent-joint "NAME"` puts a child [on a joint](#on-a-joint) |
 | `entity` | also `always` and `layer NAME`, see [Parts and layers](#parts-and-layers) |
@@ -78,7 +78,7 @@ MASS|kinematic|character MASS|sensor [friction] [bounce] [offset]`, `breakable .
 `sound ASSET [event "name"] ...`, `reverb sphere R | box X Y Z [decay] [damping] [wet] [send] [fade]
 [priority]`, `camera ...`, `walker ...`, `nav-link ...`, `nav-volume ...` (see
 [Navigation](#navigation)), `joint ...`, `vehicle ...`, `wheel ...`, `ragdoll ...` (see [Joints](#joints),
-[Vehicles](#vehicles) and [Ragdolls](#ragdolls)), `spawn GROUP`, `script ASSET` followed
+[Vehicles](#vehicles) and [Ragdolls](#ragdolls)), `sequence ...` with `role` lines (see [Cutscenes](#cutscenes)), `spawn GROUP`, `script ASSET` followed
 by `param` lines, `tags ...`, `property`. A `character` has to be a capsule. It stays upright, and
 its game moves it.
 
@@ -264,6 +264,23 @@ place is next to the joint. It moves with every pose, also when the figure falls
 `character` has no body until a script lets go of it with `entity:detach()`. Vehicles and wheels cannot hang like
 this, and neither can the root of a prefab.
 
+## Cutscenes
+
+```text
+entity 12 "Arrival"
+  position 40 0 -8
+  sequence arrival start
+  role "Guard" 7
+  role "Gate" 9
+```
+
+`sequence ASSET [speed S] [start]` gives an entity a cutscene, an asset of the kind `sequence` (`.bsseq`).
+Places in it are relative to this entity, so the same scene can happen anywhere. `role "NAME" ENTITY` lines
+say who plays the roles of the file. Those that the file brings itself need no line. With `start` it plays from
+the moment the entity is there, without it a script has to say `entity:play_sequence()`. On a copy of a
+prefab, `override NODE sequence ...` and `override NODE role ...` set it as a whole. What such a file can hold is
+described in [SEQUENCES.md](../../../platform/sequence/docs/SEQUENCES.md).
+
 ## Ground
 
 Heights are a grid of points over the whole terrain, `row` by row along z, each from low to high x.
@@ -285,8 +302,8 @@ heights up to 16,000 m in steps of 1/512 m.
 Paths are relative to the project folder and use `/`. Refused, each with a message: absolute
 paths, `..`, links that lead out of the folder, names Windows cannot store, two entries for one
 file, files whose size or SHA-256 differs, and files that are too large (scripts, effects and screens 1 MiB,
-animation graphs and sound banks 16 MiB, textures and sounds 256 MiB, models and data 1 GiB, 16 GiB per level). A model, animation
-graph, effect or screen that points at other files needs those in the table too.
+animation graphs, sequences and sound banks 16 MiB, textures and sounds 256 MiB, models and data 1 GiB, 16 GiB per level). A model, animation
+graph, effect, sequence or screen that points at other files needs those in the table too.
 
 `Asset::from_file` measures a file for the table. `LevelDocument::verify_assets` checks all of
 them. `LevelDocument::read_asset` checks the bytes it returns.

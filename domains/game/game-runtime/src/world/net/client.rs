@@ -893,11 +893,13 @@ impl Client {
         self.collect_calls(world, step);
 
         let due = self.steps() - rest / STEP;
+        let before = self.clock.view;
         self.clock.advance_view(due, 1.0 / self.speed);
         let view = self.clock.view;
         world.assets.collect();
         self.show(world, scripts, view)?;
         world.assets.end_step();
+        world.step_sequences(scripts, (view - before) * STEP);
         world.simulate()?;
         let kept = self.keep(world, scripts);
         self.history.push_back(Frame {
@@ -963,8 +965,9 @@ impl Client {
                 .get(id)
                 .and_then(|e| e.components.collider.as_ref());
             let falls = falls.is_some_and(|c| matches!(c.body, Body::Dynamic { .. }));
-            // Something limp or carried only goes where the server says.
-            let ahead = own && !falls && !world.is_limp(id) && !world.is_carried(id);
+            // Something limp, carried or in a cutscene only goes where the server says.
+            let elsewhere = world.is_limp(id) || world.is_carried(id) || world.sequences.is_led(id);
+            let ahead = own && !falls && !elsewhere;
             let was_ahead = world.party.predicted.contains(&id);
             began |= ahead && !was_ahead;
             world.predict(id, ahead)?;
@@ -1282,7 +1285,8 @@ impl Client {
             }
             parts.extend(known.parts(view).map(|parts| (*id, parts)));
             limbs.extend(known.limbs(view).map(|limbs| (*id, limbs)));
-            if !world.party.predicted.contains(id) {
+            // What a cutscene leads goes where this computer works it out.
+            if !world.party.predicted.contains(id) && !world.sequences.is_led(*id) {
                 let place = known.place(view);
                 let old = world
                     .entities
@@ -1321,6 +1325,11 @@ impl Client {
                     true => world.fall_as_told(id, late > NEWS_STAYS),
                     false => up.push((id, slack.blend())),
                 }
+            }
+        }
+        for id in world.sequences.take_freed() {
+            if let Some(known) = self.known.get(&id).filter(|_| world.exists(id)) {
+                moved.push((world.depth(id), id, known.place(view), true));
             }
         }
         moved.sort_by_key(|(depth, id, _, _)| (*depth, *id));
@@ -1414,6 +1423,9 @@ impl Client {
             if let Some(animation) = world.animations.get_mut(&id) {
                 animation.advance(late);
             }
+        }
+        if now.scene != before.scene {
+            world.sequence_as_told(id, now.scene.as_deref(), self.clock.view);
         }
         if now.tie != before.tie {
             world.tie_as_told(id, now.tie.as_deref(), now.place.transform());

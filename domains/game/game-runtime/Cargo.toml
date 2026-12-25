@@ -22,6 +22,7 @@ live-link = { path = "../../../core/live-link" }
 mediaio = { path = "../../../platform/mediaio" }
 navigation = { path = "../../../platform/navigation" }
 scene = { path = "../../../core/scene", default-features = false }
+sequence = { path = "../../../platform/sequence" }
 text = { path = "../../../platform/text" }
 vfx = { path = "../../../platform/vfx" }
 window-input = { path = "../../../platform/window-input" }

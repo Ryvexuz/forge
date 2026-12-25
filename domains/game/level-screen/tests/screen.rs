@@ -489,6 +489,52 @@ fn an_effect_is_placed_with_its_picture_and_tuned() {
 }
 
 #[test]
+fn a_cutscene_is_placed_with_its_files_and_gets_its_cast() {
+    let folder = Folder::new("cutscene");
+    std::fs::create_dir_all(folder.0.join("scenes")).unwrap();
+    let scene = |name: &str, roles: &str, rest: &str| {
+        let text =
+            format!(r#"{{"format":"sequence","version":1,"length":4,"roles":[{roles}]{rest}}}"#);
+        std::fs::write(folder.0.join(format!("scenes/{name}.bsseq")), text).unwrap();
+    };
+    let guard = r#"{"name":"Guard","position":[0,[[0,0],[2,1]],0]}"#;
+    let shot = r#","shots":[{"at":0,"length":2,"sequence":"gate.bsseq"}]"#;
+    scene("intro", guard, shot);
+    scene(
+        "gate",
+        r#"{"name":"Gate"},{"name":"Bird","spawn":"bird"}"#,
+        "",
+    );
+    let mut h = new(&folder, boxes());
+    let row = h.find(Role::TreeItem, "scenes");
+    h.double_click_at(row.rect.center());
+    let row = tile(&mut h, "intro.bsseq");
+    let to = view(&h).center();
+    h.drag(row, to);
+    let id = *h.state.screen.session().editor.selection().first().unwrap();
+    let now = |h: &Screen| {
+        let editor = &h.state.screen.session().editor;
+        editor.sequence(id).cloned().expect("a cutscene")
+    };
+    assert_eq!(level(&h).assets[&now(&h).asset].path, "scenes/intro.bsseq");
+    let mut paths = level(&h).assets.values().map(|asset| asset.path.clone());
+    assert!(paths.any(|path| path == "scenes/gate.bsseq"));
+
+    h.click(Role::CheckBox, "Starts by itself");
+    fill(&mut h, Role::TextInput, "Guard", "Post 2");
+    fill(&mut h, Role::TextInput, "Gate", "Nothing of this name");
+    let shown = text(&h);
+    assert!(shown.contains("no object is called"), "{shown}");
+    assert!(shown.contains("New bird"), "{shown}");
+
+    let scene = now(&h);
+    assert!(scene.start);
+    assert_eq!(scene.roles, [("Guard".to_owned(), 2)].into());
+    fill(&mut h, Role::TextInput, "Guard", "Nobody");
+    assert!(now(&h).roles.is_empty());
+}
+
+#[test]
 fn letters_fly_the_camera_only_while_it_looks_around() {
     let folder = Folder::new("fly");
     let mut h = new(&folder, boxes());

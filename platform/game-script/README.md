@@ -310,6 +310,44 @@ end
 
 In a level, `parent-joint` starts things on a joint. `headless::HeadlessGame` carries nothing.
 
+## Cutscenes
+
+A cutscene is a [sequence](../sequence/docs/SEQUENCES.md) that belongs to an entity. In a level its line
+`sequence arrival start` begins it by itself, and `role "Guard" 7` says who plays in it. A script can do the same:
+
+```lua
+function on_event(name, data)
+    if name == "enter" then
+        entity:play_sequence({ roles = { Hero = data.other } })
+    elseif name == "open the gate" then -- A mark of the cutscene.
+        world.find("Gate"):destroy()
+    elseif name == "sequence_end" then
+        print(data.sequence, data.finished)
+    end
+end
+
+function control()
+    if input.pressed("menu") and entity.sequence_time then
+        entity:stop_sequence({ finish = true }) -- Skips it.
+    end
+end
+```
+
+- `entity:play_sequence({ sequence, from, speed, roles })` begins the one of the level, or another asset, from a time in
+  seconds. An entity plays one at a time. Places in it are next to where the entity is.
+- What it moves goes where it says: it does not fall, scripts and players do not move it, and others stand on it and
+  are pushed by it. When it lets go, what falls or walks goes on as fast as it was moved.
+- `entity.sequence_time` and `sequence_speed` can be set. At speed 0 it stands still, and below 0 it goes backwards.
+  What lies between two times when it jumps does not happen, and backwards there are no sounds and marks.
+- `entity:stop_sequence()` ends it and puts everything back. With `finish = true` everything is as at its end, and the
+  marks that it says happen always do so.
+- Its marks are events for the scripts of the entity, and of a role if the mark names one. After the last one comes
+  `sequence_end`. `data.finished` is false if it was ended before.
+- A saved game goes on in the middle of it. On a network the server decides, and everybody sees and hears it at the
+  same time. Marks reach the scripts of every computer.
+
+`headless::HeadlessGame` plays none.
+
 ## Worlds that are loaded in parts
 
 A large level is not in memory as a whole. Entities far from every player sleep: they are not in the

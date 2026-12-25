@@ -129,6 +129,10 @@ they differ, the player hears it. Levels are not sent over the line.
 - What something is [carried](../../../../platform/game-script/README.md#carrying-things) by comes from the server.
   Each computer then moves it with the figure it shows, so it never leaves the hand, and nothing is
   sent for it on the way. `attach_to` and `detach` in `control` wait for the server.
+- Cutscenes come from the server as who plays which one since when. Each computer moves the roles and shows the
+  picture by itself at the time that it shows, so they go smoothly on a bad line. Whoever joins in the middle sees it
+  from there. While a cutscene shows its own cameras, its roles are sent to everybody, however far away.
+  Nobody predicts what it moves.
 
 ### Time
 

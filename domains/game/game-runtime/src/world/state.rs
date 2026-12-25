@@ -16,7 +16,7 @@ use game_script::{
     EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, JointBreak,
     JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel, Menu, MusicRequest, NavHost, NetRules,
     PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime,
-    ScriptValue, Side, SoundRequest, Spawned, StingerRequest,
+    ScriptValue, SequenceHost, Side, SoundRequest, Spawned, StingerRequest,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -43,6 +43,7 @@ use super::net::state::{Motion, MotionBody};
 use super::project::{Files, LoadedLevel};
 use super::saves::Saves;
 use super::screen::Screen;
+use super::sequences::Sequences;
 use super::solid::{SolidGround, could_fall};
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
@@ -75,6 +76,7 @@ pub struct World {
     pub(super) entities: Entities,
     pub(super) bodies: Bodies,
     pub(super) animations: Animations,
+    pub(super) sequences: Sequences,
     pub(super) input: Input,
     pub(super) screen: Screen,
     pub(super) saves: Saves,
@@ -156,6 +158,7 @@ impl World {
             level,
             entities: Entities::default(),
             animations: Animations::new(),
+            sequences: Sequences::default(),
             input,
             screen: Screen::default(),
             saves,
@@ -201,6 +204,7 @@ impl World {
         self.level = level;
         self.entities = Entities::default();
         self.animations.clear();
+        self.sequences.clear();
         self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
@@ -346,6 +350,7 @@ impl World {
             self.bodies.vehicles.add(id);
         }
         let joint = parts.joint.clone();
+        let sequence = parts.sequence.clone();
         let model = parts.model.as_ref();
         let animation = match model.and_then(|model| model.animation.as_ref()) {
             Some(level_document::Animation::Clip(clip)) => {
@@ -392,13 +397,16 @@ impl World {
         if let Some(joint) = joint {
             self.add_joint(id, joint);
         }
+        if let Some(sequence) = sequence {
+            self.sequence_at_start(id, &sequence)?;
+        }
         Ok(())
     }
 
     /// What the server moves is only shown by the computers of players, where it pushes others but
     /// does not fall or walk by itself.
     pub(super) fn role<'a>(&self, id: EntityId, collider: &'a Collider) -> Cow<'a, Collider> {
-        if self.moves_here(id)
+        if self.moves_here(id) && !self.sequences.is_led(id)
             || matches!(collider.body, Body::Static | Body::Sensor | Body::Kinematic)
         {
             return Cow::Borrowed(collider);
@@ -420,7 +428,15 @@ impl World {
             true => self.party.predicted.insert(id),
             false => self.party.predicted.remove(&id),
         };
-        let Some(entity) = self.entities.get(id).filter(|_| changed) else {
+        match changed {
+            true => self.fit_body(id),
+            false => Ok(()),
+        }
+    }
+
+    /// Gives an entity the kind of body for whoever moves it now.
+    pub(super) fn fit_body(&mut self, id: EntityId) -> Result<(), String> {
+        let Some(entity) = self.entities.get(id) else {
             return Ok(());
         };
         let Some(collider) = &entity.components.collider else {
@@ -810,6 +826,7 @@ impl World {
             }
         }
         self.walk.hash(hash);
+        self.sequences.hash(hash);
     }
 
     fn can_break(&self, id: EntityId) -> Result<(), String> {
@@ -863,6 +880,7 @@ impl World {
             self.bodies.vehicles.remove(id);
             self.bodies.remove(id);
             self.animations.remove(&id);
+            self.sequences.entity_gone(id);
             self.sounds.entity_gone(id);
             self.effects.entity_gone(id);
             self.walk_removed(id);
@@ -941,6 +959,10 @@ impl GameHost for World {
         Some(self)
     }
 
+    fn sequences(&mut self) -> Option<&mut dyn SequenceHost> {
+        Some(self)
+    }
+
     fn joints(&mut self) -> Option<&mut dyn JointHost> {
         Some(self)
     }
@@ -986,6 +1008,10 @@ impl GameHost for World {
 
     fn set_transform(&mut self, entity: EntityId, transform: Transform) -> Result<(), String> {
         let old = self.known(entity)?.world();
+        if self.sequences.is_led(entity) {
+            // It goes where the cutscene says.
+            return Ok(());
+        }
         if let Moment::Frame(part) = self.moment {
             // For the eye only: colliders stay where the steps put them.
             self.entities.place_drawn(entity, transform, part);
@@ -1034,6 +1060,9 @@ impl GameHost for World {
                 "`{}` cannot have a velocity; it needs a dynamic, kinematic or character collider",
                 found.name
             ));
+        }
+        if self.sequences.is_led(entity) {
+            return Ok(());
         }
         self.bodies.set_velocity(entity, velocity)
     }

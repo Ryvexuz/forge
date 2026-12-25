@@ -82,6 +82,16 @@ declare extern type Entity with
 	carrier: Entity?
 	-- Where a joint of the figure is in the world, and how it is turned in degrees.
 	function joint_place(self, joint: string): (vector, vector)
+	-- Plays the cutscene of the level's `sequence` line, or another asset. `from` is seconds from its
+	-- beginning, and `roles` names who plays in it besides those of the level.
+	function play_sequence(self, options: { sequence: string?, from: number?, speed: number?, roles: { [string]: Entity }? }?): ()
+	-- Ends it. With `finish` everything is as if it had played to its end.
+	function stop_sequence(self, options: { finish: boolean? }?): ()
+	-- Where the cutscene is, or nil if none plays. Another time can be set. Speed 0 lets it stand still.
+	sequence_time: number?
+	sequence_speed: number?
+	-- Read only.
+	sequence_length: number?
 	function has_tag(self, tag: string): boolean
 	-- Reads a free property from the level or an earlier set.
 	function get(self, key: string): any

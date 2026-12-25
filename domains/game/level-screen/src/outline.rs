@@ -15,7 +15,7 @@ use crate::commands;
 pub fn icon(mark: Mark) -> Icon {
     match mark {
         Mark::Sun | Mark::Spot | Mark::Lamp => Icon::Light,
-        Mark::Camera => Icon::Camera,
+        Mark::Camera | Mark::Cutscene => Icon::Camera,
         Mark::Effect => Icon::Sparks,
         Mark::Sound => Icon::Sound,
         Mark::Spawn => Icon::Flag,

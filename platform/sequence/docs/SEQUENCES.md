@@ -83,11 +83,26 @@ axis, clip and value.
 |---|---|
 | `name` | The level or a script says who plays it |
 | `spawn` | A prefab to make when nobody does |
-| `position`, `turn`, `size` | Three curves each, next to what the sequence belongs to. `turn` is in degrees around x, y and z, and can be more than a whole turn |
+| `position`, `turn`, `size` | Three curves each, next to what the sequence belongs to. `turn` is in degrees around x, y and z, and can be more than a whole turn. An axis without keys stays as it was when the sequence took over |
 | `holds` | From `at`, for `length` seconds, it moves along with the role `to`, or with a `joint` of its figure. Its position is next to that |
 | `clips` | From `at`, for `length` seconds, the figure plays `clip`, of its own model or of `file`. `start` is where in the clip it begins, and it can have a `speed` and be `looping`. `blend_in` and `blend_out` are the seconds in which it takes over from what the figure does otherwise. Where two clips overlap, one goes over into the other |
 | `values` | `of` names something that changes, with one curve for a number and three for a colour. It can be `off` or `locked` |
 | `off` | Tracks that are left out: `all`, `position`, `turn`, `size`, `holds`, `clips` |
 | `locked`, `folder`, `color` | For editors only: tracks that are not to be changed, the folder it is shown in, such as `Crowd/Left`, and its colour there |
+
+## Values
+
+What a game can change of a role:
+
+| `of` | Curves | Meaning |
+|---|---|---|
+| `light.intensity`, `light.range` | 1 | Of its light |
+| `light.color` | 3 | Red, green and blue from 0 to 1 |
+| `camera.fov` | 1 | Degrees from the bottom to the top of the picture |
+| `shape.NAME` | 1 | How much of a shape its model shows, such as a smile |
+| `graph.NAME` | 1 | A number of its animation graph. It keeps the last one |
+| `property.NAME` | 1 or 3 | A value that scripts read |
+
+## Limits
 
 At most 2 hours, 200,000 keys, 4096 of each other kind, and 8 sequences in each other.
