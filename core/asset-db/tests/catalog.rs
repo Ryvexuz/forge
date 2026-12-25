@@ -866,6 +866,7 @@ fn kinds_match_the_project_files_people_have() {
         "b.bsanim",
         "b.bsbank",
         "b.bsdecal",
+        "b.bsmind",
         "b.bsfx",
         "b.bsseq",
         "b.bsui",
@@ -893,6 +894,7 @@ fn kinds_match_the_project_files_people_have() {
             ("b.bsbank", AssetKind::SoundBank),
             ("b.bsdecal", AssetKind::Decal),
             ("b.bsfx", AssetKind::Effect),
+            ("b.bsmind", AssetKind::Mind),
             ("b.bsseq", AssetKind::Sequence),
             ("b.bsui", AssetKind::Screen),
             ("none", AssetKind::Generic),
@@ -901,6 +903,7 @@ fn kinds_match_the_project_files_people_have() {
     // People can look for each of them, and see which ones nothing uses.
     assert_eq!(find(&catalog, "type:effect"), ["b.bsfx"]);
     assert_eq!(find(&catalog, "type:decal"), ["b.bsdecal"]);
+    assert_eq!(find(&catalog, "type:mind"), ["b.bsmind"]);
     assert_eq!(find(&catalog, "type:menu is:unused"), ["b.bsui"]);
     assert_eq!(find(&catalog, "type:cutscene"), ["b.bsseq"]);
     assert_eq!(find(&catalog, "type:bank"), ["b.bsbank"]);

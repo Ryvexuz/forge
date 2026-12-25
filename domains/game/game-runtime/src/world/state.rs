@@ -16,9 +16,9 @@ use game_script::{
     AimHost, AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost,
     ClockHost, Contact, DecalHost, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost,
     GraphMotion, GraphValue, JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel,
-    LookHost, MeetHost, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
-    ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost, Shove,
-    Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo,
+    LookHost, MeetHost, Menu, MindHost, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray,
+    RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost,
+    Shove, Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo,
 };
 use gpu::scene::Quality;
 use live_link::level_document::{
@@ -41,6 +41,7 @@ use super::lives::Lives;
 use super::look::{LOOK, Looks};
 use super::meet::Meet;
 use super::memory::Memory;
+use super::minds::Minds;
 use super::models::{Animation, Animations, GraphEvent, GraphSaid, Mark, Rig};
 use super::net::apart::Apart;
 use super::net::party::{
@@ -111,6 +112,7 @@ pub struct World {
     pub(super) solid: Option<SolidGround>,
     pub(super) far: Far,
     pub(super) walk: Walk,
+    pub(super) minds: Minds,
     pub(super) files: Arc<Files>,
     pub(super) crew: Arc<Crew>,
     /// What scripts are still to hear about things that broke.
@@ -175,6 +177,7 @@ impl World {
             solid: None,
             far: Far::new(level.document.world.parts, &level.map),
             walk: Walk::new(&level.document, walk_threads),
+            minds: Minds::new(seed),
             files,
             crew,
             level,
@@ -226,6 +229,7 @@ impl World {
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
         self.far = Far::new(level.document.world.parts, &level.map);
         self.walk = Walk::new(&level.document, self.walk.threads());
+        self.minds.restart();
         self.assets = Assets::new(self.files.clone(), self.crew.clone(), &level);
         self.bodies = Bodies::new(
             Vec3::from_array(level.document.world.gravity),
@@ -386,6 +390,9 @@ impl World {
         }
         if parts.vehicle.is_some() {
             self.bodies.vehicles.add(id);
+        }
+        if self.thinks(id) {
+            self.minds.add(id, parts);
         }
         let joint = parts.joint.clone();
         let sequence = parts.sequence.clone();
@@ -889,6 +896,13 @@ impl World {
     }
 
     /// Whether there is a level of this name without anything wrong.
+    /// How many seconds a clip of an entity's figure takes.
+    pub(super) fn clip_length(&self, id: EntityId, clip: &str) -> Result<f64, String> {
+        let (asset, rig) = rig_of(&self.assets, self.known(id)?)?;
+        let length = rig.clip_length(clip);
+        length.ok_or_else(|| format!("model `{asset}` has no clip `{clip}`"))
+    }
+
     pub(super) fn can_play(&self, name: &str) -> Result<(), String> {
         match self.levels.get(name) {
             None => Err(format!("there is no level `{name}`")),
@@ -1020,6 +1034,7 @@ impl World {
             self.effects.entity_gone(id);
             self.looks.forget(id);
             self.lives.forget(id);
+            self.minds.forget(id);
             self.walk_removed(id);
         }
     }
@@ -1080,6 +1095,10 @@ fn start_graph(assets: &Assets, entity: &Entity, graph: &str) -> Result<Animatio
 
 impl GameHost for World {
     fn navigation(&mut self) -> Option<&mut dyn NavHost> {
+        Some(self)
+    }
+
+    fn minds(&mut self) -> Option<&mut dyn MindHost> {
         Some(self)
     }
 
@@ -1271,6 +1290,9 @@ impl GameHost for World {
         let Some(found) = self.entities.get_mut(entity) else {
             return Ok(());
         };
+        if found.properties.get(key) != value.as_ref() {
+            self.minds.changed(entity, key);
+        }
         match value {
             Some(value) => found.properties.insert(key.to_owned(), value),
             None => found.properties.remove(key),

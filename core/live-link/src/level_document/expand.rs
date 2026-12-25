@@ -220,6 +220,8 @@ impl Override {
             parent_joint: _,
             sequence: _,
             spawn: _,
+            mind: _,
+            senses: _,
             script: _,
             tags: _,
             properties: _,
@@ -244,7 +246,9 @@ impl Override {
             ragdoll Ragdoll,
             parent_joint ParentJoint,
             sequence Sequence,
-            spawn Spawn
+            spawn Spawn,
+            mind Mind,
+            senses Senses
         );
 
         self.params.clear();
@@ -318,6 +322,8 @@ impl Override {
         replace(&mut components.parent_joint, &set.parent_joint);
         replace(&mut components.sequence, &set.sequence);
         replace(&mut components.spawn, &set.spawn);
+        replace(&mut components.mind, &set.mind);
+        replace(&mut components.senses, &set.senses);
         replace(&mut components.script, &set.script);
         components.tags.extend(set.tags.iter().cloned());
         components.properties.extend(set.properties.clone());
@@ -350,6 +356,8 @@ impl Components {
             ComponentKind::ParentJoint => self.parent_joint = None,
             ComponentKind::Sequence => self.sequence = None,
             ComponentKind::Spawn => self.spawn = None,
+            ComponentKind::Mind => self.mind = None,
+            ComponentKind::Senses => self.senses = None,
             ComponentKind::Script => self.script = None,
             ComponentKind::Tags => self.tags.clear(),
             ComponentKind::Properties => self.properties.clear(),

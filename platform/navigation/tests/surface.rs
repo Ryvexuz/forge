@@ -234,6 +234,13 @@ fn random_points_can_be_walked_to() {
         quadrants[usize::from(flat.x > 14.0) + 2 * usize::from(flat.z > 10.0)] += 1;
     }
     assert!(quadrants.iter().all(|&n| n > 10), "{quadrants:?}");
+    // Many at once are the same as one after the other.
+    let alone = |rng: &mut Rng| mesh.random_reachable_point(from, 8.0, rng, &filter);
+    let mut rng = Rng::from_seed(7);
+    let one_by_one: Vec<_> = (0..50).map(|_| alone(&mut rng).unwrap()).collect();
+    let mut rng = Rng::from_seed(7);
+    let together = mesh.random_reachable_points(from, 8.0, 50, &mut rng, &filter);
+    assert_eq!(together, one_by_one);
     let anywhere: Vec<Vec3> = (0..400)
         .map(|_| mesh.random_point(&mut rng, &filter).unwrap().position)
         .collect();

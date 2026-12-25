@@ -20,14 +20,15 @@ use live_link::level_document::{
 };
 
 use crate::clock::ClockHost;
+use crate::decals::{DecalHost, DecalRequest, TrackRequest};
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
     LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
     ScriptBinding, SoundRequest, Spawned, StingerRequest, WarpTo,
 };
-use crate::decals::{DecalHost, DecalRequest, TrackRequest};
 use crate::look::{EffectChange, LightNow, Look, LookHost};
 use crate::meet::MeetHost;
+use crate::minds::{MindHost, Sensed};
 use crate::nav::NavHost;
 use crate::net::{Call, CallTarget, PlayerId, Side};
 use crate::runtime::{Contact, ContactKind, Event, ScriptRuntime};
@@ -122,6 +123,12 @@ pub struct World {
     pub effects: BTreeMap<u64, EffectRequest>,
     /// Marks that were placed and not removed, by handle.
     pub decals: BTreeMap<u64, DecalRequest>,
+    /// Noises since the start: where, how far they carry, and whose they are.
+    pub noises: Vec<(Vec3, f32, Option<EntityId>)>,
+    /// Whom entities were told to notice, with the place they had then.
+    pub noticed: Vec<(EntityId, EntityId, Vec3)>,
+    /// Minds that scripts gave to entities.
+    pub minds: BTreeMap<EntityId, String>,
     /// Tracks with their places, how strong they are there, and whether they are finished.
     pub tracks: BTreeMap<u64, (TrackRequest, Vec<(Vec3, Vec3, f32)>, bool)>,
     /// Looks that scripts gave to entities, and whether everybody is to see them.
@@ -484,6 +491,9 @@ impl World {
             snapshot: None,
             effects: BTreeMap::new(),
             decals: BTreeMap::new(),
+            noises: Vec::new(),
+            noticed: Vec::new(),
+            minds: BTreeMap::new(),
             tracks: BTreeMap::new(),
             looks: Vec::new(),
             effect_changes: Vec::new(),
@@ -852,7 +862,50 @@ impl DecalHost for World {
     }
 }
 
+impl MindHost for World {
+    fn make_noise(&mut self, at: Vec3, loud: f32, by: Option<EntityId>) -> Result<(), String> {
+        self.noises.push((at, loud, by));
+        Ok(())
+    }
+
+    fn notice(&mut self, entity: EntityId, other: EntityId) -> Result<(), String> {
+        self.thing(entity)?;
+        self.thing(other)?;
+        let at = GameHost::transform(self, other).map_or(Vec3::ZERO, |at| at.translation);
+        self.noticed.push((entity, other, at));
+        Ok(())
+    }
+
+    fn sensed(&self, entity: EntityId) -> Vec<Sensed> {
+        let own = self.noticed.iter().filter(|(who, ..)| *who == entity);
+        own.map(|&(_, entity, at)| Sensed {
+            entity,
+            seen: true,
+            at,
+            ago: 0.0,
+        })
+        .collect()
+    }
+
+    fn use_mind(&mut self, entity: EntityId, mind: Option<&str>) -> Result<(), String> {
+        self.thing(entity)?;
+        match mind {
+            Some(mind) => self.minds.insert(entity, mind.to_owned()),
+            None => self.minds.remove(&entity),
+        };
+        Ok(())
+    }
+
+    fn doing(&self, entity: EntityId) -> Vec<String> {
+        self.minds.get(&entity).cloned().into_iter().collect()
+    }
+}
+
 impl GameHost for World {
+    fn minds(&mut self) -> Option<&mut dyn MindHost> {
+        Some(self)
+    }
+
     fn decals(&mut self) -> Option<&mut dyn DecalHost> {
         Some(self)
     }

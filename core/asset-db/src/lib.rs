@@ -67,6 +67,8 @@ pub enum AssetKind {
     Effect,
     /// A mark on the things of a game.
     Decal,
+    /// What a character does and when.
+    Mind,
     /// A cutscene of a game.
     Sequence,
     /// A menu or display of a game.
@@ -88,6 +90,7 @@ impl AssetKind {
             Self::Animation => "animation",
             Self::Effect => "effect",
             Self::Decal => "decal",
+            Self::Mind => "mind",
             Self::Sequence => "sequence",
             Self::Screen => "screen",
             Self::Generic => "generic",
@@ -117,6 +120,7 @@ impl FromStr for AssetKind {
             "animation" => Ok(Self::Animation),
             "effect" => Ok(Self::Effect),
             "decal" => Ok(Self::Decal),
+            "mind" => Ok(Self::Mind),
             "sequence" => Ok(Self::Sequence),
             "screen" => Ok(Self::Screen),
             "generic" => Ok(Self::Generic),

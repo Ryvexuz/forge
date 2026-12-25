@@ -119,3 +119,7 @@ second.
 at the end of the range, and sooner the nearer they are. A glimpse is not enough and fades. Whoever is
 out of sight is remembered for `remember` seconds, with the place where they were last. A noise that
 something is in the way of only carries half as far.
+
+In a game a level has them as `senses`, and what they find out is known under `target`, `target_seen`,
+`target_at` and `heard_at`. The scripts of the character get the events `sees`, `loses`, `forgets` and
+`hears`.

@@ -37,7 +37,7 @@ pub(super) fn is_identifier(raw: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-fn identifier(what: &str, raw: &str) -> Checked {
+pub(super) fn identifier(what: &str, raw: &str) -> Checked {
     if is_identifier(raw) {
         return Ok(());
     }
@@ -464,6 +464,12 @@ impl LevelDocument {
         }
         if let Some(group) = &c.spawn {
             identifier("spawn group", group)?;
+        }
+        if let Some(mind) = &c.mind {
+            self.check_asset(at, mind, AssetKind::Mind)?;
+        }
+        if let Some(senses) = &c.senses {
+            senses.check(at)?;
         }
         if let Some(script) = &c.script {
             self.check_asset(at, &script.asset, AssetKind::Script)?;

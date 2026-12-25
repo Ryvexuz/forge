@@ -286,9 +286,9 @@ impl Senses {
         self.known.insert(by, known);
     }
 
-    /// For entities that are gone.
-    pub fn forget(&mut self, entity: u64) {
-        self.known.remove(&entity);
+    /// Forgets those that are gone.
+    pub fn keep(&mut self, there: impl Fn(u64) -> bool) {
+        self.known.retain(|entity, _| there(*entity));
     }
 }
 

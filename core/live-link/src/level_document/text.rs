@@ -15,8 +15,8 @@ use super::{
     Components, Content, Decal, Effect, Entity, Falling, Fog, GroundLayer, Held, Joint,
     LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES,
     MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, NavLink, NavSize, NavVolume, Override, Parts,
-    Prefab, PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone, Script, Sequence, Shape,
-    Sound, Sun, Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
+    Prefab, PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone, Script, Senses, Sequence,
+    Shape, Sound, Sun, Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -263,6 +263,12 @@ impl Writer {
         }
         if let Some(group) = &c.spawn {
             self.line(&format!("spawn {group}"));
+        }
+        if let Some(mind) = &c.mind {
+            self.line(&format!("mind {mind}"));
+        }
+        if let Some(senses) = &c.senses {
+            self.line(&senses.write());
         }
         if let Some(script) = &c.script {
             self.line(&format!("script {}", script.asset));
@@ -608,6 +614,10 @@ impl<'a> Line<'a> {
             };
             Err(self.error(format!("`{word}` is expected here{instead}")))
         }
+    }
+
+    pub(super) fn has_more(&mut self) -> bool {
+        self.tokens.peek().is_some()
     }
 
     /// Takes the next word if it is `word`.
@@ -1016,6 +1026,8 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "parent-joint" => c.parent_joint = Some(line.text("the name of a joint")?),
         "sequence" => c.sequence = Some(Sequence::read(line)?),
         "spawn" => c.spawn = Some(line.name("a spawn group")?),
+        "mind" => c.mind = Some(line.name("a mind asset")?),
+        "senses" => c.senses = Some(Senses::read(line)?),
         "script" => {
             c.script = Some(Script {
                 asset: line.name("a script asset")?,
@@ -1023,7 +1035,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             });
         }
         "tags" => {
-            while line.tokens.peek().is_some() {
+            while line.has_more() {
                 let tag = line.name("a tag")?;
                 if !c.tags.insert(tag.clone()) {
                     return Err(line.error(format!("tag `{tag}` is given twice")));

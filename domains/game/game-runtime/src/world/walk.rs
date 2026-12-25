@@ -1069,7 +1069,7 @@ impl World {
     }
 
     /// Whether this computer decides where a walker goes.
-    fn thinks(&self, id: EntityId) -> bool {
+    pub(super) fn thinks(&self, id: EntityId) -> bool {
         self.party.side.server || self.is_local(id)
     }
 
@@ -1120,6 +1120,36 @@ impl World {
         let bounds = Bounds::of(collider, at.scale, self.mesh_of(collider));
         let upright = matches!(collider.body, Body::Character { .. });
         Some((bounds.feet(at, upright), bounds.radius()))
+    }
+
+    /// The bottom of an entity, and how high its middle is above that.
+    pub(super) fn footing(&self, id: EntityId) -> Option<(Vec3, f32)> {
+        let entity = self.entities.get(id)?;
+        let at = entity.world();
+        let Some(collider) = &entity.components.collider else {
+            return Some((at.translation, 0.0));
+        };
+        let bounds = Bounds::of(collider, at.scale, self.mesh_of(collider));
+        let upright = matches!(collider.body, Body::Character { .. });
+        Some((bounds.feet(at, upright), bounds.half.y))
+    }
+
+    /// Some places that can be walked to from `around`, at most `radius` away.
+    pub(super) fn places_around(
+        &self,
+        around: Vec3,
+        radius: f32,
+        count: usize,
+        rng: &mut foundation::rng::Rng,
+        size: Option<&str>,
+    ) -> Vec<Vec3> {
+        // A size that is not there was refused with the level.
+        let Ok(Some((mesh, from))) = self.ground_near(around, size) else {
+            return Vec::new();
+        };
+        let filter = &self.walk.filter;
+        let found = mesh.random_reachable_points(from, radius, count, rng, filter);
+        found.into_iter().map(|found| found.position).collect()
     }
 
     /// The ground at the height of `at` that is closest to it, or `at` if there is none near.

@@ -728,33 +728,56 @@ impl NavMesh {
         rng: &mut Rng,
         filter: &Filter,
     ) -> Option<NavPoint> {
-        self.poly(from.poly)?;
-        if radius.is_nan() || radius < 0.0 {
-            return None;
+        self.random_reachable_points(from, radius, 1, rng, filter)
+            .pop()
+    }
+
+    /// As [`NavMesh::random_reachable_point`], but `count` of them, which is
+    /// quicker than one after the other.
+    pub fn random_reachable_points(
+        &self,
+        from: NavPoint,
+        radius: f32,
+        count: usize,
+        rng: &mut Rng,
+        filter: &Filter,
+    ) -> Vec<NavPoint> {
+        if self.poly(from.poly).is_none() || radius.is_nan() || radius < 0.0 {
+            return Vec::new();
         }
         let near = |at: Vec3| flat(at).distance(flat(from.position)) <= radius;
         let regions = self.regions(filter);
-        if let Some(home) = regions.of(from.poly) {
+        let patches: Vec<&Patch> = regions.of(from.poly).map_or_else(Vec::new, |home| {
             let reach = regions.reach(home);
             let size = self.grid.tile_size();
             // Saturates for a radius beyond any surface.
             let tile = |x: f32| (x / size).floor() as i32;
             let low = from.position - Vec3::splat(radius);
             let high = from.position + Vec3::splat(radius);
-            let patches: Vec<&Patch> = regions
+            regions
                 .tiles
                 .range((tile(low.x), i32::MIN)..=(tile(high.x), i32::MAX))
                 .filter(|((_, z), _)| (tile(low.z)..=tile(high.z)).contains(z))
                 .flat_map(|(_, patches)| patches)
                 .filter(|patch| reach.binary_search(&patch.region).is_ok())
-                .collect();
-            if let Some(found) = self.pick_among(&patches, rng, near) {
-                return Some(found);
+                .collect()
+        });
+        let mut found = Vec::with_capacity(count);
+        while found.len() < count {
+            match self.pick_among(&patches, rng, near) {
+                Some(point) => found.push(point),
+                None => break,
             }
         }
         // So little of those tiles is within reach that picking among them
         // kept missing: then there is little to walk over too.
-        self.point_near(from, radius, rng, filter)
+        while found.len() < count {
+            match self.point_near(from, radius, rng, filter) {
+                Some(point) => found.push(point),
+                None => break,
+            }
+        }
+        found
     }
 
     /// A point of `patches`, chosen by area, that `wanted` takes.

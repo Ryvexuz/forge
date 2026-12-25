@@ -34,6 +34,7 @@ mod loose;
 mod map;
 mod meet;
 mod memory;
+mod minds;
 mod models;
 mod nav_picture;
 mod nearby;

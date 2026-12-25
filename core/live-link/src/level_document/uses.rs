@@ -58,6 +58,8 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
         reverb: _,
         camera: _,
         spawn: _,
+        mind,
+        senses: _,
         script,
         walker: _,
         nav_link: _,
@@ -90,6 +92,7 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
     out.extend(decal.iter().map(|decal| decal.asset.as_str()));
     out.extend(sound.iter().map(|sound| sound.asset.as_str()));
     out.extend(sequence.iter().map(|sequence| sequence.asset.as_str()));
+    out.extend(mind.iter().map(String::as_str));
     if let Some(script) = script {
         out.insert(&script.asset);
         in_values(&script.params, out);

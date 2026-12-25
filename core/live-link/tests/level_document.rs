@@ -64,6 +64,10 @@ asset gate model "models/gate.glb"
   sha256 {zero}
   bytes 78
 
+asset guard mind "minds/guard.bsmind"
+  sha256 {zero}
+  bytes 80
+
 asset stain decal "decals/stain.bsdecal"
   sha256 {zero}
   bytes 79
@@ -95,6 +99,8 @@ entity 1 "Spieler Größe"
   scale 1 2 1
   collider capsule 0.4 1.8 kinematic friction 0 bounce 0 offset 0 0.9 0
   spawn player
+  mind guard
+  senses sight 30 hearing 0 of player loud
   tags hero player
 
 entity 2 "Eye"
@@ -1105,6 +1111,8 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             ..Sequence::new("intro.bsseq")
         }),
         spawn: Some("player".into()),
+        mind: Some("guard.bsmind".into()),
+        senses: Some(Senses::default()),
         script: Some(Script {
             asset: "door.luau".into(),
             params: BTreeMap::new(),
@@ -1157,6 +1165,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             (AssetKind::Model, "door.glb"),
             (AssetKind::Effect, "fire.bsfx"),
             (AssetKind::Decal, "stain.bsdecal"),
+            (AssetKind::Mind, "guard.bsmind"),
             (AssetKind::Sequence, "intro.bsseq"),
             (AssetKind::Sound, "wind.wav"),
             (AssetKind::Script, "door.luau"),

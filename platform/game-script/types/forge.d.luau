@@ -117,6 +117,16 @@ declare extern type Entity with
 	function call(self, name: string, ...: any): ()
 	-- Goes away at the end of this step, together with its children.
 	function destroy(self): ()
+	-- Something that those with `senses` hear up to so many metres away. Behind a wall it is half as far.
+	function make_noise(self, metres: number): ()
+	-- Lets one with `senses` know of another one, such as whoever hit it.
+	function notice(self, other: Entity): ()
+	-- Whom it has noticed, those in sight first. `at` is where they were `ago` seconds ago.
+	function sensed(self): { { entity: Entity, seen: boolean, at: vector, ago: number } }
+	-- Gives it another mind from the assets of the level. nil lets it stop.
+	function use_mind(self, mind: string?): ()
+	-- What its mind does right now, to show it while the game is made.
+	function doing(self): { string }
 	-- Whether it stays loaded wherever the players are.
 	function keep_loaded(self, keep: boolean): ()
 	function look_at(self, point: vector): ()
@@ -263,6 +273,8 @@ declare world: {
 	-- An explosion. Breaks what is breakable within `radius` metres with up to `impulse` newton
 	-- seconds, and throws what is loose outwards at up to `speed` metres per second, usually 10.
 	blast: (at: vector, radius: number, impulse: number, speed: number?) -> (),
+	-- As `entity:make_noise`, from a place. `by` is whom it gives away.
+	noise: (at: vector, metres: number, options: { by: Entity? }?) -> (),
 	-- For worlds that are loaded in parts. Loads what is within `reach` metres of a place or an
 	-- entity as if a player were there, until the same name is given another place or nil.
 	load_around: (name: string, center: (Entity | vector)?, reach: number?) -> (),

@@ -255,6 +255,24 @@ builds nothing and pays nothing.
   `World::navigation_drawing` gives the surfaces, links and ways of a running game.
 - Platforms that move carry no walkers, and there is no flying or swimming.
 
+## Characters that decide
+
+`mind` and `senses` make an entity think for itself. [MINDS.md](../../../../platform/minds/docs/MINDS.md)
+has the trees and [LEVEL2.md](../../../../core/live-link/docs/LEVEL2.md) the lines.
+
+- After the walls and before the walkers of a step, every character looks around, ten times a second and
+  not all in the same step, and goes through its tree.
+- What it knows are its properties. The senses set `target` (the entity it minds most), `target_seen`
+  while that is in sight, `target_at` (where it was seen last) and `heard_at` (where the last noise was).
+  A property that changes is looked at in the same step.
+- Eyes are near the top of the collider. Somebody is in sight if a ray reaches their middle or their eyes,
+  and what somebody carries or wears hides nothing.
+- `go` needs a `walker` and `navigation`, `play` a figure, `task` a script with that function. What a mind
+  asks for and cannot have is logged once for each character.
+- While a figure lies limp or a cutscene leads it, its mind is stopped, and begins anew afterwards.
+- The server thinks for what everybody sees. Guests get the walks, animations and declared properties.
+- Saved games keep what is known. The tree begins from its root, and the senses look around again.
+
 ## Input
 
 `input.toml` beside the levels names the actions of a game and their controls. The top of

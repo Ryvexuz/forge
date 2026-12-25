@@ -27,6 +27,7 @@ mod moving;
 mod refresh;
 mod scene;
 mod text;
+mod thinking;
 mod uses;
 mod validate;
 
@@ -36,6 +37,7 @@ pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
 pub use moving::{BallLimits, Drive, Falling, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
 pub use refresh::Refreshed;
 pub use scene::Sequence;
+pub use thinking::Senses;
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
@@ -441,13 +443,15 @@ pub enum ComponentKind {
     ParentJoint,
     Sequence,
     Spawn,
+    Mind,
+    Senses,
     Script,
     Tags,
     Properties,
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 25] = [
         Self::Model,
         Self::Collider,
         Self::Falling,
@@ -468,6 +472,8 @@ impl ComponentKind {
         Self::ParentJoint,
         Self::Sequence,
         Self::Spawn,
+        Self::Mind,
+        Self::Senses,
         Self::Script,
         Self::Tags,
         Self::Properties,
@@ -495,6 +501,8 @@ impl ComponentKind {
             Self::ParentJoint => "parent-joint",
             Self::Sequence => "sequence",
             Self::Spawn => "spawn",
+            Self::Mind => "mind",
+            Self::Senses => "senses",
             Self::Script => "script",
             Self::Tags => "tags",
             Self::Properties => "properties",
@@ -526,6 +534,9 @@ pub struct Components {
     pub sequence: Option<Sequence>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,
+    /// The asset that says what it does by itself.
+    pub mind: Option<String>,
+    pub senses: Option<Senses>,
     pub script: Option<Script>,
     pub tags: BTreeSet<String>,
     /// Free-form data that scripts and tools can read.

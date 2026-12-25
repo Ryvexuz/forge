@@ -63,7 +63,7 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 |---|---|
 | `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `mix`, `mix-row` |
-| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `sequence`, `screen`, `font`, `ground`, `data` |
+| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below. `parent-joint "NAME"` puts a child [on a joint](#on-a-joint) |
 | `entity` | also `always` and `layer NAME`, see [Parts and layers](#parts-and-layers) |
@@ -101,6 +101,8 @@ wheel [radius R] [travel METRES] [hertz H] [damping D] [steered] [driven] [brake
 ragdoll [mass KILOGRAMS] [limp]
 sequence ASSET [speed S] [start]
 spawn GROUP
+mind ASSET
+senses [sight METRES] [angle DEGREES] [near METRES] [notice SECONDS] [hearing H] [remember SECONDS] of TAG ...
 script ASSET
 tags TAG ...
 property NAME TYPE VALUE
@@ -120,6 +122,8 @@ property NAME TYPE VALUE
 | `camera` | Looks along -Z. `fov` is upright, 60 degrees; `near` 0.1 and `far` 1000. The level starts with the `active` one, or else the first |
 | `walker`, `nav-link`, `nav-volume` | See [Navigation](#navigation) |
 | `joint`, `vehicle`, `wheel`, `ragdoll` | See [Joints](#joints), [Vehicles](#vehicles) and [Ragdolls](#ragdolls) |
+| `mind` | A tree of what a character does and when, from a [`.bsmind` file](../../../platform/minds/docs/MINDS.md) |
+| `senses` | Whom it sees and hears: those with one of the tags. Sees 20 metres far and 120 degrees wide, and within `near` 1.5 all around. Notices somebody at the end of its sight after 0.4 seconds. `hearing` is times how far noises carry, and `remember` how long it keeps somebody in mind, 8 seconds. With `sight 0` it is blind and with `hearing 0` deaf |
 | `sequence` | See [Cutscenes](#cutscenes). `role "NAME" ENTITY` lines after it say who plays |
 | `script` | `param NAME TYPE VALUE` lines after it set its parameters |
 | `tags` | For `world.find_all` |
@@ -385,9 +389,9 @@ heights up to 16,000 m in steps of 1/512 m.
 
 Paths are relative to the project folder and use `/`. Refused, each with a message: absolute
 paths, `..`, links that lead out of the folder, names Windows cannot store, two entries for one
-file, files whose size or SHA-256 differs, and files that are too large (scripts, effects, decals and screens 1 MiB,
+file, files whose size or SHA-256 differs, and files that are too large (scripts, effects, decals, minds and screens 1 MiB,
 animation graphs, sequences and sound banks 16 MiB, textures and sounds 256 MiB, models and data 1 GiB, 16 GiB per level). A model, animation
-graph, effect, decal, sequence or screen that points at other files needs those in the table too.
+graph, effect, decal, mind, sequence or screen that points at other files needs those in the table too.
 
 `Asset::from_file` measures a file for the table. `LevelDocument::verify_assets` checks all of
 them. `LevelDocument::read_asset` checks the bytes it returns.

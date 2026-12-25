@@ -14,6 +14,7 @@ use live_link::level_document::{
     Animation, Asset, AssetKind, Components, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity,
     Shape,
 };
+use minds::{MindDef, Plan};
 use sequence::{FileUse as SceneFile, Sequence, SequenceDef};
 
 use super::assets::Need;
@@ -81,6 +82,9 @@ pub struct LoadedLevel {
     pub banks: LevelSoundBanks,
     pub effects: BTreeMap<String, Arc<LoadedEffect>>,
     pub decals: BTreeMap<String, Arc<LoadedDecal>>,
+    /// What characters do and when, as in the files until all of them are there.
+    pub(super) mind_files: BTreeMap<String, MindDef>,
+    pub minds: BTreeMap<String, Arc<Plan>>,
     /// Menus and displays that were made in an editor. They name files as the level does.
     pub screens: BTreeMap<String, Arc<ScreenDef>>,
     /// Cutscenes. They name files as the level does.
@@ -179,6 +183,7 @@ enum Loaded {
     Graph(GraphDef),
     Effect(LoadedEffect),
     Decal(LoadedDecal),
+    Mind(MindDef),
     Screen(ScreenDef),
     Sequence(SequenceDef),
     Bank(SoundBank),
@@ -230,6 +235,8 @@ impl Loader {
             banks: LevelSoundBanks::default(),
             effects: BTreeMap::new(),
             decals: BTreeMap::new(),
+            mind_files: BTreeMap::new(),
+            minds: BTreeMap::new(),
             screens: BTreeMap::new(),
             sequences: BTreeMap::new(),
             ground: terrain.filter(|t| t.file.is_none()).map(Ground::new),
@@ -252,6 +259,7 @@ impl Loader {
                     | AssetKind::Animation
                     | AssetKind::Effect
                     | AssetKind::Decal
+                    | AssetKind::Mind
                     | AssetKind::Screen
                     | AssetKind::Sequence
                     | AssetKind::SoundBank
@@ -263,6 +271,7 @@ impl Loader {
             Err(error) => problems.push(format!("level `{name}`: {error}")),
         }
         loaded.make_sequences(&sequences, &mut problems);
+        loaded.make_minds(&mut problems);
         let unknown = heard.iter().filter_map(|sound| loaded.unknown_sound(sound));
         problems.extend(unknown.map(|problem| format!("level `{name}`: {problem}")));
         let used = loaded.used();
@@ -308,6 +317,9 @@ impl Loader {
                 }
                 Ok(Loaded::Decal(decal)) => {
                     loaded.decals.insert(asset_name, Arc::new(decal));
+                }
+                Ok(Loaded::Mind(mind)) => {
+                    loaded.mind_files.insert(asset_name, mind);
                 }
                 Ok(Loaded::Screen(screen)) => {
                     loaded.screens.insert(asset_name, Arc::new(screen));
@@ -375,6 +387,7 @@ impl Loader {
             }
             AssetKind::Effect => Loaded::Effect(LoadedEffect::new(bytes()?, picture)?),
             AssetKind::Decal => Loaded::Decal(LoadedDecal::new(bytes()?, picture)?),
+            AssetKind::Mind => Loaded::Mind(MindDef::from_json(&text()?)?),
             AssetKind::Screen => {
                 let mut screen = ScreenDef::from_json(&text()?)?;
                 screen.files_mut(&mut |what, file| {
@@ -527,7 +540,10 @@ impl LoadedLevel {
     }
 
     /// What is wrong with the names in a sound component.
-    fn unknown_sound(&self, (asset, event): &(String, Option<String>)) -> Option<String> {
+    pub(super) fn unknown_sound(
+        &self,
+        (asset, event): &(String, Option<String>),
+    ) -> Option<String> {
         if let Some(event) = event {
             // A bank that is not there has been reported already.
             let bank = self.banks.banks.get(asset)?;
@@ -868,7 +884,7 @@ impl Project {
 }
 
 /// The asset that another one names by its path from there.
-fn neighbour<'a>(
+pub(super) fn neighbour<'a>(
     level: &'a LevelDocument,
     asset: &Asset,
     file: &str,

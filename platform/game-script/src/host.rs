@@ -619,6 +619,12 @@ pub trait GameHost {
         None
     }
 
+    /// Characters that decide by themselves, for `entity:notice`, `world.noise` and the like. A game
+    /// without them answers `None`.
+    fn minds(&mut self) -> Option<&mut dyn crate::MindHost> {
+        None
+    }
+
     /// Walkers and the ground they walk on, for `entity:walk_to`, `nav.path` and the hooks of
     /// walkers. A game without them answers `None`.
     fn navigation(&mut self) -> Option<&mut dyn crate::NavHost> {

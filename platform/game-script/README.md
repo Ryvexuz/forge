@@ -315,6 +315,43 @@ end
 
 `headless::HeadlessGame` has no ground: its walkers go straight to where they are sent.
 
+## Minds and senses
+
+A `mind` in the level gives a character a tree of what it does and when
+([MINDS.md](../minds/docs/MINDS.md)), and `senses` let it see and hear others by their tags. What a
+character knows are properties of its entity: scripts change what a mind decides by, and read what it
+found out. The senses set `target`, `target_seen`, `target_at` and `heard_at`.
+
+```lua
+-- The mind has { "do": "task", "task": "strike", "with": 10 }.
+function strike(damage)
+    entity:play_animation("strike", { loop = false })
+    task.wait(0.4)
+    local target = entity:get("target")
+    if not target then
+        return false -- the task has failed
+    end
+    target:send("hurt", damage)
+end
+
+function on_event(name, data)
+    if name == "sees" then
+        entity:play_sound("alarm")
+    end
+end
+```
+
+- A task of a mind is a global function. It goes on for as long as it waits, is stopped with the node,
+  and has failed if it returns `false`.
+- `on_event` hears `sees`, `loses` and `forgets` with the entity, and `hears` with
+  `{at = point, by = entity or nil}`.
+- `entity:make_noise(metres)` and `world.noise(point, metres, {by = entity})` make a noise that
+  carries so far, and half as far through something. It has nothing to do with sounds.
+- `entity:notice(other)` tells a character about somebody it did not see, such as who has hit it.
+- `entity:sensed()` lists who it knows of: `{entity, seen, at, ago}`.
+- `entity:use_mind(name)` has it go on with another mind of the level, or with none.
+  `entity:doing()` lists what its mind is at, for displays while you work on it.
+
 ## Things that break
 
 An entity with a `breakable` line in the level comes apart where something hits it hard enough. That

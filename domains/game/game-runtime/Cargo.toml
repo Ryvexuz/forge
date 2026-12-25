@@ -21,6 +21,7 @@ game-ui = { path = "../../../platform/game-ui" }
 gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 mediaio = { path = "../../../platform/mediaio" }
+minds = { path = "../../../platform/minds" }
 navigation = { path = "../../../platform/navigation" }
 scene = { path = "../../../core/scene", default-features = false }
 sequence = { path = "../../../platform/sequence" }
