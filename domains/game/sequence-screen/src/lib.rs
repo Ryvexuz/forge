@@ -8,6 +8,7 @@
 //! `docs/CUTSCENES.md` says how it is used, and `docs/PROFESSIONALS.md` how it
 //! compares to other tools.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -497,9 +498,10 @@ impl SequenceScreen {
                 let folder = paths::folder(self.document.path());
                 let file = file.map(|file| paths::place(folder, file).unwrap_or(file.to_owned()));
                 let key = (role.name.clone(), file);
-                if !self.clips.contains_key(&key) {
-                    let found = stage.clips(&key.0, key.1.as_deref());
-                    self.clips.insert(key, found);
+                if let Entry::Vacant(place) = self.clips.entry(key) {
+                    let (role, file) = place.key();
+                    let found = stage.clips(role, file.as_deref());
+                    place.insert(found);
                 }
             }
         }

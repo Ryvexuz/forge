@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use sequence::{ClipDef, Curve, CutDef, Key as CurveKey, RoleDef, SequenceDef, SoundDef};
 use sequence_screen::{Around, Files, Rehearsal, SequenceScreen, Thing};
+use studio_ui::accesskit::TreeUpdate;
 use studio_ui::egui::{
     Event, MouseWheelSource, MouseWheelUnit, PointerButton, RawInput, TouchPhase,
 };
@@ -21,6 +22,8 @@ struct Bench {
     screen: SequenceScreen,
     level: Rehearsal,
     time: f64,
+    /// Where the ruler is, which knows about the playhead.
+    ruler: Rect,
 }
 
 impl Bench {
@@ -40,6 +43,7 @@ impl Bench {
             screen,
             level,
             time: 0.0,
+            ruler: Rect::NOTHING,
         }
     }
 
@@ -66,8 +70,19 @@ impl Bench {
         let triangles = self.ctx.tessellate(shapes, output.pixels_per_point);
         std::hint::black_box(&triangles);
         let took = start.elapsed();
+        self.look_for_ruler(output.platform_output.accesskit_update.as_ref());
         output.drop_without_applying_deltas();
         took
+    }
+
+    fn look_for_ruler(&mut self, tree: Option<&TreeUpdate>) {
+        let nodes = tree.into_iter().flat_map(|tree| &tree.nodes);
+        let mut found = nodes.filter(|(_, node)| node.label() == Some("Playhead"));
+        if let Some(bounds) = found.find_map(|(_, node)| node.bounds()) {
+            let corner = |x: f64, y: f64| pos2(x as f32, y as f32);
+            self.ruler =
+                Rect::from_min_max(corner(bounds.x0, bounds.y0), corner(bounds.x1, bounds.y1));
+        }
     }
 
     /// Frames as often as a screen shows them, like in use.
@@ -218,6 +233,9 @@ fn main() {
     report("scrolling through the tracks", bench.frames(120, scroll));
     let zoom = |at: usize| wheel(if at < 60 { 0.5 } else { -0.5 }, Modifiers::CTRL);
     report("zooming in and out", bench.frames(120, zoom));
+    // The wheel stops at the closest view, so it is now far away from the cutscene.
+    bench.screen.command("everything");
+    bench.frames(2, |_| Vec::new());
 
     // With everything open, and later all keys chosen.
     bench.screen.command("open_all");
@@ -226,10 +244,9 @@ fn main() {
     bench.screen.command("run");
     report("playing", bench.frames(180, |_| Vec::new()));
     bench.screen.command("run");
-    // The wheel may have left it far away from the cutscene.
-    bench.screen.command("everything");
     bench.frames(2, |_| Vec::new());
-    let ruler = pos2(900.0, 62.0);
+    // Below the notes, in the first half.
+    let ruler = bench.ruler.lerp_inside(vec2(0.3, 0.8));
     bench.frames(2, |_| vec![Event::PointerMoved(ruler)]);
     bench.frames(1, |_| vec![button(ruler, true)]);
     let before = bench.screen.time();
@@ -240,9 +257,11 @@ fn main() {
         }),
     );
     bench.frames(1, |_| vec![button(ruler, false)]);
+    let after = bench.screen.time();
     assert!(
-        (bench.screen.time() - before).abs() > 1.0,
-        "the playhead was not dragged"
+        (after - before).abs() > 1.0,
+        "the playhead was not dragged: from {before} to {after}, at {ruler:?} in {:?}",
+        bench.ruler
     );
 
     bench.screen.command("select_all");

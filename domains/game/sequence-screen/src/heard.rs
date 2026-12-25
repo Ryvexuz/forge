@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use game_audio::{
     AudioEngine, AudioEvent, BusId, DistanceModel, EngineConfig, EventInstanceId, EventPlayOptions,
@@ -31,8 +32,17 @@ const SEED: u64 = 0x53_43_45_4e;
 /// Opens an engine, when the first sound plays.
 pub type Open = Box<dyn FnMut() -> Result<AudioEngine, String>>;
 
-fn live() -> Result<AudioEngine, String> {
-    AudioEngine::new_live(EngineConfig::default()).map_err(|e| e.to_string())
+/// Opens the computer's output beside everything else, because that can take more than a second.
+fn live(ctx: &Context) -> Receiver<Result<AudioEngine, String>> {
+    let (done, wait) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let engine = AudioEngine::new_live(EngineConfig::default()).map_err(|e| e.to_string());
+        // Nobody waits any more if the cutscene was closed.
+        let _ = done.send(engine);
+        ctx.request_repaint();
+    });
+    wait
 }
 
 fn read_bank(root: &Path, path: &str) -> Result<SoundBank, String> {
@@ -50,7 +60,10 @@ enum Voice {
 
 /// What of a cutscene is heard now.
 pub struct Heard {
-    open: Open,
+    /// Another engine than that of the computer's output.
+    open: Option<Open>,
+    /// The computer's output, while it is being opened.
+    opening: Option<Receiver<Result<AudioEngine, String>>>,
     engine: Option<AudioEngine>,
     banks: loading::Library<SoundBank>,
     systems: BTreeMap<String, (Arc<SoundBank>, EventSystem)>,
@@ -104,7 +117,8 @@ fn source(at: [f32; 3]) -> Source3D {
 impl Heard {
     pub fn new(root: &Path) -> Self {
         Self {
-            open: Box::new(live),
+            open: None,
+            opening: None,
             engine: None,
             banks: loading::Library::new(root, read_bank),
             systems: BTreeMap::new(),
@@ -117,7 +131,8 @@ impl Heard {
     }
 
     pub fn play_through(&mut self, open: Open) {
-        self.open = open;
+        self.open = Some(open);
+        self.opening = None;
         self.engine = None;
         self.systems.clear();
         self.voices.clear();
@@ -270,7 +285,9 @@ impl Heard {
             },
             Voice::Silent => Vec::new(),
         };
-        let engine = self.running()?;
+        let Some(engine) = &mut self.engine else {
+            return Ok(());
+        };
         let frames = |seconds: f64| (seconds * f64::from(engine.sample_rate())) as u32;
         let (end, fade) = (
             engine.frame() + u64::from(frames(GRAIN)),
@@ -308,7 +325,8 @@ impl Heard {
         Ok(())
     }
 
-    /// Plays a sound that began `gone` seconds ago. `None` while its file is being read.
+    /// Plays a sound that began `gone` seconds ago. `None` while its file is being read or the
+    /// output is being opened.
     fn begin(
         &mut self,
         now: &mut Now<'_>,
@@ -318,7 +336,9 @@ impl Heard {
     ) -> Result<Option<Voice>, String> {
         let at = now.place_of(def);
         if self.engine.is_none() {
-            self.running()?;
+            if self.running(now.ctx)?.is_none() {
+                return Ok(None);
+            }
             self.listen(now);
         }
         let from = f64::from(def.start) + gone;
@@ -332,7 +352,9 @@ impl Heard {
         if from >= clip.duration_secs() {
             return Ok(Some(Voice::Silent));
         }
-        let engine = self.running()?;
+        let Some(engine) = &mut self.engine else {
+            return Ok(None);
+        };
         let id = engine.alloc_voice_id();
         let mut params = PlayParams::new(id);
         params.bus = BusId::Effects;
@@ -347,9 +369,23 @@ impl Heard {
         Ok(Some(Voice::Plain(id)))
     }
 
-    fn running(&mut self) -> Result<&mut AudioEngine, String> {
+    /// The engine, which is opened if there is none. `None` while that takes its time.
+    fn running(&mut self, ctx: &Context) -> Result<Option<&mut AudioEngine>, String> {
         if self.engine.is_none() {
-            match (self.open)() {
+            let opened = match &mut self.open {
+                Some(open) => open(),
+                None => {
+                    let opening = self.opening.get_or_insert_with(|| live(ctx));
+                    let opened = match opening.try_recv() {
+                        Ok(opened) => opened,
+                        Err(TryRecvError::Empty) => return Ok(None),
+                        Err(TryRecvError::Disconnected) => Err("it did not open".to_owned()),
+                    };
+                    self.opening = None;
+                    opened
+                }
+            };
+            match opened {
                 Ok(engine) => self.engine = Some(engine),
                 Err(problem) => {
                     // Once is enough to be told.
@@ -358,9 +394,7 @@ impl Heard {
                 }
             }
         }
-        self.engine
-            .as_mut()
-            .ok_or_else(|| "there is no sound".to_owned())
+        Ok(self.engine.as_mut())
     }
 
     fn clip(&self, now: &mut Now<'_>, path: &str) -> Result<Option<Arc<SoundData>>, String> {
@@ -395,7 +429,6 @@ impl Heard {
                 None => return Ok(None),
             }
         }
-        self.running()?;
         let Some(engine) = &mut self.engine else {
             return Ok(None);
         };

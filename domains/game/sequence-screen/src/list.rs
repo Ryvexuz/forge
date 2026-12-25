@@ -430,11 +430,11 @@ impl SequenceScreen {
                 self.click_track(Some(row.id.clone()), false, false);
                 picked = Some("key");
             }
-        } else if let Some(command) = add_command(&row.id) {
-            if button(format!("Add to {label}"), Some(Icon::Plus), false).0 {
-                self.click_track(Some(row.id.clone()), false, false);
-                picked = Some(command);
-            }
+        } else if let Some(command) = add_command(&row.id)
+            && button(format!("Add to {label}"), Some(Icon::Plus), false).0
+        {
+            self.click_track(Some(row.id.clone()), false, false);
+            picked = Some(command);
         }
         let film = self.document.now();
         let (off, locked) = (row.id.is_off(film), row.id.is_locked(film));

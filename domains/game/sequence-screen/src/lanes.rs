@@ -43,7 +43,7 @@ pub(crate) enum Drag {
         /// Where the pointer took hold.
         grabbed: f64,
         act: Act,
-        start: Film,
+        start: Box<Film>,
         chosen: Chosen,
         /// Ends of items that do not say so themselves.
         ends: BTreeMap<Item, f64>,
@@ -559,7 +559,7 @@ impl SequenceScreen {
                 false => self.targets(&chosen),
             },
             ends: ends.collect(),
-            start: film.clone(),
+            start: Box::new(film.clone()),
             chosen,
             token: self.document.token(),
             copies,

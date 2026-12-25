@@ -478,11 +478,17 @@ impl SequenceScreen {
                 false => f64::from(at) <= now + 1e-6,
             };
             let mut items = all.items.iter().filter(|i| film.at(**i).is_some_and(near));
-            let item = if after { items.next() } else { items.last() };
+            let item = match after {
+                true => items.next(),
+                false => items.next_back(),
+            };
             found = item.map(|item| Chosen::item(*item)).or_else(|| {
                 let times = self.key_times(&track);
                 let mut times = times.iter().copied().filter(|at| near(*at));
-                let at = if after { times.next() } else { times.last() }?;
+                let at = match after {
+                    true => times.next(),
+                    false => times.next_back(),
+                }?;
                 Some(self.keys_at(&track, at))
             });
         }

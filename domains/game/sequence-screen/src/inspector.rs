@@ -508,8 +508,7 @@ impl SequenceScreen {
         &mut self,
         rows: &mut Rows<'_, '_>,
         name: &str,
-        spec: NumberSpec,
-        default: Option<f64>,
+        (spec, default): (NumberSpec, Option<f64>),
         items: &[Item],
         get: impl Fn(&Film, Item) -> Option<f32>,
         set: impl Fn(&mut Film, Item, f32),
@@ -574,8 +573,7 @@ impl SequenceScreen {
         &mut self,
         rows: &mut Rows<'_, '_>,
         name: &str,
-        mut names: Vec<String>,
-        empty: Option<&str>,
+        (mut names, empty): (Vec<String>, Option<&str>),
         items: &[Item],
         get: impl Fn(&Film, Item) -> Option<String>,
         set: impl Fn(&mut Film, Item, Option<String>),
@@ -703,8 +701,7 @@ impl SequenceScreen {
         self.numbers(
             rows,
             "Length",
-            spec,
-            None,
+            (spec, None),
             items,
             Film::length,
             move |film, item, to| {
@@ -775,8 +772,7 @@ impl SequenceScreen {
             self.names(
                 rows,
                 "Clip",
-                names,
-                None,
+                (names, None),
                 items,
                 |f, i| Some(get(f, i)?.clip),
                 set,
@@ -813,8 +809,7 @@ impl SequenceScreen {
         self.numbers(
             rows,
             "Begins In It At",
-            seconds(0.0),
-            Some(0.0),
+            (seconds(0.0), Some(0.0)),
             items,
             start,
             set,
@@ -825,7 +820,7 @@ impl SequenceScreen {
             }
         };
         let speed = |film: &Film, item: Item| Some(get(film, item)?.speed);
-        self.numbers(rows, "Speed", speeds(), Some(1.0), items, speed, set);
+        self.numbers(rows, "Speed", (speeds(), Some(1.0)), items, speed, set);
         let looping = |film: &Film, item: Item| Some(get(film, item)?.looping);
         self.switches_of(rows, "Loops", items, looping, |film, item, to| {
             if let Some(clip) = clip(film, item) {
@@ -838,7 +833,14 @@ impl SequenceScreen {
             }
         };
         let blend = |film: &Film, item: Item| Some(get(film, item)?.blend_in);
-        self.numbers(rows, "Blend In", seconds(0.0), Some(0.0), items, blend, set);
+        self.numbers(
+            rows,
+            "Blend In",
+            (seconds(0.0), Some(0.0)),
+            items,
+            blend,
+            set,
+        );
         let set = |film: &mut Film, item: Item, to| {
             if let Some(clip) = clip(film, item) {
                 clip.blend_out = to;
@@ -848,8 +850,7 @@ impl SequenceScreen {
         self.numbers(
             rows,
             "Blend Out",
-            seconds(0.0),
-            Some(0.0),
+            (seconds(0.0), Some(0.0)),
             items,
             blend,
             set,
@@ -905,8 +906,7 @@ impl SequenceScreen {
         self.names(
             rows,
             "To",
-            names,
-            None,
+            (names, None),
             items,
             |f, i| Some(get(f, i)?.to),
             set,
@@ -917,8 +917,7 @@ impl SequenceScreen {
         self.names(
             rows,
             "Joint",
-            joints,
-            middle,
+            (joints, middle),
             items,
             joint,
             |film, item, to| {
@@ -948,8 +947,7 @@ impl SequenceScreen {
         self.names(
             rows,
             "Camera",
-            names,
-            game,
+            (names, game),
             items,
             camera,
             |film, item, to| {
@@ -962,8 +960,7 @@ impl SequenceScreen {
         self.numbers(
             rows,
             "Goes Over In",
-            seconds(0.0),
-            Some(0.0),
+            (seconds(0.0), Some(0.0)),
             items,
             blend,
             set,
@@ -1005,8 +1002,7 @@ impl SequenceScreen {
         self.numbers(
             rows,
             "Begins In It At",
-            seconds(0.0),
-            Some(0.0),
+            (seconds(0.0), Some(0.0)),
             items,
             start,
             set,
@@ -1014,7 +1010,7 @@ impl SequenceScreen {
         let speed = |film: &Film, item: Item| Some(film.own.shots.get(item.at)?.speed);
         let set =
             |film: &mut Film, item: Item, to| with!(film, item, shots, shot => shot.speed = to);
-        self.numbers(rows, "Speed", speeds(), Some(1.0), items, speed, set);
+        self.numbers(rows, "Speed", (speeds(), Some(1.0)), items, speed, set);
         if items.len() == 1 && button(rows, "Open the Shot", Icon::Folder) {
             self.lanes.waiting.push("open_shot");
         }
@@ -1066,8 +1062,7 @@ impl SequenceScreen {
         self.names(
             rows,
             "From",
-            names,
-            nobody,
+            (names, nobody),
             items,
             from,
             |film, item, to| {
@@ -1078,7 +1073,7 @@ impl SequenceScreen {
         let set =
             |film: &mut Film, item: Item, to| with!(film, item, sounds, sound => sound.volume = to);
         let spec = NumberSpec::percent().range(0.0, 16.0);
-        self.numbers(rows, "Volume", spec, Some(1.0), items, volume, set);
+        self.numbers(rows, "Volume", (spec, Some(1.0)), items, volume, set);
         self.starts(rows, items);
         let start = |film: &Film, item: Item| Some(get(film, item)?.start);
         let set =
@@ -1086,8 +1081,7 @@ impl SequenceScreen {
         self.numbers(
             rows,
             "Begins In It At",
-            seconds(0.0),
-            Some(0.0),
+            (seconds(0.0), Some(0.0)),
             items,
             start,
             set,
@@ -1114,8 +1108,7 @@ impl SequenceScreen {
             self.numbers(
                 rows,
                 "Fades Out In",
-                seconds(0.0),
-                Some(0.1),
+                (seconds(0.0), Some(0.1)),
                 items,
                 fade,
                 set,
@@ -1140,8 +1133,7 @@ impl SequenceScreen {
         self.names(
             rows,
             "Also Tells",
-            names,
-            nobody,
+            (names, nobody),
             items,
             to,
             |film, item, to| {
@@ -1178,8 +1170,7 @@ impl SequenceScreen {
         self.names(
             rows,
             "Who Says It",
-            names,
-            nobody,
+            (names, nobody),
             items,
             who,
             |film, item, to| {
