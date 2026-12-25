@@ -1,0 +1,151 @@
+//! Ground of many tiles that come and go, all under one id.
+
+use crate::shape::{positive, vector};
+use crate::types::{BodySpec, BodyType, Error, Id, Shape};
+use crate::world::World;
+use foundation::vec::Vec3;
+use rapier3d::parry::shape::{HeightField, HeightFieldCellStatus, HeightFieldFlags, SharedShape};
+use rapier3d::parry::utils::Array2;
+use rapier3d::prelude::*;
+use std::collections::BTreeMap;
+
+/// The shape of one tile. Making it takes a while and works on any thread, putting it into a
+/// [`World`] is quick. Copies share everything.
+#[derive(Clone)]
+pub struct GroundTile {
+    shape: SharedShape,
+}
+
+impl std::fmt::Debug for GroundTile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroundTile").finish_non_exhaustive()
+    }
+}
+
+impl GroundTile {
+    /// `heights` has `columns` values along x for each of the rows along z, and `size` is how far
+    /// the tile reaches along both. Its cells are cut as those of [`Shape::Heightfield`].
+    /// `is_hole` says for a column and a row of cells whether that cell is missing.
+    pub fn new(
+        heights: &[f32],
+        columns: usize,
+        size: [f32; 2],
+        is_hole: impl Fn(usize, usize) -> bool,
+    ) -> Result<Self, Error> {
+        let rows = heights.len().checked_div(columns).unwrap_or(0);
+        let sound = rows >= 2 && columns >= 2 && rows * columns == heights.len();
+        if !sound || !heights.iter().all(|h| h.is_finite()) {
+            return Err(Error::Invalid("ground tile"));
+        }
+        // Rapier stores the grid column by column.
+        let data = (0..columns).flat_map(|c| (0..rows).map(move |r| heights[r * columns + c]));
+        let size = Vec3::new(positive(size[0])?, 1.0, positive(size[1])?);
+        let mut field = HeightField::with_flags(
+            Array2::new(rows, columns, data.collect()),
+            vector(size),
+            HeightFieldFlags::empty(),
+        );
+        for row in 0..rows - 1 {
+            for column in 0..columns - 1 {
+                if is_hole(column, row) {
+                    field.set_cell_status(row, column, HeightFieldCellStatus::CELL_REMOVED);
+                }
+            }
+        }
+        field.set_flags(HeightFieldFlags::FIX_INTERNAL_EDGES);
+        Ok(Self {
+            shape: SharedShape::new(field),
+        })
+    }
+}
+
+impl World {
+    /// Adds fixed ground without any tiles yet.
+    pub fn add_ground(&mut self, id: Id) -> Result<(), Error> {
+        if self.contains(id) {
+            return Err(Error::Exists(id));
+        }
+        self.insert_ground(id);
+        self.grounds.insert(id, BTreeMap::new());
+        Ok(())
+    }
+
+    /// Puts a tile into the ground, with its middle at `at`. `key` is up to the caller. A tile that
+    /// has the same one is replaced, and what lies on it stays there if the new one is under it.
+    pub fn put_ground_tile(
+        &mut self,
+        id: Id,
+        key: [u32; 2],
+        tile: &GroundTile,
+        at: Vec3,
+    ) -> Result<(), Error> {
+        if !crate::shape::finite(at) {
+            return Err(Error::Invalid("place of a ground tile"));
+        }
+        let body = self.ground_body(id)?;
+        self.take_ground_tile(id, key)?;
+        let usual = BodySpec::new(Shape::Sphere { radius: 1.0 }, BodyType::Static, Vec3::ZERO);
+        let collider = ColliderBuilder::new(tile.shape.clone())
+            // Nothing moves it, and Rapier would add its mass up.
+            .density(0.0)
+            .translation(vector(at))
+            .friction(usual.friction)
+            .restitution(usual.bounce)
+            .active_events(ActiveEvents::COLLISION_EVENTS)
+            .collision_groups(self.groups(usual.layer));
+        let collider = self.rapier.insert_collider(collider, Some(body));
+        self.owners.insert(collider, id);
+        if let Some(tiles) = self.grounds.get_mut(&id) {
+            tiles.insert(key, collider);
+        }
+        self.refresh(collider);
+        Ok(())
+    }
+
+    /// Takes a tile out of the ground. Returns whether there was one.
+    pub fn take_ground_tile(&mut self, id: Id, key: [u32; 2]) -> Result<bool, Error> {
+        let tiles = self.grounds.get_mut(&id).ok_or(Error::Unknown(id))?;
+        let Some(collider) = tiles.remove(&key) else {
+            return Ok(false);
+        };
+        self.wake_neighbours(collider);
+        // What still touches another tile goes on touching the ground.
+        let touched: Vec<Id> = (self.rapier.narrow_phase.contact_pairs_with(collider))
+            .filter_map(|pair| {
+                let other = if pair.collider1 == collider {
+                    pair.collider2
+                } else {
+                    pair.collider1
+                };
+                let left = !self.touches_ground(id, other, collider);
+                self.owners.get(&other).copied().filter(|_| left)
+            })
+            .collect();
+        for other in touched {
+            self.look_again((id, other));
+        }
+        self.rapier.remove_collider(collider);
+        self.owners.remove(&collider);
+        Ok(true)
+    }
+
+    /// Whether something touches a tile of the ground other than `except`.
+    pub(crate) fn touches_ground(
+        &self,
+        id: Id,
+        other: ColliderHandle,
+        except: ColliderHandle,
+    ) -> bool {
+        self.grounds.contains_key(&id)
+            && (self.rapier.narrow_phase.contact_pairs_with(other)).any(|pair| {
+                let tile = if pair.collider1 == other {
+                    pair.collider2
+                } else {
+                    pair.collider1
+                };
+                tile != except
+                    && pair.has_any_active_contact()
+                    && self.owners.get(&tile) == Some(&id)
+            })
+    }
+}

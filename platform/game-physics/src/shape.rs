@@ -39,7 +39,7 @@ pub(crate) fn finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
-fn positive(value: f32) -> Result<f32, Error> {
+pub(crate) fn positive(value: f32) -> Result<f32, Error> {
     if value.is_finite() && value > 0.0 {
         Ok(value)
     } else {

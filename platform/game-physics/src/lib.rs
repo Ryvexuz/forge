@@ -1,7 +1,8 @@
 //! Rigid-body simulation for games, on Rapier.
 //!
 //! The game names every object with its own `u64` entity id. Bodies, sensors,
-//! characters and vehicles share that id space, one collider each.
+//! characters and vehicles share that id space, one collider each. Only ground
+//! can have many, one for each of its tiles.
 //!
 //! The same calls in the same order give the same results, bit for bit, on the
 //! same build and for any thread count. With the `cross-platform-determinism`
@@ -25,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 mod character;
+mod ground;
 mod joint;
 mod mesh;
 mod query;
@@ -34,6 +36,7 @@ mod types;
 mod vehicle;
 mod world;
 
+pub use ground::GroundTile;
 pub use mesh::{Mesh, Prepared};
 pub use types::*;
 pub use world::World;

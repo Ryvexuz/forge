@@ -61,6 +61,8 @@ pub struct World {
     pub(crate) entities: BTreeMap<Id, Entity>,
     /// Which entity a collider belongs to. Only ever looked up.
     pub(crate) owners: HashMap<ColliderHandle, Id>,
+    /// The tiles of ground that comes in tiles.
+    pub(crate) grounds: BTreeMap<Id, BTreeMap<[u32; 2], ColliderHandle>>,
     pub(crate) characters: BTreeMap<Id, Character>,
     pub(crate) vehicles: BTreeMap<Id, Vehicle>,
     pub(crate) joints: BTreeMap<u64, Joint>,
@@ -110,6 +112,7 @@ impl World {
             rapier,
             entities: BTreeMap::new(),
             owners: HashMap::new(),
+            grounds: BTreeMap::new(),
             characters: BTreeMap::new(),
             vehicles: BTreeMap::new(),
             joints: BTreeMap::new(),
@@ -235,6 +238,33 @@ impl World {
         self.refresh(collider);
     }
 
+    /// A fixed body for ground, without a collider.
+    pub(crate) fn insert_ground(&mut self, id: Id) {
+        let body = self.rapier.bodies.insert(RigidBodyBuilder::fixed());
+        self.entities.insert(
+            id,
+            Entity {
+                body,
+                collider: ColliderHandle::invalid(),
+                kind: Kind::Static,
+                scale: Vec3::ONE,
+                source: None,
+                weighed: false,
+                target: None,
+                drive: None,
+                spin: None,
+            },
+        );
+    }
+
+    pub(crate) fn ground_body(&self, id: Id) -> Result<RigidBodyHandle, Error> {
+        let entity = self.entities.get(&id);
+        entity
+            .filter(|_| self.grounds.contains_key(&id))
+            .map(|entity| entity.body)
+            .ok_or(Error::Unknown(id))
+    }
+
     pub(crate) fn groups(&self, layer: Layer) -> InteractionGroups {
         InteractionGroups::new(
             Group::from_bits_truncate(layer.bit()),
@@ -244,7 +274,7 @@ impl World {
     }
 
     /// Lets queries see a collider that was added or moved since the last step.
-    fn refresh(&mut self, collider: ColliderHandle) {
+    pub(crate) fn refresh(&mut self, collider: ColliderHandle) {
         // Only this one: Rapier's own way goes over every body moved since the
         // last step, which makes adding many cost the square of their number.
         let Some(c) = self.rapier.colliders.get_mut(collider) else {
@@ -262,7 +292,7 @@ impl World {
     }
 
     /// Wakes whatever rests against a collider that is about to move or vanish.
-    fn wake_neighbours(&mut self, collider: ColliderHandle) {
+    pub(crate) fn wake_neighbours(&mut self, collider: ColliderHandle) {
         let bodies: Vec<RigidBodyHandle> = self
             .rapier
             .narrow_phase
@@ -286,8 +316,26 @@ impl World {
     pub fn remove(&mut self, id: Id) -> Result<(), Error> {
         let entity = self.entities.remove(&id).ok_or(Error::Unknown(id))?;
         self.wake_neighbours(entity.collider);
+        let tiles: Vec<_> = self
+            .grounds
+            .get(&id)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .copied()
+            .collect();
+        for tile in tiles {
+            self.wake_neighbours(tile);
+        }
         self.rapier.remove_body(entity.body);
         self.owners.remove(&entity.collider);
+        for collider in self
+            .grounds
+            .remove(&id)
+            .into_iter()
+            .flat_map(BTreeMap::into_values)
+        {
+            self.owners.remove(&collider);
+        }
         self.characters.remove(&id);
         for character in self.characters.values_mut() {
             character.lose_ground(id);
@@ -618,6 +666,17 @@ impl World {
         self.characters.contains_key(&a) || self.characters.contains_key(&b)
     }
 
+    /// Two that touched are looked at again in the next step. What they touched with is gone.
+    pub(crate) fn look_again(&mut self, (a, b): (Id, Id)) {
+        let pair = (a.min(b), a.max(b));
+        // Characters find out by their distance.
+        if !self.of_a_character(pair)
+            && let Some(sensor) = self.touching.remove(&pair)
+        {
+            self.recheck.insert(pair, sensor);
+        }
+    }
+
     fn began(&mut self, first: ColliderHandle, second: ColliderHandle) {
         let Some((pair, sensor)) = self.key(first, second) else {
             return;
@@ -682,6 +741,13 @@ impl World {
             return;
         };
         if !sensor && self.of_a_character(pair) {
+            return;
+        }
+        let other_tile = |ground: ColliderHandle, other| {
+            let id = self.owners.get(&ground);
+            id.is_some_and(|id| self.touches_ground(*id, other, ground))
+        };
+        if other_tile(first, second) || other_tile(second, first) {
             return;
         }
         if let Some(sensor) = self.touching.remove(&pair) {
