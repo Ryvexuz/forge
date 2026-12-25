@@ -31,12 +31,25 @@ end
 Each entity gets its own copy of the global variables. All entities with the same script share one
 interpreter; different scripts have separate ones and talk through events and properties.
 `require("./lib/x")` starts at the file's folder, `require("lib/x")` at the project folder. Every
-module has to be in the asset table of the level.
+module has to be in the asset table of the level. The level editor puts it there when a script that
+requires it is used, saved or played.
 
-## Editor support
+## Checking and writing
 
-With the Luau Language Server, pass `types/forge.d.luau` as definition file and put a `.luaurc` like
-the one of `examples/key_and_door` in the project. Check a project without an editor:
+The level editor checks all scripts of a project while they are written, and lists what is wrong
+under Messages before anybody plays. It does so with Luau's own type checker, which `script-check`
+brings along with `types/forge.d.luau`. A game with mistakes in its scripts can still be played.
+
+How much counts as a mistake is up to the project. A script without types gets the mistakes that are
+certain: names that do not exist, functions called with the wrong things, settings of the wrong type,
+values that do not fit what the script itself declares. `--!strict` in the first lines, or
+`"languageMode": "strict"` in a `.luaurc` in the folder or above it, reports everything that types
+can tell, such as a value that may be `nil`. `--!nocheck` turns the check off for one script.
+`examples/key_and_door` is strict. The parameters of functions that the game calls, such as
+`on_trigger_enter(other)`, have their types without being written down.
+
+Other editors can do the same with the Luau Language Server. Pass `types/forge.d.luau` as definition
+file:
 
 ```text
 luau-lsp analyze --platform=standard --definitions=types/forge.d.luau --base-luaurc=.luaurc scripts

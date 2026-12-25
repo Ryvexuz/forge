@@ -55,6 +55,7 @@ pub use sequence::{SequenceHost, SequenceNow, SequenceRequest};
 pub use shared::ScriptLimits;
 pub use sight::{ControlName, Device, Finish, SightHost};
 pub use value::ScriptValue;
+pub use vm::{HOOKS, REMOVED, required_path, requires};
 
 /// Type definitions of the script API for editors, in the format `luau-lsp` reads.
 pub const TYPE_DEFINITIONS: &str = include_str!("../types/forge.d.luau");
