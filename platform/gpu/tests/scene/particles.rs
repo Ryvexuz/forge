@@ -415,6 +415,73 @@ fn many_particles_give_the_same_picture_twice_in_both_formats() {
 }
 
 #[test]
+fn many_particles_lie_over_each_other_as_few_do() {
+    // Many are drawn in tiles, which must not show. Few are not.
+    const GROUP: usize = 1000;
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let random = |i: usize, k: u32| {
+        let mixed = (i as u32 * 8 + k + 1).wrapping_mul(2_654_435_761);
+        ((mixed ^ (mixed >> 15)).wrapping_mul(2_246_822_519) >> 8) as f32 / (1 << 24) as f32
+    };
+    let facings = [
+        Facing::Camera,
+        Facing::Upright,
+        Facing::Velocity { stretch: 0.4 },
+        Facing::Flat,
+    ];
+    // Up to 20 pixels wide, and wide enough for the half-size layer.
+    for (width, size) in [(0.05, (400, 300)), (0.3, (1100, 700))] {
+        for facing in facings {
+            let all: Vec<Particle> = (0..3 * GROUP)
+                .map(|i| {
+                    let away = 34.0 - 0.01 * i as f32;
+                    let [x, y] = [0, 1].map(|k| (random(i, k) - 0.5) * away);
+                    let [r, g, b] = [2, 3, 4].map(|k| random(i, k));
+                    Particle {
+                        position: [x * 1.5, y, 10.0 - away],
+                        size: width * away * (0.6 + 0.4 * random(i, 5)),
+                        aspect: 0.5 + random(i, 6),
+                        angle: 6.0 * random(i, 7),
+                        velocity: [r - 0.5, g - 0.5, b - 0.5],
+                        color: [r, g, b, 0.6],
+                        ..Particle::default()
+                    }
+                })
+                .collect();
+            let look = ParticleLook {
+                facing,
+                ..ParticleLook::default()
+            };
+            let apart: Vec<ParticleBatch> = all
+                .chunks(GROUP)
+                .map(|some| ParticleBatch {
+                    bounds: (some[GROUP / 2].position, 60.0),
+                    ..around(look, some)
+                })
+                .collect();
+            let mut mixed = all.clone();
+            for i in 0..mixed.len() {
+                mixed.swap(i, (random(i, 0) * all.len() as f32) as usize);
+            }
+            let one = [ParticleBatch {
+                bounds: ([0.0, 0.0, -10.0], 60.0),
+                ..around(look, &mixed)
+            }];
+            let [few, many] = [&apart[..], &one[..]].map(|batches| {
+                let mut frame = Frame::new(FRONT, night());
+                frame.particles = batches;
+                scene.capture(&frame, size.0, size.1).unwrap()
+            });
+            let lit = few.rgba.chunks(4).filter(|p| p[..3] != [0; 3]).count();
+            assert!(lit * 4 > few.rgba.len() / 4, "{lit}");
+            let other = few.rgba.iter().zip(&many.rgba).filter(|(a, b)| a != b);
+            assert_eq!(other.count(), 0, "{facing:?} {width}");
+        }
+    }
+}
+
+#[test]
 fn large_smoke_at_half_size_keeps_clean_edges() {
     let _gpu = serial();
     // A bright pole in front of dark smoke, and smoke in front of another one.

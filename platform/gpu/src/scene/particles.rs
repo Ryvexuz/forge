@@ -4,7 +4,7 @@ use super::marks::covered;
 use super::model::Picture;
 use super::pipelines::{DEPTH, Layouts, ModelPipelines, PuffPipelines, VEIL};
 use super::renderer::{Stream, bind, color_target, extent, texture};
-use super::{Blend, Facing, ParticleBatch, ParticleLook, RibbonBatch, Vec3, dot, sub};
+use super::{Blend, Facing, Particle, ParticleBatch, ParticleLook, RibbonBatch, Vec3, dot, sub};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use std::ops::Range;
@@ -49,6 +49,8 @@ pub(super) struct Layer {
     color: wgpu::TextureView,
     /// Of the scene, with one sample.
     depth: wgpu::TextureView,
+    /// All of its pixels.
+    whole: [u32; 4],
     /// What the depth comes from.
     lower: wgpu::BindGroup,
     over: wgpu::BindGroup,
@@ -83,6 +85,7 @@ impl Layer {
         ];
         let from = [globals, TextureView(scene.depth)];
         Self {
+            whole: [0, 0, size.width, size.height],
             lower: bind(device, "layer depth", &layouts.distance, &from),
             over: bind(device, "veil", &layouts.veil, &all[..4]),
             resolve: bind(device, "veiled", &layouts.veiled, &all),
@@ -121,6 +124,14 @@ fn area<'a>(clouds: impl Iterator<Item = &'a Cloud> + Clone) -> [u32; 4] {
     [from[0], from[1], to[0] - from[0], to[1] - from[1]]
 }
 
+/// A part of the picture and what is drawn in it.
+#[derive(Clone, Debug, PartialEq)]
+struct Tile {
+    /// Left, top, width and height in pixels of the layer. `None` for all of it.
+    pixels: Option<[u32; 4]>,
+    instances: Range<u32>,
+}
+
 /// Everything of one look, ready to draw.
 pub(super) struct Cloud {
     /// Distance along the view.
@@ -130,7 +141,7 @@ pub(super) struct Cloud {
     /// Pixels that hold all of it: left, top, width and height.
     area: [u32; 4],
     ribbon: bool,
-    count: u32,
+    tiles: Vec<Tile>,
     group: wgpu::BindGroup,
 }
 
@@ -145,6 +156,7 @@ struct Part<'a> {
     half: bool,
     area: [u32; 4],
     ribbon: bool,
+    tiles: Vec<Tile>,
 }
 
 pub(super) struct Particles {
@@ -155,6 +167,7 @@ pub(super) struct Particles {
     points: Stream,
     order: Stream,
     sorter: Sorter,
+    tiler: Tiler,
 }
 
 impl Particles {
@@ -166,6 +179,7 @@ impl Particles {
             points: Stream::new("particles"),
             order: Stream::new("particle order"),
             sorter: Sorter::new(),
+            tiler: Tiler::new(),
         }
     }
 
@@ -234,6 +248,7 @@ impl Particles {
             area.filter(|_| count > 0)
         };
         let pixels = 0.5 * scene.size.1 as f32 / view.tan[1];
+        let project = Projection::new(view, scene.size);
         let mut parts: Vec<Part> = Vec::new();
         let mut order = Vec::new();
         for batch in particles {
@@ -241,24 +256,39 @@ impl Particles {
                 continue;
             };
             let from = order.len();
-            let depths = batch.particles.iter().map(|p| (along(p.position), p.size));
-            // Behind the eye there is nothing to draw, and light adds up the same in any order.
+            // Behind the eye there is nothing to draw.
             let (mut covers, mut wide) = (0.0_f32, 0.0_f32);
-            let mut shown = |(z, size): (f32, f32)| {
-                if !(z.is_finite() && (view.parallel || z > 0.0) && size > 0.0) {
+            self.tiler.spots.clear();
+            let spots = &mut self.tiler.spots;
+            let depths = (0..).zip(batch.particles).filter_map(|(i, p)| {
+                let z = along(p.position);
+                let shown = z.is_finite() && (view.parallel || z > 0.0) && p.size > 0.0;
+                spots.push(if shown {
+                    project.spot(p, z, batch.look.facing)
+                } else {
+                    Spot::default()
+                });
+                if !shown {
                     return None;
                 }
-                let across = pixels * size / if view.parallel { 1.0 } else { z.max(size) };
+                let across = pixels * p.size / if view.parallel { 1.0 } else { z.max(p.size) };
                 covers += across * across;
                 wide += across * across * across;
-                Some(z)
-            };
-            let depths = (0..).zip(depths).filter_map(|(i, d)| Some((shown(d)?, i)));
-            if batch.look.blend == Blend::Add {
+                Some((z, i))
+            });
+            // Light adds up the same in any order.
+            let adds = batch.look.blend == Blend::Add;
+            if adds {
                 order.extend(depths.map(|(_, i)| i));
             } else {
                 self.sorter.back_to_front(depths, &mut order);
             }
+            // The width at the average pixel that they cover.
+            let width = wide / covers.max(f32::MIN_POSITIVE);
+            let half = width > LARGE_PX;
+            let tiles = self
+                .tiler
+                .split(&mut order, from, scene.size, (width, half, adds));
             let bytes = cast_slice(batch.particles);
             let depth = along(batch.bounds.0);
             parts.push(Part {
@@ -266,10 +296,10 @@ impl Particles {
                 look: batch.look,
                 order: from..order.len(),
                 depth,
-                // The width at the average pixel that they cover.
-                half: wide > LARGE_PX * covers,
+                half,
                 area,
                 ribbon: false,
+                tiles,
             });
         }
         for batch in ribbons {
@@ -301,6 +331,10 @@ impl Particles {
                 half: false,
                 area,
                 ribbon: true,
+                tiles: vec![Tile {
+                    pixels: None,
+                    instances: 0..(order.len() - from) as u32,
+                }],
             });
         }
         parts.retain(|part| !part.order.is_empty());
@@ -308,7 +342,15 @@ impl Particles {
         let mut turns = 0;
         let mut last = None;
         for part in parts.iter_mut().rev() {
-            part.half &= turns < TURNS;
+            // Tiles are in pixels of the layer.
+            if part.half && turns >= TURNS {
+                part.half = false;
+                let size = scene.size;
+                for pixels in part.tiles.iter_mut().filter_map(|t| t.pixels.as_mut()) {
+                    let [x, y, width, height] = pixels.map(|v| v * 2);
+                    *pixels = [x, y, width.min(size.0 - x), height.min(size.1 - y)];
+                }
+            }
             turns += usize::from(last.replace(part.half) != Some(part.half));
         }
         if parts.is_empty() {
@@ -354,7 +396,7 @@ impl Particles {
                 half: part.half,
                 area: part.area,
                 ribbon: part.ribbon,
-                count: part.order.len() as u32,
+                tiles: part.tiles,
                 group,
             });
         }
@@ -420,7 +462,11 @@ impl Particles {
                 &pipelines.particles
             });
             pass.set_bind_group(2, &cloud.group, &[]);
-            pass.draw(0..4, 0..cloud.count);
+            for tile in &cloud.tiles {
+                let [x, y, width, height] = tile.pixels.unwrap_or(layer.whole);
+                pass.set_scissor_rect(x, y, width, height);
+                pass.draw(0..4, tile.instances.clone());
+            }
         }
     }
 
@@ -483,6 +529,179 @@ fn pack(part: &Part, picture: Option<[u32; 2]>, first: u32) -> Packed {
     }
 }
 
+/// Where a particle is in the picture: its middle and how far it reaches, in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Spot {
+    at: [f32; 2],
+    reach: f32,
+}
+
+struct Projection<'a> {
+    view: &'a View,
+    /// Half the size of the picture, and pixels per metre at one metre.
+    middle: [f32; 2],
+    scale: [f32; 2],
+}
+
+impl<'a> Projection<'a> {
+    fn new(view: &'a View, (width, height): (u32, u32)) -> Self {
+        let middle = [width, height].map(|v| v as f32 * 0.5);
+        Self {
+            view,
+            middle,
+            scale: [middle[0] / view.tan[0], -middle[1] / view.tan[1]],
+        }
+    }
+
+    /// Holds all of a particle at a distance along the view, however it is turned.
+    fn spot(&self, p: &Particle, away: f32, facing: Facing) -> Spot {
+        let rel = sub(p.position, self.view.eye);
+        let [x, y] = [self.view.right, self.view.up].map(|axis| dot(rel, axis));
+        let mut tall = p.size * p.aspect.abs();
+        if let Facing::Velocity { stretch } = facing {
+            tall += dot(p.velocity, p.velocity).sqrt() * stretch.max(0.0);
+        }
+        let radius = 0.5 * p.size.hypot(tall);
+        if self.view.parallel {
+            return Spot {
+                at: [
+                    self.middle[0] + x * self.scale[0],
+                    self.middle[1] + y * self.scale[1],
+                ],
+                reach: radius * self.scale[0],
+            };
+        }
+        // What faces the camera is as far away everywhere. The rest can lean towards the eye, and
+        // looks larger and farther from the middle of the picture there.
+        let near = match facing {
+            Facing::Camera => away,
+            _ => (away - radius).max(self.view.near),
+        };
+        let lean = (1.0 / near - 1.0 / away) * x.hypot(y);
+        Spot {
+            at: [
+                self.middle[0] + x / away * self.scale[0],
+                self.middle[1] + y / away * self.scale[1],
+            ],
+            reach: (radius / near + lean) * self.scale[0],
+        }
+    }
+}
+
+/// Puts particles that are next to each other in the picture next to each other in the order. A
+/// graphics card spends several times as long on small ones that jump about.
+struct Tiler {
+    /// For each particle of a batch.
+    spots: Vec<Spot>,
+    sorted: Vec<u32>,
+    starts: Vec<u32>,
+}
+
+/// Fewer particles than this stay as they are.
+const TILED: usize = 1024;
+
+impl Tiler {
+    const fn new() -> Self {
+        Self {
+            spots: Vec::new(),
+            sorted: Vec::new(),
+            starts: Vec::new(),
+        }
+    }
+
+    /// Splits `order` from `from` on into tiles of the picture. Each holds all that reaches into it
+    /// in the order it had, and is drawn without touching its neighbours, so the picture stays the
+    /// same. Where the order does not matter, each particle goes to one tile, and all are drawn at
+    /// once.
+    fn split(
+        &mut self,
+        order: &mut Vec<u32>,
+        from: usize,
+        size: (u32, u32),
+        (width, half, any_order): (f32, bool, bool),
+    ) -> Vec<Tile> {
+        let count = order.len() - from;
+        let whole = |count: usize| {
+            vec![Tile {
+                pixels: None,
+                instances: 0..count as u32,
+            }]
+        };
+        // Few of them reach over the border of a tile that is much larger than they are.
+        let side = (width * 4.0).clamp(64.0, 4096.0) as u32;
+        let side = side.next_power_of_two();
+        let grid = [size.0.div_ceil(side), size.1.div_ceil(side)];
+        if count < TILED || grid[0] * grid[1] < 4 {
+            return whole(count);
+        }
+        let spots = &self.spots;
+        // The first and last column and row, or none out of view.
+        let reached = |i: u32| {
+            let spot = spots[i as usize];
+            // Room for a texel of the smaller layer.
+            let reach = if any_order { 0.0 } else { spot.reach + 2.0 };
+            let span = |k: usize| {
+                let last = grid[k] as f32 - 1.0;
+                let [a, b] = [-reach, reach].map(|r| ((spot.at[k] + r) / side as f32).floor());
+                if any_order {
+                    return Some([a.clamp(0.0, last) as u32; 2]);
+                }
+                (b >= 0.0 && a <= last).then(|| [a.max(0.0) as u32, b.min(last) as u32])
+            };
+            Some((span(0)?, span(1)?))
+        };
+        self.sorted.clear();
+        self.sorted.extend_from_slice(&order[from..]);
+        self.starts.clear();
+        self.starts.resize((grid[0] * grid[1]) as usize + 1, 0);
+        for ([left, right], [top, bottom]) in self.sorted.iter().filter_map(|i| reached(*i)) {
+            for y in top..=bottom {
+                for x in left..=right {
+                    self.starts[(y * grid[0] + x) as usize + 1] += 1;
+                }
+            }
+        }
+        let mut sum = 0;
+        for start in &mut self.starts {
+            sum += *start;
+            *start = sum;
+        }
+        // A few very large ones among many small ones would be drawn many times.
+        if sum as usize > count * 2 {
+            return whole(count);
+        }
+        order.resize(from + sum as usize, 0);
+        let mut next = self.starts.clone();
+        for i in &self.sorted {
+            if let Some(([left, right], [top, bottom])) = reached(*i) {
+                for y in top..=bottom {
+                    for x in left..=right {
+                        let slot = &mut next[(y * grid[0] + x) as usize];
+                        order[from + *slot as usize] = *i;
+                        *slot += 1;
+                    }
+                }
+            }
+        }
+        if any_order {
+            return whole(sum as usize);
+        }
+        let shift = u32::from(half);
+        let size = [size.0, size.1].map(|v| v.div_ceil(1 << shift));
+        let side = side >> shift;
+        (0..grid[0] * grid[1])
+            .filter_map(|t| {
+                let instances = self.starts[t as usize]..self.starts[t as usize + 1];
+                let [x, y] = [t % grid[0] * side, t / grid[0] * side];
+                (!instances.is_empty()).then(|| Tile {
+                    pixels: Some([x, y, side.min(size[0] - x), side.min(size[1] - y)]),
+                    instances,
+                })
+            })
+            .collect()
+    }
+}
+
 /// Sorts by distance with two rounds of 256 buckets, over 65536 even steps between the
 /// nearest and the farthest. Things at the same step keep their order.
 struct Sorter {
@@ -536,7 +755,7 @@ impl Sorter {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Particle, RibbonPoint};
+    use super::super::RibbonPoint;
     use super::*;
 
     #[test]
