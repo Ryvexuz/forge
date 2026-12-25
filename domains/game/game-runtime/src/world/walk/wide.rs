@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use foundation::vec::Vec3;
 use live_link::land::{Land, LandTile, TILE, TILE_POINTS, TileId};
-use navigation::Geometry;
+use navigation::{Geometry, Sorter};
 
 use super::super::crew::Task;
 use super::super::solid::Key;
+use super::{Laid, sort};
 
 /// Pieces along a side of a tile. Sorting a piece into the surfaces is work of the game's own
 /// thread, so none is large.
@@ -133,7 +134,7 @@ impl Raster {
 #[derive(Debug)]
 pub struct Cut {
     tile: Arc<LandTile>,
-    pieces: VecDeque<(Piece, Arc<Geometry>)>,
+    pieces: VecDeque<(Piece, Laid)>,
 }
 
 /// All pieces of a tile.
@@ -144,15 +145,16 @@ fn pieces_of([column, row]: Key) -> impl Iterator<Item = Piece> {
         .flat_map(move |z| all.clone().map(move |x| [first[0] + x, first[1] + z]))
 }
 
-/// Reads a tile and cuts it, on any thread.
-fn cut(land: &Land, raster: Raster, key: Key) -> Result<Cut, String> {
+/// Reads a tile, cuts it and sorts the pieces for all surfaces, on any thread.
+fn cut(land: &Land, raster: Raster, key: Key, sorters: &[Sorter]) -> Result<Cut, String> {
     let [column, row] = key.map(|n| n as usize);
     let level = 0;
     let tile = land.tile(TileId { level, column, row })?;
-    let pieces = pieces_of(key).map(|piece| (piece, Arc::new(raster.cut(&tile, piece))));
+    let pieces = pieces_of(key).map(|piece| (piece, raster.cut(&tile, piece)));
     let pieces = pieces.filter(|(_, geometry)| !geometry.triangles.is_empty());
+    let pieces = pieces.map(|(piece, geometry)| Ok((piece, sort(sorters, geometry)?)));
     Ok(Cut {
-        pieces: pieces.collect(),
+        pieces: pieces.collect::<Result<_, String>>()?,
         tile,
     })
 }
@@ -161,7 +163,7 @@ fn cut(land: &Land, raster: Raster, key: Key) -> Result<Cut, String> {
 #[derive(Debug, Default, PartialEq)]
 pub struct Next {
     pub gone: Vec<Piece>,
-    pub new: Vec<(Piece, Arc<Geometry>)>,
+    pub new: Vec<(Piece, Laid)>,
     pub problem: Option<String>,
 }
 
@@ -208,6 +210,7 @@ impl Wide {
         solid: &BTreeSet<Key>,
         most: usize,
         away: impl Fn(Key) -> f32,
+        sorters: &[Sorter],
         run: Option<&dyn Fn(Work) -> Task<Result<Cut, String>>>,
     ) -> Next {
         let mut next = Next::default();
@@ -230,7 +233,8 @@ impl Wide {
                     .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                 if let Some((_, key)) = first {
                     let (land, raster) = (self.land.clone(), self.raster);
-                    let work = move || cut(&land, raster, key);
+                    let sorters = sorters.to_vec();
+                    let work = move || cut(&land, raster, key, &sorters);
                     match run {
                         Some(run) => self.cutting = Some((key, run(Box::new(work)))),
                         None => done = Some((key, work())),
@@ -307,10 +311,10 @@ mod tests {
     fn the_pieces_of_a_tile_have_its_shape_and_its_holes() {
         let land = hilly();
         let raster = Raster::new(&land, 512.0);
-        let cut = cut(&land, raster, [1, 0]).unwrap();
-        assert_eq!(cut.pieces.len(), PIECES * PIECES);
+        let tile = land.tile(raster.tile_of([4, 0])).unwrap();
         let mut triangles = 0;
-        for (_, geometry) in &cut.pieces {
+        for piece in pieces_of([1, 0]) {
+            let geometry = raster.cut(&tile, piece);
             triangles += geometry.triangles.len();
             for &at in &geometry.vertices {
                 assert!((0.0..=256.0).contains(&at.x) && (-256.0..=0.0).contains(&at.z));
@@ -326,7 +330,7 @@ mod tests {
         assert_eq!(triangles, 2 * TILE * TILE - 2);
         for (x, z) in [(0.0, -256.0), (100.3, -77.7), (255.0, -0.5), (31.0, -30.2)] {
             let at = Vec3::new(x, 0.0, z);
-            let height = raster.height(&cut.tile, [1, 0], at);
+            let height = raster.height(&tile, [1, 0], at);
             let exact = land.height([f64::from(x + 256.0) / 2.0, f64::from(z + 256.0) / 2.0]);
             assert!((f64::from(height) - exact.unwrap()).abs() < 1e-3, "{at:?}");
         }
@@ -340,7 +344,7 @@ mod tests {
         let away = |key: Key| if key == [1, 1] { 0.0 } else { 80.0 };
         let mut count = 0;
         while !wide.holds(here) {
-            let next = wide.follow(&solid, 3, away, None);
+            let next = wide.follow(&solid, 3, away, &[], None);
             assert!(!next.new.is_empty() && next.new.len() <= 3 && next.gone.is_empty());
             count += next.new.len();
         }
@@ -350,9 +354,9 @@ mod tests {
         assert!(wide.height(here).is_some());
         assert_eq!(wide.height(-here), None);
         solid.remove(&[1, 1]);
-        let next = wide.follow(&solid, 16, away, None);
+        let next = wide.follow(&solid, 16, away, &[], None);
         assert_eq!((next.gone.len(), next.new.len()), (16, 16));
         assert!(!wide.holds(here) && wide.holds(-here));
-        assert_eq!(wide.follow(&solid, 16, away, None), Next::default());
+        assert_eq!(wide.follow(&solid, 16, away, &[], None), Next::default());
     }
 }

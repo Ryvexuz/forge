@@ -23,7 +23,7 @@ pub(crate) struct Triangle {
 }
 
 /// The settings in voxels.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Grid {
     pub cell: f32,
     pub cell_height: f32,

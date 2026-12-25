@@ -57,7 +57,7 @@ mod types;
 mod workers;
 
 pub use crowd::{AgentParams, AgentState, Crowd, CrowdSettings, Status};
-pub use mesh::{BuildReport, BuiltTile, NavMesh, TileJob};
+pub use mesh::{BuildReport, BuiltTile, NavMesh, Sorted, Sorter, TileJob};
 pub use path::{Hop, NavPoint, Path, PathError, PathPoint, Step, Wall};
 pub use tile::PolyRef;
 pub use types::*;

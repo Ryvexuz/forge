@@ -720,3 +720,52 @@ fn nothing_walks_inside_a_solid_body() {
     let ground = |z| mesh.nearest(v(6.0, 0.0, z), extent, &Filter::default());
     assert!(ground(2.5).is_none() && ground(6.0).is_some() && ground(9.5).is_none());
 }
+
+#[test]
+fn geometry_sorted_elsewhere_makes_the_same_surface() {
+    let ground = Arc::new(floor_only(40.0, 40.0));
+    let new = || NavMesh::new(AgentShape::default(), BuildSettings::default()).unwrap();
+    let (mut one, mut other) = (new(), new());
+    one.set_source(1, ground.clone()).unwrap();
+    let sorter = other.sorter();
+    let sorted = std::thread::spawn(move || sorter.sort(ground));
+    let sorted = sorted.join().unwrap().unwrap();
+    other.set_sorted(1, sorted.clone()).unwrap();
+    assert_eq!(one.pending_tiles(), other.pending_tiles());
+    one.rebuild();
+    other.rebuild();
+    assert_eq!(one.to_bytes(), other.to_bytes());
+    // Again, and nothing has changed.
+    other.set_sorted(1, sorted.clone()).unwrap();
+    assert_eq!(other.pending_tiles(), 0);
+
+    let shape = AgentShape {
+        radius: 2.0,
+        ..Default::default()
+    };
+    let mut wide = NavMesh::new(shape, BuildSettings::default()).unwrap();
+    assert!(wide.set_sorted(1, sorted).is_err());
+    assert_eq!(wide.pending_tiles(), 0);
+}
+
+#[test]
+fn what_waits_is_asked_for_a_part_of_the_surface() {
+    let mut mesh = NavMesh::new(AgentShape::default(), BuildSettings::default()).unwrap();
+    mesh.set_source(1, Arc::new(floor_only(200.0, 200.0)))
+        .unwrap();
+    mesh.rebuild();
+    let all = (v(0.0, 0.0, 0.0), v(200.0, 0.0, 200.0));
+    assert!(!mesh.waits_between(all.0, all.1));
+    let mut crate_box = Geometry::default();
+    solid(&mut crate_box, v(149.0, 0.0, 149.0), v(150.0, 1.0, 150.0));
+    mesh.set_source(2, Arc::new(crate_box)).unwrap();
+    assert!(mesh.waits_between(all.0, all.1));
+    assert!(mesh.waits_between(v(149.0, 0.0, 149.0), v(149.5, 0.0, 149.5)));
+    assert!(!mesh.waits_between(v(0.0, 0.0, 0.0), v(100.0, 0.0, 200.0)));
+    // Also while it is being built elsewhere.
+    let (jobs, _) = mesh.take_jobs(usize::MAX, &[]);
+    assert!(mesh.waits_between(all.0, all.1));
+    let built = mesh.build_jobs(jobs);
+    mesh.install_built(built);
+    assert!(!mesh.waits_between(all.0, all.1));
+}
