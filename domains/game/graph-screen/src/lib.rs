@@ -31,7 +31,7 @@ mod inspector;
 mod outline;
 mod words;
 
-pub use figure::Trial;
+pub use figure::{Library as Models, Trial, read as read_model};
 
 use canvas::Canvas;
 use document::{Document, GraphFormat};
