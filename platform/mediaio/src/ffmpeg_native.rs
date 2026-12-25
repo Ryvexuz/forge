@@ -270,6 +270,11 @@ mod dynload {
 // Verified directly against shared/native/ffmpeg-lgpl-9.1/include/libav*/*.h
 // ============================================================================
 
+/// What a file of our own does for FFmpeg.
+type ReadPacket = unsafe extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int;
+type WritePacket = unsafe extern "C" fn(*mut c_void, *const u8, c_int) -> c_int;
+type Seek = unsafe extern "C" fn(*mut c_void, i64, c_int) -> i64;
+
 pub(crate) mod ffi {
     use super::*;
 
@@ -633,9 +638,9 @@ pub(crate) struct FfmpegApi {
         buffer_size: c_int,
         write_flag: c_int,
         opaque: *mut c_void,
-        read_packet: Option<unsafe extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int>,
-        write_packet: Option<unsafe extern "C" fn(*mut c_void, *const u8, c_int) -> c_int>,
-        seek: Option<unsafe extern "C" fn(*mut c_void, i64, c_int) -> i64>,
+        read_packet: Option<ReadPacket>,
+        write_packet: Option<WritePacket>,
+        seek: Option<Seek>,
     ) -> *mut ffi::AVIOContext,
     pub avio_context_free: unsafe extern "C" fn(s: *mut *mut ffi::AVIOContext),
     pub avformat_alloc_output_context2: unsafe extern "C" fn(
