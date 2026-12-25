@@ -1,0 +1,269 @@
+//! What the files of a game say about other files, so that moving one updates the rest.
+
+use std::fs::File;
+use std::io::Read;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+
+use asset_db::catalog::{Details, Format, JsonReferences, NewFile};
+use live_link::level_document::LevelFormat;
+
+/// Everything a game project is made of, for [`asset_db::catalog::Catalog::open`].
+pub fn formats(root: &Path) -> Vec<Arc<dyn Format>> {
+    let json = |extensions, keys, project| {
+        Arc::new(JsonReferences {
+            extensions,
+            keys,
+            project,
+        })
+    };
+    vec![
+        Arc::new(LevelFormat),
+        json(&["bsanim"], &["file"], None),
+        json(&["bsfx"], &["picture"], None),
+        json(&["bsbank"], &["sound", "path"], Some(root.to_path_buf())),
+        Arc::new(Scripts),
+    ]
+}
+
+const MAX_SCRIPT: u64 = 16 * 1024 * 1024;
+
+/// Luau scripts, which name others in `require("path")`.
+struct Scripts;
+
+impl Format for Scripts {
+    fn extensions(&self) -> &[&str] {
+        &["luau"]
+    }
+
+    fn read(&self, path: &str, file: &mut File) -> Result<Details, String> {
+        let mut text = String::new();
+        file.take(MAX_SCRIPT)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        let mut details = Details::default();
+        details.number("lines", text.lines().count() as f64);
+        for at in required(&text) {
+            details.uses.extend(module(folder_of(path), &text[at]));
+        }
+        Ok(details)
+    }
+
+    fn relink(
+        &self,
+        from: &str,
+        to: &str,
+        data: &[u8],
+        files: &dyn Fn(&str) -> Option<NewFile>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let text = std::str::from_utf8(data).map_err(|_| "the script is not UTF-8")?;
+        let (mut out, mut done) = (String::with_capacity(text.len()), 0);
+        for at in required(text) {
+            let name = &text[at.clone()];
+            let Some(old) = module(folder_of(from), name) else {
+                continue;
+            };
+            let new = files(&old).map_or_else(|| old.clone(), |new| new.path);
+            let beside = name.starts_with("./") || name.starts_with("../");
+            if new == old && !(beside && folder_of(from) != folder_of(to)) {
+                continue;
+            }
+            let mut written = if beside {
+                relative(folder_of(to), &new)
+            } else {
+                new
+            };
+            if !name.ends_with(ENDING) {
+                let Some(stem) = written.strip_suffix(ENDING) else {
+                    return Err(format!("`{written}` does not end in {ENDING}"));
+                };
+                written = stem.to_owned();
+            }
+            if written.contains(['"', '\'', '\\']) || written.contains(char::is_control) {
+                return Err(format!("`{written}` cannot be written in a script"));
+            }
+            out.push_str(&text[done..at.start]);
+            out.push_str(&written);
+            done = at.end;
+        }
+        if done == 0 {
+            return Ok(None);
+        }
+        out.push_str(&text[done..]);
+        Ok(Some(out.into_bytes()))
+    }
+}
+
+const ENDING: &str = ".luau";
+
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// The file that `require` finds, as the game does it: `./` and `../` start at the folder of the
+/// script, everything else at the project.
+fn module(folder: &str, name: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    if name.starts_with("./") || name.starts_with("../") {
+        parts.extend(folder.split('/').filter(|part| !part.is_empty()));
+    }
+    for part in name.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    let mut path = parts.join("/");
+    if path.is_empty() {
+        return None;
+    }
+    if !path.ends_with(ENDING) {
+        path.push_str(ENDING);
+    }
+    Some(path)
+}
+
+fn relative(folder: &str, path: &str) -> String {
+    let folder: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
+    let parts: Vec<&str> = path.split('/').collect();
+    let shared = (folder.iter().zip(&parts[..parts.len() - 1]))
+        .take_while(|(a, b)| a == b)
+        .count();
+    let up = "../".repeat(folder.len() - shared);
+    let start = if up.is_empty() { "./" } else { &up };
+    format!("{start}{}", parts[shared..].join("/"))
+}
+
+/// Where the names in `require("name")`, `require "name"` and `require 'name'` are, without the
+/// quotes. Leaves out comments and other texts. A name that is put together while the script runs
+/// cannot be found.
+fn required(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut at = 0;
+    // Set right after `require` or `require(`.
+    let mut wanted = false;
+    while at < bytes.len() {
+        let rest = &bytes[at..];
+        match bytes[at] {
+            b'-' if rest.starts_with(b"--") => {
+                at += 2;
+                at = match long_bracket(bytes, at) {
+                    Some(end) => end,
+                    None => (bytes[at..].iter().position(|&b| b == b'\n'))
+                        .map_or(bytes.len(), |line| at + line),
+                };
+            }
+            b'[' if long_bracket(bytes, at).is_some() => {
+                at = long_bracket(bytes, at).unwrap_or(bytes.len());
+                wanted = false;
+            }
+            quote @ (b'"' | b'\'' | b'`') => {
+                let start = at + 1;
+                at = start;
+                let mut plain = quote != b'`';
+                while at < bytes.len() && bytes[at] != quote {
+                    if bytes[at] == b'\\' {
+                        plain = false;
+                        at += 1;
+                    }
+                    at += 1;
+                }
+                if wanted && plain && at < bytes.len() {
+                    found.push(start..at);
+                }
+                wanted = false;
+                at += 1;
+            }
+            b'(' | b' ' | b'\t' | b'\r' | b'\n' => at += 1,
+            b if b == b'_' || b.is_ascii_alphanumeric() => {
+                let word = rest
+                    .iter()
+                    .take_while(|b| **b == b'_' || b.is_ascii_alphanumeric());
+                let len = word.count();
+                let member = bytes[..at].last().is_some_and(|&b| b == b'.' || b == b':');
+                wanted = &rest[..len] == b"require" && !member;
+                at += len;
+            }
+            _ => {
+                wanted = false;
+                at += 1;
+            }
+        }
+    }
+    found
+}
+
+/// The end of a `[[text]]` or `[==[text]==]` that begins here.
+fn long_bracket(bytes: &[u8], at: usize) -> Option<usize> {
+    let rest = bytes.get(at..)?.strip_prefix(b"[")?;
+    let level = rest.iter().take_while(|&&b| b == b'=').count();
+    if rest.get(level) != Some(&b'[') {
+        return None;
+    }
+    let close = [&b"]"[..], &vec![b'='; level], b"]"].concat();
+    let start = at + level + 2;
+    let end = bytes[start..].windows(close.len()).position(|w| w == close);
+    Some(end.map_or(bytes.len(), |end| start + end + close.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(text: &str) -> Vec<&str> {
+        required(text).into_iter().map(|at| &text[at]).collect()
+    }
+
+    #[test]
+    fn only_real_requires_count() {
+        let text = r#"
+            local a = require("lib/a")
+            local b = require './b.luau'
+            local c = require( "../c" )
+            -- require("comment")
+            --[[ require("long
+            comment") ]] local d = require"d"
+            local e = [==[ require("text") ]==]
+            local f = "require('text')" .. other.require("member")
+            local g = required("no"), require(name), require("esc\"aped")
+        "#;
+        assert_eq!(names(text), ["lib/a", "./b.luau", "../c", "d"]);
+        assert_eq!(names("require(\"unfinished"), [""; 0]);
+    }
+
+    #[test]
+    fn names_follow_their_files() {
+        let text = "local a = require('./a') -- a\nlocal b = require(\"lib/b.luau\")\n";
+        let moved = |old: &str| {
+            let path = match old {
+                "game/a.luau" => "game/parts/a.luau",
+                "lib/b.luau" => "shared/b.luau",
+                _ => return None,
+            };
+            Some(NewFile {
+                path: path.to_owned(),
+                content: None,
+            })
+        };
+        let new = Scripts.relink("game/main.luau", "game/main.luau", text.as_bytes(), &moved);
+        let new = String::from_utf8(new.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            new,
+            "local a = require('./parts/a') -- a\nlocal b = require(\"shared/b.luau\")\n"
+        );
+        // The script itself moves, and what it names stays.
+        let new = Scripts.relink("game/main.luau", "main.luau", text.as_bytes(), &|_| None);
+        let new = String::from_utf8(new.unwrap().unwrap()).unwrap();
+        assert!(new.starts_with("local a = require('./game/a')"), "{new}");
+        assert!(new.contains("\"lib/b.luau\""), "{new}");
+        let same = Scripts.relink("game/main.luau", "game/new.luau", text.as_bytes(), &|_| {
+            None
+        });
+        assert_eq!(same, Ok(None));
+    }
+}

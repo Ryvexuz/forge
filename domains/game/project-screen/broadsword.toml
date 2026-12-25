@@ -1,0 +1,4 @@
+[crate]
+name = "project-screen"
+group = "game"
+node = "5.1"

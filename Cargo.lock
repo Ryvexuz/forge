@@ -3230,6 +3230,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "project-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "foundation",
+ "gpu",
+ "image",
+ "live-link",
+ "mediaio",
+ "studio-ui",
+]
+
+[[package]]
 name = "ptr_meta"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

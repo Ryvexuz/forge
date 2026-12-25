@@ -1,0 +1,20 @@
+[package]
+name = "project-screen"
+version = "0.1.0"
+edition.workspace = true
+# studio-ui needs it.
+rust-version = "1.95"
+publish = false
+description = "The files of a project as a screen of Studio: folders, pictures, search, labels, and what uses what"
+
+[dependencies]
+asset-db = { path = "../../../core/asset-db" }
+foundation = { path = "../../../core/foundation" }
+gpu = { path = "../../../platform/gpu" }
+image = { workspace = true, features = ["bmp", "dds", "tga"] }
+live-link = { path = "../../../core/live-link" }
+mediaio = { path = "../../../platform/mediaio" }
+studio-ui = { path = "../../../platform/ui" }
+
+[lints]
+workspace = true
