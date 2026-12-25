@@ -10,8 +10,8 @@ use super::{
     AssetKind, Body, Collider, ComponentKind, Components, Content, LevelDocument, LightKind,
     MAX_AUTHORED_ENTITY_ID, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES, MAX_DOCUMENT_PREFABS,
     MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PARENT_DEPTH, MAX_PREFAB_NODE_ID,
-    MAX_PREFAB_NODES, Override, Prefab, PrefabInstance, Shape, Terrain, Value, WorldSettings,
-    prefab_child_id,
+    MAX_PREFAB_NODES, MAX_REACH_CELLS, MAX_WORLD_LAYERS, MIN_CELL, Override, Parts, Prefab,
+    PrefabInstance, Shape, Terrain, Value, WorldSettings, prefab_child_id,
 };
 use crate::level::{LevelError, MAX_LEVEL_STAMPS};
 
@@ -139,6 +139,13 @@ impl LevelDocument {
             let at = format!("entity {id}");
             display_name(&entity.name)?;
             transform(&at, &entity.transform)?;
+            if let Some(layer) = &entity.layer
+                && !self.world.layers.contains_key(layer)
+            {
+                return Err(malformed(format!(
+                    "{at} is in layer `{layer}`, which the world does not list"
+                )));
+            }
             match &entity.content {
                 Content::Own(components) => {
                     self.check_components(&at, components, &|target| self.names_entity(target))?;
@@ -239,6 +246,14 @@ impl LevelDocument {
             at_least_zero("fog colour", &fog.color)?;
             at_least_zero("fog density and start", &[fog.density, fog.start])?;
         }
+        if let Some(parts) = &world.parts {
+            check_parts(parts)?;
+        }
+        limit("layers", world.layers.len(), MAX_WORLD_LAYERS)?;
+        world
+            .layers
+            .keys()
+            .try_for_each(|name| identifier("layer name", name))?;
         self.check_values("the world", &world.properties, &|id| self.names_entity(id))
     }
 
@@ -330,7 +345,9 @@ impl LevelDocument {
         if matches!(collider.body, Body::Character { .. })
             && !matches!(collider.shape, Shape::Capsule { .. })
         {
-            return Err(malformed(format!("{at} is a character, which needs a capsule")));
+            return Err(malformed(format!(
+                "{at} is a character, which needs a capsule"
+            )));
         }
         if let Body::Dynamic { mass } | Body::Character { mass } = collider.body {
             positive(format_args!("{at} mass"), &[mass])?;
@@ -430,6 +447,23 @@ impl LevelDocument {
         }
         Ok(())
     }
+}
+
+fn check_parts(parts: &Parts) -> Checked {
+    let Parts {
+        cell, reach, far, ..
+    } = *parts;
+    positive("size and reach of parts", &[cell, reach])?;
+    at_least_zero("far distance of parts", &[far])?;
+    if cell < MIN_CELL || reach < cell / 2.0 || reach > cell * MAX_REACH_CELLS {
+        return Err(range(format!(
+            "parts must be at least {MIN_CELL} m wide, with a reach from half to {MAX_REACH_CELLS} times that"
+        )));
+    }
+    if far > 0.0 && far <= reach {
+        return Err(range("stand-ins must reach further than the parts"));
+    }
+    Ok(())
 }
 
 fn check_terrain(terrain: &Terrain) -> Checked {

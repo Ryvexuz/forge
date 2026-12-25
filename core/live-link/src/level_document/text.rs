@@ -12,7 +12,7 @@ use foundation::vec::Vec3;
 use super::{
     Asset, AssetKind, Body, Camera, Collider, ComponentKind, Components, Content, Entity, Fog,
     GroundLayer, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind,
-    MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, Override, Prefab,
+    MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, Override, Parts, Prefab,
     PrefabInstance, PrefabNode, Script, Shape, Sound, Sun, Terrain, Value, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
@@ -202,6 +202,24 @@ impl Writer {
                 number(fog.density),
                 number(fog.start)
             ));
+        }
+        if let Some(parts) = &world.parts {
+            let far = match parts.far > 0.0 {
+                true => format!(" far {}", number(parts.far)),
+                false => String::new(),
+            };
+            self.line(&format!(
+                "parts {} reach {}{far} memory {}",
+                number(parts.cell),
+                number(parts.reach),
+                parts.memory
+            ));
+        }
+        for (name, on) in &world.layers {
+            self.line(&format!("layer {name}{}", if *on { "" } else { " off" }));
+        }
+        if world.remember {
+            self.line("remember");
         }
         self.values("property", &world.properties);
     }
@@ -940,6 +958,27 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
             }
             world.fog = Some(fog);
         }
+        "parts" => {
+            let mut parts = Parts::new(line.parse("a cell size")?);
+            if line.take("reach") {
+                parts.reach = line.parse("a distance")?;
+            }
+            if line.take("far") {
+                parts.far = line.parse("a distance")?;
+            }
+            if line.take("memory") {
+                parts.memory = line.parse("a number of MiB")?;
+            }
+            world.parts = Some(parts);
+        }
+        "layer" => {
+            let name = line.name("a layer name")?;
+            let on = !line.take("off");
+            if world.layers.insert(name.clone(), on).is_some() {
+                return Err(line.error(format!("layer `{name}` is given twice")));
+            }
+        }
+        "remember" => world.remember = true,
         "property" => line.insert_value(&mut world.properties)?,
         _ => return Ok(false),
     }
@@ -1108,6 +1147,16 @@ fn entity_line(
             entity.parent = Some(line.parse("an entity id")?);
             return Ok(true);
         }
+        "always" => {
+            entity.always = true;
+            return Ok(true);
+        }
+        "layer" => {
+            if entity.layer.replace(line.name("a layer name")?).is_some() {
+                return Err(line.error("`layer` is given twice"));
+            }
+            return Ok(true);
+        }
         "copy-of" => {
             if entity.content != Content::Own(Box::default()) {
                 return Err(line.error("`copy-of` must come before every component"));
@@ -1193,6 +1242,12 @@ impl LevelDocument {
                 w.line(&format!("parent {parent}"));
             }
             w.transform(&entity.transform);
+            if entity.always {
+                w.line("always");
+            }
+            if let Some(layer) = &entity.layer {
+                w.line(&format!("layer {layer}"));
+            }
             match &entity.content {
                 Content::Own(components) => w.components(components),
                 Content::Instance(instance) => w.instance(instance),

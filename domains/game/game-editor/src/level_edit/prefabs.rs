@@ -156,6 +156,8 @@ impl LevelEditor {
                         part.parent.and_then(|above| new_ids.get(&above).copied())
                     },
                     transform: part.transform,
+                    always: root && entity.always,
+                    layer: entity.layer.clone().filter(|_| root),
                     content: Content::Own(Box::new(part.components)),
                 };
                 tx.put_entity(new_ids[&part.id], Some(new));

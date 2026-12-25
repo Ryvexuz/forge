@@ -40,6 +40,11 @@ pub const MAX_RESOLVED_ENTITIES: usize = 400_000;
 pub const MAX_PARENT_DEPTH: usize = 64;
 pub const MAX_HEIGHTFIELD_SIDE: usize = 1_025;
 pub const MAX_GROUND_LAYERS: usize = 8;
+pub const MAX_WORLD_LAYERS: usize = 64;
+/// Smallest side of a [`Parts::cell`] in metres.
+pub const MIN_CELL: f32 = 8.0;
+/// How many cells [`Parts::reach`] may span, so that one step can look at all of them.
+pub const MAX_REACH_CELLS: f32 = 32.0;
 
 /// Largest id a level file may give an entity. Larger ids belong to prefab children
 /// ([`prefab_child_id`]) and to entities a game creates while it runs
@@ -98,7 +103,41 @@ pub struct WorldSettings {
     pub sky: Sky,
     pub sun: Option<Sun>,
     pub fog: Option<Fog>,
+    /// `None` keeps the whole level loaded.
+    pub parts: Option<Parts>,
+    /// Groups of entities that scripts switch on and off, and whether they are on at the start.
+    pub layers: BTreeMap<String, bool>,
+    /// What changes in the level is kept in the saved game.
+    pub remember: bool,
     pub properties: BTreeMap<String, Value>,
+}
+
+/// How a level is loaded piece by piece. The pieces are squares on the ground, and an entity
+/// belongs to the one it stands in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Parts {
+    /// Side of a square in metres.
+    pub cell: f32,
+    /// Everything within this many metres of a player is loaded.
+    pub reach: f32,
+    /// Beyond `reach` and up to here, simple stand-ins are drawn. Zero draws none.
+    pub far: f32,
+    /// Models and sounds that nothing uses at the moment stay in memory until all of them together
+    /// need more than this many MiB.
+    pub memory: u32,
+}
+
+impl Parts {
+    pub const DEFAULT_MEMORY: u32 = 1024;
+
+    pub fn new(cell: f32) -> Self {
+        Self {
+            cell,
+            reach: 3.0 * cell,
+            far: 0.0,
+            memory: Self::DEFAULT_MEMORY,
+        }
+    }
 }
 
 impl Default for WorldSettings {
@@ -109,6 +148,9 @@ impl Default for WorldSettings {
             sky: Sky::default(),
             sun: Some(Sun::default()),
             fog: None,
+            parts: None,
+            layers: BTreeMap::new(),
+            remember: false,
             properties: BTreeMap::new(),
         }
     }
@@ -270,6 +312,11 @@ pub struct Entity {
     pub parent: Option<u64>,
     /// Relative to the parent, or to the world without one.
     pub transform: Transform,
+    /// Loaded wherever the players are. This and `layer` count for the outermost entity, and what
+    /// hangs on it goes with it.
+    pub always: bool,
+    /// One of [`WorldSettings::layers`].
+    pub layer: Option<String>,
     pub content: Content,
 }
 
@@ -279,6 +326,8 @@ impl Entity {
             name: name.into(),
             parent: None,
             transform: Transform::IDENTITY,
+            always: false,
+            layer: None,
             content: Content::Own(Box::new(components)),
         }
     }

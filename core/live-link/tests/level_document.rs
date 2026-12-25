@@ -28,6 +28,10 @@ world
   sky-texture dusk
   sun -0.4 -1 -0.3 color 1 0.9 0.8 intensity 3 shadows
   fog 0.5 0.5 0.6 density 0.02 start 10
+  parts 64 reach 200 far 900 memory 512
+  layer day
+  layer night off
+  remember
   property time-limit number 90.5
 
 terrain
@@ -86,6 +90,7 @@ entity 2 "Eye"
 
 entity 3 "Blue door"
   position 0 0 -4
+  layer night
   copy-of door
   override 1 param key text "red"
   override 1 param speed number 2
@@ -95,6 +100,7 @@ entity 3 "Blue door"
   override 2 tags shiny
 
 entity 9 "Rock"
+  always
   collider mesh gate static friction 0.5 bounce 0
   light point 4 color 1 1 1 intensity 1
   property look asset gate
@@ -592,6 +598,11 @@ fn broken_levels_are_refused_with_the_line_or_the_reason() {
             "entity 1 \"a\"\nparent 2\nentity 2 \"b\"\nparent 1",
             "parent loop",
         ),
+        ("entity 1 \"a\"\nlayer x", "does not list"),
+        ("world\nlayer x\nlayer x off", "layer `x` is given twice"),
+        ("world\nparts 4", "at least 8 m wide"),
+        ("world\nparts 64 reach 4000", "32 times"),
+        ("world\nparts 64 reach 200 far 100", "further than"),
         ("entity 1 \"a\"\nmodel m2", "not listed"),
         (
             "entity 1 \"a\"\nmodel s",
@@ -823,6 +834,10 @@ fn random_levels_round_trip_exactly() {
     for _ in 0..300 {
         let mut doc = LevelDocument::new("random");
         doc.world.gravity = [float(&mut rng), float(&mut rng), float(&mut rng)];
+        if rng.next_u64() & 1 == 0 {
+            doc.world.parts = Some(Parts::new(8.0 + (float(&mut rng).abs() % 1e6)));
+        }
+        doc.world.remember = rng.next_u64() & 1 == 0;
         for _ in 0..rng.gen_range_usize(20) {
             let id = 1 + rng.next_u64() % MAX_AUTHORED_ENTITY_ID;
             let mut components = Components::default();
