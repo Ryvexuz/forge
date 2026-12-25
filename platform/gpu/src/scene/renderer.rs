@@ -1418,7 +1418,6 @@ impl SceneRenderer {
             }
         };
 
-        let mut opens = true;
         for layer in 0..LAMP_LAYERS as u32 {
             let mut here = renewed_maps().filter(|(_, (map, _))| map.place.layer == layer);
             let Some(first) = here.next() else {
@@ -1433,11 +1432,10 @@ impl SceneRenderer {
                     empty.then_some(1.0),
                     true,
                 )),
-                timestamp_writes: stamps.pass(Part::Shadow, opens, false),
+                timestamp_writes: stamps.pass(Part::LampShadows),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            opens = false;
             for (i, (map, casters)) in std::iter::once(first).chain(here) {
                 let lamps::Place { x, y, size, .. } = map.place;
                 pass.set_viewport(x as f32, y as f32, size as f32, size as f32, 0.0, 1.0);
@@ -1453,7 +1451,7 @@ impl SceneRenderer {
                 draw_ground(&mut pass, Stage::Shadow, &casters.ground);
             }
         }
-        // The kept cascade goes first, so the pass that closes the timing always runs.
+        let parts = [Part::NearShadow, Part::MiddleShadow, Part::FarShadow];
         for i in (0..CASCADES).rev() {
             let Some(casters) = &shadow_draws[i] else {
                 continue;
@@ -1466,11 +1464,10 @@ impl SceneRenderer {
                     Some(1.0),
                     true,
                 )),
-                timestamp_writes: stamps.pass(Part::Shadow, opens, i == 0),
+                timestamp_writes: stamps.pass(parts[i]),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            opens = false;
             pass.set_pipeline(&p.shadow);
             pass.set_bind_group(0, &self.casters[i].1, &[]);
             draw_all(&mut pass, &casters.world);
@@ -1484,7 +1481,7 @@ impl SceneRenderer {
                 label: Some("depth"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(depth_target(&targets.depth, Some(0.0), true)),
-                timestamp_writes: stamps.pass(Part::Depth, true, !shades),
+                timestamp_writes: stamps.pass(Part::Depth),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1501,13 +1498,13 @@ impl SceneRenderer {
                     pipeline: &wgpu::RenderPipeline,
                     from: &wgpu::BindGroup,
                     to: &wgpu::TextureView,
-                    timestamp_writes,
+                    part,
                     load| {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[Some(color_target(to, load))],
                 depth_stencil_attachment: None,
-                timestamp_writes,
+                timestamp_writes: stamps.pass(part),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1520,26 +1517,12 @@ impl SceneRenderer {
         if shades {
             let [rough, smooth] = &targets.occlusion;
             let (from, to) = (&targets.distance_from, &targets.distance);
-            full(enc, "distance", &p.distance, from, to, None, clear);
-            full(
-                enc,
-                "occlusion",
-                &p.occlusion,
-                &targets.occlusion_from,
-                rough,
-                None,
-                clear,
-            );
-            let closes = stamps.pass(Part::Depth, false, true);
-            full(
-                enc,
-                "occlusion blur",
-                &p.blur,
-                &targets.blur_from,
-                smooth,
-                closes,
-                clear,
-            );
+            let part = Part::Occlusion;
+            full(enc, "distance", &p.distance, from, to, part, clear);
+            let from = &targets.occlusion_from;
+            full(enc, "occlusion", &p.occlusion, from, rough, part, clear);
+            let from = &targets.blur_from;
+            full(enc, "occlusion blur", &p.blur, from, smooth, part, clear);
         }
 
         let mut blades = 0;
@@ -1551,8 +1534,7 @@ impl SceneRenderer {
         // Particles read the depth that solid things have left, so it must not change any more.
         let apart = !clouds.is_empty();
         let lined = frame.grid.is_some() || !frame.lines.is_empty();
-        let last_outline = outlined.iter().rposition(Option::is_some);
-        let marked = lined || last_outline.is_some();
+        let marked = lined || outlined.iter().any(Option::is_some);
         let veils = |pass: &mut wgpu::RenderPass, runs: &[VeilBatch]| {
             for run in runs {
                 if !run.world.is_empty() {
@@ -1578,7 +1560,7 @@ impl SceneRenderer {
                     None,
                     twice || apart || marked,
                 )),
-                timestamp_writes: stamps.pass(Part::Scene, true, !twice && !apart),
+                timestamp_writes: stamps.pass(Part::Solid),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1623,13 +1605,13 @@ impl SceneRenderer {
         }
         if let (true, Some((copy, first))) = (twice, &targets.behind) {
             let from = &targets.resolve_from;
-            full(enc, "resolve", &p.resolve, from, first, None, clear);
+            full(enc, "resolve", &p.resolve, from, first, Part::Clear, clear);
             models.pipelines().halve(&ctx, &self.layouts, enc, copy);
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("see-through"),
                 color_attachments: &[Some(color_target(&targets.color, wgpu::LoadOp::Load))],
                 depth_stencil_attachment: Some(depth_target(&targets.depth, None, apart || marked)),
-                timestamp_writes: stamps.pass(Part::Scene, false, !apart),
+                timestamp_writes: stamps.pass(Part::Clear),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1662,8 +1644,8 @@ impl SceneRenderer {
                 if let Some(layer) = layer {
                     draws.set(draws.get() + clouds.len() as u32);
                     let world = [&targets.frame, &loaded.bindings];
-                    let closes = stamps.pass(Part::Scene, false, waits);
-                    self.particles.fill(enc, layer, world, &clouds, closes);
+                    let times = stamps.pass(Part::Clear);
+                    self.particles.fill(enc, layer, world, &clouds, times);
                     if waits {
                         front = Some((layer, clouds));
                         break;
@@ -1677,7 +1659,7 @@ impl SceneRenderer {
                         depth_ops: None,
                         stencil_ops: None,
                     }),
-                    timestamp_writes: stamps.pass(Part::Scene, false, ends),
+                    timestamp_writes: stamps.pass(Part::Clear),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -1694,12 +1676,11 @@ impl SceneRenderer {
             }
         }
 
-        let opens = stamps.pass(Part::Post, true, false);
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("resolve"),
                 color_attachments: &[Some(color_target(&targets.resolved, clear))],
-                timestamp_writes: opens,
+                timestamp_writes: stamps.pass(Part::Resolve),
                 ..Default::default()
             });
             pass.set_pipeline(&p.resolve);
@@ -1714,20 +1695,21 @@ impl SceneRenderer {
         let steps = targets.bloom_from.iter().zip(&targets.bloom);
         for (i, (from, to)) in steps.take(levels).enumerate() {
             let pipeline = if i == 0 { &p.bright } else { &p.shrink };
-            full(enc, "bloom down", pipeline, from, to, None, clear);
+            full(enc, "bloom down", pipeline, from, to, Part::Bloom, clear);
         }
         for i in (1..levels).rev() {
             let (from, to) = (&targets.bloom_from[i + 1], &targets.bloom[i - 1]);
-            full(enc, "bloom up", &p.grow, from, to, None, wgpu::LoadOp::Load);
+            let load = wgpu::LoadOp::Load;
+            full(enc, "bloom up", &p.grow, from, to, Part::Bloom, load);
         }
-        let closes = stamps.pass(Part::Post, false, !marked);
+        let from = &targets.present_from;
         full(
             enc,
             "present",
             &p.present,
-            &targets.present_from,
+            from,
             target,
-            closes,
+            Part::Present,
             clear,
         );
         let canvas = Canvas {
@@ -1740,9 +1722,9 @@ impl SceneRenderer {
         };
         if lined {
             let what = (frame.grid.as_ref(), frame.lines);
-            let closes = stamps.pass(Part::Post, false, last_outline.is_none());
+            let times = stamps.pass(Part::Marks);
             self.marks
-                .draw(&ctx, &self.layouts, enc, &canvas, what, closes);
+                .draw(&ctx, &self.layouts, enc, &canvas, what, times);
         }
         for (i, (outline, shape)) in frame.outlines.iter().zip(&outlined).enumerate() {
             let (Some(shape), Some(mask)) = (shape, &targets.mask) else {
@@ -1761,9 +1743,9 @@ impl SceneRenderer {
                 }
             }
             let what = (i + 1, outline, mask, shape.area);
-            let closes = stamps.pass(Part::Post, false, last_outline == Some(i));
+            let times = stamps.pass(Part::Marks);
             self.marks
-                .outline(&ctx, &self.layouts, enc, &canvas, what, closes);
+                .outline(&ctx, &self.layouts, enc, &canvas, what, times);
         }
 
         if let Some(timer) = &self.timer {

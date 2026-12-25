@@ -11,7 +11,7 @@ use foundation::vec::Vec3;
 use game_net::{Conditions, ServerKey, SimNet};
 use game_script::{EntityId, GameHost as _, ScriptValue};
 use game_ui::Shown;
-use gpu::scene::{CapturedImage, GpuTimes, SceneCapture};
+use gpu::scene::{CapturedImage, Detail, GpuTimes, SceneCapture};
 use window_input::desktop::DesktopEvent;
 use window_input::events::{GamepadAxis, MouseButton};
 
@@ -900,11 +900,16 @@ impl Rehearsal<'_> {
         let seat = &mut self.seats[self.at];
         let stage = match &mut seat.stage {
             Some(stage) => stage,
-            empty => empty.insert(Stage {
-                capture: SceneCapture::new().map_err(wrong)?,
-                show: Show::default(),
-                overlay: Overlay::default(),
-            }),
+            empty => {
+                // As a window on this computer would draw it.
+                let ctx = gpu::shared_context().map_err(wrong)?;
+                let detail = Detail::suited_to(&ctx);
+                empty.insert(Stage {
+                    capture: SceneCapture::with_context(ctx, detail).map_err(wrong)?,
+                    show: Show::default(),
+                    overlay: Overlay::default(),
+                })
+            }
         };
         let (width, height) = seat.size;
         let game = &seat.game;
@@ -966,7 +971,7 @@ impl Rehearsal<'_> {
         let Some(stage) = seat.stage.as_ref().filter(|_| drawn) else {
             return Ok(());
         };
-        let middle = |of: fn(&GpuTimes) -> f64| {
+        let middle = |of: &dyn Fn(&GpuTimes) -> f64| {
             let mut all: Vec<f64> = pictures.iter().map(of).collect();
             all.sort_by(f64::total_cmp);
             let at = |share: f64| all.get(((all.len() as f64 - 1.0) * share) as usize);
@@ -974,18 +979,17 @@ impl Rehearsal<'_> {
         };
         let (width, height) = seat.size;
         let stats = stage.capture.renderer().stats();
-        let [median, most] = middle(|t| t.total_ms);
+        let [median, most] = middle(&|t| t.total_ms);
         println!(
             "{} pictures of {width} x {height}: the GPU took {median:.2} ms, 95 % below {most:.2} ms",
             pictures.len()
         );
-        let print = |name: &str, of: fn(&GpuTimes) -> f64| {
-            println!("  {:6.3} ms  {name}", middle(of)[0]);
-        };
-        print("shadows", |t| t.shadow_ms);
-        print("depth and ambient occlusion", |t| t.depth_ms);
-        print("scene", |t| t.scene_ms);
-        print("everything after", |t| t.post_ms);
+        for (i, name) in GpuTimes::PARTS.iter().enumerate() {
+            let [ms, _] = middle(&|t| t.part_ms[i]);
+            if ms > 0.0 {
+                println!("  {ms:6.3} ms  {name}");
+            }
+        }
         println!("  {} triangles, {} draws", stats.triangles, stats.draws);
         Ok(())
     }
