@@ -220,7 +220,6 @@ fn staged_files(dir: &Path) -> Result<std::collections::BTreeMap<PathBuf, FileRe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use foundation::path::Canonical as _;
     use game_runtime::play::{GAME_HEIGHT, GAME_WIDTH};
 
     // The existing three stereo frames from game-editor/tests/portable.rs.

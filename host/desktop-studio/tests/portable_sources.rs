@@ -12,11 +12,9 @@ use desktop_studio::{
         GEO_IMPORTED_TERRAIN_DOC_KEY, GeoImportConfig, PrintMapOptions, run_geo_real_pipeline,
     },
     media_workspace::MediaWorkspaceConfig,
-    project_docs::artifact_index::{ArtifactIndex, ArtifactRecord},
     session::export_portable_project,
     studio_shell::StudioId,
 };
-use foundation::sha256::sha256_hex;
 use gis_core::gdal_native::{GdalDataType, GdalRuntime, RasterSpec};
 use mediaio::{
     codec::{CodecRegistry, ColorMetadata, Rational, VideoCodec, VideoStreamConfig},
@@ -77,7 +75,8 @@ impl Drop for Root {
     }
 }
 
-/// Every file below `folder` with its content.
+/// Every file below `folder` with its content, named with `/` as projects
+/// record them.
 fn tree(folder: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();
     let mut folders = vec![folder.to_path_buf()];
@@ -87,8 +86,13 @@ fn tree(folder: &Path) -> BTreeMap<String, Vec<u8>> {
             if path.is_dir() {
                 folders.push(path);
             } else {
-                let name = path.strip_prefix(folder).unwrap().to_str().unwrap();
-                files.insert(name.to_owned(), fs::read(&path).unwrap());
+                let name: Vec<_> = path
+                    .strip_prefix(folder)
+                    .unwrap()
+                    .components()
+                    .map(|part| part.as_os_str().to_str().unwrap())
+                    .collect();
+                files.insert(name.join("/"), fs::read(&path).unwrap());
             }
         }
     }
@@ -324,9 +328,24 @@ fn assert_frame(app: &mut App, sec: f32, tag: u8, n: u8) {
     );
 }
 
+/// A sound whose name the export must change, and the name of its copy. Both
+/// systems hold `%`; only Linux can hold `?` and a device name.
+const SOUND: (&str, &str) = if cfg!(windows) {
+    ("take%.wav", "take_.wav")
+} else {
+    ("NUL.take?.wav", "_NUL.take_.wav")
+};
+
+/// The copies of an [`edit`] project: the sound and these, in order.
+fn with_sound<'a>(others: &[&'a str]) -> Vec<&'a str> {
+    let mut names = others.to_vec();
+    names.push(SOUND.1);
+    names.sort_unstable();
+    names
+}
+
 /// Clip 1, split after one second, and clip 2 show two different files that
-/// are both called `shot.mkv`. Clip 3 plays a sound whose name Windows cannot
-/// hold.
+/// are both called `shot.mkv`. Clip 3 plays [`SOUND`].
 struct Edit {
     project: PathBuf,
     sources: [PathBuf; 3],
@@ -335,7 +354,7 @@ struct Edit {
 fn edit(root: &Root) -> Edit {
     let first = root.folder("raw footage").join("shot.mkv");
     let second = root.folder("other take").join("shot.mkv");
-    let sound = root.folder("sound").join("NUL.take?.wav");
+    let sound = root.folder("sound").join(SOUND.0);
     write_video(&first, 40);
     write_video(&second, 160);
     write_wave(&sound);
@@ -389,10 +408,7 @@ fn footage_travels_with_the_project_and_the_originals_are_untouched() {
         assert_eq!(&fs::read(path).unwrap(), content);
     }
     // The split clip shares one copy, and equal names get a number.
-    assert_eq!(
-        copies(&exported),
-        ["_NUL.take_.wav", "shot-2.mkv", "shot.mkv"]
-    );
+    assert_eq!(copies(&exported), with_sound(&["shot-2.mkv", "shot.mkv"]));
 
     let moved = root.0.join("moved elsewhere");
     fs::rename(&exported, &moved).unwrap();
@@ -428,10 +444,7 @@ fn footage_travels_with_the_project_and_the_originals_are_untouched() {
 
     let second = root.export(&third.join("edit.bsproject"), "exported again");
     fs::remove_dir_all(&third).unwrap();
-    assert_eq!(
-        copies(&second),
-        ["_NUL.take_.wav", "shot-2.mkv", "shot.mkv"]
-    );
+    assert_eq!(copies(&second), with_sound(&["shot-2.mkv", "shot.mkv"]));
     let mut app = open(&second);
     assert_plays(&mut app, &second);
 
@@ -439,7 +452,7 @@ fn footage_travels_with_the_project_and_the_originals_are_untouched() {
     assert!(app.unbind_media_clip(2).unwrap());
     app.save_project().unwrap();
     let third = root.export(&second.join("edit.bsproject"), "without the take");
-    assert_eq!(copies(&third), ["_NUL.take_.wav", "shot.mkv"]);
+    assert_eq!(copies(&third), with_sound(&["shot.mkv"]));
     assert_eq!(open(&third).media_footage().len(), 3);
 }
 
@@ -931,6 +944,9 @@ fn a_linked_group_or_project_folder_is_refused() {
 #[cfg(unix)]
 #[test]
 fn a_recorded_artifact_behind_a_linked_folder_is_still_refused() {
+    use desktop_studio::project_docs::artifact_index::{ArtifactIndex, ArtifactRecord};
+    use foundation::sha256::sha256_hex;
+
     let root = Root::new();
     let folder = root.folder("My Project");
     let real = root.folder("drive/takes");

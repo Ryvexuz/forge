@@ -1,6 +1,5 @@
 //! A Studio session includes some editors' documents, while others keep
 //! separate files. Exercise the same save and recovery routes with both.
-use foundation::path::Canonical as _;
 mod scratch;
 
 use daw::{decode_pcm16_wav, project::Project};
@@ -343,6 +342,7 @@ fn hidden_active_and_unplaced_audio_are_distinguished_from_the_saved_song_and_ma
         daw_io::RecordState,
         path_requests::{PathRequestKind, PathRequestOutcome},
     };
+    use foundation::path::Canonical as _;
     use std::{
         env,
         process::Command,
