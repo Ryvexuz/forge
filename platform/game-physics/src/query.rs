@@ -129,6 +129,8 @@ impl World {
             .filter_map(|(handle, _)| self.owners.get(&handle).copied())
             .collect();
         found.sort_unstable();
+        // Once, however many of its parts overlap.
+        found.dedup();
         Ok(found)
     }
 }

@@ -5,6 +5,7 @@ use foundation::vec::Vec3;
 use rapier3d::parry::shape::{HeightFieldFlags, SharedShape, TriMeshFlags};
 use rapier3d::parry::utils::Array2;
 use rapier3d::prelude::{Pose, Rotation, Vector};
+use std::sync::Arc;
 
 pub(crate) fn vector(v: Vec3) -> Vector {
     Vector::new(v.x, v.y, v.z)
@@ -12,6 +13,40 @@ pub(crate) fn vector(v: Vec3) -> Vector {
 
 pub(crate) fn vec3(v: Vector) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
+}
+
+/// A shape already built, for any number of bodies to share. Building a convex
+/// hull is far dearer than adding a body that has one.
+#[derive(Clone)]
+pub struct ReadyShape(SharedShape);
+
+// A built shape is never changed, so a panic cannot leave one half-changed.
+impl std::panic::UnwindSafe for ReadyShape {}
+impl std::panic::RefUnwindSafe for ReadyShape {}
+
+impl ReadyShape {
+    /// Builds a box, sphere, capsule, cylinder or convex hull.
+    pub fn new(shape: &Shape) -> Result<Self, Error> {
+        match shape {
+            Shape::Compound(_) | Shape::TriMesh { .. } | Shape::Heightfield { .. } => {
+                Err(Error::Invalid("ready shape"))
+            }
+            _ => build(shape, Vec3::ONE, false).map(Self),
+        }
+    }
+}
+
+impl std::fmt::Debug for ReadyShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ReadyShape({:?})", self.0.shape_type())
+    }
+}
+
+/// The same built shape, not merely the same measurements.
+impl PartialEq for ReadyShape {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&self.0.0), Arc::as_ptr(&other.0.0))
+    }
 }
 
 impl Shape {
@@ -152,6 +187,12 @@ pub(crate) fn build(shape: &Shape, scale: Vec3, hollow: bool) -> Result<SharedSh
                 built.push((pose(place, *turn), build(part, scale, false)?));
             }
             SharedShape::compound(built)
+        }
+        Shape::Ready(ready) => {
+            if s != Vec3::ONE {
+                return Err(Error::Invalid("scale of a ready shape"));
+            }
+            ready.0.clone()
         }
     })
 }

@@ -1,7 +1,8 @@
 //! Rigid-body simulation for games, on Rapier.
 //!
 //! The game names every object with its own `u64` entity id. Bodies, sensors,
-//! characters and vehicles share that id space, one collider each.
+//! characters and vehicles share that id space, one collider each. A static
+//! body made with [`World::add_parts`] has one per part.
 //!
 //! The same calls in the same order give the same results, bit for bit, on the
 //! same build and for any thread count. With the `cross-platform-determinism`
@@ -33,5 +34,6 @@ mod types;
 mod vehicle;
 mod world;
 
+pub use shape::ReadyShape;
 pub use types::*;
 pub use world::World;
