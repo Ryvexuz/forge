@@ -15,6 +15,7 @@ mod carry;
 mod clock;
 mod costs;
 mod crew;
+mod decals;
 mod effects;
 mod entities;
 mod far;
@@ -66,6 +67,7 @@ pub use bank::{
 };
 pub use breaking::{CutLine, CutPreview, Cuts};
 pub use costs::{CostReport, LongStep};
+pub use decals::{LoadedDecal, ShownDecal, ShownTrack, hung};
 pub use effects::{LoadedEffect, Surroundings, air, place_of, tuning_of};
 pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};

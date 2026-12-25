@@ -1,0 +1,13 @@
+[package]
+name = "decals"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Marks on the things of a game: bullet holes, blood, posters and the tracks of tyres."
+
+[dependencies]
+foundation = { path = "../../core/foundation" }
+
+[lints]
+workspace = true

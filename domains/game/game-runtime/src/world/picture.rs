@@ -8,6 +8,7 @@ use game_script::EntityId;
 use live_link::level_document::{Camera, Fog, LightKind, Sky, Sun};
 use vfx::Running;
 
+use super::decals::{ShownDecal, ShownTrack, hung};
 use super::effects::LoadedEffect;
 use super::game::Game;
 use super::look::lit;
@@ -112,6 +113,10 @@ pub struct Picture<'a> {
     pub lights: Vec<ShownLight>,
     /// Particles light their surroundings with `lights`.
     pub effects: Vec<ShownEffect<'a>>,
+    /// Marks on things, such as bullet holes.
+    pub decals: Vec<ShownDecal<'a>>,
+    /// What wheels and feet leave behind.
+    pub tracks: Vec<ShownTrack<'a>>,
     pub finishing: Finishing,
 }
 
@@ -248,10 +253,11 @@ impl Game {
         let settings = &world.level.document.world;
         let mut models = Vec::new();
         let mut lights = Vec::new();
+        let mut hanging = Vec::new();
         let mut broken = world.bodies.pieces(part);
         for (entity, thing) in world.entities().iter() {
             let parts = &thing.components;
-            if parts.model.is_none() && parts.light.is_none() {
+            if parts.model.is_none() && parts.light.is_none() && parts.decal.is_none() {
                 continue;
             }
             let pieces = broken.remove(&entity);
@@ -282,6 +288,11 @@ impl Game {
                     glow,
                 });
             }
+            if let Some(own) = &parts.decal
+                && let Some(loaded) = world.level.decals.get(&own.asset)
+            {
+                hanging.push(hung(own, loaded, at, tint));
+            }
             let light = parts.light.as_ref();
             if let Some(light) = light.and_then(|light| lit(world.looks.get(entity), light)) {
                 lights.push(ShownLight {
@@ -303,6 +314,11 @@ impl Game {
         });
         let effects: Vec<_> = effects.collect();
         lights.extend(lamps_of(&effects));
+        let (mut decals, tracks) = world.decals.shown(|entity| {
+            let thing = world.entities.get(entity)?;
+            (!world.is_hidden(entity)).then(|| thing.drawn(part))
+        });
+        decals.append(&mut hanging);
         Picture {
             view: self.view(),
             sky: &settings.sky,
@@ -312,6 +328,8 @@ impl Game {
             far: world.far.shown().collect(),
             lights,
             effects,
+            decals,
+            tracks,
             finishing: world.sight.now(),
         }
     }

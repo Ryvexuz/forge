@@ -496,6 +496,7 @@ impl Game {
             self.world.step_feet();
             self.lap(&mut lap, "animation");
             self.world.step_effects();
+            self.world.step_decals();
             self.lap(&mut lap, "effects");
             self.use_screens();
             self.lap(&mut lap, "menus");
@@ -554,6 +555,7 @@ impl Game {
         self.world.step_feet();
         self.lap(&mut lap, "animation");
         self.world.step_effects();
+        self.world.step_decals();
         self.lap(&mut lap, "effects");
         self.use_screens();
         self.lap(&mut lap, "menus");

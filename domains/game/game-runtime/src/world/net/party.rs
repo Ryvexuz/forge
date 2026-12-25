@@ -8,6 +8,7 @@ use game_script::{
     GraphValue, MusicRequest, NetRules, PlayerId, PlayerInfo, Side, SoundRequest, StingerRequest,
 };
 
+use super::super::decals::Stuck;
 use super::super::models::GraphSaid;
 use super::past::{Past, Sight};
 use super::state::Step;
@@ -45,6 +46,15 @@ pub struct NewEffect {
     pub request: EffectRequest,
     /// Whether it goes on until it is stopped.
     pub goes_on: bool,
+    /// As in [`NewSound`].
+    pub except: Option<PlayerId>,
+}
+
+/// A mark that others should see.
+#[derive(Clone, Debug)]
+pub struct NewDecal {
+    pub handle: u64,
+    pub stuck: Stuck,
     /// As in [`NewSound`].
     pub except: Option<PlayerId>,
 }
@@ -123,6 +133,9 @@ pub struct News {
     pub tuned: Vec<(u64, EffectChange)>,
     /// Effects that were stopped.
     pub ended: Vec<u64>,
+    pub decals: Vec<NewDecal>,
+    /// Marks that were removed.
+    pub wiped: Vec<u64>,
     /// Blows on those who stood.
     pub blows: Vec<(EntityId, Blow)>,
     pub calls: Vec<NewCall>,

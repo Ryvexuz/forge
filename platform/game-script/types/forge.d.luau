@@ -367,6 +367,34 @@ declare effects: {
 	stop: (effect: number) -> (),
 }
 
+declare decals: {
+	-- A mark on what is at a place: bullet holes, burns, blood. `at` and `normal`, which points out of
+	-- the surface, are in the level, as `world.raycast` gives them. With `on` it goes along with an
+	-- entity, and is gone with it. `turn` is in degrees. `size`, `tint` and `opacity` are times what
+	-- the file says, and `seconds` instead of it, 0 for ever.
+	place: (
+		decal: string,
+		options: {
+			at: vector,
+			normal: vector?,
+			on: Entity?,
+			turn: number?,
+			size: number?,
+			tint: vector?,
+			opacity: number?,
+			seconds: number?,
+		}
+	) -> number,
+	-- Lets a mark or a track fade at once.
+	remove: (decal: number) -> (),
+	-- A band along the way of a wheel or a foot, for this computer only.
+	track: (decal: string, options: { width: number?, tint: vector?, opacity: number? }?) -> number,
+	-- Lets a track go on to a place. `strength` is from 0 to 1.
+	extend: (track: number, at: vector, normal: vector?, strength: number?) -> (),
+	-- Ends a track. It stays as long as its file says.
+	finish: (track: number) -> (),
+}
+
 declare input: {
 	value: (action: string) -> number,
 	down: (action: string) -> boolean,

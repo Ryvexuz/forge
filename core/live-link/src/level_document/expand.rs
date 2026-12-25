@@ -206,6 +206,7 @@ impl Override {
             breakable: _,
             light: _,
             effect: _,
+            decal: _,
             sound: _,
             reverb: _,
             camera: _,
@@ -230,6 +231,7 @@ impl Override {
             breakable Breakable,
             light Light,
             effect Effect,
+            decal Decal,
             sound Sound,
             reverb Reverb,
             camera Camera,
@@ -302,6 +304,7 @@ impl Override {
         replace(&mut components.breakable, &set.breakable);
         replace(&mut components.light, &set.light);
         replace(&mut components.effect, &set.effect);
+        replace(&mut components.decal, &set.decal);
         replace(&mut components.sound, &set.sound);
         replace(&mut components.reverb, &set.reverb);
         replace(&mut components.camera, &set.camera);
@@ -333,6 +336,7 @@ impl Components {
             ComponentKind::Breakable => self.breakable = None,
             ComponentKind::Light => self.light = None,
             ComponentKind::Effect => self.effect = None,
+            ComponentKind::Decal => self.decal = None,
             ComponentKind::Sound => self.sound = None,
             ComponentKind::Reverb => self.reverb = None,
             ComponentKind::Camera => self.camera = None,

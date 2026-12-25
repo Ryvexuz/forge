@@ -812,6 +812,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "decals"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+]
+
+[[package]]
 name = "defer"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

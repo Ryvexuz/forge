@@ -12,7 +12,7 @@ use foundation::vec::Vec3;
 use super::scene::role;
 use super::{
     Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Collider, ComponentKind,
-    Components, Content, Effect, Entity, Falling, Fog, GroundLayer, Held, Joint,
+    Components, Content, Decal, Effect, Entity, Falling, Fog, GroundLayer, Held, Joint,
     LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES,
     MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, NavLink, NavSize, NavVolume, Override, Parts,
     Prefab, PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone, Script, Sequence, Shape,
@@ -146,6 +146,19 @@ impl Writer {
             }
             if effect.tint != [1.0; 4] {
                 let _ = write!(line, " tint {}", numbers(&effect.tint));
+            }
+            self.line(&line);
+        }
+        if let Some(decal) = &c.decal {
+            let mut line = format!("decal {}", decal.asset);
+            if decal.size != 1.0 {
+                let _ = write!(line, " size {}", number(decal.size));
+            }
+            if decal.picture != 0 {
+                let _ = write!(line, " picture {}", decal.picture);
+            }
+            if decal.tint != [1.0; 4] {
+                let _ = write!(line, " tint {}", numbers(&decal.tint));
             }
             self.line(&line);
         }
@@ -859,6 +872,19 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
                 effect.tint = line.floats("a tint")?;
             }
             c.effect = Some(effect);
+        }
+        "decal" => {
+            let mut decal = Decal::new(line.name("a decal asset")?);
+            if line.take("size") {
+                decal.size = line.parse("a size")?;
+            }
+            if line.take("picture") {
+                decal.picture = line.parse("the number of a picture")?;
+            }
+            if line.take("tint") {
+                decal.tint = line.floats("a tint")?;
+            }
+            c.decal = Some(decal);
         }
         "sound" => {
             let mut sound = Sound {

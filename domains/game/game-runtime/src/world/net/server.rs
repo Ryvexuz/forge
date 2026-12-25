@@ -30,9 +30,9 @@ use super::state::{
     write_id, write_motion, write_state,
 };
 use super::wire::{
-    BlowLine, Command, Commands, EffectLine, FromPlayer, FromServer, Identity, Loose, MusicLine,
-    PlayerLine, SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose,
-    write_args,
+    BlowLine, Command, Commands, DecalLine, EffectLine, FromPlayer, FromServer, Identity, Loose,
+    MusicLine, PlayerLine, SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose,
+    start_loose, write_args,
 };
 use super::{HostOptions, fingerprint, take_first};
 
@@ -798,6 +798,18 @@ impl Server {
                 for line in effects.collect::<Vec<_>>() {
                     self.tell(peer, &FromServer::Effect(line));
                 }
+                let marks = world.decals.for_everyone();
+                let marks = marks.map(|(handle, stuck, age)| {
+                    FromServer::Decal(DecalLine {
+                        round,
+                        handle,
+                        step: self.step.saturating_sub((age / STEP).round() as Step),
+                        stuck: stuck.clone(),
+                    })
+                });
+                for mark in marks.collect::<Vec<_>>() {
+                    self.tell(peer, &mark);
+                }
                 if let Some(outcome) = self.outcome_message() {
                     self.tell(peer, &outcome);
                 }
@@ -1262,6 +1274,25 @@ impl Server {
                 for (peer, _) in &ready {
                     self.tell(*peer, &FromServer::StopEffect { round, handle });
                 }
+            }
+        }
+        for new in std::mem::take(&mut world.party.news.decals) {
+            let mark = FromServer::Decal(DecalLine {
+                round: self.round,
+                handle: new.handle,
+                step: self.step,
+                stuck: new.stuck,
+            });
+            for (peer, player) in &ready {
+                if new.except != Some(*player) {
+                    self.tell(*peer, &mark);
+                }
+            }
+        }
+        for handle in std::mem::take(&mut world.party.news.wiped) {
+            let round = self.round;
+            for (peer, _) in &ready {
+                self.tell(*peer, &FromServer::RemoveDecal { round, handle });
             }
         }
         for (entity, blow) in std::mem::take(&mut world.party.news.blows) {
