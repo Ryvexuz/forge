@@ -2302,6 +2302,68 @@ fn hrtf_moving_source_and_turning_listener_stay_click_free() {
 }
 
 #[test]
+fn avx2_and_scalar_hrtf_paths_agree_within_minus_100_db() {
+    let clip = make_sine_mono(440.0, 4_800, 0.35);
+
+    let render_hrtf = |force_scalar: bool, rotating: bool| -> Vec<f32> {
+        let mut cfg = offline_config(SpeakerLayout::Stereo);
+        cfg.mixer.force_scalar_resampler = force_scalar;
+        cfg.mixer.smooth_frames = Some(192);
+        let mut engine = AudioEngine::new_offline(cfg);
+        engine
+            .set_listener_output_mode(ListenerOutputMode::Headphones)
+            .unwrap();
+        for i in 0..16 {
+            let vid = engine.alloc_voice_id();
+            let mut p = PlayParams::new(vid);
+            p.pitch = 0.8 + (i as f32) * 0.05;
+            p.loop_region = LoopRegion::new(0, 4_800);
+            let az = TAU * (i as f32) / 16.0;
+            p.spatial = Some(Source3D {
+                position: [az.cos() * 4.0, ((i % 5) as f32 - 2.0) * 0.5, az.sin() * 4.0],
+                ..Source3D::default()
+            });
+            engine
+                .play_memory_with_params(Arc::clone(&clip), p)
+                .unwrap();
+        }
+        let mut out = Vec::new();
+        for step in 0..8usize {
+            if rotating {
+                let yaw = (step as f32) * 0.12;
+                engine
+                    .set_listener(Listener {
+                        forward: [yaw.sin(), 0.0, -yaw.cos()],
+                        output_mode: ListenerOutputMode::Headphones,
+                        ..Listener::default()
+                    })
+                    .unwrap();
+            }
+            out.extend(engine.render_frames(256).unwrap());
+        }
+        out
+    };
+
+    for &(label, rotating) in &[("steady", false), ("rotating", true)] {
+        let simd = render_hrtf(false, rotating);
+        let scal = render_hrtf(true, rotating);
+        let mut err_sq = 0.0_f64;
+        let mut ref_sq = 0.0_f64;
+        for (&a, &b) in simd.iter().zip(scal.iter()) {
+            let d = f64::from(a - b);
+            err_sq += d * d;
+            ref_sq += f64::from(b) * f64::from(b);
+        }
+        let diff_db = 10.0 * (err_sq / ref_sq.max(1e-24)).max(1e-24).log10();
+        println!("HRTF AVX2 vs scalar [{label}]: {diff_db:.2} dB");
+        assert!(
+            diff_db < -100.0,
+            "HRTF AVX2 vs scalar [{label}] diverged: {diff_db:.2} dB (must be < -100 dB)"
+        );
+    }
+}
+
+#[test]
 fn partitioned_convolver_matches_direct_convolution_beyond_minus_100_db() {
     // Multi-stage stereo IR exercising ALL 4 segments:
     //   Head [0..256) + Stage 1 [256..2048) + Stage 2 [2048..8192) + Stage 3 [8192..18000)

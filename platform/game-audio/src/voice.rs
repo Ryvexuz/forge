@@ -1147,6 +1147,14 @@ impl VoiceSlot {
             let src_samples = data.samples();
 
             if hrtf_active {
+                let mut hrtf_l = [0.0_f32; 256];
+                let mut hrtf_r = [0.0_f32; 256];
+                let use_avx2 = sinc.is_using_avx2();
+                let gain_ramping = self.gain_smoother.is_ramping()
+                    || self.fade_smoother.is_ramping()
+                    || hdr_active;
+                let rev_ramping = self.reverb_send.is_ramping();
+
                 while cursor_frame < frames {
                     let chunk = (frames - cursor_frame).min(mono_buf.len());
                     let produced = sinc.resample_mono_block(
@@ -1158,50 +1166,109 @@ impl VoiceSlot {
                         self.loop_region,
                         &mut mono_buf[..chunk],
                     );
-                    for (i, &s) in mono_buf[..produced].iter().enumerate() {
-                        let f_idx = cursor_frame + i;
-                        let g = self.gain_smoother.next_value()
-                            * self.fade_smoother.next_value()
-                            * self.hdr_smoother.next_value();
-                        let rev_send = self.reverb_send.next_value();
-                        let scaled = s * g;
-                        let (hl, hr, bmix) = self.hrtf.process_sample(scaled);
-                        let spk_w = 1.0 - bmix;
-                        let mut out_frame = [0.0_f32; MAX_OUTPUT_CHANNELS];
-                        if out_channels == 2 {
-                            let pl = self.pan_smoothers[0].next_value();
-                            let pr = self.pan_smoothers[1].next_value();
-                            let l = scaled * pl * spk_w + hl * bmix;
-                            let r = scaled * pr * spk_w + hr * bmix;
-                            bus_buf[f_idx * 2] += l;
-                            bus_buf[f_idx * 2 + 1] += r;
-                            out_frame[0] = l;
-                            out_frame[1] = r;
-                            if rev_send > 1e-6 {
-                                reverb_buf[f_idx * 2] += l * rev_send;
-                                reverb_buf[f_idx * 2 + 1] += r * rev_send;
+                    if produced > 0 {
+                        // Scale resampled mono block by gain * fade * hdr in place.
+                        if !gain_ramping {
+                            let g = self.gain_smoother.current()
+                                * self.fade_smoother.current()
+                                * self.hdr_smoother.current();
+                            for s in &mut mono_buf[..produced] {
+                                *s *= g;
                             }
                         } else {
-                            let base = f_idx * out_channels;
-                            for c in 0..out_channels {
-                                let p = self.pan_smoothers[c].next_value();
-                                let h_ch = match c {
-                                    0 => hl,
-                                    1 => hr,
-                                    _ => 0.0,
-                                };
-                                let v = scaled * p * spk_w + h_ch * bmix;
-                                bus_buf[base + c] += v;
-                                out_frame[c] = v;
-                            }
-                            if rev_send > 1e-6 {
-                                let (rl, rr) =
-                                    crate::effects::stereo_tap(&out_frame[..out_channels]);
-                                reverb_buf[f_idx * 2] += rl * rev_send;
-                                reverb_buf[f_idx * 2 + 1] += rr * rev_send;
+                            for s in &mut mono_buf[..produced] {
+                                let g = self.gain_smoother.next_value()
+                                    * self.fade_smoother.next_value()
+                                    * self.hdr_smoother.next_value();
+                                *s *= g;
                             }
                         }
-                        self.last_output = out_frame;
+
+                        self.hrtf.process_block(
+                            &mono_buf[..produced],
+                            &mut hrtf_l[..produced],
+                            &mut hrtf_r[..produced],
+                            use_avx2,
+                        );
+
+                        if out_channels == 2 && self.hrtf.is_pure_binaural() {
+                            self.pan_smoothers[0].skip(produced as u32);
+                            self.pan_smoothers[1].skip(produced as u32);
+                            let dst_slice =
+                                &mut bus_buf[cursor_frame * 2..(cursor_frame + produced) * 2];
+                            for i in 0..produced {
+                                dst_slice[i * 2] += hrtf_l[i];
+                                dst_slice[i * 2 + 1] += hrtf_r[i];
+                            }
+                            if !rev_ramping {
+                                let rev_send = self.reverb_send.current();
+                                if rev_send > 1e-6 {
+                                    let rev_slice = &mut reverb_buf
+                                        [cursor_frame * 2..(cursor_frame + produced) * 2];
+                                    for i in 0..produced {
+                                        rev_slice[i * 2] += hrtf_l[i] * rev_send;
+                                        rev_slice[i * 2 + 1] += hrtf_r[i] * rev_send;
+                                    }
+                                }
+                            } else {
+                                let rev_slice = &mut reverb_buf
+                                    [cursor_frame * 2..(cursor_frame + produced) * 2];
+                                for i in 0..produced {
+                                    let rev_send = self.reverb_send.next_value();
+                                    if rev_send > 1e-6 {
+                                        rev_slice[i * 2] += hrtf_l[i] * rev_send;
+                                        rev_slice[i * 2 + 1] += hrtf_r[i] * rev_send;
+                                    }
+                                }
+                            }
+                            self.last_output[0] = hrtf_l[produced - 1];
+                            self.last_output[1] = hrtf_r[produced - 1];
+                        } else {
+                            for i in 0..produced {
+                                let f_idx = cursor_frame + i;
+                                let scaled = mono_buf[i];
+                                let hl = hrtf_l[i];
+                                let hr = hrtf_r[i];
+                                let bmix = self.hrtf.next_binaural_mix();
+                                let spk_w = 1.0 - bmix;
+                                let rev_send = self.reverb_send.next_value();
+                                let mut out_frame = [0.0_f32; MAX_OUTPUT_CHANNELS];
+                                if out_channels == 2 {
+                                    let pl = self.pan_smoothers[0].next_value();
+                                    let pr = self.pan_smoothers[1].next_value();
+                                    let l = scaled * pl * spk_w + hl * bmix;
+                                    let r = scaled * pr * spk_w + hr * bmix;
+                                    bus_buf[f_idx * 2] += l;
+                                    bus_buf[f_idx * 2 + 1] += r;
+                                    out_frame[0] = l;
+                                    out_frame[1] = r;
+                                    if rev_send > 1e-6 {
+                                        reverb_buf[f_idx * 2] += l * rev_send;
+                                        reverb_buf[f_idx * 2 + 1] += r * rev_send;
+                                    }
+                                } else {
+                                    let base = f_idx * out_channels;
+                                    for c in 0..out_channels {
+                                        let p = self.pan_smoothers[c].next_value();
+                                        let h_ch = match c {
+                                            0 => hl,
+                                            1 => hr,
+                                            _ => 0.0,
+                                        };
+                                        let v = scaled * p * spk_w + h_ch * bmix;
+                                        bus_buf[base + c] += v;
+                                        out_frame[c] = v;
+                                    }
+                                    if rev_send > 1e-6 {
+                                        let (rl, rr) =
+                                            crate::effects::stereo_tap(&out_frame[..out_channels]);
+                                        reverb_buf[f_idx * 2] += rl * rev_send;
+                                        reverb_buf[f_idx * 2 + 1] += rr * rev_send;
+                                    }
+                                }
+                                self.last_output = out_frame;
+                            }
+                        }
                     }
                     cursor_frame += produced;
                     if produced < chunk {
@@ -1381,7 +1448,8 @@ impl VoiceSlot {
                 self.lpf_mix.next_value()
             };
             if effective_lpf_active {
-                let base_hz = if self.lpf_hz.is_ramping() {
+                let was_ramping = self.lpf_hz.is_ramping();
+                let base_hz = if was_ramping {
                     self.lpf_hz.next_value()
                 } else if self.lpf_enabled {
                     self.lpf_hz.current()
@@ -1396,9 +1464,7 @@ impl VoiceSlot {
                             f.set_low_pass(self.sample_rate, f64::from(mod_hz));
                         }
                     }
-                } else if self.lpf_hz.is_ramping()
-                    && ((frame & 15) == 0 || !self.lpf_hz.is_ramping())
-                {
+                } else if was_ramping && ((frame & 15) == 0 || !self.lpf_hz.is_ramping()) {
                     for f in &mut self.lpf_filters {
                         f.set_low_pass(self.sample_rate, f64::from(base_hz));
                     }

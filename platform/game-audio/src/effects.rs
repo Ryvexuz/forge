@@ -79,6 +79,22 @@ impl Smoother {
         self.current
     }
 
+    /// Advances by `count` samples without inspecting intermediate values.
+    #[inline]
+    pub fn skip(&mut self, count: u32) {
+        if self.remaining == 0 || count == 0 {
+            return;
+        }
+        if count >= self.remaining {
+            self.current = self.target;
+            self.step = 0.0;
+            self.remaining = 0;
+        } else {
+            self.remaining -= count;
+            self.current += self.step * (count as f32);
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn current(&self) -> f32 {
