@@ -63,8 +63,13 @@ One fixed step, `ScriptRuntime::fixed_update`. Entities always go by ascending i
 
 One drawn frame, `ScriptRuntime::frame_update`: `frame_update` of each entity. It is for things
 that are only seen or heard, such as cameras and texts. Moving an entity is allowed, because
-cameras need it; the host may show places between two steps then. Spawning, destroying, velocities, properties, events, timers, saves and level
+cameras need it; the host may show places between two steps then. What a frame changes comes on top of
+what the steps do, so something that a frame turns still walks. What only this computer has can be
+destroyed as well. Spawning, destroying, velocities, properties, events, timers, saves and level
 changes are errors there.
+
+`world.spawn("spark", place, { lifetime = 2 })` makes something that ends by itself after two seconds of
+steps, with `on_destroy`. It needs no script for that.
 
 `entity:play_animation` can be called in every step with `loop = true`: a looping clip that already
 plays goes on. Without `loop` the clip starts from its beginning each time. An entity with an
@@ -193,7 +198,8 @@ end
   and any entity. A call that fails does not stop the script. All calls of one player in a step
   together get a quarter of `work_per_step`.
 - **Players' computers** cannot change what the server decides. They can spawn entities that only they
-  have, such as sparks, and move those.
+  have, such as sparks. Those have a life of their own there, with `start`, `fixed_update`, contacts, timers
+  and `on_destroy`, and their scripts can change them but nothing that belongs to the server.
 - **Hits.** `net.raycast` on the server finds things where the player saw them who called or whose
   entity is controlled.
 

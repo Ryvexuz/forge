@@ -274,6 +274,10 @@ fn member(one: &Member) -> ScriptValue {
             "graph",
             (!values.is_empty()).then_some(ScriptValue::Map(values)),
         ),
+        (
+            "life",
+            one.life.map(|steps| ScriptValue::Number(f64::from(steps))),
+        ),
         // They follow, and they are all there are.
         (
             "properties",
@@ -432,6 +436,10 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
         graph_values: values.unwrap_or_default(),
         owner: None,
         rules: None,
+        life: fields.read("life", |value| match value {
+            ScriptValue::Number(steps) => Some(steps as u32),
+            _ => None,
+        })?,
         walk: fields.read("walk", goal)?,
         broken: None,
         joint: fields.read("joint", read_joint)?,
@@ -496,6 +504,7 @@ mod tests {
             ]),
             owner: None,
             rules: None,
+            life: Some(90),
             walk: Some(WalkGoal {
                 to: GoalTo::Follow(9, 2.5),
                 options: WalkOptions {

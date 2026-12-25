@@ -23,6 +23,7 @@ mod ground;
 mod input;
 mod joints;
 mod kept;
+mod lives;
 mod look;
 mod map;
 mod meet;

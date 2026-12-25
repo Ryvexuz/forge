@@ -137,6 +137,8 @@ pub struct World {
     /// Calls to other computers, with whether they have to arrive.
     pub sent: Vec<(Call, CallTarget, bool)>,
     next_local: EntityId,
+    /// Steps that are left, by entity.
+    lives: BTreeMap<EntityId, u32>,
     walks: nav::Walks,
 }
 
@@ -303,6 +305,9 @@ impl HeadlessGame {
         }
         self.world.walk(STEP as f32);
         let contacts = self.world.simulate(STEP as f32);
+        for id in self.world.grow_old() {
+            self.scripts.destroy(id);
+        }
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
         self.scripts.frame_update(&mut self.world, STEP, STEP);
         self.go_on()
@@ -486,6 +491,7 @@ impl World {
             owners: BTreeMap::new(),
             sent: Vec::new(),
             next_local: FIRST_LOCAL_ID,
+            lives: BTreeMap::new(),
             walks: nav::Walks::default(),
         }
     }
@@ -713,6 +719,21 @@ impl World {
         all.filter(|thing| thing.components.tags.contains(tag))
             .map(|thing| thing.name.as_str())
             .collect()
+    }
+}
+
+impl World {
+    /// One step passes. Returns whose time is over.
+    pub fn grow_old(&mut self) -> Vec<EntityId> {
+        let mut over = Vec::new();
+        self.lives.retain(|id, left| {
+            *left -= 1;
+            if *left == 0 {
+                over.push(*id);
+            }
+            *left > 0
+        });
+        over
     }
 }
 
@@ -958,6 +979,11 @@ impl GameHost for World {
         let scripts = self.add(entities)?;
         self.thing(root)?.properties.extend(properties);
         Ok(Spawned { root, scripts })
+    }
+
+    fn set_lifetime(&mut self, entity: EntityId, seconds: f32) {
+        let steps = (f64::from(seconds) / STEP).round().max(1.0);
+        self.lives.insert(entity, steps as u32);
     }
 
     fn destroy(&mut self, entity: EntityId) {

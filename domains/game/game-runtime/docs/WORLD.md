@@ -36,7 +36,8 @@ folder up to date:
 Steps last 1/60 s. In each, input is sampled, physics moves, scripts run, and then a level change is
 carried out. A frame can take several steps, or none. It is drawn between the last two steps, and
 `frame_update` sees the same places. What `frame_update` moves is for the eye only: colliders stay,
-and the checksum of the game leaves it out, so the frame rate does not change what happens. A
+the change comes on top of what the steps do and does not stop it, the other players and saved games do not
+get it, and the checksum of the game leaves it out, so the frame rate does not change what happens. A
 computer that would need more than eight steps in a frame plays in slow motion instead.
 
 ## Bodies

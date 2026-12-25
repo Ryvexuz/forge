@@ -32,6 +32,7 @@ use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::far::Far;
 use super::input::{ActionState, Input};
+use super::lives::Lives;
 use super::look::{LOOK, Looks};
 use super::meet::Meet;
 use super::memory::Memory;
@@ -84,6 +85,7 @@ pub struct World {
     pub(super) sounds: Sounds,
     pub(super) effects: Effects,
     pub(super) looks: Looks,
+    pub(super) lives: Lives,
     pub(super) moment: Moment,
     /// The first win or loss.
     pub(super) outcome: Option<LevelRequest>,
@@ -163,6 +165,7 @@ impl World {
             sounds: Sounds::new(seed),
             effects: Effects::default(),
             looks: Looks::default(),
+            lives: Lives::default(),
             moment: Moment::Step,
             outcome: None,
             change: None,
@@ -206,6 +209,7 @@ impl World {
         self.sounds.restart();
         self.effects.restart();
         self.looks.clear();
+        self.lives.clear();
         self.clock.restart();
         self.sight = Sight::default();
         self.breaks.clear();
@@ -820,6 +824,7 @@ impl World {
             self.sounds.entity_gone(id);
             self.effects.entity_gone(id);
             self.looks.forget(id);
+            self.lives.forget(id);
             self.walk_removed(id);
         }
     }
@@ -1061,6 +1066,10 @@ impl GameHost for World {
             root,
             scripts: scripts.collect(),
         })
+    }
+
+    fn set_lifetime(&mut self, entity: EntityId, seconds: f32) {
+        self.lives.give(entity, seconds);
     }
 
     fn destroy(&mut self, entity: EntityId) {

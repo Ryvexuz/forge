@@ -518,8 +518,14 @@ impl ScriptRuntime {
     }
 
     /// Runs one step on a computer that only shows what a server decides, `time` seconds after the
-    /// level started. New scripts load, and the hooks for players' computers run.
-    pub fn client_update(&mut self, host: &mut dyn GameHost, time: f64) {
+    /// level started. New scripts load, and the hooks for players' computers run. What only this
+    /// computer has gets the hooks of a server here, also from `contacts`.
+    pub fn client_update(
+        &mut self,
+        host: &mut dyn GameHost,
+        (time, dt): (f64, f64),
+        contacts: &[Contact],
+    ) {
         let shared = self.shared.clone();
         shared.time.set(time);
         shared.lend(host, || {
@@ -528,11 +534,15 @@ impl ScriptRuntime {
             let age = shared.timers.borrow().age();
             self.adopt_spawned();
             self.start_waiting();
+            self.deliver_contacts(contacts);
             self.show_changes();
             self.run_calls(false);
             self.use_screens();
             self.deliver_events(events);
             self.run_timers(age);
+            for id in self.ids() {
+                self.call_hook(id, Phase::Step, "fixed_update", |_| Ok(dt));
+            }
             self.adopt_spawned();
             self.destroy_doomed();
             shared.close_screens();
@@ -765,6 +775,12 @@ impl ScriptRuntime {
         self.shared.side.get().server && self.instances.get(&id).is_some_and(|i| !i.local)
     }
 
+    /// Whether the entity gets the hooks that decide what it does: on the server, or on the only
+    /// computer that has it.
+    fn lives(&self, id: EntityId) -> bool {
+        self.serves(id) || self.instances.get(&id).is_some_and(|i| i.local)
+    }
+
     /// The phase of hooks that run on every computer.
     fn usual_phase(&self, id: EntityId) -> Phase {
         if self.serves(id) {
@@ -888,7 +904,7 @@ impl ScriptRuntime {
             let back = (self.instances.get(&id))
                 .is_some_and(|i| i.returns && i.hooks.get("on_return").is_some());
             let hook = if back { "on_return" } else { "start" };
-            let fine = !self.serves(id) || self.call_hook(id, Phase::Step, hook, |_| Ok(()));
+            let fine = !self.lives(id) || self.call_hook(id, Phase::Step, hook, |_| Ok(()));
             if fine
                 && self.is_running(id)
                 && !self.shared.is_doomed(id)
@@ -1148,7 +1164,7 @@ impl ScriptRuntime {
                 })
                 .unwrap_or_default();
             for &id in &all {
-                if self.serves(id) {
+                if self.lives(id) {
                     self.run_hook(id, Phase::Step, "on_destroy", |_| Ok(()));
                 }
                 gone.insert(id);
@@ -1201,10 +1217,12 @@ impl ScriptRuntime {
         hook: &'static str,
         run: impl FnOnce(&Hooks, &Lua) -> mlua::Result<()>,
     ) -> bool {
-        // What decides the game does not run for things that only this computer has.
-        if phase == Phase::Step && !self.serves(id) {
-            return false;
-        }
+        let phase = match phase {
+            Phase::Step if !self.lives(id) => return false,
+            // Things that only this computer has decide about themselves and nothing else.
+            Phase::Step => self.usual_phase(id),
+            _ => phase,
+        };
         match self.run(id, phase, hook, run) {
             Ran::Skipped => false,
             Ran::Fine => true,

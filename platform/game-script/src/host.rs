@@ -272,6 +272,9 @@ pub trait GameHost {
         properties: BTreeMap<String, ScriptValue>,
         everyone: bool,
     ) -> Result<Spawned, String>;
+    /// Something that was just spawned is to end after so many seconds of steps. The host has
+    /// [`ScriptRuntime::destroy`](crate::ScriptRuntime::destroy) do it then.
+    fn set_lifetime(&mut self, entity: EntityId, seconds: f32);
     /// Called at the end of a fixed step, after `on_destroy` ran.
     fn destroy(&mut self, entity: EntityId);
 

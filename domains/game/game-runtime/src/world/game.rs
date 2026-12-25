@@ -532,6 +532,9 @@ impl Game {
         self.lap(&mut lap, "effects");
         self.use_screens();
         self.lap(&mut lap, "menus");
+        for id in self.world.grow_old() {
+            self.scripts.destroy(id);
+        }
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
         self.lap(&mut lap, "scripts");
         self.world.party.give_up_entities();

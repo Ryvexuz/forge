@@ -1460,11 +1460,8 @@ impl Server {
         let is_root = entity.parent.is_none();
         let start = start_of(id, is_root, entity.start());
         let root = world.entities.outermost(id);
-        let place = match &old {
-            // What a frame moved is only for the eyes of the player here.
-            _ if entity.placed_by_frame() => old.as_ref().map_or(start.place, |old| old.place),
-            _ => Place::new(entity.local()),
-        };
+        // What a frame moved is only for the eyes of the player here.
+        let place = Place::new(entity.stepped());
         let mut state = EntityState {
             place,
             owner: world.party.owners.get(&id).copied(),

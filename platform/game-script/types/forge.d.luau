@@ -206,7 +206,8 @@ declare world: {
 	spawn: (
 		prefab: string,
 		position: vector,
-		options: { rotation: vector?, scale: vector?, properties: { [string]: any }? }?
+		-- After `lifetime` seconds it is destroyed.
+		options: { rotation: vector?, scale: vector?, properties: { [string]: any }?, lifetime: number? }?
 	) -> Entity,
 	-- Calls on_event of every scripted entity in the next fixed step.
 	broadcast: (name: string, data: any?) -> (),

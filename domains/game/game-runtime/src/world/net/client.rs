@@ -863,7 +863,7 @@ impl Client {
         world.assets.collect();
         self.show(world, scripts, view)?;
         world.assets.end_step();
-        world.simulate()?;
+        let contacts = world.simulate()?;
         let kept = self.keep(world, scripts);
         self.history.push_back(Frame {
             step,
@@ -875,7 +875,10 @@ impl Client {
             self.history.pop_front();
         }
         self.deliver(world, scripts);
-        scripts.client_update(world, self.time(step));
+        for id in world.grow_old() {
+            scripts.destroy(id);
+        }
+        scripts.client_update(world, (self.time(step), STEP), &contacts);
         self.collect_calls(world, step + 1);
         self.send();
         Ok(())

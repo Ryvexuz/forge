@@ -426,7 +426,9 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         });
         let s = shared.clone();
         r.add_method("destroy", move |_, this, ()| {
-            if s.phase.get() != Phase::Client || !s.host(|host| host.is_local(this.0))? {
+            // What is only here may go at any time.
+            let anytime = matches!(s.phase.get(), Phase::Client | Phase::Frame);
+            if !anytime || !s.host(|host| host.is_local(this.0))? {
                 s.need_step("entity:destroy")?;
             }
             // Its children stop acting at once as well.
@@ -664,7 +666,7 @@ fn world(lib: &Library<'_>) -> Result<()> {
                 s.need_step("world.spawn")?;
             }
             s.charge(lua, 500)?;
-            let options = Options::new(options, &["rotation", "scale", "properties"])?;
+            let options = Options::new(options, &["rotation", "scale", "properties", "lifetime"])?;
             let mut transform = Transform::IDENTITY;
             transform.translation = vec3("position", position)?;
             if let Some(rotation) = options.get("rotation")? {
@@ -672,6 +674,10 @@ fn world(lib: &Library<'_>) -> Result<()> {
             }
             if let Some(scale) = options.get("scale")? {
                 transform.scale = vec3("scale", scale)?;
+            }
+            let lifetime: Option<f64> = options.get("lifetime")?;
+            if lifetime.is_some_and(|seconds| !(seconds.is_finite() && seconds > 0.0)) {
+                return fail("option `lifetime` must be more than 0 seconds");
             }
             let properties = match options.get::<Value>("properties")? {
                 None => BTreeMap::new(),
@@ -684,6 +690,9 @@ fn world(lib: &Library<'_>) -> Result<()> {
                 .host(|host| host.spawn(&prefab, transform, properties, s.is_for_everyone()))?
                 .map_err(Error::runtime)?;
             s.spawned.borrow_mut().extend(spawned.scripts);
+            if let Some(seconds) = lifetime {
+                s.host(|host| host.set_lifetime(spawned.root, seconds as f32))?;
+            }
             entity(lua, spawned.root)
         },
     )?;
