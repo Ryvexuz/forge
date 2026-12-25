@@ -112,6 +112,8 @@ impl Chosen {
             Part::Parameter(_) => Self::Parameter(to),
             Part::Clip(_) => Self::Clip(to),
             Part::BlendSpace(_) => Self::BlendSpace(to),
+            // Nothing here shows them yet.
+            Part::Search(_) => Self::Graph,
             Part::Machine(_) => Self::Machine(to),
             Part::State { .. } => Self::States([to].into()),
             Part::Layer(_) => Self::Layer(to),
@@ -175,6 +177,7 @@ pub fn beginning(clips: &[String]) -> Option<GraphDef> {
                 file: None,
                 clip: None,
                 looping: true,
+                mirror: false,
                 events: Vec::new(),
                 sync_markers: Vec::new(),
             })

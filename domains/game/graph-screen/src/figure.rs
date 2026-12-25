@@ -7,8 +7,9 @@ use std::sync::Arc;
 use animation_core::graph_def::{ClipDef, GraphDef, ParameterKind};
 use asset_db::catalog::resolve_uri;
 use foundation::aabb::DAabb3;
-use foundation::vec::DVec3;
-use game_runtime::world::{Animation, Model, Rig, STEP, ShownPose};
+use foundation::transform::Transform;
+use foundation::vec::{DVec3, Vec3};
+use game_runtime::world::{Air, Animation, Model, ReadyGraph, Rig, STEP, ShownPose};
 use game_script::GraphValue;
 use live_link::level_document::{Sky, Sun};
 use preview_stage::{Figure, Scene, View};
@@ -205,8 +206,8 @@ impl Trial {
         let Some((_, rig)) = &self.rig else {
             return Ok(false);
         };
-        let ready = rig.compile(graph)?;
-        self.animation = Some(Animation::with_graph(rig.clone(), ready)?);
+        let ready = ReadyGraph::new(rig.clone(), graph, &model.document)?;
+        self.animation = Some(Animation::with_graph(&ready)?);
         for (name, value) in &self.values {
             // Of a parameter that is gone or has another kind now.
             let _ = (self.animation.as_mut()).map(|moves| moves.set(name, *value));
@@ -260,6 +261,12 @@ impl Trial {
                 self.paused = true;
                 break;
             }
+            // It stands in still air.
+            let air = Air {
+                gravity: Vec3::new(0.0, -9.81, 0.0),
+                wind: Vec3::ZERO,
+            };
+            moves.swing_loose([Transform::IDENTITY; 2], air, STEP);
             for event in moves.take_events() {
                 self.events.retain(|(name, _)| *name != event.name);
                 self.events.push((event.name, 0.0));

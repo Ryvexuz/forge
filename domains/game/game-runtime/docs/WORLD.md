@@ -109,6 +109,49 @@ end
 - With `"root_motion": { "joint": "hips" }` the figure stays in place, and
   `entity:animation_motion()` says how fast its clips would carry it, for the script to set
   `entity.velocity`. It is one step old.
+- A state can find its movement by itself in long recordings, by what fits best to how the figure stands and to where it is
+  to go. This is known as motion matching. The clips need no names for what happens in them, only starts, stops, turns and
+  walking about at different speeds, with the way that the actor went in the root joint:
+
+  ```json
+  "root_motion": { "joint": "hips" },
+  "searches": [{ "name": "on foot", "clips": ["take 1", "take 2"], "joints": ["foot_l", "foot_r"],
+                 "velocity": ["x", "z"], "turn": "turn" }],
+  "machines": [{ "name": "body", "entry": "moves", "states": [{ "name": "moves", "search": "on foot" }] }]
+  ```
+
+  Scripts set the numbers `x` and `z`, how fast it is to go in its own space, and `turn`, how many degrees it is to turn
+  from where it looks, and move the entity as `entity:animation_motion()` says. `"path"` is how much the way counts against
+  the pose (1), `"half_life"` in how many seconds it is half way to a new speed (0.15), `"every"` how often it looks
+  (0.1 s), `"blend"` how long the old movement fades (0.25 s), and `"steer"` by how many degrees a second its turns are
+  corrected (25). A look through an hour of recordings takes about 0.1 ms, and a step of a figure with 65 joints about 0.03 ms.
+  With `"mirrored": true` it looks through each clip with left and right exchanged as well, so half an hour of recordings is
+  as good as an hour.
+- `"mirror": true` in an entry of `clips` exchanges left and right: `{ "name": "dodge right", "clip": "dodge left", "mirror": true }`.
+  It takes no more memory than the clip itself. Joints know their other side by names like `hand_l` and `hand_r`, `Arm.L`,
+  `LeftFoot` or `lShin`, and the shapes of a face do too. What other names there are goes into the graph as
+  `"sides": { "bone 7": "bone 3" }`. A sword that hangs on the right hand alone stays in the right hand. Events are as the
+  entry has them, and those of a search with `mirrored` change sides by the same names: `step_l` is `step_r` then.
+- A clip in which somebody climbs a wall fits one height. A graph can name a stretch of it, and a script says where that ends:
+
+  ```json
+  "root_motion": { "joint": "hips", "vertical": true },
+  "warps": [{ "name": "ledge", "clip": "climb", "from": 0.3, "to": 0.9, "joint": "hand_r" }]
+  ```
+
+  ```lua
+  entity:warp("ledge", hit.point, 90)  -- the hand is there after 0.9 s, and the figure looks along -x
+  entity.velocity = entity:animation_motion()
+  ```
+
+  This is known as motion warping. `animation_motion` then leads there: more height comes while the clip rises, more width
+  while it goes along, and more turn while it turns. Without `joint` the figure itself arrives, which is where its entity
+  is. The place counts once, and a script can say it anew in every step for something that moves. A stretch should end
+  before the state fades into another one, and its clip cannot loop.
+- Clips with a key in every moment are packed when the model loads, so that the skin is at most a tenth of a millimetre from
+  where it was. An hour of recordings of a figure with 65 joints takes 35 MB instead of 277, and is packed in 3 seconds with
+  half of the processor. What moves the figure itself, shapes, and clips with keys at uneven times or fewer than 24 stay
+  as they are in the file.
 - A shape counts as a joint called `shape NAME` that hangs on the joint that holds most of what it
   moves. So a layer with a `mask` for the head has the face too, and one for `shape smile` nothing
   else. Clips for another figure bring along the shapes that both have. `entity:set_shape("smile", 0.8)`
@@ -118,6 +161,13 @@ end
   the two joints above it bend, and the hips sink. A figure stands on the lower end of the
   character that it belongs to, or else on its own place. In the air the clips alone count. It changes the
   picture only, not where the figure is.
+- `"dangle": [{ "joint": "cape" }, { "joint": "ponytail", "hertz": 2 }]` lets a joint and all that hang on it swing by
+  themselves: capes, hair, tails, straps. They lag behind, fly in the wind of the level with its gusts, and slide off the
+  limbs of the figure, which are those that it falls with. Somebody who stands still looks as in the file. `"hertz"` is how
+  often in a second it would swing back to where the clip has it (1, and 0 is as loose as a rope), `"damping"` how
+  quickly that calms down (0.2), `"gravity"` how much it feels its weight (1), `"air"` how much the air takes it along
+  (1), and `"radius"` how thick it is in metres (0.02). This too is only in the picture: things fastened to such a joint
+  are drawn with it, and in the game they are where the clip has it. 20 such joints cost about 0.02 ms per figure.
 - Studio edits these files: open one from Project Files, or press Make Graph… in the properties of an
   object with an animated model. States and transitions are drawn, a figure follows the graph while
   it changes, and `"at": [x, y]` in a state is where it is drawn.
@@ -129,8 +179,14 @@ end
   sleeps and costs next to nothing. Characters walk through bodies, and everything else hits them.
   Bodies stay as they lie in saved games and in parts of the level that sleep.
 - With `stiff` its joints get muscles: springs toward the pose that the figure would be in, as strong as limbs of that
-  size and weight need, some 100 newton metres in a knee of 70 kg. `entity:flinch()` needs no bodies. Every limb
+  size and weight need, some 100 newton metres in a knee of 70 kg. With `protect` a ray from the chest looks 0.6 seconds ahead
+  along the fall, and arms and head aim for what it finds instead of the pose. In 24 falls of a Foundry worker, to eight
+  sides and with 80 to 220 newton seconds, a hand was always down first, and the hardest knock on the head was 37 to
+  49 % less on average. `entity:flinch()` needs no bodies. Every limb
   has a spring about its joint, on top of the clips and graphs. A blow is over in about a second, and no saved game has it.
+- [Heads look at things and hands hold on to them](../../../../platform/game-script/README.md#looking-aiming-and-holding-on)
+  on top of all that. In each step a figure looks where its targets are after everything has moved, first for what aims,
+  then for hands. A hand is put in place after feet and hips are, so it stays on a rail while its owner climbs a stair.
 - [Swords, riders and crates](../../../../platform/game-script/README.md#carrying-things) go along with a joint or
   with a whole entity. After each step they are where the pose has the joint, and in each picture exactly where
   the figure is drawn. What is carried is so in saved games and in parts of the level that sleep, and is loaded where

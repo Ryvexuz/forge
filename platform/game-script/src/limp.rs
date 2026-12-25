@@ -40,6 +40,8 @@ pub struct Fall {
     pub stiff: Option<f32>,
     /// Seconds in which that strength goes away.
     pub soften: Option<f32>,
+    /// Whether arms and head protect the body when it is about to hit something.
+    pub protect: Option<bool>,
 }
 
 /// Where a ray meets a figure.
@@ -117,7 +119,7 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
     r.add_method("go_limp", move |lua, this, options: Option<Table>| {
         s.need_step("entity:go_limp")?;
         s.charge(lua, FALL_WORK)?;
-        let options = Options::new(options, &["push", "at", "stiff", "soften"])?;
+        let options = Options::new(options, &["push", "at", "stiff", "soften", "protect"])?;
         let soften = number(&options, "soften")?;
         if soften.is_some_and(|seconds| seconds < 0.0) {
             return fail("`soften` cannot be less than 0 seconds");
@@ -126,6 +128,7 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
             push: push_of(&options)?,
             stiff: share(&options, "stiff")?,
             soften,
+            protect: options.get("protect")?,
         };
         s.host(|host| match host.limp() {
             Some(host) => host.go_limp(this.0, fall),

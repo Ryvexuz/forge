@@ -69,6 +69,7 @@ fn clip(name: &str, duration: f64, stride: f64, swing: f64) -> SampledClip {
         name: name.into(),
         duration,
         tracks,
+        recording: None,
     }
 }
 
@@ -94,6 +95,7 @@ fn graph() -> GraphDef {
             file: None,
             clip: None,
             looping: true,
+            mirror: false,
             events: contacts.clone(),
             sync_markers: contacts,
         }
@@ -190,7 +192,11 @@ fn graph() -> GraphDef {
             rotation: true,
         }),
         feet: Vec::new(),
+        searches: Vec::new(),
+        warps: Vec::new(),
+        dangle: Vec::new(),
         joints: Default::default(),
+        sides: Default::default(),
     }
 }
 

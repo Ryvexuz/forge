@@ -160,23 +160,40 @@ pub struct Prop {
     pub value: Option<Rc<ScriptValue>>,
 }
 
-/// Values of animation graphs travel as properties whose names no script would use.
+/// What a script tells a figure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphKind {
+    /// Of its animation graph.
+    Value,
+    /// Its value is the step in which it was set.
+    Trigger,
+    /// What its head or a hand follows.
+    Goal,
+    /// The place in the world that this is at. It goes by itself, as it may change all the time.
+    GoalPlace,
+}
+
+/// This travels as properties whose names no script would use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GraphKey<'a> {
     pub name: &'a str,
-    /// Its value is the step in which it was set.
-    pub trigger: bool,
+    pub kind: GraphKind,
     /// As in [`Clip::steered`].
     pub steered: bool,
 }
 
 impl<'a> GraphKey<'a> {
     pub fn text(self) -> String {
-        let kind = match (self.trigger, self.steered) {
-            (false, false) => 'v',
-            (false, true) => 'V',
-            (true, false) => 't',
-            (true, true) => 'T',
+        let kind = match self.kind {
+            GraphKind::Value => 'v',
+            GraphKind::Trigger => 't',
+            GraphKind::Goal => 'g',
+            GraphKind::GoalPlace => 'p',
+        };
+        let kind = if self.steered {
+            kind.to_ascii_uppercase()
+        } else {
+            kind
         };
         format!("\u{1}{kind}{}", self.name)
     }
@@ -186,7 +203,12 @@ impl<'a> GraphKey<'a> {
         let kind = rest.chars().next()?;
         Some(Self {
             name: rest.get(1..)?,
-            trigger: matches!(kind, 't' | 'T'),
+            kind: match kind.to_ascii_lowercase() {
+                't' => GraphKind::Trigger,
+                'g' => GraphKind::Goal,
+                'p' => GraphKind::GoalPlace,
+                _ => GraphKind::Value,
+            },
             steered: kind.is_ascii_uppercase(),
         })
     }

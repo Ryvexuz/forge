@@ -7,6 +7,7 @@
 //!
 //! See `README.md` for the script API, the order inside a frame and the rules for replays.
 
+mod aim;
 mod api;
 mod breaking;
 mod carry;
@@ -29,6 +30,7 @@ pub mod space;
 mod value;
 mod vm;
 
+pub use aim::{AimHost, Goal, How, Mark};
 pub use breaking::{BreakCause, BreakEvent, BreakHost};
 pub use carry::CarryHost;
 pub use clock::ClockHost;
@@ -37,6 +39,7 @@ pub use host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
     LevelRequest, LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit,
     ScreenOptions, ScreenPlace, ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
+    WarpTo,
 };
 pub use joints::{JointBreak, JointHost, JointReport, Pedals, VehicleReport};
 pub use limp::{Fall, LimbHit, LimpHost, LyingOn, Push};

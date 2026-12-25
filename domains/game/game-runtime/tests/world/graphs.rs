@@ -3,8 +3,9 @@
 use std::fs;
 
 use foundation::json::{JsonValue, parse_json};
+use foundation::vec::Vec3;
 use game_runtime::world::{
-    Conditions, Game, GameOptions, Model, NetSettings, Project, SoundCommand,
+    Conditions, Game, GameOptions, Model, NetSettings, Project, STEP, SoundCommand,
 };
 use game_script::{EntityId, GameHost as _, GraphValue, ScriptValue};
 use window_input::events::GamepadButton;
@@ -245,6 +246,73 @@ end
     assert!(hips[2][3].abs() < 0.01, "{hips:?}");
 }
 
+/// The way of the walk can be bent, once.
+fn climbing() -> String {
+    GRAPH.replace("{ \"name\": \"walk\",", "{ \"name\": \"walk\", \"looping\": false,").replace(
+        "\"layers\"",
+        "\"root_motion\": { \"joint\": \"hips\", \"vertical\": true, \"rotation\": false },
+         \"warps\": [{ \"name\": \"ledge\", \"clip\": \"walk\", \"from\": 0.1, \"to\": 0.6 }], \"layers\"",
+    )
+}
+
+#[test]
+fn a_clip_ends_where_a_script_wants_it_to() {
+    let climbs = r#"
+local ledge = vector.create(-1.5, 1.7, 0.4)
+local steps = 0
+function fixed_update()
+    steps += 1
+    if steps == 30 then
+        entity:animate("speed", 1)
+        entity:warp("ledge", ledge, 120)
+    end
+    local way, turn = entity:animation_motion()
+    if entity:animation_state("body") == "go" and entity:get("away") > 0.0005 then
+        entity.velocity = way
+        entity.rotation += vector.create(0, turn / 60, 0)
+        entity:set("away", vector.magnitude(entity.position - ledge))
+    end
+end
+"#;
+    let graph = climbing();
+    let folder = Folder::new("graph-warped");
+    files(&folder, &graph, &walking_ahead(), &[("climbs", climbs)]);
+    let level = |script: &str| {
+        let body = format!(
+            "{FLOOR}entity 1 \"Hero\"\n  position 0 0.92 0\n  rotation 0 0.70710677 0 0.70710677\n  model figure graph moves\n  collider capsule 0.4 1.8 character 70\n  script {script}\n  property away number 1\n"
+        );
+        let script = (script, &*format!("{script}.luau"));
+        folder.level(script.0, &[MODEL, MOVES, script], &body)
+    };
+    let mut game = start(&level("climbs"));
+    let away = |game: &Game| match game.world().property(1, "away") {
+        Some(ScriptValue::Number(away)) => away,
+        other => panic!("{other:?}"),
+    };
+    let mut steps = 0;
+    while away(&game) > 0.0005 {
+        step(&mut game);
+        steps += 1;
+        assert!(steps < 90, "{:?}", position(&game, "Hero"));
+    }
+    // It leaves after 30 steps and arrives after 0.6 s, or a step later if a step does not end there.
+    assert!((66..=68).contains(&steps), "{steps}");
+    let turn = game.world().transform(1).unwrap().rotation;
+    let ahead = turn.rotate_vec(Vec3::Z);
+    let facing = ahead.x.atan2(ahead.z).to_degrees();
+    assert!((facing - 120.0).abs() < 0.05, "{facing}");
+
+    let wrong = "function start() entity:warp(\"door\", vector.zero) end";
+    folder.write("wrong.luau", wrong.as_bytes());
+    let mut game = start(&level("wrong"));
+    game.frame(STEP).unwrap();
+    let told = game.take_faults()[0].to_string();
+    assert!(
+        told.contains("`Hero`: its animation graph has no warp `door`, only `ledge`"),
+        "{told}"
+    );
+}
+
 #[test]
 fn a_graph_takes_clips_from_other_files() {
     let graph = GRAPH
@@ -276,6 +344,50 @@ fn a_graph_takes_clips_from_other_files() {
         error.contains("clip `walk`: it needs `others/guard.glb`, which is no asset of the level"),
         "{error}"
     );
+}
+
+#[test]
+fn a_clip_can_play_with_left_and_right_exchanged() {
+    let other = GRAPH
+        .replace(
+            "{ \"name\": \"idle\" }",
+            "{ \"name\": \"idle\" }, { \"name\": \"other\", \"clip\": \"walk\", \"mirror\": true }",
+        )
+        .replace("\"go\", \"clip\": \"walk\"", "\"go\", \"clip\": \"other\"");
+    let folder = Folder::new("graph-mirrored");
+    files(&folder, GRAPH, &player(), &[]);
+    folder.write("other.bsanim", other.as_bytes());
+    let level = folder.level(
+        "walk",
+        &[MODEL, MOVES, ("other", "other.bsanim")],
+        "entity 1 \"One\"\n  model figure graph moves\nentity 2 \"Two\"\n  model figure graph other\n",
+    );
+    let mut game = start(&level);
+    for id in [1, 2] {
+        let speed = GraphValue::Number(2.0);
+        let world = game.world_mut();
+        world.set_graph_value(id, "speed", speed, true).unwrap();
+    }
+    wait(&mut game, 30);
+    let mut most = 0.0_f32;
+    for _ in 0..30 {
+        step(&mut game);
+        let models = &game.picture().models;
+        let [one, two] = [0, 1].map(|i| &models[i].pose.as_ref().unwrap().joints);
+        // Hips, chest and head, and then the left and the right arm and leg.
+        for (joint, other) in [0, 1, 2, 4, 3, 6, 5].into_iter().enumerate() {
+            for row in 0..3 {
+                for column in 0..4 {
+                    let across = (row == 0) != (column == 0);
+                    let there = one[joint][row][column] * if across { -1.0 } else { 1.0 };
+                    let here = two[other][row][column];
+                    assert!((there - here).abs() < 1e-4, "{joint}: {there} {here}");
+                }
+            }
+        }
+        most = most.max((one[5][1][2] - two[5][1][2]).abs());
+    }
+    assert!(most > 0.3, "both have the same leg ahead: {most}");
 }
 
 /// A door on a hinge that opens by a quarter turn within a second. It has no skin.
@@ -387,12 +499,17 @@ end
 "#;
 
 fn heroes(name: &str, conditions: Conditions) -> Table {
+    party(name, conditions, (GRAPH, &player(), HERO))
+}
+
+/// Two guests with a hero each, who has this graph, model and script.
+fn party(name: &str, conditions: Conditions, hero: (&str, &[u8], &str)) -> Table {
     let mut table = Table::build(name, conditions, NetSettings::default(), None, |folder| {
         files(
             folder,
-            GRAPH,
-            &player(),
-            &[("rules", RULES), ("hero", HERO)],
+            hero.0,
+            hero.1,
+            &[("rules", RULES), ("hero", hero.2)],
         );
         let body = format!(
             "prefab hero\n  node 1 \"Hero\"\n    model figure graph moves\n    collider capsule 0.4 1.8 character 70\n    script hero\n    tags hero\n{FLOOR}entity 99 \"Rules\"\n  script rules\n"
@@ -411,6 +528,53 @@ fn heroes(name: &str, conditions: Conditions) -> Table {
     table.all_playing();
     table.wait(60);
     table
+}
+
+const CLIMBER: &str = r#"
+function control()
+    if input.pressed("jump") then
+        entity:animate("speed", 1)
+        entity:warp("ledge", vector.create(-3, 2, 1.5), 60)
+    end
+    if entity:animation_state("body") == "go" then
+        local way, turn = entity:animation_motion()
+        entity.velocity = way
+        entity.rotation += vector.create(0, turn / 60, 0)
+    else
+        entity.velocity = vector.create(0, entity.velocity.y, 0)
+    end
+end
+"#;
+
+#[test]
+fn a_guest_climbs_ahead_of_the_server_and_both_arrive_at_the_same_place() {
+    let hero = (&*climbing(), &*walking_ahead(), CLIMBER);
+    let mut table = party("climbers", crate::net::bad_line(), hero);
+    let me = table.guests[0].world().local_player().unwrap();
+    let hero = own(&table.guests[0], me).unwrap();
+    tap(&mut table.guests[0], GamepadButton::South);
+    while state(&table.server, hero).as_deref() != Some("go") {
+        table.frame();
+    }
+    table.wait(12);
+    // Somebody pushes them on the server, which nobody could foresee: 0.3 m to the side.
+    let before = table.guests[0].net_report().unwrap();
+    let world = table.server.world_mut();
+    let mut place = world.transform(hero).unwrap();
+    place.translation.x += 0.3;
+    world.set_transform(hero, place).unwrap();
+    table.wait(120);
+
+    let after = table.guests[0].net_report().unwrap();
+    println!("{before:?}\n{after:?}");
+    for game in [&table.server, &table.guests[0], &table.guests[1]] {
+        let at = crate::net::at(game, hero);
+        assert!((at - Vec3::new(-3.0, 2.0, 1.5)).length() < 0.2, "{at:?}");
+    }
+    crate::net::same_world(&table.server, &table.guests[0]);
+    // The push is told once. What the guest makes of it then is what the server does.
+    assert!(after.replayed > before.replayed);
+    assert!(after.corrections - before.corrections <= 3, "{after:?}");
 }
 
 #[test]

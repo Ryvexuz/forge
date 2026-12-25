@@ -104,6 +104,28 @@ fn a_saved_graph_reads_back_unchanged() {
         joint: "foot_l".into(),
         reach: 0.3,
     }];
+    def.dangle = vec![
+        DangleDef::new("cape"),
+        DangleDef {
+            hertz: 0.0,
+            air: 3.5,
+            ..DangleDef::new("tail")
+        },
+    ];
+    let mut search = SearchDef::new("moves", ["speed", "breath"]);
+    search.clips = vec!["idle".into(), "walk".into()];
+    search.joints = vec!["foot_l".into()];
+    search.steer = 0.0;
+    def.searches = vec![search.clone()];
+    search.name = "turns".into();
+    search.turn = Some("speed".into());
+    search.mirrored = true;
+    def.searches.push(search);
+    def.clips[1].mirror = true;
+    def.sides = [("ear".to_owned(), "other ear".to_owned())].into();
+    let mut finds = state("finds", MotionDef::Search("turns".into()));
+    finds.at = Some([1.0, 2.0]);
+    def.machines[0].states.push(finds);
     def.machines[0].states[1].at = Some([120.0, -40.5]);
     let json = def.to_json().unwrap();
     assert!(json.contains("\"animation-graph\""));

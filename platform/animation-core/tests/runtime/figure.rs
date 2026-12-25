@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 use animation_core::AnimError;
 use animation_core::clip::TrackKeys;
 use animation_core::figure::Figure;
-use animation_core::math::Vec3;
+use animation_core::math::{Quat, Vec3};
 use scene::gltf::{GlbDocument, import_gltf_file};
+
+use crate::support::translation;
 
 /// A glTF text file. `numbers` become accessors in their order, of the given type.
 fn gltf(nodes: &str, rest: &str, numbers: &[(&str, &[f32])]) -> GlbDocument {
@@ -275,6 +277,53 @@ fn a_clip_fits_the_same_skeleton_as_it_is() {
     let one = figure(&person(OURS, 1.0, 0.0, false));
     let clip = one.adopt(&one.clips[0], &one, &BTreeMap::new()).unwrap();
     assert_eq!(clip, one.clips[0]);
+}
+
+#[test]
+fn packed_clips_go_to_other_figures_too() {
+    let mut raw = figure(&person(OURS, 1.0, 0.0, false));
+    let times = || (0..=300).map(|i| f64::from(i) / 30.0);
+    let mut long = raw.clips[0].clone();
+    long.duration = 10.0;
+    long.tracks = OURS[1..]
+        .iter()
+        .map(|joint| translation(joint, &[]))
+        .collect();
+    for (own, track) in long.tracks.iter_mut().enumerate() {
+        let joint = raw.skeleton.joint_index(OURS[own + 1]).unwrap();
+        let rest = raw.skeleton.joints[joint].rest.translation;
+        let turn = |time: f64| {
+            let angle = 0.5 * (time * (1.0 + 0.3 * own as f64)).sin();
+            (time, Quat::from_axis_angle(Vec3::Z, angle))
+        };
+        track.translation = Some(TrackKeys::Linear(times().map(|t| (t, rest)).collect()));
+        track.rotation = Some(TrackKeys::Linear(times().map(turn).collect()));
+    }
+    raw.clips = vec![long];
+    let mut small = raw.clone();
+    small.pack().unwrap();
+    assert!(small.clips[0].tracks.is_empty());
+
+    let same = figure(&person(OURS, 1.0, 0.0, false));
+    let names = ["root", "hips", "foot", "chest", "arm", "hand"];
+    let tall = figure(&person(names, 2.0, 45.0, false));
+    for (other, joints, most) in [(&same, OURS, 0.0002), (&tall, names, 0.0006)] {
+        let [a, b] = [&raw, &small].map(|from| {
+            let clip = other.adopt(&from.clips[0], from, &BTreeMap::new()).unwrap();
+            let mut with = other.clone();
+            with.clips = vec![clip];
+            with
+        });
+        // The one with the same joints shares what is packed.
+        assert_eq!(b.clips[0].recording.is_some(), joints == OURS);
+        for i in 0..100 {
+            let time = f64::from(i) * 0.0987;
+            for joint in joints {
+                let (a, b) = (at(&a, 0, time, joint), at(&b, 0, time, joint));
+                near(b, a.to_array(), most);
+            }
+        }
+    }
 }
 
 #[test]

@@ -114,7 +114,7 @@ impl World {
         let shapes = [doll.shapes(&poses[0]), doll.shapes(&poses[1])];
         let [before, now] = shapes;
         let fall = Fall {
-            doll,
+            doll: doll.clone(),
             figure,
             at: place,
             shapes: [before.map_err(&wrong)?, now.map_err(&wrong)?],
@@ -128,7 +128,7 @@ impl World {
         self.bodies.fell(id);
         let [_, now] = poses;
         if let Some(animation) = self.animations.get_mut(&figure) {
-            animation.fall(now, over);
+            animation.fall(&doll, now, over);
         }
         self.stop_walking(id)?;
         self.note(id);
@@ -142,7 +142,7 @@ impl World {
     /// Gives something limp some strength, or takes it away.
     fn brace(&mut self, id: EntityId, how: &Falling) -> Result<(), String> {
         let bodies = &mut self.bodies;
-        let strong = (bodies.limps).brace(id, how.stiff, how.soften, &mut bodies.physics);
+        let strong = (bodies.limps).brace(id, how, &mut bodies.physics);
         self.flex_now(id, strong)
     }
 
@@ -368,7 +368,7 @@ impl World {
 impl LimpHost for World {
     fn go_limp(&mut self, entity: EntityId, fall: Falling) -> Result<(), String> {
         self.fall(entity, false, 0.0)?;
-        if fall.stiff.is_some() || fall.soften.is_some() {
+        if fall.stiff.is_some() || fall.soften.is_some() || fall.protect.is_some() {
             self.brace(entity, &fall)?;
         }
         if let Some(Push { impulse, at }) = fall.push {

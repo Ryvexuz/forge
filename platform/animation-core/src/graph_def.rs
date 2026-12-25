@@ -17,16 +17,23 @@ pub struct GraphDef {
     pub parameters: Vec<ParameterDef>,
     pub clips: Vec<ClipDef>,
     pub blend_spaces: Vec<BlendSpaceDef>,
+    pub searches: Vec<SearchDef>,
+    pub warps: Vec<WarpDef>,
     pub machines: Vec<MachineDef>,
     /// The first layer is the base; later layers go on top of it in order.
     pub layers: Vec<LayerDef>,
     pub root_motion: Option<RootMotionDef>,
     /// Joints that are to stand on the ground where it is not level, see [`crate::feet`].
     pub feet: Vec<FootDef>,
+    /// Hair, tails and capes that swing by themselves, see [`crate::dangle`].
+    pub dangle: Vec<DangleDef>,
     /// For clips from other files: names of their joints and the joints of the
     /// figure that move like them. Names that differ only in capitals, spaces,
     /// `_`, `-`, `.` or a part before `:` need no entry.
     pub joints: BTreeMap<String, String>,
+    /// For what is mirrored: joints and their other sides. Those with names like `hand_l` and
+    /// `hand_r`, or `LeftFoot` and `RightFoot`, need no entry.
+    pub sides: BTreeMap<String, String>,
 }
 
 /// A foot. The two joints above it are its knee and its leg.
@@ -35,6 +42,37 @@ pub struct FootDef {
     pub joint: String,
     /// How far up and down it goes, in metres of the figure.
     pub reach: f64,
+}
+
+/// A strand: a joint and all that hang on it, which nobody moves on purpose.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DangleDef {
+    pub joint: String,
+    /// How often in a second it would swing about its place without gravity. 0 is loose like a
+    /// rope, and higher is stiffer.
+    pub hertz: f64,
+    /// How quickly that calms down. At 1 it does not swing at all.
+    pub damping: f64,
+    /// How much it feels its weight. 1 is as in the world.
+    pub gravity: f64,
+    /// How much the air holds it: the part of the wind, or of its own speed, per second.
+    pub air: f64,
+    /// How thick it is, in metres. It stays that far out of the body.
+    pub radius: f64,
+}
+
+impl DangleDef {
+    /// As usual hair and cloth hang.
+    pub fn new(joint: &str) -> Self {
+        Self {
+            joint: joint.to_owned(),
+            hertz: 1.0,
+            damping: 0.2,
+            gravity: 1.0,
+            air: 1.0,
+            radius: 0.02,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,6 +112,8 @@ pub struct ClipDef {
     pub file: Option<String>,
     pub clip: Option<String>,
     pub looping: bool,
+    /// Left and right are exchanged. Events and markers are as they are here.
+    pub mirror: bool,
     pub events: Vec<NamedTime>,
     /// Clips with the same marker names, in the same cyclic order, are kept in
     /// step segment by segment; without markers, by normalised time.
@@ -95,8 +135,70 @@ pub struct BlendSpaceDef {
     pub samples: Vec<BlendSampleDef>,
 }
 
+/// Recorded movement in which a figure finds by itself what fits best to how it stands and to where
+/// it is to go (motion matching). It needs root motion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchDef {
+    pub name: String,
+    pub clips: Vec<String>,
+    /// Looks through each clip also with left and right exchanged. Then what is recorded to one side
+    /// is there for both. Events with names for a side have that of the other.
+    pub mirrored: bool,
+    /// What has to fit when it goes from one moment to another, such as the feet.
+    pub joints: Vec<String>,
+    /// Float parameters: where it is to go, along x and z of the figure, in metres per second.
+    pub velocity: [String; 2],
+    /// A float parameter: how many degrees it is to turn about y from where it looks now. Without
+    /// one it goes on looking where it does.
+    pub turn: Option<String>,
+    /// How much the way counts against how well the pose fits.
+    pub path: f64,
+    /// Seconds in which it is half way to a new speed.
+    pub half_life: f64,
+    /// Seconds from one look to the next.
+    pub every: f64,
+    /// Seconds in which the old movement fades after a jump.
+    pub blend: f64,
+    /// No clip turns by exactly what is wanted. So many degrees in a second are added at most while
+    /// it moves.
+    pub steer: f64,
+}
+
+/// A stretch of a clip at whose end the figure is to be where the game says. It needs root motion.
+/// Stretches of several clips can have the same name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WarpDef {
+    pub name: String,
+    pub clip: String,
+    /// Seconds into the clip.
+    pub from: f64,
+    pub to: f64,
+    /// What is to be there, such as a hand. Without one it is the figure itself.
+    pub joint: Option<String>,
+}
+
+impl SearchDef {
+    pub fn new(name: &str, velocity: [&str; 2]) -> Self {
+        Self {
+            name: name.to_owned(),
+            clips: Vec::new(),
+            mirrored: false,
+            joints: Vec::new(),
+            velocity: velocity.map(str::to_owned),
+            turn: None,
+            path: 1.0,
+            half_life: 0.15,
+            every: 0.1,
+            blend: 0.25,
+            steer: 25.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MotionDef {
+    /// By the name of a [`SearchDef`].
+    Search(String),
     Clip(String),
     BlendSpace(String),
     Machine(String),
@@ -396,7 +498,15 @@ fn parse_clip_def(path: String, value: &JsonValue) -> Result<ClipDef, AnimError>
     let o = Object::new(
         value,
         path,
-        &["name", "file", "clip", "looping", "events", "sync_markers"],
+        &[
+            "name",
+            "file",
+            "clip",
+            "looping",
+            "mirror",
+            "events",
+            "sync_markers",
+        ],
     )?;
     let times = |key| -> Result<Vec<NamedTime>, AnimError> {
         o.list(key)?
@@ -409,6 +519,7 @@ fn parse_clip_def(path: String, value: &JsonValue) -> Result<ClipDef, AnimError>
         file: o.optional_string("file")?,
         clip: o.optional_string("clip")?,
         looping: o.flag_or("looping", true)?,
+        mirror: o.flag_or("mirror", false)?,
         events: times("events")?,
         sync_markers: times("sync_markers")?,
     })
@@ -447,6 +558,7 @@ fn parse_state(path: String, value: &JsonValue) -> Result<StateDef, AnimError> {
             "name",
             "clip",
             "blend_space",
+            "search",
             "machine",
             "speed",
             "speed_param",
@@ -456,13 +568,14 @@ fn parse_state(path: String, value: &JsonValue) -> Result<StateDef, AnimError> {
     let motions = [
         o.optional_string("clip")?.map(MotionDef::Clip),
         o.optional_string("blend_space")?.map(MotionDef::BlendSpace),
+        o.optional_string("search")?.map(MotionDef::Search),
         o.optional_string("machine")?.map(MotionDef::Machine),
     ];
     let mut motions = motions.into_iter().flatten();
     let (Some(motion), None) = (motions.next(), motions.next()) else {
         return Err(bad(
             &o.path,
-            "give exactly one of \"clip\", \"blend_space\" or \"machine\"",
+            "give exactly one of \"clip\", \"blend_space\", \"search\" or \"machine\"",
         ));
     };
     let mut at = None;
@@ -635,11 +748,75 @@ fn parse_layer(path: String, value: &JsonValue) -> Result<LayerDef, AnimError> {
     })
 }
 
+fn parse_search(path: String, value: &JsonValue) -> Result<SearchDef, AnimError> {
+    let known = [
+        "name",
+        "clips",
+        "mirrored",
+        "joints",
+        "velocity",
+        "turn",
+        "path",
+        "half_life",
+        "every",
+        "blend",
+        "steer",
+    ];
+    let o = Object::new(value, path, &known)?;
+    let names = |key: &str| {
+        let list = o.list(key)?.into_iter();
+        list.map(|(p, v)| string(v, &p))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let velocity: [String; 2] = names("velocity")?
+        .try_into()
+        .map_err(|_| bad(&o.at("velocity"), "expected two parameters, for x and z"))?;
+    let usual = SearchDef::new(&o.string("name")?, ["", ""]);
+    Ok(SearchDef {
+        clips: names("clips")?,
+        mirrored: o.flag_or("mirrored", false)?,
+        joints: names("joints")?,
+        velocity,
+        turn: o.optional_string("turn")?,
+        path: o.number_or("path", usual.path)?,
+        half_life: o.number_or("half_life", usual.half_life)?,
+        every: o.number_or("every", usual.every)?,
+        blend: o.number_or("blend", usual.blend)?,
+        steer: o.number_or("steer", usual.steer)?,
+        ..usual
+    })
+}
+
+fn parse_warp(path: String, value: &JsonValue) -> Result<WarpDef, AnimError> {
+    let o = Object::new(value, path, &["name", "clip", "from", "to", "joint"])?;
+    Ok(WarpDef {
+        name: o.string("name")?,
+        clip: o.string("clip")?,
+        from: number(o.required("from")?, &o.at("from"))?,
+        to: number(o.required("to")?, &o.at("to"))?,
+        joint: o.optional_string("joint")?,
+    })
+}
+
 fn parse_foot(path: String, value: &JsonValue) -> Result<FootDef, AnimError> {
     let o = Object::new(value, path, &["joint", "reach"])?;
     Ok(FootDef {
         joint: o.string("joint")?,
         reach: o.number_or("reach", 0.4)?,
+    })
+}
+
+fn parse_dangle(path: String, value: &JsonValue) -> Result<DangleDef, AnimError> {
+    let known = ["joint", "hertz", "damping", "gravity", "air", "radius"];
+    let o = Object::new(value, path, &known)?;
+    let usual = DangleDef::new(&o.string("joint")?);
+    Ok(DangleDef {
+        hertz: o.number_or("hertz", usual.hertz)?,
+        damping: o.number_or("damping", usual.damping)?,
+        gravity: o.number_or("gravity", usual.gravity)?,
+        air: o.number_or("air", usual.air)?,
+        radius: o.number_or("radius", usual.radius)?,
+        ..usual
     })
 }
 
@@ -704,6 +881,9 @@ fn write_clip_def(c: &ClipDef) -> JsonValue {
             o.insert(key.into(), text(value));
         }
     }
+    if c.mirror {
+        o.insert("mirror".into(), flag(true));
+    }
     JsonValue::Object(o)
 }
 
@@ -721,8 +901,43 @@ fn write_blend_space(b: &BlendSpaceDef) -> JsonValue {
     ]))
 }
 
+fn write_search(s: &SearchDef) -> JsonValue {
+    let mut o = object([
+        ("name", text(&s.name)),
+        ("clips", array(&s.clips, |c| text(c))),
+        ("joints", array(&s.joints, |j| text(j))),
+        ("velocity", array(&s.velocity, |v| text(v))),
+        ("path", num(s.path)),
+        ("half_life", num(s.half_life)),
+        ("every", num(s.every)),
+        ("blend", num(s.blend)),
+        ("steer", num(s.steer)),
+    ]);
+    if let Some(turn) = &s.turn {
+        o.insert("turn".into(), text(turn));
+    }
+    if s.mirrored {
+        o.insert("mirrored".into(), flag(true));
+    }
+    JsonValue::Object(o)
+}
+
+fn write_warp(w: &WarpDef) -> JsonValue {
+    let mut o = object([
+        ("name", text(&w.name)),
+        ("clip", text(&w.clip)),
+        ("from", num(w.from)),
+        ("to", num(w.to)),
+    ]);
+    if let Some(joint) = &w.joint {
+        o.insert("joint".into(), text(joint));
+    }
+    JsonValue::Object(o)
+}
+
 fn write_state(s: &StateDef) -> JsonValue {
     let (key, motion) = match &s.motion {
+        MotionDef::Search(name) => ("search", name),
         MotionDef::Clip(name) => ("clip", name),
         MotionDef::BlendSpace(name) => ("blend_space", name),
         MotionDef::Machine(name) => ("machine", name),
@@ -849,11 +1064,15 @@ impl GraphDef {
                 "parameters",
                 "clips",
                 "blend_spaces",
+                "searches",
+                "warps",
                 "machines",
                 "layers",
                 "root_motion",
                 "feet",
+                "dangle",
                 "joints",
+                "sides",
             ],
         )?;
         macro_rules! items {
@@ -864,17 +1083,17 @@ impl GraphDef {
                     .collect::<Result<Vec<_>, _>>()?
             };
         }
-        let joints = match o.map.get("joints") {
-            None | Some(JsonValue::Null) => BTreeMap::new(),
+        let names = |key: &str| match o.map.get(key) {
+            None | Some(JsonValue::Null) => Ok(BTreeMap::new()),
             Some(value) => {
-                let path = o.at("joints");
+                let path = o.at(key);
                 let names = value
                     .as_object()
                     .ok_or_else(|| bad(&path, "expected an object"))?;
-                let names = names.iter().map(|(theirs, ours)| {
-                    Ok((theirs.clone(), string(ours, &format!("{path}.{theirs}"))?))
-                });
-                names.collect::<Result<_, AnimError>>()?
+                let names = names
+                    .iter()
+                    .map(|(from, to)| Ok((from.clone(), string(to, &format!("{path}.{from}"))?)));
+                names.collect::<Result<_, AnimError>>()
             }
         };
         let root_motion = match o.map.get("root_motion") {
@@ -896,11 +1115,15 @@ impl GraphDef {
             parameters: items!("parameters", parse_parameter),
             clips: items!("clips", parse_clip_def),
             blend_spaces: items!("blend_spaces", parse_blend_space),
+            searches: items!("searches", parse_search),
+            warps: items!("warps", parse_warp),
             machines: items!("machines", parse_machine),
             layers: items!("layers", parse_layer),
             root_motion,
             feet: items!("feet", parse_foot),
-            joints,
+            dangle: items!("dangle", parse_dangle),
+            joints: names("joints")?,
+            sides: names("sides")?,
         })
     }
 
@@ -923,15 +1146,36 @@ impl GraphDef {
             ]);
             o.insert("root_motion".into(), JsonValue::Object(root));
         }
+        if !self.searches.is_empty() {
+            o.insert("searches".into(), array(&self.searches, write_search));
+        }
+        if !self.warps.is_empty() {
+            o.insert("warps".into(), array(&self.warps, write_warp));
+        }
         if !self.feet.is_empty() {
             let foot = |f: &FootDef| {
                 JsonValue::Object(object([("joint", text(&f.joint)), ("reach", num(f.reach))]))
             };
             o.insert("feet".into(), array(&self.feet, foot));
         }
-        if !self.joints.is_empty() {
-            let names = self.joints.iter().map(|(k, v)| (k.clone(), text(v)));
-            o.insert("joints".into(), JsonValue::Object(names.collect()));
+        if !self.dangle.is_empty() {
+            let strand = |d: &DangleDef| {
+                JsonValue::Object(object([
+                    ("joint", text(&d.joint)),
+                    ("hertz", num(d.hertz)),
+                    ("damping", num(d.damping)),
+                    ("gravity", num(d.gravity)),
+                    ("air", num(d.air)),
+                    ("radius", num(d.radius)),
+                ]))
+            };
+            o.insert("dangle".into(), array(&self.dangle, strand));
+        }
+        for (key, names) in [("joints", &self.joints), ("sides", &self.sides)] {
+            if !names.is_empty() {
+                let names = names.iter().map(|(k, v)| (k.clone(), text(v)));
+                o.insert(key.into(), JsonValue::Object(names.collect()));
+            }
         }
         to_json_pretty(&JsonValue::Object(o)).map_err(|e| AnimError::MalformedFormat(e.0))
     }

@@ -466,7 +466,7 @@ fn large_ground_is_made_saved_and_played() {
 /// Menus and the like that no object names are in the level for its scripts.
 #[test]
 fn files_for_scripts_are_listed_renamed_and_removed_with_their_parts() {
-    let folder = Folder::new("others");
+    let folder = Folder::new("scripts");
     let root = &folder.0;
     let fire = vfx::ReadyMade::named("Campfire").unwrap();
     fire.bring(root).unwrap();

@@ -8,8 +8,10 @@
 use foundation::vec::DVec3;
 use scene::gltf::GlbDocument;
 
+use super::guard::Guard;
 use super::{Figure, plain_name};
 use crate::AnimError;
+use crate::dangle::Capsule;
 use crate::math::{Mat4, Quat, Vec3};
 use crate::skeleton::Pose;
 
@@ -38,6 +40,25 @@ pub enum LimbShape {
 }
 
 impl LimbShape {
+    /// The same as a capsule, for a shape at a place.
+    pub fn capsule(self, (turn, at): Placed) -> Capsule {
+        let (way, radius) = match self {
+            Self::Capsule { radius, half } => (Vec3::Y * (half - radius), radius),
+            Self::Box(half) => {
+                // Along its longest side, and as thick as the next.
+                let mut sides = [(half.x, Vec3::X), (half.y, Vec3::Y), (half.z, Vec3::Z)];
+                sides.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let [(long, way), (radius, _), _] = sides;
+                (way * (long - radius), radius)
+            }
+        };
+        let way = turn.rotate_vec3(way);
+        Capsule {
+            ends: [at - way, at + way],
+            radius,
+        }
+    }
+
     pub fn volume(self) -> f64 {
         use std::f64::consts::PI;
         match self {
@@ -83,6 +104,7 @@ pub struct Limbs {
     pub rest: Vec<Placed>,
     /// Which way the figure looks.
     pub front: Vec3,
+    pub guard: Guard,
 }
 
 /// Part of the surface: points in the model at rest, and how much surface each stands for.
@@ -307,12 +329,27 @@ impl Figure {
     /// `None` for a figure without a surface to put shapes around, or one that is squeezed by what
     /// is above its skeleton. `document` is the one that this was made of.
     pub fn limbs(&self, document: &GlbDocument) -> Result<Option<Limbs>, AnimError> {
+        self.limbs_without(document, |_| false)
+    }
+
+    /// Like [`Self::limbs`], as if the figure had no surface on some of its joints: a body without
+    /// its cape and its hair.
+    pub fn limbs_without(
+        &self,
+        document: &GlbDocument,
+        without: impl Fn(usize) -> bool,
+    ) -> Result<Option<Limbs>, AnimError> {
         if self.above.iter().any(|above| *above != Mat4::IDENTITY) {
             return Ok(None);
         }
         let joints = &self.skeleton.joints;
         let rest = placed(self, &self.skeleton.rest_pose())?;
-        let skins = surface(self, document)?;
+        let mut skins = surface(self, document)?;
+        for (joint, skin) in skins.iter_mut().enumerate() {
+            if without(joint) {
+                skin.clear();
+            }
+        }
         let points = || skins.iter().flatten().map(|(at, _)| *at);
         let Some(first) = points().next() else {
             return Ok(None);
@@ -372,11 +409,19 @@ impl Figure {
             .map(|limb| middle_of(&skins[limb.joint]))
             .collect();
         let front = self.bends(&mut all, &middles, low.y);
-        let rest = all
+        let rest: Vec<Placed> = all
             .iter()
             .map(|limb| limb.shape_at(rest[limb.joint]))
             .collect();
-        Ok(Some(Limbs { all, rest, front }))
+        let is = |limb: usize, one: Role| role(&joints[all[limb].joint].name) == one;
+        let is_arm = |limb| is(limb, Role::UpperArm);
+        let guard = Guard::new(&all, &rest, is_arm, |limb| is(limb, Role::Head));
+        Ok(Some(Limbs {
+            all,
+            rest,
+            front,
+            guard,
+        }))
     }
 
     /// The joint whose limb each joint belongs to, and the surface of every limb. What is short
