@@ -8,6 +8,8 @@ use gpu::scene::{
 use std::f32::consts::PI;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[path = "scene/lights.rs"]
+mod lights;
 #[path = "scene/models.rs"]
 mod models;
 

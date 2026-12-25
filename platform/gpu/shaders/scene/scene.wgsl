@@ -272,33 +272,31 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let table = split_at(roughness, s.n_dot_v).xy;
     let boost = regained(s.f0, table);
 
+    let turn = turn_at(in.clip.xy);
     var lit = 0.0;
     let facing = dot(base_normal, g.sun_dir.xyz);
     let thin = info.y;
     if (facing > -0.05 || thin > 0.0) {
-        lit = sunlight(in.world, base_normal * select(1.0, -1.0, facing < 0.0));
+        lit = sunlight(in.world, base_normal * select(1.0, -1.0, facing < 0.0), turn);
     }
     let sun = g.sun_color.rgb * lit;
-    var color = sun * reflect_light(s, g.sun_dir.xyz, boost);
+    var color = sun * reflect_light(s, sun_ray(), boost);
     // Light through leaves is spread evenly and takes their colour twice.
     let behind = clamp(0.35 - 0.65 * dot(s.normal, g.sun_dir.xyz), 0.0, 1.0);
     color = color + sun * s.albedo * sqrt(max(base, vec3<f32>(0.0))) * (thin * behind / PI);
+    let mirror_dir = reflect(-s.view, s.normal);
     for (var i = 0; i < i32(g.air.w); i = i + 1) {
-        let light = local_light(g.lights[i], in.world);
-        if (light.w > 0.0) {
-            // A source with some size widens the highlight (Karis 2013). Dividing by the growth
-            // keeps its energy.
-            var wide = s;
-            let away = distance(g.lights[i].position.xyz, in.world);
-            wide.alpha = clamp(s.alpha + g.lights[i].size.x / (2.0 * away + 0.01), s.alpha, 1.0);
-            color = color + g.lights[i].color.rgb * light.w * reflect_light(wide, light.xyz, boost);
+        let ray = local_light(g.lights[i], in.world, mirror_dir, s.alpha);
+        if (ray.power > 0.0) {
+            let reach = ray.power * lamplight(g.lights[i], in.world, base_normal, turn);
+            color = color + g.lights[i].color.rgb * reach * reflect_light(s, ray, boost);
         }
     }
 
     let indirect = baked(in.world, base_normal);
     let open = in.color.a * look.cavity * crevices(in.clip, dot(-to_eye, g.forward.xyz));
     let around = (hemisphere(s.normal, indirect.open) + indirect.bounce) * open;
-    let mirror = reflected(reflect(-s.view, s.normal), roughness, indirect.open)
+    let mirror = reflected(mirror_dir, roughness, indirect.open)
         * narrowed(s.n_dot_v, open, roughness);
     let once = s.f0 * table.x + table.y;
     let again = scattered_again(s.f0, table);
@@ -363,8 +361,8 @@ fn vs_blade(
         * (max(dot(up, g.sun_dir.xyz), 0.0) * 0.75 + back * along * 0.9) * (0.4 + 0.6 * along);
     var color = sun + (hemisphere(up, indirect.open) + indirect.bounce) * (0.45 + 0.55 * along);
     for (var i = 0; i < i32(g.air.w); i = i + 1) {
-        let light = local_light(g.lights[i], root);
-        color = color + g.lights[i].color.rgb * (light.w * (0.3 + 0.7 * max(light.y, 0.0)) / PI);
+        let ray = local_light(g.lights[i], root, up, 1.0);
+        color = color + g.lights[i].color.rgb * (ray.power * (0.3 + 0.7 * max(ray.matte.y, 0.0)) / PI);
     }
 
     var out: BladeOut;
@@ -405,7 +403,7 @@ fn vs_sprite(
     var rgb = color.rgb;
     if (color.a > 0.0) {
         let up = vec3<f32>(0.0, 1.0, 0.0);
-        let sun = g.sun_color.rgb * (sunlight(at.xyz, up) * 0.55 / PI);
+        let sun = g.sun_color.rgb * (sunlight(at.xyz, up, -1.0) * 0.55 / PI);
         rgb = rgb * (sun + hemisphere(up, 1.0)) * color.a;
     }
     var out: SpriteOut;

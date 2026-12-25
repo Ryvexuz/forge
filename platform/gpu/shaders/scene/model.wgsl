@@ -352,53 +352,56 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
 
     // ---- Lights ----
+    let turn = turn_at(in.clip.xy);
+    let mirror_dir = reflect(-s.view, mirror_normal);
     let table = split_at(roughness, s.n_dot_v).xy;
     let boost = regained(s.f0, table);
     var color = vec3<f32>(0.0);
     var fuzz_light = vec3<f32>(0.0);
     var coat_light = vec3<f32>(0.0);
     for (var i = -1; i < i32(g.air.w); i = i + 1) {
-        var l = g.sun_dir.xyz;
+        var ray = sun_ray();
         var light = g.sun_color.rgb;
-        var widen = 0.0;
         if (i < 0) {
-            let facing = dot(smooth_normal, l);
+            let facing = dot(smooth_normal, ray.matte);
             if (facing <= -0.05 || max(light.r, max(light.g, light.b)) <= 0.0) {
                 continue;
             }
-            light = light * sunlight(in.world, smooth_normal * select(1.0, -1.0, facing < 0.0));
+            light = light * sunlight(in.world, smooth_normal * select(1.0, -1.0, facing < 0.0),
+                turn);
         } else {
-            let source = local_light(g.lights[i], in.world);
-            if (source.w <= 0.0) {
+            ray = local_light(g.lights[i], in.world, mirror_dir, sqrt(s.alpha * along));
+            if (ray.power <= 0.0) {
                 continue;
             }
-            l = source.xyz;
-            light = g.lights[i].color.rgb * source.w;
-            widen = g.lights[i].size.x
-                / (2.0 * distance(g.lights[i].position.xyz, in.world) + 0.01);
+            light = g.lights[i].color.rgb
+                * (ray.power * lamplight(g.lights[i], in.world, smooth_normal, turn));
         }
-        let h = normalize(l + s.view);
-        let n_dot_l = dot(s.normal, l);
-        if (n_dot_l > 0.0) {
-            var wide = s;
-            wide.alpha = min(s.alpha + widen, 1.0);
-            if (has(GRAIN)) {
-                let f = schlick_to(s.f0, s.f90, abs(dot(s.view, h)));
-                let shine = grain_shine(wide, l, h, t, b, min(along + widen, 1.0), n_dot_l);
-                color = color + light * n_dot_l
-                    * ((1.0 - f) * s.albedo / PI + f * boost * shine);
-            } else {
-                color = color + light * reflect_light(wide, l, boost);
+        if (has(GRAIN)) {
+            let h = normalize(ray.shine + s.view);
+            let f = schlick_to(s.f0, s.f90, abs(dot(s.view, h)));
+            color = color + light * (1.0 - f) * s.albedo * (max(dot(s.normal, ray.matte), 0.0) / PI);
+            let lean = dot(s.normal, ray.shine);
+            if (lean > 0.0) {
+                color = color + light * f * boost
+                    * (grain_shine(s, ray.shine, h, t, b, along, lean) * lean * ray.focus);
             }
-            if (has(SHEEN)) {
+        } else {
+            color = color + light * reflect_light(s, ray, boost);
+        }
+        if (has(SHEEN)) {
+            let h = normalize(ray.matte + s.view);
+            let n_dot_l = dot(s.normal, ray.matte);
+            if (n_dot_l > 0.0) {
                 fuzz_light = fuzz_light + light * n_dot_l * sheen_shine(n_dot_l, s.n_dot_v,
                     clamp(dot(s.normal, h), 0.0, 1.0), fuzz_rough);
             }
         }
         if (has(COAT)) {
-            var wide = c;
-            wide.alpha = min(c.alpha + widen, 1.0);
-            coat_light = coat_light + light * reflect_light(wide, l, vec3<f32>(1.0));
+            if (i >= 0) {
+                ray = local_light(g.lights[i], in.world, reflect(-c.view, c.normal), c.alpha);
+            }
+            coat_light = coat_light + light * reflect_light(c, ray, vec3<f32>(1.0));
         }
     }
 
@@ -407,7 +410,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let open = min(baked_open, crevices(in.clip, dot(-to_eye, g.forward.xyz)));
     let around = (hemisphere(s.normal, indirect.open) + indirect.bounce) * open;
     let shut = narrowed(s.n_dot_v, open, roughness);
-    let mirror = reflected(reflect(-s.view, mirror_normal), roughness, indirect.open) * shut;
+    let mirror = reflected(mirror_dir, roughness, indirect.open) * shut;
     let once = s.f0 * table.x + s.f90 * table.y;
     let again = scattered_again(s.f0, table);
     // What the surface layer sends back does not reach the matte body below it.

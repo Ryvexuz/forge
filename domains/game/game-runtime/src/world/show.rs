@@ -172,6 +172,7 @@ impl Show {
                 range,
                 radius: LAMP,
                 cone,
+                ..PointLight::default()
             };
             match light.kind {
                 LightKind::Point { range } => self.lights.push(lamp(range, None)),

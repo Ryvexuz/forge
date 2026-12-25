@@ -40,9 +40,10 @@ mod window;
 pub use capture::{CapturedImage, SceneCapture};
 pub use describe::{
     Backdrop, Blade, Camera, Clouds, Cone, Cover, Environment, Fog, Frame, Instance, LightVolume,
-    Material, Mesh, Placed, PointLight, Post, Projection, Sky, Soup, Sprite, Sun, Surface,
-    SurfaceTexture, Surrounded, Tone, Vertex, World,
+    Material, Mesh, Panel, Placed, PointLight, Post, Projection, Quality, Sky, Soup, Sprite, Sun,
+    Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
 };
+pub use light::MAX_LAMP_TILES;
 pub use model::Model;
 pub use models::ModelId;
 pub use renderer::{Detail, SceneRenderer, SceneStats};

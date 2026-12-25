@@ -69,6 +69,7 @@ fn studio_light() -> (Environment, Vec<PointLight>) {
     env.sun.direction = [-0.55, 0.95, 0.75];
     env.sun.color = [2.3, 2.2, 2.08];
     env.sun.shadow_distance = 14.0;
+    env.sun.size = 0.05;
     let sky = &mut env.sky;
     sky.zenith = [0.80, 0.81, 0.83];
     sky.horizon = [0.50, 0.50, 0.50];
@@ -90,14 +91,16 @@ fn studio_light() -> (Environment, Vec<PointLight>) {
             color: [7.0, 7.4, 8.2],
             range: 20.0,
             radius: 1.2,
-            cone: None,
+            shadow: true,
+            ..PointLight::default()
         },
         PointLight {
             position: [2.5, 3.8, -4.5],
             color: [16.0, 15.6, 15.0],
             range: 20.0,
             radius: 0.8,
-            cone: None,
+            shadow: true,
+            ..PointLight::default()
         },
     ];
     (env, lights)

@@ -73,6 +73,100 @@ impl Cascade {
     }
 }
 
+/// How many shadow maps local lights share.
+pub const MAX_LAMP_TILES: usize = 8;
+/// Four of them make one layer of the shadow texture.
+pub(super) const LAMP_LAYERS: usize = MAX_LAMP_TILES / 4;
+
+/// The view of one shadow map of a local light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Tile {
+    /// World to texture coordinates and depth, before the division.
+    pub matrix: [f32; 16],
+    /// Metres per texel at one metre.
+    pub texel: f32,
+    eye: Vec3,
+    axes: [Vec3; 3],
+    tan: f32,
+    range: f32,
+}
+
+impl Tile {
+    fn new(light: &super::PointLight, forward: Vec3, up: Vec3, tan: f32) -> Self {
+        let right = unit(cross(forward, up), [1.0, 0.0, 0.0]);
+        let up = cross(right, forward);
+        let far = light.range.max(0.01);
+        // light.wgsl knows this one too.
+        let near = far * 0.01;
+        let (a, b) = (far / (far - near), far * near / (far - near));
+        let mut m = [0.0; 16];
+        for k in 0..3 {
+            m[k * 4] = 0.5 * forward[k] + right[k] / (2.0 * tan);
+            m[k * 4 + 1] = 0.5 * forward[k] - up[k] / (2.0 * tan);
+            m[k * 4 + 2] = a * forward[k];
+            m[k * 4 + 3] = forward[k];
+        }
+        for row in 0..4 {
+            m[12 + row] = -(0..3)
+                .map(|k| m[k * 4 + row] * light.position[k])
+                .sum::<f32>();
+        }
+        m[14] -= b;
+        Self {
+            matrix: m,
+            texel: 2.0 * tan / (MAP_SIZE / 2) as f32,
+            eye: light.position,
+            axes: [right, up, forward],
+            tan,
+            range: far,
+        }
+    }
+
+    /// The maps that a light needs: one for each side it shines to.
+    pub(super) fn all(light: &super::PointLight) -> Vec<Self> {
+        let upright = |v: Vec3| {
+            if v[1].abs() > 0.99 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            }
+        };
+        if let Some(panel) = light.panel {
+            let forward = unit(cross(panel.across, panel.along), [0.0, -1.0, 0.0]);
+            // What it lights at more grazing angles than 72 degrees gets hardly any light.
+            return vec![Self::new(light, forward, upright(forward), 3.0)];
+        }
+        match light.cone {
+            Some(cone) if cone.outer < 1.2 => {
+                let forward = unit(cone.direction, [0.0, -1.0, 0.0]);
+                let tan = cone.outer.max(0.01).tan() * 1.03;
+                vec![Self::new(light, forward, upright(forward), tan)]
+            }
+            // A little overlap leaves room for soft edges.
+            _ => [0, 1, 2]
+                .into_iter()
+                .flat_map(|axis| [1.0, -1.0].map(|side| (axis, side)))
+                .map(|(axis, side)| {
+                    let mut forward = [0.0; 3];
+                    forward[axis] = side;
+                    Self::new(light, forward, upright(forward), 1.03)
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether a sphere can cast a shadow in this map.
+    pub(super) fn holds(&self, center: Vec3, radius: f32) -> bool {
+        let rel = super::sub(center, self.eye);
+        let [x, y, z] = self.axes.map(|axis| dot(rel, axis));
+        let slack = radius * self.tan.hypot(1.0);
+        z > -radius
+            && dot(rel, rel) < (self.range + radius).powi(2)
+            && x.abs() < z * self.tan + slack
+            && y.abs() < z * self.tan + slack
+    }
+}
+
 /// Lowest and highest point of a set of spheres along the sun.
 pub(super) fn depth_range(spheres: impl Iterator<Item = (Vec3, f32)>, sun: Vec3) -> [f32; 2] {
     spheres.fold(

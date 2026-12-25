@@ -342,6 +342,9 @@ pub struct Sun {
     pub color: [f32; 3],
     /// Shadows reach this far from the camera.
     pub shadow_distance: f32,
+    /// Half its width in the sky, in radians. The real one has 0.0047. Shadows get softer with
+    /// the distance from what casts them by as much, with [`super::Quality::soft_shadows`].
+    pub size: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -451,6 +454,7 @@ impl Default for Environment {
                 direction: [0.45, 0.85, 0.30],
                 color: [7.4, 6.9, 6.2],
                 shadow_distance: 120.0,
+                size: 0.0047,
             },
             sky: Sky {
                 zenith: [0.10, 0.23, 0.52],
@@ -498,19 +502,30 @@ pub struct Cone {
     pub outer: f32,
 }
 
-/// A local light. It casts no shadow yet.
-///
-/// Studio set-ups use the sun as the shadowed key and these as fill and rim.
+/// Makes a local light a flat rectangle that shines to one side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Panel {
+    /// From its middle to the middle of two edges. It shines along `across` x `along`.
+    pub across: [f32; 3],
+    pub along: [f32; 3],
+}
+
+/// A local light: a ball, or a panel as in a photo studio.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointLight {
     pub position: [f32; 3],
-    /// Irradiance one metre away, falling with the square of the distance.
+    /// Irradiance one metre away, falling with the square of the distance. For a panel this holds
+    /// from far enough to see it as a point.
     pub color: [f32; 3],
     /// Fades to nothing here.
     pub range: f32,
-    /// Size of the source. A lamp behind a large diffuser has a broad, soft highlight.
+    /// Size of the ball. It shows in highlights and in how soft shadows are.
     pub radius: f32,
     pub cone: Option<Cone>,
+    pub panel: Option<Panel>,
+    /// Up to [`super::MAX_LAMP_TILES`] shadow maps go to the nearest lights that ask for them:
+    /// one for a cone or a panel, six for a light that shines all around.
+    pub shadow: bool,
 }
 
 impl Default for PointLight {
@@ -521,6 +536,8 @@ impl Default for PointLight {
             range: 10.0,
             radius: 0.05,
             cone: None,
+            panel: None,
+            shadow: false,
         }
     }
 }
@@ -544,6 +561,27 @@ pub enum Backdrop {
     /// Nothing, for pictures that go on top of something else. The image has an alpha channel
     /// then, with [`super::Detail::Full`]. The sky still lights the scene.
     Clear,
+}
+
+/// Parts of a picture that cost time and that it can do without.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quality {
+    /// Shadows get softer with distance from what casts them. Otherwise they all have the same
+    /// narrow edge.
+    pub soft_shadows: bool,
+}
+
+impl Quality {
+    pub const LOW: Self = Self {
+        soft_shadows: false,
+    };
+    pub const HIGH: Self = Self { soft_shadows: true };
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Self::HIGH
+    }
 }
 
 /// Everything that may differ between two images of one [`World`].
