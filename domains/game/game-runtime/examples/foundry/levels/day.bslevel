@@ -13,8 +13,8 @@ world
   sun -0.62 -0.36 0.70 color 1 0.70 0.45 intensity 4.2 shadows
   fog 0.42 0.24 0.16 density 0.0035 start 30
   navigation small radius 0.55 height 2.2 climb 0.45 slope 40 cell 0.275
-  navigation big radius 1 height 2.4 climb 0.45 slope 40 cell 0.4
-  navigation giant radius 1.15 height 4.3 climb 0.45 slope 40 cell 0.45
+  navigation big radius 1 height 2.4 climb 0.45 slope 40 cell 0.5
+  navigation giant radius 1 height 4.3 climb 0.45 slope 40 cell 0.5
 
 asset alarm_smoke effect "effects/alarm_smoke.bsfx"
   sha256 c336a0a521b9ed18092ffd16e277b6cb160332234d208cea39449dbe678a672c
@@ -57,16 +57,16 @@ asset bell_script script "scripts/bell.luau"
   bytes 161
 
 asset big_boom effect "effects/big_boom.bsfx"
-  sha256 91f39f267cc781e7c2ff981ab0ff08925a0da3ff3e90cc06e9017727711478fa
-  bytes 3552
+  sha256 9162ed3e6d65100b16005ff0bc14de57b0261fa8620a86136f3af5ff02695590
+  bytes 3568
 
 asset big_boom_1 sound "sounds/big_boom_1.wav"
   sha256 0d7ec3c8cc51a2a193a3a6d000d4d41798d159b6db0a31ac0786380b5471629f
   bytes 150186
 
 asset boom effect "effects/boom.bsfx"
-  sha256 997e06f70d6e8fb5366cd0d9ca805e24172932d0fdd6c39e64c7ad3d2b27f988
-  bytes 3570
+  sha256 deeee880391edd1942e7eb07824fa3c28b91ca83dac202447e0b84effb33ba22
+  bytes 3572
 
 asset boom_1 sound "sounds/boom_1.wav"
   sha256 eb2fbc129162930918f8f2f958aa3d58b9fac7a24ea523901fecc32faaa2a77f
@@ -185,8 +185,8 @@ asset crate_script script "scripts/crate.luau"
   bytes 553
 
 asset display_script script "scripts/display.luau"
-  sha256 c6e9d6095c39ed8bb1667883bd4e2c7c6b866881765cc4f6e556c84ed4710e95
-  bytes 17281
+  sha256 f0089e9fde88ac4b70edbff87e0859a2860d1e6e9016e78b9094d99a57b04b8d
+  bytes 17375
 
 asset done effect "effects/done.bsfx"
   sha256 87a5a38a42215743741956d3ba03539fce3942e0a53fe392248edbe48c398651
@@ -205,8 +205,8 @@ asset fallen_1 sound "sounds/fallen_1.wav"
   bytes 66048
 
 asset feed effect "effects/feed.bsfx"
-  sha256 9fcd8243a8ec0b68ebe06440e46c8515abc89d4d639478b9cfd58ea66ee35d6f
-  bytes 2399
+  sha256 3b31a9f2af2c43e90ab8180c8e34f5b6f1728e204f7d8a52d14dc49a0ecfc34e
+  bytes 2400
 
 asset feed_1 sound "sounds/feed_1.wav"
   sha256 67bacb8b2ecb8498999adc9d10f2becefd33d248068c8ab3b873e8da142e40ca
@@ -217,8 +217,8 @@ asset fire_texture texture "textures/fire.png"
   bytes 273286
 
 asset flash_texture texture "textures/flash.png"
-  sha256 f73077beb024e1f64af81bb31fc8093a15d730116ed774695478719a16622124
-  bytes 3837
+  sha256 82d2655aeaf2b3a6f225bffe9cfac00a9fc20e3325681e9cfd7c3967a1675042
+  bytes 3101
 
 asset foundry sound-bank "audio/foundry.bsbank"
   sha256 c817b8e58065123cdf5463e954c95b5c090b608fea4961cd38f4c0f9ddf9bf23
@@ -393,8 +393,8 @@ asset lost_1 sound "sounds/lost_1.wav"
   bytes 150138
 
 asset machine_script script "scripts/machine.luau"
-  sha256 d2cdf551cd72d70dd7eb6af9cf8da31255d2519898f08c4d6b4872485cd24f97
-  bytes 14648
+  sha256 0f798f425d17d42bca3e45f1323026059107ccdd8e106f19103e600c9bc26d84
+  bytes 15101
 
 asset mates_script script "scripts/lib/mates.luau"
   sha256 64ec7721e3a528a2e2e0cf0fd463a8f972dd6c05cae33311e779f2e5a0cbb2ab
@@ -457,8 +457,8 @@ asset music_strings sound "sounds/music_strings.wav"
   bytes 1512044
 
 asset muzzle effect "effects/muzzle.bsfx"
-  sha256 8e5a51dfc2d83bd168c0016b93e9be3fe542b75cc340d54e63bd0225b03ec266
-  bytes 2524
+  sha256 2218cf1dde997cdc717a34711c2d49140976e83b795fea1fafc6babe291812b5
+  bytes 2526
 
 asset overheat_1 sound "sounds/overheat_1.wav"
   sha256 7b951adfc9c74b98d85ed5866708f6a16d4d9a3ee83eea0469ff4a1085c69123
@@ -489,8 +489,8 @@ asset place_script script "scripts/place.luau"
   bytes 2249
 
 asset plan_script script "scripts/lib/plan.luau"
-  sha256 754d1c85a120a4f3e58a5bff019c186450e28c11790e763d3cb8b515124efb66
-  bytes 3677
+  sha256 7c2c5354ebbceb52aa4021145262e55aeaf4bfdcc0ac9545443a5e1c24f7bb6b
+  bytes 3682
 
 asset plate_color_texture texture "textures/plate_color.jpg"
   sha256 4102e56d0bb4b8ab008005f5f8350ffc4098df360d304b27fa9a2a34bbf3f675
@@ -621,8 +621,8 @@ asset slag_script script "scripts/slag.luau"
   bytes 1105
 
 asset slag_splash effect "effects/slag_splash.bsfx"
-  sha256 2d66c33def59eddc9e1bb1cb9c7b031f623a849bee28426672aa462969cbc37a
-  bytes 3564
+  sha256 dd825857705979b3d5c782eec46dbe82f0edce06118dd54edc0544ca83c297b3
+  bytes 3565
 
 asset slag_trail effect "effects/slag_trail.bsfx"
   sha256 fcd7cb330957beb2c2f6e9f8223a54cb1eac7bf3b8e362185402017a12752faa
@@ -653,8 +653,8 @@ asset solid_wall model "models/solid_wall.glb"
   bytes 34052
 
 asset sparks effect "effects/sparks.bsfx"
-  sha256 6f7b14e1e2fb4f8f0fbe284a5b391b4e404a084c46a7c9be20e24c6a18dcccf1
-  bytes 1383
+  sha256 15d66cb04d37a86f87a57555435a5f5ed7aeb2d54c3d26d662b5ba69768b9ce4
+  bytes 1384
 
 asset spit_1 sound "sounds/spit_1.wav"
   sha256 cfffada1b49d691461414bae114d61e71539677d9b1d0230798c2958a04ed5e9
@@ -733,8 +733,8 @@ asset stomp_3 sound "sounds/stomp_3.wav"
   bytes 28844
 
 asset strong_sparks effect "effects/strong_sparks.bsfx"
-  sha256 1795237724c439829cad07c01306e72e26273fa3a383fac976f04d5b534f9d96
-  bytes 2417
+  sha256 a76a949db15f67ae00c31f67a91c9e449c1beecb9f4c9360a2d468d9f027d24e
+  bytes 2418
 
 asset tank model "models/tank.glb"
   sha256 24ef1ef66739b0cc678d48a4cf23e61fca0e3f18170bd55577cd78f89acfde0c
@@ -797,12 +797,12 @@ asset warn_1 sound "sounds/warn_1.wav"
   bytes 62818
 
 asset weak_sparks effect "effects/weak_sparks.bsfx"
-  sha256 67ba29a81fc77ed1cf1afc3036917bf4680561cf5a654774ea88ed77c67ab46e
-  bytes 1327
+  sha256 87adbdf24d871197fe6cf4763948ae7d06be548936ad59a60aa62ec898df615f
+  bytes 1328
 
 asset weld effect "effects/weld.bsfx"
-  sha256 a251847c74a0580c121030f171c4e30b1cabdee8c00647efddcc2133bc33c495
-  bytes 1336
+  sha256 c90a520a7628a17051e707f68ff33bd245499e1edf4e8bc94a5555fbf60e6b12
+  bytes 1339
 
 asset wind_up effect "effects/wind_up.bsfx"
   sha256 87a28bf9c6fdee01b062cdcb452ff1c09692cdb4e05dec20df17c4b9e4886c92

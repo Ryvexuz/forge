@@ -174,7 +174,7 @@ local function hud(rules, worker, now)
 	end
 	local cold, low = heat < plan.cold, iron < most * 0.35
 	local blink = now % 0.8 < 0.4
-	local says = { gap = 6, align = "center", top = if boss then 190 else 150, left = 0, right = 0 }
+	local says = { gap = 6, align = "center", top = if boss then 210 else 150, left = 0, right = 0 }
 	for _, one in seen.says do
 		table.insert(says, ui.label { one.text, key = one.text, text_size = 28, weight = 700, color = panels.cream, outline = 3, outline_color = "#000000a0", enter = { opacity = 0, offset = { 0, -14 } }, leave = { opacity = 0 }, transition = 0.25 })
 	end
@@ -197,7 +197,7 @@ local function hud(rules, worker, now)
 			gauge("icon_flame_texture", if cold then "Fire: cold" elseif heat > plan.hot then "Fire: hot" else "Fire", heat / 100, 330, if cold then "#7fb4ff" else "#ffc45a", if cold then "#2f5fae" else "#f0601c", math.ceil(heat)) },
 		ui.row { top = 30, left = 0, right = 0, justify = "center", middle },
 		boss and ui.row { top = 128, left = 0, right = 0, justify = "center", key = "boss",
-			ui.column { gap = 4, align = "center", margin = { 0, 16, 0, 0 }, ui.label { "COLOSSUS", text_size = 20, weight = 800, color = "#ff7a5a" }, bar(boss, 620, 16, "#ff6a3a", "#a31a10") } },
+			ui.column { gap = 6, align = "center", padding = { 18, 10 }, margin = { 0, 6, 0, 0 }, radius = 12, background = plate, border = 1, border_color = "#b8733360", ui.label { "COLOSSUS", text_size = 20, weight = 800, color = "#ff8a6a" }, bar(boss, 620, 16, "#ff6a3a", "#a31a10") } },
 		ui.column(says),
 		-- Below: health, scrap and the gun
 		ui.column { left = 44, bottom = 40, gap = 10, padding = 18, radius = 12, background = plate, border = 1, border_color = "#b8733360",

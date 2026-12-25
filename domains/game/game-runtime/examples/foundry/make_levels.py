@@ -146,8 +146,8 @@ def shift(name, title, night):
     level = Level(title)
     looks(level, night)
     level.world += ["navigation small radius 0.55 height 2.2 climb 0.45 slope 40 cell 0.275",
-                    "navigation big radius 1 height 2.4 climb 0.45 slope 40 cell 0.4",
-                    "navigation giant radius 1.15 height 4.3 climb 0.45 slope 40 cell 0.45"]
+                    "navigation big radius 1 height 2.4 climb 0.45 slope 40 cell 0.5",
+                    "navigation giant radius 1 height 4.3 climb 0.45 slope 40 cell 0.5"]
     scenery(level)
     walls(level)
     people(level)

@@ -46,7 +46,7 @@ def smoke(name, count, size, life, speed, tone=(0.10, 0.09, 0.085), dense=0.6, r
 
 def flash(size, life=0.07, color=(1, 0.72, 0.4, 0.9), glow=9, lamp=None):
     out = once("flash", 1, life=life, speed=0, size=[size * 1.5, size * 2], angle=[0, 360], color=list(color), glow=glow,
-               look={"picture": "../textures/flash.png", "blend": "add", "soft": 0.3})
+               look={"picture": "../textures/flash.png", "blend": "add", "soft": min(1.2, max(0.15, size * 0.45))})
     if lamp:
         out["lamp"] = {"intensity": lamp[0], "range": lamp[1], "most": 1}
     return out
@@ -113,9 +113,9 @@ EFFECTS = {
                   look=streaks(0.04))],
     # Machines
     "boom": [fireball((8, 11), (0.9, 1.6), (1.5, 5)), smoke("smoke", (8, 11), (1.0, 1.7), (1.0, 2.2), (0.8, 2.6)),
-             sparks("sparks", (35, 50), (4, 12), (0.4, 1.3), 80), flash(2.6, 0.09, lamp=(7, 13))],
+             sparks("sparks", (35, 50), (4, 12), (0.4, 1.3), 80), flash(1.9, 0.09, lamp=(7, 13))],
     "big_boom": [fireball((16, 22), (2.0, 3.4), (3, 9), 1.0, 6), smoke("smoke", (18, 24), (2.2, 3.8), (2.0, 4.5), (1.5, 5)),
-                 sparks("sparks", (90, 130), (6, 18), (0.6, 2.0), 85, (0.02, 0.05)), flash(6, 0.12, lamp=(14, 26))],
+                 sparks("sparks", (90, 130), (6, 18), (0.6, 2.0), 85, (0.02, 0.05)), flash(4.4, 0.12, lamp=(14, 26))],
     "exhaust": [{**smoke("smoke", (0, 0), (0.30, 0.5), (0.7, 1.3), (0.8, 1.5), (0.05, 0.045, 0.045), 0.5, -0.05),
                  "looping": True, "rate": 7, "bursts": [], "shape": {"kind": "cone", "angle": 8, "radius": 0.05}}],
     "wind_up": [{**smoke("steam", (0, 0), (0.35, 0.6), (0.4, 0.8), (1.5, 3), (0.45, 0.42, 0.40), 0.4, -0.05), "looping": False,

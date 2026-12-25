@@ -311,8 +311,8 @@
    "life": 0.09,
    "speed": 0,
    "size": [
-    3.9000000000000004,
-    5.2
+    2.8499999999999996,
+    3.8
    ],
    "angle": [
     0,
@@ -328,7 +328,7 @@
    "look": {
     "picture": "../textures/flash.png",
     "blend": "add",
-    "soft": 0.3
+    "soft": 0.855
    },
    "lamp": {
     "intensity": 7,

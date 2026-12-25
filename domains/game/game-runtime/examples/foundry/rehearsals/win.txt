@@ -204,11 +204,6 @@ hold e
 until 90 me loaded = false
 let go e
 
-# And iron for the furnace.
-hold e
-wait 90
-let go e
-
 until 1900 Rules phase = fight
 expect Rules wave = 5
 go me 1 7.5 by camera
@@ -249,11 +244,6 @@ hold e
 until 90 me loaded = false
 let go e
 
-# And iron for the furnace.
-hold e
-wait 90
-let go e
-
 until 1900 Rules phase = fight
 expect Rules wave = 6
 go me 1 7.5 by camera
@@ -285,6 +275,7 @@ go me 1 7.5 by camera
 wait 100
 until 4000 Rules left = 0
 let go mouse:left
+expect heard smash
 until 30 won
 expect level day
 wait 60

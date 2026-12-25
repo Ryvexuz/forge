@@ -113,7 +113,7 @@
    "look": {
     "picture": "../textures/flash.png",
     "blend": "add",
-    "soft": 0.3
+    "soft": 0.15
    }
   }
  ]

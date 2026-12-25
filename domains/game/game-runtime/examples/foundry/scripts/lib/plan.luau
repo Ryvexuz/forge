@@ -4,9 +4,9 @@ local plan = {}
 -- hp, metres per second, damage to people and to the furnace, scrap that is left behind.
 plan.machines = {
 	scrapper = { title = "Scrapper", hp = 42, speed = 3.7, bite = 8, burn = 1.1, every = 1.0, scrap = 4, score = 10 },
-	breaker = { title = "Breaker", hp = 300, speed = 1.9, bite = 30, burn = 7, every = 2.4, scrap = 12, score = 50 },
+	breaker = { title = "Breaker", hp = 260, speed = 1.9, bite = 30, burn = 3.5, every = 2.4, scrap = 12, score = 50 },
 	spitter = { title = "Spitter", hp = 115, speed = 2.3, bite = 20, burn = 3.5, every = 3.6, scrap = 8, score = 30 },
-	colossus = { title = "Colossus", hp = 2100, speed = 1.5, bite = 42, burn = 14, every = 3.4, scrap = 60, score = 400 },
+	colossus = { title = "Colossus", hp = 2100, speed = 1.5, bite = 42, burn = 11, every = 3.4, scrap = 60, score = 400 },
 }
 
 -- What comes, in this order, and how many seconds lie between two of them.
@@ -36,7 +36,7 @@ plan.shifts = {
 -- How strong machines are, how fast the fire dies and how long a break lasts.
 plan.grades = {
 	{ title = "Apprentice", hp = 0.7, harm = 0.55, cooling = 0.7, rest = 34, score = 0.6 },
-	{ title = "Founder", hp = 1, harm = 1, cooling = 1, rest = 28, score = 1 },
+	{ title = "Founder", hp = 1, harm = 0.85, cooling = 1, rest = 28, score = 1 },
 	{ title = "Master", hp = 1.35, harm = 1.4, cooling = 1.25, rest = 22, score = 1.6 },
 }
 

@@ -83,6 +83,19 @@ local function wall_ahead()
 	return found
 end
 
+-- The wall to break when no way leads to the furnace. It stays the same one until it falls:
+-- the way to the wall is free, so "unreachable" is over as soon as this machine goes there.
+local function wall_in_the_way(blocked)
+	if state.wall and not (state.wall.valid and state.wall:get("standing")) then
+		state.wall, state.goal = nil, nil
+		entity:stop_walking()
+	end
+	if blocked and not state.wall then
+		state.wall = wall_ahead()
+	end
+	return state.wall
+end
+
 -- In front of a wall, on the side where this machine is.
 local function before(place, distance)
 	local out = place.forward
@@ -163,7 +176,7 @@ local function scrapper(dt)
 		entity:follow(prey, 1.2)
 		show("walk")
 	else
-		local wall = if entity.walking == "unreachable" or state.stuck > 2 then wall_ahead() else nil
+		local wall = wall_in_the_way(entity.walking == "unreachable" or state.stuck > 2)
 		if wall then
 			local spot = before(wall, 1.1)
 			if vector.magnitude(mates.flat(spot - at)) < 1.3 then
@@ -387,7 +400,7 @@ local function colossus(dt)
 	elseif vector.magnitude(mates.flat(centre - at)) < 6.2 then
 		smash(centre)
 	else
-		local wall = if entity.walking == "unreachable" then wall_ahead() else nil
+		local wall = wall_in_the_way(entity.walking == "unreachable")
 		if wall then
 			local spot = before(wall, 2.3)
 			if vector.magnitude(mates.flat(spot - at)) < 1.2 then
@@ -431,7 +444,7 @@ function fixed_update(dt)
 		else
 			state.stuck += dt
 			if state.stuck > 5 then
-				state.stuck, state.goal, state.done = 0, nil, false
+				state.stuck, state.goal, state.wall, state.done = 0, nil, nil, false
 				state.bearing = math.random() * 180 - 90
 				entity:stop_walking()
 			end
