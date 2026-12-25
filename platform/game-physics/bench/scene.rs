@@ -60,6 +60,8 @@ pub struct Body {
     pub mass: f32, // 0 = static
     pub position: V3,
     pub rotation: Q4,
+    pub velocity: V3,
+    pub spin: V3,
 }
 
 pub enum Joint {
@@ -165,6 +167,8 @@ impl Scene {
             mass,
             position,
             rotation,
+            velocity: [0.0; 3],
+            spin: [0.0; 3],
         });
         self.bodies.len() - 1
     }
@@ -412,6 +416,47 @@ impl Scene {
         }
     }
 
+    /// Reads back a scene of boxes and hulls that something else wrote, such as
+    /// the blown-apart walls of `destruction-kit`'s `pile_scene` example.
+    pub fn read(text: &str) -> Option<Scene> {
+        let mut scene = Scene::empty("file", 1.0 / 60.0, 0, 1);
+        for line in text.lines() {
+            let (kind, rest) = line.split_once(' ')?;
+            let n: Vec<f32> = rest
+                .split_whitespace()
+                .map(|w| w.parse().ok())
+                .collect::<Option<_>>()?;
+            let three = |i: usize| Some([*n.get(i)?, *n.get(i + 1)?, *n.get(i + 2)?]);
+            match kind {
+                "run" => {
+                    scene.dt = *n.first()?;
+                    scene.steps = *n.get(1)? as u32;
+                    scene.sample_every = *n.get(2)? as u32;
+                }
+                "box" => {
+                    scene.shape(Shape::Box(three(0)?));
+                }
+                "hull" => {
+                    let points = (0..*n.first()? as usize)
+                        .map(|i| three(1 + 3 * i))
+                        .collect::<Option<_>>()?;
+                    scene.shape(Shape::Hull(points));
+                }
+                "body" => {
+                    let turn = [*n.get(5)?, *n.get(6)?, *n.get(7)?, *n.get(8)?];
+                    scene.body(*n.first()? as usize, *n.get(1)?, three(2)?, turn);
+                }
+                "vel" => {
+                    let body = scene.bodies.get_mut(*n.first()? as usize)?;
+                    body.velocity = three(1)?;
+                    body.spin = three(4)?;
+                }
+                _ => return None,
+            }
+        }
+        Some(scene)
+    }
+
     pub fn write(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "run {} {} {}", self.dt, self.steps, self.sample_every);
@@ -448,6 +493,16 @@ impl Scene {
                 "body {} {} {} {} {} {} {} {} {}",
                 b.shape, b.mass, p[0], p[1], p[2], q[0], q[1], q[2], q[3]
             );
+        }
+        for (i, b) in self.bodies.iter().enumerate() {
+            let (v, w) = (b.velocity, b.spin);
+            if v != [0.0; 3] || w != [0.0; 3] {
+                let _ = writeln!(
+                    out,
+                    "vel {i} {} {} {} {} {} {}",
+                    v[0], v[1], v[2], w[0], w[1], w[2]
+                );
+            }
         }
         for joint in &self.joints {
             match *joint {
