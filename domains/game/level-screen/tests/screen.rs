@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use foundation::vec::DVec3;
 use game_editor::session::Session;
 use level_screen::{LevelScreen, Request, ScreenOutput};
-use live_link::level_document::{Entity, LevelDocument, LightKind, Shape, Terrain};
+use live_link::level_document::{Animation, Entity, LevelDocument, LightKind, Shape, Terrain};
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
 use studio_ui::{Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
@@ -317,6 +317,42 @@ fn a_model_is_chosen_from_the_files_of_the_project() {
     h.key_with(ctrl(), Key::Z);
     assert_eq!(level(&h).assets.len(), 0);
     assert_eq!(h.state.screen.session().editor.model(1), None);
+}
+
+#[test]
+fn an_animation_graph_is_a_file_of_the_project_too() {
+    let folder = Folder::new("graph");
+    std::fs::write(folder.0.join("models/moves.bsanim"), "{}").unwrap();
+    let mut h = new(&folder, boxes());
+    h.click(Role::TreeItem, "Post 1");
+    let file = h.find(Role::TreeItem, "models");
+    h.double_click_at(file.rect.center());
+    let give = |h: &mut Screen, file: &str, slot: &str| {
+        let file = h.find(Role::TreeItem, file).rect.center();
+        let slot = (h.nodes().iter())
+            .find(|node| node.name == slot && node.role != Role::Label)
+            .unwrap_or_else(|| panic!("no slot {slot}\n{}", text(h)))
+            .rect
+            .center();
+        h.drag(file, slot);
+    };
+    let animation = |h: &Screen| {
+        let model = h.state.screen.session().editor.model(1);
+        model.and_then(|model| model.animation.clone())
+    };
+    give(&mut h, "player.glb", "Model");
+    assert_eq!(animation(&h), None);
+    give(&mut h, "moves.bsanim", "Animation graph");
+    let Some(Animation::Graph(graph)) = animation(&h) else {
+        panic!("{:?}", animation(&h));
+    };
+    assert_eq!(level(&h).assets[&graph].path, "models/moves.bsanim");
+    // It stays when another figure takes over.
+    give(&mut h, "guard.glb", "Model file");
+    assert_eq!(animation(&h), Some(Animation::Graph(graph)));
+    h.key_with(ctrl(), Key::Z);
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(animation(&h), None);
 }
 
 #[test]

@@ -55,6 +55,10 @@ asset gate model "models/gate.glb"
   sha256 {zero}
   bytes 78
 
+asset swing animation "models/swing.bsanim"
+  sha256 {zero}
+  bytes 90
+
 prefab door
   node 1 "Door"
     collider box 2 3 0.25 static friction 0.5 bounce 0
@@ -95,6 +99,7 @@ entity 3 "Blue door"
   override 2 tags shiny
 
 entity 9 "Rock"
+  model gate graph swing
   collider mesh gate static friction 0.5 bounce 0
   light point 4 color 1 1 1 intensity 1
   property look asset gate

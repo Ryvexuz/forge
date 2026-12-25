@@ -1,5 +1,6 @@
 //! Tests that play whole levels: real files, scripts, physics and input events.
 
+mod graphs;
 mod key_and_door;
 mod levels;
 mod moving;

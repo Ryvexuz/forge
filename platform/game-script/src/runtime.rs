@@ -36,6 +36,9 @@ pub struct Event {
     pub data: Option<ScriptValue>,
     /// The entity whose script sent it. `None` for the game itself.
     pub sender: Option<EntityId>,
+    /// Every computer gets this event by itself, so sounds and animations that its hooks start stay
+    /// on theirs.
+    pub everywhere: bool,
 }
 
 /// Something physics found between two entities. Both get told.
@@ -797,6 +800,7 @@ impl ScriptRuntime {
     fn deliver_events(&mut self, events: Vec<(Option<EntityId>, Event)>) {
         let everyone = self.ids();
         for (target, event) in events {
+            self.shared.everywhere.set(event.everywhere);
             let receivers = match &target {
                 Some(id) => std::slice::from_ref(id),
                 None => everyone.as_slice(),
@@ -813,6 +817,7 @@ impl ScriptRuntime {
                 });
             }
         }
+        self.shared.everywhere.set(false);
     }
 
     /// Runs the due timers that are older than `age`.

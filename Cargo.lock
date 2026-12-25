@@ -4041,7 +4041,6 @@ dependencies = [
  "game-editor",
  "game-runtime",
  "game-script",
- "gpu",
  "level-screen",
  "rfd",
  "studio-ui",

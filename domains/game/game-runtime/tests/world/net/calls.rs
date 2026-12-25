@@ -46,6 +46,7 @@ fn say(game: &mut Game, name: &str, data: Option<ScriptValue>) {
         name: name.to_owned(),
         data,
         sender: None,
+        everywhere: false,
     };
     game.send_event(Some(1), event);
 }

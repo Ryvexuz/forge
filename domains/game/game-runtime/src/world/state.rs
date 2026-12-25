@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use foundation::hash::Fnv1a64Hasher;
 use foundation::quat::Quat;
@@ -10,19 +11,19 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{
-    AnimationRequest, Call, CallTarget, Contact, EntityId, FIRST_LOCAL_ID, GameHost, LevelRequest,
-    LogLevel, Menu, NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenText, ScriptBinding,
-    ScriptValue, Side, SoundRequest, Spawned,
+    AnimationRequest, Call, CallTarget, Contact, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion,
+    GraphValue, LevelRequest, LogLevel, Menu, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
+    ScreenText, ScriptBinding, ScriptValue, Side, SoundRequest, Spawned,
 };
 use live_link::level_document::{
-    Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, PrefabInstance, ResolvedEntity,
+    self, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, PrefabInstance, ResolvedEntity,
 };
 
 use super::bodies::Bodies;
 use super::entities::{Entities, Entity};
 use super::input::{ActionState, Input};
-use super::models::{Animation, Animations};
-use super::net::party::{NewCall, NewSound, Party, PlayedClip};
+use super::models::{Animation, Animations, GraphEvent, Rig};
+use super::net::party::{GivenValue, NewCall, NewSound, Party, PlayedClip};
 use super::net::past::Past;
 use super::net::state::{Motion, MotionBody};
 use super::project::LoadedLevel;
@@ -167,12 +168,17 @@ impl World {
             let collider = self.role(id, collider);
             self.bodies.add(id, &collider, entity.world(), mesh)?;
         }
-        if let Some(clip) = parts
-            .model
-            .as_ref()
-            .and_then(|model| model.animation.as_ref())
-        {
-            let animation = start_clip(level, entity, clip, true, 1.0)?;
+        let model = parts.model.as_ref();
+        let animation = match model.and_then(|model| model.animation.as_ref()) {
+            Some(level_document::Animation::Clip(clip)) => {
+                Some(start_clip(level, entity, clip, true, 1.0)?)
+            }
+            Some(level_document::Animation::Graph(graph)) => {
+                Some(start_graph(level, entity, graph)?)
+            }
+            None => None,
+        };
+        if let Some(animation) = animation {
             self.animations.insert(id, animation);
         }
         if let Some(sound) = parts.sound.as_ref().filter(|sound| sound.autoplay) {
@@ -336,6 +342,17 @@ impl World {
         }
     }
 
+    /// Plays one step of all animation graphs, and returns what their clips mark.
+    pub(super) fn step_graphs(&mut self) -> Result<Vec<(EntityId, GraphEvent)>, String> {
+        let mut events = Vec::new();
+        for (&id, animation) in &mut self.animations {
+            let wrong = |e| format!("the animation graph of entity {id}: {e}");
+            animation.step(STEP).map_err(wrong)?;
+            events.extend(animation.take_events().into_iter().map(|event| (id, event)));
+        }
+        Ok(events)
+    }
+
     /// Everything counts as having arrived, and the controls are read.
     pub(super) fn begin_step(&mut self) {
         self.entities.begin_step();
@@ -464,6 +481,24 @@ fn is_character(entity: &Entity) -> bool {
     matches!(body(entity), Some(Body::Character { .. }))
 }
 
+fn rig_of<'a>(level: &'a LoadedLevel, entity: &Entity) -> Result<(&'a str, &'a Arc<Rig>), String> {
+    let model = entity.components.model.as_ref();
+    let asset = &model
+        .ok_or_else(|| format!("`{}` has no model to animate", entity.name))?
+        .asset;
+    let (asset, model) = level
+        .models
+        .get_key_value(asset)
+        .ok_or_else(|| format!("there is no model `{asset}`"))?;
+    match &model.rig {
+        Ok(Some(rig)) => Ok((asset, rig)),
+        Ok(None) => Err(format!(
+            "model `{asset}`: it has no skeleton, so it cannot play clips"
+        )),
+        Err(error) => Err(format!("model `{asset}`: {error}")),
+    }
+}
+
 fn start_clip(
     level: &LoadedLevel,
     entity: &Entity,
@@ -471,22 +506,16 @@ fn start_clip(
     looping: bool,
     speed: f32,
 ) -> Result<Animation, String> {
-    let model = entity.components.model.as_ref();
-    let asset = &model
-        .ok_or_else(|| format!("`{}` has no model to animate", entity.name))?
-        .asset;
-    let model = level
-        .models
-        .get(asset)
-        .ok_or_else(|| format!("there is no model `{asset}`"))?;
-    let in_model = |error: &str| format!("model `{asset}`: {error}");
-    match &model.rig {
-        Ok(Some(rig)) => {
-            Animation::new(rig.clone(), clip, looping, speed).map_err(|e| in_model(&e))
-        }
-        Ok(None) => Err(in_model("it has no skeleton, so it cannot play clips")),
-        Err(error) => Err(in_model(error)),
-    }
+    let (asset, rig) = rig_of(level, entity)?;
+    Animation::new(rig.clone(), clip, looping, speed).map_err(|e| format!("model `{asset}`: {e}"))
+}
+
+fn start_graph(level: &LoadedLevel, entity: &Entity, graph: &str) -> Result<Animation, String> {
+    let (asset, rig) = rig_of(level, entity)?;
+    let ready = level.graphs.get(&(graph.to_owned(), asset.to_owned()));
+    let ready = ready.ok_or_else(|| format!("there is no animation graph `{graph}`"))?;
+    Animation::with_graph(rig.clone(), ready.clone())
+        .map_err(|e| format!("animation graph `{graph}`: {e}"))
 }
 
 impl GameHost for World {
@@ -695,15 +724,28 @@ impl GameHost for World {
             blend,
             ..
         } = &request;
-        if let Some(animation) = self.animations.get_mut(&entity) {
-            if animation.goes_on(clip, *looping, *speed) {
-                return Ok(());
+        match (clip, self.animations.get_mut(&entity)) {
+            (Some(clip), Some(animation)) => {
+                if animation.goes_on(clip, *looping, *speed) {
+                    return Ok(());
+                }
+                animation.play(clip, *looping, *speed, *blend)?;
             }
-            animation.play(clip, *looping, *speed, *blend)?;
-        } else {
-            let known = self.known(entity)?;
-            let animation = start_clip(&self.level, known, clip, *looping, *speed)?;
-            self.animations.insert(entity, animation);
+            (Some(clip), None) => {
+                let known = self.known(entity)?;
+                let animation = start_clip(&self.level, known, clip, *looping, *speed)?;
+                self.animations.insert(entity, animation);
+            }
+            (None, Some(animation)) if animation.has_graph() => {
+                if animation.follows_graph() {
+                    return Ok(());
+                }
+                animation.resume(*blend);
+            }
+            (None, _) => {
+                let name = &self.known(entity)?.name;
+                return Err(format!("`{name}` has no animation graph to go back to"));
+            }
         }
         if self.party.tells() && request.everyone {
             let played = PlayedClip {
@@ -715,6 +757,56 @@ impl GameHost for World {
             self.note(entity);
         }
         Ok(())
+    }
+
+    fn set_graph_value(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        value: GraphValue,
+        everyone: bool,
+    ) -> Result<(), String> {
+        let known = self.entities.get(entity);
+        let known = known.ok_or_else(|| format!("entity {entity} no longer exists"))?;
+        let animation = self.animations.get_mut(&entity);
+        let animation = animation.filter(|animation| animation.has_graph());
+        let animation =
+            animation.ok_or_else(|| format!("`{}` has no animation graph", known.name))?;
+        animation.set(name, value)?;
+        if self.party.tells() && everyone {
+            let given = GivenValue {
+                value,
+                at: self.party.step,
+                steered: self.party.steering,
+            };
+            let values = self.party.graph_values.entry(entity).or_default();
+            let same = values.get(name).is_some_and(|old| {
+                old.value == value && old.steered == given.steered && value != GraphValue::Trigger
+            });
+            if !same {
+                values.insert(name.to_owned(), given);
+                self.note(entity);
+            }
+        }
+        Ok(())
+    }
+
+    fn graph_state(&self, entity: EntityId, machine: &str) -> Result<Option<String>, String> {
+        let known = &self.known(entity)?.name;
+        let animation = self.animations.get(&entity);
+        let animation = animation.filter(|animation| animation.has_graph());
+        let animation = animation.ok_or_else(|| format!("`{known}` has no animation graph"))?;
+        Ok(animation.state(machine).map(str::to_owned))
+    }
+
+    fn graph_motion(&self, entity: EntityId) -> Option<GraphMotion> {
+        let (way, turn) = self.animations.get(&entity)?.motion()?;
+        let at = self.entities.get(entity)?.world();
+        let way = Vec3::new(way.x * at.scale.x, way.y * at.scale.y, way.z * at.scale.z);
+        Some(GraphMotion {
+            velocity: at.rotation.rotate_vec(way) * (1.0 / STEP as f32),
+            turn: turn / STEP as f32,
+        })
     }
 
     fn action(&self, action: &str) -> Result<f32, String> {

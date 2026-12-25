@@ -12,8 +12,8 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_net::{BitReader, Channel, Config, Endpoint, Event, Link, PeerId, PublicKey};
 use game_script::{
-    AnimationRequest, Call, EntityId, GameHost as _, LevelRequest, PlayerInfo, ScriptRuntime,
-    ScriptValue, Side,
+    AnimationRequest, Call, EntityId, GameHost as _, GraphValue, LevelRequest, PlayerInfo,
+    ScriptRuntime, ScriptValue, Side,
 };
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, PrefabInstance, ResolvedEntity};
 
@@ -22,8 +22,8 @@ use super::clock::Clock;
 use super::party::{Acting, NewCall, Party};
 use super::server::start_of;
 use super::state::{
-    EntityState, Motion, MotionBody, Names, Prop, Read, Step, read_id, read_motion, read_name,
-    read_state,
+    EntityState, GraphKey, Motion, MotionBody, Names, Prop, Read, Step, read_id, read_motion,
+    read_name, read_state,
 };
 use super::wire::{
     Command, Commands, FromPlayer, FromServer, Loose, MAX_COMMANDS, SnapshotHead, SoundLine,
@@ -41,6 +41,8 @@ const MOST_STATES: usize = 512;
 const MOST_WAITING: usize = 1024;
 /// How long a call waits for an entity that has not arrived.
 const CALL_WAITS: f64 = 120.0;
+/// Seconds after which an animation graph is not told of a trigger any more.
+const TRIGGER_WAITS: f64 = 1.0;
 /// Whatever moves more metres than this in a step was put there and did not walk.
 const LEAP: f32 = 3.0;
 /// Differences that are not worth a correction: metres, and metres per second.
@@ -1126,9 +1128,9 @@ impl Client {
                 None => world.party.owners.remove(&id),
             };
         }
-        // Own ones have the newest values already.
+        // Own ones have the newest properties already.
         let ahead = world.party.predicted.contains(&id);
-        if !ahead && now.props != before.props {
+        if now.props != before.props {
             let names: BTreeSet<u16> = (before.props.keys())
                 .chain(now.props.keys())
                 .copied()
@@ -1140,6 +1142,26 @@ impl Client {
                 let Some(key) = self.names.get(&name).map(ToString::to_string) else {
                     continue;
                 };
+                if let Some(graph) = GraphKey::parse(&key) {
+                    let given = now.props.get(&name).and_then(|prop| prop.value.as_deref());
+                    let value = match given {
+                        // Somebody who comes later has not missed anything.
+                        Some(ScriptValue::Number(step)) if graph.trigger => {
+                            let late = (self.clock.view - step) * STEP;
+                            (late < TRIGGER_WAITS).then_some(GraphValue::Trigger)
+                        }
+                        Some(ScriptValue::Number(value)) => Some(GraphValue::Number(*value)),
+                        Some(ScriptValue::Bool(value)) => Some(GraphValue::Switch(*value)),
+                        _ => None,
+                    };
+                    if let Some(value) = value.filter(|_| !(ahead && graph.steered)) {
+                        world.set_graph_value(id, graph.name, value, false)?;
+                    }
+                    continue;
+                }
+                if ahead {
+                    continue;
+                }
                 let value = self.value(world, id, &key, now);
                 let old = world.property(id, &key);
                 if old != value {
@@ -1154,7 +1176,7 @@ impl Client {
         {
             let name = self.names.get(&clip.name).map(ToString::to_string);
             let request = AnimationRequest {
-                clip: name.unwrap_or_default(),
+                clip: name.filter(|name| !name.is_empty()),
                 looping: clip.looping,
                 speed: clip.speed,
                 blend: clip.blend,

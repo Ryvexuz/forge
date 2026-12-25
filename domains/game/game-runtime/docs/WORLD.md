@@ -48,6 +48,60 @@ or a ladder, while the old value, `entity.velocity.y`, leaves falling to physics
 does the same. A character that changes its size keeps its feet where they are.
 Children go with their parents, except `dynamic` ones, which only start there.
 
+## Animation
+
+`model hero animation "idle"` repeats a clip of the model. `model hero graph moves` follows an
+animation graph instead: an asset of the kind `animation`, a JSON file with the ending `.bsanim`.
+Scripts say what is going on, and the graph decides which clips play and how they go over into each
+other.
+
+```json
+{ "format": "animation-graph", "version": 1,
+  "parameters": [
+    { "name": "speed", "type": "float", "smoothing_hz": 4 },
+    { "name": "jump", "type": "trigger" } ],
+  "clips": [
+    { "name": "idle" },
+    { "name": "walk", "events": [{ "name": "step", "time": 0.1 }, { "name": "step", "time": 0.46 }] },
+    { "name": "run", "events": [{ "name": "step", "time": 0.05 }, { "name": "step", "time": 0.3 }] },
+    { "name": "jump", "looping": false } ],
+  "blend_spaces": [{ "name": "moves", "axes": ["speed"], "samples": [
+    { "clip": "idle", "at": [0] }, { "clip": "walk", "at": [1.5] }, { "clip": "run", "at": [5] } ] }],
+  "machines": [{ "name": "body", "entry": "ground",
+    "states": [
+      { "name": "ground", "blend_space": "moves" }, { "name": "jump", "clip": "jump" } ],
+    "transitions": [
+      { "from": "ground", "to": "jump", "duration": 0.1,
+        "when": [{ "param": "jump", "op": "triggered" }] },
+      { "from": "jump", "to": "ground", "exit_time": 0.9, "duration": 0.2 } ] }],
+  "layers": [{ "name": "base", "machine": "body" }] }
+```
+
+```lua
+function control()
+    entity:animate("speed", vector.magnitude(entity.velocity))
+    if input.pressed("jump") then entity:animate("jump") end     -- no value: a trigger
+end
+function on_event(name, data)
+    if name == "animation" and data.name == "step" and data.weight > 0.5 then audio.play("step") end
+end
+```
+
+- States hold a clip, a blend space over one or two values, or another machine. Later layers go on
+  top of the first, for all joints or by a `mask`. The fields are those of
+  [graph_def.rs](../../../../platform/animation-core/src/graph_def.rs).
+- Clips are those of the model. A graph that does not fit a model it is used with is refused when the
+  level loads, also in prefabs.
+- `entity:play_animation` plays a clip over the graph, such as a hit. Without `loop` the graph takes
+  over again at the end of the clip, otherwise at `entity:stop_animation()`.
+- With `"root_motion": { "joint": "hips" }` the figure stays in place, and
+  `entity:animation_motion()` says how fast its clips would carry it, for the script to set
+  `entity.velocity`. It is one step old.
+- Graphs move in steps, and pictures lie between two of them. Events come to `on_event` in the next
+  step.
+- With several players each computer plays the graphs by itself, from the values the server sends.
+  Events therefore happen on every computer, and a sound that one starts is heard there only.
+
 ## Input
 
 `input.toml` beside the levels names the actions of a game and their controls. The top of

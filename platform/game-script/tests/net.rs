@@ -233,6 +233,7 @@ fn order(game: &mut HeadlessGame, words: Vec<ScriptValue>) {
         name: "do".into(),
         data: Some(ScriptValue::List(words)),
         sender: None,
+        everywhere: false,
     };
     game.scripts_mut().send_event(Some(1), event);
 }

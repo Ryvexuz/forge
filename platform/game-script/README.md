@@ -65,7 +65,9 @@ cameras need it; the host may show places between two steps then. Spawning, dest
 changes are errors there.
 
 `entity:play_animation` can be called in every step with `loop = true`: a looping clip that already
-plays goes on. Without `loop` the clip starts from its beginning each time.
+plays goes on. Without `loop` the clip starts from its beginning each time. An entity with an
+animation graph gets values with `entity:animate`; [WORLD.md](../../domains/game/game-runtime/docs/WORLD.md)
+shows how.
 
 A game should do this in every fixed step: record input, call `control`, move physics, call
 `fixed_update` with the contacts, then carry out the level request, if any.
@@ -81,7 +83,7 @@ most mistakes already show up alone.
 | on the server | `start`, `fixed_update`, contacts, timers, `on_player_joined`, `on_player_left`, `on_destroy` |
 | on the computer of every player | `client_start`, `frame_update`, `on_net_change` |
 | on the server, and earlier on the computer of the owner | `control` |
-| where the event was sent | `on_event`; menus send theirs on the computer that shows them |
+| where the event was sent | `on_event`; menus send theirs on the computer that shows them, and animation graphs on every computer |
 
 Places, turns, sizes, owners and animations of entities, and sounds that server code plays, reach the
 players by themselves. The rest is for scripts to say:

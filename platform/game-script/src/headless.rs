@@ -18,8 +18,8 @@ use live_link::level_document::{
 };
 
 use crate::host::{
-    AnimationRequest, EntityId, FIRST_LOCAL_ID, GameHost, LevelRequest, LogLevel, Menu, Ray,
-    RayHit, ScreenText, ScriptBinding, SoundRequest, Spawned,
+    AnimationRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, LevelRequest,
+    LogLevel, Menu, Ray, RayHit, ScreenText, ScriptBinding, SoundRequest, Spawned,
 };
 use crate::net::{Call, CallTarget, PlayerId, Side};
 use crate::runtime::{Contact, ContactKind, Event, ScriptRuntime};
@@ -85,6 +85,8 @@ pub struct World {
     pub sounds: BTreeMap<u64, SoundRequest>,
     /// The last animation each entity was told to play.
     pub animations: BTreeMap<EntityId, AnimationRequest>,
+    /// The last value of each kind that each entity gave its animation graph.
+    pub graph_values: BTreeMap<(EntityId, String), GraphValue>,
     /// Survives restarts and level changes.
     pub saved: BTreeMap<String, ScriptValue>,
     pub log: Vec<(LogLevel, String)>,
@@ -254,6 +256,7 @@ impl HeadlessGame {
             name: "menu".to_owned(),
             data: Some(ScriptValue::Map(data)),
             sender: None,
+            everywhere: false,
         };
         self.scripts.send_event(None, event);
         Ok(())
@@ -346,6 +349,7 @@ impl World {
             menus: BTreeMap::new(),
             sounds: BTreeMap::new(),
             animations: BTreeMap::new(),
+            graph_values: BTreeMap::new(),
             saved: BTreeMap::new(),
             log: Vec::new(),
             side: Side {
@@ -751,6 +755,7 @@ impl GameHost for World {
         for id in self.subtree(entity) {
             self.things.remove(&id);
             self.animations.remove(&id);
+            self.graph_values.retain(|(entity, _), _| *entity != id);
         }
     }
 
@@ -807,6 +812,30 @@ impl GameHost for World {
         }
         self.animations.insert(entity, request);
         Ok(())
+    }
+
+    fn set_graph_value(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        value: GraphValue,
+        _everyone: bool,
+    ) -> Result<(), String> {
+        self.thing(entity)?;
+        self.graph_values.insert((entity, name.to_owned()), value);
+        Ok(())
+    }
+
+    fn graph_state(&self, entity: EntityId, _machine: &str) -> Result<Option<String>, String> {
+        if self.exists(entity) {
+            Ok(None)
+        } else {
+            Err(format!("entity {entity} no longer exists"))
+        }
+    }
+
+    fn graph_motion(&self, _entity: EntityId) -> Option<GraphMotion> {
+        None
     }
 
     fn action(&self, action: &str) -> Result<f32, String> {

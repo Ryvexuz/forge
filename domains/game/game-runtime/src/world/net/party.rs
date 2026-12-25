@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use game_script::{
-    AnimationRequest, Call, CallTarget, EntityId, NetRules, PlayerId, PlayerInfo, Side,
+    AnimationRequest, Call, CallTarget, EntityId, GraphValue, NetRules, PlayerId, PlayerInfo, Side,
     SoundRequest,
 };
 
@@ -49,6 +49,14 @@ pub struct PlayedClip {
     pub steered: bool,
 }
 
+/// The last value that an animation graph got under a name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GivenValue {
+    pub value: GraphValue,
+    pub at: Step,
+    pub steered: bool,
+}
+
 /// What happened since the last snapshot was put together.
 #[derive(Debug, Default)]
 pub struct News {
@@ -82,6 +90,8 @@ pub struct Party {
     pub step: Step,
     pub news: News,
     pub clips: BTreeMap<EntityId, PlayedClip>,
+    /// Values of animation graphs, by name.
+    pub graph_values: BTreeMap<EntityId, BTreeMap<String, GivenValue>>,
     pub past: Past,
     pub sights: BTreeMap<PlayerId, Sight>,
     /// Entities of players who left for good. They are nobody's once scripts have heard of it.
@@ -124,6 +134,7 @@ impl Party {
             step: 0,
             news: News::default(),
             clips: BTreeMap::new(),
+            graph_values: BTreeMap::new(),
             past: Past::default(),
             sights: BTreeMap::new(),
             leaving: Vec::new(),
@@ -141,6 +152,7 @@ impl Party {
         self.rules.clear();
         self.predicted.clear();
         self.clips.clear();
+        self.graph_values.clear();
         self.news = News::default();
         self.past = past;
         self.acting = Acting::Here;
@@ -161,6 +173,7 @@ impl Party {
         self.rules.remove(&id);
         self.predicted.remove(&id);
         self.clips.remove(&id);
+        self.graph_values.remove(&id);
         self.news.changed.remove(&id);
         self.past.forget(id);
     }

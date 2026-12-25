@@ -155,6 +155,38 @@ pub struct Prop {
     pub value: Option<Rc<ScriptValue>>,
 }
 
+/// Values of animation graphs travel as properties whose names no script would use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphKey<'a> {
+    pub name: &'a str,
+    /// Its value is the step in which it was set.
+    pub trigger: bool,
+    /// As in [`Clip::steered`].
+    pub steered: bool,
+}
+
+impl<'a> GraphKey<'a> {
+    pub fn text(self) -> String {
+        let kind = match (self.trigger, self.steered) {
+            (false, false) => 'v',
+            (false, true) => 'V',
+            (true, false) => 't',
+            (true, true) => 'T',
+        };
+        format!("\u{1}{kind}{}", self.name)
+    }
+
+    pub fn parse(text: &'a str) -> Option<Self> {
+        let rest = text.strip_prefix('\u{1}')?;
+        let kind = rest.chars().next()?;
+        Some(Self {
+            name: rest.get(1..)?,
+            trigger: matches!(kind, 't' | 'T'),
+            steered: kind.is_ascii_uppercase(),
+        })
+    }
+}
+
 /// How an entity differs from its start.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntityState {

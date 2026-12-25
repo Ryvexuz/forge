@@ -9,8 +9,8 @@ use game_net::{
     BitReader, BitWriter, Channel, Config, Endpoint, Event, Link, PeerId, PublicKey, Reason,
 };
 use game_script::{
-    Call, CallTarget, EntityId, GameHost as _, LevelRequest, LogLevel, PlayerId, PlayerInfo,
-    ScriptRuntime, ScriptValue, Side,
+    Call, CallTarget, EntityId, GameHost as _, GraphValue, LevelRequest, LogLevel, PlayerId,
+    PlayerInfo, ScriptRuntime, ScriptValue, Side,
 };
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID};
 
@@ -20,8 +20,8 @@ use super::party::{Acting, FIRST_PLAYER, Party};
 use super::past::{Past, Sight};
 use super::settings::NetSettings;
 use super::state::{
-    Clip, EntityState, NameBook, NameWriter, Place, Prop, Seen, Step, write_id, write_motion,
-    write_state,
+    Clip, EntityState, GraphKey, NameBook, NameWriter, Place, Prop, Seen, Step, write_id,
+    write_motion, write_state,
 };
 use super::wire::{
     Command, Commands, FromPlayer, FromServer, Identity, Loose, PlayerLine, SnapshotHead,
@@ -1087,7 +1087,9 @@ impl Server {
             place,
             owner: world.party.owners.get(&id).copied(),
             clip: world.party.clips.get(&id).map(|played| Clip {
-                name: self.names.number(&played.request.clip),
+                name: self
+                    .names
+                    .number(played.request.clip.as_deref().unwrap_or("")),
                 looping: played.request.looping,
                 speed: played.request.speed,
                 blend: played.request.blend,
@@ -1099,6 +1101,24 @@ impl Server {
         };
         if is_root && let Some(group) = self.groups.get(&id) {
             state.missing.clone_from(&group.missing);
+        }
+        for (name, given) in world.party.graph_values.get(&id).into_iter().flatten() {
+            let key = GraphKey {
+                name,
+                trigger: given.value == GraphValue::Trigger,
+                steered: given.steered,
+            };
+            let value = match given.value {
+                // As precise as anybody can see.
+                GraphValue::Number(value) => ScriptValue::Number(f64::from(value as f32)),
+                GraphValue::Switch(value) => ScriptValue::Bool(value),
+                GraphValue::Trigger => ScriptValue::Number(f64::from(given.at)),
+            };
+            let prop = Prop {
+                owner_only: false,
+                value: Some(Rc::new(value)),
+            };
+            state.props.insert(self.names.number(&key.text()), prop);
         }
         let mut too_long = Vec::new();
         scripts.with_replicated(id, |keys| {

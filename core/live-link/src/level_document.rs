@@ -392,8 +392,16 @@ pub struct Components {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub asset: String,
-    /// Clip of the model to play from the start.
-    pub animation: Option<String>,
+    /// How it moves from the start.
+    pub animation: Option<Animation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Animation {
+    /// A clip of the model, over and over.
+    Clip(String),
+    /// An animation graph from the asset table. Scripts give it its values.
+    Graph(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]

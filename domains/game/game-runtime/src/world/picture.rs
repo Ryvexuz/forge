@@ -81,7 +81,7 @@ impl Game {
                     place: rows(at),
                     joints: world
                         .animation(entity)
-                        .map(super::models::Animation::joints),
+                        .map(|animation| animation.joints(part)),
                 });
             }
             if let Some(light) = &parts.light {

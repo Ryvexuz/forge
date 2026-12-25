@@ -20,8 +20,8 @@ mod vm;
 
 pub use fault::{Fault, FaultKind};
 pub use host::{
-    AnimationRequest, EntityId, FIRST_LOCAL_ID, GameHost, LevelRequest, LogLevel, Menu, Ray,
-    RayHit, ScreenText, ScriptBinding, SoundRequest, Spawned,
+    AnimationRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, LevelRequest,
+    LogLevel, Menu, Ray, RayHit, ScreenText, ScriptBinding, SoundRequest, Spawned,
 };
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
 pub use runtime::{Contact, ContactKind, Event, ReloadReport, ScriptRuntime};

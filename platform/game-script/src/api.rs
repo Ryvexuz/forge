@@ -13,8 +13,8 @@ use mlua::{
 };
 
 use crate::host::{
-    AnimationRequest, EntityId, GameHost, LevelRequest, LogLevel, Menu, Ray, RayHit, ScreenText,
-    SoundRequest,
+    AnimationRequest, EntityId, GameHost, GraphMotion, GraphValue, LevelRequest, LogLevel, Menu,
+    Ray, RayHit, ScreenText, SoundRequest,
 };
 use crate::net;
 use crate::runtime::Event;
@@ -426,7 +426,7 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                 s.need_running("entity:play_animation")?;
                 let options = Options::new(options, &["loop", "speed", "blend"])?;
                 let request = AnimationRequest {
-                    clip,
+                    clip: Some(clip),
                     looping: options.flag("loop")?,
                     speed: options.number("speed", 1.0)?,
                     blend: options.number("blend", 0.2)?.max(0.0),
@@ -439,6 +439,60 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                     .map_err(Error::runtime)
             },
         );
+        let s = shared.clone();
+        r.add_method("stop_animation", move |_, this, blend: Option<f64>| {
+            s.need_running("entity:stop_animation")?;
+            let request = AnimationRequest {
+                clip: None,
+                looping: false,
+                speed: 1.0,
+                blend: finite("blend", blend.unwrap_or(0.2))?.max(0.0),
+                everyone: s.is_for_everyone(),
+            };
+            if s.is_replay() {
+                return Ok(());
+            }
+            s.host(|host| host.play_animation(this.0, request))?
+                .map_err(Error::runtime)
+        });
+        let s = shared.clone();
+        r.add_method(
+            "animate",
+            move |_, this, (name, value): (String, Option<Value>)| {
+                s.need_running("entity:animate")?;
+                let value = match value {
+                    None | Some(Value::Nil) => GraphValue::Trigger,
+                    Some(Value::Boolean(value)) => GraphValue::Switch(value),
+                    Some(Value::Integer(value)) => GraphValue::Number(value as f64),
+                    Some(Value::Number(value)) => GraphValue::Number(value),
+                    Some(other) => {
+                        return Err(Error::runtime(format!(
+                            "an animation graph takes numbers and booleans, not a {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                if s.is_replay() {
+                    return Ok(());
+                }
+                let everyone = s.is_for_everyone();
+                s.host(|host| host.set_graph_value(this.0, &name, value, everyone))?
+                    .map_err(Error::runtime)
+            },
+        );
+        let s = shared.clone();
+        r.add_method("animation_state", move |_, this, machine: String| {
+            s.host(|host| host.graph_state(this.0, &machine))?
+                .map_err(Error::runtime)
+        });
+        let s = shared.clone();
+        r.add_method("animation_motion", move |_, this, ()| {
+            let motion = s.host(|host| host.graph_motion(this.0))?;
+            let GraphMotion { velocity, turn } = motion.ok_or_else(|| {
+                Error::runtime("the entity has no animation graph, so nothing moves it")
+            })?;
+            Ok((vector(velocity), turn.to_degrees()))
+        });
 
         r.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
             Ok(other.borrow::<EntityRef>().is_ok_and(|other| other.0 == this.0))
@@ -480,6 +534,7 @@ fn send(
         name,
         data,
         sender: Some(shared.entity.get()),
+        everywhere: false,
     };
     shared.events.borrow_mut().push((target, event));
     Ok(())

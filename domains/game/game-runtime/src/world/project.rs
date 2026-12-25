@@ -4,8 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use animation_core::graph::AnimGraph;
+use animation_core::graph_def::GraphDef;
 use asset_db::catalog::resolve_uri;
-use live_link::level_document::{Asset, AssetKind, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity};
+use live_link::level_document::{
+    Animation, Asset, AssetKind, Components, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity,
+};
 
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
@@ -54,6 +58,18 @@ pub struct LoadedLevel {
     pub textures: BTreeMap<String, Vec<u8>>,
     pub sounds: BTreeMap<String, Vec<u8>>,
     pub ground: Option<Ground>,
+    /// Animation graphs, made ready for the models they are used with. By asset names, the graph
+    /// first.
+    pub graphs: BTreeMap<(String, String), Arc<AnimGraph>>,
+}
+
+/// The model and the graph of components that have both.
+fn graph_of(parts: &Components) -> Option<(&str, &str)> {
+    let model = parts.model.as_ref()?;
+    match &model.animation {
+        Some(Animation::Graph(graph)) => Some((graph, &model.asset)),
+        _ => None,
+    }
 }
 
 impl Project {
@@ -174,8 +190,10 @@ impl Project {
             textures: BTreeMap::new(),
             sounds: BTreeMap::new(),
             ground: document.terrain.as_ref().map(Ground::new),
+            graphs: BTreeMap::new(),
             document,
         };
+        let mut graphs = BTreeMap::new();
         let document = &loaded.document;
         // One run shows everything that is wrong.
         let mut problems = Vec::new();
@@ -196,9 +214,14 @@ impl Project {
                         loaded.scripts.insert(asset.path.clone(), text);
                     }
                     AssetKind::Model => {
-                        let model =
-                            Model::new(bytes, |uri| self.beside(document, asset, uri))?;
+                        let model = Model::new(bytes, |uri| self.beside(document, asset, uri))?;
                         loaded.models.insert(asset_name, Arc::new(model));
+                    }
+                    AssetKind::Animation => {
+                        let text = String::from_utf8(bytes);
+                        let text = text.map_err(|_| "is not UTF-8 text".to_owned())?;
+                        let graph = GraphDef::from_json(&text).map_err(|e| e.to_string())?;
+                        graphs.insert(asset_name, graph);
                     }
                     AssetKind::Texture => {
                         loaded.textures.insert(asset_name, bytes);
@@ -216,6 +239,32 @@ impl Project {
                     "level `{name}`: asset `{asset_name}` ({}): {problem}",
                     asset.path
                 ));
+            }
+        }
+        let nodes = document
+            .prefabs
+            .values()
+            .flat_map(|prefab| prefab.nodes.values());
+        let all = (loaded.entities.iter().map(|entity| &entity.components))
+            .chain(nodes.map(|node| &node.components));
+        for (graph, model) in all.filter_map(graph_of).collect::<BTreeSet<_>>() {
+            // What is not there has been said already.
+            let (Some(def), Some(on)) = (graphs.get(graph), loaded.models.get(model)) else {
+                continue;
+            };
+            let ready = match &on.rig {
+                Ok(Some(rig)) => rig.compile(def),
+                Ok(None) => Err("the model has no skeleton".to_owned()),
+                Err(error) => Err(error.clone()),
+            };
+            match ready {
+                Ok(ready) => {
+                    let key = (graph.to_owned(), model.to_owned());
+                    loaded.graphs.insert(key, ready);
+                }
+                Err(error) => problems.push(format!(
+                    "level `{name}`: animation graph `{graph}` on model `{model}`: {error}"
+                )),
             }
         }
         if problems.is_empty() {

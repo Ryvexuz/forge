@@ -33,7 +33,7 @@ pub use game::{Game, GameOptions, Outcome};
 pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimNet, UdpLink};
 pub use ground::Ground;
 pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
-pub use models::{Animation, Model, Rig, Rows, Triangles};
+pub use models::{Animation, GraphEvent, Model, Rig, Rows, Triangles};
 pub use net::{Connection, HostOptions, JoinOptions, NETWORK_FILE, NetReport, NetSettings, Role};
 pub use online::{Company, Online, USUAL_PORT, invitation, serve};
 pub use package::{PACKAGE_MANIFEST, Package, Player, export, is_package};
