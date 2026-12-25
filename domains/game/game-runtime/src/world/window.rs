@@ -11,6 +11,7 @@ use window_input::desktop::{
 use super::costs::Meter;
 use super::game::{Game, GameOptions};
 use super::input::INPUT_FILE;
+use super::looks::{Looks, keep_to};
 use super::online::{Company, Online, announce};
 use super::overlay::Overlay;
 use super::run::{Source, print_log};
@@ -20,9 +21,6 @@ use super::speaker::Speaker;
 
 const WIDTH: usize = 1280;
 const HEIGHT: usize = 720;
-/// GPU time for one image. The renderer lowers its resolution to stay below, so that the picture
-/// keeps up with 60 Hz and half of the GPU stays free.
-const BUDGET_MS: f64 = 8.0;
 /// How long to wait while nothing of the window can be seen.
 const HIDDEN: Duration = Duration::from_millis(50);
 /// A GPU that is lost again this soon after it came back is not going to work.
@@ -30,8 +28,8 @@ const RELAPSE: Duration = Duration::from_secs(30);
 
 /// Plays until the player quits. The saved game is the file `slot` in the user's folder for this
 /// game, where the player's own `input.toml` can be, too. In the game of somebody else, only the
-/// server saves. `stats` shows in a corner what the game costs.
-pub fn play(source: Source<'_>, slot: &str, online: &Online, stats: bool) -> Result<(), String> {
+/// server saves.
+pub fn play(source: Source<'_>, slot: &str, online: &Online, looks: &Looks) -> Result<(), String> {
     let (mut project, name) = source.open(false)?;
     let folder = user_folder(|key| std::env::var_os(key), &name)?;
     let own = folder.join(INPUT_FILE);
@@ -55,6 +53,12 @@ pub fn play(source: Source<'_>, slot: &str, online: &Online, stats: bool) -> Res
     };
     let title = project.document(&project.first)?.name.clone();
     let mut game = Game::new(project, options)?;
+    if let Some(quality) = looks.quality {
+        game.set_quality(quality);
+    }
+    if let Some(ms) = looks.gpu_ms {
+        game.set_gpu_ms(ms)?;
+    }
     announce(&game);
     let mut speaker = match Speaker::live() {
         Ok(speaker) => Some(speaker),
@@ -64,7 +68,7 @@ pub fn play(source: Source<'_>, slot: &str, online: &Online, stats: bool) -> Res
         }
     };
     let mut display = Display::open(&title)?;
-    let result = turn(&mut game, &mut display, speaker.as_mut(), stats);
+    let result = turn(&mut game, &mut display, speaker.as_mut(), looks.stats);
     // Also after an error, so that nothing the player did is lost.
     let saved = game.save();
     game.leave_and_wait();
@@ -137,6 +141,8 @@ struct Display {
     show: Show,
     overlay: Overlay,
     reopened: Option<Instant>,
+    /// What the renderer keeps to at the moment.
+    gpu_ms: Option<f64>,
 }
 
 impl Display {
@@ -154,6 +160,7 @@ impl Display {
             show: Show::default(),
             overlay: Overlay::default(),
             reopened: None,
+            gpu_ms: None,
         };
         display
             .open_scene()
@@ -186,10 +193,10 @@ impl Display {
             .unwrap_or((WIDTH as u32, HEIGHT as u32));
         // SAFETY: The handles come from a live window of this thread, and `scene` is dropped before
         // `window`: it is the first field, and a lost one is dropped before the next is opened.
-        let mut scene = unsafe { SceneWindow::open(target, width, height)? };
-        scene.renderer_mut().set_budget(BUDGET_MS);
+        let scene = unsafe { SceneWindow::open(target, width, height)? };
         self.window.mark_gpu_surface_created();
         self.scene = Some(scene);
+        self.gpu_ms = None;
         self.show.forget();
         self.overlay.forget();
         Ok(())
@@ -205,6 +212,10 @@ impl Display {
         let Some(scene) = &mut self.scene else {
             return Err("the GPU is gone".to_owned());
         };
+        if self.gpu_ms != game.gpu_ms() {
+            self.gpu_ms = game.gpu_ms();
+            keep_to(scene.renderer_mut(), self.gpu_ms);
+        }
         self.show.sync(game, scene.renderer_mut())?;
         let notes = self.show.take_notes();
         for note in notes.into_iter().chain(self.overlay.take_notes()) {

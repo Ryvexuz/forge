@@ -32,6 +32,7 @@ use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::far::Far;
 use super::input::{ActionState, Input};
+use super::looks;
 use super::memory::Memory;
 use super::models::{Animation, Animations, GraphEvent, Rig};
 use super::net::apart::Apart;
@@ -82,6 +83,7 @@ pub struct World {
     pub(super) sounds: Sounds,
     /// What the player has chosen, for all levels.
     pub(super) quality: Quality,
+    pub(super) gpu_ms: Option<f64>,
     pub(super) effects: Effects,
     pub(super) moment: Moment,
     /// The first win or loss.
@@ -160,6 +162,7 @@ impl World {
             saves,
             sounds: Sounds::new(seed),
             quality: Quality::default(),
+            gpu_ms: Some(looks::GPU_MS),
             effects: Effects::default(),
             moment: Moment::Step,
             outcome: None,
@@ -1177,6 +1180,11 @@ impl GameHost for World {
             let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
             format!("unknown quality `{level}` (expected {known})")
         })?;
+        Ok(())
+    }
+
+    fn set_gpu_time(&mut self, ms: Option<f64>) -> Result<(), String> {
+        self.gpu_ms = looks::checked(ms)?;
         Ok(())
     }
 

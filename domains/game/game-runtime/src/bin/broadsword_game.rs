@@ -10,7 +10,8 @@ use game_runtime::play::{
     run_game_smoke_campaign, run_game_smoke_session_with_level, run_interactive_campaign,
     run_interactive_with_level_path,
 };
-use game_runtime::world::{self, Company, Conditions, Online, Source};
+use game_runtime::world::{self, Company, Conditions, GpuTime, Looks, Online, Source};
+use gpu::scene::Quality;
 use live_link::level::PlayableLevel;
 
 fn main() -> ExitCode {
@@ -25,7 +26,7 @@ fn main() -> ExitCode {
     let mut export: Option<PathBuf> = None;
     let mut slot: Option<String> = None;
     let mut rehearsal: Option<PathBuf> = None;
-    let mut stats = false;
+    let mut looks = Looks::default();
     let mut refresh = false;
     let mut online = OnlineArgs::default();
     let mut i = 0usize;
@@ -100,7 +101,14 @@ fn main() -> ExitCode {
                 };
                 rehearsal = Some(PathBuf::from(val));
             }
-            "--stats" => stats = true,
+            "--stats" => looks.stats = true,
+            name @ ("--quality" | "--gpu-time") => {
+                i += 1;
+                if let Err(err) = look(&mut looks, name, args.get(i)) {
+                    eprintln!("broadsword_game: error: {err}");
+                    return ExitCode::from(1);
+                }
+            }
             "--refresh" => refresh = true,
             "--host" => online.host = true,
             "--server" => online.server = true,
@@ -122,7 +130,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json> [--play]] [--smoke-frames <n>] [--corrupt-sim] [--renderer auto|gpu|cpu]\n       broadsword-game --level <version 2 .bslevel> [--stats] [--smoke-frames <n> | --slot <name> | --refresh | --export <new folder> | --rehearse <file>]\n       broadsword-game --level <version 2 .bslevel> [--host | --server | --join <address>] [--listen <address:port>] [--name <name>] [--net-sim delay=100,jitter=20,loss=5]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --manifest checks an exported game and steps it for a few frames. Add --play to open it in a window. --smoke-frames always runs the check.\n  --renderer picks who draws the window: auto uses the GPU and falls back to the CPU, gpu fails without one.\n  --slot names the saved game that a version 2 level continues, `main` by default.\n  --stats shows in a corner of the window what the game costs: pictures a second, the GPU, the parts of a step and the most expensive scripts.\n  --refresh writes the size and hash of every file into the levels, after files were changed outside of the editor. An asset line without them gets them.\n  --export writes the game around a version 2 level to a folder that runs anywhere.\n  --rehearse plays a version 2 level by the instructions of a file, without a window, checks what they expect and writes the pictures they ask for.\n  --host plays and lets others join, --server only lets others join and opens no window. Both print the address for --join, which includes the key of the server, and listen at 0.0.0.0:7777 unless --listen says otherwise.\n  --name is what others see. --net-sim makes the line worse, in milliseconds and percent, to try a game under bad conditions."
+                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json> [--play]] [--smoke-frames <n>] [--corrupt-sim] [--renderer auto|gpu|cpu]\n       broadsword-game --level <version 2 .bslevel> [--stats] [--quality low|medium|high|best] [--gpu-time <ms>|unlimited] [--smoke-frames <n> | --slot <name> | --refresh | --export <new folder> | --rehearse <file>]\n       broadsword-game --level <version 2 .bslevel> [--host | --server | --join <address>] [--listen <address:port>] [--name <name>] [--net-sim delay=100,jitter=20,loss=5]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --manifest checks an exported game and steps it for a few frames. Add --play to open it in a window. --smoke-frames always runs the check.\n  --renderer picks who draws the window: auto uses the GPU and falls back to the CPU, gpu fails without one.\n  --slot names the saved game that a version 2 level continues, `main` by default.\n  --stats shows in a corner of the window what the game costs: pictures a second, the GPU, the parts of a step and the most expensive scripts.\n  --quality is how much work a picture is, high by default. --gpu-time is how many milliseconds the GPU may take for one, 8 by default, before it is drawn with fewer pixels. Menus of the game can change both.\n  --refresh writes the size and hash of every file into the levels, after files were changed outside of the editor. An asset line without them gets them.\n  --export writes the game around a version 2 level to a folder that runs anywhere.\n  --rehearse plays a version 2 level by the instructions of a file, without a window, checks what they expect and writes the pictures they ask for.\n  --host plays and lets others join, --server only lets others join and opens no window. Both print the address for --join, which includes the key of the server, and listen at 0.0.0.0:7777 unless --listen says otherwise.\n  --name is what others see. --net-sim makes the line worse, in milliseconds and percent, to try a game under bad conditions."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -178,7 +186,7 @@ fn main() -> ExitCode {
                 smoke_frames: checked,
                 slot: slot.as_deref(),
                 export: export.as_deref(),
-                stats,
+                looks,
             };
             run_world(source, &what, &online)
         };
@@ -204,12 +212,12 @@ fn main() -> ExitCode {
     }
     if export.is_some()
         || slot.is_some()
-        || stats
+        || looks != Looks::default()
         || rehearsal.is_some()
         || online != OnlineArgs::default()
     {
         eprintln!(
-            "broadsword_game: error: --export, --slot, --stats, --rehearse and playing together need a version 2 level"
+            "broadsword_game: error: --export, --slot, --stats, --quality, --gpu-time, --rehearse and playing together need a version 2 level"
         );
         return ExitCode::from(1);
     }
@@ -394,8 +402,22 @@ struct Task<'a> {
     smoke_frames: Option<usize>,
     slot: Option<&'a str>,
     export: Option<&'a Path>,
-    /// Show what the game costs.
-    stats: bool,
+    looks: Looks,
+}
+
+fn look(looks: &mut Looks, name: &str, value: Option<&String>) -> Result<(), String> {
+    let value = value.ok_or_else(|| format!("{name} requires a value"))?;
+    if name == "--quality" {
+        let quality = Quality::named(value);
+        looks.quality = Some(quality.ok_or_else(|| {
+            let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
+            format!("--quality requires one of {known}")
+        })?);
+    } else {
+        let time: GpuTime = value.parse().map_err(|e| format!("--gpu-time: {e}"))?;
+        looks.gpu_ms = Some(time.0);
+    }
+    Ok(())
 }
 
 /// Checks, exports or plays a version 2 level.
@@ -404,7 +426,7 @@ fn run_world(source: Source<'_>, task: &Task<'_>, together: &OnlineArgs) -> Resu
         smoke_frames,
         slot,
         export,
-        stats,
+        looks,
     } = task;
     let online = together.online()?;
     if online.company != Company::Alone && (smoke_frames.is_some() || export.is_some()) {
@@ -423,7 +445,7 @@ fn run_world(source: Source<'_>, task: &Task<'_>, together: &OnlineArgs) -> Resu
             Ok(())
         }
         (None, None, _) if together.server => world::serve(source, slot.unwrap_or("main"), &online),
-        (None, None, _) => world::play(source, slot.unwrap_or("main"), &online, stats),
+        (None, None, _) => world::play(source, slot.unwrap_or("main"), &online, &looks),
         (Some(frames), None, _) => {
             println!("broadsword_game: ok {}", world::smoke(source, frames)?);
             Ok(())

@@ -22,6 +22,7 @@ mod game;
 mod ground;
 mod input;
 mod kept;
+mod looks;
 mod map;
 mod memory;
 mod models;
@@ -59,6 +60,7 @@ pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimN
 pub use game_physics::Mesh;
 pub use ground::Ground;
 pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
+pub use looks::{GpuTime, Looks};
 pub use models::{Animation, GraphEvent, Model, Rig, Rows, ShownPose, Triangles};
 pub use net::{Connection, HostOptions, JoinOptions, NETWORK_FILE, NetReport, NetSettings, Role};
 pub use online::{Company, Online, USUAL_PORT, invitation, serve};
