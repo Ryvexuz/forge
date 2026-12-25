@@ -38,7 +38,7 @@ until 1800 Rules phase = fight
 expect Rules wave = 1
 go me 0 8 by camera
 hold mouse:left
-until 14000 Rules left = 0
+until 5000 Rules left = 0
 let go mouse:left
 until 30 Rules phase = rest
 wait 130
@@ -64,7 +64,7 @@ until 1800 Rules phase = fight
 expect Rules wave = 2
 go me 0 8 by camera
 hold mouse:left
-until 14000 Rules left = 0
+until 5000 Rules left = 0
 let go mouse:left
 until 30 Rules phase = rest
 wait 130
@@ -90,7 +90,7 @@ until 1800 Rules phase = fight
 expect Rules wave = 3
 go me 0 8 by camera
 hold mouse:left
-until 14000 Rules left = 0
+until 5000 Rules left = 0
 let go mouse:left
 until 30 Rules phase = rest
 wait 130
@@ -116,7 +116,7 @@ until 1800 Rules phase = fight
 expect Rules wave = 4
 go me 0 8 by camera
 hold mouse:left
-until 14000 Rules left = 0
+until 5000 Rules left = 0
 let go mouse:left
 until 30 Rules phase = rest
 wait 130
@@ -142,7 +142,7 @@ until 1800 Rules phase = fight
 expect Rules wave = 5
 go me 0 8 by camera
 hold mouse:left
-until 14000 Rules left = 0
+until 5000 Rules left = 0
 let go mouse:left
 until 30 Rules phase = rest
 wait 130
@@ -168,7 +168,7 @@ until 1800 Rules phase = fight
 expect Rules wave = 6
 go me 0 8 by camera
 hold mouse:left
-until 14000 Rules left = 0
+until 5000 Rules left = 0
 let go mouse:left
 until 30 won
 expect level day
