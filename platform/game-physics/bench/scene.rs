@@ -119,6 +119,31 @@ pub struct Scene {
     pub vehicle: Option<Vehicle>,
     /// Whether final drift from the start pose is meaningful (resting stacks).
     pub resting: bool,
+    /// The game's settings, in scenes from a file: Rapier's length unit in
+    /// metres, and the sleep speed and seconds of every body, without which
+    /// none sleeps.
+    pub unit: f32,
+    pub sleep: Option<[f32; 2]>,
+    /// Blows during the run, in order of their steps.
+    pub blows: Vec<Blow>,
+}
+
+/// Before step `step`, everything within `radius` of `at` is thrown away from
+/// it at `speed`.
+pub struct Blow {
+    pub step: u32,
+    pub at: V3,
+    pub radius: f32,
+    pub speed: f32,
+}
+
+impl Blow {
+    /// What a body at `position` gains from the blow.
+    pub fn gain(&self, position: V3) -> Option<V3> {
+        let away = sub(position, self.at);
+        let far = away.iter().map(|a| a * a).sum::<f32>().sqrt();
+        (far <= self.radius && far > 0.0).then(|| away.map(|a| a / far * self.speed))
+    }
 }
 
 pub const FRICTION: f32 = 0.5;
@@ -139,6 +164,31 @@ impl Lcg {
     }
 }
 
+/// Step times of a run with a blow: settling before it, the two seconds from
+/// it, and the last second. Nothing without a blow or with a run cut short.
+pub fn phases(blows: &[Blow], times: &[f64]) -> Option<String> {
+    let at = blows.first()?.step as usize - 1;
+    if times.len() < at + 180 {
+        return None;
+    }
+    let of = |name: &str, part: &[f64]| {
+        let mut sorted = part.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
+        format!(
+            "{name}_ms={mean:.2}/{:.2}/{:.2}",
+            sorted[sorted.len() * 99 / 100],
+            sorted[sorted.len() - 1]
+        )
+    };
+    Some(format!(
+        "phases mean/p99/worst {} {} {}",
+        of("settle", &times[..at]),
+        of("blow", &times[at..at + 120]),
+        of("rest", &times[times.len() - 60..])
+    ))
+}
+
 impl Scene {
     fn empty(name: &'static str, dt: f32, steps: u32, sample_every: u32) -> Self {
         Self {
@@ -153,6 +203,9 @@ impl Scene {
             joints: Vec::new(),
             vehicle: None,
             resting: false,
+            unit: 1.0,
+            sleep: None,
+            blows: Vec::new(),
         }
     }
 
@@ -446,6 +499,14 @@ impl Scene {
                     let turn = [*n.get(5)?, *n.get(6)?, *n.get(7)?, *n.get(8)?];
                     scene.body(*n.first()? as usize, *n.get(1)?, three(2)?, turn);
                 }
+                "unit" => scene.unit = *n.first()?,
+                "sleep" => scene.sleep = Some([*n.first()?, *n.get(1)?]),
+                "blow" => scene.blows.push(Blow {
+                    step: *n.first()? as u32,
+                    at: three(1)?,
+                    radius: *n.get(4)?,
+                    speed: *n.get(5)?,
+                }),
                 "vel" => {
                     let body = scene.bodies.get_mut(*n.first()? as usize)?;
                     body.velocity = three(1)?;
@@ -460,6 +521,20 @@ impl Scene {
     pub fn write(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "run {} {} {}", self.dt, self.steps, self.sample_every);
+        if self.unit != 1.0 {
+            let _ = writeln!(out, "unit {}", self.unit);
+        }
+        if let Some([speed, after]) = self.sleep {
+            let _ = writeln!(out, "sleep {speed} {after}");
+        }
+        for b in &self.blows {
+            let (p, at) = (b.at, b.step);
+            let _ = writeln!(
+                out,
+                "blow {at} {} {} {} {} {}",
+                p[0], p[1], p[2], b.radius, b.speed
+            );
+        }
         for shape in &self.shapes {
             match shape {
                 Shape::Box(h) => {
