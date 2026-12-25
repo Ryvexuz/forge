@@ -16,6 +16,7 @@ use vfx::{Air, Effect, EffectDef, Place, Running, Solid, Tuning};
 use super::bodies::Bodies;
 use super::entities::{Entities, Entity};
 use super::ground::Ground;
+use super::solid::GroundAround;
 use super::state::TERRAIN_ENTITY;
 
 /// Effects going on at a time. The oldest that scripts started make room for new ones.
@@ -274,15 +275,20 @@ struct Around<'a> {
 pub struct Surroundings(Bodies);
 
 impl Surroundings {
-    /// `mesh` finds the shape of a model. Things without a usable shape are left out.
+    /// `around` has the tiles if the ground is large. `mesh` finds the shape of a model. Things
+    /// without a usable shape are left out.
     pub fn new<'a, 'm>(
         things: impl IntoIterator<Item = (EntityId, &'a Collider, Transform)>,
         ground: Option<&Ground>,
+        around: &GroundAround,
         mesh: impl Fn(&str) -> Option<&'m Arc<Mesh>>,
     ) -> Result<Self, String> {
         let mut bodies = Bodies::new(Vec3::ZERO, 0)?;
         if let Some(ground) = ground {
             bodies.add_ground(TERRAIN_ENTITY, ground)?;
+        } else {
+            bodies.add_wide_ground(TERRAIN_ENTITY)?;
+            bodies.change_ground(TERRAIN_ENTITY, &[], &around.tiles())?;
         }
         for (id, collider, at) in things {
             // Someone is about to change what is wrong with it.
