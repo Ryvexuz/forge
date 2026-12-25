@@ -7,10 +7,14 @@ use crate::support::{Folder, start};
 
 const BODY: &str = "entity 1 \"Bell\"\n  script bell\n";
 
+/// What scripts printed, without which one it was.
 fn said(game: &mut game_runtime::world::Game) -> Vec<String> {
     let log = game.world_mut().take_log().into_iter();
     log.filter(|(level, _)| *level == LogLevel::Info)
-        .map(|(_, text)| text)
+        .map(|(_, text)| match text.split_once(": ") {
+            Some((_, said)) => said.to_owned(),
+            None => text,
+        })
         .collect()
 }
 
