@@ -193,7 +193,16 @@ fn late_live_discard_and_cancellation_leave_a_failed_save_visible() {
         assert!(failure.starts_with("Project save failed:"), "{failure}");
 
         app.step_and_render().unwrap();
-        assert_eq!(app.mode_status, failure);
+        // The warning stays first. A lost result is reported after it; a
+        // cancellation the person asked for is not.
+        let expected = if cancelled {
+            failure
+        } else {
+            format!(
+                "{failure}. Live run geo/ridge failed: the live source changed, so its result was discarded"
+            )
+        };
+        assert_eq!(app.mode_status, expected);
         assert_eq!(fs::read(path).unwrap(), b"another editor's revision");
         let status = &app.jobs_panel.job(job).unwrap().status;
         if cancelled {
@@ -215,7 +224,8 @@ fn late_live_publication_can_replace_a_plain_quicksave_confirmation() {
     assert_eq!(app.mode_status, "Saved project site.bssession (F6)");
     app.step_and_render().unwrap();
     assert!(
-        app.mode_status.starts_with("Live terrain ridge"),
+        app.mode_status
+            .starts_with("Live terrain with synthetic origin · ridge ("),
         "{}",
         app.mode_status
     );
@@ -388,10 +398,7 @@ fn msh_publication_rechecks_the_quoted_mesh_input_after_compute() {
     site.assert_unpublished(&app);
     // The script handler resolves relative paths from the working directory.
     let relative = std::path::Path::new("../../domains/sim/fem/tests/fixtures/l_bracket.msh");
-    assert_eq!(
-        relative.canonical().unwrap(),
-        fixture.canonical().unwrap()
-    );
+    assert_eq!(relative.canonical().unwrap(), fixture.canonical().unwrap());
     app.run_script_text("sim_live_msh part ../../domains/sim/fem/tests/fixtures/l_bracket.msh steel unit=m fix=x_min x_max=0:-250:0").unwrap();
     assert_eq!(app.check_project_artifacts().unwrap().intact, 2);
 }
