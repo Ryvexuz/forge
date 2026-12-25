@@ -232,15 +232,20 @@ impl World {
 
     /// Lets queries see a collider that was added or moved since the last step.
     fn refresh(&mut self, collider: ColliderHandle) {
-        self.rapier
-            .bodies
-            .propagate_modified_body_positions_to_colliders(&mut self.rapier.colliders);
-        if let Some(c) = self.rapier.colliders.get(collider) {
-            let aabb = c.compute_aabb();
-            self.rapier
-                .broad_phase
-                .set_aabb(&self.rapier.integration_parameters, collider, aabb);
+        // Only this one: Rapier's own way goes over every body moved since the
+        // last step, which makes adding many cost the square of their number.
+        let Some(c) = self.rapier.colliders.get_mut(collider) else {
+            return;
+        };
+        if let Some(wrt) = c.position_wrt_parent().copied()
+            && let Some(body) = c.parent().and_then(|p| self.rapier.bodies.get(p))
+        {
+            c.set_position(*body.position() * wrt);
         }
+        let aabb = c.compute_aabb();
+        self.rapier
+            .broad_phase
+            .set_aabb(&self.rapier.integration_parameters, collider, aabb);
     }
 
     /// Wakes whatever rests against a collider that is about to move or vanish.
