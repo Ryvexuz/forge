@@ -293,16 +293,25 @@ impl Catalog {
             if !source.is_file() {
                 return Err(AssetDbError::NotFound(from.to_owned()));
             }
-            // A new spelling of the same name finds itself on Windows.
-            let itself = || {
-                FileId::from_path(&source)
+            // Windows and macOS find a file under any spelling of its name, so
+            // the target may be this file, or one that the plan is moving away.
+            let same = |other: &Path| {
+                FileId::from_path(other)
                     .and_then(|a| FileId::from_path(&target).map(|b| a == b))
                     .unwrap_or(false)
+            };
+            let moves_away = || {
+                let name = to.to_lowercase();
+                files
+                    .keys()
+                    .filter(|old| old.to_lowercase() == name)
+                    .any(|old| find(old).is_ok_and(|old| same(&old)))
             };
             if from != to
                 && !files.contains_key(to)
                 && target.symlink_metadata().is_ok()
-                && !itself()
+                && !same(&source)
+                && !moves_away()
             {
                 return refused(format!("there is already a file `{to}`"));
             }
