@@ -138,6 +138,13 @@ impl Cells {
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub(super) struct PackedLight([[f32; 4]; 6]);
 
+impl PackedLight {
+    /// It is a panel or has shadow maps, as in light.wgsl.
+    pub(super) fn special(&self) -> bool {
+        self.0[3][1] >= 0.0 || self.0[4][3] > 0.5
+    }
+}
+
 /// As in light.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]

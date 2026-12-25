@@ -48,8 +48,10 @@ impl SceneCapture {
     }
 
     pub fn with_context(ctx: Arc<GpuContext>, detail: Detail) -> Result<Self, GpuError> {
+        let mut renderer = SceneRenderer::new(ctx, FORMAT, detail)?;
+        renderer.set_wait_for_shaders(true);
         Ok(Self {
-            renderer: SceneRenderer::new(ctx, FORMAT, detail)?,
+            renderer,
             target: None,
         })
     }

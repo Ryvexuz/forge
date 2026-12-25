@@ -9,6 +9,7 @@ use super::renderer::{
 };
 use crate::GpuContext;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub(super) const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -204,8 +205,8 @@ struct Recipe<'a> {
     /// Triangles seen from this side are left out.
     cull: Option<wgpu::Face>,
     front: wgpu::FrontFace,
-    /// Switches in the shader, for those that have any.
-    features: Option<u32>,
+    /// Values of switches in the shader.
+    switches: &'a [(&'a str, f64)],
     /// Only the edges of triangles.
     wire: bool,
 }
@@ -236,9 +237,8 @@ impl Recipe<'_> {
             blend: self.blend,
             write_mask: wgpu::ColorWrites::ALL,
         })];
-        let features = self.features.map(|f| [("features", f64::from(f))]);
         let options = || wgpu::PipelineCompilationOptions {
-            constants: features.as_ref().map_or(&[], |f| &f[..]),
+            constants: self.switches,
             ..Default::default()
         };
         // A pass without colour can still have a fragment stage, to cut holes.
@@ -485,6 +485,13 @@ fn module(device: &wgpu::Device, name: &str) -> wgpu::ShaderModule {
 
 /// The text of a module in [`SHADERS`].
 pub(super) fn source(name: &str) -> &'static str {
+    if let Ok(dir) = std::env::var("FORGE_SHADERS") {
+        let list = std::fs::read_to_string(format!("{dir}/list")).unwrap();
+        let line = list.lines().find(|l| l.split('|').next() == Some(name)).unwrap_or_else(|| panic!("no {name}"));
+        let mut text = String::new();
+        for part in line.split('|').skip(1) { text += &std::fs::read_to_string(format!("{dir}/{part}")).unwrap(); text += "\n"; }
+        return Box::leak(text.into_boxed_str());
+    }
     let found = SHADERS.iter().find(|(label, _)| *label == name);
     found.unwrap_or_else(|| panic!("no shader {name}")).1
 }
@@ -601,7 +608,7 @@ impl Pipelines {
             samples: SAMPLES,
             cull: None,
             front: wgpu::FrontFace::Ccw,
-            features: None,
+            switches: &[],
             wire: false,
         };
         let full = |label, layout, module, fragment, format, blend| {
@@ -619,7 +626,7 @@ impl Pipelines {
                 samples: 1,
                 cull: None,
                 front: wgpu::FrontFace::Ccw,
-                features: None,
+                switches: &[],
                 wire: false,
             }
             .build(device)
@@ -798,6 +805,8 @@ pub(super) struct Faces {
 pub(super) struct ModelKey {
     /// The bits of `features` in model.wgsl.
     pub features: u32,
+    /// What the picture does without, as in light.wgsl.
+    pub without: u32,
     /// Its texture has holes.
     pub cut: bool,
     pub faces: Faces,
@@ -828,6 +837,8 @@ pub(super) struct ModelPipelines {
     bloom: wgpu::ShaderModule,
     light: wgpu::TextureFormat,
     made: Arc<Mutex<BTreeMap<(Stage, ModelKey), wgpu::RenderPipeline>>>,
+    /// What the last picture did without. New models get pipelines for that as well.
+    without: Arc<AtomicU32>,
     /// Average a texture into the next level, in linear light, sRGB and that of the scene.
     halve: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     smooth: wgpu::Sampler,
@@ -836,6 +847,15 @@ pub(super) struct ModelPipelines {
 /// The bits of model.wgsl that change more than the shader.
 const BLENDED: u32 = 4;
 const THROUGH: u32 = 256;
+const UNLIT: u32 = 8;
+
+/// Bits of `without` in light.wgsl.
+pub(super) mod without {
+    /// Panels, and lamps with shadow maps.
+    pub const SPECIAL_LAMPS: u32 = 1;
+    /// Shadows whose edge widens with distance.
+    pub const SOFT_EDGES: u32 = 2;
+}
 
 impl ModelPipelines {
     pub(super) fn new(
@@ -849,6 +869,7 @@ impl ModelPipelines {
             bloom: module(device, "bloom"),
             light,
             made: Arc::default(),
+            without: Arc::new(AtomicU32::new(without::SPECIAL_LAMPS)),
             halve: Vec::new(),
             smooth: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("halve"),
@@ -877,7 +898,7 @@ impl ModelPipelines {
                 samples: 1,
                 cull: None,
                 front: wgpu::FrontFace::Ccw,
-                features: None,
+                switches: &[],
                 wire: false,
             }
             .build(device);
@@ -894,16 +915,48 @@ impl ModelPipelines {
     /// Makes what a part needs before it is first drawn.
     pub(super) fn prepare(&self, device: &wgpu::Device, layouts: &Layouts, key: ModelKey) {
         self.need(device, layouts, Stage::Scene, key);
+        self.need(device, layouts, Stage::Scene, self.fitted(key));
         if key.features & (BLENDED | THROUGH) == 0 {
             self.need(device, layouts, Stage::Depth, key);
             self.need(device, layouts, Stage::Shadow, key);
         }
     }
 
+    pub(super) fn set_without(&self, without: u32) {
+        self.without.store(without, Ordering::Relaxed);
+    }
+
+    /// The key of the pipeline that has only what the picture needs.
+    pub(super) fn fitted(&self, key: ModelKey) -> ModelKey {
+        let without = self.without.load(Ordering::Relaxed);
+        ModelKey { without, ..key }
+    }
+
+    /// Those of `keys` that have no fitted pipeline to draw the scene with yet, each once.
+    pub(super) fn missing(&self, keys: impl Iterator<Item = ModelKey>) -> Vec<ModelKey> {
+        let made = self.made();
+        let (mut last, mut out) = (None, Vec::new());
+        for key in keys {
+            // Neighbours are often alike.
+            if last.replace(key) == Some(key) {
+                continue;
+            }
+            let fitted = Self::relevant(Stage::Scene, self.fitted(key));
+            if !made.contains_key(&(Stage::Scene, fitted)) && !out.contains(&fitted) {
+                out.push(fitted);
+            }
+        }
+        out
+    }
+
     /// Leaves out of a key what makes no difference to a stage.
     const fn relevant(stage: Stage, key: ModelKey) -> ModelKey {
         let features = match stage {
             Stage::Scene => key.features,
+            _ => 0,
+        };
+        let without = match stage {
+            Stage::Scene if key.features & UNLIT == 0 => key.without,
             _ => 0,
         };
         let faces = match stage {
@@ -916,6 +969,7 @@ impl ModelPipelines {
         };
         ModelKey {
             features,
+            without,
             cut: key.cut && !matches!(stage, Stage::Wire),
             faces,
         }
@@ -968,6 +1022,10 @@ impl ModelPipelines {
             wgpu::FrontFace::Ccw
         };
         let blended = key.features & (BLENDED | THROUGH) != 0;
+        let switches = [
+            ("features", f64::from(key.features)),
+            ("without", f64::from(key.without)),
+        ];
         let scene = Recipe {
             label: "models",
             layouts: &[&layouts.frame, &layouts.world, &layouts.finish],
@@ -989,7 +1047,7 @@ impl ModelPipelines {
             samples: SAMPLES,
             cull: (!key.faces.both).then_some(wgpu::Face::Back),
             front,
-            features: Some(key.features),
+            switches: &switches,
             wire: false,
         };
         let first = match stage {
@@ -1031,7 +1089,7 @@ impl ModelPipelines {
                     _ => mark_depth(stage),
                 },
                 samples: if stage == Stage::Shadow { 1 } else { SAMPLES },
-                features: None,
+                switches: &[],
                 ..scene
             },
         };
@@ -1170,7 +1228,7 @@ impl GroundPipelines {
             samples: SAMPLES,
             cull: None,
             front: wgpu::FrontFace::Ccw,
-            features: None,
+            switches: &[],
             wire: false,
         };
         let of_light = [&layouts.caster, shape];
@@ -1264,13 +1322,13 @@ impl PuffPipelines {
             samples: SAMPLES,
             cull: None,
             front: wgpu::FrontFace::Ccw,
-            features: None,
+            switches: &[],
             wire: false,
         };
         let sizes = |recipe: Recipe| {
-            [0, 1].map(|half| {
+            [0.0, 1.0].map(|half| {
                 Recipe {
-                    features: Some(half),
+                    switches: &[("features", half)],
                     ..recipe.clone()
                 }
                 .build(device)
@@ -1300,7 +1358,7 @@ impl PuffPipelines {
                 samples: 1,
                 cull: None,
                 front: wgpu::FrontFace::Ccw,
-                features: None,
+                switches: &[],
                 wire: false,
             }
             .build(device)
@@ -1367,7 +1425,7 @@ impl MarkPipelines {
             samples: 1,
             cull: None,
             front: wgpu::FrontFace::Ccw,
-            features: None,
+            switches: &[],
             wire: false,
         };
         let full = |label, fragment| {

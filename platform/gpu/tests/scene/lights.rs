@@ -1,6 +1,7 @@
 //! The size of lights, and the shadows of lamps.
+use super::models::{File, at, ball, furthest};
 use super::*;
-use gpu::scene::{MAX_LIGHTS, Panel, Quality};
+use gpu::scene::{MAX_LIGHTS, Panel, Placed, Quality};
 
 /// Ground with a square of `half` metres at height `y` above it.
 fn sheet_over_ground(half: f32, y: f32) -> World {
@@ -434,4 +435,134 @@ fn shadows_of_lamps_stay_until_something_in_them_moves() {
     let fresh = scene.capture(&frame, 256, 256).unwrap();
     assert_eq!(scene.renderer().stats().lamp_maps, 9 * 6);
     assert!(fresh.rgba == moved.rgba);
+}
+
+/// Balls of several materials on a floor, all of them models, and the sun with lamps over them.
+fn lit_models() -> (SceneCapture, Vec<Placed<'static>>, Vec<PointLight>) {
+    let mut scene = SceneCapture::new().expect("a Vulkan or DX12 adapter");
+    let paint = |metal: f32, rough: f32, more: &str| {
+        format!(
+            r#"{{"pbrMetallicRoughness":{{"baseColorFactor":[0.7,0.5,0.4,1],
+            "metallicFactor":{metal},"roughnessFactor":{rough}}}{more}}}"#
+        )
+    };
+    let coat = r#","extensions":{"KHR_materials_clearcoat":{"clearcoatFactor":1}}"#;
+    let mut models = Vec::new();
+    let mut place = |mesh: &Mesh, paint: String, x: f32, y: f32| {
+        let model = File::new(mesh, &paint).read();
+        let id = scene.renderer_mut().add_model(&model).unwrap();
+        models.push(Placed::new(id, at([x, y, 0.0])));
+    };
+    place(&plane(8.0), paint(0.0, 0.5, ""), 0.0, 0.0);
+    let ball = ball(24);
+    place(&ball, paint(0.0, 0.9, ""), -3.3, 1.3);
+    place(&ball, paint(1.0, 0.15, ""), -1.1, 1.3);
+    place(&ball, paint(0.0, 0.02, ""), 1.1, 1.3);
+    place(&ball, paint(0.0, 0.6, coat), 3.3, 1.3);
+    let lamp = |x: f32, z: f32, radius: f32| PointLight {
+        position: [x, 2.6, z],
+        color: [5.0, 4.0, 3.0],
+        range: 7.0,
+        radius,
+        ..PointLight::default()
+    };
+    let spot = PointLight {
+        cone: Some(Cone {
+            direction: [0.2, -1.0, -0.3],
+            inner: 0.3,
+            outer: 0.6,
+        }),
+        ..lamp(0.0, 2.0, 0.05)
+    };
+    (
+        scene,
+        models,
+        vec![lamp(-2.2, 1.6, 0.0), lamp(2.2, 0.8, 0.4), spot],
+    )
+}
+
+fn lit_view() -> (Camera, Environment) {
+    let camera = Camera::look_at([0.0, 4.0, 9.0], [0.0, 0.8, 0.0], 0.6);
+    let mut env = sunny([-0.5, 1.0, 0.4], 1.0);
+    env.sun.size = 0.03;
+    (camera, env)
+}
+
+#[test]
+fn shaders_for_plain_lamps_draw_what_general_ones_do() {
+    let _gpu = serial();
+    let (mut scene, models, plain) = lit_models();
+    let (camera, env) = lit_view();
+    // Hardly any light, but enough for the general shaders to be needed.
+    let faint = PointLight {
+        position: [0.0, 1.0, -6.0],
+        color: [1e-6; 3],
+        range: 0.5,
+        ..PointLight::default()
+    };
+    let panel = PointLight {
+        panel: Some(Panel {
+            across: [0.1, 0.0, 0.0],
+            along: [0.0, 0.1, 0.0],
+        }),
+        ..faint
+    };
+    let caster = PointLight {
+        shadow: true,
+        ..faint
+    };
+    for quality in [Quality::LOW, Quality::HIGH] {
+        scene.renderer_mut().set_quality(quality);
+        let mut shot = |more: Option<PointLight>, lamps: &[PointLight]| {
+            let lights: Vec<_> = lamps.iter().copied().chain(more).collect();
+            let frame = Frame {
+                models: &models,
+                lights: &lights,
+                ..Frame::new(camera, env)
+            };
+            scene.capture(&frame, 320, 180).unwrap()
+        };
+        let fast = shot(None, &plain);
+        assert!(furthest(&fast, &shot(None, &[])) > 60);
+        for special in [panel, caster] {
+            let general = shot(Some(special), &plain);
+            let off = furthest(&fast, &general);
+            assert!(off <= 1, "{off} of 255 with {special:?}");
+        }
+    }
+}
+
+#[test]
+fn a_frame_need_not_wait_for_the_fastest_shaders() {
+    let _gpu = serial();
+    let (mut scene, models, lights) = lit_models();
+    let (camera, env) = lit_view();
+    let frame = Frame {
+        models: &models,
+        lights: &lights,
+        ..Frame::new(camera, env)
+    };
+    let mut shot = |waits: bool, quality: Quality| {
+        let renderer = scene.renderer_mut();
+        renderer.set_wait_for_shaders(waits);
+        renderer.set_quality(quality);
+        let image = scene.capture(&frame, 320, 180).unwrap();
+        (image, scene.renderer().stats().compiling)
+    };
+    assert!(!shot(true, Quality::HIGH).1, "waited");
+    // Hard edges need others. The first picture asks for them.
+    let (first, compiling) = shot(false, Quality::LOW);
+    assert!(compiling);
+    let mut tries = 0;
+    let last = loop {
+        let (image, compiling) = shot(false, Quality::LOW);
+        assert!(furthest(&first, &image) <= 1);
+        if !compiling {
+            break image;
+        }
+        tries += 1;
+        assert!(tries < 600, "they never come");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(furthest(&last, &shot(true, Quality::LOW).0), 0);
 }

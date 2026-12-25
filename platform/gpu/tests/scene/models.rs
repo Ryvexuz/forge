@@ -245,7 +245,7 @@ fn shot(
     scene.capture(&frame, 128, 128).expect("capture")
 }
 
-fn furthest(a: &CapturedImage, b: &CapturedImage) -> u8 {
+pub(super) fn furthest(a: &CapturedImage, b: &CapturedImage) -> u8 {
     let pairs = a.rgba.iter().zip(&b.rgba);
     pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap()
 }

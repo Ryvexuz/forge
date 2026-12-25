@@ -368,6 +368,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var fuzz_light = vec3<f32>(0.0);
     var coat_light = vec3<f32>(0.0);
     // The sun first, and then lamps.
+    let simple = lacks(SPECIAL_LAMPS) && !has(GRAIN) && !has(COAT) && !has(SHEEN);
     var walk = lamps_at(in.world);
     var i = -1;
     loop {
@@ -416,8 +417,16 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
             coat_light = coat_light + light * reflect_light(c, ray, vec3<f32>(1.0));
         }
         continuing {
-            i = next_lamp(&walk);
+            i = -1;
+            if (!simple) {
+                i = next_lamp(&walk);
+            }
             break if i < 0;
+        }
+    }
+    if (simple) {
+        for (var k = next_lamp(&walk); k >= 0; k = next_lamp(&walk)) {
+            color = color + plain_lamp(k, s, in.world, mirror_dir, boost);
         }
     }
 
