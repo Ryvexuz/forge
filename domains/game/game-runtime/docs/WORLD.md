@@ -463,6 +463,7 @@ step is 1/60 s.
 | `type "Ada"` | Letters, for the text fields of menus |
 | `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given. Takes a step |
 | `listen` | Forgets all sounds until now, for `heard` |
+| `note Rules scrap` | Remembers what a property is now, for checks such as `Rules scrap = noted - 10` |
 | `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows` |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
@@ -504,7 +505,7 @@ the player. If several have the same name, `Crate` is the oldest of them and `Cr
 | `heard door_open` | That sound, event or music began since the last check for it, or since `listen`, and its files can be decoded and are not silent |
 | `open pause`, `closed pause` | A menu or display of that name is open, or not |
 | `reads locked` | The word is somewhere on the screen |
-| `Player health > 20` | A property of an entity compares like that: `=`, `!=`, `>` or `<`. `x`, `y`, `z`, `speed` and `broken` (from 0 to 1) work for every entity |
+| `Player health > 20` | A property of an entity compares like that: `=`, `!=`, `>` or `<`. `x`, `y`, `z`, `speed` and `broken` (from 0 to 1) work for every entity. After `note`, `noted`, `noted + 5` and `noted - 5` are what it was then |
 | `won or lost`, `gone Door or Door open = true` | One of several is true |
 
 A rehearsal can have several players, each with a computer, a screen and a line of their own. All of it

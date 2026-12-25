@@ -17,6 +17,17 @@ poses, so penetration, joint error and drift are measured the same way.
 A run stops after 60 s of wall time and reports how many steps it reached.
 Sleeping is off and damping is zero in both engines.
 
+## The blown-wall pile
+
+Ten walls of 1,000 pieces each, blown apart at once, as `destruction-kit` leaves
+them. It is written to a file, which both harnesses read in place of a named
+scene:
+
+    cargo run --release -p destruction-kit --example pile_scene -- pile.scene
+    parity_bench run pile.scene <threads> 0 <poses-file>
+    jolt_bench pile.scene <threads> 10 2 0.02 <poses-file>
+    parity_bench judge pile.scene <poses-file>
+
 ## Jolt
 
 Not part of the repository or of any build of it. Version 5.7.0, MIT licence,
