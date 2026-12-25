@@ -703,6 +703,11 @@ fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
 }
 
 impl Sdl3Api {
+    /// The loaded library, for callers that need more functions than the table has.
+    pub(super) fn library(&self) -> &DynLib {
+        &self.lib
+    }
+
     pub fn library_path(&self) -> &Path {
         self.lib.path()
     }

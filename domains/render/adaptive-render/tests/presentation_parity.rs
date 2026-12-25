@@ -453,7 +453,7 @@ fn edited_presentations_match_the_cpu_and_each_other_except_exact_depth_ties() {
         ctx.adapter.get_info(),
         ctx.backend_label()
     );
-    ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut pair = Pair::new(&ctx);
     edit_shared_mesh(&mut pair);
     camera_cut(&mut pair);
@@ -468,7 +468,7 @@ fn edited_presentations_match_the_cpu_and_each_other_except_exact_depth_ties() {
         }
     }
     drop(pair);
-    ctx.device.poll(wgpu::Maintain::Wait);
-    let error = pollster::block_on(ctx.device.pop_error_scope());
+    gpu::wait_idle(&ctx.device);
+    let error = pollster::block_on(scope.pop());
     assert!(error.is_none(), "VisBuffer validation failed: {error:?}");
 }

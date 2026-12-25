@@ -1411,7 +1411,7 @@ fn init_gpu_pipeline(
         ]
     };
 
-    dev.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nedo_soft_body.wgsl"),
         source: wgpu::ShaderSource::Wgsl(NEDO_SOFT_BODY_WGSL.into()),
@@ -1454,8 +1454,8 @@ fn init_gpu_pipeline(
     });
     let pl_layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("pl-nedo-sb"),
-        bind_group_layouts: &[&bgl],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
     });
 
     let mk_bg = |label: &str, u_words: [u32; 20]| -> (wgpu::Buffer, wgpu::BindGroup) {
@@ -1514,7 +1514,7 @@ fn init_gpu_pipeline(
     let pl_apply = mk_pl("sb_apply_safeguarded_step");
     let pl_finish = mk_pl("sb_finish_substep");
 
-    if let Some(err) = gpu::pollster::block_on(dev.pop_error_scope()) {
+    if let Some(err) = gpu::pollster::block_on(scope.pop()) {
         return Err(SoftBodyError::Io(format!("nedo_soft_body.wgsl validation failed: {err}")));
     }
 

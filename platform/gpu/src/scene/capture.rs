@@ -149,14 +149,14 @@ impl SceneCapture {
                 // The receiver only goes away together with this call.
                 let _ = sender.send(result);
             });
-        ctx.device.poll(wgpu::Maintain::Wait);
+        crate::wait_idle(&ctx.device);
         match receiver.try_recv() {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(GpuError::BufferMap(e.to_string())),
             Err(e) => return Err(GpuError::BufferMap(e.to_string())),
         }
         let rgba = {
-            let bytes = target.readback.slice(..).get_mapped_range();
+            let bytes = target.readback.slice(..).get_mapped_range().expect("the buffer is mapped");
             let rows = bytes.chunks_exact(target.pitch as usize);
             rows.flat_map(|row| &row[..width as usize * 4])
                 .copied()

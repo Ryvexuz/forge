@@ -1,0 +1,471 @@
+//! Studio's icons, drawn as lines and shapes.
+//!
+//! They are drawn in code on a 16 by 16 grid and fitted to whole pixels, so
+//! they stay sharp at every screen scale, take any colour, and can never turn
+//! into an empty box because a font lacks a character.
+
+use egui::epaint::{PathShape, PathStroke};
+use egui::{
+    Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+};
+
+use crate::theme::size;
+
+macro_rules! icons {
+    ($($name:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Icon { $($name),+ }
+
+        impl Icon {
+            pub const ALL: &'static [Self] = &[$(Self::$name),+];
+
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$name => stringify!($name)),+ }
+            }
+        }
+    };
+}
+
+icons! {
+    ChevronRight, ChevronDown, ChevronUp, ChevronLeft,
+    Close, Check, Minus, Plus, Search, More, Grip,
+    Visible, Hidden, Locked, Unlocked,
+    Folder, File, Image, Object, Mesh, Light, Camera, Material, Sound, Script,
+    Undo, Redo, Reset, Save, Settings, Trash, Copy, Link,
+    Play, Pause, Stop, StepBack, StepForward, SkipBack, SkipForward, Record,
+    Select, Move, Rotate, Scale, Keyframe, Curve,
+    Info, Warning, Error, Success,
+    SortUp, SortDown, Dock, Grid,
+}
+
+/// Maps the 16 by 16 grid onto the screen.
+struct Pen<'a> {
+    painter: &'a Painter,
+    origin: Pos2,
+    unit: f32,
+    pixel: f32,
+    /// Line width in points: a whole number of pixels.
+    width: f32,
+    /// Half a pixel when lines are an odd number of pixels wide.
+    offset: f32,
+    color: Color32,
+}
+
+impl Pen<'_> {
+    /// Straight lines land on whole pixels.
+    fn at(&self, x: f32, y: f32) -> Pos2 {
+        let snap = |origin: f32, v: f32| {
+            ((origin + v * self.unit) / self.pixel).round() * self.pixel + self.offset
+        };
+        pos2(snap(self.origin.x, x), snap(self.origin.y, y))
+    }
+
+    /// Curves are left where they are.
+    fn exact(&self, x: f32, y: f32) -> Pos2 {
+        self.origin + vec2(x, y) * self.unit + Vec2::splat(self.offset)
+    }
+
+    fn stroke(&self) -> Stroke {
+        Stroke::new(self.width, self.color)
+    }
+
+    fn line(&self, points: &[(f32, f32)]) {
+        let points = points.iter().map(|&(x, y)| self.at(x, y)).collect();
+        self.painter.add(PathShape::line(points, self.stroke()));
+    }
+
+    fn closed(&self, points: &[(f32, f32)]) {
+        let points = points.iter().map(|&(x, y)| self.at(x, y)).collect();
+        self.painter
+            .add(PathShape::closed_line(points, self.stroke()));
+    }
+
+    fn filled(&self, points: &[(f32, f32)]) {
+        let points = points.iter().map(|&(x, y)| self.at(x, y)).collect();
+        self.painter.add(Shape::Path(PathShape {
+            points,
+            closed: true,
+            fill: self.color,
+            stroke: PathStroke::NONE,
+        }));
+    }
+
+    fn rect(&self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+        let rect = Rect::from_min_max(self.at(x, y), self.at(x + w, y + h));
+        self.painter
+            .rect_stroke(rect, radius * self.unit, self.stroke(), StrokeKind::Middle);
+    }
+
+    fn rect_filled(&self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+        let half = Vec2::splat(self.offset);
+        let rect = Rect::from_min_max(self.at(x, y) - half, self.at(x + w, y + h) - half);
+        self.painter
+            .rect_filled(rect, radius * self.unit, self.color);
+    }
+
+    fn circle(&self, x: f32, y: f32, r: f32) {
+        self.painter
+            .circle_stroke(self.at(x, y), r * self.unit, self.stroke());
+    }
+
+    fn dot(&self, x: f32, y: f32, r: f32) {
+        self.painter
+            .circle_filled(self.at(x, y), r * self.unit, self.color);
+    }
+
+    /// Part of a circle, in degrees clockwise from the right.
+    fn arc(&self, x: f32, y: f32, r: f32, from: f32, to: f32) {
+        let points = (0..=24)
+            .map(|i| {
+                let a = (from + (to - from) * i as f32 / 24.0).to_radians();
+                self.exact(x + r * a.cos(), y + r * a.sin())
+            })
+            .collect();
+        self.painter.add(PathShape::line(points, self.stroke()));
+    }
+
+    fn curve(&self, points: [(f32, f32); 4]) {
+        let points = (0..=24)
+            .map(|i| {
+                let t = i as f32 / 24.0;
+                let u = 1.0 - t;
+                let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                let sum = |f: fn(&(f32, f32)) -> f32| {
+                    points.iter().zip(w).map(|(p, w)| f(p) * w).sum::<f32>()
+                };
+                self.exact(sum(|p| p.0), sum(|p| p.1))
+            })
+            .collect();
+        self.painter.add(PathShape::line(points, self.stroke()));
+    }
+}
+
+impl Icon {
+    /// Draws the icon centred in `rect`, at the size of its shorter side.
+    pub fn paint(self, painter: &Painter, rect: Rect, color: Color32) {
+        let scale = painter.pixels_per_point();
+        let pixel = 1.0 / scale;
+        let side = rect.width().min(rect.height());
+        let min = rect.center() - Vec2::splat(side / 2.0);
+        let origin = pos2(
+            (min.x * scale).round() * pixel,
+            (min.y * scale).round() * pixel,
+        );
+        let unit = side / 16.0;
+        let pixels = (1.25 * unit * scale).round().max(1.0);
+        let pen = Pen {
+            painter,
+            origin,
+            unit,
+            pixel,
+            width: pixels * pixel,
+            offset: if pixels % 2.0 == 1.0 {
+                pixel / 2.0
+            } else {
+                0.0
+            },
+            color,
+        };
+        self.draw(&pen);
+    }
+
+    fn draw(self, p: &Pen<'_>) {
+        match self {
+            Self::ChevronRight => p.line(&[(6.0, 4.0), (10.0, 8.0), (6.0, 12.0)]),
+            Self::ChevronDown => p.line(&[(4.0, 6.0), (8.0, 10.0), (12.0, 6.0)]),
+            Self::ChevronUp => p.line(&[(4.0, 10.0), (8.0, 6.0), (12.0, 10.0)]),
+            Self::ChevronLeft => p.line(&[(10.0, 4.0), (6.0, 8.0), (10.0, 12.0)]),
+            Self::Close => {
+                p.line(&[(4.0, 4.0), (12.0, 12.0)]);
+                p.line(&[(12.0, 4.0), (4.0, 12.0)]);
+            }
+            Self::Check => p.line(&[(3.0, 8.0), (6.0, 11.0), (12.0, 5.0)]),
+            Self::Minus => p.line(&[(3.0, 8.0), (13.0, 8.0)]),
+            Self::Plus => {
+                p.line(&[(3.0, 8.0), (13.0, 8.0)]);
+                p.line(&[(8.0, 3.0), (8.0, 13.0)]);
+            }
+            Self::Search => {
+                p.circle(7.0, 7.0, 4.0);
+                p.line(&[(10.0, 10.0), (13.0, 13.0)]);
+            }
+            Self::More => {
+                for x in [4.0, 8.0, 12.0] {
+                    p.dot(x, 8.0, 1.1);
+                }
+            }
+            Self::Grip => {
+                for y in [4.0, 8.0, 12.0] {
+                    p.dot(6.0, y, 0.9);
+                    p.dot(10.0, y, 0.9);
+                }
+            }
+            Self::Visible => {
+                Self::eye(p);
+                p.dot(8.0, 8.0, 1.9);
+            }
+            Self::Hidden => {
+                Self::eye(p);
+                p.line(&[(3.0, 13.0), (13.0, 3.0)]);
+            }
+            Self::Locked => {
+                p.rect_filled(4.0, 7.0, 8.0, 6.0, 1.0);
+                p.line(&[
+                    (5.0, 7.0),
+                    (5.0, 4.0),
+                    (6.0, 3.0),
+                    (10.0, 3.0),
+                    (11.0, 4.0),
+                    (11.0, 7.0),
+                ]);
+            }
+            Self::Unlocked => {
+                p.rect(4.0, 7.0, 8.0, 6.0, 1.0);
+                p.line(&[(5.0, 7.0), (5.0, 4.0), (6.0, 3.0), (10.0, 3.0), (11.0, 4.0)]);
+            }
+            Self::Folder => p.closed(&[
+                (2.0, 13.0),
+                (2.0, 3.0),
+                (6.0, 3.0),
+                (8.0, 5.0),
+                (14.0, 5.0),
+                (14.0, 13.0),
+            ]),
+            Self::File => {
+                p.closed(&[
+                    (4.0, 14.0),
+                    (4.0, 2.0),
+                    (9.0, 2.0),
+                    (12.0, 5.0),
+                    (12.0, 14.0),
+                ]);
+                p.line(&[(9.0, 2.0), (9.0, 5.0), (12.0, 5.0)]);
+            }
+            Self::Image => {
+                p.rect(2.0, 3.0, 12.0, 10.0, 1.0);
+                p.dot(5.5, 6.5, 1.1);
+                p.line(&[
+                    (3.0, 12.0),
+                    (7.0, 8.0),
+                    (9.0, 10.0),
+                    (11.0, 8.0),
+                    (13.0, 10.0),
+                ]);
+            }
+            Self::Object => {
+                p.closed(&[
+                    (8.0, 2.0),
+                    (13.0, 5.0),
+                    (13.0, 11.0),
+                    (8.0, 14.0),
+                    (3.0, 11.0),
+                    (3.0, 5.0),
+                ]);
+                p.line(&[(3.0, 5.0), (8.0, 8.0), (13.0, 5.0)]);
+                p.line(&[(8.0, 8.0), (8.0, 14.0)]);
+            }
+            Self::Mesh => {
+                p.closed(&[(8.0, 2.0), (14.0, 13.0), (2.0, 13.0)]);
+                p.closed(&[(5.0, 8.0), (11.0, 8.0), (8.0, 13.0)]);
+            }
+            Self::Light => {
+                p.circle(8.0, 8.0, 2.6);
+                for i in 0..8 {
+                    let (s, c) = (i as f32 * 45.0).to_radians().sin_cos();
+                    p.painter.line_segment(
+                        [
+                            p.exact(8.0 + 4.6 * c, 8.0 + 4.6 * s),
+                            p.exact(8.0 + 6.4 * c, 8.0 + 6.4 * s),
+                        ],
+                        p.stroke(),
+                    );
+                }
+            }
+            Self::Camera => {
+                p.rect(2.0, 5.0, 8.0, 7.0, 1.0);
+                p.closed(&[(10.0, 8.0), (14.0, 5.0), (14.0, 12.0), (10.0, 9.0)]);
+            }
+            Self::Material => {
+                p.circle(8.0, 8.0, 5.6);
+                p.arc(8.0, 8.0, 3.2, 180.0, 270.0);
+            }
+            Self::Sound => {
+                p.filled(&[
+                    (2.0, 6.0),
+                    (5.0, 6.0),
+                    (8.0, 3.0),
+                    (8.0, 13.0),
+                    (5.0, 10.0),
+                    (2.0, 10.0),
+                ]);
+                p.arc(8.0, 8.0, 2.8, -50.0, 50.0);
+                p.arc(8.0, 8.0, 5.4, -50.0, 50.0);
+            }
+            Self::Script => {
+                p.line(&[(5.0, 4.0), (2.0, 8.0), (5.0, 12.0)]);
+                p.line(&[(11.0, 4.0), (14.0, 8.0), (11.0, 12.0)]);
+                p.line(&[(9.0, 3.0), (7.0, 13.0)]);
+            }
+            Self::Undo => {
+                p.arc(8.0, 9.0, 4.6, -150.0, 90.0);
+                p.line(&[(4.0, 3.0), (4.0, 7.0), (8.0, 7.0)]);
+            }
+            Self::Redo => {
+                p.arc(8.0, 9.0, 4.6, -30.0, -270.0);
+                p.line(&[(12.0, 3.0), (12.0, 7.0), (8.0, 7.0)]);
+            }
+            Self::Reset => {
+                p.arc(8.0, 8.0, 5.0, -150.0, 150.0);
+                p.line(&[(3.0, 2.0), (3.0, 6.0), (7.0, 6.0)]);
+            }
+            Self::Save => {
+                p.line(&[(8.0, 2.0), (8.0, 10.0)]);
+                p.line(&[(5.0, 7.0), (8.0, 10.0), (11.0, 7.0)]);
+                p.line(&[(2.0, 10.0), (2.0, 13.0), (14.0, 13.0), (14.0, 10.0)]);
+            }
+            Self::Settings => {
+                for (y, x) in [(4.0, 10.0), (8.0, 5.0), (12.0, 9.0)] {
+                    p.line(&[(2.0, y), (x - 2.0, y)]);
+                    p.line(&[(x + 2.0, y), (14.0, y)]);
+                    p.circle(x, y, 1.7);
+                }
+            }
+            Self::Trash => {
+                p.line(&[(3.0, 4.0), (13.0, 4.0)]);
+                p.line(&[(6.0, 4.0), (6.0, 2.0), (10.0, 2.0), (10.0, 4.0)]);
+                p.line(&[(4.0, 4.0), (5.0, 14.0), (11.0, 14.0), (12.0, 4.0)]);
+                p.line(&[(8.0, 7.0), (8.0, 11.0)]);
+            }
+            Self::Copy => {
+                p.rect(5.0, 5.0, 9.0, 9.0, 1.0);
+                p.line(&[
+                    (11.0, 5.0),
+                    (11.0, 2.0),
+                    (2.0, 2.0),
+                    (2.0, 11.0),
+                    (5.0, 11.0),
+                ]);
+            }
+            Self::Link => {
+                p.line(&[
+                    (7.0, 5.0),
+                    (4.0, 5.0),
+                    (2.0, 7.0),
+                    (2.0, 9.0),
+                    (4.0, 11.0),
+                    (7.0, 11.0),
+                ]);
+                p.line(&[
+                    (9.0, 5.0),
+                    (12.0, 5.0),
+                    (14.0, 7.0),
+                    (14.0, 9.0),
+                    (12.0, 11.0),
+                    (9.0, 11.0),
+                ]);
+                p.line(&[(5.0, 8.0), (11.0, 8.0)]);
+            }
+            Self::Play => p.filled(&[(4.0, 2.0), (13.0, 8.0), (4.0, 14.0)]),
+            Self::Pause => {
+                p.rect_filled(4.0, 3.0, 3.0, 10.0, 0.0);
+                p.rect_filled(9.0, 3.0, 3.0, 10.0, 0.0);
+            }
+            Self::Stop => p.rect_filled(4.0, 4.0, 8.0, 8.0, 0.0),
+            Self::StepBack => {
+                p.rect_filled(11.0, 3.0, 2.0, 10.0, 0.0);
+                p.filled(&[(9.0, 3.0), (3.0, 8.0), (9.0, 13.0)]);
+            }
+            Self::StepForward => {
+                p.rect_filled(3.0, 3.0, 2.0, 10.0, 0.0);
+                p.filled(&[(7.0, 3.0), (13.0, 8.0), (7.0, 13.0)]);
+            }
+            Self::SkipBack => {
+                p.rect_filled(3.0, 3.0, 2.0, 10.0, 0.0);
+                p.filled(&[(13.0, 3.0), (6.0, 8.0), (13.0, 13.0)]);
+            }
+            Self::SkipForward => {
+                p.rect_filled(11.0, 3.0, 2.0, 10.0, 0.0);
+                p.filled(&[(3.0, 3.0), (10.0, 8.0), (3.0, 13.0)]);
+            }
+            Self::Record => p.dot(8.0, 8.0, 5.0),
+            Self::Select => p.closed(&[
+                (4.0, 2.0),
+                (13.0, 9.0),
+                (9.0, 9.0),
+                (11.0, 14.0),
+                (9.0, 14.0),
+                (7.0, 10.0),
+                (4.0, 12.0),
+            ]),
+            Self::Move => {
+                p.line(&[(8.0, 2.0), (8.0, 14.0)]);
+                p.line(&[(2.0, 8.0), (14.0, 8.0)]);
+                p.line(&[(6.0, 4.0), (8.0, 2.0), (10.0, 4.0)]);
+                p.line(&[(6.0, 12.0), (8.0, 14.0), (10.0, 12.0)]);
+                p.line(&[(4.0, 6.0), (2.0, 8.0), (4.0, 10.0)]);
+                p.line(&[(12.0, 6.0), (14.0, 8.0), (12.0, 10.0)]);
+            }
+            Self::Rotate => {
+                p.arc(8.0, 8.0, 5.2, -60.0, 220.0);
+                p.line(&[(7.0, 1.0), (11.0, 3.0), (8.0, 6.0)]);
+            }
+            Self::Scale => {
+                p.rect(2.0, 9.0, 5.0, 5.0, 0.0);
+                p.line(&[(7.0, 9.0), (14.0, 2.0)]);
+                p.line(&[(10.0, 2.0), (14.0, 2.0), (14.0, 6.0)]);
+            }
+            Self::Keyframe => {
+                p.filled(&[(8.0, 3.0), (13.0, 8.0), (8.0, 13.0), (3.0, 8.0)]);
+            }
+            Self::Curve => {
+                p.curve([(2.0, 13.0), (9.0, 13.0), (7.0, 3.0), (14.0, 3.0)]);
+            }
+            Self::Info => {
+                p.circle(8.0, 8.0, 5.8);
+                p.line(&[(8.0, 7.0), (8.0, 11.0)]);
+                p.dot(8.0, 5.0, 0.9);
+            }
+            Self::Warning => {
+                p.closed(&[(8.0, 2.0), (14.0, 13.0), (2.0, 13.0)]);
+                p.line(&[(8.0, 6.0), (8.0, 9.0)]);
+                p.dot(8.0, 11.0, 0.9);
+            }
+            Self::Error => {
+                p.circle(8.0, 8.0, 5.8);
+                p.line(&[(6.0, 6.0), (10.0, 10.0)]);
+                p.line(&[(10.0, 6.0), (6.0, 10.0)]);
+            }
+            Self::Success => {
+                p.circle(8.0, 8.0, 5.8);
+                p.line(&[(5.0, 8.0), (7.0, 10.0), (11.0, 6.0)]);
+            }
+            Self::SortUp => p.filled(&[(8.0, 5.0), (12.0, 10.0), (4.0, 10.0)]),
+            Self::SortDown => p.filled(&[(4.0, 6.0), (12.0, 6.0), (8.0, 11.0)]),
+            Self::Dock => {
+                p.rect(2.0, 3.0, 12.0, 10.0, 1.0);
+                p.line(&[(6.0, 3.0), (6.0, 13.0)]);
+                p.line(&[(6.0, 9.0), (14.0, 9.0)]);
+            }
+            Self::Grid => {
+                p.rect(2.0, 2.0, 12.0, 12.0, 0.0);
+                p.line(&[(8.0, 2.0), (8.0, 14.0)]);
+                p.line(&[(2.0, 8.0), (14.0, 8.0)]);
+            }
+        }
+    }
+
+    fn eye(p: &Pen<'_>) {
+        p.curve([(1.5, 8.0), (5.0, 3.0), (11.0, 3.0), (14.5, 8.0)]);
+        p.curve([(1.5, 8.0), (5.0, 13.0), (11.0, 13.0), (14.5, 8.0)]);
+    }
+
+    /// Adds the icon to a layout. It is decoration: whatever it means has to be
+    /// said by the name of the control it belongs to.
+    pub fn show(self, ui: &mut Ui, color: Color32) -> Response {
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(size::ICON), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            self.paint(ui.painter(), rect, color);
+        }
+        response
+    }
+}

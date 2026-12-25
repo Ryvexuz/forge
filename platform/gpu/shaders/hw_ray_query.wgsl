@@ -1,12 +1,14 @@
-// Hardware Ray Query Path-Tracer (VK_KHR_acceleration_structure + VK_KHR_ray_query via wgpu 24).
+// Hardware Ray Query Path-Tracer (VK_KHR_acceleration_structure + VK_KHR_ray_query via wgpu).
 //
-// Notes on wgpu 24.0.5 / naga 24.0.0 limits:
+// Notes on naga's ray queries:
 // - `naga` requires `var rq: ray_query;` to be a direct local variable in each function that invokes
 //   `rayQueryInitialize` / `rayQueryProceed` / `rayQueryGetCommittedIntersection` (passing `&rq` to
 //   helper functions triggers `InvalidRayQueryExpression` during validation).
-// - `naga 24.0.0` does not expose `rayQueryConfirmIntersection` or `rayQueryGenerateIntersection`,
-//   so BLAS triangle geometries use `AccelerationStructureGeometryFlags::OPAQUE` and alpha-cutout /
+// - This shader does not use `rayQueryConfirmIntersection` or `rayQueryGenerateIntersection`, so
+//   BLAS triangle geometries use `AccelerationStructureGeometryFlags::OPAQUE` and alpha-cutout /
 //   stochastic opacity is evaluated via bounded ray-continuation loops in this shader.
+
+enable wgpu_ray_query;
 
 const PI: f32 = 3.14159265358979323846;
 const INV_PI: f32 = 0.31830988618379067154;
@@ -1123,7 +1125,7 @@ fn trace_shadow_transmittance(
         while (rayQueryProceed(&shadow_rq)) {}
         let isect = rayQueryGetCommittedIntersection(&shadow_rq);
         if (isect.kind == RAY_QUERY_INTERSECTION_NONE) { break; }
-        let stm = resolve_tri_and_mat(isect.primitive_index, isect.instance_custom_index);
+        let stm = resolve_tri_and_mat(isect.primitive_index, isect.instance_custom_data);
         let smat = materials[stm.y];
         traveled = traveled + isect.t;
         if (smat.material_type == MAT_DIELECTRIC) {
@@ -1134,7 +1136,7 @@ fn trace_shadow_transmittance(
             let stri = triangles[stm.x];
             var gn = normalize(cross(stri.e1, stri.e2));
             if (params.scene_counts.x > 0u) {
-                let sinst = instances[isect.instance_custom_index];
+                let sinst = instances[isect.instance_custom_data];
                 gn = normalize(cross(xform_inst_vec(sinst, stri.e1), xform_inst_vec(sinst, stri.e2))) * sinst.inv_t_row0.w;
             }
             let fs = eval_dielectric_fresnel(abs(dot(wi, gn)), 1.0 / max(smat.ior, 1.01));
@@ -1156,7 +1158,7 @@ fn trace_shadow_transmittance(
                 shadow_tr = vec3<f32>(0.0);
                 break;
             }
-        } else if (hit_is_opaque(isect.primitive_index, isect.instance_custom_index, isect.barycentrics.x, isect.barycentrics.y, 0.02, rng)) {
+        } else if (hit_is_opaque(isect.primitive_index, isect.instance_custom_data, isect.barycentrics.x, isect.barycentrics.y, 0.02, rng)) {
             shadow_tr = vec3<f32>(0.0);
             break;
         }
@@ -1329,13 +1331,13 @@ fn trace_path(
                 hit.hit = false;
                 break;
             }
-            if (hit_is_opaque(isect.primitive_index, isect.instance_custom_index, isect.barycentrics.x, isect.barycentrics.y, est_cone_r, &rng)) {
+            if (hit_is_opaque(isect.primitive_index, isect.instance_custom_data, isect.barycentrics.x, isect.barycentrics.y, est_cone_r, &rng)) {
                 hit.hit = true;
                 hit.t = length((cur_orig + ray_dir * isect.t) - ray_orig);
                 hit.u = isect.barycentrics.x;
                 hit.v = isect.barycentrics.y;
                 hit.tri_idx = isect.primitive_index;
-                hit.inst_idx = isect.instance_custom_index;
+                hit.inst_idx = isect.instance_custom_data;
                 break;
             }
             cur_orig = cur_orig + ray_dir * (isect.t + EPS_HIT);
@@ -1886,8 +1888,8 @@ fn main(
         out_rgba8[px_idx] = pack_rgba8(display_rgb);
     }
 
-    // See the rt-ray-stats allocation in compute_rt.rs for the Naga 24
-    // validation errors. Use one storage slice per group, including zeroes
+    // See the rt-ray-stats allocation in compute_rt.rs for the
+    // validation errors this avoids. Use one storage slice per group, including zeroes
     // for edge lanes, and read back only the compact prefix of group totals.
     let index = group.y * groups.x + group.x;
     let base = groups.x * groups.y + index * 63u;

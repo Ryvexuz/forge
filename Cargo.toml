@@ -14,7 +14,7 @@ edition = "2024"
 rust-version = "1.89"
 
 [workspace.dependencies]
-bytemuck = { version = "1", features = ["derive"] }
+bytemuck = { version = "1", features = ["derive", "must_cast"] }
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 gltf = { version = "=1.4.1", default-features = false, features = ["import", "names", "utils"] }
 image = { version = "=0.25.2", default-features = false, features = ["png", "jpeg"] }
@@ -33,7 +33,7 @@ tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 ttf-parser = "=0.25.1"
 unicode-bidi = "=0.3.18"
-wgpu = "24"
+wgpu = "30"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

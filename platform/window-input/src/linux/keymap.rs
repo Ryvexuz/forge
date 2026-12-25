@@ -128,6 +128,68 @@ pub const fn sdl_key_to_vk(scancode: u32, keycode: u32) -> Option<usize> {
     None
 }
 
+/// The virtual-key code of a key event, for interfaces.
+///
+/// The keycode comes first here, so that shortcuts follow the letters printed
+/// on the keyboard: Ctrl+Z is where Z is on a German keyboard. SDL has already
+/// turned number pad keys into digits or arrows, and letters of other scripts
+/// into Latin ones. Punctuation has the code it has on a US keyboard.
+pub const fn ui_key_to_vk(scancode: u32, keycode: u32) -> Option<u32> {
+    const FROM_SCANCODE: u32 = 1 << 30;
+    if keycode & FROM_SCANCODE != 0 {
+        return ui_scancode_to_vk(keycode & !FROM_SCANCODE);
+    }
+    match keycode {
+        0x61..=0x7A => Some(keycode - 0x20),
+        0x41..=0x5A | 0x30..=0x39 => Some(keycode),
+        0x3B => Some(0xBA),        // ;
+        0x3D | 0x2B => Some(0xBB), // = +
+        0x2C => Some(0xBC),        // ,
+        0x2D => Some(0xBD),        // -
+        0x2E => Some(0xBE),        // .
+        0x2F => Some(0xBF),        // /
+        0x60 => Some(0xC0),        // `
+        0x5B => Some(0xDB),        // [
+        0x5C => Some(0xDC),        // \
+        0x5D => Some(0xDD),        // ]
+        0x27 => Some(0xDE),        // '
+        0x2A => Some(0x6A),        // *
+        _ => ui_scancode_to_vk(scancode),
+    }
+}
+
+const fn ui_scancode_to_vk(scancode: u32) -> Option<u32> {
+    Some(match scancode {
+        49 | 50 => 0xDC,
+        51 => 0xBA,
+        52 => 0xDE,
+        53 => 0xC0,
+        54 => 0xBC,
+        55 => 0xBE,
+        56 => 0xBF,
+        57 => 0x14, // Caps Lock
+        70 => 0x2C, // Print Screen
+        71 => 0x91, // Scroll Lock
+        72 => 0x13, // Pause
+        73 => 0x2D, // Insert
+        83 => 0x90, // Num Lock
+        84 => 0x6F, // number pad / * and .
+        85 => 0x6A,
+        99 => 0x6E,
+        89..=97 => 0x61 + scancode - 89, // number pad 1 to 9
+        98 => 0x60,
+        100 => 0xE2,
+        101 => 0x5D,                        // menu key
+        104..=115 => 0x7C + scancode - 104, // F13 to F24
+        227 => 0x5B,
+        231 => 0x5C,
+        _ => match scancode_to_vk(scancode) {
+            Some(vk) => vk as u32,
+            None => return None,
+        },
+    })
+}
+
 /// Reverse lookup from a Win32 VK code to the matching SDL3 scancode(s), used for
 /// `DesktopWindow::is_foreground_key_down`.
 pub fn vk_to_scancodes(vk: i32) -> &'static [u32] {
