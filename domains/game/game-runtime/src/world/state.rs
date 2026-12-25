@@ -23,6 +23,7 @@ use super::assets::{Assets, Need};
 use super::bodies::Bodies;
 use super::crew::Crew;
 use super::entities::{Entities, Entity};
+use super::far::Far;
 use super::input::{ActionState, Input};
 use super::memory::Memory;
 use super::models::{Animation, Animations};
@@ -72,6 +73,7 @@ pub struct World {
     pub(super) party: Party,
     pub(super) assets: Assets,
     pub(super) stream: Stream,
+    pub(super) far: Far,
     pub(super) files: Arc<Files>,
     pub(super) crew: Arc<Crew>,
     log: Vec<(LogLevel, String)>,
@@ -114,6 +116,7 @@ impl World {
                 &level.models,
             ),
             stream: Stream::new(&level.document, smooth),
+            far: Far::new(level.document.world.parts, &level.map),
             files,
             crew,
             level,
@@ -141,6 +144,7 @@ impl World {
     pub(super) fn enter(&mut self, level: Rc<LoadedLevel>, past: Past) -> Result<Scripts, String> {
         self.party.forget_entities(past);
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
+        self.far = Far::new(level.document.world.parts, &level.map);
         self.assets = Assets::new(
             self.files.clone(),
             level.document.clone(),
@@ -215,7 +219,7 @@ impl World {
                 prefab: None,
             };
             self.entities.add(vec![entity]);
-            let added = self.bodies.add_ground(TERRAIN_ENTITY, ground.triangles());
+            let added = self.bodies.add_ground(TERRAIN_ENTITY, ground);
             added.map_err(|e| format!("the terrain: {e}"))?;
         }
         Ok(())

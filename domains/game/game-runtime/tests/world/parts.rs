@@ -439,3 +439,68 @@ fn a_model_that_cannot_be_read_is_reported_and_left_out() {
     assert_eq!(log.len(), 1, "{log:?}");
     assert!(log[0].1.contains("model `bad`"), "{}", log[0].1);
 }
+
+#[test]
+fn far_things_have_stand_ins_until_somebody_is_near() {
+    let folder = Folder::new("far");
+    let model = std::fs::read(key_and_door().join("models/wall.glb")).unwrap();
+    folder.write("wall.glb", &model);
+    folder.write("walker.luau", WALKER.as_bytes());
+    folder.write(
+        "ruler.luau",
+        br#"
+        function on_event(name)
+            if name == "ghosts" then world.set_layer("ghosts", true) end
+            if name == "break" then world.find("Wall"):destroy() end
+        end
+        "#,
+    );
+    let walls = "entity 10 \"Ruler\"\n  always\n  script ruler\n\
+                 entity 20 \"Wall\"\n  position 200 2 30\n  model wall\n\
+                 entity 21 \"Ghost\"\n  position 260 2 30\n  scale 0.2 0.2 0.2\n  model wall\n  layer ghosts\n\
+                 entity 22 \"Further\"\n  position 700 2 30\n  model wall\n";
+    let assets = [
+        ("walker", "walker.luau"),
+        ("ruler", "ruler.luau"),
+        ("wall", "wall.glb"),
+    ];
+    let world = "parts 16 reach 48 far 300\n  layer ghosts off";
+    let level = folder.level("world", &assets, &plates(world, walls));
+    let mut game = start(&level);
+    // They are made beside the game, so it takes as long as it takes.
+    let becomes = |game: &mut Game, expected: &[f32]| {
+        for _ in 0..500 {
+            step(game);
+            let picture = game.picture();
+            let at: Vec<f32> = picture.far.iter().map(|(_, place)| place[0][3]).collect();
+            if at == expected {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let picture = game.picture();
+        panic!("{:?} instead of {expected:?}", picture.far);
+    };
+    let tell = |game: &mut Game, name: &str| {
+        let event = game_script::Event {
+            name: name.to_owned(),
+            data: None,
+            sender: None,
+        };
+        game.send_event(Some(10), event);
+        wait(game, 5);
+    };
+    // The wall is larger than a square, so that it has a stand-in of its own.
+    becomes(&mut game, &[200.0]);
+    assert!(!has(&game, "Wall"));
+    tell(&mut game, "ghosts");
+    // That of a square is at its corner.
+    becomes(&mut game, &[256.0, 200.0]);
+    walk(&mut game, 180.0);
+    assert!(has(&game, "Wall"));
+    becomes(&mut game, &[256.0]);
+    tell(&mut game, "break");
+    walk(&mut game, -180.0);
+    wait(&mut game, 60);
+    becomes(&mut game, &[256.0]);
+}

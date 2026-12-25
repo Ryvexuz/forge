@@ -119,6 +119,15 @@ impl Model {
         })
     }
 
+    /// Something that nothing collides with.
+    pub(super) fn to_look_at(document: GlbDocument) -> Self {
+        Self {
+            document,
+            solid: Arc::new(Mesh::new(Vec::new(), Vec::new())),
+            rig: Ok(None),
+        }
+    }
+
     /// Roughly what it takes in memory, with its pictures as they are in the file.
     pub fn bytes(&self) -> usize {
         fn of<T>(list: &[T]) -> usize {

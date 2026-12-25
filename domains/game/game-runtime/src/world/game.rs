@@ -320,6 +320,7 @@ impl Game {
             self.world.sounds.silence();
             return Ok(steps);
         }
+        self.world.look_far();
         let part = self.part();
         if let Line::Client(client) = &mut self.line {
             client.draws(part);

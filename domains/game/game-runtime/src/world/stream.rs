@@ -23,7 +23,7 @@ use live_link::level_document::{
 
 use super::assets::{Need, needs};
 use super::kept::{Kept, Member};
-use super::map::{Area, Cell, Home, cell_of, places};
+use super::map::{Area, Cell, Home, Map, cell_of, places};
 use super::memory::Memory;
 use super::net::party::Sleep;
 use super::state::{STEP, World};
@@ -117,6 +117,8 @@ pub struct Stream {
     events: BTreeMap<EntityId, Vec<Event>>,
     /// Groups of the level that were destroyed.
     pub gone: BTreeSet<EntityId>,
+    /// Groups that are gone or not where they were, since somebody asked.
+    pub changed: BTreeSet<EntityId>,
     /// Groups that could not be loaded, and why, each reason once.
     broken: BTreeSet<EntityId>,
     told: BTreeSet<String>,
@@ -222,6 +224,34 @@ impl Stream {
         };
     }
 
+    /// Where a group is that sleeps.
+    pub fn home_of(&self, root: EntityId) -> Option<Home> {
+        self.asleep.get(&root).copied()
+    }
+
+    pub fn asleep_in(&self, cell: Cell) -> impl Iterator<Item = EntityId> {
+        self.cells.get(&cell).into_iter().flatten().copied()
+    }
+
+    pub fn sleeps_in(&self, cell: Cell) -> bool {
+        self.cells.contains_key(&cell)
+    }
+
+    /// Whether a group sleeps that would be there if somebody were near.
+    pub fn misses(&self, root: EntityId, map: &Map) -> bool {
+        self.asleep.contains_key(&root) && !self.is_gone(root, map)
+    }
+
+    pub fn misses_in(&self, cell: Cell, map: &Map) -> bool {
+        self.asleep_in(cell).any(|root| self.misses(root, map))
+    }
+
+    /// Whether a group is not there even for somebody near.
+    pub fn is_gone(&self, root: EntityId, map: &Map) -> bool {
+        let layer = map.group(root).and_then(|group| group.layer.as_ref());
+        self.gone.contains(&root) || self.broken.contains(&root) || !self.is_on(layer)
+    }
+
     /// Takes a group out of the lists of those that sleep.
     pub fn pick_up(&mut self, root: EntityId) {
         match self.asleep.remove(&root) {
@@ -264,6 +294,7 @@ impl Stream {
         }
         if id < FIRST_RUNTIME_ENTITY_ID {
             self.gone.insert(id);
+            self.changed.insert(id);
         }
         self.awake.remove(&id);
         self.spawned.remove(&id);
@@ -486,6 +517,13 @@ impl World {
         &self,
         root: EntityId,
     ) -> Result<(Vec<ResolvedEntity>, Vec<Need>), String> {
+        let group = self.left_of(root)?;
+        let needs = needs_of(&group);
+        Ok((group, needs))
+    }
+
+    /// The entities of a group that are still there, at the places where they began.
+    fn left_of(&self, root: EntityId) -> Result<Vec<ResolvedEntity>, String> {
         let level = &self.level;
         let kept = self.stream.kept.get(&root);
         let mut group = match kept.and_then(|kept| kept.prefab.as_deref()) {
@@ -495,20 +533,19 @@ impl World {
         if let Some(kept) = kept {
             group.retain(|entity| !kept.missing.contains(&entity.id));
         }
-        let mut now = group.iter().collect::<Vec<_>>();
-        let moved: Vec<ResolvedEntity>;
-        if let Some(kept) = kept.filter(|kept| !kept.members.is_empty()) {
-            moved = group
-                .iter()
-                .map(|entity| placed(entity.clone(), kept))
-                .collect();
-            now = moved.iter().collect();
-        }
-        let places = places(&now);
-        let scale =
-            |entity: &ResolvedEntity| places.get(&entity.id).map_or(Vec3::ONE, |at| at.scale);
-        let needs = needs(&group, scale);
-        Ok((group, needs))
+        Ok(group)
+    }
+
+    /// The same, at the places where they were when the group was put away.
+    pub(super) fn as_kept(&self, root: EntityId) -> Result<Vec<ResolvedEntity>, String> {
+        let group = self.left_of(root)?;
+        Ok(match self.stream.kept.get(&root) {
+            Some(kept) => group
+                .into_iter()
+                .map(|entity| placed(entity, kept))
+                .collect(),
+            None => group,
+        })
     }
 
     /// A group cannot be loaded. The game goes on without it.
@@ -667,6 +704,10 @@ impl World {
         stream.awake.remove(&root);
         stream.spawned.remove(&root);
         stream.lay_down(root, home);
+        let moved = kept.members.values().any(|member| member.place.is_some());
+        if moved || kept.prefab.is_some() || !kept.missing.is_empty() {
+            stream.changed.insert(root);
+        }
         if kept.says_something() {
             stream.kept.insert(root, Arc::new(kept));
         }

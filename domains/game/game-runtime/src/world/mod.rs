@@ -11,6 +11,7 @@ mod assets;
 mod bodies;
 mod crew;
 mod entities;
+mod far;
 mod game;
 mod ground;
 mod input;
