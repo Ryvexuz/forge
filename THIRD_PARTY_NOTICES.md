@@ -517,6 +517,15 @@ All native C/C++ dependencies follow ADR 0003 Option B2 / ADR 0005 (**zero GPL l
 | `oidn` | `2.5.1` | `Apache-2.0` | `dynamic-permissive` | `shared/native/oidn-2.5.1` | `f11f91bc072a5e3a564515724cb72ab8fcfbc445c84a84c197ff9b16cc01396f` | `doc/LICENSE.txt`, `doc/third-party-programs.txt` |
 | `embree` | `4.5.0` | `Apache-2.0` | `dynamic-permissive` | `shared/native/embree-4.5.0` | `06771c1463008e2fac2c9ae165902de302946f70b1b0fd21f91c55a4c88683f6` | `share/doc/Embree_superbuild/LICENSE.txt`, `share/doc/Embree_superbuild/third-party-programs.txt`, `share/doc/Embree_superbuild/third-party-programs-TBB.txt` |
 
+### Vendored C++ Headers
+
+Unmodified, compiled into `platform/clip-pack`. Their licence texts are next to them.
+
+| Library | Version | SPDX License | Copyright | Repository | Path |
+|---|---|---|---|---|---|
+| Animation Compression Library | `2.2.0` | `MIT` | 2017 Nicholas Frechette & Animation Compression Library contributors | https://github.com/nfrechette/acl | `platform/clip-pack/vendor/acl` |
+| Realtime Math | `2.4.0` | `MIT` | 2018 Nicholas Frechette | https://github.com/nfrechette/rtm | `platform/clip-pack/vendor/rtm` |
+
 ### FFmpeg Zero-GPL Codec Verification (`ffmpeg-lgpl`)
 
 - **Verified binary:** `shared/native/ffmpeg-lgpl-9.1/bin/ffmpeg.exe` (`ffmpeg version n9.1-15-gf808c539ae-20261208`)

@@ -17,6 +17,7 @@ use scene::gltf::{GlbDocument, GlbInterpolation, GlbMesh, GlbTrack, GlbTrackValu
 use crate::AnimError;
 use crate::clip::{CubicKey, SampledClip, SampledJointTrack, TrackKeys};
 use crate::math::{Mat4, Quat, Transform, Vec3};
+use crate::recording::pack_clips;
 use crate::retarget::Retargeter;
 use crate::skeleton::{Joint, Pose, Skeleton};
 
@@ -341,6 +342,7 @@ impl Figure {
                 name,
                 duration,
                 tracks: tracks.into_iter().flatten().collect(),
+                recording: None,
             });
         }
         Ok(Some(Self {
@@ -492,6 +494,12 @@ impl Plain {
 }
 
 impl Figure {
+    /// Keeps the clips in little memory from now on, a tenth of a millimetre from where they were.
+    pub fn pack(&mut self) -> Result<(), AnimError> {
+        let bones = self.bones().len();
+        pack_clips(&mut self.clips, &self.skeleton, bones)
+    }
+
     /// Takes a clip of another figure over to this one. `joints` pairs names of joints there with
     /// those here; what is not in it goes by [`GraphDef::joints`](crate::graph_def::GraphDef).
     pub fn adopt(
@@ -506,6 +514,8 @@ impl Figure {
             // What this figure does not have hangs on nothing here.
             let known = |track: &SampledJointTrack| ours.iter().any(|j| j.name == track.joint_name);
             out.tracks.retain(known);
+            let recording = clip.recording.as_ref();
+            out.recording = recording.map(|r| r.over(&from.skeleton, &self.skeleton));
             out.tracks.extend(self.adopt_shapes(clip, from, joints));
             return Ok(out);
         }
@@ -553,6 +563,7 @@ impl Figure {
                 name: clip.name.clone(),
                 duration: clip.duration,
                 tracks: shapes,
+                recording: None,
             });
         }
         let hips = mapped()
@@ -625,6 +636,7 @@ impl Figure {
             name: clip.name.clone(),
             duration: clip.duration,
             tracks: tracks.chain(shapes).collect(),
+            recording: None,
         })
     }
 

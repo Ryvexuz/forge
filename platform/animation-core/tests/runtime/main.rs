@@ -12,6 +12,7 @@ mod figure;
 mod layers;
 mod limbs;
 mod machine;
+mod recording;
 mod retarget;
 mod root;
 mod search;

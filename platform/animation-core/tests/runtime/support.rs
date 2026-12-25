@@ -70,6 +70,7 @@ pub fn clip(name: &str, duration: f64, tracks: Vec<SampledJointTrack>) -> Sample
         name: name.into(),
         duration,
         tracks,
+        recording: None,
     }
 }
 

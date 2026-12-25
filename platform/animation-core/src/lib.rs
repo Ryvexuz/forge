@@ -25,6 +25,7 @@ pub mod ik;
 mod inertial;
 pub mod math;
 mod motion;
+pub mod recording;
 pub mod retarget;
 mod seek;
 pub mod skeleton;

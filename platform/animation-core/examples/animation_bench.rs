@@ -69,6 +69,7 @@ fn clip(name: &str, duration: f64, stride: f64, swing: f64) -> SampledClip {
         name: name.into(),
         duration,
         tracks,
+        recording: None,
     }
 }
 

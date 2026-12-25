@@ -94,7 +94,10 @@ impl Model {
         }
         let Triangles { vertices, indices } = triangles;
         document.skin_moving_parts();
-        let rig = Figure::from_gltf(&document).map_err(|e| e.to_string())?;
+        let mut rig = Figure::from_gltf(&document).map_err(|e| e.to_string())?;
+        if let Some(figure) = &mut rig {
+            figure.pack().map_err(|e| e.to_string())?;
+        }
         let rig = rig.map(|figure| Arc::new(Rig(figure)));
         let doll = match &rig {
             Some(rig) => Doll::of(rig, &document).map(Arc::new),
@@ -1217,6 +1220,7 @@ impl Rig {
             out.0.clips.retain(|known| known.name != def.name);
             out.0.clips.push(clip);
         }
+        out.0.pack().map_err(|e| e.to_string())?;
         Ok(out)
     }
 
