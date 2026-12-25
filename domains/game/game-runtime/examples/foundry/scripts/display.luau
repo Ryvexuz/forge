@@ -196,7 +196,7 @@ local function hud(rules, worker, now)
 			gauge("icon_shield_texture", "Furnace", iron / most, 330, if low then "#ff6a4a" else "#e9d5b4", if low then "#b32214" else "#a5835a", math.ceil(iron)),
 			gauge("icon_flame_texture", if cold then "Fire: cold" elseif heat > plan.hot then "Fire: hot" else "Fire", heat / 100, 330, if cold then "#7fb4ff" else "#ffc45a", if cold then "#2f5fae" else "#f0601c", math.ceil(heat)) },
 		ui.row { top = 30, left = 0, right = 0, justify = "center", middle },
-		boss and ui.row { top = 112, left = 0, right = 0, justify = "center", key = "boss",
+		boss and ui.row { top = 128, left = 0, right = 0, justify = "center", key = "boss",
 			ui.column { gap = 4, align = "center", margin = { 0, 16, 0, 0 }, ui.label { "COLOSSUS", text_size = 20, weight = 800, color = "#ff7a5a" }, bar(boss, 620, 16, "#ff6a3a", "#a31a10") } },
 		ui.column(says),
 		-- Below: health, scrap and the gun

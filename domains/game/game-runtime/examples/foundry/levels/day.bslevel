@@ -12,9 +12,9 @@ world
   sky-texture sky_dusk_texture
   sun -0.62 -0.36 0.70 color 1 0.70 0.45 intensity 4.2 shadows
   fog 0.42 0.24 0.16 density 0.0035 start 30
-  navigation small radius 0.55 height 2.2 climb 0.45 slope 40 cell 0.2
-  navigation big radius 1 height 2.4 climb 0.45 slope 40 cell 0.25
-  navigation giant radius 1.15 height 4.3 climb 0.45 slope 40 cell 0.3
+  navigation small radius 0.55 height 2.2 climb 0.45 slope 40 cell 0.275
+  navigation big radius 1 height 2.4 climb 0.45 slope 40 cell 0.4
+  navigation giant radius 1.15 height 4.3 climb 0.45 slope 40 cell 0.45
 
 asset alarm_smoke effect "effects/alarm_smoke.bsfx"
   sha256 c336a0a521b9ed18092ffd16e277b6cb160332234d208cea39449dbe678a672c
@@ -185,7 +185,7 @@ asset crate_script script "scripts/crate.luau"
   bytes 553
 
 asset display_script script "scripts/display.luau"
-  sha256 dbb2b75b3c04cb4a76c0dc18208bcc9b0ce3de9105b8672d26bb69f011126738
+  sha256 c6e9d6095c39ed8bb1667883bd4e2c7c6b866881765cc4f6e556c84ed4710e95
   bytes 17281
 
 asset done effect "effects/done.bsfx"
@@ -1031,7 +1031,7 @@ prefab colossus
 prefab steam_gun
   node 1 "Steam gun"
     model turret_base
-    collider box 1.2 1.1 1.2 static friction 0.6 offset 0 0.55 0
+    collider box 1.2 1.8 1.2 static friction 0.6 offset 0 0.9 0
   node 2 "Gun"
     parent 1
     position 0 1.16 0

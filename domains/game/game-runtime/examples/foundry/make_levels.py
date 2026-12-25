@@ -134,7 +134,7 @@ def machines(level):
             y, z = (1.5, 1.2) if kind == "breaker" else (4.0, 0.3)
             nodes.append(("Smoke", 1, [f"position 0 {y} {z}", f"effect @effects/exhaust.bsfx size {1 if kind == 'breaker' else 1.8}"]))
         level.prefab(kind, *nodes)
-    level.prefab("steam_gun", ("Steam gun", ["model @models/turret_base.glb", solid(1.2, 1.1, 1.2)]),
+    level.prefab("steam_gun", ("Steam gun", ["model @models/turret_base.glb", solid(1.2, 1.8, 1.2)]),
                  ("Gun", 1, ["position 0 1.16 0", 'model @models/turret_gun.glb animation "idle"', "script @scripts/gun.luau"]))
     level.prefab("slag", ("Slag", ["model @models/slag_ball.glb", "light point 4 color 1 0.45 0.12 intensity 5", "script @scripts/slag.luau"]))
     level.prefab("scrap", ("Scrap", ["model @models/scrap.glb", "effect @effects/glint.bsfx", "script @scripts/scrap.luau"]))
@@ -145,9 +145,9 @@ def machines(level):
 def shift(name, title, night):
     level = Level(title)
     looks(level, night)
-    level.world += ["navigation small radius 0.55 height 2.2 climb 0.45 slope 40 cell 0.2",
-                    "navigation big radius 1 height 2.4 climb 0.45 slope 40 cell 0.25",
-                    "navigation giant radius 1.15 height 4.3 climb 0.45 slope 40 cell 0.3"]
+    level.world += ["navigation small radius 0.55 height 2.2 climb 0.45 slope 40 cell 0.275",
+                    "navigation big radius 1 height 2.4 climb 0.45 slope 40 cell 0.4",
+                    "navigation giant radius 1.15 height 4.3 climb 0.45 slope 40 cell 0.45"]
     scenery(level)
     walls(level)
     people(level)
