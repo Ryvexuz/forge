@@ -170,7 +170,7 @@ impl Puffs {
             },
             facing: match look.facing {
                 Facing::Camera => scene::Facing::Camera,
-                Facing::Upright => scene::Facing::Upright,
+                Facing::Upright { .. } => scene::Facing::Upright,
                 Facing::Velocity { stretch } => scene::Facing::Velocity { stretch },
                 Facing::Flat => scene::Facing::Flat,
             },

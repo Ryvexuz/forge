@@ -4,7 +4,7 @@ use studio_ui::controls::button::Button;
 use studio_ui::controls::parts::{heading, line};
 use studio_ui::egui::Popup;
 use studio_ui::{Icon, ScrollArea, Ui};
-use vfx::{EffectDef, EmitterDef, READY_MADE};
+use vfx::{EmitterDef, READY_MADE};
 
 use crate::document::Document;
 use crate::trial::Trial;
@@ -34,9 +34,17 @@ pub fn show(ui: &mut Ui, document: &mut Document, trial: &mut Trial, chosen: &mu
                     if ui.add(Button::new("Soft Puffs")).clicked() {
                         wanted = Some(vec![EmitterDef::new("puffs")]);
                     }
-                    for (name, text) in READY_MADE {
-                        if ui.add(Button::new(&format!("All of {name}"))).clicked() {
-                            wanted = EffectDef::from_json(text).ok().map(|def| def.emitters);
+                    for ready in READY_MADE {
+                        if ui
+                            .add(Button::new(&format!("All of {}", ready.name)))
+                            .clicked()
+                        {
+                            // Its pictures go into the folder of the effect.
+                            match ready.bring(document.folder()) {
+                                Ok(def) => wanted = Some(def.emitters),
+                                Err(problem) => document.problem = Some(problem),
+                            }
+                            ui.close();
                         }
                     }
                     if wanted.is_some() {

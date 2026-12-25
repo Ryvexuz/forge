@@ -8,7 +8,10 @@ use effect_screen::{Chosen, EffectScreen, Moves};
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
 use studio_ui::{Key, Modifiers, vec2};
-use vfx::{Blend, EffectDef, EmitterDef, Facing, READY_MADE, Shape, When};
+use vfx::{Blend, EffectDef, EmitterDef, Facing, READY_MADE, ReadyMade, Shape, When};
+
+/// Not one of the ready-made effects, which change when they can look better.
+const FIRE: &str = "fire of these tests";
 
 struct Folder(PathBuf);
 
@@ -27,7 +30,13 @@ fn folder(name: &str, effect: &str) -> Folder {
     let _ = fs::remove_dir_all(&to);
     fs::create_dir_all(to.join("effects")).unwrap();
     fs::create_dir_all(to.join("textures")).unwrap();
-    let (_, text) = READY_MADE.iter().find(|(name, _)| *name == effect).unwrap();
+    let text = match ReadyMade::named(effect) {
+        Some(ready) => {
+            ready.bring(&to.join("effects")).unwrap();
+            ready.text
+        }
+        None => include_str!("fire.bsfx"),
+    };
     fs::write(to.join(PATH), text).unwrap();
     fs::write(to.join("textures/broken one.png"), b"no picture").unwrap();
     Folder(to.canonicalize().unwrap())
@@ -76,8 +85,8 @@ fn count(h: &Screen) -> usize {
 
 #[test]
 fn everything_shows_and_has_a_name() {
-    for (name, _) in READY_MADE {
-        let folder = folder(&format!("names-{name}"), name);
+    for ready in READY_MADE {
+        let folder = folder(&format!("names-{}", ready.name), ready.name);
         let mut h = open(&folder);
         assert_eq!(h.state.trial().problem, None);
         let names: Vec<String> = (h.state.effect().emitters.iter())
@@ -89,7 +98,7 @@ fn everything_shows_and_has_a_name() {
             h.click(Role::Button, &format!("Emitter {emitter}"));
             assert_eq!(h.state.chosen(), &Chosen::Emitter(emitter.clone()));
             let unnamed = h.unnamed_controls();
-            assert!(unnamed.is_empty(), "{name}, {emitter}: {unnamed:?}");
+            assert!(unnamed.is_empty(), "{}, {emitter}: {unnamed:?}", ready.name);
         }
         assert!(!h.state.is_dirty(), "looking changes nothing");
     }
@@ -97,7 +106,7 @@ fn everything_shows_and_has_a_name() {
 
 #[test]
 fn the_effect_burns_on_while_it_is_changed() {
-    let folder = folder("burns", "Campfire");
+    let folder = folder("burns", FIRE);
     let mut h = open(&folder);
     h.wait(1.0);
     let before = count(&h);
@@ -134,7 +143,7 @@ fn the_effect_burns_on_while_it_is_changed() {
 
 #[test]
 fn values_are_typed_dragged_and_undone() {
-    let folder = folder("values", "Campfire");
+    let folder = folder("values", FIRE);
     let mut h = open(&folder);
     let before = h.state.effect().clone();
     fill(&mut h, Role::SpinButton, "Life least", "2");
@@ -186,11 +195,14 @@ fn values_are_typed_dragged_and_undone() {
 
 #[test]
 fn emitters_come_go_and_follow_each_other() {
-    let folder = folder("emitters", "Campfire");
+    let folder = folder("emitters", FIRE);
     let mut h = open(&folder);
     menu(&mut h, "Add Emitter", "All of Campfire");
     assert_eq!(h.state.effect().emitters.len(), 6);
     assert_eq!(h.state.chosen(), &Chosen::Emitter("flames_2".to_owned()));
+    assert!(folder.0.join("effects/flame.png").exists());
+    let flames = emitter(&h, "flames_2").look.picture.clone();
+    assert_eq!(flames.as_deref(), Some("flame.png"));
     for _ in 0..3 {
         h.state.command("delete");
     }
@@ -317,7 +329,7 @@ fn pictures_are_named_from_the_folder_of_the_effect() {
 
 #[test]
 fn one_emitter_can_be_looked_at_alone_and_the_effect_can_move() {
-    let folder = folder("alone", "Campfire");
+    let folder = folder("alone", FIRE);
     let mut h = open(&folder);
     let shown = |h: &Screen| {
         let running = h.state.trial().running().unwrap();

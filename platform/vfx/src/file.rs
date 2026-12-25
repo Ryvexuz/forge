@@ -363,7 +363,7 @@ kinds!(Shape,
     "ring" => Ring { radius: 1.0, width: 0.0 });
 kinds!(Facing,
     "camera" => Camera {},
-    "upright" => Upright {},
+    "upright" => Upright { foot: 0.5 },
     "velocity" => Velocity { stretch: 0.0 },
     "flat" => Flat {});
 

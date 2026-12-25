@@ -995,6 +995,7 @@ impl<'a> Batch<'a> {
         let group = self.group();
         let stretch = match self.emitter().look.facing {
             Facing::Velocity { stretch } => stretch * group.fastest,
+            Facing::Upright { .. } => group.largest,
             _ => 0.0,
         };
         let radius = (group.high - group.low).length() * 0.5
@@ -1043,6 +1044,8 @@ impl<'a> Batch<'a> {
             position = place.position + place.rotation.rotate_vec(position);
             velocity = place.rotation.rotate_vec(velocity);
         }
+        let size = parts.size[i] * look.ready.size.at(age);
+        position.y += look.raised * size;
         let frame = match look.frames {
             Frames::Life => age * look.images,
             Frames::Rate(rate) => {
@@ -1052,7 +1055,7 @@ impl<'a> Batch<'a> {
         };
         Some(Drawn {
             position,
-            size: parts.size[i] * look.ready.size.at(age),
+            size,
             velocity,
             angle: parts.angle[i] - parts.spin[i] * look.back,
             color: [
@@ -1086,6 +1089,10 @@ impl<'a> Batch<'a> {
                 _ => grid[0] * grid[1],
             },
             aspect: e.aspect,
+            raised: match e.look.facing {
+                Facing::Upright { foot } => (0.5 - foot) * e.aspect,
+                _ => 0.0,
+            },
         }
     }
 
@@ -1203,4 +1210,6 @@ struct Drawing<'a> {
     frames: Frames,
     images: f32,
     aspect: f32,
+    /// How far the middle is above its place, for a size of 1.
+    raised: f32,
 }

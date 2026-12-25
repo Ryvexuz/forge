@@ -365,9 +365,10 @@ fn a_particle_effect_burns_in_its_panel() {
     let _gpu = serial();
     let folder = Folder::new("burning");
     std::fs::write(folder.0.join("models/guard.bsanim"), GRAPH).unwrap();
-    let campfire = vfx::READY_MADE[0].1;
+    let campfire = vfx::ReadyMade::named("Campfire").unwrap();
+    campfire.bring(&folder.0).unwrap();
     for name in ["fire", "other"] {
-        std::fs::write(folder.0.join(format!("{name}.bsfx")), campfire).unwrap();
+        std::fs::write(folder.0.join(format!("{name}.bsfx")), campfire.text).unwrap();
     }
     let mut window = Window::open(&folder);
     // The middle of the panel in the middle.
@@ -412,7 +413,9 @@ fn a_particle_effect_burns_in_its_panel() {
 fn effects_burn_in_the_level_while_it_is_edited() {
     let _gpu = serial();
     let folder = Folder::new("burning-level");
-    std::fs::write(folder.0.join("fire.bsfx"), vfx::READY_MADE[0].1).unwrap();
+    let campfire = vfx::ReadyMade::named("Campfire").unwrap();
+    campfire.bring(&folder.0).unwrap();
+    std::fs::write(folder.0.join("fire.bsfx"), campfire.text).unwrap();
     let mut window = Window::open(&folder);
     let at = DVec3::new(0.0, 0.1, 2.0);
     let camera = &mut window.screen.viewport_mut().camera;
@@ -421,7 +424,7 @@ fn effects_burn_in_the_level_while_it_is_edited() {
     let session = window.screen.session_mut();
     let fire = session.place("fire.bsfx", at).unwrap();
     session.editor.select([]);
-    while window.screen.burning().count() < 20 {
+    while window.screen.burning().count() < 20 || !window.screen.burning().ready() {
         std::thread::sleep(Duration::from_millis(1));
         window.frame();
     }

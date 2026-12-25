@@ -166,6 +166,16 @@ impl Burning {
         std::mem::take(&mut self.problems)
     }
 
+    /// Whether every picture that the effects need is there.
+    pub fn ready(&self) -> bool {
+        let loaded = self
+            .known
+            .values()
+            .filter_map(|known| known.loaded.as_ref());
+        let mut files = loaded.flat_map(|loaded| loaded.pictures.values());
+        files.all(|file| self.shown.contains_key(file))
+    }
+
     /// How many particles there are.
     pub fn count(&self) -> usize {
         let going = self.going.values();

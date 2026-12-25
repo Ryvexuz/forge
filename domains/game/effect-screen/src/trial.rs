@@ -86,7 +86,7 @@ impl Light {
         let (sky, sun) = (Sky::default(), Sun::default());
         let share = match self {
             Self::Day => return (sky, sun),
-            Self::Dusk => 0.12,
+            Self::Dusk => 0.2,
             Self::Night => 0.01,
         };
         let dim = |color: [f32; 3]| color.map(|v| v * share);
@@ -414,7 +414,7 @@ impl Trial {
                     batch.draw(1.0, &mut seen, |drawn| {
                         let [r, g, b, a] = drawn.color.map(f64::from);
                         let size = f64::from(drawn.size);
-                        let strength = 0.1 + r.max(g).max(b).clamp(0.0, 4.0);
+                        let strength = 0.02 + r.max(g).max(b).clamp(0.0, 4.0);
                         (drawn.position.into(), a * size * size * strength)
                     });
                 }

@@ -23,18 +23,6 @@ pub use def::{
 pub use file::{EFFECT_FORMAT, EFFECT_VERSION, MAX_FILE_BYTES};
 pub use run::{Air, Batch, Drawn, Effect, LampAt, Place, RibbonPoint, Running, Solid, Tuning};
 
-/// Effects to begin with, as the text of their files.
-pub const READY_MADE: [(&str, &str); 6] = [
-    (
-        "Campfire",
-        include_str!("../examples/effects/campfire.bsfx"),
-    ),
-    ("Dust", include_str!("../examples/effects/dust.bsfx")),
-    (
-        "Explosion",
-        include_str!("../examples/effects/explosion.bsfx"),
-    ),
-    ("Magic", include_str!("../examples/effects/magic.bsfx")),
-    ("Rain", include_str!("../examples/effects/rain.bsfx")),
-    ("Sparks", include_str!("../examples/effects/sparks.bsfx")),
-];
+mod ready;
+
+pub use ready::{READY_MADE, ReadyMade};

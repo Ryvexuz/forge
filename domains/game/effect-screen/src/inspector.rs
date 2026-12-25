@@ -576,19 +576,26 @@ impl One<'_, '_> {
             let options = ["The Camera", "The Camera, Upright", "Its Way", "Up, Flat"];
             let at = match now.facing {
                 Facing::Camera => 0,
-                Facing::Upright => 1,
+                Facing::Upright { .. } => 1,
                 Facing::Velocity { .. } => 2,
                 Facing::Flat => 3,
             };
             self.choice(rows, "Faces", &options, at, |e, to| {
                 let facing = match to {
                     0 => Facing::Camera,
-                    1 => Facing::Upright,
+                    1 => Facing::Upright { foot: 0.5 },
                     2 => Facing::Velocity { stretch: 0.02 },
                     _ => Facing::Flat,
                 };
                 look(&|l| l.facing = facing, e);
             });
+            if let Facing::Upright { foot } = now.facing {
+                let mut values = [f64::from(foot)];
+                let edit = rows.number("Below its place", &mut values, share(0.0, 1.0), Some(0.5));
+                let foot = values[0] as f32;
+                let set = |l: &mut Look| l.facing = Facing::Upright { foot };
+                self.apply("Below its place", edit, |e| look(&set, e));
+            }
             if let Facing::Velocity { stretch } = now.facing {
                 let mut values = [f64::from(stretch)];
                 let spec = plain(0.0, 100.0).unit(Unit::TIME).speed(0.001);
