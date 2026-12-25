@@ -997,6 +997,11 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         wheel: None,
         ragdoll: None,
         parent_joint: None,
+        sequence: Some(Sequence {
+            start: true,
+            roles: [("Guard".to_owned(), 1)].into(),
+            ..Sequence::new("intro.bsseq")
+        }),
         spawn: Some("player".into()),
         script: Some(Script {
             asset: "door.luau".into(),
@@ -1044,6 +1049,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         for (kind, path) in [
             (AssetKind::Model, "door.glb"),
             (AssetKind::Effect, "fire.bsfx"),
+            (AssetKind::Sequence, "intro.bsseq"),
             (AssetKind::Sound, "wind.wav"),
             (AssetKind::Script, "door.luau"),
         ] {

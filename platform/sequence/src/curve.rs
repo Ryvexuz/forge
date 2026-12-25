@@ -65,6 +65,18 @@ impl Curve {
         Self(vec![Key::new(0.0, value)])
     }
 
+    /// Whether it jumps to another value after `from` and up to `to`.
+    pub fn jumps(&self, from: f64, to: f64) -> bool {
+        let pairs = self.0.windows(2);
+        pairs.into_iter().any(|pair| {
+            let at = f64::from(pair[1].at);
+            matches!(pair[0].ease, Ease::Hold)
+                && pair[0].value != pair[1].value
+                && from < at
+                && at <= to
+        })
+    }
+
     /// `None` without keys.
     pub fn at(&self, time: f64) -> Option<f32> {
         let next = self.0.partition_point(|key| f64::from(key.at) <= time);

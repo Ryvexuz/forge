@@ -493,3 +493,43 @@ fn the_documented_file_is_a_sequence() {
     assert_eq!(guard.turn[1], Some(180.0));
     assert_eq!(guard.clips.len(), 2);
 }
+
+#[test]
+fn a_jump_is_told_from_a_quick_way() {
+    let mut role = RoleDef {
+        name: "Camera".into(),
+        ..RoleDef::default()
+    };
+    let key = |at, value, ease| Key { at, value, ease };
+    role.moves.position[0] = Curve(vec![
+        key(0.0, 0.0, Ease::Hold),
+        key(1.0, 5.0, Ease::Linear),
+        key(1.01, 50.0, Ease::Hold),
+        key(2.0, 50.0, Ease::Hold),
+    ]);
+    let inner = Arc::new(alone(SequenceDef {
+        length: 4.0,
+        roles: vec![role],
+        ..SequenceDef::default()
+    }));
+    let jumps = |from, to| inner.jumps("Camera", from, to);
+    assert!(jumps(0.99, 1.0) && jumps(1.0, 0.99) && !jumps(1.0, 1.1));
+    // It stays at the same value there.
+    assert!(!jumps(1.5, 2.5) && !inner.jumps("Guard", 0.0, 4.0));
+
+    let shot = |at, start| ShotDef {
+        at,
+        length: 2.0,
+        sequence: "in".into(),
+        start,
+        speed: 1.0,
+    };
+    let outer = SequenceDef {
+        length: 6.0,
+        shots: vec![shot(0.0, 0.0), shot(2.0, 1.5)],
+        ..SequenceDef::default()
+    };
+    let outer = Sequence::new(outer, |_| Ok(inner.clone())).unwrap();
+    assert!(outer.jumps("Camera", 0.99, 1.01) && outer.jumps("Camera", 1.99, 2.01));
+    assert!(!outer.jumps("Camera", 2.5, 3.0) && !outer.jumps("Guard", 1.9, 2.1));
+}

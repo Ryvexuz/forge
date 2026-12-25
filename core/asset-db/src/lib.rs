@@ -65,6 +65,8 @@ pub enum AssetKind {
     SoundBank,
     Animation,
     Effect,
+    /// A cutscene of a game.
+    Sequence,
     /// A menu or display of a game.
     Screen,
     Generic,
@@ -83,6 +85,7 @@ impl AssetKind {
             Self::SoundBank => "sound_bank",
             Self::Animation => "animation",
             Self::Effect => "effect",
+            Self::Sequence => "sequence",
             Self::Screen => "screen",
             Self::Generic => "generic",
         }
@@ -110,6 +113,7 @@ impl FromStr for AssetKind {
             "sound_bank" | "sound-bank" | "soundbank" => Ok(Self::SoundBank),
             "animation" => Ok(Self::Animation),
             "effect" => Ok(Self::Effect),
+            "sequence" => Ok(Self::Sequence),
             "screen" => Ok(Self::Screen),
             "generic" => Ok(Self::Generic),
             other => Err(AssetDbError::CorruptStore(format!(

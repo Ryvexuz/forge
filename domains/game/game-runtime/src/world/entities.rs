@@ -357,6 +357,11 @@ impl Entities {
         Some(entity.space(base.world, 1))
     }
 
+    /// Where a place in the world is next to what an entity moves along with.
+    pub fn next_to_base(&self, id: EntityId, world: Transform) -> Transform {
+        (self.space_of(id)).map_or(world, |space| unplace(space, world))
+    }
+
     /// Fastens an entity to something else, or to nothing. It keeps its place in the world. `tie` is
     /// what is not as in the level then.
     pub fn fasten(

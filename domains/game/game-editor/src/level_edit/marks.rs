@@ -1,5 +1,5 @@
 //! Icons and lines that show in the 3D view what has no surface: lights,
-//! cameras, sounds, spawns and the shapes that physics uses. Sizes follow the
+//! cameras, sounds, cutscenes, spawns and the shapes that physics uses. Sizes follow the
 //! rules of the game, which differ from those for models.
 
 use std::collections::BTreeSet;
@@ -25,6 +25,7 @@ pub enum Icon {
     Camera,
     Effect,
     Sound,
+    Cutscene,
     Spawn,
     Walker,
     NavLink,
@@ -191,6 +192,8 @@ impl LevelEditor {
             Icon::Effect
         } else if self.sound(id).is_some() || self.reverb(id).is_some() {
             Icon::Sound
+        } else if self.sequence(id).is_some() {
+            Icon::Cutscene
         } else if self.spawn(id).is_some() {
             Icon::Spawn
         } else if self.walker(id).is_some() {

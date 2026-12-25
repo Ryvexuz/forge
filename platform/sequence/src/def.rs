@@ -13,6 +13,16 @@ const MAX_ITEMS: usize = 4096;
 /// The most characters in a name or a line.
 const MAX_TEXT: usize = 1000;
 
+/// What a sequence wants a file for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileUse {
+    /// A model with a clip.
+    Clips,
+    Sound,
+    SoundBank,
+    Sequence,
+}
+
 /// What happens at the end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Ends {
@@ -468,5 +478,40 @@ impl RoleDef {
             }
         }
         Ok(())
+    }
+}
+
+impl SequenceDef {
+    /// Calls `with` for every file that is named here, so that it can name another.
+    pub fn files_mut(
+        &mut self,
+        with: &mut dyn FnMut(FileUse, &mut String) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let clips = self.roles.iter_mut().flat_map(|role| &mut role.clips);
+        for file in clips.filter_map(|clip| clip.file.as_mut()) {
+            with(FileUse::Clips, file)?;
+        }
+        for sound in &mut self.sounds {
+            let what = match sound.event {
+                Some(_) => FileUse::SoundBank,
+                None => FileUse::Sound,
+            };
+            with(what, &mut sound.sound)?;
+        }
+        for shot in &mut self.shots {
+            with(FileUse::Sequence, &mut shot.sequence)?;
+        }
+        Ok(())
+    }
+
+    /// The files that are named here, without repeats and without those of the shots.
+    pub fn files(&self) -> BTreeSet<(FileUse, String)> {
+        let mut files = BTreeSet::new();
+        let seen = self.clone().files_mut(&mut |what, file| {
+            files.insert((what, file.clone()));
+            Ok(())
+        });
+        debug_assert!(seen.is_ok(), "nothing is refused");
+        files
     }
 }

@@ -341,9 +341,13 @@ impl Game {
         let view = self.world.screen.has_places().then(|| self.view());
         let notice = self.notice();
         let World {
-            screen, entities, ..
+            screen,
+            entities,
+            sequences,
+            ..
         } = &mut self.world;
         screen.set_notice(notice);
+        screen.set_cover(sequences.cover(part));
         let [width, height] = screen.size();
         screen.frame(seconds, |place| {
             let at = match place.entity {
@@ -402,6 +406,7 @@ impl Game {
             self.lap(&mut lap, NETWORK);
             let ground = self.world.stream.take_ground_time();
             Costs::split(&mut self.costs, NETWORK, GROUND, ground);
+            self.send_scenes();
             self.step_graphs()?;
             self.lap(&mut lap, "animation");
             // Only for walkers that this computer alone has.
@@ -444,6 +449,9 @@ impl Game {
         self.world.party.steering = false;
         self.world.party.acting = Acting::Here;
         self.lap(&mut lap, "scripts");
+        self.world.step_sequences(&mut self.scripts, STEP);
+        self.send_scenes();
+        self.lap(&mut lap, "cutscenes");
         let contacts = self.world.simulate()?;
         self.lap(&mut lap, "physics");
         self.step_graphs()?;
@@ -526,6 +534,13 @@ impl Game {
             false => world.saves.write()?,
         }
         Ok(())
+    }
+
+    /// Scripts hear of what cutscenes tell them.
+    fn send_scenes(&mut self) {
+        for (id, event) in self.world.sequences.take_news() {
+            self.scripts.send_event(Some(id), event);
+        }
     }
 
     /// Animation graphs go on, and scripts hear of what their clips mark.

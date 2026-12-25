@@ -130,6 +130,10 @@ they differ, the player hears it. Levels are not sent over the line.
 - What something is [carried](../../../../platform/game-script/README.md#carrying-things) by comes from the server.
   Each computer then moves it with the figure it shows, so it never leaves the hand, and nothing is
   sent for it on the way. `attach_to` and `detach` in `control` wait for the server.
+- Cutscenes come from the server as who plays which one since when. Each computer moves the roles and shows the
+  picture by itself at the time that it shows, so they go smoothly on a bad line. Whoever joins in the middle sees it
+  from there. While a cutscene shows its own cameras, its roles are sent to everybody, however far away.
+  Nobody predicts what it moves.
 
 ### Time
 
@@ -178,7 +182,7 @@ half of the way in four steps.
   away, or when the server has said nothing about it for three quarters of a second.
 - A body with a script that has `fixed_update` or `control` is left to the server, because nobody else
   knows what the script will do. A script that throws a body now and then is fine: that is corrected.
-- So is what is broken, carried, held by a joint or on wheels.
+- So is what is broken, carried, held by a joint, on wheels or in a cutscene.
 
 Measured with 100 ± 20 ms each way and 5 % loss, December 2026, in the tests of
 [pushing](../tests/world/net/pushing.rs), debug build:

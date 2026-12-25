@@ -168,8 +168,7 @@ impl World {
     /// Finds out which stand-ins are needed and which are drawn.
     fn choose(&mut self, parts: Parts) {
         let reach = parts.far;
-        let camera = self.entities.camera();
-        let eye = camera.map_or(self.level.map.start, |camera| camera.world().translation);
+        let eye = (self.eye()).map_or(self.level.map.start, |camera| camera.translation);
         let mut near: BTreeMap<Part, f32> = BTreeMap::new();
         for cell in Area::around(eye, reach).cells(parts.cell) {
             let away = Area::of_cell(cell, parts.cell).distance(eye);

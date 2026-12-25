@@ -1006,7 +1006,10 @@ pub fn classify_studio(record: &AssetRecord) -> String {
         AssetKind::BrepPart => "cad",
         AssetKind::Texture => "image",
         AssetKind::Audio | AssetKind::SoundBank => "audio",
-        AssetKind::Animation | AssetKind::Effect | AssetKind::Screen => "game",
+        AssetKind::Animation
+        | AssetKind::Effect
+        | AssetKind::Sequence
+        | AssetKind::Screen => "game",
         AssetKind::Script => "dev",
         AssetKind::Scene => "dcc",
         AssetKind::Mesh => "model",

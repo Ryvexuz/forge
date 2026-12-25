@@ -12,6 +12,7 @@ use super::breaking::BrokenState;
 use super::entities::Tie;
 use super::joints::KeptJoint;
 use super::limp::KeptLimp;
+use super::sequences::KeptSequence;
 use super::walk::WalkGoal;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -47,6 +48,7 @@ pub struct Member {
     pub tie: Option<Tie>,
     /// How it lies on the ground, or that it got up.
     pub limp: Option<KeptLimp>,
+    pub sequence: Option<KeptSequence>,
 }
 
 impl Kept {

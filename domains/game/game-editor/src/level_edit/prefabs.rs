@@ -74,6 +74,7 @@ impl LevelEditor {
                     change.params = detach(&mut script.params, &nodes);
                 }
                 change.set.joint = moving::detach(&mut components.joint, &nodes);
+                change.set.sequence = moving::detach_roles(&mut components.sequence, &nodes);
                 let root = at == id;
                 if root {
                     // What it hangs on is not in the prefab.

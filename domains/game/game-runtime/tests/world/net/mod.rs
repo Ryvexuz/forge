@@ -12,6 +12,7 @@ mod party;
 mod processes;
 mod pushing;
 mod rounds;
+mod sequences;
 mod shots;
 mod snapshots;
 

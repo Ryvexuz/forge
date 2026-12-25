@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, NavKind, Shapes};
-use game_editor::session::Session;
+use game_editor::session::{Cast, Session};
 use live_link::level_document::{
     Animation, AssetKind, Body, Camera, Collider, Components, Effect, LevelDocument, Light,
     LightKind, MAX_AUTHORED_ENTITY_ID, Model, ReverbShape, ReverbZone, Script, Shape, Sound, Value,
@@ -27,6 +27,7 @@ mod breakable;
 mod level;
 mod moving;
 mod navigation;
+mod sequence;
 mod shape;
 mod values;
 
@@ -86,6 +87,7 @@ pub struct Inspector {
     new_property: String,
     seen: Seen,
     events: BankEvents,
+    casts: Casts,
 }
 
 /// The events of sound bank files, by path, as they were when the file was
@@ -102,6 +104,31 @@ impl BankEvents {
         if !known {
             let events = session.events_of(path).unwrap_or_default();
             self.0.insert(path.to_owned(), (now, events));
+        }
+        &self.0[path].1
+    }
+}
+
+/// Who takes part in cutscenes, by the path of the file, and when their files were changed.
+#[derive(Default)]
+pub struct Casts(BTreeMap<String, (Vec<Option<SystemTime>>, Cast)>);
+
+impl Casts {
+    /// Nobody if a file is missing or wrong, which shows elsewhere.
+    fn of(&mut self, session: &Session, path: &str) -> &Cast {
+        let times = |cast: &Cast| -> Vec<_> {
+            // At least the file itself, which has to be read again once it is right.
+            let shots = cast.files.iter().map(String::as_str).skip(1);
+            let changed = |path: &str| {
+                let file = session.root().join(path).metadata();
+                file.and_then(|file| file.modified()).ok()
+            };
+            std::iter::once(path).chain(shots).map(changed).collect()
+        };
+        let known = self.0.get(path);
+        if !known.is_some_and(|(then, cast)| *then == times(cast)) {
+            let cast = session.cast_of(path).unwrap_or_default();
+            self.0.insert(path.to_owned(), (times(&cast), cast));
         }
         &self.0[path].1
     }
@@ -140,6 +167,7 @@ struct Work<'a> {
     parts: &'a [Components],
     files: &'a Files,
     events: &'a mut BankEvents,
+    casts: &'a mut Casts,
 }
 
 impl Work<'_> {
@@ -361,6 +389,7 @@ pub fn file_icon(kind: AssetKind) -> Icon {
         AssetKind::Script => Icon::Script,
         AssetKind::Animation => Icon::Curve,
         AssetKind::Effect => Icon::Sparks,
+        AssetKind::Sequence => Icon::Camera,
         AssetKind::Screen => Icon::Select,
         AssetKind::Font => Icon::Letter,
         AssetKind::Ground | AssetKind::Data => Icon::File,
@@ -448,6 +477,7 @@ impl Inspector {
             new_property,
             seen,
             events,
+            casts,
         } = self;
         let mut work = Work {
             session,
@@ -456,6 +486,7 @@ impl Inspector {
             parts: &seen.parts,
             files,
             events,
+            casts,
         };
         // Drafts and open menus belong to the objects they were made for.
         ui.push_id(&seen.ids, |ui| {
@@ -653,7 +684,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 17] = [
+    let sections: [(&str, Has, Take, Show); 18] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -710,6 +741,12 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.camera.is_some(),
             |c| c.camera = None,
             camera,
+        ),
+        (
+            "Cutscene",
+            |c| c.sequence.is_some(),
+            |c| c.sequence = None,
+            sequence::sequence,
         ),
         (
             "Start Place",
@@ -1199,6 +1236,9 @@ fn missing(
     if !work.all(|c| c.sound.is_some()) {
         sound_file(rows, work, "Sound");
         sound_bank(rows, work, "Sound bank");
+    }
+    if !work.all(|c| c.sequence.is_some()) {
+        sequence::file(rows, work, "Cutscene");
     }
     if !work.all(|c| c.script.is_some()) {
         script_file(rows, work, "Script");

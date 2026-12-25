@@ -35,6 +35,7 @@ use super::joints::KeptJoint;
 use super::kept::{Kept, Member};
 use super::limp::{KeptLimp, LimpState};
 use super::saves::{line, read_line};
+use super::sequences::{KeptPlay, KeptSequence};
 use super::walk::{GoalTo, WalkGoal};
 
 /// Ids in a line, which keeps the lines readable.
@@ -302,7 +303,70 @@ fn member(one: &Member) -> ScriptValue {
         ("walk", one.walk.as_ref().map(walk)),
         ("joint", one.joint.as_ref().map(joint)),
         ("tie", one.tie.as_ref().map(tie)),
+        ("sequence", one.sequence.as_ref().map(sequence)),
     ])
+}
+
+/// An empty one is over.
+fn sequence(kept: &KeptSequence) -> ScriptValue {
+    let KeptSequence::Playing(kept) = kept else {
+        return map([]);
+    };
+    let roles = kept.roles.iter();
+    let roles = roles.map(|(role, id)| (role.clone(), ScriptValue::Entity(*id)));
+    let places = kept.places.iter().map(|(id, (at, usual))| {
+        map([
+            ("of", Some(ScriptValue::Entity(*id))),
+            ("at", Some(numbers(&of_place(*at)))),
+            ("tie", usual.as_ref().map(tie)),
+        ])
+    });
+    let made = kept.made.iter().map(|id| ScriptValue::Entity(*id));
+    map([
+        ("name", Some(ScriptValue::Text(kept.sequence.clone()))),
+        ("time", Some(ScriptValue::Number(kept.time))),
+        ("speed", Some(ScriptValue::Number(kept.speed))),
+        ("over", Some(ScriptValue::Bool(kept.over))),
+        ("roles", Some(ScriptValue::Map(roles.collect()))),
+        ("made", Some(ScriptValue::List(made.collect()))),
+        ("places", Some(ScriptValue::List(places.collect()))),
+    ])
+}
+
+fn read_sequence(value: ScriptValue) -> Option<KeptSequence> {
+    let fields = table(value)?;
+    if fields.is_empty() {
+        return Some(KeptSequence::Ended);
+    }
+    let mut fields = Fields(fields);
+    let number = |value| match value {
+        ScriptValue::Number(number) if number.is_finite() => Some(number),
+        _ => None,
+    };
+    let entity = |value| match value {
+        ScriptValue::Entity(id) => Some(id),
+        _ => None,
+    };
+    let list = |value| match value {
+        ScriptValue::List(list) => Some(list.into_iter()),
+        _ => None,
+    };
+    let roles = table(fields.take("roles")?)?.into_iter();
+    let places = list(fields.take("places")?)?.map(|one| {
+        let mut one = Fields(table(one)?);
+        let at = place(one.take("at")?)?;
+        let usual = one.read("tie", read_tie).ok()?;
+        Some((entity(one.take("of")?)?, (at, usual)))
+    });
+    Some(KeptSequence::Playing(Box::new(KeptPlay {
+        sequence: text_of(fields.take("name")?)?,
+        time: number(fields.take("time")?)?,
+        speed: number(fields.take("speed")?)?,
+        over: fields.take("over")? == ScriptValue::Bool(true),
+        roles: (roles.map(|(role, id)| Some((role, entity(id)?)))).collect::<Option<_>>()?,
+        made: (list(fields.take("made")?)?.map(entity)).collect::<Option<_>>()?,
+        places: places.collect::<Option<_>>()?,
+    })))
 }
 
 /// Without `to` it hangs on nothing.
@@ -478,6 +542,7 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
         limp: None,
         joint: fields.read("joint", read_joint)?,
         tie: fields.read("tie", read_tie)?,
+        sequence: fields.read("sequence", read_sequence)?,
     })
 }
 
@@ -556,10 +621,20 @@ mod tests {
                 to: Some(9),
                 joint: Some("hand \"r\"".to_owned()),
             }),
+            sequence: Some(KeptSequence::Playing(Box::new(KeptPlay {
+                sequence: "arrival".to_owned(),
+                time: 2.1,
+                speed: 0.5,
+                over: false,
+                roles: BTreeMap::from([("Guard 1".to_owned(), 7), ("Boat".to_owned(), 1 << 50)]),
+                made: BTreeSet::from([1 << 50]),
+                places: BTreeMap::from([(7, (at, Some(Tie::default()))), (8, (at, None))]),
+            }))),
         };
         let up = Member {
             limp: Some(KeptLimp::Up),
             tie: Some(Tie::default()),
+            sequence: Some(KeptSequence::Ended),
             ..Member::default()
         };
         let kept = Kept {

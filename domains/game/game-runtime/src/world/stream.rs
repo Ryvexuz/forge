@@ -730,6 +730,9 @@ impl World {
             if let Some(limp) = &member.limp {
                 self.restore_limp(*id, limp)?;
             }
+            if let Some(sequence) = &member.sequence {
+                self.restore_sequence(*id, sequence);
+            }
             if let Some(goal) = &member.walk {
                 self.walk_restore(*id, goal.clone());
             }
@@ -855,6 +858,10 @@ impl World {
                 broken: self.bodies.broken_state(id),
                 joint: self.kept_joint(id),
                 limp: self.kept_limp(id),
+                sequence: {
+                    let starts = entity.components.sequence.as_ref();
+                    self.sequences.kept(id, starts.is_some_and(|s| s.start))
+                },
                 tie,
             };
             if member != Member::default() {
@@ -908,9 +915,9 @@ impl World {
             }
         }
         if self.party.side.shows
-            && let Some(camera) = self.entities.camera()
+            && let Some(camera) = self.eye()
         {
-            now.insert(None, camera.world().translation);
+            now.insert(None, camera.translation);
         }
         let before = std::mem::replace(&mut self.stream.before, now.clone());
         let mut out: Vec<Source> = now

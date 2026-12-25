@@ -3,9 +3,11 @@
 
 use foundation::transform::Transform;
 use game_runtime::world::NetSettings;
+use game_script::SequenceHost as _;
 
 use super::breaking::{table as breaking_table, tell};
 use super::*;
+use crate::sequences::write;
 use crate::support::stick;
 
 fn yard(name: &str, line: Conditions, rest: &str, scripts: &[(&str, &str)]) -> Table {
@@ -347,5 +349,65 @@ fn a_crate_that_breaks_while_it_is_pushed_is_left_to_the_server() {
     let report = table.guests[0].net_report().unwrap();
     println!("{before:?}\n{then:?}\n{report:?}");
     assert_eq!(report.pushed_compared, then.pushed_compared);
+    same_world(&table.server, &table.guests[0]);
+}
+
+/// A cutscene takes the crate that somebody pushes, and gives it back.
+#[test]
+fn a_cutscene_takes_a_crate_that_is_pushed() {
+    let scene = r#"{ "format": "sequence", "version": 1, "length": 1.5, "ends": "back",
+        "roles": [{ "name": "Crate", "position": [0, [[0, 0.5], [0.5, 3]], -8] }] }"#;
+    let body = arena(&format!(
+        "{}entity 50 \"Scene\"\n  sequence scene\n  role \"Crate\" 1\n",
+        crate_at(1, 0.0, -6.0)
+    ));
+    let settings = NetSettings::default();
+    let mut table = Table::build("push-scene", bad_line(), settings, None, |folder| {
+        write(folder, &[("scene", scene.to_owned())], &body)
+    });
+    table.join(1);
+    table.all_playing();
+    table.wait(120);
+    go(&mut table, 0, 0.0, -3.0);
+    let push = |table: &mut Table, frames: usize| {
+        for _ in 0..frames {
+            steer(table, 0, Vec3::new(0.0, 0.0, -30.0));
+            table.frame();
+        }
+        table.guests[0].net_report().unwrap().pushed_compared
+    };
+    assert!(push(&mut table, 70) > 10);
+    let request = game_script::SequenceRequest::default();
+    let world = table.server.world_mut();
+    world.play_sequence(50, request).unwrap();
+    let playing = |game: &Game| game.world().sequence(50).is_some();
+    let mut frames = 0;
+    while !playing(&table.guests[0]) {
+        push(&mut table, 1);
+        frames += 1;
+        assert!(frames < 60, "it never plays");
+    }
+    stick(&mut table.guests[0], 0.0, 0.0);
+    table.wait(2);
+    let taken = push(&mut table, 0);
+    table.wait(50);
+    let shown = drawn(&table.guests[0], 1).translation;
+    assert!(
+        (shown - Vec3::new(0.0, 3.0, -8.0)).length() < 0.01,
+        "{shown:?}"
+    );
+    assert_eq!(push(&mut table, 0), taken);
+    table.until(200, "it is over", |table| {
+        !playing(&table.guests[0]) && !playing(&table.server)
+    });
+    table.wait(120);
+    same_world(&table.server, &table.guests[0]);
+    go(&mut table, 0, 0.0, -3.0);
+    let before = push(&mut table, 0);
+    let after = push(&mut table, 90);
+    println!("{taken} compared before, {before} then, {after} in the end");
+    assert!(after > before + 10, "{before} {after}");
+    stick(&mut table.guests[0], 0.0, 0.0);
+    table.wait(240);
     same_world(&table.server, &table.guests[0]);
 }

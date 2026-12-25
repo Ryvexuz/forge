@@ -527,6 +527,11 @@ pub trait GameHost {
         None
     }
 
+    /// Cutscenes, for `entity:play_sequence`. A game without them answers `None`.
+    fn sequences(&mut self) -> Option<&mut dyn crate::SequenceHost> {
+        None
+    }
+
     /// Figures that fall down, for `entity:go_limp`. A game without them answers `None`.
     fn limp(&mut self) -> Option<&mut dyn crate::LimpHost> {
         None
