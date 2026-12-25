@@ -508,8 +508,62 @@ the longest steps:
 The first lines are parts of the engine and add up to the step. Those with the name of a script belong to
 `scripts`, except `frame_update`, which runs between the steps. The longest steps are numbered from
 the first step that was measured; parts under 0.05 ms are left out of them. What the engine does when a script asks for
-it, such as a ray, counts as time of the script. In a window the picture gets smaller by itself when the GPU
-needs more than 8 ms.
+it, such as a ray, counts as time of the script. In a window the scene gets fewer pixels when the GPU takes
+longer than the [player allows](#quality-of-the-picture).
+
+## Quality of the picture
+
+A player decides how good the picture is and how long the graphics card may take for it. The settings menu
+of a game sets both, and so does the command line:
+
+| Script | Command line | |
+|---|---|---|
+| `game.set_quality("medium")` | `--quality medium` | `low`, `medium`, `high` or `best`. `high` at first |
+| `game.set_gpu_time(12)` | `--gpu-time 12` | Milliseconds from 1 to 1000. 8 at first, which is half of the time at 60 Hz |
+| `game.set_gpu_time(nil)` | `--gpu-time unlimited` | Every picture has all its pixels |
+
+When a picture takes longer than that, the scene is drawn with fewer pixels and made larger. Menus always
+have all of them.
+
+| | low | medium | high | best |
+|---|---|---|---|---|
+| Shadows of the sun, texels along a side | 1024 | 1536 | 2048 | 2048 |
+| They get softer with distance | – | – | yes | yes |
+| Less light in corners and gaps | – | yes | yes | yes |
+| Bright things shine over their edges | – | yes | yes | yes |
+| Shadow maps of lamps, texels along a side | 256 | 512 | 1024 | 1024 |
+| How many of those are drawn again in a picture | 2 | 6 | 24 | all |
+| A wave of Foundry on a Radeon 740M | 10.5 ms | 12.7 ms | 14.0 ms | 14.1 ms |
+
+That is the busiest moment of [Foundry](../examples/foundry) with 1920 × 1080 pixels and no limit. At `high`,
+the soft shadows take 0.6 ms of it, less light in corners 1.1 ms and shining edges 0.5 ms. A lamp only costs
+more when it casts shadows, and none does there. With a limit it ends like this:
+
+| | Pixels | The GPU took |
+|---|---|---|
+| `high`, 8 ms | 1152 × 648 | 7.5 ms |
+| `low`, 8 ms | 1306 × 734 | 6.4 ms |
+| `high`, 12 ms | 1478 × 832 | 9.5 ms |
+
+Where the time goes at three places in that wave and in a level with almost nothing in it, in milliseconds at
+`high`:
+
+| | Front | Side | Back | Empty |
+|---|---|---|---|---|
+| Shadows of the sun, middle distance | 1.0 | 1.2 | 1.1 | 0.2 |
+| Shadows of the sun, near | 1.2 | 1.3 | 1.3 | 0.2 |
+| Depth | 1.2 | 1.0 | 1.5 | 0.0 |
+| Less light in corners and gaps | 0.9 | 0.9 | 0.9 | 0.3 |
+| Solid surfaces with their light | 6.5 | 4.8 | 6.1 | 0.4 |
+| Particles and glass | 0.3 | 0.3 | 1.0 | – |
+| From samples to pixels | 0.7 | 0.7 | 0.7 | 0.5 |
+| Shining edges | 0.5 | 0.5 | 0.6 | 0.5 |
+| Tone and what lies on top | 0.7 | 0.7 | 0.7 | 0.6 |
+| All of it | 13.4 | 11.7 | 14.4 | 2.8 |
+
+To measure a game of your own, use `measure` with `quality` and `gpu-time` in a [rehearsal](#rehearsals). A
+graphics card lowers its clock when it has little to do, and then the same work takes about twice as long, so
+only compare numbers from the same kind of run.
 
 ## Packages
 
