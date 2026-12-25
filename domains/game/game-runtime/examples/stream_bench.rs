@@ -126,25 +126,31 @@ fn cross(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     let count = (options.seconds / STEP) as usize;
     let mut times = Vec::with_capacity(count);
     let mut drawing = Vec::new();
-    // Its number, its time and how much of it was for models.
-    let mut slowest = (0, 0.0, 0.0);
+    let mut frames = Vec::with_capacity(count);
     let (mut most_memory, mut most_bytes, mut most_entities, mut still) = (0, 0, 0, 0);
     let begin = Instant::now();
     for n in 0..count {
         let frame = Instant::now();
+        let queued = queued();
         still += usize::from(game.frame(STEP)? == 0);
-        times.push(frame.elapsed().as_secs_f64() * 1000.0);
+        let mut spent = Spent {
+            game: frame.elapsed().as_secs_f64() * 1000.0,
+            groups: game.world().parts_report().last.as_secs_f64() * 1000.0,
+            ..Spent::default()
+        };
+        times.push(spent.game);
         if let Some(painter) = &mut painter {
             let frame = Instant::now();
             painter.draw(&game)?;
             let time = frame.elapsed().as_secs_f64() * 1000.0;
-            if time > slowest.1 {
-                slowest = (n, time, painter.models);
-            }
+            (spent.drawing, spent.models) = (time, painter.models);
+            spent.waiting = painter.waiting;
             drawing.push(time);
         } else {
             std::hint::black_box(game.picture());
         }
+        spent.queued = self::queued() - queued;
+        frames.push(spent);
         if n % 60 == 0 {
             most_memory = most_memory.max(memory());
             let report = game.world().parts_report();
@@ -169,9 +175,8 @@ fn cross(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     tell("frame", &mut times);
     if !drawing.is_empty() {
         tell("drawing", &mut drawing);
-        let (n, time, models) = slowest;
-        println!("slowest: number {n} with {time:.1} ms, {models:.1} of them for models");
     }
+    compare(&frames);
     if let (Some(painter), Some(file)) = (&mut painter, &options.picture) {
         painter.write(&game, file)?;
     }
@@ -188,6 +193,70 @@ fn cross(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Milliseconds of the main thread in one frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct Spent {
+    game: f64,
+    /// Of these, for groups of entities that come and go.
+    groups: f64,
+    drawing: f64,
+    /// Of these, for models that come and go.
+    models: f64,
+    /// Of these, until the graphics card was done with the frame before the last.
+    waiting: f64,
+    /// Of all this, while other programs had the processor.
+    queued: f64,
+}
+
+/// Says how much longer frames are than those around them, a second to each side, and whether that
+/// is because something was loaded. What there is to draw changes on the way, so one median for all
+/// of it would say little.
+fn compare(frames: &[Spent]) {
+    const AROUND: usize = 60;
+    const MUCH: f64 = 4.0;
+    let whole = |f: &Spent| f.game + f.drawing;
+    let loading = |f: &Spent| f.groups + f.models;
+    let median = |values: &mut Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    let mut over: Vec<(f64, usize)> = (0..frames.len())
+        .map(|n| {
+            let near = &frames[n.saturating_sub(AROUND)..(n + AROUND + 1).min(frames.len())];
+            let usual = median(&mut near.iter().map(whole).collect());
+            (whole(&frames[n]) - usual, n)
+        })
+        .collect();
+    over.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let much: Vec<_> = over.iter().filter(|(more, _)| *more > MUCH).collect();
+    // Without what it spent on loading, it would not be one of them.
+    let to_blame = |(more, n): &&&(f64, usize)| more - loading(&frames[*n]) <= MUCH;
+    println!(
+        "{} of {} frames took over {MUCH} ms more than those around them, {} of them because of \
+         loading",
+        much.len(),
+        frames.len(),
+        much.iter().filter(to_blame).count()
+    );
+    let mut loads: Vec<f64> = frames.iter().map(loading).collect();
+    tell("loading", &mut loads);
+    for (more, n) in over.iter().take(8) {
+        let Spent {
+            game,
+            groups,
+            drawing,
+            models,
+            waiting,
+            queued,
+        } = frames[*n];
+        println!(
+            "  frame {n:>5}: {more:>5.1} ms more. Game {game:.1} with {groups:.1} for groups, \
+             drawing {drawing:.1} with {models:.1} for models and {waiting:.1} of waiting, \
+             {queued:.1} without a processor"
+        );
+    }
+}
+
 fn tell(what: &str, times: &mut [f64]) {
     let slow = times.iter().filter(|ms| **ms > 16.7).count();
     times.sort_by(f64::total_cmp);
@@ -199,6 +268,13 @@ fn tell(what: &str, times: &mut [f64]) {
         at(0.999),
         at(1.0)
     );
+}
+
+/// Milliseconds that this thread has waited for a processor so far, if the system says.
+fn queued() -> f64 {
+    let stat = fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    let number = stat.split(' ').nth(1).and_then(|n| n.parse::<f64>().ok());
+    number.unwrap_or(0.0) / 1e6
 }
 
 /// What this process has in memory, in MiB, as far as the system says.
@@ -428,6 +504,7 @@ fn rock(random: &mut Random) -> Result<Vec<u8>, String> {
 mod painter {
     //! Draws without a window, on the adapter that `WGPU_ADAPTER_NAME` names.
 
+    use std::collections::VecDeque;
     use std::path::Path;
     use std::time::Instant;
 
@@ -439,6 +516,12 @@ mod painter {
         show: Show,
         /// Milliseconds for new models in the last frame.
         pub models: f64,
+        /// Milliseconds that the last frame waited for the graphics card.
+        pub waiting: f64,
+        /// The frames that the card may not have finished. As with a window, there are never more
+        /// than two of them. Without a limit, any small thing the card is given would wait for all
+        /// that is in its queue.
+        under_way: VecDeque<gpu::wgpu::SubmissionIndex>,
     }
 
     impl Painter {
@@ -451,6 +534,8 @@ mod painter {
                 capture,
                 show: Show::default(),
                 models: 0.0,
+                waiting: 0.0,
+                under_way: VecDeque::new(),
             })
         }
 
@@ -463,7 +548,20 @@ mod painter {
             let shown = self.show.frame(&game.picture(), 0.0, |frame| {
                 capture.draw(frame, size.0, size.1)
             });
-            shown.map_err(|e| e.to_string())
+            shown.map_err(|e| e.to_string())?;
+            let ctx = self.capture.renderer().context();
+            self.under_way.push_back(gpu::submit(&ctx.queue, []));
+            self.waiting = 0.0;
+            if self.under_way.len() > 2 {
+                let start = Instant::now();
+                let wait = gpu::wgpu::PollType::Wait {
+                    submission_index: self.under_way.pop_front(),
+                    timeout: None,
+                };
+                ctx.device.poll(wait).map_err(|e| e.to_string())?;
+                self.waiting = start.elapsed().as_secs_f64() * 1000.0;
+            }
+            Ok(())
         }
 
         pub fn write(&mut self, game: &Game, file: &Path) -> Result<(), String> {

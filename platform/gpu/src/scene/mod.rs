@@ -3,7 +3,8 @@
 //! What stays on the GPU comes in pieces that can be changed one by one:
 //!
 //! - A [`Model`] is a glTF file with its own materials and textures. [`SceneRenderer::add_model`]
-//!   returns a [`ModelId`] that stays valid until the model is removed.
+//!   returns a [`ModelId`] that stays valid until the model is removed. A [`ModelLoader`] does the
+//!   same on another thread, for games that must not pause.
 //! - A [`Ground`] is a grid of heights covered with up to eight layers. A brush can change any
 //!   rectangle of it on every frame, with [`SceneRenderer::set_heights`] and
 //!   [`SceneRenderer::set_ground_mix`].
@@ -34,6 +35,7 @@ mod governor;
 mod grass;
 mod ground;
 mod light;
+mod loading;
 mod marks;
 mod model;
 mod models;
@@ -52,6 +54,7 @@ pub use describe::{
 };
 pub use ground::{Ground, GroundId, GroundLayer, GroundMix, MAX_GROUND_LAYERS, Region};
 pub use light::MAX_LAMP_TILES;
+pub use loading::{LoadedModel, ModelLoader};
 pub use model::{Model, Picture};
 pub use models::ModelId;
 pub use renderer::{Detail, SceneRenderer, SceneStats};

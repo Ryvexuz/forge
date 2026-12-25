@@ -40,8 +40,8 @@ const JUMP: f32 = 8.0;
 /// Things to collide with that are nearer than this many metres have to be there before time goes
 /// on, or somebody falls through them.
 const NEAR: f32 = 48.0;
-/// Time per frame for waking up and putting away.
-const BUDGET: Duration = Duration::from_millis(2);
+/// Time per frame for waking up and putting away. Physics needs about as much again for what came.
+const BUDGET: Duration = Duration::from_millis(1);
 /// Events that wait for an entity that sleeps.
 const MOST_EVENTS: usize = 16;
 /// Slower than this counts as standing still, in metres per second.
@@ -69,6 +69,8 @@ pub struct PartsReport {
     pub held: u64,
     /// The longest time that one frame spent on this.
     pub longest: Duration,
+    /// What the last frame spent on it.
+    pub last: Duration,
 }
 
 /// Something that keeps its surroundings loaded.
@@ -419,6 +421,7 @@ impl World {
             models: self.assets.models().count(),
             bytes: self.assets.bytes(),
             longest: stream.report.longest.max(stream.spent),
+            last: stream.spent,
             ..stream.report
         }
     }

@@ -9,6 +9,7 @@ use super::renderer::{
 };
 use crate::GpuContext;
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub(super) const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The same at half the size, without alpha. Steps are 1/64 of the value, 1/32 for blue.
@@ -22,6 +23,7 @@ pub(super) const DISTANCE: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 pub(super) const OCCLUSION: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 pub(super) const SAMPLES: u32 = 4;
 
+#[derive(Clone)]
 pub(super) struct Layouts {
     pub caster: wgpu::BindGroupLayout,
     pub frame: wgpu::BindGroupLayout,
@@ -698,13 +700,14 @@ pub(super) enum Stage {
 pub(super) const MASK: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
 
 /// Pipelines for models, made when a model first needs them, and what turns pictures into
-/// textures.
+/// textures. Copies share what one of them has made, also on other threads.
+#[derive(Clone)]
 pub(super) struct ModelPipelines {
     model: wgpu::ShaderModule,
     cutout: wgpu::ShaderModule,
     bloom: wgpu::ShaderModule,
     light: wgpu::TextureFormat,
-    made: BTreeMap<(Stage, ModelKey), wgpu::RenderPipeline>,
+    made: Arc<Mutex<BTreeMap<(Stage, ModelKey), wgpu::RenderPipeline>>>,
     /// Average a texture into the next level, in linear light, sRGB and that of the scene.
     halve: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     smooth: wgpu::Sampler,
@@ -725,7 +728,7 @@ impl ModelPipelines {
             cutout: module(device, "cutout"),
             bloom: module(device, "bloom"),
             light,
-            made: BTreeMap::new(),
+            made: Arc::default(),
             halve: Vec::new(),
             smooth: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("halve"),
@@ -769,7 +772,7 @@ impl ModelPipelines {
     }
 
     /// Makes what a part needs before it is first drawn.
-    pub(super) fn prepare(&mut self, device: &wgpu::Device, layouts: &Layouts, key: ModelKey) {
+    pub(super) fn prepare(&self, device: &wgpu::Device, layouts: &Layouts, key: ModelKey) {
         self.need(device, layouts, Stage::Scene, key);
         if key.features & (BLENDED | THROUGH) == 0 {
             self.need(device, layouts, Stage::Depth, key);
@@ -798,19 +801,25 @@ impl ModelPipelines {
         }
     }
 
-    pub(super) fn get(&self, stage: Stage, key: ModelKey) -> Option<&wgpu::RenderPipeline> {
-        self.made.get(&(stage, Self::relevant(stage, key)))
+    pub(super) fn get(&self, stage: Stage, key: ModelKey) -> Option<wgpu::RenderPipeline> {
+        self.made()
+            .get(&(stage, Self::relevant(stage, key)))
+            .cloned()
+    }
+
+    fn made(&self) -> MutexGuard<'_, BTreeMap<(Stage, ModelKey), wgpu::RenderPipeline>> {
+        self.made.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn need(
-        &mut self,
+        &self,
         device: &wgpu::Device,
         layouts: &Layouts,
         stage: Stage,
         key: ModelKey,
     ) {
         let key = Self::relevant(stage, key);
-        if self.made.contains_key(&(stage, key)) {
+        if self.made().contains_key(&(stage, key)) {
             return;
         }
         use wgpu::VertexStepMode::{Instance, Vertex};
@@ -903,7 +912,10 @@ impl ModelPipelines {
                 ..scene
             },
         };
-        self.made.insert((stage, key), recipe.build(device));
+        // This takes long, so nobody has to wait for the list meanwhile. Two threads may make the
+        // same, and one of them is dropped.
+        let built = recipe.build(device);
+        self.made().entry((stage, key)).or_insert(built);
     }
 
     /// Fills all levels of a texture below the first by averaging the one above.
@@ -949,6 +961,20 @@ impl ModelPipelines {
         }
     }
 
+    /// A texture with all its levels, which are still empty.
+    pub(super) fn picture(
+        device: &wgpu::Device,
+        (width, height): (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> wgpu::Texture {
+        use wgpu::TextureUsages as Usage;
+        let levels = width.max(height).ilog2() + 1;
+        device.create_texture(&wgpu::TextureDescriptor {
+            usage: Usage::TEXTURE_BINDING | Usage::COPY_DST | Usage::RENDER_ATTACHMENT,
+            ..texture("model picture", extent(width, height, 1), format, levels)
+        })
+    }
+
     /// Makes a texture with all its levels from RGBA pixels.
     pub(super) fn upload(
         &self,
@@ -958,12 +984,7 @@ impl ModelPipelines {
         format: wgpu::TextureFormat,
         rgba: &[u8],
     ) -> wgpu::TextureView {
-        use wgpu::TextureUsages as Usage;
-        let levels = width.max(height).ilog2() + 1;
-        let made = ctx.device.create_texture(&wgpu::TextureDescriptor {
-            usage: Usage::TEXTURE_BINDING | Usage::COPY_DST | Usage::RENDER_ATTACHMENT,
-            ..texture("model picture", extent(width, height, 1), format, levels)
-        });
+        let made = Self::picture(&ctx.device, (width, height), format);
         ctx.queue.write_texture(
             made.as_image_copy(),
             rgba,
@@ -976,7 +997,7 @@ impl ModelPipelines {
         );
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         self.halve(ctx, layouts, &mut encoder, &made);
-        ctx.queue.submit(Some(encoder.finish()));
+        crate::submit(&ctx.queue, Some(encoder.finish()));
         made.create_view(&Default::default())
     }
 }

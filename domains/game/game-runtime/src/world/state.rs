@@ -122,7 +122,10 @@ impl World {
             seed,
         } = setup;
         let mut world = Self {
-            bodies: Bodies::new(Vec3::from_array(level.document.world.gravity))?,
+            bodies: Bodies::new(
+                Vec3::from_array(level.document.world.gravity),
+                level.map.crowd,
+            )?,
             assets: Assets::new(files.clone(), crew.clone(), &level),
             stream: Stream::new(&level.document, smooth),
             far: Far::new(level.document.world.parts, &level.map),
@@ -163,7 +166,10 @@ impl World {
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
         self.far = Far::new(level.document.world.parts, &level.map);
         self.assets = Assets::new(self.files.clone(), self.crew.clone(), &level);
-        self.bodies = Bodies::new(Vec3::from_array(level.document.world.gravity))?;
+        self.bodies = Bodies::new(
+            Vec3::from_array(level.document.world.gravity),
+            level.map.crowd,
+        )?;
         self.level = level;
         self.entities = Entities::default();
         self.animations.clear();

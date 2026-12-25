@@ -10,9 +10,10 @@ use super::light::{
     CASCADES, Cascade, LAMP_LAYERS, MAP_SIZE, MAX_LAMP_TILES, PARALLEL_REACH_M, Tile, View,
     cascades, depth_range, one_cascade,
 };
+use super::loading::{LoadedModel, ModelLoader};
 use super::marks::{Canvas, Marks, Mask, covered};
 use super::model::{Model, half_box, pack_direction, sphere, stretch, turned_box};
-use super::models::{Drawn, ModelBatch, ModelId, Models};
+use super::models::{Drawn, ModelBatch, ModelId, Models, Shelved};
 use super::pipelines::{
     COMPACT, DEPTH, DISTANCE, HDR, Layouts, ModelPipelines, OCCLUSION, Pipelines, SAMPLES, SHADOW,
     Stage, source,
@@ -581,6 +582,7 @@ impl SceneRenderer {
         let loaded = upload_world(&ctx, &layouts, &World::default());
         let anisotropy = if compact { 2 } else { 4 };
         let models = ModelPipelines::new(device, &layouts, light);
+        let loader = ModelLoader::new(&ctx, &layouts, models, anisotropy);
         let blurrer = Blurrer::new(device, source("surroundings"), globals.clone());
         Self {
             globals_only: bind(
@@ -602,7 +604,7 @@ impl SceneRenderer {
             noise,
             split_sum,
             loaded,
-            models: Models::new(&ctx, models, source("pose"), anisotropy),
+            models: Models::new(device, loader, source("pose")),
             grounds: Grounds::default(),
             marks: Marks::new(format),
             painted: blurrer.blank(&ctx),
@@ -692,23 +694,59 @@ impl SceneRenderer {
     }
 
     /// Uploads a model. Place it with [`Frame::models`].
+    ///
+    /// All of it happens before this returns. See [`Self::loader`] for a way that takes next to no
+    /// time here.
     pub fn add_model(&mut self, model: &Model) -> Result<ModelId, GpuError> {
-        self.check()?;
-        self.check_model(model)?;
-        let ctx = self.ctx.clone();
-        guarded(&ctx, || self.models.add(&ctx, &self.layouts, model))
+        let shelved = self.shelve(model)?;
+        Ok(self.models.add(shelved))
     }
 
     /// Puts another model in the place of one. Its id stays the same.
     pub fn replace_model(&mut self, id: ModelId, model: &Model) -> Result<(), GpuError> {
         self.check()?;
-        self.check_model(model)?;
         if !self.models.holds(id) {
             return Err(GpuError::InvalidInput(format!("{id:?} has been removed")));
         }
-        let ctx = self.ctx.clone();
+        let shelved = self.shelve(model)?;
         self.far_shadow = None;
-        guarded(&ctx, || self.models.replace(&ctx, &self.layouts, id, model))
+        self.models.replace(id, shelved);
+        Ok(())
+    }
+
+    fn shelve(&mut self, model: &Model) -> Result<Shelved, GpuError> {
+        self.check()?;
+        let mut loaded = self.models.loader().load(model)?;
+        let mut all = u64::MAX;
+        guarded(&self.ctx, || loaded.send(&mut all))?;
+        let missing = || GpuError::InvalidInput("a model without an end".into());
+        loaded.finished().ok_or_else(missing)
+    }
+
+    /// Makes models ready on other threads, for [`Self::take_model`].
+    #[must_use]
+    pub fn loader(&self) -> ModelLoader {
+        self.models.loader().clone()
+    }
+
+    /// Lets the graphics card copy more of a model that [`ModelLoader::load`] has prepared, and
+    /// returns its id once all of it is there. Call it on every frame until then.
+    ///
+    /// `budget` is how many bytes the card may still copy in this frame. It goes down by what this
+    /// uses, the last piece may be larger than what is left, and at zero nothing happens. A few
+    /// megabytes take well below a millisecond on any card.
+    pub fn take_model(
+        &mut self,
+        model: &mut LoadedModel,
+        budget: &mut u64,
+    ) -> Result<Option<ModelId>, GpuError> {
+        self.check()?;
+        if !model.is_for(&self.ctx) {
+            let message = "a model was prepared for another graphics card";
+            return Err(GpuError::InvalidInput(message.into()));
+        }
+        guarded(&self.ctx, || model.send(budget))?;
+        Ok(model.finished().map(|shelved| self.models.add(shelved)))
     }
 
     /// Frees a model. Its id is never used again, and removing it twice does nothing.
@@ -771,27 +809,6 @@ impl SceneRenderer {
         let ctx = self.ctx.clone();
         let done = guarded(&ctx, || self.grounds.set_mix(&ctx, id, region, shares))?;
         done.map_err(GpuError::InvalidInput)
-    }
-
-    fn check_model(&self, model: &Model) -> Result<(), GpuError> {
-        let limits = &self.ctx.limits;
-        let largest = model.largest_picture();
-        if largest > limits.max_texture_dimension_2d {
-            return Err(GpuError::InvalidInput(format!(
-                "a picture {largest} pixels wide or high is too large for this graphics card"
-            )));
-        }
-        let bytes = model.largest_buffer();
-        if bytes
-            > limits
-                .max_buffer_size
-                .min(limits.max_storage_buffer_binding_size)
-        {
-            return Err(GpuError::InvalidInput(format!(
-                "a model with {bytes} bytes of one kind is too large for this graphics card"
-            )));
-        }
-        Ok(())
     }
 
     /// Prepares the picture that [`super::Sky::panorama`] surrounds the scene with. `None` frees
@@ -1792,7 +1809,7 @@ fn pack_instance(instance: &Instance) -> PackedInstance {
 }
 
 /// Runs GPU work and turns anything the device rejects into an error.
-fn guarded<T>(ctx: &GpuContext, work: impl FnOnce() -> T) -> Result<T, GpuError> {
+pub(super) fn guarded<T>(ctx: &GpuContext, work: impl FnOnce() -> T) -> Result<T, GpuError> {
     let memory = ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let invalid = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let out = work();

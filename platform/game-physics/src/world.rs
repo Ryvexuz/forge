@@ -75,6 +75,15 @@ pub struct World {
     pub(crate) events: Vec<ContactEvent>,
 }
 
+/// What never moves needs no mass. Rapier would add it up from all triangles of a mesh in the step
+/// after it was added, which takes longer than all the rest of that step.
+fn weightless(kind: Kind, collider: ColliderBuilder) -> ColliderBuilder {
+    match kind {
+        Kind::Static | Kind::Sensor => collider.density(0.0),
+        _ => collider,
+    }
+}
+
 impl World {
     pub fn new(config: Config) -> Result<Self, Error> {
         if !finite(config.gravity) {
@@ -83,7 +92,11 @@ impl World {
         if config.solver_iterations == 0 {
             return Err(Error::Invalid("solver iterations"));
         }
-        let mut rapier = PhysicsWorld::new();
+        let mut rapier = PhysicsWorld {
+            bodies: RigidBodySet::with_capacity(config.room),
+            colliders: ColliderSet::with_capacity(config.room),
+            ..PhysicsWorld::new()
+        };
         rapier.gravity = vector(config.gravity);
         rapier.integration_parameters.num_solver_iterations = config.solver_iterations;
         // Without its own pool Rapier would use every core through Rayon's
@@ -198,7 +211,7 @@ impl World {
             types |=
                 ActiveCollisionTypes::KINEMATIC_FIXED | ActiveCollisionTypes::KINEMATIC_KINEMATIC;
         }
-        let collider = collider
+        let collider = weightless(kind, collider)
             .sensor(kind == Kind::Sensor)
             .active_events(ActiveEvents::COLLISION_EVENTS)
             .active_collision_types(types)
@@ -480,7 +493,7 @@ impl World {
             .colliders
             .get(collider)
             .ok_or(Error::Unknown(id))?;
-        let mut replacement = ColliderBuilder::new(geometry)
+        let mut replacement = weightless(kind, ColliderBuilder::new(geometry))
             .translation(vector(offset))
             .friction(old.friction())
             .restitution(old.restitution())
@@ -700,5 +713,48 @@ impl World {
             }
         }
         hash
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{QueryFilter, Shape};
+
+    /// The mass itself is of no use to anybody, but adding it up made every step slow in which
+    /// meshes came into the world.
+    #[test]
+    fn nobody_weighs_what_never_moves() {
+        let mut world = World::new(Config::default()).unwrap();
+        let shape = Shape::Box(Vec3::new(1.0, 1.0, 1.0));
+        let bodies = [
+            (BodyType::Static, 0.0),
+            (BodyType::Sensor, 0.0),
+            (BodyType::Dynamic { mass: 3.0 }, 3.0),
+        ];
+        for (id, (body, _)) in (0..).zip(bodies) {
+            let at = Vec3::new(id as f32 * 9.0, 0.0, 0.0);
+            let spec = BodySpec::new(shape.clone(), body, at);
+            world.add(id, &spec).unwrap();
+        }
+        for round in 0..2 {
+            world.step(1.0 / 60.0).unwrap();
+            for (id, (_, mass)) in (0..).zip(bodies) {
+                let body = world.rapier.bodies.get(world.entities[&id].body).unwrap();
+                assert!((body.mass() - mass).abs() < 1e-3, "{id} in round {round}");
+            }
+            for id in 0..3 {
+                world.set_scale(id, Vec3::new(2.0, 2.0, 2.0)).unwrap();
+            }
+        }
+        // They are there all the same.
+        let hit = world.raycast(
+            Vec3::new(0.0, 5.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            10.0,
+            &QueryFilter::default(),
+        );
+        assert_eq!(hit.map(|hit| hit.id), Some(0));
+        assert!(world.set_transform(0, Vec3::ZERO, Quat::IDENTITY).is_ok());
     }
 }

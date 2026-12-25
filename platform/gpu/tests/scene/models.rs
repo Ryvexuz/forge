@@ -111,7 +111,13 @@ impl File {
 
     /// An image of four texels, clamped and not filtered, as texture 0.
     fn picture(&mut self, texels: [[u8; 4]; 4]) {
-        let png = mediaio::png::export_rgba_png_bytes(2, 2, texels.as_flattened()).unwrap();
+        self.image(2, &texels, 9728);
+    }
+
+    /// The same for one that is `width` texels wide, with this filter where it is large.
+    fn image(&mut self, width: usize, texels: &[[u8; 4]], filter: u32) {
+        let (wide, rows) = (width as u32, (texels.len() / width) as u32);
+        let png = mediaio::png::export_rgba_png_bytes(wide, rows, texels.as_flattened()).unwrap();
         let (from, len, view) = (self.bin.len(), png.len(), self.count);
         write!(
             self.views,
@@ -119,10 +125,12 @@ impl File {
         )
         .unwrap();
         self.bin.extend(png);
+        // Between levels too, unless it is not filtered at all.
+        let small = if filter == 9728 { 9728 } else { 9987 };
         write!(
             self.more,
             r#","images":[{{"bufferView":{view},"mimeType":"image/png"}}],
-            "samplers":[{{"magFilter":9728,"minFilter":9728,"wrapS":33071,"wrapT":33071}}],
+            "samplers":[{{"magFilter":{filter},"minFilter":{small},"wrapS":33071,"wrapT":33071}}],
             "textures":[{{"source":0,"sampler":0}}]"#
         )
         .unwrap();
@@ -605,6 +613,71 @@ fn models_come_and_go_one_by_one() {
     }
     let frame = Frame::new(camera, surrounded(0.0));
     assert!(scene.capture(&frame, 64, 64).is_err());
+}
+
+#[test]
+fn models_come_in_pieces_from_another_thread() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let mut wall = Mesh::default();
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        wall.vertices.push(Vertex {
+            uv: [0.5 + 0.5 * x, 0.5 - 0.5 * y],
+            ..Vertex::new([x, y, 0.0], [0.0, 0.0, 1.0])
+        });
+    }
+    wall.indices = vec![0, 1, 2, 0, 2, 3];
+    // Eight bands down and across, and dots that only the smaller levels turn into an even tone.
+    let picture = |width: usize, rows: usize, dots: bool| {
+        let texel = |i: usize| {
+            let (x, y) = (i % width, i / width);
+            let band = |at: usize, of: usize| 40 + 20 * (at * 8 / of) as u8;
+            let green = if dots { (x + y) as u8 % 2 * 255 } else { 188 };
+            [band(y, rows), green, band(x, width), 255]
+        };
+        let paint = r#"{"extensions":{"KHR_materials_unlit":{}},"pbrMetallicRoughness":
+            {"baseColorTexture":{"index":0}}}"#;
+        let mut file = File::new(&wall, paint);
+        let texels: Vec<[u8; 4]> = (0..width * rows).map(texel).collect();
+        file.image(width, &texels, if dots { 9729 } else { 9728 });
+        file.read()
+    };
+    // Rows of 5,200 bytes, which is no multiple of 256, and more of them than one piece holds.
+    let large = picture(1300, 1100, true);
+    let loader = scene.renderer_mut().loader();
+    let mut loaded = std::thread::spawn(move || loader.load(&large).unwrap())
+        .join()
+        .unwrap();
+
+    let all = loaded.bytes_left();
+    assert!(all > 1300 * 1100 * 4, "{all}");
+    let renderer = scene.renderer_mut();
+    assert_eq!(renderer.take_model(&mut loaded, &mut 0).unwrap(), None);
+    assert_eq!(loaded.bytes_left(), all);
+    let mut frames = 1;
+    let id = loop {
+        let mut budget = 1;
+        let left = loaded.bytes_left();
+        if let Some(id) = renderer.take_model(&mut loaded, &mut budget).unwrap() {
+            break id;
+        }
+        assert!(budget == 0 && loaded.bytes_left() < left);
+        frames += 1;
+    };
+    assert!(frames >= 3, "{frames}");
+    assert_eq!(loaded.bytes_left(), 0);
+
+    let plain = renderer.add_model(&picture(8, 8, false)).unwrap();
+    let env = uniform(0.0);
+    let [got, want] =
+        [id, plain].map(|id| shot(&mut scene, front(2.0), &env, &[Placed::new(id, HERE)]));
+    for band in 0..64 {
+        let [x, y] = [band % 8, band / 8].map(|b| b * 16 + 5..b * 16 + 11);
+        let [got, want] = [&got, &want].map(|image| mean(image, x.clone(), y.clone()));
+        for (got, want) in got.iter().zip(want) {
+            assert!((got - want).abs() < 2.0, "band {band}: {got} for {want}");
+        }
+    }
 }
 
 #[test]

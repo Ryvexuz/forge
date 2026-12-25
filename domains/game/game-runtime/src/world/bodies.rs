@@ -31,9 +31,11 @@ impl std::fmt::Debug for Bodies {
 }
 
 impl Bodies {
-    pub fn new(gravity: Vec3) -> Result<Self, String> {
+    /// `room` is how many there will be, as far as anybody knows.
+    pub fn new(gravity: Vec3, room: usize) -> Result<Self, String> {
         let config = Config {
             gravity,
+            room,
             ..Config::default()
         };
         Ok(Self {

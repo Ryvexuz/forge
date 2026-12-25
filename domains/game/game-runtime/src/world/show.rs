@@ -6,13 +6,12 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
-    Camera, Clouds, Cone, Environment, Frame, Instance, Material, Mesh, ModelId, Panorama, Placed,
-    PointLight, SceneRenderer, Surface, Surrounded, Vertex, World,
+    Camera, Clouds, Cone, Environment, Frame, Instance, LoadedModel, Material, Mesh, ModelId,
+    Panorama, Placed, PointLight, SceneRenderer, Surface, Surrounded, Vertex, World,
 };
 use live_link::level_document::{LightKind, Sky};
 
@@ -30,15 +29,18 @@ const SUN: f32 = 1.6;
 const SKY: f32 = 0.3;
 /// Images for which a model has to keep its place to count as standing still again.
 const SETTLED: u8 = 60;
-/// Time per frame for handing models to the renderer, in a world that is loaded in parts.
-const UPLOADS: Duration = Duration::from_millis(2);
+/// Bytes that the graphics card may copy per frame, in a world that is loaded in parts. That is a
+/// fraction of a millisecond for the slowest cards and 240 MB per second.
+const UPLOADS: u64 = 4 << 20;
 /// Radius of a lamp in metres. The format does not have one.
 const LAMP: f32 = 0.05;
 
 /// What there is of a model to draw.
 enum Look {
-    /// Its pictures are being decoded beside the game.
-    Coming(Task<Result<gpu::scene::Model, String>>),
+    /// It is made ready beside the game.
+    Coming(Task<Result<LoadedModel, String>>),
+    /// The graphics card has a part of it.
+    Landing(Box<LoadedModel>),
     Ready(ModelId),
     /// The renderer cannot draw it.
     Missing,
@@ -50,6 +52,23 @@ impl Look {
             Self::Ready(id) => Some(*id),
             _ => None,
         }
+    }
+
+    /// Goes on with one that is on its way, as far as `budget` bytes allow.
+    fn further(self, renderer: &mut SceneRenderer, budget: &mut u64) -> Result<Self, String> {
+        let mut loaded = match self {
+            Self::Coming(task) => match task.poll() {
+                None => return Ok(Self::Coming(task)),
+                Some(done) => Box::new(done??),
+            },
+            Self::Landing(loaded) => loaded,
+            other => return Ok(other),
+        };
+        let taken = renderer.take_model(&mut loaded, budget);
+        Ok(match taken.map_err(|e| e.to_string())? {
+            Some(id) => Self::Ready(id),
+            None => Self::Landing(loaded),
+        })
     }
 }
 
@@ -145,8 +164,8 @@ impl Show {
     }
 
     /// The same for a world that is loaded in parts, where models come and go all the time. They
-    /// are made ready beside the game and handed over a few in each frame. Pictures leave them out
-    /// until then, and those for good that cannot be drawn.
+    /// are made ready beside the game and copied to the graphics card a little in each frame.
+    /// Pictures leave them out until then, and those for good that cannot be drawn.
     fn follow_models<'a>(
         &mut self,
         models: impl Iterator<Item = (&'a str, &'a Arc<Model>)>,
@@ -155,7 +174,7 @@ impl Show {
     ) {
         self.level = None;
         let mut old = std::mem::take(&mut self.models);
-        let begin = Instant::now();
+        let mut budget = UPLOADS;
         for (name, model) in models {
             let known = old.remove(name);
             let (known, other) = match known {
@@ -166,22 +185,16 @@ impl Show {
                 renderer.remove_model(id);
             }
             let look = known.unwrap_or_else(|| {
-                let model = model.clone();
-                Look::Coming(crew.run(move || gpu::scene::Model::from_document(&model.document)))
+                let (model, loader) = (model.clone(), renderer.loader());
+                Look::Coming(crew.run(move || {
+                    let look = gpu::scene::Model::from_document(&model.document)?;
+                    loader.load(&look).map_err(|e| e.to_string())
+                }))
             });
-            let look = match look {
-                Look::Coming(task) if begin.elapsed() < UPLOADS => match task.poll() {
-                    None => Look::Coming(task),
-                    Some(done) => {
-                        let done = done.and_then(|done| done);
-                        add_model(done, renderer).unwrap_or_else(|error| {
-                            self.notes.push(format!("model `{name}`: {error}"));
-                            Look::Missing
-                        })
-                    }
-                },
-                other => other,
-            };
+            let look = look.further(renderer, &mut budget).unwrap_or_else(|error| {
+                self.notes.push(format!("model `{name}`: {error}"));
+                Look::Missing
+            });
             self.models.insert(name.to_owned(), (model.clone(), look));
         }
         for id in old.into_values().filter_map(|(_, look)| look.id()) {

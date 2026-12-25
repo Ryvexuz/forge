@@ -88,6 +88,8 @@ pub struct Map {
     groups: BTreeMap<EntityId, Group>,
     /// Where to look from while nobody plays yet.
     pub start: Vec3,
+    /// Things to collide with that one player has around them where most of them are.
+    pub crowd: usize,
 }
 
 impl Map {
@@ -107,7 +109,10 @@ impl Map {
             children,
             groups: BTreeMap::new(),
             start: start(entities),
+            crowd: 0,
         };
+        let mut always = 0;
+        let mut solid: BTreeMap<Cell, usize> = BTreeMap::new();
         let cell = document.world.parts.map(|parts| parts.cell);
         let find = |id: EntityId| {
             let index = entities
@@ -119,11 +124,11 @@ impl Map {
             if entity.parent.is_some() {
                 continue;
             }
+            let members = map.members(document, *id);
+            let members: Vec<_> = members.into_iter().filter_map(find).collect();
             let home = match cell.filter(|_| !entity.always) {
                 None => Home::Always,
                 Some(cell) => {
-                    let members = map.members(document, *id);
-                    let members: Vec<_> = members.into_iter().filter_map(find).collect();
                     let at = entity.transform.translation;
                     let area = outline(&members, &size);
                     let near = Area::around(at, cell / 2.0);
@@ -134,9 +139,21 @@ impl Map {
                     }
                 }
             };
+            let solids = members.iter();
+            let solids = solids.filter(|entity| entity.components.collider.is_some());
+            match home {
+                Home::Cell(cell) => *solid.entry(cell).or_default() += solids.count(),
+                Home::Always | Home::Wide(_) => always += solids.count(),
+            }
             let layer = entity.layer.clone();
             map.groups.insert(*id, Group { home, layer });
         }
+        let around = document.world.parts.map_or(0, |parts| {
+            // On both sides, and one more for what was not put away yet.
+            let side = (parts.reach / parts.cell).ceil() as i32;
+            most_in_a_square(&solid, 2 * side + 3)
+        });
+        map.crowd = always + around;
         map
     }
 
@@ -207,6 +224,30 @@ impl Map {
         out.sort_unstable_by_key(|entity| entity.id);
         Ok(out)
     }
+}
+
+/// The largest sum of a square that is this many cells wide, wherever it lies.
+fn most_in_a_square(cells: &BTreeMap<Cell, usize>, width: i32) -> usize {
+    let columns: BTreeSet<i32> = cells.keys().map(|[x, _]| *x).collect();
+    let mut most = 0;
+    // The fullest square can be moved until it begins with something on both sides.
+    for x in columns {
+        let mut line: BTreeMap<i32, usize> = BTreeMap::new();
+        for ([_, z], count) in cells.range([x, i32::MIN]..[x.saturating_add(width), i32::MIN]) {
+            *line.entry(*z).or_default() += count;
+        }
+        let line: Vec<(i32, usize)> = line.into_iter().collect();
+        let (mut first, mut sum) = (0, 0);
+        for (z, count) in &line {
+            sum += count;
+            while line[first].0 <= z - width {
+                sum -= line[first].1;
+                first += 1;
+            }
+            most = most.max(sum);
+        }
+    }
+    most
 }
 
 /// The first active camera, else a place where players start.
@@ -375,5 +416,21 @@ mod tests {
         assert_eq!(Area::of_cell([-1, 1], 100.0).distance(at), 0.0);
         let far = Area::of_cell([0, 0], 100.0).distance(Vec3::new(103.0, 9.0, 104.0));
         assert!((far - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_fullest_square_is_found_wherever_it_lies() {
+        let cells: BTreeMap<Cell, usize> = [
+            ([-3, 0], 5),
+            ([-2, 1], 1),
+            ([0, 0], 4),
+            ([1, -1], 3),
+            ([2, 5], 9),
+        ]
+        .into();
+        for (width, most) in [(1, 9), (2, 9), (4, 10), (5, 13), (6, 19), (7, 22), (90, 22)] {
+            assert_eq!(most_in_a_square(&cells, width), most, "{width}");
+        }
+        assert_eq!(most_in_a_square(&BTreeMap::new(), 3), 0);
     }
 }
