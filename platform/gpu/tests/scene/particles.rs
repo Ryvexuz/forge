@@ -377,8 +377,11 @@ fn trails_are_as_wide_as_their_points_and_fade_along_them() {
     near(image.pixel(60, 40), shown([0.375; 3]), 3.0);
     near(image.pixel(140, 40), shown([0.125; 3]), 3.0);
     assert_eq!(image.pixel(60, 100), [0; 3]);
-    let wide = (0..200).filter(|&x| image.pixel(x, 140)[1] > 20).count();
-    assert!((18..=22).contains(&wide), "{wide}");
+    // As wide right after the corner at row 180 as at its end at row 100.
+    for y in [104, 140, 165] {
+        let wide = (0..200).filter(|&x| image.pixel(x, y)[1] > 20).count();
+        assert!((19..=21).contains(&wide), "{y}: {wide}");
+    }
     assert_eq!(scene.capture(&frame, 200, 200).unwrap().rgba, image.rgba);
 }
 
@@ -460,12 +463,19 @@ fn large_smoke_at_half_size_keeps_clean_edges() {
         let (a, b) = (half.pixel(x, y)[1], full.pixel(x, y)[1]);
         assert!(a.abs_diff(b) <= 2, "{x} {y}: {a} at half size, {b} at full");
     }
-    // Each pixel of the edge lies between the pole and the smoke.
+    // Each pixel of the edge lies between the pole and the smoke, but for the last bit, which noise
+    // rounds up or down.
     let row: Vec<u8> = (40..90).map(|x| half.pixel(x, 100)[1]).collect();
     let [dark, bright] = [half.pixel(100, 100)[1], half.pixel(56, 100)[1]];
     assert!(bright > dark + 60, "{bright} {dark}");
-    assert!(row.iter().all(|v| (dark..=bright).contains(v)), "{row:?}");
-    assert_eq!(half.pixel(131, 100)[1], dark, "the pole behind is hidden");
+    assert!(
+        row.iter().all(|v| (dark - 1..=bright + 1).contains(v)),
+        "{row:?}"
+    );
+    assert!(
+        half.pixel(131, 100)[1].abs_diff(dark) <= 1,
+        "the pole behind is hidden"
+    );
 }
 
 #[test]

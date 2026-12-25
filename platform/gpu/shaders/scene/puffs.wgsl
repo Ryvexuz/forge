@@ -143,6 +143,11 @@ fn vs_particle(@builtin(vertex_index) index: u32, @builtin(instance_index) insta
 const HAS_BEFORE: u32 = 0x40000000u;
 const HAS_AFTER: u32 = 0x80000000u;
 
+// The direction of a way as the eye sees it, across the line of sight.
+fn seen_along(way: vec3<f32>, toward: vec3<f32>, other: vec3<f32>) -> vec3<f32> {
+    return direction(way - toward * dot(way, toward), other);
+}
+
 // A stretch between two points of a trail. Neighbours share the direction of their common side.
 @vertex
 fn vs_ribbon(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> PuffOut {
@@ -152,17 +157,19 @@ fn vs_ribbon(@builtin(vertex_index) index: u32, @builtin(instance_index) instanc
     let end = index & 1u;
     let at = first + end * 9u;
     let pos = ends[end];
-    let step = direction(ends[1] - ends[0], vec3<f32>(0.0));
+    let toward = toward_eye(pos);
+    let step = seen_along(ends[1] - ends[0], toward, normalize(g.right.xyz));
     var way = step;
     if (end == 0u && (entry & HAS_BEFORE) != 0u) {
-        way = way + direction(ends[0] - vector(first - 9u), vec3<f32>(0.0));
+        way = way + seen_along(ends[0] - vector(first - 9u), toward, step);
     }
     if (end == 1u && (entry & HAS_AFTER) != 0u) {
-        way = way + direction(vector(first + 18u) - ends[1], vec3<f32>(0.0));
+        way = way + seen_along(vector(first + 18u) - ends[1], toward, step);
     }
-    let toward = toward_eye(pos);
-    let along = direction(way - toward * dot(way, toward), normalize(g.right.xyz));
-    let up = cross(toward, along);
+    let along = direction(way, step);
+    // A side that cuts a corner at an angle has to be longer to keep the trail as wide. Not without
+    // end where it turns back.
+    let up = cross(toward, along) / max(dot(along, step), 0.5);
     let width = points[at + 3u];
     let across = f32(index >> 1u) * 2.0 - 1.0;
     let away = dot(pos - g.eye.xyz, g.forward.xyz);
@@ -173,7 +180,7 @@ fn vs_ribbon(@builtin(vertex_index) index: u32, @builtin(instance_index) instanc
     let place = vec2<f32>(points[at + 8u], 0.5 - 0.5 * across);
     out.uv = vec4<f32>(place, place);
     out.blend = vec2<f32>(0.0, level_of(max(points[first + 3u], points[first + 12u]), away));
-    around(&out, 0.5 * (ends[0] + ends[1]), direction(step, along), up);
+    around(&out, 0.5 * (ends[0] + ends[1]), step, cross(toward, step));
     return out;
 }
 
