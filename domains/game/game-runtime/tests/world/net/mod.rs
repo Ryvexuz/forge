@@ -12,6 +12,7 @@ mod processes;
 mod rounds;
 mod shots;
 mod snapshots;
+mod time;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

@@ -392,7 +392,7 @@ fn the_same_seed_gives_the_same_game() {
             steps(&mut game, 1);
             for _ in 0..extra_frames {
                 let (scripts, world) = game.parts();
-                scripts.frame_update(world, 0.01);
+                scripts.frame_update(world, 0.01, 0.01);
             }
             sums.push(game.checksum());
         }

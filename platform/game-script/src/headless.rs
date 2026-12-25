@@ -19,6 +19,7 @@ use live_link::level_document::{
     ResolvedEntity, Shape,
 };
 
+use crate::clock::ClockHost;
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
     LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
@@ -94,6 +95,10 @@ pub struct World {
     /// in the files.
     pub screen_files: BTreeMap<String, Arc<ScreenDef>>,
     pub mouse_held: bool,
+    /// Scripts stopped the time.
+    pub paused: bool,
+    /// Scripts want the program to end.
+    pub ended: bool,
     /// Answers `net.host`, `net.join` and the like.
     pub desk: Option<Box<dyn MeetHost>>,
     /// Sounds that were started and not stopped, by handle.
@@ -278,6 +283,11 @@ impl HeadlessGame {
 
     /// Plays one fixed step and one frame, then carries out what the scripts asked of the level.
     pub fn step(&mut self) -> Result<(), String> {
+        if self.world.paused {
+            self.scripts.stand_still(&mut self.world);
+            self.scripts.frame_update(&mut self.world, 0.0, STEP);
+            return self.go_on();
+        }
         let time = self.scripts.time() + STEP;
         let ids: Vec<EntityId> = self.world.things.keys().copied().collect();
         for id in ids {
@@ -290,7 +300,12 @@ impl HeadlessGame {
         self.world.walk(STEP as f32);
         let contacts = self.world.simulate(STEP as f32);
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
-        self.scripts.frame_update(&mut self.world, STEP);
+        self.scripts.frame_update(&mut self.world, STEP, STEP);
+        self.go_on()
+    }
+
+    /// The end of a step: input grows old, and another level may begin.
+    fn go_on(&mut self) -> Result<(), String> {
         for state in self.world.actions.values_mut() {
             state.1 = state.0;
         }
@@ -441,6 +456,8 @@ impl World {
             screens: BTreeMap::new(),
             screen_files: BTreeMap::new(),
             mouse_held: false,
+            paused: false,
+            ended: false,
             desk: None,
             sounds: BTreeMap::new(),
             sound_params: BTreeMap::new(),
@@ -688,7 +705,35 @@ impl World {
     }
 }
 
+impl ClockHost for World {
+    fn pause(&mut self, on: bool) -> bool {
+        self.paused = on;
+        on
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Every step is as long as the others here.
+    fn set_speed(&mut self, _speed: f32) -> bool {
+        false
+    }
+
+    fn speed(&self) -> f32 {
+        if self.paused { 0.0 } else { 1.0 }
+    }
+
+    fn quit(&mut self) {
+        self.ended = true;
+    }
+}
+
 impl GameHost for World {
+    fn clock(&mut self) -> Option<&mut dyn ClockHost> {
+        Some(self)
+    }
+
     fn meeting(&mut self) -> Option<&mut dyn MeetHost> {
         Some(self.desk.as_mut()?.as_mut())
     }

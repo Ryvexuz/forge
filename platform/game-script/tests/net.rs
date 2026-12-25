@@ -96,7 +96,7 @@ fn each_hook_runs_where_it_belongs() {
     let (scripts, world) = game.parts();
     scripts.control(world, 1, (STEP, STEP), false);
     scripts.control(world, 1, (STEP, STEP), true);
-    scripts.frame_update(world, STEP);
+    scripts.frame_update(world, STEP, STEP);
     let expected = ["client_start", "event local", "control", "frame_update"];
     assert_eq!(printed(&game), expected, "nothing is printed in a replay");
     no_faults(&mut game);

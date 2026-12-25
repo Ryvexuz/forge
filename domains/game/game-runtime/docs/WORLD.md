@@ -172,6 +172,26 @@ Studio, Escape gives it back until the next click into the game.
 
 `frame_update` sees all input since the last frame, and none twice.
 
+`input.controls("use")` gives the names of what drives an action on the device that was used last, for
+hints on the screen. Buttons of gamepads are called as on an Xbox controller, because the window layer does
+not say which kind of gamepad it is.
+
+`quit` ends the program, unless a script has `on_quit`: then the game decides what Escape does. Closing the
+window always ends it. A computer that is still joining, or whose game with others is over, has no scripts to
+ask, so there it ends the program too.
+
+## Time
+
+`game.pause()` and `game.set_speed()` are for a player who is alone, also one who hosts and waits for others;
+the [game-script README](../../../../platform/game-script/README.md#time-the-program-and-the-picture) has the
+whole list of what waits in a pause and what goes on.
+
+- Time that is slower or faster changes how many steps a frame takes, not how long a step is. A slow game
+  is therefore as exact as a usual one, and pictures lie between two steps as always.
+- Menus go at real time whatever the game does. Input that comes between two slow steps is for the next one.
+  Input that comes in a pause is only for menus and `frame_update`.
+- A new level, and somebody who joins, end both.
+
 ## Menus and displays
 
 `ui.show` puts screens of scripts over the picture; [SCREENS.md](../../../../platform/game-ui/docs/SCREENS.md)
@@ -270,7 +290,7 @@ step is 1/60 s.
 
 | Instruction | What it does |
 |---|---|
-| `wait 60` | Plays 60 steps |
+| `wait 60` | Plays 60 steps, which also pass in a pause of the game |
 | `until 600 CHECK` | Plays until the check is true, for 600 steps at most |
 | `expect CHECK` | Ends the rehearsal unless the check is true |
 | `tap space` | Presses a control for a step |
@@ -293,6 +313,7 @@ the player.
 | Check | True when |
 |---|---|
 | `won`, `lost`, `playing` | That is how the game stands |
+| `quit` | The program would end now. The rehearsal goes on |
 | `level vault` | That level is being played |
 | `there "Red key"`, `gone "Red key"` | There is an entity of that name, or none |
 | `heard door_open` | That sound began since the last such check |

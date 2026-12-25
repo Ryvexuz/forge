@@ -12,7 +12,7 @@ use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
     Camera, Clouds, Cone, Environment, Frame, Instance, Material, Mesh, ModelId, Panorama, Placed,
-    PointLight, SceneRenderer, Surface, Surrounded, Vertex, World,
+    PointLight, Post, SceneRenderer, Surface, Surrounded, Vertex, World,
 };
 use live_link::level_document::{LightKind, Sky};
 
@@ -433,6 +433,15 @@ fn environment(picture: &Picture<'_>) -> Environment {
         }
         None => out.fog.limit = 0.0,
     }
+    let finishing = picture.finishing;
+    out.post = Post {
+        exposure: finishing.exposure,
+        saturation: finishing.saturation,
+        contrast: finishing.contrast,
+        bloom: finishing.bloom,
+        vignette: finishing.vignette,
+        ..out.post
+    };
     out
 }
 
@@ -576,6 +585,28 @@ mod tests {
     use live_link::level_document::Terrain;
 
     use super::*;
+    use crate::world::Finishing;
+
+    #[test]
+    fn the_usual_picture_is_that_of_the_renderer() {
+        let post = Environment::default().post;
+        let usual = Finishing::default();
+        let same = [
+            usual.exposure,
+            usual.saturation,
+            usual.contrast,
+            usual.bloom,
+            usual.vignette,
+        ];
+        let of = [
+            post.exposure,
+            post.saturation,
+            post.contrast,
+            post.bloom,
+            post.vignette,
+        ];
+        assert_eq!(same, of);
+    }
 
     #[test]
     fn tiles_cover_the_ground_once_and_hang_together() {

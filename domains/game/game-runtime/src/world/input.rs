@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use foundation::flat_toml::{self, FlatTomlOptions, FlatTomlValue, SectionPolicy};
+use game_script::{ControlName, Device};
 use window_input::desktop::DesktopEvent;
 use window_input::events::{GamepadAxis, GamepadButton, MouseButton};
 
@@ -137,6 +138,56 @@ impl Control {
     pub fn is_movement(self) -> bool {
         matches!(self, Self::MouseX | Self::MouseY | Self::Wheel)
     }
+
+    pub fn device(self) -> Device {
+        match self {
+            Self::Pad(_) | Self::PadAxis(_) => Device::Gamepad,
+            _ => Device::Keyboard,
+        }
+    }
+
+    /// For players to read. Buttons of gamepads have the names of an Xbox controller.
+    pub fn label(self) -> String {
+        let label = match self {
+            Self::Key(code) => {
+                // `left` alone would not say what it is.
+                let name = key_name(code);
+                match name.as_str() {
+                    "left" | "right" | "up" | "down" => return format!("{} arrow", capital(&name)),
+                    _ => return capital(&name.replace('_', " ")),
+                }
+            }
+            Self::Mouse(MouseButton::Left) => "Left mouse button",
+            Self::Mouse(MouseButton::Right) => "Right mouse button",
+            Self::Mouse(MouseButton::Middle) => "Middle mouse button",
+            Self::MouseX | Self::MouseY => "Mouse",
+            Self::Wheel => "Mouse wheel",
+            Self::Pad(button) => match button {
+                GamepadButton::South => "A",
+                GamepadButton::East => "B",
+                GamepadButton::West => "X",
+                GamepadButton::North => "Y",
+                GamepadButton::Back => "View",
+                GamepadButton::Guide => "Guide",
+                GamepadButton::Start => "Menu",
+                GamepadButton::LeftStick => "LS",
+                GamepadButton::RightStick => "RS",
+                GamepadButton::LeftShoulder => "LB",
+                GamepadButton::RightShoulder => "RB",
+                GamepadButton::DPadUp => "D-pad up",
+                GamepadButton::DPadDown => "D-pad down",
+                GamepadButton::DPadLeft => "D-pad left",
+                GamepadButton::DPadRight => "D-pad right",
+            },
+            Self::PadAxis(axis) => match axis {
+                GamepadAxis::LeftX | GamepadAxis::LeftY => "Left stick",
+                GamepadAxis::RightX | GamepadAxis::RightY => "Right stick",
+                GamepadAxis::LeftTrigger => "LT",
+                GamepadAxis::RightTrigger => "RT",
+            },
+        };
+        label.to_owned()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +236,12 @@ impl Binding {
         };
         format!("{}{name}", if self.reversed { "-" } else { "" })
     }
+}
+
+fn capital(name: &str) -> String {
+    let mut letters = name.chars();
+    let first = letters.next().map(|first| first.to_ascii_uppercase());
+    first.into_iter().chain(letters).collect()
 }
 
 fn key_code(name: &str) -> Option<usize> {
@@ -280,6 +337,25 @@ impl InputMap {
             .map(|(name, list)| (name.as_str(), list.as_slice()))
     }
 
+    /// What drives an action on a device, each control once.
+    pub(super) fn controls(&self, action: &str, device: Device) -> Option<Vec<ControlName>> {
+        let mut out = Vec::<ControlName>::new();
+        for binding in self.actions.get(action)? {
+            let control = Binding {
+                reversed: false,
+                ..*binding
+            };
+            let name = ControlName {
+                label: control.control.label(),
+                control: control.name(),
+            };
+            if control.control.device() == device && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        Some(out)
+    }
+
     /// The whole map in the form that [`Self::apply`] reads.
     pub fn to_text(&self) -> String {
         let mut out = "[actions]\n".to_owned();
@@ -341,10 +417,10 @@ impl SinceFrame {
 pub struct Input {
     map: InputMap,
     states: BTreeMap<String, ActionState>,
+    /// The same for menus, which also go on while the game stands still. As a rule both agree.
+    ticks: BTreeMap<String, ActionState>,
     frames: BTreeMap<String, SinceFrame>,
     held: BTreeSet<Button>,
-    /// Pressed since the last step, even if let go again by now.
-    pressed: BTreeSet<Button>,
     /// What was held while a menu had the input. The game does not see it before the player lets go
     /// of it, or the button that closes a menu would make the character jump.
     muted: BTreeSet<Button>,
@@ -353,8 +429,29 @@ pub struct Input {
     /// By gamepad and axis.
     axes: BTreeMap<(u32, u8), f32>,
     pointer: Option<(i32, i32)>,
+    /// Since the last tick.
+    fresh: Once,
+    /// What the next step still has to hear of, from ticks without a step.
+    kept: Once,
+    device: Device,
+}
+
+/// Presses and movements, which count once.
+#[derive(Clone, Debug, Default)]
+struct Once {
+    /// Even if they are let go again by now.
+    pressed: BTreeSet<Button>,
     travel: [f32; 2],
     wheel: f32,
+}
+
+impl Once {
+    fn add(&mut self, later: &Self) {
+        self.pressed.extend(&later.pressed);
+        self.travel[0] += later.travel[0];
+        self.travel[1] += later.travel[1];
+        self.wheel += later.wheel;
+    }
 }
 
 /// Something that is either down or up. The number tells gamepads apart.
@@ -376,22 +473,29 @@ fn axis_number(axis: GamepadAxis) -> u8 {
 
 impl Input {
     pub fn new(map: InputMap) -> Self {
-        let states = map.actions.keys();
+        let names = map.actions.keys();
+        let states: BTreeMap<_, _> = names
+            .map(|name| (name.clone(), ActionState::default()))
+            .collect();
         Self {
-            states: states
-                .map(|name| (name.clone(), ActionState::default()))
-                .collect(),
+            ticks: states.clone(),
+            states,
             map,
             frames: BTreeMap::new(),
             held: BTreeSet::new(),
-            pressed: BTreeSet::new(),
             muted: BTreeSet::new(),
             away: false,
             axes: BTreeMap::new(),
             pointer: None,
-            travel: [0.0; 2],
-            wheel: 0.0,
+            fresh: Once::default(),
+            kept: Once::default(),
+            device: Device::default(),
         }
+    }
+
+    /// What the player used last.
+    pub fn device(&self) -> Device {
+        self.device
     }
 
     pub fn map(&self) -> &InputMap {
@@ -400,16 +504,23 @@ impl Input {
 
     /// Takes a new map at once, for a controls menu or an edited file.
     pub fn set_map(&mut self, map: InputMap) {
-        let names = map.actions.keys();
-        let old = std::mem::take(&mut self.states);
-        let state = |name: &String| old.get(name).copied().unwrap_or_default();
-        self.states = names.map(|name| (name.clone(), state(name))).collect();
+        for states in [&mut self.states, &mut self.ticks] {
+            let old = std::mem::take(states);
+            let state = |name: &String| old.get(name).copied().unwrap_or_default();
+            let names = map.actions.keys();
+            *states = names.map(|name| (name.clone(), state(name))).collect();
+        }
         self.frames.retain(|name, _| map.actions.contains_key(name));
         self.map = map;
     }
 
     pub fn state(&self, action: &str) -> Option<ActionState> {
         self.states.get(action).copied()
+    }
+
+    /// What menus see, which go on while the time of the game stands still.
+    pub(super) fn menu_state(&self, action: &str) -> Option<ActionState> {
+        self.ticks.get(action).copied()
     }
 
     /// What a frame sees: everything since the frame before it, and nothing twice.
@@ -425,6 +536,7 @@ impl Input {
     }
 
     pub fn event(&mut self, event: &DesktopEvent) {
+        self.notice_device(event);
         match *event {
             DesktopEvent::KeyDown { vk, .. } => self.button(Button::Key(vk), true),
             DesktopEvent::KeyUp { vk } => self.button(Button::Key(vk), false),
@@ -433,16 +545,18 @@ impl Input {
             }
             DesktopEvent::MouseMove { x, y, .. } => {
                 if let Some((old_x, old_y)) = self.pointer.replace((x, y)) {
-                    self.travel[0] += (x - old_x) as f32 / PIXELS_PER_UNIT;
-                    self.travel[1] += (y - old_y) as f32 / PIXELS_PER_UNIT;
+                    self.fresh.travel[0] += (x - old_x) as f32 / PIXELS_PER_UNIT;
+                    self.fresh.travel[1] += (y - old_y) as f32 / PIXELS_PER_UNIT;
                 }
             }
             DesktopEvent::MouseMotion { dx, dy } => {
                 self.pointer = None;
-                self.travel[0] += dx / PIXELS_PER_UNIT;
-                self.travel[1] += dy / PIXELS_PER_UNIT;
+                self.fresh.travel[0] += dx / PIXELS_PER_UNIT;
+                self.fresh.travel[1] += dy / PIXELS_PER_UNIT;
             }
-            DesktopEvent::MouseWheel { delta } => self.wheel += f32::from(delta) / WHEEL_NOTCH,
+            DesktopEvent::MouseWheel { delta } => {
+                self.fresh.wheel += f32::from(delta) / WHEEL_NOTCH
+            }
             DesktopEvent::GamepadAxis {
                 gamepad,
                 axis,
@@ -463,12 +577,11 @@ impl Input {
             // Keys let go in another window are never reported.
             DesktopEvent::KillFocus => {
                 self.held.clear();
-                self.pressed.clear();
                 self.muted.clear();
                 self.axes.clear();
                 self.pointer = None;
-                self.travel = [0.0; 2];
-                self.wheel = 0.0;
+                self.fresh = Once::default();
+                self.kept = Once::default();
             }
             _ => {}
         }
@@ -479,23 +592,76 @@ impl Input {
             self.held.remove(&button);
             self.muted.remove(&button);
         } else if self.held.insert(button) {
-            self.pressed.insert(button);
+            self.fresh.pressed.insert(button);
         }
+    }
+
+    /// The one that somebody touches, not one that lies there and trembles.
+    pub(super) fn notice_device(&mut self, event: &DesktopEvent) {
+        self.device = match *event {
+            DesktopEvent::KeyDown { .. }
+            | DesktopEvent::MouseButton { down: true, .. }
+            | DesktopEvent::MouseWheel { .. } => Device::Keyboard,
+            DesktopEvent::MouseMotion { dx, dy } if dx != 0.0 || dy != 0.0 => Device::Keyboard,
+            DesktopEvent::MouseMove { x, y, .. }
+                if self.pointer.is_some_and(|old| old != (x, y)) =>
+            {
+                Device::Keyboard
+            }
+            DesktopEvent::GamepadButton { down: true, .. } => Device::Gamepad,
+            DesktopEvent::GamepadAxis { axis, value, .. } if axis.normalize(value).abs() > 0.5 => {
+                Device::Gamepad
+            }
+            _ => return,
+        };
     }
 
     /// Fixes the action values for the next step. Movement and short presses count once.
     ///
     /// While a menu has the input (`away`), only the actions for menus and `quit` have values.
     pub fn begin_step(&mut self, away: bool) {
-        self.away = away;
+        let fresh = self.tick(away);
+        let mut once = std::mem::take(&mut self.kept);
         if away {
-            self.muted.extend(self.held.iter().chain(&self.pressed));
+            once = Once::default();
         }
+        once.add(&fresh);
         let mut states = std::mem::take(&mut self.states);
         for (action, state) in &mut states {
-            let list = self.map.actions.get(action);
-            let (position, movement) =
-                list.map_or((0.0, 0.0), |list| self.value(list, is_for_menus(action)));
+            let (position, movement) = self.value(action, &once);
+            state.before = state.now;
+            state.now = position + movement;
+        }
+        self.states = states;
+        self.forget_let_go();
+    }
+
+    /// The same for menus and frames alone, while the time of the game is slower than usual. The next
+    /// step hears of what happens now, unless it is a pause.
+    pub fn between_steps(&mut self, away: bool, pause: bool) {
+        let fresh = self.tick(away);
+        if pause {
+            // Whoever goes on with a button held has not just pressed it.
+            self.states.clone_from(&self.ticks);
+        }
+        if pause || away {
+            self.kept = Once::default();
+        } else {
+            self.kept.add(&fresh);
+        }
+        self.forget_let_go();
+    }
+
+    /// Menus and frames see what came since the last tick, which this returns.
+    fn tick(&mut self, away: bool) -> Once {
+        self.away = away;
+        let fresh = std::mem::take(&mut self.fresh);
+        if away {
+            self.muted.extend(self.held.iter().chain(&fresh.pressed));
+        }
+        let mut ticks = std::mem::take(&mut self.ticks);
+        for (action, state) in &mut ticks {
+            let (position, movement) = self.value(action, &fresh);
             state.before = state.now;
             state.now = position + movement;
             let frame = self.frames.entry(action.clone()).or_default();
@@ -505,13 +671,13 @@ impl Input {
                 frame.down = Some(state.now);
             }
         }
-        self.states = states;
-        self.pressed.clear();
-        // Those that came and went within the step.
+        self.ticks = ticks;
+        fresh
+    }
+
+    fn forget_let_go(&mut self) {
         let held = &self.held;
         self.muted.retain(|button| held.contains(button));
-        self.travel = [0.0; 2];
-        self.wheel = 0.0;
     }
 
     /// Later frames without a step in between must not see the same press or movement again.
@@ -526,13 +692,14 @@ impl Input {
     }
 
     /// Of keys and sticks, and of the mouse and wheel.
-    fn value(&self, bindings: &[Binding], menus: bool) -> (f32, f32) {
+    fn value(&self, action: &str, once: &Once) -> (f32, f32) {
+        let menus = is_for_menus(action);
         let (mut position, mut movement) = (0.0, 0.0);
-        for binding in bindings {
+        for binding in self.map.actions.get(action).into_iter().flatten() {
             let sign = if binding.reversed { -1.0 } else { 1.0 };
             let down = |found: bool| if found { sign } else { 0.0 };
             let heard = |button: &&Button| menus || !self.muted.contains(button);
-            let active = || self.held.iter().chain(&self.pressed).filter(heard);
+            let active = || self.held.iter().chain(&once.pressed).filter(heard);
             match binding.control {
                 Control::Key(code) => {
                     position += down(active().any(|b| *b == Button::Key(code)));
@@ -546,9 +713,9 @@ impl Input {
                 }
                 _ if self.away && !menus => {}
                 Control::PadAxis(axis) => position += sign * self.axis(axis),
-                Control::MouseX => movement += sign * self.travel[0],
-                Control::MouseY => movement += sign * self.travel[1],
-                Control::Wheel => movement += sign * self.wheel,
+                Control::MouseX => movement += sign * once.travel[0],
+                Control::MouseY => movement += sign * once.travel[1],
+                Control::Wheel => movement += sign * once.wheel,
             }
         }
         (position.clamp(-1.0, 1.0), movement)
@@ -777,6 +944,79 @@ mod tests {
         again.apply(&map.to_text()).unwrap();
         assert_eq!(again, map);
         assert!(map.bind("jupm", &["j"]).unwrap_err().contains("jupm"));
+    }
+
+    #[test]
+    fn slow_time_loses_and_repeats_nothing() {
+        let mut input = Input::new(InputMap::default());
+        input.event(&key(0x20, true));
+        input.event(&key(0x20, false));
+        input.event(&mouse(10, 10));
+        input.event(&mouse(110, 10));
+        input.between_steps(false, false);
+        assert_eq!(input.frame_state("look_x").unwrap().now, 1.0);
+        input.end_frame();
+        assert!(!input.pressed("jump"));
+        step(&mut input, &[mouse(160, 10)]);
+        assert!(input.pressed("jump"));
+        assert_eq!(now(&input, "look_x"), 1.5);
+        assert_eq!(input.frame_state("look_x").unwrap().now, 0.5);
+        step(&mut input, &[]);
+        assert_eq!((now(&input, "look_x"), now(&input, "jump")), (0.0, 0.0));
+
+        // The game does not make up for what was pressed in a pause.
+        input.event(&key(0x20, true));
+        input.between_steps(false, true);
+        input.event(&key(0x45, true));
+        input.event(&key(0x45, false));
+        input.between_steps(false, true);
+        input.between_steps(false, true);
+        step(&mut input, &[]);
+        assert!(!input.pressed("jump") && !input.pressed("use"));
+        assert_eq!(now(&input, "jump"), 1.0);
+        // Nor for what a menu got in slow motion.
+        input.event(&key(0x45, true));
+        input.event(&key(0x45, false));
+        input.between_steps(true, false);
+        assert!(input.menu_state("menu_accept").unwrap().now > 0.0);
+        step(&mut input, &[]);
+        assert!(!input.pressed("use"));
+    }
+
+    #[test]
+    fn controls_have_names_to_read_on_the_device_in_use() {
+        let mut input = Input::new(InputMap::default());
+        assert_eq!(input.device(), Device::Keyboard);
+        let named = |input: &Input, action: &str| -> Vec<(String, String)> {
+            let list = input.map().controls(action, input.device()).unwrap();
+            list.into_iter().map(|c| (c.label, c.control)).collect()
+        };
+        let pair = |label: &str, control: &str| (label.to_owned(), control.to_owned());
+        assert_eq!(named(&input, "use"), [pair("E", "e")]);
+        assert_eq!(
+            named(&input, "fire"),
+            [pair("Left mouse button", "mouse:left")]
+        );
+        assert_eq!(named(&input, "look_x"), [pair("Mouse", "mouse:x")]);
+        assert_eq!(named(&input, "menu_up")[0], pair("Up arrow", "up"));
+        // A stick that trembles is not in use.
+        input.event(&axis(GamepadAxis::LeftX, 4000));
+        assert_eq!(input.device(), Device::Keyboard);
+        input.event(&axis(GamepadAxis::LeftX, 30000));
+        assert_eq!(input.device(), Device::Gamepad);
+        assert_eq!(named(&input, "use"), [pair("X", "pad:west")]);
+        let up = [
+            pair("D-pad up", "pad:dpad_up"),
+            pair("Left stick", "pad:left_y"),
+        ];
+        assert_eq!(named(&input, "menu_up"), up);
+        // Nor is a mouse that says where it has been all the time.
+        input.event(&mouse(10, 10));
+        input.event(&mouse(10, 10));
+        assert_eq!(input.device(), Device::Gamepad);
+        input.event(&mouse(11, 10));
+        assert_eq!(input.device(), Device::Keyboard);
+        assert_eq!(input.map().controls("jmup", Device::Keyboard), None);
     }
 
     #[test]

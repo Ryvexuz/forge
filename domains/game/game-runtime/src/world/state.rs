@@ -12,11 +12,11 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{
-    AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, Contact, EffectRequest,
-    EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, JointBreak, JointHost,
-    LevelRequest, LoadPoint, LogLevel, MeetHost, Menu, MusicRequest, NavHost, NetRules, PlayerId,
-    PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue,
-    Side, SoundRequest, Spawned, StingerRequest,
+    AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, ClockHost, Contact,
+    EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, JointBreak,
+    JointHost, LevelRequest, LoadPoint, LogLevel, MeetHost, Menu, MusicRequest, NavHost, NetRules,
+    PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime,
+    ScriptValue, Side, SightHost, SoundRequest, Spawned, StingerRequest,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -26,6 +26,7 @@ use super::assets::Assets;
 use super::bank::MAX_PARAMS;
 use super::bodies::Bodies;
 use super::breaking::{News, Recipe};
+use super::clock::Clock;
 use super::crew::Crew;
 use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
@@ -44,6 +45,7 @@ use super::net::state::{Motion, MotionBody};
 use super::project::{Files, LoadedLevel};
 use super::saves::Saves;
 use super::screen::Screen;
+use super::sight::Sight;
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
 use super::walk::Walk;
@@ -102,6 +104,8 @@ pub struct World {
     stirred: BTreeSet<EntityId>,
     log: Vec<(LogLevel, String)>,
     pub(super) meet: Meet,
+    pub(super) clock: Clock,
+    pub(super) sight: Sight,
     next_id: EntityId,
     next_local: EntityId,
 }
@@ -166,6 +170,8 @@ impl World {
             stirred: BTreeSet::new(),
             log: Vec::new(),
             meet,
+            clock: Clock::default(),
+            sight: Sight::default(),
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_local: FIRST_LOCAL_ID,
         };
@@ -196,6 +202,8 @@ impl World {
         self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
+        self.clock.restart();
+        self.sight = Sight::default();
         self.breaks.clear();
         self.joint_breaks.clear();
         self.stirred.clear();
@@ -871,6 +879,14 @@ impl GameHost for World {
     }
 
     fn meeting(&mut self) -> Option<&mut dyn MeetHost> {
+        Some(self)
+    }
+
+    fn clock(&mut self) -> Option<&mut dyn ClockHost> {
+        Some(self)
+    }
+
+    fn sight(&mut self) -> Option<&mut dyn SightHost> {
         Some(self)
     }
 
@@ -1627,7 +1643,7 @@ fn up_to(way: Vec3) -> Quat {
     }
 }
 
-fn no_action(action: &str) -> String {
+pub(super) fn no_action(action: &str) -> String {
     format!(
         "there is no input action `{action}`; add it to `{}`",
         super::input::INPUT_FILE

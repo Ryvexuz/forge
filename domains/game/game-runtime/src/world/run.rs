@@ -114,17 +114,19 @@ impl Watch {
     }
 }
 
-/// Plays `frames` frames without a window, input or sound. Nothing is saved. A script error is a
+/// Plays `frames` frames without a window, input or sound, or fewer if a script ends the program. Nothing is saved. A script error is a
 /// failure.
 pub fn smoke(source: Source<'_>, frames: usize) -> Result<SmokeReport, String> {
     let (project, _) = source.open(true)?;
     let mut game = Game::new(project, GameOptions::default())?;
     let mut watch = Watch::default();
-    for frame in 0..frames {
+    let mut played = 0;
+    while played < frames && !game.wants_to_quit() {
         game.frame(STEP)?;
-        watch.look(&mut game, frame)?;
+        watch.look(&mut game, played)?;
+        played += 1;
     }
-    Ok(watch.report(&game, frames))
+    Ok(watch.report(&game, played))
 }
 
 /// Shows what scripts print, and their errors, where a developer looks for them. `who` comes before

@@ -19,7 +19,7 @@ use crate::shared::Shared;
 pub(crate) type Sources = Rc<RefCell<BTreeMap<String, Rc<str>>>>;
 
 /// Hooks the runtime calls, in the order the documentation lists them.
-pub(crate) const HOOKS: [&str; 20] = [
+pub(crate) const HOOKS: [&str; 21] = [
     "start",
     "fixed_update",
     "frame_update",
@@ -40,6 +40,7 @@ pub(crate) const HOOKS: [&str; 20] = [
     "on_arrived",
     "on_unreachable",
     "on_link",
+    "on_quit",
 ];
 
 /// Built-in functions that reach outside the sandbox, or whose results differ from run to run.

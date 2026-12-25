@@ -107,10 +107,11 @@ pub struct Game {
     pub(super) clock: Duration,
     /// Time that has passed but is too short for a step.
     rest: f64,
+    /// Real time for menus that is too short for a step, while the game's own time is slower.
+    still: f64,
     since_save: u32,
     /// A screen used the button that would end the game otherwise.
     back: bool,
-    quit: bool,
     costs: Option<Costs>,
     /// The next level while it is being read, in a game that goes on meanwhile.
     loading: Option<Task<Result<LoadedLevel, String>>>,
@@ -179,9 +180,9 @@ impl Game {
             company: Company::default(),
             clock: Duration::ZERO,
             rest: 0.0,
+            still: 0.0,
             since_save: 0,
             back: false,
-            quit: false,
             costs: None,
             loading: None,
         };
@@ -326,7 +327,9 @@ impl Game {
 
     /// Takes an event of the window.
     pub fn event(&mut self, event: &DesktopEvent) {
-        if !self.world.screen.event(event) {
+        if self.world.screen.event(event) {
+            self.world.input.notice_device(event);
+        } else {
             self.world.input.event(event);
         }
     }
@@ -337,15 +340,18 @@ impl Game {
         self.world.stream.new_frame();
         self.receive();
         self.arrive()?;
-        let passed = seconds.clamp(0.0, f64::from(MAX_STEPS) * STEP);
+        self.world.share_time();
+        let longest = f64::from(MAX_STEPS) * STEP;
+        let pace = f64::from(self.world.pace());
+        let passed = (seconds * pace).clamp(0.0, longest);
         let (passed, most) = match &mut self.line {
             // A client that is far behind has more to make up for.
             Line::Client(client) => (client.pace(passed, self.rest), CATCH_UP),
             _ => (passed, MAX_STEPS),
         };
         self.rest += passed;
-        let mut steps = 0;
-        while self.rest >= STEP && self.loading.is_none() {
+        let (mut steps, mut still) = (0, 0);
+        while self.rest >= STEP && self.loading.is_none() && self.world.pace() > 0.0 {
             self.rest -= STEP;
             if steps < most {
                 if !self.try_step()? {
@@ -354,6 +360,19 @@ impl Game {
                     break;
                 }
                 steps += 1;
+            }
+        }
+        self.still = if self.world.pace() < 1.0 {
+            self.still + seconds.clamp(0.0, longest)
+        } else {
+            0.0
+        };
+        while self.still >= STEP {
+            self.still -= STEP;
+            // Steps count for menus as well.
+            still += 1;
+            if still > steps && self.loading.is_none() {
+                self.still_step()?;
             }
         }
         self.meet()?;
@@ -375,16 +394,20 @@ impl Game {
         }
         self.world.moment = Moment::Frame(part);
         if self.loading.is_none() {
-            self.scripts.frame_update(&mut self.world, seconds);
+            self.scripts
+                .frame_update(&mut self.world, seconds * pace, seconds);
         }
         self.world.moment = Moment::Step;
         let quit = self.world.input.frame_state("quit");
         let back = std::mem::take(&mut self.back);
-        self.quit |= quit.is_some_and(ActionState::went_down) && !back;
+        if quit.is_some_and(ActionState::went_down) && !back {
+            self.ask_to_quit();
+        }
         self.world.input.end_frame();
         for animation in self.world.animations.values_mut() {
-            animation.advance(seconds);
+            animation.advance(seconds * pace);
         }
+        self.world.sight.go_on(seconds as f32);
         self.show_screens(seconds as f32);
         Ok(steps)
     }
@@ -431,8 +454,14 @@ impl Game {
     /// asked for, if any.
     ///
     /// With other computers it takes [`Self::frame`], which also receives and sends.
+    ///
+    /// In a pause only menus and what hangs on them go on.
     pub fn step(&mut self) -> Result<(), String> {
         self.world.stream.new_frame();
+        self.world.share_time();
+        if self.world.pace() == 0.0 {
+            return self.still_step();
+        }
         self.try_step().map(|_| ())
     }
 
@@ -510,6 +539,14 @@ impl Game {
             server.end_step(&mut self.world, &self.scripts);
         }
         self.lap(&mut lap, "network");
+        self.end_step()?;
+        self.lap(&mut lap, "saves and changes of the level");
+        Costs::end(&mut self.costs, lap);
+        Ok(true)
+    }
+
+    /// Goes to another level if scripts asked for it, and writes the saved game now and then.
+    pub(super) fn end_step(&mut self) -> Result<(), String> {
         let change = self.world.change.take();
         self.since_save += 1;
         let moves_on = change.is_some();
@@ -525,9 +562,7 @@ impl Game {
             // The values are still in memory. Later attempts may work, so the game goes on.
             self.world.log(LogLevel::Error, &error);
         }
-        self.lap(&mut lap, "saves and changes of the level");
-        Costs::end(&mut self.costs, lap);
-        Ok(true)
+        Ok(())
     }
 
     fn lap(&mut self, lap: &mut Option<Lap>, part: &'static str) {
@@ -593,7 +628,7 @@ impl Game {
     }
 
     /// What the player does to menus and displays reaches the scripts in the same step.
-    fn use_screens(&mut self) {
+    pub(super) fn use_screens(&mut self) {
         let World { screen, input, .. } = &mut self.world;
         self.back |= screen.steer(input);
         for used in screen.take_used() {
@@ -738,9 +773,10 @@ impl Game {
         self.world.screen.holds_mouse()
     }
 
-    /// Whether the player pressed the action `quit`.
+    /// Whether the program is to end: the player pressed the action `quit` and no script has
+    /// `on_quit`, or a script called `game.quit`.
     pub fn wants_to_quit(&self) -> bool {
-        self.quit
+        self.world.clock.quit
     }
 
     pub fn seed(&self) -> u64 {

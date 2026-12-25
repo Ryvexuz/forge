@@ -18,4 +18,5 @@ mod shapes;
 mod show;
 mod sound;
 mod support;
+mod time;
 mod walk;

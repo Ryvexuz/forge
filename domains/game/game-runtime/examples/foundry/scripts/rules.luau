@@ -25,7 +25,6 @@ replicate({
 	heat = "all",
 	iron = "all",
 	iron_most = "all",
-	paused = "all",
 	boss = "all",
 	cards = "all",
 	won = "all",
@@ -150,7 +149,6 @@ function start()
 	entity:set("heat", plan.heat)
 	entity:set("iron", plan.iron)
 	entity:set("iron_most", plan.iron)
-	entity:set("paused", false)
 	entity:set("kills", 0)
 	entity:set("seconds", 0)
 	entity:set("score", 0)
@@ -249,15 +247,6 @@ calls({
 				worker:set("chosen", entity:get("wave"))
 				take_card(worker, cards[index])
 			end
-		end,
-	},
-	pause = {
-		to = "server",
-		from = "anyone",
-		args = { "boolean" },
-		run = function(_, on)
-			-- With company the works go on.
-			entity:set("paused", on and #net.players() == 1)
 		end,
 	},
 	again = {

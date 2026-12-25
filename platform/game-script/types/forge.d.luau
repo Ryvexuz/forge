@@ -200,6 +200,25 @@ declare world: {
 	-- Layers are groups of entities that the level names.
 	layer: (name: string) -> boolean,
 	set_layer: (name: string, on: boolean) -> (),
+	-- The next three are about the picture at this computer, so they do not work in `control`.
+	-- Places in it are shares of its width and height from the top left corner.
+	-- Where a line starts that goes from the camera through a place in the picture, and its
+	-- direction, for `raycast`.
+	screen_ray: (x: number, y: number) -> (vector, vector),
+	-- Where a point of the level is in the picture, which may be outside of it. Nil behind the camera.
+	on_screen: (point: vector) -> (number?, number?),
+	-- How the picture is finished, within some seconds. What is left out is as usual, and without
+	-- anything all is. The usual values are 1, 1, 1, 0.05 and 0. A new level starts with them.
+	picture: (
+		finish: {
+			exposure: number?,
+			saturation: number?,
+			contrast: number?,
+			bloom: number?,
+			vignette: number?,
+		}?,
+		seconds: number?
+	) -> (),
 }
 
 export type SoundOptions = {
@@ -279,6 +298,18 @@ declare input: {
 	-- Hides the mouse and keeps it in the window, for games that turn a view with it. Menus and
 	-- modal screens get it back for as long as they are open. A new level starts without.
 	hold_mouse: (held: boolean) -> (),
+	-- Where the pointer is, as shares of the width and height of the picture from its top left
+	-- corner. Nil while the game holds the mouse and when it is outside. For one computer only, like
+	-- the two below, so not in `control`.
+	mouse: () -> (number?, number?),
+	-- What the player used last.
+	device: () -> "keyboard" | "gamepad",
+	-- What drives an action on a device, by default the one that was used last: a name to read, such
+	-- as `Left mouse button`, and the control as in `input.toml`, such as `mouse:left`.
+	controls: (
+		action: string,
+		device: ("keyboard" | "gamepad")?
+	) -> { { label: string, control: string } },
 }
 
 -- What `ui.row` and the like take and give back.
@@ -349,6 +380,19 @@ declare game: {
 	lose: (message: string?) -> (),
 	load_level: (name: string) -> (),
 	restart: () -> (),
+	-- The next five are about the program of the player here, so they do not work in `control`.
+	-- Stops time or lets it go on. In a pause menus, events, calls and frame_update still work, while
+	-- fixed_update, timers, physics, animation and particles wait. Returns whether time stands still:
+	-- it never does while others are in the game, and goes on by itself when somebody joins.
+	pause: (on: boolean?) -> boolean,
+	is_paused: () -> boolean,
+	-- How fast time goes, from 0.05 to 4, until the next level. Returns whether that works, which is
+	-- as for a pause.
+	set_speed: (speed: number) -> boolean,
+	-- 1 as usual, 0 in a pause.
+	speed: () -> number,
+	-- Ends the program. The game is saved.
+	quit: () -> (),
 }
 
 -- Playing together. A player is a number from 1 on.
@@ -426,8 +470,9 @@ declare task: {
 -- the server, except where it says otherwise.
 declare start: () -> ()
 declare fixed_update: (dt: number) -> ()
--- On every player's computer.
-declare frame_update: (dt: number) -> ()
+-- On every player's computer. `dt` is how far the time of the game went, which is 0 in a pause, and
+-- `real` how long the picture took.
+declare frame_update: (dt: number, real: number) -> ()
 declare on_trigger_enter: (other: Entity) -> ()
 declare on_trigger_exit: (other: Entity) -> ()
 declare on_collision: (other: Entity, hit: Hit) -> ()
@@ -456,3 +501,7 @@ declare on_unreachable: () -> ()
 -- A walker is at the start of a `nav-link`. A script with this hook takes it to `to` itself;
 -- without it the game carries the walker across.
 declare on_link: (from: vector, to: vector) -> ()
+-- On the computer of whoever pressed the action `quit`, which is Escape unless a level says
+-- otherwise. A script with this hook decides what happens, such as a menu; `game.quit` ends the
+-- program. Without it the program ends.
+declare on_quit: () -> ()

@@ -38,18 +38,18 @@ local pause
 
 local function resume()
 	ui.close("pause")
-	mates.rules():call("pause", false)
+	game.pause(false)
 end
 
 function pause()
-	mates.rules():call("pause", true)
+	local still = game.pause()
 	local alone = #net.players() == 1
 	ui.show("pause", ui.column {
 		align = "center", justify = "center", background = "#0a0605a8", on_back = resume,
 		panels.sheet {
 			width = 520,
 			panels.heading "Pause",
-			not alone and ui.label { "The others play on.", text_size = 22, color = "#cdb99b" },
+			not still and ui.label { if alone then "The machines do not wait." else "The others play on.", text_size = 22, color = "#cdb99b" },
 			ui.label { company.invitation() or "", text_size = 22, color = panels.steam },
 			panels.button("Go on", resume, { focus = true }),
 			panels.button("Settings", function()
@@ -68,6 +68,21 @@ function pause()
 			end),
 		},
 	}, { modal = true, layer = 10 })
+end
+
+-- Escape. In a menu it is the way back, and never gets here.
+function on_quit()
+	if seen.ended then
+		company.leave(mates.rules())
+	else
+		pause()
+	end
+end
+
+-- What to press, on the device that the player uses.
+local function button(action)
+	local control = input.controls(action)[1]
+	return if control then control.label else "?"
 end
 
 local function cards()
@@ -190,6 +205,11 @@ local function hud(rules, worker, now)
 	local down, loaded = worker:get("down"), worker:get("loaded")
 	local unspent = phase == "rest" and rules:get("cards") and (worker:get("chosen") or 0) < rules:get("wave")
 	local hit = now < seen.strike
+	-- The colours go when somebody is down.
+	if down ~= seen.down then
+		seen.down = down
+		world.picture(if down then { saturation = 0.2, exposure = 0.7, vignette = 0.5 } else nil, 0.6)
+	end
 	ui.show("hud", ui.stack { through = true,
 		-- Red edges after a blow, blue ones when the fire is nearly out.
 		seen.hurt > 0.02 and ui.image { "edges_texture", key = "edges", left = 0, right = 0, top = 0, bottom = 0, fit = "fill", accent = "#ff2a10", opacity = math.min(0.9, seen.hurt), through = true },
@@ -218,12 +238,12 @@ local function hud(rules, worker, now)
 		prompt ~= "" and ui.row { left = 0, right = 0, top = "61%", justify = "center", key = "prompt",
 			ui.column { gap = 8, align = "center", padding = { 20, 10 }, radius = 10, background = plate,
 				ui.row { gap = 12, align = "center",
-					ui.label { "E", text_size = 22, weight = 800, color = "#1c0f04", background = if poor then "#8a7a6a" else panels.ember, padding = { 11, 3 }, radius = 6 },
+					ui.label { button("use"), text_size = 22, weight = 800, color = "#1c0f04", background = if poor then "#8a7a6a" else panels.ember, padding = { 11, 3 }, radius = 6 },
 					ui.label { prompt, text_size = 25, weight = 650, color = if poor then "#ff9a80" else panels.cream } },
 				progress > 0 and bar(progress, 260, 9, "#8ff0ff", "#2fa8c0") } },
 		unspent and ui.row { left = 0, right = 0, bottom = 48, justify = "center", key = "unspent",
 			ui.row { gap = 12, align = "center", padding = { 20, 10 }, radius = 10, background = plate, border = 1, border_color = "#54dcec80",
-				ui.label { "C", text_size = 22, weight = 800, color = "#04181c", background = panels.steam, padding = { 10, 3 }, radius = 6 },
+				ui.label { button("cards"), text_size = 22, weight = 800, color = "#04181c", background = panels.steam, padding = { 10, 3 }, radius = 6 },
 				ui.label { "Choose a card", text_size = 25, weight = 650 } } } })
 end
 

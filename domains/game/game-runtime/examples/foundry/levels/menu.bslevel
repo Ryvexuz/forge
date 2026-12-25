@@ -314,8 +314,8 @@ asset lost_1 sound "sounds/lost_1.wav"
   bytes 150138
 
 asset mates_script script "scripts/lib/mates.luau"
-  sha256 64ec7721e3a528a2e2e0cf0fd463a8f972dd6c05cae33311e779f2e5a0cbb2ab
-  bytes 2247
+  sha256 411661ebb83f424c1a0be6f3a684dbf769d072be2f78ddf2dd62cd70ec000f8e
+  bytes 2215
 
 asset melt_color_texture texture "textures/melt_color.jpg"
   sha256 892f0637746de0e392e3d558a63f5f4c453411a1dcbf12b006edbc59d97d5a3b
@@ -390,8 +390,8 @@ asset paint_rough_texture texture "textures/paint_rough.jpg"
   bytes 107439
 
 asset panels_script script "scripts/lib/panels.luau"
-  sha256 053663b933aa904c518cc5652e891f91d7c9e0fdd72c63643e4610a53d3221a3
-  bytes 6027
+  sha256 86f7d68d2b6758f3b4e1762fa52f156f75ef4a5d05df3bbaf9a9c5b23e7d322c
+  bytes 6026
 
 asset plan_script script "scripts/lib/plan.luau"
   sha256 7c2c5354ebbceb52aa4021145262e55aeaf4bfdcc0ac9545443a5e1c24f7bb6b
@@ -594,8 +594,8 @@ asset tick_1 sound "sounds/tick_1.wav"
   bytes 10124
 
 asset title_script script "scripts/title.luau"
-  sha256 a0e3f543536ddb7571aee52725a4700145173005ea7dc40703321f4e16eb83f3
-  bytes 4869
+  sha256 2eb17d6a72ece5bf73a74828b166d30f9060e4fb067ec72be30aa6b3d5af33e1
+  bytes 4825
 
 asset tower model "models/tower.glb"
   sha256 9180766dfac7194496f0be12ec07c87ceb33eac75a1d714892d98e8966acf4a4

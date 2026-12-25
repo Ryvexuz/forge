@@ -380,7 +380,8 @@ fn keep_time(game: &mut Game, orders: &mpsc::Receiver<String>) -> Result<(), Str
 }
 
 /// Plays `frames` frames with others in real time, without a window, input or sound. They are
-/// counted from when the game has begun. Nothing is saved.
+/// counted from when the game has begun, and end early if a script ends the program. Nothing is
+/// saved.
 pub fn attend(source: Source<'_>, frames: usize, online: &Online) -> Result<SmokeReport, String> {
     let (project, name) = source.open(true)?;
     let mut ways = online.ways(&name, None);
@@ -412,7 +413,7 @@ pub fn attend(source: Source<'_>, frames: usize, online: &Online) -> Result<Smok
             Connection::Joining => {}
             _ => frame += 1,
         }
-        if frame >= frames {
+        if frame >= frames || game.wants_to_quit() {
             break Ok(());
         }
         std::thread::sleep((now + step).saturating_duration_since(Instant::now()));

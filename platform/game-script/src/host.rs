@@ -527,6 +527,17 @@ pub trait GameHost {
         None
     }
 
+    /// Pausing, the speed of time and the end of the program. Without it time always goes on.
+    fn clock(&mut self) -> Option<&mut dyn crate::ClockHost> {
+        None
+    }
+
+    /// The mouse, the devices and the picture of the player here. A game that nobody sees answers
+    /// `None`.
+    fn sight(&mut self) -> Option<&mut dyn crate::SightHost> {
+        None
+    }
+
     /// Walkers and the ground they walk on, for `entity:walk_to`, `nav.path` and the hooks of
     /// walkers. A game without them answers `None`.
     fn navigation(&mut self) -> Option<&mut dyn crate::NavHost> {

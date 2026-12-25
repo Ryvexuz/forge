@@ -189,8 +189,8 @@ asset crate_script script "scripts/crate.luau"
   bytes 553
 
 asset display_script script "scripts/display.luau"
-  sha256 e1e7a1129857b3ad3d1a27e83ddf1d18519ebb580fedb09a224eaa7aa6fe4ccb
-  bytes 17500
+  sha256 4d4b18f15c7860ec3c5f19d0e84198b376bb1ecd739289999cb52eb42c2fde14
+  bytes 18072
 
 asset done effect "effects/done.bsfx"
   sha256 87a5a38a42215743741956d3ba03539fce3942e0a53fe392248edbe48c398651
@@ -401,8 +401,8 @@ asset machine_script script "scripts/machine.luau"
   bytes 15101
 
 asset mates_script script "scripts/lib/mates.luau"
-  sha256 64ec7721e3a528a2e2e0cf0fd463a8f972dd6c05cae33311e779f2e5a0cbb2ab
-  bytes 2247
+  sha256 411661ebb83f424c1a0be6f3a684dbf769d072be2f78ddf2dd62cd70ec000f8e
+  bytes 2215
 
 asset melt_color_texture texture "textures/melt_color.jpg"
   sha256 892f0637746de0e392e3d558a63f5f4c453411a1dcbf12b006edbc59d97d5a3b
@@ -481,8 +481,8 @@ asset paint_rough_texture texture "textures/paint_rough.jpg"
   bytes 107439
 
 asset panels_script script "scripts/lib/panels.luau"
-  sha256 053663b933aa904c518cc5652e891f91d7c9e0fdd72c63643e4610a53d3221a3
-  bytes 6027
+  sha256 86f7d68d2b6758f3b4e1762fa52f156f75ef4a5d05df3bbaf9a9c5b23e7d322c
+  bytes 6026
 
 asset pick effect "effects/pick.bsfx"
   sha256 9d2f37a7b881a751f3eec6d9bd232ef01fe66d43e7f8958b86f31aa6b318bde5
@@ -537,8 +537,8 @@ asset rivet_4 sound "sounds/rivet_4.wav"
   bytes 36940
 
 asset rules_script script "scripts/rules.luau"
-  sha256 425bbd2aef98bdfb558ce04ee09658f3d9e0d08018b99d5aea6378192b6a2cf7
-  bytes 9689
+  sha256 e3a60a966abdc0364a5c8112295c124a6100d9cd75fd8026e923dd630a461db2
+  bytes 9449
 
 asset saw_1 sound "sounds/saw_1.wav"
   sha256 3e606173cdc146de2a9de704df8da0ad944f74a863ac806ce61d74720eeab8ce

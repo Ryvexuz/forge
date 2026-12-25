@@ -30,7 +30,6 @@ network or type an address. The pause menu of whoever hosts shows the address.
 | Run, jump | Shift, Space | left bumper, south (A) |
 | Choose a card | C | north (Y) |
 | Pause | Escape or P | Start |
-| Close the program | F10 | |
 
 - **Fire.** Coal from the heap in the yard keeps the furnace hot. A hot fire makes rivets and steam
   guns stronger; when it is cold, the steam guns stand still. Hands that carry coal cannot shoot.

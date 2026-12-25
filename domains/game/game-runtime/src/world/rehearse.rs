@@ -88,6 +88,8 @@ enum Check {
     Won,
     Lost,
     Playing,
+    /// The program would end now.
+    Quit,
     Level(String),
     There(String),
     Gone(String),
@@ -185,6 +187,7 @@ impl Check {
             ["won"] => Self::Won,
             ["lost"] => Self::Lost,
             ["playing"] => Self::Playing,
+            ["quit"] => Self::Quit,
             ["level", name] => Self::Level((*name).to_owned()),
             ["there", name] => Self::There((*name).to_owned()),
             ["gone", name] => Self::Gone((*name).to_owned()),
@@ -208,7 +211,7 @@ impl Check {
             }
             _ => {
                 return Err(
-                    "expected won, lost, playing, level NAME, there NAME, gone NAME, heard SOUND, \
+                    "expected won, lost, playing, quit, level NAME, there NAME, gone NAME, heard SOUND, \
                      open MENU, closed MENU, reads TEXT or NAME KEY = VALUE"
                         .to_owned(),
                 );
@@ -227,6 +230,7 @@ impl Check {
             Self::Won => outcome(matches!(game.outcome(), Outcome::Won(_))),
             Self::Lost => outcome(matches!(game.outcome(), Outcome::Lost(_))),
             Self::Playing => outcome(game.outcome() == Outcome::Playing),
+            Self::Quit => (!game.wants_to_quit()).then(|| "the game goes on".to_owned()),
             Self::Level(name) => {
                 let now = game.level_name();
                 (now != name).then(|| format!("the level is `{now}`"))

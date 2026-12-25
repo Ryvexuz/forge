@@ -58,14 +58,14 @@ expect Rules grade = 3
 tap pad:start
 wait 10
 expect open pause
-expect Rules paused = true
 expect Rules clock > 23
 wait 300
 expect Rules clock > 23
 tap pad:east
 wait 10
 expect closed pause
-expect Rules paused = false
+wait 120
+expect Rules clock < 23
 
 # Pause by keyboard, settings from there, and back to the title.
 tap escape

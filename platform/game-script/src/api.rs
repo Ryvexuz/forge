@@ -740,7 +740,8 @@ fn world(lib: &Library<'_>) -> Result<()> {
         s.need_step("world.set_layer")?;
         s.host(|host| host.set_layer(&name, on))?
             .map_err(Error::runtime)
-    })
+    })?;
+    crate::sight::world(lib)
 }
 
 /// Checks what a script wants to shoot at.
@@ -1095,7 +1096,8 @@ fn input(lib: &Library<'_>) -> Result<()> {
             return Ok(());
         }
         s.host(|host| host.hold_mouse(held))
-    })
+    })?;
+    crate::sight::input(lib)
 }
 
 fn ui(lib: &Library<'_>) -> Result<()> {
@@ -1184,7 +1186,8 @@ fn game(lib: &Library<'_>) -> Result<()> {
     })?;
     lib.add("restart", |_, s, ()| {
         request(s, "game.restart", LevelRequest::Restart)
-    })
+    })?;
+    crate::clock::library(lib)
 }
 
 fn task(lib: &Library<'_>) -> Result<()> {

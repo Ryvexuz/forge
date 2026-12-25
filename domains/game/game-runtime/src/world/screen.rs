@@ -77,6 +77,8 @@ pub struct Screen {
     notice: Option<String>,
     /// Whether the game wants the mouse for itself.
     mouse: bool,
+    /// Where the pointer was last, in pixels.
+    pointer: Option<[f32; 2]>,
     size: [f32; 2],
     paint: Paint,
 }
@@ -102,6 +104,7 @@ impl Default for Screen {
             pictures: BTreeMap::new(),
             notice: None,
             mouse: false,
+            pointer: None,
             size: USUAL,
             paint: Paint::default(),
         }
@@ -137,6 +140,13 @@ impl Screen {
     /// Whether the mouse is to be hidden and kept in the window now.
     pub(super) fn holds_mouse(&self) -> bool {
         self.mouse && !self.has_input()
+    }
+
+    /// Where the pointer is, in shares of the picture, while there is one.
+    pub(super) fn pointer(&self) -> Option<[f32; 2]> {
+        let [x, y] = self.pointer.filter(|_| !self.holds_mouse())?;
+        let at = [x / self.size[0], y / self.size[1]];
+        at.iter().all(|v| (0.0..=1.0).contains(v)).then_some(at)
     }
 
     pub(super) fn show_text(&mut self, id: &str, text: ScreenText) {
@@ -281,6 +291,13 @@ impl Screen {
 
     /// Takes an event of the window. Returns whether it was for the screen and not for the game.
     pub(super) fn event(&mut self, event: &DesktopEvent) -> bool {
+        match *event {
+            DesktopEvent::MouseMove { x, y, .. } | DesktopEvent::MouseButton { x, y, .. } => {
+                self.pointer = Some([x as f32, y as f32]);
+            }
+            DesktopEvent::MouseMotion { .. } | DesktopEvent::KillFocus => self.pointer = None,
+            _ => {}
+        }
         let of_mouse = matches!(
             event,
             DesktopEvent::MouseMove { .. }
@@ -375,7 +392,7 @@ impl Screen {
             return false;
         }
         self.ui.frame(0.0, self.size);
-        let state = |action: &str| input.state(action).unwrap_or_default();
+        let state = |action: &str| input.menu_state(action).unwrap_or_default();
         for (action, go) in [
             ("menu_left", Go::Left),
             ("menu_up", Go::Up),

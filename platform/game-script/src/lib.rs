@@ -9,6 +9,7 @@
 
 mod api;
 mod breaking;
+mod clock;
 mod fault;
 pub mod headless;
 mod host;
@@ -19,11 +20,13 @@ mod nav;
 mod net;
 mod runtime;
 mod shared;
+mod sight;
 pub mod space;
 mod value;
 mod vm;
 
 pub use breaking::{BreakCause, BreakEvent, BreakHost};
+pub use clock::ClockHost;
 pub use fault::{Fault, FaultKind};
 pub use host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
@@ -38,6 +41,7 @@ pub use runtime::{
     Contact, ContactKind, Event, KeptScript, ReloadReport, ScriptCost, ScriptRuntime,
 };
 pub use shared::ScriptLimits;
+pub use sight::{ControlName, Device, Finish, SightHost};
 pub use value::ScriptValue;
 
 /// Type definitions of the script API for editors, in the format `luau-lsp` reads.

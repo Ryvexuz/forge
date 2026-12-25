@@ -9,7 +9,7 @@ use vfx::Running;
 use super::effects::LoadedEffect;
 use super::game::Game;
 use super::models::{Rows, ShownPose};
-use super::state::forward;
+use super::state::{World, forward};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
@@ -47,6 +47,28 @@ pub struct ShownLight {
     pub shadows: bool,
 }
 
+/// What is done to a picture at the end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Finishing {
+    pub exposure: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub bloom: f32,
+    pub vignette: f32,
+}
+
+impl Default for Finishing {
+    fn default() -> Self {
+        Self {
+            exposure: 1.0,
+            saturation: 1.0,
+            contrast: 1.0,
+            bloom: 0.05,
+            vignette: 0.0,
+        }
+    }
+}
+
 /// A particle effect at the moment of the picture.
 #[derive(Clone, Copy, Debug)]
 pub struct ShownEffect<'a> {
@@ -69,9 +91,22 @@ pub struct Picture<'a> {
     pub lights: Vec<ShownLight>,
     /// Particles light their surroundings with `lights`.
     pub effects: Vec<ShownEffect<'a>>,
+    pub finishing: Finishing,
 }
 
 impl View {
+    /// The way to what is at a place in the picture, which is the other way round of
+    /// [`Self::project`].
+    pub fn toward(&self, [x, y]: [f32; 2], aspect: f32) -> Vec3 {
+        let right = self.forward.cross(self.up).normalize();
+        let up = right.cross(self.forward);
+        let reach = (self.fov_y / 2.0).tan();
+        let way = self.forward
+            + right * ((x - 0.5) * 2.0 * reach * aspect)
+            + up * ((0.5 - y) * 2.0 * reach);
+        way.normalize()
+    }
+
     /// Where a point is in a picture that is `aspect` times as wide as high, as shares of its
     /// width and height. `None` behind the camera.
     pub fn project(&self, point: Vec3, aspect: f32) -> Option<[f32; 2]> {
@@ -89,12 +124,12 @@ impl View {
     }
 }
 
-impl Game {
-    /// Where the picture is taken from: the camera that is marked active, else the first one.
-    pub fn view(&self) -> View {
-        let part = self.part();
+impl World {
+    /// Where the picture is taken from: the camera that is marked active, else the first one. `part`
+    /// is how far it is on the way from the step before to the last one.
+    pub(super) fn view(&self, part: f32) -> View {
         let mut view: Option<(bool, View)> = None;
-        for (_, thing) in self.world().entities().iter() {
+        for (_, thing) in self.entities.iter() {
             if let Some(camera) = &thing.components.camera
                 && view.is_none_or(|(active, _)| camera.active && !active)
             {
@@ -110,8 +145,15 @@ impl Game {
                 view = Some((camera.active, shown));
             }
         }
-        let size = self.world().level.document.world.size;
+        let size = self.level.document.world.size;
         view.map_or_else(|| overview(size), |(_, view)| view)
+    }
+}
+
+impl Game {
+    /// Where the picture is taken from.
+    pub fn view(&self) -> View {
+        self.world().view(self.part())
     }
 
     /// What to draw now, after [`Game::frame`].
@@ -173,6 +215,7 @@ impl Game {
             far: world.far.shown().collect(),
             lights,
             effects,
+            finishing: world.sight.now(),
         }
     }
 }

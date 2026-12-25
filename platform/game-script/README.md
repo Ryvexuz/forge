@@ -90,6 +90,49 @@ was made in the editor and fills in its parts by name; [SCREENS.md](../game-ui/d
 A game should do this in every fixed step: record input, call `control`, move physics, call
 `fixed_update` with the contacts, then carry out the level request, if any.
 
+## Time, the program and the picture
+
+These concern one computer and whoever plays there. They work in steps, in the handlers of screens and
+in `frame_update`, but not in `control`.
+
+```lua
+game.pause()                        -- time stands still; game.pause(false) lets it go on
+game.set_speed(0.3)                 -- slow motion, from 0.05 to 4
+game.quit()                         -- ends the program, after saving
+
+function on_quit()                  -- the player pressed Escape, or what drives the action `quit`
+    if pause_menu_is_open then close_pause_menu() else open_pause_menu() end
+end
+
+local x, y = input.mouse()          -- shares of the picture from its top left corner, or nil
+if x then
+    local from, way = world.screen_ray(x, y)
+    local hit = world.raycast(from, way, 100)
+end
+local x, y = world.on_screen(entity.position)               -- the other way round
+
+local use = input.controls("use")[1]                        -- of the device that was used last
+if use then show(`{use.label}: open the door`) end          -- "E: ...", or "X: ..." with a gamepad
+
+world.picture({ exposure = 0 }, 0.5)                        -- fades to black; world.picture(nil, 0.5) back
+```
+
+- **In a pause** `fixed_update`, `control`, timers, contacts, physics, walkers, animation and particles
+  wait. Screens and their handlers, events, calls, `frame_update`, `on_quit`, going to another level and
+  saving go on. Sounds do too; `audio.bus` can lower them. `fixed_update` cannot end a pause, because
+  it does not run.
+- **`frame_update(dt, real)`** gets how far the time of the game went and how long the frame took. In a
+  pause `dt` is 0. Menus and cameras that should move anyway go by `real`.
+- **With several players** time belongs to nobody. `game.pause` and `game.set_speed` answer `false`
+  for whoever joined a game and as long as others are in the game that one hosts. When somebody joins, a
+  pause ends and time goes at its usual speed. So a pause menu asks what `game.pause()` returns, and
+  says that the others play on.
+- A new level begins without a pause, at the usual speed and with the usual picture.
+- **Escape** ends the program unless a running script has `on_quit` or a screen takes it as its way
+  back. A script that fails in `on_quit` is stopped like any other, so the next Escape works.
+- Buttons of gamepads have the names of an Xbox controller: `A`, `LB`, `Menu`. Which kind of gamepad it
+  is remains unknown. `control` is the same everywhere and good for choosing a picture.
+
 ## Playing together
 
 One computer, the server, decides what happens. The others show it. Somebody who plays alone, or who

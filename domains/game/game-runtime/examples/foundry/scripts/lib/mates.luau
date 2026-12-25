@@ -35,10 +35,10 @@ function mates.rules()
 	return rules
 end
 
--- Whether nothing should go on. The engine has no pause, so everything that moves asks for itself.
+-- Whether the shift is over and nothing should go on, although the picture still moves.
 function mates.halted()
 	local r = mates.rules()
-	return r and (r:get("paused") or r:get("phase") == "over") or false
+	return r and r:get("phase") == "over" or false
 end
 
 -- The nearest with this tag for which `fits` holds, and how far it is.

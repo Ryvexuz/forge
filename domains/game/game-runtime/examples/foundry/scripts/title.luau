@@ -110,8 +110,8 @@ function show()
 			entry("Play", choose, { focus = true, width = 380 }),
 			entry("Play together", together, { width = 380 }),
 			entry("How to play", function() panels.how(show) end, { width = 380 }),
-			entry("Settings", function() panels.settings(function() end, show) end, { width = 380 }) },
-		ui.label { "F10 closes the game", right = 50, bottom = 34, text_size = 20, color = "#ffffff80" },
+			entry("Settings", function() panels.settings(function() end, show) end, { width = 380 }),
+			entry("Close the game", game.quit, { width = 380 }) },
 	}, { modal = true })
 end
 
