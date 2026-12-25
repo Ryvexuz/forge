@@ -191,7 +191,10 @@ fn nodes_are_moved_wrapped_copied_and_taken_away() {
         h.find(Role::TreeItem, "Patrol").rect,
         h.find(Role::TreeItem, "Chase").rect,
     );
-    h.drag(from.left_center() + vec2(30.0, 0.0), onto.left_top());
+    h.drag(
+        from.left_center() + vec2(70.0, 0.0),
+        onto.left_top() + vec2(30.0, 3.0),
+    );
     let now = titles(&mind(&h).root);
     assert_eq!(now[1], "Patrol", "{now:?}");
 

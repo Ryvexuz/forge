@@ -2,7 +2,7 @@
 wait 60
 expect gone Pebble
 tap mouse:left
-until 240 Watchman sign = ?
+until 300 Watchman sign = ? or Watchman#2 sign = ? or Watchman#3 sign = ?
 hold shift
 hold w
 until 1200 lost

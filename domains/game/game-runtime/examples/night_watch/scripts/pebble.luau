@@ -1,6 +1,6 @@
 --!strict
 -- Can be heard where it falls, once.
-local settings = parameters({ loud = 14 })
+local settings = parameters({ loud = 18 })
 local state = persist({ fell = false })
 
 function on_collision()

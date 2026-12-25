@@ -1,7 +1,7 @@
 //! The tree of a mind.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use minds::{MindDef, NodeDef, Taken};
 use studio_ui::controls::menu::{MenuEntry, context_menu};
@@ -100,8 +100,8 @@ pub struct Outline {
     tree: TreeState<u32>,
     /// The nodes that the tree shows as chosen.
     shown: Vec<u32>,
-    /// Everything was opened once.
-    opened: bool,
+    /// The nodes that were opened once. New ones show what is below them.
+    opened: HashSet<u32>,
 }
 
 /// Where a new node goes: below the chosen one, or after it if nothing can be below.
@@ -155,9 +155,10 @@ impl Outline {
         run: &mut Option<&'static str>,
     ) -> bool {
         self.entries.update(document.now(), document.revision());
-        if !self.opened {
-            self.opened = true;
-            self.tree.expand_all(&self.entries, document.now().root.id);
+        for (id, entry) in &self.entries.all {
+            if !entry.children.is_empty() && self.opened.insert(*id) {
+                self.tree.set_expanded(*id, true);
+            }
         }
         if *chosen != self.shown {
             for id in &*chosen {

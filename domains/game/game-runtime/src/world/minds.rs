@@ -34,6 +34,8 @@ const LOOK_EVERY: u64 = 6;
 const WAY_AGAIN: f64 = 1.0;
 /// How far up the head is, in parts of the way from the middle to the top.
 const HEAD: f32 = 0.85;
+/// Metres around a noise where nothing is in its way.
+const BESIDE: f32 = 0.3;
 /// Metres that a target has to move until that is news.
 const A_LITTLE: f32 = 0.05;
 /// How far somebody who flees looks for a place, in metres.
@@ -435,7 +437,11 @@ impl World {
                 // It cannot tell whose noise that is, unless it is of those it listens for.
                 let by = noise.by.filter(|by| self.counts(&def, *by));
                 let noise = Noise { by, ..*noise };
-                let clear = |from, to| self.clear(from, to, &things, noise.by);
+                // What makes the noise is not in its way, nor is the ground it lies on.
+                let clear = |from: Vec3, to: Vec3| {
+                    let short = (to - from) * (1.0 - BESIDE / from.distance(to).max(BESIDE));
+                    self.clear(from, from + short, &things, noise.by)
+                };
                 news.extend(senses.hear(&def, own.eyes(), now, &noise, clear));
             }
             if looks {
@@ -687,9 +693,10 @@ impl Doer<'_> {
                 let there = world.stature(other);
                 there.is_some_and(|there| {
                     let middle = own.middle - own.feet + feet;
+                    // Towards the other one, as a ray that begins inside of them ends there.
                     [eyes, middle]
                         .into_iter()
-                        .any(|point| world.clear(there.eyes(), point, &things, Some(other)))
+                        .any(|point| world.clear(point, there.eyes(), &things, Some(other)))
                 })
             }
             // Something that lies on the ground there.

@@ -1688,6 +1688,8 @@ fn a_child_of_a_figure_is_hung_on_one_of_its_joints() {
 fn a_mind_is_made_and_given_to_an_object_with_senses() {
     let folder = Folder::new("mind-panel");
     let mut h = open(&folder);
+    // Tall enough for all of what the object has.
+    h.resize([1440.0, 1500.0]);
     pick_menu(&mut h, "Create", "Mind…");
     h.click(Role::Button, "Make Mind");
     assert!(folder.0.join("mind.bsmind").exists(), "{}", text(&h));
@@ -1711,7 +1713,10 @@ fn a_mind_is_made_and_given_to_an_object_with_senses() {
     let asset = asset.unwrap_or_else(|| panic!("no mind\n{}", text(&h)));
     assert_eq!(level(&h).assets[&asset].path, "mind.bsmind");
 
-    fill(&mut h, Role::TextInput, "Filter properties", "");
+    let at = h.find(Role::TextInput, "Filter properties").rect.center();
+    h.click_at(at);
+    h.key_with(ctrl(), Key::A);
+    h.key(Key::Delete);
     h.click(Role::Button, "Add part");
     h.click(Role::MenuItem, "Senses");
     assert_eq!(parts(&h).senses, Some(Default::default()), "{}", text(&h));

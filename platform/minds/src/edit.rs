@@ -264,8 +264,9 @@ impl MindDef {
         if !(ids.iter()).all(|id| siblings.iter().any(|child| child.id == *id)) {
             return Err("only nodes beside each other can go below a new one".into());
         }
-        let inside = self.take(&ids);
+        // While they are still there, so that it gets a number that none of them has.
         let made = self.insert(parent, at, vec![new.into()])?;
+        let inside = self.take(&ids);
         let made = *made.first().ok_or("nothing was made")?;
         if let Some(node) = self.get_mut(made) {
             for (place, taken) in inside.into_iter().enumerate() {
@@ -364,5 +365,22 @@ mod tests {
         assert_eq!(taken.len(), 1);
         assert!(mind.root.children().is_empty());
         mind.check().unwrap();
+    }
+
+    #[test]
+    fn every_node_keeps_a_number_of_its_own() {
+        // Wrapped where the highest numbers are inside of what is wrapped.
+        let count = tree().root.children().len();
+        for at in 0..count {
+            let mut mind = tree();
+            let id = mind.root.children()[at].id;
+            mind.wrap(&[id], Does::usual("all").unwrap()).unwrap();
+            let mut ids = Vec::new();
+            mind.root.walk(&mut |node| ids.push(node.id));
+            let all = ids.len();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), all, "child {at}");
+        }
     }
 }

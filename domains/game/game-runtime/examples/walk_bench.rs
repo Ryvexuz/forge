@@ -72,7 +72,7 @@ end
 ";
 
 /// Two sides look out for each other.
-const HUNTER: &str = r#"{ "format": "mind", "root": { "do": "first", "children": [
+const HUNTER: &str = r#"{ "format": "mind", "version": 1, "root": { "do": "first", "children": [
     { "do": "go", "to": "target", "near": 1.5, "speed": 4, "when": ["target_seen"], "limit": 6, "cooldown": 6 },
     { "do": "all", "when": ["target", "not target_seen"], "children": [
         { "do": "go", "to": "target_at", "limit": 10 },

@@ -100,7 +100,7 @@ def level():
     level.prefab("wall", ("Wall", ["model @models/wall.glb", "collider box 8 2.9 0.4 static offset 0 1.45 0"]))
     level.prefab("crate", ("Crate", ["model @models/crate.glb", "collider box 2 1.5 1.5 static offset 0 0.75 0"]))
     level.prefab("post", ("Lamp post", [
-        "model @models/post.glb", "collider cylinder 0.16 3 static offset 0 1.5 0"]),
+        "model @models/post.glb", "collider box 0.2 3 0.2 static offset 0 1.5 0"]),
         ("Lamp", 1, ["position 0 3 0", "light point 11 color 1 0.72 0.4 intensity 14 shadows"]))
     level.prefab("watchman", ("Watchman", [
         'model @models/guard.glb animation "idle"', "collider capsule 0.4 1.8 character 80 friction 0 bounce 0",
@@ -116,7 +116,7 @@ def level():
             e("Wall", (x, 0, edge), copy="wall")
         e("Wall", (-edge, 0, x), 90, copy="wall")
         e("Wall", (edge, 0, x), 90, copy="wall")
-    for x, z, turn in ((-6, 5, 90), (6, 5, 90), (-6, -5, 90), (6, -5, 90)):
+    for x, z, turn in ((-6, -5, 90), (6, -5, 90)):
         e("Wall", (x, 0, z), turn, copy="wall")
     for x, z, turn in ((-1.5, 9, 0), (3, 12.5, 90), (-11, 10, 20), (11.5, 11, 80), (-12, -1, 95), (12, -2, 10), (2, -10, 0),
                        (-9, -13, 60), (10, -13, 130), (-2.5, 3, 90), (-14, 15, 45)):

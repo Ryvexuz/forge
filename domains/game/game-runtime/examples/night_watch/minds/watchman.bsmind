@@ -1,5 +1,6 @@
 {
   "format": "mind",
+  "version": 1,
   "root": {
     "children": [
       {

@@ -36,7 +36,7 @@ asset pebble model "models/pebble.glb"
   bytes 1852
 
 asset pebble_script script "scripts/pebble.luau"
-  sha256 29218ffbc93ced77163e4cc47ee7c2f345b84f590af343115d8c13910d5a265a
+  sha256 0e43c2b1e622938d820e8c6179b5ee5e96a1db8a602131056c455ba014f403b0
   bytes 309
 
 asset player model "models/player.glb"
@@ -56,8 +56,8 @@ asset wall model "models/wall.glb"
   bytes 4132
 
 asset watchman mind "minds/watchman.bsmind"
-  sha256 7262bcee05ae5147ed73fba2cef77d538be14f5e7088f33745cd2685556b142b
-  bytes 1718
+  sha256 a52d6f23edefeed453ad73675e98b7a7695e87d51acba061f69f8cde1c291dc2
+  bytes 1734
 
 asset watchman_script script "scripts/watchman.luau"
   sha256 61df67e33772c8b9aa0dee100a7d4172228bb45d0ea31fbba63aa301b45cc963
@@ -76,7 +76,7 @@ prefab crate
 prefab post
   node 1 "Lamp post"
     model post
-    collider cylinder 0.16 3 static offset 0 1.5 0
+    collider box 0.2 3 0.2 static offset 0 1.5 0
   node 2 "Lamp"
     parent 1
     position 0 3 0
@@ -190,122 +190,112 @@ entity 20 "Wall"
   copy-of wall
 
 entity 21 "Wall"
-  position -6 0 5
-  rotation-degrees 0 90 0
-  copy-of wall
-
-entity 22 "Wall"
-  position 6 0 5
-  rotation-degrees 0 90 0
-  copy-of wall
-
-entity 23 "Wall"
   position -6 0 -5
   rotation-degrees 0 90 0
   copy-of wall
 
-entity 24 "Wall"
+entity 22 "Wall"
   position 6 0 -5
   rotation-degrees 0 90 0
   copy-of wall
 
-entity 25 "Crate"
+entity 23 "Crate"
   position -1.5 0 9
   copy-of crate
 
-entity 26 "Crate"
+entity 24 "Crate"
   position 3 0 12.5
   rotation-degrees 0 90 0
   copy-of crate
 
-entity 27 "Crate"
+entity 25 "Crate"
   position -11 0 10
   rotation-degrees 0 20 0
   copy-of crate
 
-entity 28 "Crate"
+entity 26 "Crate"
   position 11.5 0 11
   rotation-degrees 0 80 0
   copy-of crate
 
-entity 29 "Crate"
+entity 27 "Crate"
   position -12 0 -1
   rotation-degrees 0 95 0
   copy-of crate
 
-entity 30 "Crate"
+entity 28 "Crate"
   position 12 0 -2
   rotation-degrees 0 10 0
   copy-of crate
 
-entity 31 "Crate"
+entity 29 "Crate"
   position 2 0 -10
   copy-of crate
 
-entity 32 "Crate"
+entity 30 "Crate"
   position -9 0 -13
   rotation-degrees 0 60 0
   copy-of crate
 
-entity 33 "Crate"
+entity 31 "Crate"
   position 10 0 -13
   rotation-degrees 0 130 0
   copy-of crate
 
-entity 34 "Crate"
+entity 32 "Crate"
   position -2.5 0 3
   rotation-degrees 0 90 0
   copy-of crate
 
-entity 35 "Crate"
+entity 33 "Crate"
   position -14 0 15
   rotation-degrees 0 45 0
   copy-of crate
 
-entity 36 "Lamp post"
+entity 34 "Lamp post"
   position -9 0 6
   copy-of post
 
-entity 37 "Lamp post"
+entity 35 "Lamp post"
   position 9 0 2
   copy-of post
 
-entity 38 "Lamp post"
+entity 36 "Lamp post"
   position 0 0 -7
   copy-of post
 
-entity 39 "Lamp post"
+entity 37 "Lamp post"
   position 5 0 16
   copy-of post
 
-entity 40 "Chest"
+entity 38 "Chest"
   position 0 0 -3
   model chest
   light point 3 color 1 0.75 0.3 intensity 2
 
-entity 41 "Watchman"
+entity 39 "Watchman"
   position 0 0.9 -8
   rotation-degrees 0 180 0
   copy-of watchman
 
-entity 42 "Watchman"
+entity 40 "Watchman"
   position -12 0.9 4
   rotation-degrees 0 90 0
   copy-of watchman
 
-entity 43 "Watchman"
+entity 41 "Watchman"
   position 12 0.9 6
   rotation-degrees 0 -90 0
   copy-of watchman
 
-entity 44 "Thief"
+entity 42 "Thief"
   position 0 0.9 19.5
   model player animation "idle"
   collider capsule 0.4 1.8 character 70 friction 0 bounce 0
   script thief_script
   tags thief
 
-entity 45 "Camera"
+entity 43 "Camera"
   position 0 3 24
   camera fov 60 near 0.1 far 200 active
   script camera_script
