@@ -363,6 +363,55 @@ fn an_animation_graph_is_a_file_of_the_project_too() {
 }
 
 #[test]
+fn a_sound_bank_and_reverb_zone_can_be_edited_in_the_inspector() {
+    let folder = Folder::new("sound-bank-ui");
+    std::fs::write(
+        folder.0.join("sounds/main.bsbank"),
+        r#"{ "format": "sound-bank", "version": 1 }"#,
+    )
+    .unwrap();
+    let mut h = new(&folder, boxes());
+    h.click(Role::TreeItem, "Post 1");
+    let sounds_dir = h.find(Role::TreeItem, "sounds");
+    h.double_click_at(sounds_dir.rect.center());
+    let file = h.find(Role::TreeItem, "main.bsbank").rect.center();
+    let slot = (h.nodes().iter())
+        .find(|node| node.name == "Sound bank" && node.role != Role::Label)
+        .unwrap_or_else(|| panic!("no Sound bank slot\n{}", text(&h)))
+        .rect
+        .center();
+    h.drag(file, slot);
+    let sound = h.state.screen.session().editor.sound(1).expect("sound");
+    assert_eq!(level(&h).assets[&sound.asset].path, "sounds/main.bsbank");
+    assert_eq!(sound.event.as_deref(), Some("event"));
+
+    fill(&mut h, Role::TextInput, "Event", "torch");
+    assert_eq!(
+        h.state
+            .screen
+            .session()
+            .editor
+            .sound(1)
+            .unwrap()
+            .event
+            .as_deref(),
+        Some("torch")
+    );
+
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Reverb Zone");
+    let reverb = h.state.screen.session().editor.reverb(1).expect("reverb");
+    assert_eq!(reverb.decay, 2.0);
+    fill(&mut h, Role::SpinButton, "Decay", "3.5");
+    assert_eq!(
+        h.state.screen.session().editor.reverb(1).unwrap().decay,
+        3.5
+    );
+    h.click(Role::Button, "Remove Reverb Zone");
+    assert_eq!(h.state.screen.session().editor.reverb(1), None);
+}
+
+#[test]
 fn an_effect_is_placed_with_its_picture_and_tuned() {
     let folder = Folder::new("effect");
     std::fs::create_dir_all(folder.0.join("effects")).unwrap();

@@ -22,6 +22,8 @@ pub enum AssetKind {
     Model,
     Texture,
     Sound,
+    /// A JSON sound bank: events, containers, parameters, music and snapshots.
+    SoundBank,
     Script,
     /// An animation graph: how a figure goes from one movement to another.
     Animation,
@@ -32,10 +34,11 @@ pub enum AssetKind {
 }
 
 impl AssetKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Model,
         Self::Texture,
         Self::Sound,
+        Self::SoundBank,
         Self::Script,
         Self::Animation,
         Self::Effect,
@@ -47,6 +50,7 @@ impl AssetKind {
             Self::Model => "model",
             Self::Texture => "texture",
             Self::Sound => "sound",
+            Self::SoundBank => "sound-bank",
             Self::Script => "script",
             Self::Animation => "animation",
             Self::Effect => "effect",
@@ -59,6 +63,7 @@ impl AssetKind {
             Self::Model => &["glb", "gltf"],
             Self::Texture => &["png", "jpg", "jpeg"],
             Self::Sound => &["wav", "ogg", "flac", "mp3"],
+            Self::SoundBank => &["bsbank"],
             Self::Script => &["luau"],
             Self::Animation => &["bsanim"],
             Self::Effect => &["bsfx"],
@@ -71,7 +76,7 @@ impl AssetKind {
             Self::Model | Self::Data => 1024 * MIB,
             Self::Texture | Self::Sound => 256 * MIB,
             Self::Script | Self::Effect => MIB,
-            Self::Animation => 16 * MIB,
+            Self::SoundBank | Self::Animation => 16 * MIB,
         }
     }
 }

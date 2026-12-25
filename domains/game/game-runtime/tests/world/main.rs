@@ -9,4 +9,5 @@ mod net;
 mod package;
 mod parts;
 mod show;
+mod sound;
 mod support;

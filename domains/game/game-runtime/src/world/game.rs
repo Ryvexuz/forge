@@ -147,6 +147,7 @@ impl Game {
             files,
             crew: Arc::default(),
             smooth,
+            seed,
         };
         let (world, scripts) = World::new(level.clone(), setup)?;
         let mut game = Self {
@@ -620,6 +621,10 @@ impl Game {
     /// Whether the player pressed the action `quit`.
     pub fn wants_to_quit(&self) -> bool {
         self.quit
+    }
+
+    pub fn seed(&self) -> u64 {
+        self.seed
     }
 
     pub fn level_name(&self) -> &str {

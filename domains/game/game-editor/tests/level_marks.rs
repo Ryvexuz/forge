@@ -161,6 +161,7 @@ fn things() -> LevelEditor {
         parts(|c| {
             c.sound = Some(Sound {
                 asset: "hum".into(),
+                event: None,
                 volume: 1.0,
                 pitch: 1.0,
                 range,

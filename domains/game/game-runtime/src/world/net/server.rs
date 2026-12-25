@@ -18,7 +18,7 @@ use super::super::input::InputMap;
 use super::super::map::{Area, Cell, Home, cell_of};
 use super::super::project::LoadedLevel;
 use super::super::state::World;
-use super::party::{Acting, FIRST_PLAYER, Party, Sleep};
+use super::party::{Acting, FIRST_PLAYER, NewMusic, Party, Sleep};
 use super::past::{Past, Sight};
 use super::settings::NetSettings;
 use super::state::{
@@ -26,7 +26,7 @@ use super::state::{
     write_motion, write_state,
 };
 use super::wire::{
-    Command, Commands, EffectLine, FromPlayer, FromServer, Identity, Loose, PlayerLine,
+    Command, Commands, EffectLine, FromPlayer, FromServer, Identity, Loose, MusicLine, PlayerLine,
     SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose, write_args,
 };
 use super::{HostOptions, fingerprint, take_first};
@@ -378,6 +378,11 @@ pub struct Server {
     layers: BTreeMap<String, bool>,
     /// Sounds that go on until they are stopped, for whoever joins later.
     loops: BTreeMap<u64, SoundLine>,
+    /// Ongoing server-wide music, for whoever joins later.
+    music: Option<MusicLine>,
+    /// Global sound parameters & switch states set by the server, for late joiners.
+    global_params: BTreeMap<String, f32>,
+    global_states: BTreeMap<String, String>,
     /// Effects that go on in the same way.
     effects: BTreeMap<u64, EffectLine>,
     outcome: Option<LevelRequest>,
@@ -446,6 +451,9 @@ impl Server {
             reach: settings.distance,
             layers: BTreeMap::new(),
             loops: BTreeMap::new(),
+            music: None,
+            global_params: BTreeMap::new(),
+            global_states: BTreeMap::new(),
             effects: BTreeMap::new(),
             outcome: None,
             too_long: BTreeSet::new(),
@@ -500,6 +508,9 @@ impl Server {
         self.reach = self.settings.distance.min(reach);
         self.layers = world.stream.layers.clone();
         self.loops.clear();
+        self.music = None;
+        self.global_params.clear();
+        self.global_states.clear();
         self.effects.clear();
         self.too_long.clear();
         self.outcome = None;
@@ -721,8 +732,33 @@ impl Server {
                     seat.joined = Some(round);
                     arrivals.push(Arrival::Joined(player));
                 }
+                for (name, value) in self.global_params.clone() {
+                    self.tell(
+                        peer,
+                        &FromServer::SoundParam {
+                            round,
+                            handle: None,
+                            name,
+                            value,
+                        },
+                    );
+                }
+                for (name, value) in self.global_states.clone() {
+                    self.tell(
+                        peer,
+                        &FromServer::SoundState {
+                            round,
+                            handle: None,
+                            name,
+                            value,
+                        },
+                    );
+                }
                 for line in self.loops.values().cloned().collect::<Vec<_>>() {
                     self.tell(peer, &FromServer::Sound(line));
+                }
+                if let Some(music) = self.music.clone() {
+                    self.tell(peer, &FromServer::Music(music));
                 }
                 for line in self.effects.values().cloned().collect::<Vec<_>>() {
                     self.tell(peer, &FromServer::Effect(line));
@@ -1017,9 +1053,10 @@ impl Server {
                 round: self.round,
                 handle: new.handle,
                 step: self.step,
+                is_loop: new.is_loop,
                 request: new.request,
             };
-            let looping = line.request.looping;
+            let looping = line.is_loop;
             if looping {
                 self.loops.insert(new.handle, line.clone());
             }
@@ -1035,12 +1072,102 @@ impl Server {
                 }
             }
         }
-        for handle in std::mem::take(&mut world.party.news.silenced) {
+        // What a sound hangs on may be gone, and the sound with it.
+        for (handle, line) in &self.loops {
+            if line.request.on.is_some_and(|id| !world.exists(id)) {
+                world.party.news.silenced.push((*handle, None));
+            }
+        }
+        for (handle, fade) in std::mem::take(&mut world.party.news.silenced) {
             if self.loops.remove(&handle).is_some() {
                 let round = self.round;
                 for (peer, _) in &ready {
-                    self.tell(*peer, &FromServer::StopSound { round, handle });
+                    self.tell(
+                        *peer,
+                        &FromServer::StopSound {
+                            round,
+                            handle,
+                            fade,
+                        },
+                    );
                 }
+            }
+        }
+        for p in std::mem::take(&mut world.party.news.sound_params) {
+            if let Some(h) = p.handle {
+                if let Some(line) = self.loops.get_mut(&h) {
+                    line.set_param(p.name.clone(), p.value);
+                }
+            } else {
+                self.global_params.insert(p.name.clone(), p.value);
+            }
+            let message = FromServer::SoundParam {
+                round: self.round,
+                handle: p.handle,
+                name: p.name,
+                value: p.value,
+            };
+            for (peer, player) in &ready {
+                if p.except == Some(*player) {
+                    continue;
+                }
+                self.tell(*peer, &message);
+            }
+        }
+        for st in std::mem::take(&mut world.party.news.sound_states) {
+            if let Some(h) = st.handle {
+                if let Some(line) = self.loops.get_mut(&h) {
+                    line.set_state(st.name.clone(), st.value.clone());
+                }
+            } else {
+                self.global_states.insert(st.name.clone(), st.value.clone());
+            }
+            let message = FromServer::SoundState {
+                round: self.round,
+                handle: st.handle,
+                name: st.name,
+                value: st.value,
+            };
+            for (peer, player) in &ready {
+                if st.except == Some(*player) {
+                    continue;
+                }
+                self.tell(*peer, &message);
+            }
+        }
+        for music in std::mem::take(&mut world.party.news.music) {
+            match music {
+                NewMusic::Play(request) => {
+                    let line = MusicLine {
+                        round: self.round,
+                        step: self.step,
+                        request,
+                    };
+                    self.music = Some(line.clone());
+                    let msg = FromServer::Music(line);
+                    for (peer, _) in &ready {
+                        self.tell(*peer, &msg);
+                    }
+                }
+                NewMusic::Stop(fade) => {
+                    self.music = None;
+                    let msg = FromServer::StopMusic {
+                        round: self.round,
+                        fade,
+                    };
+                    for (peer, _) in &ready {
+                        self.tell(*peer, &msg);
+                    }
+                }
+            }
+        }
+        for request in std::mem::take(&mut world.party.news.stingers) {
+            let msg = FromServer::Stinger {
+                round: self.round,
+                request,
+            };
+            for (peer, _) in &ready {
+                self.tell(*peer, &msg);
             }
         }
         // What an effect hangs on may be gone, and the effect with it.

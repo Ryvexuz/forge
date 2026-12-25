@@ -111,6 +111,7 @@ pub fn all() -> CommandSet {
             .shortcut(plain(Key::F7)),
         new("part_collider", "Add Part", "Physics Shape").icon(Icon::Zone),
         new("part_light", "Add Part", "Light").icon(Icon::Light),
+        new("part_reverb", "Add Part", "Reverb Zone").icon(Icon::Sound),
         new("part_camera", "Add Part", "Camera").icon(Icon::Camera),
         new("part_start", "Add Part", "Start Place").icon(Icon::Flag),
     ])

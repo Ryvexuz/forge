@@ -183,6 +183,15 @@ impl AudioEngine {
         }
     }
 
+    /// The frame that the mixer renders next, to start sounds at a certain time.
+    #[must_use]
+    pub fn frame(&self) -> u64 {
+        match &self.backend {
+            EngineBackend::Offline(m) => m.mixer_frame(),
+            EngineBackend::Live(live) => live.frame(),
+        }
+    }
+
     /// Lookahead limiter latency in frames (offline mode only; returns `None` in live mode).
     #[must_use]
     pub fn limiter_latency_frames(&self) -> Option<usize> {

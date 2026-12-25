@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use game_runtime::world::{
-    Conditions, Connection, Game, GameOptions, NetSettings, Project, SimNet,
+    Conditions, Connection, Game, GameOptions, NetSettings, Project, SimNet, SoundCommand,
 };
 use game_script::{GameHost as _, ScriptValue};
 
@@ -289,4 +289,103 @@ fn an_effect_burns_again_for_whoever_comes_back() {
     for guest in &table.guests {
         assert!(guest.picture().effects.is_empty());
     }
+}
+
+#[test]
+fn a_sound_is_heard_again_by_whoever_comes_back() {
+    let post = r#"
+        function on_event(name)
+            if name == "hum" then
+                hum = audio.play("spark", { on = entity, loop = true, volume = 0.5 })
+                audio.play("spark", { on = entity, volume = 0.25 })
+            end
+            if name == "heat" then audio.set_param("heat", 0.75, hum) end
+            if name == "away" then entity:destroy() end
+        end
+    "#;
+    let scripts = [("rules", RULES), ("runner", RUNNER), ("post", post)];
+    let build = |folder: &Folder| {
+        let mut assets = write_scripts(folder, &scripts);
+        folder.write("spark.wav", b"no server listens");
+        assets.push(("spark".to_owned(), "spark.wav".to_owned()));
+        folder.level("world", &pairs(&assets), &body("parts 32 reach 100"))
+    };
+    let mut table = Table::build("hums", bad_line(), NetSettings::default(), None, build);
+    table.join(1);
+    table.join(2);
+    table.all_playing();
+    table.wait(60);
+    // What the first player hears: how loud, whether it goes on, and what hangs on it.
+    let mut on = std::collections::BTreeMap::new();
+    let mut started = Vec::new();
+    let mut listen = |table: &mut Table| {
+        for command in table.guests[0].take_sounds() {
+            match command {
+                SoundCommand::Start(handle, voice) => {
+                    started.push((voice.volume, voice.at.map(|at| at.x)));
+                    if voice.looping {
+                        on.insert(handle, voice);
+                    }
+                }
+                SoundCommand::Stop(handle) => {
+                    on.remove(&handle);
+                }
+                _ => {}
+            }
+        }
+        (
+            on.values().cloned().collect::<Vec<_>>(),
+            std::mem::take(&mut started),
+        )
+    };
+    // The first player is at 800, the post at 1200.
+    let post = Some(10 + 2 * 60);
+    listen(&mut table);
+    tell(&mut table.server, post, "hum");
+    table.wait(60);
+    tell(&mut table.server, post, "heat");
+    table.wait(60);
+    let (on, started) = listen(&mut table);
+    assert!(on.is_empty(), "{on:?}");
+    // The short one is heard at its place, wherever that is.
+    assert_eq!(started, [(0.25, Some(1200.0))]);
+
+    run(&mut table, 0, 100.0);
+    table.until(900, "the post is there", |table| {
+        posts(&table.guests[0]).contains(&60)
+    });
+    table.wait(2);
+    let (on, _) = listen(&mut table);
+    assert_eq!(on.len(), 1);
+    assert_eq!(on[0].entity, post);
+    assert_eq!(on[0].params, [("heat".to_owned(), 0.75)]);
+
+    run(&mut table, 0, 200.0);
+    table.until(900, "the post is gone", |table| {
+        !posts(&table.guests[0]).contains(&60)
+    });
+    assert!(
+        listen(&mut table).0.is_empty(),
+        "nothing hums without its post"
+    );
+    run(&mut table, 0, -200.0);
+    table.until(900, "the post is back", |table| {
+        posts(&table.guests[0]).contains(&60)
+    });
+    run(&mut table, 0, 0.0);
+    table.wait(2);
+    let (on, _) = listen(&mut table);
+    assert_eq!(on.len(), 1);
+    assert_eq!(on[0].params, [("heat".to_owned(), 0.75)]);
+
+    // Whoever joins later does not hear what ended with its post.
+    tell(&mut table.server, post, "away");
+    table.wait(60);
+    assert!(listen(&mut table).0.is_empty());
+    table.join(3);
+    table.all_playing();
+    table.wait(120);
+    let late = table.guests[2].take_sounds();
+    let hums = |command: &SoundCommand| matches!(command, SoundCommand::Start(..));
+    assert!(!late.iter().any(hums), "{late:?}");
 }

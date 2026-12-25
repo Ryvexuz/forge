@@ -67,7 +67,8 @@ A camera that is not on a player needs `always`.
 
 Files are read, checked and decoded beside the game, by up to four threads. So are the shapes to
 collide with, animation graphs with the clips they take from other files, models for the renderer and
-sounds. Scripts, graph files, effects and the pictures of effects are small and read at the start. What is left for the main thread, putting entities
+sounds. Scripts, sound banks,
+graph files, effects and the pictures of effects are small and read at the start. What is left for the main thread, putting entities
 into the world and starting their scripts, gets 2 ms per frame, the nearest first. A single group is
 not split, so one with very many entities can take longer.
 
@@ -81,8 +82,9 @@ and the same input gives the same checksum.
 Models and sounds are shared. Those that nothing uses stay until all together need more than
 `memory`, and the ones that were not used for longest go first. `memory` counts pictures as they are
 in the file; on the graphics card they need more. Sounds are read when they are first heard and freed
-after a minute of silence. One that arrives more than half a second late is not played, unless it is a
-loop.
+after a minute of silence, those of events and of music too. One that arrives more than half a second
+late is not played, unless it is a loop. Music begins as soon as all files of the piece or playlist
+are there, and what played before goes on until then.
 
 ### What is remembered
 
@@ -92,7 +94,7 @@ that were spawned. What was destroyed stays so.
 
 For scripts, something that sleeps has `entity.valid` false and `entity.asleep` true. Time stands
 still for it: its timers and tasks end, and `on_return` runs when it is back. Its animation graph
-begins anew with the values it had. Particles that hang on it end, and those that the level gives it
+begins anew with the values it had. Particles and sounds that hang on it end, and those that the level gives it
 start again; what a script started, the script starts again. Up to 16 events
 wait for it. Destroying it works, without `on_destroy`. How fast something was turning is not
 kept, and what only one computer shows, such as sparks, does not sleep.

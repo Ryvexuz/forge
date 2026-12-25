@@ -11,7 +11,8 @@ use super::{
     LightKind, MAX_AUTHORED_ENTITY_ID, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES,
     MAX_DOCUMENT_PREFABS, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PARENT_DEPTH,
     MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, MAX_REACH_CELLS, MAX_WORLD_LAYERS, MIN_CELL, Override,
-    Parts, Prefab, PrefabInstance, Shape, Terrain, Value, WorldSettings, prefab_child_id,
+    Parts, Prefab, PrefabInstance, ReverbShape, Shape, Terrain, Value, WorldSettings,
+    prefab_child_id,
 };
 use crate::level::{LevelError, MAX_LEVEL_STAMPS};
 
@@ -307,12 +308,52 @@ impl LevelDocument {
             at_least_zero(format_args!("{at} effect tint"), &effect.tint)?;
         }
         if let Some(sound) = &c.sound {
-            self.check_asset(at, &sound.asset, AssetKind::Sound)?;
+            if let Some(event) = &sound.event {
+                self.check_asset(at, &sound.asset, AssetKind::SoundBank)?;
+                display_name(event)?;
+            } else if self.assets.contains_key(&sound.asset)
+                || !self
+                    .assets
+                    .values()
+                    .any(|asset| asset.kind == AssetKind::SoundBank)
+            {
+                self.check_asset(at, &sound.asset, AssetKind::Sound)?;
+            } else {
+                // Event name inside one of the level's sound banks; checked when the banks load.
+                identifier("sound event name", &sound.asset)?;
+            }
             at_least_zero(
                 format_args!("{at} sound volume and range"),
                 &[sound.volume, sound.range],
             )?;
             positive(format_args!("{at} sound pitch"), &[sound.pitch])?;
+        }
+        if let Some(reverb) = &c.reverb {
+            match reverb.shape {
+                ReverbShape::Sphere { radius } => {
+                    positive(format_args!("{at} reverb radius"), &[radius])?;
+                }
+                ReverbShape::Box(size) => {
+                    positive(format_args!("{at} reverb size"), &size)?;
+                }
+            }
+            at_least_zero(format_args!("{at} reverb fade"), &[reverb.fade])?;
+            positive(format_args!("{at} reverb decay"), &[reverb.decay])?;
+            finite(
+                format_args!("{at} reverb mix"),
+                &[reverb.damping, reverb.wet, reverb.send],
+            )?;
+            for (label, value) in [
+                ("damping", reverb.damping),
+                ("wet", reverb.wet),
+                ("send", reverb.send),
+            ] {
+                if !(0.0..=1.0).contains(&value) {
+                    return Err(range(format!(
+                        "{at} reverb {label} must be between 0 and 1"
+                    )));
+                }
+            }
         }
         if let Some(camera) = &c.camera {
             positive(

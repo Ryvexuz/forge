@@ -8,6 +8,7 @@
 //! Steps have a fixed length, frames do not. What is drawn lies between the last two steps.
 
 mod assets;
+mod bank;
 mod bodies;
 mod crew;
 mod effects;
@@ -36,6 +37,7 @@ mod state;
 mod stream;
 mod window;
 
+pub use bank::{LevelSoundBanks, SoundBank};
 pub use effects::LoadedEffect;
 pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};

@@ -9,7 +9,9 @@ use foundation::aabb::DAabb3;
 use foundation::mat::DMat4;
 use foundation::transform::DTransform;
 use foundation::vec::DVec3;
-use live_link::level_document::{Body, Camera, Collider, ComponentKind, Light, LightKind, Shape};
+use live_link::level_document::{
+    Body, Camera, Collider, ComponentKind, Light, LightKind, ReverbShape, ReverbZone, Shape,
+};
 
 use super::{LevelEditor, Shapes, times};
 
@@ -149,6 +151,9 @@ impl LevelEditor {
             if let Some(sound) = self.sound(id).filter(|sound| sound.range > 0.0) {
                 line(Role::Sound, ball(at.translation, sound.range.into()));
             }
+            if let Some(reverb) = self.reverb(id) {
+                line(Role::Sound, reverb_bounds(reverb, at));
+            }
             if let Some(camera) = self.camera(id) {
                 line(Role::Camera, seen(camera, options.aspect, at));
             }
@@ -172,7 +177,7 @@ impl LevelEditor {
             Icon::Camera
         } else if self.effect(id).is_some() {
             Icon::Effect
-        } else if self.sound(id).is_some() {
+        } else if self.sound(id).is_some() || self.reverb(id).is_some() {
             Icon::Sound
         } else if self.spawn(id).is_some() {
             Icon::Spawn
@@ -203,6 +208,10 @@ impl LevelEditor {
 
     pub fn sound(&self, id: u64) -> Option<&live_link::level_document::Sound> {
         self.component(id, ComponentKind::Sound, |c| c.sound.as_ref())
+    }
+
+    pub fn reverb(&self, id: u64) -> Option<&ReverbZone> {
+        self.component(id, ComponentKind::Reverb, |c| c.reverb.as_ref())
     }
 
     pub fn spawn(&self, id: u64) -> Option<&String> {
@@ -254,6 +263,25 @@ fn solid(collider: &Collider, at: DTransform, shapes: &impl Shapes) -> Vec<[DVec
             let place = DTransform::new(middle, turn, at.scale);
             cuboid(bounds, place.to_mat4())
         }),
+    }
+}
+
+fn reverb_bounds(reverb: &ReverbZone, at: DTransform) -> Vec<[DVec3; 2]> {
+    let scale = DVec3::from_array(at.scale.to_array().map(f64::abs));
+    match reverb.shape {
+        ReverbShape::Sphere { radius } => ball(
+            at.translation,
+            f64::from(radius) * scale.x.max(scale.y).max(scale.z),
+        ),
+        ReverbShape::Box(size) => {
+            let half = times(DVec3::from_array(size.map(f64::from)), scale) * 0.5;
+            let place = DTransform::new(
+                at.translation,
+                foundation::quat::DQuat::IDENTITY,
+                DVec3::splat(1.0),
+            );
+            cuboid(DAabb3::new(-half, half), place.to_mat4())
+        }
     }
 }
 

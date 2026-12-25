@@ -14,6 +14,7 @@ use live_link::level_document::{
     Shape,
 };
 
+use super::bank::{LevelSoundBanks, SoundBank};
 use super::crew::Crew;
 use super::effects::LoadedEffect;
 use super::ground::Ground;
@@ -68,6 +69,8 @@ pub struct LoadedLevel {
     pub textures: BTreeMap<String, Vec<u8>>,
     /// None in a level with parts.
     pub sounds: BTreeMap<String, Vec<u8>>,
+    /// Sound banks parsed and checked against the level's sound assets.
+    pub banks: LevelSoundBanks,
     pub effects: BTreeMap<String, Arc<LoadedEffect>>,
     pub ground: Option<Ground>,
     /// Animation graphs as in their files.
@@ -140,6 +143,7 @@ enum Loaded {
     Script(String),
     Graph(GraphDef),
     Effect(LoadedEffect),
+    Bank(SoundBank),
     Model(Arc<Model>),
     Texture(Vec<u8>),
     Sound(Vec<u8>),
@@ -160,6 +164,7 @@ impl Loader {
         let map = Map::new(document, &entities, |model| {
             sizes.get(model).copied().unwrap_or(0.0)
         });
+        let heard = heard(document, &entities);
         let mut first = BTreeSet::new();
         for (root, group) in map.groups() {
             let on = |layer: &String| document.world.layers.get(layer) != Some(&false);
@@ -180,6 +185,7 @@ impl Loader {
             models: BTreeMap::new(),
             textures: BTreeMap::new(),
             sounds: BTreeMap::new(),
+            banks: LevelSoundBanks::default(),
             effects: BTreeMap::new(),
             ground: document.terrain.as_ref().map(Ground::new),
             graph_files: BTreeMap::new(),
@@ -194,10 +200,16 @@ impl Loader {
         let small = |kind| {
             matches!(
                 kind,
-                AssetKind::Script | AssetKind::Animation | AssetKind::Effect
+                AssetKind::Script | AssetKind::Animation | AssetKind::Effect | AssetKind::SoundBank
             )
         };
         self.read(&mut loaded, &mut problems, |_, asset| small(asset.kind));
+        match LevelSoundBanks::merge(std::mem::take(&mut loaded.banks.banks)) {
+            Ok(banks) => loaded.banks = banks,
+            Err(error) => problems.push(format!("level `{name}`: {error}")),
+        }
+        let unknown = heard.iter().filter_map(|sound| loaded.unknown_sound(sound));
+        problems.extend(unknown.map(|problem| format!("level `{name}`: {problem}")));
         let used = loaded.used();
         self.read(&mut loaded, &mut problems, |name, asset| {
             !small(asset.kind) && (!parts || used.contains(name))
@@ -235,6 +247,9 @@ impl Loader {
                 }
                 Ok(Loaded::Effect(effect)) => {
                     loaded.effects.insert(asset_name, Arc::new(effect));
+                }
+                Ok(Loaded::Bank(bank)) => {
+                    loaded.banks.banks.insert(asset_name, Arc::new(bank));
                 }
                 Ok(Loaded::Model(model)) => {
                     loaded.models.insert(asset_name, model);
@@ -275,6 +290,9 @@ impl Loader {
             AssetKind::Model => Loaded::Model(Arc::new(self.files.model(&self.document, name)?)),
             AssetKind::Texture => Loaded::Texture(bytes()?),
             AssetKind::Sound => Loaded::Sound(bytes()?),
+            AssetKind::SoundBank => {
+                Loaded::Bank(SoundBank::from_json(&text()?, asset, &self.document)?)
+            }
             AssetKind::Data => bytes().map(|_| Loaded::Data)?,
         })
     }
@@ -315,6 +333,21 @@ impl LoadedLevel {
             }
         }
         out
+    }
+
+    /// What is wrong with the names in a sound component.
+    fn unknown_sound(&self, (asset, event): &(String, Option<String>)) -> Option<String> {
+        if let Some(event) = event {
+            // A bank that is not there has been reported already.
+            let bank = self.banks.banks.get(asset)?;
+            return (!bank.events.events.contains_key(event))
+                .then(|| format!("sound bank `{asset}` has no event `{event}`"));
+        }
+        let assets = &self.document.assets;
+        let file = (assets.get(asset)).is_some_and(|asset| asset.kind == AssetKind::Sound);
+        (!file && !self.banks.has_event(asset)).then(|| {
+            format!("sound `{asset}` is neither a sound asset nor an event in any sound bank")
+        })
     }
 
     /// Makes animation graphs ready for the models that have them. `all` counts those of prefabs
@@ -365,6 +398,21 @@ impl LoadedLevel {
         // What does not work is reported for the entity that needs it.
         made.into_iter().flatten().collect()
     }
+}
+
+/// The names in all sound components of a level, including those that come later.
+fn heard(
+    document: &LevelDocument,
+    entities: &[ResolvedEntity],
+) -> BTreeSet<(String, Option<String>)> {
+    let prefabs = document.prefabs.values();
+    let nodes = prefabs.flat_map(|prefab| prefab.nodes.values());
+    let parts = entities.iter().map(|entity| &entity.components);
+    let parts = parts.chain(nodes.map(|node| &node.components));
+    let sounds = parts.filter_map(|parts| parts.sound.as_ref());
+    sounds
+        .map(|sound| (sound.asset.clone(), sound.event.clone()))
+        .collect()
 }
 
 /// The models that an animation graph takes clips from, by their path as written in the graph.

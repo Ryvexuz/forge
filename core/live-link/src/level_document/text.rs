@@ -13,7 +13,8 @@ use super::{
     Animation, Asset, AssetKind, Body, Camera, Collider, ComponentKind, Components, Content,
     Effect, Entity, Fog, GroundLayer, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light,
     LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, Override, Parts,
-    Prefab, PrefabInstance, PrefabNode, Script, Shape, Sound, Sun, Terrain, Value, WorldSettings,
+    Prefab, PrefabInstance, PrefabNode, ReverbShape, ReverbZone, Script, Shape, Sound, Sun,
+    Terrain, Value, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -141,15 +142,36 @@ impl Writer {
             self.line(&line);
         }
         if let Some(sound) = &c.sound {
-            let mut line = format!(
-                "sound {} volume {} pitch {} range {}",
-                sound.asset,
+            let mut line = format!("sound {}", sound.asset);
+            if let Some(event) = &sound.event {
+                let _ = write!(line, " event {}", quoted(event));
+            }
+            let _ = write!(
+                line,
+                " volume {} pitch {} range {}",
                 number(sound.volume),
                 number(sound.pitch),
                 number(sound.range)
             );
             line.push_str(if sound.looping { " loop" } else { "" });
             line.push_str(if sound.autoplay { " autoplay" } else { "" });
+            self.line(&line);
+        }
+        if let Some(reverb) = &c.reverb {
+            let mut line = match reverb.shape {
+                ReverbShape::Sphere { radius } => format!("reverb sphere {}", number(radius)),
+                ReverbShape::Box(size) => format!("reverb box {}", numbers(&size)),
+            };
+            let _ = write!(
+                line,
+                " decay {} damping {} wet {} send {} fade {} priority {}",
+                number(reverb.decay),
+                number(reverb.damping),
+                number(reverb.wet),
+                number(reverb.send),
+                number(reverb.fade),
+                reverb.priority
+            );
             self.line(&line);
         }
         if let Some(camera) = &c.camera {
@@ -591,13 +613,17 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         }
         "sound" => {
             let mut sound = Sound {
-                asset: line.name("a sound asset")?,
+                asset: line.name("a sound asset or event")?,
+                event: None,
                 volume: 1.0,
                 pitch: 1.0,
                 range: 0.0,
                 looping: false,
                 autoplay: false,
             };
+            if line.take("event") {
+                sound.event = Some(line.text("an event name")?);
+            }
             for (word, slot) in [
                 ("volume", &mut sound.volume),
                 ("pitch", &mut sound.pitch),
@@ -610,6 +636,39 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             sound.looping = line.take("loop");
             sound.autoplay = line.take("autoplay");
             c.sound = Some(sound);
+        }
+        "reverb" => {
+            let shape = match line.word("a reverb shape")? {
+                "sphere" => ReverbShape::Sphere {
+                    radius: line.parse("a radius")?,
+                },
+                "box" => ReverbShape::Box(line.floats("a box size")?),
+                other => {
+                    return Err(line.error(format!(
+                        "`{}` is not a reverb shape (sphere or box)",
+                        other.escape_debug()
+                    )));
+                }
+            };
+            let mut reverb = ReverbZone {
+                shape,
+                ..ReverbZone::default()
+            };
+            for (word, slot) in [
+                ("decay", &mut reverb.decay),
+                ("damping", &mut reverb.damping),
+                ("wet", &mut reverb.wet),
+                ("send", &mut reverb.send),
+                ("fade", &mut reverb.fade),
+            ] {
+                if line.take(word) {
+                    *slot = line.parse(word)?;
+                }
+            }
+            if line.take("priority") {
+                reverb.priority = line.parse("a priority")?;
+            }
+            c.reverb = Some(reverb);
         }
         "camera" => {
             let mut camera = Camera {

@@ -239,8 +239,8 @@ pub struct Client {
     calls: Vec<(f64, Call)>,
     sounds: Vec<SoundLine>,
     effects: Vec<EffectLine>,
-    /// Handles of the server and of the world here.
-    loops: BTreeMap<u64, u64>,
+    /// Sounds that go on, by their handle at the server, with the one here.
+    loops: BTreeMap<u64, (SoundLine, u64)>,
     /// Effects that go on, by their handle at the server, with the one here.
     fires: BTreeMap<u64, (EffectLine, u64)>,
     report: NetReport,
@@ -473,12 +473,82 @@ impl Client {
                     world.stream.layers = layers.into_iter().collect();
                 }
             }
-            FromServer::StopSound { round, handle } => {
+            FromServer::StopSound {
+                round,
+                handle,
+                fade,
+            } => {
                 if round == self.round {
                     self.sounds.retain(|line| line.handle != handle);
-                    if let Some(here) = self.loops.remove(&handle) {
-                        world.stop_sound(here);
+                    if let Some((_, here)) = self.loops.remove(&handle) {
+                        world.stop_sound(here, fade);
                     }
+                }
+            }
+            FromServer::SoundParam {
+                round,
+                handle,
+                name,
+                value,
+            } => {
+                if round == self.round {
+                    match handle {
+                        Some(h) => {
+                            if let Some((line, here)) = self.loops.get_mut(&h) {
+                                let _ = world.set_sound_param(&name, value, Some(*here), false);
+                                line.set_param(name, value);
+                            } else if let Some(pending) =
+                                self.sounds.iter_mut().find(|line| line.handle == h)
+                            {
+                                pending.set_param(name, value);
+                            }
+                        }
+                        None => {
+                            let _ = world.set_sound_param(&name, value, None, false);
+                        }
+                    }
+                }
+            }
+            FromServer::SoundState {
+                round,
+                handle,
+                name,
+                value,
+            } => {
+                if round == self.round {
+                    match handle {
+                        Some(h) => {
+                            if let Some((line, here)) = self.loops.get_mut(&h) {
+                                let _ = world.set_sound_state(&name, &value, Some(*here), false);
+                                line.set_state(name, value);
+                            } else if let Some(pending) =
+                                self.sounds.iter_mut().find(|line| line.handle == h)
+                            {
+                                pending.set_state(name, value);
+                            }
+                        }
+                        None => {
+                            let _ = world.set_sound_state(&name, &value, None, false);
+                        }
+                    }
+                }
+            }
+            FromServer::Music(line) => {
+                if line.round == self.round {
+                    let mut req = line.request;
+                    req.everyone = false;
+                    let _ = world.play_music(req);
+                }
+            }
+            FromServer::StopMusic { round, fade } => {
+                if round == self.round {
+                    let _ = world.stop_music(fade, false);
+                }
+            }
+            FromServer::Stinger { round, mut request } => {
+                if round == self.round {
+                    request.everyone = false;
+                    let _ = world.play_stinger(request);
                 }
             }
             FromServer::Effect(line) => {
@@ -1267,19 +1337,33 @@ impl Client {
             false
         });
         let view = self.clock.view;
-        let (due, later) = std::mem::take(&mut self.sounds)
-            .into_iter()
-            .partition(|line| f64::from(line.step) <= view);
-        self.sounds = later;
-        for line in due {
+        // What a sound or an effect hung on may have gone out of sight. If it goes on, it waits for
+        // that to be back.
+        let waiting = &mut self.sounds;
+        self.loops.retain(|_, (line, _)| {
+            let here = line.request.on.is_none_or(|entity| world.exists(entity));
+            if !here {
+                waiting.push(line.clone());
+            }
+            here
+        });
+        for line in std::mem::take(&mut self.sounds) {
+            let here = line.request.on.is_none_or(|entity| world.exists(entity));
+            if f64::from(line.step) > view || (line.is_loop && !here) {
+                self.sounds.push(line);
+                continue;
+            }
             // The level has the same sounds, or the fingerprint would differ.
-            if let Ok(here) = world.play_sound(line.request.clone())
-                && line.request.looping
+            let mut request = line.request.clone();
+            request.everyone = false;
+            // Otherwise it is heard where the server says that the entity was.
+            request.on = request.on.filter(|_| here);
+            if let Ok(here) = world.play_sound(request)
+                && line.is_loop
             {
-                self.loops.insert(line.handle, here);
+                self.loops.insert(line.handle, (line, here));
             }
         }
-        // What an effect hung on may have gone out of sight. The effect waits for it to be back.
         let waiting = &mut self.effects;
         self.fires.retain(|_, (line, _)| {
             let entity = line.request.entity;

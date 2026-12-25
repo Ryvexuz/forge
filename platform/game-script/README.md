@@ -70,6 +70,12 @@ plays goes on. Without `loop` the clip starts from its beginning each time. An e
 animation graph gets values with `entity:animate`; [WORLD.md](../../domains/game/game-runtime/docs/WORLD.md)
 shows how.
 
+`audio.play` and `audio.post` play plain sound assets or events from a level's sound banks (`.bsbank`),
+at a place (`at = vec`) or following an entity (`on = entity`), with deterministic seeds for replays.
+`audio.set_param` and `audio.set_state` drive curves and switch containers, `audio.stop(h, fade)` stops
+with a fade, `audio.music` / `audio.stinger` / `audio.stop_music` drive interactive music (per computer
+unless the server passes `everyone = true`), and `audio.bus` / `audio.snapshot` control mixer buses.
+
 `effects.play("fire", { on = entity })` lets particles come from an entity until `effects.stop` or until
 the entity is gone, and `effects.play("sparks", { at = hit.point, direction = hit.normal })` from a place.
 `amount`, `size`, `speed`, `tint` and `opacity` change them. Effects only show something, so scripts
