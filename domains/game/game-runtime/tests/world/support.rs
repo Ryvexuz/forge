@@ -53,6 +53,25 @@ impl Drop for Folder {
     }
 }
 
+/// A model file of its description and its numbers.
+pub fn glb(json: &str, data: &[u8]) -> Vec<u8> {
+    let mut json = json.to_owned();
+    while !json.len().is_multiple_of(4) {
+        json.push(' ');
+    }
+    let word = |value: usize| (value as u32).to_le_bytes();
+    let mut out = b"glTF".to_vec();
+    out.extend(word(2));
+    out.extend(word(28 + json.len() + data.len()));
+    out.extend(word(json.len()));
+    out.extend(b"JSON");
+    out.extend(json.as_bytes());
+    out.extend(word(data.len()));
+    out.extend(b"BIN\0");
+    out.extend(data);
+    out
+}
+
 pub fn copy_folder(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {

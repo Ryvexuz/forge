@@ -1,11 +1,11 @@
 //! Shapes of models, such as faces, that clips and scripts change.
 
-use game_runtime::world::{Game, NetSettings, Show};
+use game_runtime::world::{Connection, Game, NetSettings, Show};
 use game_script::GameHost as _;
 use gpu::scene::SceneCapture;
 
 use crate::net::{Table, bad_line};
-use crate::support::{Folder, start, wait};
+use crate::support::{Folder, glb, start, wait};
 
 /// Two squares beside each other. `up` lifts either by a metre, and `wide` the left one to the
 /// side. The clip `nod` lifts the left one halfway, for good.
@@ -68,7 +68,7 @@ fn squares() -> Vec<u8> {
     };
     let left = mesh(0, r#""up","wide""#, r#"{"POSITION":2},{"POSITION":3}"#);
     let right = mesh(1, r#""up""#, r#"{"POSITION":2}"#);
-    let mut json = format!(
+    let json = format!(
         r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0,1]}}],
         "materials":[{{"doubleSided":true,"emissiveFactor":[1,1,1]}}],
         "buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}],
@@ -79,20 +79,7 @@ fn squares() -> Vec<u8> {
         views.join(","),
         accessors.join(",")
     );
-    while !json.len().is_multiple_of(4) {
-        json.push(' ');
-    }
-    let word = |value: usize| (value as u32).to_le_bytes();
-    let mut out = b"glTF".to_vec();
-    out.extend(word(2));
-    out.extend(word(28 + json.len() + data.len()));
-    out.extend(word(json.len()));
-    out.extend(b"JSON");
-    out.extend(json.as_bytes());
-    out.extend(word(data.len()));
-    out.extend(b"BIN\0");
-    out.extend(data);
-    out
+    glb(&json, &data)
 }
 
 fn shapes(game: &Game) -> Vec<f32> {
@@ -211,15 +198,20 @@ fn every_player_sees_the_shapes_that_the_server_sets() {
         let body = "entity 1 \"Face\"\n  model squares\n";
         folder.level("arena", &[("squares", "squares.glb")], body)
     });
+    // Nobody has a hero here.
+    let playing = |table: &Table| {
+        let mut guests = table.guests.iter();
+        guests.all(|game| game.connection() == Connection::Playing)
+    };
     table.join(1);
-    table.all_playing();
+    table.until(900, "everybody plays", playing);
     let wide = |game: &Game| game.world().shapes(1).unwrap()["wide"];
     let world = table.server.world_mut();
     world.set_shape(1, "wide", Some(0.75), true).unwrap();
     table.until(60, "the shape", |table| wide(&table.guests[0]) == 0.75);
     // Somebody who comes later sees it as well.
     table.join(2);
-    table.all_playing();
+    table.until(900, "everybody plays", playing);
     table.until(60, "the shape", |table| wide(&table.guests[1]) == 0.75);
     table
         .server

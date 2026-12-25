@@ -960,15 +960,14 @@ impl GameHost for World {
                 GraphValue::Number(weight) => Some(weight as f32),
                 _ => None,
             };
-            let animation = match animation {
-                Some(animation) => animation,
-                None => {
-                    let (_, rig) = rig_of(&self.assets, known)?;
-                    let still = Animation::still(rig.clone());
-                    self.animations.entry(entity).or_insert(still)
-                }
-            };
-            animation.set_shape(shape, weight)?;
+            if let Some(animation) = animation {
+                animation.set_shape(shape, weight)?;
+            } else {
+                let (_, rig) = rig_of(&self.level, known)?;
+                let mut still = Animation::still(rig.clone());
+                still.set_shape(shape, weight)?;
+                self.animations.insert(entity, still);
+            }
         } else {
             let animation = animation.filter(|animation| animation.has_graph());
             let animation =
@@ -1011,7 +1010,7 @@ impl GameHost for World {
         let still;
         let animation = match self.animations.get(&entity) {
             Some(animation) => animation,
-            None => match rig_of(&self.assets, known) {
+            None => match rig_of(&self.level, known) {
                 Ok((_, rig)) => {
                     still = Animation::still(rig.clone());
                     &still

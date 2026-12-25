@@ -987,7 +987,9 @@ impl GameHost for World {
     }
 
     fn shapes(&self, entity: EntityId) -> Result<BTreeMap<String, f32>, String> {
-        self.thing(entity)?;
+        if !self.exists(entity) {
+            return Err(format!("entity {entity} no longer exists"));
+        }
         let of = self.shapes.iter().filter(|((of, _), _)| *of == entity);
         Ok(of.map(|((_, name), v)| (name.clone(), *v)).collect())
     }
