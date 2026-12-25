@@ -24,6 +24,10 @@ use super::state::{STEP, World};
 const JUMP: f64 = 0.15;
 const JUMP_WAY: f64 = 10.0 * PI / 180.0;
 
+/// What a limb does not reach by more than this, in metres, for so many steps, is out of its reach.
+const LACKS: f64 = 0.02;
+const LACKS_STEPS: u32 = 30;
+
 /// Something that comes and goes, after the step before and now, from 0 to 1.
 #[derive(Clone, Copy, Debug, Default)]
 struct Share([f64; 2]);
@@ -74,6 +78,8 @@ struct Reaching {
     wanted: (Vec3, Quat),
     /// The jump, and the seconds since then.
     left: ((Vec3, Quat), f64),
+    /// For so many steps it has been too far away.
+    lacks: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -251,6 +257,7 @@ impl Follower {
                     spots: [nowhere; 2],
                     wanted: nowhere,
                     left: (nowhere, 0.0),
+                    lacks: 0,
                 })
             }
         };
@@ -312,6 +319,13 @@ impl Follower {
             Kind::Reach(reaching) => {
                 let own = reaching.turn.map_or(Quat::IDENTITY, turn_of);
                 reaching.step((spot, (turn * own).normalized()), news);
+                let above = figure.above(self.joint);
+                let lacks = reaching.reach.lacks(&figure.skeleton, above, pose, spot)?;
+                let arrived = self.share.0[1] >= 1.0;
+                reaching.lacks = match arrived && lacks > LACKS {
+                    true => reaching.lacks.saturating_add(1),
+                    false => 0,
+                };
             }
         }
         Ok(())
@@ -390,6 +404,15 @@ impl Followers {
         let mut some: Vec<_> = some.collect();
         some.sort_by_key(|follower| follower.joint);
         some
+    }
+
+    /// The keys and marks of what has just turned out to be out of reach.
+    pub fn out_of_reach(&self) -> Vec<(String, Mark)> {
+        let some = self.0.iter().filter(
+            |(_, one)| matches!(&one.kind, Kind::Reach(reaching) if reaching.lacks == LACKS_STEPS),
+        );
+        some.map(|(key, one)| (key.clone(), one.mark.clone()))
+            .collect()
     }
 
     /// What those of one kind follow.
@@ -502,6 +525,9 @@ impl World {
         }
         if let Some(animation) = self.animations.get_mut(&id) {
             animation.follow(aims, &marks)?;
+            if !aims {
+                self.tell_far_grips(id);
+            }
         }
         Ok(())
     }

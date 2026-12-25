@@ -347,7 +347,8 @@ prefab rifle
 `grip "JOINT" at X Y Z` is a place on this thing. As long as somebody carries it, by `parent-joint` or because a
 script says `entity:attach_to`, that joint of their figure holds on there. With `degrees` the hand is also turned
 like that next to the thing. Two things can both have a grip for the same hand: it holds what was taken last,
-and goes back to the other one when that is gone. Joints that the figure does not have are left out.
+and goes back to the other one when that is gone. Joints that the figure does not have are left out. A grip that
+the arm does not get at for half a second is said once in the log.
 
 ## Cutscenes
 

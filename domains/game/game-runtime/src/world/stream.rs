@@ -135,7 +135,7 @@ pub struct Stream {
     pub changed: BTreeSet<EntityId>,
     /// Groups that could not be loaded, and why, each reason once.
     broken: BTreeSet<EntityId>,
-    told: BTreeSet<String>,
+    pub(super) told: BTreeSet<String>,
     pinned: BTreeSet<EntityId>,
     points: BTreeMap<String, (EntityId, LoadPoint)>,
     sources: Vec<Source>,
