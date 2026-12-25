@@ -10,7 +10,7 @@ use game_script::{EntityId, GameHost as _, GraphValue, ScriptValue};
 use window_input::events::GamepadButton;
 
 use crate::net::{FLOOR, RULES, Table, own};
-use crate::support::{Folder, key_and_door, position, start, step, stick, tap, wait};
+use crate::support::{Folder, glb, key_and_door, position, start, step, stick, tap, wait};
 
 /// Stands or walks by `speed`, and can wave with a trigger. Each half of a walk is a step.
 pub const GRAPH: &str = r#"{
@@ -103,7 +103,7 @@ fn a_script_gives_values_and_the_graph_moves_the_figure() {
     wait(&mut game, 5);
     assert_eq!(state(&game, id).as_deref(), Some("stand"));
     assert_eq!(game.world().animation(id).unwrap().clip(), None);
-    let leg = |game: &Game| game.picture().models[0].joints.as_ref().unwrap()[5];
+    let leg = |game: &Game| game.picture().models[0].pose.as_ref().unwrap().joints[5];
     let still = leg(&game);
 
     stick(&mut game, 1.0, 0.0);
@@ -241,7 +241,7 @@ end
     // Ahead is -z, and a quarter turn to the left makes that -x.
     assert!((way.x + 3.0).abs() < 0.03 && way.z.abs() < 0.01, "{way:?}");
     // The figure itself stays where the entity is.
-    let hips = game.picture().models[0].joints.as_ref().unwrap()[0];
+    let hips = game.picture().models[0].pose.as_ref().unwrap().joints[0];
     assert!(hips[2][3].abs() < 0.01, "{hips:?}");
 }
 
@@ -291,7 +291,7 @@ fn hinged_door() -> Vec<u8> {
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    let mut json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+    let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
         "buffers":[{"byteLength":76}],
         "bufferViews":[{"buffer":0,"byteLength":8},{"buffer":0,"byteOffset":8,"byteLength":32},
                        {"buffer":0,"byteOffset":40,"byteLength":36}],
@@ -301,27 +301,8 @@ fn hinged_door() -> Vec<u8> {
         "meshes":[{"primitives":[{"attributes":{"POSITION":2}}]}],
         "nodes":[{"name":"frame","translation":[0,0,3],"children":[1]},{"name":"wing","mesh":0}],
         "animations":[{"name":"open","samplers":[{"input":0,"output":1}],
-                       "channels":[{"sampler":0,"target":{"node":1,"path":"rotation"}}]}]}"#
-        .to_owned();
-    while !json.len().is_multiple_of(4) {
-        json.push(' ');
-    }
-    let word = |value: usize| (value as u32).to_le_bytes();
-    let mut out = b"glTF".to_vec();
-    out.extend(
-        [
-            word(2),
-            word(28 + json.len() + data.len()),
-            word(json.len()),
-        ]
-        .concat(),
-    );
-    out.extend(b"JSON");
-    out.extend(json.as_bytes());
-    out.extend(word(data.len()));
-    out.extend(b"BIN\0");
-    out.extend(data);
-    out
+                       "channels":[{"sampler":0,"target":{"node":1,"path":"rotation"}}]}]}"#;
+    glb(json, &data)
 }
 
 #[test]
@@ -338,7 +319,7 @@ fn a_door_without_a_skeleton_opens_too() {
     let mut game = start(&level);
     wait(&mut game, 90);
     let picture = game.picture();
-    let joints = picture.models[0].joints.as_ref().unwrap();
+    let joints = &picture.models[0].pose.as_ref().unwrap().joints;
     assert_eq!(joints.len(), 1);
     // The far edge at x = 1 now points away along -z, from the frame at z = 3.
     let [x, y, z] = joints[0].map(|row| row[0] + row[3]);

@@ -326,7 +326,13 @@ impl World {
             };
             match ground.kind {
                 Kind::Kinematic => travel(body, foot),
-                Kind::Dynamic => body.velocity_at_point(foot) * dt,
+                // Round the arc, not along its tangent, which would creep
+                // outwards on anything that turns.
+                Kind::Dynamic => {
+                    let about = body.center_of_mass();
+                    let turn = Rotation::from_scaled_axis(body.angvel() * dt);
+                    about + turn * (foot - about) + body.linvel() * dt - foot
+                }
                 _ => Vector::ZERO,
             }
         });

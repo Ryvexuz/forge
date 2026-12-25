@@ -159,6 +159,7 @@ pub fn state(name: &str, motion: MotionDef) -> StateDef {
         motion,
         speed: 1.0,
         speed_param: None,
+        at: None,
     }
 }
 
@@ -261,7 +262,7 @@ pub fn locomotion(
         )],
         layers: vec![layer("base", "main")],
         root_motion: root_motion(),
-        joints: Default::default(),
+        ..GraphDef::default()
     };
     (def, clips)
 }

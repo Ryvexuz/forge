@@ -13,6 +13,7 @@ use egui::{
 use super::button::{Button, checkbox_with};
 use super::choice::choice;
 use super::color::{ColorSpec, LinearRgba, color_field};
+use super::drag;
 use super::number::{NumberField, NumberSpec, same};
 use super::search::{Entry, SearchList, fuzzy_match};
 use super::slider::slider;
@@ -23,8 +24,9 @@ use super::{
 use crate::Icon;
 use crate::theme::{Palette, RADIUS, body, body_medium, size, small, space};
 
-/// An asset that is dragged over the interface. Asset browsers set it as the
-/// drag payload, see [`egui::Response::dnd_set_drag_payload`].
+/// An asset that is dragged over the interface. Asset browsers give a list of
+/// them to [`drag::carry`], which also works from one window to another and with
+/// the keyboard. A slot takes [`egui::Response::dnd_set_drag_payload`] as well.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetDrag {
     /// What sort of asset it is, such as `texture`.
@@ -383,6 +385,49 @@ impl<'a> Rows<'_, 'a> {
         })
     }
 
+    /// The least and the most that something can be. The least never passes the
+    /// most: it takes it along.
+    pub fn between(
+        &mut self,
+        name: &str,
+        values: &mut [[f64; 2]],
+        spec: NumberSpec,
+        default: Option<[f64; 2]>,
+    ) -> Edit {
+        self.value_row(name, values, default, |ui, id, width, values| {
+            let gap = 14.0;
+            let each = (width - gap) / 2.0;
+            let mut edit = Edit::NONE;
+            for (end, word) in ["least", "most"].into_iter().enumerate() {
+                if end > 0 {
+                    let (rect, _) = ui.allocate_exact_size(vec2(gap, 1.0), Sense::hover());
+                    let weak = Stroke::new(1.0, Palette::of(ui).text_weak);
+                    let middle = ui.painter().round_to_pixel_center(rect.center().y);
+                    let dash = rect.shrink2(vec2(4.0, 0.0)).x_range();
+                    ui.painter().hline(dash, middle, weak);
+                }
+                let mut numbers: Vec<f64> = values.iter().map(|value| value[end]).collect();
+                let part = NumberField::new(&format!("{name} {word}"), spec)
+                    .default_value(default.map(|default| default[end]))
+                    .width(each)
+                    .id(id.with(end))
+                    .show(ui, &mut numbers)
+                    .edit;
+                if part.value_changed() {
+                    for (value, number) in values.iter_mut().zip(&numbers) {
+                        value[end] = *number;
+                        value[1 - end] = match end {
+                            0 => value[1].max(*number),
+                            _ => value[0].min(*number),
+                        };
+                    }
+                }
+                edit |= part;
+            }
+            edit
+        })
+    }
+
     pub fn color(
         &mut self,
         name: &str,
@@ -444,6 +489,36 @@ impl<'a> Rows<'_, 'a> {
             }
             edit
         })
+    }
+
+    /// Text that counts only when it is typed in full, for names and the like
+    /// that a half typed one could not be.
+    pub fn whole_text(&mut self, name: &str, values: &mut [String]) -> Edit {
+        let same = same(values);
+        let mut done = Edit::NONE;
+        self.row(name, None, |ui, id, width| {
+            let draft = id.with("draft");
+            let kept: Option<String> = ui.data(|data| data.get_temp(draft));
+            let first = values.first().filter(|_| same).cloned().unwrap_or_default();
+            let mut text = kept.unwrap_or_else(|| first.clone());
+            let out = TextField::new(name)
+                .hint(if same { "" } else { "Mixed" })
+                .width(width)
+                .id(id)
+                .show(ui, &mut text);
+            if out.edit.committed || out.edit.cancelled {
+                ui.data_mut(|data| data.remove::<String>(draft));
+                if out.edit.committed && text != first {
+                    values.fill(text);
+                    done = Edit::INSTANT;
+                }
+            } else if out.response.has_focus() {
+                ui.data_mut(|data| data.insert_temp(draft, text));
+            } else {
+                ui.data_mut(|data| data.remove::<String>(draft));
+            }
+        });
+        done
     }
 
     /// A slot for an asset. It takes assets dragged onto it and opens a search
@@ -552,13 +627,25 @@ fn asset_slot(
 
     let mut new: Option<Option<String>> = None;
     let dragged = DragAndDrop::payload::<AssetDrag>(ui.ctx());
-    let fits = enabled && dragged.is_some_and(|asset| asset.kind == spec.kind);
-    let over = response.contains_pointer();
+    let mut fits = enabled && dragged.is_some_and(|asset| asset.kind == spec.kind);
+    let mut over = fits && response.contains_pointer();
     if fits && let Some(asset) = response.dnd_release_payload::<AssetDrag>() {
         new = Some(Some(asset.path.clone()));
     }
+    // Of several assets, the first one that fits.
+    let fitting = |carried: &drag::Carried| {
+        let assets = carried.items::<AssetDrag>()?;
+        assets.iter().find(|asset| asset.kind == spec.kind).cloned()
+    };
+    fits |= enabled && drag::carried(ui.ctx()).is_some_and(|it| fitting(&it).is_some());
+    if let Some(held) = drag::quietly_over(ui, &response, |it| fitting(it).is_some()) {
+        over = true;
+        if held.dropped {
+            new = fitting(&held.carried).map(|asset| Some(asset.path));
+        }
+    }
 
-    let outline = if fits && over {
+    let outline = if over {
         Stroke::new(2.0, p.focus)
     } else if fits {
         Stroke::new(1.0, p.focus)

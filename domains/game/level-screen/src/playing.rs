@@ -5,7 +5,7 @@
 use game_editor::session::Session;
 use game_runtime::world::{Game, GameOptions, STEP, Speaker};
 use game_script::LogLevel;
-use studio_ui::egui::{EventFilter, StrokeKind};
+use studio_ui::egui::{Context, CursorGrab, EventFilter, StrokeKind, ViewportCommand, ViewportId};
 use studio_ui::input::window_events;
 use studio_ui::{Align2, Id, Palette, Pos2, Rect, Sense, Stroke, TextureId, Ui};
 use studio_ui::{accesskit, theme};
@@ -17,6 +17,7 @@ use crate::view::whole;
 
 /// What the wheel reports for one notch.
 const NOTCH: f32 = 120.0;
+const ESCAPE: u32 = 0x1B;
 
 pub struct Playing {
     game: Game,
@@ -32,6 +33,43 @@ pub struct Playing {
     pub focused: bool,
     shift: bool,
     ctrl: bool,
+    mouse: Mouse,
+}
+
+/// The mouse of a game that wants it for itself.
+#[derive(Default)]
+struct Mouse {
+    /// The window that holds it, and since when.
+    held: Option<(Context, ViewportId, f64)>,
+    /// The person took it back and has not clicked into the game since.
+    freed: bool,
+}
+
+impl Mouse {
+    fn hold(&mut self, ctx: &Context, now: f64, hold: bool) {
+        if hold == self.held.is_some() {
+            return;
+        }
+        if hold {
+            let window = ctx.viewport_id();
+            ctx.send_viewport_cmd_to(window, ViewportCommand::CursorGrab(CursorGrab::Locked));
+            self.held = Some((ctx.clone(), window, now));
+        } else {
+            self.free();
+        }
+    }
+
+    fn free(&mut self) {
+        if let Some((ctx, window, _)) = self.held.take() {
+            ctx.send_viewport_cmd_to(window, ViewportCommand::CursorGrab(CursorGrab::None));
+        }
+    }
+}
+
+impl Drop for Mouse {
+    fn drop(&mut self) {
+        self.free();
+    }
 }
 
 impl Playing {
@@ -59,6 +97,7 @@ impl Playing {
             focused: false,
             shift: false,
             ctrl: false,
+            mouse: Mouse::default(),
         })
     }
 
@@ -84,6 +123,7 @@ impl Playing {
         let begins = self.last.is_none();
         if begins || response.is_pointer_button_down_on() {
             response.request_focus();
+            self.mouse.freed = false;
         }
         let focused = begins || response.has_focus();
         if focused {
@@ -114,6 +154,18 @@ impl Playing {
         let size = (rect.size() * scale).round();
         self.game.set_window(size.x as usize, size.y as usize);
         for event in window_events(ui.ctx()).iter() {
+            if let EventKind::Key { code: ESCAPE, .. } = event {
+                // The game hears of it, too. If it opens a menu, the mouse comes back with the end
+                // of the menu.
+                self.mouse.freed |= self.mouse.held.is_some();
+            }
+            if let EventKind::Text(text) = event
+                && focused
+            {
+                for letter in text.chars() {
+                    self.game.event(&DesktopEvent::Char(letter));
+                }
+            }
             if let Some(event) = self.translate(event, (corner.x as i32, corner.y as i32), over)
                 && (focused || !steers(&event))
             {
@@ -148,6 +200,10 @@ impl Playing {
         }
         // They are in the log already.
         self.game.take_faults();
+        let wanted = self.game.holds_mouse();
+        self.mouse.freed &= wanted;
+        let hold = wanted && focused && !self.paused && !self.mouse.freed;
+        self.mouse.hold(ui.ctx(), now, hold);
         Ok(!self.game.wants_to_quit())
     }
 
@@ -186,6 +242,7 @@ impl Playing {
                     t0_us,
                 }
             }
+            EventKind::MouseMotion { dx, dy } => DesktopEvent::MouseMotion { dx, dy },
             EventKind::MouseButton { button, down, x, y } if over || !down => {
                 let (x, y) = inside(x, y);
                 DesktopEvent::MouseButton {
@@ -244,9 +301,16 @@ impl Playing {
         // So that nobody takes the game for the level.
         let color = if focused { p.success } else { p.text_weak };
         painter.rect_stroke(rect, 0.0, Stroke::new(2.0, color), StrokeKind::Inside);
-        if self.paused {
+        let held = self.mouse.held.as_ref();
+        let news = held.is_some_and(|(.., since)| self.last.is_some_and(|now| now - since < 4.0));
+        let words = if self.paused {
+            Some("Paused")
+        } else {
+            news.then_some("Press Esc to get the mouse back")
+        };
+        if let Some(words) = words {
             let at = Pos2::new(rect.center().x, rect.top() + 12.0);
-            let text = painter.layout_no_wrap("Paused".to_owned(), theme::body(), p.on_selection);
+            let text = painter.layout_no_wrap(words.to_owned(), theme::body(), p.on_selection);
             let place = Align2::CENTER_TOP.anchor_size(at, text.size());
             painter.rect_filled(place.expand2([8.0, 4.0].into()), theme::RADIUS, p.selection);
             painter.galley(place.min, text, p.on_selection);

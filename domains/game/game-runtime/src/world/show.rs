@@ -3,7 +3,7 @@
 //! The renderer reads the models of a level itself. This keeps the ones that the next level uses
 //! too, and says once for each level what is not in the picture; see [`Show::take_notes`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,11 +19,11 @@ use live_link::level_document::{LightKind, Sky};
 use super::crew::{Crew, Task};
 use super::game::Game;
 use super::ground::Ground;
-use super::letters::Letters;
 use super::map::Area;
 use super::models::{Model, Rows};
 use super::picture::Picture;
 use super::project::LoadedLevel;
+use super::puffs::Puffs;
 
 /// The renderer's daylight in terms of the format's default sun, which has intensity 3.
 const SUN: f32 = 1.6;
@@ -67,7 +67,7 @@ pub struct Show {
     /// Where each entity was last drawn, and for how many images it has been there.
     stood: BTreeMap<EntityId, (Rows, u8)>,
     lights: Vec<PointLight>,
-    letters: Letters,
+    puffs: Puffs,
     notes: Vec<String>,
 }
 
@@ -102,8 +102,40 @@ impl Show {
         };
         self.set_sky(sky.map(|bytes| &**bytes), renderer)
             .map_err(|e| format!("the sky: {e}"))?;
+        self.sync_pictures(level, renderer);
         self.level = Some(level.clone());
         Ok(())
+    }
+
+    /// The pictures of the level's particles. Those without one are soft dots.
+    fn sync_pictures(&mut self, level: &LoadedLevel, renderer: &mut SceneRenderer) {
+        let effects = level.effects.values();
+        let names: BTreeSet<&String> = effects.flat_map(|e| e.pictures.values()).collect();
+        let mut pictures = Vec::new();
+        for name in names {
+            let bytes = level.textures.get(name);
+            let read = (bytes.ok_or_else(|| "it is not loaded".to_owned()))
+                .and_then(|bytes| gpu::scene::Picture::from_file(bytes));
+            match read {
+                Ok(picture) => pictures.push((name.as_str(), Arc::new(picture))),
+                Err(error) => self.notes.push(format!("texture `{name}`: {error}")),
+            }
+        }
+        let known = pictures.iter().map(|(name, picture)| (*name, picture));
+        for (name, error) in self.puffs.set_pictures(known, renderer) {
+            self.notes.push(format!("texture `{name}`: {error}"));
+        }
+    }
+
+    /// Uploads the pictures of particles that the renderer does not have yet and frees those not
+    /// used any more. Returns the ones that it refused. For editors, like [`Self::set_models`].
+    pub fn set_pictures<'a>(
+        &mut self,
+        pictures: impl Iterator<Item = (&'a str, &'a Arc<gpu::scene::Picture>)>,
+        renderer: &mut SceneRenderer,
+    ) -> Vec<(String, String)> {
+        self.level = None;
+        self.puffs.set_pictures(pictures, renderer)
     }
 
     /// Uploads the models that the renderer does not have yet and frees those not used any more.
@@ -244,6 +276,7 @@ impl Show {
         self.ground.clear();
         self.surrounded = false;
         self.stood.clear();
+        self.puffs.forget();
     }
 
     /// What is in the level but not in the picture.
@@ -251,11 +284,10 @@ impl Show {
         std::mem::take(&mut self.notes)
     }
 
-    /// Draws one image of `width` by `height` pixels with `draw`. `seconds` moves the clouds.
+    /// Draws one image with `draw`. `seconds` moves the clouds.
     pub fn frame<R>(
         &mut self,
         picture: &Picture<'_>,
-        (width, height): (u32, u32),
         seconds: f32,
         draw: impl FnOnce(&Frame<'_>) -> R,
     ) -> R {
@@ -272,9 +304,11 @@ impl Show {
                     None => SETTLED,
                 };
                 self.stood.insert(shown.entity, (shown.place, images));
+                let pose = shown.pose.as_ref();
                 Some(Placed {
-                    joints: shown.joints.as_deref().unwrap_or_default(),
-                    still: images >= SETTLED && shown.joints.is_none(),
+                    joints: pose.map_or(&[], |pose| &pose.joints),
+                    weights: pose.map_or(&[], |pose| &pose.shapes),
+                    still: images >= SETTLED && pose.is_none(),
                     ..Placed::new(id, shown.place)
                 })
             })
@@ -298,6 +332,7 @@ impl Show {
                 range,
                 radius: LAMP,
                 cone,
+                ..PointLight::default()
             };
             match light.kind {
                 LightKind::Point { range } => self.lights.push(lamp(range, None)),
@@ -337,15 +372,16 @@ impl Show {
             up: view.up.to_array(),
             fov_y: view.fov_y,
             near: view.near,
+            parallel: None,
         };
+        self.puffs.collect(&picture.effects, view);
         draw(&Frame {
             time: seconds,
+            particles: &self.puffs.clouds(),
+            ribbons: &self.puffs.trails(),
             models: &models,
             instances: &self.tiles,
             lights: &self.lights,
-            overlay: self
-                .letters
-                .draw(&picture.lines, width as usize, height as usize),
             ..Frame::new(camera, environment)
         })
     }

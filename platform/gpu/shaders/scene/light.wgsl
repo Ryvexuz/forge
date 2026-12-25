@@ -33,21 +33,31 @@ fn mirrored(dir: vec3<f32>, roughness: f32) -> vec4<f32> {
     return vec4<f32>(light.rgb * g.surround.z, light.a);
 }
 
-// Fades a lit colour into the sky behind it, so far ground meets the horizon without an edge.
-fn hazed(color: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
+// Colour of the air between the eye and a place, and how much of it there is.
+fn haze_at(pos: vec3<f32>) -> vec4<f32> {
+    // A parallel view has no distance.
+    if (is_parallel() || is_flat()) {
+        return vec4<f32>(0.0);
+    }
     let ray = pos - g.eye.xyz;
     let dist = length(ray);
     let x = max(dist - g.fog.x, 0.0) * g.fog.y;
     let thick = 1.0 - exp(-1.15 * x - 0.55 * x * x);
     let amount = g.fog.z * thick / (1.0 + g.fog.w * max(pos.y - g.air.x, 0.0));
     if (amount < 0.002) {
-        return color;
+        return vec4<f32>(0.0);
     }
     let dir = ray / max(dist, 0.001);
     if (g.surround.w > 0.5) {
-        return mix(color, mirrored(dir, 0.6).rgb, amount);
+        return vec4<f32>(mirrored(dir, 0.6).rgb, amount);
     }
-    return mix(color, to_linear(air(dir).rgb), amount);
+    return vec4<f32>(to_linear(air(dir).rgb), amount);
+}
+
+// Fades a lit colour into the sky behind it, so far ground meets the horizon without an edge.
+fn hazed(color: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
+    let haze = haze_at(pos);
+    return mix(color, haze.rgb, haze.a);
 }
 
 // ---- Shadows ------------------------------------------------------------------------------------
@@ -80,19 +90,120 @@ fn shadow_tent(at: vec2<f32>, depth: f32, layer: i32) -> f32 {
     return lit / 144.0;
 }
 
+// Part of a shadow map, and how depth changes across it on the plane of the surface that reads it.
+struct Field {
+    at: vec3<f32>,
+    layer: i32,
+    low: vec2<f32>,
+    high: vec2<f32>,
+    slope: vec2<f32>,
+};
+
+// Mean depth of what lies before a surface within `reach` texels, and its share of the samples.
+fn casters_near(f: Field, reach: f32, turn: f32) -> vec2<f32> {
+    let side = 1.0 / g.texels.w;
+    var sum = vec2<f32>(0.0);
+    for (var i = 0; i < 12; i = i + 1) {
+        let angle = (f32(i) * 0.381966 + turn) * 2.0 * PI;
+        let off = vec2<f32>(cos(angle), sin(angle)) * (sqrt((f32(i) + 0.5) / 12.0) * reach * g.texels.w);
+        let tap = clamp(f.at.xy + off, f.low, f.high);
+        let depth = textureLoad(shadows, vec2<i32>(tap * side), f.layer, 0);
+        if (depth < f.at.z + dot(f.slope, tap - f.at.xy)) {
+            sum = sum + vec2<f32>(depth, 1.0);
+        }
+    }
+    return vec2<f32>(sum.x / max(sum.y, 1.0), sum.y / 12.0);
+}
+
+// A tent `width` texels wide in five by five bilinear fetches.
+fn shadow_wide(f: Field, width: f32) -> f32 {
+    let step = width * g.texels.w / 5.0;
+    var lit = 0.0;
+    for (var j = -2; j <= 2; j = j + 1) {
+        for (var i = -2; i <= 2; i = i + 1) {
+            let tap = clamp(f.at.xy + vec2<f32>(f32(i), f32(j)) * step, f.low, f.high);
+            lit = lit + f32((3 - abs(i)) * (3 - abs(j))) * textureSampleCompareLevel(shadows,
+                shadow_cmp, tap, f.layer, f.at.z + dot(f.slope, tap - f.at.xy));
+        }
+    }
+    return lit / 81.0;
+}
+
+// How much depth grows along each side of a map, for a surface with a normal in the terms of that
+// map: along its sides, and towards the light. No steeper than about 80 degrees.
+fn slope_of(normal: vec3<f32>, metres: vec2<f32>, depth_per_metre: f32) -> vec2<f32> {
+    return clamp(normal.xy / max(normal.z, 0.01), vec2<f32>(-6.0), vec2<f32>(6.0)) * metres
+        * depth_per_metre;
+}
+
+// A different angle for each pixel, as a share of a full turn.
+fn turn_at(clip: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(floor(clip), vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn in_cascade(pos: vec3<f32>, i: i32) -> vec3<f32> {
+    return (g.shadow[i] * vec4<f32>(pos, 1.0)).xyz;
+}
+
+// Reads cascade `i` around a point of a surface.
+fn cascade_field(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32) -> Field {
+    let m = g.shadow[i];
+    let right = vec3<f32>(m[0].x, m[1].x, m[2].x);
+    let down = vec3<f32>(m[0].y, m[1].y, m[2].y);
+    let metres = 1.0 / vec2<f32>(length(right), length(down));
+    let seen = vec3<f32>(dot(normal, right) * metres.x, dot(normal, down) * metres.y,
+        dot(normal, g.sun_dir.xyz));
+    let edge = 2.0 * g.texels.w;
+    var f: Field;
+    f.at = in_cascade(pos + normal * (g.texels[i] * lift), i);
+    f.layer = i;
+    f.low = vec2<f32>(edge);
+    f.high = vec2<f32>(1.0 - edge);
+    f.slope = slope_of(seen, metres, length(vec3<f32>(m[0].z, m[1].z, m[2].z)));
+    return f;
+}
+
+// Shadows whose edge widens with the distance from what casts them.
+fn sun_soft(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, turn: f32) -> f32 {
+    // Wide edges come from the next map, whose texels are larger. The last one lacks what moves.
+    let next = in_cascade(pos + normal * (g.texels[1] * lift), 1);
+    let wider = i == 0 && all(next.xy > vec2<f32>(0.03)) && all(next.xy < vec2<f32>(0.97));
+    // Wide enough for what is twelve metres away.
+    let search = g.tint.z * 12.0;
+    var f = cascade_field(pos, normal, lift, select(i, 1, wider && search > 24.0 * g.texels[i]));
+    let found = casters_near(f, clamp(search / g.texels[f.layer], 3.0, 24.0), turn);
+    let m = g.shadow[f.layer];
+    let depth_per_metre = length(vec3<f32>(m[0].z, m[1].z, m[2].z));
+    let width = 2.0 * g.tint.z * (f.at.z - found.x) / depth_per_metre;
+    if (found.y <= 0.0 || width < 5.0 * g.texels[i]) {
+        let at = in_cascade(pos + normal * (g.texels[i] * lift), i);
+        return shadow_tent(at.xy, at.z, i);
+    }
+    let layer = select(i, 1, wider && width > 12.0 * g.texels[i]);
+    if (layer != f.layer) {
+        f = cascade_field(pos, normal, lift, layer);
+    }
+    return shadow_wide(f, clamp(width / g.texels[layer], 4.0, 40.0));
+}
+
 // Share of the sun that reaches a point. The finest cascade that holds the point decides, and
-// neighbouring cascades blend over a narrow border.
-fn sunlight(pos: vec3<f32>, normal: vec3<f32>) -> f32 {
+// neighbouring cascades blend over a narrow border. `turn` comes from `turn_at`, or is negative
+// for edges of the same width everywhere.
+fn sunlight(pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 {
     let cosine = clamp(dot(normal, g.sun_dir.xyz), 0.0, 1.0);
     let lift = 1.2 + 2.6 * sqrt(1.0 - cosine * cosine);
     var lit = 0.0;
     var open = 1.0;
     for (var i = 0; i < 3; i = i + 1) {
-        let at = (g.shadow[i] * vec4<f32>(pos + normal * (g.texels[i] * lift), 1.0)).xyz;
+        let at = in_cascade(pos + normal * (g.texels[i] * lift), i);
         let border = min(min(at.x, 1.0 - at.x), min(at.y, 1.0 - at.y));
         if (border > 0.005 && at.z < 1.0) {
             let weight = open * smoothstep(0.005, 0.045, border);
-            lit = lit + weight * shadow_tent(at.xy, at.z, i);
+            if (g.tint.z > 0.0 && turn >= 0.0) {
+                lit = lit + weight * sun_soft(pos, normal, lift, i, turn);
+            } else {
+                lit = lit + weight * shadow_tent(at.xy, at.z, i);
+            }
             open = open - weight;
             if (open < 0.01) {
                 break;
@@ -100,6 +211,65 @@ fn sunlight(pos: vec3<f32>, normal: vec3<f32>) -> f32 {
         }
     }
     return lit + open;
+}
+
+// Share of a local light that reaches a point.
+fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 {
+    if (light.size.y < 0.0) {
+        return 1.0;
+    }
+    var tile = i32(light.size.y);
+    let ray = pos - light.position.xyz;
+    if (light.size.z > 0.5) {
+        // One tile for each way out: +X, -X, +Y, -Y, +Z, -Z.
+        let a = abs(ray);
+        if (a.x >= a.y && a.x >= a.z) {
+            tile = tile + select(0, 1, ray.x < 0.0);
+        } else if (a.y >= a.z) {
+            tile = tile + select(2, 3, ray.y < 0.0);
+        } else {
+            tile = tile + select(4, 5, ray.z < 0.0);
+        }
+    }
+    let m = g.lamps[tile];
+    let away = length(ray);
+    let texel = away * light.size.w;
+    let cosine = clamp(-dot(normal, ray) / max(away, 1e-4), 0.0, 1.0);
+    let at = m * vec4<f32>(pos + normal * (texel * (1.5 + 3.0 * sqrt(1.0 - cosine * cosine))), 1.0);
+    if (at.w <= 0.0 || at.z >= at.w) {
+        return 1.0;
+    }
+    let depth = at.w;
+    let corner = vec2<f32>(f32(tile & 1), f32((tile >> 1u) & 1)) * 0.5;
+    let edge = 3.0 * g.texels.w;
+    var f: Field;
+    f.low = corner + edge;
+    f.high = corner + 0.5 - edge;
+    f.at = vec3<f32>(clamp(corner + at.xy / at.w * 0.5, f.low, f.high), at.z / at.w);
+    f.layer = 3 + (tile >> 2u);
+    if (turn < 0.0 || g.tint.z <= 0.0) {
+        return shadow_tent(f.at.xy, f.at.z, f.layer);
+    }
+    // Depth is a - b / distance.
+    let far = light.position.w;
+    let near = far * 0.01;
+    let b = far * near / (far - near);
+    let a = far / (far - near);
+    let right = normalize(vec3<f32>(m[0].x, m[1].x, m[2].x)
+        - vec3<f32>(m[0].w, m[1].w, m[2].w) * 0.5);
+    let down = normalize(vec3<f32>(m[0].y, m[1].y, m[2].y)
+        - vec3<f32>(m[0].w, m[1].w, m[2].w) * 0.5);
+    let forward = vec3<f32>(m[0].w, m[1].w, m[2].w);
+    let flat_texel = depth * light.size.w;
+    f.slope = slope_of(vec3<f32>(dot(normal, right), dot(normal, down), -dot(normal, forward)),
+        vec2<f32>(flat_texel / g.texels.w), b / (depth * depth));
+    let found = casters_near(f, clamp(light.size.x / flat_texel, 3.0, 24.0), turn);
+    let caster = b / max(a - found.x, 1e-5);
+    let width = 2.0 * light.size.x * (depth - caster) / max(caster, near) / flat_texel;
+    if (found.y <= 0.0 || width < 5.0) {
+        return shadow_tent(f.at.xy, f.at.z, f.layer);
+    }
+    return shadow_wide(f, min(width, 40.0));
 }
 
 // The same from a single fetch, for things too small to show a soft edge.
@@ -148,10 +318,12 @@ fn reflected(dir: vec3<f32>, roughness: f32, open: f32) -> vec3<f32> {
 
 // Screen-space occlusion was found at half size. Taking only the texels at this depth keeps it
 // from bleeding across edges.
-fn crevices(clip: vec4<f32>, view_z: f32) -> f32 {
+fn crevices(clip: vec4<f32>, pos: vec3<f32>) -> f32 {
     if (g.finish.y <= 0.0) {
         return 1.0;
     }
+    let view_z = dot(pos - g.eye.xyz, g.forward.xyz);
+    let far = looks_away(view_z);
     let limit = vec2<i32>(textureDimensions(occlusion)) - 1;
     let at = clip.xy * 0.5 - 0.5;
     let base = vec2<i32>(floor(at));
@@ -162,7 +334,7 @@ fn crevices(clip: vec4<f32>, view_z: f32) -> f32 {
         let step = vec2<i32>(i & 1, i >> 1u);
         let texel = textureLoad(occlusion, clamp(base + step, vec2<i32>(0), limit), 0).rg;
         let near = select(1.0 - f, f, step == vec2<i32>(1));
-        let gap = abs(texel.g - view_z) / (0.02 * view_z + 0.02);
+        let gap = abs(texel.g - view_z) / (0.02 * far + 0.02);
         let weight = (near.x * near.y + 0.01) / (1.0 + gap * gap * gap);
         sum = sum + texel.r * weight;
         total = total + weight;
@@ -174,10 +346,12 @@ fn crevices(clip: vec4<f32>, view_z: f32) -> f32 {
 // The same terms as domains/render/render/shaders/pbr.wgsl, and on top of them the light that
 // bounces between the facets of a rough surface (Fdez-Agüera 2019, Turquin 2019).
 
-fn ggx_d(n_dot_h: f32, alpha: f32) -> f32 {
-    let a2 = alpha * alpha;
-    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / (PI * d * d);
+// The cross product keeps the precision that mirrors need and one minus the cosine loses.
+fn ggx_d(n: vec3<f32>, h: vec3<f32>, alpha: f32) -> f32 {
+    let across = cross(n, h);
+    let along = max(dot(n, h), 0.0) * alpha;
+    let k = alpha / max(dot(across, across) + along * along, 1e-14);
+    return k * k / PI;
 }
 
 fn smith_v(n_dot_l: f32, n_dot_v: f32, alpha: f32) -> f32 {
@@ -232,27 +406,91 @@ struct Lit {
     alpha: f32,
 };
 
-// Radiance towards the eye per unit of irradiance from `l`. `boost` comes from `regained`.
-fn reflect_light(s: Lit, l: vec3<f32>, boost: vec3<f32>) -> vec3<f32> {
-    let n_dot_l = dot(s.normal, l);
-    if (n_dot_l <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let h = normalize(l + s.view);
+// Light from one source at a surface.
+struct Ray {
+    matte: vec3<f32>,       // towards the source as a whole
+    power: f32,             // irradiance on a surface that faces it, for a source of colour one
+    shine: vec3<f32>,       // towards the part of the source that the surface mirrors
+    focus: f32,             // how much the size of the source thins out the highlight
+};
+
+// Radiance towards the eye per unit of irradiance. `boost` comes from `regained`.
+fn reflect_light(s: Lit, ray: Ray, boost: vec3<f32>) -> vec3<f32> {
+    let matte = max(dot(s.normal, ray.matte), 0.0);
+    let n_dot_l = dot(s.normal, ray.shine);
+    let h = normalize(ray.shine + s.view);
     let f = schlick_to(s.f0, s.f90, abs(dot(s.view, h)));
-    let shine = ggx_d(clamp(dot(s.normal, h), 0.0, 1.0), s.alpha)
-        * smith_v(n_dot_l, s.n_dot_v, s.alpha);
-    return ((1.0 - f) * s.albedo / PI + f * boost * shine) * n_dot_l;
+    var out = (1.0 - f) * s.albedo * (matte / PI);
+    if (n_dot_l > 0.0) {
+        let shine = ggx_d(s.normal, h, s.alpha)
+            * smith_v(n_dot_l, s.n_dot_v, s.alpha);
+        out = out + f * boost * (shine * n_dot_l * ray.focus);
+    }
+    return out;
 }
 
-// Irradiance from one local light, and the direction towards it.
-fn local_light(light: Light, pos: vec3<f32>) -> vec4<f32> {
+// Angle between two directions over its sine, times their cross product (Heitz et al. 2016).
+fn edge_of(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let x = dot(a, b);
+    let y = abs(x);
+    let p = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
+    let q = 3.4175940 + (4.1616724 + y) * y;
+    let v = p / q;
+    let share = select(0.5 * inverseSqrt(max(1.0 - x * x, 1e-7)) - v, v, x > 0.0);
+    return cross(a, b) * share;
+}
+
+// Light from a lamp or a panel. `mirror` is where the view ends up after the surface, whose
+// roughness squared is `alpha`.
+fn local_light(light: Light, pos: vec3<f32>, mirror: vec3<f32>, alpha: f32) -> Ray {
+    var out: Ray;
     let d = light.position.xyz - pos;
     let dist2 = dot(d, d);
-    let inv_range = 1.0 / light.position.w;
-    let x = dist2 * inv_range * inv_range;
+    let dist = sqrt(max(dist2, 1e-6));
+    let x = dist2 / (light.position.w * light.position.w);
     let window = clamp(1.0 - x * x, 0.0, 1.0);
-    let l = d / sqrt(max(dist2, 1e-6));
-    let cone = clamp((dot(-l, light.axis.xyz) - light.color.w) * light.axis.w, 0.0, 1.0);
-    return vec4<f32>(l, window * window * cone * cone / max(dist2, light.size.x * light.size.x));
+    out.matte = d / dist;
+    out.shine = out.matte;
+    out.focus = 1.0;
+    if (window <= 0.0) {
+        return out;
+    }
+    let radius = light.size.x;
+    var aim: vec3<f32>;
+    if (light.across.w > 0.5) {
+        let right = light.across.xyz;
+        let up = light.along.xyz;
+        let depth = -dot(d, light.axis.xyz);
+        if (depth <= 0.0) {
+            return out;
+        }
+        let v0 = normalize(d - right - up);
+        let v1 = normalize(d + right - up);
+        let v2 = normalize(d + right + up);
+        let v3 = normalize(d - right + up);
+        let sum = edge_of(v0, v1) + edge_of(v1, v2) + edge_of(v2, v3) + edge_of(v3, v0);
+        let size = length(sum);
+        // The panel has a radiance of one over its area.
+        out.power = size * 2.0 * PI / (8.0 * length(cross(right, up)));
+        out.matte = sum / max(size, 1e-9) * sign(dot(sum, d));
+        // Where the mirrored view meets the plane of the panel, or far along it if it never does.
+        let toward = -dot(mirror, light.axis.xyz);
+        let hit = mirror * (depth / max(toward, 0.02)) - d;
+        aim = d + right * clamp(dot(hit, right) / dot(right, right), -1.0, 1.0)
+            + up * clamp(dot(hit, up) / dot(up, up), -1.0, 1.0);
+    } else {
+        let cone = clamp((dot(-out.matte, light.axis.xyz) - light.color.w) * light.axis.w, 0.0, 1.0);
+        out.power = cone * cone / max(dist2, radius * radius);
+        let off = mirror * dot(d, mirror) - d;
+        aim = d + off * min(radius * inverseSqrt(max(dot(off, off), 1e-9)), 1.0);
+    }
+    out.power = out.power * window * window;
+    out.shine = normalize(aim);
+    let wide = alpha / min(alpha + radius / (2.0 * dist), 1.0);
+    out.focus = wide * wide;
+    return out;
+}
+
+fn sun_ray() -> Ray {
+    return Ray(g.sun_dir.xyz, 1.0, g.sun_dir.xyz, 1.0);
 }

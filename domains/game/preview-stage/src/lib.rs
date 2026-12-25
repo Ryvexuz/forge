@@ -1,0 +1,230 @@
+//! A small 3D view inside an editor, for something of the game that is being
+//! made: a figure that tries a graph, or an effect that burns.
+//!
+//! The editor has a [`View`], which takes the mouse, and says with a [`Scene`]
+//! what there is to see. Whoever has the graphics card draws that with a
+//! [`PreviewStage`] and hands the picture back.
+
+use std::sync::Arc;
+
+use game_runtime::world::{
+    self, Ground, Model, Show, ShownEffect, ShownModel, ShownPose, lamps_of,
+};
+use gpu::scene::{Detail, SceneRenderer};
+use live_link::level_document::{Sky, Sun};
+use studio_ui::egui::WidgetInfo;
+use studio_ui::gpu_output::GpuOutput;
+use studio_ui::picture::Picture;
+use studio_ui::{
+    Color32, Palette, PointerButton, Rect, Response, Sense, TextureId, Ui, Vec2, accesskit, pos2,
+};
+use viewport_tools::{Camera, Lens, Up};
+
+/// Where someone looks from, and how large the picture is.
+#[derive(Clone, Debug)]
+pub struct View {
+    pub camera: Camera,
+    /// Counts everything that the picture depends on. Editors add to it when
+    /// what they show changed.
+    pub changes: u64,
+    pixels: [u32; 2],
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            camera: Camera::new(Up::Y),
+            changes: 0,
+            pixels: [1, 1],
+        }
+    }
+}
+
+impl View {
+    pub fn pixels(&self) -> [u32; 2] {
+        self.pixels
+    }
+
+    /// Shows the picture and turns, slides and zooms the camera with the mouse.
+    /// What a double click does is up to the editor.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        name: &str,
+        size: Vec2,
+        picture: Option<TextureId>,
+    ) -> Response {
+        let (area, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Canvas, true, name));
+        let scale = ui.pixels_per_point();
+        self.pixels =
+            [area.width(), area.height()].map(|side| (side * scale).round().max(1.0) as u32);
+        let by = response.drag_delta();
+        let by = [f64::from(by.x), f64::from(by.y)];
+        let points = [f64::from(area.width()), f64::from(area.height())];
+        if response.dragged_by(PointerButton::Middle) {
+            self.camera.pan(by, points);
+            self.changes += 1;
+        } else if response.dragged() {
+            self.camera.orbit(by);
+            self.changes += 1;
+        }
+        if response.contains_pointer() {
+            let steps = ui.input_mut(|input| {
+                let scroll = std::mem::take(&mut input.smooth_scroll_delta).y;
+                f64::from(scroll) / 50.0
+            });
+            if steps != 0.0 {
+                let middle = points.map(|side| side / 2.0);
+                self.camera.zoom(steps, middle, points);
+                self.changes += 1;
+            }
+        }
+        let painter = ui.painter().with_clip_rect(area);
+        painter.rect_filled(area, 3.0, Palette::of(ui).window);
+        if let Some(picture) = picture {
+            let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            painter.image(picture, area, whole, Color32::WHITE);
+        }
+        response
+    }
+}
+
+/// A model that is seen where the world begins.
+#[derive(Clone, Debug)]
+pub struct Figure<'a> {
+    pub model: &'a Arc<Model>,
+    pub pose: Option<ShownPose>,
+}
+
+/// Everything there is to see.
+#[derive(Clone, Debug)]
+pub struct Scene<'a> {
+    pub view: &'a View,
+    pub sky: Sky,
+    pub sun: Option<Sun>,
+    pub ground: Option<&'a Ground>,
+    pub figure: Option<Figure<'a>>,
+    pub effects: Vec<ShownEffect<'a>>,
+    /// For the effects, by the names that they give them.
+    pub pictures: Vec<(&'a str, &'a Arc<gpu::scene::Picture>)>,
+}
+
+const FIGURE: &str = "figure";
+
+pub struct PreviewStage {
+    renderer: SceneRenderer,
+    show: Show,
+    target: Picture,
+    current: bool,
+    /// Which moment it was, and how large.
+    drawn: Option<(u64, [u32; 2])>,
+    ground: Option<Ground>,
+    problems: Vec<String>,
+}
+
+impl PreviewStage {
+    /// Uses the device of the interface. `budget` is the time in milliseconds
+    /// that the graphics card may take for one image.
+    pub fn new(output: &GpuOutput, budget: f64) -> Result<Self, String> {
+        let ctx = output.context().clone();
+        let renderer = SceneRenderer::new(ctx, output.format(), Detail::Compact);
+        let mut renderer = renderer.map_err(|e| e.to_string())?;
+        renderer.set_budget(budget);
+        Ok(Self {
+            renderer,
+            show: Show::default(),
+            target: Picture::default(),
+            current: false,
+            drawn: None,
+            ground: None,
+            problems: Vec::new(),
+        })
+    }
+
+    /// The picture for the editor.
+    pub fn picture(&self) -> Option<TextureId> {
+        self.target.id().filter(|_| self.current)
+    }
+
+    pub fn take_problems(&mut self) -> Vec<String> {
+        self.problems.extend(self.show.take_notes());
+        std::mem::take(&mut self.problems)
+    }
+
+    /// Bring the picture up to date, after the editor was shown. After an error
+    /// make another stage.
+    pub fn draw(&mut self, output: &mut GpuOutput, scene: &Scene<'_>) -> Result<(), String> {
+        self.current = false;
+        let size = scene.view.pixels;
+        let Some(view) = scene.view.camera.view(size.map(f64::from)) else {
+            return Ok(());
+        };
+        let Lens::Perspective { fov_y } = view.lens() else {
+            return Ok(());
+        };
+        let now = (scene.view.changes, size);
+        if self.drawn != Some(now) {
+            let models = scene.figure.iter().map(|figure| (FIGURE, figure.model));
+            let failed = self.show.set_models(models, &mut self.renderer);
+            self.problems.extend(failed.into_iter().map(|(_, e)| e));
+            let pictures = scene.pictures.iter().copied();
+            let failed = self.show.set_pictures(pictures, &mut self.renderer);
+            let failed = failed.into_iter().map(|(name, e)| format!("{name}: {e}"));
+            self.problems.extend(failed);
+            if self.ground.as_ref() != scene.ground {
+                self.show.set_ground(scene.ground, &mut self.renderer)?;
+                self.ground = scene.ground.cloned();
+            }
+            let models = scene.figure.iter().map(|figure| ShownModel {
+                entity: 1,
+                model: FIGURE,
+                place: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+                pose: figure.pose.clone(),
+            });
+            let picture = world::Picture {
+                view: world::View {
+                    eye: view.eye().into(),
+                    forward: view.forward().into(),
+                    up: view.up().into(),
+                    fov_y: fov_y as f32,
+                    near: 0.02,
+                    far: 1e4,
+                },
+                sky: &scene.sky,
+                sun: scene.sun.as_ref(),
+                fog: None,
+                models: models.collect(),
+                far: Vec::new(),
+                lights: lamps_of(&scene.effects).collect(),
+                effects: scene.effects.clone(),
+            };
+            let target = self.target.view(output, size, "Preview");
+            let renderer = &mut self.renderer;
+            let done = self.show.frame(&picture, 0.0, |frame| {
+                renderer.render(frame, target, size.into())
+            });
+            done.map_err(|e| e.to_string())?;
+            self.drawn = Some(now);
+        }
+        self.current = true;
+        Ok(())
+    }
+
+    /// The next picture is of something else.
+    pub fn forget(&mut self) {
+        self.current = false;
+        self.drawn = None;
+    }
+
+    /// Let go of the picture. Call this before the stage is dropped, unless
+    /// the output goes, too.
+    pub fn close(&mut self, output: &mut GpuOutput) {
+        self.target.close(output);
+        self.forget();
+    }
+}

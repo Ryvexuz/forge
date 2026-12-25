@@ -11,6 +11,7 @@ mod api;
 mod fault;
 pub mod headless;
 mod host;
+mod interface;
 mod nav;
 mod net;
 mod runtime;
@@ -23,7 +24,7 @@ pub use fault::{Fault, FaultKind};
 pub use host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
     LevelRequest, LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit,
-    ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
+    ScreenOptions, ScreenPlace, ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
 pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};

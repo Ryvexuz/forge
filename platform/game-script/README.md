@@ -52,7 +52,7 @@ One fixed step, `ScriptRuntime::fixed_update`. Entities always go by ascending i
 3. `on_player_left` and `on_player_joined`, in the order it happened.
 4. Contacts from physics: exits, then enters, then collisions, by ids. Both sides are told. Then
    `on_arrived`, `on_unreachable` and `on_link` of walkers.
-5. Calls from players, then events sent before this step, oldest first. Events sent during the step
+5. Calls from players, then functions of screens that the player used, then events sent before this step, oldest first. Events sent during the step
    wait for the next.
 6. Timers and waiting tasks that are due, by due time and then by age.
 7. `fixed_update`.
@@ -68,7 +68,8 @@ changes are errors there.
 
 `entity:play_animation` can be called in every step with `loop = true`: a looping clip that already
 plays goes on. Without `loop` the clip starts from its beginning each time. An entity with an
-animation graph gets values with `entity:animate`; [WORLD.md](../../domains/game/game-runtime/docs/WORLD.md)
+animation graph gets values with `entity:animate`, and any model with shapes, such as a smile, with
+`entity:set_shape`; [WORLD.md](../../domains/game/game-runtime/docs/WORLD.md)
 shows how.
 
 `audio.play` and `audio.post` play plain sound assets or events from a level's sound banks (`.bsbank`),
@@ -81,6 +82,9 @@ unless the server passes `everyone = true`), and `audio.bus` / `audio.snapshot` 
 the entity is gone, and `effects.play("sparks", { at = hit.point, direction = hit.normal })` from a place.
 `amount`, `size`, `speed`, `tint` and `opacity` change them. Effects only show something, so scripts
 cannot ask about them.
+
+`ui.show("pause", ui.column { ... }, { modal = true })` opens a menu or display made of parts, whose
+functions run when the player uses it; [SCREENS.md](../game-ui/docs/SCREENS.md) lists the parts.
 
 A game should do this in every fixed step: record input, call `control`, move physics, call
 `fixed_update` with the contacts, then carry out the level request, if any.

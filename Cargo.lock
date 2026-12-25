@@ -901,7 +901,17 @@ dependencies = [
 name = "destruction"
 version = "0.1.0"
 dependencies = [
+ "destruction-kit",
  "foundation",
+]
+
+[[package]]
+name = "destruction-kit"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+ "game-physics",
+ "mesh-kernel",
 ]
 
 [[package]]
@@ -974,6 +984,20 @@ version = "0.1.0"
 [[package]]
 name = "editor-shell"
 version = "0.1.0"
+
+[[package]]
+name = "effect-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "foundation",
+ "game-runtime",
+ "gpu",
+ "live-link",
+ "preview-stage",
+ "studio-ui",
+ "vfx",
+]
 
 [[package]]
 name = "egui"
@@ -1509,6 +1533,7 @@ dependencies = [
  "game-net",
  "game-physics",
  "game-script",
+ "game-ui",
  "gpu",
  "live-link",
  "mediaio",
@@ -1525,8 +1550,17 @@ name = "game-script"
 version = "0.1.0"
 dependencies = [
  "foundation",
+ "game-ui",
  "live-link",
  "mlua",
+]
+
+[[package]]
+name = "game-ui"
+version = "0.1.0"
+dependencies = [
+ "taffy",
+ "text",
 ]
 
 [[package]]
@@ -1843,6 +1877,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "graph-screen"
+version = "0.1.0"
+dependencies = [
+ "animation-core",
+ "asset-db",
+ "foundation",
+ "game-runtime",
+ "game-script",
+ "live-link",
+ "nodegraph",
+ "preview-stage",
+ "studio-ui",
+ "viewport-tools",
+]
+
+[[package]]
 name = "guillotiere"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2108,13 +2158,18 @@ name = "level-screen"
 version = "0.1.0"
 dependencies = [
  "asset-db",
+ "effect-screen",
  "foundation",
  "game-editor",
  "game-runtime",
  "game-script",
  "gpu",
+ "graph-screen",
  "live-link",
+ "preview-stage",
+ "sound-screen",
  "studio-ui",
+ "vfx",
  "viewport-tools",
  "window-input",
 ]
@@ -3132,6 +3187,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "preview-stage"
+version = "0.1.0"
+dependencies = [
+ "game-runtime",
+ "gpu",
+ "live-link",
+ "studio-ui",
+ "viewport-tools",
+]
+
+[[package]]
 name = "primal-check"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3980,6 +4046,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sound-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "foundation",
+ "game-audio",
+ "game-runtime",
+ "live-link",
+ "studio-ui",
+]
+
+[[package]]
 name = "spade"
 version = "2.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4169,6 +4247,18 @@ dependencies = [
  "libc",
  "thiserror 1.0.69",
  "walkdir",
+]
+
+[[package]]
+name = "taffy"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"
+dependencies = [
+ "rustc-hash 2.1.4",
+ "serde",
+ "slotmap",
+ "smallvec",
 ]
 
 [[package]]

@@ -195,6 +195,23 @@ impl Override {
                 }
             )* };
         }
+        // Named one by one, so that a new kind of part cannot be forgotten here.
+        let Components {
+            model: _,
+            collider: _,
+            light: _,
+            effect: _,
+            sound: _,
+            reverb: _,
+            camera: _,
+            walker: _,
+            nav_link: _,
+            nav_volume: _,
+            spawn: _,
+            script: _,
+            tags: _,
+            properties: _,
+        } = wanted;
         whole!(
             model Model,
             collider Collider,

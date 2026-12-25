@@ -36,6 +36,7 @@ fn every_new_event_survives_the_log() {
         EventKind::Focus { gained: true },
         EventKind::Scale { factor: 1.5 },
         EventKind::PointerLeft,
+        EventKind::MouseMotion { dx: -3.5, dy: 12.0 },
         EventKind::ExtraButton {
             button: 5,
             down: true,
@@ -98,6 +99,8 @@ fn damaged_lines_are_refused() {
         "focus,2",
         "compose,1,,a",
         "leave,1",
+        "motion,1",
+        "motion,NaN,0",
         "xbtn,4,1,2",
         "fdrop,1,2",
         "nonsense",

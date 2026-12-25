@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use game_audio::{AudioEngine, EngineConfig};
-use game_runtime::world::{Model, STEP, Show, SoundCommand, Speaker};
+use game_runtime::world::{Model, Overlay, STEP, Show, SoundCommand, Speaker};
 use game_script::{AnimationRequest, GameHost as _};
 use gpu::scene::SceneCapture;
 
@@ -34,7 +34,7 @@ fn a_picture_lists_everything_there_is_to_draw() {
     let still: Vec<&str> = picture
         .models
         .iter()
-        .filter(|m| m.joints.is_none())
+        .filter(|m| m.pose.is_none())
         .map(|m| m.model)
         .collect();
     assert!(!still.contains(&"guard_model") && still.len() == 9);
@@ -44,7 +44,9 @@ fn a_picture_lists_everything_there_is_to_draw() {
     let player = crate::support::position(&game, "Player");
     let to = (player - picture.view.eye).normalize();
     assert!(to.distance(picture.view.forward) < 1e-3);
-    assert_eq!(picture.lines[0].text, "40");
+    assert_eq!(game.world().screen().text("clock").unwrap().text, "40");
+    let (paint, _) = game.world().screen().paint();
+    assert!(paint.quads.len() >= 2, "two digits");
 }
 
 #[test]
@@ -66,7 +68,7 @@ fn scripts_blend_from_standing_to_walking() {
     assert_eq!(clip(&game), "walk");
     let joints = |game: &game_runtime::world::Game| {
         let animation = game.world().animation(player).unwrap();
-        animation.joints(1.0)
+        animation.shown(1.0).joints
     };
     let early = joints(&game);
     wait(&mut game, 20);
@@ -210,15 +212,21 @@ fn the_gpu_draws_the_example() {
     let mut game = start(&key_and_door().join("levels/gate.bslevel"));
     let mut capture = SceneCapture::new().unwrap();
     let mut show = Show::default();
+    let mut overlay = Overlay::default();
+    let (width, height) = (960, 540);
+    game.set_window(width as usize, height as usize);
     let mut draw = |game: &game_runtime::world::Game, name: &str| {
         show.sync(game, capture.renderer_mut()).unwrap();
         let notes = show.take_notes();
         assert!(notes.is_empty(), "{notes:?}");
-        let (width, height) = (960, 540);
         let picture = game.picture();
+        let ctx = capture.renderer().context().clone();
+        let format = capture.format();
         let image = show
-            .frame(&picture, (width, height), 0.0, |frame| {
-                capture.capture(frame, width, height)
+            .frame(&picture, 0.0, |frame| {
+                capture.capture_with(frame, width, height, |image, size| {
+                    overlay.draw(game, &ctx, format, image, size)
+                })
             })
             .unwrap();
         if let Some(folder) = std::env::var_os("FORGE_WORLD_PICTURE") {

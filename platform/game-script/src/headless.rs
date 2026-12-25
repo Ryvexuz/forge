@@ -12,6 +12,7 @@ use foundation::hash::Fnv1a64Hasher;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
+use game_ui::{Node, When};
 use live_link::level_document::{
     AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, LevelDocument, PrefabInstance,
     ResolvedEntity, Shape,
@@ -19,8 +20,8 @@ use live_link::level_document::{
 
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
-    LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenText, ScriptBinding,
-    SoundRequest, Spawned, StingerRequest,
+    LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
+    ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
 use crate::nav::NavHost;
 use crate::net::{Call, CallTarget, PlayerId, Side};
@@ -86,6 +87,8 @@ pub struct World {
     change: Option<LevelRequest>,
     pub texts: BTreeMap<String, ScreenText>,
     pub menus: BTreeMap<String, Menu>,
+    pub screens: BTreeMap<String, (Node, ScreenOptions)>,
+    pub mouse_held: bool,
     /// Sounds that were started and not stopped, by handle.
     pub sounds: BTreeMap<u64, SoundRequest>,
     /// Global sound parameters set by scripts.
@@ -106,6 +109,8 @@ pub struct World {
     pub animations: BTreeMap<EntityId, AnimationRequest>,
     /// The last value of each kind that each entity gave its animation graph.
     pub graph_values: BTreeMap<(EntityId, String), GraphValue>,
+    /// What scripts made of the shapes of models.
+    pub shapes: BTreeMap<(EntityId, String), f32>,
     /// Survives restarts and level changes.
     pub saved: BTreeMap<String, ScriptValue>,
     pub log: Vec<(LogLevel, String)>,
@@ -283,6 +288,30 @@ impl HeadlessGame {
         Ok(())
     }
 
+    /// Uses the part `key` of a screen, as a player does. `value` is for controls.
+    pub fn use_screen(
+        &mut self,
+        screen: &str,
+        key: &str,
+        when: When,
+        value: Option<ScriptValue>,
+    ) -> Result<(), String> {
+        fn find<'a>(node: &'a Node, key: &str) -> Option<&'a Node> {
+            if node.key.as_deref() == Some(key) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| find(child, key))
+        }
+        let shown = self.world.screens.get(screen);
+        let (root, _) = shown.ok_or_else(|| format!("no screen `{screen}` is open"))?;
+        let node = find(root, key).ok_or_else(|| format!("`{screen}` has no part `{key}`"))?;
+        let handler = node.handlers.iter().find(|(known, _)| *known == when);
+        let (_, handler) =
+            handler.ok_or_else(|| format!("`{key}` in `{screen}` does not listen to that"))?;
+        self.scripts.screen_used(*handler, value);
+        Ok(())
+    }
+
     /// The first win or loss since the level started.
     pub fn outcome(&self) -> Outcome {
         match &self.world.outcome {
@@ -369,6 +398,8 @@ impl World {
             change: None,
             texts: BTreeMap::new(),
             menus: BTreeMap::new(),
+            screens: BTreeMap::new(),
+            mouse_held: false,
             sounds: BTreeMap::new(),
             sound_params: BTreeMap::new(),
             sound_states: BTreeMap::new(),
@@ -379,6 +410,7 @@ impl World {
             effects: BTreeMap::new(),
             animations: BTreeMap::new(),
             graph_values: BTreeMap::new(),
+            shapes: BTreeMap::new(),
             saved: BTreeMap::new(),
             log: Vec::new(),
             side: Side {
@@ -791,6 +823,7 @@ impl GameHost for World {
             self.walks.forget(id);
             self.animations.remove(&id);
             self.graph_values.retain(|(entity, _), _| *entity != id);
+            self.shapes.retain(|(entity, _), _| *entity != id);
         }
     }
 
@@ -950,6 +983,30 @@ impl GameHost for World {
         Ok(())
     }
 
+    fn set_shape(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        weight: Option<f32>,
+        _everyone: bool,
+    ) -> Result<(), String> {
+        self.thing(entity)?;
+        let key = (entity, name.to_owned());
+        match weight {
+            Some(weight) => self.shapes.insert(key, weight),
+            None => self.shapes.remove(&key),
+        };
+        Ok(())
+    }
+
+    fn shapes(&self, entity: EntityId) -> Result<BTreeMap<String, f32>, String> {
+        if !self.exists(entity) {
+            return Err(format!("entity {entity} no longer exists"));
+        }
+        let of = self.shapes.iter().filter(|((of, _), _)| *of == entity);
+        Ok(of.map(|((_, name), v)| (name.clone(), *v)).collect())
+    }
+
     fn graph_state(&self, entity: EntityId, _machine: &str) -> Result<Option<String>, String> {
         if self.exists(entity) {
             Ok(None)
@@ -995,6 +1052,24 @@ impl GameHost for World {
 
     fn close_menu(&mut self, id: &str) {
         self.menus.remove(id);
+    }
+
+    fn show_screen(
+        &mut self,
+        name: &str,
+        node: Node,
+        options: ScreenOptions,
+    ) -> Result<(), String> {
+        self.screens.insert(name.to_owned(), (node, options));
+        Ok(())
+    }
+
+    fn close_screen(&mut self, name: &str) {
+        self.screens.remove(name);
+    }
+
+    fn hold_mouse(&mut self, held: bool) {
+        self.mouse_held = held;
     }
 
     fn save_value(&mut self, key: &str, value: Option<ScriptValue>) -> Result<(), String> {

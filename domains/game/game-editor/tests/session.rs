@@ -158,6 +158,60 @@ fn a_file_from_the_project_brings_all_it_needs() {
     assert_eq!(*session.editor.level(), before);
 }
 
+/// An editor for sound banks writes the bank, and the level has to follow.
+#[test]
+fn a_sound_bank_brings_its_sounds_now_and_when_it_gets_more() {
+    let folder = Folder::new("bank");
+    let root = &folder.0;
+    fs::create_dir_all(root.join("audio")).unwrap();
+    for name in ["one", "two"] {
+        let to = root.join(format!("audio/{name}.wav"));
+        fs::copy(root.join("sounds/pickup.wav"), to).unwrap();
+    }
+    let write = |sounds: &[&str]| {
+        let events = sounds
+            .iter()
+            .enumerate()
+            .map(|(at, sound)| format!(r#""event_{at}": {{ "sound": "{sound}" }}"#));
+        let events = events.collect::<Vec<_>>().join(", ");
+        let text = format!(r#"{{ "version": 1, "events": {{ {events} }} }}"#);
+        fs::write(root.join("audio/house.bsbank"), text).unwrap();
+    };
+    let mut session = folder.open();
+    let before = session.editor.level().clone();
+    write(&[]);
+    let error = session.place("audio/house.bsbank", DVec3::ZERO);
+    assert!(error.unwrap_err().to_string().contains("no events"));
+    write(&["none.wav"]);
+    let error = session.place("audio/house.bsbank", DVec3::ZERO);
+    assert!(error.unwrap_err().to_string().contains("`none.wav`"));
+    assert_eq!(*session.editor.level(), before);
+
+    // Beside the bank, by the name in the level, and by the path in the project.
+    write(&["one.wav", "alarm", "sounds/door_open.wav"]);
+    let id = session.place("audio/house.bsbank", DVec3::ZERO).unwrap();
+    let level = session.editor.level();
+    assert_eq!(level.assets.len(), before.assets.len() + 2);
+    assert_eq!(level.assets["one"].path, "audio/one.wav");
+    let parts = session.editor.components(id).unwrap();
+    let sound = parts.sound.as_ref().unwrap();
+    assert_eq!(sound.asset, "house");
+    assert_eq!(sound.event.as_deref(), Some("event_0"));
+    session.play(GameOptions::default()).unwrap();
+    session.save(false).unwrap();
+
+    write(&["one.wav", "two.wav"]);
+    let saved = session.editor.level().clone();
+    session.play(GameOptions::default()).unwrap();
+    assert_eq!(*session.editor.level(), saved, "playing changes nothing");
+    session.save(false).unwrap();
+    assert!(!session.editor.is_dirty());
+    assert_eq!(session.editor.level().assets["two"].path, "audio/two.wav");
+    let mut again = folder.open();
+    assert_eq!(again.editor.level(), session.editor.level());
+    again.play(GameOptions::default()).unwrap();
+}
+
 #[test]
 fn models_follow_their_files() {
     let folder = Folder::new("follow");

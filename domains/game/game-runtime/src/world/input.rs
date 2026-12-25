@@ -45,12 +45,15 @@ aim = ["mouse:right", "pad:left_trigger"]
 pause = ["p", "pad:start"]
 menu_up = ["up", "w", "pad:dpad_up", "-pad:left_y"]
 menu_down = ["down", "s", "pad:dpad_down", "pad:left_y"]
+menu_left = ["left", "a", "pad:dpad_left", "-pad:left_x"]
+menu_right = ["right", "d", "pad:dpad_right", "pad:left_x"]
 menu_accept = ["enter", "space", "pad:south"]
+menu_back = ["escape", "pad:east"]
 quit = ["escape", "pad:guide"]
 "#;
 
 const PIXELS_PER_UNIT: f32 = 100.0;
-const WHEEL_NOTCH: f32 = 120.0;
+pub(super) const WHEEL_NOTCH: f32 = 120.0;
 
 const KEYS: [(&str, usize); 25] = [
     ("backspace", 0x08),
@@ -342,6 +345,11 @@ pub struct Input {
     held: BTreeSet<Button>,
     /// Pressed since the last step, even if let go again by now.
     pressed: BTreeSet<Button>,
+    /// What was held while a menu had the input. The game does not see it before the player lets go
+    /// of it, or the button that closes a menu would make the character jump.
+    muted: BTreeSet<Button>,
+    /// Whether a menu has the input in this step.
+    away: bool,
     /// By gamepad and axis.
     axes: BTreeMap<(u32, u8), f32>,
     pointer: Option<(i32, i32)>,
@@ -355,6 +363,11 @@ enum Button {
     Key(usize),
     Mouse(u8),
     Pad(u32, u8),
+}
+
+/// Whether an action works while a menu has the input.
+fn is_for_menus(action: &str) -> bool {
+    action == "quit" || action.starts_with("menu_")
 }
 
 fn axis_number(axis: GamepadAxis) -> u8 {
@@ -372,6 +385,8 @@ impl Input {
             frames: BTreeMap::new(),
             held: BTreeSet::new(),
             pressed: BTreeSet::new(),
+            muted: BTreeSet::new(),
+            away: false,
             axes: BTreeMap::new(),
             pointer: None,
             travel: [0.0; 2],
@@ -422,6 +437,11 @@ impl Input {
                     self.travel[1] += (y - old_y) as f32 / PIXELS_PER_UNIT;
                 }
             }
+            DesktopEvent::MouseMotion { dx, dy } => {
+                self.pointer = None;
+                self.travel[0] += dx / PIXELS_PER_UNIT;
+                self.travel[1] += dy / PIXELS_PER_UNIT;
+            }
             DesktopEvent::MouseWheel { delta } => self.wheel += f32::from(delta) / WHEEL_NOTCH,
             DesktopEvent::GamepadAxis {
                 gamepad,
@@ -444,6 +464,7 @@ impl Input {
             DesktopEvent::KillFocus => {
                 self.held.clear();
                 self.pressed.clear();
+                self.muted.clear();
                 self.axes.clear();
                 self.pointer = None;
                 self.travel = [0.0; 2];
@@ -456,17 +477,25 @@ impl Input {
     fn button(&mut self, button: Button, down: bool) {
         if !down {
             self.held.remove(&button);
+            self.muted.remove(&button);
         } else if self.held.insert(button) {
             self.pressed.insert(button);
         }
     }
 
     /// Fixes the action values for the next step. Movement and short presses count once.
-    pub fn begin_step(&mut self) {
+    ///
+    /// While a menu has the input (`away`), only the actions for menus and `quit` have values.
+    pub fn begin_step(&mut self, away: bool) {
+        self.away = away;
+        if away {
+            self.muted.extend(self.held.iter().chain(&self.pressed));
+        }
         let mut states = std::mem::take(&mut self.states);
         for (action, state) in &mut states {
             let list = self.map.actions.get(action);
-            let (position, movement) = list.map_or((0.0, 0.0), |list| self.value(list));
+            let (position, movement) =
+                list.map_or((0.0, 0.0), |list| self.value(list, is_for_menus(action)));
             state.before = state.now;
             state.now = position + movement;
             let frame = self.frames.entry(action.clone()).or_default();
@@ -478,6 +507,9 @@ impl Input {
         }
         self.states = states;
         self.pressed.clear();
+        // Those that came and went within the step.
+        let held = &self.held;
+        self.muted.retain(|button| held.contains(button));
         self.travel = [0.0; 2];
         self.wheel = 0.0;
     }
@@ -494,12 +526,13 @@ impl Input {
     }
 
     /// Of keys and sticks, and of the mouse and wheel.
-    fn value(&self, bindings: &[Binding]) -> (f32, f32) {
+    fn value(&self, bindings: &[Binding], menus: bool) -> (f32, f32) {
         let (mut position, mut movement) = (0.0, 0.0);
         for binding in bindings {
             let sign = if binding.reversed { -1.0 } else { 1.0 };
             let down = |found: bool| if found { sign } else { 0.0 };
-            let active = || self.held.iter().chain(&self.pressed);
+            let heard = |button: &&Button| menus || !self.muted.contains(button);
+            let active = || self.held.iter().chain(&self.pressed).filter(heard);
             match binding.control {
                 Control::Key(code) => {
                     position += down(active().any(|b| *b == Button::Key(code)));
@@ -511,6 +544,7 @@ impl Input {
                     let same = |b: &Button| matches!(b, Button::Pad(_, n) if *n == button as u8);
                     position += down(active().any(same));
                 }
+                _ if self.away && !menus => {}
                 Control::PadAxis(axis) => position += sign * self.axis(axis),
                 Control::MouseX => movement += sign * self.travel[0],
                 Control::MouseY => movement += sign * self.travel[1],
@@ -589,7 +623,30 @@ mod tests {
 
     fn step(input: &mut Input, events: &[DesktopEvent]) {
         events.iter().for_each(|event| input.event(event));
-        input.begin_step();
+        input.begin_step(false);
+    }
+
+    #[test]
+    fn a_menu_keeps_what_is_pressed_from_the_game() {
+        let mut input = Input::new(InputMap::default());
+        let space = |down| key(0x20, down);
+        step(&mut input, &[key(0x44, true)]);
+        input.event(&space(true));
+        input.begin_step(true);
+        assert_eq!((now(&input, "move_x"), now(&input, "jump")), (0.0, 0.0));
+        assert!(input.pressed("menu_accept"));
+        // The menu is gone, and the button is still down.
+        step(&mut input, &[]);
+        assert_eq!((now(&input, "move_x"), now(&input, "jump")), (0.0, 0.0));
+        step(&mut input, &[space(false)]);
+        step(&mut input, &[space(true)]);
+        assert!(input.pressed("jump"));
+        // One that came and went meanwhile counts at once.
+        input.event(&key(0x45, true));
+        input.event(&key(0x45, false));
+        input.begin_step(true);
+        step(&mut input, &[key(0x45, true)]);
+        assert!(input.pressed("use"));
     }
 
     fn now(input: &Input, action: &str) -> f32 {
@@ -650,6 +707,23 @@ mod tests {
         assert_eq!(frame(&mut input, "look_x").0, 3.5);
         assert_eq!(frame(&mut input, "look_x").0, 0.0);
         assert_eq!(input.frame_state("jmup"), None);
+    }
+
+    #[test]
+    fn a_held_mouse_tells_ways_and_does_not_jump_afterwards() {
+        let mut input = Input::new(InputMap::default());
+        let way = |dx, dy| DesktopEvent::MouseMotion { dx, dy };
+        step(
+            &mut input,
+            &[mouse(10, 10), way(150.0, -50.0), way(50.0, 0.5)],
+        );
+        assert_eq!(
+            (now(&input, "look_x"), now(&input, "look_y")),
+            (2.0, -0.495)
+        );
+        // It comes back somewhere else.
+        step(&mut input, &[mouse(900, 500), mouse(910, 500)]);
+        assert_eq!(now(&input, "look_x"), 0.1);
     }
 
     #[test]

@@ -658,3 +658,29 @@ fn wait_for(game: &mut Game, frames: usize) {
         game.frame(STEP).unwrap();
     }
 }
+
+#[test]
+fn the_screen_of_a_part_goes_and_comes_with_it() {
+    let sign = r#"
+        local function show()
+            ui.show("sign", ui.button { key = "go", "Here", on_press = function() end }, { on = entity })
+        end
+        function start() show() end
+        function on_return() show() end
+    "#;
+    let own = "function start() ui.show('own', ui.label 'Everywhere') end";
+    let rest = "entity 900 \"Sign\"\n  position 24 0 8\n  script sign\n\
+                entity 901 \"Own\"\n  always\n  script own\n";
+    let body = plates("parts 16 reach 48", rest);
+    let case = Case::new("signs", &[("sign", sign), ("own", own)], &body);
+    let mut game = case.start();
+    wait(&mut game, 2);
+    let open = |game: &Game| ["sign", "own"].map(|name| game.world().screen().is_open(name));
+    assert_eq!(open(&game), [true, true]);
+    walk(&mut game, 300.0);
+    assert!(!has(&game, "Sign"));
+    assert_eq!(open(&game), [false, true]);
+    walk(&mut game, -300.0);
+    assert!(has(&game, "Sign"));
+    assert_eq!(open(&game), [true, true]);
+}

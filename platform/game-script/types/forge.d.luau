@@ -55,6 +55,11 @@ declare extern type Entity with
 	function stop_animation(self, blend: number?): ()
 	-- Gives the animation graph a number or a boolean. Without one, it sets a trigger.
 	function animate(self, name: string, value: (number | boolean)?): ()
+	-- Sets how much there is of a shape of the model, such as a smile, usually from 0 to 1. Clips
+	-- do not change it any more until it is set to nil.
+	function set_shape(self, name: string, weight: number?): ()
+	-- How much there is of each shape of the model now.
+	function shapes(self): { [string]: number }
 	-- The state that a machine of the animation graph is in or going to.
 	function animation_state(self, machine: string): string?
 	-- How the animation graph moves the entity: metres per second in world space, and degrees per
@@ -197,7 +202,13 @@ declare input: {
 	down: (action: string) -> boolean,
 	pressed: (action: string) -> boolean,
 	released: (action: string) -> boolean,
+	-- Hides the mouse and keeps it in the window, for games that turn a view with it. Menus and
+	-- modal screens get it back for as long as they are open. A new level starts without.
+	hold_mouse: (held: boolean) -> (),
 }
+
+-- What `ui.row` and the like take and give back.
+type UiPart = { [any]: any }
 
 declare ui: {
 	-- Position and size are shares of the screen, colours go from 0 to 1.
@@ -210,6 +221,36 @@ declare ui: {
 	-- The choice arrives as event "menu" with { menu = id, choice = 1, 2, ... }.
 	menu: (id: string, title: string, items: { string }) -> (),
 	close_menu: (id: string) -> (),
+
+	-- Screens of your own, built from parts. A plain text or number is a part, too, and `false` and
+	-- nil are none. docs/SCREENS.md of game-ui lists what parts can have.
+	row: (part: UiPart?) -> UiPart,
+	column: (part: UiPart?) -> UiPart,
+	stack: (part: UiPart?) -> UiPart,
+	-- columns = 2
+	grid: (part: UiPart?) -> UiPart,
+	-- across = false
+	scroll: (part: UiPart?) -> UiPart,
+	-- Pieces of text, plain or as { text, color = "#fc0", weight = 700 }.
+	label: (part: (UiPart | string | number)?) -> UiPart,
+	-- { "texture", fit = "contain" | "cover" | "fill" } or { "texture", slices = { 8, 8, 8, 8 } }
+	image: (part: UiPart | string) -> UiPart,
+	button: (part: (UiPart | string | number)?) -> UiPart,
+	-- on = false
+	toggle: (part: UiPart?) -> UiPart,
+	-- value, min = 0, max = 1, step = 0
+	slider: (part: UiPart?) -> UiPart,
+	-- text = "", hint = "", limit = 200, secret = false
+	field: (part: UiPart?) -> UiPart,
+
+	-- Opens a screen or changes the one with that name.
+	show: (
+		name: string,
+		part: UiPart | string | number,
+		options: { layer: number?, modal: boolean?, on: Entity?, at: vector? }?
+	) -> (),
+	close: (name: string) -> (),
+	is_open: (name: string) -> boolean,
 }
 
 declare save: {

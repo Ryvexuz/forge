@@ -1,0 +1,1118 @@
+//! Height fields whose points can be changed while they are on the screen.
+use super::describe::is_finite;
+use super::light::View;
+use super::model::Picture;
+use super::pipelines::{GroundPipelines, Layouts, ModelPipelines, Stage};
+use super::renderer::{bind, extent, texture};
+use super::texture::half;
+use super::{Vec3, dot, sub};
+use crate::GpuContext;
+use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
+use std::ops::Range;
+use wgpu::util::DeviceExt;
+
+/// Layers that one [`Ground`] can have.
+pub const MAX_GROUND_LAYERS: usize = 8;
+
+/// Cells along each side of the pieces that ground is drawn in.
+const PIECE: u32 = 32;
+/// A piece is cut in four when it is nearer than this many times its size. With less than 2.1 a
+/// piece could touch one that is not half or twice its size.
+const FINE: f32 = 2.5;
+
+/// Ground on the graphics card. Stays valid until it is removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GroundId {
+    slot: u32,
+    turn: u32,
+}
+
+/// Heights on a rectangular grid, from 2 by 2 points up to the largest texture of the graphics
+/// card, and what they are made of. Points go along +X within a row and along +Z from row to row.
+///
+/// Far parts are drawn with fewer triangles, so a large grid costs hardly more than a small one.
+#[derive(Clone, Copy, Debug)]
+pub struct Ground<'a> {
+    /// Middle of the grid. Heights count from its Y.
+    pub center: [f32; 3],
+    /// Metres from the first to the last point along X and Z.
+    pub size: [f32; 2],
+    pub columns: u32,
+    pub rows: u32,
+    pub heights: &'a [f32],
+    /// Up to [`MAX_GROUND_LAYERS`]. Without any the ground is plain grey.
+    pub layers: &'a [GroundLayer<'a>],
+    /// Without it the first layer covers everything.
+    pub mix: Option<GroundMix<'a>>,
+}
+
+/// One material of the ground. Its pictures are laid on from above, and from the side where the
+/// ground is steep. In the distance larger copies take over, so they do not show as a pattern.
+#[derive(Clone, Copy, Debug)]
+pub struct GroundLayer<'a> {
+    /// sRGB, multiplied with `tint`.
+    pub color: Option<&'a Picture>,
+    /// As in glTF, with green pointing up in the picture.
+    pub normal: Option<&'a Picture>,
+    /// Metres that one copy of the pictures covers.
+    pub tile: f32,
+    pub tint: [f32; 3],
+    pub roughness: f32,
+    /// Strength of `normal`. One is the picture as it is.
+    pub relief: f32,
+}
+
+impl Default for GroundLayer<'_> {
+    fn default() -> Self {
+        Self {
+            color: None,
+            normal: None,
+            tile: 4.0,
+            tint: [1.0; 3],
+            roughness: 0.9,
+            relief: 1.0,
+        }
+    }
+}
+
+/// How much of each layer there is at a grid of points that spans the ground like the heights do.
+/// It can have a different number of points, and is blended between them.
+#[derive(Clone, Copy, Debug)]
+pub struct GroundMix<'a> {
+    pub columns: u32,
+    pub rows: u32,
+    /// Row by row, and at each point one byte for every layer.
+    pub shares: &'a [u8],
+}
+
+/// A rectangle of points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub column: u32,
+    pub row: u32,
+    pub columns: u32,
+    pub rows: u32,
+}
+
+impl Region {
+    fn check(&self, columns: u32, rows: u32) -> Result<(), String> {
+        let fits = |from: u32, count: u32, all: u32| {
+            count > 0 && from.checked_add(count).is_some_and(|end| end <= all)
+        };
+        if fits(self.column, self.columns, columns) && fits(self.row, self.rows, rows) {
+            Ok(())
+        } else {
+            Err(format!("{self:?} is not within {columns} by {rows} points"))
+        }
+    }
+
+    const fn points(&self) -> usize {
+        self.columns as usize * self.rows as usize
+    }
+
+    /// One point more on each side that has one.
+    fn grown(&self, columns: u32, rows: u32) -> Self {
+        let column = self.column.saturating_sub(1);
+        let row = self.row.saturating_sub(1);
+        Self {
+            column,
+            row,
+            columns: (self.column + self.columns + 1).min(columns) - column,
+            rows: (self.row + self.rows + 1).min(rows) - row,
+        }
+    }
+}
+
+impl Ground<'_> {
+    pub(super) fn check(&self, limit: u32) -> Result<(), String> {
+        let Self { columns, rows, .. } = *self;
+        let grid = |what: &str, columns: u32, rows: u32, least: u32, count: usize, each: usize| {
+            if columns.min(rows) < least || columns.max(rows) > limit {
+                return Err(format!("{what} of {columns} by {rows} points"));
+            }
+            let expected = columns as usize * rows as usize * each;
+            if count == expected {
+                Ok(())
+            } else {
+                Err(format!("{what} has {count} numbers instead of {expected}"))
+            }
+        };
+        grid("ground", columns, rows, 2, self.heights.len(), 1)?;
+        check_heights(self.heights)?;
+        let sound = |v: f32| v.is_finite() && v > 0.0;
+        if !is_finite(self.center) || !self.size.into_iter().all(sound) {
+            return Err(format!("ground of {:?} m at {:?}", self.size, self.center));
+        }
+        if self.layers.len() > MAX_GROUND_LAYERS {
+            return Err(format!(
+                "ground with {} layers, more than {MAX_GROUND_LAYERS}",
+                self.layers.len()
+            ));
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            if !sound(layer.tile) {
+                return Err(format!("ground layer {i} has a tile of {} m", layer.tile));
+            }
+            for picture in [layer.color, layer.normal].into_iter().flatten() {
+                picture
+                    .check(limit)
+                    .map_err(|e| format!("ground layer {i}: {e}"))?;
+            }
+        }
+        if let Some(mix) = &self.mix {
+            if self.layers.is_empty() {
+                return Err("ground has a mix of no layers".into());
+            }
+            let (count, each) = (mix.shares.len(), self.layers.len());
+            grid(
+                "mix of ground layers",
+                mix.columns,
+                mix.rows,
+                1,
+                count,
+                each,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn check_heights(heights: &[f32]) -> Result<(), String> {
+    match heights.iter().find(|h| !h.is_finite() || h.abs() >= 1e6) {
+        Some(h) => Err(format!("ground with a height of {h}")),
+        None => Ok(()),
+    }
+}
+
+/// From where the ground is seen, as far as it decides how fine it is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Sight {
+    /// X and Z.
+    pub at: [f32; 2],
+    /// Height above the ground, squared.
+    pub above: f32,
+    /// How much the distance along the ground counts.
+    pub along: f32,
+}
+
+impl Sight {
+    fn distance(&self, to: [f32; 2]) -> f32 {
+        let d = [to[0] - self.at[0], to[1] - self.at[1]];
+        ((d[0] * d[0] + d[1] * d[1]) * self.along + self.above).sqrt()
+    }
+}
+
+/// A square of 32 by 32 cells, `step` points apart.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub(super) struct Piece {
+    column: u32,
+    row: u32,
+    step: u32,
+}
+
+/// A piece in the world, with a sphere and half the size of a box around it.
+pub(super) struct Placed {
+    piece: Piece,
+    pub center: Vec3,
+    pub radius: f32,
+    pub half: Vec3,
+}
+
+/// Lowest and highest point of every piece of one size.
+struct Level {
+    across: u32,
+    down: u32,
+    spans: Vec<[f32; 2]>,
+}
+
+/// The heights on this side, and what follows from them.
+struct Field {
+    columns: u32,
+    rows: u32,
+    center: Vec3,
+    size: [f32; 2],
+    heights: Vec<f32>,
+    /// From the finest to one piece that holds everything.
+    levels: Vec<Level>,
+}
+
+impl Field {
+    fn new(ground: &Ground) -> Self {
+        let mut levels = Vec::new();
+        let mut side = PIECE;
+        loop {
+            let across = (ground.columns - 1).div_ceil(side);
+            let down = (ground.rows - 1).div_ceil(side);
+            levels.push(Level {
+                across,
+                down,
+                spans: vec![[0.0; 2]; across as usize * down as usize],
+            });
+            if across * down == 1 {
+                break;
+            }
+            side *= 2;
+        }
+        let mut field = Self {
+            columns: ground.columns,
+            rows: ground.rows,
+            center: ground.center,
+            size: ground.size,
+            heights: ground.heights.to_vec(),
+            levels,
+        };
+        field.measure(field.whole());
+        field
+    }
+
+    const fn whole(&self) -> Region {
+        Region {
+            column: 0,
+            row: 0,
+            columns: self.columns,
+            rows: self.rows,
+        }
+    }
+
+    fn put(&mut self, region: Region, heights: &[f32]) {
+        let rows = heights.chunks_exact(region.columns as usize);
+        for (row, source) in (region.row..).zip(rows) {
+            let from = (row * self.columns + region.column) as usize;
+            self.heights[from..from + source.len()].copy_from_slice(source);
+        }
+        self.measure(region);
+    }
+
+    /// Finds the lowest and highest points again for pieces that hold a point of the region.
+    fn measure(&mut self, region: Region) {
+        // A point on a border belongs to the pieces on both sides.
+        let touched = |from: u32, count: u32, all: u32| {
+            from.saturating_sub(1) / PIECE..((from + count - 1) / PIECE).min(all - 1) + 1
+        };
+        let first = &mut self.levels[0];
+        let mut columns = touched(region.column, region.columns, first.across);
+        let mut rows = touched(region.row, region.rows, first.down);
+        for y in rows.clone() {
+            for x in columns.clone() {
+                let right = ((x + 1) * PIECE + 1).min(self.columns);
+                let bottom = ((y + 1) * PIECE + 1).min(self.rows);
+                let mut span = [f32::INFINITY, f32::NEG_INFINITY];
+                for row in y * PIECE..bottom {
+                    let at = |column: u32| (row * self.columns + column) as usize;
+                    for &h in &self.heights[at(x * PIECE)..at(right)] {
+                        span = [span[0].min(h), span[1].max(h)];
+                    }
+                }
+                first.spans[(y * first.across + x) as usize] = span;
+            }
+        }
+        for i in 1..self.levels.len() {
+            let (finer, coarser) = self.levels.split_at_mut(i);
+            let (finer, level) = (&finer[i - 1], &mut coarser[0]);
+            let up = |r: Range<u32>| r.start / 2..r.end.div_ceil(2);
+            (columns, rows) = (up(columns), up(rows));
+            for y in rows.clone() {
+                for x in columns.clone() {
+                    let mut span = [f32::INFINITY, f32::NEG_INFINITY];
+                    for y in y * 2..(y * 2 + 2).min(finer.down) {
+                        for x in x * 2..(x * 2 + 2).min(finer.across) {
+                            let [lo, hi] = finer.spans[(y * finer.across + x) as usize];
+                            span = [span[0].min(lo), span[1].max(hi)];
+                        }
+                    }
+                    level.spans[(y * level.across + x) as usize] = span;
+                }
+            }
+        }
+    }
+
+    /// Lowest and highest point of all.
+    fn span(&self) -> [f32; 2] {
+        self.levels[self.levels.len() - 1].spans[0].map(|h| h + self.center[1])
+    }
+
+    fn spacing(&self) -> [f32; 2] {
+        [
+            self.size[0] / (self.columns - 1) as f32,
+            self.size[1] / (self.rows - 1) as f32,
+        ]
+    }
+
+    /// Where points one cell apart end, and points two cells apart begin.
+    fn reach(&self) -> f32 {
+        let [x, z] = self.spacing();
+        2.0 * FINE * PIECE as f32 * x.max(z)
+    }
+
+    /// Metres of height per metre along X and Z, for each point of a region.
+    fn slopes(&self, region: Region) -> Vec<[u16; 2]> {
+        let [dx, dz] = self.spacing();
+        let at = |column: u32, row: u32| self.heights[(row * self.columns + column) as usize];
+        let mut out = Vec::with_capacity(region.points());
+        for row in region.row..region.row + region.rows {
+            let (above, below) = (row.saturating_sub(1), (row + 1).min(self.rows - 1));
+            for column in region.column..region.column + region.columns {
+                let left = column.saturating_sub(1);
+                let right = (column + 1).min(self.columns - 1);
+                out.push([
+                    half((at(right, row) - at(left, row)) / ((right - left) as f32 * dx)),
+                    half((at(column, below) - at(column, above)) / ((below - above) as f32 * dz)),
+                ]);
+            }
+        }
+        out
+    }
+
+    /// Corners of a piece on the ground, and its lowest and highest point.
+    fn bounds(&self, level: usize, x: u32, y: u32) -> ([[f32; 2]; 2], [f32; 2]) {
+        let side = PIECE << level;
+        let [dx, dz] = self.spacing();
+        let place = |column: u32, row: u32| {
+            [
+                self.center[0] + column.min(self.columns - 1) as f32 * dx - 0.5 * self.size[0],
+                self.center[2] + row.min(self.rows - 1) as f32 * dz - 0.5 * self.size[1],
+            ]
+        };
+        let all = &self.levels[level];
+        let span = all.spans[(y * all.across + x) as usize].map(|h| h + self.center[1]);
+        let corners = [
+            place(x * side, y * side),
+            place((x + 1) * side, (y + 1) * side),
+        ];
+        (corners, span)
+    }
+
+    /// The pieces to draw. Together they cover every cell once, and
+    /// two that touch differ in size by a factor of two at most.
+    fn pieces(&self, sight: &Sight) -> Vec<Placed> {
+        let mut out = Vec::new();
+        let mut open = vec![(self.levels.len() - 1, 0, 0)];
+        let reach = self.reach();
+        while let Some((level, x, y)) = open.pop() {
+            let ([from, to], [lo, hi]) = self.bounds(level, x, y);
+            let nearest = std::array::from_fn(|k| sight.at[k].clamp(from[k], to[k]));
+            let step = 1 << level;
+            if level > 0 && sight.distance(nearest) < 0.5 * reach * step as f32 {
+                let finer = &self.levels[level - 1];
+                for y in y * 2..(y * 2 + 2).min(finer.down) {
+                    for x in x * 2..(x * 2 + 2).min(finer.across) {
+                        open.push((level - 1, x, y));
+                    }
+                }
+                continue;
+            }
+            let center = [
+                0.5 * (from[0] + to[0]),
+                0.5 * (lo + hi),
+                0.5 * (from[1] + to[1]),
+            ];
+            let away = sub([to[0], hi, to[1]], center);
+            let piece = Piece {
+                column: x * step * PIECE,
+                row: y * step * PIECE,
+                step,
+            };
+            out.push(Placed {
+                piece,
+                center,
+                radius: dot(away, away).sqrt(),
+                half: away,
+            });
+        }
+        out
+    }
+}
+
+/// A layer as land.wgsl has it.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PackedLayer {
+    tint: [f32; 4],
+    traits: [f32; 4],
+}
+
+/// `Land` in land.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Land {
+    center: [f32; 4],
+    size: [f32; 4],
+    sight: [f32; 4],
+    reach: [f32; 4],
+    layers: [PackedLayer; MAX_GROUND_LAYERS],
+}
+
+/// One ground on the graphics card.
+struct Shelved {
+    field: Field,
+    /// Columns, rows and layers of the mix.
+    mix: Option<(u32, u32, usize)>,
+    land: Land,
+    data: wgpu::Buffer,
+    heights: wgpu::Texture,
+    slopes: wgpu::Texture,
+    shares: [wgpu::Texture; 2],
+    /// Textures whose smaller levels are out of date.
+    stale: Vec<wgpu::Texture>,
+    shape: wgpu::BindGroup,
+    whole: wgpu::BindGroup,
+    /// Different after every change.
+    revision: u64,
+}
+
+struct Slot {
+    turn: u32,
+    ground: Option<Shelved>,
+}
+
+/// One ground in one frame.
+pub(super) struct Spread {
+    id: GroundId,
+    pub pieces: Vec<Placed>,
+}
+
+/// Pieces of one ground that a pass draws.
+pub(super) struct GroundBatch {
+    id: GroundId,
+    pieces: Range<u32>,
+}
+
+/// All ground on the graphics card.
+#[derive(Default)]
+pub(super) struct Grounds {
+    slots: Vec<Slot>,
+    changes: u64,
+    /// Made with the first ground.
+    tools: Option<Tools>,
+}
+
+struct Tools {
+    pipelines: GroundPipelines,
+    indices: wgpu::Buffer,
+    white: wgpu::TextureView,
+}
+
+/// The cells of one piece, cut from their first corner to the one across.
+fn piece_indices() -> Vec<u16> {
+    let side = PIECE as u16 + 1;
+    let cells = (0..PIECE as u16).flat_map(|y| (0..PIECE as u16).map(move |x| y * side + x));
+    cells
+        .flat_map(|a| {
+            let (b, c) = (a + 1, a + side);
+            [a, c, c + 1, a, c + 1, b]
+        })
+        .collect()
+}
+
+const PIECE_INDICES: u32 = PIECE * PIECE * 6;
+
+impl Grounds {
+    fn get(&self, id: GroundId) -> Option<&Shelved> {
+        let slot = self.slots.get(id.slot as usize)?;
+        slot.ground.as_ref().filter(|_| slot.turn == id.turn)
+    }
+
+    fn get_mut(&mut self, id: GroundId) -> Result<&mut Shelved, String> {
+        let slot = self.slots.get_mut(id.slot as usize);
+        let slot = slot.filter(|slot| slot.turn == id.turn);
+        slot.and_then(|slot| slot.ground.as_mut())
+            .ok_or_else(|| format!("{id:?} has been removed"))
+    }
+
+    pub(super) fn check(&self, id: GroundId) -> Result<(), String> {
+        match self.get(id) {
+            Some(_) => Ok(()),
+            None => Err(format!("{id:?} has been removed")),
+        }
+    }
+
+    pub(super) fn add(
+        &mut self,
+        ctx: &GpuContext,
+        layouts: &Layouts,
+        pictures: &ModelPipelines,
+        ground: &Ground,
+    ) -> GroundId {
+        let shelved = self.shelve(ctx, layouts, pictures, ground);
+        let free = self.slots.iter().position(|s| s.ground.is_none());
+        let slot = free.unwrap_or_else(|| {
+            self.slots.push(Slot {
+                turn: 0,
+                ground: None,
+            });
+            self.slots.len() - 1
+        });
+        self.slots[slot].ground = Some(shelved);
+        GroundId {
+            slot: slot as u32,
+            turn: self.slots[slot].turn,
+        }
+    }
+
+    /// The caller has checked that there is one.
+    pub(super) fn replace(
+        &mut self,
+        ctx: &GpuContext,
+        layouts: &Layouts,
+        pictures: &ModelPipelines,
+        id: GroundId,
+        ground: &Ground,
+    ) {
+        let shelved = self.shelve(ctx, layouts, pictures, ground);
+        self.slots[id.slot as usize].ground = Some(shelved);
+    }
+
+    pub(super) fn remove(&mut self, id: GroundId) {
+        if self.get(id).is_some() {
+            let slot = &mut self.slots[id.slot as usize];
+            slot.ground = None;
+            slot.turn += 1;
+        }
+    }
+
+    pub(super) fn set_heights(
+        &mut self,
+        ctx: &GpuContext,
+        id: GroundId,
+        region: Region,
+        heights: &[f32],
+    ) -> Result<(), String> {
+        let change = self.changes + 1;
+        let ground = self.get_mut(id)?;
+        let (columns, rows) = (ground.field.columns, ground.field.rows);
+        region.check(columns, rows)?;
+        if heights.len() != region.points() {
+            return Err(format!("{} heights for {region:?}", heights.len()));
+        }
+        check_heights(heights)?;
+        ground.field.put(region, heights);
+        write(&ctx.queue, &ground.heights, region, cast_slice(heights));
+        let around = region.grown(columns, rows);
+        let slopes = ground.field.slopes(around);
+        write(&ctx.queue, &ground.slopes, around, cast_slice(&slopes));
+        ground.revision = change;
+        if !ground.stale.contains(&ground.slopes) {
+            ground.stale.push(ground.slopes.clone());
+        }
+        self.changes = change;
+        Ok(())
+    }
+
+    pub(super) fn set_mix(
+        &mut self,
+        ctx: &GpuContext,
+        id: GroundId,
+        region: Region,
+        shares: &[u8],
+    ) -> Result<(), String> {
+        let ground = self.get_mut(id)?;
+        let (columns, rows, layers) = ground.mix.ok_or("this ground has no mix to change")?;
+        region.check(columns, rows)?;
+        if shares.len() != region.points() * layers {
+            return Err(format!(
+                "{} shares for {region:?} of {layers} layers",
+                shares.len()
+            ));
+        }
+        for (texture, bytes) in ground.shares.iter().zip(split_shares(shares, layers)) {
+            if texture.width() == columns && texture.height() == rows {
+                write(&ctx.queue, texture, region, &bytes);
+                if !ground.stale.contains(texture) {
+                    ground.stale.push(texture.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn shelve(
+        &mut self,
+        ctx: &GpuContext,
+        layouts: &Layouts,
+        pictures: &ModelPipelines,
+        ground: &Ground,
+    ) -> Shelved {
+        let device = &ctx.device;
+        let tools = self.tools.get_or_insert_with(|| Tools {
+            pipelines: GroundPipelines::new(device, layouts, pictures.light()),
+            indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ground indices"),
+                contents: cast_slice(&piece_indices()),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            white: pictures.upload(
+                ctx,
+                layouts,
+                (1, 1),
+                wgpu::TextureFormat::Rgba8Unorm,
+                &[255; 4],
+            ),
+        });
+        self.changes += 1;
+
+        let field = Field::new(ground);
+        use wgpu::TextureFormat as Format;
+        use wgpu::TextureUsages as Usage;
+        let make = |label, format, columns: u32, rows: u32, shrinks: bool| {
+            let levels = if shrinks {
+                columns.max(rows).ilog2() + 1
+            } else {
+                1
+            };
+            let usage = Usage::TEXTURE_BINDING | Usage::COPY_DST;
+            device.create_texture(&wgpu::TextureDescriptor {
+                usage: if shrinks {
+                    usage | Usage::RENDER_ATTACHMENT
+                } else {
+                    usage
+                },
+                ..texture(label, extent(columns, rows, 1), format, levels)
+            })
+        };
+        let (columns, rows) = (field.columns, field.rows);
+        let heights = make("ground heights", Format::R32Float, columns, rows, false);
+        write(
+            &ctx.queue,
+            &heights,
+            field.whole(),
+            cast_slice(&field.heights),
+        );
+        let slopes = make("ground slopes", Format::Rg16Float, columns, rows, true);
+        write(
+            &ctx.queue,
+            &slopes,
+            field.whole(),
+            cast_slice(&field.slopes(field.whole())),
+        );
+        let mut stale = vec![slopes.clone()];
+
+        let count = ground.layers.len();
+        let shares = ["ground mix", "more ground mix"].map(|label| (label, label == "ground mix"));
+        let shares = shares.map(|(label, first)| {
+            let (columns, rows) = match &ground.mix {
+                Some(mix) if first || count > 4 => (mix.columns, mix.rows),
+                _ => (1, 1),
+            };
+            make(label, Format::Rgba8Unorm, columns, rows, true)
+        });
+        if let Some(mix) = &ground.mix {
+            let region = Region {
+                column: 0,
+                row: 0,
+                columns: mix.columns,
+                rows: mix.rows,
+            };
+            let used = 1 + usize::from(count > 4);
+            for (texture, bytes) in shares
+                .iter()
+                .zip(split_shares(mix.shares, count))
+                .take(used)
+            {
+                write(&ctx.queue, texture, region, &bytes);
+                stale.push(texture.clone());
+            }
+        }
+
+        let plain = [GroundLayer {
+            tint: [0.5; 3],
+            ..GroundLayer::default()
+        }];
+        let layers = if count == 0 {
+            &plain[..]
+        } else {
+            ground.layers
+        };
+        let upload = |picture: Option<&Picture>, format| {
+            picture.map_or_else(
+                || tools.white.clone(),
+                |p| pictures.upload(ctx, layouts, (p.width, p.height), format, &p.rgba),
+            )
+        };
+        let layer = |i: usize| layers.get(i);
+        let colors: [_; MAX_GROUND_LAYERS] =
+            std::array::from_fn(|i| upload(layer(i).and_then(|l| l.color), Format::Rgba8UnormSrgb));
+        let bumps: [_; MAX_GROUND_LAYERS] =
+            std::array::from_fn(|i| upload(layer(i).and_then(|l| l.normal), Format::Rgba8Unorm));
+
+        let [x, y, z] = ground.center;
+        let land = Land {
+            center: [x, y, z, layers.len() as f32],
+            size: [
+                ground.size[0],
+                ground.size[1],
+                (columns - 1) as f32,
+                (rows - 1) as f32,
+            ],
+            sight: [0.0; 4],
+            reach: [
+                field.reach(),
+                f32::from(u8::from(ground.mix.is_some())),
+                0.0,
+                0.0,
+            ],
+            layers: std::array::from_fn(|i| {
+                layer(i).map_or_else(Zeroable::zeroed, |l| PackedLayer {
+                    tint: [l.tint[0], l.tint[1], l.tint[2], 1.0 / l.tile],
+                    traits: [
+                        l.roughness,
+                        l.relief,
+                        f32::from(u8::from(l.color.is_some())),
+                        f32::from(u8::from(l.normal.is_some())),
+                    ],
+                })
+            }),
+        };
+        let data = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ground"),
+            contents: bytes_of(&land),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+        let views = [&heights, &slopes, &shares[0], &shares[1]].map(view);
+        use wgpu::BindingResource::TextureView;
+        let mut all = vec![data.as_entire_binding()];
+        all.extend(views.iter().chain(&colors).chain(&bumps).map(TextureView));
+        Shelved {
+            shape: bind(device, "ground shape", &layouts.land_shape, &all[..2]),
+            whole: bind(device, "ground", &layouts.land, &all),
+            mix: ground.mix.map(|m| (m.columns, m.rows, count)),
+            field,
+            land,
+            data,
+            heights,
+            slopes,
+            shares,
+            stale,
+            revision: self.changes,
+        }
+    }
+
+    /// Changes whenever the shadow of any of these does.
+    pub(super) fn revisions(&self, ids: &[GroundId]) -> Vec<(GroundId, u64)> {
+        let shown = ids.iter().filter_map(|&id| Some((id, self.get(id)?)));
+        shown.map(|(id, ground)| (id, ground.revision)).collect()
+    }
+
+    /// Picks what to draw of each ground.
+    pub(super) fn gather(
+        &mut self,
+        queue: &wgpu::Queue,
+        ids: &[GroundId],
+        view: &View,
+    ) -> Vec<Spread> {
+        let mut out = Vec::new();
+        for &id in ids {
+            let Ok(ground) = self.get_mut(id) else {
+                continue;
+            };
+            let [lo, hi] = ground.field.span();
+            let eye = view.eye;
+            let (at, above, along) = if view.parallel {
+                ([0.0; 2], view.looks_away(eye), 0.0)
+            } else {
+                (
+                    [eye[0], eye[2]],
+                    (eye[1] - hi).max(lo - eye[1]).max(0.0),
+                    1.0,
+                )
+            };
+            let sight = Sight {
+                at,
+                above: above * above,
+                along,
+            };
+            let packed = [sight.at[0], sight.at[1], sight.above, sight.along];
+            if ground.land.sight != packed {
+                ground.land.sight = packed;
+                queue.write_buffer(&ground.data, 0, bytes_of(&ground.land));
+            }
+            out.push(Spread {
+                id,
+                pieces: ground.field.pieces(&sight),
+            });
+        }
+        out
+    }
+
+    /// Corners of the part of all ground within `reach` metres of `eye`, for the depth of shadow
+    /// maps. They only move every sixteen metres.
+    pub(super) fn corners(
+        &self,
+        spreads: &[Spread],
+        eye: Vec3,
+        reach: f32,
+    ) -> impl Iterator<Item = (Vec3, f32)> {
+        const STEP: f32 = 16.0;
+        let grounds = spreads.iter().filter_map(|s| self.get(s.id));
+        let around = [eye[0], eye[2]].map(|v| {
+            let v = (v / STEP).round() * STEP;
+            [v - reach - STEP, v + reach + STEP]
+        });
+        let corners: Vec<_> = grounds
+            .flat_map(|ground| {
+                let f = &ground.field;
+                let sides = [(f.center[0], f.size[0]), (f.center[2], f.size[1])];
+                let [x, z] = std::array::from_fn(|k| {
+                    let (center, size) = sides[k];
+                    let (lo, hi) = (center - 0.5 * size, center + 0.5 * size);
+                    around[k].map(|v| v.clamp(lo, hi))
+                });
+                let y = f.span();
+                (0..8).map(move |i| ([x[i & 1], y[i >> 1 & 1], z[i >> 2]], 0.0))
+            })
+            .collect();
+        corners.into_iter()
+    }
+
+    /// Appends the pieces that pass `wanted` to `stream`.
+    pub(super) fn batch(
+        spreads: &[Spread],
+        wanted: impl Fn(Vec3, f32) -> bool,
+        stream: &mut Vec<Piece>,
+    ) -> Vec<GroundBatch> {
+        let mut out = Vec::new();
+        for spread in spreads {
+            let from = stream.len() as u32;
+            let kept = spread.pieces.iter().filter(|p| wanted(p.center, p.radius));
+            stream.extend(kept.map(|p| p.piece));
+            let pieces = from..stream.len() as u32;
+            if !pieces.is_empty() {
+                out.push(GroundBatch {
+                    id: spread.id,
+                    pieces,
+                });
+            }
+        }
+        out
+    }
+
+    /// Brings the smaller levels of what has changed up to date.
+    pub(super) fn refresh(
+        &mut self,
+        ctx: &GpuContext,
+        layouts: &Layouts,
+        pictures: &ModelPipelines,
+        spreads: &[Spread],
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        for spread in spreads {
+            if let Ok(ground) = self.get_mut(spread.id) {
+                for texture in std::mem::take(&mut ground.stale) {
+                    pictures.halve(ctx, layouts, encoder, &texture);
+                }
+            }
+        }
+    }
+
+    /// Draws batches with bind group 0 in place, and for the scene also group 1.
+    pub(super) fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        stage: Stage,
+        batches: &[GroundBatch],
+        stream: Option<&wgpu::Buffer>,
+    ) {
+        let (Some(tools), Some(stream), false) = (&self.tools, stream, batches.is_empty()) else {
+            return;
+        };
+        let Some(pipeline) = tools.pipelines.get(stage) else {
+            return;
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_vertex_buffer(0, stream.slice(..));
+        pass.set_index_buffer(tools.indices.slice(..), wgpu::IndexFormat::Uint16);
+        for batch in batches {
+            let Some(ground) = self.get(batch.id) else {
+                continue;
+            };
+            match stage {
+                Stage::Scene | Stage::Wire => pass.set_bind_group(2, &ground.whole, &[]),
+                _ => pass.set_bind_group(1, &ground.shape, &[]),
+            }
+            pass.draw_indexed(0..PIECE_INDICES, 0, batch.pieces.clone());
+        }
+    }
+}
+
+impl GroundBatch {
+    pub(super) const fn triangles(&self) -> u64 {
+        (self.pieces.end - self.pieces.start) as u64 * PIECE_INDICES as u64 / 3
+    }
+}
+
+/// Four shares to a texel in each of two textures.
+fn split_shares(shares: &[u8], layers: usize) -> [Vec<u8>; 2] {
+    [0, 4].map(|first| {
+        let points = shares.chunks_exact(layers);
+        let texel = |point: &[u8]| {
+            std::array::from_fn::<u8, 4, _>(|k| point.get(first + k).copied().unwrap_or(0))
+        };
+        points.flat_map(texel).collect()
+    })
+}
+
+fn write(queue: &wgpu::Queue, texture: &wgpu::Texture, region: Region, bytes: &[u8]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            origin: wgpu::Origin3d {
+                x: region.column,
+                y: region.row,
+                z: 0,
+            },
+            ..texture.as_image_copy()
+        },
+        bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some((bytes.len() / region.rows as usize) as u32),
+            rows_per_image: None,
+        },
+        extent(region.columns, region.rows, 1),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bumpy(columns: u32, rows: u32) -> Vec<f32> {
+        let height = |i: u32| {
+            let (x, y) = ((i % columns) as f32, (i / columns) as f32);
+            (x * 0.31).sin() * 3.0 + (y * 0.17).cos() * 5.0 + 0.01 * x
+        };
+        (0..columns * rows).map(height).collect()
+    }
+
+    fn field(columns: u32, rows: u32) -> Field {
+        Field::new(&Ground {
+            center: [3.0, 1.0, -2.0],
+            size: [(columns - 1) as f32 * 0.5, (rows - 1) as f32 * 0.5],
+            columns,
+            rows,
+            heights: &bumpy(columns, rows),
+            layers: &[],
+            mix: None,
+        })
+    }
+
+    #[test]
+    fn pieces_cover_every_cell_once_and_neighbours_fit() {
+        for (columns, rows) in [(2, 2), (257, 257), (300, 71), (1025, 513)] {
+            let field = field(columns, rows);
+            for at in [[0.0, 0.0], [70.0, -100.0], [900.0, 30.0]] {
+                let sight = Sight {
+                    at,
+                    above: 9.0,
+                    along: 1.0,
+                };
+                let across = columns as usize - 1;
+                let mut steps = vec![0; across * (rows as usize - 1)];
+                for placed in field.pieces(&sight) {
+                    let Placed {
+                        piece,
+                        center,
+                        radius,
+                        half,
+                    } = placed;
+                    let side = PIECE * piece.step;
+                    for row in piece.row..(piece.row + side).min(rows - 1) {
+                        for column in piece.column..(piece.column + side).min(columns - 1) {
+                            let slot = &mut steps[row as usize * across + column as usize];
+                            assert_eq!(*slot, 0, "{column} {row} twice");
+                            *slot = piece.step;
+                            let p = [
+                                3.0 + (column as f32 - 0.5 * (columns - 1) as f32) * 0.5,
+                                1.0 + field.heights[(row * columns + column) as usize],
+                                -2.0 + (row as f32 - 0.5 * (rows - 1) as f32) * 0.5,
+                            ];
+                            let away = sub(p, center);
+                            assert!(dot(away, away).sqrt() <= radius * 1.0001);
+                            assert!((0..3).all(|k| away[k].abs() <= half[k] * 1.0001));
+                        }
+                    }
+                }
+                assert!(steps.iter().all(|&s| s > 0));
+                let fits = |a: u32, b: u32| a.max(b) <= 2 * a.min(b);
+                assert!(
+                    steps
+                        .chunks(across)
+                        .all(|row| row.windows(2).all(|w| fits(w[0], w[1])))
+                );
+                let below = steps[across..].iter();
+                assert!(steps.iter().zip(below).all(|(&a, &b)| fits(a, b)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_leaves_the_same_field_as_a_new_one() {
+        let (columns, rows) = (200, 131);
+        let mut changed = field(columns, rows);
+        let region = Region {
+            column: 60,
+            row: 64,
+            columns: 37,
+            rows: 67,
+        };
+        let raised: Vec<f32> = (0..region.points())
+            .map(|i| 40.0 + i as f32 * 0.1)
+            .collect();
+        changed.put(region, &raised);
+        let mut heights = bumpy(columns, rows);
+        for (i, h) in raised.iter().enumerate() {
+            let (x, y) = (i as u32 % region.columns, i as u32 / region.columns);
+            heights[((region.row + y) * columns + region.column + x) as usize] = *h;
+        }
+        let fresh = Field::new(&Ground {
+            center: changed.center,
+            size: changed.size,
+            columns,
+            rows,
+            heights: &heights,
+            layers: &[],
+            mix: None,
+        });
+        assert_eq!(changed.heights, fresh.heights);
+        for (a, b) in changed.levels.iter().zip(&fresh.levels) {
+            assert_eq!(a.spans, b.spans);
+        }
+        assert!(region.check(columns, rows).is_ok());
+        assert!(Region { row: 65, ..region }.check(columns, rows).is_err());
+        let around = region.grown(columns, rows);
+        assert_eq!((around.column, around.row), (59, 63));
+        assert_eq!((around.columns, around.rows), (39, 68));
+    }
+
+    #[test]
+    fn slopes_of_a_plane_are_exact() {
+        let heights: Vec<f32> = (0..9 * 5)
+            .map(|i| (i % 9) as f32 - (i / 9) as f32)
+            .collect();
+        let field = Field::new(&Ground {
+            center: [0.0; 3],
+            size: [16.0, 2.0],
+            columns: 9,
+            rows: 5,
+            heights: &heights,
+            layers: &[],
+            mix: None,
+        });
+        let expected = [half(0.5), half(-2.0)];
+        assert!(field.slopes(field.whole()).iter().all(|s| *s == expected));
+    }
+
+    #[test]
+    fn the_shader_has_the_same_layout() {
+        let module =
+            wgpu::naga::front::wgsl::parse_str(include_str!("../../shaders/scene/land.wgsl"))
+                .expect("land.wgsl");
+        let span = module.types.iter().find_map(|(_, t)| match &t.inner {
+            wgpu::naga::TypeInner::Struct { span, .. } if t.name.as_deref() == Some("Land") => {
+                Some(*span as usize)
+            }
+            _ => None,
+        });
+        assert_eq!(span, Some(size_of::<Land>()));
+    }
+}

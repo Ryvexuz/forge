@@ -2,9 +2,9 @@
 
 use egui::accesskit::Role;
 use egui::containers::menu::{MenuBar, MenuState, SubMenu};
-use egui::{Key, Modifiers, Popup, Response, Sense, Ui, WidgetInfo, vec2};
+use egui::{Id, Key, Modifiers, Popup, Response, Sense, Ui, WidgetInfo, vec2};
 
-use super::{describe, elided, focus_ring, take_key, text_at};
+use super::{describe, elided, focus_ring, load, store, take_key, text_at};
 use crate::commands::{Command, CommandSet};
 use crate::theme::{Palette, RADIUS, body, size};
 use crate::{Icon, Shortcut};
@@ -144,28 +144,49 @@ pub fn context_menu(
     let ctx = &response.ctx;
     let by_key = response.has_focus() && take_key(ctx, Modifiers::SHIFT, Key::F10) > 0;
     let popup = Popup::default_response_id(response);
+    let entered = popup.with("entered");
     if by_key {
         Popup::open_id(ctx, popup);
+        ctx.data_mut(|data| data.insert_temp(entered, false));
     }
     let menu = Popup::context_menu(response);
-    let menu = if by_key || !response.secondary_clicked() && ctx.pointer_latest_pos().is_none() {
+    // The place of a click is remembered. Without one the menu was opened with
+    // the keyboard: it goes below the control and takes the keyboard.
+    let keyboard = !response.secondary_clicked()
+        && Popup::is_id_open(ctx, popup)
+        && Popup::position_of_id(ctx, popup).is_none();
+    let menu = if keyboard {
         menu.at_position(response.rect.left_bottom())
     } else {
         menu
     };
-    menu.show(|ui| menu_body(ui, commands, entries, &mut picked));
+    menu.show(|ui| {
+        let first = menu_body(ui, commands, entries, &mut picked);
+        // In its first frame a menu is only measured.
+        if keyboard && !ui.is_sizing_pass() && !load::<bool>(ui, entered) {
+            store(ui, entered, true);
+            if let Some(first) = first {
+                ui.memory_mut(|memory| memory.request_focus(first));
+            }
+        }
+    });
+    if keyboard && !Popup::is_id_open(ctx, popup) {
+        response.request_focus();
+    }
     if let Some(id) = picked {
         commands.note_used(id);
     }
     picked
 }
 
+/// Returns the first line that can be picked.
 fn menu_body(
     ui: &mut Ui,
     commands: &CommandSet,
     entries: &[MenuEntry],
     picked: &mut Option<&'static str>,
-) {
+) -> Option<Id> {
+    let mut first = None;
     ui.spacing_mut().item_spacing.y = 0.0;
     let width = entries
         .iter()
@@ -184,7 +205,11 @@ fn menu_body(
                     debug_assert!(false, "the menu names an unknown command: {id}");
                     continue;
                 };
-                if menu_item(ui, command, width).clicked() {
+                let response = menu_item(ui, command, width);
+                if first.is_none() && command.enabled {
+                    first = Some(response.id);
+                }
+                if response.clicked() {
                     *picked = Some(command.id);
                     ui.close();
                 }
@@ -200,6 +225,7 @@ fn menu_body(
             }
             MenuEntry::Submenu(menu) => {
                 let response = submenu_item(ui, menu.title, width);
+                first = first.or(Some(response.id));
                 let was_open = submenu_is_open(ui, &response);
                 if response.has_focus() || was_open {
                     let used = ui.input(|input| {
@@ -218,6 +244,7 @@ fn menu_body(
             }
         }
     }
+    first
 }
 
 fn submenu_is_open(ui: &Ui, response: &Response) -> bool {

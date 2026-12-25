@@ -590,6 +590,8 @@ pub struct Sdl3Api {
     pub set_window_maximum_size:
         unsafe extern "C" fn(window: *mut SdlWindow, max_w: c_int, max_h: c_int) -> bool,
     pub set_window_resizable: unsafe extern "C" fn(window: *mut SdlWindow, resizable: bool) -> bool,
+    pub set_window_relative_mouse_mode:
+        unsafe extern "C" fn(window: *mut SdlWindow, enabled: bool) -> bool,
     pub get_window_flags: unsafe extern "C" fn(window: *mut SdlWindow) -> u64,
     pub lock_surface: unsafe extern "C" fn(surface: *mut SdlSurface) -> bool,
     pub unlock_surface: unsafe extern "C" fn(surface: *mut SdlSurface),
@@ -690,6 +692,7 @@ fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
         set_window_minimum_size: resolve!(c"SDL_SetWindowMinimumSize"),
         set_window_maximum_size: resolve!(c"SDL_SetWindowMaximumSize"),
         set_window_resizable: resolve!(c"SDL_SetWindowResizable"),
+        set_window_relative_mouse_mode: resolve!(c"SDL_SetWindowRelativeMouseMode"),
         get_window_flags: resolve!(c"SDL_GetWindowFlags"),
         lock_surface: resolve!(c"SDL_LockSurface"),
         unlock_surface: resolve!(c"SDL_UnlockSurface"),

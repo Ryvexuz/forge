@@ -8,8 +8,7 @@ use vfx::Running;
 
 use super::effects::LoadedEffect;
 use super::game::Game;
-use super::models::Rows;
-use super::screen::Line;
+use super::models::{Rows, ShownPose};
 use super::state::forward;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,7 +31,7 @@ pub struct ShownModel<'a> {
     pub place: Rows,
     /// For models that play a clip: one matrix per joint of the skin, from the model at rest to
     /// the model as posed.
-    pub joints: Option<Vec<Rows>>,
+    pub pose: Option<ShownPose>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,11 +69,51 @@ pub struct Picture<'a> {
     pub lights: Vec<ShownLight>,
     /// Particles light their surroundings with `lights`.
     pub effects: Vec<ShownEffect<'a>>,
-    /// Texts and the open menu, back to front.
-    pub lines: Vec<Line>,
+}
+
+impl View {
+    /// Where a point is in a picture that is `aspect` times as wide as high, as shares of its
+    /// width and height. `None` behind the camera.
+    pub fn project(&self, point: Vec3, aspect: f32) -> Option<[f32; 2]> {
+        let to = point - self.eye;
+        let right = self.forward.cross(self.up).normalize();
+        let up = right.cross(self.forward);
+        let depth = to.dot(self.forward);
+        let reach = depth * (self.fov_y / 2.0).tan();
+        (depth > self.near).then(|| {
+            [
+                0.5 + to.dot(right) / (reach * aspect) / 2.0,
+                0.5 - to.dot(up) / reach / 2.0,
+            ]
+        })
+    }
 }
 
 impl Game {
+    /// Where the picture is taken from: the camera that is marked active, else the first one.
+    pub fn view(&self) -> View {
+        let part = self.part();
+        let mut view: Option<(bool, View)> = None;
+        for (_, thing) in self.world().entities().iter() {
+            if let Some(camera) = &thing.components.camera
+                && view.is_none_or(|(active, _)| camera.active && !active)
+            {
+                let at = thing.drawn(part);
+                let shown = View {
+                    eye: at.translation,
+                    forward: forward(at.rotation),
+                    up: at.rotation.rotate_vec(Vec3::Y),
+                    fov_y: camera.fov.to_radians(),
+                    near: camera.near,
+                    far: camera.far,
+                };
+                view = Some((camera.active, shown));
+            }
+        }
+        let size = self.world().level.document.world.size;
+        view.map_or_else(|| overview(size), |(_, view)| view)
+    }
+
     /// What to draw now, after [`Game::frame`].
     pub fn picture(&self) -> Picture<'_> {
         let part = self.part();
@@ -82,11 +121,9 @@ impl Game {
         let settings = &world.level.document.world;
         let mut models = Vec::new();
         let mut lights = Vec::new();
-        // The camera that is marked active, else the first one.
-        let mut view: Option<(bool, View)> = None;
         for (entity, thing) in world.entities().iter() {
             let parts = &thing.components;
-            if parts.model.is_none() && parts.light.is_none() && parts.camera.is_none() {
+            if parts.model.is_none() && parts.light.is_none() {
                 continue;
             }
             let at = thing.drawn(part);
@@ -95,9 +132,7 @@ impl Game {
                     entity,
                     model: &model.asset,
                     place: rows(at),
-                    joints: world
-                        .animation(entity)
-                        .map(|animation| animation.joints(part)),
+                    pose: world.animation(entity).map(|moves| moves.shown(part)),
                 });
             }
             if let Some(light) = &parts.light {
@@ -110,43 +145,16 @@ impl Game {
                     shadows: light.shadows,
                 });
             }
-            if let Some(camera) = &parts.camera
-                && view.is_none_or(|(active, _)| camera.active && !active)
-            {
-                let shown = View {
-                    eye: at.translation,
-                    forward: forward(at.rotation),
-                    up: at.rotation.rotate_vec(Vec3::Y),
-                    fov_y: camera.fov.to_radians(),
-                    near: camera.near,
-                    far: camera.far,
-                };
-                view = Some((camera.active, shown));
-            }
         }
-        let mut effects = Vec::new();
-        let mut lamps = Vec::new();
-        for (effect, running) in world.effects.iter() {
-            effects.push(ShownEffect {
-                effect,
-                running,
-                part,
-            });
-            for batch in running.batches() {
-                batch.lamps(part, &mut lamps);
-            }
-        }
-        lights.extend(lamps.iter().map(|lamp| ShownLight {
-            entity: None,
-            kind: LightKind::Point { range: lamp.range },
-            position: lamp.position,
-            direction: Vec3::Y * -1.0,
-            color: Vec3::from_array(lamp.color),
-            shadows: false,
-        }));
-        let lines = world.screen().lines().into_iter();
+        let effects = world.effects.iter().map(|(effect, running)| ShownEffect {
+            effect,
+            running,
+            part,
+        });
+        let effects: Vec<_> = effects.collect();
+        lights.extend(lamps_of(&effects));
         Picture {
-            view: view.map_or_else(|| overview(settings.size), |(_, view)| view),
+            view: self.view(),
             sky: &settings.sky,
             sun: settings.sun.as_ref(),
             fog: settings.fog.as_ref(),
@@ -154,21 +162,26 @@ impl Game {
             far: world.far.shown().collect(),
             lights,
             effects,
-            lines: lines.chain(self.notice().map(notice)).collect(),
         }
     }
 }
 
-/// Something about the game itself, below the middle of the screen.
-fn notice(text: String) -> Line {
-    Line {
-        text,
-        x: 0.5,
-        y: 0.7,
-        size: 0.05,
-        color: [1.0; 4],
-        centered: true,
+/// The light of particles.
+pub fn lamps_of<'a>(effects: &[ShownEffect<'a>]) -> impl Iterator<Item = ShownLight> + use<'a> {
+    let mut lamps = Vec::new();
+    for shown in effects {
+        for batch in shown.running.batches() {
+            batch.lamps(shown.part, &mut lamps);
+        }
     }
+    lamps.into_iter().map(|lamp| ShownLight {
+        entity: None,
+        kind: LightKind::Point { range: lamp.range },
+        position: lamp.position,
+        direction: Vec3::Y * -1.0,
+        color: Vec3::from_array(lamp.color),
+        shadows: false,
+    })
 }
 
 /// A look at the whole level from its south side, for levels without a camera.

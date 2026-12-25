@@ -194,6 +194,24 @@ pub struct Menu {
     pub items: Vec<String>,
 }
 
+/// How a screen of a script lies in the picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScreenOptions {
+    /// Higher ones are in front.
+    pub layer: i32,
+    /// It gets all input, and the game none.
+    pub modal: bool,
+    /// It goes along with something in the level instead of lying over the whole picture.
+    pub place: Option<ScreenPlace>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenPlace {
+    pub entity: Option<EntityId>,
+    /// In the space of `entity`, or of the level without one.
+    pub at: Vec3,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LevelRequest {
     Win(String),
@@ -321,6 +339,18 @@ pub trait GameHost {
         value: GraphValue,
         everyone: bool,
     ) -> Result<(), String>;
+    /// Sets how much there is of a shape of the entity's model, such as a smile, whatever its
+    /// animation does. `None` leaves it to the animation again. `everyone` is as in
+    /// [`SoundRequest`].
+    fn set_shape(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        weight: Option<f32>,
+        everyone: bool,
+    ) -> Result<(), String>;
+    /// How much there is of each shape now.
+    fn shapes(&self, entity: EntityId) -> Result<BTreeMap<String, f32>, String>;
     /// The state that a machine of the entity's animation graph is in or going to.
     fn graph_state(&self, entity: EntityId, machine: &str) -> Result<Option<String>, String>;
     /// `None` if the entity has no animation graph.
@@ -338,6 +368,20 @@ pub trait GameHost {
     fn clear_text(&mut self, id: Option<&str>);
     fn show_menu(&mut self, id: &str, menu: Menu);
     fn close_menu(&mut self, id: &str);
+
+    /// Shows a screen, or changes the one with that name. When the player uses it, the game passes
+    /// the number of the handler to [`crate::ScriptRuntime::screen_used`].
+    fn show_screen(
+        &mut self,
+        name: &str,
+        node: game_ui::Node,
+        options: ScreenOptions,
+    ) -> Result<(), String>;
+    fn close_screen(&mut self, name: &str);
+
+    /// Hides the mouse and keeps it in the window while the game has the input, so that turning a
+    /// view never ends at the edge of the screen.
+    fn hold_mouse(&mut self, held: bool);
 
     fn save_value(&mut self, key: &str, value: Option<ScriptValue>) -> Result<(), String>;
     fn load_value(&self, key: &str) -> Option<ScriptValue>;

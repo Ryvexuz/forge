@@ -1,4 +1,5 @@
-//! Measures a tree of 100,000 rows and a table of 1,000,000 rows.
+//! Measures a tree of 100,000 rows, a table of 1,000,000 rows and a grid of
+//! 100,000 pictures.
 //!
 //! ```text
 //! cargo build --release -p studio-ui --example large_lists
@@ -9,13 +10,17 @@
 //! is not part of it. The times are for a window of 1920 by 1080 points.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
+use studio_ui::controls::grid::{Grid, GridSource, GridState, Picture};
 use studio_ui::controls::table::{Column, Table, TableSource, TableState};
 use studio_ui::controls::tree::{Tree, TreeSource, TreeState};
 use studio_ui::egui::{Event, MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase};
-use studio_ui::{Context, Icon, Key, Modifiers, PointerButton, Rect, Theme, Ui, pos2, vec2};
+use studio_ui::{
+    Context, Icon, Key, Modifiers, PointerButton, Rect, TextureId, Theme, Ui, pos2, vec2,
+};
 
 const TREE_ROWS: usize = 100_000;
 const TABLE_ROWS: usize = 1_000_000;
@@ -132,14 +137,20 @@ impl Runner {
         mut events: impl FnMut(usize) -> Vec<Event>,
         app: &mut dyn FnMut(&mut Ui),
     ) {
-        let mut times: Vec<Duration> = (0..frames).map(|i| self.frame(events(i), app)).collect();
-        times.sort();
-        println!(
-            "  {what:<34} median {:>8.3} ms   slowest {:>8.3} ms",
-            ms(times[times.len() / 2]),
-            ms(times[times.len() - 1]),
+        report(
+            what,
+            (0..frames).map(|i| self.frame(events(i), app)).collect(),
         );
     }
+}
+
+fn report(what: &str, mut times: Vec<Duration>) {
+    times.sort();
+    println!(
+        "  {what:<34} median {:>8.3} ms   slowest {:>8.3} ms",
+        ms(times[times.len() / 2]),
+        ms(times[times.len() - 1]),
+    );
 }
 
 fn ms(time: Duration) -> f64 {
@@ -218,7 +229,11 @@ fn main() {
         "to the end and back",
         20,
         |i| {
-            let to = if i % 2 == 0 { Key::End } else { Key::Home };
+            let to = if i.is_multiple_of(2) {
+                Key::End
+            } else {
+                Key::Home
+            };
             key(to, Modifiers::NONE)
         },
         &mut app,
@@ -289,7 +304,11 @@ fn main() {
         "to the end and back",
         20,
         |i| {
-            let to = if i % 2 == 0 { Key::End } else { Key::Home };
+            let to = if i.is_multiple_of(2) {
+                Key::End
+            } else {
+                Key::Home
+            };
             key(to, Modifiers::NONE)
         },
         &mut app,
@@ -300,10 +319,135 @@ fn main() {
         |_| key(Key::A, Modifiers::COMMAND),
         &mut app,
     );
+    // Sorting takes several frames, and none of them may take long.
     for (name, x) in [("name", 100.0), ("size", 600.0), ("type", 800.0)] {
-        runner.measure(&format!("sort by {name}"), 1, |_| click(x, 14.0), &mut app);
-        runner.frame(Vec::new(), &mut app);
+        let sorting = Cell::new(true);
+        let mut times = Vec::new();
+        while sorting.get() {
+            let events = if times.is_empty() {
+                click(x, 14.0)
+            } else {
+                Vec::new()
+            };
+            times.push(runner.frame(events, &mut |ui| {
+                let _ = Table::new("Files", &columns).show(ui, &mut table, &files);
+                sorting.set(table.is_sorting());
+            }));
+        }
+        report(&format!("sort by {name}, {} frames", times.len()), times);
     }
+    let mut app = |ui: &mut Ui| {
+        let _ = Table::new("Files", &columns).show(ui, &mut table, &files);
+    };
     runner.measure("wheel, sorted", 200, |_| wheel(3.0), &mut app);
+    runner.measure(
+        "type a name that is not there",
+        40,
+        |i| match i {
+            0 => vec![Event::Text("x".into())],
+            _ => Vec::new(),
+        },
+        &mut app,
+    );
+    runner.measure(
+        "pull a rectangle, scrolling",
+        300,
+        |i| match i {
+            0 => press(true, 900.0, 300.0),
+            299 => press(false, 900.0, 1079.0),
+            _ => vec![Event::PointerMoved(pos2(900.0, 1079.0 - (i % 2) as f32))],
+        },
+        &mut app,
+    );
+    assert!(table.selection.len() > 100, "{}", table.selection.len());
     assert_eq!(table.sort.map(|sort| sort.column), Some(2), "the click hit");
+
+    let pictures = Pictures {
+        names: (0..PICTURES)
+            .map(|item| format!("asset {item:06}"))
+            .collect(),
+    };
+    let mut runner = Runner::new();
+    for size in [96.0, 48.0] {
+        println!("Grid, {PICTURES} pictures of {size} points");
+        let mut grid = GridState::with_size(size);
+        let mut app = |ui: &mut Ui| {
+            let _ = Grid::new("Assets").show(ui, &mut grid, &pictures);
+        };
+        runner.measure("first frame", 1, |_| Vec::new(), &mut app);
+        runner.frame(click(200.0, 50.0), &mut app);
+        runner.measure("at rest", 200, |_| Vec::new(), &mut app);
+        runner.measure("wheel", 200, |_| wheel(3.0), &mut app);
+        let ends = |i: usize| {
+            let to = if i.is_multiple_of(2) {
+                Key::End
+            } else {
+                Key::Home
+            };
+            key(to, Modifiers::NONE)
+        };
+        runner.measure("to the end and back", 20, ends, &mut app);
+        let all = |_| key(Key::A, Modifiers::COMMAND);
+        runner.measure("select all", 5, all, &mut app);
+        let ends = |i: usize| {
+            let to = if i.is_multiple_of(2) {
+                Key::End
+            } else {
+                Key::Home
+            };
+            key(to, Modifiers::SHIFT)
+        };
+        runner.measure("Shift+End and Shift+Home", 20, ends, &mut app);
+        runner.measure(
+            "type a name from the start",
+            20,
+            |i| {
+                let mut events = Vec::new();
+                // Once: more letters within a second would go on with the word.
+                if i == 0 {
+                    events = key(Key::Home, Modifiers::NONE);
+                    events.push(Event::Text("asset 099999".into()));
+                }
+                events
+            },
+            &mut app,
+        );
+        assert_eq!(grid.cursor(), Some(PICTURES - 1), "it was found");
+    }
+}
+
+const PICTURES: usize = 100_000;
+
+struct Pictures {
+    names: Vec<String>,
+}
+
+impl GridSource for Pictures {
+    fn count(&self) -> usize {
+        self.names.len()
+    }
+    fn label(&self, item: usize) -> Cow<'_, str> {
+        self.names[item].as_str().into()
+    }
+    fn picture(&self, item: usize) -> Picture {
+        // The texture does not matter here: only triangles are made.
+        match item % 4 {
+            0 => Picture::Loading,
+            1 => Picture::None,
+            _ => Picture::Ready(TextureId::User(1), vec2(128.0, 72.0)),
+        }
+    }
+}
+
+fn press(pressed: bool, x: f32, y: f32) -> Vec<Event> {
+    let pos = pos2(x, y);
+    vec![
+        Event::PointerMoved(pos),
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        },
+    ]
 }

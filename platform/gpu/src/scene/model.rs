@@ -40,6 +40,7 @@ pub struct Model {
     pub(super) images: Vec<Option<Picture>>,
     /// Where the file itself puts each joint.
     pub(super) rest: Vec<Rows>,
+    pub(super) weights: usize,
 }
 
 /// Two sets of texture coordinates and a colour.
@@ -50,12 +51,32 @@ pub(super) struct PackedLook {
     pub color: u32,
 }
 
-/// RGBA, top row first.
+/// A decoded picture.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Picture {
+pub struct Picture {
     pub width: u32,
     pub height: u32,
+    /// Four bytes for each pixel, top row first.
     pub rgba: Vec<u8>,
+}
+
+impl Picture {
+    /// Reads a PNG or JPEG file.
+    pub fn from_file(bytes: &[u8]) -> Result<Self, String> {
+        decode_picture(bytes).map_err(|e| format!("the picture {e}"))
+    }
+
+    pub(super) fn check(&self, limit: u32) -> Result<(), String> {
+        let (width, height) = (self.width, self.height);
+        if width.min(height) == 0 || width.max(height) > limit {
+            return Err(format!("a picture of {width} by {height} pixels"));
+        }
+        if self.rgba.len() != width as usize * height as usize * 4 {
+            let count = self.rgba.len();
+            return Err(format!("{count} bytes for {width} by {height} pixels"));
+        }
+        Ok(())
+    }
 }
 
 /// Triangles with one material at one place in the model.
@@ -67,6 +88,8 @@ pub(super) struct Part {
     pub transform: Rows,
     pub skinned: bool,
     pub weights: Vec<f32>,
+    /// Where its weights start among those of the whole model.
+    pub first_weight: usize,
 }
 
 /// Triangles that several parts may share.
@@ -81,6 +104,7 @@ pub(super) struct Geometry {
     pub deltas: u32,
     pub center: Vec3,
     pub radius: f32,
+    pub half: Vec3,
     /// How far each morph target moves any vertex.
     pub reach: Vec<f32>,
     /// Joints with the sphere of vertices that hang on each.
@@ -166,6 +190,18 @@ pub(super) fn sphere(points: impl Iterator<Item = Vec3> + Clone) -> (Vec3, f32) 
     (center, far.sqrt())
 }
 
+/// How far points reach from the middle of the box around them, along each axis.
+pub(super) fn half_box(points: impl Iterator<Item = Vec3>, center: Vec3) -> Vec3 {
+    points.fold([0.0; 3], |far, p| {
+        std::array::from_fn(|k| far[k].max((p[k] - center[k]).abs()))
+    })
+}
+
+/// The same for the box around that box after a transform.
+pub(super) fn turned_box(rows: &Rows, half: Vec3) -> Vec3 {
+    rows.map(|r| (0..3).map(|k| r[k].abs() * half[k]).sum())
+}
+
 impl Model {
     /// Reads a binary or text glTF. `read` returns the files it keeps beside itself, by the path
     /// written in it.
@@ -192,6 +228,7 @@ impl Model {
             textures: document.textures.clone(),
             images: Vec::new(),
             rest: Vec::new(),
+            weights: document.morph_slots().count(),
         };
         // For primitives without a material.
         model.materials.push(GlbMaterial::default());
@@ -205,6 +242,12 @@ impl Model {
             }
         }
 
+        let mut first_weight = vec![0; document.nodes.len()];
+        for (at, (node, target, _)) in document.morph_slots().enumerate() {
+            if target == 0 {
+                first_weight[node] = at;
+            }
+        }
         let mut known = BTreeMap::new();
         let nodes = document.nodes.iter().zip(&document.shown);
         for (at_node, (node, _)) in nodes.enumerate().filter(|(_, (_, shown))| **shown) {
@@ -242,6 +285,7 @@ impl Model {
                     },
                     skinned,
                     weights,
+                    first_weight: first_weight[at_node],
                     geometry,
                 });
             }
@@ -272,6 +316,13 @@ impl Model {
     #[must_use]
     pub const fn joints(&self) -> usize {
         self.rest.len()
+    }
+
+    /// How many weights [`super::Placed::weights`] may have, see
+    /// [`GlbDocument::morph_slots`].
+    #[must_use]
+    pub const fn weights(&self) -> usize {
+        self.weights
     }
 
     pub(super) fn largest_picture(&self) -> u32 {
@@ -382,7 +433,8 @@ impl Model {
             reach.push(far.fold(0.0, f32::max).sqrt());
         }
         let used = primitive.indices.iter();
-        let (center, radius) = sphere(used.map(|&i| primitive.positions[i as usize]));
+        let used = used.map(|&i| primitive.positions[i as usize]);
+        let (center, radius) = sphere(used.clone());
         Ok(Geometry {
             first_index,
             indices: primitive.indices.len() as u32,
@@ -392,6 +444,7 @@ impl Model {
             deltas,
             center,
             radius,
+            half: half_box(used, center),
             reach,
             joints: around
                 .into_iter()

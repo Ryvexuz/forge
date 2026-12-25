@@ -537,11 +537,11 @@ fn jacobi_eigen_symmetric(matrix: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
             let aqq = a[q][q];
             let tau = (aqq - app) / (2.0 * apq);
             let t = if tau >= 0.0 {
-                1.0 / (tau + tau.hypot(1.0))
+                1.0 / (tau + (tau * tau + 1.0).sqrt())
             } else {
-                -1.0 / (-tau + tau.hypot(1.0))
+                -1.0 / (-tau + (tau * tau + 1.0).sqrt())
             };
-            let c = 1.0 / t.hypot(1.0);
+            let c = 1.0 / (t * t + 1.0).sqrt();
             let s = t * c;
 
             a[p][p] = app - t * apq;

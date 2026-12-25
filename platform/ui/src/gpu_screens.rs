@@ -26,6 +26,9 @@ pub struct GpuScreens {
     rebuild: Option<Rebuild>,
     /// Why the last attempt to get a new device failed half-way.
     broken: Option<String>,
+    /// The window whose pictures wait for the screen: the one with the keyboard,
+    /// or the last one that had it. It sets the pace for all.
+    paced: Option<ViewportId>,
     /// Behind everything, seen while a window grows.
     pub background: Color32,
 }
@@ -132,10 +135,16 @@ impl Screens for GpuScreens {
     fn show(
         &mut self,
         id: ViewportId,
-        _: &UiWindow,
+        window: &UiWindow,
         size: [u32; 2],
         frame: Tessellated,
     ) -> Result<bool, String> {
+        let known = self
+            .paced
+            .is_some_and(|paced| self.surfaces.contains_key(&paced));
+        if window.has_focus() || !known {
+            self.paced = Some(id);
+        }
         let (Some(surface), Some(output)) = (self.surfaces.get_mut(&id), &self.output) else {
             frame.discard();
             return Err("the window was not opened".into());
@@ -146,6 +155,7 @@ impl Screens for GpuScreens {
             output.skip(frame);
             return Ok(false);
         }
+        surface.set_waiting(self.paced == Some(id));
         let image = surface
             .resize(size[0], size[1])
             .and_then(|()| surface.acquire());

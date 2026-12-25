@@ -17,6 +17,10 @@ const SR: u32 = 48_000;
 
 /// Encodes a mono 16-bit PCM WAV sine wave into bytes (zero external files needed).
 fn wav_sine(freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
+    wav_sine_at(SR, freq_hz, frames, amp)
+}
+
+fn wav_sine_at(rate: u32, freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
     let data_bytes = (frames * 2) as u32;
     let mut out = Vec::with_capacity(44 + data_bytes as usize);
     out.extend_from_slice(b"RIFF");
@@ -26,14 +30,14 @@ fn wav_sine(freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes()); // PCM
     out.extend_from_slice(&1u16.to_le_bytes()); // mono
-    out.extend_from_slice(&SR.to_le_bytes());
-    out.extend_from_slice(&(SR * 2).to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
     out.extend_from_slice(&2u16.to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_bytes.to_le_bytes());
     for i in 0..frames {
-        let s = amp * (TAU * freq_hz * (i as f32) / (SR as f32)).sin();
+        let s = amp * (TAU * freq_hz * (i as f32) / (rate as f32)).sin();
         let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
         out.extend_from_slice(&q.to_le_bytes());
     }
@@ -417,6 +421,80 @@ end
     assert!(
         end_rms < 1e-4,
         "stop_music did not silence output: {end_rms:.6}"
+    );
+}
+
+#[test]
+fn music_begins_with_the_usual_values_and_loops_without_a_seam_at_any_rate() {
+    let bank = r#"{
+        "version": 1,
+        "params": [{ "name": "tension", "default": 1 }],
+        "music": { "segments": { "explore": { "bpm": 120, "layers": [
+            { "name": "drums", "sound": "drums", "param": "tension", "curve": [[0, 0], [1, 1]] }
+        ] } } }
+    }"#;
+    let folder = Folder::new("music-usual");
+    // One second, two beats, from a file at another rate than the engine's.
+    let wave = wav_sine_at(44_100, 200.0, 44_100, 0.5);
+    folder.write("audio/drums.wav", &wave);
+    folder.write("audio/main.bsbank", bank.as_bytes());
+    let script = "function start() audio.music(\"explore\") end\n";
+    folder.write("scripts/dj.luau", script.as_bytes());
+    let level = folder.level(
+        "dj",
+        &[
+            ("drums", "audio/drums.wav"),
+            ("main", "audio/main.bsbank"),
+            ("dj", "scripts/dj.luau"),
+        ],
+        "entity 1 \"Cam\"\n  camera fov 60 near 0.1 far 100 active\n\
+         entity 2 \"DJ\"\n  script dj\n",
+    );
+    let mut game = start(&level);
+    let mut speaker = offline_speaker(0.0);
+    let pcm = render_steps(&mut game, &mut speaker, 190);
+    let left: Vec<f32> = pcm.iter().step_by(2).skip(4_800).copied().collect();
+    let peak = left.iter().copied().fold(0.0, f32::max);
+    assert!(peak > 0.1, "a value that nobody set: {peak}");
+    let steepest = peak * TAU * 200.0 / SR as f32;
+    let step = left.windows(2).map(|two| (two[1] - two[0]).abs());
+    let step = step.fold(0.0, f32::max);
+    assert!(step < 1.05 * steepest, "a click: {step} over {steepest}");
+}
+
+#[test]
+fn a_directional_sound_follows_the_front_of_its_object() {
+    let bank = r#"{ "version": 1, "events": { "horn": { "sound": "tone", "loop": true,
+        "attenuation": { "type": "linear", "ref": 5, "max": 50 },
+        "cone": { "inner": 60, "outer": 90, "outer_gain": 0.1 } } } }"#;
+    let folder = Folder::new("horn");
+    folder.write("audio/tone.wav", &wav_sine(480.0, 48_000, 0.5));
+    folder.write("audio/main.bsbank", bank.as_bytes());
+    // It begins with its back to the ear and turns round.
+    let script = "local t = 0\nfunction fixed_update()\n  t += 1\n  \
+                  if t == 30 then entity.rotation = vector.create(0, 180, 0) end\nend\n";
+    folder.write("scripts/turn.luau", script.as_bytes());
+    let level = folder.level(
+        "horn",
+        &[
+            ("tone", "audio/tone.wav"),
+            ("main", "audio/main.bsbank"),
+            ("turn", "scripts/turn.luau"),
+        ],
+        "entity 1 \"Cam\"\n  camera fov 60 near 0.1 far 100 active\n\
+         entity 2 \"Horn\"\n  position 0 0 -4\n  \
+         sound main event \"horn\" volume 1 pitch 1 range 30 loop autoplay\n  script turn\n",
+    );
+    let mut game = start(&level);
+    let mut speaker = offline_speaker(0.0);
+    let pcm = render_steps(&mut game, &mut speaker, 60);
+    let ss = (SR as usize / 60) * 2;
+    let back = goertzel_left(&pcm[10 * ss..25 * ss], 480.0);
+    let front = goertzel_left(&pcm[40 * ss..55 * ss], 480.0);
+    assert!(front > 0.1, "{front}");
+    assert!(
+        (back / front - 0.1).abs() < 0.01,
+        "back {back}, front {front}"
     );
 }
 

@@ -238,3 +238,43 @@ fn handing_back_its_velocity_changes_nothing() {
         }
     }
 }
+
+/// A given mass frame is what moves: the centre of mass drifts straight while
+/// the rest turns about it.
+#[test]
+fn a_body_with_a_mass_frame_turns_about_its_given_centre() {
+    let mut w = World::new(Config {
+        gravity: v(0.0, 0.0, 0.0),
+        ..Config::default()
+    })
+    .unwrap();
+    let mut spec = dynamic(cube(v(1.0, 1.0, 1.0)), 2.0, v(0.0, 0.0, 0.0));
+    spec.mass_frame = Some(MassFrame {
+        centre: v(1.0, 0.0, 0.0),
+        moments: v(1.0, 1.0, 1.0),
+        axes: Quat::IDENTITY,
+    });
+    spec.velocity = v(0.0, 0.0, 3.0);
+    spec.angular_velocity = v(0.0, 2.0, 0.0);
+    spec.can_sleep = false;
+    w.add(1, &spec).unwrap();
+    for _ in 0..60 {
+        w.step(DT).unwrap();
+    }
+    let t = w.body(1).unwrap().transform;
+    let centre = t.rotation.rotate_vec(v(1.0, 0.0, 0.0));
+    close(t.translation.x + centre.x, 1.0, 1e-4);
+    close(t.translation.z + centre.z, 3.0, 1e-4);
+    close(w.velocity(1).unwrap().z, 3.0, 1e-5);
+    // The origin went round the centre: two radians in a second.
+    close(centre.x, 2.0_f32.cos(), 2e-2);
+}
+
+#[test]
+fn points_in_a_line_are_not_a_usable_shape() {
+    let line: Vec<Vec3> = (0..4).map(|i| v(i as f32, 0.0, 0.0)).collect();
+    assert!(!Shape::ConvexHull(line.clone()).is_usable());
+    let mut pyramid = line;
+    pyramid.extend([v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0)]);
+    assert!(Shape::ConvexHull(pyramid).is_usable());
+}

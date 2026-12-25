@@ -2,10 +2,14 @@
 //!
 //! A joint is any node that a skin or a clip moves, so doors and windmills without a skin have a
 //! skeleton too.
+//!
+//! The shapes of a face, which glTF calls morph targets, come along as joints of their own that go
+//! from 0 to 1 along x. So they are blended, masked and faded like everything else. Each hangs on
+//! the joint that holds most of what it moves, which is why a layer for the head has the face too.
 
 use std::collections::BTreeMap;
 
-use scene::gltf::{GlbDocument, GlbInterpolation, GlbTrack, GlbTrackValues};
+use scene::gltf::{GlbDocument, GlbInterpolation, GlbMesh, GlbTrack, GlbTrackValues};
 
 use crate::AnimError;
 use crate::clip::{CubicKey, SampledClip, SampledJointTrack, TrackKeys};
@@ -23,7 +27,53 @@ pub struct Figure {
     /// The joints of all skins of the file, one skin after the other, with the matrix from the mesh
     /// at rest to the joint.
     skins: Vec<(usize, Mat4)>,
+    /// In the order of [`GlbDocument::morph_slots`]. Their joints come after all others.
+    shapes: Vec<Shape>,
     pub clips: Vec<SampledClip>,
+}
+
+/// Something that the surface can turn into, such as a smile.
+#[derive(Clone, Debug)]
+struct Shape {
+    /// As the file has it. Several parts of a model may have a shape with the same name.
+    name: String,
+    joint: usize,
+}
+
+/// The joint that holds most of what a shape moves, as a node.
+fn holder(document: &GlbDocument, node: usize, target: usize) -> Option<usize> {
+    let known = &document.nodes[node];
+    let mesh = &document.meshes[known.mesh?];
+    let skin = &document.skins[known.skin?];
+    let mut held = vec![0.0; skin.joints.len()];
+    for primitive in &mesh.primitives {
+        let Some(target) = primitive.morph_targets.get(target) else {
+            continue;
+        };
+        let bound = primitive.joints.iter().zip(&primitive.weights);
+        for (way, (joints, weights)) in target.positions.iter().zip(bound) {
+            let far = way.iter().map(|v| v * v).sum::<f32>().sqrt();
+            for (joint, weight) in joints.iter().zip(weights) {
+                if let Some(held) = held.get_mut(usize::from(*joint)) {
+                    *held += far * weight;
+                }
+            }
+        }
+    }
+    let most = (0..held.len()).max_by(|a, b| held[*a].total_cmp(&held[*b]).then(b.cmp(a)))?;
+    (held[most] > 0.0).then(|| skin.joints[most])
+}
+
+/// What one shape gets of a track for all shapes of a mesh.
+fn shape_keys(track: &GlbTrack, all: &[f32], target: usize, targets: usize) -> TrackKeys<Vec3> {
+    let of = |key: usize| [all.get(key * targets + target).copied().unwrap_or(0.0)];
+    let own: Vec<[f32; 1]> = (0..all.len() / targets).map(of).collect();
+    keys(
+        track,
+        &own,
+        |[v]| Vec3::new(v.into(), 0.0, 0.0),
+        |weight| weight,
+    )
 }
 
 fn from_rows(rows: &[[f64; 4]; 4]) -> Mat4 {
@@ -121,11 +171,11 @@ impl Figure {
         for track in document.animations.iter().flat_map(|a| &a.tracks) {
             is_joint[track.node] |= !matches!(track.values, GlbTrackValues::MorphWeights(_));
         }
+        let above_of = |n: &usize| nodes[*n].parent;
         // What lies between two joints is one too.
         let marked = is_joint.clone();
         for start in (0..nodes.len()).filter(|n| marked[*n]) {
-            let above = |n: &usize| nodes[*n].parent;
-            let way = || std::iter::successors(nodes[start].parent, above);
+            let way = || std::iter::successors(nodes[start].parent, above_of);
             if let Some(count) = way().position(|n| marked[n]) {
                 way().take(count).for_each(|n| is_joint[n] = true);
             }
@@ -137,7 +187,8 @@ impl Figure {
             .filter(|n| is_joint[*n])
             .map(|n| (depth(n), n))
             .collect();
-        if order.is_empty() {
+        let mut slots = document.morph_slots().peekable();
+        if order.is_empty() && slots.peek().is_none() {
             return Ok(None);
         }
         order.sort_unstable();
@@ -182,6 +233,43 @@ impl Figure {
                 inverse_bind: Mat4::IDENTITY,
             });
         }
+        let mut shapes = Vec::new();
+        let mut first_shape = vec![0; nodes.len()];
+        for (node, target, rest) in slots {
+            if target == 0 {
+                first_shape[node] = shapes.len();
+            }
+            let mesh = nodes[node].mesh.map(|mesh| &document.meshes[mesh]);
+            let mut parts = mesh.iter().flat_map(|mesh| &mesh.primitives);
+            let written = parts.find_map(|part| part.morph_targets.get(target)?.name.clone());
+            let name = written.unwrap_or_else(|| format!("shape {target}"));
+            let base = format!("shape {name}");
+            let mut joint = base.clone();
+            let mut copy = 2;
+            while !taken.insert(joint.clone()) {
+                joint = format!("{base} ({copy})");
+                copy += 1;
+            }
+            let hangs = holder(document, node, target)
+                .into_iter()
+                .chain(std::iter::successors(Some(node), above_of))
+                .map(|node| joint_of[node])
+                .find(|joint| *joint != usize::MAX);
+            shapes.push(Shape {
+                name,
+                joint: joints.len(),
+            });
+            above.push(Mat4::IDENTITY);
+            joints.push(Joint {
+                name: joint,
+                parent: hangs,
+                rest: Transform {
+                    translation: Vec3::new(rest.into(), 0.0, 0.0),
+                    ..Transform::IDENTITY
+                },
+                inverse_bind: Mat4::IDENTITY,
+            });
+        }
         let mut skins = Vec::new();
         for skin in &document.skins {
             for (node, bind) in skin.joints.iter().zip(&skin.inverse_bind) {
@@ -197,6 +285,19 @@ impl Figure {
             for track in &animation.tracks {
                 let end = track.times.last().copied().unwrap_or(0.0);
                 duration = duration.max(end.into());
+                if let GlbTrackValues::MorphWeights(all) = &track.values {
+                    let mesh = nodes[track.node].mesh.map(|mesh| &document.meshes[mesh]);
+                    let targets = mesh.map_or(0, GlbMesh::morph_targets);
+                    for target in 0..targets {
+                        let joint = shapes[first_shape[track.node] + target].joint;
+                        tracks[joint] = Some(SampledJointTrack {
+                            joint_name: joints[joint].name.clone(),
+                            translation: Some(shape_keys(track, all, target, targets)),
+                            rotation: None,
+                            scale: None,
+                        });
+                    }
+                }
                 let Some(slot) = tracks.get_mut(joint_of[track.node]) else {
                     continue;
                 };
@@ -243,8 +344,30 @@ impl Figure {
             skeleton: Skeleton::new(joints)?,
             above,
             skins,
+            shapes,
             clips,
         }))
+    }
+
+    /// Without the joints that stand for shapes.
+    fn bones(&self) -> &[Joint] {
+        &self.skeleton.joints[..self.skeleton.joints.len() - self.shapes.len()]
+    }
+
+    /// The names of the shapes, as the file has them. Those of several parts follow each other and
+    /// may repeat.
+    pub fn shapes(&self) -> impl Iterator<Item = &str> {
+        self.shapes.iter().map(|shape| shape.name.as_str())
+    }
+
+    /// How much there is of each of [`Self::shapes`].
+    pub fn shape_weights(&self, pose: &Pose) -> Vec<f32> {
+        let weight = |shape: &Shape| {
+            pose.locals
+                .get(shape.joint)
+                .map_or(0.0, |at| at.translation.x)
+        };
+        self.shapes.iter().map(|s| weight(s) as f32).collect()
     }
 
     /// What goes before the place of a joint in the skeleton to have it in the model.
@@ -283,9 +406,12 @@ struct Plain {
 
 impl Plain {
     fn new(figure: &Figure) -> Self {
-        let from = &figure.skeleton.joints;
+        // Shapes are nowhere.
+        let from = figure.bones();
         let mut out = Self {
-            skeleton: figure.skeleton.clone(),
+            skeleton: Skeleton {
+                joints: from.to_vec(),
+            },
             above: Vec::with_capacity(from.len()),
             size: Vec::with_capacity(from.len()),
         };
@@ -309,7 +435,7 @@ impl Plain {
             out.above.push(above);
             out.size.push(size);
         }
-        let mut rest = figure.skeleton.rest_pose();
+        let mut rest = out.skeleton.rest_pose();
         out.flatten(&mut rest);
         for (joint, local) in out.skeleton.joints.iter_mut().zip(rest.locals) {
             joint.rest = local;
@@ -371,12 +497,13 @@ impl Figure {
         from: &Self,
         joints: &BTreeMap<String, String>,
     ) -> Result<SampledClip, AnimError> {
-        let (theirs, ours) = (&from.skeleton.joints, &self.skeleton.joints);
+        let (theirs, ours) = (from.bones(), self.bones());
         if joints.is_empty() && self.shares_skeleton(from) {
             let mut out = clip.clone();
             // What this figure does not have hangs on nothing here.
-            out.tracks
-                .retain(|track| self.skeleton.joint_index(&track.joint_name).is_some());
+            let known = |track: &SampledJointTrack| ours.iter().any(|j| j.name == track.joint_name);
+            out.tracks.retain(known);
+            out.tracks.extend(self.adopt_shapes(clip, from, joints));
             return Ok(out);
         }
         for name in joints.values() {
@@ -389,7 +516,7 @@ impl Figure {
         let mut pairs: Vec<Option<usize>> = vec![None; ours.len()];
         for (at, joint) in theirs.iter().enumerate() {
             let here = match joints.get(&joint.name) {
-                Some(name) => self.skeleton.joint_index(name),
+                Some(name) => ours.iter().position(|other| other.name == *name),
                 None => {
                     let plain = plain_name(&joint.name);
                     let same = |other: &Joint| {
@@ -416,7 +543,15 @@ impl Figure {
                 above = ours[parent].parent;
             }
         }
+        let shapes = self.adopt_shapes(clip, from, joints);
         let mapped = || (0..ours.len()).filter(|i| pairs[*i].is_some());
+        if mapped().next().is_none() && !shapes.is_empty() {
+            return Ok(SampledClip {
+                name: clip.name.clone(),
+                duration: clip.duration,
+                tracks: shapes,
+            });
+        }
         let hips = mapped()
             .find(|i| branches[*i] > 1)
             .or_else(|| mapped().next());
@@ -466,6 +601,7 @@ impl Figure {
         for frame in 0..=frames {
             let time = clip.duration * frame as f64 / frames as f64;
             let mut there = clip.sample(&from.skeleton, time, false);
+            there.locals.truncate(theirs.len());
             source.flatten(&mut there);
             retargeter.apply(&there, &mut pose)?;
             for i in mapped() {
@@ -485,17 +621,49 @@ impl Figure {
         Ok(SampledClip {
             name: clip.name.clone(),
             duration: clip.duration,
-            tracks: tracks.collect(),
+            tracks: tracks.chain(shapes).collect(),
         })
+    }
+
+    /// The tracks for shapes that this figure has too, by their names.
+    fn adopt_shapes(
+        &self,
+        clip: &SampledClip,
+        from: &Self,
+        names: &BTreeMap<String, String>,
+    ) -> Vec<SampledJointTrack> {
+        let mut out = Vec::new();
+        for ours in &self.shapes {
+            let own = &self.skeleton.joints[ours.joint].name;
+            let same = |theirs: &&Shape| {
+                let known = names.get(&from.skeleton.joints[theirs.joint].name);
+                known.map_or_else(
+                    || plain_name(&theirs.name) == plain_name(&ours.name),
+                    |name| name == own,
+                )
+            };
+            let theirs = from.shapes.iter().find(same);
+            let named = theirs.map(|shape| &from.skeleton.joints[shape.joint].name);
+            let track = named.and_then(|name| clip.tracks.iter().find(|t| t.joint_name == *name));
+            if let Some(track) = track {
+                out.push(SampledJointTrack {
+                    joint_name: own.clone(),
+                    ..track.clone()
+                });
+            }
+        }
+        out
     }
 
     /// Whether clips fit both figures as they are.
     fn shares_skeleton(&self, other: &Self) -> bool {
+        let (ours, theirs) = (self.bones(), other.bones());
+        let find = |a: &Joint| theirs.iter().position(|b| b.name == a.name);
         let same = |a: &Joint, i: usize| {
-            let Some(j) = other.skeleton.joint_index(&a.name) else {
+            let Some(j) = find(a) else {
                 return true;
             };
-            let b = &other.skeleton.joints[j];
+            let b = &theirs[j];
             let parent = |figure: &Self, joint: &Joint| {
                 joint.parent.map(|p| figure.skeleton.joints[p].name.clone())
             };
@@ -511,10 +679,7 @@ impl Figure {
                 && a.rest.rotation.angle_between(b.rest.rotation) < 2e-3
                 && (0..4).all(|c| (0..4).all(|r| (x.cols[c][r] - y.cols[c][r]).abs() < 1e-3))
         };
-        let ours = &self.skeleton.joints;
-        let any = ours
-            .iter()
-            .any(|j| other.skeleton.joint_index(&j.name).is_some());
+        let any = ours.iter().any(|joint| find(joint).is_some());
         any && ours.iter().enumerate().all(|(i, joint)| same(joint, i))
     }
 }

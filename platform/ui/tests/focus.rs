@@ -397,3 +397,94 @@ fn a_moved_panel_keeps_the_place_too() {
     h.key_with(Modifiers::SHIFT, Key::Tab);
     assert_eq!(focused(&h).as_deref(), Some("one"));
 }
+
+/// Two things in a list, and a field for the name of the chosen one behind it.
+struct Names {
+    names: [String; 2],
+    chosen: usize,
+    committed: Vec<(usize, String)>,
+}
+
+fn names() -> Harness<Names> {
+    let state = Names {
+        names: ["lamp".into(), "door".into()],
+        chosen: 0,
+        committed: Vec::new(),
+    };
+    Harness::new([420.0, 330.0], state, |ui, state| {
+        for (at, name) in ["First", "Second"].into_iter().enumerate() {
+            if ui.add(Button::new(name)).clicked() {
+                state.chosen = at;
+            }
+        }
+        PropertyGrid::new("Properties").show(ui, |rows| {
+            let name = &mut state.names[state.chosen];
+            if rows
+                .whole_text("Name", std::slice::from_mut(name))
+                .committed
+            {
+                state.committed.push((state.chosen, name.clone()));
+            }
+        });
+    })
+}
+
+#[test]
+fn typing_ends_before_a_click_elsewhere_counts() {
+    use studio_ui::accesskit::Role;
+    for slow in [false, true] {
+        let mut h = names();
+        h.click(Role::TextInput, "Name");
+        h.key_with(Modifiers::CTRL, Key::A);
+        h.type_text("torch");
+        let second = h.find(Role::Button, "Second").rect.center();
+        if slow {
+            h.move_to(second);
+            h.press();
+            h.frame();
+            assert_eq!(h.state.committed, [(0, "torch".to_owned())]);
+            h.frame();
+            h.release();
+            h.settle();
+        } else {
+            // All of it within one frame, as when a frame takes long.
+            h.click_at(second);
+        }
+        assert_eq!(h.state.chosen, 1, "the click is not lost");
+        assert_eq!(h.state.names, ["torch", "door"]);
+        assert_eq!(h.state.committed, [(0, "torch".to_owned())]);
+    }
+}
+
+#[test]
+fn a_press_in_the_field_goes_on_typing() {
+    use studio_ui::accesskit::Role;
+    let mut h = names();
+    h.click(Role::TextInput, "Name");
+    h.type_text("s");
+    let field = h.find(Role::TextInput, "Name").rect;
+    h.click_at(field.left_center() + vec2(8.0, 0.0));
+    assert!(h.state.committed.is_empty());
+    h.key(Key::Home);
+    h.type_text("2 ");
+    h.key(Key::Enter);
+    assert_eq!(h.state.committed, [(0, "2 lamps".to_owned())]);
+}
+
+#[test]
+fn a_drag_right_after_typing_begins_where_the_button_went_down() {
+    use studio_ui::accesskit::Role;
+    let state = (String::new(), 0.0_f64);
+    let mut h = Harness::new([420.0, 330.0], state, |ui, (text, number)| {
+        let _ = TextField::new("Name").width(150.0).show(ui, text);
+        let _ = NumberField::new("Width", NumberSpec::default())
+            .width(120.0)
+            .show(ui, std::slice::from_mut(number));
+    });
+    h.click(Role::TextInput, "Name");
+    h.type_text("a");
+    let from = h.find(Role::SpinButton, "Width").rect.center();
+    h.drag(from, from + vec2(200.0, 100.0));
+    assert!(h.state.1 > 0.0);
+    assert_eq!(h.state.0, "a");
+}

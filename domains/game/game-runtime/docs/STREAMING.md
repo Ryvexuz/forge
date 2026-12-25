@@ -68,7 +68,8 @@ A camera that is not on a player needs `always`.
 Files are read, checked and decoded beside the game, by up to four threads. So are the shapes to
 collide with, animation graphs with the clips they take from other files, models for the renderer and
 sounds. Scripts, sound banks,
-graph files, effects and the pictures of effects are small and read at the start. What is left for the main thread, putting entities
+fonts, graph files, effects and the pictures of effects are small and read at the start. Pictures on
+screens are read when they are first shown, and are missing from the screen until then. What is left for the main thread, putting entities
 into the world and starting their scripts, gets 2 ms per frame, the nearest first. A single group is
 not split, so one with very many entities can take longer.
 
@@ -94,7 +95,7 @@ that were spawned. What was destroyed stays so.
 
 For scripts, something that sleeps has `entity.valid` false and `entity.asleep` true. Time stands
 still for it: its timers and tasks end, and `on_return` runs when it is back. Its animation graph
-begins anew with the values it had. Particles and sounds that hang on it end, and those that the level gives it
+begins anew with the values it had. Its screens close. Particles and sounds that hang on it end, and those that the level gives it
 start again; what a script started, the script starts again. Up to 16 events
 wait for it. Destroying it works, without `on_destroy`. How fast something was turning is not
 kept, and what only one computer shows, such as sparks, does not sleep.

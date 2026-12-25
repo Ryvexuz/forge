@@ -52,9 +52,8 @@ Children go with their parents, except `dynamic` ones, which only start there.
 ## Animation
 
 `model hero animation "idle"` repeats a clip of the model. That needs no skeleton: whatever nodes the
-clips of a glTF file move, such as doors or wheels, move in the game. Only shapes of faces (morph
-targets) stay as they are for now. `model hero graph moves` follows an
-animation graph instead: an asset of the kind `animation`, a JSON file with the ending `.bsanim`.
+clips of a glTF file move, such as doors or wheels, move in the game, and so do shapes of faces (morph
+targets). `model hero graph moves` follows an animation graph instead: an asset of the kind `animation`, a JSON file with the ending `.bsanim`.
 Scripts say what is going on, and the graph decides which clips play and how they go over into each
 other.
 
@@ -106,6 +105,18 @@ end
 - With `"root_motion": { "joint": "hips" }` the figure stays in place, and
   `entity:animation_motion()` says how fast its clips would carry it, for the script to set
   `entity.velocity`. It is one step old.
+- A shape counts as a joint called `shape NAME` that hangs on the joint that holds most of what it
+  moves. So a layer with a `mask` for the head has the face too, and one for `shape smile` nothing
+  else. Clips for another figure bring along the shapes that both have. `entity:set_shape("smile", 0.8)`
+  goes before what clips do, for all parts of the model with that shape, until it is `nil`.
+- `"feet": [{ "joint": "foot_l" }, { "joint": "foot_r" }]` puts feet on the ground where it is not
+  level: on steps and slopes each goes up or down by up to `"reach"`, 0.4 m unless said otherwise,
+  the two joints above it bend, and the hips sink. A figure stands on the lower end of the
+  character that it belongs to, or else on its own place. In the air the clips alone count. It changes the
+  picture only, not where the figure is.
+- Studio edits these files: open one from Project Files, or press Make Graph… in the properties of an
+  object with an animated model. States and transitions are drawn, a figure follows the graph while
+  it changes, and `"at": [x, y]` in a state is where it is drawn.
 - Graphs move in steps, and pictures lie between two of them. Events come to `on_event` in the next
   step.
 - With several players each computer plays the graphs by itself, from the values the server sends.
@@ -142,8 +153,20 @@ builds nothing and pays nothing.
 `input.toml` beside the levels names the actions of a game and their controls. The top of
 [input.rs](../src/world/input.rs) describes the form. Without the file these defaults hold:
 `move_x`, `move_z`, `look_x`, `look_y`, `jump`, `run`, `use`, `fire`, `aim`, `pause`, `menu_up`,
-`menu_down`, `menu_accept` and `quit`. A player's own `input.toml` in the folder of the saved games
-goes before the one of the game. `frame_update` sees all input since the last frame, and none twice.
+`menu_down`, `menu_left`, `menu_right`, `menu_accept`, `menu_back` and `quit`. A player's own `input.toml` in the folder of the saved games
+goes before the one of the game.
+
+`input.hold_mouse(true)` hides the mouse and keeps it in the window, so that `look_x` and `look_y` never
+stop at the edge of the screen. Menus and modal screens have it for as long as they are open. In
+Studio, Escape gives it back until the next click into the game.
+
+`frame_update` sees all input since the last frame, and none twice.
+
+## Menus and displays
+
+`ui.show` puts screens of scripts over the picture; [SCREENS.md](../../../../platform/game-ui/docs/SCREENS.md)
+says how. `ui.text` and `ui.menu` are short ways to a line of text and a plain list. Pictures are textures
+of the level and fonts are `font` assets. [Overlay](../src/world/overlay.rs) draws all of it.
 
 ## Saved games
 
@@ -157,14 +180,20 @@ it is.
 `Game::picture` lists what a frame shows and `Game::take_sounds` what starts, moves and stops, as
 plain data. [Show](../src/world/show.rs) hands the picture to `gpu::scene`,
 [Speaker](../src/world/speaker.rs) the sounds to `game-audio`. Directional lights besides the sun are
-not drawn yet, with one warning per level. Screen texts have the characters of ASCII only. Nothing is
-drawn without a GPU.
+not drawn yet, with one warning per level. Nothing is drawn without
+a GPU.
 
 ## Sound banks, music, reverb zones and occlusion
 
 A level can list JSON sound banks (`asset main sound-bank "audio/main.bsbank"`). Every sound file
 referenced by a bank (in events, containers, music layers, stingers or bridges) must also be a
-`sound` asset of the level; missing or mismatched files are refused when the level loads.
+`sound` asset of the level; missing or mismatched files are refused when the level loads. A bank
+names a sound by its asset name, its path in the project or its path from the folder of the bank.
+
+Studio makes and edits banks ([sound-screen](../../sound-screen/src/lib.rs)): *Create, Sound Bank…*
+in the level editor, or a double click on the file. Events, music and mixer states can be heard while
+they are changed. The level gets the sound files that a bank needs when the bank is given to an
+object, and later ones when the level is saved or played.
 
 - **Level components:** `sound ASSET ...` plays a plain sound asset; `sound BANK event "name" ...`
   (or `sound event_name ...` when the level has a sound bank) plays an event from a bank.
@@ -191,6 +220,12 @@ come from it from the start. Its up axis is the way they fly. Scripts start and 
 `effects.play` and `effects.stop`. When the entity is gone, no new ones appear, and those that are out
 there live on. They move in fixed steps with the level's gravity and `wind`, and hit bodies if the
 effect says so. The pictures of an effect have to be assets of the level too; the editor adds them.
+
+Studio makes and edits effects ([effect-screen](../../effect-screen/src/lib.rs)): *Create, Particle
+Effect…* in the level editor, or a double click on the file. New emitters can come from ready-made
+effects. The effect goes on in its panel while it is changed, standing still or moving, in wind and at
+day or night. An effect file dragged into the level becomes an object, and *Effect* in the properties
+of an object gives it one.
 
 Effects decide nothing. Every computer moves its own particles, a dedicated server has none, and
 whoever joins later sees those that go on.

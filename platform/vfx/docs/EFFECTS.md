@@ -75,10 +75,10 @@ number or points `[when, value]` with `when` from 0 to 1, colour curves points
 | `grid` | [1, 1] | columns and rows of images in the picture |
 | `frames` | `"life"` | once through the images over the life, `"any"` for one of them, or images per second |
 | `blend` | `"alpha"` | or `"add"`, `"premultiplied"` |
-| `facing` | camera | `{ "kind": "camera" }`, `upright`, `flat`, or `velocity` with `stretch`, the extra length for each metre per second |
+| `facing` | camera | `{ "kind": "camera" }`, `upright`, `flat`, or `velocity` with `stretch`, the extra metres for each metre per second |
 | `lit` | 0 | 0 shows the colour as it is, 1 lights it like a puff of smoke |
 | `soft` | 0 | fades over this distance where it meets a surface |
-| `shadows` | false | |
+| `shadows` | false | kept for later: the renderer does not draw shadows of particles yet |
 
 ## How it moves
 

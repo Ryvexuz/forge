@@ -811,6 +811,8 @@ pub struct GlbImage {
 /// What one morph target adds to each vertex at full weight. A part the file leaves out is empty.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct GlbMorphTarget {
+    /// As most programs write it, in the `extras` of the mesh.
+    pub name: Option<String>,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub tangents: Vec<[f32; 3]>,
@@ -931,7 +933,29 @@ pub struct GlbDocument {
     pub vrm: Option<GlbVrmMetadata>,
 }
 
+impl GlbMesh {
+    /// How many weights [`Self::morph_weights`] and the tracks for it have.
+    pub fn morph_targets(&self) -> usize {
+        let counts = self.primitives.iter().map(|p| p.morph_targets.len());
+        counts.max().unwrap_or(0)
+    }
+}
+
 impl GlbDocument {
+    /// For each morph target of each node, in the order of the nodes: the node, the number of the
+    /// target in its mesh, and its weight at rest.
+    pub fn morph_slots(&self) -> impl Iterator<Item = (usize, usize, f32)> {
+        self.nodes.iter().enumerate().flat_map(|(at, node)| {
+            let mesh = node.mesh.map(|mesh| &self.meshes[mesh]);
+            let count = mesh.map_or(0, GlbMesh::morph_targets);
+            let rest = node.morph_weights.as_ref().or(mesh.map(|mesh| &mesh.morph_weights));
+            (0..count).map(move |target| {
+                let weight = rest.and_then(|rest| rest.get(target)).copied();
+                (at, target, weight.unwrap_or(0.0))
+            })
+        })
+    }
+
     /// For each node, whether an animation or a skin may move it, or something above it.
     pub fn moving(&self) -> Vec<bool> {
         let mut out = vec![false; self.nodes.len()];
@@ -1924,6 +1948,7 @@ fn import_glb_parts(
                 (0..positions.len() as u32).collect()
             };
             let indices = glb_triangles(mode, indices);
+            let names = array(glb_field(v, "extras").and_then(|extras| glb_field(extras, "targetNames")), "").unwrap_or_default();
             let mut morph_targets = Vec::new();
             for (ti, tv) in array(glb_field(pv, "targets"), &member(&pp, "targets"))?.iter().enumerate() {
                 let part = |key: &str| -> Result<Vec<[f32; 3]>, GltfError> {
@@ -1935,6 +1960,7 @@ fn import_glb_parts(
                     if part.len() == positions.len() { Ok(part) } else { Err(invalid(&path)) }
                 };
                 morph_targets.push(GlbMorphTarget {
+                    name: glb_str(names.get(ti)).filter(|name| !name.is_empty()).map(str::to_owned),
                     positions: part("POSITION")?,
                     normals: part("NORMAL")?,
                     tangents: part("TANGENT")?,

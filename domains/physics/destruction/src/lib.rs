@@ -10,8 +10,8 @@ pub mod griffith_fracture;
 pub mod handoff;
 pub mod impact_impulse;
 pub mod joints;
-pub mod mass_props;
-pub mod quickhull;
 pub mod settle;
-pub mod support_graph;
 pub mod voronoi;
+
+// Shared with the game's destruction, a layer below.
+pub use destruction_kit::{mass_props, quickhull, support_graph};

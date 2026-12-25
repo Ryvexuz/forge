@@ -12,13 +12,26 @@
 //! | Space, Ctrl+Space | select this row, add or remove it |
 //! | Ctrl+A | select all rows |
 //! | Enter | open the row |
+//! | F2 | edit the cell, in a table that is [`editable`](Table::editable) |
+//! | Ctrl+Shift+D | pick the selected rows up, to drop them on another control |
 //! | letters | go to the next row that starts with them |
 //!
-//! Tab goes to the column headers. There Enter sorts and Alt+Left and
-//! Alt+Right change the width.
+//! In an editable table Left and Right go from cell to cell. While a cell is
+//! edited, Enter keeps the text, Escape brings the old one back, and Tab goes
+//! on to the next cell.
+//!
+//! Dragging over rows selects them with a rectangle; with Ctrl it adds to the
+//! selection. If [`rows can be dragged`](Table::drag_rows), a drag that begins
+//! on a name or on a selected row takes the selected rows along instead.
+//!
+//! Tab goes to the column headers. There Enter sorts, Alt+Left and Alt+Right
+//! change the width, and Alt+Shift+Left and Alt+Shift+Right move the column. The
+//! mouse drags a header to its new place.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use egui::accesskit::{Action, Orientation, Role, SortDirection};
 use egui::{
@@ -26,10 +39,14 @@ use egui::{
     StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 
-use super::scroll::{RowScroll, Rows, scrollbar, show_rows};
+use super::band::Band;
+use super::drag;
+use super::scroll::{RowScroll, Rows, scroll_at_edges, scrollbar, show_rows};
+use super::sorting::Sorting;
+use super::text::{TextField, select_all};
 use super::{TypeAhead, describe, elided, focus_ring, keep_keys, starts_with, take_key, text_at};
-use crate::Icon;
 use crate::theme::{Palette, RADIUS, body, body_medium, size, space};
+use crate::{Edit, Icon};
 
 /// The rows of a table. `Sync`, because sorting uses several threads.
 pub trait TableSource: Sync {
@@ -48,6 +65,31 @@ pub trait TableSource: Sync {
     fn icon(&self, _row: usize) -> Option<Icon> {
         None
     }
+
+    /// Whether a cell of an [`editable`](Table::editable) table can be changed.
+    fn can_edit(&self, _row: usize, _column: usize) -> bool {
+        true
+    }
+
+    /// The text to start editing with, such as a number without its unit.
+    fn edit_text(&self, row: usize, column: usize) -> String {
+        self.cell(row, column).into_owned()
+    }
+
+    /// Says what is wrong with a new text. It shows at the cell, and Enter does
+    /// not take the text.
+    fn check(&self, _row: usize, _column: usize, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A new text for a cell, for the application to put into its source. It is one
+/// undo step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellChange {
+    pub row: usize,
+    pub column: usize,
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -118,7 +160,25 @@ impl RowSet {
         self.count = 0;
     }
 
-    fn fill(&mut self, rows: usize) {
+    pub(crate) fn insert_range(&mut self, rows: Range<usize>) {
+        let mut row = rows.start;
+        while row < rows.end {
+            if row.is_multiple_of(64) && row + 64 <= rows.end {
+                if self.words.len() <= row / 64 {
+                    self.words.resize(row / 64 + 1, 0);
+                }
+                let word = &mut self.words[row / 64];
+                self.count += word.count_zeros() as usize;
+                *word = u64::MAX;
+                row += 64;
+            } else {
+                self.insert(row);
+                row += 1;
+            }
+        }
+    }
+
+    pub(crate) fn fill(&mut self, rows: usize) {
         self.words = vec![u64::MAX; rows / 64];
         if !rows.is_multiple_of(64) {
             self.words.push((1 << (rows % 64)) - 1);
@@ -153,11 +213,39 @@ pub struct Sort {
     pub descending: bool,
 }
 
-/// How the person set the table up. Belongs to the application; the widths and
-/// the sorting are worth saving.
+/// A cell being typed in.
+#[derive(Clone, Debug)]
+struct Editing {
+    row: usize,
+    column: usize,
+    text: String,
+    started: bool,
+}
+
+/// Rows being selected with a rectangle.
+#[derive(Clone, Debug)]
+struct Pulling {
+    band: Band,
+    /// What stays selected.
+    base: RowSet,
+    /// What was selected before.
+    before: RowSet,
+    rows: Range<usize>,
+    /// It moved far enough to be no click.
+    under_way: bool,
+}
+
+/// Time one frame may spend on sorting. Very long tables take several.
+const SORTING: Duration = Duration::from_millis(4);
+
+/// How the person set the table up. Belongs to the application; the widths, the
+/// order of the columns and the sorting are worth saving.
 #[derive(Clone, Debug, Default)]
 pub struct TableState {
     pub widths: Vec<f32>,
+    /// The columns from left to right, by their number in the list given to
+    /// [`Table::new`].
+    pub columns: Vec<usize>,
     pub sort: Option<Sort>,
     /// Selected rows, by their number in the source.
     pub selection: RowSet,
@@ -167,13 +255,25 @@ pub struct TableState {
     /// Source rows in the order they show. Empty while unsorted.
     order: Vec<u32>,
     sorted_for: Option<(u64, Sort)>,
+    sorting: Option<((u64, Sort), Sorting)>,
+    /// How often in a row the sorting had to start again.
+    restarts: u32,
     rows: usize,
     /// Position of the keyboard and of the start of a Shift selection, counted
     /// in rows as they show.
     cursor: Option<usize>,
     anchor: Option<usize>,
+    /// The cell the keyboard is in, counted from the left.
+    place: usize,
+    reveal_cell: bool,
+    editing: Option<Editing>,
     /// Whether letting go of the button selects only this row.
     pressed: Option<usize>,
+    /// Whether a drag takes the selected rows along.
+    grabbed: bool,
+    pulling: Option<Pulling>,
+    /// The column whose header is dragged, and where the pointer holds it.
+    moving: Option<(usize, f32)>,
     typed: TypeAhead,
 }
 
@@ -218,8 +318,14 @@ impl TableState {
         for row in self.selection.iter().filter_map(&new_place) {
             selection.insert(row);
         }
+        self.editing = self.editing.take().and_then(|mut editing| {
+            editing.row = new_place(editing.row)?;
+            Some(editing)
+        });
         self.selection = selection;
         self.sorted_for = None;
+        self.sorting = None;
+        self.pulling = None;
         self.order.clear();
         self.cursor = cursor;
         self.anchor = cursor;
@@ -228,6 +334,13 @@ impl TableState {
     }
 
     fn update<S: TableSource>(&mut self, source: &S, columns: usize) {
+        let mut seen = vec![false; columns];
+        self.columns
+            .retain(|&column| column < columns && !std::mem::replace(&mut seen[column], true));
+        self.columns
+            .extend((0..columns).filter(|&column| !seen[column]));
+        self.place = self.place.min(columns.saturating_sub(1));
+
         let rows = source.row_count();
         if rows != self.rows {
             if self.rows != usize::MAX && rows < self.rows {
@@ -235,23 +348,137 @@ impl TableState {
                 self.selection.clear();
                 self.cursor = None;
                 self.anchor = None;
+                self.editing = None;
             }
+            if !self.order.is_empty() {
+                // Still shows while the new order is worked out.
+                self.order.retain(|&row| (row as usize) < rows);
+                self.order.extend(self.rows as u32..rows as u32);
+            }
+            self.pulling = None;
             self.rows = rows;
             self.sorted_for = None;
         }
         self.sort = self.sort.filter(|sort| sort.column < columns);
-        let wanted = self.sort.map(|sort| (source.revision(), sort));
-        if wanted == self.sorted_for && (wanted.is_some() || self.order.is_empty()) {
+        let Some(sort) = self.sort else {
+            if !self.order.is_empty() {
+                self.put_in_order(Vec::new());
+            }
+            self.sorted_for = None;
+            self.sorting = None;
+            self.restarts = 0;
+            return;
+        };
+        let wanted = (source.revision(), sort);
+        if self.sorted_for == Some(wanted) {
+            self.sorting = None;
             return;
         }
-        let cursor = self.cursor();
-        self.order = match self.sort {
-            Some(sort) => sorted(source, rows, sort),
-            None => Vec::new(),
+        let under_way = self.sorting.as_ref();
+        if !under_way.is_some_and(|(what, by)| *what == wanted && by.rows() == rows) {
+            let again = under_way.is_some_and(|(what, _)| what.1 == sort);
+            self.restarts = if again { self.restarts + 1 } else { 0 };
+            self.sorting = Some((wanted, Sorting::new(rows)));
+        }
+    }
+
+    /// Sorts for a few milliseconds. The old order shows until it is done.
+    fn sort_on<S: TableSource>(&mut self, source: &S) {
+        let Some((what, sorting)) = &mut self.sorting else {
+            return;
         };
-        self.sorted_for = wanted;
+        let what = *what;
+        let sort = what.1;
+        // Rows that change on every frame would keep it from ever ending.
+        let until = (self.restarts < 8).then(|| Instant::now() + SORTING);
+        let order = sorting.work(until, |&a, &b| {
+            let order = source.compare(a as usize, b as usize, sort.column);
+            if sort.descending {
+                order.reverse()
+            } else {
+                order
+            }
+        });
+        if let Some(order) = order {
+            self.sorting = None;
+            self.restarts = 0;
+            self.sorted_for = Some(what);
+            self.put_in_order(order);
+        }
+    }
+
+    /// Keeps the keyboard on the same row.
+    fn put_in_order(&mut self, order: Vec<u32>) {
+        let cursor = self.cursor();
+        self.order = order;
         self.cursor = cursor.and_then(|row| self.position(row));
         self.anchor = self.cursor;
+        self.pressed = None;
+        self.pulling = None;
+    }
+
+    /// Whether rows are being sorted. The old order shows until it is done.
+    pub fn is_sorting(&self) -> bool {
+        self.sorting.is_some()
+    }
+
+    /// The selected rows of the source, in the order they show.
+    pub fn selected(&self) -> Vec<usize> {
+        if self.order.is_empty() {
+            self.selection.iter().collect()
+        } else {
+            let rows = self.order.iter().map(|&row| row as usize);
+            rows.filter(|&row| self.selection.contains(row)).collect()
+        }
+    }
+
+    /// Starts typing in a cell, as F2 does.
+    pub fn edit<S: TableSource>(&mut self, source: &S, row: usize, column: usize) {
+        self.editing = Some(Editing {
+            row,
+            column,
+            text: source.edit_text(row, column),
+            started: false,
+        });
+        if let Some(position) = self.position(row) {
+            self.cursor = Some(position);
+            self.scroll.reveal(position);
+        }
+        self.place = self.place_of(column);
+        self.reveal_cell = true;
+    }
+
+    fn place_of(&self, column: usize) -> usize {
+        let place = self.columns.iter().position(|&known| known == column);
+        place.unwrap_or(self.place)
+    }
+
+    /// The column at a place on the screen, counted from the left.
+    fn place_at(&self, left: f32, x: f32) -> Option<usize> {
+        let mut right = left;
+        self.columns.iter().position(|&column| {
+            right += self.widths[column];
+            x < right
+        })
+    }
+
+    /// The next cell that can be edited, along the rows as they show.
+    fn next_cell<S: TableSource>(&self, source: &S, back: bool) -> Option<(usize, usize)> {
+        /// Further away is no neighbour any more.
+        const ROWS: usize = 200;
+        let wide = self.columns.len();
+        let start = self.cursor? * wide + self.place;
+        let all = self.rows * wide;
+        (1..=ROWS * wide)
+            .map_while(|step| {
+                if back {
+                    start.checked_sub(step)
+                } else {
+                    Some(start + step).filter(|&at| at < all)
+                }
+            })
+            .map(|at| (self.source_row(at / wide), self.columns[at % wide]))
+            .find(|&(row, column)| source.can_edit(row, column))
     }
 
     fn move_to(&mut self, position: usize, modifiers: Modifiers) {
@@ -282,57 +509,6 @@ impl TableState {
         }
         self.cursor = Some(position);
         self.anchor = Some(position);
-    }
-}
-
-/// Sorts row numbers with all the processor's threads. Rows that compare equal
-/// keep the order of the source, in both directions.
-fn sorted<S: TableSource>(source: &S, rows: usize, sort: Sort) -> Vec<u32> {
-    let mut order: Vec<u32> = (0..rows as u32).collect();
-    let compare = |a: &u32, b: &u32| {
-        let order = source.compare(*a as usize, *b as usize, sort.column);
-        if sort.descending {
-            order.reverse()
-        } else {
-            order
-        }
-    };
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    if rows < 20_000 || threads == 1 {
-        order.sort_by(compare);
-        return order;
-    }
-    let mut run = rows.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for part in order.chunks_mut(run) {
-            scope.spawn(move || part.sort_by(compare));
-        }
-    });
-    let mut other = vec![0; rows];
-    while run < rows {
-        std::thread::scope(|scope| {
-            for (from, to) in order.chunks(run * 2).zip(other.chunks_mut(run * 2)) {
-                scope.spawn(move || merge(from, to, run, compare));
-            }
-        });
-        std::mem::swap(&mut order, &mut other);
-        run *= 2;
-    }
-    order
-}
-
-/// Puts two sorted runs together. The first one ends at `split`.
-fn merge(from: &[u32], to: &mut [u32], split: usize, compare: impl Fn(&u32, &u32) -> Ordering) {
-    let (mut left, mut right) = from.split_at(split.min(from.len()));
-    for slot in to {
-        let take_right = match (left.first(), right.first()) {
-            (Some(a), Some(b)) => compare(a, b) == Ordering::Greater,
-            (None, _) => true,
-            (_, None) => false,
-        };
-        let side = if take_right { &mut right } else { &mut left };
-        *slot = side[0];
-        *side = &side[1..];
     }
 }
 
@@ -373,10 +549,20 @@ pub fn natural_order(a: &str, b: &str) -> Ordering {
 pub struct TableOutput {
     pub response: Response,
     pub selection_changed: bool,
-    /// The sorting or a width changed. A good moment to save them.
+    /// The sorting, a width or the order of the columns changed. A good moment
+    /// to save them.
     pub layout_changed: bool,
     /// Enter or a double click on this source row.
     pub activated: Option<usize>,
+    /// A cell to change in the source.
+    pub change: Option<CellChange>,
+    /// Goes with `change`, which is over as soon as it is made.
+    pub edit: Edit,
+    /// A drag of these source rows began, in the order they show. Call
+    /// [`drag::carry`] to let other controls and 3D views take them.
+    pub drag_started: Option<Vec<usize>>,
+    /// The source row under the pointer.
+    pub hovered: Option<usize>,
 }
 
 /// Shows a [`TableSource`].
@@ -386,6 +572,8 @@ pub struct Table<'a> {
     columns: &'a [Column<'a>],
     height: Option<f32>,
     empty: &'a str,
+    editable: bool,
+    drag_rows: bool,
 }
 
 const ROW: f32 = size::CONTROL;
@@ -400,7 +588,23 @@ impl<'a> Table<'a> {
             columns,
             height: None,
             empty: "Nothing here yet",
+            editable: false,
+            drag_rows: false,
         }
+    }
+
+    /// Lets the person change cells in place, where
+    /// [`TableSource::can_edit`] allows it.
+    pub fn editable(mut self) -> Self {
+        self.editable = true;
+        self
+    }
+
+    /// Lets the person drag rows out of the table. See
+    /// [`TableOutput::drag_started`].
+    pub fn drag_rows(mut self) -> Self {
+        self.drag_rows = true;
+        self
     }
 
     /// Defaults to all the space there is.
@@ -433,11 +637,13 @@ impl<'a> Table<'a> {
         let focused = ui.memory(|memory| memory.has_focus(id));
         if focused && ui.is_enabled() {
             let page = ((outer.height() - HEADER) / ROW) as usize;
-            keyboard(ui, state, source, page.saturating_sub(1).max(1), &mut out);
+            let page = page.saturating_sub(1).max(1);
+            keyboard(ui, state, source, page, self.editable, &mut out);
         }
-        let response = ui.interact(outer, id, Sense::CLICK | Sense::FOCUSABLE);
+        let response = ui.interact(outer, id, Sense::click_and_drag());
         if focused {
-            keep_keys(ui, id, true, true, false);
+            let busy = state.pulling.is_some() || state.moving.is_some();
+            keep_keys(ui, id, true, true, busy);
         }
         let enabled = ui.is_enabled();
         response.widget_info(|| WidgetInfo::labeled(Role::Grid, enabled, self.name));
@@ -445,6 +651,9 @@ impl<'a> Table<'a> {
             node.set_multiselectable();
             node.set_row_count(state.rows + 1);
             node.set_column_count(self.columns.len());
+            if state.sorting.is_some() {
+                node.set_busy();
+            }
         });
 
         let p = Palette::of(ui);
@@ -484,12 +693,28 @@ impl<'a> Table<'a> {
         } else {
             state.sideways = 0.0;
         }
+        if std::mem::take(&mut state.reveal_cell) && wide {
+            let before = &state.columns[..state.place];
+            let start: f32 = before.iter().map(|&column| state.widths[column]).sum();
+            let width = state.widths[state.columns[state.place]];
+            let page = area.width() - size::SCROLLBAR;
+            let last = f64::from((start + width - page).min(start));
+            state.sideways = state.sideways.max(last).min(f64::from(start));
+        }
         let pixel = 1.0 / ui_inner.pixels_per_point();
         let left = area.left() - ((state.sideways as f32) / pixel).round() * pixel;
 
-        self.header(ui_inner, id, header, left, state, source, &mut out);
-        // Sorting by a click shows in the same frame.
+        out.column = state.columns.get(state.place).copied();
+        let fitting = |ui: &Ui, column: usize, state: &TableState| {
+            self.fitting_width(ui, column, state, source)
+        };
+        self.header(ui_inner, id, header, list, left, state, &fitting, &mut out);
+        // Sorting by a click shows in the same frame, if it is quick.
         state.update(source, self.columns.len());
+        state.sort_on(source);
+        if state.is_sorting() {
+            ui_inner.request_repaint();
+        }
 
         if state.rows == 0 {
             let galley = elided(
@@ -507,6 +732,13 @@ impl<'a> Table<'a> {
             );
         }
         let mut scroll = state.scroll;
+        if state
+            .pulling
+            .as_ref()
+            .is_some_and(|pulling| pulling.under_way)
+        {
+            scroll_at_edges(ui_inner, list, ROW, &mut scroll);
+        }
         let count = state.rows;
         show_rows(
             ui_inner,
@@ -516,7 +748,7 @@ impl<'a> Table<'a> {
             count,
             ROW,
             |ui, rows| {
-                pointer(ui, &response, rows, state, &mut out);
+                self.pointer(ui, &response, rows, left, state, source, &mut out);
                 self.rows(ui, id, rows, left, focused, state, source, &mut out);
             },
         );
@@ -525,6 +757,10 @@ impl<'a> Table<'a> {
             ui.request_repaint();
         }
         state.scroll = scroll;
+        if state.editing.is_some() && !out.edit_shown {
+            // Its row was scrolled away or is gone. What was typed counts.
+            finish_edit(state, source, true, &mut out);
+        }
 
         if let Some(node_id) = out.cursor_node {
             ui.ctx().accesskit_node_builder(id, |node| {
@@ -548,18 +784,23 @@ impl<'a> Table<'a> {
             selection_changed: out.selection_changed,
             layout_changed: out.layout_changed,
             activated: out.activated.map(|position| state.source_row(position)),
+            edit: Edit::instant_if(out.change.is_some()),
+            change: out.change,
+            drag_started: out.drag_started.then(|| state.selected()),
+            hovered: out.under_pointer.map(|position| state.source_row(position)),
         }
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn header<S: TableSource>(
+    fn header(
         &self,
         ui: &mut Ui,
         id: Id,
         bar: Rect,
+        list: Rect,
         left: f32,
         state: &mut TableState,
-        source: &S,
+        fitting: &dyn Fn(&Ui, usize, &TableState) -> f32,
         out: &mut Happened,
     ) {
         let p = Palette::of(ui);
@@ -569,15 +810,25 @@ impl<'a> Table<'a> {
                 .max_rect(bar)
                 .accessibility_role(Role::Row),
         );
+        // The line that shows where a column goes is as high as the table.
+        let whole = ui.painter().with_clip_rect(bar.union(list));
         ui.shrink_clip_rect(bar);
         describe(ui.ctx(), id.with("header"), bar, |node| {
             node.set_row_index(0)
         });
         let painter = ui.painter().clone();
         painter.rect_filled(bar, 0.0, p.bar);
+        if state.moving.is_some()
+            && (take_key(ui.ctx(), Modifiers::NONE, Key::Escape) > 0
+                || !ui.input(|input| input.pointer.primary_down() || input.pointer.any_released()))
+        {
+            state.moving = None;
+        }
         let mut x = left;
+        let mut swap = None;
         // First the columns, then the handles, so the handles are on top.
-        for (index, column) in self.columns.iter().enumerate() {
+        for (place, &index) in state.columns.clone().iter().enumerate() {
+            let column = &self.columns[index];
             let rect =
                 Rect::from_min_size(pos2(x, bar.top()), vec2(state.widths[index], bar.height()));
             x = rect.right();
@@ -591,6 +842,12 @@ impl<'a> Table<'a> {
                     state.widths[index] = (state.widths[index] + wider * 8.0).max(NARROWEST);
                     out.layout_changed = true;
                 }
+                let move_by = Modifiers::ALT | Modifiers::SHIFT;
+                if take_key(ctx, move_by, Key::ArrowRight) > 0 {
+                    swap = Some((place, place + 2));
+                } else if take_key(ctx, move_by, Key::ArrowLeft) > 0 && place > 0 {
+                    swap = Some((place, place - 1));
+                }
                 if rect.left() < bar.left() || rect.right() > bar.right() {
                     // Tab can reach a column that is scrolled away.
                     state.sideways = f64::from((rect.left() - left).max(0.0));
@@ -598,16 +855,16 @@ impl<'a> Table<'a> {
                 }
             }
             let sense = if column.sortable {
-                Sense::click()
+                Sense::click_and_drag()
             } else {
-                Sense::FOCUSABLE | Sense::HOVER
+                Sense::FOCUSABLE | Sense::DRAG
             };
             let response = ui.interact(rect, column_id, sense);
             let sort = state.sort.filter(|sort| sort.column == index);
             let enabled = ui.is_enabled();
             response.widget_info(|| WidgetInfo::labeled(Role::ColumnHeader, enabled, column.name));
             ui.ctx().accesskit_node_builder(column_id, |node| {
-                node.set_column_index(index);
+                node.set_column_index(place);
                 if let Some(sort) = sort {
                     node.set_sort_direction(if sort.descending {
                         SortDirection::Descending
@@ -616,7 +873,7 @@ impl<'a> Table<'a> {
                     });
                 }
             });
-            if response.clicked() {
+            if response.clicked() && column.sortable {
                 // Up, down, and back to the order of the source.
                 state.sort = match sort {
                     None => Some(Sort {
@@ -631,39 +888,65 @@ impl<'a> Table<'a> {
                 };
                 out.layout_changed = true;
             }
+            if response.drag_started_by(PointerButton::Primary)
+                && let Some(press) = ui.input(|input| input.pointer.press_origin())
+            {
+                state.moving = Some((index, press.x - rect.left()));
+            }
             if !ui.is_rect_visible(rect) {
                 continue;
             }
-            if response.hovered() && column.sortable {
+            let moved = state.moving.is_some_and(|(moving, _)| moving == index);
+            if moved || response.hovered() && column.sortable {
                 painter.rect_filled(rect, 0.0, p.button_hover);
             }
-            let mut text = rect.shrink2(vec2(PADDING, 0.0));
-            if let Some(sort) = sort {
-                let arrow = if sort.descending {
-                    Icon::SortDown
-                } else {
-                    Icon::SortUp
-                };
-                let at = Rect::from_center_size(
-                    pos2(text.right() - 5.0, rect.center().y),
-                    egui::Vec2::splat(12.0),
-                );
-                arrow.paint(&painter, at, p.text_weak);
-                text.max.x -= 14.0;
-            }
-            let galley = elided(&painter, column.name, body_medium(), p.text, text.width());
-            let at = match column.align {
-                Align::Max => text.right() - galley.size().x,
-                Align::Center => text.center().x - galley.size().x / 2.0,
-                Align::Min => text.left(),
-            };
-            text_at(&painter, at, rect.center().y, galley);
+            title(&painter, rect, column, sort, p);
             if focused {
                 focus_ring(&ui, rect);
             }
         }
+        if let Some((index, grab)) = state.moving
+            && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+            && let Some(place) = state.columns.iter().position(|&column| column == index)
+        {
+            // The gap closest to the pointer.
+            let mut edges = vec![left];
+            for &column in &state.columns {
+                edges.push(edges.last().copied().unwrap_or(left) + state.widths[column]);
+            }
+            let away = |edge: f32| (edge - pos.x).abs();
+            let gap = (0..edges.len())
+                .min_by(|&a, &b| away(edges[a]).total_cmp(&away(edges[b])))
+                .unwrap_or(place);
+            let stays = gap == place || gap == place + 1;
+            if ui.input(|input| input.pointer.primary_released()) {
+                state.moving = None;
+                if !stays {
+                    swap = Some((place, gap));
+                }
+            } else {
+                ui.set_cursor_icon(CursorIcon::Grabbing);
+                let past = (pos.x - bar.right()).max(0.0) - (bar.left() - pos.x).max(0.0);
+                if past != 0.0 {
+                    let time = ui.input(|input| input.stable_dt).min(0.1);
+                    state.sideways += f64::from(past.clamp(-60.0, 60.0) * 8.0 * time);
+                    ui.request_repaint();
+                }
+                let size = vec2(state.widths[index], bar.height());
+                let ghost = Rect::from_min_size(pos2(pos.x - grab, bar.top()), size);
+                painter.rect_filled(ghost, 0.0, p.button_hover);
+                let line = Stroke::new(1.0, p.accent);
+                painter.rect_stroke(ghost, 0.0, line, StrokeKind::Inside);
+                title(&painter, ghost, &self.columns[index], None, p);
+                if !stays {
+                    let x = edges[gap].clamp(bar.left() + 1.0, bar.right() - 1.0);
+                    let height = bar.top()..=list.bottom();
+                    whole.vline(x, height, Stroke::new(2.0, p.accent));
+                }
+            }
+        }
         let mut x = left;
-        for index in 0..self.columns.len() {
+        for &index in &state.columns.clone() {
             x += state.widths[index];
             let handle = Rect::from_x_y_ranges(x - 4.0..=x + 4.0, bar.y_range());
             let handle_id = id.with(("resize", index));
@@ -689,7 +972,7 @@ impl<'a> Table<'a> {
                 }
             }
             if response.double_clicked() {
-                state.widths[index] = self.fitting_width(&ui, index, state, source);
+                state.widths[index] = fitting(&ui, index, state);
                 out.layout_changed = true;
             }
             let color = if response.hovered() || response.dragged() {
@@ -706,6 +989,24 @@ impl<'a> Table<'a> {
         }
         let y = ui.painter().round_to_pixel_center(bar.bottom() - 0.5);
         painter.hline(bar.x_range(), y, Stroke::new(1.0, p.border));
+        if let Some((_, sorting)) = &state.sorting {
+            let right = egui::lerp(bar.x_range(), sorting.progress());
+            painter.hline(bar.left()..=right, y - 0.5, Stroke::new(2.0, p.accent));
+        }
+        if let Some((from, gap)) = swap.filter(|&(_, gap)| gap <= state.columns.len()) {
+            let index = state.columns.remove(from);
+            state
+                .columns
+                .insert(if gap > from { gap - 1 } else { gap }, index);
+            // The cell the keyboard is in moves along.
+            state.place = state
+                .columns
+                .iter()
+                .position(|&column| Some(column) == out.column)
+                .unwrap_or(state.place);
+            out.layout_changed = true;
+            ui.request_repaint();
+        }
     }
 
     /// Wide enough for the name and for the rows around the ones that show.
@@ -716,12 +1017,7 @@ impl<'a> Table<'a> {
         state: &TableState,
         source: &S,
     ) -> f32 {
-        let measure = |text: String, font| {
-            ui.painter()
-                .layout_no_wrap(text, font, egui::Color32::PLACEHOLDER)
-                .size()
-                .x
-        };
+        let measure = |text: String, font| width_of(ui, text, font);
         let mut width = measure(self.columns[column].name.to_owned(), body_medium()) + 14.0;
         let first = (state.scroll.offset / f64::from(ROW)) as usize;
         for position in first..state.rows.min(first + 200) {
@@ -761,7 +1057,7 @@ impl<'a> Table<'a> {
             let rect = rows.rect(position);
             let row_id = id.with(("row", row));
             let selected = state.selection.contains(row);
-            let row_ui = ui.new_child(
+            let mut row_ui = ui.new_child(
                 UiBuilder::new()
                     .scope_id(row_id)
                     .max_rect(rect)
@@ -780,7 +1076,7 @@ impl<'a> Table<'a> {
                 out.cursor_node = Some(row_id);
             }
 
-            let painter = row_ui.painter();
+            let painter = &row_ui.painter().clone();
             let mut ink = if enabled { p.text } else { p.text_disabled };
             let mut weak = p.text_weak;
             if selected {
@@ -800,7 +1096,8 @@ impl<'a> Table<'a> {
                 painter.rect_filled(rect, 0.0, p.stripe);
             }
             let mut x = left;
-            for (index, column) in self.columns.iter().enumerate() {
+            for (place, &index) in state.columns.clone().iter().enumerate() {
+                let column = &self.columns[index];
                 let cell = Rect::from_min_size(
                     pos2(x, rect.top()),
                     vec2(state.widths[index], rect.height()),
@@ -815,9 +1112,26 @@ impl<'a> Table<'a> {
                 describe(row_ui.ctx(), cell_id, cell, |node| {
                     node.set_role(Role::GridCell);
                     node.set_label(text.as_ref());
-                    node.set_column_index(index);
+                    node.set_column_index(place);
                     node.set_row_index(position + 1);
                 });
+                let current = state.cursor == Some(position) && state.place == place;
+                if self.editable && current {
+                    out.cursor_node = Some(cell_id);
+                    if focused {
+                        let line = Stroke::new(2.0, p.focus);
+                        painter.rect_stroke(cell, 0.0, line, StrokeKind::Inside);
+                    }
+                }
+                let typed_in = state
+                    .editing
+                    .as_ref()
+                    .is_some_and(|editing| (editing.row, editing.column) == (row, index));
+                if typed_in {
+                    let mut cell_ui = row_ui.new_child(UiBuilder::new().max_rect(cell));
+                    edit_cell(&mut cell_ui, cell_id, column.name, state, source, out);
+                    continue;
+                }
                 let mut inside = cell.shrink2(vec2(PADDING, 0.0));
                 if index == 0
                     && let Some(icon) = source.icon(row)
@@ -848,6 +1162,11 @@ impl<'a> Table<'a> {
                 painter.rect_stroke(rect, 0.0, Stroke::new(1.0, p.focus), StrokeKind::Inside);
             }
         }
+        if let Some(pulling) = state.pulling.as_ref().filter(|pulling| pulling.under_way)
+            && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+        {
+            pulling.band.paint(ui, rows, left, pos);
+        }
         if let Some(position) = asked {
             state.move_to(position, Modifiers::NONE);
             out.selection_changed = true;
@@ -864,6 +1183,134 @@ struct Happened {
     cursor_node: Option<Id>,
     reveal: Option<usize>,
     take_focus: bool,
+    change: Option<CellChange>,
+    edit_shown: bool,
+    drag_started: bool,
+    under_pointer: Option<usize>,
+    /// The source column the keyboard is in.
+    column: Option<usize>,
+}
+
+fn width_of(ui: &Ui, text: String, font: egui::FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text, font, egui::Color32::PLACEHOLDER)
+        .size()
+        .x
+}
+
+/// The name of a column and the arrow of the sorting.
+fn title(
+    painter: &egui::Painter,
+    rect: Rect,
+    column: &Column<'_>,
+    sort: Option<Sort>,
+    p: &Palette,
+) {
+    let mut text = rect.shrink2(vec2(PADDING, 0.0));
+    if let Some(sort) = sort {
+        let arrow = if sort.descending {
+            Icon::SortDown
+        } else {
+            Icon::SortUp
+        };
+        let at = Rect::from_center_size(
+            pos2(text.right() - 5.0, rect.center().y),
+            egui::Vec2::splat(12.0),
+        );
+        arrow.paint(painter, at, p.text_weak);
+        text.max.x -= 14.0;
+    }
+    let galley = elided(painter, column.name, body_medium(), p.text, text.width());
+    let at = match column.align {
+        Align::Max => text.right() - galley.size().x,
+        Align::Center => text.center().x - galley.size().x / 2.0,
+        Align::Min => text.left(),
+    };
+    text_at(painter, at, rect.center().y, galley);
+}
+
+/// The text field in a cell.
+fn edit_cell<S: TableSource>(
+    ui: &mut Ui,
+    cell_id: Id,
+    name: &str,
+    state: &mut TableState,
+    source: &S,
+    out: &mut Happened,
+) {
+    let Some(editing) = &mut state.editing else {
+        return;
+    };
+    out.edit_shown = true;
+    let field_id = cell_id.with("edit");
+    // The click that opened the field would take the keyboard away from it
+    // again, so it waits for the next frame.
+    let clicked = ui.input(|input| input.pointer.any_click());
+    if clicked && !editing.started {
+        ui.request_repaint();
+    } else if !editing.started {
+        editing.started = true;
+        select_all(ui, field_id, &editing.text);
+        ui.memory_mut(|memory| memory.request_focus(field_id));
+    }
+    let (row, column) = (editing.row, editing.column);
+    // Tab goes to the next cell, not to the next control.
+    let (tab, back) = if ui.memory(|memory| memory.has_focus(field_id)) {
+        let ctx = ui.ctx();
+        (
+            take_key(ctx, Modifiers::NONE, Key::Tab) > 0,
+            take_key(ctx, Modifiers::SHIFT, Key::Tab) > 0,
+        )
+    } else {
+        (false, false)
+    };
+    let wrong = source.check(row, column, &editing.text).err();
+    let outcome = TextField::new(name)
+        .id(field_id)
+        .keep_tab()
+        .invalid(wrong.as_deref())
+        .show(ui, &mut editing.text);
+    let onwards = tab || back;
+    if !outcome.response.lost_focus() && !onwards {
+        return;
+    }
+    let wrong = source.check(row, column, &editing.text).is_err();
+    let (enter, escape) = ui.input(|input| {
+        (
+            input.key_pressed(Key::Enter),
+            input.key_pressed(Key::Escape),
+        )
+    });
+    if wrong && (enter || onwards) {
+        // It stays open and says why.
+        ui.memory_mut(|memory| memory.request_focus(field_id));
+        return;
+    }
+    finish_edit(state, source, !escape, out);
+    if onwards && let Some((row, column)) = state.next_cell(source, back) {
+        // Its field takes the keyboard, in this frame if it comes further down.
+        state.edit(source, row, column);
+        ui.request_repaint();
+    } else if enter || escape || onwards {
+        // The keyboard goes back to the table.
+        out.take_focus = true;
+    }
+}
+
+fn finish_edit<S: TableSource>(state: &mut TableState, source: &S, keep: bool, out: &mut Happened) {
+    let Some(editing) = state.editing.take() else {
+        return;
+    };
+    let Editing {
+        row, column, text, ..
+    } = editing;
+    if keep
+        && row < source.row_count()
+        && text != source.edit_text(row, column)
+        && source.check(row, column, &text).is_ok()
+    {
+        out.change = Some(CellChange { row, column, text });
+    }
 }
 
 fn keyboard<S: TableSource>(
@@ -871,11 +1318,30 @@ fn keyboard<S: TableSource>(
     state: &mut TableState,
     source: &S,
     page: usize,
+    editable: bool,
     out: &mut Happened,
 ) {
     let ctx = ui.ctx();
-    for (key, amount) in [(Key::ArrowLeft, -40.0), (Key::ArrowRight, 40.0)] {
-        state.sideways += take_key(ctx, Modifiers::NONE, key) as f64 * amount;
+    if state.pulling.is_some() {
+        if take_key(ctx, Modifiers::NONE, Key::Escape) > 0
+            && let Some(pulling) = state.pulling.take()
+        {
+            state.selection = pulling.before;
+            out.selection_changed = true;
+        }
+        return;
+    }
+    let sideways = take_key(ctx, Modifiers::NONE, Key::ArrowRight) as isize
+        - take_key(ctx, Modifiers::NONE, Key::ArrowLeft) as isize;
+    if editable && sideways != 0 {
+        let last = state.columns.len().saturating_sub(1);
+        state.place = state.place.saturating_add_signed(sideways).min(last);
+        state.reveal_cell = true;
+    } else {
+        state.sideways += sideways as f64 * 40.0;
+    }
+    if drag::picks_up(ctx) && !state.selection.is_empty() {
+        out.drag_started = true;
     }
     let Some(last) = state.rows.checked_sub(1) else {
         return;
@@ -922,6 +1388,18 @@ fn keyboard<S: TableSource>(
         if take_key(ctx, Modifiers::NONE, Key::Enter) > 0 {
             out.activated = Some(position);
         }
+        if editable && take_key(ctx, Modifiers::NONE, Key::F2) > 0 {
+            // This cell, or else the first one of the row that can change.
+            let row = state.source_row(position);
+            let current = state.columns.get(state.place).into_iter();
+            let column = current
+                .chain(&state.columns)
+                .copied()
+                .find(|&column| source.can_edit(row, column));
+            if let Some(column) = column {
+                state.edit(source, row, column);
+            }
+        }
     }
     // Letters look in the column the table is sorted by.
     let column = state.sort.map_or(0, |sort| sort.column);
@@ -937,27 +1415,59 @@ fn keyboard<S: TableSource>(
     }
 }
 
-fn pointer(ui: &Ui, response: &Response, rows: &Rows, state: &mut TableState, out: &mut Happened) {
-    let Some(pos) = ui.input(|input| input.pointer.interact_pos()) else {
-        return;
-    };
-    if !response.contains_pointer() || !rows.view.contains(pos) {
-        return;
-    }
-    let modifiers = ui.input(|input| input.modifiers);
-    let (primary, secondary) = ui.input(|input| {
-        (
-            input.pointer.button_pressed(PointerButton::Primary),
-            input.pointer.button_pressed(PointerButton::Secondary),
-        )
-    });
-    let position = rows.at(pos.y);
-    if primary || secondary {
-        response.request_focus();
-        state.pressed = None;
-        match position {
-            Some(position) => {
-                let selected = state.selection.contains(state.source_row(position));
+impl Table<'_> {
+    #[expect(clippy::too_many_arguments)]
+    fn pointer<S: TableSource>(
+        &self,
+        ui: &Ui,
+        response: &Response,
+        rows: &Rows,
+        left: f32,
+        state: &mut TableState,
+        source: &S,
+        out: &mut Happened,
+    ) {
+        let Some(pos) = ui.input(|input| input.pointer.interact_pos()) else {
+            state.pulling = None;
+            return;
+        };
+        let on_rows = response.contains_pointer() && rows.view.contains(pos);
+        let position = rows.at(pos.y).filter(|_| on_rows);
+        out.under_pointer = position;
+        let modifiers = ui.input(|input| input.modifiers);
+        let (primary, secondary) = ui.input(|input| {
+            (
+                input.pointer.button_pressed(PointerButton::Primary),
+                input.pointer.button_pressed(PointerButton::Secondary),
+            )
+        });
+        if (primary || secondary) && on_rows {
+            response.request_focus();
+            state.pressed = None;
+            state.pulling = None;
+            let before = state.selection.clone();
+            let selected =
+                position.is_some_and(|at| state.selection.contains(state.source_row(at)));
+            // A drag takes hold of the icon and the name.
+            let on_name = |position: usize, state: &TableState| {
+                let before = state.columns.iter().take_while(|&&column| column != 0);
+                let start = left + before.map(|&column| state.widths[column]).sum::<f32>();
+                let row = state.source_row(position);
+                let icon = source.icon(row).map_or(0.0, |_| size::ICON + space::S);
+                let name = width_of(ui, source.cell(row, 0).into_owned(), body());
+                let wide = (PADDING + icon + name).min(state.widths[0]);
+                (start..start + wide).contains(&pos.x)
+            };
+            let grabbed = primary
+                && self.drag_rows
+                && !modifiers.shift
+                && position.is_some_and(|at| selected || on_name(at, state));
+            if let Some(position) = position {
+                if self.editable
+                    && let Some(place) = state.place_at(left, pos.x)
+                {
+                    state.place = place;
+                }
                 if secondary && selected {
                     state.cursor = Some(position);
                 } else if primary && modifiers.command && !modifiers.shift {
@@ -972,73 +1482,99 @@ fn pointer(ui: &Ui, response: &Response, rows: &Rows, state: &mut TableState, ou
                     out.reveal = Some(position);
                 }
                 out.selection_changed = true;
+            } else if primary && !modifiers.any() && !state.selection.is_empty() {
+                state.selection.clear();
+                out.selection_changed = true;
             }
-            None => {
-                if primary && !modifiers.any() && !state.selection.is_empty() {
-                    state.selection.clear();
-                    out.selection_changed = true;
-                }
+            if primary {
+                state.grabbed = grabbed;
+                state.pulling = (!grabbed).then(|| Pulling {
+                    band: Band::new(rows, left, pos),
+                    base: if modifiers.command || modifiers.shift {
+                        state.selection.clone()
+                    } else {
+                        RowSet::default()
+                    },
+                    before,
+                    rows: 0..0,
+                    under_way: false,
+                });
             }
         }
+        if response.clicked()
+            && let Some(position) = state.pressed.take()
+        {
+            state.move_to(position, Modifiers::NONE);
+            out.selection_changed = true;
+        }
+        if response.drag_started_by(PointerButton::Primary) && std::mem::take(&mut state.grabbed) {
+            state.pressed = None;
+            out.drag_started = true;
+        }
+        if response.double_clicked()
+            && !modifiers.any()
+            && let Some(position) = position
+        {
+            let column = state.columns.get(state.place).copied();
+            let row = state.source_row(position);
+            let column = column.filter(|&column| self.editable && source.can_edit(row, column));
+            if let Some(column) = column {
+                state.edit(source, row, column);
+            } else {
+                out.activated = Some(position);
+            }
+        }
+        self.pull(response, rows, pos, state, out);
     }
-    if response.clicked()
-        && let Some(position) = state.pressed.take()
-    {
-        state.move_to(position, Modifiers::NONE);
-        out.selection_changed = true;
-    }
-    if response.double_clicked() && !modifiers.any() {
-        out.activated = position;
+
+    /// Selects what the rectangle covers.
+    fn pull(
+        &self,
+        response: &Response,
+        rows: &Rows,
+        pos: egui::Pos2,
+        state: &mut TableState,
+        out: &mut Happened,
+    ) {
+        let Some(mut pulling) = state.pulling.take() else {
+            return;
+        };
+        if !response.dragged_by(PointerButton::Primary) {
+            // Not yet, or not any more.
+            if response.is_pointer_button_down_on() {
+                state.pulling = Some(pulling);
+            }
+            return;
+        }
+        pulling.under_way = true;
+        state.pressed = None;
+        let now = pulling.band.rows(rows, pos);
+        if now != pulling.rows {
+            state.selection.clone_from(&pulling.base);
+            if state.order.is_empty() {
+                state.selection.insert_range(now.clone());
+            } else {
+                for position in now.clone() {
+                    state.selection.insert(state.source_row(position));
+                }
+            }
+            if !now.is_empty() {
+                // The keyboard goes on from the far end.
+                let (first, last) = (now.start, now.end - 1);
+                let up = pulling.band.starts_below(rows, pos);
+                let ends = if up { (first, last) } else { (last, first) };
+                (state.cursor, state.anchor) = (Some(ends.0), Some(ends.1));
+            }
+            pulling.rows = now;
+            out.selection_changed = true;
+        }
+        state.pulling = Some(pulling);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct Numbers(Vec<u32>);
-
-    impl TableSource for Numbers {
-        fn revision(&self) -> u64 {
-            0
-        }
-        fn row_count(&self) -> usize {
-            self.0.len()
-        }
-        fn cell(&self, row: usize, _: usize) -> Cow<'_, str> {
-            self.0[row].to_string().into()
-        }
-        fn compare(&self, a: usize, b: usize, _: usize) -> Ordering {
-            self.0[a].cmp(&self.0[b])
-        }
-    }
-
-    #[test]
-    fn sorting_with_threads_is_the_same_as_without_and_stable() {
-        let mut seed = 1u32;
-        for rows in [0, 1, 19_999, 20_000, 20_001, 100_003] {
-            let numbers = Numbers(
-                (0..rows)
-                    .map(|_| {
-                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                        (seed >> 16) % 500
-                    })
-                    .collect(),
-            );
-            for descending in [false, true] {
-                let sort = Sort {
-                    column: 0,
-                    descending,
-                };
-                let mut expected: Vec<u32> = (0..rows).collect();
-                expected.sort_by_key(|&row| {
-                    let value = i64::from(numbers.0[row as usize]);
-                    if descending { -value } else { value }
-                });
-                assert_eq!(sorted(&numbers, rows as usize, sort), expected);
-            }
-        }
-    }
 
     #[test]
     fn names_with_numbers_sort_by_value() {

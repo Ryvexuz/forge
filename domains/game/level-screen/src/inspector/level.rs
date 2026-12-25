@@ -9,7 +9,7 @@ use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::{PropertyGrid, Rows};
 use studio_ui::{Edit, Ui};
 
-use super::{Files, Steps, asset_path, file_row, from_zero, keep, once_done, tidy};
+use super::{Files, Steps, asset_path, file_row, from_zero, keep, tidy};
 
 struct World<'a> {
     session: &'a mut Session,
@@ -95,7 +95,7 @@ pub fn show(ui: &mut Ui, session: &mut Session, steps: &mut Steps, filter: &str,
         }
         rows.section("Level", |rows| {
             let mut name = [world.session.editor.level().name.clone()];
-            let edit = once_done(rows, "Name", &mut name);
+            let edit = rows.whole_text("Name", &mut name);
             world.steps.apply(world.session, edit, |session, token| {
                 session.editor.edit_live("Rename Level", token, |tx| {
                     name[0].trim().clone_into(tx.name());

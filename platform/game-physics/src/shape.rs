@@ -14,6 +14,14 @@ pub(crate) fn vec3(v: Vector) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
 }
 
+impl Shape {
+    /// Whether a body can be given this shape at its own size. Points all in a
+    /// line, and some slivers, make no convex hull.
+    pub fn is_usable(&self) -> bool {
+        build(self, Vec3::ONE, true).is_ok()
+    }
+}
+
 pub(crate) fn rotation(q: foundation::quat::Quat) -> Rotation {
     let [x, y, z, w] = q.to_xyzw();
     Rotation::from_xyzw(x, y, z, w).normalize()
@@ -179,6 +187,13 @@ pub(crate) fn validate(spec: &BodySpec) -> Result<(), Error> {
         && !(mass.is_finite() && mass > 0.0)
     {
         return Err(Error::Invalid("mass"));
+    }
+    if let Some(frame) = spec.mass_frame {
+        let m = frame.moments;
+        let spread = finite(frame.centre) && finite(m) && m.x > 0.0 && m.y > 0.0 && m.z > 0.0;
+        if !spread || t.scale != Vec3::ONE {
+            return Err(Error::Invalid("mass frame"));
+        }
     }
     Ok(())
 }

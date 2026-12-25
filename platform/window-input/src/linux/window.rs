@@ -271,6 +271,7 @@ pub struct LinuxDesktopWindow {
     focused: bool,
     direct_pen: Cell<bool>,
     text_input_active: Cell<bool>,
+    mouse_held: Cell<bool>,
     gpu_surface_created: Cell<bool>,
     pens: HashMap<u32, PenTrackState>,
     _not_send: PhantomData<*const ()>,
@@ -396,6 +397,7 @@ impl LinuxDesktopWindow {
             focused,
             direct_pen: Cell::new(false),
             text_input_active: Cell::new(false),
+            mouse_held: Cell::new(false),
             gpu_surface_created: Cell::new(false),
             pens: HashMap::new(),
             _not_send: PhantomData,
@@ -483,6 +485,18 @@ impl LinuxDesktopWindow {
         };
         if ok {
             self.text_input_active.set(enabled);
+        }
+    }
+
+    /// Hides the mouse, keeps it in the window and reports it as [`DesktopEvent::MouseMotion`],
+    /// or gives it back. Other windows are never disturbed: without the focus it is free.
+    pub fn hold_mouse(&self, held: bool) {
+        if self.mouse_held.get() == held {
+            return;
+        }
+        // SAFETY: `self.window` is a valid live SDL_Window owned by this thread.
+        if unsafe { (self.api.set_window_relative_mouse_mode)(self.window.as_ptr(), held) } {
+            self.mouse_held.set(held);
         }
     }
 
@@ -651,6 +665,11 @@ impl LinuxDesktopWindow {
             }
             Motion(m, shift) => {
                 if self.direct_pen.get() && m.which == SDL_PEN_MOUSEID {
+                    return;
+                }
+                if self.mouse_held.get() {
+                    let (dx, dy) = (m.xrel, m.yrel);
+                    out.push(DesktopEvent::MouseMotion { dx, dy });
                     return;
                 }
                 out.push(DesktopEvent::MouseMove {
@@ -1701,6 +1720,41 @@ mod tests {
                 // SAFETY: Two disjoint rows of four input and eight output bytes each.
                 unsafe { write_pixels(api, &surf, &src, 1, 2) }.unwrap();
                 assert_eq!(pixels, [expected, 0, expected, 0], "format {format:#x}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_held_mouse_tells_how_far_it_went() {
+        on_dummy_sdl_thread(|rt| {
+            let api = rt.api().unwrap();
+            let mut win = open_dummy_window(rt, DesktopPlacement::Normal);
+            win.pump_events();
+            let mut ev = SdlEvent::zeroed();
+            ev.motion = SdlMouseMotionEvent {
+                r#type: SDL_EVENT_MOUSE_MOTION,
+                reserved: 0,
+                timestamp: 0,
+                window_id: win.window_id,
+                which: 1,
+                state: 0,
+                x: 15.0,
+                y: 36.0,
+                xrel: 2.5,
+                yrel: -400.0,
+            };
+            for held in [true, true, false, true, false] {
+                win.hold_mouse(held);
+                assert_eq!(win.mouse_held.get(), held);
+                push_event(api, ev);
+                let events = win.pump_events();
+                let way = DesktopEvent::MouseMotion {
+                    dx: 2.5,
+                    dy: -400.0,
+                };
+                assert_eq!(events.contains(&way), held, "{events:?}");
+                let place = |e: &DesktopEvent| matches!(e, DesktopEvent::MouseMove { x: 15, .. });
+                assert_eq!(events.iter().any(place), !held, "{events:?}");
             }
         });
     }

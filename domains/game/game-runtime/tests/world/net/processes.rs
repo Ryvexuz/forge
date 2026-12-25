@@ -210,7 +210,10 @@ fn two_players_and_a_server_in_processes_of_their_own() {
 
     // The second player's computer breaks down, and comes back as the same player.
     let mut second = second_player(&invitation);
-    until(&mut game, "company", |game| own_figure(game, 3).is_some());
+    // The figure and the list of players come in messages of their own, in any order.
+    until(&mut game, "company", |game| {
+        own_figure(game, 3).is_some() && game.world().players() == [2, 3]
+    });
     second.0.kill().unwrap();
     second.0.wait().unwrap();
     let figure = own_figure(&game, 3);

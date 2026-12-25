@@ -35,7 +35,7 @@ impl LevelEditor {
                     entity,
                     model: &model.asset,
                     place: rows(at.to_mat4()),
-                    joints: None,
+                    pose: None,
                 });
             }
             if let Some(light) = light {
@@ -67,7 +67,6 @@ impl LevelEditor {
             far: Vec::new(),
             lights,
             effects: Vec::new(),
-            lines: Vec::new(),
         })
     }
 }

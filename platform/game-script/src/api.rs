@@ -17,6 +17,7 @@ use crate::host::{
     LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit, ScreenText,
     SoundRequest, StingerRequest,
 };
+use crate::interface;
 use crate::net;
 use crate::runtime::Event;
 use crate::shared::{Action, Phase, Shared, Timer};
@@ -186,7 +187,7 @@ pub(crate) fn kind(value: &Value) -> &'static str {
 }
 
 /// The message of an error without the traceback.
-fn plain(error: &Error) -> String {
+pub(crate) fn plain(error: &Error) -> String {
     match error {
         Error::RuntimeError(text) => text.lines().next().unwrap_or("").to_owned(),
         other => other.to_string(),
@@ -194,7 +195,7 @@ fn plain(error: &Error) -> String {
 }
 
 /// Text for `print`. Tables and functions show no address, because that differs from run to run.
-fn show(value: &Value) -> Result<String> {
+pub(crate) fn show(value: &Value) -> Result<String> {
     Ok(match value {
         Value::Table(table) => {
             let custom = table
@@ -246,7 +247,7 @@ impl Options {
             .map_or(Ok(default), |value| finite(key, value))
     }
 
-    fn flag(&self, key: &str) -> Result<bool> {
+    pub fn flag(&self, key: &str) -> Result<bool> {
         Ok(self.get::<bool>(key)?.unwrap_or(false))
     }
 }
@@ -504,6 +505,24 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                     .map_err(Error::runtime)
             },
         );
+        let s = shared.clone();
+        r.add_method(
+            "set_shape",
+            move |_, this, (name, weight): (String, Option<f64>)| {
+                s.need_running("entity:set_shape")?;
+                let weight = weight.map(|w| finite("weight", w)).transpose()?;
+                if s.is_replay() {
+                    return Ok(());
+                }
+                let everyone = s.is_for_everyone();
+                s.host(|host| host.set_shape(this.0, &name, weight, everyone))?
+                    .map_err(Error::runtime)
+            },
+        );
+        let s = shared.clone();
+        r.add_method("shapes", move |_, this, ()| {
+            s.host(|host| host.shapes(this.0))?.map_err(Error::runtime)
+        });
         let s = shared.clone();
         r.add_method("animation_state", move |_, this, machine: String| {
             s.host(|host| host.graph_state(this.0, &machine))?
@@ -1062,6 +1081,13 @@ fn input(lib: &Library<'_>) -> Result<()> {
     lib.add("released", |_, s, action: String| {
         let (now, before) = both(s, &action)?;
         Ok(!down(now) && down(before))
+    })?;
+    lib.add("hold_mouse", |_, s, held: bool| {
+        s.need_running("input.hold_mouse")?;
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.hold_mouse(held))
     })
 }
 
@@ -1105,7 +1131,8 @@ fn ui(lib: &Library<'_>) -> Result<()> {
     lib.add("close_menu", |_, s, id: String| {
         s.need_running("ui.close_menu")?;
         s.host(|host| host.close_menu(&id))
-    })
+    })?;
+    interface::library(lib)
 }
 
 fn save(lib: &Library<'_>) -> Result<()> {

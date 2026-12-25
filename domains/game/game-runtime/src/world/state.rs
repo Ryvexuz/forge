@@ -13,8 +13,8 @@ use game_script::space::{place, unplace};
 use game_script::{
     AnimationRequest, Call, CallTarget, Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID,
     GameHost, GraphMotion, GraphValue, LevelRequest, LoadPoint, LogLevel, Menu, MusicRequest,
-    NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenText, ScriptBinding, ScriptRuntime,
-    ScriptValue, Side, SoundRequest, Spawned, StingerRequest,
+    NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding,
+    ScriptRuntime, ScriptValue, Side, SoundRequest, Spawned, StingerRequest,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -42,6 +42,10 @@ use super::screen::Screen;
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
 use super::walk::Walk;
+
+/// Shapes are kept and sent like the values of an animation graph, under names that begin with this
+/// and that no graph has.
+const SHAPE: &str = "\u{2}";
 
 /// Length of a step in seconds.
 pub const STEP: f64 = 1.0 / 60.0;
@@ -147,6 +151,7 @@ impl World {
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_local: FIRST_LOCAL_ID,
         };
+        world.screen.enter(&world.level)?;
         world.recall();
         let scripts = world.fill()?;
         world.walk_begin()?;
@@ -170,7 +175,7 @@ impl World {
         self.level = level;
         self.entities = Entities::default();
         self.animations.clear();
-        self.screen = Screen::default();
+        self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
         self.outcome = None;
@@ -292,7 +297,7 @@ impl World {
             self.animations.insert(id, animation);
         }
         if let Some(sound) = parts.sound.as_ref().filter(|sound| sound.autoplay) {
-            self.sounds.carry(id, sound, entity.world().translation);
+            self.sounds.carry(id, sound, &entity.world());
         }
         if let Some(effect) = parts.effect.as_ref().filter(|_| self.party.side.shows) {
             let loaded = level.effects.get(&effect.asset);
@@ -483,7 +488,10 @@ impl World {
     /// Everything counts as having arrived, and the controls are read.
     pub(super) fn begin_step(&mut self) {
         self.entities.begin_step();
-        self.input.begin_step();
+        for animation in self.animations.values_mut() {
+            animation.begin_step();
+        }
+        self.input.begin_step(self.screen.has_input());
     }
 
     /// Moves everything by one step and returns what began or stopped touching.
@@ -873,22 +881,22 @@ impl GameHost for World {
                 "a sound can have {MAX_PARAMS} parameters and states"
             ));
         }
-        let entity_pos = match request.on {
-            Some(id) => Some(self.known(id)?.world().translation),
+        let of = match request.on {
+            Some(id) => Some(self.known(id)?.world()),
             None => None,
         };
         let is_loop = request.looping || self.level.banks.event_loops(&request.sound);
         if !(self.party.tells() && request.everyone) {
-            return Ok(self.sounds.play(request, entity_pos));
+            return Ok(self.sounds.play(request, of.as_ref()));
         }
         // Whoever steers has heard it from their own computer.
         let except = self.party.guest().filter(|_| self.party.steering);
         let mut request = request;
         request.seed = self.sounds.next_seed(request.seed);
-        let handle = self.sounds.play(request.clone(), entity_pos);
+        let handle = self.sounds.play(request.clone(), of.as_ref());
         let mut net_request = request;
         if net_request.at.is_none() {
-            net_request.at = entity_pos;
+            net_request.at = of.map(|of| of.translation);
         }
         self.party.news.sounds.push(NewSound {
             handle,
@@ -1096,10 +1104,25 @@ impl GameHost for World {
         let known = self.entities.get(entity);
         let known = known.ok_or_else(|| format!("entity {entity} no longer exists"))?;
         let animation = self.animations.get_mut(&entity);
-        let animation = animation.filter(|animation| animation.has_graph());
-        let animation =
-            animation.ok_or_else(|| format!("`{}` has no animation graph", known.name))?;
-        animation.set(name, value)?;
+        if let Some(shape) = name.strip_prefix(SHAPE) {
+            let weight = match value {
+                GraphValue::Number(weight) => Some(weight as f32),
+                _ => None,
+            };
+            if let Some(animation) = animation {
+                animation.set_shape(shape, weight)?;
+            } else {
+                let (_, rig) = rig_of(&self.assets, known)?;
+                let mut still = Animation::still(rig.clone());
+                still.set_shape(shape, weight)?;
+                self.animations.insert(entity, still);
+            }
+        } else {
+            let animation = animation.filter(|animation| animation.has_graph());
+            let animation =
+                animation.ok_or_else(|| format!("`{}` has no animation graph", known.name))?;
+            animation.set(name, value)?;
+        }
         if self.party.side.server && everyone {
             let given = GivenValue {
                 value,
@@ -1116,6 +1139,36 @@ impl GameHost for World {
             }
         }
         Ok(())
+    }
+
+    fn set_shape(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        weight: Option<f32>,
+        everyone: bool,
+    ) -> Result<(), String> {
+        let value = weight.map_or(GraphValue::Switch(false), |weight| {
+            GraphValue::Number(weight.into())
+        });
+        self.set_graph_value(entity, &format!("{SHAPE}{name}"), value, everyone)
+    }
+
+    fn shapes(&self, entity: EntityId) -> Result<BTreeMap<String, f32>, String> {
+        let known = self.known(entity)?;
+        let still;
+        let animation = match self.animations.get(&entity) {
+            Some(animation) => animation,
+            None => match rig_of(&self.assets, known) {
+                Ok((_, rig)) => {
+                    still = Animation::still(rig.clone());
+                    &still
+                }
+                Err(_) => return Ok(BTreeMap::new()),
+            },
+        };
+        let shapes = animation.shapes().into_iter();
+        Ok(shapes.map(|(name, v)| (name.to_owned(), v)).collect())
     }
 
     fn graph_state(&self, entity: EntityId, machine: &str) -> Result<Option<String>, String> {
@@ -1160,6 +1213,24 @@ impl GameHost for World {
 
     fn close_menu(&mut self, id: &str) {
         self.screen.close_menu(id);
+    }
+
+    fn show_screen(
+        &mut self,
+        name: &str,
+        node: game_ui::Node,
+        options: ScreenOptions,
+    ) -> Result<(), String> {
+        self.screen
+            .show(name, node, options, &self.level, &self.files)
+    }
+
+    fn close_screen(&mut self, name: &str) {
+        self.screen.close(name);
+    }
+
+    fn hold_mouse(&mut self, held: bool) {
+        self.screen.hold_mouse(held);
     }
 
     fn save_value(&mut self, key: &str, value: Option<ScriptValue>) -> Result<(), String> {

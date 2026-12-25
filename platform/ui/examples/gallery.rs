@@ -14,6 +14,8 @@ use studio_ui::controls::color::{ColorSpec, color_field, from_hex};
 use studio_ui::controls::curve::{Curve, CurveEditor, CurveKey, CurveShape, CurveState};
 use studio_ui::controls::dialog::Dialog;
 use studio_ui::controls::dock::{Dock, DockContent, Layout};
+use studio_ui::controls::drag;
+use studio_ui::controls::grid::{Grid, GridSource, GridState, Picture};
 use studio_ui::controls::menu::{Menu, MenuEntry, menu_bar};
 use studio_ui::controls::number::{NumberField, NumberSpec};
 use studio_ui::controls::palette::CommandPalette;
@@ -27,9 +29,12 @@ use studio_ui::controls::text::TextField;
 use studio_ui::controls::toast::{ToastKind, Toasts};
 use studio_ui::controls::toolbar::{ToolbarItem, toolbar};
 use studio_ui::controls::tree::{Tree, TreeSource, TreeState};
+use studio_ui::egui::{ColorImage, TextureOptions};
 use studio_ui::harness::Harness;
-use studio_ui::theme::{self, Palette, Theme, strong};
-use studio_ui::{Command, CommandSet, Icon, Key, Panel, RichText, Shortcut, Ui, vec2};
+use studio_ui::theme::{self, Palette, Theme, space, strong};
+use studio_ui::{
+    Command, CommandSet, Icon, Key, Panel, RichText, Shortcut, TextureHandle, Ui, vec2,
+};
 
 fn commands() -> CommandSet {
     CommandSet::new([
@@ -134,6 +139,8 @@ struct State {
     names: [String; 1],
     texture: [Option<String>; 1],
     workspace: Workspace,
+    grid: GridState,
+    pictures: Option<Pictures>,
     margin: [i8; 2],
 }
 
@@ -164,6 +171,8 @@ impl State {
             names: ["Body".into()],
             texture: [Some("materials/car/paint_basecolor.png".into())],
             workspace: Workspace::new(),
+            grid: GridState::with_size(72.0),
+            pictures: None,
             margin: [12, 10],
         }
     }
@@ -541,6 +550,98 @@ impl TableSource for Assets {
     }
 }
 
+/// A small picture of every asset, made here instead of read from files.
+struct Pictures(Vec<TextureHandle>);
+
+impl Pictures {
+    fn new(ctx: &studio_ui::Context) -> Self {
+        let picture = |item: usize| {
+            let size = [[128, 128], [128, 72], [80, 128]][item % 3];
+            let hue = item as f32 * 0.17 % 1.0;
+            let pixels = (0..size[1]).flat_map(|y| {
+                (0..size[0]).map(move |x| {
+                    // A ball in front of a wall.
+                    let at = vec2(
+                        x as f32 - size[0] as f32 / 2.0,
+                        y as f32 - size[1] as f32 / 2.0,
+                    ) / 32.0;
+                    let light = if at.length() < 1.0 {
+                        let z = (1.0 - at.length_sq()).sqrt();
+                        ((-at.x - at.y + z) / 1.7).clamp(0.08, 1.0)
+                    } else {
+                        0.2 + 0.15 * (y as f32 / size[1] as f32)
+                    };
+                    let strong = if at.length() < 1.0 { 0.75 } else { 0.25 };
+                    studio_ui::egui::ecolor::Hsva::new(hue, strong, light, 1.0).into()
+                })
+            });
+            let image = ColorImage::new(size, pixels.collect());
+            ctx.load_texture(format!("asset {item}"), image, TextureOptions::LINEAR)
+        };
+        Self((0..FILES.len() * 3).map(picture).collect())
+    }
+}
+
+impl GridSource for Pictures {
+    fn count(&self) -> usize {
+        60
+    }
+    fn label(&self, item: usize) -> Cow<'_, str> {
+        let (name, _, _) = FILES[item % FILES.len()];
+        if item < FILES.len() {
+            name.into()
+        } else {
+            format!("v{}_{name}", item / FILES.len() + 1).into()
+        }
+    }
+    fn picture(&self, item: usize) -> Picture {
+        match self.0.get(item) {
+            _ if item % FILES.len() == 5 => Picture::None,
+            _ if item % 11 == 4 => Picture::Loading,
+            Some(texture) => Picture::Ready(texture.id(), texture.resolution_vec2()),
+            None => Picture::Loading,
+        }
+    }
+    fn icon(&self, item: usize) -> Icon {
+        Assets.icon(item % FILES.len()).unwrap_or(Icon::File)
+    }
+}
+
+/// The lists assets are found in: pictures, a table and the scene to put them.
+fn lists(ui: &mut Ui, s: &mut State) {
+    let pictures = s.pictures.take();
+    let pictures = pictures.unwrap_or_else(|| Pictures::new(ui.ctx()));
+    ui.horizontal(|ui| {
+        title(ui, "Pictures");
+        let _ = s.grid.size_slider(ui, "Picture size", 140.0);
+    });
+    let out = Grid::new("Pictures")
+        .height(250.0)
+        .drag_items()
+        .show(ui, &mut s.grid, &pictures);
+    if let Some(items) = out.drag_started {
+        let label = format!("{} assets", items.len());
+        drag::carry(ui, &out.response, items, label, Some(Icon::Image));
+    }
+    s.pictures = Some(pictures);
+    ui.add_space(space::M);
+    two_columns(ui, |columns| {
+        let list = [
+            Column::new("Name", 170.0),
+            Column::new("Kind", 80.0),
+            Column::number("Size", 90.0),
+        ];
+        let _ = Table::new("Files", &list).editable().drag_rows().show(
+            &mut columns[0],
+            &mut s.workspace.table,
+            &Assets,
+        );
+        let _ = Tree::new("Objects")
+            .accept(&|carried, _| carried.items::<usize>().is_some())
+            .show(&mut columns[1], &mut s.workspace.tree, &Scene);
+    });
+}
+
 struct Workspace {
     dock: Dock,
     tree: TreeState<usize>,
@@ -716,6 +817,63 @@ const PAGES: &[Page] = &[
             h.hold(Modifiers::NONE);
         },
         workspace,
+    ),
+    (
+        "own_window",
+        |h| {
+            h.state.workspace.dock.float("curves");
+            h.settle();
+        },
+        workspace,
+    ),
+    (
+        "lists",
+        |h| {
+            use studio_ui::Modifiers;
+            use studio_ui::accesskit::Role;
+            let kind = h.find(Role::ColumnHeader, "Kind").rect.center();
+            let size = h.find(Role::ColumnHeader, "Size").rect.center();
+            h.drag(kind, size + vec2(40.0, 0.0));
+            let name = h
+                .find(Role::GridCell, "asphalt_basecolor.png")
+                .rect
+                .center();
+            h.double_click_at(name);
+            h.type_text("asphalt_wet.png");
+            h.hold(Modifiers::NONE);
+        },
+        lists,
+    ),
+    (
+        "drag",
+        |h| {
+            use studio_ui::Modifiers;
+            use studio_ui::accesskit::Role;
+            let picture = |h: &Harness<State>, name: &str| {
+                h.find(Role::ListBoxOption, name).rect.center_top() + vec2(0.0, 50.0)
+            };
+            let first = picture(h, "hero_car.glb");
+            h.click_at(first);
+            h.hold(Modifiers::COMMAND);
+            for name in ["paint_basecolor.png", "tyre_roughness.png"] {
+                let at = picture(h, name);
+                h.click_at(at);
+            }
+            h.hold(Modifiers::NONE);
+            let to = h.find(Role::TreeItem, "Doors").rect.center();
+            h.drag_hold(first, to);
+        },
+        lists,
+    ),
+    (
+        "rectangle",
+        |h| {
+            use studio_ui::accesskit::Role;
+            let first = h.find(Role::ListBoxOption, "hero_car.glb").rect;
+            let to = h.find(Role::ListBoxOption, "engine_idle.wav").rect;
+            h.drag_hold(first.left_top() + vec2(1.0, 1.0), to.left_center());
+        },
+        lists,
     ),
     (
         "keyboard",

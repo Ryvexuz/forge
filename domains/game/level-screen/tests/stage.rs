@@ -11,7 +11,7 @@ use std::time::Duration;
 use foundation::vec::Vec3;
 use game_editor::session::Session;
 use gpu::{GpuContext, pollster, shared_context, wgpu};
-use level_screen::{LevelScreen, ScreenOutput, Stage};
+use level_screen::{Editor, LevelScreen, ScreenOutput, Stage};
 use studio_ui::egui::{Event, RawInput};
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::output::Tessellated;
@@ -270,7 +270,7 @@ fn the_picture_comes_back_with_a_new_graphics_device() {
         let mut output = window.output.borrow_mut();
         let size = [640, 360];
         for _ in 0..2 {
-            let drew = window.stage.draw(&mut output, &window.screen, size);
+            let drew = window.stage.draw(&mut output, &mut window.screen, size);
             assert!(drew.is_ok(), "{drew:?}");
             assert!(window.stage.picture().is_none());
         }
@@ -293,4 +293,116 @@ fn the_picture_comes_back_with_a_new_graphics_device() {
     keep(&game, "new device, game");
     assert!(state(&window) != then, "the game went on");
     assert!(changed(&after, &game) > 100_000);
+}
+
+const GRAPH: &str = r#"{
+  "format": "animation-graph", "version": 1,
+  "parameters": [{ "name": "speed", "type": "float", "default": 1 }, { "name": "hit", "type": "trigger" }],
+  "clips": [{ "name": "idle" }, { "name": "walk" }],
+  "machines": [{
+    "name": "body", "entry": "stand",
+    "states": [
+      { "name": "stand", "clip": "idle" },
+      { "name": "move", "blend_space": "gait" }
+    ],
+    "transitions": [
+      { "from": "stand", "to": "move", "when": [{ "param": "speed", "op": ">", "value": 0.1 }] },
+      { "from": "move", "to": "stand", "when": [{ "param": "speed", "op": "<=", "value": 0.1 }] },
+      { "from": "*", "to": "stand", "when": [{ "param": "hit", "op": "triggered" }] }
+    ]
+  }],
+  "blend_spaces": [{
+    "name": "gait", "axes": ["speed"],
+    "samples": [{ "clip": "idle", "at": [0] }, { "clip": "walk", "at": [1] }]
+  }],
+  "layers": [{ "name": "base", "machine": "body" }]
+}"#;
+
+#[test]
+fn a_figure_tries_the_animation_graph() {
+    let _gpu = serial();
+    let folder = Folder::new("figure");
+    std::fs::write(folder.0.join("models/guard.bsanim"), GRAPH).unwrap();
+    let mut window = Window::open(&folder);
+    window.screen.open_file("models/guard.bsanim");
+    let guard = Some("models/guard.glb".to_owned());
+    let Some(Editor::Graph(graph)) = window.screen.editor_of("models/guard.bsanim") else {
+        panic!("the graph is not open");
+    };
+    graph.try_on(guard);
+    while {
+        window.frame();
+        let trial = window.screen.graph().unwrap().trial();
+        trial.waiting() || trial.model().is_none()
+    } {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let first = window.settled();
+    keep(&first, "graph");
+    let trial = window.screen.graph().unwrap().trial();
+    assert_eq!(trial.problem, None);
+    // The picture of the figure only: the boxes beside it change, too.
+    let part = |image: &Image| {
+        let rows = (120..300).map(|y| y * image.width);
+        let pixels: Vec<Color32> = rows
+            .flat_map(|row| image.pixels[row + 300..row + 510].iter().copied())
+            .collect();
+        Image {
+            width: 210,
+            height: 180,
+            pixels,
+        }
+    };
+    let second = window.settled();
+    let moved = changed(&part(&first), &part(&second));
+    assert!(moved > 100, "it walks, but only {moved} pixels differ");
+}
+
+/// The effect burns in its panel, and the next file that shows takes over its
+/// part of the graphics card.
+#[test]
+fn a_particle_effect_burns_in_its_panel() {
+    let _gpu = serial();
+    let folder = Folder::new("burning");
+    std::fs::write(folder.0.join("models/guard.bsanim"), GRAPH).unwrap();
+    let campfire = vfx::READY_MADE[0].1;
+    for name in ["fire", "other"] {
+        std::fs::write(folder.0.join(format!("{name}.bsfx")), campfire).unwrap();
+    }
+    let mut window = Window::open(&folder);
+    // The middle of the panel in the middle.
+    let part = |image: &Image| {
+        let rows = (200..600).map(|y| y * image.width);
+        let pixels: Vec<Color32> = rows
+            .flat_map(|row| image.pixels[row + 560..row + 860].iter().copied())
+            .collect();
+        Image {
+            width: 300,
+            height: 400,
+            pixels,
+        }
+    };
+    let bright = |image: &Image| {
+        let hot = |c: &&Color32| c.r() > 200 && i32::from(c.r()) > i32::from(c.b()) + 60;
+        part(image).pixels.iter().filter(hot).count()
+    };
+    window.screen.open_file("fire.bsfx");
+    window.settled();
+    let first = window.settled();
+    keep(&first, "effect");
+    assert!(bright(&first) > 200, "{} pixels burn", bright(&first));
+    let second = window.settled();
+    let moved = changed(&part(&first), &part(&second));
+    keep(&second, "effect later");
+    assert!(moved > 1000, "it burns, but only {moved} pixels differ");
+
+    window.screen.open_file("models/guard.bsanim");
+    let graph = window.settled();
+    keep(&graph, "graph after effect");
+    assert!(bright(&graph) < 50, "{} pixels burn", bright(&graph));
+    window.screen.open_file("other.bsfx");
+    window.settled();
+    let again = window.settled();
+    keep(&again, "effect after graph");
+    assert!(bright(&again) > 200, "{} pixels burn", bright(&again));
 }
