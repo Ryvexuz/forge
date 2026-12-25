@@ -3515,6 +3515,7 @@ dependencies = [
  "foundation",
  "openusd",
  "openusd-schemas",
+ "reflect",
 ]
 
 [[package]]

@@ -179,8 +179,10 @@ impl Display {
         for note in self.show.take_notes() {
             eprintln!("warning: {note}");
         }
-        let frame = self.show.frame(&game.picture(), size, seconds);
-        let error = match scene.render(&frame, size.0, size.1) {
+        let shown = self.show.frame(&game.picture(), size, seconds, |frame| {
+            scene.render(frame, size.0, size.1)
+        });
+        let error = match shown {
             // Without an image from the compositor there is no vsync to wait for either.
             Ok(false) => {
                 std::thread::sleep(HIDDEN);

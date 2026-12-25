@@ -5,7 +5,7 @@ use super::super::{BiomeTheme, LevelBiome};
 use super::{ALERT, Vec3, linear};
 use gpu::scene::{
     Clouds, Cover, Environment, Fog, Material, Post, Projection, Sky, Sun, Surface, SurfaceTexture,
-    Texture,
+    Texture, Tone,
 };
 use std::f32::consts::PI;
 use std::sync::OnceLock;
@@ -323,6 +323,8 @@ impl Look {
                 }),
                 ground: self.bounce.map(|v| v * 1.3),
                 ambient: self.ambient,
+                tint: 1.0,
+                panorama: None,
             },
             fog: Fog {
                 start,
@@ -333,6 +335,7 @@ impl Look {
             },
             post: Post {
                 exposure: 1.0,
+                tone: Tone::Neutral,
                 bloom,
                 saturation,
                 contrast,

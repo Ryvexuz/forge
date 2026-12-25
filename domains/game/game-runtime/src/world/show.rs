@@ -1,19 +1,19 @@
 //! Hands a [`Picture`] to the renderer in `gpu::scene`.
 //!
-//! That renderer does not read model files yet, so this turns their triangles and plain material
-//! colours into its meshes. Models that play a clip are bent here, on the CPU. Textures of models
-//! and of the sky are not drawn; [`Show::take_notes`] says so once for each level.
+//! The renderer reads the models of a level itself. This keeps the ones that the next level uses
+//! too, and says once for each level what is not in the picture; see [`Show::take_notes`].
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use foundation::vec::Vec3;
+use game_script::EntityId;
 use gpu::scene::{
-    Camera, Clouds, Cone, Environment, Frame, Instance, Material, Mesh, PointLight, SceneRenderer,
-    Soup, Surface, Vertex, World,
+    Camera, Clouds, Cone, Environment, Frame, Instance, Material, Mesh, ModelId, Panorama, Placed,
+    PointLight, SceneRenderer, Surface, Surrounded, Vertex, World,
 };
 use live_link::level_document::{LightKind, Sky};
-use scene::gltf::{GlbAlphaMode, GlbMaterial, GlbPrimitive, import_glb};
 
 use super::game::Game;
 use super::ground::Ground;
@@ -26,29 +26,21 @@ use super::project::LoadedLevel;
 const SUN: f32 = 1.6;
 /// The format's default sky strength, which the renderer calls 1.
 const SKY: f32 = 0.3;
+/// Images for which a model has to keep its place to count as standing still again.
+const SETTLED: u8 = 60;
 /// Radius of a lamp in metres. The format does not have one.
 const LAMP: f32 = 0.05;
-
-/// A piece of a model with one material.
-struct Part {
-    mesh: u32,
-    material: u32,
-    bent: Option<Bent>,
-}
-
-/// What a clip needs to bend a piece: three corners for each triangle.
-struct Bent {
-    corners: Vec<(Vertex, [u16; 4], [f32; 4])>,
-}
 
 /// What the renderer has of a level, and room for what changes in every frame.
 #[derive(Default)]
 pub struct Show {
     level: Option<Rc<LoadedLevel>>,
-    models: BTreeMap<String, Vec<Part>>,
+    models: BTreeMap<String, (Arc<Model>, ModelId)>,
     ground: Option<Instance>,
-    instances: Vec<Instance>,
-    soups: Vec<Soup>,
+    /// Whether a picture surrounds the level.
+    surrounded: bool,
+    /// Where each entity was last drawn, and for how many images it has been there.
+    stood: BTreeMap<EntityId, (Rows, u8)>,
     lights: Vec<PointLight>,
     letters: Letters,
     notes: Vec<String>,
@@ -65,15 +57,74 @@ impl Show {
         {
             return Ok(());
         }
-        let world = self.build(level)?;
+        self.take_models(level, renderer)?;
+        self.ground = None;
+        let mut world = World::default();
+        if let Some(ground) = &level.ground {
+            world.meshes.push(ground_mesh(ground));
+            world.materials.push(Material::from(Surface {
+                base_color: [0.16, 0.20, 0.09],
+                accent: Some([0.24, 0.22, 0.13]),
+                roughness: 0.95,
+                ..Surface::default()
+            }));
+            self.ground = Some(Instance::at(0, 0, [0.0; 3]));
+        }
         renderer.load(&world).map_err(|e| e.to_string())?;
+        let panorama = match &level.document.world.sky.texture {
+            Some(name) => {
+                let bytes = level
+                    .textures
+                    .get(name)
+                    .ok_or("it is not loaded".to_owned());
+                let read = bytes.and_then(|bytes| Panorama::from_file(bytes));
+                Some(read.map_err(|e| format!("sky `{name}`: {e}"))?)
+            }
+            None => None,
+        };
+        self.surrounded = panorama.is_some();
+        let set = renderer.set_panorama(panorama.as_ref());
+        set.map_err(|e| e.to_string())?;
         self.level = Some(level.clone());
         Ok(())
+    }
+
+    /// Uploads the models that the renderer does not have yet and frees those not used any more.
+    fn take_models(
+        &mut self,
+        level: &LoadedLevel,
+        renderer: &mut SceneRenderer,
+    ) -> Result<(), String> {
+        let mut old: Vec<_> = std::mem::take(&mut self.models).into_values().collect();
+        let mut result = Ok(());
+        for (name, model) in &level.models {
+            let kept = old.iter().position(|(has, _)| Arc::ptr_eq(has, model));
+            let id = match kept.map(|at| old.swap_remove(at)) {
+                Some((_, id)) => Ok(id),
+                None => gpu::scene::Model::from_document(&model.document)
+                    .and_then(|look| renderer.add_model(&look).map_err(|e| e.to_string())),
+            };
+            match id {
+                Ok(id) => {
+                    self.models.insert(name.clone(), (model.clone(), id));
+                }
+                Err(e) => {
+                    result = Err(format!("model `{name}`: {e}"));
+                    break;
+                }
+            }
+        }
+        for (_, id) in old {
+            renderer.remove_model(id);
+        }
+        result
     }
 
     /// Makes the next [`Show::sync`] upload the level again, for a new renderer.
     pub fn forget(&mut self) {
         self.level = None;
+        self.models.clear();
+        self.stood.clear();
     }
 
     /// What is in the level but not in the picture.
@@ -81,71 +132,36 @@ impl Show {
         std::mem::take(&mut self.notes)
     }
 
-    fn build(&mut self, level: &LoadedLevel) -> Result<World, String> {
-        self.models.clear();
-        self.ground = None;
-        let mut world = World {
-            // For ground and for pieces that name no material.
-            materials: vec![Material::default()],
-            ..World::default()
-        };
-        for (name, model) in &level.models {
-            let (parts, textured) =
-                add_model(&mut world, model).map_err(|e| format!("model `{name}`: {e}"))?;
-            self.models.insert(name.clone(), parts);
-            if textured {
-                self.notes.push(format!(
-                    "model `{name}` is drawn without its textures, which the renderer cannot read yet"
-                ));
-            }
-        }
-        if let Some(ground) = &level.ground {
-            let mesh = world.meshes.len() as u32;
-            world.meshes.push(ground_mesh(ground));
-            let material = world.materials.len() as u32;
-            world.materials.push(Material::from(Surface {
-                base_color: [0.16, 0.20, 0.09],
-                accent: Some([0.24, 0.22, 0.13]),
-                roughness: 0.95,
-                ..Surface::default()
-            }));
-            self.ground = Some(Instance::at(mesh, material, [0.0; 3]));
-        }
-        if let Some(texture) = &level.document.world.sky.texture {
-            self.notes.push(format!(
-                "the sky is drawn in its two colours instead of `{texture}`, which the renderer cannot show yet"
-            ));
-        }
-        Ok(world)
-    }
-
-    /// Describes one image of `width` by `height` pixels. `seconds` moves the clouds.
-    pub fn frame(
+    /// Draws one image of `width` by `height` pixels with `draw`. `seconds` moves the clouds.
+    pub fn frame<R>(
         &mut self,
         picture: &Picture<'_>,
         (width, height): (u32, u32),
         seconds: f32,
-    ) -> Frame<'_> {
-        self.instances.clear();
-        self.instances.extend(self.ground);
-        self.soups.clear();
-        for shown in &picture.models {
-            // A level loads only with every model it uses.
-            for part in self.models.get(shown.model).into_iter().flatten() {
-                match (&part.bent, &shown.joints) {
-                    (Some(bent), Some(joints)) => self.soups.push(Soup {
-                        material: part.material,
-                        vertices: bent.posed(&shown.place, joints),
-                    }),
-                    _ => self.instances.push(Instance {
-                        mesh: part.mesh,
-                        material: part.material,
-                        transform: shown.place,
-                    }),
-                }
-            }
-        }
+        draw: impl FnOnce(&Frame<'_>) -> R,
+    ) -> R {
+        let before = std::mem::take(&mut self.stood);
+        let models: Vec<Placed> = picture
+            .models
+            .iter()
+            .filter_map(|shown| {
+                // A level loads only with every model it uses.
+                let (_, id) = self.models.get(shown.model)?;
+                let images = match before.get(&shown.entity) {
+                    Some((place, images)) if *place == shown.place => images.saturating_add(1),
+                    Some(_) => 0,
+                    None => SETTLED,
+                };
+                self.stood.insert(shown.entity, (shown.place, images));
+                Some(Placed {
+                    joints: shown.joints.as_deref().unwrap_or_default(),
+                    still: images >= SETTLED && shown.joints.is_none(),
+                    ..Placed::new(*id, shown.place)
+                })
+            })
+            .collect();
         let mut environment = environment(picture);
+        environment.sky.panorama = self.surrounded.then(Surrounded::default);
         let mut sun = picture.sun.is_some();
         self.lights.clear();
         for light in &picture.lights {
@@ -193,16 +209,16 @@ impl Show {
             fov_y: view.fov_y,
             near: view.near,
         };
-        Frame {
+        draw(&Frame {
             time: seconds,
-            instances: &self.instances,
-            soups: &self.soups,
+            models: &models,
+            instances: self.ground.as_slice(),
             lights: &self.lights,
             overlay: self
                 .letters
                 .draw(&picture.lines, width as usize, height as usize),
             ..Frame::new(camera, environment)
-        }
+        })
     }
 }
 
@@ -247,96 +263,6 @@ fn environment(picture: &Picture<'_>) -> Environment {
     out
 }
 
-/// Adds the meshes and materials of a model. Also returns whether it has textures.
-fn add_model(world: &mut World, model: &Model) -> Result<(Vec<Part>, bool), String> {
-    let document = import_glb(&model.glb).map_err(|e| e.to_string())?;
-    let first = world.materials.len() as u32;
-    world
-        .materials
-        .extend(document.materials.iter().map(material));
-    let mut parts = Vec::new();
-    for node in &document.nodes {
-        let Some(mesh) = node.mesh.and_then(|mesh| document.meshes.get(mesh)) else {
-            continue;
-        };
-        // The joints alone place what hangs on a skeleton.
-        let place: Option<Rows> = node
-            .skin
-            .is_none()
-            .then(|| std::array::from_fn(|row| node.world_matrix[row].map(|v| v as f32)));
-        for primitive in &mesh.primitives {
-            let vertices = vertices(primitive, place.as_ref());
-            let skinned = node.skin.is_some()
-                && primitive.joints.len() == vertices.len()
-                && primitive.weights.len() == vertices.len();
-            let bent = skinned.then(|| Bent {
-                corners: primitive
-                    .indices
-                    .iter()
-                    .map(|&index| {
-                        let index = index as usize;
-                        (
-                            vertices[index],
-                            primitive.joints[index],
-                            primitive.weights[index],
-                        )
-                    })
-                    .collect(),
-            });
-            parts.push(Part {
-                mesh: world.meshes.len() as u32,
-                material: primitive.material.map_or(0, |m| first + m as u32),
-                bent,
-            });
-            world.meshes.push(Mesh {
-                vertices,
-                indices: primitive.indices.clone(),
-            });
-        }
-    }
-    Ok((parts, !document.textures.is_empty()))
-}
-
-fn material(from: &GlbMaterial) -> Material {
-    let [r, g, b, alpha] = from.base_color_factor;
-    Material {
-        opacity: if from.alpha_mode == GlbAlphaMode::Blend {
-            alpha
-        } else {
-            1.0
-        },
-        ..Material::from(Surface {
-            base_color: [r, g, b],
-            roughness: from.roughness_factor,
-            metallic: from.metallic_factor,
-            emissive: from.emissive_factor,
-            ..Surface::default()
-        })
-    }
-}
-
-fn vertices(primitive: &GlbPrimitive, place: Option<&Rows>) -> Vec<Vertex> {
-    let positions = &primitive.positions;
-    let normals = if primitive.normals.len() == positions.len() {
-        primitive.normals.clone()
-    } else {
-        smooth_normals(positions, &primitive.indices)
-    };
-    let corners = positions.iter().zip(normals).enumerate();
-    corners
-        .map(|(index, (position, normal))| {
-            let mut vertex = match place {
-                Some(rows) => moved(rows, *position, normal),
-                None => Vertex::new(*position, normal),
-            };
-            if let Some(uv) = primitive.texcoords.get(index) {
-                vertex.uv = *uv;
-            }
-            vertex
-        })
-        .collect()
-}
-
 fn smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
     let mut sums = vec![Vec3::ZERO; positions.len()];
     for corners in indices.as_chunks::<3>().0 {
@@ -358,63 +284,6 @@ fn smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
         .collect()
 }
 
-/// Moves a corner by an affine matrix. The normal gets the matrix that keeps it at right angles to
-/// its surface when the scale is uneven.
-fn moved(rows: &Rows, position: [f32; 3], normal: [f32; 3]) -> Vertex {
-    let [x, y, z] = rows.map(|[a, b, c, _]| Vec3::new(a, b, c));
-    let p = Vec3::from_array(position);
-    let n = Vec3::from_array(normal);
-    let turned = Vec3::new(y.cross(z).dot(n), z.cross(x).dot(n), x.cross(y).dot(n));
-    let mirrored = x.dot(y.cross(z)) < 0.0;
-    let length = turned.length();
-    let turned = if length > 0.0 {
-        turned * (if mirrored { -1.0 } else { 1.0 } / length)
-    } else {
-        n
-    };
-    let at = [
-        x.dot(p) + rows[0][3],
-        y.dot(p) + rows[1][3],
-        z.dot(p) + rows[2][3],
-    ];
-    Vertex::new(at, turned.to_array())
-}
-
-impl Bent {
-    /// World-space triangles of the piece in the pose that `joints` describe.
-    fn posed(&self, place: &Rows, joints: &[Rows]) -> Vec<Vertex> {
-        let joints: Vec<Rows> = joints.iter().map(|joint| after(place, joint)).collect();
-        let bend = |(vertex, on, weights): &(Vertex, [u16; 4], [f32; 4])| {
-            let mut mixed: Rows = [[0.0; 4]; 3];
-            let total: f32 = weights.iter().sum();
-            for (joint, weight) in on.iter().zip(weights) {
-                // Files are checked for this when they load.
-                let Some(joint) = joints.get(usize::from(*joint)) else {
-                    continue;
-                };
-                for (out, row) in mixed.iter_mut().flatten().zip(joint.iter().flatten()) {
-                    *out += row * weight / total.max(1e-6);
-                }
-            }
-            Vertex {
-                uv: vertex.uv,
-                ..moved(&mixed, vertex.position, vertex.normal)
-            }
-        };
-        self.corners.iter().map(bend).collect()
-    }
-}
-
-/// The matrix that does what `first` does and then what `then` does.
-fn after(then: &Rows, first: &Rows) -> Rows {
-    std::array::from_fn(|row| {
-        std::array::from_fn(|column| {
-            let turned: f32 = (0..3).map(|k| then[row][k] * first[k][column]).sum();
-            turned + if column == 3 { then[row][3] } else { 0.0 }
-        })
-    })
-}
-
 fn ground_mesh(ground: &Ground) -> Mesh {
     let triangles = ground.triangles();
     let positions: Vec<[f32; 3]> = triangles.vertices.iter().map(|v| v.to_array()).collect();
@@ -424,50 +293,5 @@ fn ground_mesh(ground: &Ground) -> Mesh {
     Mesh {
         vertices: vertices.map(|(p, n)| Vertex::new(p, n)).collect(),
         indices,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normals_stay_upright_on_their_surface() {
-        // Twice as wide as high: the normal of a 45 degree slope leans towards the height.
-        let wide: Rows = [
-            [2.0, 0.0, 0.0, 5.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-        ];
-        let vertex = moved(&wide, [1.0, 1.0, 0.0], [1.0, 1.0, 0.0]);
-        assert_eq!(vertex.position, [7.0, 1.0, 0.0]);
-        let along = Vec3::new(2.0, -1.0, 0.0);
-        let normal = Vec3::from_array(vertex.normal);
-        assert!(normal.dot(along).abs() < 1e-6 && normal.y > normal.x);
-        // Mirroring turns triangles inside out but not the outside of the thing.
-        let mut mirrored = wide;
-        mirrored[0][0] = -2.0;
-        assert!(moved(&mirrored, [1.0; 3], [1.0, 0.0, 0.0]).normal[0] < 0.0);
-    }
-
-    #[test]
-    fn matrices_are_applied_in_order() {
-        let up: Rows = [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 3.0],
-            [0.0, 0.0, 1.0, 0.0],
-        ];
-        let mut double = up;
-        double[0][0] = 2.0;
-        double[1] = [0.0, 2.0, 0.0, 0.0];
-        double[2][2] = 2.0;
-        assert_eq!(
-            moved(&after(&double, &up), [0.0; 3], [0.0, 1.0, 0.0]).position,
-            [0.0, 6.0, 0.0]
-        );
-        assert_eq!(
-            moved(&after(&up, &double), [0.0; 3], [0.0, 1.0, 0.0]).position,
-            [0.0, 3.0, 0.0]
-        );
     }
 }

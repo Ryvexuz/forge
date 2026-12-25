@@ -11,6 +11,7 @@ use crate::json::{self, Value};
 use crate::math::{Quat, Vec3};
 use crate::scene::{Mesh, Scene};
 use crate::transform::Transform;
+use reflect::base64_codec::{self, Alphabet, Padding};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +38,11 @@ pub enum GltfError {
         node: usize,
     },
     Hierarchy(HierarchyError),
+    /// A buffer or image outside the file could not be read.
+    Resource {
+        uri: String,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for GltfError {
@@ -620,10 +626,114 @@ pub enum GlbAlphaMode {
     Blend,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `KHR_texture_transform`: scale, then turn, then move the coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlbTextureTransform {
+    pub offset: [f32; 2],
+    /// Radians, counter-clockwise in a picture whose rows run downwards.
+    pub rotation: f32,
+    pub scale: [f32; 2],
+}
+
+impl Default for GlbTextureTransform {
+    fn default() -> Self {
+        Self { offset: [0.0; 2], rotation: 0.0, scale: [1.0; 2] }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlbTextureInfo {
     pub index: usize,
     pub tex_coord: u32,
+    pub transform: GlbTextureTransform,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GlbWrap {
+    #[default]
+    Repeat,
+    Mirror,
+    Clamp,
+}
+
+/// How a texture is read. `Default` is what glTF asks for when a texture names no sampler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct GlbSampler {
+    /// Along U and V.
+    pub wrap: [GlbWrap; 2],
+    /// Magnified texels stay square.
+    pub nearest_mag: bool,
+    /// The nearest texel of a mip level instead of a blend of four.
+    pub nearest_min: bool,
+    /// The nearest mip level instead of a blend of two.
+    pub nearest_mip: bool,
+    /// Only the full-size picture is read.
+    pub no_mips: bool,
+}
+
+/// `KHR_materials_clearcoat`.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct GlbClearcoat {
+    pub factor: f32,
+    pub texture: Option<GlbTextureInfo>,
+    pub roughness: f32,
+    pub roughness_texture: Option<GlbTextureInfo>,
+    pub normal_texture: Option<GlbTextureInfo>,
+    pub normal_scale: f32,
+}
+
+/// `KHR_materials_sheen`.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct GlbSheen {
+    pub color: [f32; 3],
+    pub color_texture: Option<GlbTextureInfo>,
+    pub roughness: f32,
+    pub roughness_texture: Option<GlbTextureInfo>,
+}
+
+/// `KHR_materials_specular`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlbSpecular {
+    pub factor: f32,
+    pub texture: Option<GlbTextureInfo>,
+    pub color: [f32; 3],
+    pub color_texture: Option<GlbTextureInfo>,
+}
+
+/// `KHR_materials_transmission`.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct GlbTransmission {
+    pub factor: f32,
+    pub texture: Option<GlbTextureInfo>,
+}
+
+/// `KHR_materials_volume`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlbVolume {
+    pub thickness: f32,
+    pub texture: Option<GlbTextureInfo>,
+    /// Infinite when nothing is absorbed.
+    pub attenuation_distance: f32,
+    pub attenuation_color: [f32; 3],
+}
+
+/// `KHR_materials_anisotropy`.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct GlbAnisotropy {
+    pub strength: f32,
+    /// Radians from the tangent.
+    pub rotation: f32,
+    pub texture: Option<GlbTextureInfo>,
+}
+
+/// `KHR_materials_iridescence`. Thickness is in nanometres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlbIridescence {
+    pub factor: f32,
+    pub texture: Option<GlbTextureInfo>,
+    pub ior: f32,
+    pub thickness: [f32; 2],
+    pub thickness_texture: Option<GlbTextureInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -643,6 +753,19 @@ pub struct GlbMaterial {
     pub alpha_mode: GlbAlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
+    /// `KHR_materials_unlit`.
+    pub unlit: bool,
+    /// `KHR_materials_emissive_strength`.
+    pub emissive_strength: f32,
+    /// `KHR_materials_ior`.
+    pub ior: f32,
+    pub clearcoat: Option<GlbClearcoat>,
+    pub sheen: Option<GlbSheen>,
+    pub specular: Option<GlbSpecular>,
+    pub transmission: Option<GlbTransmission>,
+    pub volume: Option<GlbVolume>,
+    pub anisotropy: Option<GlbAnisotropy>,
+    pub iridescence: Option<GlbIridescence>,
 }
 
 impl Default for GlbMaterial {
@@ -663,6 +786,16 @@ impl Default for GlbMaterial {
             alpha_mode: GlbAlphaMode::Opaque,
             alpha_cutoff: 0.5,
             double_sided: false,
+            unlit: false,
+            emissive_strength: 1.0,
+            ior: 1.5,
+            clearcoat: None,
+            sheen: None,
+            specular: None,
+            transmission: None,
+            volume: None,
+            anisotropy: None,
+            iridescence: None,
         }
     }
 }
@@ -675,22 +808,38 @@ pub struct GlbImage {
     pub data: Vec<u8>,
 }
 
+/// What one morph target adds to each vertex at full weight. A part the file leaves out is empty.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct GlbMorphTarget {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub tangents: Vec<[f32; 3]>,
+}
+
+/// Triangles with one material. An attribute the file leaves out is empty.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlbPrimitive {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub texcoords: Vec<[f32; 2]>,
+    /// The second set of texture coordinates.
+    pub texcoords_1: Vec<[f32; 2]>,
+    /// Linear, multiplied with the base colour.
+    pub colors: Vec<[f32; 4]>,
     pub tangents: Vec<[f32; 4]>,
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
     pub material: Option<usize>,
+    pub morph_targets: Vec<GlbMorphTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlbMesh {
     pub name: Option<String>,
     pub primitives: Vec<GlbPrimitive>,
+    /// Weight of each morph target at rest.
+    pub morph_weights: Vec<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -699,8 +848,19 @@ pub struct GlbNode {
     pub parent: Option<usize>,
     pub mesh: Option<usize>,
     pub skin: Option<usize>,
+    /// Replaces the mesh's own [`GlbMesh::morph_weights`].
+    pub morph_weights: Option<Vec<f32>>,
     pub local_matrix: [[f64; 4]; 4],
     pub world_matrix: [[f64; 4]; 4],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbSkin {
+    pub name: Option<String>,
+    /// Nodes, in the order the vertices count them.
+    pub joints: Vec<usize>,
+    /// For each joint, rows of the matrix from the mesh at rest to the joint.
+    pub inverse_bind: Vec<[[f64; 4]; 4]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -718,7 +878,12 @@ pub struct GlbDocument {
     pub nodes: Vec<GlbNode>,
     pub materials: Vec<GlbMaterial>,
     pub textures: Vec<Option<usize>>,
+    /// One for each texture.
+    pub samplers: Vec<GlbSampler>,
     pub images: Vec<GlbImage>,
+    pub skins: Vec<GlbSkin>,
+    /// Whether each node belongs to the scene the file opens with.
+    pub shown: Vec<bool>,
     pub vrm: Option<GlbVrmMetadata>,
 }
 
@@ -779,12 +944,24 @@ struct GlbView {
 }
 
 struct GlbAccessor {
+    source: GlbSource,
+    kind: String,
+    normalized: bool,
+    sparse: Option<GlbSparse>,
+}
+
+/// Elements that replace those of the accessor they belong to.
+struct GlbSparse {
+    indices: GlbSource,
+    values: GlbSource,
+}
+
+/// Where elements lie in the buffer.
+struct GlbSource {
     view: Option<usize>,
     offset: usize,
     component: usize,
     count: usize,
-    kind: String,
-    normalized: bool,
 }
 
 fn glb_component_size(comp: usize) -> Option<usize> {
@@ -811,7 +988,7 @@ fn glb_type_lanes(kind: &str) -> Option<usize> {
 
 fn glb_accessor_elem<'a>(
     acc_idx: usize,
-    acc: &GlbAccessor,
+    acc: &GlbSource,
     views: &[GlbView],
     bin: &'a [u8],
     item: usize,
@@ -881,40 +1058,118 @@ fn glb_decode_f32(raw: &[u8], comp: usize, normalized: bool) -> f32 {
     }
 }
 
+/// Hands every element of an accessor to `put`, first the dense ones and then those that replace
+/// them. Elements without a buffer view are zero and stay out.
+fn glb_each_elem<'a>(
+    acc_idx: usize,
+    acc: &GlbAccessor,
+    views: &[GlbView],
+    bin: &'a [u8],
+    lanes: usize,
+    mut put: impl FnMut(usize, &'a [u8]) -> Result<(), GltfError>,
+) -> Result<(), GltfError> {
+    let comp_size = glb_component_size(acc.source.component)
+        .ok_or_else(|| bad_accessor(acc_idx, "unsupported componentType"))?;
+    if acc.source.view.is_some() {
+        for i in 0..acc.source.count {
+            if let Some(raw) = glb_accessor_elem(acc_idx, &acc.source, views, bin, i, comp_size, lanes)? {
+                put(i, raw)?;
+            }
+        }
+    }
+    let Some(GlbSparse { indices, values }) = &acc.sparse else {
+        return Ok(());
+    };
+    if !matches!(indices.component, 5121 | 5123 | 5125) {
+        return Err(bad_accessor(acc_idx, "sparse indices must be unsigned"));
+    }
+    let index_size = glb_component_size(indices.component).unwrap();
+    for i in 0..indices.count {
+        let at = glb_accessor_elem(acc_idx, indices, views, bin, i, index_size, 1)?;
+        let raw = glb_accessor_elem(acc_idx, values, views, bin, i, comp_size, lanes)?;
+        let (Some(at), Some(raw)) = (at, raw) else {
+            return Err(bad_accessor(acc_idx, "sparse part without bufferView"));
+        };
+        let at = glb_index(at, indices.component) as usize;
+        if at >= acc.source.count {
+            return Err(bad_accessor(acc_idx, "sparse index >= count"));
+        }
+        put(at, raw)?;
+    }
+    Ok(())
+}
+
+fn glb_index(raw: &[u8], component: usize) -> u32 {
+    match component {
+        5121 => u32::from(raw[0]),
+        5123 => u32::from(u16::from_le_bytes([raw[0], raw[1]])),
+        _ => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+    }
+}
+
+/// The accessor, once the end of what it claims to hold is known to be in the file. Only then is
+/// it safe to make room for `count` elements.
+fn glb_checked<'a>(
+    acc_idx: usize,
+    accessors: &'a [GlbAccessor],
+    views: &[GlbView],
+    bin: &[u8],
+) -> Result<(&'a GlbAccessor, usize), GltfError> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or(GltfError::BadIndex { kind: "accessor", index: acc_idx })?;
+    let lanes = glb_type_lanes(&acc.kind).ok_or_else(|| bad_accessor(acc_idx, "unsupported type"))?;
+    let comp_size = glb_component_size(acc.source.component)
+        .ok_or_else(|| bad_accessor(acc_idx, "unsupported componentType"))?;
+    if acc.source.count > 0 {
+        let _ = glb_accessor_elem(acc_idx, &acc.source, views, bin, acc.source.count - 1, comp_size, lanes)?;
+    }
+    if acc.source.view.is_none() && acc.source.count > GLB_MAX_IMPLIED {
+        return Err(bad_accessor(acc_idx, "too many elements without a bufferView"));
+    }
+    Ok((acc, lanes))
+}
+
+/// Most elements an accessor may leave to be zero. Nothing in the file bounds that number.
+const GLB_MAX_IMPLIED: usize = 1 << 24;
+
 fn glb_read_f32_vec<const N: usize>(
     acc_idx: usize,
     accessors: &[GlbAccessor],
     views: &[GlbView],
     bin: &[u8],
 ) -> Result<Vec<[f32; N]>, GltfError> {
-    let acc = accessors
-        .get(acc_idx)
-        .ok_or(GltfError::BadIndex { kind: "accessor", index: acc_idx })?;
-    let lanes = glb_type_lanes(&acc.kind).ok_or_else(|| bad_accessor(acc_idx, "unsupported type"))?;
-    let comp_size = glb_component_size(acc.component)
-        .ok_or_else(|| bad_accessor(acc_idx, "unsupported componentType"))?;
+    let (acc, lanes) = glb_checked(acc_idx, accessors, views, bin)?;
     if lanes != N {
         return Err(bad_accessor(acc_idx, "unexpected accessor lane count"));
     }
-    // Check last element range before reserving `acc.count` items.
-    if acc.count > 0 {
-        let _ = glb_accessor_elem(acc_idx, acc, views, bin, acc.count - 1, comp_size, lanes)?;
-    }
-    let mut out = Vec::with_capacity(acc.count);
-    for i in 0..acc.count {
-        let mut item = [0.0_f32; N];
-        if let Some(raw) = glb_accessor_elem(acc_idx, acc, views, bin, i, comp_size, lanes)? {
-            for (k, slot) in item.iter_mut().enumerate() {
-                let f = glb_decode_f32(&raw[k * comp_size..(k + 1) * comp_size], acc.component, acc.normalized);
-                if !f.is_finite() {
-                    return Err(bad_accessor(acc_idx, "non-finite attribute value"));
-                }
-                *slot = f;
+    let comp_size = glb_component_size(acc.source.component).unwrap();
+    let mut out = vec![[0.0_f32; N]; acc.source.count];
+    glb_each_elem(acc_idx, acc, views, bin, lanes, |i, raw| {
+        for (k, slot) in out[i].iter_mut().enumerate() {
+            let f = glb_decode_f32(&raw[k * comp_size..(k + 1) * comp_size], acc.source.component, acc.normalized);
+            if !f.is_finite() {
+                return Err(bad_accessor(acc_idx, "non-finite attribute value"));
             }
+            *slot = f;
         }
-        out.push(item);
-    }
+        Ok(())
+    })?;
     Ok(out)
+}
+
+/// Colours of three or four channels.
+fn glb_read_colors(
+    acc_idx: usize,
+    accessors: &[GlbAccessor],
+    views: &[GlbView],
+    bin: &[u8],
+) -> Result<Vec<[f32; 4]>, GltfError> {
+    if accessors.get(acc_idx).is_some_and(|acc| acc.kind == "VEC3") {
+        let colors = glb_read_f32_vec::<3>(acc_idx, accessors, views, bin)?;
+        return Ok(colors.into_iter().map(|[r, g, b]| [r, g, b, 1.0]).collect());
+    }
+    glb_read_f32_vec::<4>(acc_idx, accessors, views, bin)
 }
 
 fn glb_read_u16_vec4(
@@ -923,33 +1178,21 @@ fn glb_read_u16_vec4(
     views: &[GlbView],
     bin: &[u8],
 ) -> Result<Vec<[u16; 4]>, GltfError> {
-    let acc = accessors
-        .get(acc_idx)
-        .ok_or(GltfError::BadIndex { kind: "accessor", index: acc_idx })?;
-    let comp_size = glb_component_size(acc.component)
-        .ok_or_else(|| bad_accessor(acc_idx, "unsupported JOINTS componentType"))?;
-    if acc.kind != "VEC4" {
+    let (acc, lanes) = glb_checked(acc_idx, accessors, views, bin)?;
+    if lanes != 4 {
         return Err(bad_accessor(acc_idx, "JOINTS_0 must be VEC4"));
     }
-    if acc.count > 0 {
-        let _ = glb_accessor_elem(acc_idx, acc, views, bin, acc.count - 1, comp_size, 4)?;
+    if !matches!(acc.source.component, 5121 | 5123 | 5125) {
+        return Err(bad_accessor(acc_idx, "JOINTS_0 must be integer"));
     }
-    let mut out = Vec::with_capacity(acc.count);
-    for i in 0..acc.count {
-        let mut item = [0_u16; 4];
-        if let Some(raw) = glb_accessor_elem(acc_idx, acc, views, bin, i, comp_size, 4)? {
-            for (k, slot) in item.iter_mut().enumerate() {
-                let s = &raw[k * comp_size..(k + 1) * comp_size];
-                *slot = match acc.component {
-                    5121 => u16::from(s[0]),
-                    5123 => u16::from_le_bytes([s[0], s[1]]),
-                    5125 => u32::from_le_bytes([s[0], s[1], s[2], s[3]]).min(u32::from(u16::MAX)) as u16,
-                    _ => return Err(bad_accessor(acc_idx, "JOINTS_0 must be integer")),
-                };
-            }
+    let comp_size = glb_component_size(acc.source.component).unwrap();
+    let mut out = vec![[0_u16; 4]; acc.source.count];
+    glb_each_elem(acc_idx, acc, views, bin, lanes, |i, raw| {
+        for (slot, raw) in out[i].iter_mut().zip(raw.chunks_exact(comp_size)) {
+            *slot = glb_index(raw, acc.source.component).min(u32::from(u16::MAX)) as u16;
         }
-        out.push(item);
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -960,31 +1203,44 @@ fn glb_read_indices(
     bin: &[u8],
     vert_count: usize,
 ) -> Result<Vec<u32>, GltfError> {
-    let acc = accessors
-        .get(acc_idx)
-        .ok_or(GltfError::BadIndex { kind: "accessor", index: acc_idx })?;
-    if acc.kind != "SCALAR" || !matches!(acc.component, 5121 | 5123 | 5125) {
+    let (acc, _) = glb_checked(acc_idx, accessors, views, bin)?;
+    if acc.kind != "SCALAR" || !matches!(acc.source.component, 5121 | 5123 | 5125) {
         return Err(bad_accessor(acc_idx, "index accessor must be unsigned SCALAR"));
     }
-    let comp_size = glb_component_size(acc.component).unwrap();
-    if acc.count > 0 {
-        let _ = glb_accessor_elem(acc_idx, acc, views, bin, acc.count - 1, comp_size, 1)?;
+    if acc.source.view.is_none() && acc.sparse.is_none() && acc.source.count > 0 {
+        return Err(bad_accessor(acc_idx, "indices missing bufferView"));
     }
-    let mut out = Vec::with_capacity(acc.count);
-    for i in 0..acc.count {
-        let raw = glb_accessor_elem(acc_idx, acc, views, bin, i, comp_size, 1)?
-            .ok_or_else(|| bad_accessor(acc_idx, "indices missing bufferView"))?;
-        let idx = match acc.component {
-            5121 => u32::from(raw[0]),
-            5123 => u32::from(u16::from_le_bytes([raw[0], raw[1]])),
-            _ => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-        };
-        if (idx as usize) >= vert_count {
-            return Err(bad_accessor(acc_idx, "index >= vertex count"));
-        }
-        out.push(idx);
+    let mut out = vec![0; acc.source.count];
+    glb_each_elem(acc_idx, acc, views, bin, 1, |i, raw| {
+        out[i] = glb_index(raw, acc.source.component);
+        Ok(())
+    })?;
+    if out.iter().any(|&index| index as usize >= vert_count) {
+        return Err(bad_accessor(acc_idx, "index >= vertex count"));
     }
     Ok(out)
+}
+
+/// Corners of the triangles that `mode` strings together, as a plain list.
+fn glb_triangles(mode: usize, corners: Vec<u32>) -> Vec<u32> {
+    match mode {
+        // Every second triangle of a strip runs the other way round.
+        5 => (2..corners.len())
+            .flat_map(|i| {
+                let (a, b) = if i % 2 == 0 { (i - 2, i - 1) } else { (i - 1, i - 2) };
+                [corners[a], corners[b], corners[i]]
+            })
+            .collect(),
+        6 => (2..corners.len())
+            .flat_map(|i| [corners[i - 1], corners[i], corners[0]])
+            .collect(),
+        _ => corners,
+    }
+}
+
+fn glb_weights(v: Option<&Value>, path: &str) -> Result<Option<Vec<f32>>, GltfError> {
+    let read = |v| glb_f32(Some(v), path, 0.0);
+    v.map(|v| array(Some(v), path)?.iter().map(read).collect()).transpose()
 }
 
 fn glb_trs_to_mat4(t: [f32; 3], r: [f32; 4], s: [f32; 3]) -> [[f64; 4]; 4] {
@@ -1032,12 +1288,207 @@ fn parse_glb_tex_info(v: Option<&Value>, path: &str, tex_count: usize) -> Result
     if idx >= tex_count {
         return Err(GltfError::BadIndex { kind: "texture", index: idx });
     }
-    let tc = glb_usize(glb_field(obj, "texCoord"), &member(path, "texCoord"))?.unwrap_or(0) as u32;
-    Ok(Some(GlbTextureInfo { index: idx, tex_coord: tc }))
+    let mut tc = glb_usize(glb_field(obj, "texCoord"), &member(path, "texCoord"))?.unwrap_or(0) as u32;
+    let mut transform = GlbTextureTransform::default();
+    if let Some(t) = glb_extension(obj, "KHR_texture_transform") {
+        let p = member(path, "KHR_texture_transform");
+        if let Some(offset) = glb_f32_array::<2>(glb_field(t, "offset"), &member(&p, "offset"))? {
+            transform.offset = offset;
+        }
+        if let Some(scale) = glb_f32_array::<2>(glb_field(t, "scale"), &member(&p, "scale"))? {
+            transform.scale = scale;
+        }
+        transform.rotation = glb_f32(glb_field(t, "rotation"), &member(&p, "rotation"), 0.0)?;
+        if let Some(set) = glb_usize(glb_field(t, "texCoord"), &member(&p, "texCoord"))? {
+            tc = set as u32;
+        }
+    }
+    Ok(Some(GlbTextureInfo { index: idx, tex_coord: tc, transform }))
 }
 
-/// Parses a binary glTF 2.0 (`.glb`) or VRM (`.vrm`) container in-memory with zero external crates.
+fn glb_extension<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
+    glb_field(glb_field(v, "extensions")?, name)
+}
+
+fn glb_f32(v: Option<&Value>, path: &str, absent: f32) -> Result<f32, GltfError> {
+    match v {
+        None => Ok(absent),
+        Some(Value::Number(n)) if (*n as f32).is_finite() => Ok(*n as f32),
+        _ => Err(invalid(path)),
+    }
+}
+
+/// Reads the material extensions of `v` into `m`.
+fn parse_glb_extensions(
+    v: &Value,
+    path: &str,
+    tex_count: usize,
+    m: &mut GlbMaterial,
+) -> Result<(), GltfError> {
+    let read = |name: &str| {
+        glb_extension(v, name).map(|e| {
+            let p = member(path, name);
+            let number = {
+                let p = p.clone();
+                move |key: &str, absent: f32| glb_f32(glb_field(e, key), &member(&p, key), absent)
+            };
+            let color = {
+                let p = p.clone();
+                move |key: &str, absent: [f32; 3]| {
+                    glb_f32_array::<3>(glb_field(e, key), &member(&p, key)).map(|c| c.unwrap_or(absent))
+                }
+            };
+            let texture = move |key: &str| parse_glb_tex_info(glb_field(e, key), &member(&p, key), tex_count);
+            (e, number, color, texture)
+        })
+    };
+    m.unlit = glb_extension(v, "KHR_materials_unlit").is_some();
+    if let Some((_, number, ..)) = read("KHR_materials_emissive_strength") {
+        m.emissive_strength = number("emissiveStrength", 1.0)?;
+    }
+    if let Some((_, number, ..)) = read("KHR_materials_ior") {
+        m.ior = number("ior", 1.5)?;
+    }
+    if let Some((e, number, _, texture)) = read("KHR_materials_clearcoat") {
+        let scale = glb_field(e, "clearcoatNormalTexture").and_then(|t| glb_field(t, "scale"));
+        m.clearcoat = Some(GlbClearcoat {
+            factor: number("clearcoatFactor", 0.0)?,
+            texture: texture("clearcoatTexture")?,
+            roughness: number("clearcoatRoughnessFactor", 0.0)?,
+            roughness_texture: texture("clearcoatRoughnessTexture")?,
+            normal_texture: texture("clearcoatNormalTexture")?,
+            normal_scale: glb_f32(scale, &member(path, "clearcoatNormalTexture.scale"), 1.0)?,
+        });
+    }
+    if let Some((_, number, color, texture)) = read("KHR_materials_sheen") {
+        m.sheen = Some(GlbSheen {
+            color: color("sheenColorFactor", [0.0; 3])?,
+            color_texture: texture("sheenColorTexture")?,
+            roughness: number("sheenRoughnessFactor", 0.0)?,
+            roughness_texture: texture("sheenRoughnessTexture")?,
+        });
+    }
+    if let Some((_, number, color, texture)) = read("KHR_materials_specular") {
+        m.specular = Some(GlbSpecular {
+            factor: number("specularFactor", 1.0)?,
+            texture: texture("specularTexture")?,
+            color: color("specularColorFactor", [1.0; 3])?,
+            color_texture: texture("specularColorTexture")?,
+        });
+    }
+    if let Some((_, number, _, texture)) = read("KHR_materials_transmission") {
+        m.transmission = Some(GlbTransmission {
+            factor: number("transmissionFactor", 0.0)?,
+            texture: texture("transmissionTexture")?,
+        });
+    }
+    if let Some((_, number, color, texture)) = read("KHR_materials_volume") {
+        m.volume = Some(GlbVolume {
+            thickness: number("thicknessFactor", 0.0)?,
+            texture: texture("thicknessTexture")?,
+            attenuation_distance: number("attenuationDistance", f32::INFINITY)?,
+            attenuation_color: color("attenuationColor", [1.0; 3])?,
+        });
+    }
+    if let Some((_, number, _, texture)) = read("KHR_materials_anisotropy") {
+        m.anisotropy = Some(GlbAnisotropy {
+            strength: number("anisotropyStrength", 0.0)?,
+            rotation: number("anisotropyRotation", 0.0)?,
+            texture: texture("anisotropyTexture")?,
+        });
+    }
+    if let Some((_, number, _, texture)) = read("KHR_materials_iridescence") {
+        m.iridescence = Some(GlbIridescence {
+            factor: number("iridescenceFactor", 0.0)?,
+            texture: texture("iridescenceTexture")?,
+            ior: number("iridescenceIor", 1.3)?,
+            thickness: [
+                number("iridescenceThicknessMinimum", 100.0)?,
+                number("iridescenceThicknessMaximum", 400.0)?,
+            ],
+            thickness_texture: texture("iridescenceThicknessTexture")?,
+        });
+    }
+    Ok(())
+}
+
+fn parse_glb_sampler(v: &Value, path: &str) -> Result<GlbSampler, GltfError> {
+    let code = |key: &str, absent: usize| {
+        Ok::<_, GltfError>(glb_usize(glb_field(v, key), &member(path, key))?.unwrap_or(absent))
+    };
+    let wrap = |key: &str| match code(key, 10497)? {
+        10497 => Ok(GlbWrap::Repeat),
+        33648 => Ok(GlbWrap::Mirror),
+        33071 => Ok(GlbWrap::Clamp),
+        _ => Err(invalid(&member(path, key))),
+    };
+    let min = code("minFilter", 9987)?;
+    if !matches!(min, 9728 | 9729 | 9984..=9987) {
+        return Err(invalid(&member(path, "minFilter")));
+    }
+    Ok(GlbSampler {
+        wrap: [wrap("wrapS")?, wrap("wrapT")?],
+        nearest_mag: code("magFilter", 9729)? == 9728,
+        nearest_min: matches!(min, 9728 | 9984 | 9986),
+        nearest_mip: matches!(min, 9984 | 9985),
+        no_mips: matches!(min, 9728 | 9729),
+    })
+}
+
+/// Reads a file that a glTF names: out of the name itself for a `data:` URI, else with `read`.
+fn glb_resource(
+    uri: &str,
+    read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, GltfError> {
+    let failed = |uri: &str, reason: String| GltfError::Resource { uri: uri.chars().take(64).collect(), reason };
+    if let Some(data) = uri.strip_prefix("data:") {
+        let (_, data) = data
+            .split_once(";base64,")
+            .ok_or_else(|| failed(uri, "is not base64".into()))?;
+        return base64_codec::decode(data, Alphabet::Standard, Padding::Optional)
+            .map_err(|e| failed(uri, e.to_string()));
+    }
+    // Names in a URI write spaces and the like as %20.
+    let mut name = Vec::with_capacity(uri.len());
+    let mut rest = uri.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let code = match (first, tail) {
+            (b'%', [a, b, ..]) => char::from(*a)
+                .to_digit(16)
+                .zip(char::from(*b).to_digit(16))
+                .map(|(a, b)| (a * 16 + b) as u8),
+            _ => None,
+        };
+        name.push(code.unwrap_or(*first));
+        rest = if code.is_some() { &tail[2..] } else { tail };
+    }
+    let name = String::from_utf8(name).map_err(|_| failed(uri, "is not UTF-8".into()))?;
+    read(&name).map_err(|reason| failed(&name, reason))
+}
+
+/// Parses a glTF 2.0 file, binary or text. `read` gets the path of every buffer and image that the
+/// file keeps outside itself, as written there but without URI escapes, and returns its bytes.
+pub fn import_gltf_file(
+    bytes: &[u8],
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<GlbDocument, GltfError> {
+    if bytes.starts_with(b"glTF") {
+        let (json, bin) = glb_chunks(bytes)?;
+        import_glb_parts(json, bin, Some(&mut read))
+    } else {
+        import_glb_parts(bytes, &[], Some(&mut read))
+    }
+}
+
+/// Parses a binary glTF 2.0 (`.glb`) or VRM (`.vrm`) container in-memory. What it keeps in other
+/// files stays unread: use [`import_gltf_file`] for that.
 pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
+    let (json, bin) = glb_chunks(bytes)?;
+    import_glb_parts(json, bin, None)
+}
+
+/// The JSON and the binary chunk of a `.glb`.
+fn glb_chunks(bytes: &[u8]) -> Result<(&[u8], &[u8]), GltfError> {
     if bytes.len() < 20 {
         return Err(invalid("glb header truncated"));
     }
@@ -1087,8 +1538,42 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
     }
 
     let json_bytes = json_slice.ok_or_else(|| invalid("glb missing JSON chunk"))?;
+    Ok((json_bytes, bin_slice))
+}
+
+type ReadResource<'a> = &'a mut dyn FnMut(&str) -> Result<Vec<u8>, String>;
+
+fn import_glb_parts(
+    json_bytes: &[u8],
+    bin: &[u8],
+    mut read: Option<ReadResource<'_>>,
+) -> Result<GlbDocument, GltfError> {
     let json_text = std::str::from_utf8(json_bytes).map_err(|_| GltfError::Utf8)?;
     let root = json::read(json_text).map_err(GltfError::Json)?;
+    for name in array(glb_field(&root, "extensionsRequired"), "extensionsRequired")? {
+        if let Some(name @ ("KHR_draco_mesh_compression" | "EXT_meshopt_compression")) = glb_str(Some(name)) {
+            return Err(GltfError::Unsupported(name.into()));
+        }
+    }
+
+    // Buffers outside the file go behind its own, so that one slice holds them all.
+    let mut joined = Vec::new();
+    let mut starts = Vec::new();
+    if let Some(read) = &mut read {
+        for (i, v) in array(glb_field(&root, "buffers"), "buffers")?.iter().enumerate() {
+            let p = format!("buffers[{i}]");
+            let length = glb_usize(glb_field(v, "byteLength"), &member(&p, "byteLength"))?
+                .ok_or_else(|| invalid(&member(&p, "byteLength")))?;
+            let outside = glb_str(glb_field(v, "uri")).map(|uri| glb_resource(uri, read)).transpose()?;
+            let data = outside.as_deref().unwrap_or(if i == 0 { bin } else { &[] });
+            let data = data.get(..length).ok_or(GltfError::BinLength { declared: length, actual: data.len() })?;
+            starts.push(joined.len()..joined.len() + length);
+            joined.extend_from_slice(data);
+        }
+    } else {
+        starts.push(0..bin.len());
+    }
+    let bin_slice = if read.is_some() { &joined[..] } else { bin };
 
     let mut views = Vec::new();
     for (i, v) in array(glb_field(&root, "bufferViews"), "bufferViews")?.iter().enumerate() {
@@ -1097,10 +1582,14 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
             .ok_or_else(|| invalid(&member(&p, "byteLength")))?;
         let off = glb_usize(glb_field(v, "byteOffset"), &member(&p, "byteOffset"))?.unwrap_or(0);
         let stride = glb_usize(glb_field(v, "byteStride"), &member(&p, "byteStride"))?;
-        if off.checked_add(len).is_none_or(|e| e > bin_slice.len()) {
+        let buffer = glb_usize(glb_field(v, "buffer"), &member(&p, "buffer"))?.unwrap_or(0);
+        let within = starts
+            .get(buffer)
+            .ok_or(GltfError::BadIndex { kind: "buffer", index: buffer })?;
+        if off.checked_add(len).is_none_or(|e| e > within.len()) {
             return Err(GltfError::OutOfRange(p));
         }
-        views.push(GlbView { offset: off, length: len, stride });
+        views.push(GlbView { offset: within.start + off, length: len, stride });
     }
 
     let mut accessors = Vec::new();
@@ -1116,13 +1605,33 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
             .ok_or_else(|| invalid(&member(&p, "type")))?
             .to_owned();
         let normalized = matches!(glb_field(v, "normalized"), Some(Value::Bool(true)));
+        let sparse = glb_field(v, "sparse")
+            .map(|s| {
+                let p = member(&p, "sparse");
+                let count = glb_usize(glb_field(s, "count"), &member(&p, "count"))?
+                    .ok_or_else(|| invalid(&member(&p, "count")))?;
+                let part = |key: &str, component: Option<usize>| {
+                    let p = member(&p, key);
+                    let v = glb_field(s, key).ok_or_else(|| invalid(&p))?;
+                    let stored = glb_usize(glb_field(v, "componentType"), &member(&p, "componentType"))?;
+                    Ok::<_, GltfError>(GlbSource {
+                        view: glb_usize(glb_field(v, "bufferView"), &member(&p, "bufferView"))?,
+                        offset: glb_usize(glb_field(v, "byteOffset"), &member(&p, "byteOffset"))?.unwrap_or(0),
+                        component: component.or(stored).ok_or_else(|| invalid(&p))?,
+                        count,
+                    })
+                };
+                Ok::<_, GltfError>(GlbSparse {
+                    indices: part("indices", None)?,
+                    values: part("values", Some(component))?,
+                })
+            })
+            .transpose()?;
         accessors.push(GlbAccessor {
-            view,
-            offset: off,
-            component,
-            count,
+            source: GlbSource { view, offset: off, component, count },
             kind,
             normalized,
+            sparse,
         });
     }
 
@@ -1137,13 +1646,22 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
                 .get(bv)
                 .ok_or(GltfError::BadIndex { kind: "bufferView", index: bv })?;
             bin_slice[view.offset..view.offset + view.length].to_vec()
+        } else if let (Some(uri), Some(read)) = (&uri, &mut read) {
+            glb_resource(uri, read)?
         } else {
             Vec::new()
         };
         images.push(GlbImage { name, mime_type, uri, data });
     }
 
+    let ways = array(glb_field(&root, "samplers"), "samplers")?
+        .iter()
+        .enumerate()
+        .map(|(i, v)| parse_glb_sampler(v, &format!("samplers[{i}]")))
+        .collect::<Result<Vec<_>, _>>()?;
+
     let mut textures = Vec::new();
+    let mut samplers = Vec::new();
     for (i, v) in array(glb_field(&root, "textures"), "textures")?.iter().enumerate() {
         let p = format!("textures[{i}]");
         let src = glb_usize(glb_field(v, "source"), &member(&p, "source"))?;
@@ -1152,6 +1670,10 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
                 return Err(GltfError::BadIndex { kind: "image", index: s });
             }
         textures.push(src);
+        samplers.push(match glb_usize(glb_field(v, "sampler"), &member(&p, "sampler"))? {
+            Some(s) => *ways.get(s).ok_or(GltfError::BadIndex { kind: "sampler", index: s })?,
+            None => GlbSampler::default(),
+        });
     }
 
     let mut materials = Vec::new();
@@ -1203,6 +1725,7 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
             m.alpha_cutoff = *ac as f32;
         }
         m.double_sided = matches!(glb_field(v, "doubleSided"), Some(Value::Bool(true)));
+        parse_glb_extensions(v, &p, textures.len(), &mut m)?;
         materials.push(m);
     }
 
@@ -1214,7 +1737,7 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
         for (pi, pv) in array(glb_field(v, "primitives"), &member(&p, "primitives"))?.iter().enumerate() {
             let pp = format!("{p}.primitives[{pi}]");
             let mode = glb_usize(glb_field(pv, "mode"), &member(&pp, "mode"))?.unwrap_or(4);
-            if mode != 4 {
+            if !(4..=6).contains(&mode) {
                 continue;
             }
             let attrs = glb_field(pv, "attributes").ok_or_else(|| invalid(&member(&pp, "attributes")))?;
@@ -1230,6 +1753,14 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
                 glb_read_f32_vec::<2>(ti, &accessors, &views, bin_slice)?
             } else {
                 Vec::new()
+            };
+            let texcoords_1 = match glb_usize(glb_field(attrs, "TEXCOORD_1"), &member(&pp, "attributes.TEXCOORD_1"))? {
+                Some(ti) => glb_read_f32_vec::<2>(ti, &accessors, &views, bin_slice)?,
+                None => Vec::new(),
+            };
+            let colors = match glb_usize(glb_field(attrs, "COLOR_0"), &member(&pp, "attributes.COLOR_0"))? {
+                Some(ci) => glb_read_colors(ci, &accessors, &views, bin_slice)?,
+                None => Vec::new(),
             };
             let tangents = if let Some(ti) = glb_usize(glb_field(attrs, "TANGENT"), &member(&pp, "attributes.TANGENT"))? {
                 glb_read_f32_vec::<4>(ti, &accessors, &views, bin_slice)?
@@ -1251,6 +1782,23 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
             } else {
                 (0..positions.len() as u32).collect()
             };
+            let indices = glb_triangles(mode, indices);
+            let mut morph_targets = Vec::new();
+            for (ti, tv) in array(glb_field(pv, "targets"), &member(&pp, "targets"))?.iter().enumerate() {
+                let part = |key: &str| -> Result<Vec<[f32; 3]>, GltfError> {
+                    let path = format!("{pp}.targets[{ti}].{key}");
+                    let Some(ai) = glb_usize(glb_field(tv, key), &path)? else {
+                        return Ok(Vec::new());
+                    };
+                    let part = glb_read_f32_vec::<3>(ai, &accessors, &views, bin_slice)?;
+                    if part.len() == positions.len() { Ok(part) } else { Err(invalid(&path)) }
+                };
+                morph_targets.push(GlbMorphTarget {
+                    positions: part("POSITION")?,
+                    normals: part("NORMAL")?,
+                    tangents: part("TANGENT")?,
+                });
+            }
             let material = glb_usize(glb_field(pv, "material"), &member(&pp, "material"))?;
             if let Some(mat_idx) = material
                 && mat_idx >= materials.len() {
@@ -1260,14 +1808,18 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
                 positions,
                 normals,
                 texcoords,
+                texcoords_1,
+                colors,
                 tangents,
                 joints,
                 weights,
                 indices,
                 material,
+                morph_targets,
             });
         }
-        meshes_out.push(GlbMesh { name, primitives });
+        let morph_weights = glb_weights(glb_field(v, "weights"), &member(&p, "weights"))?.unwrap_or_default();
+        meshes_out.push(GlbMesh { name, primitives, morph_weights });
     }
 
     let raw_nodes = array(glb_field(&root, "nodes"), "nodes")?;
@@ -1312,6 +1864,7 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
             parent: None,
             mesh,
             skin,
+            morph_weights: glb_weights(glb_field(nv, "weights"), &member(&np, "weights"))?,
             local_matrix,
             world_matrix: local_matrix,
         });
@@ -1339,6 +1892,55 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
             }
             visited[idx] = 2;
         }
+    }
+
+    let mut skins = Vec::new();
+    for (si, v) in array(glb_field(&root, "skins"), "skins")?.iter().enumerate() {
+        let p = format!("skins[{si}]");
+        let mut joints = Vec::new();
+        for joint in array(glb_field(v, "joints"), &member(&p, "joints"))? {
+            let joint = glb_usize(Some(joint), &member(&p, "joints"))?.ok_or_else(|| invalid(&member(&p, "joints")))?;
+            if joint >= nodes_out.len() {
+                return Err(GltfError::BadIndex { kind: "node", index: joint });
+            }
+            joints.push(joint);
+        }
+        let key = member(&p, "inverseBindMatrices");
+        let inverse_bind = match glb_usize(glb_field(v, "inverseBindMatrices"), &key)? {
+            Some(ai) => {
+                let columns = glb_read_f32_vec::<16>(ai, &accessors, &views, bin_slice)?;
+                if columns.len() < joints.len() {
+                    return Err(invalid(&key));
+                }
+                let rows = |m: &[f32; 16]| {
+                    std::array::from_fn(|r| std::array::from_fn(|c| f64::from(m[c * 4 + r])))
+                };
+                columns[..joints.len()].iter().map(rows).collect()
+            }
+            None => vec![glb_trs_to_mat4([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]); joints.len()],
+        };
+        skins.push(GlbSkin { name: glb_str(glb_field(v, "name")).map(str::to_owned), joints, inverse_bind });
+    }
+    if let Some(skin) = nodes_out.iter().filter_map(|n| n.skin).find(|&s| s >= skins.len()) {
+        return Err(GltfError::BadIndex { kind: "skin", index: skin });
+    }
+
+    // The scene the file opens with. A file without scenes shows everything.
+    let scenes = array(glb_field(&root, "scenes"), "scenes")?;
+    let mut shown = vec![scenes.is_empty(); nodes_out.len()];
+    let opened = glb_usize(glb_field(&root, "scene"), "scene")?.unwrap_or(0);
+    if let Some(scene) = scenes.get(opened) {
+        for root in array(glb_field(scene, "nodes"), "scenes.nodes")? {
+            let root = glb_usize(Some(root), "scenes.nodes")?.ok_or_else(|| invalid("scenes.nodes"))?;
+            *shown.get_mut(root).ok_or(GltfError::BadIndex { kind: "node", index: root })? = true;
+        }
+        for start in 0..nodes_out.len() {
+            let mut above = std::iter::successors(Some(start), |&n| nodes_out[n].parent);
+            // Only roots are marked so far, or nodes that hang below one.
+            shown[start] = above.any(|n| shown[n]);
+        }
+    } else if !scenes.is_empty() {
+        return Err(GltfError::BadIndex { kind: "scene", index: opened });
     }
 
     let vrm = if let Some(ext) = glb_field(&root, "extensions") {
@@ -1391,7 +1993,10 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
         nodes: nodes_out,
         materials,
         textures,
+        samplers,
         images,
+        skins,
+        shown,
         vrm,
     })
 }

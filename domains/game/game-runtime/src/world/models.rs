@@ -1,5 +1,5 @@
-//! What the game itself needs from a model file: triangles to collide with and clips to play. The
-//! renderer reads the look of it from the same bytes.
+//! A model file, and what the game itself needs from it: triangles to collide with and clips to
+//! play. The renderer takes the look of it from the same [`Model::document`].
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use animation_core::skeleton::{Pose, Skeleton};
 use foundation::json::{JsonValue, parse_json, to_json_compact};
 use foundation::vec::Vec3;
 use reflect::base64_codec::{self, Alphabet, Padding};
-use scene::gltf::import_glb;
+use scene::gltf::{GlbDocument, import_gltf_file};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Triangles {
@@ -32,8 +32,7 @@ pub struct Rig {
 
 #[derive(Debug)]
 pub struct Model {
-    /// The file as a binary glTF, whatever form it came in.
-    pub glb: Vec<u8>,
+    pub document: GlbDocument,
     pub triangles: Triangles,
     /// Why there is none, if the file has a skeleton that cannot be used.
     pub rig: Result<Option<Arc<Rig>>, String>,
@@ -45,12 +44,7 @@ impl Model {
         bytes: Vec<u8>,
         other_file: impl Fn(&str) -> Result<Vec<u8>, String>,
     ) -> Result<Self, String> {
-        let glb = if bytes.starts_with(b"glTF") {
-            bytes
-        } else {
-            pack(&bytes, other_file)?
-        };
-        let document = import_glb(&glb).map_err(|e| e.to_string())?;
+        let document = import_gltf_file(&bytes, &other_file).map_err(|e| e.to_string())?;
         let mut triangles = Triangles::default();
         for node in &document.nodes {
             let Some(mesh) = node.mesh.and_then(|mesh| document.meshes.get(mesh)) else {
@@ -80,7 +74,14 @@ impl Model {
             }
         }
         let rig = if document.nodes.iter().any(|node| node.skin.is_some()) {
-            let character = import_rigged_glb_rich(&glb).map_err(|e| e.to_string());
+            // Clips are read from binary files only.
+            let glb = if bytes.starts_with(b"glTF") {
+                Ok(bytes)
+            } else {
+                pack(&bytes, other_file)
+            };
+            let character =
+                glb.and_then(|glb| import_rigged_glb_rich(&glb).map_err(|e| e.to_string()));
             character.map(|character| {
                 let mut above: Vec<Mat4> = Vec::new();
                 for (joint, node) in character.skeleton.joints.iter().zip(&character.joint_nodes) {
@@ -107,7 +108,7 @@ impl Model {
             Ok(None)
         };
         Ok(Self {
-            glb,
+            document,
             triangles,
             rig,
         })

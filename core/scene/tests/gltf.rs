@@ -920,3 +920,175 @@ fn import_glb_parses_interleaved_attributes_textures_materials_and_vrm_bones() {
     assert_eq!(vrm.title.as_deref(), Some("Sample"));
     assert_eq!(vrm.humanoid_bones.get("hips"), Some(&0));
 }
+
+/// A text glTF that keeps its data in two other files and uses the parts of the format that
+/// `import_glb_parses_interleaved_attributes_textures_materials_and_vrm_bones` does not.
+const LAMP: &str = r#"{
+  "asset": { "version": "2.0" },
+  "extensionsUsed": ["KHR_texture_transform"],
+  "buffers": [
+    { "uri": "first%20part.bin", "byteLength": 76 },
+    { "uri": "second.bin", "byteLength": 128 }
+  ],
+  "bufferViews": [
+    { "buffer": 0, "byteOffset": 0, "byteLength": 48 },
+    { "buffer": 0, "byteOffset": 48, "byteLength": 12 },
+    { "buffer": 0, "byteOffset": 60, "byteLength": 4 },
+    { "buffer": 0, "byteOffset": 64, "byteLength": 12 },
+    { "buffer": 1, "byteOffset": 0, "byteLength": 128 }
+  ],
+  "accessors": [
+    { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" },
+    { "bufferView": 1, "componentType": 5121, "normalized": true, "count": 4, "type": "VEC3" },
+    { "componentType": 5126, "count": 4, "type": "VEC3",
+      "sparse": { "count": 1, "indices": { "bufferView": 2, "componentType": 5121 }, "values": { "bufferView": 3 } } },
+    { "bufferView": 4, "componentType": 5126, "count": 2, "type": "MAT4" },
+    { "componentType": 5126, "count": 4, "type": "VEC2" }
+  ],
+  "images": [{ "uri": "data:image/png;base64,AQID" }, { "uri": "glow.png" }],
+  "samplers": [{ "wrapS": 33071, "wrapT": 33648, "magFilter": 9728, "minFilter": 9985 }, { "minFilter": 9729 }],
+  "textures": [{ "source": 0, "sampler": 0 }, { "source": 1, "sampler": 1 }, { "source": 1 }],
+  "materials": [{
+    "pbrMetallicRoughness": { "baseColorTexture": { "index": 0, "texCoord": 0, "extensions": {
+      "KHR_texture_transform": { "offset": [0.25, 0.5], "rotation": 1.5, "scale": [2, 3], "texCoord": 1 } } } },
+    "extensions": {
+      "KHR_materials_emissive_strength": { "emissiveStrength": 4 },
+      "KHR_materials_ior": { "ior": 1.4 },
+      "KHR_materials_clearcoat": { "clearcoatFactor": 0.5, "clearcoatNormalTexture": { "index": 2, "scale": 0.7 } },
+      "KHR_materials_sheen": { "sheenColorFactor": [0.1, 0.2, 0.3], "sheenRoughnessFactor": 0.6 },
+      "KHR_materials_specular": { "specularColorFactor": [1, 0.5, 0], "specularTexture": { "index": 1 } },
+      "KHR_materials_transmission": { "transmissionFactor": 0.9 },
+      "KHR_materials_volume": { "thicknessFactor": 0.2, "attenuationColor": [0.5, 0.6, 0.7] },
+      "KHR_materials_anisotropy": { "anisotropyStrength": 0.8, "anisotropyRotation": 0.3 },
+      "KHR_materials_iridescence": { "iridescenceFactor": 1, "iridescenceThicknessMaximum": 550 }
+    }
+  }, { "extensions": { "KHR_materials_unlit": {} } }],
+  "meshes": [{
+    "weights": [0.25],
+    "primitives": [{ "mode": 5, "material": 0,
+      "attributes": { "POSITION": 0, "COLOR_0": 1, "TEXCOORD_0": 4, "TEXCOORD_1": 4 },
+      "targets": [{ "POSITION": 2 }] }]
+  }],
+  "skins": [{ "joints": [2, 1], "inverseBindMatrices": 3 }, { "joints": [1] }],
+  "nodes": [
+    { "mesh": 0, "skin": 0, "weights": [1] },
+    { "translation": [1, 0, 0] },
+    { "children": [1] },
+    { "name": "elsewhere" }
+  ],
+  "scene": 1,
+  "scenes": [{ "nodes": [3] }, { "nodes": [0, 2] }]
+}"#;
+
+fn lamp_files(name: &str) -> Result<Vec<u8>, String> {
+    let floats = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    match name {
+        "first part.bin" => {
+            let mut out = floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]);
+            out.extend([255, 0, 0, 0, 255, 0, 0, 0, 255, 51, 51, 51]);
+            out.extend([2, 0, 0, 0]);
+            out.extend(floats(&[0.0, 0.0, 5.0]));
+            Ok(out)
+        }
+        // Two matrices by column: a move along x by 7, and one along z by 9.
+        "second.bin" => {
+            let mut matrices = [0.0; 32];
+            for i in [0, 5, 10, 15, 16, 21, 26, 31] {
+                matrices[i] = 1.0;
+            }
+            (matrices[12], matrices[30]) = (7.0, 9.0);
+            Ok(floats(&matrices))
+        }
+        "glow.png" => Ok(vec![9]),
+        _ => Err("does not exist".into()),
+    }
+}
+
+#[test]
+fn text_gltf_reads_its_other_files_and_extensions() {
+    let doc = scene::gltf::import_gltf_file(LAMP.as_bytes(), lamp_files).expect("text glTF");
+    assert_eq!(doc.images[0].data, [1, 2, 3]);
+    assert_eq!(doc.images[1].data, [9]);
+
+    let primitive = &doc.meshes[0].primitives[0];
+    // Both triangles of the strip wind the same way.
+    assert_eq!(primitive.indices, [0, 1, 2, 2, 1, 3]);
+    assert_eq!(primitive.colors[0], [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(primitive.colors[3], [0.2, 0.2, 0.2, 1.0]);
+    assert_eq!(primitive.texcoords_1.len(), 4);
+    let zero = [0.0; 3];
+    assert_eq!(primitive.morph_targets[0].positions, [zero, zero, [0.0, 0.0, 5.0], zero]);
+    assert!(primitive.morph_targets[0].normals.is_empty());
+    assert_eq!(doc.meshes[0].morph_weights, [0.25]);
+    assert_eq!(doc.nodes[0].morph_weights.as_deref(), Some(&[1.0][..]));
+
+    use scene::gltf::{GlbSampler, GlbWrap};
+    assert_eq!(
+        doc.samplers,
+        [
+            GlbSampler {
+                wrap: [GlbWrap::Clamp, GlbWrap::Mirror],
+                nearest_mag: true,
+                nearest_mip: true,
+                ..GlbSampler::default()
+            },
+            GlbSampler { no_mips: true, ..GlbSampler::default() },
+            GlbSampler::default(),
+        ]
+    );
+
+    assert_eq!(doc.skins[0].joints, [2, 1]);
+    assert_eq!(doc.skins[0].inverse_bind[0][0][3], 7.0);
+    assert_eq!(doc.skins[0].inverse_bind[1][2][3], 9.0);
+    assert_eq!(doc.skins[1].inverse_bind[0][0], [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(doc.shown, [true, true, true, false]);
+
+    let m = &doc.materials[0];
+    let base = m.base_color_texture.unwrap();
+    assert_eq!((base.index, base.tex_coord), (0, 1));
+    assert_eq!(base.transform.offset, [0.25, 0.5]);
+    assert_eq!(base.transform.scale, [2.0, 3.0]);
+    assert_eq!(base.transform.rotation, 1.5);
+    assert_eq!((m.emissive_strength, m.ior), (4.0, 1.4));
+    let coat = m.clearcoat.unwrap();
+    assert_eq!((coat.factor, coat.roughness, coat.normal_scale), (0.5, 0.0, 0.7));
+    assert_eq!(coat.normal_texture.unwrap().index, 2);
+    let sheen = m.sheen.unwrap();
+    assert_eq!((sheen.color, sheen.roughness), ([0.1, 0.2, 0.3], 0.6));
+    let specular = m.specular.unwrap();
+    assert_eq!((specular.factor, specular.color), (1.0, [1.0, 0.5, 0.0]));
+    assert_eq!(specular.texture.unwrap().index, 1);
+    assert_eq!(m.transmission.unwrap().factor, 0.9);
+    let volume = m.volume.unwrap();
+    assert_eq!((volume.thickness, volume.attenuation_color), (0.2, [0.5, 0.6, 0.7]));
+    assert!(volume.attenuation_distance.is_infinite());
+    let grain = m.anisotropy.unwrap();
+    assert_eq!((grain.strength, grain.rotation), (0.8, 0.3));
+    let film = m.iridescence.unwrap();
+    assert_eq!((film.factor, film.ior, film.thickness), (1.0, 1.3, [100.0, 550.0]));
+    assert!(!m.unlit && doc.materials[1].unlit);
+}
+
+#[test]
+fn text_gltf_names_what_it_cannot_read() {
+    let import = |text: &str| scene::gltf::import_gltf_file(text.as_bytes(), lamp_files);
+    let missing = LAMP.replace("glow.png", "gone.png");
+    assert_eq!(
+        import(&missing),
+        Err(GltfError::Resource { uri: "gone.png".into(), reason: "does not exist".into() })
+    );
+    let long = LAMP.replace("\"byteLength\": 76", "\"byteLength\": 80");
+    assert_eq!(import(&long), Err(GltfError::BinLength { declared: 80, actual: 76 }));
+    // One past the end of its own buffer, though not past the end of all of them.
+    let across = LAMP.replace("\"byteOffset\": 64, \"byteLength\": 12", "\"byteOffset\": 64, \"byteLength\": 13");
+    assert_eq!(import(&across), Err(GltfError::OutOfRange("bufferViews[3]".into())));
+    let packed = LAMP.replace("extensionsUsed", "extensionsRequired")
+        .replace("[\"KHR_texture_transform\"]", "[\"KHR_draco_mesh_compression\"]");
+    assert_eq!(import(&packed), Err(GltfError::Unsupported("KHR_draco_mesh_compression".into())));
+    let huge = LAMP.replace("\"count\": 4, \"type\": \"VEC2\"", "\"count\": 4000000000, \"type\": \"VEC2\"");
+    assert!(matches!(import(&huge), Err(GltfError::BadAccessor { accessor: 4, .. })));
+    let sparse = LAMP.replace("\"count\": 4, \"type\": \"VEC3\",\n", "\"count\": 2, \"type\": \"VEC3\",\n");
+    assert!(matches!(import(&sparse), Err(GltfError::BadAccessor { accessor: 2, .. })));
+    let bone = LAMP.replace("\"joints\": [2, 1]", "\"joints\": [2, 11]");
+    assert_eq!(import(&bone), Err(GltfError::BadIndex { kind: "node", index: 11 }));
+}
