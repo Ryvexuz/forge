@@ -308,6 +308,8 @@ impl Look {
                 // The CPU renderer has no 1/pi in its diffuse term.
                 color: self.sun.map(|v| v * PI),
                 shadow_distance: 110.0,
+                // As wide as it looks.
+                size: 0.0227,
             },
             sky: Sky {
                 zenith: shown(theme.sky_top),

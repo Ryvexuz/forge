@@ -1,5 +1,5 @@
 //! Plain data that describes a scene. Nothing here touches the GPU.
-use super::{ModelId, Rows, Texture, Vec3, unit};
+use super::{GroundId, ModelId, Rows, Texture, Vec3, unit};
 
 /// One corner of a mesh.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -310,15 +310,20 @@ pub struct World {
     pub light_volume: Option<LightVolume>,
 }
 
-/// A perspective camera with a vertical field of view.
+/// A camera, or a parallel view such as the top, front and side views of an editor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub eye: [f32; 3],
     pub forward: [f32; 3],
     pub up: [f32; 3],
-    /// Radians.
+    /// From the bottom to the top of the picture in radians, for a perspective view.
     pub fov_y: f32,
     pub near: f32,
+    /// Makes this an orthographic view that shows this many metres from the bottom to the top of
+    /// the picture, whatever their distance. It also shows what is behind the eye, up to
+    /// 10 km in both directions. Fog is left out, and one shadow map covers what is in view, so
+    /// [`Sun::shadow_distance`] does not count.
+    pub parallel: Option<f32>,
 }
 
 impl Camera {
@@ -330,6 +335,21 @@ impl Camera {
             up: [0.0, 1.0, 0.0],
             fov_y,
             near: 0.1,
+            parallel: None,
+        }
+    }
+
+    /// A parallel view along `forward` with `eye` in the middle of the picture, which shows
+    /// `height` metres from bottom to top.
+    #[must_use]
+    pub const fn orthographic(eye: [f32; 3], forward: [f32; 3], up: [f32; 3], height: f32) -> Self {
+        Self {
+            eye,
+            forward,
+            up,
+            fov_y: 1.0,
+            near: 0.1,
+            parallel: Some(height),
         }
     }
 }
@@ -342,6 +362,9 @@ pub struct Sun {
     pub color: [f32; 3],
     /// Shadows reach this far from the camera.
     pub shadow_distance: f32,
+    /// Half its width in the sky, in radians. The real one has 0.0047. Shadows get softer with
+    /// the distance from what casts them by as much, with [`super::Quality::soft_shadows`].
+    pub size: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -451,6 +474,7 @@ impl Default for Environment {
                 direction: [0.45, 0.85, 0.30],
                 color: [7.4, 6.9, 6.2],
                 shadow_distance: 120.0,
+                size: 0.0047,
             },
             sky: Sky {
                 zenith: [0.10, 0.23, 0.52],
@@ -498,19 +522,30 @@ pub struct Cone {
     pub outer: f32,
 }
 
-/// A local light. It casts no shadow yet.
-///
-/// Studio set-ups use the sun as the shadowed key and these as fill and rim.
+/// Makes a local light a flat rectangle that shines to one side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Panel {
+    /// From its middle to the middle of two edges. It shines along `across` x `along`.
+    pub across: [f32; 3],
+    pub along: [f32; 3],
+}
+
+/// A local light: a ball, or a panel as in a photo studio.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointLight {
     pub position: [f32; 3],
-    /// Irradiance one metre away, falling with the square of the distance.
+    /// Irradiance one metre away, falling with the square of the distance. For a panel this holds
+    /// from far enough to see it as a point.
     pub color: [f32; 3],
     /// Fades to nothing here.
     pub range: f32,
-    /// Size of the source. A lamp behind a large diffuser has a broad, soft highlight.
+    /// Size of the ball. It shows in highlights and in how soft shadows are.
     pub radius: f32,
     pub cone: Option<Cone>,
+    pub panel: Option<Panel>,
+    /// Up to [`super::MAX_LAMP_TILES`] shadow maps go to the nearest lights that ask for them:
+    /// one for a cone or a panel, six for a light that shines all around.
+    pub shadow: bool,
 }
 
 impl Default for PointLight {
@@ -521,6 +556,8 @@ impl Default for PointLight {
             range: 10.0,
             radius: 0.05,
             cone: None,
+            panel: None,
+            shadow: false,
         }
     }
 }
@@ -536,6 +573,110 @@ pub struct Sprite {
     pub cover: f32,
 }
 
+/// A straight line in the world that is as wide everywhere in the picture. Shows exactly its colour,
+/// without light, fog or tone curve. Tens of thousands of them in a frame are fine.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Line {
+    pub from: [f32; 3],
+    /// Pixels.
+    pub width: f32,
+    pub to: [f32; 3],
+    /// How much of it still shows where something is in front, from 0 to 1.
+    pub behind: f32,
+    /// Linear colour and opacity.
+    pub color: [f32; 4],
+}
+
+impl Line {
+    #[must_use]
+    pub const fn new(from: [f32; 3], to: [f32; 3], [r, g, b]: [f32; 3]) -> Self {
+        Self {
+            from,
+            width: 1.5,
+            to,
+            behind: 0.25,
+            color: [r, g, b, 1.0],
+        }
+    }
+}
+
+/// A line around the shape that some things make together in the picture. It also shows where
+/// something is in front of them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Outline<'a> {
+    /// Which of [`Frame::models`].
+    pub models: &'a [usize],
+    /// Which of [`Frame::instances`].
+    pub instances: &'a [usize],
+    /// Linear colour and opacity.
+    pub color: [f32; 4],
+    /// Pixels, up to 8.
+    pub width: f32,
+    /// How much of it still shows where something is in front, from 0 to 1.
+    pub behind: f32,
+}
+
+impl Default for Outline<'_> {
+    fn default() -> Self {
+        Self {
+            models: &[],
+            instances: &[],
+            color: [1.0, 0.35, 0.02, 1.0],
+            width: 2.0,
+            behind: 0.35,
+        }
+    }
+}
+
+/// An endless grid of lines on a plane. Every tenth line is stronger, and lines too close together
+/// to tell apart fade out, so it can be seen from any height and never flickers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grid {
+    /// A point where two lines cross.
+    pub at: [f32; 3],
+    /// Directions of the lines, at right angles and one long.
+    pub across: [f32; 3],
+    pub along: [f32; 3],
+    /// Metres between the finest lines.
+    pub cell: f32,
+    /// Pixels.
+    pub width: f32,
+    /// Linear colour, and opacity of the strongest lines.
+    pub color: [f32; 4],
+    /// How much of it still shows where something is in front, from 0 to 1.
+    pub behind: f32,
+}
+
+impl Default for Grid {
+    /// Metres on the floor.
+    fn default() -> Self {
+        Self {
+            at: [0.0; 3],
+            across: [1.0, 0.0, 0.0],
+            along: [0.0, 0.0, 1.0],
+            cell: 1.0,
+            width: 1.0,
+            color: [0.5, 0.5, 0.5, 0.6],
+            behind: 0.0,
+        }
+    }
+}
+
+/// How everything in a frame is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Display {
+    #[default]
+    Lit,
+    /// Every surface shows its own colour and glow as they are, without light, shadow, fog or
+    /// tone curve.
+    Flat,
+    /// The edges of all triangles in the colour of their surface, without hiding any. A graphics
+    /// card that cannot draw lines this way shows [`Self::Flat`]. All that Vulkan, DirectX 12 and
+    /// Metal run on in a desktop can.
+    Wire,
+}
+
 /// What shows where there is nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Backdrop {
@@ -546,6 +687,27 @@ pub enum Backdrop {
     Clear,
 }
 
+/// Parts of a picture that cost time and that it can do without.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quality {
+    /// Shadows get softer with distance from what casts them. Otherwise they all have the same
+    /// narrow edge.
+    pub soft_shadows: bool,
+}
+
+impl Quality {
+    pub const LOW: Self = Self {
+        soft_shadows: false,
+    };
+    pub const HIGH: Self = Self { soft_shadows: true };
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Self::HIGH
+    }
+}
+
 /// Everything that may differ between two images of one [`World`].
 #[derive(Clone, Copy, Debug)]
 pub struct Frame<'a> {
@@ -554,13 +716,20 @@ pub struct Frame<'a> {
     /// Seconds. Drives wind and clouds. The same time gives the same image.
     pub time: f32,
     pub backdrop: Backdrop,
+    pub display: Display,
     pub models: &'a [Placed<'a>],
+    pub grounds: &'a [GroundId],
     pub instances: &'a [Instance],
     pub soups: &'a [Soup],
     pub lights: &'a [PointLight],
     pub sprites: &'a [Sprite],
-    /// Premultiplied BGRA8 pixels in display space at the target's size, drawn over everything.
+    /// Premultiplied BGRA8 pixels in display space at the target's size, drawn over the scene.
     pub overlay: Option<&'a [u8]>,
+    /// Marks for editors, drawn over all of the above at the full size of the target.
+    pub grid: Option<Grid>,
+    pub lines: &'a [Line],
+    /// Each takes a pass of its own over the part of the picture that it covers.
+    pub outlines: &'a [Outline<'a>],
 }
 
 impl Frame<'_> {
@@ -571,12 +740,17 @@ impl Frame<'_> {
             environment,
             time: 0.0,
             backdrop: Backdrop::Sky,
+            display: Display::Lit,
             models: &[],
+            grounds: &[],
             instances: &[],
             soups: &[],
             lights: &[],
             sprites: &[],
             overlay: None,
+            grid: None,
+            lines: &[],
+            outlines: &[],
         }
     }
 }

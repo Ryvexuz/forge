@@ -9,12 +9,12 @@ const HERE: Rows = [
     [0.0, 0.0, 1.0, 0.0],
 ];
 
-fn at(p: Vec3) -> Rows {
+pub(super) fn at(p: Vec3) -> Rows {
     std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { p[r] } else { HERE[r][c] }))
 }
 
 /// A glTF file with one mesh, built from text and one outside buffer.
-struct File {
+pub(super) struct File {
     accessors: String,
     views: String,
     count: usize,
@@ -28,7 +28,7 @@ struct File {
 }
 
 impl File {
-    fn new(mesh: &Mesh, material: &str) -> Self {
+    pub(super) fn new(mesh: &Mesh, material: &str) -> Self {
         let mut file = Self {
             accessors: String::new(),
             views: String::new(),
@@ -128,7 +128,7 @@ impl File {
         .unwrap();
     }
 
-    fn read(&self) -> Model {
+    pub(super) fn read(&self) -> Model {
         let (skin, more) = if self.skinned {
             (
                 r#","skin":0},{"name":"a"},{"name":"b""#,
@@ -160,7 +160,7 @@ impl File {
     }
 }
 
-fn factors(base: Vec3, metallic: f32, roughness: f32) -> String {
+pub(super) fn factors(base: Vec3, metallic: f32, roughness: f32) -> String {
     let [r, g, b] = base;
     format!(
         r#"{{"pbrMetallicRoughness":{{"baseColorFactor":[{r:?},{g:?},{b:?},1],
@@ -168,7 +168,7 @@ fn factors(base: Vec3, metallic: f32, roughness: f32) -> String {
     )
 }
 
-fn ball(rings: u32) -> Mesh {
+pub(super) fn ball(rings: u32) -> Mesh {
     let mut mesh = Mesh::default();
     for ring in 0..=rings {
         let (s, c) = (PI * ring as f32 / rings as f32).sin_cos();
@@ -203,6 +203,7 @@ fn front(distance: f32) -> Camera {
         up: [0.0, 1.0, 0.0],
         fov_y: 2.0 * 0.5_f32.atan(),
         near: 0.1,
+        parallel: None,
     }
 }
 

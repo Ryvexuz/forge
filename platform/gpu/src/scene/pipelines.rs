@@ -1,6 +1,8 @@
 //! Bind group layouts and pipelines. All of them are built once, with the renderer.
+use super::Line;
 use super::Rows;
 use super::grass::PackedBlade;
+use super::ground::{MAX_GROUND_LAYERS, Piece};
 use super::model::PackedLook;
 use super::renderer::{
     PackedInstance, PackedSprite, PackedVertex, bind, color_target, extent, texture,
@@ -35,6 +37,10 @@ pub(super) struct Layouts {
     /// The material of a model part, and as much of it as a depth pass needs.
     pub finish: wgpu::BindGroupLayout,
     pub holes: wgpu::BindGroupLayout,
+    /// The shape of a ground, and the same together with its layers.
+    pub land_shape: wgpu::BindGroupLayout,
+    pub land: wgpu::BindGroupLayout,
+    pub mark: wgpu::BindGroupLayout,
 }
 
 pub(super) fn layout(
@@ -89,6 +95,8 @@ impl Layouts {
         let mut finish = vec![uniform];
         finish.extend([image(D2); 17]);
         finish.extend([filtering; 17]);
+        let mut land = vec![uniform, texture(float(false), D2, false)];
+        land.extend([image(D2); 3 + 2 * MAX_GROUND_LAYERS]);
         Self {
             caster: layout("light", &[uniform]),
             frame: layout(
@@ -124,6 +132,12 @@ impl Layouts {
             ),
             finish: layout("finish", &finish),
             holes: layout("holes", &[uniform, image(D2), filtering]),
+            land_shape: layout("ground shape", &land[..2]),
+            land: layout("ground", &land),
+            mark: layout(
+                "mark",
+                &[uniform, depth(D2, true), uniform, image(D2), filtering],
+            ),
         }
     }
 }
@@ -156,9 +170,23 @@ struct Recipe<'a> {
     front: wgpu::FrontFace,
     /// Switches in the shader, for those that have any.
     features: Option<u32>,
+    /// Only the edges of triangles.
+    wire: bool,
 }
 
 impl Recipe<'_> {
+    /// The same as lines, none of which hides another.
+    fn wire(self) -> Self {
+        Self {
+            label: "wire",
+            blend: None,
+            depth: depth_state(false, wgpu::CompareFunction::Always),
+            cull: None,
+            wire: true,
+            ..self
+        }
+    }
+
     fn build(&self, device: &wgpu::Device) -> wgpu::RenderPipeline {
         let buffers: Vec<_> = self.buffers.iter().cloned().map(Some).collect();
         let layouts: Vec<_> = self.layouts.iter().copied().map(Some).collect();
@@ -199,6 +227,11 @@ impl Recipe<'_> {
                     wgpu::PrimitiveTopology::TriangleList
                 },
                 cull_mode: self.cull,
+                polygon_mode: if self.wire {
+                    wgpu::PolygonMode::Line
+                } else {
+                    wgpu::PolygonMode::Fill
+                },
                 front_face: self.front,
                 ..Default::default()
             },
@@ -227,6 +260,10 @@ pub(super) struct Pipelines {
     pub blur: wgpu::RenderPipeline,
     pub mesh: wgpu::RenderPipeline,
     pub glass: wgpu::RenderPipeline,
+    /// The shape of meshes for an outline, and what is seen of it.
+    pub shape: [wgpu::RenderPipeline; 2],
+    /// Edges of meshes, where the graphics card can draw them.
+    pub wire: Option<wgpu::RenderPipeline>,
     pub blade: wgpu::RenderPipeline,
     pub sprite: wgpu::RenderPipeline,
     pub sky: wgpu::RenderPipeline,
@@ -242,25 +279,58 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 12] = [
+pub(super) const SHADERS: [(&str, &str); 15] = [
     (
         "scene",
         wgsl!(
             "globals.wgsl",
             "stored.wgsl",
             "air.wgsl",
+            "lens.wgsl",
             "light.wgsl",
+            "shaded.wgsl",
             "scene.wgsl"
         ),
+    ),
+    (
+        "ground",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "light.wgsl",
+            "shaded.wgsl",
+            "land.wgsl",
+            "ground.wgsl"
+        ),
+    ),
+    (
+        "marks",
+        wgsl!("globals.wgsl", "lens.wgsl", "fullscreen.wgsl", "marks.wgsl"),
+    ),
+    (
+        "land depth",
+        wgsl!("globals.wgsl", "land.wgsl", "land_depth.wgsl"),
     ),
     ("shadow", wgsl!("shadow.wgsl")),
     (
         "distance",
-        wgsl!("globals.wgsl", "fullscreen.wgsl", "distance.wgsl"),
+        wgsl!(
+            "globals.wgsl",
+            "lens.wgsl",
+            "fullscreen.wgsl",
+            "distance.wgsl"
+        ),
     ),
     (
         "occlusion",
-        wgsl!("globals.wgsl", "fullscreen.wgsl", "occlusion.wgsl"),
+        wgsl!(
+            "globals.wgsl",
+            "lens.wgsl",
+            "fullscreen.wgsl",
+            "occlusion.wgsl"
+        ),
     ),
     ("blur", wgsl!("fullscreen.wgsl", "blur.wgsl")),
     (
@@ -283,6 +353,7 @@ pub(super) const SHADERS: [(&str, &str); 12] = [
             "globals.wgsl",
             "stored.wgsl",
             "air.wgsl",
+            "lens.wgsl",
             "light.wgsl",
             "packed.wgsl",
             "material.wgsl",
@@ -336,6 +407,23 @@ fn shadow_state() -> Option<wgpu::DepthStencilState> {
             clamp: 0.0,
         },
     })
+}
+
+fn wires(device: &wgpu::Device) -> bool {
+    device
+        .features()
+        .contains(wgpu::Features::POLYGON_MODE_LINE)
+}
+
+/// Shapes that lie over each other count once.
+fn mark_blend(stage: Stage) -> Option<wgpu::BlendState> {
+    matches!(stage, Stage::MarkAll | Stage::MarkSeen).then_some(ADDED)
+}
+
+fn mark_depth(stage: Stage) -> Option<wgpu::DepthStencilState> {
+    use wgpu::CompareFunction::{Always, GreaterEqual};
+    let seen = stage == Stage::MarkSeen;
+    depth_state(false, if seen { GreaterEqual } else { Always })
 }
 
 impl Pipelines {
@@ -409,6 +497,7 @@ impl Pipelines {
             cull: None,
             front: wgpu::FrontFace::Ccw,
             features: None,
+            wire: false,
         };
         let full = |label, layout, module, fragment, format, blend| {
             Recipe {
@@ -426,6 +515,7 @@ impl Pipelines {
                 cull: None,
                 front: wgpu::FrontFace::Ccw,
                 features: None,
+                wire: false,
             }
             .build(device)
         };
@@ -451,6 +541,24 @@ impl Pipelines {
                 ..mesh.clone()
             }
             .build(device),
+            wire: wires(device).then(|| mesh.clone().wire().build(device)),
+            shape: [Stage::MarkAll, Stage::MarkSeen].map(|stage| {
+                Recipe {
+                    label: "mesh shape",
+                    layouts: &[&layouts.globals],
+                    vertex: "vs_depth",
+                    fragment: Some(if stage == Stage::MarkAll {
+                        "fs_mark_all"
+                    } else {
+                        "fs_mark_seen"
+                    }),
+                    format: MASK,
+                    blend: mark_blend(stage),
+                    depth: mark_depth(stage),
+                    ..mesh.clone()
+                }
+                .build(device)
+            }),
             glass: Recipe {
                 label: "blended meshes",
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
@@ -579,7 +687,15 @@ pub(super) enum Stage {
     Shadow,
     Depth,
     Scene,
+    /// Edges of triangles, in place of all others.
+    Wire,
+    /// All of the shape for an outline, and what is seen of it.
+    MarkAll,
+    MarkSeen,
 }
+
+/// Shares of a pixel that a shape covers, and that is seen of it.
+pub(super) const MASK: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
 
 /// Pipelines for models, made when a model first needs them, and what turns pictures into
 /// textures.
@@ -621,6 +737,7 @@ impl ModelPipelines {
         for format in [
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Rg16Float,
             light,
         ] {
             let pipeline = Recipe {
@@ -638,11 +755,17 @@ impl ModelPipelines {
                 cull: None,
                 front: wgpu::FrontFace::Ccw,
                 features: None,
+                wire: false,
             }
             .build(device);
             out.halve.push((format, pipeline));
         }
         out
+    }
+
+    /// Format of the scene before tone mapping.
+    pub(super) const fn light(&self) -> wgpu::TextureFormat {
+        self.light
     }
 
     /// Makes what a part needs before it is first drawn.
@@ -658,19 +781,19 @@ impl ModelPipelines {
     const fn relevant(stage: Stage, key: ModelKey) -> ModelKey {
         let features = match stage {
             Stage::Scene => key.features,
-            Stage::Shadow | Stage::Depth => 0,
+            _ => 0,
         };
         let faces = match stage {
             // Shadows fall from both sides.
-            Stage::Shadow => Faces {
+            Stage::Shadow | Stage::Wire => Faces {
                 both: true,
                 mirrored: false,
             },
-            Stage::Depth | Stage::Scene => key.faces,
+            _ => key.faces,
         };
         ModelKey {
             features,
-            cut: key.cut,
+            cut: key.cut && !matches!(stage, Stage::Wire),
             faces,
         }
     }
@@ -735,22 +858,26 @@ impl ModelPipelines {
             cull: (!key.faces.both).then_some(wgpu::Face::Back),
             front,
             features: Some(key.features),
+            wire: false,
         };
         let first = match stage {
             Stage::Shadow => &layouts.caster,
-            Stage::Depth | Stage::Scene => &layouts.globals,
+            _ => &layouts.globals,
         };
         let holed = [first, &layouts.holes];
         let recipe = match stage {
             Stage::Scene => scene,
-            Stage::Depth | Stage::Shadow => Recipe {
-                label: if stage == Stage::Depth {
-                    "model depth"
-                } else {
-                    "model shadows"
+            Stage::Wire => scene.wire(),
+            _ => Recipe {
+                label: match stage {
+                    Stage::Shadow => "model shadows",
+                    Stage::Depth => "model depth",
+                    _ => "model shape",
                 },
                 layouts: &holed[..1 + usize::from(key.cut)],
                 module: &self.cutout,
+                format: MASK,
+                blend: mark_blend(stage),
                 vertex: match (stage, key.cut) {
                     (Stage::Shadow, false) => "vs_shadow",
                     (Stage::Shadow, true) => "vs_cut_shadow",
@@ -758,16 +885,20 @@ impl ModelPipelines {
                     (_, true) => "vs_cut_depth",
                 },
                 fragment: match (stage, key.cut) {
+                    (Stage::MarkAll, false) => Some("fs_mark_all"),
+                    (Stage::MarkAll, true) => Some("fs_mark_holed_all"),
+                    (Stage::MarkSeen, false) => Some("fs_mark_seen"),
+                    (Stage::MarkSeen, true) => Some("fs_mark_holed_seen"),
                     (_, false) => None,
                     (Stage::Shadow, true) => Some("fs_cut_shadow"),
                     (_, true) => Some("fs_cut_depth"),
                 },
-                depth: if stage == Stage::Depth {
-                    depth_state(true, Greater)
-                } else {
-                    shadow_state()
+                depth: match stage {
+                    Stage::Shadow => shadow_state(),
+                    Stage::Depth => depth_state(true, Greater),
+                    _ => mark_depth(stage),
                 },
-                samples: if stage == Stage::Depth { SAMPLES } else { 1 },
+                samples: if stage == Stage::Shadow { 1 } else { SAMPLES },
                 features: None,
                 ..scene
             },
@@ -847,5 +978,137 @@ impl ModelPipelines {
         self.halve(ctx, layouts, &mut encoder, &made);
         ctx.queue.submit(Some(encoder.finish()));
         made.create_view(&Default::default())
+    }
+}
+
+/// Draw height fields.
+pub(super) struct GroundPipelines {
+    shadow: wgpu::RenderPipeline,
+    depth: wgpu::RenderPipeline,
+    wire: Option<wgpu::RenderPipeline>,
+    scene: wgpu::RenderPipeline,
+}
+
+impl GroundPipelines {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        light: wgpu::TextureFormat,
+    ) -> Self {
+        let [ground, depth] = ["ground", "land depth"].map(|name| module(device, name));
+        let piece = wgpu::vertex_attr_array![0 => Uint32x3];
+        let buffers = [wgpu::VertexBufferLayout {
+            array_stride: size_of::<Piece>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &piece,
+        }];
+        let scene = Recipe {
+            label: "ground",
+            layouts: &[&layouts.frame, &layouts.world, &layouts.land],
+            module: &ground,
+            vertex: "vs_ground",
+            fragment: Some("fs_ground"),
+            buffers: &buffers,
+            strip: false,
+            format: light,
+            blend: None,
+            depth: depth_state(false, wgpu::CompareFunction::GreaterEqual),
+            samples: SAMPLES,
+            cull: None,
+            front: wgpu::FrontFace::Ccw,
+            features: None,
+            wire: false,
+        };
+        Self {
+            shadow: Recipe {
+                label: "ground shadows",
+                layouts: &[&layouts.caster, &layouts.land_shape],
+                module: &depth,
+                vertex: "vs_shadow",
+                fragment: None,
+                depth: shadow_state(),
+                samples: 1,
+                ..scene.clone()
+            }
+            .build(device),
+            depth: Recipe {
+                label: "ground depth",
+                layouts: &[&layouts.globals, &layouts.land_shape],
+                module: &depth,
+                vertex: "vs_depth",
+                fragment: None,
+                depth: depth_state(true, wgpu::CompareFunction::Greater),
+                ..scene.clone()
+            }
+            .build(device),
+            wire: wires(device).then(|| scene.clone().wire().build(device)),
+            scene: scene.build(device),
+        }
+    }
+
+    pub(super) const fn get(&self, stage: Stage) -> Option<&wgpu::RenderPipeline> {
+        match stage {
+            Stage::Shadow => Some(&self.shadow),
+            Stage::Depth => Some(&self.depth),
+            Stage::Scene => Some(&self.scene),
+            Stage::Wire => self.wire.as_ref(),
+            Stage::MarkAll | Stage::MarkSeen => None,
+        }
+    }
+}
+
+/// Draw marks on a finished picture.
+pub(super) struct MarkPipelines {
+    pub lines: wgpu::RenderPipeline,
+    pub grid: wgpu::RenderPipeline,
+    pub outline: wgpu::RenderPipeline,
+}
+
+impl MarkPipelines {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        target: wgpu::TextureFormat,
+    ) -> Self {
+        let marks = module(device, "marks");
+        let line = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
+        let buffers = [wgpu::VertexBufferLayout {
+            array_stride: size_of::<Line>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &line,
+        }];
+        let lines = Recipe {
+            label: "lines",
+            layouts: &[&layouts.mark],
+            module: &marks,
+            vertex: "vs_line",
+            fragment: Some("fs_line"),
+            buffers: &buffers,
+            strip: true,
+            format: target,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            depth: None,
+            samples: 1,
+            cull: None,
+            front: wgpu::FrontFace::Ccw,
+            features: None,
+            wire: false,
+        };
+        let full = |label, fragment| {
+            Recipe {
+                label,
+                vertex: "vs_full",
+                fragment: Some(fragment),
+                buffers: &[],
+                strip: false,
+                ..lines.clone()
+            }
+            .build(device)
+        };
+        Self {
+            grid: full("grid", "fs_grid"),
+            outline: full("outline", "fs_outline"),
+            lines: lines.build(device),
+        }
     }
 }

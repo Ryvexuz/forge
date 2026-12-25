@@ -16,5 +16,5 @@ fn vs_shadow(
     let at = caster.light * vec4<f32>(world, 1.0);
     // The matrix yields texture coordinates, which this pass renders to. Casters that stand
     // before the map's near end are flattened onto it rather than cut open.
-    return vec4<f32>(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, max(at.z, 0.0), 1.0);
+    return vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, 0.0), at.w);
 }
