@@ -142,7 +142,7 @@ impl World {
     /// Gives something limp some strength, or takes it away.
     fn brace(&mut self, id: EntityId, how: &Falling) -> Result<(), String> {
         let bodies = &mut self.bodies;
-        let strong = (bodies.limps).brace(id, how.stiff, how.soften, &mut bodies.physics);
+        let strong = (bodies.limps).brace(id, how, &mut bodies.physics);
         self.flex_now(id, strong)
     }
 
@@ -368,7 +368,7 @@ impl World {
 impl LimpHost for World {
     fn go_limp(&mut self, entity: EntityId, fall: Falling) -> Result<(), String> {
         self.fall(entity, false, 0.0)?;
-        if fall.stiff.is_some() || fall.soften.is_some() {
+        if fall.stiff.is_some() || fall.soften.is_some() || fall.protect.is_some() {
             self.brace(entity, &fall)?;
         }
         if let Some(Push { impulse, at }) = fall.push {

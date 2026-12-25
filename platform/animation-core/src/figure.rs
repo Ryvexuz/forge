@@ -8,6 +8,7 @@
 //! the joint that holds most of what it moves, which is why a layer for the head has the face too.
 
 pub mod flinch;
+pub mod guard;
 pub mod limbs;
 
 use std::collections::BTreeMap;

@@ -391,6 +391,10 @@ end
   go on meanwhile: at 1 somebody falls like a tree, at 0.3 they sag, and with a clip of somebody who struggles they do
   that on the ground. `soften = 2` lets the strength go in two seconds. `entity:go_limp({ stiff = 0 })` ends it at once.
   Nobody keeps their balance by this.
+- `protect = true` lets somebody who falls put their hands out to where they are going to land, and hold their head
+  away from there. The arms do that with up to twice the strength in `stiff`, which is 0.4 with this unless given, and
+  give way in the elbows. It ends when the body lies, and `protect = false` ends it at once. Without strength nobody
+  does it, so give it to who stumbles and not to who is dead.
 - `entity:get_up(seconds)` puts it on its feet near to where it lies, facing the way it will stand, and goes
   back to its animation in that time, 0.5 unless said otherwise. It returns `"back"` or `"front"` for the
   side it lay on, for the right clip, or `nil` if it did not lie there or has no room to stand.

@@ -8,6 +8,7 @@
 use foundation::vec::DVec3;
 use scene::gltf::GlbDocument;
 
+use super::guard::Guard;
 use super::{Figure, plain_name};
 use crate::AnimError;
 use crate::dangle::Capsule;
@@ -103,6 +104,7 @@ pub struct Limbs {
     pub rest: Vec<Placed>,
     /// Which way the figure looks.
     pub front: Vec3,
+    pub guard: Guard,
 }
 
 /// Part of the surface: points in the model at rest, and how much surface each stands for.
@@ -407,11 +409,19 @@ impl Figure {
             .map(|limb| middle_of(&skins[limb.joint]))
             .collect();
         let front = self.bends(&mut all, &middles, low.y);
-        let rest = all
+        let rest: Vec<Placed> = all
             .iter()
             .map(|limb| limb.shape_at(rest[limb.joint]))
             .collect();
-        Ok(Some(Limbs { all, rest, front }))
+        let is = |limb: usize, one: Role| role(&joints[all[limb].joint].name) == one;
+        let is_arm = |limb| is(limb, Role::UpperArm);
+        let guard = Guard::new(&all, &rest, is_arm, |limb| is(limb, Role::Head));
+        Ok(Some(Limbs {
+            all,
+            rest,
+            front,
+            guard,
+        }))
     }
 
     /// The joint whose limb each joint belongs to, and the surface of every limb. What is short

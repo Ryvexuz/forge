@@ -510,6 +510,53 @@ fn no_blow_bends_a_knee_or_an_elbow_the_wrong_way() {
 }
 
 #[test]
+fn hands_reach_for_the_ground_and_the_head_leans_away() {
+    let (figure, limbs) = limbs(&bones(), 1.0);
+    let trunk = limbs.guard.trunk(&limbs).unwrap();
+    let now = &limbs.rest;
+    // In front of the chest, a little below, and to the side: whichever way it falls.
+    for (x, y, z) in [(0.0, -0.3, 0.9), (0.0, -0.3, -0.9), (0.9, -0.5, 0.2)] {
+        let way = Vec3::new(x, y, z).try_normalize(1e-9).unwrap();
+        let place = now[trunk].1 + way;
+        let turns = limbs.guard.turns(&limbs, now, (place, way), 1.0);
+        let turn = |limb: usize| turns.iter().find(|turn| turn.limb == limb).unwrap();
+        // What a limb is turned by, seen from what it hangs on, which rests.
+        let by = |limb: usize| {
+            let [above, own] = turn(limb).pose;
+            let parent = limbs.all[limb].parent.unwrap();
+            now[parent].0 * above.conjugate() * own * now[limb].0.conjugate()
+        };
+        for side in ["l", "r"] {
+            let [upper, lower] = ["upperarm", "forearm"]
+                .map(|part| find(&figure, &limbs, &format!("{part}_{side}")));
+            let (shoulder, elbow) = (limbs.all[upper].at, limbs.all[lower].at);
+            let hand = tip(&limbs, now, lower);
+            // The elbow is ready to give way, and does not bend backward.
+            let Bend::Hinge { axis, limits } = limbs.all[lower].bend else {
+                panic!("no elbow");
+            };
+            let bent = by(lower);
+            let angle = 2.0 * Vec3::new(bent.x, bent.y, bent.z).dot(axis).atan2(bent.w);
+            assert!(
+                angle > limits[0] + 0.2 && angle < limits[1],
+                "{angle} {limits:?}"
+            );
+            let hand =
+                shoulder + by(upper).rotate_vec3(elbow + bent.rotate_vec3(hand - elbow) - shoulder);
+            let to = |from: Vec3| (hand - from).try_normalize(1e-9).unwrap();
+            assert!(
+                to(shoulder).dot(way) > 0.95,
+                "{side} {:?} {way:?}",
+                to(shoulder)
+            );
+        }
+        let head = find(&figure, &limbs, "head");
+        let leans = by(head).rotate_vec3(Vec3::Y).dot(way);
+        assert!(leans < Vec3::Y.dot(way) - 0.2, "{leans}");
+    }
+}
+
+#[test]
 fn the_limb_next_to_a_place_is_found() {
     let (figure, limbs) = limbs(&bones(), 1.0);
     for (at, wanted) in [
