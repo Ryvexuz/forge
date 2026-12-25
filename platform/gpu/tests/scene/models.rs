@@ -661,6 +661,64 @@ fn models_come_and_go_one_by_one() {
 }
 
 #[test]
+fn models_with_the_same_picture_share_one_texture() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let paint = |more: &str| {
+        format!(
+            r#"{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}},"metallicFactor":0{more}}}}}"#
+        )
+    };
+    let file = |mesh: &Mesh, more: &str, texels| {
+        let mut file = File::new(mesh, &paint(more));
+        file.picture(texels);
+        file.read()
+    };
+    let [red, blue] = [[200, 20, 20, 255], [20, 20, 200, 255]];
+    // The same picture on the whole thing and on a piece of it.
+    let whole = file(&ball(24), "", [red; 4]);
+    let piece = file(&ball(8), "", [red; 4]);
+    let look = |scene: &mut SceneCapture, id: ModelId| {
+        shot(scene, front(6.0), &uniform(0.6), &[Placed::new(id, HERE)]).rgba
+    };
+    let a = scene.renderer_mut().add_model(&whole).unwrap();
+    assert_eq!(scene.renderer().model_textures(), 1);
+    let b = scene.renderer_mut().add_model(&piece).unwrap();
+    assert_eq!(scene.renderer().model_textures(), 1);
+    let [first, second] = [a, b].map(|id| look(&mut scene, id));
+    assert!(first[4 * (64 * 128 + 64)] > first[4 * (64 * 128 + 64) + 2] + 50);
+
+    // Whichever goes, the other keeps its picture.
+    scene.renderer_mut().remove_model(a);
+    assert_eq!(scene.renderer().model_textures(), 1);
+    assert_eq!(look(&mut scene, b), second);
+    let a = scene.renderer_mut().add_model(&whole).unwrap();
+    scene.renderer_mut().remove_model(b);
+    assert_eq!(look(&mut scene, a), first);
+
+    // Other pixels need a texture of their own, and so does a map that holds no colours.
+    let other = scene
+        .renderer_mut()
+        .add_model(&file(&ball(24), "", [blue; 4]))
+        .unwrap();
+    assert_eq!(scene.renderer().model_textures(), 2);
+    let both = r#","metallicRoughnessTexture":{"index":0}"#;
+    let mixed = file(&ball(24), both, [red; 4]);
+    let mixed = scene.renderer_mut().add_model(&mixed).unwrap();
+    assert_eq!(scene.renderer().model_textures(), 3);
+    assert_eq!(look(&mut scene, a), first);
+
+    // What a model leaves behind when it is replaced goes too.
+    scene.renderer_mut().replace_model(other, &whole).unwrap();
+    assert_eq!(scene.renderer().model_textures(), 2);
+    assert_eq!(look(&mut scene, other), first);
+    for id in [a, other, mixed] {
+        scene.renderer_mut().remove_model(id);
+    }
+    assert_eq!(scene.renderer().model_textures(), 0);
+}
+
+#[test]
 fn still_models_shade_the_distance_until_they_are_gone() {
     let _gpu = serial();
     let mut scene = capture(&World {

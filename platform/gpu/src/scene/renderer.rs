@@ -711,10 +711,12 @@ impl SceneRenderer {
         self.check()?;
         self.check_model(model)?;
         let ctx = self.ctx.clone();
-        guarded(&ctx, || self.models.add(&ctx, &self.layouts, model))
+        let shelved = guarded(&ctx, || self.models.shelve(&ctx, &self.layouts, model))?;
+        Ok(self.models.add(shelved))
     }
 
-    /// Puts another model in the place of one. Its id stays the same.
+    /// Puts another model in the place of one. Its id stays the same. After an error the old one is
+    /// still there.
     pub fn replace_model(&mut self, id: ModelId, model: &Model) -> Result<(), GpuError> {
         self.check()?;
         self.check_model(model)?;
@@ -722,13 +724,21 @@ impl SceneRenderer {
             return Err(GpuError::InvalidInput(format!("{id:?} has been removed")));
         }
         let ctx = self.ctx.clone();
+        let shelved = guarded(&ctx, || self.models.shelve(&ctx, &self.layouts, model))?;
         self.far_shadow = None;
-        guarded(&ctx, || self.models.replace(&ctx, &self.layouts, id, model))
+        self.models.replace(id, shelved);
+        Ok(())
     }
 
     /// Frees a model. Its id is never used again, and removing it twice does nothing.
     pub fn remove_model(&mut self, id: ModelId) {
         self.models.remove(id);
+    }
+
+    /// How many textures all models have between them. Those with the same picture share one.
+    #[must_use]
+    pub fn model_textures(&self) -> usize {
+        self.models.textures()
     }
 
     /// Uploads a picture for particles. Its colour is sRGB, and should go on under parts that are

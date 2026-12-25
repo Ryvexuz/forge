@@ -1,5 +1,7 @@
 //! Models on the GPU: their buffers and materials, their poses, and what a frame draws of them.
-use super::model::{COLORED, Model, Part, after, maps_of, mirrors, moved, stretch, turned_box};
+use super::model::{
+    COLORED, Model, Part, Picture, after, maps_of, mirrors, moved, stretch, turned_box,
+};
 use super::pipelines::{Faces, Layouts, ModelKey, ModelPipelines, Stage};
 use super::renderer::{bind, extent, texture};
 use super::{Placed, Rows, Vec3};
@@ -7,7 +9,9 @@ use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use scene::gltf::{GlbAlphaMode, GlbMaterial, GlbSampler, GlbWrap};
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
+use std::sync::{Arc, Weak};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 type Vec4 = [f32; 4];
@@ -70,13 +74,26 @@ struct Bending {
     vertices: u64,
 }
 
-struct Shelved {
+/// Names what is in a texture: size, whether its colours are sRGB, and a hash of the pixels. How
+/// it is filtered and repeated belongs to samplers, so that makes no difference.
+type Content = (u32, u32, bool, u64);
+
+fn content_of(picture: &Picture, colored: bool) -> Content {
+    let mut hash = DefaultHasher::new();
+    picture.rgba.hash(&mut hash);
+    (picture.width, picture.height, colored, hash.finish())
+}
+
+/// A model on the graphics card.
+pub(super) struct Shelved {
     positions: wgpu::Buffer,
     frames: wgpu::Buffer,
     looks: wgpu::Buffer,
     indices: wgpu::Buffer,
     parts: Vec<Part>,
     materials: Vec<Option<Look>>,
+    /// Keeps the textures of the materials for other models to find.
+    _pictures: Vec<Arc<wgpu::TextureView>>,
     rest: Vec<Rows>,
     bending: Option<Bending>,
 }
@@ -134,6 +151,8 @@ pub(super) struct Models {
     bend_layout: wgpu::BindGroupLayout,
     samplers: BTreeMap<[u8; 6], wgpu::Sampler>,
     white: wgpu::TextureView,
+    /// Textures that models share, for as long as one of them is there.
+    pictures: BTreeMap<Content, Weak<wgpu::TextureView>>,
     anisotropy: u16,
 }
 
@@ -191,6 +210,7 @@ impl Models {
             bend_layout,
             samplers: BTreeMap::new(),
             white,
+            pictures: BTreeMap::new(),
             anisotropy,
         }
     }
@@ -232,8 +252,7 @@ impl Models {
         Ok(())
     }
 
-    pub(super) fn add(&mut self, ctx: &GpuContext, layouts: &Layouts, model: &Model) -> ModelId {
-        let shelved = self.shelve(ctx, layouts, model);
+    pub(super) fn add(&mut self, shelved: Shelved) -> ModelId {
         let free = self.slots.iter().position(|s| s.model.is_none());
         let slot = free.unwrap_or_else(|| {
             self.slots.push(Slot {
@@ -249,16 +268,10 @@ impl Models {
         }
     }
 
-    pub(super) fn replace(
-        &mut self,
-        ctx: &GpuContext,
-        layouts: &Layouts,
-        id: ModelId,
-        model: &Model,
-    ) {
-        let shelved = self.shelve(ctx, layouts, model);
+    pub(super) fn replace(&mut self, id: ModelId, shelved: Shelved) {
         self.slots[id.slot as usize].model = Some(shelved);
         self.posed.retain(|p| p.model != id);
+        self.forget_unused();
     }
 
     pub(super) fn remove(&mut self, id: ModelId) {
@@ -267,10 +280,21 @@ impl Models {
             slot.model = None;
             slot.turn += 1;
             self.posed.retain(|p| p.model != id);
+            self.forget_unused();
         }
     }
 
-    fn shelve(&mut self, ctx: &GpuContext, layouts: &Layouts, model: &Model) -> Shelved {
+    fn forget_unused(&mut self) {
+        self.pictures.retain(|_, view| view.strong_count() > 0);
+    }
+
+    /// How many textures the models have between them.
+    pub(super) fn textures(&self) -> usize {
+        self.pictures.len()
+    }
+
+    /// Uploads a model. Unless it is added after that, everything new about it goes again.
+    pub(super) fn shelve(&mut self, ctx: &GpuContext, layouts: &Layouts, model: &Model) -> Shelved {
         let device = &ctx.device;
         let bends = |p: &Part| p.skinned || p.geometry.targets > 0;
         let bending = model.parts.iter().any(bends);
@@ -353,6 +377,7 @@ impl Models {
             indices: buffer("model indices", cast_slice(&model.indices), Usage::INDEX),
             parts: model.parts.clone(),
             materials,
+            _pictures: uploaded.into_values().collect(),
             rest: model.rest.clone(),
             bending,
         }
@@ -364,7 +389,7 @@ impl Models {
         layouts: &Layouts,
         model: &Model,
         index: usize,
-        uploaded: &mut BTreeMap<(usize, bool), wgpu::TextureView>,
+        uploaded: &mut BTreeMap<(usize, bool), Arc<wgpu::TextureView>>,
     ) -> Look {
         let material = &model.materials[index];
         let maps = maps_of(material);
@@ -374,19 +399,12 @@ impl Models {
             let image = map.and_then(|m| model.textures[m.index]);
             let picture = image.and_then(|i| Some((i, model.images[i].as_ref()?)));
             views.push(match picture {
-                Some((i, picture)) => uploaded
-                    .entry((i, colored))
-                    .or_insert_with(|| {
-                        let format = if colored {
-                            wgpu::TextureFormat::Rgba8UnormSrgb
-                        } else {
-                            wgpu::TextureFormat::Rgba8Unorm
-                        };
-                        let size = (picture.width, picture.height);
-                        self.pipelines
-                            .upload(ctx, layouts, size, format, &picture.rgba)
-                    })
-                    .clone(),
+                Some((i, picture)) => {
+                    let mine = uploaded.entry((i, colored));
+                    let shared =
+                        mine.or_insert_with(|| self.picture(ctx, layouts, picture, colored));
+                    wgpu::TextureView::clone(shared)
+                }
                 None => self.white.clone(),
             });
             let way = map.map(|m| model.samplers[m.index]).unwrap_or_default();
@@ -414,6 +432,30 @@ impl Models {
                 bind(&ctx.device, "holes", &layouts.holes, &holes)
             }),
         }
+    }
+
+    /// The texture of another model with the same picture, or a new one.
+    fn picture(
+        &mut self,
+        ctx: &GpuContext,
+        layouts: &Layouts,
+        picture: &Picture,
+        colored: bool,
+    ) -> Arc<wgpu::TextureView> {
+        let content = content_of(picture, colored);
+        if let Some(there) = self.pictures.get(&content).and_then(Weak::upgrade) {
+            return there;
+        }
+        let format = if colored {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let size = (picture.width, picture.height);
+        let pipelines = &self.pipelines;
+        let made = Arc::new(pipelines.upload(ctx, layouts, size, format, &picture.rgba));
+        self.pictures.insert(content, Arc::downgrade(&made));
+        made
     }
 
     fn sampler(&mut self, device: &wgpu::Device, way: GlbSampler) -> wgpu::Sampler {
