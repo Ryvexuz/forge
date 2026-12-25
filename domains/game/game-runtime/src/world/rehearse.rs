@@ -41,6 +41,16 @@ const AIM_TRIES: u32 = 40;
 const AIM_SETTLES: u32 = 4;
 const AIMED: f32 = 0.01;
 
+/// What `measure` does over and over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum What {
+    Steps,
+    /// A step, then a picture of it.
+    Both,
+    /// Pictures of the same moment.
+    Pictures,
+}
+
 /// One line of a rehearsal.
 #[derive(Clone, Debug, PartialEq)]
 enum Act {
@@ -71,8 +81,8 @@ enum Act {
     Quality(Quality),
     Picture(PathBuf),
     Show(String),
-    /// Steps whose cost is printed. With `true` each is drawn, too.
-    Measure(u32, bool),
+    /// So often, to print what it costs.
+    Measure(u32, What),
     /// Nobody plays at the computer that decides. Only as the first instruction.
     Serve,
     /// Somebody comes in from another computer.
@@ -345,8 +355,9 @@ impl Act {
             ["join", name] => Self::Join(name.to_owned()),
             ["leave", name] => Self::Leave(name.to_owned()),
             ["network", conditions] => Self::Network(conditions.parse()?),
-            ["measure", count] => Self::Measure(steps(count)?.max(1), false),
-            ["measure", count, "drawn"] => Self::Measure(steps(count)?.max(1), true),
+            ["measure", count] => Self::Measure(steps(count)?.max(1), What::Steps),
+            ["measure", count, "drawn"] => Self::Measure(steps(count)?.max(1), What::Both),
+            ["measure", count, "still"] => Self::Measure(steps(count)?.max(1), What::Pictures),
             [first, ..] => return Err(format!("`{first}` is not an instruction, or lacks words")),
         }))
     }
@@ -701,7 +712,7 @@ impl Rehearsal<'_> {
             }
             Act::Picture(path) => self.picture(&path)?,
             Act::Show(name) => println!("{}", self.describe(&name)),
-            Act::Measure(count, drawn) => self.measure(count, drawn)?,
+            Act::Measure(count, what) => self.measure(count, what)?,
         }
         Ok(())
     }
@@ -975,7 +986,8 @@ impl Rehearsal<'_> {
         Ok(capture.renderer_mut().take_gpu_times())
     }
 
-    fn measure(&mut self, count: u32, drawn: bool) -> Result<(), String> {
+    fn measure(&mut self, count: u32, what: What) -> Result<(), String> {
+        let (plays, drawn) = (what != What::Pictures, what != What::Steps);
         let mut pictures = Vec::new();
         if drawn {
             // Loading is not what a player sees over and over.
@@ -985,14 +997,18 @@ impl Rehearsal<'_> {
         }
         self.game_mut().count_costs(true);
         for _ in 0..count {
-            self.step()?;
+            if plays {
+                self.step()?;
+            }
             if drawn {
                 pictures.extend(self.draw_unread()?);
             }
         }
         let report = self.game_mut().take_costs();
         self.game_mut().count_costs(false);
-        println!("{report}");
+        if plays {
+            println!("{report}");
+        }
         let seat = &self.seats[self.at];
         let Some(stage) = seat.stage.as_ref().filter(|_| drawn) else {
             return Ok(());

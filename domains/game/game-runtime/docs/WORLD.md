@@ -284,6 +284,7 @@ step is 1/60 s.
 | `show Player` | Prints where an entity is, and its properties |
 | `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, and the hooks of each script |
 | `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it, without menus |
+| `measure 100 still` | Draws the same moment again and again, to compare one quality or place with another |
 
 Controls have the names that `input.toml` uses. `me` as the name of an entity is the one that belongs to
 the player.
