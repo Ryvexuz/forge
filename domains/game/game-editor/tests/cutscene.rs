@@ -481,38 +481,3 @@ fn who_plays_is_a_step_of_the_level() {
     assert_eq!(stage.at(owner).translation, Vec3::from(DVec3::ZERO));
     assert_eq!(stage.session.players_of(SCENE).get("Lift"), Some(&2));
 }
-
-#[test]
-fn zz_debug() {
-    let roles = r#""length": 3, "roles": [
-        { "name": "Guard", "position": [[[0, 0, "linear"], [3, 4]], null, null],
-          "clips": [{ "at": 0, "length": 1.5, "clip": "walk", "looping": true }] },
-        { "name": "Sword", "holds": [{ "at": 0.5, "length": 1, "to": "Guard", "joint": "arm.r" }] }]"#;
-    let body = "entity 2 \"Guard\"\n  position 0 0.9 0\n  model figure animation \"idle\"\n\
-                entity 3 \"Sword\"\n  position 5 1 5\n  model key\n";
-    let mut stage = stage("debug", roles, &[("Guard", 2), ("Sword", 3)], body);
-    let mut game = stage.session.play(GameOptions::default()).unwrap();
-    for _ in 0..50 {
-        game.step().unwrap();
-        let Some(now) = game.world().sequence(1) else {
-            continue;
-        };
-        stage.show(now.time);
-        let pose = stage.session.editor.act().objects[&2].pose.clone().unwrap();
-        let arm = pose
-            .joints
-            .iter()
-            .find(|(name, _)| *name == "arm.r")
-            .unwrap()
-            .1;
-        println!(
-            "{:.4} arm {:.4} game {:?} {:.4} mine {:?} {:.4}",
-            now.time,
-            arm.rotation.x,
-            in_game(&game, 3).translation,
-            in_game(&game, 3).rotation.x,
-            stage.at(3).translation,
-            stage.at(3).rotation.x
-        );
-    }
-}
