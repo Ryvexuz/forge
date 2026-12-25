@@ -116,6 +116,7 @@ fn states_ways_in_and_out_and_places() {
             hover = { scale = 1.1 }, disabled_style = { opacity = 0.2 },
             enter = { opacity = 0 }, leave = { offset = { 0, -20 } } },
             { on = entity, at = vector.create(0, 2, 0) })
+        ui.show("red", ui.button { background = "#f00", hover = { background = "#f88" } })
         ui.show("spot", ui.label "Here", { at = vector.create(1, 2, 3) })
         "##,
     );
@@ -129,6 +130,13 @@ fn states_ways_in_and_out_and_places() {
     assert!(last.contains(&(State::Disabled, vec![Prop::Opacity(0.2)])));
     assert_eq!(sign.enter, [Prop::Opacity(0.0)]);
     assert_eq!(sign.leave, [Prop::Offset([0.0, -20.0])]);
+    // The usual colours of a button under the pointer are for one without a colour.
+    let colours = |game: &HeadlessGame, name: &str| {
+        let states = root(game, name).states.iter();
+        let props = states.flat_map(|(_, props)| props);
+        props.filter(|p| matches!(p, Prop::Background(_))).count()
+    };
+    assert_eq!((colours(&game, "sign"), colours(&game, "red")), (2, 1));
     let place = |entity, x, y, z| {
         let at = Vec3::new(x, y, z);
         Some(ScreenPlace { entity, at })

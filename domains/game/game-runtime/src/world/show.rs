@@ -17,7 +17,6 @@ use live_link::level_document::{LightKind, Sky};
 
 use super::game::Game;
 use super::ground::Ground;
-use super::letters::Letters;
 use super::models::{Model, Rows};
 use super::picture::Picture;
 use super::project::LoadedLevel;
@@ -43,7 +42,6 @@ pub struct Show {
     /// Where each entity was last drawn, and for how many images it has been there.
     stood: BTreeMap<EntityId, (Rows, u8)>,
     lights: Vec<PointLight>,
-    letters: Letters,
     notes: Vec<String>,
 }
 
@@ -176,11 +174,10 @@ impl Show {
         std::mem::take(&mut self.notes)
     }
 
-    /// Draws one image of `width` by `height` pixels with `draw`. `seconds` moves the clouds.
+    /// Draws one image with `draw`. `seconds` moves the clouds.
     pub fn frame<R>(
         &mut self,
         picture: &Picture<'_>,
-        (width, height): (u32, u32),
         seconds: f32,
         draw: impl FnOnce(&Frame<'_>) -> R,
     ) -> R {
@@ -260,9 +257,6 @@ impl Show {
             models: &models,
             instances: self.ground.as_slice(),
             lights: &self.lights,
-            overlay: self
-                .letters
-                .draw(&picture.lines, width as usize, height as usize),
             ..Frame::new(camera, environment)
         })
     }

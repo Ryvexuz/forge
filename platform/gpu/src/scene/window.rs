@@ -44,6 +44,12 @@ impl SceneWindow {
         &mut self.renderer
     }
 
+    /// Of the images that [`Self::render_with`] hands out.
+    #[must_use]
+    pub const fn format(&self) -> wgpu::TextureFormat {
+        self.surface.format()
+    }
+
     pub fn load(&mut self, world: &World) -> Result<(), GpuError> {
         self.renderer.load(world)
     }

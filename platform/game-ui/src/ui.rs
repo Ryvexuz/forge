@@ -53,7 +53,7 @@ pub enum Key {
 pub enum Input {
     /// The pointer is here, in pixels.
     Pointer([f32; 2]),
-    /// It left the window.
+    /// The pointer left the window, or the player went to another one. Lets go of everything.
     Gone,
     /// The main button of the mouse went down or up.
     Button(bool),
@@ -206,7 +206,7 @@ impl Ui {
             None => {
                 let mut root = Item::root(Node::default(), &mut self.ids);
                 root.describe(node, &mut self.ids);
-                let focus = first_focus(&root);
+                let focus = first_focus(&root, options.modal);
                 self.insert(Screen {
                     name: name.to_owned(),
                     options,
@@ -491,6 +491,11 @@ impl Ui {
             }
             Input::Gone => {
                 self.pointer = None;
+                self.dragged = None;
+                self.held = None;
+                for screen in &mut self.screens {
+                    screen.busy.pressed = None;
+                }
                 self.hover();
                 false
             }
@@ -802,12 +807,13 @@ impl Ui {
     }
 }
 
-/// The node that asks for the focus, or the first one.
-fn first_focus(root: &Item) -> Option<u64> {
+/// The node that asks for the focus. A modal screen starts at its first one otherwise.
+fn first_focus(root: &Item, modal: bool) -> Option<u64> {
     let mut usable = Vec::new();
     root.usable(&mut usable);
     let wanted = usable.iter().find(|item| item.node.focus);
-    wanted.or(usable.first()).map(|item| item.id)
+    let first = usable.first().filter(|_| modal);
+    wanted.or(first).map(|item| item.id)
 }
 
 /// Works out where each node is after all moves and turns of those that hold it.

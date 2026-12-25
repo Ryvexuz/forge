@@ -407,9 +407,18 @@ fn typing_goes_into_the_field_in_use() {
     let root = Node::new(Kind::Column)
         .with([Prop::Align(Align::Start)])
         .holding([field]);
+    let ui = show(root.clone(), Options::default());
+    assert!(!ui.is_typing(), "a display leaves the keys to the game");
+    let menu = Options {
+        modal: true,
+        ..Options::default()
+    };
+    assert!(show(root.clone(), menu).is_typing(), "a menu takes them");
+    let mut root = root;
+    root.children[0].focus = true;
     let mut ui = show(root, Options::default());
     let typed = |ui: &mut Ui, text: &str| ui.input(&Input::Text(text.into()));
-    assert!(ui.is_typing(), "the first control has the focus");
+    assert!(ui.is_typing(), "the field asked for the focus");
     let [left, top, width, height] = ui.rect("menu", "name").unwrap();
     click(&mut ui, [900.0, 900.0]);
     assert!(

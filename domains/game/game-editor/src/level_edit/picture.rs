@@ -66,7 +66,6 @@ impl LevelEditor {
             models,
             lights,
             effects: Vec::new(),
-            lines: Vec::new(),
         })
     }
 }

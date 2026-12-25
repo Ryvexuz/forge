@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use game_runtime::world::{Ground, Show};
+use game_runtime::world::{Ground, Overlay, Show};
 use gpu::scene::{Detail, SceneRenderer};
 use gpu::wgpu;
 use live_link::level_document::Terrain;
@@ -35,6 +35,8 @@ struct Drawn {
 pub struct Stage {
     renderer: SceneRenderer,
     show: Show,
+    /// Menus and displays of the running game.
+    overlay: Overlay,
     target: Option<Target>,
     /// Whether the picture is of what the screen shows now.
     current: bool,
@@ -59,6 +61,7 @@ impl Stage {
         Ok(Self {
             renderer: renderer(output)?,
             show: Show::default(),
+            overlay: Overlay::default(),
             target: None,
             current: false,
             drawn: None,
@@ -72,6 +75,7 @@ impl Stage {
     fn renew(&mut self, output: &GpuOutput) -> Result<(), String> {
         self.renderer = renderer(output)?;
         self.show = Show::default();
+        self.overlay.forget();
         self.generation = output.generation();
         if let Some(target) = &mut self.target {
             // The id stays, the texture behind it is gone.
@@ -91,6 +95,7 @@ impl Stage {
     /// What is wrong with files that the renderer was given.
     pub fn take_problems(&mut self) -> Vec<String> {
         self.problems.extend(self.show.take_notes());
+        self.problems.extend(self.overlay.take_notes());
         std::mem::take(&mut self.problems)
     }
 
@@ -122,10 +127,12 @@ impl Stage {
             self.show.sync(game, &mut self.renderer)?;
             let view = target(&mut self.target, output, size);
             let renderer = &mut self.renderer;
-            self.show
-                .frame(&game.picture(), size.into(), seconds, |frame| {
-                    renderer.render(frame, view, size.into())
-                })
+            let done = self.show.frame(&game.picture(), seconds, |frame| {
+                renderer.render(frame, view, size.into())
+            });
+            let ctx = renderer.context();
+            let format = output.format();
+            done.and_then(|_| self.overlay.draw(game, ctx, format, view, size.into()))
                 .map(|()| true)
         } else if let Some(view) = screen.viewport().view() {
             self.update(screen);
@@ -144,7 +151,7 @@ impl Stage {
             } else {
                 let view = target(&mut self.target, output, size);
                 let renderer = &mut self.renderer;
-                let done = self.show.frame(&picture, size.into(), 0.0, |frame| {
+                let done = self.show.frame(&picture, 0.0, |frame| {
                     renderer.render(frame, view, size.into())
                 });
                 self.drawn = Some(now);

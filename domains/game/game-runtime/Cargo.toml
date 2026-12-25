@@ -15,6 +15,7 @@ game-audio = { path = "../../../platform/game-audio" }
 game-net = { path = "../../../platform/game-net" }
 game-physics = { path = "../../../platform/game-physics" }
 game-script = { path = "../../../platform/game-script" }
+game-ui = { path = "../../../platform/game-ui" }
 gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 mediaio = { path = "../../../platform/mediaio" }

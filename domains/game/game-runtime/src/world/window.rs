@@ -11,6 +11,7 @@ use window_input::desktop::{
 use super::game::{Game, GameOptions};
 use super::input::INPUT_FILE;
 use super::online::{Company, Online, announce};
+use super::overlay::Overlay;
 use super::run::{Source, print_log};
 use super::saves::{Saves, user_folder};
 use super::show::Show;
@@ -122,6 +123,7 @@ struct Display {
     scene: Option<SceneWindow>,
     window: DesktopWindow,
     show: Show,
+    overlay: Overlay,
     reopened: Option<Instant>,
 }
 
@@ -138,6 +140,7 @@ impl Display {
             scene: None,
             window,
             show: Show::default(),
+            overlay: Overlay::default(),
             reopened: None,
         };
         display
@@ -176,6 +179,7 @@ impl Display {
         self.window.mark_gpu_surface_created();
         self.scene = Some(scene);
         self.show.forget();
+        self.overlay.forget();
         Ok(())
     }
 
@@ -184,11 +188,17 @@ impl Display {
             return Err("the GPU is gone".to_owned());
         };
         self.show.sync(game, scene.renderer_mut())?;
-        for note in self.show.take_notes() {
+        let notes = self.show.take_notes();
+        for note in notes.into_iter().chain(self.overlay.take_notes()) {
             eprintln!("warning: {note}");
         }
-        let shown = self.show.frame(&game.picture(), size, seconds, |frame| {
-            scene.render(frame, size.0, size.1)
+        let ctx = scene.renderer().context().clone();
+        let format = scene.format();
+        let overlay = &mut self.overlay;
+        let shown = self.show.frame(&game.picture(), seconds, |frame| {
+            scene.render_with(frame, size.0, size.1, |image, size| {
+                overlay.draw(game, &ctx, format, image, size)
+            })
         });
         let error = match shown {
             // Without an image from the compositor there is no vsync to wait for either.

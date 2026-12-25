@@ -1509,6 +1509,7 @@ dependencies = [
  "game-net",
  "game-physics",
  "game-script",
+ "game-ui",
  "gpu",
  "live-link",
  "mediaio",

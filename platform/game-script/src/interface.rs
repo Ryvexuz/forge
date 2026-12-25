@@ -50,7 +50,10 @@ pub(crate) struct Screens {
 
 impl Screens {
     fn replace(&mut self, name: &str, new: Option<(EntityId, Vec<(u64, Function)>)>) {
-        let old = self.handlers.extract_if(.., |_, h| &*h.screen == name);
+        let (old, kept) = std::mem::take(&mut self.handlers)
+            .into_iter()
+            .partition::<BTreeMap<_, _>, _>(|(_, h)| &*h.screen == name);
+        self.handlers = kept;
         self.old.extend(old);
         let Some((entity, functions)) = new else {
             self.owners.remove(name);
@@ -83,8 +86,14 @@ impl Screens {
 
     /// Closes what an entity has shown.
     pub fn leave(&mut self, entity: EntityId) {
-        let gone = self.owners.extract_if(.., |_, owner| *owner == entity);
-        self.closing.extend(gone.map(|(name, _)| name));
+        let closing = &mut self.closing;
+        self.owners.retain(|name, owner| {
+            let gone = *owner == entity;
+            if gone {
+                closing.push(name.clone());
+            }
+            !gone
+        });
         self.handlers.retain(|_, h| h.entity != entity);
         self.old.retain(|_, h| h.entity != entity);
     }
@@ -371,6 +380,12 @@ impl Reader<'_> {
 
     /// What all parts can have.
     fn looks(&mut self, kind: &str, node: &mut Node, names: BTreeMap<String, Value>) -> Result<()> {
+        // A colour of its own holds in every state that does not say otherwise.
+        if names.get("background").is_some_and(|v| !v.is_nil()) {
+            for (_, props) in &mut node.states {
+                props.retain(|prop| !matches!(prop, Prop::Background(_)));
+            }
+        }
         for (name, value) in names.into_iter().filter(|(_, value)| !value.is_nil()) {
             let state = State::ALL.iter().find(|(known, _)| *known == name);
             let when = When::ALL.iter().find(|(known, _)| *known == name);

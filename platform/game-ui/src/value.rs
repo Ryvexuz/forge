@@ -77,7 +77,7 @@ impl Value {
 /// Red, green, blue and opacity as they are written in colour codes, 0 to 1.
 pub type Color = [f32; 4];
 
-/// `#rgb`, `#rrggbb` or `#rrggbbaa`, or three or four numbers from 0 to 1.
+/// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, or three or four numbers from 0 to 1.
 pub(crate) fn color(value: &Value) -> Result<Color, String> {
     let wrong = "needs a colour like \"#ffcc00\" or {1, 0.8, 0}";
     match value {
@@ -86,7 +86,7 @@ pub(crate) fn color(value: &Value) -> Result<Color, String> {
             let nibbles: Option<Vec<u32>> = digits.chars().map(|c| c.to_digit(16)).collect();
             let nibbles = nibbles.ok_or(wrong)?;
             let bytes: Vec<u32> = match nibbles.len() {
-                3 => nibbles.iter().map(|n| n * 17).collect(),
+                3 | 4 => nibbles.iter().map(|n| n * 17).collect(),
                 6 | 8 => nibbles.chunks(2).map(|n| n[0] * 16 + n[1]).collect(),
                 _ => return Err(wrong.to_owned()),
             };

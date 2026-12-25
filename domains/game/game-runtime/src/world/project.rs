@@ -59,6 +59,7 @@ pub struct LoadedLevel {
     pub models: BTreeMap<String, Arc<Model>>,
     pub textures: BTreeMap<String, Vec<u8>>,
     pub sounds: BTreeMap<String, Vec<u8>>,
+    pub fonts: BTreeMap<String, Arc<[u8]>>,
     /// Sound banks parsed and checked against the level's sound assets.
     pub banks: LevelSoundBanks,
     pub effects: BTreeMap<String, Arc<LoadedEffect>>,
@@ -194,6 +195,7 @@ impl Project {
             models: BTreeMap::new(),
             textures: BTreeMap::new(),
             sounds: BTreeMap::new(),
+            fonts: BTreeMap::new(),
             banks: LevelSoundBanks::default(),
             effects: BTreeMap::new(),
             ground: document.terrain.as_ref().map(Ground::new),
@@ -244,6 +246,9 @@ impl Project {
                     }
                     AssetKind::Texture => {
                         loaded.textures.insert(asset_name, bytes);
+                    }
+                    AssetKind::Font => {
+                        loaded.fonts.insert(asset_name, bytes.into());
                     }
                     AssetKind::Sound => {
                         loaded.sounds.insert(asset_name, bytes);

@@ -115,8 +115,14 @@ end
 `input.toml` beside the levels names the actions of a game and their controls. The top of
 [input.rs](../src/world/input.rs) describes the form. Without the file these defaults hold:
 `move_x`, `move_z`, `look_x`, `look_y`, `jump`, `run`, `use`, `fire`, `aim`, `pause`, `menu_up`,
-`menu_down`, `menu_accept` and `quit`. A player's own `input.toml` in the folder of the saved games
+`menu_down`, `menu_left`, `menu_right`, `menu_accept`, `menu_back` and `quit`. A player's own `input.toml` in the folder of the saved games
 goes before the one of the game. `frame_update` sees all input since the last frame, and none twice.
+
+## Menus and displays
+
+`ui.show` puts screens of scripts over the picture; [SCREENS.md](../../../../platform/game-ui/docs/SCREENS.md)
+says how. `ui.text` and `ui.menu` are short ways to a line of text and a plain list. Pictures are textures
+of the level and fonts are `font` assets. [Overlay](../src/world/overlay.rs) draws all of it.
 
 ## Saved games
 
@@ -130,8 +136,8 @@ it is.
 `Game::picture` lists what a frame shows and `Game::take_sounds` what starts, moves and stops, as
 plain data. [Show](../src/world/show.rs) hands the picture to `gpu::scene`,
 [Speaker](../src/world/speaker.rs) the sounds to `game-audio`. Directional lights besides the sun are
-not drawn yet, with one warning per level. Screen texts have the characters of ASCII only. Nothing is
-drawn without a GPU.
+not drawn yet, with one warning per level. Nothing is drawn without
+a GPU.
 
 ## Sound banks, music, reverb zones and occlusion
 

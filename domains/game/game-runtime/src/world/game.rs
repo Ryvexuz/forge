@@ -11,7 +11,6 @@ use game_script::{
     ScriptValue,
 };
 use window_input::desktop::DesktopEvent;
-use window_input::events::MouseButton;
 
 use super::input::{ActionState, Input};
 use super::models::GraphEvent;
@@ -22,7 +21,7 @@ use super::net::server::Server;
 use super::net::{Connection, NetReport, Role};
 use super::project::{LoadedLevel, Project};
 use super::saves::Saves;
-use super::screen::Choice;
+use super::screen::{Choice, Used};
 use super::sound::SoundCommand;
 use super::state::{Moment, STEP, World};
 
@@ -82,9 +81,8 @@ pub struct Game {
     /// Time that has passed but is too short for a step.
     rest: f64,
     since_save: u32,
-    /// Size of the window in pixels, for the pointer.
-    window: (f32, f32),
-    click: Option<Choice>,
+    /// A screen used the button that would end the game otherwise.
+    back: bool,
     quit: bool,
 }
 
@@ -134,8 +132,7 @@ impl Game {
             clock: Duration::ZERO,
             rest: 0.0,
             since_save: 0,
-            window: (1.0, 1.0),
-            click: None,
+            back: false,
             quit: false,
         };
         game.add_scripts(&level)?;
@@ -175,7 +172,6 @@ impl Game {
     fn enter(&mut self, level: Rc<LoadedLevel>) -> Result<(), String> {
         self.scripts.restart(self.seed);
         self.add_scripts(&level)?;
-        self.click = None;
         for (id, binding) in self.world.enter(level, Past::default())? {
             self.scripts.attach(id, binding);
         }
@@ -202,31 +198,14 @@ impl Game {
 
     /// Tells the size of the window, which pointer positions are measured by.
     pub fn set_window(&mut self, width: usize, height: usize) {
-        self.window = (width.max(1) as f32, height.max(1) as f32);
+        let size = [width.max(1) as f32, height.max(1) as f32];
+        self.world.screen.set_size(size);
     }
 
     /// Takes an event of the window.
     pub fn event(&mut self, event: &DesktopEvent) {
-        self.world.input.event(event);
-        let over = |world: &mut World, x: i32, y: i32| {
-            world
-                .screen
-                .point_at(x as f32 / self.window.0, y as f32 / self.window.1)
-        };
-        match *event {
-            DesktopEvent::MouseMove { x, y, .. } => {
-                over(&mut self.world, x, y);
-            }
-            DesktopEvent::MouseButton {
-                button: MouseButton::Left,
-                down: true,
-                x,
-                y,
-                ..
-            } if over(&mut self.world, x, y) => {
-                self.click = self.world.screen.accept();
-            }
-            _ => {}
+        if !self.world.screen.event(event) {
+            self.world.input.event(event);
         }
     }
 
@@ -267,12 +246,33 @@ impl Game {
         self.scripts.frame_update(&mut self.world, seconds);
         self.world.moment = Moment::Step;
         let quit = self.world.input.frame_state("quit");
-        self.quit |= quit.is_some_and(ActionState::went_down);
+        let back = std::mem::take(&mut self.back);
+        self.quit |= quit.is_some_and(ActionState::went_down) && !back;
         self.world.input.end_frame();
         for animation in self.world.animations.values_mut() {
             animation.advance(seconds);
         }
+        self.show_screens(seconds as f32);
         Ok(steps)
+    }
+
+    /// Gets menus and displays ready to be drawn.
+    fn show_screens(&mut self, seconds: f32) {
+        let part = self.part();
+        let view = self.world.screen.has_places().then(|| self.view());
+        let notice = self.notice();
+        let World {
+            screen, entities, ..
+        } = &mut self.world;
+        screen.set_notice(notice);
+        let [width, height] = screen.size();
+        screen.frame(seconds, |place| {
+            let at = match place.entity {
+                Some(id) => entities.get(id)?.drawn(part).transform_point(place.at),
+                None => place.at,
+            };
+            view?.project(at, width / height)
+        });
     }
 
     /// How far the picture is on the way from the step before to the last one.
@@ -310,7 +310,7 @@ impl Game {
             client.step(&mut self.world, &mut self.scripts, rest)?;
             self.step_graphs()?;
             self.world.step_effects();
-            self.use_menu();
+            self.use_screens();
             return Ok(());
         }
         self.world.begin_step();
@@ -333,7 +333,7 @@ impl Game {
         let contacts = self.world.simulate()?;
         self.step_graphs()?;
         self.world.step_effects();
-        self.use_menu();
+        self.use_screens();
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
         self.world.party.give_up_entities();
         if let Line::Server(server) = &mut self.line {
@@ -373,15 +373,15 @@ impl Game {
         Ok(())
     }
 
-    fn use_menu(&mut self) {
-        let input = &self.world.input;
-        let by = isize::from(input.pressed("menu_down")) - isize::from(input.pressed("menu_up"));
-        let accept = input.pressed("menu_accept");
-        self.world.screen.move_choice(by);
-        let clicked = self.click.take();
-        let chosen = || self.world.screen.accept().filter(|_| accept);
-        if let Some(choice) = clicked.or_else(chosen) {
-            self.choose(choice);
+    /// What the player does to menus and displays reaches the scripts in the same step.
+    fn use_screens(&mut self) {
+        let World { screen, input, .. } = &mut self.world;
+        self.back |= screen.steer(input);
+        for used in screen.take_used() {
+            match used {
+                Used::Menu(choice) => self.choose(choice),
+                Used::Script(handler, value) => self.scripts.screen_used(handler, value),
+            }
         }
     }
 
