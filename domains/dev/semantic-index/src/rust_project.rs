@@ -4,7 +4,7 @@
 
 mod analyzer;
 mod compiler;
-use crate::{Lang, SemanticIndex, SymbolKind};
+use crate::{Lang, SemanticIndex, SymbolKind, analyzer_session::tool_command};
 use code_editor::{Document, EditOp, Selection, sha256_hex};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -138,41 +138,12 @@ impl Stage {
     }
 
     fn command(&self, program: &str) -> Command {
-        // Without rustup the toolchain cannot be selected; fall back to the
-        // PATH program (RUSTUP_TOOLCHAIN below is then inert).
-        let mut cmd = if crate::rust_toolchain::rustup_available() {
-            let mut cmd = Command::new("rustup");
-            cmd.args(["run", &self.toolchain, program]);
-            cmd
-        } else {
-            crate::rust_toolchain::rust_tool_command(program, None)
-        };
-        cmd.env_clear().current_dir(&self.dir);
-        for name in [
-            "PATH",
-            "PATHEXT",
-            "SYSTEMROOT",
-            "SYSTEMDRIVE",
-            "WINDIR",
-            "NUMBER_OF_PROCESSORS",
-            "PROCESSOR_ARCHITECTURE",
-            "USERPROFILE",
-            "HOME",
-            "CARGO_HOME",
-            "RUSTUP_HOME",
-            "CARGO_TARGET_DIR",
-        ] {
-            if let Some(v) = std::env::var_os(name) {
-                cmd.env(name, v);
-            }
-        }
+        // Without rustup the toolchain cannot be selected; the PATH program is
+        // used and `RUSTUP_TOOLCHAIN` is then inert.
+        let mut cmd = tool_command(program, Some(&self.toolchain), &self.dir);
         cmd.env("TEMP", &self.dir)
             .env("TMP", &self.dir)
-            .env("TMPDIR", &self.dir)
-            .env("CARGO_NET_OFFLINE", "true")
-            .env("CARGO_BUILD_JOBS", "1")
-            .env("RUSTUP_AUTO_INSTALL", "0")
-            .env("RUSTUP_TOOLCHAIN", &self.toolchain);
+            .env("TMPDIR", &self.dir);
         cmd
     }
 }

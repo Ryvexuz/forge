@@ -126,6 +126,53 @@ pub fn judge(sample: &MeasurementSample, budget: &Budget) -> Result<Judgment, Ed
     })
 }
 
+/// Physical memory that programs can still use without swapping, or `None`
+/// when this platform does not say.
+#[cfg(windows)]
+pub fn available_memory_bytes() -> Option<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatus {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+
+    const _: () = assert!(std::mem::size_of::<MemoryStatus>() == 64);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatus) -> i32;
+    }
+
+    let mut status = MemoryStatus {
+        length: std::mem::size_of::<MemoryStatus>() as u32,
+        ..MemoryStatus::default()
+    };
+    // SAFETY: `status` is writable and `length` holds its size.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    // The commit limit can run out before physical memory does.
+    (ok != 0).then(|| status.avail_phys.min(status.avail_page_file))
+}
+
+/// Physical memory that programs can still use without swapping, or `None`
+/// when this platform does not say.
+#[cfg(not(windows))]
+pub fn available_memory_bytes() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let kb: u64 = line.trim().trim_end_matches("kB").trim().parse().ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
 #[cfg(windows)]
 pub fn current_peak_memory_bytes() -> Result<u64, EditorError> {
     use core::ffi::c_void;
@@ -182,9 +229,9 @@ pub fn current_peak_memory_bytes() -> Result<u64, EditorError> {
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmHWM:") {
             let kb_str = rest.trim().trim_end_matches("kB").trim();
-            let kb: u64 = kb_str.parse().map_err(|_| {
-                EditorError::IoError(format!("failed to parse VmHWM '{rest}'"))
-            })?;
+            let kb: u64 = kb_str
+                .parse()
+                .map_err(|_| EditorError::IoError(format!("failed to parse VmHWM '{rest}'")))?;
             return Ok(kb.saturating_mul(1024));
         }
     }

@@ -55,24 +55,38 @@ fn reader(
         })
 }
 
+fn reap(state: &mut State) {
+    if let State::Running(child) = state {
+        // Even if the child exits just before kill, wait must reap it.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 struct Cleanup<'a>(&'a Process);
 
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
         // Also covers a drainer spawn failure, a broken pipe and a worker panic.
-        self.0.stop();
+        self.0.release();
     }
 }
 
 impl Process {
+    /// Kills any child and refuses every later run.
     pub(super) fn stop(&self) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let State::Running(child) = &mut *state {
-            // Even if the child exits just before kill, wait must reap it.
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        reap(&mut state);
         *state = State::Stopped;
+    }
+
+    /// Ends one run. A job may then run its next command, unless stopped.
+    fn release(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        reap(&mut state);
+        if !matches!(*state, State::Stopped) {
+            *state = State::Pending;
+        }
     }
 
     fn poll(&self) -> Result<Option<ExitStatus>, String> {

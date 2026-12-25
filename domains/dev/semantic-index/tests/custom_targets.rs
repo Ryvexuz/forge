@@ -200,7 +200,8 @@ fn bench_only_collision_blocks_rename() {
     let index = RustWorkspaceIndex::load_with_custom_targets(&ws.root).unwrap();
     let error = index
         .plan_rename(LIB, LIB_SRC.find("double(").unwrap(), "twice")
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains("`twice` is already used") && error.contains(MEASURE),
         "{error}"
@@ -298,8 +299,16 @@ fn parent_and_leaf_symlinks_never_reach_rename() {
     ws.write("math/Cargo.toml", &manifest);
     let index = RustWorkspaceIndex::load_with_custom_targets(&ws.root).unwrap();
     assert_eq!(index.files().collect::<Vec<_>>(), [(LIB, LIB_SRC)]);
-    let plan = index
+    // Cargo still builds the linked targets, so a resolved rename would have to
+    // change them. It refuses instead.
+    let error = index
         .plan_rename(LIB, LIB_SRC.find("double(").unwrap(), "twice")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("outside the indexed sources"), "{error}");
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), SHOW_SRC);
+    let plan = index
+        .plan_rename_syntax_only(LIB, LIB_SRC.find("double(").unwrap(), "twice")
         .unwrap();
     assert_eq!(plan.apply(&ws.root).unwrap(), [LIB]);
     assert_eq!(fs::read_to_string(sentinel).unwrap(), SHOW_SRC);

@@ -1,4 +1,5 @@
 [toolchain]
 channel = "1.100.0"
 profile = "minimal"
-components = ["rustfmt", "clippy"]
+# rust-analyzer and rust-src: workspace rename resolves with them.
+components = ["rustfmt", "clippy", "rust-analyzer", "rust-src"]
