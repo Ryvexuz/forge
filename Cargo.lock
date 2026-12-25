@@ -1524,6 +1524,7 @@ name = "game-script"
 version = "0.1.0"
 dependencies = [
  "foundation",
+ "game-ui",
  "live-link",
  "mlua",
 ]
