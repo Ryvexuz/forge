@@ -96,12 +96,18 @@ What a game can change of a role:
 
 | `of` | Curves | Meaning |
 |---|---|---|
+| `visible` | 1 | Whether it is seen, with all that hangs on it: 1 or 0 |
+| `light`, `effect` | 1 | Whether its light shines, and whether its effect makes new particles: 1 or 0 |
 | `light.intensity`, `light.range` | 1 | Of its light |
-| `light.color` | 3 | Red, green and blue from 0 to 1 |
+| `effect.amount`, `effect.size`, `effect.speed`, `effect.opacity` | 1 | Of its effect, as factors |
+| `light.color`, `effect.color` | 3 | Red, green and blue from 0 to 1 |
+| `tint`, `glow` | 3 | What the colours of its model are multiplied by, and the light that it gives off |
 | `camera.fov` | 1 | Degrees from the bottom to the top of the picture |
 | `shape.NAME` | 1 | How much of a shape its model shows, such as a smile |
 | `graph.NAME` | 1 | A number of its animation graph. It keeps the last one |
 | `property.NAME` | 1 or 3 | A value that scripts read |
+
+While it plays, these count more than what [scripts](../../game-script/README.md) set, and leave that as it is.
 
 ## Limits
 

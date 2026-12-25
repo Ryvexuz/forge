@@ -158,6 +158,31 @@ fn scripts_that_go_too_far_are_stopped() {
 }
 
 #[test]
+fn modules_find_each_other_from_their_own_folders() {
+    let mut game = build()
+        .script(
+            "lib/deep/words",
+            "return { 'deep', require('../words')[1] }",
+        )
+        .script("lib/words", "return { 'lib' }")
+        .script(
+            "lib/all",
+            "return { require('./words'), require('./deep/words') }",
+        )
+        .script("words", "return { 'top' }")
+        .script(
+            "a",
+            "local all = require('./lib/all')\n\
+             function start() print(all[1][1], all[2][1], all[2][2], require('./words')[1]) end",
+        )
+        .entity(1, "a")
+        .start();
+    steps(&mut game, 1);
+    no_faults(&mut game);
+    assert_eq!(printed(&game), ["lib deep lib top"]);
+}
+
+#[test]
 fn faults_say_where() {
     let mut game = build()
         .script("lib", "local lib = {}\nfunction lib.dig(t)\n\treturn t.a.b\nend\nreturn lib")
@@ -367,7 +392,7 @@ fn the_same_seed_gives_the_same_game() {
             steps(&mut game, 1);
             for _ in 0..extra_frames {
                 let (scripts, world) = game.parts();
-                scripts.frame_update(world, 0.01);
+                scripts.frame_update(world, 0.01, 0.01);
             }
             sums.push(game.checksum());
         }

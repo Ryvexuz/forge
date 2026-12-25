@@ -18,6 +18,7 @@ use game_script::{
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, entity_in_file};
 
 use super::super::assets::Need;
+use super::super::effects::change_to;
 use super::super::solid::Wait;
 use super::super::state::{STEP, World};
 use super::super::stream::{copy_of, needs_of, start_scripts};
@@ -29,8 +30,8 @@ use super::state::{
     read_motion, read_name, read_state,
 };
 use super::wire::{
-    Command, Commands, EffectLine, FromPlayer, FromServer, Loose, MAX_COMMANDS, SnapshotHead,
-    SoundLine, Steering, VERSION, clean_name, read_loose, start_loose,
+    BlowLine, Command, Commands, EffectLine, FromPlayer, FromServer, Loose, MAX_COMMANDS,
+    SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose,
 };
 use super::{JoinOptions, NetReport, fingerprint, identity, take_first};
 
@@ -300,6 +301,8 @@ pub struct Client {
     calls: Vec<(f64, Call)>,
     sounds: Vec<SoundLine>,
     effects: Vec<EffectLine>,
+    /// Blows that are still to come.
+    blows: Vec<BlowLine>,
     /// Sounds that go on, by their handle at the server, with the one here.
     loops: BTreeMap<u64, (SoundLine, u64)>,
     /// Effects that go on, by their handle at the server, with the one here.
@@ -357,6 +360,7 @@ impl Client {
             calls: Vec::new(),
             sounds: Vec::new(),
             effects: Vec::new(),
+            blows: Vec::new(),
             fires: BTreeMap::new(),
             loops: BTreeMap::new(),
             report: NetReport::default(),
@@ -617,6 +621,11 @@ impl Client {
                     self.effects.push(line);
                 }
             }
+            FromServer::Blow(line) => {
+                if line.round == self.round && self.blows.len() < MOST_WAITING {
+                    self.blows.push(line);
+                }
+            }
             FromServer::StopEffect { round, handle } => {
                 if round == self.round {
                     self.effects.retain(|line| line.handle != handle);
@@ -679,6 +688,7 @@ impl Client {
         self.sounds.clear();
         self.loops.clear();
         self.effects.clear();
+        self.blows.clear();
         self.fires.clear();
         self.stage = Stage::Playing;
         self.tell(&FromPlayer::Ready { round: next.round });
@@ -900,7 +910,7 @@ impl Client {
         self.show(world, scripts, view)?;
         world.assets.end_step();
         world.step_sequences(scripts, (view - before) * STEP);
-        world.simulate()?;
+        let contacts = world.simulate()?;
         let kept = self.keep(world, scripts);
         self.history.push_back(Frame {
             step,
@@ -912,7 +922,10 @@ impl Client {
             self.history.pop_front();
         }
         self.deliver(world, scripts);
-        scripts.client_update(world, self.time(step));
+        for id in world.grow_old() {
+            scripts.destroy(id);
+        }
+        scripts.client_update(world, (self.time(step), STEP), &contacts);
         self.collect_calls(world, step + 1);
         self.send();
         Ok(())
@@ -1483,22 +1496,40 @@ impl Client {
                 self.loops.insert(line.handle, (line, here));
             }
         }
+        self.blows.retain(|line| {
+            let waits = f64::from(line.step) > view;
+            // Whoever is not here yet is over it when they come.
+            if !waits && world.exists(line.entity) {
+                world.sway_as_told(line.entity, &line.push, line.stiff);
+            }
+            waits
+        });
         let waiting = &mut self.effects;
         self.fires.retain(|_, (line, _)| {
             let entity = line.request.entity;
             let here = entity.is_none_or(|entity| world.exists(entity));
             if !here {
-                waiting.push(line.clone());
+                // Changes to it come after it.
+                waiting.insert(0, line.clone());
             }
             here
         });
         for line in std::mem::take(&mut self.effects) {
             let here = (line.request.entity).is_none_or(|entity| world.exists(entity));
             if f64::from(line.step) > view || !here {
+                if f64::from(line.step) <= view {
+                    // What it was like before does not matter any more.
+                    self.effects.retain(|old| old.handle != line.handle);
+                }
                 // The entity may be on its way. What does not go on is over soon.
                 if line.goes_on || f64::from(line.step) + CALL_WAITS > view {
                     self.effects.push(line);
                 }
+                continue;
+            }
+            if let Some((old, here)) = self.fires.get_mut(&line.handle) {
+                world.effects.tune(*here, &change_to(&line.request));
+                *old = line;
                 continue;
             }
             if let Ok(here) = world.play_effect(line.request.clone())

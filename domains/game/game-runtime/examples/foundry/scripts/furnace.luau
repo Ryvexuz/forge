@@ -1,6 +1,6 @@
 -- What can be seen and heard of the furnace's state.
 local mates = require("./lib/mates")
-local shown = { heat = -1, smokes = {}, fires = {}, hum = nil, look = 0 }
+local shown = { smokes = {}, fires = {}, hum = nil, look = 0 }
 
 function on_event(name, data)
 	if name == "struck" then
@@ -21,6 +21,26 @@ local function clear(list)
 	table.clear(list)
 end
 
+-- The flames and their light go with the heat, from 0 to 1.
+local function fire(heat)
+	if #shown.fires == 0 then
+		for _, side in { 1, -1 } do
+			table.insert(shown.fires, effects.play("mouth_fire", { on = entity, at = vector.create(0, 0.72, side * 2.55) }))
+		end
+		table.insert(shown.fires, effects.play("throat_fire", { on = entity, at = vector.create(0, 8.4, 0) }))
+	end
+	for index, one in shown.fires do
+		local mouth = index < 3
+		effects.change(one, {
+			amount = if heat <= 0 then 0 elseif mouth then 0.3 + 0.9 * heat else 0.2 + 0.9 * heat,
+			size = if mouth then 0.6 + 0.5 * heat else 0.55 + 0.52 * heat,
+		})
+	end
+	for _, light in world.find_all("fire_light") do
+		light:set_light({ on = heat > 0, intensity = 3 + 14 * heat, range = 5 + 5 * heat })
+	end
+end
+
 function frame_update(dt)
 	shown.look -= dt
 	local rules = mates.rules()
@@ -32,20 +52,7 @@ function frame_update(dt)
 	local heat = rules and rules:get("heat") or 70
 	local share = if rules then (rules:get("iron") or 100) / (rules:get("iron_most") or 100) else 1
 	audio.set_param("heat", heat / 100)
-	-- Fire in five steps: effects cannot be changed while they go on.
-	local step = math.ceil(heat / 25)
-	if step ~= shown.heat then
-		shown.heat = step
-		clear(shown.fires)
-		for _, side in { 1, -1 } do
-			if step > 0 then
-				table.insert(shown.fires, effects.play("mouth_fire", { on = entity, at = vector.create(0, 0.72, side * 2.55), amount = 0.3 + 0.22 * step, size = 0.6 + 0.12 * step }))
-			end
-		end
-		if step > 0 then
-			table.insert(shown.fires, effects.play("throat_fire", { on = entity, at = vector.create(0, 8.4, 0), amount = 0.2 + 0.22 * step, size = 0.55 + 0.13 * step }))
-		end
-	end
+	fire(heat / 100)
 	local worry = if share < 0.25 then 2 elseif share < 0.5 then 1 else 0
 	if worry ~= #shown.smokes then
 		clear(shown.smokes)

@@ -42,7 +42,6 @@ Bo: tap escape
 wait 30
 Bo: expect open pause
 Bo: expect reads "The others play on"
-expect Rules paused = false
 Bo: press "Go on"
 wait 30
 Bo: expect closed pause

@@ -652,6 +652,137 @@ fn a_ragdoll_knee_bends_within_its_limits_and_stays_joined() {
     }
 }
 
+/// An arm of 4 kg that hangs on something heavy by a shoulder, after some seconds of pulling itself
+/// into a pose. Returns how it is turned and whether it sleeps.
+fn lifted(spec: JointSpec, wanted: Quat, torque: f32) -> (Quat, bool) {
+    let mut w = world();
+    let arm = Shape::Capsule {
+        radius: 0.05,
+        height: 0.6,
+    };
+    let body = BodySpec::new(ball(0.1), BodyType::Static, v(0.0, 2.0, 0.0));
+    w.add(1, &body).unwrap();
+    let mut arm = dynamic(arm, 4.0, v(0.0, 1.7, 0.0));
+    arm.angular_damping = 1.0;
+    w.add(2, &arm).unwrap();
+    let joint = w.add_joint(1, 2, &spec).unwrap();
+    let muscle = Muscle {
+        pose: [Quat::IDENTITY, wanted],
+        stiffness: 2000.0,
+        damping: 60.0,
+        torque,
+    };
+    for _ in 0..240 {
+        w.set_muscle(joint, Some(&muscle)).unwrap();
+        w.step(DT).unwrap();
+    }
+    let arm = w.body(2).unwrap();
+    let end = arm.transform.translation + arm.transform.rotation.rotate_vec(v(0.0, 0.3, 0.0));
+    assert!((end - v(0.0, 2.0, 0.0)).length() < 0.01, "{end:?}");
+    // Without strength it falls.
+    w.set_muscle(joint, None).unwrap();
+    for _ in 0..1200 {
+        w.step(DT).unwrap();
+    }
+    let hangs = w.body(2).unwrap().transform.rotation.rotate_vec(Vec3::Y);
+    assert!(hangs.y > 0.99, "{hangs:?}");
+    (arm.transform.rotation, arm.sleeping)
+}
+
+#[test]
+fn muscles_hold_a_limb_in_a_pose_as_far_as_they_are_strong_enough() {
+    let anchor = v(0.0, 2.0, 0.0);
+    let shoulder = JointSpec::SwingTwist {
+        anchor,
+        axis: v(0.0, -1.0, 0.0),
+        swing: 1.9,
+        twist: [-0.8, 0.8],
+    };
+    // Up and forward, and turned about itself as well.
+    let wanted = Quat::from_axis_angle(v(1.0, 0.0, 0.0), 1.1)
+        * Quat::from_axis_angle(v(0.0, 0.0, 1.0), 0.6)
+        * Quat::from_axis_angle(v(0.0, 1.0, 0.0), 0.4);
+    // It needs 11 newton metres to hold the arm out.
+    let (turn, sleeps) = lifted(shoulder, wanted, 40.0);
+    assert!(turn.angular_distance(wanted) < 0.02, "{turn:?} {wanted:?}");
+    assert!(sleeps, "it holds still and could rest");
+    let (weak, _) = lifted(shoulder, wanted, 3.0);
+    assert!(weak.angular_distance(wanted) > 0.5, "{weak:?}");
+
+    // An elbow does not bend farther than it can.
+    let elbow = JointSpec::Hinge {
+        anchor,
+        axis: v(1.0, 0.0, 0.0),
+        limits: Some([0.0, 0.8]),
+    };
+    let about = |angle| Quat::from_axis_angle(v(1.0, 0.0, 0.0), angle);
+    let (turn, _) = lifted(elbow, about(0.5), 40.0);
+    assert!(turn.angular_distance(about(0.5)) < 0.02, "{turn:?}");
+    let (turn, _) = lifted(elbow, about(1.5), 40.0);
+    assert!(turn.angular_distance(about(0.8)) < 0.03, "{turn:?}");
+
+    // Nor does a shoulder twist farther, and not the same both ways.
+    let axis = v(0.0, -1.0, 0.0);
+    let shoulder = JointSpec::SwingTwist {
+        anchor,
+        axis,
+        swing: 1.0,
+        twist: [-0.2, 0.6],
+    };
+    for (to, stops) in [(1.0, 0.6), (-1.0, -0.2), (0.4, 0.4)] {
+        let (turn, _) = lifted(shoulder, Quat::from_axis_angle(axis, to), 40.0);
+        let off = turn.angular_distance(Quat::from_axis_angle(axis, stops));
+        assert!(off < 0.03, "{to} {stops}: {turn:?}");
+    }
+}
+
+#[test]
+fn what_cannot_have_muscles_says_so() {
+    let mut w = world();
+    for id in [1, 2] {
+        w.add(id, &dynamic(ball(0.1), 1.0, v(id as f32, 0.0, 0.0)))
+            .unwrap();
+    }
+    let good = Muscle {
+        pose: [Quat::IDENTITY; 2],
+        stiffness: 10.0,
+        damping: 1.0,
+        torque: 5.0,
+    };
+    let anchor = v(1.5, 0.0, 0.0);
+    for spec in [
+        JointSpec::Fixed { anchor },
+        JointSpec::Slider {
+            anchor,
+            axis: Vec3::Y,
+            limits: None,
+        },
+    ] {
+        let joint = w.add_joint(1, 2, &spec).unwrap();
+        assert!(w.set_muscle(joint, Some(&good)).is_err());
+        w.remove_joint(joint).unwrap();
+        assert_eq!(w.set_muscle(joint, None), Err(Error::UnknownJoint));
+    }
+    let joint = w.add_joint(1, 2, &JointSpec::Ball { anchor }).unwrap();
+    w.set_muscle(joint, Some(&good)).unwrap();
+    for bad in [
+        Muscle {
+            stiffness: f32::NAN,
+            ..good
+        },
+        Muscle {
+            torque: -1.0,
+            ..good
+        },
+        Muscle {
+            pose: [Quat::IDENTITY, Quat::from_xyzw([0.0; 4])],
+            ..good
+        },
+    ] {
+        assert!(w.set_muscle(joint, Some(&bad)).is_err(), "{bad:?}");
+    }
+}
+
 #[test]
 fn a_refused_ragdoll_leaves_nothing_behind() {
     let mut w = world();
@@ -1057,4 +1188,85 @@ fn a_ready_shape_collides_as_the_shape_it_was_made_from() {
     scaled.transform.scale = v(2.0, 2.0, 2.0);
     let mut w = World::new(Config::default()).unwrap();
     assert!(w.add(1, &scaled).is_err());
+}
+
+/// Two cubes of side 0.2, side by side as one body.
+fn pair() -> Shape {
+    let half = v(0.2, 0.2, 0.2);
+    Shape::Compound(vec![
+        (v(0.0, 0.0, -0.15), Quat::IDENTITY, cube(half)),
+        (v(0.0, 0.0, 0.15), Quat::IDENTITY, cube(half)),
+    ])
+}
+
+/// Rapier by itself sweeps any fast body against what is fixed, which for a
+/// compound costs every part times all it passes. This also notices an upgrade
+/// of Rapier that judges which bodies are fast some other way.
+#[test]
+fn only_a_continuous_body_is_swept() {
+    let mut w = World::new(Config {
+        gravity: Vec3::ZERO,
+        ..Config::default()
+    })
+    .unwrap();
+    w.add(1, &fixed(cube(v(0.05, 20.0, 20.0)), Vec3::ZERO))
+        .unwrap();
+    // Each would be 1.7 m on after one step, clear of the wall it started before.
+    let shapes = [cube(v(0.2, 0.2, 0.2)), pair(), pair()];
+    for (i, shape) in shapes.into_iter().enumerate() {
+        for continuous in [false, true] {
+            let id = 2 + 2 * i as Id + Id::from(continuous);
+            let mut spec = dynamic(shape.clone(), 1.0, v(-1.0, id as f32, 0.0));
+            spec.velocity = v(100.0, 0.0, 0.0);
+            spec.continuous = continuous;
+            w.add(id, &spec).unwrap();
+            // The last pair is rebuilt at another size before it moves.
+            if i == 2 {
+                w.set_scale(id, v(1.5, 1.5, 1.5)).unwrap();
+            }
+        }
+    }
+    run(&mut w, 0.1);
+    for id in [2, 4, 6] {
+        assert!(at(&w, id).x > 1.0, "{id} was held at {}", at(&w, id).x);
+    }
+    for id in [3, 5, 7] {
+        assert!(at(&w, id).x < 0.0, "{id} passed to {}", at(&w, id).x);
+    }
+}
+
+#[test]
+fn being_continuous_does_not_change_how_a_slow_body_moves() {
+    let after = |continuous| {
+        let mut w = world();
+        floor(&mut w, 1);
+        // Set down on one corner, to tip over too gently for any sweep.
+        let mut spec = dynamic(pair(), 3.0, v(0.0, 0.26, 0.0));
+        spec.transform.rotation = Quat::from_axis_angle(v(1.0, 0.0, 0.3), 0.7);
+        spec.continuous = continuous;
+        w.add(2, &spec).unwrap();
+        w.apply_impulse(2, v(0.6, 0.0, 0.3)).unwrap();
+        run(&mut w, 1.5);
+        w.body(2).unwrap()
+    };
+    assert_eq!(after(false), after(true));
+}
+
+/// Rapier lets a body drift twice its sleep speed. The limit must not move
+/// with the unit it counts lengths in.
+#[test]
+fn a_body_sleeps_below_twice_its_sleep_speed_and_not_above() {
+    let mut w = World::new(Config {
+        gravity: Vec3::ZERO,
+        ..Config::default()
+    })
+    .unwrap();
+    for (id, part) in [(1, 1.5), (2, 2.5)] {
+        let mut spec = dynamic(ball(0.1), 1.0, v(0.0, id as f32, 0.0));
+        spec.velocity = v(spec.sleep_speed * part, 0.0, 0.0);
+        w.add(id, &spec).unwrap();
+    }
+    run(&mut w, 2.0);
+    assert!(w.body(1).unwrap().sleeping);
+    assert!(!w.body(2).unwrap().sleeping);
 }

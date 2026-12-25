@@ -75,6 +75,15 @@ broadsword-game --level game/levels/gate.bslevel --server               serve wi
 broadsword-game --level game/levels/gate.bslevel --join 192.0.2.7:7777#5f3c... --name Bo
 ```
 
+A menu does the same while the program runs, with `net.host`, `net.join` and `net.leave` of the
+[script API](../../../../platform/game-script/README.md#hosting-and-joining). Whoever joins like that
+stays in their own game until the server lets them in, and is back in the first level of the project
+when it is over.
+
+Together with `--smoke-frames`, `--host` and `--join` play without a window, in real time, for that
+many frames after the game has begun. That is for tests that nobody watches: the program fails if a
+script does, if it does not get in within a minute, or if the connection ends.
+
 To try a game with several players alone and without windows, let a
 [rehearsal](WORLD.md#rehearsals) `join` them.
 
@@ -86,7 +95,7 @@ delay=100,jitter=20,loss=5` makes the line of a game worse in both directions, i
 percent; `duplicate` and `reorder` exist as well.
 
 The first start writes `server.key` and `player.key` into the folder of the saved games, readable for
-this user only. The first is what the key in the address belongs to, the second lets a player come
+this user only. A game with `--smoke-frames` makes new ones and writes nothing. The first is what the key in the address belongs to, the second lets a player come
 back as the same one. Players on one computer need different names.
 
 A server compares the level of a player with its own by a hash over the level and all its assets. If
@@ -102,6 +111,22 @@ they differ, the player hears it. Levels are not sent over the line.
 | `distance` | all, or the `reach` of a level in parts | metres beyond which entities are not sent |
 | `rewind_ms` | 400 | how far back shots may look |
 | `rejoin_seconds` | 30 | how long the things of a lost player wait |
+
+### Finding games
+
+`net.nearby` lists the copies of a game that are hosted in the local network. The program asks
+everybody there once a second, by broadcast to port 7777, for as long as a script keeps asking, and a
+hosted game answers from its own socket with the name of the player, the level, the number of players
+and its key. So only games at the usual port are found, `hidden = true` keeps one out of the list, and
+nothing leaves the local network. An answer is never longer than the question and there are at most 50
+in a second. Whoever answers in the network of a stranger may lie, as with any address from there.
+
+### Saved games
+
+Each program writes only its own saved game. The server keeps what its scripts save and what a level
+with `remember` is like. `save.set` in a script that runs for the player of a joined computer goes into
+the player's own file, so settings are the same everywhere; what their own world is like stays as it
+is.
 
 ### What exists where
 
@@ -125,7 +150,8 @@ they differ, the player hears it. Levels are not sent over the line.
 - The server lets [figures fall](../../../../platform/game-script/README.md#falling-down) and sends where
   their limbs are while they move, so that a body lies in the same place for everybody. The own figure of a
   player falls when the server says so, and does not follow the controls until it is up again.
-
+  A blow that somebody [takes standing](../../../../platform/game-script/README.md#falling-down) is sent once, and each
+  computer shows it by itself.
 - What something is [carried](../../../../platform/game-script/README.md#carrying-things) by comes from the server.
   Each computer then moves it with the figure it shows, so it never leaves the hand, and nothing is
   sent for it on the way. `attach_to` and `detach` in `control` wait for the server.
@@ -216,6 +242,6 @@ Over 100 ± 20 ms with 5 % loss, from the tests in [tests/world/net](../tests/wo
 
 - Prediction of bodies that fall: a crate or a loose part of a wall that a player pushes moves on their
   screen after the way to the server and back.
-- Voice, matchmaking, finding servers in the local network, and ways through home routers. Whoever
-  hosts at home has to open the UDP port.
+- Voice, matchmaking beyond the local network, and ways through home routers. Whoever hosts at home for
+  others outside has to open the UDP port.
 - Taking over the server when the host leaves.

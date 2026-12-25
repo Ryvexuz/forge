@@ -63,8 +63,13 @@ One fixed step, `ScriptRuntime::fixed_update`. Entities always go by ascending i
 
 One drawn frame, `ScriptRuntime::frame_update`: `frame_update` of each entity. It is for things
 that are only seen or heard, such as cameras and texts. Moving an entity is allowed, because
-cameras need it; the host may show places between two steps then. Spawning, destroying, velocities, properties, events, timers, saves and level
+cameras need it; the host may show places between two steps then. What a frame changes comes on top of
+what the steps do, so something that a frame turns still walks. What only this computer has can be
+destroyed as well. Spawning, destroying, velocities, properties, events, timers, saves and level
 changes are errors there.
+
+`world.spawn("spark", place, { lifetime = 2 })` makes something that ends by itself after two seconds of
+steps, with `on_destroy`. It needs no script for that.
 
 `entity:play_animation` can be called in every step with `loop = true`: a looping clip that already
 plays goes on. Without `loop` the clip starts from its beginning each time. An entity with an
@@ -80,8 +85,21 @@ unless the server passes `everyone = true`), and `audio.bus` / `audio.snapshot` 
 
 `effects.play("fire", { on = entity })` lets particles come from an entity until `effects.stop` or until
 the entity is gone, and `effects.play("sparks", { at = hit.point, direction = hit.normal })` from a place.
-`amount`, `size`, `speed`, `tint` and `opacity` change them. Effects only show something, so scripts
-cannot ask about them.
+`amount`, `size`, `speed`, `tint` and `opacity` change them, also later with
+`effects.change(fire, { amount = 0.2 })`. Effects only show something, so scripts cannot ask about them.
+
+How things look can change while the game goes on:
+
+- `entity.visible = false` hides the entity and all that hangs on it.
+- `lamp:set_light({ on = true, color = vector.create(1, 0.4, 0.1), intensity = 40, range = 12 })` changes a
+  light, and `lamp:light()` says what it is like now.
+- `entity:set_tint(color)` multiplies the colours of a model, and `entity:set_glow(color)` lets its surface
+  give off light.
+- `entity:set_effect({ on = false })` changes the effect that the level gave to the entity.
+
+What is left out of a table stays as it is, and a call without a value goes back to what the level has. What
+the server's code changes, everybody sees, and saved games keep it. In `frame_update` and `on_net_change`
+only this computer sees it.
 
 `ui.show("pause", ui.column { ... }, { modal = true })` opens a menu or display made of parts, whose
 functions run when the player uses it. `ui.open("pause", { resume = { on_press = go_on } })` opens one that
@@ -89,6 +107,70 @@ was made in the editor and fills in its parts by name; [SCREENS.md](../game-ui/d
 
 A game should do this in every fixed step: record input, call `control`, move physics, call
 `fixed_update` with the contacts, then carry out the level request, if any.
+
+## What scripts do not have
+
+A game must play the same way again from the same input, on every computer, and a level from somebody else must
+not touch the player's files. So `os`, `io`, `debug`, `package`, `load`, `loadstring`, `dofile`, `getfenv`, `setfenv`,
+`collectgarbage`, `newproxy`, `_G` and `math.randomseed` are `nil`. Using one says `attempt to index nil with 'clock'`
+or `attempt to call a nil value`.
+
+| Instead of | Use |
+|---|---|
+| `os.clock()`, `os.time()`, `tick()` | `world.time()`, seconds of the level's steps. For what is only seen, add up `dt` or `real` in `frame_update`. The time of day is not to be had |
+| `wait(2)`, `spawn(f)`, `delay(2, f)` | `task.wait(2)`, `task.spawn(f)`, `task.delay(2, f)`, `task.every(2, f)` |
+| `math.randomseed(n)` | Nothing. Each entity has random numbers of its own, which come from the seed of the game |
+| `io.open(...)`, a file with settings or scores | `save.set` and `save.get` |
+| a table of numbers in a file | A module that returns a table, with `require`. Or `param` lines in the level |
+| `_G.score = 1`, something that all scripts share | A property, `world.find("Rules"):set("score", 1)`, or an event. Scripts of other files have variables of their own. Modules are shared by the entities of one script file, not by all scripts |
+| `loadstring(text)` | A function in a table |
+| `game.Workspace`, `Instance.new`, `script.Parent` | `world.find`, `world.spawn` with a prefab, `entity.parent`. This is Luau, not Roblox |
+| pausing by hand | `game.pause()`, see below |
+
+What is there of the language: `math`, `string`, `table`, `utf8`, `bit32`, `buffer`, `coroutine` and `vector`.
+
+## Time, the program and the picture
+
+These concern one computer and whoever plays there. They work in steps, in the handlers of screens and
+in `frame_update`, but not in `control`.
+
+```lua
+game.pause()                        -- time stands still; game.pause(false) lets it go on
+game.set_speed(0.3)                 -- slow motion, from 0.05 to 4
+game.quit()                         -- ends the program, after saving
+
+function on_quit()                  -- the player pressed Escape, or what drives the action `quit`
+    if pause_menu_is_open then close_pause_menu() else open_pause_menu() end
+end
+
+local x, y = input.mouse()          -- shares of the picture from its top left corner, or nil
+if x then
+    local from, way = world.screen_ray(x, y)
+    local hit = world.raycast(from, way, 100)
+end
+local x, y = world.on_screen(entity.position)               -- the other way round
+
+local use = input.controls("use")[1]                        -- of the device that was used last
+if use then show(`{use.label}: open the door`) end          -- "E: ...", or "X: ..." with a gamepad
+
+world.picture({ exposure = 0 }, 0.5)                        -- fades to black; world.picture(nil, 0.5) back
+```
+
+- **In a pause** `fixed_update`, `control`, timers, contacts, physics, walkers, animation and particles
+  wait. Screens and their handlers, events, calls, `frame_update`, `on_quit`, going to another level and
+  saving go on. Sounds do too; `audio.bus` can lower them. `fixed_update` cannot end a pause, because
+  it does not run.
+- **`frame_update(dt, real)`** gets how far the time of the game went and how long the frame took. In a
+  pause `dt` is 0. Menus and cameras that should move anyway go by `real`.
+- **With several players** time belongs to nobody. `game.pause` and `game.set_speed` answer `false`
+  for whoever joined a game and as long as others are in the game that one hosts. When somebody joins, a
+  pause ends and time goes at its usual speed. So a pause menu asks what `game.pause()` returns, and
+  says that the others play on.
+- A new level begins without a pause, at the usual speed and with the usual picture.
+- **Escape** ends the program unless a running script has `on_quit` or a screen takes it as its way
+  back. A script that fails in `on_quit` is stopped like any other, so the next Escape works.
+- Buttons of gamepads have the names of an Xbox controller: `A`, `LB`, `Menu`. Which kind of gamepad it
+  is remains unknown. `control` is the same everywhere and good for choosing a picture.
 
 ## Playing together
 
@@ -137,9 +219,42 @@ end
   and any entity. A call that fails does not stop the script. All calls of one player in a step
   together get a quarter of `work_per_step`.
 - **Players' computers** cannot change what the server decides. They can spawn entities that only they
-  have, such as sparks, and move those.
+  have, such as sparks. Those have a life of their own there, with `start`, `fixed_update`, contacts, timers
+  and `on_destroy`, and their scripts can change them but nothing that belongs to the server.
 - **Hits.** `net.raycast` on the server finds things where the player saw them who called or whose
   entity is controlled.
+
+### Hosting and joining
+
+A menu does it with a few functions of `net`. They work on the computer of a player, in steps, and what
+they ask for happens after the step.
+
+```lua
+local ok, why = net.host({ level = "yard", name = "Ada", players = 4 })   -- others can come in
+local address, key = net.address()                                        -- "192.168.0.12:7777", "5f3c..."
+
+local ok, why = net.join("192.168.0.12", { name = "Bo" })                 -- or "address:port#key"
+local state, why = net.state()      -- "alone", "hosting", "joining", "playing" or "ended"
+net.leave()                         -- alone again, in the first level of the project
+
+for _, game in net.nearby() do      -- in the local network, for as long as somebody keeps asking
+    print(game.name, game.level, game.players, game.most, game.address)
+end
+```
+
+- **What goes wrong is an answer**, not an error: `false` and a reason to show. Right away if the port
+  is taken, the level does not exist or the address makes no sense; later in `net.state()` if nobody
+  answers or the connection ends. The reason stays until the next `net.host`, `net.join` or `net.leave`.
+- **Hosting** begins the level anew, or goes to another one. Players come and go with
+  `on_player_joined` and `on_player_left`. `players` counts the one here. `port` is usually 7777.
+- **Joining** takes a moment. The game here goes on until the server lets the player in, so a menu can
+  show that it is `"joining"`, and `net.leave()` gives up.
+- **When it is over**, whoever joined from a menu is alone in the first level, whose script can show the
+  reason from `net.state()`. In a game that was started with `--join` there is nothing to go back to
+  by itself: it stands still, tells the player why, and is `"ended"`.
+- **Saves**: `save` in the hooks of a player's computer is always the player's own file, at a server
+  too. That is the place for settings and the best results of each player.
+- **Not possible** in tests and rehearsals without other computers. They answer `false` and say so.
 
 ## Walking
 
@@ -149,10 +264,10 @@ server walks them; players see them move.
 
 ```lua
 local posts = { world.find("north"), world.find("south") }
-persist.next = persist.next or 1
+local state = persist({ next = 1 })
 
 local function go()
-    entity:walk_to(posts[persist.next])
+    entity:walk_to(posts[state.next])
 end
 
 function start()
@@ -160,7 +275,7 @@ function start()
 end
 
 function on_arrived()
-    persist.next = persist.next % #posts + 1
+    state.next = state.next % #posts + 1
     task.delay(2, go)
 end
 ```
@@ -205,7 +320,7 @@ end
 ```
 
 - `entity:strike(impulse, point, reach)` hits one entity, `entity:shatter()` breaks it into all of
-  its pieces, and `world.blast(point, radius, impulse, speed)` is an explosion. It throws everything
+  its pieces and pushes them gently apart, flat things to the side where their thinnest axis points, and `world.blast(point, radius, impulse, speed)` is an explosion. It throws everything
   loose, whether it can break or not. All three take effect in the next step.
 - `entity.broken` is how much has come apart, from 0 to 1, or `nil` if the entity cannot break.
 - What is left stays the entity. Its position follows the largest part that is still held, or else
@@ -271,10 +386,34 @@ end
   it is another blow. The model can also be on an entity below.
 - The entity goes along and is on the ground below the hips. It has no collider meanwhile: the limbs are what
   others hit. `entity.velocity` and walking do nothing. Rays, explosions and touches name the entity.
+- `stiff`, from 0 to 1, is the strength that is left. The limbs pull toward what the figure plays, and clips and graphs
+  go on meanwhile: at 1 somebody falls like a tree, at 0.3 they sag, and with a clip of somebody who struggles they do
+  that on the ground. `soften = 2` lets the strength go in two seconds. `entity:go_limp({ stiff = 0 })` ends it at once.
+  Nobody keeps their balance by this.
 - `entity:get_up(seconds)` puts it on its feet near to where it lies, facing the way it will stand, and goes
   back to its animation in that time, 0.5 unless said otherwise. It returns `"back"` or `"front"` for the
   side it lay on, for the right clip, or `nil` if it did not lie there or has no room to stand.
-- Clips and graphs that are told to play meanwhile begin when it is up.
+- Without strength, clips and graphs that are told to play meanwhile begin when it is up.
+
+Somebody who is hit and stays on their feet gives way and comes back, on top of whatever they play:
+
+```lua
+function on_event(name, data)
+    if name == "shot" then
+        local hit = entity:limb_at(data.from, data.way)
+        entity:flinch({ push = data.way * 40, at = hit and hit.point })
+        health -= if hit and hit.limb == "head" then 100 else 30
+    end
+end
+```
+
+- `entity:flinch({ push, at, stiff })` turns the limb that is hit, and less and less of what it hangs on. `push` is
+  as for `go_limp`: 20 to 80 newton seconds suit a grown person. `stiff` is 0.4 unless given. Knees and elbows do not
+  bend the wrong way, and feet and collider stay where they are. On somebody limp it is a push.
+- `entity:limb_at(origin, direction, distance)` returns the limb that a ray hits first as `{ limb, point, normal,
+  distance }`, or `nil`. `limb` is the name of the joint. It looks at this figure only, as it is now: `world.raycast` says
+  whether anything is in between. The collider of a character is wider than the figure, so a ray can hit one and
+  not the other.
 
 In `headless::HeadlessGame` nobody falls.
 
@@ -293,10 +432,11 @@ function on_event(name, data)
 end
 ```
 
-- `entity:attach_to(other, { joint, position, rotation, keep })` lets an entity move along with another one, or
+- `entity:attach_to(other, { joint, position, rotation, keep, seconds })` lets an entity move along with another one, or
   with a joint of its figure. `position` and `rotation` in degrees are next to that, and nothing unless they are
   given. With `keep = true` it stays where it is and is carried from there. The model with the joint can also be
-  on an entity below the other one.
+  on an entity below the other one. With `seconds = 0.2` it goes there from where it is instead of jumping, while the
+  hand moves on.
 - What falls or walks by itself has no body while it is carried: it weighs nothing, is in nobody's way and no ray
   hits it. `entity.velocity` says how fast it is carried, and setting it does nothing. Other colliders, such as a
   `sensor` on a blade, go along and touch what they meet. A solid one pushes, also whoever carries it.
@@ -390,8 +530,8 @@ A script that fails or goes over a limit is stopped for that entity, even if it 
 itself. The game goes on. `take_faults` and the host's log give file, line, message and stack. When
 three copies of a script run out of work in one step, all copies stop.
 
-Scripts have no files, network, processes, native modules or compiled code. `loadstring`, `getfenv` and
-`collectgarbage` are missing.
+Scripts have no files, network, processes, native modules or compiled code. [What scripts do not
+have](#what-scripts-do-not-have) says what to use instead.
 
 ## Hot reload
 

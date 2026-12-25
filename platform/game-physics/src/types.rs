@@ -148,7 +148,9 @@ pub struct BodySpec {
     pub sleep_speed: f32,
     /// How long it must stay that still, in seconds.
     pub sleep_after: f32,
-    /// Sweep the body each step so it cannot pass through thin geometry.
+    /// Sweep the body each step so it cannot pass through thin geometry. A
+    /// body without it is never swept, and can pass through what it crosses
+    /// within one step, fixed or not.
     pub continuous: bool,
     /// World axes (x, y, z) a dynamic body may not turn about.
     pub locked_rotation: [bool; 3],
@@ -512,6 +514,20 @@ pub struct RagdollSpec {
     /// Pairs of bones without a joint that do not collide with each other either, such as thighs
     /// that touch already.
     pub through: Vec<(Id, Id)>,
+}
+
+/// How the joint of a limb pulls itself into a pose. The numbers are newton metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Muscle {
+    /// How the two bodies are turned in that pose, in the order of the joint. Only how they are to
+    /// each other counts.
+    pub pose: [Quat; 2],
+    /// For each radian away from it.
+    pub stiffness: f32,
+    /// For each radian per second.
+    pub damping: f32,
+    /// The most that it has, about each of its axes.
+    pub torque: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]

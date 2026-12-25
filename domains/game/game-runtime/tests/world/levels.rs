@@ -4,6 +4,7 @@ use std::fs;
 
 use game_runtime::world::{Game, GameOptions, Project, STEP, Saves, is_level};
 use game_script::{GameHost as _, ScriptValue};
+use live_link::level_document::LevelDocument;
 use window_input::events::GamepadButton;
 
 use crate::support::{Folder, copy_folder, key, key_and_door, start, step, tap, wait};
@@ -179,4 +180,69 @@ fn escape_ends_the_game_however_short_the_press() {
     // Two steps in one frame.
     assert_eq!(game.frame(2.0 * STEP).unwrap(), 2);
     assert!(game.wants_to_quit());
+}
+
+/// The lines of a block of the level format's document, such as "components".
+fn documented(block: &str) -> Vec<&'static str> {
+    let document = include_str!("../../../../../core/live-link/docs/LEVEL2.md");
+    let block = document.split(&format!("```{block}\n")).nth(1).unwrap();
+    let lines = block.split("```").next().unwrap().lines();
+    // `joint` has a table of its own.
+    lines.filter(|line| !line.ends_with("KIND ...")).collect()
+}
+
+/// A line as somebody could write it: the names for values become values, and the words that can
+/// be left out are there or not. Of several ways it takes the first.
+fn written(line: &str, with_all: bool) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find(['[', '(']) {
+        let close = if rest[at..].starts_with('[') {
+            ']'
+        } else {
+            ')'
+        };
+        let end = at + rest[at..].find(close).unwrap();
+        out += &rest[..at];
+        if with_all || close == ')' {
+            out += rest[at + 1..end].split(" | ").next().unwrap();
+        }
+        rest = &rest[end + 1..];
+    }
+    out += rest;
+    let words = out.split_whitespace().map(|word| match word {
+        "SHAPE" => "box 1 1 1",
+        "BODY" => "static",
+        "PATTERN" => "chunks 5",
+        "HOW" => "bottom",
+        "TYPE" => "number",
+        "ASSET" | "TEXTURE" | "EFFECT" | "SOUND" | "NAME" | "GROUP" | "TAG" => "thing",
+        "..." => "",
+        value if value.chars().all(|c| c.is_ascii_uppercase()) => "1",
+        word => word,
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn every_line_in_the_document_of_the_format_can_be_written_like_that() {
+    let blocks = [("components", "entity 1 \"Thing\""), ("world", "world")];
+    for (block, above) in blocks {
+        let lines = documented(block);
+        assert!(lines.len() > 6, "{lines:?}");
+        for line in lines {
+            for with_all in [false, true] {
+                let line = written(line, with_all);
+                let text = format!("BSLEVEL 2\nlevel \"Lines\"\n{above}\n  {line}\n");
+                // That there is nothing called `thing` comes later. What cannot be read has a line.
+                let Err(error) = LevelDocument::from_text(&text) else {
+                    continue;
+                };
+                assert!(
+                    !error.to_string().contains("record: line "),
+                    "`{line}`: {error}"
+                );
+            }
+        }
+    }
 }

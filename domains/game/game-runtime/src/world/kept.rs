@@ -39,6 +39,8 @@ pub struct Member {
     pub graph_values: BTreeMap<String, GraphValue>,
     pub owner: Option<PlayerId>,
     pub rules: Option<NetRules>,
+    /// Steps until it ends.
+    pub life: Option<u32>,
     /// Where a walker was going.
     pub walk: Option<WalkGoal>,
     /// The parts of what came apart.
