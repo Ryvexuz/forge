@@ -562,6 +562,7 @@ mod tests {
                 track("root", Some(TrackKeys::Linear(places)), turns),
                 track("knee", None, knee),
             ],
+            recording: None,
         }
     }
 

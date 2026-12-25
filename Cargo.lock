@@ -157,6 +157,7 @@ dependencies = [
 name = "animation-core"
 version = "0.1.0"
 dependencies = [
+ "clip-pack",
  "foundation",
  "scene",
 ]
@@ -616,6 +617,13 @@ dependencies = [
  "rigging-tools",
  "scene",
  "sculpt",
+]
+
+[[package]]
+name = "clip-pack"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

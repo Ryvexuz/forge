@@ -4,6 +4,7 @@
 use crate::AnimError;
 use crate::clip::{SampledClip, TrackKeys, sample_track_quat, sample_track_vec3};
 use crate::math::{Quat, Transform, Vec3};
+use crate::recording::Recording;
 use crate::skeleton::Skeleton;
 use std::f64::consts::{PI, TAU};
 
@@ -342,6 +343,7 @@ pub(crate) struct BoundClip {
     pub signature: Vec<String>,
     pub events: Vec<ClipEvent>,
     pub rest: Vec<Transform>,
+    recording: Option<Recording>,
     takes: Vec<Takes>,
     channels: Vec<(usize, Channels)>,
     root: Option<RootTrack>,
@@ -411,6 +413,13 @@ impl BoundClip {
                 "clip '{name}': duration must be positive, got {duration}"
             )));
         }
+        if let Some(recording) = &source.recording
+            && !recording.fits(skeleton.joints.len())
+        {
+            return Err(AnimError::InvalidInput(format!(
+                "clip '{name}' was packed for another skeleton"
+            )));
+        }
         let mut channels = Vec::with_capacity(source.tracks.len());
         for track in &source.tracks {
             let joint = skeleton.joint_index(&track.joint_name).ok_or_else(|| {
@@ -457,6 +466,7 @@ impl BoundClip {
             signature,
             events: Vec::new(),
             rest: skeleton.joints.iter().map(|j| j.rest).collect(),
+            recording: source.recording.clone(),
             takes,
             channels,
             root: None,
@@ -595,6 +605,9 @@ impl BoundClip {
             time.clamp(0.0, d)
         };
         out.copy_from_slice(&self.rest);
+        if let Some(recording) = &self.recording {
+            recording.sample(t, out);
+        }
         for takes in &self.takes {
             takes.sample(t, out);
         }

@@ -141,6 +141,10 @@ end
   while it goes along, and more turn while it turns. Without `joint` the figure itself arrives, which is where its entity
   is. The place counts once, and a script can say it anew in every step for something that moves. A stretch should end
   before the state fades into another one, and its clip cannot loop.
+- Clips with a key in every moment are packed when the model loads, so that the skin is at most a tenth of a millimetre from
+  where it was. An hour of recordings of a figure with 65 joints takes 35 MB instead of 277, and is packed in 3 seconds with
+  half of the processor. What moves the figure itself, shapes, and clips with keys at uneven times or fewer than 24 stay
+  as they are in the file.
 - A shape counts as a joint called `shape NAME` that hangs on the joint that holds most of what it
   moves. So a layer with a `mask` for the head has the face too, and one for `shape smile` nothing
   else. Clips for another figure bring along the shapes that both have. `entity:set_shape("smile", 0.8)`

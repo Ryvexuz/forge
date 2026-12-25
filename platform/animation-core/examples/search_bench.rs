@@ -4,13 +4,15 @@
 //! through all the moments of the hour for the one that fits best. This is measured against the same
 //! characters looking every 0.2 s.
 //!
-//! Run with `--release`; options: `--minutes N --characters N`.
+//! Run with `--release`; options: `--minutes N --characters N --raw`, the last to leave
+//! the clips as they are.
 
 use animation_core::animator::Animator;
 use animation_core::clip::{SampledClip, SampledJointTrack, TrackKeys};
 use animation_core::graph::AnimGraph;
 use animation_core::graph_def::*;
 use animation_core::math::{Mat4, Quat, Transform, Vec3};
+use animation_core::recording::{Recording, pack_clips};
 use animation_core::skeleton::{Joint, Skeleton};
 use animation_core::{AnimError, RootMotionDef, rotate_yaw};
 use std::sync::Arc;
@@ -82,14 +84,17 @@ fn minute(name: &str, dice: &mut Dice) -> SampledClip {
         name: name.to_owned(),
         duration: 60.0,
         tracks,
+        recording: None,
     }
 }
 
-fn graph(minutes: usize, every: f64) -> Result<Arc<AnimGraph>, AnimError> {
+fn takes(minutes: usize) -> Vec<SampledClip> {
     let mut dice = Dice(4);
-    let clips: Vec<SampledClip> = (0..minutes)
-        .map(|i| minute(&format!("take {i}"), &mut dice))
-        .collect();
+    let minute = |i| minute(&format!("take {i}"), &mut dice);
+    (0..minutes).map(minute).collect()
+}
+
+fn graph(clips: &[SampledClip], every: f64) -> Result<Arc<AnimGraph>, AnimError> {
     let mut search = SearchDef::new("move", ["x", "z"]);
     search.clips = clips.iter().map(|clip| clip.name.clone()).collect();
     search.joints = vec!["j8".into(), "j16".into()];
@@ -141,7 +146,7 @@ fn graph(minutes: usize, every: f64) -> Result<Arc<AnimGraph>, AnimError> {
         }),
         ..GraphDef::default()
     };
-    AnimGraph::compile(&def, &skeleton()?, &clips)
+    AnimGraph::compile(&def, &skeleton()?, clips)
 }
 
 /// The time of one step of one character.
@@ -183,11 +188,27 @@ fn main() -> Result<(), AnimError> {
         value.unwrap_or(usual)
     };
     let (minutes, characters) = (option("--minutes", 60), option("--characters", 200));
+    let mut clips = takes(minutes);
+    if !args.iter().any(|arg| arg == "--raw") {
+        // A key is a time and four numbers.
+        let before = minutes * 1801 * (JOINTS - 1) * size_of::<(f64, Quat)>();
+        let start = Instant::now();
+        let skeleton = skeleton()?;
+        pack_clips(&mut clips, &skeleton, JOINTS)?;
+        let took = start.elapsed();
+        let packed = clips.iter().filter_map(|clip| clip.recording.as_ref());
+        let after: usize = packed.map(Recording::size).sum();
+        println!(
+            "{:.1} MB packed to {:.1} MB in {took:.1?}",
+            before as f64 / 1e6,
+            after as f64 / 1e6
+        );
+    }
     let start = Instant::now();
-    let often = graph(minutes, 0.1)?;
+    let often = graph(&clips, 0.1)?;
     println!("{minutes} minutes made ready in {:.1?}", start.elapsed());
     let often = measure(&often, characters)?;
-    let seldom = measure(&graph(minutes, 0.2)?, characters)?;
+    let seldom = measure(&graph(&clips, 0.2)?, characters)?;
     println!("a step of a character: {often:.2?}, looking half as often {seldom:.2?}");
     // One step in 6 looks, or one in 12.
     println!("a look: {:.1?}", often.saturating_sub(seldom) * 12);

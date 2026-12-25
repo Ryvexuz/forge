@@ -1103,6 +1103,7 @@ pub fn import_rigged_gltf_rich(
                 name,
                 duration: max_time,
                 tracks: track_map.into_values().collect(),
+                recording: None,
             });
         }
     }
