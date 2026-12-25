@@ -17,7 +17,8 @@ pub struct Material {
     pub shear: f32,
     /// A blow damages the bonds within this distance, less the further off.
     pub reach: f32,
-    /// Impacts weaker than this do nothing, in newton seconds.
+    /// Impacts weaker than this do nothing, in newton seconds. Neither does a
+    /// contact closing slower than half a metre a second, however heavy.
     pub threshold: f32,
     pub friction: f32,
     pub bounce: f32,

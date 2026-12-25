@@ -25,6 +25,20 @@ pub(crate) enum Kind {
     Character,
 }
 
+/// A body's motion: nothing for one that is fixed.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Moving {
+    velocity: Vector,
+    spin: Vector,
+    centre: Vector,
+}
+
+impl Moving {
+    pub(crate) fn at(&self, point: Vector) -> Vector {
+        self.velocity + self.spin.cross(point - self.centre)
+    }
+}
+
 pub(crate) struct Entity {
     pub(crate) body: RigidBodyHandle,
     pub(crate) collider: ColliderHandle,
@@ -72,6 +86,10 @@ pub struct World {
     recheck: BTreeMap<(Id, Id), bool>,
     /// End events caused by removals, delivered by the next step.
     removed: Vec<ContactEvent>,
+    /// How each body that can move did so before the step, by the index of its
+    /// handle. Contacts are judged by it: after the step they have already
+    /// stopped each other.
+    pub(crate) before: Vec<Moving>,
     pub(crate) events: Vec<ContactEvent>,
 }
 
@@ -104,6 +122,7 @@ impl World {
             touching: BTreeMap::new(),
             recheck: BTreeMap::new(),
             removed: Vec::new(),
+            before: Vec::new(),
             events: Vec::new(),
         })
     }
@@ -176,6 +195,14 @@ impl World {
         let entity = self.entities.get_mut(&id).ok_or(Error::Unknown(id))?;
         entity.source = Some((spec.shape.clone(), spec.offset));
         entity.weighed = spec.mass_frame.is_some();
+        if kind == Kind::Dynamic
+            && spec.can_sleep
+            && let Some(body) = self.rapier.bodies.get_mut(entity.body)
+        {
+            let activation = body.activation_mut();
+            activation.normalized_linear_threshold = spec.sleep_speed;
+            activation.time_until_sleep = spec.sleep_after;
+        }
         if kind == Kind::Kinematic {
             entity.drive = Some(spec.velocity).filter(|&v| v != Vec3::ZERO);
             entity.spin = Some(spec.angular_velocity).filter(|&v| v != Vec3::ZERO);
@@ -535,6 +562,7 @@ impl World {
         self.move_kinematics(dt);
         self.step_characters(dt);
         self.step_vehicles(dt);
+        self.note_motion();
 
         let (collisions, received) = mpsc::channel();
         let (forces, _) = mpsc::channel();
@@ -556,6 +584,34 @@ impl World {
         // theirs.
         self.events.sort_by_key(ContactEvent::pair);
         Ok(())
+    }
+
+    fn note_motion(&mut self) {
+        self.before.fill(Moving::default());
+        for (handle, body) in self.rapier.bodies.iter() {
+            if body.is_fixed() {
+                continue;
+            }
+            let index = handle.into_raw_parts().0 as usize;
+            if index >= self.before.len() {
+                self.before.resize(index + 1, Moving::default());
+            }
+            self.before[index] = Moving {
+                velocity: body.linvel(),
+                spin: body.angvel(),
+                centre: body.center_of_mass(),
+            };
+        }
+    }
+
+    /// How a collider's body moved at `point` before the step.
+    pub(crate) fn moved_at(&self, collider: ColliderHandle, point: Vector) -> Vector {
+        self.rapier
+            .colliders
+            .get(collider)
+            .and_then(|c| c.parent())
+            .and_then(|body| self.before.get(body.into_raw_parts().0 as usize))
+            .map_or(Vector::ZERO, |m| m.at(point))
     }
 
     /// What began and stopped touching in the last step, ordered by pair.
@@ -616,8 +672,8 @@ impl World {
             return;
         }
         let (a, b) = pair;
-        let (point, normal, impulse) = if sensor {
-            (Vec3::ZERO, Vec3::ZERO, 0.0)
+        let (point, normal, impulse, closing) = if sensor {
+            (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0)
         } else {
             self.contact(a, first, second)
         };
@@ -628,12 +684,19 @@ impl World {
             point,
             normal,
             impulse,
+            closing,
         });
     }
 
-    /// Point, normal from `a`, and impulse of the contact between two colliders.
-    fn contact(&self, a: Id, first: ColliderHandle, second: ColliderHandle) -> (Vec3, Vec3, f32) {
-        let none = (Vec3::ZERO, Vec3::ZERO, 0.0);
+    /// Point, normal from `a`, impulse and closing speed of the contact between
+    /// two colliders.
+    fn contact(
+        &self,
+        a: Id,
+        first: ColliderHandle,
+        second: ColliderHandle,
+    ) -> (Vec3, Vec3, f32, f32) {
+        let none = (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0);
         let Some(pair) = self.rapier.narrow_phase.contact_pair(first, second) else {
             return none;
         };
@@ -653,15 +716,17 @@ impl World {
         ) else {
             return none;
         };
-        let mut normal = vec3(manifold.data.normal);
+        let at = (p1 + p2) * 0.5;
+        // Rapier's normal is from its first collider towards its second.
+        let towards = manifold.data.normal;
+        let closing = (self.moved_at(pair.collider1, at) - self.moved_at(pair.collider2, at))
+            .dot(towards)
+            .max(0.0);
+        let mut normal = vec3(towards);
         if self.owners.get(&pair.collider1) != Some(&a) {
             normal = Vec3::new(-normal.x, -normal.y, -normal.z);
         }
-        (
-            vec3((p1 + p2) * 0.5),
-            normal,
-            pair.total_impulse_magnitude(),
-        )
+        (vec3(at), normal, pair.total_impulse_magnitude(), closing)
     }
 
     fn ended(&mut self, first: ColliderHandle, second: ColliderHandle) {
