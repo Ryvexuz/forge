@@ -39,6 +39,7 @@ goes on from there:
 | `"linear"` | Goes straight to the next key |
 | `"hold"` | Stays, and jumps at the next key |
 | `[a, b, c, d]` | Goes by handles: it arrives with a slope of `a` in values per second, by a handle that reaches over the share `b` of the time to the key before, and leaves with `c` and `d`. A third is the usual reach |
+| `[a, b, "linear"]`, `[a, b, "hold"]` | Arrives by such a handle, and then goes straight on or stays |
 
 A curve can go on past its keys. It is written with them as `keys`, and with `before` and `after`:
 

@@ -4,7 +4,7 @@ use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_
 use foundation::json_form::{Fields, Form, Record, read_record, write_record};
 use foundation::{json_record, json_words};
 
-use crate::curve::{Curve, Ease, Handle, Key, Past};
+use crate::curve::{Curve, Ease, Handle, Key, Past, Then};
 use crate::def::*;
 
 /// Value of `format` in a saved sequence.
@@ -53,10 +53,13 @@ impl Form for Key {
         };
         let ease = match ease {
             None => Ease::Smooth,
-            Some(JsonValue::String(word)) => match word.as_str() {
-                "linear" => Ease::Linear,
-                "hold" => Ease::Hold,
-                _ => return Err("goes on as linear, hold or with four numbers".into()),
+            Some(word @ JsonValue::String(_)) => then(word)?.into(),
+            Some(JsonValue::Array(parts)) if parts.len() == 3 => Ease::Into {
+                arrive: Handle {
+                    slope: f32::read(&parts[0])?,
+                    reach: f32::read(&parts[1])?,
+                },
+                then: then(&parts[2])?,
             },
             Some(numbers) => {
                 let [a, b, c, d] = <[f32; 4]>::read(numbers)?;
@@ -76,14 +79,32 @@ impl Form for Key {
     fn write(&self) -> JsonValue {
         let ease = match self.ease {
             Ease::Smooth => None,
-            Ease::Linear => Some(JsonValue::String("linear".into())),
-            Ease::Hold => Some(JsonValue::String("hold".into())),
+            Ease::Linear => Some(JsonValue::String(word(Then::Linear).into())),
+            Ease::Hold => Some(JsonValue::String(word(Then::Hold).into())),
+            Ease::Into { arrive, then } => Some(JsonValue::Array(vec![
+                arrive.slope.write(),
+                arrive.reach.write(),
+                JsonValue::String(word(then).into()),
+            ])),
             Ease::Free { arrive, leave } => {
                 Some([arrive.slope, arrive.reach, leave.slope, leave.reach].write())
             }
         };
         let own = [self.at.write(), self.value.write()];
         JsonValue::Array(own.into_iter().chain(ease).collect())
+    }
+}
+
+fn then(value: &JsonValue) -> Result<Then, String> {
+    let all = [Then::Linear, Then::Hold].into_iter();
+    let known = all.filter(|then| matches!(value, JsonValue::String(text) if text == word(*then)));
+    (known.last()).ok_or_else(|| "goes on as linear, hold or with four numbers".to_owned())
+}
+
+const fn word(then: Then) -> &'static str {
+    match then {
+        Then::Linear => "linear",
+        Then::Hold => "hold",
     }
 }
 

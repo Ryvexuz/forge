@@ -5,7 +5,7 @@ use std::sync::Arc;
 use sequence::{
     Blend, ClipDef, Curve, CutDef, Ease, Ends, Fill, Handle, Happening, HoldDef, Key, LineDef,
     MarkDef, Moves, NoteDef, Past, Playhead, RoleDef, RoleTrack, Sequence, SequenceDef, ShotDef,
-    SoundDef, Track, ValueDef,
+    SoundDef, Then, Track, ValueDef,
 };
 
 fn curve(keys: &[(f32, f32)]) -> Curve {
@@ -145,15 +145,17 @@ fn a_key_can_be_added_without_changing_the_curve() {
     for i in -10..750 {
         let time = f64::from(i) * 0.01;
         let (a, b) = (before.at(time).unwrap(), after.at(time).unwrap());
-        // The key at 4 is linear, so it has no handle of its own that could keep the way there.
-        let most = if (3.0..4.0).contains(&time) {
-            // A thousandth of the way that it goes there.
-            7e-3
-        } else {
-            2e-5
-        };
-        assert!((a - b).abs() < most, "{time}: {a} {b}");
+        assert!((a - b).abs() < 2e-5, "{time}: {a} {b}");
     }
+    // One that is linear still is, and only arrives by hand now.
+    let four = after.0.iter().find(|key| key.at == 4.0).unwrap();
+    assert!(matches!(
+        four.ease,
+        Ease::Into {
+            then: Then::Linear,
+            ..
+        }
+    ));
     let mut steps = curve(&[(0.0, 1.0), (1.0, 2.0)]);
     steps.0[0].ease = Ease::Hold;
     steps.add(0.5);
@@ -247,6 +249,14 @@ fn full() -> SequenceDef {
             ease: Ease::Linear,
         },
         Key {
+            at: 1.5,
+            value: 0.5,
+            ease: Ease::Into {
+                arrive: handle(-1.5, 0.25),
+                then: Then::Linear,
+            },
+        },
+        Key {
             at: 2.0,
             value: 0.1,
             ease: Ease::Free {
@@ -329,6 +339,52 @@ fn a_file_brings_back_the_same_sequence() {
     .unwrap();
     let words: String = short.split_whitespace().collect();
     assert_eq!(words, r#"{"format":"sequence","length":3,"version":1}"#);
+}
+
+/// Files from before curves could go on past their keys, and keys arrive by a handle.
+#[test]
+fn curves_of_older_files_stay_where_they_end() {
+    let text = r#"{ "format": "sequence", "version": 1, "length": 3, "bars": 0.2,
+        "fade": [[0.5, 1], [1, 0, "linear"], [2, 0.4, "hold"], [2.5, 1, [0, 0.3, 1, 0.3]]],
+        "roles": [{ "name": "A", "position": [[[1, 2], [2, 4]], null, 3] }] }"#;
+    let def = SequenceDef::from_json(text).unwrap();
+    let position = &def.roles[0].moves.position;
+    let all = [
+        &def.bars,
+        &def.fade,
+        &position[0],
+        &position[1],
+        &position[2],
+    ];
+    assert!(all.iter().all(|curve| curve.1 == [Past::Stay; 2]));
+    assert_eq!((def.fade.at(0.0), def.fade.at(9.0)), (Some(1.0), Some(1.0)));
+    assert_eq!(
+        (position[0].at(0.0), position[0].at(3.0)),
+        (Some(2.0), Some(4.0))
+    );
+    assert_eq!(
+        (position[1].at(1.0), position[2].at(1.0)),
+        (None, Some(3.0))
+    );
+    let eases: Vec<Ease> = def.fade.0.iter().map(|key| key.ease).collect();
+    let handle = |slope| Handle { slope, reach: 0.3 };
+    let free = Ease::Free {
+        arrive: handle(0.0),
+        leave: handle(1.0),
+    };
+    assert_eq!(eases, [Ease::Smooth, Ease::Linear, Ease::Hold, free]);
+    // It is written as it was.
+    let words = |text: &str| text.split_whitespace().collect::<String>();
+    let written = words(&def.to_json().unwrap());
+    for part in [
+        "[0.5,1]",
+        "[1,0,\"linear\"]",
+        "[2,0.4,\"hold\"]",
+        "[2.5,1,[0,0.3,1,0.3]]",
+    ] {
+        assert!(written.contains(part), "{part} in {written}");
+    }
+    assert!(!written.contains("before") && !written.contains("after"));
 }
 
 #[test]
@@ -614,7 +670,11 @@ fn what_begins_with_a_step_begins_in_it() {
             blend: 0.0,
         })
         .collect();
-    def.roles = vec![RoleDef {
+    let hand = RoleDef {
+        name: "Hand".into(),
+        ..RoleDef::default()
+    };
+    let sword = RoleDef {
         name: "Sword".into(),
         holds: (0..60)
             .map(|hold| HoldDef {
@@ -625,7 +685,12 @@ fn what_begins_with_a_step_begins_in_it() {
             })
             .collect(),
         ..RoleDef::default()
-    }];
+    };
+    def.roles = vec![hand, sword];
+    def.roles.extend((0..120).map(|camera| RoleDef {
+        name: format!("Camera {camera}"),
+        ..RoleDef::default()
+    }));
     let play = alone(def);
     let mut head = Playhead::new(0.0, 1.0);
     for step in 1..240_u16 {

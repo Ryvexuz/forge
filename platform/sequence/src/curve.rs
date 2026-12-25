@@ -36,6 +36,47 @@ pub enum Ease {
         arrive: Handle,
         leave: Handle,
     },
+    /// By hand up to the key, and then on like one that is linear or holds.
+    Into {
+        arrive: Handle,
+        then: Then,
+    },
+}
+
+/// What a key can do after itself without handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    Linear,
+    Hold,
+}
+
+impl Ease {
+    /// `None` for one that bends.
+    pub const fn then(self) -> Option<Then> {
+        match self {
+            Self::Linear => Some(Then::Linear),
+            Self::Hold => Some(Then::Hold),
+            Self::Into { then, .. } => Some(then),
+            Self::Smooth | Self::Free { .. } => None,
+        }
+    }
+
+    /// The handle by which a curve arrives, if somebody made it.
+    pub const fn arrive_mut(&mut self) -> Option<&mut Handle> {
+        match self {
+            Self::Free { arrive, .. } | Self::Into { arrive, .. } => Some(arrive),
+            Self::Smooth | Self::Linear | Self::Hold => None,
+        }
+    }
+}
+
+impl From<Then> for Ease {
+    fn from(then: Then) -> Self {
+        match then {
+            Then::Linear => Self::Linear,
+            Then::Hold => Self::Hold,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,7 +170,7 @@ impl Curve {
         let pairs = self.0.windows(2);
         pairs.into_iter().any(|pair| {
             let at = f64::from(pair[1].at);
-            matches!(pair[0].ease, Ease::Hold)
+            pair[0].ease.then() == Some(Then::Hold)
                 && pair[0].value != pair[1].value
                 && from < at
                 && at <= to
@@ -180,9 +221,9 @@ impl Curve {
         let Some([a, b]) = from.and_then(|at| Some([self.0.get(at)?, self.0.get(at + 1)?])) else {
             return 0.0;
         };
-        match a.ease {
-            Ease::Hold => 0.0,
-            Ease::Linear => (b.value - a.value) / (b.at - a.at),
+        match a.ease.then() {
+            Some(Then::Hold) => 0.0,
+            Some(Then::Linear) => (b.value - a.value) / (b.at - a.at),
             _ if after => self.handles(last)[0].slope,
             _ => self.handles(0)[1].slope,
         }
@@ -200,10 +241,10 @@ impl Curve {
         let length = f64::from(to.at) - f64::from(key.at);
         let gone = (time - f64::from(key.at)) / length;
         let (a, b) = (f64::from(key.value), f64::from(to.value));
-        let (leave, arrive) = match key.ease {
-            Ease::Hold => return Some(key.value),
-            Ease::Linear => return Some((a + (b - a) * gone) as f32),
-            Ease::Smooth | Ease::Free { .. } => (self.handles(from)[1], self.handles(next)[0]),
+        let (leave, arrive) = match key.ease.then() {
+            Some(Then::Hold) => return Some(key.value),
+            Some(Then::Linear) => return Some((a + (b - a) * gone) as f32),
+            None => (self.handles(from)[1], self.handles(next)[0]),
         };
         // Four points of a Bézier curve, over time and value.
         let (first, second) = (f64::from(leave.reach), f64::from(arrive.reach));
@@ -219,6 +260,7 @@ impl Curve {
     pub fn handles(&self, at: usize) -> [Handle; 2] {
         match self.0[at].ease {
             Ease::Free { arrive, leave } => [arrive, leave],
+            Ease::Into { arrive, .. } => [arrive, Handle::new(self.slope(at))],
             _ => [Handle::new(self.slope(at)); 2],
         }
     }
@@ -261,8 +303,7 @@ impl Curve {
     }
 
     /// Adds a key that leaves the curve as it is, and says which one it is. What the keys around it
-    /// did on their own they do by hand afterwards. Only the way into a key that is linear or holds
-    /// can become a little different. `None` without any keys.
+    /// did on their own they do by hand afterwards. `None` without any keys.
     pub fn add(&mut self, at: f32) -> Option<usize> {
         let value = self.at(at.into())?;
         let place = self.0.partition_point(|key| key.at < at);
@@ -283,9 +324,12 @@ impl Curve {
                 self.0[near].ease = Ease::Free { arrive, leave };
             }
         }
-        match from.ease {
-            Ease::Hold | Ease::Linear => new.ease = from.ease,
-            Ease::Smooth | Ease::Free { .. } => {
+        match from.ease.then() {
+            Some(then) => new.ease = then.into(),
+            None => {
+                if let Some(then) = to.ease.then() {
+                    self.go_on(place, then);
+                }
                 let length = f64::from(to.at) - f64::from(from.at);
                 let gone = (f64::from(at) - f64::from(from.at)) / length;
                 let (leave, arrive) = (self.handles(place - 1)[1], self.handles(place)[0]);
@@ -323,13 +367,26 @@ impl Curve {
                 if let Ease::Free { leave, .. } = &mut self.0[place - 1].ease {
                     leave.reach = share(u * first / t);
                 }
-                if let Ease::Free { arrive, .. } = &mut self.0[place].ease {
+                if let Some(arrive) = self.0[place].ease.arrive_mut() {
                     arrive.reach = share((1.0 - u) * second / (1.0 - t));
                 }
             }
         }
         self.0.insert(place, new);
         Some(place)
+    }
+
+    /// Lets a key go on like this. How the curve arrives at it stays the same.
+    pub fn go_on(&mut self, at: usize, then: Then) {
+        let before = at.checked_sub(1).and_then(|at| self.0.get(at));
+        let bends = before.is_some_and(|before| before.ease.then().is_none());
+        self.0[at].ease = match bends {
+            true => Ease::Into {
+                arrive: self.handles(at)[0],
+                then,
+            },
+            false => then.into(),
+        };
     }
 
     /// The last key's time.

@@ -428,6 +428,7 @@ impl Curve {
             let handle = |h: Handle| h.slope.is_finite() && (0.0..=1.0).contains(&h.reach);
             let fine = match key.ease {
                 Ease::Free { arrive, leave } => handle(arrive) && handle(leave),
+                Ease::Into { arrive, .. } => handle(arrive),
                 _ => true,
             };
             if !key.value.is_finite() || !fine {

@@ -13,7 +13,7 @@ mod def;
 mod file;
 mod run;
 
-pub use curve::{Curve, Ease, Handle, Key, Past};
+pub use curve::{Curve, Ease, Handle, Key, Past, Then};
 pub use def::{
     Blend, ClipDef, CutDef, Ends, FileUse, Fill, HoldDef, LineDef, MAX_KEYS, MAX_SECONDS, MarkDef,
     Moves, NoteDef, RoleDef, RoleTrack, SequenceDef, ShotDef, SoundDef, Track, ValueDef,

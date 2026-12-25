@@ -344,7 +344,7 @@ impl Sequence {
         const JUST: f64 = 1e-5;
         let mut edges = Vec::new();
         self.tie_edges(role, &mut |edge| edges.push(edge));
-        edges.retain(|edge| (0.0..=time).contains(edge));
+        edges.retain(|edge| (0.0..=time + LOST).contains(edge));
         edges.sort_by(f64::total_cmp);
         edges.into_iter().rev().find(|&edge| {
             let held = |time: f64| self.part(role, time).held;
@@ -500,6 +500,14 @@ impl Sequence {
             let length = now.sound.length.map_or(f64::INFINITY, f64::from);
             time < now.began + length
         });
+        heard
+    }
+
+    /// The sounds that somebody who comes in at a time has missed the beginning of, and still hears.
+    /// What [`Self::between`] says from there on, with the same `first`, is not among them.
+    pub fn under_way(&self, time: f64, first: bool) -> Vec<SoundNow<'_>> {
+        let mut heard = self.heard_at(time + LOST);
+        heard.retain(|now| now.began < time || !first);
         heard
     }
 
