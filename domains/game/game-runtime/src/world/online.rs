@@ -126,10 +126,7 @@ pub fn invitation(address: SocketAddr, key: PublicKey) -> String {
 }
 
 /// A file that only this user can read. It is made with `new` if there is none.
-fn secret_file(
-    path: &Path,
-    new: fn() -> Result<Vec<u8>, String>,
-) -> Result<Vec<u8>, String> {
+fn secret_file(path: &Path, new: fn() -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
     let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     match fs::read_to_string(path) {
         Ok(text) => {

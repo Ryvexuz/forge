@@ -368,7 +368,10 @@ fn a_player_cannot_stop_a_script_for_the_others() {
 #[test]
 fn declarations_are_checked_when_the_script_loads() {
     for (source, reason) in [
-        ("replicate({ health = {} })", "replicate needs a table such as"),
+        (
+            "replicate({ health = {} })",
+            "replicate needs a table such as",
+        ),
         ("replicate({ health = 'some' })", "not to \"some\""),
         ("calls({ a = { to = 'server' } })", "call `a`: "),
         (
