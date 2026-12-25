@@ -217,9 +217,9 @@ impl GpuSculptRenderer {
             mapped_at_creation: true,
         });
         {
-            let mut view = vertex_buffer.slice(..).get_mapped_range_mut();
+            let mut view = vertex_buffer.slice(..).get_mapped_range_mut().expect("the buffer is mapped");
             let src = cast_slice(&cpu_verts);
-            view[..src.len()].copy_from_slice(src);
+            view.slice(..src.len()).copy_from_slice(src);
         }
         vertex_buffer.unmap();
 
@@ -230,14 +230,10 @@ impl GpuSculptRenderer {
             mapped_at_creation: true,
         });
         {
-            let mut view = index_buffer.slice(..).get_mapped_range_mut();
-            let dst: &mut [u32] = bytemuck::cast_slice_mut(&mut view);
-            for (ti, &[a, b, c]) in mesh.triangles.iter().enumerate() {
-                let base = ti * 3;
-                dst[base] = a as u32;
-                dst[base + 1] = b as u32;
-                dst[base + 2] = c as u32;
-            }
+            let mut view = index_buffer.slice(..).get_mapped_range_mut().expect("the buffer is mapped");
+            let corners = mesh.triangles.iter().map(|tri| tri.map(|v| v as u32));
+            let (dst, _) = view.slice(..mesh.triangles.len() * 12).into_chunks::<12>();
+            dst.write_iter(corners.map(bytemuck::must_cast));
         }
         index_buffer.unmap();
 
@@ -273,8 +269,8 @@ impl GpuSculptRenderer {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sculpt-pl"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
         });
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -289,7 +285,7 @@ impl GpuSculptRenderer {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &[
@@ -304,7 +300,7 @@ impl GpuSculptRenderer {
                             format: wgpu::VertexFormat::Float32x3,
                         },
                     ],
-                }],
+                })],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -317,8 +313,8 @@ impl GpuSculptRenderer {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -333,7 +329,7 @@ impl GpuSculptRenderer {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -514,6 +510,7 @@ impl GpuSculptRenderer {
             label: Some("sculpt-render-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &self.color_view,
+                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -535,6 +532,7 @@ impl GpuSculptRenderer {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
@@ -544,7 +542,7 @@ impl GpuSculptRenderer {
     }
 
     /// Submits a full active-mesh render pass (drawing all `active_index_count / 3` triangles)
-    /// and optionally blocks on the GPU fence (`Maintain::Wait`).
+    /// and optionally blocks on the GPU fence ([`gpu::wait_idle`]).
     pub fn render_frame(&self, camera: &CameraUniforms, sync: bool) {
         self.queue
             .write_buffer(&self.uniform_buffer, 0, cast_slice(std::slice::from_ref(camera)));
@@ -556,7 +554,7 @@ impl GpuSculptRenderer {
         self.encode_render_pass(&mut encoder);
         self.queue.submit(Some(encoder.finish()));
         if sync {
-            self.device.poll(wgpu::Maintain::Wait);
+            gpu::wait_idle(&self.device);
         }
     }
 
@@ -598,13 +596,13 @@ impl GpuSculptRenderer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        gpu::wait_idle(&self.device);
         let map_res = rx
             .recv()
             .map_err(|e| GpuSculptError::BufferMap(format!("channel recv failed: {e}")))?;
         map_res.map_err(|e| GpuSculptError::BufferMap(e.to_string()))?;
 
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().expect("the buffer is mapped");
         let unpadded_bpr = (self.size * 4) as usize;
         let padded_bpr = self.padded_bpr as usize;
         let mut tight = Vec::with_capacity(unpadded_bpr * (self.size as usize));

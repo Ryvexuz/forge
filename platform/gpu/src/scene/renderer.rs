@@ -520,7 +520,7 @@ impl SceneRenderer {
                 address_mode_w: address,
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 compare,
                 anisotropy_clamp,
                 ..Default::default()
@@ -873,6 +873,7 @@ impl SceneRenderer {
                 )),
                 timestamp_writes: stamps.pass(Part::Shadow, opens, i == 0),
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             opens = false;
             pass.set_pipeline(&p.shadow);
@@ -888,6 +889,7 @@ impl SceneRenderer {
                 depth_stencil_attachment: Some(depth_target(&targets.depth, Some(0.0), true)),
                 timestamp_writes: stamps.pass(Part::Depth, true, !shades),
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&p.depth);
             pass.set_bind_group(0, &self.globals_only, &[]);
@@ -906,6 +908,7 @@ impl SceneRenderer {
                 depth_stencil_attachment: None,
                 timestamp_writes,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, from, &[]);
@@ -953,6 +956,7 @@ impl SceneRenderer {
                 depth_stencil_attachment: Some(depth_target(&targets.depth, None, false)),
                 timestamp_writes: stamps.pass(Part::Scene, true, true),
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_bind_group(0, &targets.frame, &[]);
             pass.set_bind_group(1, &loaded.bindings, &[]);
@@ -1193,11 +1197,11 @@ fn pack_instance(instance: &Instance) -> PackedInstance {
 
 /// Runs GPU work and turns anything the device rejects into an error.
 fn guarded<T>(ctx: &GpuContext, work: impl FnOnce() -> T) -> Result<T, GpuError> {
-    ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let memory = ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let invalid = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let out = work();
-    let invalid = pollster::block_on(ctx.device.pop_error_scope());
-    let memory = pollster::block_on(ctx.device.pop_error_scope());
+    let invalid = pollster::block_on(invalid.pop());
+    let memory = pollster::block_on(memory.pop());
     match invalid.or(memory) {
         Some(error) => Err(GpuError::Rejected(error.to_string())),
         None => Ok(out),
@@ -1649,6 +1653,7 @@ fn color_target(
 ) -> wgpu::RenderPassColorAttachment<'_> {
     wgpu::RenderPassColorAttachment {
         view,
+        depth_slice: None,
         resolve_target: None,
         ops: wgpu::Operations {
             load,

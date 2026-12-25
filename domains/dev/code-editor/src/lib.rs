@@ -30,7 +30,8 @@ pub use highlight::{
 pub use json::JsonValue;
 pub use lsp::{LspWireDecoder, encode_lsp_message};
 pub use measurement::{
-    Budget, Judgment, MeasurementSample, current_peak_memory_bytes, judge, nearest_rank_p99,
+    Budget, Judgment, MeasurementSample, available_memory_bytes, current_peak_memory_bytes, judge,
+    nearest_rank_p99,
 };
 pub use session::{
     LspEvent, LspPosition, LspRange, LspSession, PositionEncoding, buffer_pos_to_lsp,

@@ -10,6 +10,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    process::{Command, Output},
 };
 
 use code_editor::JsonValue as Json;
@@ -83,14 +84,33 @@ impl RustWorkspaceIndex {
         target_dir: &Path,
         toolchain: Option<&str>,
     ) -> Result<Vec<WorkspaceDeadItem>> {
+        self.workspace_dead_code_with_runner(target_dir, toolchain, |command| {
+            command
+                .output()
+                .map_err(|e| format!("failed to run cargo check: {e}"))
+        })
+    }
+
+    /// Same as [`Self::workspace_dead_code_with_toolchain`], with the caller
+    /// running each prepared Cargo command, so it can own, cancel and bound
+    /// the child. `run` is called once per check pass.
+    pub fn workspace_dead_code_with_runner(
+        &self,
+        target_dir: &Path,
+        toolchain: Option<&str>,
+        mut run: impl FnMut(&mut Command) -> Result<Output>,
+    ) -> Result<Vec<WorkspaceDeadItem>> {
         if let Some(tc) = toolchain
             && !is_valid_toolchain_name(tc)
         {
             return Err(format!("invalid toolchain name: {tc}"));
         }
 
-        let normal_stdout = run_cargo_check_json(&self.root, target_dir, toolchain, &[])?;
-        let tests_stdout = run_cargo_check_json(&self.root, target_dir, toolchain, &["--tests"])?;
+        let mut pass = |extra_args: &[&str]| {
+            run_cargo_check_json(&self.root, target_dir, toolchain, extra_args, &mut run)
+        };
+        let normal_stdout = pass(&[])?;
+        let tests_stdout = pass(&["--tests"])?;
 
         let normal = parse_cargo_json(self, &normal_stdout)?;
         let tests = parse_cargo_json(self, &tests_stdout)?;
@@ -104,6 +124,7 @@ fn run_cargo_check_json(
     target_dir: &Path,
     toolchain: Option<&str>,
     extra_args: &[&str],
+    run: &mut impl FnMut(&mut Command) -> Result<Output>,
 ) -> Result<String> {
     let mut cmd = rust_tool_command("cargo", toolchain);
     cmd.args(["check", "--workspace", "--offline", "--message-format=json"])
@@ -113,9 +134,7 @@ fn run_cargo_check_json(
         .env("CARGO_ENCODED_RUSTFLAGS", "--force-warn=dead_code")
         .env_remove("RUSTFLAGS");
 
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to run cargo check: {e}"))?;
+    let out = run(&mut cmd)?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.status.success() {
         let mut details = extract_error_messages(&stdout);

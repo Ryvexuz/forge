@@ -502,6 +502,7 @@ fn run(options: Options) -> Result<u8, String> {
     let layout = layout(&options)?;
     let mut bench = Bench::new(&options, &layout)?;
     let gpu = GpuTileCompositor::new()?;
+    gpu::require_named_adapter(gpu.adapter_name()).map_err(|e| e.to_string())?;
     let layer_meta: Vec<GpuLayerMeta> = (0..bench.sources.len())
         .map(|k| GpuLayerMeta {
             mode: bench.modes[k],

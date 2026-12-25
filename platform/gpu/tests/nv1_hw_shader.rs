@@ -91,7 +91,7 @@ fn hardware_ray_query_emits_spirv() {
             options.flags |= spv::WriterFlags::DEBUG;
             options.debug_info = Some(spv::DebugInfo {
                 source_code: HW_RAY_QUERY_WGSL,
-                file_name: "hw_ray_query.wgsl".as_ref(),
+                file_name: "hw_ray_query.wgsl",
                 language: spv::SourceLanguage::WGSL,
             });
         }

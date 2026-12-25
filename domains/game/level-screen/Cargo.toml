@@ -1,0 +1,19 @@
+[package]
+name = "level-screen"
+version = "0.1.0"
+edition.workspace = true
+# studio-ui needs it.
+rust-version = "1.95"
+publish = false
+description = "The level editor as a screen of Studio: objects, 3D view, properties, project files and ground tools"
+
+[dependencies]
+asset-db = { path = "../../../core/asset-db" }
+foundation = { path = "../../../core/foundation" }
+game-editor = { path = "../game-editor" }
+live-link = { path = "../../../core/live-link" }
+studio-ui = { path = "../../../platform/ui" }
+viewport-tools = { path = "../../../platform/viewport-tools" }
+
+[lints]
+workspace = true

@@ -3,7 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use foundation::transform::{DTransform, Transform};
-use live_link::level_document::{Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID, prefab_child_id};
+use foundation::vec::DVec3;
+use live_link::level_document::{
+    Components, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID, prefab_child_id,
+};
 
 use super::{EditError, LevelEditor, Tx, narrow, refused, unplace};
 
@@ -133,6 +136,48 @@ impl LevelEditor {
         })
     }
 
+    /// Put the selection below a new, empty object in the middle of it, and
+    /// select that. Nothing moves in the world.
+    pub fn group_selected(&mut self, name: &str) -> Result<u64, EditError> {
+        let ids = self.selected_roots();
+        if ids.is_empty() {
+            return refused("nothing is selected");
+        }
+        if ids.iter().any(|&id| id > MAX_AUTHORED_ENTITY_ID) {
+            return refused("a part of a prefab copy cannot be grouped; unpack the copy first");
+        }
+        // Siblings stay below their parent. A mix goes to the top.
+        let parent = self.parent(ids[0]);
+        let parent = parent.filter(|_| ids.iter().all(|&id| self.parent(id) == parent));
+        let above = parent.map_or(DTransform::IDENTITY, |above| self.world(above));
+        let places = ids.iter().map(|&id| self.world(id));
+        let sum = places.fold(DVec3::ZERO, |sum, at| sum + at.translation);
+        let middle = DTransform {
+            translation: sum * (1.0 / ids.len() as f64),
+            ..DTransform::IDENTITY
+        };
+        let size = || EditError::Refused("the parent has no size".to_owned());
+        let own = unplace(above, middle).ok_or_else(size)?;
+        let below = |id: u64| unplace(middle, self.world(id)).map(|to| (id, short(to)));
+        let placed: Vec<_> = (ids.iter().map(|&id| below(id)))
+            .collect::<Option<_>>()
+            .ok_or_else(size)?;
+        self.edit("Group", |tx| {
+            let group = tx.new_id()?;
+            let mut entity = Entity::new(name, Components::default());
+            entity.parent = parent;
+            entity.transform = short(own);
+            tx.put_entity(group, Some(entity));
+            for (id, to) in placed {
+                let entity = tx.entity(id)?;
+                entity.parent = Some(group);
+                entity.transform = to;
+            }
+            tx.select([group]);
+            Ok(group)
+        })
+    }
+
     /// Put the selection below `parent`, or at the top with `None`. Nothing
     /// moves in the world.
     pub fn reparent_selected(&mut self, parent: Option<u64>) -> Result<(), EditError> {
@@ -152,8 +197,7 @@ impl LevelEditor {
             let Some(to) = unplace(above, self.world(id)) else {
                 return refused("the new parent has no size");
             };
-            let to = Transform::new(to.translation.into(), narrow(to.rotation), to.scale.into());
-            placed.push((id, to));
+            placed.push((id, short(to)));
         }
         self.edit("Change parent", |tx| {
             for (id, to) in placed {
@@ -164,6 +208,11 @@ impl LevelEditor {
             Ok(())
         })
     }
+}
+
+/// In the numbers that a level stores.
+fn short(at: DTransform) -> Transform {
+    Transform::new(at.translation.into(), narrow(at.rotation), at.scale.into())
 }
 
 /// Where a link to `id` points once the entities in `new_ids` were renamed.

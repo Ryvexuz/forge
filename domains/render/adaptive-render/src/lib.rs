@@ -28,6 +28,7 @@ const MAX_ACTIVE_TRIS: usize = 262_143;
 const MAX_ACTIVE_VOXELS: usize = 262_144;
 const MAX_LARGE_TRIS: u32 = 16_384;
 const MAX_LARGE_VOXELS: u32 = 8_192;
+const INDIRECT_BYTES: u64 = 128;
 const LARGE_QUEUE_U32S: usize = (MAX_LARGE_TRIS as usize) * 16 + (MAX_LARGE_VOXELS as usize) * 5;
 const CULL_UNIFORM_STRIDE: u64 = 512;
 const MAX_HIZ_MIPS: usize = 16;
@@ -315,7 +316,11 @@ pub struct AdaptiveVisRenderer {
     build_indirect_pass2_pipeline: wgpu::ComputePipeline,
 
     uniforms_buf: wgpu::Buffer,
+    /// Counters and dispatch sizes the shaders write.
     indirect_buf: wgpu::Buffer,
+    /// Copy of `indirect_buf` that dispatches read, because a dispatch may not take its size from
+    /// a buffer its own shader can write.
+    indirect_args_buf: wgpu::Buffer,
 
     vis_buf: wgpu::Buffer,
     out_pixels_buf: wgpu::Buffer,
@@ -485,18 +490,23 @@ impl AdaptiveVisRenderer {
 
         let pl_clear = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vis-pl-clear"),
-            bind_group_layouts: &[&bgl_frame, &bgl_empty, &bgl_large],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_empty), Some(&bgl_large)],
+            immediate_size: 0,
         });
         let pl_raster = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vis-pl-raster"),
-            bind_group_layouts: &[&bgl_frame, &bgl_scene, &bgl_large],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_scene), Some(&bgl_large)],
+            immediate_size: 0,
         });
         let pl_shade = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vis-pl-shade"),
-            bind_group_layouts: &[&bgl_frame, &bgl_scene, &bgl_empty, &bgl_output],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[
+                Some(&bgl_frame),
+                Some(&bgl_scene),
+                Some(&bgl_empty),
+                Some(&bgl_output),
+            ],
+            immediate_size: 0,
         });
 
         let clear_pipeline = create_compute_pipeline(
@@ -676,8 +686,8 @@ impl AdaptiveVisRenderer {
 
         let pl_cull = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vis-pl-cull"),
-            bind_group_layouts: &[&bgl_cull],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl_cull)],
+            immediate_size: 0,
         });
 
         let hiz_mip0_pipeline = create_compute_pipeline(
@@ -727,8 +737,8 @@ impl AdaptiveVisRenderer {
         });
         let pl_dag_cut = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vis-pl-dag-cut"),
-            bind_group_layouts: &[&bgl_dag_cut],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl_dag_cut)],
+            immediate_size: 0,
         });
         let dag_cut_pipeline = create_compute_pipeline(
             &device,
@@ -770,8 +780,8 @@ impl AdaptiveVisRenderer {
         });
         let pl_dag_compact = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vis-pl-dag-compact"),
-            bind_group_layouts: &[&bgl_dag_compact],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl_dag_compact)],
+            immediate_size: 0,
         });
         let dag_compact_pass1_pipeline = create_compute_pipeline(
             &device,
@@ -814,10 +824,16 @@ impl AdaptiveVisRenderer {
 
         let indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vis-indirect"),
-            size: 128,
+            size: INDIRECT_BYTES,
             usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let indirect_args_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vis-indirect-args"),
+            size: INDIRECT_BYTES,
+            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
@@ -959,6 +975,7 @@ impl AdaptiveVisRenderer {
             build_indirect_pass2_pipeline,
             uniforms_buf,
             indirect_buf,
+            indirect_args_buf,
             vis_buf,
             out_pixels_buf,
             readback_buf,
@@ -1695,7 +1712,7 @@ impl AdaptiveVisRenderer {
         );
 
         self.queue.submit(Some(encoder.finish()));
-        self.device.poll(wgpu::Maintain::Wait);
+        gpu::wait_idle(&self.device);
         self.hiz_mips = mips;
         self.hiz_valid = true;
         Ok(())
@@ -2479,6 +2496,13 @@ impl AdaptiveVisRenderer {
             pass.set_bind_group(0, bg_dag_compact, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
+        encoder.copy_buffer_to_buffer(
+            &self.indirect_buf,
+            0,
+            &self.indirect_args_buf,
+            0,
+            INDIRECT_BYTES,
+        );
 
         // 3. Pass-1 Depth + Large Queue -> Finalize -> Large Depth -> Pass-1 ID.
         {
@@ -2490,13 +2514,13 @@ impl AdaptiveVisRenderer {
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 32);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 32);
 
             pass.set_pipeline(&self.raster_voxels_gpu_pass1_depth_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 48);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 48);
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2509,6 +2533,13 @@ impl AdaptiveVisRenderer {
             pass.set_bind_group(2, &self.bg_large, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
+        encoder.copy_buffer_to_buffer(
+            &self.indirect_buf,
+            0,
+            &self.indirect_args_buf,
+            0,
+            INDIRECT_BYTES,
+        );
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("vis-p1-depth-large"),
@@ -2518,13 +2549,13 @@ impl AdaptiveVisRenderer {
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 0);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
 
             pass.set_pipeline(&self.raster_voxels_large_depth_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 16);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2535,25 +2566,25 @@ impl AdaptiveVisRenderer {
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 32);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 32);
 
             pass.set_pipeline(&self.raster_tris_large_id_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 0);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
 
             pass.set_pipeline(&self.raster_voxels_gpu_pass1_id_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 48);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 48);
 
             pass.set_pipeline(&self.raster_voxels_large_id_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 16);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
         }
 
         // 4. Mid-frame Hi-Z rebuild (covers Pass-1 rendered geometry).
@@ -2577,7 +2608,7 @@ impl AdaptiveVisRenderer {
             });
             pass.set_pipeline(&self.dag_compact_pass2_pipeline);
             pass.set_bind_group(0, bg_dag_compact, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 64);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 64);
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2588,6 +2619,13 @@ impl AdaptiveVisRenderer {
             pass.set_bind_group(0, bg_dag_compact, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
+        encoder.copy_buffer_to_buffer(
+            &self.indirect_buf,
+            0,
+            &self.indirect_args_buf,
+            0,
+            INDIRECT_BYTES,
+        );
 
         // 6. Pass-2 Depth + Large -> Finalize -> Large Depth -> Pass-2 ID.
         {
@@ -2599,13 +2637,13 @@ impl AdaptiveVisRenderer {
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 80);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 80);
 
             pass.set_pipeline(&self.raster_voxels_gpu_pass2_depth_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 96);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 96);
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2618,6 +2656,13 @@ impl AdaptiveVisRenderer {
             pass.set_bind_group(2, &self.bg_large, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
+        encoder.copy_buffer_to_buffer(
+            &self.indirect_buf,
+            0,
+            &self.indirect_args_buf,
+            0,
+            INDIRECT_BYTES,
+        );
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("vis-p2-depth-large"),
@@ -2627,13 +2672,13 @@ impl AdaptiveVisRenderer {
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 0);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
 
             pass.set_pipeline(&self.raster_voxels_large_depth_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 16);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2644,25 +2689,25 @@ impl AdaptiveVisRenderer {
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 80);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 80);
 
             pass.set_pipeline(&self.raster_tris_large_id_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 0);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
 
             pass.set_pipeline(&self.raster_voxels_gpu_pass2_id_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 96);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 96);
 
             pass.set_pipeline(&self.raster_voxels_large_id_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
             pass.set_bind_group(1, bg_scene, &[]);
             pass.set_bind_group(2, &self.bg_large, &[]);
-            pass.dispatch_workgroups_indirect(&self.indirect_buf, 16);
+            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
         }
 
         // 7. Final Hi-Z rebuild (includes newly disoccluded Pass-2 geometry for next frame).
@@ -2956,6 +3001,13 @@ impl AdaptiveVisRenderer {
                 pass.set_bind_group(2, &self.bg_large, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
             }
+            encoder.copy_buffer_to_buffer(
+                &self.indirect_buf,
+                0,
+                &self.indirect_args_buf,
+                0,
+                INDIRECT_BYTES,
+            );
 
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2971,7 +3023,7 @@ impl AdaptiveVisRenderer {
                     pass.set_bind_group(0, &self.bg_frame, &[]);
                     pass.set_bind_group(1, bg_scene, &[]);
                     pass.set_bind_group(2, &self.bg_large, &[]);
-                    pass.dispatch_workgroups_indirect(&self.indirect_buf, 0);
+                    pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
                 }
                 if active_voxel_count > 0 {
                     pass.set_pipeline(if two_pass {
@@ -2982,7 +3034,7 @@ impl AdaptiveVisRenderer {
                     pass.set_bind_group(0, &self.bg_frame, &[]);
                     pass.set_bind_group(1, bg_scene, &[]);
                     pass.set_bind_group(2, &self.bg_large, &[]);
-                    pass.dispatch_workgroups_indirect(&self.indirect_buf, 16);
+                    pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
                 }
             }
 
@@ -3004,7 +3056,7 @@ impl AdaptiveVisRenderer {
                     pass.set_bind_group(0, &self.bg_frame, &[]);
                     pass.set_bind_group(1, bg_scene, &[]);
                     pass.set_bind_group(2, &self.bg_large, &[]);
-                    pass.dispatch_workgroups_indirect(&self.indirect_buf, 0);
+                    pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
                 }
                 if active_voxel_count > 0 {
                     let (wx, wy) = dispatch_1d_grid((active_voxel_count as u32).div_ceil(64));
@@ -3018,7 +3070,7 @@ impl AdaptiveVisRenderer {
                     pass.set_bind_group(0, &self.bg_frame, &[]);
                     pass.set_bind_group(1, bg_scene, &[]);
                     pass.set_bind_group(2, &self.bg_large, &[]);
-                    pass.dispatch_workgroups_indirect(&self.indirect_buf, 16);
+                    pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
                 }
             }
         }
@@ -3047,12 +3099,12 @@ impl AdaptiveVisRenderer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        gpu::wait_idle(&self.device);
         rx.recv()
             .map_err(|e| VisError::BufferReadback(format!("channel recv failed: {e}")))?
             .map_err(|e| VisError::BufferReadback(format!("map_async failed: {e:?}")))?;
 
-        let view_bytes = slice.get_mapped_range();
+        let view_bytes = slice.get_mapped_range().expect("the buffer is mapped");
         let pixels = view_bytes.to_vec();
         drop(view_bytes);
         self.readback_buf.unmap();
@@ -3088,11 +3140,11 @@ fn readback_u32_vec(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    device.poll(wgpu::Maintain::Wait);
+    gpu::wait_idle(device);
     rx.recv()
         .map_err(|e| VisError::BufferReadback(format!("channel recv failed: {e}")))?
         .map_err(|e| VisError::BufferReadback(format!("map_async failed: {e:?}")))?;
-    let bytes = slice.get_mapped_range();
+    let bytes = slice.get_mapped_range().expect("the buffer is mapped");
     let out: Vec<u32> = bytemuck::cast_slice(&bytes).to_vec();
     drop(bytes);
     readback_buf.unmap();
@@ -3528,11 +3580,11 @@ fn readback_bytes(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    device.poll(wgpu::Maintain::Wait);
+    gpu::wait_idle(device);
     rx.recv()
         .map_err(|e| VisError::BufferReadback(format!("channel recv failed: {e}")))?
         .map_err(|e| VisError::BufferReadback(format!("map_async failed: {e:?}")))?;
-    let view = slice.get_mapped_range();
+    let view = slice.get_mapped_range().expect("the buffer is mapped");
     let out = view.to_vec();
     drop(view);
     readback_buf.unmap();

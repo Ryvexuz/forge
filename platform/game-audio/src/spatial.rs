@@ -6,11 +6,12 @@
 //! Right-handed 3D space: `+X` = right, `+Y` = up, `-Z` = forward (or arbitrary orthonormal
 //! `forward`/`up` basis where `right = normalize(forward × up)`).
 //!
-//! # HRTF status
-//! Head-related transfer function (HRTF) headphone binaural panning is intentionally omitted
-//! because no freely licensed measured HRTF dataset (such as MIT KEMAR or SADIE II) is bundled
-//! with this workspace. All 3D panning uses exact constant-power amplitude panning across the
-//! active [`SpeakerLayout`].
+//! # Headphone 3D (HRTF)
+//! Measured head-related transfer function (HRTF) binaural panning uses a compact minimum-phase +
+//! separate-ITD dataset derived from the SADIE II Database (Subject D2 — KEMAR, 48 kHz, Apache
+//! License 2.0 — see `data/hrtf/PROVENANCE.md`). Each [`Listener`] can switch between
+//! [`ListenerOutputMode::Speakers`] (constant-power amplitude panning) and
+//! [`ListenerOutputMode::Headphones`] (binaural HRTF with separate per-ear ITD delay lines).
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
@@ -45,13 +46,25 @@ impl SpeakerLayout {
     }
 }
 
-/// 3D listener pose and velocity.
+/// Per-listener spatial output mode switching between loudspeaker panning and binaural HRTF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListenerOutputMode {
+    /// Constant-power loudspeaker amplitude panning across the active [`SpeakerLayout`].
+    #[default]
+    Speakers,
+    /// Measured binaural headphone 3D spatialization (SADIE II D2 KEMAR minimum-phase HRIRs +
+    /// separate per-ear fractional ITD delay lines) rendered to stereo channels `L`/`R`.
+    Headphones,
+}
+
+/// 3D listener pose, velocity, and speaker/headphone output mode.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Listener {
     pub position: [f32; 3],
     pub velocity: [f32; 3],
     pub forward: [f32; 3],
     pub up: [f32; 3],
+    pub output_mode: ListenerOutputMode,
 }
 
 impl Default for Listener {
@@ -61,11 +74,19 @@ impl Default for Listener {
             velocity: [0.0, 0.0, 0.0],
             forward: [0.0, 0.0, -1.0],
             up: [0.0, 1.0, 0.0],
+            output_mode: ListenerOutputMode::Speakers,
         }
     }
 }
 
 impl Listener {
+    /// Returns a copy of this listener with `output_mode` set.
+    #[must_use]
+    pub const fn with_output_mode(mut self, output_mode: ListenerOutputMode) -> Self {
+        self.output_mode = output_mode;
+        self
+    }
+
     /// Computes the orthonormal `(right, up, forward)` basis of the listener.
     #[must_use]
     pub fn basis(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
@@ -338,6 +359,8 @@ pub struct SpatialResult {
     pub doppler_ratio: f32,
     /// Optional cone low-pass cutoff frequency in Hz.
     pub cone_lpf_hz: Option<f32>,
+    /// Unit direction from listener to source in listener-local `(right, up, forward)` space.
+    pub listener_dir: [f32; 3],
 }
 
 /// Evaluates full 3D spatialization for `source` relative to `listener` on `layout`.
@@ -358,6 +381,7 @@ pub fn evaluate_spatial(
             channel_gains: flat_gains,
             doppler_ratio: 1.0,
             cone_lpf_hz: None,
+            listener_dir: [0.0, 0.0, 1.0],
         };
     }
 
@@ -373,16 +397,19 @@ pub fn evaluate_spatial(
         (1.0, None)
     };
 
-    let (right, _up, fwd) = listener.basis();
+    let (right, up, fwd) = listener.basis();
     let mut pan_3d = [0.0_f32; MAX_OUTPUT_CHANNELS];
-    if dist > 1e-5 {
+    let listener_dir = if dist > 1e-5 {
         let dir = scale(to_source, 1.0 / dist);
         let x_right = dot(dir, right);
+        let y_up = dot(dir, up);
         let z_fwd = dot(dir, fwd);
         compute_pan_gains(layout, x_right, z_fwd, &mut pan_3d);
+        [x_right, y_up, z_fwd]
     } else {
         center_gains(layout, &mut pan_3d);
-    }
+        [0.0, 0.0, 1.0]
+    };
 
     // Blend between 2D center gains and 3D pan gains while preserving constant power.
     let mut blended = [0.0_f32; MAX_OUTPUT_CHANNELS];
@@ -417,6 +444,7 @@ pub fn evaluate_spatial(
         channel_gains: blended,
         doppler_ratio,
         cone_lpf_hz: cone_lpf,
+        listener_dir,
     }
 }
 

@@ -1,5 +1,6 @@
-//! Conservative, CST-checked workspace rename for structs, free functions and
-//! inherent methods. See the module docs of `rust_workspace` for the trust model.
+//! Workspace rename plans and their publication, plus the explicit syntax-only
+//! planner. The verified planner is in `resolved_rename`. See the module docs
+//! of `rust_workspace` for the trust model.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,6 +22,73 @@ use crate::{SymbolKind, lexer::is_rust_keyword, syntax::SyntaxNode};
 
 type Digest = [u8; 32];
 
+/// How a plan's occurrences were chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameVerification {
+    /// rust-analyzer resolved every use of the old name in the workspace.
+    Analyzer,
+    /// Names and syntax only. NOT verified: unrelated locals or methods can
+    /// be selected and real uses missed. Review every edit.
+    SyntaxOnly,
+}
+
+/// Why [`RustWorkspaceIndex::plan_rename`] produced no plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanError {
+    /// The observer asked to stop. Nothing was planned.
+    Cancelled,
+    /// Checked, and unsafe or unsupported.
+    Refused(String),
+    /// rust-analyzer is missing or failed, so nothing was verified.
+    Unverified(String),
+}
+
+/// Follows a plan that can take tens of seconds, and can stop it.
+pub trait PlanObserver {
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    /// `fraction` is between 0 and 1 and never goes down.
+    fn progress(&self, _fraction: f32, _stage: &str) {}
+
+    /// Bytes of memory still usable, or `None` when the platform does not say.
+    /// Planning stops before the PC runs out of it.
+    fn available_memory(&self) -> Option<u64> {
+        code_editor::available_memory_bytes()
+    }
+}
+
+/// Ignores progress and never cancels.
+impl PlanObserver for () {}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("rename cancelled"),
+            Self::Refused(why) => f.write_str(why),
+            Self::Unverified(why) => write!(f, "rename unverified: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+impl From<PlanError> for String {
+    fn from(error: PlanError) -> Self {
+        error.to_string()
+    }
+}
+
+/// The public fields as planned, so later changes to them are detected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Planned {
+    old_name: String,
+    new_name: String,
+    definition: WorkspaceLocation,
+    edits: BTreeMap<String, Vec<(usize, usize)>>,
+}
+
 /// A checked rename plan. Nothing is written until [`WorkspaceRename::apply`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRename {
@@ -35,6 +103,10 @@ pub struct WorkspaceRename {
     base: BTreeMap<String, Digest>,
     /// Bind the public edit fields to the exact outputs that passed parsing.
     outputs: BTreeMap<String, Digest>,
+    /// Cargo manifests and lock file: they decide what names resolve to.
+    manifests: BTreeMap<String, Option<Digest>>,
+    planned: Box<Planned>,
+    verification: RenameVerification,
     include_custom_targets: bool,
     lib_names: BTreeSet<String>,
 }
@@ -69,7 +141,12 @@ fn is_reserved(name: &str) -> bool {
         )
 }
 
-fn validate_identifier(name: &str) -> Result<()> {
+/// The name without a raw-identifier prefix.
+pub(super) fn bare(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
+pub(super) fn validate_identifier(name: &str) -> Result<()> {
     if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         || is_reserved(name)
@@ -85,10 +162,13 @@ fn splice(src: &str, spans: &[(usize, usize)], old_name: &str, new_name: &str) -
     let mut len = src.len();
     let mut last = 0;
     for &(start, end) in spans {
-        if start < last || src.get(start..end) != Some(old_name) {
+        let Some(found) = src
+            .get(start..end)
+            .filter(|t| start >= last && bare(t) == old_name)
+        else {
             return Err("invalid rename spans; re-plan the rename".into());
-        }
-        len = (len - old_name.len())
+        };
+        len = (len - found.len())
             .checked_add(new_name.len())
             .filter(|&n| n as u64 <= MAX_FILE_BYTES)
             .ok_or_else(|| format!("rename exceeds {MAX_FILE_BYTES} bytes"))?;
@@ -106,25 +186,25 @@ fn splice(src: &str, spans: &[(usize, usize)], old_name: &str, new_name: &str) -
 }
 
 impl RustWorkspaceIndex {
-    /// Plans renaming the struct, free function or inherent method whose name
-    /// (definition or any use) is at `file`/`offset` to `new_name`.
+    /// Plans a rename from names and syntax alone. The plan is labelled
+    /// [`RenameVerification::SyntaxOnly`] and is NOT verified: use
+    /// [`Self::plan_rename`], and offer this only as an explicit choice.
     ///
-    /// Rejected (never guessed): invalid or keyword destinations; a
-    /// destination already used as an identifier anywhere (capture); more than
-    /// one workspace definition of the old name (of any kind: e.g. two structs,
-    /// a method in two impls, a struct and a fn, a field and a method); trait
-    /// methods; field uses of a renamed method (`x.m` without a call, struct
-    /// literals and patterns); uses qualified by a path that does not go
-    /// through `crate`/`self`/`super`/a workspace library/a workspace module
-    /// (struct, fn) or through the method's own type or `Self` (method); and
-    /// edits that would introduce new parse errors.
+    /// Handles a struct, free function or inherent method. Rejected (never
+    /// guessed): invalid or keyword destinations; a destination already used
+    /// as an identifier anywhere (capture); more than one workspace definition
+    /// of the old name; trait methods; raw identifiers; field uses of a
+    /// renamed method; uses qualified by a path that does not go through
+    /// `crate`/`self`/`super`/a workspace library/a workspace module (struct,
+    /// fn) or through the method's own type or `Self` (method); and edits that
+    /// would introduce new parse errors.
     ///
     /// Review every proposed edit. For a free function or struct, the syntax
     /// index cannot distinguish all unqualified uses from local bindings.
-    /// For example, renaming `fn draw()` can also select `let draw = 1` in an
+    /// For example, renaming `fn draw()` also selects `let draw = 1` in an
     /// unrelated function. For a method, bare locals are excluded but receiver
     /// types are not checked. A successful build alone cannot verify intent.
-    pub fn plan_rename(
+    pub fn plan_rename_syntax_only(
         &self,
         file: &str,
         offset: usize,
@@ -172,8 +252,8 @@ impl RustWorkspaceIndex {
             ));
         }
 
+        self.check_destination(new_name)?;
         let raw_old = format!("r#{old_name}");
-        let raw_new = format!("r#{new_name}");
         let mut edits: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
         for (rel, sf) in &self.files {
             let mut failure: Option<String> = None;
@@ -184,18 +264,6 @@ impl RustWorkspaceIndex {
                 }
                 let t = text(node, &sf.text);
                 let at = || format!("{rel}:{}", node.start_row() + 1);
-                if t == new_name || t == raw_new {
-                    if !node
-                        .parent()
-                        .is_some_and(|p| matches!(p.kind(), "lifetime" | "label"))
-                    {
-                        failure = Some(format!(
-                            "`{new_name}` is already used as an identifier at {}",
-                            at()
-                        ));
-                    }
-                    return;
-                }
                 if t == raw_old {
                     failure = Some(format!(
                         "raw identifier `{raw_old}` at {} is not supported",
@@ -221,17 +289,80 @@ impl RustWorkspaceIndex {
             }
         }
 
+        self.finish_plan(
+            old_name,
+            new_name,
+            target,
+            edits,
+            RenameVerification::SyntaxOnly,
+        )
+    }
+
+    /// Rejects a destination that any identifier already uses: it could
+    /// capture, or be captured by, a renamed use.
+    pub(super) fn check_destination(&self, new_name: &str) -> Result<()> {
+        for (rel, sf) in &self.files {
+            let mut used = None;
+            for_each_node(&sf.tree, |node| {
+                if used.is_none()
+                    && is_ident_kind(node.kind())
+                    && bare(text(node, &sf.text)) == new_name
+                    && !node
+                        .parent()
+                        .is_some_and(|p| matches!(p.kind(), "lifetime" | "label"))
+                {
+                    used = Some(node.start_row() + 1);
+                }
+            });
+            if let Some(line) = used {
+                return Err(format!(
+                    "`{new_name}` is already used as an identifier at {rel}:{line}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_plan(
+        &self,
+        old_name: String,
+        new_name: &str,
+        target: usize,
+        edits: BTreeMap<String, Vec<(usize, usize)>>,
+        verification: RenameVerification,
+    ) -> Result<WorkspaceRename> {
         let mut outputs = BTreeMap::new();
         for (rel, spans) in &edits {
             let digest = self.rename_output(rel, spans, &old_name, new_name)?;
             outputs.insert(rel.clone(), digest);
         }
+        let item = self.defs[target].item;
+        let definition = self.location(target);
+        let manifests = ["Cargo.toml".to_string(), "Cargo.lock".to_string()]
+            .into_iter()
+            .chain(
+                self.crates
+                    .iter()
+                    .filter(|c| !c.dir.is_empty())
+                    .map(|c| format!("{}/Cargo.toml", c.dir)),
+            )
+            .map(|rel| {
+                let digest = manifest_digest(&self.root, &rel);
+                (rel, digest)
+            })
+            .collect();
         Ok(WorkspaceRename {
+            planned: Box::new(Planned {
+                old_name: old_name.clone(),
+                new_name: new_name.to_string(),
+                definition: definition.clone(),
+                edits: edits.clone(),
+            }),
             old_name,
             new_name: new_name.to_string(),
-            kind: def.item.symbol_kind(),
-            item: def.item,
-            definition: self.location(target),
+            kind: item.symbol_kind(),
+            item,
+            definition,
             edits,
             base: self
                 .files
@@ -239,6 +370,8 @@ impl RustWorkspaceIndex {
                 .map(|(rel, sf)| (rel.clone(), sha256_bytes(sf.text.as_bytes())))
                 .collect(),
             outputs,
+            manifests,
+            verification,
             include_custom_targets: self.include_custom_targets,
             lib_names: self.lib_names.clone(),
         })
@@ -308,27 +441,85 @@ impl RustWorkspaceIndex {
     }
 }
 
+const STALE: &str = "rename plan or workspace changed since review; re-plan the rename";
+
+fn manifest_digest(root: &Path, rel: &str) -> Option<Digest> {
+    fs::read(to_path(root, rel))
+        .ok()
+        .map(|bytes| sha256_bytes(&bytes))
+}
+
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
 impl WorkspaceRename {
+    /// Fails if any indexed source, manifest or the source list under `root`
+    /// differs from what was planned. [`Self::apply`] checks this again.
+    pub fn check_unchanged(&self, root: &Path) -> Result<()> {
+        self.check_workspace(root, false)
+    }
+
+    /// How the occurrences were chosen. Show this wherever a plan is reviewed.
+    #[must_use]
+    pub fn verification(&self) -> RenameVerification {
+        self.verification
+    }
+
     /// Select occurrences from an unmodified, full rename plan. The predicate
     /// receives each relative file and its half-open byte span in edit order.
-    /// The definition must be retained. Review omitted uses carefully, as
-    /// syntactic checks alone cannot prove that the selection still compiles.
+    /// The definition must be retained. Omitting a real use leaves a name the
+    /// compiler can no longer find; review the result accordingly.
     ///
-    /// Re-plan against the supplied index before offering any edits. The
+    /// Checks the plan and the supplied index before selecting any edits. The
     /// selected plan keeps the original workspace checks, including files in
     /// which every edit was declined.
     pub fn select_edits(
         &self,
         index: &RustWorkspaceIndex,
+        keep: impl FnMut(&str, (usize, usize)) -> bool,
+    ) -> Result<Self> {
+        if !self.is_as_planned() || self.preview(index).is_err() {
+            return Err(STALE.into());
+        }
+        self.select(keep, |rel, spans| {
+            index.rename_output(rel, spans, &self.old_name, &self.new_name)
+        })
+    }
+
+    /// [`Self::select_edits`] without keeping an index alive: a large workspace
+    /// costs gigabytes to hold. Only the edited sources under `root` are read
+    /// here; [`Self::apply`] checks the whole workspace before writing.
+    pub fn select_edits_on_disk(
+        &self,
+        root: &Path,
+        keep: impl FnMut(&str, (usize, usize)) -> bool,
+    ) -> Result<Self> {
+        if !self.is_as_planned() {
+            return Err(STALE.into());
+        }
+        self.check_edit_set()?;
+        self.select(keep, |rel, spans| {
+            let (src, _) = read_source(root, &to_path(root, rel), true)?;
+            // Fails unless the file still holds the planned content.
+            self.replacement(rel, &src)?;
+            let updated = splice(&src, spans, &self.old_name, &self.new_name)?;
+            Ok(sha256_bytes(updated.as_bytes()))
+        })
+    }
+
+    fn is_as_planned(&self) -> bool {
+        self.old_name == self.planned.old_name
+            && self.new_name == self.planned.new_name
+            && self.definition == self.planned.definition
+            && self.edits == self.planned.edits
+    }
+
+    fn select(
+        &self,
         mut keep: impl FnMut(&str, (usize, usize)) -> bool,
+        output: impl Fn(&str, &[(usize, usize)]) -> Result<Digest>,
     ) -> Result<Self> {
         let def = &self.definition;
-        let mut selected = index.plan_rename(&def.file, def.start, &self.new_name)?;
-        if selected != *self {
-            return Err("rename plan or workspace changed since review; re-plan the rename".into());
-        }
+        let mut selected = self.clone();
         for (rel, spans) in &mut selected.edits {
             spans.retain(|&span| keep(rel, span));
         }
@@ -345,8 +536,7 @@ impl WorkspaceRename {
             .retain(|rel, _| selected.edits.contains_key(rel));
         for (rel, spans) in &selected.edits {
             if spans != &self.edits[rel] {
-                let digest = index.rename_output(rel, spans, &self.old_name, &self.new_name)?;
-                selected.outputs.insert(rel.clone(), digest);
+                selected.outputs.insert(rel.clone(), output(rel, spans)?);
             }
         }
         Ok(selected)
@@ -396,6 +586,11 @@ impl WorkspaceRename {
         let workspace = discover_workspace(root, self.include_custom_targets)?;
         if workspace.lib_names != self.lib_names || !workspace.paths.keys().eq(self.base.keys()) {
             return Err("workspace changed since indexing; reload and re-plan".into());
+        }
+        for (rel, digest) in &self.manifests {
+            if manifest_digest(root, rel) != *digest {
+                return Err(format!("{rel} changed since planning; reload and re-plan"));
+            }
         }
         for (rel, path) in &workspace.paths {
             let output = self.outputs.get(rel);
@@ -793,7 +988,8 @@ mod tests {
         let idx = RustWorkspaceIndex::load(root).unwrap();
         let (file, contents) = RENAME_FILES[1];
         assert_eq!(idx.source(file), Some(contents));
-        idx.plan_rename(file, contents.find("draw").unwrap(), "render")
+        // These tests exercise publication, which is the same for both planners.
+        idx.plan_rename_syntax_only(file, contents.find("draw").unwrap(), "render")
             .unwrap()
     }
 
@@ -1047,7 +1243,7 @@ mod tests {
         let index = RustWorkspaceIndex::load(&ws.0).unwrap();
         let (file, contents) = RENAME_FILES[1];
         let error = index
-            .plan_rename(file, contents.find("draw").unwrap(), "render")
+            .plan_rename_syntax_only(file, contents.find("draw").unwrap(), "render")
             .unwrap_err();
         assert!(
             error.contains("src/z.rs") && error.contains("exceeds"),

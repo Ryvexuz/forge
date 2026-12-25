@@ -240,3 +240,41 @@ fn a_floor_under_the_camera_is_touched_but_never_inside() {
     let right = DMat4::from_translation(camera.eye() + view.right() * 400.0);
     assert!(!all.catches(&view, beside, &right, Catch::Touching));
 }
+
+#[test]
+fn lines_are_cut_at_the_camera_and_keep_their_direction() {
+    for camera in cameras() {
+        let view = camera.view(SIZE).unwrap();
+        let forward = camera.forward();
+        let ahead = camera.pivot + view.right() * 0.7 + view.up() * 0.2;
+        let other = camera.pivot - view.right() * 1.3;
+        let line = view.project_line(ahead, other).unwrap();
+        assert!(same_pixel(line[0], view.project(ahead).unwrap()));
+        assert!(same_pixel(line[1], view.project(other).unwrap()));
+        if camera.orthographic {
+            continue;
+        }
+        let behind = view.eye() - forward * 5.0 + view.right() * 2.0;
+        assert_eq!(view.project_line(behind, behind + view.up()), None);
+        // Whichever end is behind, the visible part is the same.
+        let there = view.project_line(ahead, behind).unwrap();
+        let back = view.project_line(behind, ahead).unwrap();
+        assert!(same_pixel(there[0], view.project(ahead).unwrap()));
+        assert!(same_pixel(back[1], there[0]));
+        let far = |a: [f64; 2]| a[0].abs().max(a[1].abs());
+        assert!((far(there[1]) - far(back[0])).abs() < 1e-3 * far(there[1]));
+        // A point halfway to the eye lies on it.
+        let t = 0.2;
+        let on = view.project(ahead + (behind - ahead) * t).unwrap();
+        let along = [there[1][0] - there[0][0], there[1][1] - there[0][1]];
+        let to = [on[0] - there[0][0], on[1] - there[0][1]];
+        let aside = (along[0] * to[1] - along[1] * to[0]) / along[0].hypot(along[1]);
+        assert!(aside.abs() < 1e-3, "{aside}");
+        assert!(along[0] * to[0] + along[1] * to[1] >= 0.0);
+    }
+    let view = cameras()[0].view(SIZE).unwrap();
+    assert_eq!(
+        view.project_line(v(f64::NAN, 0.0, 0.0), v(1.0, 0.0, 0.0)),
+        None
+    );
+}

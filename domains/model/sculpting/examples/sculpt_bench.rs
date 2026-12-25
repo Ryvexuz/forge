@@ -154,6 +154,7 @@ fn main() {
     grid.reserve_extra_verts(1024);
     let mut undo = ChunkUndoHistory::new(cfg.max_undo_steps);
     let mut gpu = GpuSculptRenderer::new(&mesh, 1024, 1024).expect("init wgpu renderer");
+    gpu::require_named_adapter(gpu.adapter_desc()).expect("the adapter named in WGPU_ADAPTER_NAME");
 
     assert_eq!(gpu.active_triangle_count(), active_faces);
     assert!(active_faces >= args.faces);

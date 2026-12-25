@@ -32,18 +32,18 @@ fn probe(
     name: &str,
     source: &str,
 ) -> Result<wgpu::ComputePipeline, wgpu::Error> {
-    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = measure(name, "create_shader_module", || {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(name),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         })
     });
-    if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+    if let Some(error) = pollster::block_on(scope.pop()) {
         return Err(error);
     }
 
-    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let pipeline = measure(name, "create_compute_pipeline", || {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(name),
@@ -55,7 +55,7 @@ fn probe(
             cache: None,
         })
     });
-    if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+    if let Some(error) = pollster::block_on(scope.pop()) {
         return Err(error);
     }
     Ok(pipeline)
@@ -67,6 +67,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..Default::default()
     })?;
     let info = context.adapter.get_info();
+    gpu::require_named_adapter(&info.name)?;
     eprintln!(
         "adapter={:?} backend={:?} driver={} version={} flags={:?}",
         info.name,
@@ -76,8 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         wgpu::InstanceFlags::from_env_or_default()
     );
     let _bvh = probe(&context.device, "compute_rt.wgsl", COMPUTE_RT_WGSL)?;
-    let required = wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE
-        | wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+    let required = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
     if context.is_software_fallback() || !context.features.contains(required) {
         return Err(format!("no hardware ray query on Vulkan adapter '{}'", info.name).into());
     }

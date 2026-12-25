@@ -28,6 +28,7 @@ mod character;
 mod joint;
 mod query;
 mod shape;
+mod sweep;
 mod types;
 mod vehicle;
 mod world;

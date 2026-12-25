@@ -650,13 +650,27 @@ impl ChildSupervisor {
     }
 
     pub fn recv_message(&mut self, timeout: Duration) -> Result<JsonValue, EditorError> {
+        if let Some(message) = self.poll_message(timeout)? {
+            return Ok(message);
+        }
+        self.force_terminate();
+        Err(EditorError::Timeout(format!(
+            "timed out waiting for child message after {} ms",
+            timeout.as_millis()
+        )))
+    }
+
+    /// Like [`Self::recv_message`], but returns `None` and leaves the child
+    /// running when nothing arrives within `wait`, so a caller can check for
+    /// cancellation between waits.
+    pub fn poll_message(&mut self, wait: Duration) -> Result<Option<JsonValue>, EditorError> {
         if self.stderr_overflowed.load(Ordering::SeqCst) {
             self.force_terminate();
             return Err(EditorError::ProcessError(
                 "child stderr exceeded configured byte cap".to_string(),
             ));
         }
-        match self.stdout_rx.recv_timeout(timeout) {
+        match self.stdout_rx.recv_timeout(wait) {
             Ok(StdoutMsg::Json(val)) => {
                 if self.stderr_overflowed.load(Ordering::SeqCst) {
                     self.force_terminate();
@@ -664,7 +678,7 @@ impl ChildSupervisor {
                         "child stderr exceeded configured byte cap".to_string(),
                     ));
                 }
-                Ok(val)
+                Ok(Some(val))
             }
             Ok(StdoutMsg::Error(err)) => {
                 self.force_terminate();
@@ -681,13 +695,7 @@ impl ChildSupervisor {
                     "child stdout reached EOF before reply".to_string(),
                 ))
             }
-            Err(RecvTimeoutError::Timeout) => {
-                self.force_terminate();
-                Err(EditorError::Timeout(format!(
-                    "timed out waiting for child message after {} ms",
-                    timeout.as_millis()
-                )))
-            }
+            Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => {
                 if self.stderr_overflowed.load(Ordering::SeqCst) {
                     self.force_terminate();

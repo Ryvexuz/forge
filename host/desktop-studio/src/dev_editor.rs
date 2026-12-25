@@ -5,10 +5,13 @@
 //! source view renders lexer-accurate colours (block comments and strings that
 //! span lines included). Go to Definition and Safe Rename resolve through a
 //! workspace-aware `semantic_index::RustWorkspaceIndex` built from saved files.
+use crate::background_jobs::BackgroundComputePool;
+use crate::dev_jobs::{DevRenameJob, Planned, RenameRequest};
 use crate::studio_shell::DevWorkspaceState;
 use code_editor::{CaptureKind, Document, EditOp, EditorConfig, Highlighter};
-use semantic_index::{RustWorkspaceIndex, WorkspaceRename};
+use semantic_index::{PlanError, RenameVerification, RustWorkspaceIndex, WorkspaceRename};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Rebuild from scratch after this many incremental edits so the mirror's
 /// undo history stays bounded. The Dev state owns user-visible undo.
@@ -48,6 +51,11 @@ pub(crate) struct RenameReview {
 pub(crate) enum RenameStep {
     Current,
     Replacement,
+    /// A background job is building the preview.
+    Planning(Arc<DevRenameJob>),
+    /// rust-analyzer could not check the rename. Holds why; continuing builds
+    /// a preview labelled syntax-only, never silently.
+    Unverified(String),
     Preview(Box<RenamePreview>),
 }
 
@@ -81,18 +89,18 @@ pub(crate) struct RenameRow<'a> {
 
 impl RenamePreview {
     /// Retain one copy per touched source, not one line string per match.
-    fn new(plan: WorkspaceRename, index: &RustWorkspaceIndex) -> Result<Self, String> {
+    fn new(Planned { plan, mut sources }: Planned) -> Result<Self, String> {
         let mut first = 0;
         let mut files = Vec::new();
         for (path, spans) in &plan.edits {
-            let text = index.source(path).ok_or("Missing indexed source")?;
+            let text = sources.remove(path).ok_or("Missing indexed source")?;
             let lines = std::iter::once(0)
                 .chain(text.match_indices('\n').map(|(i, _)| i + 1))
                 .collect();
             files.push(ReviewFile {
                 path: path.clone(),
                 first,
-                text: text.to_owned(),
+                text,
                 lines,
             });
             first += spans.len();
@@ -108,6 +116,10 @@ impl RenamePreview {
             cursor: 0,
             confirming: false,
         })
+    }
+
+    pub fn verification(&self) -> RenameVerification {
+        self.plan.verification()
     }
 
     pub fn len(&self) -> usize {
@@ -155,22 +167,31 @@ impl RenameReview {
         match &self.step {
             RenameStep::Current => "Enter the current name at the cursor".into(),
             RenameStep::Replacement => "Enter the new name".into(),
+            RenameStep::Planning(job) => {
+                let (fraction, stage) = job.stage();
+                format!(
+                    "Planning rename: {stage} ({:.0}%). ESC cancels",
+                    fraction * 100.0
+                )
+            }
+            RenameStep::Unverified(why) => {
+                let why = why.trim_end_matches('.');
+                format!("rename unverified: {why}. Press ENTER for a syntax-only preview, or ESC")
+            }
             RenameStep::Preview(view) => format!(
-                "{} {} of {} edits for {} -> {}",
+                "{} {} of {} edits for {} -> {} ({})",
                 if view.confirming { "Confirm" } else { "Review" },
                 view.selected(),
                 view.len(),
                 self.old,
                 self.new,
+                verification_label(view.verification()),
             ),
         }
     }
 
-    pub fn advance(
-        &mut self,
-        dev: &mut DevWorkspaceState,
-        root: &Path,
-    ) -> Result<Option<String>, String> {
+    /// The review still describes the editor it was started from.
+    fn check_context(&self, dev: &DevWorkspaceState, root: &Path) -> Result<(), String> {
         // A source edit often moves the caret too. Report the unsaved work
         // first so a user can keep it and retry after saving.
         dev.require_clean_buffers()?;
@@ -184,6 +205,16 @@ impl RenameReview {
         if foundation::sha256::sha256(original.as_bytes()) != self.original {
             return Err("Source changed. Cancel and review again".into());
         }
+        Ok(())
+    }
+
+    pub fn advance(
+        &mut self,
+        dev: &mut DevWorkspaceState,
+        root: &Path,
+        pool: &mut BackgroundComputePool,
+    ) -> Result<Option<String>, String> {
+        self.check_context(dev, root)?;
         match &mut self.step {
             RenameStep::Current => {
                 if self.old.is_empty() {
@@ -191,29 +222,18 @@ impl RenameReview {
                 }
                 self.step = RenameStep::Replacement;
             }
-            RenameStep::Replacement => {
-                let index = dev.rename_index(root, &self.file)?;
-                let offset = dev.cursor_offset()?;
-                let target = index.definition_at(&self.file, offset)?;
-                if target.name != self.old {
-                    return Err(format!(
-                        "The cursor is on {}. Enter that name first",
-                        target.name
-                    ));
-                }
-                let plan = index.plan_rename(&self.file, offset, &self.new)?;
-                self.step = RenameStep::Preview(Box::new(RenamePreview::new(plan, &index)?));
-            }
+            RenameStep::Replacement => self.start_planning(dev, root, pool, false)?,
+            RenameStep::Unverified(_) => self.start_planning(dev, root, pool, true)?,
+            RenameStep::Planning(_) => {}
             RenameStep::Preview(view) if !view.confirming => view.confirming = true,
             RenameStep::Preview(view) => {
                 // Reload and compare the complete plan before interpreting the
                 // ordered choices. apply() rechecks disk again at publication.
                 view.confirming = false;
-                let index = dev.rename_index(root, &self.file)?;
                 let mut choices = view.checked.iter();
                 let selected = view
                     .plan
-                    .select_edits(&index, |_, _| choices.next().copied().unwrap_or(false))?;
+                    .select_edits_on_disk(root, |_, _| choices.next().copied().unwrap_or(false))?;
                 if choices.next().is_some()
                     || selected.edits.values().map(Vec::len).sum::<usize>() != view.selected
                 {
@@ -223,6 +243,61 @@ impl RenameReview {
             }
         }
         Ok(None)
+    }
+
+    fn start_planning(
+        &mut self,
+        dev: &mut DevWorkspaceState,
+        root: &Path,
+        pool: &mut BackgroundComputePool,
+        syntax_only: bool,
+    ) -> Result<(), String> {
+        let job = DevRenameJob::spawn(
+            pool,
+            RenameRequest {
+                root: root.to_owned(),
+                file: self.file.clone(),
+                original: self.original,
+                offset: dev.cursor_offset()?,
+                old: self.old.clone(),
+                new: self.new.clone(),
+                syntax_only,
+            },
+        )?;
+        self.step = RenameStep::Planning(Arc::new(job));
+        Ok(())
+    }
+
+    /// Takes a finished planning job. Returns the status to show, or `None`
+    /// while it is still running.
+    pub fn poll(&mut self, dev: &DevWorkspaceState, root: &Path) -> Option<String> {
+        let RenameStep::Planning(job) = &self.step else {
+            return None;
+        };
+        let result = job.poll()?;
+        self.step = RenameStep::Replacement;
+        let outcome = self.check_context(dev, root).and_then(|()| match result {
+            Ok(planned) => {
+                self.step = RenameStep::Preview(Box::new(RenamePreview::new(planned)?));
+                Ok(())
+            }
+            Err(PlanError::Unverified(why)) => {
+                self.step = RenameStep::Unverified(why);
+                Ok(())
+            }
+            Err(refused) => Err(refused.to_string()),
+        });
+        Some(match outcome {
+            Ok(()) => self.status(),
+            Err(message) => message,
+        })
+    }
+}
+
+fn verification_label(verification: RenameVerification) -> &'static str {
+    match verification {
+        RenameVerification::Analyzer => "rust-analyzer checked",
+        RenameVerification::SyntaxOnly => "syntax only, unverified",
     }
 }
 
@@ -500,8 +575,12 @@ impl DevWorkspaceState {
         {
             self.cursor_col -= 1;
         }
+        let note = match plan.verification() {
+            RenameVerification::Analyzer => "",
+            RenameVerification::SyntaxOnly => " (syntax only, unverified)",
+        };
         Ok(format!(
-            "renamed {} -> {} in {} file(s)",
+            "renamed {} -> {} in {} file(s){note}",
             plan.old_name,
             plan.new_name,
             changed.len()

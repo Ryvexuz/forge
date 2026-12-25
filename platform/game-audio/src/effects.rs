@@ -7,6 +7,7 @@
 use audio_device::biquad::{FilterKind, design};
 
 use crate::spatial::MAX_OUTPUT_CHANNELS;
+pub use crate::submix::BusId;
 
 /// Default smoothing ramp duration in milliseconds for click-free gain, mute, and send changes.
 pub const DEFAULT_SMOOTH_MS: f32 = 5.0;
@@ -119,37 +120,6 @@ pub fn linear_to_db(lin: f32) -> f32 {
     }
 }
 
-/// Standard mixing buses in the game audio mixer.
-///
-/// `Music`, `Effects`, `Voice`, and `Interface` all sum into `Master`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(usize)]
-pub enum BusId {
-    Master = 0,
-    Music = 1,
-    Effects = 2,
-    Voice = 3,
-    Interface = 4,
-}
-
-impl BusId {
-    pub const COUNT: usize = 5;
-    pub const ALL: [Self; Self::COUNT] = [
-        Self::Master,
-        Self::Music,
-        Self::Effects,
-        Self::Voice,
-        Self::Interface,
-    ];
-    pub const SUB_BUSES: [Self; 4] = [Self::Music, Self::Effects, Self::Voice, Self::Interface];
-
-    #[inline]
-    #[must_use]
-    pub const fn index(self) -> usize {
-        self as usize
-    }
-}
-
 /// Internal zero-alloc transposed direct-form II biquad that allows smooth coefficient updates
 /// without resetting filter state (preventing clicks during live cutoff sweeps).
 #[derive(Debug, Clone, Copy)]
@@ -180,13 +150,19 @@ impl SmoothBiquad {
 
     /// Updates coefficients using `audio_device::biquad::design` while preserving delay state.
     pub fn set_low_pass(&mut self, sample_rate: f64, cutoff_hz: f64) {
-        let clamped = cutoff_hz.clamp(40.0, (sample_rate * 0.45).max(40.0));
-        if let Ok(c) = design(
+        self.set_filter(
             FilterKind::LowPass,
             sample_rate,
-            clamped,
+            cutoff_hz,
             std::f64::consts::FRAC_1_SQRT_2,
-        ) {
+        );
+    }
+
+    /// Updates coefficients for any RBJ [`FilterKind`] while preserving delay state.
+    pub fn set_filter(&mut self, kind: FilterKind, sample_rate: f64, freq_hz: f64, q: f64) {
+        let clamped_hz = freq_hz.clamp(20.0, (sample_rate * 0.45).max(20.0));
+        let clamped_q = q.clamp(0.05, 32.0);
+        if let Ok(c) = design(kind, sample_rate, clamped_hz, clamped_q) {
             self.b0 = c.b0;
             self.b1 = c.b1;
             self.b2 = c.b2;

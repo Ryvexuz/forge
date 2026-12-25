@@ -1,0 +1,881 @@
+//! The properties of what is selected, or of the level if nothing is.
+//!
+//! Several objects can be selected. Only parts that all of them have show, and
+//! a change goes to all of them in one undo step.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use foundation::quat::Quat;
+use foundation::vec::Vec3;
+use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, Shapes};
+use game_editor::session::Session;
+use live_link::level_document::{
+    AssetKind, Body, Camera, Collider, Components, LevelDocument, Light, LightKind,
+    MAX_AUTHORED_ENTITY_ID, Model, Script, Shape, Sound, Value,
+};
+use studio_ui::controls::color::ColorSpec;
+use studio_ui::controls::menu::{MenuEntry, menu_button};
+use studio_ui::controls::number::NumberSpec;
+use studio_ui::controls::property::{AssetSpec, PropertyGrid, Rows};
+use studio_ui::controls::text::TextField;
+use studio_ui::units::Unit;
+use studio_ui::{CommandSet, Edit, Icon, Palette, RichText, ScrollArea, Ui};
+
+mod level;
+mod shape;
+mod values;
+
+use shape::collider;
+use values::{script, script_file, values};
+
+/// Files of the project for each kind, to choose from.
+pub type Files = BTreeMap<AssetKind, Vec<String>>;
+
+/// One undo step for each change, however long a slider is dragged.
+#[derive(Default)]
+pub struct Steps {
+    last: u64,
+    /// The change under way.
+    open: Option<u64>,
+    /// Why the last change was refused, until one works.
+    pub problem: Option<String>,
+}
+
+impl Steps {
+    /// Turn what a control reports into steps. `change` makes the step with
+    /// the token it is given.
+    pub fn apply(
+        &mut self,
+        session: &mut Session,
+        edit: Edit,
+        change: impl FnOnce(&mut Session, u64) -> Result<(), EditError>,
+    ) {
+        if !edit.any() {
+            return;
+        }
+        if edit.began || self.open.is_none() {
+            self.last += 1;
+            self.open = Some(self.last);
+        }
+        let token = self.last;
+        if edit.cancelled {
+            session.editor.take_back(token);
+            self.problem = None;
+        } else if edit.live {
+            self.problem = change(session, token).err().map(|e| e.to_string());
+        }
+        if edit.committed || edit.cancelled {
+            self.open = None;
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Inspector {
+    filter: String,
+    pub steps: Steps,
+    /// Turns as they were typed. A quaternion alone does not tell 180° around
+    /// X from 180° around both others.
+    turns: HashMap<u64, (Quat, [f64; 3])>,
+    /// A value being typed, such as `speed = 5`.
+    new_property: String,
+    seen: Seen,
+}
+
+/// The parts of the selected objects as they were read last.
+#[derive(Default)]
+struct Seen {
+    revision: u64,
+    ids: Vec<u64>,
+    parts: Vec<Components>,
+}
+
+impl Seen {
+    fn update(&mut self, editor: &LevelEditor) {
+        let same = self.revision == editor.revision()
+            && self
+                .ids
+                .iter()
+                .copied()
+                .eq(editor.selection().iter().copied());
+        if !same {
+            self.revision = editor.revision();
+            let all = editor.selection().iter();
+            let all = all.filter_map(|&id| Some((id, editor.components(id)?.into_owned())));
+            (self.ids, self.parts) = all.unzip();
+        }
+    }
+}
+
+/// What rows need to show and change parts.
+struct Work<'a> {
+    session: &'a mut Session,
+    steps: &'a mut Steps,
+    ids: &'a [u64],
+    parts: &'a [Components],
+    files: &'a Files,
+}
+
+impl Work<'_> {
+    /// `change` gets the place of the object in the selection.
+    fn apply(&mut self, label: &str, edit: Edit, mut change: impl FnMut(usize, &mut Components)) {
+        let ids = self.ids;
+        self.steps.apply(self.session, edit, |session, token| {
+            let place = |id| ids.binary_search(&id).unwrap_or(0);
+            session
+                .editor
+                .change_components(label, Some(token), ids, |id, parts| {
+                    change(place(id), parts);
+                })
+        });
+    }
+
+    fn all(&self, has: impl Fn(&Components) -> bool) -> bool {
+        self.parts.iter().all(has)
+    }
+
+    /// Each value of a part that all have.
+    fn values<T>(&self, get: impl Fn(&Components) -> Option<T>) -> Vec<T> {
+        self.parts.iter().filter_map(get).collect()
+    }
+
+    fn number(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        name: &str,
+        spec: NumberSpec,
+        default: Option<f64>,
+        mut field: impl FnMut(&mut Components) -> Option<&mut f32>,
+    ) {
+        let before: Vec<f64> = self.read(&mut field, |&value| tidy(value));
+        if before.len() != self.ids.len() {
+            return;
+        }
+        let mut after = before.clone();
+        let edit = rows.number(name, &mut after, spec, default);
+        self.apply(name, edit, |at, parts| {
+            if after[at] != before[at]
+                && let Some(field) = field(parts)
+            {
+                *field = after[at] as f32;
+            }
+        });
+    }
+
+    fn vector(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        name: &str,
+        spec: NumberSpec,
+        default: Option<[f64; 3]>,
+        mut field: impl FnMut(&mut Components) -> Option<&mut [f32; 3]>,
+    ) {
+        let before: Vec<[f64; 3]> = self.read(&mut field, |value| value.map(tidy));
+        if before.len() != self.ids.len() {
+            return;
+        }
+        let mut after = before.clone();
+        let edit = rows.vector(name, &mut after, spec, default);
+        self.apply(name, edit, |at, parts| {
+            if let Some(field) = field(parts) {
+                keep(field, before[at], after[at]);
+            }
+        });
+    }
+
+    fn color(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        name: &str,
+        mut field: impl FnMut(&mut Components) -> Option<&mut [f32; 3]>,
+    ) {
+        let before = self.read(&mut field, |&[r, g, b]| [r, g, b, 1.0]);
+        let mut after = before.clone();
+        let edit = rows.color(name, &mut after, COLOR, None);
+        self.apply(name, edit, |at, parts| {
+            if after[at] != before[at]
+                && let Some(field) = field(parts)
+            {
+                let [r, g, b, _] = after[at];
+                *field = [r, g, b];
+            }
+        });
+    }
+
+    fn toggle(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        name: &str,
+        mut field: impl FnMut(&mut Components) -> Option<&mut bool>,
+    ) {
+        let mut values = self.read(&mut field, |&value| value);
+        let edit = rows.toggle(name, &mut values, None);
+        self.apply(name, edit, |at, parts| {
+            if let Some(field) = field(parts) {
+                *field = values[at];
+            }
+        });
+    }
+
+    fn text(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        name: &str,
+        get: impl Fn(&Components) -> String,
+        set: impl Fn(&mut Components, &str),
+    ) {
+        let before: Vec<String> = self.parts.iter().map(get).collect();
+        let mut after = before.clone();
+        // A half typed text may be refused, so only the whole one counts.
+        let edit = once_done(rows, name, &mut after);
+        self.apply(name, edit, |at, parts| {
+            if after[at] != before[at] {
+                set(parts, after[at].trim());
+            }
+        });
+    }
+
+    /// A list to choose from. `set` gets the new choice.
+    fn choice(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        name: &str,
+        options: &[&str],
+        get: impl Fn(&Components) -> usize,
+        set: impl Fn(&mut Components, usize),
+    ) {
+        let before: Vec<usize> = self.parts.iter().map(get).collect();
+        let mut after = before.clone();
+        let edit = rows.choice(name, &mut after, options, None);
+        self.apply(name, edit, |at, parts| {
+            if after[at] != before[at] {
+                set(parts, after[at]);
+            }
+        });
+    }
+
+    /// A file of the project. `set` gets its name in the asset table, or
+    /// nothing to take it away.
+    fn file(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        name: &str,
+        kind: AssetKind,
+        get: impl Fn(&Components) -> Option<&String>,
+        set: impl Fn(&mut Components, Option<String>),
+    ) {
+        let level = self.session.editor.level();
+        let mut after: Vec<Option<String>> = (self.parts.iter())
+            .map(|parts| get(parts).map(|asset| asset_path(level, asset)))
+            .collect();
+        let edit = file_row(rows, name, kind, self.files, &mut after);
+        let ids = self.ids;
+        self.steps.apply(self.session, edit, |session, token| {
+            let wanted = match after.first() {
+                Some(Some(path)) => Some(session.use_file(path, name, token)?),
+                _ => None,
+            };
+            session
+                .editor
+                .change_components(name, Some(token), ids, |_, parts| {
+                    set(parts, wanted.clone());
+                })
+        });
+    }
+
+    fn read<F, T>(
+        &self,
+        field: &mut impl FnMut(&mut Components) -> Option<&mut F>,
+        get: impl Fn(&F) -> T,
+    ) -> Vec<T> {
+        let mut all = Vec::with_capacity(self.parts.len());
+        for parts in self.parts {
+            // One accessor serves reading and writing, so reading needs a copy.
+            let mut parts = parts.clone();
+            all.extend(field(&mut parts).map(|value| get(value)));
+        }
+        all
+    }
+}
+
+const COLOR: ColorSpec = ColorSpec {
+    alpha: false,
+    hdr: false,
+};
+
+/// The file behind a name of the asset table.
+pub fn asset_path(level: &LevelDocument, name: &str) -> String {
+    let known = level.assets.get(name);
+    known.map_or_else(|| name.to_owned(), |asset| asset.path.clone())
+}
+
+/// Lets a text field work without a step for each letter.
+pub fn once_done(rows: &mut Rows<'_, '_>, name: &str, values: &mut [String]) -> Edit {
+    let same = values.windows(2).all(|pair| pair[0] == pair[1]);
+    let mut done = Edit::NONE;
+    rows.row(name, None, |ui, id, width| {
+        let draft = id.with("draft");
+        let kept: Option<String> = ui.data(|data| data.get_temp(draft));
+        let first = values.first().filter(|_| same).cloned().unwrap_or_default();
+        let mut text = kept.unwrap_or_else(|| first.clone());
+        let out = TextField::new(name)
+            .hint(if same { "" } else { "Mixed" })
+            .width(width)
+            .id(id)
+            .show(ui, &mut text);
+        if out.edit.committed || out.edit.cancelled {
+            ui.data_mut(|data| data.remove::<String>(draft));
+            if out.edit.committed && text != first {
+                values.fill(text);
+                done = Edit::INSTANT;
+            }
+        } else if out.response.has_focus() {
+            ui.data_mut(|data| data.insert_temp(draft, text));
+        } else {
+            ui.data_mut(|data| data.remove::<String>(draft));
+        }
+    });
+    done
+}
+
+pub fn file_row(
+    rows: &mut Rows<'_, '_>,
+    name: &str,
+    kind: AssetKind,
+    files: &Files,
+    values: &mut [Option<String>],
+) -> Edit {
+    let available: Vec<&str> = (files.get(&kind).into_iter().flatten())
+        .map(String::as_str)
+        .collect();
+    let spec = AssetSpec {
+        kind: kind.as_str(),
+        icon: file_icon(kind),
+        available: &available,
+    };
+    rows.asset(name, values, spec)
+}
+
+pub fn file_icon(kind: AssetKind) -> Icon {
+    match kind {
+        AssetKind::Model => Icon::Mesh,
+        AssetKind::Texture => Icon::Image,
+        AssetKind::Sound => Icon::Sound,
+        AssetKind::Script => Icon::Script,
+        AssetKind::Data => Icon::File,
+    }
+}
+
+/// The shortest number that is the same `f32`: 0.1 and not 0.10000000149.
+pub fn tidy(value: f32) -> f64 {
+    value.to_string().parse().unwrap_or_else(|_| value.into())
+}
+
+/// Write only what changed, so that nothing else is rounded.
+fn keep(field: &mut [f32; 3], before: [f64; 3], after: [f64; 3]) {
+    for axis in 0..3 {
+        if after[axis] != before[axis] {
+            field[axis] = after[axis] as f32;
+        }
+    }
+}
+
+const fn from_zero(spec: NumberSpec) -> NumberSpec {
+    spec.range(0.0, f64::INFINITY)
+}
+
+/// For sizes, which physics wants above zero.
+fn size() -> NumberSpec {
+    NumberSpec::length().range(0.001, f64::INFINITY)
+}
+
+fn degrees(least: f64, most: f64) -> NumberSpec {
+    // The level stores these in degrees, unlike turns.
+    NumberSpec::default()
+        .range(least, most)
+        .speed(0.25)
+        .decimals(0, 1)
+}
+
+impl Inspector {
+    /// Call this when another level is open.
+    pub fn reset(&mut self) {
+        self.seen = Seen::default();
+        self.steps.open = None;
+        self.steps.problem = None;
+        self.turns.clear();
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &mut Session,
+        commands: &mut CommandSet,
+        files: &Files,
+    ) -> Option<&'static str> {
+        let mut picked = None;
+        let _ = TextField::new("Filter properties")
+            .hint("Filter")
+            .icon(Icon::Search)
+            .show(ui, &mut self.filter);
+        if let Some(problem) = &self.steps.problem {
+            let color = Palette::of(ui).error;
+            ui.label(RichText::new(problem).color(color));
+        }
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if session.editor.selection().is_empty() {
+                level::show(ui, session, &mut self.steps, &self.filter, files);
+            } else {
+                picked = self.objects(ui, session, commands, files);
+            }
+        });
+        picked
+    }
+
+    fn objects(
+        &mut self,
+        ui: &mut Ui,
+        session: &mut Session,
+        commands: &mut CommandSet,
+        files: &Files,
+    ) -> Option<&'static str> {
+        self.seen.update(&session.editor);
+        let Self {
+            filter,
+            steps,
+            turns,
+            new_property,
+            seen,
+        } = self;
+        let mut work = Work {
+            session,
+            steps,
+            ids: &seen.ids,
+            parts: &seen.parts,
+            files,
+        };
+        // Drafts and open menus belong to the objects they were made for.
+        ui.push_id(&seen.ids, |ui| {
+            PropertyGrid::new("Properties")
+                .filter(filter)
+                .show(ui, |rows| {
+                    rows.section("Object", |rows| object(rows, &mut work));
+                    rows.section("Place", |rows| place(rows, &mut work, turns));
+                    parts(rows, &mut work);
+                    values(rows, &mut work, new_property);
+                    let mut picked = None;
+                    rows.section("Add Part", |rows| {
+                        picked = missing(rows, &mut work, commands)
+                    });
+                    picked
+                })
+        })
+        .inner
+    }
+}
+
+fn object(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    let ids = work.ids;
+    let part = ids.iter().any(|&id| id > MAX_AUTHORED_ENTITY_ID);
+    let editor = &work.session.editor;
+    if let &[id] = ids {
+        let mut name = [editor.name(id).unwrap_or_default().to_owned()];
+        let prefab = editor.prefab_of(id).map(str::to_owned);
+        if part {
+            rows.row("Name", None, |ui, _, _| ui.label(name[0].as_str()));
+        } else {
+            let edit = once_done(rows, "Name", &mut name);
+            work.steps.apply(work.session, edit, |session, _| {
+                session.editor.rename(id, name[0].trim())
+            });
+        }
+        if let Some(prefab) = prefab {
+            rows.row("Copy of", None, |ui, _, _| ui.label(prefab));
+        }
+    } else {
+        let many = format!("{} objects", ids.len());
+        rows.row("Selected", None, |ui, _, _| ui.label(many));
+    }
+    work.text(
+        rows,
+        "Tags",
+        |parts| parts.tags.iter().cloned().collect::<Vec<_>>().join(", "),
+        |parts, text| {
+            let tags = text.split(',').map(str::trim).filter(|tag| !tag.is_empty());
+            parts.tags = tags.map(str::to_owned).collect::<BTreeSet<_>>();
+        },
+    );
+}
+
+fn place(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, turns: &mut HashMap<u64, (Quat, [f64; 3])>) {
+    let ids = work.ids;
+    let editor = &work.session.editor;
+    let places: Vec<_> = ids.iter().filter_map(|&id| editor.local(id)).collect();
+    if places.len() != ids.len() {
+        return;
+    }
+    let at = |id: u64| ids.binary_search(&id).unwrap_or(0);
+
+    let positions: Vec<[f64; 3]> = (places.iter())
+        .map(|p| p.translation.to_array().map(tidy))
+        .collect();
+    let mut after = positions.clone();
+    let edit = rows.vector("Position", &mut after, NumberSpec::length(), Some([0.0; 3]));
+    work.steps.apply(work.session, edit, |session, token| {
+        let editor = &mut session.editor;
+        editor.change_places("Move", Some(token), ids, |id, place| {
+            let mut to = place.translation.to_array();
+            keep(&mut to, positions[at(id)], after[at(id)]);
+            place.translation = Vec3::from_array(to);
+        })
+    });
+
+    turns.retain(|id, _| ids.binary_search(id).is_ok());
+    let angles: Vec<[f64; 3]> = (ids.iter().zip(&places))
+        .map(|(&id, place)| match turns.get(&id) {
+            Some((turn, typed)) if *turn == place.rotation => *typed,
+            _ => {
+                let (x, y, z) = place.rotation.to_euler_xyz();
+                [x, y, z].map(f64::from)
+            }
+        })
+        .collect();
+    let mut after = angles.clone();
+    let edit = rows.vector("Turn", &mut after, NumberSpec::angle(), Some([0.0; 3]));
+    work.steps.apply(work.session, edit, |session, token| {
+        let editor = &mut session.editor;
+        editor.change_places("Rotate", Some(token), ids, |id, place| {
+            let wanted = after[at(id)];
+            if wanted != angles[at(id)] {
+                let [x, y, z] = wanted.map(|angle| angle as f32);
+                place.rotation = Quat::from_euler_xyz(x, y, z).normalize();
+                turns.insert(id, (place.rotation, wanted));
+            }
+        })
+    });
+
+    let scales: Vec<[f64; 3]> = (places.iter())
+        .map(|p| p.scale.to_array().map(tidy))
+        .collect();
+    let mut after = scales.clone();
+    let spec = NumberSpec::default().range(0.001, f64::INFINITY);
+    let edit = rows.vector("Scale", &mut after, spec, Some([1.0; 3]));
+    work.steps.apply(work.session, edit, |session, token| {
+        let editor = &mut session.editor;
+        editor.change_places("Scale", Some(token), ids, |id, place| {
+            let mut to = place.scale.to_array();
+            keep(&mut to, scales[at(id)], after[at(id)]);
+            place.scale = Vec3::from_array(to);
+        })
+    });
+}
+
+/// The sections of all parts that every selected object has.
+fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    type Take = fn(&mut Components);
+    type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
+    type Has = fn(&Components) -> bool;
+    let sections: [(&str, Has, Take, Show); 7] = [
+        ("Model", |c| c.model.is_some(), |c| c.model = None, model),
+        (
+            "Physics Shape",
+            |c| c.collider.is_some(),
+            |c| c.collider = None,
+            collider,
+        ),
+        ("Light", |c| c.light.is_some(), |c| c.light = None, light),
+        ("Sound", |c| c.sound.is_some(), |c| c.sound = None, sound),
+        (
+            "Camera",
+            |c| c.camera.is_some(),
+            |c| c.camera = None,
+            camera,
+        ),
+        (
+            "Start Place",
+            |c| c.spawn.is_some(),
+            |c| c.spawn = None,
+            start,
+        ),
+        (
+            "Script",
+            |c| c.script.is_some(),
+            |c| c.script = None,
+            script,
+        ),
+    ];
+    for (title, has, take, show) in sections {
+        if work.all(has) && rows.removable_section(title, |rows| show(rows, work)) {
+            let label = format!("Remove {title}");
+            work.apply(&label, Edit::INSTANT, |_, parts| take(parts));
+        }
+    }
+}
+
+fn model(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    model_file(rows, work, "Model file");
+    // Clips can only be chosen from a model that all share.
+    let shown = work.values(|c| c.model.as_ref().map(|m| m.asset.clone()));
+    let clips: Vec<String> = match shown.first() {
+        Some(first) if shown.iter().all(|other| other == first) => {
+            let rig = work.session.model(first).map(|model| model.rig.clone());
+            let clips = rig.and_then(|rig| rig.ok().flatten());
+            clips.map_or_else(Vec::new, |rig| rig.clip_names())
+        }
+        _ => Vec::new(),
+    };
+    if clips.is_empty() {
+        return;
+    }
+    let options: Vec<&str> = std::iter::once("None")
+        .chain(clips.iter().map(String::as_str))
+        .collect();
+    work.choice(
+        rows,
+        "Animation",
+        &options,
+        |parts| {
+            let clip = parts.model.as_ref().and_then(|m| m.animation.as_ref());
+            clip.and_then(|clip| clips.iter().position(|c| c == clip))
+                .map_or(0, |at| at + 1)
+        },
+        |parts, choice| {
+            if let Some(model) = &mut parts.model {
+                model.animation = choice.checked_sub(1).map(|at| clips[at].clone());
+            }
+        },
+    );
+}
+
+fn model_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
+    work.file(
+        rows,
+        name,
+        AssetKind::Model,
+        |parts| parts.model.as_ref().map(|model| &model.asset),
+        |parts, asset| {
+            parts.model = asset.map(|asset| Model {
+                asset,
+                animation: None,
+            });
+        },
+    );
+}
+
+fn light(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    work.choice(
+        rows,
+        "Kind",
+        &["Point", "Spot", "Directional"],
+        |parts| match parts.light.as_ref().map(|light| light.kind) {
+            Some(LightKind::Point { .. }) | None => 0,
+            Some(LightKind::Spot { .. }) => 1,
+            Some(LightKind::Directional) => 2,
+        },
+        |parts, kind| {
+            let Some(light) = &mut parts.light else {
+                return;
+            };
+            let range = match light.kind {
+                LightKind::Point { range } | LightKind::Spot { range, .. } => range,
+                LightKind::Directional => 10.0,
+            };
+            light.kind = match kind {
+                0 => LightKind::Point { range },
+                1 => spot(range),
+                _ => LightKind::Directional,
+            };
+        },
+    );
+    work.color(rows, "Color", |c| Some(&mut c.light.as_mut()?.color));
+    let strength = from_zero(NumberSpec::default()).speed(0.02);
+    work.number(rows, "Strength", strength, None, |c| {
+        Some(&mut c.light.as_mut()?.intensity)
+    });
+    work.number(rows, "Reach", size(), None, |c| {
+        match &mut c.light.as_mut()?.kind {
+            LightKind::Point { range } | LightKind::Spot { range, .. } => Some(range),
+            LightKind::Directional => None,
+        }
+    });
+    // The bright middle never gets wider than the whole.
+    let narrow = |c: &Components| match c.light.as_ref().map(|l| l.kind) {
+        Some(LightKind::Spot { inner, outer, .. }) => [inner.into(), outer.into()],
+        _ => [0.0, 89.0],
+    };
+    let most = work.parts.iter().map(|c| narrow(c)[1]).fold(89.0, f64::min);
+    let least = work.parts.iter().map(|c| narrow(c)[0]).fold(0.0, f64::max);
+    work.number(
+        rows,
+        "Bright to °",
+        degrees(0.0, most),
+        None,
+        |c| match &mut c.light.as_mut()?.kind {
+            LightKind::Spot { inner, .. } => Some(inner),
+            _ => None,
+        },
+    );
+    work.number(
+        rows,
+        "Dark from °",
+        degrees(least, 89.0),
+        None,
+        |c| match &mut c.light.as_mut()?.kind {
+            LightKind::Spot { outer, .. } => Some(outer),
+            _ => None,
+        },
+    );
+    work.toggle(rows, "Shadows", |c| Some(&mut c.light.as_mut()?.shadows));
+}
+
+pub fn spot(range: f32) -> LightKind {
+    LightKind::Spot {
+        range,
+        inner: 20.0,
+        outer: 30.0,
+    }
+}
+
+fn sound(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    sound_file(rows, work, "Sound file");
+    let loud = NumberSpec::percent().range(0.0, 4.0);
+    work.number(rows, "Volume", loud, Some(1.0), |c| {
+        Some(&mut c.sound.as_mut()?.volume)
+    });
+    let speed = NumberSpec::percent().range(0.1, 4.0);
+    work.number(rows, "Pitch", speed, Some(1.0), |c| {
+        Some(&mut c.sound.as_mut()?.pitch)
+    });
+    let reach = from_zero(NumberSpec::length());
+    work.number(rows, "Reach", reach, None, |c| {
+        Some(&mut c.sound.as_mut()?.range)
+    });
+    if work.all(|c| c.sound.as_ref().is_some_and(|sound| sound.range == 0.0)) {
+        rows.row("", None, |ui, _, _| ui.label("Heard everywhere"));
+    }
+    work.toggle(rows, "Repeats", |c| Some(&mut c.sound.as_mut()?.looping));
+    work.toggle(rows, "Plays at start", |c| {
+        Some(&mut c.sound.as_mut()?.autoplay)
+    });
+}
+
+fn sound_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
+    work.file(
+        rows,
+        name,
+        AssetKind::Sound,
+        |parts| parts.sound.as_ref().map(|sound| &sound.asset),
+        |parts, asset| {
+            parts.sound = asset.map(|asset| match parts.sound.take() {
+                Some(sound) => Sound { asset, ..sound },
+                None => Sound {
+                    asset,
+                    volume: 1.0,
+                    pitch: 1.0,
+                    range: 20.0,
+                    looping: true,
+                    autoplay: true,
+                },
+            });
+        },
+    );
+}
+
+fn camera(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    work.number(rows, "Height of view °", degrees(1.0, 179.0), None, |c| {
+        Some(&mut c.camera.as_mut()?.fov)
+    });
+    work.number(rows, "Sees from", size(), None, |c| {
+        Some(&mut c.camera.as_mut()?.near)
+    });
+    work.number(rows, "Sees to", size(), None, |c| {
+        Some(&mut c.camera.as_mut()?.far)
+    });
+    work.toggle(rows, "Used at start", |c| {
+        Some(&mut c.camera.as_mut()?.active)
+    });
+}
+
+fn start(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    work.text(
+        rows,
+        "Who starts here",
+        |parts| parts.spawn.clone().unwrap_or_default(),
+        |parts, who| parts.spawn = Some(who.to_owned()),
+    );
+}
+
+/// Slots and buttons for parts that some of the objects lack.
+fn missing(
+    rows: &mut Rows<'_, '_>,
+    work: &mut Work<'_>,
+    commands: &mut CommandSet,
+) -> Option<&'static str> {
+    if !work.all(|c| c.model.is_some()) {
+        model_file(rows, work, "Model");
+    }
+    if !work.all(|c| c.sound.is_some()) {
+        sound_file(rows, work, "Sound");
+    }
+    if !work.all(|c| c.script.is_some()) {
+        script_file(rows, work, "Script");
+    }
+    let kinds: [(&'static str, bool); 4] = [
+        ("part_collider", work.all(|c| c.collider.is_some())),
+        ("part_light", work.all(|c| c.light.is_some())),
+        ("part_camera", work.all(|c| c.camera.is_some())),
+        ("part_start", work.all(|c| c.spawn.is_some())),
+    ];
+    let entries: Vec<MenuEntry> = (kinds.iter())
+        .filter(|(_, there)| !there)
+        .map(|&(id, _)| MenuEntry::Command(id))
+        .collect();
+    let mut picked = None;
+    if !entries.is_empty() {
+        rows.row("Other", None, |ui, _, _| {
+            picked = menu_button(ui, Icon::Plus, "Add part", commands, &entries);
+        });
+    }
+    picked
+}
+
+/// Give a part to all selected objects that lack it.
+pub fn add_part(editor: &mut LevelEditor, part: &str) -> Result<(), EditError> {
+    let ids: Vec<u64> = editor.selection().iter().copied().collect();
+    editor.change_components("Add Part", None, &ids, |_, parts| match part {
+        "part_collider" => {
+            let shape = match &parts.model {
+                Some(model) => Shape::Mesh(model.asset.clone()),
+                None => Shape::Box([1.0; 3]),
+            };
+            let new = || Collider::new(shape, Body::Static);
+            parts.collider.get_or_insert_with(new);
+        }
+        "part_light" => {
+            parts.light.get_or_insert_with(lamp);
+        }
+        "part_camera" => {
+            parts.camera.get_or_insert(CAMERA);
+        }
+        "part_start" => {
+            parts.spawn.get_or_insert_with(|| "player".to_owned());
+        }
+        _ => {}
+    })
+}
+
+pub fn lamp() -> Light {
+    Light {
+        kind: LightKind::Point { range: 10.0 },
+        color: [1.0; 3],
+        intensity: 5.0,
+        shadows: false,
+    }
+}
+
+pub const CAMERA: Camera = Camera {
+    fov: 60.0,
+    near: 0.1,
+    far: 1000.0,
+    active: false,
+};

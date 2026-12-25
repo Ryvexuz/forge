@@ -33,7 +33,15 @@ fn a_platform_carries_what_stands_on_it_and_what_belongs_to_it() {
          entity 5 \"Crate\"\n  position 1 1.51 -1\n  collider box 1 1 1 dynamic 10 friction 1\n"
     );
     let (_folder, mut game) = game("lift", &[("lift", lift)], &body);
-    wait(&mut game, 121);
+    // The rider starts 2 cm above the lift and has landed after that.
+    let ahead = |game: &Game| position(game, "Rider").x - position(game, "Lift").x;
+    wait(&mut game, 20);
+    let landed = ahead(&game);
+    for _ in 20..121 {
+        step(&mut game);
+        let now = ahead(&game);
+        assert!((now - landed).abs() < 1e-3, "{now} and {landed}");
+    }
     let moved = position(&game, "Lift").x;
     assert!((1.9..=2.05).contains(&moved), "{moved}");
     let expect = |name: &str, from: f32, slack: f32| {
@@ -45,8 +53,8 @@ fn a_platform_carries_what_stands_on_it_and_what_belongs_to_it() {
     };
     expect("Lamp", 1.0, 1e-4);
     expect("Gate", -1.0, 1e-3);
-    // `game-physics` lets a rider gain up to 10 cm while the platform starts.
-    expect("Rider", 1.0, 0.12);
+    // Until it lands, the lift moves away below it for two or three steps.
+    expect("Rider", 1.0, 0.055);
     expect("Crate", 1.0, 0.15);
 }
 
@@ -65,9 +73,7 @@ fn turning_a_thing_does_not_stop_it() {
              script walker\n  param turn bool {turn}\n"
         )
     };
-    // Under gravity `game-physics` lets walkers falter for a step now and then.
-    let body = "world\n  gravity 0 0 0\n".to_owned()
-        + FLOOR
+    let body = FLOOR.to_owned()
         + &thing(1, "Guard", 0.0, "kinematic", true)
         + &thing(2, "Hero", 5.0, "character 70", true)
         + &thing(3, "Straight guard", -5.0, "kinematic", false)
@@ -241,4 +247,35 @@ end
     // 5 m/s against gravity reach 1.27 m.
     assert!((1.1..=1.35).contains(&(top - floor)), "{}", top - floor);
     assert!((position(&game, "Hero").y - floor).abs() < 0.02);
+}
+
+#[test]
+fn a_character_that_grows_keeps_its_feet_on_the_ground() {
+    let grower = r#"
+function on_event(name)
+	if name == "grow" then
+		entity.scale = vector.create(2, 2, 2)
+	end
+end
+"#;
+    let body = format!(
+        "{FLOOR}entity 1 \"Hero\"\n  position 0 0.92 0\n  collider capsule 0.4 1.8 character 70\n  script grower\n\
+         entity 2 \"Hat\"\n  parent 1\n  position 0 1 0\n  collider box 0.4 0.1 0.4 kinematic\n"
+    );
+    let (_folder, mut game) = game("growing", &[("grower", grower)], &body);
+    wait(&mut game, 20);
+    let before = position(&game, "Hero").y;
+    let grow = game_script::Event {
+        name: "grow".into(),
+        data: None,
+        sender: None,
+    };
+    let hero = game.world().find_by_name("Hero");
+    game.send_event(hero, grow);
+    for _ in 0..30 {
+        step(&mut game);
+        let at = position(&game, "Hero").y;
+        assert!((at - before - 0.9).abs() < 0.02, "{at} from {before}");
+        assert!((position(&game, "Hat").y - at - 2.0).abs() < 1e-4);
+    }
 }

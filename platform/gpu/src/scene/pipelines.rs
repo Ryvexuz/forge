@@ -128,10 +128,12 @@ struct Recipe<'a> {
 
 impl Recipe<'_> {
     fn build(&self, device: &wgpu::Device) -> wgpu::RenderPipeline {
+        let buffers: Vec<_> = self.buffers.iter().cloned().map(Some).collect();
+        let layouts: Vec<_> = self.layouts.iter().copied().map(Some).collect();
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(self.label),
-            bind_group_layouts: self.layouts,
-            push_constant_ranges: &[],
+            bind_group_layouts: &layouts,
+            immediate_size: 0,
         });
         let targets = [Some(wgpu::ColorTargetState {
             format: self.format,
@@ -145,7 +147,7 @@ impl Recipe<'_> {
                 module: self.module,
                 entry_point: Some(self.vertex),
                 compilation_options: Default::default(),
-                buffers: self.buffers,
+                buffers: &buffers,
             },
             primitive: wgpu::PrimitiveState {
                 topology: if self.strip {
@@ -166,7 +168,7 @@ impl Recipe<'_> {
                 compilation_options: Default::default(),
                 targets: &targets,
             }),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         })
     }
@@ -276,8 +278,8 @@ impl Pipelines {
         let depth = |write, compare| {
             Some(wgpu::DepthStencilState {
                 format: DEPTH,
-                depth_write_enabled: write,
-                depth_compare: compare,
+                depth_write_enabled: Some(write),
+                depth_compare: Some(compare),
                 stencil: Default::default(),
                 bias: Default::default(),
             })
@@ -322,8 +324,8 @@ impl Pipelines {
                 buffers: &positions,
                 depth: Some(wgpu::DepthStencilState {
                     format: SHADOW,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
                     bias: wgpu::DepthBiasState {
                         constant: 2,

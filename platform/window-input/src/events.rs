@@ -153,6 +153,34 @@ impl GamepadButton {
     }
 }
 
+/// Modifier keys held at one moment. `system` is the Windows or Super key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct KeyModifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub system: bool,
+}
+
+impl KeyModifiers {
+    const fn bits(self) -> u8 {
+        self.shift as u8 | (self.ctrl as u8) << 1 | (self.alt as u8) << 2 | (self.system as u8) << 3
+    }
+
+    const fn from_bits(bits: u8) -> Option<Self> {
+        if bits > 0b1111 {
+            return None;
+        }
+        Some(Self {
+            shift: bits & 1 != 0,
+            ctrl: bits & 2 != 0,
+            alt: bits & 4 != 0,
+            system: bits & 8 != 0,
+        })
+    }
+}
+
+/// `UiWindow` reports positions and sizes in physical pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventKind {
     Key {
@@ -192,6 +220,55 @@ pub enum EventKind {
         height: u32,
     },
     Close,
+    /// The modifier keys changed. Sent before the event they apply to.
+    Modifiers(KeyModifiers),
+    /// Finished text, from the keyboard or an input method.
+    Text(String),
+    /// Text still being composed by an input method. Empty when composition
+    /// ends. `selection` is the marked part as a start and a length, both in
+    /// characters.
+    Composition {
+        text: String,
+        selection: Option<(u32, u32)>,
+    },
+    /// The wheel or a trackpad turned, in notches. Fractions are precise
+    /// scrolling. Positive `y` is away from the person, positive `x` is right.
+    Wheel {
+        x: f32,
+        y: f32,
+    },
+    /// Two fingers moved apart (above 1) or together since the last event.
+    Pinch {
+        scale: f32,
+    },
+    Focus {
+        gained: bool,
+    },
+    /// The size the screen wants for the interface: 1.5 is 150%.
+    Scale {
+        factor: f32,
+    },
+    PointerLeft,
+    /// A button past the third: 4 is back, 5 is forward.
+    ExtraButton {
+        button: u8,
+        down: bool,
+        x: i32,
+        y: i32,
+    },
+    /// Files are being dragged over the window.
+    FileHover {
+        x: i32,
+        y: i32,
+    },
+    /// One dropped file. Several files give several events.
+    FileDrop {
+        path: String,
+        x: i32,
+        y: i32,
+    },
+    /// Dragged files were dropped or left the window.
+    FileLeave,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -218,6 +295,39 @@ impl fmt::Display for EventLogError {
 }
 
 impl std::error::Error for EventLogError {}
+
+/// Text in a log keeps to one comma-free field.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ',' => out.push_str("\\c"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        out.push(match c {
+            '\\' => match chars.next()? {
+                '\\' => '\\',
+                'c' => ',',
+                'n' => '\n',
+                'r' => '\r',
+                _ => return None,
+            },
+            c => c,
+        });
+    }
+    Some(out)
+}
 
 pub fn encode_log(events: &[InputEvent]) -> String {
     let mut out = String::from(WININPUT_HEADER);
@@ -286,9 +396,128 @@ pub fn encode_log(events: &[InputEvent]) -> String {
             EventKind::Close => {
                 out.push_str(&format!("log,{wid},{t0},{t1},close\n"));
             }
+            EventKind::Modifiers(modifiers) => {
+                out.push_str(&format!("log,{wid},{t0},{t1},mods,{}\n", modifiers.bits()));
+            }
+            EventKind::Text(text) => {
+                out.push_str(&format!("log,{wid},{t0},{t1},text,{}\n", escape(text)));
+            }
+            EventKind::Composition { text, selection } => {
+                let (start, length) = match selection {
+                    Some((start, length)) => (start.to_string(), length.to_string()),
+                    None => Default::default(),
+                };
+                out.push_str(&format!(
+                    "log,{wid},{t0},{t1},compose,{start},{length},{}\n",
+                    escape(text)
+                ));
+            }
+            EventKind::Wheel { x, y } => {
+                out.push_str(&format!("log,{wid},{t0},{t1},wheel,{x},{y}\n"));
+            }
+            EventKind::Pinch { scale } => {
+                out.push_str(&format!("log,{wid},{t0},{t1},pinch,{scale}\n"));
+            }
+            EventKind::Focus { gained } => {
+                out.push_str(&format!("log,{wid},{t0},{t1},focus,{}\n", *gained as u8));
+            }
+            EventKind::Scale { factor } => {
+                out.push_str(&format!("log,{wid},{t0},{t1},scale,{factor}\n"));
+            }
+            EventKind::PointerLeft => {
+                out.push_str(&format!("log,{wid},{t0},{t1},leave\n"));
+            }
+            EventKind::ExtraButton { button, down, x, y } => {
+                out.push_str(&format!(
+                    "log,{wid},{t0},{t1},xbtn,{button},{},{x},{y}\n",
+                    *down as u8
+                ));
+            }
+            EventKind::FileHover { x, y } => {
+                out.push_str(&format!("log,{wid},{t0},{t1},fhover,{x},{y}\n"));
+            }
+            EventKind::FileDrop { path, x, y } => {
+                out.push_str(&format!(
+                    "log,{wid},{t0},{t1},fdrop,{x},{y},{}\n",
+                    escape(path)
+                ));
+            }
+            EventKind::FileLeave => {
+                out.push_str(&format!("log,{wid},{t0},{t1},fleave\n"));
+            }
         }
     }
     out
+}
+
+/// Reads the kinds only `UiWindow` sends. The kinds before them are read in
+/// `decode_log`.
+fn decode_ui_kind(tag: &str, fields: &[&str]) -> Result<EventKind, &'static str> {
+    fn number<T: std::str::FromStr>(field: &str) -> Result<T, &'static str> {
+        field.parse().map_err(|_| "invalid number")
+    }
+    fn finite(field: &str) -> Result<f32, &'static str> {
+        let value: f32 = number(field)?;
+        value.is_finite().then_some(value).ok_or("invalid number")
+    }
+    fn positive(field: &str) -> Result<f32, &'static str> {
+        let value = finite(field)?;
+        (value > 0.0).then_some(value).ok_or("invalid scale")
+    }
+    fn flag(field: &str) -> Result<bool, &'static str> {
+        match field {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err("invalid flag"),
+        }
+    }
+    fn text(field: &str) -> Result<String, &'static str> {
+        unescape(field).ok_or("invalid text")
+    }
+    Ok(match (tag, fields) {
+        ("mods", [bits]) => {
+            EventKind::Modifiers(KeyModifiers::from_bits(number(bits)?).ok_or("invalid modifiers")?)
+        }
+        ("text", [value]) => EventKind::Text(text(value)?),
+        ("compose", [start, length, value]) => EventKind::Composition {
+            text: text(value)?,
+            selection: match (*start, *length) {
+                ("", "") => None,
+                (start, length) => Some((number(start)?, number(length)?)),
+            },
+        },
+        ("wheel", [x, y]) => EventKind::Wheel {
+            x: finite(x)?,
+            y: finite(y)?,
+        },
+        ("pinch", [scale]) => EventKind::Pinch {
+            scale: positive(scale)?,
+        },
+        ("focus", [gained]) => EventKind::Focus {
+            gained: flag(gained)?,
+        },
+        ("scale", [factor]) => EventKind::Scale {
+            factor: positive(factor)?,
+        },
+        ("leave", []) => EventKind::PointerLeft,
+        ("xbtn", [button, down, x, y]) => EventKind::ExtraButton {
+            button: number(button)?,
+            down: flag(down)?,
+            x: number(x)?,
+            y: number(y)?,
+        },
+        ("fhover", [x, y]) => EventKind::FileHover {
+            x: number(x)?,
+            y: number(y)?,
+        },
+        ("fdrop", [x, y, path]) => EventKind::FileDrop {
+            path: text(path)?,
+            x: number(x)?,
+            y: number(y)?,
+        },
+        ("fleave", []) => EventKind::FileLeave,
+        _ => return Err("unknown kind or wrong field count"),
+    })
 }
 
 pub fn decode_log(text: &str) -> Result<Vec<InputEvent>, EventLogError> {
@@ -531,11 +760,11 @@ pub fn decode_log(text: &str) -> Result<Vec<InputEvent>, EventLogError> {
                 EventKind::Resize { width, height }
             }
             "close" if parts.len() == 5 => EventKind::Close,
-            _ => {
-                return Err(EventLogError::MalformedLine {
+            tag => {
+                decode_ui_kind(tag, &parts[5..]).map_err(|reason| EventLogError::MalformedLine {
                     line: lineno,
-                    reason: "unknown kind or wrong field count".into(),
-                });
+                    reason: reason.into(),
+                })?
             }
         };
 

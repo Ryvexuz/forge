@@ -1,4 +1,4 @@
-//! Reusable GPU NeDO compute kernel (`wgpu 24.0.5`) with automatic tier selection:
+//! Reusable GPU NeDO compute kernel with automatic tier selection:
 //! `F16Subgroup` (`B=32`, `Features::SUBGROUP` + software `pack2x16float`) and
 //! `PortableF32` (`B=1` vertex per 128-thread workgroup, WebGPU baseline).
 
@@ -232,12 +232,12 @@ impl NedoGpuContext {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        crate::wait_idle(&self.device);
         rx.recv()
             .map_err(|e| GpuError::BufferMap(e.to_string()))?
             .map_err(|e| GpuError::BufferMap(e.to_string()))?;
 
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().expect("the buffer is mapped");
         let out: Vec<T> = cast_slice(&data).to_vec();
         drop(data);
         staging.unmap();
@@ -251,7 +251,7 @@ impl NedoGpuContext {
         } else {
             None
         };
-        self.device.poll(wgpu::Maintain::Wait);
+        crate::wait_idle(&self.device);
     }
 }
 
@@ -265,7 +265,7 @@ pub fn dispatch_2d(n_groups: u32) -> (u32, u32) {
     }
 }
 
-/// Domain-agnostic GPU NeDO network evaluator (`wgpu 24.0.5`).
+/// Domain-agnostic GPU NeDO network evaluator.
 ///
 /// Allocates and owns the GNN weight, graph CSR, hidden activation, metadata, pool, and
 /// `vecs` (`6 * N vec4<f32>`) buffers. Can either execute standalone `step(&grads, &pinned)`
@@ -387,7 +387,7 @@ impl GpuNedoKernel {
         let meta_buf = mk_storage("nedo-meta", cast_slice(&meta_init));
         let pool_buf = mk_zero("nedo-pool", (NEDO_POOL_BUCKETS * NEDO_WIDTH as u32) as u64 * 4);
 
-        dev.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
         let net_mod = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(if use_f16 { "nedo_net_f16.wgsl" } else { "nedo_net_f32.wgsl" }),
             source: wgpu::ShaderSource::Wgsl(
@@ -458,8 +458,8 @@ impl GpuNedoKernel {
         });
         let pl_lay_net = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pl-nedo-net"),
-            bind_group_layouts: &[&bgl_net],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl_net)],
+            immediate_size: 0,
         });
 
         let mk_bg = |label: &str, pbuf: &wgpu::Buffer| {
@@ -532,8 +532,8 @@ impl GpuNedoKernel {
         });
         let pl_lay_apply = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pl-nedo-apply"),
-            bind_group_layouts: &[&bgl_apply],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl_apply)],
+            immediate_size: 0,
         });
         let bg_apply = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg-nedo-apply"),
@@ -546,7 +546,7 @@ impl GpuNedoKernel {
         });
         let pl_apply_raw = mk_pl("apply_raw_step", &pl_lay_apply, &apply_mod, "apply_raw_step");
 
-        if let Some(err) = pollster::block_on(dev.pop_error_scope()) {
+        if let Some(err) = pollster::block_on(scope.pop()) {
             return Err(GpuError::InvalidInput(format!(
                 "NeDO WGSL validation/pipeline failed ({}): {err}",
                 ctx.tier.as_str()
