@@ -847,6 +847,60 @@ impl LevelEditor {
         }
     }
 
+    /// Goes on after files were moved. `new_path` says where to, and `now` is the level as it is
+    /// on the disk since then. All steps know the files under their new paths afterwards. This
+    /// is no step either, and moving the files back is another call.
+    ///
+    /// `false` if anything else in the level is different, or something is just being dragged.
+    /// Nothing has changed then.
+    pub(crate) fn follow(
+        &mut self,
+        now: &LevelDocument,
+        new_path: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        if self.drag.is_some() || self.stroke.is_some() {
+            return false;
+        }
+        // The file at this path, if it changed because it names one that was moved.
+        let on_disk: BTreeMap<&str, &Asset> = (now.assets.values())
+            .map(|asset| (asset.path.as_str(), asset))
+            .collect();
+        let follow = |asset: &mut Asset| {
+            if let Some(new) = new_path(&asset.path) {
+                asset.path = new;
+            }
+            if let Some(known) = on_disk.get(asset.path.as_str())
+                && known.kind == asset.kind
+            {
+                asset.clone_from(known);
+            }
+        };
+        let mut assets = self.level.assets.clone();
+        assets.values_mut().for_each(follow);
+        let before = std::mem::replace(&mut self.level.assets, assets);
+        if self.level != *now {
+            self.level.assets = before;
+            return false;
+        }
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            step.parts.assets.values_mut().flatten().for_each(follow);
+        }
+        self.revision += 1;
+        true
+    }
+
+    /// Tells the steps where files are that were moved, and that the level itself does not use
+    /// now. A step can bring them back.
+    pub fn steps_follow(&mut self, new_path: &dyn Fn(&str) -> Option<String>) {
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            for asset in step.parts.assets.values_mut().flatten() {
+                if let Some(new) = new_path(&asset.path) {
+                    asset.path = new;
+                }
+            }
+        }
+    }
+
     pub fn mark_saved(&mut self) {
         self.saved = Some(self.current_step());
     }

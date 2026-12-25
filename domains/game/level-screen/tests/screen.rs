@@ -840,8 +840,90 @@ fn the_open_level_moves_with_its_file() {
     if !there.exists() {
         h.click(Role::Button, "Rename");
     }
-    until(&mut h, "the request", |h| !h.state.requests.is_empty());
-    assert_eq!(h.state.requests, [Request::Open(there)]);
+    until(&mut h, "the new place", |h| {
+        h.state.screen.session().path() == there
+    });
+    assert_eq!(h.state.requests, [], "it stays open");
+    let editor = &h.state.screen.session().editor;
+    assert!(!editor.is_dirty() && !text(&h).contains("changed by another program"));
+}
+
+#[test]
+fn steps_of_the_level_can_be_undone_after_its_files_were_moved() {
+    let folder = Folder::new("steps");
+    let mut h = open(&folder);
+    let before = level(&h).clone();
+    let paths = |h: &Screen| -> Vec<String> {
+        let assets = level(h).assets.values();
+        assets.map(|asset| asset.path.clone()).collect()
+    };
+    // Two steps, and one of them is taken back: it can be done again later.
+    let session = h.state.screen.session_mut();
+    let place = |path: &str, session: &mut game_editor::session::Session| {
+        session.place(path, foundation::vec::DVec3::ZERO).unwrap()
+    };
+    std::fs::copy(
+        folder.0.join("models/key.glb"),
+        folder.0.join("models/other.glb"),
+    )
+    .unwrap();
+    let key = place("models/key.glb", session);
+    let other = place("models/other.glb", session);
+    session.editor.undo();
+    session.save(false).unwrap();
+    h.settle();
+
+    // Another model than the one of the step that was taken back, and then that one.
+    for (old, new) in [("key.glb", "silver"), ("other.glb", "gold")] {
+        with_file(&mut h, "models", old, Key::F2);
+        h.type_text(new);
+        h.key(Key::Enter);
+        let there = folder.0.join(format!("models/{new}.glb"));
+        until(&mut h, "an answer", |h| {
+            there.exists() || text(h).contains(&format!("Rename {old} to {new}.glb?"))
+        });
+        if !there.exists() {
+            h.click(Role::Button, "Rename");
+        }
+        until(&mut h, "the message", |h| {
+            text(h).contains(&format!("Renamed {old} to {new}.glb"))
+        });
+    }
+    let has = |h: &Screen, path: &str| paths(h).iter().any(|it| it == path);
+    assert!(has(&h, "models/silver.glb") && !has(&h, "models/key.glb"));
+    assert!(!h.state.screen.session().editor.is_dirty());
+
+    let editor = &mut h.state.screen.session_mut().editor;
+    editor.redo();
+    assert!(editor.level().entities.contains_key(&other));
+    assert!(
+        has(&h, "models/gold.glb") && !has(&h, "models/other.glb"),
+        "{:?}",
+        paths(&h)
+    );
+    until(&mut h, "the models", |h| {
+        h.state.screen.session().loading() == 0
+    });
+    assert_eq!(h.state.screen.session().problems().len(), 0);
+
+    let editor = &mut h.state.screen.session_mut().editor;
+    editor.undo();
+    editor.undo();
+    assert!(!editor.level().entities.contains_key(&key));
+    // As at the beginning, except for the name of the file.
+    let mut now = editor.level().clone();
+    for asset in now.assets.values_mut() {
+        if asset.path == "models/silver.glb" {
+            asset.path = "models/key.glb".to_owned();
+        }
+    }
+    assert_eq!(now, before);
+    // It can be saved and read again.
+    let session = h.state.screen.session_mut();
+    session.save(false).unwrap();
+    let path = session.path().to_owned();
+    let read = game_editor::session::Session::open(&path).unwrap();
+    assert_eq!(read.editor.level(), session.editor.level());
 }
 
 #[test]

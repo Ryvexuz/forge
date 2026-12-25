@@ -166,11 +166,29 @@ impl Studio {
                 }
             }
         }
+        self.follow_level();
         self.toasts.show(&ctx);
         self.name_window(&ctx);
         if self.files.waiting() {
             // The dialog is another program and does not wake this one.
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// The level can get another place while it is open.
+    fn follow_level(&mut self) {
+        let Some(path) = self.level.as_ref().map(|level| level.session().path()) else {
+            return;
+        };
+        if self.settings.recent.first().is_none_or(|last| last != path) {
+            let path = path.to_owned();
+            if let Some(last) = self.settings.recent.first().cloned()
+                && !last.exists()
+            {
+                self.settings.forget(&last);
+            }
+            self.settings.opened(&path);
+            self.save_settings();
         }
     }
 

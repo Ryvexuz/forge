@@ -158,10 +158,19 @@ impl LevelScreen {
         let Some(level) = self.level_path() else {
             return;
         };
-        if let Some(new) = new_path(&level).filter(|new| *new != level) {
-            self.open_level(new);
-        } else if changed(&level) {
-            self.go(Next::Reload);
+        let new = new_path(&level).filter(|new| *new != level);
+        let to = |path: &str| new_path(path).map(str::to_owned);
+        if new.is_none() && !changed(&level) {
+            self.session.editor.steps_follow(&to);
+            return;
+        }
+        if self.session.follow(&to).is_ok_and(|done| done) {
+            return;
+        }
+        // Without the steps to undo, because they are for another level now.
+        match new {
+            Some(new) => self.open_level(new),
+            None => self.go(Next::Reload),
         }
     }
 }
