@@ -20,6 +20,7 @@ use window_input::gamepad::GamepadModel;
 
 use super::game::{Game, GameOptions, Outcome};
 use super::input::{Binding, Control, WHEEL_NOTCH};
+use super::looks::{GpuTime, keep_to};
 use super::meet::Doors;
 use super::nav_picture;
 use super::net::{Connection, HostOptions, JoinOptions, Role};
@@ -33,6 +34,8 @@ use super::state::STEP;
 
 /// Images drawn before one that is kept, for what builds up over several.
 const WARM_UP: usize = 4;
+/// Pictures until a size that fits the time has been found.
+const FITTING: u32 = 120;
 const JOIN_STEPS: u32 = 1_800;
 const FIGURE_STEPS: u32 = 120;
 /// Steps that a single instruction may take, which is an hour.
@@ -93,6 +96,8 @@ enum Act {
     Gamepad(Option<GamepadModel>),
     Size(u32, u32),
     Quality(Quality),
+    /// How long the GPU may take for a picture from now on.
+    GpuTime(Option<f64>),
     Picture(PathBuf),
     /// A picture with the walking surface of a navigation size drawn over it, and the ways of the
     /// walkers on it.
@@ -416,6 +421,7 @@ impl Act {
             }
             ["quality", level] => Self::Quality(quality(level, &[])?),
             ["quality", level, "without", ref parts @ ..] => Self::Quality(quality(level, parts)?),
+            ["gpu-time", ms] => Self::GpuTime(ms.parse::<GpuTime>()?.0),
             ["picture", path] => Self::Picture(path.into()),
             ["picture", path, "navigation"] => Self::NavigationPicture(path.into(), None),
             ["picture", path, "navigation", size] => {
@@ -627,6 +633,8 @@ struct Stage {
     capture: SceneCapture,
     show: Show,
     overlay: Overlay,
+    /// Pictures get fewer pixels when they take too long.
+    limited: bool,
 }
 
 /// A computer with somebody who plays, or the server.
@@ -1088,6 +1096,13 @@ impl Rehearsal<'_> {
             }
             Act::Listen => self.seats[self.at].heard.clear(),
             Act::Quality(quality) => self.game_mut().set_quality(*quality),
+            Act::GpuTime(ms) => {
+                self.draw()?;
+                let stage = self.seats[self.at].stage.as_mut();
+                let stage = stage.ok_or("there is no picture to keep the time for")?;
+                keep_to(stage.capture.renderer_mut(), *ms);
+                stage.limited = ms.is_some();
+            }
             Act::Serve => {}
             Act::Join(name) => self.join(name)?,
             Act::Computer(name) => {
@@ -1440,6 +1455,7 @@ impl Rehearsal<'_> {
                     capture: SceneCapture::with_context(ctx, detail).map_err(wrong)?,
                     show: Show::default(),
                     overlay: Overlay::default(),
+                    limited: false,
                 })
             }
         };
@@ -1490,6 +1506,12 @@ impl Rehearsal<'_> {
                 self.draw()?;
             }
         }
+        let limited = |seat: &Seat| seat.stage.as_ref().is_some_and(|s| s.limited);
+        if drawn && limited(&self.seats[self.at]) {
+            for _ in 0..FITTING {
+                self.draw_unread()?;
+            }
+        }
         self.game_mut().count_costs(true);
         let from = self.steps;
         for _ in 0..count {
@@ -1523,6 +1545,11 @@ impl Rehearsal<'_> {
             "{} pictures of {width} x {height}: the GPU took {median:.2} ms, 95 % below {most:.2} ms",
             pictures.len()
         );
+        let scale = stage.capture.renderer().scale();
+        if scale < 1.0 {
+            let [width, height] = [width, height].map(|v| (v as f32 * scale).round());
+            println!("  drawn with {width} x {height} pixels to fit the time");
+        }
         for (i, name) in GpuTimes::PARTS.iter().enumerate() {
             let [ms, _] = middle(&|t| t.part_ms[i]);
             if ms > 0.0 {
@@ -1613,6 +1640,7 @@ mod tests {
             ("press", "lacks words"),
             ("expect won or", "expected won"),
             ("aim Door high", "not a number"),
+            ("gpu-time soon", "unlimited"),
             ("go Me 1 2 by foot", "by camera"),
             ("show \"Door", "not closed"),
         ] {

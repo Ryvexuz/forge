@@ -98,6 +98,36 @@ pub enum Drive {
     },
 }
 
+/// How something with a dynamic collider moves, as far as it differs from any other thing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Falling {
+    /// How fast air or water slows it down, in parts of its speed per second.
+    pub drag: f32,
+    /// The same for how it turns.
+    pub spin_drag: f32,
+    /// Times the gravity of the level. 0 floats, below that it rises.
+    pub gravity: f32,
+    /// Axes of the world along which it does not move.
+    pub hold: [bool; 3],
+    /// Axes of the world about which it does not turn.
+    pub hold_turn: [bool; 3],
+    /// Where its weight is, next to its middle. Without it the shape says so.
+    pub center: Option<[f32; 3]>,
+}
+
+impl Default for Falling {
+    fn default() -> Self {
+        Self {
+            drag: 0.0,
+            spin_drag: 0.0,
+            gravity: 1.0,
+            hold: [false; 3],
+            hold_turn: [false; 3],
+            center: None,
+        }
+    }
+}
+
 /// Drives on the wheels that hang on it. It needs a dynamic collider and faces its -Z.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vehicle {
@@ -113,6 +143,16 @@ pub struct Vehicle {
     pub grip: f32,
     /// Newtons of air at one metre per second. They grow with the square of the speed.
     pub drag: f32,
+    /// Newtons with which that air presses it down.
+    pub down: f32,
+    /// How much its axles resist to lean, in parts of what the springs do.
+    pub stabilizer: f32,
+    /// How firmly the two driven wheels of an axle turn together: 0 lets one spin alone, 1 not.
+    pub lock: f32,
+    /// How far it leans in bends and dives as it brakes, from 0 to what its height does by itself.
+    pub roll: f32,
+    /// Gears for going forwards. Without any the force falls evenly up to the top speed.
+    pub gears: u8,
 }
 
 impl Default for Vehicle {
@@ -125,6 +165,11 @@ impl Default for Vehicle {
             steer: 32.0,
             grip: 1.2,
             drag: 0.5,
+            down: 0.0,
+            stabilizer: 0.3,
+            lock: 0.5,
+            roll: 0.3,
+            gears: 0,
         }
     }
 }
@@ -472,8 +517,89 @@ impl Guide {
     }
 }
 
+const AXES: [&str; 3] = ["x", "y", "z"];
+
+impl Falling {
+    pub(super) fn write(self) -> String {
+        let mut line = "falling".to_owned();
+        for (word, value, usual) in [
+            ("drag", self.drag, 0.0),
+            ("spin-drag", self.spin_drag, 0.0),
+            ("gravity", self.gravity, 1.0),
+        ] {
+            if value != usual {
+                let _ = write!(line, " {word} {}", number(value));
+            }
+        }
+        if let Some([x, y, z]) = self.center {
+            let _ = write!(line, " center {} {} {}", number(x), number(y), number(z));
+        }
+        for (word, held) in [("hold", self.hold), ("hold-turn", self.hold_turn)] {
+            if held != [false; 3] {
+                line.push(' ');
+                line.push_str(word);
+                let axes = AXES.into_iter().zip(held).filter(|(_, held)| *held);
+                for (axis, _) in axes {
+                    line.push(' ');
+                    line.push_str(axis);
+                }
+            }
+        }
+        line
+    }
+
+    pub(super) fn read(line: &mut Line<'_>) -> Read<Self> {
+        let mut falling = Self::default();
+        for (word, value) in [
+            ("drag", &mut falling.drag),
+            ("spin-drag", &mut falling.spin_drag),
+            ("gravity", &mut falling.gravity),
+        ] {
+            if line.take(word) {
+                *value = line.parse(word)?;
+            }
+        }
+        if line.take("center") {
+            falling.center = Some(line.floats("a centre")?);
+        }
+        for (word, held) in [
+            ("hold", &mut falling.hold),
+            ("hold-turn", &mut falling.hold_turn),
+        ] {
+            if !line.take(word) {
+                continue;
+            }
+            for (axis, held) in AXES.into_iter().zip(held.iter_mut()) {
+                *held = line.take(axis);
+            }
+            if *held == [false; 3] {
+                return Err(line.error(format!("`{word}` needs some of x y z, in this order")));
+            }
+        }
+        Ok(falling)
+    }
+
+    pub(super) fn check(&self, at: &str) -> Checked {
+        at_least_zero(
+            format_args!("{at} falling drag and spin-drag"),
+            &[self.drag, self.spin_drag],
+        )?;
+        let center = self.center.unwrap_or_default();
+        let all = [self.gravity, center[0], center[1], center[2]];
+        match all.iter().all(|value| value.is_finite()) {
+            true => Ok(()),
+            false => Err(malformed(format!(
+                "{at} falling gravity and center must be finite"
+            ))),
+        }
+    }
+}
+
 impl Vehicle {
-    fn fields(&mut self) -> [(&'static str, &mut f32); 6] {
+    /// Every vehicle writes the first ones, and the others only if they are not what they would be.
+    const ALWAYS: usize = 6;
+
+    fn fields(&mut self) -> [(&'static str, &mut f32); 10] {
         [
             ("force", &mut self.force),
             ("top", &mut self.top),
@@ -481,13 +607,25 @@ impl Vehicle {
             ("steer", &mut self.steer),
             ("grip", &mut self.grip),
             ("drag", &mut self.drag),
+            ("down", &mut self.down),
+            ("stabilizer", &mut self.stabilizer),
+            ("lock", &mut self.lock),
+            ("roll", &mut self.roll),
         ]
     }
 
     pub(super) fn write(mut self) -> String {
         let mut line = "vehicle".to_owned();
-        for (word, value) in self.fields() {
-            let _ = write!(line, " {word} {}", number(*value));
+        let mut usual = Self::default();
+        for (at, ((word, value), (_, usual))) in
+            self.fields().into_iter().zip(usual.fields()).enumerate()
+        {
+            if at < Self::ALWAYS || *value != *usual {
+                let _ = write!(line, " {word} {}", number(*value));
+            }
+        }
+        if self.gears != usual.gears {
+            let _ = write!(line, " gears {}", self.gears);
         }
         line
     }
@@ -499,14 +637,32 @@ impl Vehicle {
                 *value = line.parse(word)?;
             }
         }
+        if line.take("gears") {
+            vehicle.gears = line.parse("gears")?;
+        }
         Ok(vehicle)
     }
 
     pub(super) fn check(&self, at: &str) -> Checked {
         positive(format_args!("{at} vehicle top speed"), &[self.top])?;
         at_least_zero(
-            format_args!("{at} vehicle force, brake, grip and drag"),
-            &[self.force, self.brake, self.grip, self.drag],
+            format_args!("{at} vehicle force, brake, grip, drag, down and stabilizer"),
+            &[
+                self.force,
+                self.brake,
+                self.grip,
+                self.drag,
+                self.down,
+                self.stabilizer,
+            ],
+        )?;
+        between(format_args!("{at} vehicle lock"), self.lock, 0.0, 1.0)?;
+        between(format_args!("{at} vehicle roll"), self.roll, 0.0, 1.0)?;
+        between(
+            format_args!("{at} vehicle gears"),
+            self.gears.into(),
+            0.0,
+            12.0,
         )?;
         between(format_args!("{at} vehicle steer"), self.steer, 0.0, 80.0)
     }
@@ -599,6 +755,16 @@ pub(super) fn check_whole(at: &str, c: &Components) -> Checked {
     {
         return Err(malformed(format!(
             "{at} has a joint, which needs a collider to hold, or the entity that it is `of`"
+        )));
+    }
+    if c.falling.is_some() && !matches!(body, Some(Body::Dynamic { .. })) {
+        return Err(malformed(format!(
+            "{at} says how it is falling, which needs a dynamic collider"
+        )));
+    }
+    if c.falling.is_some() && c.breakable.is_some() {
+        return Err(malformed(format!(
+            "{at} breaks, so its material says how it falls: it cannot have `falling`"
         )));
     }
     if c.vehicle.is_some() && !matches!(body, Some(Body::Dynamic { .. })) {

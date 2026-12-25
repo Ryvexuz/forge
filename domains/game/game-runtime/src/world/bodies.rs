@@ -10,8 +10,8 @@ use game_physics::{
     BodySpec, BodyState, BodyType, CharacterMotion, CharacterSpec, Config, ContactEvent, Hit, Mesh,
     QueryFilter, Shape as Solid, World as Physics,
 };
-use game_script::{Contact, ContactKind, EntityId, Ray, RayHit};
-use live_link::level_document::{Body, Collider, Shape};
+use game_script::{Contact, ContactKind, EntityId, Ray, RayHit, Shove};
+use live_link::level_document::{Body, Collider, Falling, Shape};
 
 use super::breaking::{Breaking, Broke, BrokenState, CHARACTERS, CRUMBS, News, Outline, Whole};
 use super::carry::pace;
@@ -26,6 +26,8 @@ use super::vehicles::Vehicles;
 pub struct Bodies {
     pub(super) physics: Physics,
     kinds: BTreeMap<EntityId, Body>,
+    /// What falls in its own way.
+    pub(super) falls: BTreeMap<EntityId, Falling>,
     /// Velocities that kinematic bodies were given. Physics reports how they really move.
     drives: BTreeMap<EntityId, Vec3>,
     /// Where kinematic bodies were put since the last step.
@@ -73,6 +75,7 @@ impl Bodies {
         Ok(Self {
             physics: Physics::new(config).map_err(|e| e.to_string())?,
             kinds: BTreeMap::new(),
+            falls: BTreeMap::new(),
             drives: BTreeMap::new(),
             puts: BTreeMap::new(),
             breaking: Breaking::default(),
@@ -184,11 +187,18 @@ impl Bodies {
                 // Levels are checked for this when they load.
                 Body::Character { .. } => return Err("a character needs a capsule".to_owned()),
             };
+            let falling = self.falls.get(&id).copied().unwrap_or_default();
             let spec = BodySpec {
                 transform: at,
                 offset,
                 friction: collider.friction,
                 bounce: collider.bounce,
+                gravity_scale: falling.gravity,
+                linear_damping: falling.drag,
+                angular_damping: falling.spin_drag,
+                locked_translation: falling.hold,
+                locked_rotation: falling.hold_turn,
+                centre: falling.center.map(Vec3::from_array),
                 ..BodySpec::new(shape, body, at.translation)
             };
             self.physics.add(id, &spec).map_err(|e| e.to_string())?;
@@ -290,9 +300,9 @@ impl Bodies {
         !self.breaking.is_broken(id) && !self.limps.is_limp(id)
     }
 
-    /// Whether a joint holds an entity, or it drives.
+    /// Whether a joint holds an entity.
     pub fn is_held(&self, id: EntityId) -> bool {
-        self.joints.hold(id) || self.vehicles.has(id)
+        self.joints.hold(id)
     }
 
     /// The body that counts as an entity.
@@ -573,6 +583,23 @@ impl Bodies {
             .set_velocity(id, velocity)
             .and_then(|()| physics.set_angular_velocity(id, spin))
             .map_err(|e| e.to_string())
+    }
+
+    /// Pushes and turns something that falls by itself, at once or all through the next step.
+    pub fn push(&mut self, id: EntityId, push: &Shove) -> Result<(), String> {
+        let physics = &mut self.physics;
+        let pushed = match (push.push == Vec3::ZERO, push.lasts, push.at) {
+            (true, ..) => Ok(()),
+            (_, true, at) => physics.add_force(id, push.push, at),
+            (_, false, Some(at)) => physics.apply_impulse_at(id, push.push, at),
+            (_, false, None) => physics.apply_impulse(id, push.push),
+        };
+        let turned = pushed.and_then(|()| match (push.turn == Vec3::ZERO, push.lasts) {
+            (true, _) => Ok(()),
+            (_, true) => physics.add_torque(id, push.turn),
+            (_, false) => physics.apply_turn(id, push.turn),
+        });
+        turned.map_err(|e| e.to_string())
     }
 
     /// Whether something falls, rolls or slides.

@@ -351,6 +351,22 @@ end
 
 `headless::HeadlessGame` breaks nothing.
 
+## Pushing things
+
+What has a `dynamic` collider falls by itself. Scripts push and turn it:
+
+- `entity:push(impulse, at)` is a blow in newton seconds, `entity:force(force, at)` pushes in newtons for this step,
+  so call it in every one: a rocket, wind, what holds a boat up. `at` is a point of the world, and pushing beside the
+  middle turns the thing. Without it nothing turns.
+- `entity:torque(torque)` turns it in newton metres for this step, about the axes of the world.
+- `entity.spin` is how fast it turns, in radians per second about the axes of the world, and `entity.velocity` how it
+  moves. Both can be set.
+- `entity.mass` is in kilograms, nil for what neither falls nor walks. `entity:force(up * 9.81 * entity.mass)` holds
+  something in the air.
+
+The `falling` line of a [level](../../core/live-link/docs/LEVEL2.md) has air drag, gravity of its own, the centre of
+mass and axes that it keeps to. In `control` all of this answers its owner at once, also over the network.
+
 ## Joints and vehicles
 
 A `joint` line in the level fastens an entity to another one or to the world. Scripts can move it, ask it
@@ -378,8 +394,29 @@ end
   belongs to another entity, with `of`.
 - `entity:unjoin()` lets go. `on_joint_break` comes only for joints that were pulled apart.
 - `entity.joint_position` is the angle or way, `entity.joint_force` what it holds.
-- `entity:drive(throttle, steer, brake)` drives a `vehicle`. `entity.vehicle_speed` and
-  `entity.wheels_on_ground` say how it goes.
+- `entity:drive(throttle, steer, brake, hand_brake, gear)` drives a `vehicle`. The pedals stay as they are until the
+  next call. In `control` it answers whoever owns the car at once, also in a game over the network.
+  - `hand_brake` holds the wheels that do not steer, which lets the tail swing round.
+  - Without `gear` the vehicle changes gear by itself: throttle below zero brakes it, and then drives it backwards.
+    With one the driver does: -1 is backwards, 0 is none, and throttle is from 0 to 1.
+- `entity.vehicle_speed` and `entity.wheels_on_ground` say how it goes. `entity.vehicle_gear` is the gear, 0 without
+  any. `entity.vehicle_engine` is how fast the engine turns, up to about 1, for the pitch of its sound.
+- `entity:wheels()` says how every wheel stands: `entity`, `on_ground`, `position` and `normal` of the ground below it,
+  `ground` for the entity there, `load` in newtons, and `slides_along` and `slides_across` for the metres per second at
+  which its tyre slides. Skid marks, smoke and squeals come from the last two:
+
+```lua
+function on_update()
+    for _, wheel in car:wheels() or {} do
+        local slides = math.sqrt(wheel.slides_along ^ 2 + wheel.slides_across ^ 2)
+        if wheel.on_ground and slides > 2 then
+            skid(wheel.position, wheel.normal, slides)
+        end
+    end
+end
+```
+
+  It is nil for a vehicle that somebody else drives far away, of which the server only says where it is.
 
 `headless::HeadlessGame` has no joints and no vehicles.
 

@@ -937,6 +937,12 @@ impl Animation {
         self.graph.as_ref()?.animator.state(machine)
     }
 
+    /// The clip that leads in the state that a machine of the graph is in, and how many seconds
+    /// into it that is.
+    pub fn playing(&self, machine: &str) -> Option<(&str, f64)> {
+        self.graph.as_ref()?.animator.playing(machine)
+    }
+
     /// Every state that still shows in a machine of the graph, the oldest first, with its share
     /// and how far it is in its cycle.
     pub fn blending(&self, machine: &str) -> Vec<(&str, f64, f64)> {

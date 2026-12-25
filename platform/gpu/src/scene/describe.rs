@@ -857,6 +857,9 @@ pub struct Quality {
     pub occlusion: bool,
     /// Bright parts shine over their edges as far as [`Post::bloom`] says.
     pub bloom: bool,
+    /// Side of a shadow map of the sun in texels, at most 2048. There are three, and two of them are
+    /// drawn in every frame.
+    pub sun_shadows: u32,
     /// Sides of the largest shadow maps of lamps in texels: 256, 512 or 1024. With zero lamps cast
     /// no shadows.
     pub lamp_shadows: u32,
@@ -870,6 +873,7 @@ impl Quality {
         soft_shadows: false,
         occlusion: false,
         bloom: false,
+        sun_shadows: 1024,
         lamp_shadows: 256,
         lamp_updates: 2,
     };
@@ -877,11 +881,13 @@ impl Quality {
         soft_shadows: false,
         occlusion: true,
         bloom: true,
+        sun_shadows: 1536,
         lamp_shadows: 512,
         lamp_updates: 6,
     };
     pub const HIGH: Self = Self {
         soft_shadows: true,
+        sun_shadows: 2048,
         lamp_shadows: 1024,
         lamp_updates: 24,
         ..Self::MEDIUM

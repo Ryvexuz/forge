@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use foundation::vec::Vec3;
 use game_physics::GroundTile;
 use live_link::land::{Land, TILE, TILE_POINTS, TileId};
-use live_link::level_document::Body;
+use live_link::level_document::{Body, Terrain};
 
 use super::crew::{Crew, Task};
 
@@ -21,6 +21,8 @@ const STAYS: f32 = 224.0;
 const MARGIN: f32 = 12.0;
 /// Ground this near to one that could fall has to be there.
 const UNDER: f32 = 2.0;
+/// Tiles that an editor takes per frame.
+const TAKES: usize = 4;
 
 /// Column and row of a tile.
 pub type Key = [u32; 2];
@@ -221,6 +223,22 @@ impl SolidGround {
         out
     }
 
+    /// Goes on with another state of the land, which has to have the same size. Tiles that differ
+    /// count as missing, so that they come again.
+    fn change(&mut self, land: &Land) {
+        if *land == self.land {
+            return;
+        }
+        for tile in self.land.differences(land) {
+            if tile.level == 0 {
+                let key = [tile.column as u32, tile.row as u32];
+                self.there.remove(&key);
+                self.coming.remove(&key);
+            }
+        }
+        self.land = land.clone();
+    }
+
     /// Whether everything is there that somebody stands on.
     pub fn is_enough(&self) -> bool {
         self.needed.is_subset(&self.there)
@@ -234,6 +252,71 @@ impl SolidGround {
     /// How many tiles are there.
     pub fn len(&self) -> usize {
         self.there.len()
+    }
+}
+
+/// Large ground around some places, for the particles that an editor shows.
+#[derive(Debug, Default)]
+pub struct GroundAround {
+    crew: Crew,
+    solid: Option<SolidGround>,
+    tiles: BTreeMap<Key, (GroundTile, Vec3)>,
+    revision: u64,
+    problems: Vec<String>,
+}
+
+impl GroundAround {
+    /// Follows the terrain of a level and the places that need its ground. Tiles are read beside
+    /// the caller, which never waits. Until one that has changed is there, it stays as it was.
+    pub fn follow(&mut self, terrain: Option<&Terrain>, places: &[Vec3]) {
+        let land = terrain.and_then(|terrain| Some((terrain.land.as_ref()?, terrain.size)));
+        let Some((land, size)) = land else {
+            self.revision += u64::from(!self.tiles.is_empty());
+            self.solid = None;
+            self.tiles.clear();
+            return;
+        };
+        let known = self.solid.take();
+        let known = known.filter(|old| old.size == size && old.land.tiles() == land.tiles());
+        let mut solid = known.unwrap_or_else(|| {
+            self.revision += u64::from(!self.tiles.is_empty());
+            self.tiles.clear();
+            SolidGround::new(land.clone(), size)
+        });
+        solid.change(land);
+        let standers: Vec<Stander> = (places.iter())
+            .map(|&at| Stander {
+                at,
+                ahead: at,
+                near: Some(0.0),
+            })
+            .collect();
+        solid.look(&standers, &[], &self.crew);
+        let before = self.tiles.len();
+        self.tiles
+            .retain(|key, _| solid.there.contains(key) || solid.coming.contains_key(key));
+        let new = solid.take(TAKES, Wait::Never, &mut self.problems);
+        self.revision += u64::from(self.tiles.len() != before || !new.is_empty());
+        self.tiles
+            .extend(new.into_iter().map(|(key, tile, at)| (key, (tile, at))));
+        self.solid = Some(solid);
+    }
+
+    /// Rises whenever there is something else.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(super) fn tiles(&self) -> Arrived {
+        let tiles = self.tiles.iter();
+        tiles
+            .map(|(key, (tile, at))| (*key, tile.clone(), *at))
+            .collect()
+    }
+
+    /// What could not be read since the last call.
+    pub fn take_problems(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.problems)
     }
 }
 
@@ -339,5 +422,59 @@ mod tests {
         assert_eq!(down(1.0, -117.0), Some(3.0));
         assert_eq!(down(2.5, -116.5), None);
         assert_eq!(down(60.0, -20.0), Some(0.0));
+    }
+
+    #[test]
+    fn an_editor_has_the_ground_around_its_places_as_it_is_now() {
+        use live_link::land::Rect;
+        let mut land = Land::flat(8, 0).unwrap();
+        let mut terrain = Terrain::flat(1024.0);
+        terrain.file = Some("wide".to_owned());
+        terrain.land = Some(land.clone());
+        let mut around = GroundAround::default();
+        let mut settle = |terrain: Option<&Terrain>, places: &[Vec3]| {
+            let begin = std::time::Instant::now();
+            loop {
+                around.follow(terrain, places);
+                let busy = |solid: &SolidGround| !solid.coming.is_empty();
+                if !around.solid.as_ref().is_some_and(busy) {
+                    break;
+                }
+                assert!(begin.elapsed().as_secs() < 30);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut world = game_physics::World::new(game_physics::Config::default()).unwrap();
+            world.add_ground(1).unwrap();
+            for (key, tile, at) in around.tiles() {
+                world.put_ground_tile(1, key, &tile, at).unwrap();
+            }
+            let heights = [-400.0, 10.0, 400.0].map(|x| {
+                let filter = game_physics::QueryFilter::default();
+                let from = Vec3::new(x, 50.0, 10.0);
+                let hit = world.raycast(from, Vec3::new(0.0, -1.0, 0.0), 100.0, &filter);
+                hit.map(|hit| hit.point.y.round())
+            });
+            assert_eq!(around.take_problems(), Vec::<String>::new());
+            (heights, around.revision())
+        };
+        let (heights, first) = settle(Some(&terrain), &[Vec3::ZERO]);
+        assert_eq!(heights, [None, Some(0.0), None]);
+        assert_eq!(settle(Some(&terrain), &[Vec3::ZERO]), (heights, first));
+        let mut patch = land
+            .patch(Rect {
+                columns: 500..=530,
+                rows: 500..=530,
+            })
+            .unwrap();
+        patch.heights.fill(7.0);
+        land.put(&patch).unwrap();
+        terrain.land = Some(land);
+        let (heights, second) = settle(Some(&terrain), &[Vec3::ZERO]);
+        assert_eq!(heights, [None, Some(7.0), None]);
+        assert!(second > first);
+        let (heights, third) = settle(Some(&terrain), &[Vec3::new(400.0, 0.0, 0.0)]);
+        assert_eq!(heights, [None, None, Some(0.0)]);
+        assert!(third > second);
+        assert_eq!(settle(None, &[Vec3::ZERO]).0, [None; 3]);
     }
 }

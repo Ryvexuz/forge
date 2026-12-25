@@ -24,7 +24,8 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::{
-    AnimationRequest, EntityId, Goal, GraphValue, KeptScript, ScriptValue, WalkOptions, WalkTarget,
+    AnimationRequest, EntityId, Goal, GraphValue, KeptScript, Pedals, ScriptValue, WalkOptions,
+    WalkTarget,
 };
 
 use live_link::level_document::Joint;
@@ -279,6 +280,7 @@ fn member(one: &Member) -> ScriptValue {
         ])
     });
     let velocity = one.velocity.map(|v| ScriptValue::Vec3(v.to_array()));
+    let spin = one.spin.map(|v| ScriptValue::Vec3(v.to_array()));
     let values = one.graph_values.iter().filter_map(|(name, value)| {
         let value = match value {
             GraphValue::Number(value) => ScriptValue::Number(*value),
@@ -291,6 +293,8 @@ fn member(one: &Member) -> ScriptValue {
     map([
         ("place", place),
         ("velocity", velocity),
+        ("spin", spin),
+        ("pedals", one.pedals.as_ref().map(pedals)),
         ("clip", clip),
         (
             "graph",
@@ -311,6 +315,38 @@ fn member(one: &Member) -> ScriptValue {
         ("tie", one.tie.as_ref().map(tie)),
         ("sequence", one.sequence.as_ref().map(sequence)),
     ])
+}
+
+/// The gear is the last one, if the driver has it.
+fn pedals(pedals: &Pedals) -> ScriptValue {
+    let Pedals {
+        throttle,
+        steer,
+        brake,
+        hand_brake,
+        gear,
+    } = *pedals;
+    let mut all = vec![throttle, steer, brake, hand_brake];
+    all.extend(gear.map(f32::from));
+    numbers(&all)
+}
+
+fn read_pedals(value: ScriptValue) -> Option<Pedals> {
+    let ScriptValue::List(mut all) = value else {
+        return None;
+    };
+    let gear = match all.len() {
+        5 => Some(floats::<1>(ScriptValue::List(all.split_off(4)))?),
+        _ => None,
+    };
+    let [throttle, steer, brake, hand_brake] = floats(ScriptValue::List(all))?;
+    Some(Pedals {
+        throttle,
+        steer,
+        brake,
+        hand_brake,
+        gear: gear.map(|[gear]| gear as i8),
+    })
 }
 
 /// Each with the place in the world that it is at, if it is at one.
@@ -576,6 +612,8 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
     Ok(Member {
         place: fields.read("place", place)?,
         velocity: fields.read("velocity", vector)?,
+        spin: fields.read("spin", vector)?,
+        pedals: fields.read("pedals", read_pedals)?,
         properties: fields.take("properties").map(|_| BTreeMap::new()),
         script: None,
         clip,
@@ -635,6 +673,14 @@ mod tests {
                 Vec3::ONE,
             )),
             velocity: Some(Vec3::new(1.0, 2.0, 3.0)),
+            spin: Some(Vec3::new(0.5, -6.0, 0.0)),
+            pedals: Some(Pedals {
+                throttle: 0.1,
+                steer: -1.0,
+                brake: 0.0,
+                hand_brake: 1.0,
+                gear: Some(-1),
+            }),
             properties: Some(BTreeMap::from([(
                 "$odd \"name\"".to_owned(),
                 ScriptValue::Entity(7),

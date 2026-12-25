@@ -92,6 +92,11 @@ impl Past {
             })
             .collect()
     }
+
+    /// Where something was so many steps ago, if it has moved since.
+    pub fn before(&self, id: EntityId, steps: Step) -> Option<Pose> {
+        at(self.trails.get(&id)?, self.now.saturating_sub(steps))
+    }
 }
 
 fn at(trail: &VecDeque<(Step, Pose)>, step: Step) -> Option<Pose> {

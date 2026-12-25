@@ -13,11 +13,11 @@ use super::grips::{grip, grip_lines};
 use super::scene::role;
 use super::{
     Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Collider, ComponentKind,
-    Components, Content, Effect, Entity, Fog, GroundLayer, Held, Joint, LEVEL_DOCUMENT_HEADER,
-    LayerMix, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS,
-    MAX_HEIGHTFIELD_SIDE, Model, NavLink, NavSize, NavVolume, Override, Parts, Prefab,
-    PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone, Script, Sequence, Shape, Sound,
-    Sun, Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
+    Components, Content, Effect, Entity, Falling, Fog, GroundLayer, Held, Joint,
+    LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES,
+    MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, NavLink, NavSize, NavVolume, Override, Parts,
+    Prefab, PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone, Script, Sequence, Shape,
+    Sound, Sun, Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -106,6 +106,9 @@ impl Writer {
         }
         if let Some(collider) = &c.collider {
             self.line(&collider_line(collider));
+        }
+        if let Some(falling) = c.falling {
+            self.line(&falling.write());
         }
         if let Some(breakable) = &c.breakable {
             self.breakable(breakable);
@@ -984,6 +987,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             c.nav_volume = Some(NavVolume { size, area });
         }
         "joint" => c.joint = Some(Joint::read(line)?),
+        "falling" => c.falling = Some(Falling::read(line)?),
         "vehicle" => c.vehicle = Some(Vehicle::read(line)?),
         "wheel" => c.wheel = Some(Wheel::read(line)?),
         "ragdoll" => c.ragdoll = Some(Ragdoll::read(line)?),

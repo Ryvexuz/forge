@@ -13,10 +13,13 @@ function fixed_update()
     step += 1
     if step == 2 then
         game.set_quality("low")
+        game.set_gpu_time(12)
     elseif step == 4 then
         local fine, message = pcall(game.set_quality, "ultra")
         assert(not fine and string.find(tostring(message), "low, medium, high, best"), message)
+        assert(not pcall(game.set_gpu_time, 0))
         game.set_quality("best")
+        game.set_gpu_time(nil)
     end
 end
 "#,
@@ -28,9 +31,9 @@ end
          entity 2 \"Settings\"\n  script settings\n",
     );
     let mut game = start(&level);
-    assert_eq!(game.quality(), Quality::HIGH);
+    assert_eq!((game.quality(), game.gpu_ms()), (Quality::HIGH, Some(8.0)));
     wait(&mut game, 3);
-    assert_eq!(game.quality(), Quality::LOW);
+    assert_eq!((game.quality(), game.gpu_ms()), (Quality::LOW, Some(12.0)));
     wait(&mut game, 3);
-    assert_eq!(game.quality(), Quality::BEST);
+    assert_eq!((game.quality(), game.gpu_ms()), (Quality::BEST, None));
 }
