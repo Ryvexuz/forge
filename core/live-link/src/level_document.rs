@@ -33,7 +33,7 @@ mod validate;
 pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
-pub use moving::{BallLimits, Drive, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
+pub use moving::{BallLimits, Drive, Falling, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
 pub use refresh::Refreshed;
 pub use scene::Sequence;
 
@@ -423,6 +423,7 @@ pub struct Override {
 pub enum ComponentKind {
     Model,
     Collider,
+    Falling,
     Breakable,
     Light,
     Effect,
@@ -445,9 +446,10 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::Model,
         Self::Collider,
+        Self::Falling,
         Self::Breakable,
         Self::Light,
         Self::Effect,
@@ -473,6 +475,7 @@ impl ComponentKind {
         match self {
             Self::Model => "model",
             Self::Collider => "collider",
+            Self::Falling => "falling",
             Self::Breakable => "breakable",
             Self::Light => "light",
             Self::Effect => "effect",
@@ -500,6 +503,7 @@ impl ComponentKind {
 pub struct Components {
     pub model: Option<Model>,
     pub collider: Option<Collider>,
+    pub falling: Option<Falling>,
     pub breakable: Option<Breakable>,
     pub light: Option<Light>,
     pub effect: Option<Effect>,

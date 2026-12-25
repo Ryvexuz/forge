@@ -81,6 +81,7 @@ holds for every line of the format.
 ```components
 model ASSET [animation "CLIP" | graph ASSET]
 collider SHAPE BODY [friction F] [bounce B] [offset X Y Z]
+falling [drag D] [spin-drag D] [gravity G] [center X Y Z] [hold AXES] [hold-turn AXES]
 breakable PATTERN [again N] [strength S] [density D] [bears PASCALS] [held HOW] [seed N] [inside TEXTURE] [color R G B] [dust EFFECT] [sound SOUND]
 light directional [color R G B] [intensity I] [shadows]
 light point RANGE [color R G B] [intensity I] [shadows]
@@ -108,6 +109,7 @@ property NAME TYPE VALUE
 |---|---|
 | `model` | `animation` plays a clip of the model over and over, `graph` an animation graph |
 | `collider` | SHAPE is `box X Y Z` (whole sides), `sphere RADIUS`, `capsule RADIUS HEIGHT` (with both round ends) or `mesh MODEL`. BODY is `static`, `dynamic KILOGRAMS`, `kinematic`, `character KILOGRAMS` or `sensor`. `friction` is 0.5 and `bounce` 0 without the word. A `character` has to be a capsule. It stays upright, and its game moves it |
+| `falling` | How something `dynamic` moves, where it differs. `drag` and `spin-drag` slow it down, in parts of its speed per second. `gravity` is 1 without the word, 0 floats and less rises. `center` is where its weight is, next to its middle: low makes it hard to tip over. `hold` and `hold-turn` with some of `x y z` keep it from moving along or turning about these axes of the world |
 | `breakable` | See [Breaking](#breaking) |
 | `light` | Shines along -Z. Angles are from the middle to the side: full within INNER, nothing beyond OUTER. The colour is linear and 1 1 1 without the word, `intensity` 1 |
 | `effect` | Particles from the start. All numbers are factors, 1 without the word |

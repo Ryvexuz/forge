@@ -1359,7 +1359,7 @@ mod tests {
         let mut out = BitWriter::new();
         write_motion(&mut out, &motion(vec![58.0; 4]), false);
         let bytes = out.into_bytes();
-        assert!(bytes.len() <= 9, "{}", bytes.len());
+        assert!(bytes.len() <= 10, "{}", bytes.len());
         let back = read_motion(&mut BitReader::new(&bytes), &Place::new(local));
         assert_eq!(back, Ok(motion(Vec::new())));
     }

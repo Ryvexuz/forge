@@ -438,6 +438,9 @@ impl LevelDocument {
                 )));
             }
         }
+        if let Some(falling) = &c.falling {
+            falling.check(at)?;
+        }
         if let Some(vehicle) = &c.vehicle {
             vehicle.check(at)?;
         }
@@ -724,6 +727,7 @@ impl LevelDocument {
                 parts.walker.is_some()
                     || parts.breakable.is_some()
                     || parts.joint.is_some()
+                    || parts.falling.is_some()
                     || parts.vehicle.is_some()
                     || parts.wheel.is_some()
                     || parts.ragdoll.is_some()
