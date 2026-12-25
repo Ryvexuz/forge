@@ -343,8 +343,26 @@ Scripts change lights, tints, glows, effects and whether something is seen with 
 others that the [game-script README](../../../../platform/game-script/README.md) lists. They travel and are
 saved like the values of animation graphs, so whoever joins later sees them, and so does whoever
 comes back to a part of the world. An entity that is not seen hides what hangs on it, still collides, and is
-heard. Tints and glows get as far as the picture: `gpu::scene` cannot draw them yet, and *Show* says so once
-per level.
+heard. A tag that a script gives or takes away goes the same way.
+
+Tint and glow are of the whole model or of one material by its name in the glTF file. The material has
+both: the tints are multiplied and the glows added. A colour with `seconds` is sent once, with where it
+comes from and the step in which it began, and each computer works out the rest. A saved game has the
+colour that it goes to.
+
+A glow is light in the unit of the sky and the lamps. The exposure does not follow the hour, so a glow
+that is loud at night is hardly seen by day, but too much of it turns pale at any hour. These
+strengths are for the brightest channel, with the other two for the hue, such as
+`vector.create(1, 0.15, 0.02) * strength` for hot iron. They were read from pictures of a painted
+barrel under four skies:
+
+| Time | A hint | Clearly hot, with its own hue | Pale, the surface drowns |
+|---|---|---|---|
+| Night | 0.05 | 0.2 to 0.6 | from 1.2 |
+| Dusk | 0.15 | 0.5 to 1 | from 2 |
+| Overcast day, noon | 0.2 | 0.6 to 1.2 | from 2 |
+
+A halo around the thing begins at about 3. On dark things less is enough, bright ones need more.
 
 ## Sound banks, music, reverb zones and occlusion
 

@@ -340,6 +340,7 @@ impl Show {
                     still: images >= SETTLED && pose.is_none(),
                     tint: shown.tint,
                     glow: shown.glow,
+                    paints: &shown.paints,
                     ..Placed::new(id, shown.place)
                 })
             })

@@ -144,10 +144,11 @@ declare extern type Entity with
 	-- Its light as it is now, or nil if it has none.
 	function light(self): { on: boolean, color: vector, intensity: number, range: number? }?
 	-- Factors for the colours of its model, in linear red, green and blue. Without them it is as
-	-- before.
-	function set_tint(self, tint: vector?): ()
-	-- Linear light that the whole surface of its model gives off, besides that of its materials.
-	function set_glow(self, glow: vector?): ()
+	-- before. `material` is the name of one in the model that alone changes, on top of the rest. It gets
+	-- there in some `seconds`, usually at once.
+	function set_tint(self, tint: vector?, options: ColorOptions?): ()
+	-- Linear light that the surface of its model gives off, besides that of its materials.
+	function set_glow(self, glow: vector?, options: ColorOptions?): ()
 	-- Changes the effect that the level gave it. What is left out stays, and without a table it is
 	-- as the level has it. While `on` is false, no new particles appear.
 	function set_effect(self, change: OwnEffectChange?): ()
@@ -164,6 +165,7 @@ end
 
 export type LightChange = { on: boolean?, color: vector?, intensity: number?, range: number? }
 export type OwnEffectChange = {
+export type ColorOptions = { material: string?, seconds: number? }
 	on: boolean?,
 	amount: number?,
 	size: number?,

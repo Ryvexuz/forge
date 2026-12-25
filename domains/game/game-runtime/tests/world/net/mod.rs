@@ -12,6 +12,7 @@ mod looks;
 mod menus;
 mod moving;
 mod parts;
+mod paint;
 mod party;
 mod processes;
 mod pushing;
@@ -20,8 +21,8 @@ mod sequences;
 mod shots;
 mod snapshots;
 mod time;
-
 mod tags;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 

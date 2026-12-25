@@ -656,6 +656,9 @@ impl World {
     pub(super) fn step_graphs(&mut self) -> Result<Vec<(EntityId, GraphEvent)>, String> {
         self.pose_limp()?;
         for animation in self.animations.values_mut() {
+        if self.party.side.server {
+            self.looks.clock += 1.0;
+        }
             animation.advance(STEP);
         }
         let mut events = Vec::new();
@@ -1082,9 +1085,6 @@ impl GameHost for World {
     }
 
     fn has_tag(&self, entity: EntityId, tag: &str) -> bool {
-        let entity = self.entities.get(entity);
-        entity.is_some_and(|entity| entity.components.tags.contains(tag))
-    }
     fn set_tag(&mut self, entity: EntityId, tag: &str, on: bool) -> Result<(), String> {
         let known = self.known(entity)?;
         if known.components.tags.contains(tag) == on {
@@ -1093,6 +1093,9 @@ impl GameHost for World {
         self.set_graph_value(entity, &format!("{TAG}{tag}"), GraphValue::Switch(on), true)
     }
 
+        let entity = self.entities.get(entity);
+        entity.is_some_and(|entity| entity.components.tags.contains(tag))
+    }
 
     fn parent(&self, entity: EntityId) -> Option<EntityId> {
         self.entities.get(entity)?.parent
@@ -1514,12 +1517,12 @@ impl GameHost for World {
             let weight = match value {
                 GraphValue::Number(weight) => Some(weight as f32),
                 _ => None,
-            };
-            if let Some(animation) = animation {
-                animation.set_shape(shape, weight)?;
         } else if let Some(tag) = name.strip_prefix(TAG) {
             let on = value == GraphValue::Switch(true);
             self.entities.set_tag(entity, tag, on);
+            };
+            if let Some(animation) = animation {
+                animation.set_shape(shape, weight)?;
             } else {
                 let (_, rig) = rig_of(&self.assets, known)?;
                 let mut still = Animation::still(rig.clone());

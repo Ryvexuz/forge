@@ -241,6 +241,16 @@ impl Instance {
     }
 }
 
+/// How one material of a placed model looks, instead of what [`Placed::tint`] and [`Placed::glow`]
+/// say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Paint {
+    /// In the order of the file.
+    pub material: u32,
+    pub tint: [f32; 3],
+    pub glow: [f32; 3],
+}
+
 /// One appearance of a model.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placed<'a> {
@@ -263,6 +273,8 @@ pub struct Placed<'a> {
     /// Linear light that all of its surface gives off, on top of what its materials do and in the
     /// same unit.
     pub glow: [f32; 3],
+    /// For materials that differ from the rest of the model.
+    pub paints: &'a [Paint],
     /// Otherwise it is not there, and neither is its shadow.
     pub visible: bool,
 }
@@ -278,6 +290,7 @@ impl Placed<'_> {
             still: false,
             tint: [1.0; 3],
             glow: [0.0; 3],
+            paints: &[],
             visible: true,
         }
     }

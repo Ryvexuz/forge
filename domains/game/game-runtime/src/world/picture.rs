@@ -13,6 +13,7 @@ use super::game::Game;
 use super::look::lit;
 use super::models::{Rows, ShownPose};
 use super::state::{World, forward};
+use gpu::scene::Paint;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
@@ -39,6 +40,8 @@ pub struct ShownModel<'a> {
     pub tint: [f32; 3],
     /// Linear light that its surface gives off besides that of its materials.
     pub glow: [f32; 3],
+    /// Those of its materials that differ from that.
+    pub paints: Vec<Paint>,
 }
 
 impl<'a> ShownModel<'a> {
@@ -51,6 +54,7 @@ impl<'a> ShownModel<'a> {
             pose: None,
             tint: [1.0; 3],
             glow: [0.0; 3],
+            paints: Vec::new(),
         }
     }
 }
@@ -259,7 +263,11 @@ impl Game {
                 continue;
             }
             let at = thing.drawn(part);
-            let (tint, glow) = world.looks.colors(entity);
+            let (tint, glow) = world.colors(entity);
+            // What is cut out of a model has the same materials, and one more.
+            let paints = parts.model.as_ref().map_or_else(Vec::new, |model| {
+                world.paints(entity, &model.asset, (tint, glow))
+            });
             if let Some((model, joints)) = pieces {
                 models.push(ShownModel {
                     entity,
@@ -271,6 +279,7 @@ impl Game {
                     }),
                     tint,
                     glow,
+                    paints,
                 });
             } else if let Some(model) = &parts.model {
                 models.push(ShownModel {
@@ -280,6 +289,7 @@ impl Game {
                     pose: world.animation(entity).map(|moves| moves.shown(part)),
                     tint,
                     glow,
+                    paints,
                 });
             }
             let light = parts.light.as_ref();

@@ -137,6 +137,8 @@ impl Shelved {
             p.joints
         };
         let transform = after(&p.transform, &part.transform);
+        let paint = (p.paints.iter()).find(|paint| paint.material as usize == part.material);
+        let (tint, glow) = paint.map_or((p.tint, p.glow), |paint| (paint.tint, paint.glow));
         let weights = weights_of(part, p.weights);
         let grow = stretch(&p.transform);
         let mut around = (parts.iter())
@@ -169,8 +171,8 @@ impl Shelved {
             version: if bends { version } else { 0 },
             placement: Placement {
                 transform,
-                tint: halves(p.tint),
-                glow: halves(p.glow),
+                tint: halves(tint),
+                glow: halves(glow),
             },
             center,
             radius,

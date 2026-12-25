@@ -99,7 +99,10 @@ How things look can change while the game goes on:
 - `lamp:set_light({ on = true, color = vector.create(1, 0.4, 0.1), intensity = 40, range = 12 })` changes a
   light, and `lamp:light()` says what it is like now.
 - `entity:set_tint(color)` multiplies the colours of a model, and `entity:set_glow(color)` lets its surface
-  give off light.
+  give off light. `entity:set_glow(color, { material = "barrel" })` does so with one material of the model, on
+  top of what the whole has. With `{ seconds = 2 }` it gets there bit by bit from the colour of now. Saying the
+  same again does not start it anew, so that may be in `fixed_update`. How strong a glow should be depends on
+  the time of day; `docs/WORLD.md` of `game-runtime` has a table.
 - `entity:set_effect({ on = false })` changes the effect that the level gave to the entity.
 
 What is left out of a table stays as it is, and a call without a value goes back to what the level has. What
