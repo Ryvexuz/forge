@@ -118,13 +118,19 @@ jobs:
           --test agent_api --test capabilities_protocol --test workflow_diff
           --test workflow_manifest --test workflow_runner --test workflow_schedule
           --test mcp_e2e --test rollback_tx --test workflow_catalog
-          --test workflow_mcp --test cad_assembly_bom_bridge --test cad_sketch_cam_bridge
-          --test control_sim_bridge --test dcc_character_bridge --test engineering_project
-          --test iw7_cross_studio_e2e --test physics_sandbox_bridge --test studio_shell_studios
+          --test workflow_mcp
+      - name: Integration tests (curated subset, Studio bridges)
+        working-directory: projects/forge
+        run: >-
+          cargo test --locked -p desktop-studio
+          --test art --test cad --test project --test sim --test ui --
+          cad_assembly_bom_bridge:: cad_sketch_cam_bridge:: control_sim_bridge::
+          dcc_character_bridge:: engineering_project:: iw7_cross_studio_e2e::
+          physics_sandbox_bridge:: studio_shell_studios::
 
   check-linux:
     # `desktop-studio` library/bins are cfg(windows)-gated (`window_input::DesktopWindow`),
-    # while `desktop-studio/tests/{desktop_studio,live_viewport}.rs` link `kernel32` directly for Win32 smoke tests.
+    # while `desktop-studio/tests/{desktop_studio,live/live_viewport}.rs` link `kernel32` directly for Win32 smoke tests.
     runs-on: ubuntu-latest
     env:
       # Keep the test binaries small enough for the hosted runner's disk.
@@ -185,9 +191,17 @@ jobs:
           --test agent_api --test capabilities_protocol --test workflow_diff
           --test workflow_manifest --test workflow_runner --test workflow_schedule
           --test mcp_e2e --test rollback_tx --test workflow_catalog
-          --test workflow_mcp --test cad_assembly_bom_bridge --test cad_sketch_cam_bridge
-          --test control_sim_bridge --test dcc_character_bridge --test engineering_project
-          --test iw7_cross_studio_e2e --test physics_sandbox_bridge --test studio_shell_studios
+          --test workflow_mcp
+      - name: Integration tests (curated subset, Studio bridges, Linux)
+        env:
+          SDL_AUDIODRIVER: dummy
+        run: >-
+          FORGE_SDL3_DIR="$RUNNER_TEMP/sdl-sdk/lib"
+          cargo test --locked -p desktop-studio
+          --test art --test cad --test project --test sim --test ui --
+          cad_assembly_bom_bridge:: cad_sketch_cam_bridge:: control_sim_bridge::
+          dcc_character_bridge:: engineering_project:: iw7_cross_studio_e2e::
+          physics_sandbox_bridge:: studio_shell_studios::
 
   clippy-ratchet:
     runs-on: windows-latest

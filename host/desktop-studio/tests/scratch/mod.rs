@@ -1,4 +1,4 @@
-mod id;
+pub mod id;
 
 use std::{
     fs,

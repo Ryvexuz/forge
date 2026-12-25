@@ -287,7 +287,7 @@ mod tests {
             .find(|p| p.ends_with("debug") || p.ends_with("release"))
             .expect("Cargo test profile");
         let player = profile.join(format!("habit-player{}", std::env::consts::EXE_SUFFIX));
-        // Match the real-sibling fallback in tests/package_transaction.rs.
+        // Match the real-sibling fallback in tests/project/package_transaction.rs.
         if !player.is_file() {
             let mut build = Command::new(env!("CARGO"));
             build
