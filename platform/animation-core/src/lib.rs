@@ -18,6 +18,7 @@ pub mod figure;
 pub mod gltf_import;
 pub mod graph;
 pub mod graph_def;
+pub mod graph_edit;
 pub mod ik;
 mod inertial;
 pub mod math;

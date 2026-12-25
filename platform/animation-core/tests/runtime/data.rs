@@ -7,7 +7,7 @@ use animation_core::graph_def::*;
 use std::sync::Arc;
 
 /// A graph using every part of the data form.
-fn everything() -> (GraphDef, Vec<SampledClip>) {
+pub fn everything() -> (GraphDef, Vec<SampledClip>) {
     let (mut def, mut clips) = locomotion((0.6, 0.0), (0.35, 0.2), true);
     clips.push(clip(
         "idle",
@@ -104,6 +104,7 @@ fn a_saved_graph_reads_back_unchanged() {
         joint: "foot_l".into(),
         reach: 0.3,
     }];
+    def.machines[0].states[1].at = Some([120.0, -40.5]);
     let json = def.to_json().unwrap();
     assert!(json.contains("\"animation-graph\""));
     assert_eq!(GraphDef::from_json(&json).unwrap(), def);

@@ -103,6 +103,7 @@ fn graph() -> GraphDef {
         motion,
         speed: 1.0,
         speed_param: None,
+        at: None,
     };
     let transition = |from: &str, to: &str, op, blend| {
         let mut t = TransitionDef::new(Some(from), to);

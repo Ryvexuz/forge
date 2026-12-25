@@ -4,6 +4,7 @@
 mod blend;
 mod data;
 mod events;
+mod edit;
 mod feet;
 mod figure;
 mod layers;

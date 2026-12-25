@@ -110,6 +110,8 @@ pub struct StateDef {
     pub speed: f64,
     /// Float parameter multiplying `speed`; negative values count as zero.
     pub speed_param: Option<String>,
+    /// Where an editor draws it. It has no other meaning.
+    pub at: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,6 +450,7 @@ fn parse_state(path: String, value: &JsonValue) -> Result<StateDef, AnimError> {
             "machine",
             "speed",
             "speed_param",
+            "at",
         ],
     )?;
     let motions = [
@@ -462,9 +465,18 @@ fn parse_state(path: String, value: &JsonValue) -> Result<StateDef, AnimError> {
             "give exactly one of \"clip\", \"blend_space\" or \"machine\"",
         ));
     };
+    let mut at = None;
+    if let Some(place) = o.map.get("at") {
+        let path = o.at("at");
+        let [x, y] = place.as_array().unwrap_or_default() else {
+            return Err(bad(&path, "expected [x, y]"));
+        };
+        at = Some([number(x, &path)?, number(y, &path)?]);
+    }
     Ok(StateDef {
         name: o.string("name")?,
         motion,
+        at,
         speed: o.number_or("speed", 1.0)?,
         speed_param: o.optional_string("speed_param")?,
     })
@@ -722,6 +734,9 @@ fn write_state(s: &StateDef) -> JsonValue {
     ]);
     if let Some(p) = &s.speed_param {
         o.insert("speed_param".into(), text(p));
+    }
+    if let Some(at) = &s.at {
+        o.insert("at".into(), array(at, |v| num(*v)));
     }
     JsonValue::Object(o)
 }
