@@ -740,6 +740,10 @@ impl Game {
             Connection::Ended(why) => Some(format!("The connection has ended: {why}")),
             Connection::Playing => {
                 let silent = match &self.line {
+                    // Until the server has said how things are, they are as the level starts.
+                    Line::Client(client) if !client.is_playing() => {
+                        return Some("Connecting...".to_owned());
+                    }
                     Line::Client(client) => client.silence(),
                     _ => Duration::ZERO,
                 };
