@@ -5,12 +5,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use animation_core::clip::SampledClip;
-use animation_core::graph::AnimGraph;
 use animation_core::graph_def::GraphDef;
 use foundation::transform::Transform;
 use game_runtime::world::{
-    Animation, Model, Rest, Rig, STEP, SceneDress, ToldClip, View, has_place, looking, next_to,
-    scene_looks, seen_by,
+    Animation, Model, ReadyGraph, Rest, Rig, STEP, SceneDress, ToldClip, View, has_place, looking,
+    next_to, scene_looks, seen_by,
 };
 use game_script::GraphValue;
 use game_script::space::{place, unplace};
@@ -39,6 +38,7 @@ pub trait Reads {
 pub struct Moment<'a> {
     /// The path of the cutscene in the project.
     pub file: &'a str,
+    /// Its files are named from the folder of the project.
     pub sequence: &'a Arc<Sequence>,
     /// Seconds from its beginning.
     pub time: f64,
@@ -55,7 +55,7 @@ pub(super) struct Rehearsing {
     time: f64,
     rests: BTreeMap<(String, u64), Rest>,
     clips: BTreeMap<(String, Option<String>, String), Arc<SampledClip>>,
-    graphs: BTreeMap<String, Option<(Arc<GraphDef>, Arc<Rig>, Arc<AnimGraph>)>>,
+    graphs: BTreeMap<String, Option<(Arc<GraphDef>, ReadyGraph)>>,
     guests: BTreeMap<String, u64>,
     /// The object that has a cutscene, by the path of its file, and the level that this is of.
     owners: (u64, BTreeMap<String, Option<u64>>),
@@ -524,10 +524,11 @@ impl Work<'_> {
             figures.filter_map(model).collect::<Vec<_>>()
         });
         let figure = figures.into_iter().find_map(|(id, model)| {
-            let rig = self.session.model(&model.asset)?.rig.clone()?;
-            Some((id, model, rig))
+            let made = self.session.model(&model.asset)?.clone();
+            let rig = made.rig.clone()?;
+            Some((id, model, made, rig))
         });
-        let Some((figure, model, rig)) = figure else {
+        let Some((figure, model, made, rig)) = figure else {
             return;
         };
         let mut told = Vec::new();
@@ -554,7 +555,7 @@ impl Work<'_> {
                 weight: now.weight,
             }));
         }
-        let mut animation = self.usual(&model, &rig, role, time);
+        let mut animation = self.usual(&model, &made, &rig, role, time);
         for (name, weight) in shapes() {
             // A name that the figure does not have changes nothing, as in the game.
             let _ = animation.set_shape(name, Some(weight));
@@ -573,6 +574,7 @@ impl Work<'_> {
     fn usual(
         &mut self,
         model: &level_document::Model,
+        made: &Model,
         rig: &Arc<Rig>,
         role: &str,
         time: f64,
@@ -586,7 +588,7 @@ impl Work<'_> {
                 }
             }
             Some(level_document::Animation::Graph(graph)) => {
-                if let Some(animation) = self.graph(graph, model, rig, role, time) {
+                if let Some(animation) = self.graph(graph, model, made, role, time) {
                     return animation;
                 }
             }
@@ -599,7 +601,7 @@ impl Work<'_> {
         &mut self,
         asset: &str,
         model: &level_document::Model,
-        rig: &Arc<Rig>,
+        made: &Model,
         role: &str,
         time: f64,
     ) -> Option<Animation> {
@@ -618,7 +620,7 @@ impl Work<'_> {
                 .map_or("", |(folder, _)| folder)
                 .to_owned();
             let mut missing = false;
-            let rig = rig.with_clips_of(&def, |file| {
+            let rig = made.rig.as_ref()?.with_clips_of(&def, |file| {
                 let path = asset_db::catalog::resolve_uri(&folder, file);
                 let model = path.and_then(|path| self.reads.model(&path));
                 missing |= model.is_none();
@@ -629,14 +631,14 @@ impl Work<'_> {
                 // It may still be on its way.
                 return None;
             }
-            let made = rig.and_then(|rig| {
-                let graph = rig.compile(&def)?;
-                Ok((def.clone(), Arc::new(rig), graph))
+            let ready = rig.and_then(|rig| {
+                let graph = ReadyGraph::new(Arc::new(rig), &def, &made.document)?;
+                Ok((def.clone(), graph))
             });
-            self.known.graphs.insert(key.clone(), made.ok());
+            self.known.graphs.insert(key.clone(), ready.ok());
         }
-        let (_, rig, graph) = self.known.graphs.get(&key)?.as_ref()?;
-        let mut animation = Animation::with_graph(rig.clone(), graph.clone()).ok()?;
+        let (_, graph) = self.known.graphs.get(&key)?.as_ref()?;
+        let mut animation = Animation::with_graph(graph).ok()?;
         let sequence = &self.stage.sequence;
         let steps = (SETTLE / STEP) as u32;
         for step in (0..=steps).rev() {

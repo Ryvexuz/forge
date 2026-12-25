@@ -163,7 +163,9 @@ impl ViewPanel {
         if ui.is_rect_visible(rect) {
             let painter = ui.painter().with_clip_rect(rect);
             self.paint(&painter, ui, rect, session, viewport, picture.level);
-            cover(&painter, rect, picture.staging, Palette::of(ui));
+            if picture.staging.recording {
+                recording(&painter, rect, Palette::of(ui));
+            }
             if dragged
                 && let Some((view, at)) = viewport.view().zip(seen.under)
                 && let Some(at) = view.project(at)
@@ -418,54 +420,11 @@ impl ViewPanel {
     }
 }
 
-/// What a cutscene puts over the picture of its camera, as the game does.
-fn cover(painter: &Painter, rect: Rect, staging: &Staging, p: &Palette) {
-    if staging.recording {
-        let edge = Stroke::new(2.0, p.error);
-        let inside = studio_ui::egui::StrokeKind::Inside;
-        painter.rect_stroke(rect, 0.0, edge, inside);
-    }
-    let Some(over) = staging.cover() else {
-        return;
-    };
-    let bar = vec2(rect.width(), rect.height() * over.bars / 2.0);
-    if over.bars > 0.0 {
-        let below = pos2(rect.left(), rect.bottom() - bar.y);
-        for corner in [rect.min, below] {
-            painter.rect_filled(Rect::from_min_size(corner, bar), 0.0, Color32::BLACK);
-        }
-    }
-    let (color, share) = over.fade;
-    if share > 0.0 {
-        let [r, g, b] = color;
-        // As in colour codes, like everything in the interface of a game.
-        let [r, g, b, a] =
-            [r, g, b, share].map(|part| (part.clamp(0.0, 1.0) * 255.0).round() as u8);
-        let color = Color32::from_rgba_unmultiplied(r, g, b, a);
-        painter.rect_filled(rect, 0.0, color);
-    }
-    let mut bottom = rect.bottom() - rect.height() * 0.035;
-    let font = studio_ui::egui::FontId::proportional((rect.height() * 0.04).max(1.0));
-    for (who, text) in over.lines.iter().rev() {
-        let text = match who {
-            Some(who) => format!("{who}: {text}"),
-            None => text.clone(),
-        };
-        let mut job = studio_ui::egui::text::LayoutJob::simple(
-            text,
-            font.clone(),
-            Color32::WHITE,
-            rect.width() * 0.7,
-        );
-        job.halign = studio_ui::egui::Align::Center;
-        let shown = painter.layout_job(job);
-        bottom -= shown.size().y;
-        let at = pos2(rect.center().x, bottom);
-        let shade = Color32::from_black_alpha(180);
-        painter.galley_with_override_text_color(at + vec2(1.0, 1.0), shown.clone(), shade);
-        painter.galley(at, shown, Color32::WHITE);
-        bottom -= 8.0;
-    }
+/// Says that what somebody moves goes into a cutscene.
+fn recording(painter: &Painter, rect: Rect, p: &Palette) {
+    let edge = Stroke::new(2.0, p.error);
+    let inside = studio_ui::egui::StrokeKind::Inside;
+    painter.rect_stroke(rect, 0.0, edge, inside);
 }
 
 /// Fill `rect` with a picture.

@@ -265,13 +265,15 @@ impl LevelStage<'_> {
 
     fn look_through(&mut self, sequence: &Sequence, time: f64) {
         let view = sequence.view(time);
-        let seen = view.and_then(|view| {
-            let now = self.view_of(view.camera)?;
-            Some(match view.from {
-                Some((before, share)) => self.view_of(before)?.mixed(&now, share),
-                None => now,
-            })
-        });
+        // Before the first cut the game shows what its own camera sees.
+        let seen = self
+            .view_of(view.and_then(|view| view.camera))
+            .and_then(|now| {
+                Some(match view.and_then(|view| view.from) {
+                    Some((before, share)) => self.view_of(before)?.mixed(&now, share),
+                    None => now,
+                })
+            });
         self.staging.seen = seen;
         // Between two cameras there is none that somebody could move.
         let alone = view.filter(|view| view.from.is_none());
@@ -515,7 +517,7 @@ impl Stage for LevelStage<'_> {
                 add(format!("graph.{}", known.name), 1);
             }
         }
-        let properties = editor.components(id).map(|parts| parts.properties);
+        let properties = editor.components(id).map(|parts| parts.properties.clone());
         for (key, value) in properties.iter().flatten() {
             match value {
                 Value::Number(_) => add(format!("property.{key}"), 1),

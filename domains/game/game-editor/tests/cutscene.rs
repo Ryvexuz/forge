@@ -103,7 +103,13 @@ fn stage(name: &str, scene: &str, roles: &[(&str, u64)], body: &str) -> Stage {
         session.update();
     }
     assert_eq!(session.problems(), []);
-    let def = SequenceDef::from_json(&scene).unwrap();
+    let mut def = SequenceDef::from_json(&scene).unwrap();
+    // As the editor does it: files are named from the folder of the project.
+    def.files_mut(&mut |_, file| {
+        *file = asset_db::catalog::resolve_uri("scenes", file).ok_or("no such place")?;
+        Ok(())
+    })
+    .unwrap();
     let sequence = Sequence::new(def, |name| Err(format!("no {name}"))).unwrap();
     Stage {
         session,
@@ -151,8 +157,7 @@ impl Stage {
                 continue;
             };
             seen += 1;
-            // Every step would show nothing new.
-            if seen % 7 == 0 && now.time < now.length {
+            if now.time < now.length {
                 self.show(now.time);
                 each(self, &game, now.time);
             }
@@ -229,18 +234,12 @@ fn what_is_held_goes_with_the_hand_of_a_figure() {
             1e-3,
             &format!("the guard at {time}"),
         );
-        // The hand itself goes on for a step before the game takes hold of it.
-        let near_edge = [0.5, 1.5, 2.0]
-            .iter()
-            .any(|edge| (time - edge).abs() < 0.05);
-        if !near_edge {
-            same(
-                stage.at(3),
-                in_game(game, 3),
-                0.02,
-                &format!("the sword at {time}"),
-            );
-        }
+        same(
+            stage.at(3),
+            in_game(game, 3),
+            1e-3,
+            &format!("the sword at {time}"),
+        );
     });
     // Jumping to a time gives the same as going there.
     stage.show(1.0);

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use game_runtime::world::{Overlay, Show, View as GameView, lamps_of};
+use game_runtime::world::{Cover, CoverScreen, Overlay, Show, View as GameView, lamps_of};
 use gpu::scene::{Detail, SceneRenderer};
 use live_link::level_document::Terrain;
 use preview_stage::{PreviewStage, SheetStage};
@@ -27,6 +27,8 @@ struct Drawn {
     view: View,
     /// The camera of a cutscene, exactly as the game has it.
     seen: Option<GameView>,
+    /// What it puts over the picture.
+    cover: Option<Cover>,
     /// What a cutscene has another way than the level.
     act: u64,
     size: [u32; 2],
@@ -41,6 +43,8 @@ pub struct Stage {
     show: Show,
     /// Menus and displays of the running game.
     overlay: Overlay,
+    /// What a cutscene puts over the picture of its camera.
+    cover: CoverScreen,
     target: Picture,
     /// Whether the picture is of what the screen shows now.
     current: bool,
@@ -76,6 +80,7 @@ impl Stage {
             renderer: renderer(output)?,
             show: Show::default(),
             overlay: Overlay::default(),
+            cover: CoverScreen::default(),
             target: Picture::default(),
             current: false,
             drawn: None,
@@ -93,6 +98,7 @@ impl Stage {
         self.renderer = renderer(output)?;
         self.show = Show::default();
         self.overlay.forget();
+        self.cover.forget();
         self.generation = output.generation();
         self.target.renew();
         // Its texture went with the old device.
@@ -235,6 +241,7 @@ impl Stage {
             let now = Drawn {
                 view,
                 seen,
+                cover: screen.staging().cover().cloned(),
                 act: editor.act_changes(),
                 size,
                 changes: screen.changes(),
@@ -248,6 +255,11 @@ impl Stage {
                 let renderer = &mut self.renderer;
                 let done = self.show.frame(&picture, 0.0, |frame| {
                     renderer.render(frame, view, size.into())
+                });
+                let (ctx, format) = (renderer.context(), output.format());
+                let done = done.and_then(|()| match &now.cover {
+                    Some(cover) => (self.cover).draw(cover, ctx, format, view, size.into()),
+                    None => Ok(()),
                 });
                 self.drawn = Some(now);
                 done.map(|()| true)

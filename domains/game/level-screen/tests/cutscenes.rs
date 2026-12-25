@@ -3,8 +3,10 @@
 use std::fs;
 use std::time::{Duration, Instant};
 
-use foundation::vec::DVec3;
+use foundation::vec::{DVec3, Vec3};
 use game_editor::session::Session;
+use game_runtime::world::{GameOptions, STEP, View};
+use game_script::{SequenceHost as _, SequenceRequest};
 use level_screen::{Editor, LevelScreen, Request, ScreenOutput};
 use live_link::level_document::{
     Asset, AssetKind, Camera, Components, Entity, LevelDocument, Light, LightKind, Sequence,
@@ -346,8 +348,17 @@ fn a_role_offers_what_the_game_can_change_of_it() {
     };
     let mut h = open_with(&folder, INTRO, guard);
     edit(&mut h);
+    // The list of objects is higher up than that of the roles, and may have the same name.
+    let choose = |h: &mut Screen, role: &str| {
+        let all = h.nodes().iter();
+        let rows = all.filter(|node| node.role == Role::TreeItem && node.name == role);
+        let row = rows.map(|node| node.rect.center());
+        let row = row.max_by(|a, b| a.y.total_cmp(&b.y)).expect("the role");
+        assert!(row.y > view(h).bottom(), "{role} is a role at {row}");
+        h.click_at(row);
+    };
     let offered = |h: &mut Screen, role: &str| {
-        h.click(Role::TreeItem, role);
+        choose(h, role);
         h.settle();
         h.click(Role::ComboBox, "New Track For");
         h.settle();
@@ -373,13 +384,22 @@ fn a_role_offers_what_the_game_can_change_of_it() {
             "light.range"
         ]
     );
+    h.click(Role::Button, "Close Guard");
+    h.settle();
     assert_eq!(offered(&mut h, "Eye"), ["visible", "camera.fov"]);
+    h.click(Role::Button, "Open Guard");
+    h.settle();
 
-    // It begins with what the level has.
-    h.click(Role::TreeItem, "Guard");
+    // It begins with what the level has. The list is not high enough to show it at once.
+    choose(&mut h, "Guard");
     h.click(Role::ComboBox, "New Track For");
     h.settle();
     h.click(Role::ListBoxOption, "light.intensity");
+    h.settle();
+    assert_eq!(def(&mut h).roles[0].values[0].of, "light.intensity");
+    let search = h.find(Role::TextInput, "Search Tracks").rect.center();
+    h.click_at(search);
+    h.type_text("intensity");
     h.settle();
     let value = h.find(Role::SpinButton, "Guard light.intensity").number;
     assert_eq!(value, Some(2.0));
@@ -427,4 +447,102 @@ fn a_mark_can_be_made_and_saved_with_the_keyboard_beside_a_level() {
     assert!(!scene(&mut h).is_dirty());
     let text = fs::read_to_string(folder.0.join(FILE)).unwrap();
     assert_eq!(SequenceDef::from_json(&text).unwrap(), def(&mut h));
+}
+
+/// Two cameras that move, that of the game, and everything that covers a picture.
+const FILM: &str = r#"{
+    "format": "sequence", "version": 1, "length": 4,
+    "roles": [
+        {"name": "Guard", "position": [[[0, 0], [4, 3]], 0, 0], "turn": [0, [[0, 0], [4, 90]], 0]},
+        {"name": "Eye", "position": [[[0, 0], [4, 5]], 1, 6], "turn": [0, [[0, 0], [4, 50]], 8],
+         "values": [{"of": "camera.fov", "parts": [[[0, 40], [4, 20]]]}]}
+    ],
+    "cuts": [{"at": 0.4, "camera": "Eye"}, {"at": 1.5, "blend": 1}, {"at": 3, "camera": "Eye", "blend": 0.7}],
+    "lines": [{"at": 0.5, "length": 2, "who": "Guard", "text": "Who is there?"},
+              {"at": 1, "length": 1, "text": "Nobody"}],
+    "fade": [[0, 1], [1, 0], [3, 0.2], [4, 1]], "fade_color": [0.5, 0, 0.2],
+    "bars": [[0, 0], [2, 0.3]]
+}"#;
+
+/// Whoever works on a cutscene sees what players will see, at every time of it.
+#[test]
+fn the_editor_shows_what_the_game_shows() {
+    let folder = Folder::new("cut-same");
+    // The game has a camera of its own, which goes along with the guard.
+    let own = Camera {
+        fov: 70.0,
+        near: 0.2,
+        far: 500.0,
+        active: true,
+    };
+    let guard = Components {
+        camera: Some(own),
+        ..Components::default()
+    };
+    let mut h = open_with(&folder, FILM, guard);
+    let session = h.state.screen.session_mut();
+    let mut game = session.play(GameOptions::default()).unwrap();
+    edit(&mut h);
+    h.click(Role::Button, "Look Through the Camera");
+    h.settle();
+    let mut mixed = 0;
+    for tenth in 0..40 {
+        let time = f64::from(tenth) / 10.0;
+        // The game stands still at this time.
+        let request = SequenceRequest {
+            from: time,
+            speed: Some(0.0),
+            ..SequenceRequest::default()
+        };
+        game.world_mut().play_sequence(SCENE, request).unwrap();
+        for _ in 0..3 {
+            game.frame(STEP).unwrap();
+        }
+        assert_eq!(game.world().sequence(SCENE).unwrap().time, time);
+        go(&mut h, &format!("{time}s"));
+        let screen = &h.state.screen;
+        let (mine, theirs) = (screen.scene_view().expect("a camera"), game.picture().view);
+        let far = |a: Vec3, b: Vec3| (a - b).length();
+        let apart = |a: &View, b: &View| {
+            let places = far(a.eye, b.eye) + far(a.forward, b.forward) + far(a.up, b.up);
+            let lens = (a.fov_y - b.fov_y).abs() + (a.near - b.near).abs() + (a.far - b.far).abs();
+            places + lens
+        };
+        assert!(
+            apart(&mine, &theirs) < 1e-3,
+            "at {time}: {mine:?} {theirs:?}"
+        );
+        let cover = game.world().screen().cover();
+        let shown = screen.scene_cover().expect("a cutscene shows");
+        assert_eq!(
+            (shown.bars, &shown.lines),
+            (cover.bars, &cover.lines),
+            "at {time}"
+        );
+        assert_eq!(shown.fade.1, cover.fade.1, "at {time}");
+        // Nothing has no colour.
+        if cover.fade.1 > 0.0 {
+            assert_eq!(shown.fade.0, cover.fade.0, "at {time}");
+        }
+        let guard = game
+            .world()
+            .entities()
+            .get(GUARD)
+            .unwrap()
+            .world()
+            .translation;
+        assert!(
+            near(stands(&h, GUARD), DVec3::from(guard).to_array()),
+            "at {time}"
+        );
+        let eyes = [GUARD, EYE].map(|id| stands(&h, id));
+        let between = eyes
+            .iter()
+            .all(|eye| (DVec3::from(mine.eye) - *eye).length() > 0.05);
+        mixed += usize::from(between);
+    }
+    assert!(
+        (8..=18).contains(&mixed),
+        "{mixed} times between two cameras"
+    );
 }

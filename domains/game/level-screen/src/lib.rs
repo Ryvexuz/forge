@@ -11,7 +11,7 @@ use std::sync::Arc;
 use foundation::vec::{DVec3, Vec3};
 use game_editor::level_edit::{EditError, Viewport};
 use game_editor::session::{NavShown, Session};
-use game_runtime::world::{Cuts, Game};
+use game_runtime::world::{Cover, Cuts, Game, View};
 use game_script::LogLevel;
 use live_link::level_document::{
     AssetKind, Body, Collider, Components, Entity, Light, LightKind, MAX_AUTHORED_ENTITY_ID, Shape,
@@ -386,6 +386,16 @@ impl LevelScreen {
     /// The particle effects of the level as they go on in the 3D view.
     pub fn burning(&self) -> &Burning {
         &self.burning
+    }
+
+    /// What the camera of the cutscene sees at its time, while one is open and has a camera.
+    pub fn scene_view(&self) -> Option<View> {
+        self.staging.seen()
+    }
+
+    /// What the cutscene puts over the picture of that camera.
+    pub fn scene_cover(&self) -> Option<&Cover> {
+        self.staging.cover()
     }
 
     /// What of a cutscene the level shows now, if anything.
