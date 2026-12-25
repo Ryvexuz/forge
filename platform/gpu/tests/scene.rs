@@ -185,6 +185,12 @@ fn reflect_apart(
 /// Share of even light that one bounce off facets without any loss sends towards `v`. The rest
 /// meets more facets and leaves later.
 fn first_bounce(n: Vec3, v: Vec3, roughness: f32) -> f32 {
+    let whole = |l| reflect(n, v, l, [1.0; 3], 1.0, roughness)[0];
+    over_all(n, v, whole)
+}
+
+/// The sum over all directions above a surface.
+fn over_all(n: Vec3, v: Vec3, sent: impl Fn(Vec3) -> f32) -> f32 {
     let (tall, round) = (200, 200);
     let side = unit(std::array::from_fn(|k| {
         v[k] - n[k] * dot(n, v) + 1e-4 * n[(k + 1) % 3]
@@ -201,7 +207,7 @@ fn first_bounce(n: Vec3, v: Vec3, roughness: f32) -> f32 {
         for j in 0..round {
             let (sin, cos) = ((j as f32 + 0.5) / round as f32 * 2.0 * PI).sin_cos();
             let l = std::array::from_fn(|k| n[k] * z + (side[k] * cos + up[k] * sin) * s);
-            sum += reflect(n, v, l, [1.0; 3], 1.0, roughness)[0];
+            sum += sent(l);
         }
     }
     sum * 2.0 * PI / (tall * round) as f32

@@ -414,7 +414,8 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let open = min(baked_open, crevices(in.clip, in.world));
     let around = (hemisphere(s.normal, indirect.open) + indirect.bounce) * open;
     let shut = narrowed(s.n_dot_v, open, roughness);
-    let mirror = reflected(mirror_dir, roughness, indirect.open) * shut;
+    let lobe = above(leaning(mirror_dir, s, roughness, table), smooth_normal);
+    let mirror = reflected(lobe, roughness, indirect.open) * shut;
     let once = s.f0 * table.x + s.f90 * table.y;
     let again = scattered_again(s.f0, table);
     // What the surface layer sends back does not reach the matte body below it.
@@ -451,7 +452,9 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (has(COAT)) {
         let coat_rough = sqrt(c.alpha);
         let shine = split_at(coat_rough, c.n_dot_v);
-        let glow = reflected(reflect(-c.view, c.normal), coat_rough, indirect.open)
+        let coat_mirror = reflect(-c.view, c.normal);
+        let coat_lobe = above(leaning(coat_mirror, c, coat_rough, shine.xy), smooth_normal);
+        let glow = reflected(coat_lobe, coat_rough, indirect.open)
             * narrowed(c.n_dot_v, open, coat_rough);
         color = color * (1.0 - coat * schlick(c.f0, c.n_dot_v))
             + coat * (coat_light + glow * (c.f0 * shine.x + shine.y));

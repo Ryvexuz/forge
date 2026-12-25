@@ -475,6 +475,59 @@ fn a_panorama_lights_from_where_its_light_is_and_turns() {
 }
 
 #[test]
+fn rough_surfaces_reflect_what_a_sum_over_all_directions_says() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    // Brighter towards one side, evenly.
+    let light = |to: Vec3| 0.3 + 0.27 * to[0];
+    let (width, height) = (128, 64);
+    let pixels = (0..width * height).map(|i| {
+        let round = (((i % width) as f32 + 0.5) / width as f32 - 0.5) * 2.0 * PI;
+        let up = (0.5 - ((i / width) as f32 + 0.5) / height as f32) * PI;
+        [light([up.cos() * round.cos(), up.sin(), up.cos() * round.sin()]); 3]
+    });
+    let picture = Panorama {
+        width,
+        height,
+        pixels: pixels.collect(),
+    };
+    scene.renderer_mut().set_panorama(Some(&picture)).unwrap();
+    let camera = front(4.0);
+    let kinds = [0.3, 0.5, 0.7, 0.85, 1.0].map(|r| [(1.0, r), (0.0, r)]);
+    for (metallic, roughness) in kinds.into_iter().flatten() {
+        // White metal, or black plastic under brighter light.
+        let strength = 1.0 + 9.0 * (1.0 - metallic);
+        let mut env = surrounded(0.0);
+        env.sky.panorama.as_mut().unwrap().strength = strength;
+        let paint = factors([metallic; 3], metallic, roughness);
+        let model = File::new(&ball(48), &paint).read();
+        let id = scene.renderer_mut().add_model(&model).unwrap();
+        let image = shot(&mut scene, camera, &env, &[Placed::new(id, HERE)]);
+        for x in [36, 42, 50, 64, 78, 86, 92] {
+            let across = ((x as f32 + 0.5) / 128.0 * 2.0 - 1.0) * 0.5;
+            let ray = unit([across, 0.0, -1.0]);
+            let b = dot(camera.eye, ray);
+            let t = -b - (b * b - dot(camera.eye, camera.eye) + 1.0).sqrt();
+            let n: Vec3 = std::array::from_fn(|k| camera.eye[k] + ray[k] * t);
+            let v = ray.map(|v| -v);
+            let mut sent = over_all(n, v, |l| {
+                light(l) * reflect(n, v, l, [metallic; 3], metallic, roughness)[0]
+            });
+            // Later bounces come from all sides, and plastic takes nearly all of them.
+            let later = metallic * (1.0 - first_bounce(n, v, roughness));
+            sent += later * (0.3 + 0.27 * n[0] * 2.0 / 3.0);
+            let expected = shown([sent * strength; 3])[1];
+            let got = f32::from(image.pixel(x, 64)[1]);
+            assert!(
+                (got - expected).abs() <= 4.0,
+                "metallic {metallic} roughness {roughness} at {x}: {got} not {expected}"
+            );
+        }
+        scene.renderer_mut().remove_model(id);
+    }
+}
+
+#[test]
 fn a_clear_backdrop_leaves_the_rest_transparent() {
     let _gpu = serial();
     let mut scene = capture(&World::default());

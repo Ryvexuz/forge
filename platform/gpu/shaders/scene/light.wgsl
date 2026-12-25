@@ -310,6 +310,25 @@ fn hemisphere(dir: vec3<f32>, open: f32) -> vec3<f32> {
     return (light.rgb * (g.surround.z * open) + g.ground.rgb * light.a) * g.ground.w;
 }
 
+// Where most of what a rough surface reflects comes from. The rougher, the closer to the normal,
+// as light at a low angle is weaker and hidden by more facets. The Fresnel effect favours that
+// light, so its share in the reflection takes from the lean. Fitted to integrals over the GGX lobe
+// under three photographed surroundings, where what is found there is about 30 % closer to them than
+// what the mirror direction finds.
+fn leaning(mirror_dir: vec3<f32>, s: Lit, roughness: f32, table: vec2<f32>) -> vec3<f32> {
+    let grazing = s.f90 * table.y;
+    let steady_part = dot(s.f0, vec3<f32>(1.0 / 3.0)) * table.x;
+    let share = grazing / max(grazing + steady_part, 1e-6);
+    let lean = pow(roughness, 1.2 + 2.0 * s.n_dot_v) * (1.0 - share);
+    return normalize(mix(mirror_dir, s.normal, lean));
+}
+
+// Relief, and smooth normals at an outline, can turn a reflection to below the surface that carries
+// it. Light cannot come from there, so take it from the horizon.
+fn above(dir: vec3<f32>, face: vec3<f32>) -> vec3<f32> {
+    return normalize(dir - face * min(dot(dir, face), 0.0));
+}
+
 // The surroundings as a mirror of the given roughness would show them.
 fn reflected(dir: vec3<f32>, roughness: f32, open: f32) -> vec3<f32> {
     let light = mirrored(dir, roughness);
