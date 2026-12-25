@@ -109,6 +109,22 @@ end
 - With `"root_motion": { "joint": "hips" }` the figure stays in place, and
   `entity:animation_motion()` says how fast its clips would carry it, for the script to set
   `entity.velocity`. It is one step old.
+- A state can find its movement by itself in long recordings, by what fits best to how the figure stands and to where it is
+  to go. This is known as motion matching. The clips need no names for what happens in them, only starts, stops, turns and
+  walking about at different speeds, with the way that the actor went in the root joint:
+
+  ```json
+  "root_motion": { "joint": "hips" },
+  "searches": [{ "name": "on foot", "clips": ["take 1", "take 2"], "joints": ["foot_l", "foot_r"],
+                 "velocity": ["x", "z"], "turn": "turn" }],
+  "machines": [{ "name": "body", "entry": "moves", "states": [{ "name": "moves", "search": "on foot" }] }]
+  ```
+
+  Scripts set the numbers `x` and `z`, how fast it is to go in its own space, and `turn`, how many degrees it is to turn
+  from where it looks, and move the entity as `entity:animation_motion()` says. `"path"` is how much the way counts against
+  the pose (1), `"half_life"` in how many seconds it is half way to a new speed (0.15), `"every"` how often it looks
+  (0.1 s), `"blend"` how long the old movement fades (0.25 s), and `"steer"` by how many degrees a second its turns are
+  corrected (25). A look through an hour of recordings takes about 0.1 ms, and a step of a figure with 65 joints about 0.01 ms.
 - A shape counts as a joint called `shape NAME` that hangs on the joint that holds most of what it
   moves. So a layer with a `mask` for the head has the face too, and one for `shape smile` nothing
   else. Clips for another figure bring along the shapes that both have. `entity:set_shape("smile", 0.8)`

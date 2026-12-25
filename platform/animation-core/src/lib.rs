@@ -26,6 +26,7 @@ mod inertial;
 pub mod math;
 mod motion;
 pub mod retarget;
+mod seek;
 pub mod skeleton;
 pub mod spring_damper;
 pub mod squad;

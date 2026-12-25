@@ -190,6 +190,7 @@ fn graph() -> GraphDef {
             rotation: true,
         }),
         feet: Vec::new(),
+        searches: Vec::new(),
         dangle: Vec::new(),
         joints: Default::default(),
     }

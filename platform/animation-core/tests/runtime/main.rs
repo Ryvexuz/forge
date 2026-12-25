@@ -14,4 +14,5 @@ mod limbs;
 mod machine;
 mod retarget;
 mod root;
+mod search;
 mod support;

@@ -17,6 +17,7 @@ pub struct GraphDef {
     pub parameters: Vec<ParameterDef>,
     pub clips: Vec<ClipDef>,
     pub blend_spaces: Vec<BlendSpaceDef>,
+    pub searches: Vec<SearchDef>,
     pub machines: Vec<MachineDef>,
     /// The first layer is the base; later layers go on top of it in order.
     pub layers: Vec<LayerDef>,
@@ -128,8 +129,53 @@ pub struct BlendSpaceDef {
     pub samples: Vec<BlendSampleDef>,
 }
 
+/// Recorded movement in which a figure finds by itself what fits best to how it stands and to where
+/// it is to go (motion matching). It needs root motion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchDef {
+    pub name: String,
+    pub clips: Vec<String>,
+    /// What has to fit when it goes from one moment to another, such as the feet.
+    pub joints: Vec<String>,
+    /// Float parameters: where it is to go, along x and z of the figure, in metres per second.
+    pub velocity: [String; 2],
+    /// A float parameter: how many degrees it is to turn about y from where it looks now. Without
+    /// one it goes on looking where it does.
+    pub turn: Option<String>,
+    /// How much the way counts against how well the pose fits.
+    pub path: f64,
+    /// Seconds in which it is half way to a new speed.
+    pub half_life: f64,
+    /// Seconds from one look to the next.
+    pub every: f64,
+    /// Seconds in which the old movement fades after a jump.
+    pub blend: f64,
+    /// No clip turns by exactly what is wanted. So many degrees in a second are added at most while
+    /// it moves.
+    pub steer: f64,
+}
+
+impl SearchDef {
+    pub fn new(name: &str, velocity: [&str; 2]) -> Self {
+        Self {
+            name: name.to_owned(),
+            clips: Vec::new(),
+            joints: Vec::new(),
+            velocity: velocity.map(str::to_owned),
+            turn: None,
+            path: 1.0,
+            half_life: 0.15,
+            every: 0.1,
+            blend: 0.25,
+            steer: 25.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MotionDef {
+    /// By the name of a [`SearchDef`].
+    Search(String),
     Clip(String),
     BlendSpace(String),
     Machine(String),
@@ -480,6 +526,7 @@ fn parse_state(path: String, value: &JsonValue) -> Result<StateDef, AnimError> {
             "name",
             "clip",
             "blend_space",
+            "search",
             "machine",
             "speed",
             "speed_param",
@@ -489,13 +536,14 @@ fn parse_state(path: String, value: &JsonValue) -> Result<StateDef, AnimError> {
     let motions = [
         o.optional_string("clip")?.map(MotionDef::Clip),
         o.optional_string("blend_space")?.map(MotionDef::BlendSpace),
+        o.optional_string("search")?.map(MotionDef::Search),
         o.optional_string("machine")?.map(MotionDef::Machine),
     ];
     let mut motions = motions.into_iter().flatten();
     let (Some(motion), None) = (motions.next(), motions.next()) else {
         return Err(bad(
             &o.path,
-            "give exactly one of \"clip\", \"blend_space\" or \"machine\"",
+            "give exactly one of \"clip\", \"blend_space\", \"search\" or \"machine\"",
         ));
     };
     let mut at = None;
@@ -668,6 +716,43 @@ fn parse_layer(path: String, value: &JsonValue) -> Result<LayerDef, AnimError> {
     })
 }
 
+fn parse_search(path: String, value: &JsonValue) -> Result<SearchDef, AnimError> {
+    let known = [
+        "name",
+        "clips",
+        "joints",
+        "velocity",
+        "turn",
+        "path",
+        "half_life",
+        "every",
+        "blend",
+        "steer",
+    ];
+    let o = Object::new(value, path, &known)?;
+    let names = |key: &str| {
+        let list = o.list(key)?.into_iter();
+        list.map(|(p, v)| string(v, &p))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let velocity: [String; 2] = names("velocity")?
+        .try_into()
+        .map_err(|_| bad(&o.at("velocity"), "expected two parameters, for x and z"))?;
+    let usual = SearchDef::new(&o.string("name")?, ["", ""]);
+    Ok(SearchDef {
+        clips: names("clips")?,
+        joints: names("joints")?,
+        velocity,
+        turn: o.optional_string("turn")?,
+        path: o.number_or("path", usual.path)?,
+        half_life: o.number_or("half_life", usual.half_life)?,
+        every: o.number_or("every", usual.every)?,
+        blend: o.number_or("blend", usual.blend)?,
+        steer: o.number_or("steer", usual.steer)?,
+        ..usual
+    })
+}
+
 fn parse_foot(path: String, value: &JsonValue) -> Result<FootDef, AnimError> {
     let o = Object::new(value, path, &["joint", "reach"])?;
     Ok(FootDef {
@@ -768,8 +853,27 @@ fn write_blend_space(b: &BlendSpaceDef) -> JsonValue {
     ]))
 }
 
+fn write_search(s: &SearchDef) -> JsonValue {
+    let mut o = object([
+        ("name", text(&s.name)),
+        ("clips", array(&s.clips, |c| text(c))),
+        ("joints", array(&s.joints, |j| text(j))),
+        ("velocity", array(&s.velocity, |v| text(v))),
+        ("path", num(s.path)),
+        ("half_life", num(s.half_life)),
+        ("every", num(s.every)),
+        ("blend", num(s.blend)),
+        ("steer", num(s.steer)),
+    ]);
+    if let Some(turn) = &s.turn {
+        o.insert("turn".into(), text(turn));
+    }
+    JsonValue::Object(o)
+}
+
 fn write_state(s: &StateDef) -> JsonValue {
     let (key, motion) = match &s.motion {
+        MotionDef::Search(name) => ("search", name),
         MotionDef::Clip(name) => ("clip", name),
         MotionDef::BlendSpace(name) => ("blend_space", name),
         MotionDef::Machine(name) => ("machine", name),
@@ -896,6 +1000,7 @@ impl GraphDef {
                 "parameters",
                 "clips",
                 "blend_spaces",
+                "searches",
                 "machines",
                 "layers",
                 "root_motion",
@@ -944,6 +1049,7 @@ impl GraphDef {
             parameters: items!("parameters", parse_parameter),
             clips: items!("clips", parse_clip_def),
             blend_spaces: items!("blend_spaces", parse_blend_space),
+            searches: items!("searches", parse_search),
             machines: items!("machines", parse_machine),
             layers: items!("layers", parse_layer),
             root_motion,
@@ -971,6 +1077,9 @@ impl GraphDef {
                 ("rotation", flag(r.rotation)),
             ]);
             o.insert("root_motion".into(), JsonValue::Object(root));
+        }
+        if !self.searches.is_empty() {
+            o.insert("searches".into(), array(&self.searches, write_search));
         }
         if !self.feet.is_empty() {
             let foot = |f: &FootDef| {
