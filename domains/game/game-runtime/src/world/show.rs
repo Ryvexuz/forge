@@ -3,7 +3,7 @@
 //! The renderer reads the models of a level itself. This keeps the ones that the next level uses
 //! too, and says once for each level what is not in the picture; see [`Show::take_notes`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,6 +23,7 @@ use super::map::Area;
 use super::models::{Model, Rows};
 use super::picture::Picture;
 use super::project::LoadedLevel;
+use super::puffs::Puffs;
 
 /// The renderer's daylight in terms of the format's default sun, which has intensity 3.
 const SUN: f32 = 1.6;
@@ -66,6 +67,7 @@ pub struct Show {
     /// Where each entity was last drawn, and for how many images it has been there.
     stood: BTreeMap<EntityId, (Rows, u8)>,
     lights: Vec<PointLight>,
+    puffs: Puffs,
     notes: Vec<String>,
 }
 
@@ -100,8 +102,40 @@ impl Show {
         };
         self.set_sky(sky.map(|bytes| &**bytes), renderer)
             .map_err(|e| format!("the sky: {e}"))?;
+        self.sync_pictures(level, renderer);
         self.level = Some(level.clone());
         Ok(())
+    }
+
+    /// The pictures of the level's particles. Those without one are soft dots.
+    fn sync_pictures(&mut self, level: &LoadedLevel, renderer: &mut SceneRenderer) {
+        let effects = level.effects.values();
+        let names: BTreeSet<&String> = effects.flat_map(|e| e.pictures.values()).collect();
+        let mut pictures = Vec::new();
+        for name in names {
+            let bytes = level.textures.get(name);
+            let read = (bytes.ok_or_else(|| "it is not loaded".to_owned()))
+                .and_then(|bytes| gpu::scene::Picture::from_file(bytes));
+            match read {
+                Ok(picture) => pictures.push((name.as_str(), Arc::new(picture))),
+                Err(error) => self.notes.push(format!("texture `{name}`: {error}")),
+            }
+        }
+        let known = pictures.iter().map(|(name, picture)| (*name, picture));
+        for (name, error) in self.puffs.set_pictures(known, renderer) {
+            self.notes.push(format!("texture `{name}`: {error}"));
+        }
+    }
+
+    /// Uploads the pictures of particles that the renderer does not have yet and frees those not
+    /// used any more. Returns the ones that it refused. For editors, like [`Self::set_models`].
+    pub fn set_pictures<'a>(
+        &mut self,
+        pictures: impl Iterator<Item = (&'a str, &'a Arc<gpu::scene::Picture>)>,
+        renderer: &mut SceneRenderer,
+    ) -> Vec<(String, String)> {
+        self.level = None;
+        self.puffs.set_pictures(pictures, renderer)
     }
 
     /// Uploads the models that the renderer does not have yet and frees those not used any more.
@@ -242,6 +276,7 @@ impl Show {
         self.ground.clear();
         self.surrounded = false;
         self.stood.clear();
+        self.puffs.forget();
     }
 
     /// What is in the level but not in the picture.
@@ -339,8 +374,11 @@ impl Show {
             near: view.near,
             parallel: None,
         };
+        self.puffs.collect(&picture.effects, view);
         draw(&Frame {
             time: seconds,
+            particles: &self.puffs.clouds(),
+            ribbons: &self.puffs.trails(),
             models: &models,
             instances: &self.tiles,
             lights: &self.lights,
