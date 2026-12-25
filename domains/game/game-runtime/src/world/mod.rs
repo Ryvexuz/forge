@@ -21,6 +21,7 @@ mod far;
 mod feet;
 mod floor;
 mod game;
+mod goals;
 mod ground;
 mod input;
 mod joints;

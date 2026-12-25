@@ -12,12 +12,12 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{
-    AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost, ClockHost,
-    Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
-    JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel, LookHost, MeetHost, Menu,
-    MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText,
-    ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost, Side, SightHost, SoundRequest,
-    Spawned, StingerRequest,
+    AimHost, AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost,
+    ClockHost, Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion,
+    GraphValue, JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel, LookHost,
+    MeetHost, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
+    ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost, Side,
+    SightHost, SoundRequest, Spawned, StingerRequest,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -617,6 +617,7 @@ impl World {
             events.extend(animation.take_events().into_iter().map(|event| (id, event)));
         }
         self.carry()?;
+        self.follow_goals()?;
         Ok(events)
     }
 
@@ -1006,6 +1007,10 @@ impl GameHost for World {
     }
 
     fn limp(&mut self) -> Option<&mut dyn LimpHost> {
+        Some(self)
+    }
+
+    fn aiming(&mut self) -> Option<&mut dyn AimHost> {
         Some(self)
     }
 

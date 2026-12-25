@@ -131,6 +131,9 @@ end
 - With `stiff` its joints get muscles: springs toward the pose that the figure would be in, as strong as limbs of that
   size and weight need, some 100 newton metres in a knee of 70 kg. `entity:flinch()` needs no bodies. Every limb
   has a spring about its joint, on top of the clips and graphs. A blow is over in about a second, and no saved game has it.
+- [Heads look at things and hands hold on to them](../../../../platform/game-script/README.md#looking-aiming-and-holding-on)
+  on top of all that. In each step a figure looks where its targets are after everything has moved, first for what aims,
+  then for hands. A hand is put in place after feet and hips are, so it stays on a rail while its owner climbs a stair.
 - [Swords, riders and crates](../../../../platform/game-script/README.md#carrying-things) go along with a joint or
   with a whole entity. After each step they are where the pose has the joint, and in each picture exactly where
   the figure is drawn. What is carried is so in saved games and in parts of the level that sleep, and is loaded where
