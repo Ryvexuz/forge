@@ -272,6 +272,7 @@ Over 100 ± 20 ms with 5 % loss, from the tests in [tests/world/net](../tests/wo
 | Walking, turning and jumping on the ground, over a step and along a wall, 30 s | no correction in 885 comparisons |
 | Standing and walking on a platform that moves at up to 3 m/s | no correction in 405 comparisons |
 | Three players who run into each other, a crate and platforms at 5 m/s, 30 s each | 4 to 43 corrections in 911 to 938 comparisons, 9 to 31 cm on average, 1.8 m at most (a jump that did not happen) |
+| Three walkers on [large ground](STREAMING.md) that loads at other times for everybody, at up to 10 m/s for 50 s, also in a level in parts | never more than 8.4 cm beside the way they went at the server; 1 correction of a player in 2,496 comparisons |
 | Something at a steady 3 m/s, seen from a client | 4.98 to 5.13 cm in every step instead of 5 |
 | 100 shots at something half a metre wide at 6 m/s | 91 hit; 99 over 50 ± 10 ms; 1 to 4 without looking back |
 
