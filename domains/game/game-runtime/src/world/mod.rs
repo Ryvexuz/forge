@@ -32,8 +32,8 @@ mod state;
 mod window;
 
 pub use bank::{
-    BankPart, BusSnapshot, LevelSoundBanks, MusicBank, MusicLayerDef, MusicPlaylistDef,
-    MusicSegmentDef, MusicStateDef, MusicTransitionDef, SnapshotDef, SoundBank,
+    BUSES, BankPart, BusSnapshot, LevelSoundBanks, MusicBank, MusicLayerDef, MusicPlaylistDef,
+    MusicSegmentDef, MusicStart, MusicStateDef, MusicTransitionDef, SnapshotDef, SoundBank,
 };
 pub use effects::LoadedEffect;
 pub use entities::{Entities, Entity};

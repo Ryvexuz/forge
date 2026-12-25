@@ -18,9 +18,11 @@ use live_link::level_document::{Asset, AssetKind, LevelDocument};
 
 mod edit;
 mod music;
+mod play;
 mod write;
 
 pub use edit::BankPart;
+pub use play::{BUSES, MusicStart};
 
 /// Hard limits guarding untrusted `.bsbank` JSON files.
 const MAX_EVENTS: usize = 1_024;

@@ -228,3 +228,60 @@ fn music_keeps_its_bars_whatever_rate_its_file_has() {
     let rule = bank.music.transitions[0].rule(48_000, |_| Some(clip(44_100)));
     assert_eq!(rule.bridge.unwrap().length_frames, 96_000);
 }
+
+#[test]
+fn music_and_mixer_states_do_what_the_bank_says() {
+    use game_audio::{AudioEngine, BusId, EngineConfig, MusicSystem};
+    use game_runtime::world::MusicStart;
+
+    const SR: u32 = 48_000;
+    let bank = bank();
+    let music = &bank.music;
+    assert_eq!(music.segments_of("danger"), ["fight"]);
+    assert_eq!(music.segments_of("peace"), ["calm", "fight"]);
+    assert_eq!(music.segments_of("all"), ["calm", "fight"]);
+    assert_eq!(music.segments_of("calm"), ["calm"]);
+    assert!(music.segments_of("no such music").is_empty());
+
+    let mut config = EngineConfig::default();
+    config.mixer.reverb.wet_level = 0.0;
+    config.mixer.limiter.enabled = false;
+    config.mixer.ducking.enabled = false;
+    let mut engine = AudioEngine::new_offline(config);
+    let loudness = |engine: &mut AudioEngine| {
+        engine.render_frames(1_000).unwrap();
+        engine.take_peak();
+        engine.render_frames(1_000).unwrap();
+        engine.take_peak()
+    };
+    let mut system = MusicSystem::new(SR, 1);
+    let limits = AudioLimits::for_memory();
+    let clip = SoundData::from_interleaved_f32(vec![0.1; 4 * SR as usize], SR, 2, &limits);
+    let clip = clip.unwrap().into_shared();
+    for segment in music.segments.values() {
+        let piece = segment.piece(SR, |_| Some(clip.clone()));
+        system.add_segment(piece.expect("all its sounds are there"));
+    }
+    let play = |name, system: &mut MusicSystem, engine: &mut AudioEngine| {
+        let how = MusicStart::default();
+        music.play(name, how, system, engine).unwrap();
+        system.update(engine.frame(), 960, engine).unwrap();
+    };
+    play("danger", &mut system, &mut engine);
+    assert_eq!(system.current_segment_id(), Some("fight"));
+    // The drums come in with the tension: 0.9 is six sevenths between 0.3 and 1.
+    let heard = loudness(&mut engine);
+    assert!((heard - 0.1 * (0.8 + 6.0 / 7.0)).abs() < 1e-3, "{heard}");
+    // It goes on where it is, and does not begin again.
+    play("danger", &mut system, &mut engine);
+    assert_eq!(system.position(engine.frame()), Some(("fight", 2_000)));
+    assert_eq!(system.next(), None);
+
+    bank.snapshots["cave"]
+        .apply(Some(0.0), &mut engine)
+        .unwrap();
+    assert_eq!(loudness(&mut engine), 0.0, "the music is mute");
+    engine.play_memory(clip, BusId::Effects, 1.0).unwrap();
+    let heard = loudness(&mut engine);
+    assert!((heard - 0.06).abs() < 1e-3, "{heard}");
+}
