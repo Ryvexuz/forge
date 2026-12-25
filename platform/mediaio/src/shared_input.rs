@@ -142,7 +142,7 @@ mod tests {
     fn open(path: &std::path::Path, own_handle: bool) -> Demuxer {
         Demuxer::open_reading(
             path,
-            &DecodeLimits::default(),
+            &DecodeLimits::standard_4k(),
             DemuxerOptions::default(),
             own_handle,
         )

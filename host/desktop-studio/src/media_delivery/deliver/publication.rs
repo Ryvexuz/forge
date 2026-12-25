@@ -1,7 +1,6 @@
 //! Publish verified files in their destination directories. Retire an old
 //! manifest first, install the new one last, and never remove a recovery copy
 //! on a failed restore. The files may live on different filesystems.
-use foundation::path::Canonical as _;
 use super::{
     DELIVERY_STAGING_SUFFIX, DeliveryError, DeliveryPhase, NEXT_DELIVER_STAGE, STAGING_ATTEMPTS,
     is_link, sha256_file, sha256_file_cancellable, validate_output_path,
@@ -639,6 +638,7 @@ impl Drop for Staged {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foundation::path::Canonical as _;
 
     const ROLES: [&str; 3] = ["movie", "wav", "manifest"];
 

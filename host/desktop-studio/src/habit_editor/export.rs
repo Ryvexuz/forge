@@ -2,7 +2,6 @@
 //! an executable selected by the level, project directory or search path.
 use super::*;
 use crate::background_actions::{FileRevision, StagingPlan, output_revision};
-use foundation::path::Canonical as _;
 use mediaio::{audio::AudioSampleFormat, ffmpeg_native::FfmpegNative, limits::DecodeLimits};
 use std::process::Command;
 
@@ -221,6 +220,7 @@ fn staged_files(dir: &Path) -> Result<std::collections::BTreeMap<PathBuf, FileRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foundation::path::Canonical as _;
     use game_runtime::play::{GAME_HEIGHT, GAME_WIDTH};
 
     // The existing three stereo frames from game-editor/tests/portable.rs.

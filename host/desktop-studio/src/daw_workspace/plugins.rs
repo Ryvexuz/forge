@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -13,7 +13,6 @@
 //! - structured JSON responses and actionable offline/provider errors that never crash
 //!   the MCP server.
 
-use foundation::path::Canonical as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -1567,6 +1566,7 @@ impl Drop for GeneratedSet {
 #[cfg(test)]
 mod generated_set {
     use super::*;
+    use foundation::path::Canonical as _;
     use agent_api::asset_gen::AssetGenArtifactKind;
 
     struct Site(PathBuf);

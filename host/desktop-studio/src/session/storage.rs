@@ -1,9 +1,9 @@
 //! Shared by normal Studio saves and automatic recovery copies.
 //! An observed project is replaceable only at its observed revision.
-use foundation::path::Canonical as _;
 use super::{MAX_FILE_BYTES, StudioSessionData, archive};
 use crate::agent_studio_tools::access::FilePolicy;
 use foundation::file_id::FileId;
+use foundation::path::Canonical as _;
 use foundation::sha256::sha256;
 use std::{
     cell::RefCell,
@@ -635,7 +635,10 @@ mod tests {
 
         let project = ProjectPath::resolve(&target, false).unwrap();
         let err = projects
-            .save(project, &StudioSessionData::default())
+            .save(
+                project,
+                &StudioSessionData::from_text("BSSESSION 1\n").unwrap(),
+            )
             .unwrap_err();
         assert!(err.contains(CHANGED), "{err}");
         assert_eq!(fs::read(&target).unwrap(), payload);

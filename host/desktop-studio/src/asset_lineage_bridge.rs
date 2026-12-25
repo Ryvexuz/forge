@@ -9,7 +9,6 @@
 //!    strict path-traversal and symlink rejection, and fail-closed tamper detection before
 //!    mutating the destination `AssetDb`.
 
-use foundation::path::Canonical as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -3065,6 +3064,7 @@ fn escape_dot_string(s: &str) -> String {
 #[cfg(test)]
 mod import_tests {
     use super::*;
+    use foundation::path::Canonical as _;
 
     struct Fixture {
         root: PathBuf,

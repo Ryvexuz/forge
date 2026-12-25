@@ -643,10 +643,10 @@ pub struct Demuxer {
     eof: bool,
     /// Set where FFmpeg reads through our own handle. Dropped after `fmt_ctx`
     /// is closed.
-    input: Option<SharedInput>,
+    _input: Option<SharedInput>,
 }
 
-// SAFETY: `Demuxer` uniquely owns `fmt_ctx`, `pkt`, `bsfs`, and `input`; `ff` is `&'static`.
+// SAFETY: `Demuxer` uniquely owns `fmt_ctx`, `pkt`, `bsfs`, and `_input`; `ff` is `&'static`.
 unsafe impl Send for Demuxer {}
 
 impl Demuxer {
@@ -734,7 +734,7 @@ impl Demuxer {
             bsfs: Vec::new(),
             pending: VecDeque::new(),
             eof: false,
-            input,
+            _input: input,
         };
 
         // SAFETY: Populates stream info on opened input `AVFormatContext`.
