@@ -8,13 +8,13 @@
 use crate::fracture::Bond;
 use crate::mass_props::{MassProps, merge};
 use crate::material::Breakable;
-use crate::stress::{Joint, Node, loading};
+use crate::stress::{Joint, Node, Six, loading};
 use crate::support_graph::SupportGraph;
 use foundation::mat::Mat3;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
-use game_physics::{BodySpec, BodyType, ContactEvent, Error, Id, MassFrame, Shape, World};
+use game_physics::{BodySpec, BodyType, ContactEvent, Error, Id, Layer, MassFrame, Shape, World};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -31,6 +31,10 @@ pub struct Limits {
     pub distance: f32,
     /// How long fading takes, in seconds.
     pub fade: f32,
+    /// Puts debris on this layer instead of its material's. A layer matrix
+    /// that keeps the layer from colliding with itself makes rubble far
+    /// cheaper: small pieces then meet only the world and large chunks.
+    pub debris_layer: Option<Layer>,
 }
 
 impl Default for Limits {
@@ -41,6 +45,7 @@ impl Default for Limits {
             lifetime: 30.0,
             distance: 150.0,
             fade: 1.0,
+            debris_layer: None,
         }
     }
 }
@@ -103,6 +108,10 @@ struct Object {
     /// Bonds on each chunk, with the chunk at the other end.
     links: Vec<Vec<(usize, usize)>>,
     volume: f64,
+    /// Pieces without children under each piece.
+    leaves: Vec<usize>,
+    /// How far each chunk gave when its load was last worked out.
+    give: Vec<Six>,
 }
 
 struct Cluster {
@@ -227,20 +236,9 @@ impl Object {
                 at = pieces[piece].parent;
             }
         }
-        let size = |piece: usize| {
-            let mut stack = vec![piece];
-            let mut leaves = 0;
-            while let Some(p) = stack.pop() {
-                if pieces[p].children.is_empty() {
-                    leaves += 1;
-                }
-                stack.extend_from_slice(&pieces[p].children);
-            }
-            leaves
-        };
         let whole: BTreeSet<usize> = held
             .iter()
-            .filter(|&(&piece, &count)| size(piece) == count)
+            .filter(|&(&piece, &count)| self.leaves[piece] == count)
             .map(|(&piece, _)| piece)
             .collect();
         whole
@@ -375,7 +373,20 @@ impl Destruction {
             .iter()
             .map(|&p| asset.shape.pieces[p].mass.volume)
             .sum();
+        // Children come after their parents.
+        let pieces = &asset.shape.pieces;
+        let mut leaves: Vec<usize> = pieces
+            .iter()
+            .map(|p| usize::from(p.children.is_empty()))
+            .collect();
+        for i in (0..pieces.len()).rev() {
+            if let Some(parent) = pieces[i].parent {
+                leaves[parent] += leaves[i];
+            }
+        }
         let entry = Object {
+            leaves,
+            give: vec![Six::default(); chunks.len()],
             asset,
             graph,
             chunks,
@@ -725,7 +736,11 @@ impl Destruction {
                     which.push(bond);
                 }
             }
-            let loads = loading(&nodes, &joints, tension, shear);
+            let mut give: Vec<Six> = cluster.chunks.iter().map(|&c| object.give[c]).collect();
+            let loads = loading(&nodes, &joints, &mut give, tension, shear);
+            for (&c, give) in cluster.chunks.iter().zip(give) {
+                object.give[c] = give;
+            }
             let worst = loads.iter().copied().fold(0.0, f64::max);
             if worst <= 1.0 {
                 continue;
@@ -871,11 +886,16 @@ impl Destruction {
                 mass: mass.mass as f32,
             }
         };
+        let debris = !anchored && mass.volume < entry.volume * f64::from(self.limits.debris_share);
         let mut spec = BodySpec::new(shape, body_type, from.transform.translation);
         spec.transform = from.transform;
         spec.friction = material.friction;
         spec.bounce = material.bounce;
-        spec.layer = material.layer;
+        spec.layer = self
+            .limits
+            .debris_layer
+            .filter(|_| debris)
+            .unwrap_or(material.layer);
         if !anchored {
             let frame = mass_frame(&mass);
             let centre = to_world(&from.transform, wide(frame.centre));

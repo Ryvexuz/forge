@@ -9,7 +9,7 @@ use crate::quickhull;
 use crate::triangulate::triangulate;
 use foundation::vec::{DVec3, Vec3};
 use game_physics::Shape;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -595,11 +595,33 @@ fn mass_of(shard: &Shard, density: f64) -> MassProps {
 /// Hulls this much larger than what they cover are split further.
 const CONCAVE: f64 = 1.15;
 const MAX_HULLS: usize = 24;
+/// A hull of more points than this is thinned: collision cost grows with them.
+const MAX_HULL_POINTS: usize = 64;
+
+/// The points furthest out towards each point on the surface of a 5 × 5 × 5
+/// grid: 98 at most, whose hull is within a few percent of the whole one.
+fn outermost(points: &[DVec3]) -> Vec<[f64; 3]> {
+    if points.len() <= MAX_HULL_POINTS {
+        return points.iter().map(|p| p.to_array()).collect();
+    }
+    let mut kept = BTreeSet::new();
+    for i in 0..125 {
+        let step = [i % 5, i / 5 % 5, i / 25].map(|k| f64::from(k) - 2.0);
+        if step.iter().all(|s| s.abs() < 2.0) {
+            continue;
+        }
+        let towards = DVec3::from_array(step);
+        let furthest = (0..points.len())
+            .max_by(|&a, &b| points[a].dot(towards).total_cmp(&points[b].dot(towards)));
+        kept.extend(furthest);
+    }
+    kept.into_iter().map(|i| points[i].to_array()).collect()
+}
 
 /// Convex parts covering a shard: its hull, or those of the parts it falls
 /// into when cut along the faces that fold inwards.
 fn convex_parts(shard: &Shard, tolerance: f64, depth: usize, parts: &mut Vec<Vec<Vec3>>) {
-    let points: Vec<[f64; 3]> = shard.solid.points.iter().map(|p| p.to_array()).collect();
+    let points = outermost(&shard.solid.points);
     let volume = signed_volume(&shard.solid.points, &shard.triangles);
     let hull = quickhull::convex_hull(&points);
     let concave = hull

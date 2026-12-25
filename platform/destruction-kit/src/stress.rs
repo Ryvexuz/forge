@@ -27,8 +27,8 @@ pub(crate) struct Joint {
 }
 
 /// Displacement and turn of one block.
-#[derive(Clone, Copy, Default)]
-struct Six {
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Six {
     u: DVec3,
     t: DVec3,
 }
@@ -136,8 +136,8 @@ fn dot(a: &[Six], b: &[Six]) -> f64 {
         .sum()
 }
 
-/// Conjugate gradients.
-fn solve(lattice: &Lattice) -> Vec<Six> {
+/// Conjugate gradients, from the guess in `x` to the answer in `x`.
+fn solve(lattice: &Lattice, x: &mut [Six]) {
     let count = lattice.nodes.len();
     let load: Vec<Six> = lattice
         .nodes
@@ -156,14 +156,19 @@ fn solve(lattice: &Lattice) -> Vec<Six> {
             z.t = DVec3::new(s[3], s[4], s[5]);
         }
     };
-    let mut x = vec![Six::default(); count];
+    let mut q = vec![Six::default(); count];
+    lattice.apply(x, &mut q);
     let mut r = load.clone();
+    for (r, q) in r.iter_mut().zip(&q) {
+        r.u -= q.u;
+        r.t -= q.t;
+    }
     let mut z = vec![Six::default(); count];
     precondition(&r, &mut z);
     let mut p = z.clone();
-    let mut q = vec![Six::default(); count];
     let mut rz = dot(&r, &z);
-    let small = 1e-18 * dot(&load, &load);
+    // Joint forces then balance the weights to a millionth.
+    let small = 1e-12 * dot(&load, &load);
     for _ in 0..24 * count + 100 {
         if dot(&r, &r) <= small {
             break;
@@ -189,12 +194,18 @@ fn solve(lattice: &Lattice) -> Vec<Six> {
             p[i].t = z[i].t + p[i].t * carry;
         }
     }
-    x
 }
 
 /// How loaded each joint is: 1 is at its limit. `tension` and `shear` are the
-/// stresses it can bear, in pascals. Pressing together never breaks it.
-pub(crate) fn loading(nodes: &[Node], joints: &[Joint], tension: f64, shear: f64) -> Vec<f64> {
+/// stresses it can bear, in pascals. Pressing together never breaks it. `give`
+/// is how far each block gave last time, and is left at how far it gives now.
+pub(crate) fn loading(
+    nodes: &[Node],
+    joints: &[Joint],
+    give: &mut [Six],
+    tension: f64,
+    shear: f64,
+) -> Vec<f64> {
     let stiffness = joints
         .iter()
         .map(|j| {
@@ -208,12 +219,12 @@ pub(crate) fn loading(nodes: &[Node], joints: &[Joint], tension: f64, shear: f64
         joints,
         stiffness,
     };
-    let x = solve(&lattice);
+    solve(&lattice, give);
     joints
         .iter()
         .enumerate()
         .map(|(i, joint)| {
-            let (force, moment) = lattice.carried(&x, i);
+            let (force, moment) = lattice.carried(give, i);
             let side = joint.area.sqrt();
             let along = force.dot(joint.normal);
             let across = (force - joint.normal * along).length();

@@ -7,7 +7,9 @@ use destruction_kit::{
     Anchor, Axis, Breakable, Cause, Destruction, Fractured, Material, Mesh, Pattern, Settings,
 };
 use foundation::quat::Quat;
-use game_physics::{BodySpec, BodyType, Config, Id, Shape, World};
+use game_physics::{
+    BodySpec, BodyType, Config, ContactEvent, Id, Layer, LayerMatrix, Shape, World,
+};
 use std::sync::Arc;
 
 const DT: f32 = 1.0 / 60.0;
@@ -696,5 +698,64 @@ fn the_same_blows_break_the_same_way_on_any_number_of_threads() {
     assert_eq!(run(1), one);
     for threads in [2, 4] {
         assert_eq!(run(threads), one, "{threads} threads");
+    }
+}
+
+#[test]
+fn debris_on_its_own_layer_meets_the_ground_but_not_itself() {
+    let mut layers = LayerMatrix::default();
+    layers.set(Layer(1), Layer(1), false);
+    let mut world = World::new(Config {
+        layers,
+        ..Config::default()
+    })
+    .unwrap();
+    let ground = BodySpec::new(
+        Shape::Box(v(40.0, 1.0, 40.0)),
+        BodyType::Static,
+        v(0.0, -0.5, 0.0),
+    );
+    world.add(1, &ground).unwrap();
+    let shape = Fractured::new(
+        &Mesh::cuboid(v(2.0, 2.0, 0.4)),
+        &Settings {
+            levels: vec![Pattern::Voronoi {
+                pieces: 80,
+                seed: 3,
+            }],
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    let asset = Arc::new(Breakable::new(shape, Material::default(), &Anchor::None));
+    let mut breaking = Destruction::new(100);
+    breaking.limits.debris_share = 1.0;
+    breaking.limits.lifetime = f32::INFINITY;
+    breaking.limits.debris_layer = Some(Layer(1));
+    breaking
+        .add(&mut world, 7, asset, v(0.0, 1.0, 0.0), Quat::IDENTITY)
+        .unwrap();
+    breaking.blast(v(0.0, 1.0, 0.0), 3.0, 1.0e7, 2.0);
+    let mut on_ground = 0;
+    for step in 0..240 {
+        world.step(1.0 / 60.0).unwrap();
+        breaking.update(&mut world, 1.0 / 60.0).unwrap();
+        for event in world.events() {
+            if let ContactEvent::Begin { a, b, .. } = *event {
+                let pieces =
+                    breaking.object_of(a).is_some() as u8 + breaking.object_of(b).is_some() as u8;
+                // The whole wall may touch nothing else either, before it breaks.
+                assert!(pieces < 2, "step {step}: debris {a} met debris {b}");
+                on_ground += usize::from(a == 1 || b == 1);
+            }
+        }
+    }
+    assert!(on_ground >= 60, "{on_ground}");
+    for cluster in breaking.clusters(&world) {
+        let mass = breaking.mass_of(cluster.body).unwrap();
+        let c = mass.centroid.map(|c| c as f32);
+        let turned = cluster.transform.rotation.rotate_vec(v(c[0], c[1], c[2]));
+        let height = cluster.transform.translation.y + turned.y;
+        assert!(height > -0.05, "{height}");
     }
 }
