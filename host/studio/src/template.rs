@@ -34,7 +34,7 @@ const FIRST_LEVEL: [File; 3] = first_level![
 ];
 const FIRST_LEVEL_SHARED: [File; 3] = example![".luaurc", "models/floor.glb", "models/player.glb"];
 
-const KEY_AND_DOOR: [File; 23] = example![
+const KEY_AND_DOOR: [File; 25] = example![
     ".luaurc",
     "levels/gate.bslevel",
     "levels/input.toml",
@@ -57,6 +57,8 @@ const KEY_AND_DOOR: [File; 23] = example![
     "sounds/alarm.wav",
     "sounds/door_open.wav",
     "sounds/pickup.wav",
+    "words/de.bswords",
+    "words/en.bswords",
     "make_models.py",
 ];
 

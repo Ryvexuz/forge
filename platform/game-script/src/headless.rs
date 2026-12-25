@@ -25,6 +25,7 @@ use crate::host::{
     LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
     ScriptBinding, SoundRequest, Spawned, StingerRequest, WarpTo,
 };
+use crate::language::{LanguageInfo, WordHost};
 use crate::look::{EffectChange, LightNow, Look, LookHost};
 use crate::meet::MeetHost;
 use crate::nav::NavHost;
@@ -106,6 +107,8 @@ pub struct World {
     pub sounds: BTreeMap<u64, SoundRequest>,
     /// Global sound parameters set by scripts.
     pub sound_params: BTreeMap<String, f32>,
+    /// The words of the player's language.
+    pub words: words::Reader,
     /// Global switch states set by scripts.
     pub sound_states: BTreeMap<String, String>,
     /// Last music request, or `None` if stopped.
@@ -197,7 +200,11 @@ impl HeadlessGame {
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
             levels.insert(name.into_owned(), level);
         }
-        Self::with_screens(levels, &scripts, screens, first, actions, limits, seed)
+        let folder = root.join("words");
+        let book = words::Book::open(&folder)?;
+        let mut game = Self::with_screens(levels, &scripts, screens, first, actions, limits, seed)?;
+        game.world.words = words::Reader::new(Arc::new(book), None);
+        Ok(game)
     }
 
     /// `scripts` maps paths to source text. `actions` are the input actions scripts may ask for.
@@ -260,6 +267,7 @@ impl HeadlessGame {
             level_names: std::mem::take(&mut old.level_names),
             actions: std::mem::take(&mut old.actions),
             saved: std::mem::take(&mut old.saved),
+            words: std::mem::take(&mut old.words),
             log: std::mem::take(&mut old.log),
             side: old.side,
             player: old.player,
@@ -378,9 +386,10 @@ impl HeadlessGame {
 
     /// The first win or loss since the level started.
     pub fn outcome(&self) -> Outcome {
+        let words = &self.world.words;
         match &self.world.outcome {
-            Some(LevelRequest::Win(message)) => Outcome::Won(message.clone()),
-            Some(LevelRequest::Lose(message)) => Outcome::Lost(message.clone()),
+            Some(LevelRequest::Win(message)) => Outcome::Won(words.show(message).into_owned()),
+            Some(LevelRequest::Lose(message)) => Outcome::Lost(words.show(message).into_owned()),
             _ => Outcome::Playing,
         }
     }
@@ -470,6 +479,7 @@ impl World {
             desk: None,
             sounds: BTreeMap::new(),
             sound_params: BTreeMap::new(),
+            words: words::Reader::default(),
             sound_states: BTreeMap::new(),
             music: None,
             stingers: Vec::new(),
@@ -798,7 +808,43 @@ impl ClockHost for World {
     }
 }
 
+impl WordHost for World {
+    fn show(&mut self, text: &str) -> String {
+        self.words.show(text).into_owned()
+    }
+
+    fn has(&mut self, key: &str) -> bool {
+        self.words.has(key)
+    }
+
+    fn language(&self) -> String {
+        self.words.language().to_string()
+    }
+
+    fn languages(&mut self) -> Vec<LanguageInfo> {
+        let book = self.words.book();
+        let info = |language: &words::Language| LanguageInfo {
+            code: language.to_string(),
+            name: book.name(language).to_owned(),
+            done: book.done(language),
+        };
+        book.languages().into_iter().map(info).collect()
+    }
+
+    /// The language of the computer is that of the source here, so that every run is the same.
+    fn set_language(&mut self, code: Option<&str>) -> Result<(), String> {
+        let book = self.words.book().clone();
+        let language = code.map(|code| book.language(code)).transpose()?;
+        self.words = words::Reader::new(book, language);
+        Ok(())
+    }
+}
+
 impl GameHost for World {
+    fn words(&mut self) -> Option<&mut dyn WordHost> {
+        Some(self)
+    }
+
     fn looks(&mut self) -> Option<&mut dyn LookHost> {
         Some(self)
     }

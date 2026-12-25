@@ -8,7 +8,7 @@ use game_script::{GameHost, ScriptLimits, ScriptValue};
 
 fn new_game() -> HeadlessGame {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/key_and_door");
-    let actions = ["move_x", "move_z"];
+    let actions = ["move_x", "move_z", "language"];
     HeadlessGame::from_folder(&root, "gate", &actions, ScriptLimits::default(), 1).unwrap()
 }
 

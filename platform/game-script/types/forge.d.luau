@@ -456,6 +456,29 @@ declare save: {
 	get: (key: string, default: any?) -> any,
 }
 
+-- Texts in the language of each player, from the files in the folder `words` of the project.
+declare text: {
+	-- A text by its key, with values for the places in it: text.get("chest.found", { count = 3 }).
+	-- The result is an ordinary string that knows its key. It becomes words where somebody reads it:
+	-- on a screen, in a menu or as a subtitle, in the language of each player, and follows when that
+	-- changes. Join it to others, save it and send it as it is. Values may be such texts, too.
+	get: (key: string, values: { [string]: string | number | boolean | { any } }?) -> string,
+	-- The same for a message that needs no translation:
+	-- text.format("{part, number, percent}", { part = 0.5 }) is 50% or 50 %.
+	format: (message: string, values: { [string]: string | number | boolean | { any } }?) -> string,
+	has: (key: string) -> boolean,
+	-- The finished words for the player here, to count or change their letters. This and the next do
+	-- not work in `control`, and differ from one computer to the other.
+	plain: (text: string) -> string,
+	-- The language now, such as "de".
+	language: () -> string,
+	-- `done` is the share of all texts that it has, from 0 to 1.
+	languages: () -> { { code: string, name: string, done: number } },
+	-- Shows everything in this language from now on, and remembers it. Without one it is that of the
+	-- computer.
+	set_language: (code: string?) -> (),
+}
+
 declare game: {
 	win: (message: string?) -> (),
 	lose: (message: string?) -> (),
