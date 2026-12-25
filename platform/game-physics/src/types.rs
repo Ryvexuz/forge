@@ -148,7 +148,9 @@ pub struct BodySpec {
     pub sleep_speed: f32,
     /// How long it must stay that still, in seconds.
     pub sleep_after: f32,
-    /// Sweep the body each step so it cannot pass through thin geometry.
+    /// Sweep the body each step so it cannot pass through thin geometry. A
+    /// body without it is never swept, and can pass through what it crosses
+    /// within one step, fixed or not.
     pub continuous: bool,
     /// World axes (x, y, z) a dynamic body may not turn about.
     pub locked_rotation: [bool; 3],
