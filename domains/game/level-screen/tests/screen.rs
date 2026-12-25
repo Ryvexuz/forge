@@ -54,7 +54,8 @@ fn new(folder: &Folder, level: LevelDocument) -> Screen {
 fn until(h: &mut Screen, what: &str, done: impl Fn(&Screen) -> bool) {
     let end = Instant::now() + Duration::from_secs(60);
     while !done(h) {
-        assert!(Instant::now() < end, "waited too long for {what}");
+        let late = Instant::now() > end;
+        assert!(!late, "waited too long for {what}\n{}", h.tree_text());
         std::thread::sleep(Duration::from_millis(5));
         h.frame();
     }
@@ -97,6 +98,15 @@ fn ctrl() -> Modifiers {
 fn pick_menu(h: &mut Screen, menu: &str, item: &str) {
     h.click(Role::MenuItem, menu);
     h.click(Role::MenuItem, item);
+}
+
+/// The part in view of a file of the project, as soon as it shows.
+fn tile(h: &mut Screen, name: &str) -> Pos2 {
+    until(h, name, |h| h.try_find(Role::ListBoxOption, name).is_some());
+    let grid = h.find(Role::ListBox, "Project files").rect;
+    let tile = h.find(Role::ListBoxOption, name).rect.intersect(grid);
+    assert!(tile.is_positive(), "{name} is scrolled away");
+    tile.center()
 }
 
 /// Types into a field as a person does: click, replace, Enter.
@@ -280,7 +290,7 @@ fn a_file_dragged_into_the_view_stands_on_the_surface() {
     let folder = Folder::new("drop");
     let mut h = new(&folder, LevelDocument::new("Empty"));
     fill(&mut h, Role::TextInput, "Find a file", "key.glb");
-    let file = h.find(Role::TreeItem, "key.glb").rect.center();
+    let file = tile(&mut h, "key.glb");
     let to = spot(&h, DVec3::new(1.0, 0.0, 1.0));
     h.drag(file, to);
     let id = chosen(&h)[0];
@@ -293,7 +303,7 @@ fn a_file_dragged_into_the_view_stands_on_the_surface() {
     });
 
     // A double click places a file too.
-    let row = h.find(Role::TreeItem, "key.glb").rect.center();
+    let row = tile(&mut h, "key.glb");
     h.double_click_at(row);
     assert_eq!(level(&h).entities.len(), 2);
 }
@@ -305,7 +315,7 @@ fn a_model_is_chosen_from_the_files_of_the_project() {
     h.click(Role::TreeItem, "Post 1");
     let file = h.find(Role::TreeItem, "models");
     h.double_click_at(file.rect.center());
-    let file = h.find(Role::TreeItem, "door.glb").rect.center();
+    let file = tile(&mut h, "door.glb");
     let slot = (h.nodes().iter())
         .find(|node| node.name == "Model" && node.role != Role::Label)
         .unwrap_or_else(|| panic!("no slot\n{}", text(&h)))
@@ -332,7 +342,7 @@ fn an_animation_graph_is_a_file_of_the_project_too() {
     let file = h.find(Role::TreeItem, "models");
     h.double_click_at(file.rect.center());
     let give = |h: &mut Screen, file: &str, slot: &str| {
-        let file = h.find(Role::TreeItem, file).rect.center();
+        let file = tile(h, file);
         let slot = (h.nodes().iter())
             .find(|node| node.name == slot && node.role != Role::Label)
             .unwrap_or_else(|| panic!("no slot {slot}\n{}", text(h)))
@@ -374,7 +384,7 @@ fn a_sound_bank_and_reverb_zone_can_be_edited_in_the_inspector() {
     h.click(Role::TreeItem, "Post 1");
     let sounds_dir = h.find(Role::TreeItem, "sounds");
     h.double_click_at(sounds_dir.rect.center());
-    let file = h.find(Role::TreeItem, "main.bsbank").rect.center();
+    let file = tile(&mut h, "main.bsbank");
     let slot = (h.nodes().iter())
         .find(|node| node.name == "Sound bank" && node.role != Role::Label)
         .unwrap_or_else(|| panic!("no Sound bank slot\n{}", text(&h)))
@@ -422,7 +432,7 @@ fn an_effect_is_placed_with_its_picture_and_tuned() {
     let mut h = new(&folder, boxes());
     let row = h.find(Role::TreeItem, "effects");
     h.double_click_at(row.rect.center());
-    let row = h.find(Role::TreeItem, "fire.bsfx").rect.center();
+    let row = tile(&mut h, "fire.bsfx");
     h.double_click_at(row);
     let id = *h.state.screen.session().editor.selection().first().unwrap();
     let effect = |h: &Screen| h.state.screen.session().editor.effect(id).cloned();
@@ -681,8 +691,114 @@ fn an_animation_graph_is_made_changed_and_saved_beside_the_level() {
     // The file opens it again as it was saved.
     let folder = item(&h, "models");
     h.double_click_at(folder);
-    let at = item(&h, "guard.bsanim");
+    let at = tile(&mut h, "guard.bsanim");
     h.double_click_at(at);
     h.settle();
     assert_eq!(states(&h), 2);
+}
+
+/// Selects a file in the panel and does something with a key.
+fn with_file(h: &mut Screen, folder: &str, name: &str, key: Key) {
+    let at = h.find(Role::TreeItem, folder).rect.center();
+    h.slow_click_at(at);
+    let at = tile(h, name);
+    h.slow_click_at(at);
+    h.key(key);
+}
+
+fn asks(h: &mut Screen, title: &str) {
+    until(h, title, |h| text(h).contains(title));
+}
+
+#[test]
+fn moving_a_file_changes_the_open_level_with_it() {
+    let folder = Folder::new("rename");
+    let mut h = open(&folder);
+    let has = |h: &Screen, path: &str| level(h).assets.values().any(|asset| asset.path == path);
+    assert!(has(&h, "models/key.glb"));
+    with_file(&mut h, "models", "key.glb", Key::F2);
+    h.type_text("silver");
+    h.key(Key::Enter);
+    asks(&mut h, "Rename key.glb to silver.glb?");
+    h.click(Role::Button, "Rename");
+    until(&mut h, "the level", |h| has(h, "models/silver.glb"));
+    assert!(!has(&h, "models/key.glb") && !h.state.screen.session().editor.is_dirty());
+    assert!(!text(&h).contains("changed by another program"));
+    until(&mut h, "the model", |h| {
+        h.state.screen.session().loading() == 0
+    });
+    assert_eq!(h.state.screen.session().problems().len(), 0);
+
+    // The one in the message, not the one for the level at the top.
+    let undo = h.find_all(Role::Button, "Undo");
+    let undo = undo.iter().map(|node| node.rect.center());
+    let undo = undo.max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    h.click_at(undo);
+    until(&mut h, "the old name", |h| has(h, "models/key.glb"));
+    assert!(folder.0.join("models/key.glb").exists());
+}
+
+#[test]
+fn an_unsaved_level_keeps_its_files_where_they_are() {
+    let folder = Folder::new("unsaved");
+    let mut h = open(&folder);
+    let id = h.state.screen.session().editor.objects().next().unwrap();
+    let editor = &mut h.state.screen.session_mut().editor;
+    editor.select([id]);
+    editor.duplicate_selected().unwrap();
+    h.settle();
+    with_file(&mut h, "models", "key.glb", Key::F2);
+    h.type_text("silver");
+    h.key(Key::Enter);
+    asks(&mut h, "gate.bslevel has unsaved changes");
+    assert!(!h.find(Role::Button, "Rename").enabled);
+    h.key(Key::Escape);
+    assert!(folder.0.join("models/key.glb").exists());
+}
+
+#[test]
+fn keys_in_the_files_do_not_change_the_level() {
+    let folder = Folder::new("keys");
+    let mut h = new(&folder, boxes());
+    h.click(Role::TreeItem, "Post 1");
+    h.key_with(ctrl(), Key::D);
+    assert_eq!(level(&h).entities.len(), 4);
+    with_file(&mut h, "models", "wall.glb", Key::Delete);
+    asks(&mut h, "Delete wall.glb?");
+    h.click(Role::Button, "Delete");
+    until(&mut h, "it to go", |h| {
+        h.try_find(Role::ListBoxOption, "wall.glb").is_none()
+    });
+    assert!(!folder.0.join("models/wall.glb").exists());
+    assert_eq!(level(&h).entities.len(), 4);
+    let at = tile(&mut h, "door.glb");
+    h.slow_click_at(at);
+    h.key_with(ctrl(), Key::Z);
+    until(&mut h, "it to come back", |_| {
+        folder.0.join("models/wall.glb").exists()
+    });
+    assert_eq!(
+        level(&h).entities.len(),
+        4,
+        "undo in the files is for files"
+    );
+}
+
+#[test]
+fn the_open_level_moves_with_its_file() {
+    let folder = Folder::new("move-level");
+    let mut h = open(&folder);
+    with_file(&mut h, "levels", "gate.bslevel", Key::F2);
+    h.type_text("yard");
+    h.key(Key::Enter);
+    let there = folder.0.join("levels/yard.bslevel");
+    // Something may refer to it, and then the screen asks first.
+    until(&mut h, "an answer", |h| {
+        there.exists() || text(h).contains("Rename gate.bslevel to yard.bslevel?")
+    });
+    if !there.exists() {
+        h.click(Role::Button, "Rename");
+    }
+    until(&mut h, "the request", |h| !h.state.requests.is_empty());
+    assert_eq!(h.state.requests, [Request::Open(there)]);
 }

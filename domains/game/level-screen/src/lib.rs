@@ -40,13 +40,13 @@ mod view;
 
 pub use stage::Stage;
 
-use files::{Pick, ProjectFiles};
 use graphs::Graphs;
 use ground::Ground;
 use inspector::Inspector;
 use messages::Messages;
 use outline::Outline;
 use playing::Playing;
+use project_screen::{Pick, ProjectScreen};
 use view::{Seen, ViewPanel};
 
 const OBJECTS: &str = "objects";
@@ -62,14 +62,14 @@ const LOOK: f64 = 1.0;
 
 fn arrangement() -> Layout {
     Layout::row([
+        (0.17, Layout::tabs([OBJECTS])),
         (
-            0.2,
+            0.6,
             Layout::column([
-                (0.6, Layout::tabs([OBJECTS])),
-                (0.4, Layout::tabs([FILES, MESSAGES])),
+                (0.64, Layout::tabs([VIEW])),
+                (0.36, Layout::tabs([FILES, MESSAGES])),
             ]),
         ),
-        (0.57, Layout::tabs([VIEW])),
         (0.23, Layout::tabs([PROPERTIES, GROUND])),
     ])
 }
@@ -140,7 +140,8 @@ pub struct LevelScreen {
     outline: Outline,
     inspector: Inspector,
     ground: Ground,
-    files: ProjectFiles,
+    files: ProjectScreen,
+    told_files: files::Told,
     question: Option<Question>,
     /// Whether the change of the file by another program was already shown.
     told: bool,
@@ -171,7 +172,7 @@ struct Panels<'a> {
     outline: &'a mut Outline,
     inspector: &'a mut Inspector,
     ground: &'a mut Ground,
-    files: &'a mut ProjectFiles,
+    files: &'a mut ProjectScreen,
     picture: Option<TextureId>,
     picked: Vec<&'static str>,
     file: Option<Pick>,
@@ -243,7 +244,7 @@ impl DockContent for Panels<'_> {
             return;
         }
         if let Some(path) = graphs::path_of(panel) {
-            self.graphs.show(ui, path, &self.files.by_kind);
+            self.graphs.show(ui, path, self.files.by_kind());
             return;
         }
         Frame::new().inner_margin(Margin::same(4)).show(ui, |ui| {
@@ -259,13 +260,13 @@ impl DockContent for Panels<'_> {
                 }
                 FILES => self.file = self.files.show(ui),
                 PROPERTIES => {
-                    let files = &self.files.by_kind;
+                    let files = self.files.by_kind();
                     let picked = self.inspector.show(ui, self.session, self.commands, files);
                     self.picked.extend(picked);
                 }
                 GROUND => {
                     let steps = &mut self.inspector.steps;
-                    let files = &self.files.by_kind;
+                    let files = self.files.by_kind();
                     match self.ground.show(ui, self.session, steps, files) {
                         Ok(used) => self.brush |= used,
                         Err(error) => self.problems.push(error),
@@ -292,7 +293,8 @@ impl LevelScreen {
             outline: Outline::default(),
             inspector: Inspector::default(),
             ground: Ground::default(),
-            files: ProjectFiles::default(),
+            files: ProjectScreen::default(),
+            told_files: files::Told::default(),
             question: None,
             told: false,
             looked: 0.0,
@@ -498,15 +500,8 @@ impl LevelScreen {
         if brush {
             self.viewport.sculpt = Some(self.ground.brush());
         }
-        match file {
-            Some(Pick::Open(path)) => self.next(Next::Leave(Request::Open(path))),
-            Some(Pick::Graph(path)) => self.open_graph(&path),
-            Some(Pick::Place(path)) => {
-                let at = self.viewport.camera.pivot;
-                let done = self.session.place(&path, at).map(|_| ());
-                self.report(done);
-            }
-            None => {}
+        if let Some(file) = file {
+            self.pick(file, &ctx);
         }
 
         picked.extend(self.palette.show(&ctx, &mut self.commands));
@@ -528,7 +523,7 @@ impl LevelScreen {
         if self.session.update() {
             self.changes += 1;
         }
-        self.files.update();
+        self.watch_files(ctx);
         if self.session.loading() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -542,7 +537,9 @@ impl LevelScreen {
             self.graphs.refresh();
             self.files.rescan(ctx, self.session.root());
         }
-        if focused && (came_back || time - self.looked > LOOK) {
+        // The files change the level themselves when something in it moves.
+        let moving = self.files.busy() || self.request.is_some();
+        if focused && !moving && (came_back || time - self.looked > LOOK) {
             self.looked = time;
             if !self.told && self.question.is_none() && self.session.changed_outside() {
                 self.told = true;
@@ -637,19 +634,18 @@ impl LevelScreen {
     /// Commands whose keys were pressed. Letters belong to the camera while
     /// it flies, and to a list that is searched by typing.
     fn shortcuts(&mut self, ctx: &Context) -> Vec<&'static str> {
-        if self.question.is_some() || self.palette.is_open() {
+        if self.question.is_some() || self.palette.is_open() || self.files.is_asking() {
             return Vec::new();
         }
         let focus = ctx.memory(|memory| memory.focused());
         let on = |id: Option<studio_ui::Id>| id.is_some() && focus == id;
+        let files = self.files.has_keyboard(ctx);
         let flying = self.view.takes_letters(&self.viewport);
-        let letters = !flying && !on(self.outline.id) && !on(self.files.id);
+        let letters = !flying && !on(self.outline.id) && !files;
         // The game has the keyboard, apart from what stops it.
         let game = self.playing.as_ref().is_some_and(|game| game.focused);
         // Letters that a graph does not know must not change the level.
         let graph = self.active_graph().and_then(|path| self.graphs.get(path));
-        // Delete in the list of files must not delete objects.
-        let delete = !on(self.files.id);
         let mut off = Vec::new();
         let plain: Vec<&'static str> = (self.commands.iter())
             .filter(|command| {
@@ -662,7 +658,8 @@ impl LevelScreen {
                 (game && !commands::PLAY.contains(&command.id))
                     || (types && !letters)
                     || (types && graph.is_some_and(|graph| !graph.takes(command.id)))
-                    || (command.id == "delete" && !delete)
+                    // Delete and undo in the files must not change the level.
+                    || (command.category == "Edit" && files)
             })
             .map(|command| command.id)
             .collect();
@@ -850,6 +847,7 @@ impl LevelScreen {
             "panel_files" => self.dock.open(FILES),
             "panel_properties" => self.dock.open(PROPERTIES),
             "panel_ground" => self.dock.open(GROUND),
+            "files_undo" => self.files.undo(),
             "rescan" => self.files.rescan(ctx, self.session.root()),
             "palette" => self.palette.open(),
             "panel_messages" => self.dock.open(MESSAGES),

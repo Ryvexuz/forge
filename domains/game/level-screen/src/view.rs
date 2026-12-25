@@ -5,7 +5,8 @@ use foundation::aabb::DAabb3;
 use foundation::mat::DMat4;
 use foundation::vec::DVec3;
 use game_editor::level_edit::{Button, EditError, Keys, MarkOptions, Role, Shapes, Viewport};
-use game_editor::session::Session;
+use game_editor::session::{Session, kind_of};
+use studio_ui::controls::drag::{self, Carried};
 use studio_ui::controls::menu::context_menu;
 use studio_ui::controls::property::AssetDrag;
 use studio_ui::egui::{Event, MouseWheelUnit, Painter, Shape as Drawn};
@@ -122,17 +123,25 @@ impl ViewPanel {
         }
         seen.picked = context_menu(&response, commands, &commands::on_objects());
 
-        let dropped = response.dnd_release_payload::<AssetDrag>();
+        let held = drag::over(ui, &response, |carried| placeable(carried).is_some());
+        let dropped = held.as_ref().filter(|held| held.dropped);
         let pointer = ui.input(|input| input.pointer.latest_pos());
         let over = pointer.filter(|_| response.contains_pointer() || dropped.is_some());
         seen.under = over.and_then(|at| session.surface(viewport, inside(rect, at)));
-        if let Some(file) = dropped {
+        if dropped.is_some() {
+            // Undo is meant for the level now, and not for the files.
+            response.request_focus();
+        }
+        for file in dropped
+            .and_then(|held| placeable(&held.carried))
+            .unwrap_or_default()
+        {
             let at = seen.under.unwrap_or(viewport.camera.pivot);
             if let Err(error) = session.place(&file.path, at) {
                 seen.problems.push(error);
             }
         }
-        let dragged = response.dnd_hover_payload::<AssetDrag>().is_some();
+        let dragged = held.is_some_and(|held| !held.dropped);
 
         if ui.is_rect_visible(rect) {
             let painter = ui.painter().with_clip_rect(rect);
@@ -389,6 +398,15 @@ impl ViewPanel {
 pub fn whole(painter: &Painter, picture: TextureId, rect: Rect) {
     let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     painter.image(picture, rect, all, Color32::WHITE);
+}
+
+/// The dragged files, if a level can use every one of them.
+fn placeable(carried: &Carried) -> Option<&[AssetDrag]> {
+    let files = carried.items::<AssetDrag>()?;
+    files
+        .iter()
+        .all(|file| kind_of(&file.path).is_some())
+        .then_some(files)
 }
 
 /// From the window into the view, whose corner is the origin.

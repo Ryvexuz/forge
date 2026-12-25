@@ -40,6 +40,10 @@ impl Graphs {
         self.open.get_mut(path)
     }
 
+    pub fn all(&self) -> impl Iterator<Item = &GraphScreen> {
+        self.open.values()
+    }
+
     /// Open a graph, with the figure that uses it in the level.
     pub fn open(&mut self, session: &Session, path: &str) -> Result<(), String> {
         if self.open.contains_key(path) {
