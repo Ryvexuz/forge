@@ -45,7 +45,8 @@ def smoke(name, count, size, life, speed, tone=(0.10, 0.09, 0.085), dense=0.6, r
 
 
 def flash(size, life=0.07, color=(1, 0.72, 0.4, 0.9), glow=9, lamp=None):
-    out = once("flash", 1, life=life, speed=0, size=size, color=list(color), glow=glow, look={"blend": "add", "soft": 0.1})
+    out = once("flash", 1, life=life, speed=0, size=[size * 1.5, size * 2], angle=[0, 360], color=list(color), glow=glow,
+               look={"picture": "../textures/flash.png", "blend": "add", "soft": 0.3})
     if lamp:
         out["lamp"] = {"intensity": lamp[0], "range": lamp[1], "most": 1}
     return out

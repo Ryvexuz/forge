@@ -404,7 +404,7 @@ def sky(name, night):
         light = np.where(inside[..., None], dark, light)
     ground = np.array([0.055, 0.045, 0.045]) * (0.4 if night else 1.0)
     light = np.where((up < 0)[..., None], haze * 0.10 * (1 - ramp(-up, 0, 25))[..., None] + ground, light)
-    write_sky(OUT / f"{name}.jpg", light, 0.35 if night else 1.5)
+    write_sky(OUT / f"{name}.jpg", light * (0.45 if night else 1), 0.35 if night else 1.5)
 
 
 def main():

@@ -141,6 +141,10 @@ asset fire_texture texture "textures/fire.png"
   sha256 b19c89e24cbb9d617461af7894c7f3bca712a0be0cd7844db59aecc0614a5cb6
   bytes 273286
 
+asset flash_texture texture "textures/flash.png"
+  sha256 f73077beb024e1f64af81bb31fc8093a15d730116ed774695478719a16622124
+  bytes 3837
+
 asset foundry sound-bank "audio/foundry.bsbank"
   sha256 c817b8e58065123cdf5463e954c95b5c090b608fea4961cd38f4c0f9ddf9bf23
   bytes 17740
@@ -570,8 +574,8 @@ asset stomp_3 sound "sounds/stomp_3.wav"
   bytes 28844
 
 asset strong_sparks effect "effects/strong_sparks.bsfx"
-  sha256 7c6a15ed33ddb8adf119da3f8e5994845b89bc52e81a917ca4e2cebbdb25cdcc
-  bytes 2307
+  sha256 1795237724c439829cad07c01306e72e26273fa3a383fac976f04d5b534f9d96
+  bytes 2417
 
 asset tank model "models/tank.glb"
   sha256 24ef1ef66739b0cc678d48a4cf23e61fca0e3f18170bd55577cd78f89acfde0c
@@ -685,7 +689,7 @@ prefab lamp_post
     collider box 0.4 4 0.4 static friction 0.6 offset 0 2 0
   node 2 "Light"
     parent 1
-    position 0 3.6 -0.95
+    position 0 3.3 -0.95
     light point 12 color 1 0.62 0.30 intensity 13
 
 prefab column_light

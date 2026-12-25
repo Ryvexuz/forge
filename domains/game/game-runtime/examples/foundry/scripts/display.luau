@@ -170,7 +170,7 @@ local function hud(rules, worker, now)
 	else
 		middle = ui.column { align = "center", gap = 2, padding = { 34, 10 }, radius = 12, background = plate, border = 1, border_color = "#b8733360",
 			ui.label { `Wave {rules:get("wave")} of {rules:get("waves")}`, text_size = 21, color = "#d8c6aa" },
-			ui.label { `{rules:get("left")} machines`, text_size = 34, weight = 800, color = panels.ember } }
+			ui.label { `{rules:get("left")} machine{if rules:get("left") == 1 then "" else "s"}`, text_size = 34, weight = 800, color = panels.ember } }
 	end
 	local cold, low = heat < plan.cold, iron < most * 0.35
 	local blink = now % 0.8 < 0.4
@@ -225,8 +225,13 @@ local function hud(rules, worker, now)
 				ui.label { "Choose a card", text_size = 25, weight = 650 } } } })
 end
 
--- A sign over the head of friends, and over machines that have been hit.
-local function marks(now)
+-- A sign over the head of friends, and over the last machines of a wave, so that nobody has to search.
+local function marks(rules)
+	local few = rules:get("phase") == "fight" and rules:get("left") <= 3
+	for _, one in if few then world.find_all("machine") else {} do
+		ui.show("mark" .. one.id, ui.column { align = "center", through = true,
+			ui.row { width = 16, height = 16, radius = 8, background = "#ff4a2a", border = 3, border_color = "#1a0a06" } }, { on = one, at = vector.create(0, (one:get("middle") or 1) + 1.1, 0), layer = -1 })
+	end
 	for _, one in world.find_all("worker") do
 		local name = "mark" .. one.id
 		if not net.is_mine(one) then
@@ -331,7 +336,7 @@ function frame_update(dt)
 			table.remove(seen.says, 1)
 		end
 		hud(rules, worker, now)
-		marks(now)
+		marks(rules)
 	end
 	-- The last seconds of a break can be heard.
 	if rules:get("phase") == "rest" then

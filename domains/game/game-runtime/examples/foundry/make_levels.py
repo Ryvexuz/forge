@@ -18,7 +18,7 @@ WARM = "color 1 0.62 0.30"
 def looks(level, night):
     level.world += ["size 200 60 200", "gravity 0 -9.81 0", "wind 0.8 0 0.3"]
     if night:
-        level.world += ["sky-top 0.03 0.05 0.12", "sky-horizon 0.16 0.12 0.16", "sky-ambient 0.55", "sky-texture @textures/sky_night.jpg",
+        level.world += ["sky-top 0.03 0.05 0.12", "sky-horizon 0.16 0.12 0.16", "sky-ambient 0.8", "sky-texture @textures/sky_night.jpg",
                         "sun -0.45 -0.75 0.50 color 0.50 0.62 1 intensity 1.1 shadows", "fog 0.05 0.05 0.08 density 0.006 start 25"]
     else:
         level.world += ["sky-top 0.05 0.09 0.22", "sky-horizon 0.9 0.45 0.2", "sky-ambient 0.62", "sky-texture @textures/sky_dusk.jpg",
@@ -35,7 +35,7 @@ def scenery(level):
     level.prefab("column", ("Column", ["model @models/column.glb", solid(0.8, 3.6, 0.8)]))
     level.prefab("solid_wall", ("Wall", ["model @models/solid_wall.glb", solid(4, 2.6, 0.5)]))
     level.prefab("lamp_post", ("Lamp post", ["model @models/lamp_post.glb", solid(0.4, 4, 0.4)]),
-                 ("Light", 1, ["position 0 3.6 -0.95", f"light point 12 {WARM} intensity 13"]))
+                 ("Light", 1, ["position 0 3.3 -0.95", f"light point 12 {WARM} intensity 13"]))
     level.prefab("column_light", ("Light", [f"light point 10 {WARM} intensity 12"]))
     for kind in "abc":
         level.prefab(f"yard_wall_{kind}", ("Yard wall", [f"model @models/yard_wall_{kind}.glb", solid(8, 5.5, 1.1)]))

@@ -227,7 +227,19 @@ def edges():
     Image.fromarray(out.astype(np.uint8), "RGBA").save(OUT / "edges.png", optimize=True)
 
 
+def glow():
+    """A flash: very bright in the middle, with a few rays, and dark long before its edge."""
+    y, x = np.mgrid[0:128, 0:128] / 63.5 - 1
+    far, turn = np.hypot(x, y), np.arctan2(y, x)
+    rays = sum(np.clip(np.cos((turn - a) / 2), 0, 1) ** p * w for a, p, w in ((0.3, 90, 0.9), (1.7, 140, 0.7), (2.9, 80, 0.8), (-1.1, 120, 1.0), (-2.3, 100, 0.6)))
+    light = np.clip(1 - far, 0, 1) ** 4 + np.clip(1 - far, 0, 1) ** 2.2 * rays * 0.5
+    out = np.full((128, 128, 4), 255.0)
+    out[..., 3] = 255 * np.clip(light, 0, 1)
+    Image.fromarray(out.astype(np.uint8), "RGBA").save(OUT / "flash.png", optimize=True)
+
+
 if __name__ == "__main__":
+    glow()
     logo()
     signs()
     edges()
