@@ -12,8 +12,6 @@ use game_script::space::{place, unplace};
 use game_script::{EntityId, ScriptValue};
 use live_link::level_document::{Components, ResolvedEntity};
 
-/// The part of a slide that is left after a step: half of it is gone after four.
-const SLIDE_KEPT: f32 = 0.84;
 /// Too little to be seen, in metres and in radians.
 const SLIDE_END: f32 = 0.001;
 
@@ -22,12 +20,15 @@ const SLIDE_END: f32 = 0.001;
 struct Slide {
     by: Vec3,
     turn: Quat,
+    /// The part that is left of it after a step.
+    kept: f32,
 }
 
 impl Slide {
     const NONE: Self = Self {
         by: Vec3::ZERO,
         turn: Quat::IDENTITY,
+        kept: 0.0,
     };
 
     /// What is left of it after a step.
@@ -37,8 +38,9 @@ impl Slide {
             return Self::NONE;
         }
         Self {
-            by: self.by * SLIDE_KEPT,
-            turn: Quat::IDENTITY.slerp(self.turn, SLIDE_KEPT),
+            by: self.by * self.kept,
+            turn: Quat::IDENTITY.slerp(self.turn, self.kept),
+            ..self
         }
     }
 }
@@ -577,8 +579,8 @@ impl Entities {
     }
 
     /// Goes on drawing something and what hangs on it where it was drawn until now, and with every
-    /// step nearer to where it is.
-    pub fn slide(&mut self, id: EntityId, drawn: Transform) {
+    /// step nearer to where it is. `kept` is the part of the way that is left after a step.
+    pub fn slide(&mut self, id: EntityId, drawn: Transform, kept: f32) {
         let Some(now) = self.all.get(&id).map(Entity::world) else {
             return;
         };
@@ -588,10 +590,15 @@ impl Entities {
                 let at = entity.world.translation;
                 let there = drawn.translation + turn.rotate_vec(at - now.translation);
                 let by = there - at;
-                entity.slide = [Slide { by, turn }; 2];
+                entity.slide = [Slide { by, turn, kept }; 2];
                 self.sliding.insert(id);
             }
         }
+    }
+
+    /// How slowly it still [slides](Self::slide) to where it is, or 0.
+    pub fn slides(&self, id: EntityId) -> f32 {
+        self.all.get(&id).map_or(0.0, |entity| entity.slide[1].kept)
     }
 
     /// Everything counts as having arrived where it is.

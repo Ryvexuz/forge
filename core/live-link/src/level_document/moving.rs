@@ -113,6 +113,16 @@ pub struct Vehicle {
     pub grip: f32,
     /// Newtons of air at one metre per second. They grow with the square of the speed.
     pub drag: f32,
+    /// Newtons with which that air presses it down.
+    pub down: f32,
+    /// How much its axles resist to lean, in parts of what the springs do.
+    pub stabilizer: f32,
+    /// How firmly the two driven wheels of an axle turn together: 0 lets one spin alone, 1 not.
+    pub lock: f32,
+    /// How far it leans in bends and dives as it brakes, from 0 to what its height does by itself.
+    pub roll: f32,
+    /// Gears for going forwards. Without any the force falls evenly up to the top speed.
+    pub gears: u8,
 }
 
 impl Default for Vehicle {
@@ -125,6 +135,11 @@ impl Default for Vehicle {
             steer: 32.0,
             grip: 1.2,
             drag: 0.5,
+            down: 0.0,
+            stabilizer: 0.3,
+            lock: 0.5,
+            roll: 0.3,
+            gears: 0,
         }
     }
 }
@@ -473,7 +488,10 @@ impl Guide {
 }
 
 impl Vehicle {
-    fn fields(&mut self) -> [(&'static str, &mut f32); 6] {
+    /// Every vehicle writes the first ones, and the others only if they are not what they would be.
+    const ALWAYS: usize = 6;
+
+    fn fields(&mut self) -> [(&'static str, &mut f32); 10] {
         [
             ("force", &mut self.force),
             ("top", &mut self.top),
@@ -481,13 +499,25 @@ impl Vehicle {
             ("steer", &mut self.steer),
             ("grip", &mut self.grip),
             ("drag", &mut self.drag),
+            ("down", &mut self.down),
+            ("stabilizer", &mut self.stabilizer),
+            ("lock", &mut self.lock),
+            ("roll", &mut self.roll),
         ]
     }
 
     pub(super) fn write(mut self) -> String {
         let mut line = "vehicle".to_owned();
-        for (word, value) in self.fields() {
-            let _ = write!(line, " {word} {}", number(*value));
+        let mut usual = Self::default();
+        for (at, ((word, value), (_, usual))) in
+            self.fields().into_iter().zip(usual.fields()).enumerate()
+        {
+            if at < Self::ALWAYS || *value != *usual {
+                let _ = write!(line, " {word} {}", number(*value));
+            }
+        }
+        if self.gears != usual.gears {
+            let _ = write!(line, " gears {}", self.gears);
         }
         line
     }
@@ -499,14 +529,32 @@ impl Vehicle {
                 *value = line.parse(word)?;
             }
         }
+        if line.take("gears") {
+            vehicle.gears = line.parse("gears")?;
+        }
         Ok(vehicle)
     }
 
     pub(super) fn check(&self, at: &str) -> Checked {
         positive(format_args!("{at} vehicle top speed"), &[self.top])?;
         at_least_zero(
-            format_args!("{at} vehicle force, brake, grip and drag"),
-            &[self.force, self.brake, self.grip, self.drag],
+            format_args!("{at} vehicle force, brake, grip, drag, down and stabilizer"),
+            &[
+                self.force,
+                self.brake,
+                self.grip,
+                self.drag,
+                self.down,
+                self.stabilizer,
+            ],
+        )?;
+        between(format_args!("{at} vehicle lock"), self.lock, 0.0, 1.0)?;
+        between(format_args!("{at} vehicle roll"), self.roll, 0.0, 1.0)?;
+        between(
+            format_args!("{at} vehicle gears"),
+            self.gears.into(),
+            0.0,
+            12.0,
         )?;
         between(format_args!("{at} vehicle steer"), self.steer, 0.0, 80.0)
     }

@@ -41,7 +41,7 @@ pub use host::{
     ScreenOptions, ScreenPlace, ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
     WarpTo,
 };
-pub use joints::{JointBreak, JointHost, JointReport, Pedals, VehicleReport};
+pub use joints::{JointBreak, JointHost, JointReport, Pedals, VehicleReport, WheelReport};
 pub use limp::{Blow, Fall, LimbHit, LimpHost, LyingOn, Push};
 pub use look::{EffectChange, LightChange, LightNow, Look, LookHost};
 pub use meet::{FoundGame, HostWish, Invitation, MeetHost, Standing};

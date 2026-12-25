@@ -97,6 +97,11 @@ pub struct NetReport {
     pub pushed_corrections: u64,
     pub pushed_corrected: f64,
     pub pushed_worst: f64,
+    /// The same for the cars of others near to that of the player.
+    pub rivals_compared: u64,
+    pub rivals_corrections: u64,
+    pub rivals_corrected: f64,
+    pub rivals_worst: f64,
 }
 
 /// Both sides need the same files, so both sides say what theirs are. A level lists the size and

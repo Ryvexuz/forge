@@ -371,6 +371,30 @@ pub(super) fn vehicle(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     work.number(rows, "Air drag", force, None, |c| {
         Some(&mut c.vehicle.as_mut()?.drag)
     });
+    work.number(rows, "Pressed down", force, None, |c| {
+        Some(&mut c.vehicle.as_mut()?.down)
+    });
+    let part = NumberSpec::default().range(0.0, 1.0);
+    work.number(rows, "Leans by", part, None, |c| {
+        Some(&mut c.vehicle.as_mut()?.roll)
+    });
+    work.number(rows, "Stabilizer", force, None, |c| {
+        Some(&mut c.vehicle.as_mut()?.stabilizer)
+    });
+    work.number(rows, "Axle lock", part, None, |c| {
+        Some(&mut c.vehicle.as_mut()?.lock)
+    });
+    let before = work.values(|c| Some(f64::from(c.vehicle.as_ref()?.gears)));
+    let mut after = before.clone();
+    let whole = NumberSpec::default().range(0.0, 12.0).decimals(0, 0);
+    let edit = rows.number("Gears", &mut after, whole.speed(0.1), None);
+    work.apply("Gears", edit, |at, parts| {
+        if after[at] != before[at]
+            && let Some(vehicle) = &mut parts.vehicle
+        {
+            vehicle.gears = after[at].round() as u8;
+        }
+    });
 }
 
 pub(super) fn wheel(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {

@@ -65,8 +65,15 @@ const HALF_WEIGHT: f32 = 20.0;
 /// them fall by itself, so what it needs to compare is always there.
 const TOLD_NEAR: f32 = 4.0;
 const TOLD_BESIDE: f32 = 1.0;
+/// In seconds of its own speed.
+const TOLD_AHEAD: f32 = 0.5;
 const PUSHED_FAR: f32 = 40.0;
 const MOST_PUSHED: usize = 32;
+/// Whoever drives sees the cars of others this near ahead of the server like their own, in metres
+/// and up to so many. One that they see like that stays so until it is a little further away.
+const RIVAL_NEAR: f32 = 60.0;
+const RIVAL_STAYS: f32 = 80.0;
+const MOST_RIVALS: usize = 12;
 /// How often more a full snapshot is looked through for something small that still fits.
 const TRY_SMALLER: usize = 8;
 
@@ -94,6 +101,8 @@ struct Tracked {
     steered: bool,
     /// It falls and nothing but physics moves it, so whoever pushes it can foresee where it goes.
     loose: bool,
+    /// Somebody drives it.
+    driven: bool,
     at: Vec3,
 }
 
@@ -218,6 +227,8 @@ struct Guest {
     names: BTreeSet<u16>,
     /// Bodies that the player pushes or may push soon. How they move is in every snapshot.
     pushed: BTreeSet<EntityId>,
+    /// Cars that others drive near to that of the player. The same goes for them.
+    rivals: BTreeSet<EntityId>,
     /// Groups of this level are there without being sent, unless they come and go.
     level: Rc<LoadedLevel>,
     commands: BTreeMap<Step, Command>,
@@ -249,6 +260,7 @@ impl Guest {
             known: BTreeMap::new(),
             names: BTreeSet::new(),
             pushed: BTreeSet::new(),
+            rivals: BTreeSet::new(),
             commands: BTreeMap::new(),
             waiting: VecDeque::new(),
             last: Rc::default(),
@@ -669,6 +681,7 @@ impl Server {
         seat.peer = None;
         seat.left = self.now;
         world.party.sights.remove(&player);
+        world.party.rivals.remove(&player);
         if let Some(info) = world.party.players.get_mut(&player) {
             info.connected = false;
         }
@@ -923,6 +936,7 @@ impl Server {
                 rest: rest_of(player, interval),
             };
             world.party.sights.insert(player, sight);
+            (world.party.rivals).insert(player, guest.rivals.clone());
         }
         let mut arrivals = Vec::new();
         for (peer, player) in self.ready() {
@@ -1620,8 +1634,14 @@ impl Server {
         }
         let owner = world.owner(id);
         let falls = world.falls(id);
-        let steered = scripts.has_control(id) && !falls;
-        let loose = falls && world.is_free(id) && foreseeable(id, scripts);
+        let free = world.is_free(id);
+        let steered = scripts.has_control(id) && (!falls || free);
+        let loose = falls && free && foreseeable(id, world, scripts);
+        let driven = falls
+            && free
+            && owner.is_some()
+            && world.bodies.vehicles.has(id)
+            && !scripts.has_step(id);
         let step = self.step;
         let fixed = world.level.map.is_fixed(root);
         match self.tracked.get_mut(&id) {
@@ -1629,6 +1649,7 @@ impl Server {
                 tracked.owner = owner;
                 tracked.steered = steered;
                 tracked.loose = loose;
+                tracked.driven = driven;
                 if *tracked.state != state {
                     if tracked.changed + 1 < step {
                         tracked.since = step;
@@ -1653,6 +1674,7 @@ impl Server {
                     owner,
                     steered,
                     loose,
+                    driven,
                     at,
                 };
                 self.tracked.insert(id, tracked);
@@ -1694,6 +1716,7 @@ impl Server {
         let eye = mine.max_by_key(|t| t.steered).map(|tracked| tracked.at);
         self.decide_groups(player, guest, world, eye);
         guest.pushed = self.pushed_by(player, guest, world);
+        guest.rivals = self.rivals_of(player, guest);
 
         let there = guest
             .groups
@@ -1715,7 +1738,8 @@ impl Server {
                 _ => continue,
             }
             let owner = tracked.owner == Some(player);
-            if owner && tracked.steered || guest.pushed.contains(id) {
+            let foreseen = guest.pushed.contains(id) || guest.rivals.contains(id);
+            if owner && tracked.steered || foreseen {
                 // Every time, because the player's computer wants to compare.
                 all.push((f32::INFINITY, *id));
                 continue;
@@ -1850,7 +1874,11 @@ impl Server {
             ways.min_by(f32::total_cmp)
         };
         let near = steered.iter();
-        let near = near.flat_map(|(own, _)| world.bodies.near(*own, TOLD_NEAR));
+        let near = near.flat_map(|(own, _)| {
+            // What is ahead of something fast is soon beside it.
+            let speed = world.bodies.velocity(*own).unwrap_or(Vec3::ZERO).length();
+            world.bodies.near(*own, TOLD_NEAR + speed * TOLD_AHEAD)
+        });
         // What rolls away is still on its way.
         let awake = guest.pushed.iter().copied();
         let awake = awake.filter(|id| world.bodies.is_awake(*id));
@@ -1881,6 +1909,33 @@ impl Server {
             }
         }
         out
+    }
+
+    /// Cars that others drive near to one that the player drives.
+    fn rivals_of(&self, player: PlayerId, guest: &Guest) -> BTreeSet<EntityId> {
+        let driven = self.tracked.iter().filter(|(_, tracked)| tracked.driven);
+        let (own, others): (Vec<_>, Vec<_>) =
+            driven.partition(|(_, tracked)| tracked.owner == Some(player));
+        let own: Vec<Vec3> = (own.iter())
+            .filter(|(_, tracked)| tracked.steered)
+            .map(|(_, tracked)| tracked.at)
+            .collect();
+        let mut near: Vec<(f32, EntityId)> = (others.into_iter())
+            .filter_map(|(id, tracked)| {
+                let ways = own.iter().map(|own| (tracked.at - *own).length());
+                let away = ways.min_by(f32::total_cmp)?;
+                let reach = match guest.rivals.contains(id) {
+                    true => RIVAL_STAYS,
+                    false => RIVAL_NEAR,
+                };
+                (away <= reach).then_some((away, *id))
+            })
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        near.into_iter()
+            .take(MOST_RIVALS)
+            .map(|(_, id)| id)
+            .collect()
     }
 
     /// Which groups a player should have.
@@ -2030,20 +2085,23 @@ impl Server {
             owner,
         };
         write_state(out, now, base, names);
-        let motion = (owner && tracked.steered || guest.pushed.contains(&id))
+        let steers = owner && tracked.steered;
+        let motion = (steers || guest.pushed.contains(&id) || guest.rivals.contains(&id))
             .then(|| world.motion(id))
             .flatten();
         out.flag(motion.is_some());
         if let Some(motion) = motion {
-            write_motion(out, &motion);
+            write_motion(out, &motion, steers);
         }
         created
     }
 }
 
-/// Whether physics alone decides where something that falls goes, once it is pushed.
-pub fn foreseeable(id: EntityId, scripts: &ScriptRuntime) -> bool {
-    !scripts.has_step(id) && !scripts.has_control(id)
+/// Whether physics alone decides where something that falls goes, once it is pushed. A vehicle in
+/// which nobody sits rolls on with the pedals as they are.
+pub fn foreseeable(id: EntityId, world: &World, scripts: &ScriptRuntime) -> bool {
+    let parked = world.bodies.vehicles.has(id) && world.owner(id).is_none();
+    !scripts.has_step(id) && (parked || !scripts.has_control(id))
 }
 
 /// Bytes of a property that can be sent.

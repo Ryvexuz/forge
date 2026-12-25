@@ -94,7 +94,7 @@ walker speed S [acceleration A] [priority N] [size NAME]
 nav-link end X Y Z [one-way] [area NAME] [cost N]
 nav-volume box X Y Z (area NAME | blocked)
 joint KIND ...
-vehicle [force N] [top S] [brake N] [steer DEGREES] [grip G] [drag D]
+vehicle [force N] [top S] [brake N] [steer DEGREES] [grip G] [drag D] [down D] [stabilizer S] [lock L] [roll R] [gears N]
 wheel [radius R] [travel METRES] [hertz H] [damping D] [steered] [driven] [braked]
 ragdoll [mass KILOGRAMS] [limp]
 sequence ASSET [speed S] [start]
@@ -278,9 +278,19 @@ entity 9 "Front left"
   wheel radius 0.35 travel 0.2 hertz 1.6 damping 0.5 steered braked
 ```
 
-- `vehicle [force NEWTONS] [top M/S] [brake NEWTONS] [steer DEGREES] [grip FRICTION] [drag D]` drives on the
+- `vehicle [force NEWTONS] [top M/S] [brake NEWTONS] [steer DEGREES] [grip FRICTION] [drag D] ...` drives on the
   wheels right below it. It faces -Z. The force pushes it from standing still and is gone at `top`. `drag` is
-  the newtons of air at 1 m/s, and grows with the square of the speed.
+  the newtons of air at 1 m/s, and grows with the square of the speed. A vehicle has more of these:
+  - `down D` presses it onto the road, in newtons at 1 m/s like `drag`. A racing car has some.
+  - `stabilizer S` holds its axles level, in parts of the strength of its springs.
+  - `lock L` from 0 to 1 is how firmly two driven wheels of an axle turn together. With 0 one of them spins on ice
+    while the other stands on dry road, with 1 it cannot.
+  - `roll R` from 0 to 1 is how far it leans in bends and dives as it brakes. 1 is what its height does by itself,
+    which turns over a tall one.
+  - `gears N` gives it an engine with up to 12 gears. The first one has the whole `force`, the last one ends at `top`.
+    Without gears the force falls evenly.
+- Tyres hold best while they slip a little and less once they slide, and share what they hold between turning,
+  driving and braking. The `friction` of the ground counts too: 0.5 is a dry road, 0.05 is ice.
 - `wheel [radius R] [travel METRES] [hertz H] [damping D] [steered] [driven] [braked]` belongs in the middle of
   the wheel, where it is while the vehicle stands, and can move up by `travel` from there. It has no collider
   and finds the ground by itself. `hertz`
@@ -288,7 +298,8 @@ entity 9 "Front left"
 - A script drives it with `entity:drive`. The engine moves and turns the wheels. Its model rolls, but what hangs
   on the wheel does not, such as the brakes.
 
-Numbers that are not there are those of the example.
+Numbers that are not there are those of the example, `down 0`, `stabilizer 0.3`, `lock 0.5`, `roll 0.3` and
+`gears 0`.
 
 ## Ragdolls
 

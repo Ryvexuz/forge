@@ -8,7 +8,9 @@ use mlua::{
     AnyUserData, Error, Lua, Table, UserDataFields, UserDataMethods, UserDataRegistry, Vector,
 };
 
-use crate::api::{EntityRef, Options, entity, entity_id, fail, finite, vec3};
+use crate::api::{
+    EntityRef, Options, entity, entity_id, entity_or_nil, fail, finite, vec3, vector,
+};
 use crate::host::EntityId;
 use crate::shared::Shared;
 
@@ -34,6 +36,9 @@ pub struct JointBreak {
     pub torque: f32,
 }
 
+/// What `entity:drive` takes: throttle, steering, brake, hand brake and gear.
+type Driving = (f64, Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+
 /// What a driver does.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Pedals {
@@ -43,6 +48,11 @@ pub struct Pedals {
     pub steer: f32,
     /// 0 to 1.
     pub brake: f32,
+    /// Holds the wheels that do not steer. 0 to 1.
+    pub hand_brake: f32,
+    /// -1 for backwards, 0 for none, or from 1. Without it the vehicle changes gear by itself, and
+    /// throttle against the way it goes brakes.
+    pub gear: Option<i8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -50,6 +60,24 @@ pub struct VehicleReport {
     /// Metres per second the way it faces, below zero backwards.
     pub speed: f32,
     pub wheels_on_ground: u32,
+    /// -1 for backwards, 0 for none, as well as for a vehicle without gears.
+    pub gear: i8,
+    /// How fast the engine turns, in parts of the most.
+    pub engine: f32,
+}
+
+/// How a wheel of a vehicle stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WheelReport {
+    pub wheel: EntityId,
+    /// Where it touches the ground, and which way is up there. `None` in the air.
+    pub contact: Option<[Vec3; 2]>,
+    /// What it stands on.
+    pub ground: Option<EntityId>,
+    /// Newtons that press it onto the ground.
+    pub load: f32,
+    /// Metres per second at which the tyre slides over the ground, forwards and to the right.
+    pub slides: [f32; 2],
 }
 
 /// The joints and vehicles of a game. See [`crate::GameHost::joints`].
@@ -74,6 +102,10 @@ pub trait JointHost {
 
     /// `None` for what is no vehicle.
     fn vehicle(&self, entity: EntityId) -> Option<VehicleReport>;
+
+    /// How the wheels of a vehicle stand. `None` for what is no vehicle, or drives where nobody
+    /// here can tell.
+    fn wheels(&self, entity: EntityId) -> Option<Vec<WheelReport>>;
 }
 
 /// Runs something on the game's joints; `otherwise` for a game without them.
@@ -272,19 +304,44 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
     let s = shared.clone();
     r.add_method(
         "drive",
-        move |_, this, (throttle, steer, brake): (f64, Option<f64>, Option<f64>)| {
+        move |_, this, (throttle, steer, brake, hand_brake, gear): Driving| {
             s.need_control("entity:drive", this.0)?;
             let part = |what, value: Option<f64>, least| {
                 finite(what, value.unwrap_or(0.0)).map(|value| value.clamp(least, 1.0))
             };
+            let gear = gear.map(|gear| finite("the gear", gear)).transpose()?;
             let pedals = Pedals {
                 throttle: part("the throttle", Some(throttle), -1.0)?,
                 steer: part("the steering", steer, -1.0)?,
                 brake: part("the brake", brake, 0.0)?,
+                hand_brake: part("the hand brake", hand_brake, 0.0)?,
+                gear: gear.map(|gear| gear.round().clamp(-1.0, 12.0) as i8),
             };
             result(joints(&s, Ok(()), |host| host.drive(this.0, pedals))?)
         },
     );
+    let s = shared.clone();
+    r.add_method("wheels", move |lua, this, ()| {
+        let Some(wheels) = joints(&s, None, |host| host.wheels(this.0))? else {
+            return Ok(None);
+        };
+        let list = lua.create_table_with_capacity(wheels.len(), 0)?;
+        for wheel in wheels {
+            let row = lua.create_table()?;
+            row.raw_set("entity", entity(lua, wheel.wheel)?)?;
+            row.raw_set("on_ground", wheel.contact.is_some())?;
+            if let Some([at, up]) = wheel.contact {
+                row.raw_set("position", vector(at))?;
+                row.raw_set("normal", vector(up))?;
+            }
+            row.raw_set("ground", entity_or_nil(lua, wheel.ground)?)?;
+            row.raw_set("load", wheel.load)?;
+            row.raw_set("slides_along", wheel.slides[0])?;
+            row.raw_set("slides_across", wheel.slides[1])?;
+            list.raw_push(row)?;
+        }
+        Ok(Some(list))
+    });
 }
 
 pub(crate) fn entity_fields(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
@@ -307,6 +364,16 @@ pub(crate) fn entity_fields(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sha
     r.add_field_method_get("wheels_on_ground", move |_, this| {
         let vehicle = joints(&s, None, |host| host.vehicle(this.0))?;
         Ok(vehicle.map(|vehicle| vehicle.wheels_on_ground))
+    });
+    let s = shared.clone();
+    r.add_field_method_get("vehicle_gear", move |_, this| {
+        let vehicle = joints(&s, None, |host| host.vehicle(this.0))?;
+        Ok(vehicle.map(|vehicle| vehicle.gear))
+    });
+    let s = shared.clone();
+    r.add_field_method_get("vehicle_engine", move |_, this| {
+        let vehicle = joints(&s, None, |host| host.vehicle(this.0))?;
+        Ok(vehicle.map(|vehicle| vehicle.engine))
     });
 }
 

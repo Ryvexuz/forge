@@ -67,6 +67,10 @@ entity 14 \"Sword\"
   parent 11
   parent-joint \"hand \\\"r\\\"\"
 
+entity 16 \"Racing car\"
+  collider box 1.8 0.6 4 dynamic 900 friction 0.5 bounce 0
+  vehicle force 9000 top 80 brake 20000 steer 25 grip 1.6 drag 0.6 down 1.5 lock 0.8 gears 6
+
 entity 15 \"Lamp in a hand\"
   parent 12
   copy-of chain
@@ -172,6 +176,12 @@ fn mistakes_are_explained() {
         ),
         (one("  wheel\n"), "right below a vehicle"),
         (one(&format!("{BODY}  vehicle steer 100\n")), "from 0 to 80"),
+        (one(&format!("{BODY}  vehicle lock 2\n")), "from 0 to 1"),
+        (one(&format!("{BODY}  vehicle gears 13\n")), "from 0 to 12"),
+        (
+            one(&format!("{BODY}  vehicle gears -1\n")),
+            "gears cannot be",
+        ),
         (
             one(&format!(
                 "{BODY}  vehicle\n\nentity 2 \"Wheel\"\n  parent 1\n  collider sphere 1 dynamic 1\n  wheel\n"

@@ -12,8 +12,8 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_net::{BitReader, Channel, Config, Endpoint, Event, Link, PeerId, PublicKey};
 use game_script::{
-    AnimationRequest, Call, EntityId, GameHost as _, Goal, GraphValue, LevelRequest, PlayerInfo,
-    ScriptRuntime, ScriptValue, Side,
+    AnimationRequest, Call, EntityId, GameHost as _, Goal, GraphValue, LevelRequest, Pedals,
+    PlayerInfo, ScriptRuntime, ScriptValue, Side,
 };
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, entity_in_file};
 
@@ -27,7 +27,7 @@ use super::super::state::{STEP, World};
 use super::super::stream::{copy_of, needs_of, start_scripts};
 use super::clock::Clock;
 use super::party::{Acting, NewCall, Party};
-use super::pushed::{Pushed, reach_out};
+use super::pushed::{Pushed, is_rival, reach_out};
 use super::server::start_of;
 use super::state::{
     EntityState, GraphKey, GraphKind, Motion, MotionBody, Names, Place, Prop, Read, Step, read_id,
@@ -57,6 +57,15 @@ const TRIGGER_WAITS: f64 = 1.0;
 const NEWS_STAYS: f64 = 60.0;
 /// Whatever moves more metres than this in a step was put there and did not walk.
 const LEAP: f32 = 3.0;
+/// The part that is left after a step when something slides to where it should be: half of it is
+/// gone after four.
+const SLIDE: f32 = 0.84;
+/// The same for a car that somebody else drives, which is corrected more often, and for one that
+/// comes many metres nearer to the present or goes back: half is gone after 9 and 23.
+const SLIDE_RIVAL: f32 = 0.93;
+const SLIDE_FAR: f32 = 0.97;
+/// The same for a car that is shown ahead of the server from now on, or not any more.
+const LONG_LEAP: f32 = 60.0;
 /// Differences that are not worth a correction: metres, and metres per second.
 const CLOSE: f32 = 0.005;
 const SLOW: f32 = 0.05;
@@ -67,8 +76,17 @@ const PUSHED_SLOW: f32 = 0.25;
 /// In radians, and radians per second.
 const PUSHED_TURNED: f32 = 0.04;
 const PUSHED_SPIN: f32 = 0.5;
+/// The same for a car that somebody else drives.
+const RIVAL_CLOSE: f32 = 0.1;
+const RIVAL_SLOW: f32 = 0.5;
+const RIVAL_SPIN: f32 = 0.3;
+/// The same for one that rests, which is a little more than the rounding of its place.
+const REST_CLOSE: f32 = 0.004;
+const REST_TURNED: f32 = 0.006;
 /// Moving things this near to the own character are put back in time for steps that run again.
 const NEAR: f32 = 12.0;
+/// The same for something fast, in seconds of its speed.
+const NEAR_AHEAD: f32 = 0.5;
 
 /// What a server says about an entity at some time.
 #[derive(Clone, Debug)]
@@ -93,6 +111,8 @@ pub(super) struct Known {
     shown: Rc<EntityState>,
     /// The number of samples has changed, or the last one is not reached yet.
     busy: bool,
+    /// What the driver of a vehicle did when the server last said so.
+    pub(super) pedals: Option<Pedals>,
 }
 
 impl Known {
@@ -106,6 +126,7 @@ impl Known {
             start,
             samples: VecDeque::new(),
             busy: false,
+            pedals: None,
         }
     }
 
@@ -278,6 +299,7 @@ struct Frame {
 struct Wrong {
     own: bool,
     pushed: bool,
+    rival: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -885,6 +907,9 @@ impl Client {
         }
         known.bases.push_back((head.number, state.clone()));
         if let Some(motion) = motion {
+            if let MotionBody::Loose { pedals, .. } = motion.body {
+                known.pedals = pedals;
+            }
             let newer = self.words.get(&id).is_none_or(|word| word.step < head.step);
             if newer {
                 let word = Word {
@@ -1051,6 +1076,8 @@ impl Client {
             let body = MotionBody::Loose {
                 velocity: speed,
                 spin: Vec3::ZERO,
+                pedals: self.known.get(&id).and_then(|known| known.pedals),
+                rolls: None,
             };
             let from = Motion { local, body };
             world.let_fall(id, true)?;
@@ -1058,6 +1085,9 @@ impl Client {
             self.pushed.insert(id, Pushed::new(step, from, touched));
             // It goes on as it did, if it moves.
             self.words.remove(&id);
+        }
+        for id in &change.settled {
+            self.rest_exactly(world, *id)?;
         }
         let silent = |id: &EntityId, pushed: &Pushed| {
             let word = self.words.get(id).map_or(0, |word| word.step);
@@ -1078,6 +1108,32 @@ impl Client {
         Ok(())
     }
 
+    /// What came to rest here as at the server, but not in quite the same place, slides there.
+    fn rest_exactly(&self, world: &mut World, id: EntityId) -> Result<(), String> {
+        let view = self.clock.view;
+        let there = self.known.get(&id).map(|known| known.place(view));
+        let entity = world.entities.get(id);
+        let (Some(there), Some(entity)) = (there, entity) else {
+            return Ok(());
+        };
+        let here = entity.local();
+        let off = (here.translation - there.translation).length();
+        let turned = here.rotation.angular_distance(there.rotation);
+        if world.bodies.is_awake(id) || off <= REST_CLOSE && turned <= REST_TURNED {
+            return Ok(());
+        }
+        let drawn = entity.drawn(1.0);
+        let body = MotionBody::Loose {
+            velocity: Vec3::ZERO,
+            spin: Vec3::ZERO,
+            pedals: None,
+            rolls: None,
+        };
+        world.set_motion(id, &Motion { local: there, body })?;
+        slide(world, id, drawn, SLIDE);
+        Ok(())
+    }
+
     /// Something is shown as the server says again.
     fn let_go(&mut self, world: &mut World, id: EntityId) -> Result<(), String> {
         self.pushed.remove(&id);
@@ -1095,7 +1151,8 @@ impl Client {
             world.put_as_told(id, place, true);
         }
         if let Some(drawn) = drawn {
-            slide(world, id, drawn);
+            let far = is_rival(world, id);
+            slide(world, id, drawn, if far { SLIDE_FAR } else { SLIDE });
         }
         Ok(())
     }
@@ -1105,6 +1162,7 @@ impl Client {
     fn compare(&mut self, world: &mut World, scripts: &mut ScriptRuntime) -> Result<(), String> {
         let me = world.party.me;
         let mut began = false;
+        let mut met = Vec::new();
         for id in self.words.keys().copied().collect::<Vec<_>>() {
             let own = world.exists(id) && world.owner(id) == me && scripts.has_control(id);
             let falls = world
@@ -1112,17 +1170,27 @@ impl Client {
                 .get(id)
                 .and_then(|e| e.components.collider.as_ref());
             let falls = falls.is_some_and(|c| matches!(c.body, Body::Dynamic { .. }));
-            // Something limp, carried or in a cutscene only goes where the server says.
+            // Something limp, carried or in a cutscene only goes where the server says, and so does
+            // what falls and is held by a joint.
             let elsewhere = world.is_limp(id) || world.is_carried(id) || world.sequences.is_led(id);
-            let ahead = own && !falls && !elsewhere;
+            let held = falls && !world.is_free(id);
+            let ahead = own && !held && !elsewhere;
             let was_ahead = world.party.predicted.contains(&id);
             began |= ahead && !was_ahead;
+            if ahead {
+                // Somebody took the wheel of what they pushed before.
+                self.pushed.remove(&id);
+                world.party.pushed.remove(&id);
+            }
             world.predict(id, ahead)?;
             if was_ahead && !ahead && world.exists(id) {
                 self.fall_back(world, scripts, id)?;
             }
             if world.exists(id) && world.owner(id) != me && !self.pushed.contains_key(&id) {
-                self.words.remove(&id);
+                match is_rival(world, id) {
+                    true => met.push(id),
+                    false => drop(self.words.remove(&id)),
+                }
             }
         }
         self.pushed.retain(|id, _| world.exists(*id));
@@ -1132,12 +1200,26 @@ impl Client {
         let Some(step) = ids.iter().filter_map(fresh).map(|word| word.step).max() else {
             return Ok(());
         };
+        // Others who drive near to the player are at the same time as the player from now on.
+        met.retain(|id| self.words.get(id).is_some_and(|word| word.step == step));
+        for id in &met {
+            let (drawn, motion) = match (world.entities.get(*id), world.motion(*id)) {
+                (Some(entity), Some(motion)) => (entity.drawn(1.0), motion),
+                _ => continue,
+            };
+            world.let_fall(*id, true)?;
+            world.entities.slide(*id, drawn, SLIDE_FAR);
+            self.pushed
+                .insert(*id, Pushed::new(self.clock.step, motion, true));
+            ids.push(*id);
+        }
         let frame = self.history.iter().position(|frame| frame.step == step);
         // Of the time before the first command there is nothing to compare.
         let early = self.history.front().is_some_and(|frame| step < frame.step);
         let mut wrong = Wrong {
             own: began || (frame.is_none() && !early),
             pushed: false,
+            rival: !met.is_empty(),
         };
         let mut foreign = Vec::new();
         if let Some(frame) = frame.and_then(|index| self.history.get(index)) {
@@ -1147,8 +1229,14 @@ impl Client {
                     continue;
                 };
                 if let Some(pushed) = self.pushed.get(id) {
-                    self.report.pushed_compared += 1;
                     let kept = frame.kept.get(id).map_or(&pushed.from, |kept| &kept.motion);
+                    if is_rival(world, *id) {
+                        self.report.rivals_compared += 1;
+                        wrong.rival |= !agrees_roughly(kept, &word.motion)
+                            || rests_elsewhere(kept, &word.motion);
+                        continue;
+                    }
+                    self.report.pushed_compared += 1;
                     if !agrees(kept, &word.motion) {
                         match pushed.touched {
                             true => wrong.pushed = true,
@@ -1160,6 +1248,7 @@ impl Client {
                 }
                 let same = frame.kept.get(id).is_some_and(|kept| {
                     agrees(&kept.motion, &word.motion)
+                        && !rests_elsewhere(&kept.motion, &word.motion)
                         && self.props_agree(world, *id, &kept.props, &word.state)
                 });
                 wrong.own |= !same;
@@ -1169,10 +1258,11 @@ impl Client {
             self.let_go(world, *id)?;
         }
         ids.retain(|id| !foreign.contains(id));
-        if wrong.own || wrong.pushed {
+        if wrong.own || wrong.pushed || wrong.rival {
             self.play_again(world, scripts, &ids, step, frame)?;
             self.report.corrections += u64::from(wrong.own && !began);
             self.report.pushed_corrections += u64::from(wrong.pushed);
+            self.report.rivals_corrections += u64::from(wrong.rival && met.is_empty());
         }
         for word in self.words.values_mut() {
             word.fresh = false;
@@ -1263,9 +1353,14 @@ impl Client {
         // Where each is, and where it is drawn.
         let place = |id: &EntityId| {
             let entity = world.entities.get(*id)?;
-            Some((entity.world().translation, entity.drawn(1.0)))
+            let usual = match is_rival(world, *id) {
+                true => SLIDE_RIVAL,
+                false => SLIDE,
+            };
+            let kept = world.entities.slides(*id).max(usual);
+            Some((entity.world().translation, entity.drawn(1.0), kept))
         };
-        let before: Vec<Option<(Vec3, Transform)>> = ids.iter().map(place).collect();
+        let before: Vec<Option<(Vec3, Transform, f32)>> = ids.iter().map(place).collect();
         let props = self.keep(world, scripts);
 
         // The others go back to where they were at that time, if they are near enough to matter.
@@ -1273,7 +1368,7 @@ impl Client {
         let view = frame
             .and_then(|index| self.history.get(index))
             .map(|frame| frame.view);
-        let near = self.near(world, &before, view);
+        let near = self.near(world, ids, view);
         for id in &near {
             let known = view.zip(self.known.get(id));
             if let Some(place) = known.and_then(|(view, known)| known.place_here(view)) {
@@ -1304,12 +1399,12 @@ impl Client {
             } else if let Some(pushed) = self.pushed.get(id) {
                 // It did not fall here yet.
                 world.set_motion(*id, &pushed.from)?;
-                waiting.push((*id, *pushed));
+                waiting.push((*id, pushed.clone()));
             }
         }
 
         let mut loose = world.bodies.loose();
-        loose.retain(|(id, _)| !self.pushed.contains_key(id));
+        loose.retain(|(id, _)| !ids.contains(id));
         let mut again: VecDeque<Frame> = self.history.split_off(first.min(self.history.len()));
         // Before the first command arrived, the server went on without any.
         let begin = again.iter().map(|frame| frame.step).find(|at| *at > step);
@@ -1358,16 +1453,21 @@ impl Client {
                 .get(*id)
                 .map(|entity| entity.world().translation);
             world.entities.arrive(*id);
-            if let (Some((before, drawn)), Some(now)) = (before, now) {
+            if let (Some((before, drawn, kept)), Some(now)) = (before, now) {
                 let length = f64::from((before - now).length());
                 let report = &mut self.report;
                 let (sum, worst) = match self.pushed.contains_key(id) {
+                    true if is_rival(world, *id) => {
+                        (&mut report.rivals_corrected, &mut report.rivals_worst)
+                    }
                     true => (&mut report.pushed_corrected, &mut report.pushed_worst),
                     false => (&mut report.corrected, &mut report.worst),
                 };
-                *sum += length;
-                *worst = worst.max(length);
-                slide(world, *id, drawn);
+                if kept < SLIDE_FAR {
+                    *sum += length;
+                    *worst = worst.max(length);
+                }
+                slide(world, *id, drawn, kept);
             }
         }
         for (id, kept) in props {
@@ -1381,15 +1481,16 @@ impl Client {
     }
 
     /// Things with a collider that others move, near to something of the own player.
-    fn near(
-        &self,
-        world: &World,
-        places: &[Option<(Vec3, Transform)>],
-        view: Option<f64>,
-    ) -> Vec<EntityId> {
+    fn near(&self, world: &World, ids: &[EntityId], view: Option<f64>) -> Vec<EntityId> {
         let Some(view) = view else {
             return Vec::new();
         };
+        let place = |id: &EntityId| {
+            let speed = world.bodies.velocity(*id).unwrap_or(Vec3::ZERO).length();
+            let at = world.entities.get(*id)?.world().translation;
+            Some((at, NEAR + speed * NEAR_AHEAD))
+        };
+        let places: Vec<(Vec3, f32)> = ids.iter().filter_map(place).collect();
         let known = self.known.iter().filter(|(id, known)| {
             let moved = known
                 .samples
@@ -1401,9 +1502,9 @@ impl Client {
                 && world.bodies.kind(**id).is_some()
                 && world.entities.get(**id).is_some_and(|entity| {
                     let at = entity.world().translation;
-                    let mut places = places.iter().flatten();
+                    let mut places = places.iter();
                     entity.parent.is_none()
-                        && places.any(|(place, _)| (*place - at).length() < NEAR)
+                        && places.any(|(place, reach)| (*place - at).length() < *reach)
                 })
         });
         known.map(|(id, _)| *id).collect()
@@ -1460,6 +1561,9 @@ impl Client {
         }
         world.stream.held = self.held.len();
 
+        let ahead = world.party.predicted.iter().chain(self.pushed.keys());
+        let wheels = ahead.flat_map(|id| world.bodies.vehicles.wheels(*id));
+        let wheels: BTreeSet<EntityId> = wheels.copied().collect();
         let mut moved: Vec<(usize, EntityId, Transform, bool)> = Vec::new();
         let mut told: Vec<(EntityId, Rc<EntityState>, Rc<EntityState>)> = Vec::new();
         let mut parts = Vec::new();
@@ -1484,7 +1588,8 @@ impl Client {
             parts.extend(known.parts(view).map(|parts| (*id, parts)));
             limbs.extend(known.limbs(view).map(|limbs| (*id, limbs)));
             // What a cutscene leads goes where this computer works it out.
-            let ours = self.pushed.contains_key(id) || world.sequences.is_led(*id);
+            let ours =
+                self.pushed.contains_key(id) || wheels.contains(id) || world.sequences.is_led(*id);
             if !world.party.predicted.contains(id) && !ours {
                 let place = known.place(view);
                 let old = world.entities.get(*id).map(Entity::local);
@@ -1818,12 +1923,13 @@ impl Client {
 fn agrees(here: &Motion, there: &Motion) -> bool {
     let close = |a: Vec3, b: Vec3, most: f32| (a - b).length() <= most;
     if let (
-        MotionBody::Loose { velocity, spin },
+        MotionBody::Loose { velocity, spin, .. },
         MotionBody::Loose {
             velocity: other_velocity,
             spin: other_spin,
+            ..
         },
-    ) = (here.body, there.body)
+    ) = (&here.body, &there.body)
     {
         let turned = here.local.rotation.angular_distance(there.local.rotation);
         return turned <= PUSHED_TURNED
@@ -1832,8 +1938,8 @@ fn agrees(here: &Motion, there: &Motion) -> bool {
                 there.local.translation,
                 PUSHED_CLOSE,
             )
-            && close(velocity, other_velocity, PUSHED_SLOW)
-            && close(spin, other_spin, PUSHED_SPIN);
+            && close(*velocity, *other_velocity, PUSHED_SLOW)
+            && close(*spin, *other_spin, PUSHED_SPIN);
     }
     let turned = here.local.rotation.dot(there.local.rotation).abs() < 0.999_99;
     if turned || !close(here.local.scale, there.local.scale, 1e-4) {
@@ -1872,11 +1978,45 @@ fn agrees(here: &Motion, there: &Motion) -> bool {
 }
 
 /// Something is somewhere else now. It is drawn where it was and gets there soon.
-fn slide(world: &mut World, id: EntityId, drawn: Transform) {
+fn slide(world: &mut World, id: EntityId, drawn: Transform, kept: f32) {
     let now = world.entities.get(id).map(Entity::world);
-    if now.is_some_and(|now| (drawn.translation - now.translation).length() <= LEAP) {
-        world.entities.slide(id, drawn);
+    let most = if kept < SLIDE_FAR { LEAP } else { LONG_LEAP };
+    if now.is_some_and(|now| (drawn.translation - now.translation).length() <= most) {
+        world.entities.slide(id, drawn, kept);
     }
+}
+
+/// Whether something came to rest here as at the server, but not in quite the same place. Nothing
+/// moves it there any more.
+fn rests_elsewhere(here: &Motion, there: &Motion) -> bool {
+    let rests = |motion: &Motion| {
+        matches!(motion.body, MotionBody::Loose { velocity, spin, .. }
+            if velocity == Vec3::ZERO && spin == Vec3::ZERO)
+    };
+    let off = (here.local.translation - there.local.translation).length();
+    let turned = here.local.rotation.angular_distance(there.local.rotation);
+    rests(here) && rests(there) && (off > REST_CLOSE || turned > REST_TURNED)
+}
+
+/// Where somebody else drives is guessed from what they did last, which often is a little off.
+fn agrees_roughly(here: &Motion, there: &Motion) -> bool {
+    let close = |a: Vec3, b: Vec3, most: f32| (a - b).length() <= most;
+    let (
+        MotionBody::Loose { velocity, spin, .. },
+        MotionBody::Loose {
+            velocity: other_velocity,
+            spin: other_spin,
+            ..
+        },
+    ) = (&here.body, &there.body)
+    else {
+        return false;
+    };
+    let turned = here.local.rotation.angular_distance(there.local.rotation);
+    turned <= PUSHED_TURNED
+        && close(here.local.translation, there.local.translation, RIVAL_CLOSE)
+        && close(*velocity, *other_velocity, RIVAL_SLOW)
+        && close(*spin, *other_spin, RIVAL_SPIN)
 }
 
 fn remove(world: &mut World, scripts: &mut ScriptRuntime, id: EntityId) {

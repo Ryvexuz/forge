@@ -290,9 +290,9 @@ impl Bodies {
         !self.breaking.is_broken(id) && !self.limps.is_limp(id)
     }
 
-    /// Whether a joint holds an entity, or it drives.
+    /// Whether a joint holds an entity.
     pub fn is_held(&self, id: EntityId) -> bool {
-        self.joints.hold(id) || self.vehicles.has(id)
+        self.joints.hold(id)
     }
 
     /// The body that counts as an entity.
