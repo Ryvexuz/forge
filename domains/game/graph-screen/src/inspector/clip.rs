@@ -69,14 +69,10 @@ pub fn show(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef, name
             .toggle(rows, "Repeats", clip.looping, |graph, on| {
                 change(graph, name, |clip| clip.looping = on);
             });
-        work.document.toggle(
-            rows,
-            "Left and right exchanged",
-            clip.mirror,
-            |graph, on| {
+        work.document
+            .toggle(rows, "Mirrored", clip.mirror, |graph, on| {
                 change(graph, name, |clip| clip.mirror = on);
-            },
-        );
+            });
         if let Some(length) = length {
             note(rows, &format!("{length:.2} seconds long"));
         }
@@ -94,7 +90,7 @@ pub fn show(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef, name
         note(rows, "Clips with the same steps are blended step by step.");
         marks(rows, work, clip, Marks::Steps, length);
     });
-    rows.section("Stretches that end where a script says", |rows| {
+    rows.section("Stretches", |rows| {
         warps::show(rows, work, graph, clip, length);
     });
 }

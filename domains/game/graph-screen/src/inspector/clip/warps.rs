@@ -44,8 +44,8 @@ pub fn show(
             type Time = fn(&mut WarpDef) -> &mut f64;
             let spec = seconds().range(0.0, length.unwrap_or(1e4));
             let times: [(&str, f64, Time); 2] = [
-                ("From second", warp.from, |warp| &mut warp.from),
-                ("To second", warp.to, |warp| &mut warp.to),
+                ("From", warp.from, |warp| &mut warp.from),
+                ("To", warp.to, |warp| &mut warp.to),
             ];
             for (title, now, time) in times {
                 work.document

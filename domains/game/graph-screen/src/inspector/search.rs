@@ -53,7 +53,10 @@ pub fn show(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef, name
     };
     let all = numbers(graph);
     rows.section("Where it is to go", |rows| {
-        note(rows, "Metres per second in the space of the figure.");
+        note(
+            rows,
+            "Metres per second in the space of the figure, and degrees.",
+        );
         for (axis, title) in ["Sideways", "Forwards"].into_iter().enumerate() {
             let now = Some(search.velocity[axis].as_str());
             work.document
@@ -64,16 +67,10 @@ pub fn show(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef, name
                 });
         }
         let turn = search.turn.as_deref();
-        work.document.named(
-            rows,
-            "Degrees to turn",
-            &all,
-            Some(NONE),
-            turn,
-            |graph, to| {
+        work.document
+            .named(rows, "Turn", &all, Some(NONE), turn, |graph, to| {
                 change(graph, name, |search| search.turn = to);
-            },
-        );
+            });
     });
     clips(rows, work, graph, search);
     joints(rows, work, search);
@@ -107,7 +104,7 @@ fn clips(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef, search:
             });
         }
         work.document
-            .toggle(rows, "Mirrored as well", search.mirrored, |graph, on| {
+            .toggle(rows, "Mirrored too", search.mirrored, |graph, on| {
                 change(graph, name, |search| search.mirrored = on);
             });
     });
@@ -154,15 +151,11 @@ fn settings(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, search: &SearchDef) {
     type Value = fn(&mut SearchDef) -> &mut f64;
     let usual = SearchDef::new("", ["", ""]);
     let settings: [(&str, NumberSpec, Value); 5] = [
-        ("Way against pose", plain().range(0.0, 100.0), |s| {
-            &mut s.path
-        }),
-        ("Half way to a new speed", seconds(), |s| &mut s.half_life),
+        ("Way counts", plain().range(0.0, 100.0), |s| &mut s.path),
+        ("Reacts in", seconds(), |s| &mut s.half_life),
         ("Looks every", seconds(), |s| &mut s.every),
         ("Blend", seconds(), |s| &mut s.blend),
-        ("Turns corrected by", plain().range(0.0, 3600.0), |s| {
-            &mut s.steer
-        }),
+        ("Steers by", plain().range(0.0, 3600.0), |s| &mut s.steer),
     ];
     for (title, spec, value) in settings {
         let [usual, now] = [&usual, search].map(|search| *value(&mut search.clone()));

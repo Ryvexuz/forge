@@ -499,24 +499,24 @@ fn a_search_is_made_and_finds_clips() {
     h.click(Role::Button, "Add Parameter");
     fill(&mut h, Role::TextInput, "Name", "turn");
     h.click(Role::Button, "Search search");
-    choose(&mut h, "Degrees to turn", "turn");
+    choose(&mut h, "Turn", "turn");
     let turn = h.state.graph().searches[0].turn.clone();
     assert_eq!(turn.as_deref(), Some("turn"));
     assert_eq!(reach(&h, "turn"), [Some(-180.0), Some(180.0)]);
 
     for (name, value) in [
-        ("Way against pose", "2"),
-        ("Half way to a new speed", "0.3"),
+        ("Way counts", "2"),
+        ("Reacts in", "0.3"),
         ("Looks every", "0.05"),
         ("Blend", "0.4"),
-        ("Turns corrected by", "40"),
+        ("Steers by", "40"),
     ] {
         fill(&mut h, Role::SpinButton, name, value);
         h.settle();
     }
     h.click(Role::Button, "Add Joint");
     choose(&mut h, "Joint", "leg.l");
-    h.click(Role::CheckBox, "Mirrored as well");
+    h.click(Role::CheckBox, "Mirrored too");
     h.settle();
     let now = h.state.graph().searches[0].clone();
     assert_eq!(
@@ -548,7 +548,7 @@ fn a_search_is_made_and_finds_clips() {
     h.settle();
     picture(&h, "search");
     h.click(Role::CheckBox, "idle");
-    h.click(Role::CheckBox, "Mirrored as well");
+    h.click(Role::CheckBox, "Mirrored too");
     h.settle();
     assert_eq!(h.state.graph().searches[0].clips, ["walk"]);
     h.wait(0.3);
@@ -618,7 +618,7 @@ fn a_stretch_of_a_clip_ends_where_a_script_says() {
     assert!((long(&moved) - long(&one)).abs() < 2e-3, "{moved:?}");
     h.state.command("undo");
     h.settle();
-    assert_eq!(h.state.graph().warps, [one.clone()]);
+    assert_eq!(h.state.graph().warps, std::slice::from_ref(&one));
 
     // A second one begins where that ends, and is not pulled over it.
     h.click(Role::Button, "Add Stretch");
@@ -645,7 +645,7 @@ fn a_stretch_of_a_clip_ends_where_a_script_says() {
     h.key_with(Modifiers::CTRL, Key::A);
     h.type_text("ledge");
     h.key(Key::Enter);
-    fill(&mut h, Role::SpinButton, "From second", "0.1");
+    fill(&mut h, Role::SpinButton, "From", "0.1");
     let warp = &h.state.graph().warps[0];
     assert_eq!(warp.name, "ledge");
     assert_eq!(warp.joint.as_deref(), Some("arm.r"));
@@ -672,7 +672,7 @@ fn a_clip_is_mirrored_at_once() {
     h.state.command("start_here");
     h.click(Role::Button, "Clip walk");
     let before = soon(&mut h);
-    h.click(Role::CheckBox, "Left and right exchanged");
+    h.click(Role::CheckBox, "Mirrored");
     h.settle();
     assert!(h.state.graph().clips[1].mirror);
     assert_eq!(h.state.trial().problem, None);
