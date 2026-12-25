@@ -272,7 +272,7 @@ impl DevWorkspaceState {
         let Some(rel_file) = self.files.get(idx) else {
             return;
         };
-        let full_path = forge_root.join(rel_crate).join(rel_file);
+        let full_path = source_path(forge_root, rel_crate, rel_file);
         self.leave_file();
         self.selected_file_idx = idx;
         if let Some(draft) = self.drafts.remove(&full_path) {
@@ -450,7 +450,7 @@ impl DevWorkspaceState {
 
         let canon_root = foundation::path::canonicalize(forge_root)
             .map_err(|e| format!("invalid forge_root '{}': {e}", forge_root.display()))?;
-        let target = forge_root.join(&rel_crate).join(&rel_file);
+        let target = source_path(forge_root, &rel_crate, &rel_file);
         let parent = target
             .parent()
             .ok_or_else(|| format!("invalid target path '{}'", target.display()))?;
@@ -608,6 +608,13 @@ pub(crate) fn replace_dev_file(target: &Path, original: &str, body: &str) -> Res
         let _ = fs::remove_file(temp);
     }
     result
+}
+
+/// The crate and file lists name paths with `/`. Join them as the system writes
+/// paths, so that one file is stored and shown one way.
+fn source_path(forge_root: &Path, rel_crate: &str, rel_file: &str) -> PathBuf {
+    let joined = forge_root.join(rel_crate).join(rel_file);
+    joined.components().collect()
 }
 
 fn collect_crate_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
