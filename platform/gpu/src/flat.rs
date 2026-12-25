@@ -371,7 +371,7 @@ impl FlatRenderer {
                 from = to;
             }
         }
-        ctx.queue.submit(Some(encoder.finish()));
+        crate::submit(&ctx.queue, Some(encoder.finish()));
         Ok(())
     }
 

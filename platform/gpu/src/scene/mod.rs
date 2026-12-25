@@ -3,10 +3,13 @@
 //! What stays on the GPU comes in pieces that can be changed one by one:
 //!
 //! - A [`Model`] is a glTF file with its own materials and textures. [`SceneRenderer::add_model`]
-//!   returns a [`ModelId`] that stays valid until the model is removed.
+//!   returns a [`ModelId`] that stays valid until the model is removed. A [`ModelLoader`] does the
+//!   same on another thread, for games that must not pause.
 //! - A [`Ground`] is a grid of heights covered with up to eight layers. A brush can change any
 //!   rectangle of it on every frame, with [`SceneRenderer::set_heights`] and
 //!   [`SceneRenderer::set_ground_mix`].
+//! - A [`WideGround`] is ground of many kilometres. The graphics card only has the tiles near the
+//!   eye, which a [`TileLoader`] prepares on another thread.
 //! - A [`Panorama`] is a picture of the surroundings that lights the scene, set with
 //!   [`SceneRenderer::set_panorama`].
 //! - A [`World`] is one batch of generated meshes and materials, replaced as a whole by
@@ -35,6 +38,7 @@ mod grass;
 mod ground;
 mod lamps;
 mod light;
+mod loading;
 mod marks;
 mod model;
 mod models;
@@ -44,6 +48,7 @@ mod renderer;
 mod surroundings;
 mod texture;
 mod timing;
+mod wide;
 mod window;
 
 pub use capture::{CapturedImage, SceneCapture};
@@ -55,6 +60,7 @@ pub use describe::{
 };
 pub use ground::{Ground, GroundId, GroundLayer, GroundMix, MAX_GROUND_LAYERS, Region};
 pub use lamps::MAX_LIGHTS;
+pub use loading::{LoadedModel, ModelLoader};
 pub use model::{Model, Picture};
 pub use models::ModelId;
 pub use particles::PictureId;
@@ -62,6 +68,10 @@ pub use renderer::{Detail, SceneRenderer, SceneStats};
 pub use surroundings::Panorama;
 pub use texture::{Texture, noise};
 pub use timing::GpuTimes;
+pub use wide::{
+    LoadedTile, MAX_WIDE_TILES, TileLoader, WIDE_TILE, WIDE_TILE_POINTS, WideGround, WideTile,
+    WideTileData,
+};
 pub use window::SceneWindow;
 
 pub(crate) type Vec3 = [f32; 3];

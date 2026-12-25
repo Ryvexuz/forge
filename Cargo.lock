@@ -2225,6 +2225,7 @@ version = "0.1.0"
 dependencies = [
  "asset-db",
  "foundation",
+ "lz4_flex",
 ]
 
 [[package]]

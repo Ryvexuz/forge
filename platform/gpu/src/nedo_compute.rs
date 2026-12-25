@@ -225,7 +225,7 @@ impl NedoGpuContext {
         } else {
             None
         };
-        self.queue.submit(Some(enc.finish()));
+        crate::submit(&self.queue, Some(enc.finish()));
 
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -693,7 +693,7 @@ impl GpuNedoKernel {
             } else {
                 None
             };
-            self.ctx.queue.submit(Some(enc.finish()));
+            crate::submit(&self.ctx.queue, Some(enc.finish()));
         }
 
         let meta: Vec<f32> = self.ctx.read_pod(&self.meta_buf)?;

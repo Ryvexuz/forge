@@ -208,7 +208,7 @@ impl Surroundings {
         ground: Option<&Ground>,
         mesh: impl Fn(&str) -> Option<&'m Arc<Mesh>>,
     ) -> Result<Self, String> {
-        let mut bodies = Bodies::new(Vec3::ZERO)?;
+        let mut bodies = Bodies::new(Vec3::ZERO, 0)?;
         if let Some(ground) = ground {
             bodies.add_ground(TERRAIN_ENTITY, ground)?;
         }

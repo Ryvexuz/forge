@@ -362,7 +362,7 @@ pub fn file_icon(kind: AssetKind) -> Icon {
         AssetKind::Effect => Icon::Sparks,
         AssetKind::Screen => Icon::Select,
         AssetKind::Font => Icon::Letter,
-        AssetKind::Data => Icon::File,
+        AssetKind::Ground | AssetKind::Data => Icon::File,
     }
 }
 

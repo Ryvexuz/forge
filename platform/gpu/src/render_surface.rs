@@ -99,7 +99,7 @@ impl RenderSurface {
             view_formats: Vec::new(),
             desired_maximum_frame_latency: 2,
         };
-        surface.configure(&ctx.device, &config);
+        crate::configure_surface(&surface, &ctx.device, &config);
         Ok(Self {
             surface,
             ctx,
@@ -128,7 +128,7 @@ impl RenderSurface {
         validate_size(&self.ctx, width, height)?;
         if self.size() != (width, height) {
             (self.config.width, self.config.height) = (width, height);
-            self.surface.configure(&self.ctx.device, &self.config);
+            crate::configure_surface(&self.surface, &self.ctx.device, &self.config);
         }
         Ok(())
     }
@@ -155,7 +155,7 @@ impl RenderSurface {
         match acquired(self.surface.get_current_texture()) {
             Ok(frame) => Ok(Some(frame)),
             Err(NoImage::Stale) => {
-                self.surface.configure(&self.ctx.device, &self.config);
+                crate::configure_surface(&self.surface, &self.ctx.device, &self.config);
                 Ok(None)
             }
             Err(NoImage::NotNow) => Ok(None),

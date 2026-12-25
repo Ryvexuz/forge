@@ -303,7 +303,7 @@ impl Blurrer {
                 pass.dispatch_workgroups(groups, groups, 6);
             }
             // One at a time, so that no single submission holds up the desktop.
-            ctx.queue.submit(Some(encoder.finish()));
+            crate::submit(&ctx.queue, Some(encoder.finish()));
         };
         run(first, [0.0; 4], &spare, source, 0);
         for level in 1..source.mip_level_count() {

@@ -62,8 +62,8 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 | Block | Lines |
 |---|---|
 | `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
-| `terrain` | `size`, `height-scale`, `surface`, `stamp`, `heights`, `row`, `layer`, `mix`, `mix-row` |
-| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `font`, `data` |
+| `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `mix`, `mix-row` |
+| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below |
 | `entity` | also `always` and `layer NAME`, see [Parts and layers](#parts-and-layers) |
@@ -197,6 +197,13 @@ say what the ground is made of. `mix COLUMNS ROWS` is a second grid, which may b
 than the heights. Its `mix-row` lines hold two hexadecimal digits for every layer at every point, in
 the order of the `layer` lines. They add up to 255. Without `mix` the first layer covers everything,
 and without layers the game chooses a look by `surface`.
+
+Ground with more than 1,025 points along a side is in a file of its own. `file ASSET` names it, an
+asset of the kind `ground` (`.land`), and takes the place of `stamp`, `heights` and `mix`. It holds
+heights, the mix and holes in tiles of 128 by 128 cells, at several levels of detail, so that a game
+only reads what is near. `size` stays the side in metres and `layer` lines stay here, as many as the
+file has. The format is described in [`land.rs`](../src/land.rs): up to 32,768 cells along a side,
+heights up to 16,000 m in steps of 1/512 m.
 
 ## Assets
 

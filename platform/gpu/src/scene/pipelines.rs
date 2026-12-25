@@ -9,6 +9,7 @@ use super::renderer::{
 };
 use crate::GpuContext;
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub(super) const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The same at half the size, without alpha. Steps are 1/64 of the value, 1/32 for blue.
@@ -24,6 +25,7 @@ pub(super) const DISTANCE: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 pub(super) const OCCLUSION: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 pub(super) const SAMPLES: u32 = 4;
 
+#[derive(Clone)]
 pub(super) struct Layouts {
     pub caster: wgpu::BindGroupLayout,
     pub frame: wgpu::BindGroupLayout,
@@ -42,6 +44,9 @@ pub(super) struct Layouts {
     /// The shape of a ground, and the same together with its layers.
     pub land_shape: wgpu::BindGroupLayout,
     pub land: wgpu::BindGroupLayout,
+    /// The same for ground that comes in tiles.
+    pub wide_shape: wgpu::BindGroupLayout,
+    pub wide: wgpu::BindGroupLayout,
     pub mark: wgpu::BindGroupLayout,
     /// The look, numbers and order of particles.
     pub puffs: wgpu::BindGroupLayout,
@@ -105,6 +110,10 @@ impl Layouts {
         finish.extend([filtering; 17]);
         let mut land = vec![uniform, texture(float(false), D2, false)];
         land.extend([image(D2); 3 + 2 * MAX_GROUND_LAYERS]);
+        let whole = texture(wgpu::TextureSampleType::Uint, D2Array, false);
+        let mut wide = vec![uniform, whole];
+        wide.extend([image(D2Array); 3]);
+        wide.extend([image(D2); 2 * MAX_GROUND_LAYERS]);
         let plain = |multisampled| texture(float(false), D2, multisampled);
         let veiled = [
             uniform,
@@ -153,6 +162,8 @@ impl Layouts {
             holes: layout("holes", &[uniform, image(D2), filtering]),
             land_shape: layout("ground shape", &land[..2]),
             land: layout("ground", &land),
+            wide_shape: layout("wide ground shape", &wide[..2]),
+            wide: layout("wide ground", &wide),
             mark: layout(
                 "mark",
                 &[uniform, depth(D2, true), uniform, image(D2), filtering],
@@ -306,7 +317,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 19] = [
+pub(super) const SHADERS: [(&str, &str); 21] = [
     (
         "scene",
         wgsl!(
@@ -329,6 +340,21 @@ pub(super) const SHADERS: [(&str, &str); 19] = [
             "light.wgsl",
             "shaded.wgsl",
             "land.wgsl",
+            "ground_grid.wgsl",
+            "ground.wgsl"
+        ),
+    ),
+    (
+        "wide ground",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "light.wgsl",
+            "shaded.wgsl",
+            "wide.wgsl",
+            "ground_wide.wgsl",
             "ground.wgsl"
         ),
     ),
@@ -375,7 +401,21 @@ pub(super) const SHADERS: [(&str, &str); 19] = [
     ),
     (
         "land depth",
-        wgsl!("globals.wgsl", "land.wgsl", "land_depth.wgsl"),
+        wgsl!(
+            "globals.wgsl",
+            "land.wgsl",
+            "depth_grid.wgsl",
+            "land_depth.wgsl"
+        ),
+    ),
+    (
+        "wide depth",
+        wgsl!(
+            "globals.wgsl",
+            "wide.wgsl",
+            "land_depth.wgsl",
+            "depth_wide.wgsl"
+        ),
     ),
     ("shadow", wgsl!("shadow.wgsl")),
     (
@@ -780,13 +820,14 @@ pub(super) enum Stage {
 pub(super) const MASK: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
 
 /// Pipelines for models, made when a model first needs them, and what turns pictures into
-/// textures.
+/// textures. Copies share what one of them has made, also on other threads.
+#[derive(Clone)]
 pub(super) struct ModelPipelines {
     model: wgpu::ShaderModule,
     cutout: wgpu::ShaderModule,
     bloom: wgpu::ShaderModule,
     light: wgpu::TextureFormat,
-    made: BTreeMap<(Stage, ModelKey), wgpu::RenderPipeline>,
+    made: Arc<Mutex<BTreeMap<(Stage, ModelKey), wgpu::RenderPipeline>>>,
     /// Average a texture into the next level, in linear light, sRGB and that of the scene.
     halve: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     smooth: wgpu::Sampler,
@@ -807,7 +848,7 @@ impl ModelPipelines {
             cutout: module(device, "cutout"),
             bloom: module(device, "bloom"),
             light,
-            made: BTreeMap::new(),
+            made: Arc::default(),
             halve: Vec::new(),
             smooth: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("halve"),
@@ -851,7 +892,7 @@ impl ModelPipelines {
     }
 
     /// Makes what a part needs before it is first drawn.
-    pub(super) fn prepare(&mut self, device: &wgpu::Device, layouts: &Layouts, key: ModelKey) {
+    pub(super) fn prepare(&self, device: &wgpu::Device, layouts: &Layouts, key: ModelKey) {
         self.need(device, layouts, Stage::Scene, key);
         if key.features & (BLENDED | THROUGH) == 0 {
             self.need(device, layouts, Stage::Depth, key);
@@ -880,19 +921,25 @@ impl ModelPipelines {
         }
     }
 
-    pub(super) fn get(&self, stage: Stage, key: ModelKey) -> Option<&wgpu::RenderPipeline> {
-        self.made.get(&(stage, Self::relevant(stage, key)))
+    pub(super) fn get(&self, stage: Stage, key: ModelKey) -> Option<wgpu::RenderPipeline> {
+        self.made()
+            .get(&(stage, Self::relevant(stage, key)))
+            .cloned()
+    }
+
+    fn made(&self) -> MutexGuard<'_, BTreeMap<(Stage, ModelKey), wgpu::RenderPipeline>> {
+        self.made.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn need(
-        &mut self,
+        &self,
         device: &wgpu::Device,
         layouts: &Layouts,
         stage: Stage,
         key: ModelKey,
     ) {
         let key = Self::relevant(stage, key);
-        if self.made.contains_key(&(stage, key)) {
+        if self.made().contains_key(&(stage, key)) {
             return;
         }
         use wgpu::VertexStepMode::{Instance, Vertex};
@@ -987,7 +1034,10 @@ impl ModelPipelines {
                 ..scene
             },
         };
-        self.made.insert((stage, key), recipe.build(device));
+        // This takes long, so nobody has to wait for the list meanwhile. Two threads may make the
+        // same, and one of them is dropped.
+        let built = recipe.build(device);
+        self.made().entry((stage, key)).or_insert(built);
     }
 
     /// Fills all levels of a texture below the first by averaging the one above.
@@ -1033,6 +1083,20 @@ impl ModelPipelines {
         }
     }
 
+    /// A texture with all its levels, which are still empty.
+    pub(super) fn picture(
+        device: &wgpu::Device,
+        (width, height): (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> wgpu::Texture {
+        use wgpu::TextureUsages as Usage;
+        let levels = width.max(height).ilog2() + 1;
+        device.create_texture(&wgpu::TextureDescriptor {
+            usage: Usage::TEXTURE_BINDING | Usage::COPY_DST | Usage::RENDER_ATTACHMENT,
+            ..texture("model picture", extent(width, height, 1), format, levels)
+        })
+    }
+
     /// Makes a texture with all its levels from RGBA pixels.
     pub(super) fn upload(
         &self,
@@ -1042,12 +1106,7 @@ impl ModelPipelines {
         format: wgpu::TextureFormat,
         rgba: &[u8],
     ) -> wgpu::TextureView {
-        use wgpu::TextureUsages as Usage;
-        let levels = width.max(height).ilog2() + 1;
-        let made = ctx.device.create_texture(&wgpu::TextureDescriptor {
-            usage: Usage::TEXTURE_BINDING | Usage::COPY_DST | Usage::RENDER_ATTACHMENT,
-            ..texture("model picture", extent(width, height, 1), format, levels)
-        });
+        let made = Self::picture(&ctx.device, (width, height), format);
         ctx.queue.write_texture(
             made.as_image_copy(),
             rgba,
@@ -1060,7 +1119,7 @@ impl ModelPipelines {
         );
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         self.halve(ctx, layouts, &mut encoder, &made);
-        ctx.queue.submit(Some(encoder.finish()));
+        crate::submit(&ctx.queue, Some(encoder.finish()));
         made.create_view(&Default::default())
     }
 }
@@ -1071,15 +1130,25 @@ pub(super) struct GroundPipelines {
     depth: wgpu::RenderPipeline,
     wire: Option<wgpu::RenderPipeline>,
     scene: wgpu::RenderPipeline,
+    /// Shadow and depth of pieces with holes.
+    holed: Option<[wgpu::RenderPipeline; 2]>,
 }
 
 impl GroundPipelines {
+    /// `wide` is for ground that comes in tiles.
     pub(super) fn new(
         device: &wgpu::Device,
         layouts: &Layouts,
         light: wgpu::TextureFormat,
+        wide: bool,
     ) -> Self {
-        let [ground, depth] = ["ground", "land depth"].map(|name| module(device, name));
+        let (names, shape, whole) = if wide {
+            let names = ["wide ground", "wide depth"];
+            (names, &layouts.wide_shape, &layouts.wide)
+        } else {
+            (["ground", "land depth"], &layouts.land_shape, &layouts.land)
+        };
+        let [ground, depth] = names.map(|name| module(device, name));
         let piece = wgpu::vertex_attr_array![0 => Uint32x3];
         let buffers = [wgpu::VertexBufferLayout {
             array_stride: size_of::<Piece>() as u64,
@@ -1088,7 +1157,7 @@ impl GroundPipelines {
         }];
         let scene = Recipe {
             label: "ground",
-            layouts: &[&layouts.frame, &layouts.world, &layouts.land],
+            layouts: &[&layouts.frame, &layouts.world, whole],
             module: &ground,
             vertex: "vs_ground",
             fragment: Some("fs_ground"),
@@ -1103,40 +1172,58 @@ impl GroundPipelines {
             features: None,
             wire: false,
         };
+        let of_light = [&layouts.caster, shape];
+        let of_eye = [&layouts.globals, shape];
+        let shadow = Recipe {
+            label: "ground shadows",
+            layouts: &of_light,
+            module: &depth,
+            vertex: "vs_shadow",
+            fragment: None,
+            depth: shadow_state(),
+            samples: 1,
+            ..scene.clone()
+        };
+        let depth = Recipe {
+            label: "ground depth",
+            layouts: &of_eye,
+            module: &depth,
+            vertex: "vs_depth",
+            fragment: None,
+            depth: depth_state(true, wgpu::CompareFunction::Greater),
+            ..scene.clone()
+        };
+        let holed = |recipe: &Recipe, vertex| {
+            Recipe {
+                vertex,
+                fragment: Some("fs_cut_ground"),
+                ..recipe.clone()
+            }
+            .build(device)
+        };
         Self {
-            shadow: Recipe {
-                label: "ground shadows",
-                layouts: &[&layouts.caster, &layouts.land_shape],
-                module: &depth,
-                vertex: "vs_shadow",
-                fragment: None,
-                depth: shadow_state(),
-                samples: 1,
-                ..scene.clone()
-            }
-            .build(device),
-            depth: Recipe {
-                label: "ground depth",
-                layouts: &[&layouts.globals, &layouts.land_shape],
-                module: &depth,
-                vertex: "vs_depth",
-                fragment: None,
-                depth: depth_state(true, wgpu::CompareFunction::Greater),
-                ..scene.clone()
-            }
-            .build(device),
+            holed: wide.then(|| {
+                [
+                    holed(&shadow, "vs_holed_shadow"),
+                    holed(&depth, "vs_holed_depth"),
+                ]
+            }),
+            shadow: shadow.build(device),
+            depth: depth.build(device),
             wire: wires(device).then(|| scene.clone().wire().build(device)),
             scene: scene.build(device),
         }
     }
 
-    pub(super) const fn get(&self, stage: Stage) -> Option<&wgpu::RenderPipeline> {
-        match stage {
-            Stage::Shadow => Some(&self.shadow),
-            Stage::Depth => Some(&self.depth),
-            Stage::Scene => Some(&self.scene),
-            Stage::Wire => self.wire.as_ref(),
-            Stage::MarkAll | Stage::MarkSeen => None,
+    pub(super) const fn get(&self, stage: Stage, holed: bool) -> Option<&wgpu::RenderPipeline> {
+        match (stage, &self.holed) {
+            (Stage::Shadow, Some([shadow, _])) if holed => Some(shadow),
+            (Stage::Depth, Some([_, depth])) if holed => Some(depth),
+            (Stage::Shadow, _) => Some(&self.shadow),
+            (Stage::Depth, _) => Some(&self.depth),
+            (Stage::Scene, _) => Some(&self.scene),
+            (Stage::Wire, _) => self.wire.as_ref(),
+            (Stage::MarkAll | Stage::MarkSeen, _) => None,
         }
     }
 }

@@ -940,7 +940,7 @@ impl NedoSoftBodyBackend {
                     pass.dispatch_workgroups(vnx, vny, 1);
                 }
             }
-            gpu.ctx.queue.submit(Some(enc.finish()));
+            gpu::submit(&gpu.ctx.queue, Some(enc.finish()));
             gpu.ctx.sync();
             let elapsed_secs = t0.elapsed().as_secs_f64();
 

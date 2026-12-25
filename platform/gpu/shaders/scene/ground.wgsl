@@ -1,9 +1,5 @@
-// Height fields made of up to eight layers.
-@group(2) @binding(0) var<uniform> land: Land;
-@group(2) @binding(1) var heights: texture_2d<f32>;
-@group(2) @binding(2) var slopes: texture_2d<f32>;      // metres of height per metre along x and z
-@group(2) @binding(3) var mix_a: texture_2d<f32>;       // share of the first four layers, then the rest
-@group(2) @binding(4) var mix_b: texture_2d<f32>;
+// Height fields made of up to eight layers. ground_grid.wgsl or ground_wide.wgsl comes before this
+// and knows where their points are kept.
 @group(2) @binding(5) var color_0: texture_2d<f32>;
 @group(2) @binding(6) var color_1: texture_2d<f32>;
 @group(2) @binding(7) var color_2: texture_2d<f32>;
@@ -29,7 +25,7 @@ struct GroundOut {
 
 @vertex
 fn vs_ground(@builtin(vertex_index) index: u32, @location(0) node: vec3<u32>) -> GroundOut {
-    let world = land_corner(land, heights, node, index);
+    let world = corner_of(node, index);
     return GroundOut(g.view_proj * vec4<f32>(world, 1.0), world);
 }
 
@@ -98,13 +94,10 @@ fn fs_ground(in: GroundOut, @builtin(front_facing) front: bool) -> @location(0) 
     let pos = in.world;
     let dx = dpdx(pos);
     let dy = dpdy(pos);
-    let along = (pos.xz - land.center.xz) / land.size.xy + 0.5;
-    let slope = textureSample(slopes, clamped,
-        (along * land.size.zw + 0.5) / (land.size.zw + 1.0)).rg;
-    let grid = vec2<f32>(textureDimensions(mix_a));
-    let place = (along * (grid - 1.0) + 0.5) / grid;
-    let first = textureSample(mix_a, clamped, place);
-    let second = textureSample(mix_b, clamped, place);
+    let found = found_at(pos.xz, max(length(dx.xz), length(dy.xz)));
+    let slope = found.slope;
+    let first = found.first;
+    let second = found.second;
     let broad = 0.65 * textureSample(noise, tiled, pos.xz / 61.0).r
         + 0.35 * textureSample(noise, tiled, pos.zx / 17.0 + pos.y * 0.03).r;
 
@@ -121,6 +114,9 @@ fn fs_ground(in: GroundOut, @builtin(front_facing) front: bool) -> @location(0) 
     if (land.reach.y > 0.5) {
         shares = array<f32, 8>(first.x, first.y, first.z, first.w,
             second.x, second.y, second.z, second.w);
+    }
+    if (found.missing) {
+        discard;
     }
     var sum: Cover;
     sum.color = vec3<f32>(0.0);

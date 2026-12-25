@@ -6,20 +6,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
-    Camera, Clouds, Cone, Environment, Frame, Instance, Material, Mesh, ModelId, Panorama, Placed,
-    PointLight, SceneRenderer, Surface, Surrounded, Vertex, World,
+    Camera, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama, Placed, PointLight,
+    SceneRenderer, Surrounded,
 };
-use live_link::level_document::{LightKind, Sky};
+use live_link::level_document::{LightKind, Sky, Terrain};
 
 use super::crew::{Crew, Task};
+use super::floor::Floor;
 use super::game::Game;
-use super::ground::Ground;
-use super::map::Area;
 use super::models::{Model, Rows};
 use super::picture::Picture;
 use super::project::LoadedLevel;
@@ -31,15 +29,18 @@ const SUN: f32 = 1.6;
 const SKY: f32 = 0.3;
 /// Images for which a model has to keep its place to count as standing still again.
 const SETTLED: u8 = 60;
-/// Time per frame for handing models to the renderer, in a world that is loaded in parts.
-const UPLOADS: Duration = Duration::from_millis(2);
+/// Bytes that the graphics card may copy per frame, in a world that is loaded in parts. That is a
+/// fraction of a millisecond for the slowest cards and 240 MB per second.
+const UPLOADS: u64 = 4 << 20;
 /// Radius of a lamp in metres. The format does not have one.
 const LAMP: f32 = 0.05;
 
 /// What there is of a model to draw.
 enum Look {
-    /// Its pictures are being decoded beside the game.
-    Coming(Task<Result<gpu::scene::Model, String>>),
+    /// It is made ready beside the game.
+    Coming(Task<Result<LoadedModel, String>>),
+    /// The graphics card has a part of it.
+    Landing(Box<LoadedModel>),
     Ready(ModelId),
     /// The renderer cannot draw it.
     Missing,
@@ -52,6 +53,23 @@ impl Look {
             _ => None,
         }
     }
+
+    /// Goes on with one that is on its way, as far as `budget` bytes allow.
+    fn further(self, renderer: &mut SceneRenderer, budget: &mut u64) -> Result<Self, String> {
+        let mut loaded = match self {
+            Self::Coming(task) => match task.poll() {
+                None => return Ok(Self::Coming(task)),
+                Some(done) => Box::new(done??),
+            },
+            Self::Landing(loaded) => loaded,
+            other => return Ok(other),
+        };
+        let taken = renderer.take_model(&mut loaded, budget);
+        Ok(match taken.map_err(|e| e.to_string())? {
+            Some(id) => Self::Ready(id),
+            None => Self::Landing(loaded),
+        })
+    }
 }
 
 /// What the renderer has of a level, and room for what changes in every frame.
@@ -59,9 +77,9 @@ impl Look {
 pub struct Show {
     level: Option<Rc<LoadedLevel>>,
     models: BTreeMap<String, (Arc<Model>, Look)>,
-    ground: Vec<Tile>,
-    /// The tiles as they are drawn in this frame.
-    tiles: Vec<Instance>,
+    floor: Floor,
+    /// Where the last picture was seen from.
+    eye: Option<Vec3>,
     /// Whether a picture surrounds the level.
     surrounded: bool,
     /// Where each entity was last drawn, and for how many images it has been there.
@@ -89,10 +107,17 @@ impl Show {
             }
         }
         if known.is_some_and(|known| Rc::ptr_eq(&known, level)) {
+            self.follow_ground(self.eye.unwrap_or_default(), renderer);
             self.level = Some(level.clone());
             return Ok(());
         }
-        self.set_ground(level.ground.as_ref(), renderer)?;
+        let mut terrain = level.document.terrain.clone();
+        if let Some(terrain) = &mut terrain {
+            terrain.land.clone_from(&level.land);
+        }
+        let file = |name: &str| level.textures.get(name).map(Vec::as_slice);
+        self.set_ground(terrain.as_ref(), file, renderer)?;
+        self.follow_ground(game.picture().view.eye, renderer);
         let sky = match &level.document.world.sky.texture {
             Some(name) => {
                 let bytes = level.textures.get(name);
@@ -179,8 +204,8 @@ impl Show {
     }
 
     /// The same for a world that is loaded in parts, where models come and go all the time. They
-    /// are made ready beside the game and handed over a few in each frame. Pictures leave them out
-    /// until then, and those for good that cannot be drawn.
+    /// are made ready beside the game and copied to the graphics card a little in each frame.
+    /// Pictures leave them out until then, and those for good that cannot be drawn.
     fn follow_models<'a>(
         &mut self,
         models: impl Iterator<Item = (&'a str, &'a Arc<Model>)>,
@@ -189,7 +214,7 @@ impl Show {
     ) {
         self.level = None;
         let mut old = std::mem::take(&mut self.models);
-        let begin = Instant::now();
+        let mut budget = UPLOADS;
         for (name, model) in models {
             let known = old.remove(name);
             let (known, other) = match known {
@@ -200,22 +225,16 @@ impl Show {
                 renderer.remove_model(id);
             }
             let look = known.unwrap_or_else(|| {
-                let model = model.clone();
-                Look::Coming(crew.run(move || gpu::scene::Model::from_document(&model.document)))
+                let (model, loader) = (model.clone(), renderer.loader());
+                Look::Coming(crew.run(move || {
+                    let look = gpu::scene::Model::from_document(&model.document)?;
+                    loader.load(&look).map_err(|e| e.to_string())
+                }))
             });
-            let look = match look {
-                Look::Coming(task) if begin.elapsed() < UPLOADS => match task.poll() {
-                    None => Look::Coming(task),
-                    Some(done) => {
-                        let done = done.and_then(|done| done);
-                        add_model(done, renderer).unwrap_or_else(|error| {
-                            self.notes.push(format!("model `{name}`: {error}"));
-                            Look::Missing
-                        })
-                    }
-                },
-                other => other,
-            };
+            let look = look.further(renderer, &mut budget).unwrap_or_else(|error| {
+                self.notes.push(format!("model `{name}`: {error}"));
+                Look::Missing
+            });
             self.models.insert(name.to_owned(), (model.clone(), look));
         }
         for id in old.into_values().filter_map(|(_, look)| look.id()) {
@@ -230,28 +249,30 @@ impl Show {
         }
     }
 
-    /// Uploads the ground, in place of the one before.
-    pub fn set_ground(
+    /// Shows this ground from now on. Only what differs from the one before is uploaded, so this
+    /// can be called for every stroke of a brush. `file` finds the bytes of a layer's picture by
+    /// its asset name. Large ground needs [`Self::follow_ground`] too.
+    pub fn set_ground<'a>(
         &mut self,
-        ground: Option<&Ground>,
+        terrain: Option<&Terrain>,
+        file: impl Fn(&str) -> Option<&'a [u8]>,
         renderer: &mut SceneRenderer,
     ) -> Result<(), String> {
         self.level = None;
-        self.ground.clear();
-        let mut world = World::default();
-        if let Some(ground) = ground {
-            (self.ground, world.meshes) = tiles_of(ground);
-            world.materials.push(Material::from(Surface {
-                base_color: [0.16, 0.20, 0.09],
-                accent: Some([0.24, 0.22, 0.13]),
-                roughness: 0.95,
-                ..Surface::default()
-            }));
+        self.floor.set(terrain, file, renderer, &mut self.notes)
+    }
+
+    /// Brings large ground to the graphics card where it is seen from `eye`, a little in each
+    /// frame. Returns whether that goes on, so that the next picture will be another one.
+    /// [`Self::sync`] does this for a game.
+    pub fn follow_ground(&mut self, eye: Vec3, renderer: &mut SceneRenderer) -> bool {
+        match self.floor.follow(eye, renderer) {
+            Ok((changed, goes_on)) => changed || goes_on,
+            Err(error) => {
+                self.notes.push(format!("the ground: {error}"));
+                true
+            }
         }
-        renderer.load(&world).map_err(|e| {
-            self.ground.clear();
-            e.to_string()
-        })
     }
 
     /// Surrounds the level with a picture, given as the bytes of its file.
@@ -273,7 +294,7 @@ impl Show {
     pub fn forget(&mut self) {
         self.level = None;
         self.models.clear();
-        self.ground.clear();
+        self.floor.forget();
         self.surrounded = false;
         self.stood.clear();
         self.puffs.forget();
@@ -364,9 +385,7 @@ impl Show {
             }
         }
         let view = &picture.view;
-        self.tiles.clear();
-        let tiles = self.ground.iter().map(|tile| tile.seen_from(view.eye));
-        self.tiles.extend(tiles);
+        self.eye = Some(view.eye);
         let camera = Camera {
             eye: view.eye.to_array(),
             forward: view.forward.to_array(),
@@ -381,7 +400,7 @@ impl Show {
             particles: &self.puffs.clouds(),
             ribbons: &self.puffs.trails(),
             models: &models,
-            instances: &self.tiles,
+            grounds: self.floor.ids(),
             lights: &self.lights,
             ..Frame::new(camera, environment)
         })
@@ -435,205 +454,4 @@ fn environment(picture: &Picture<'_>) -> Environment {
         None => out.fog.limit = 0.0,
     }
     out
-}
-
-/// Squares of the height grid along a side of a [`Tile`].
-const TILE: usize = 64;
-/// Of so many points along each side one is left, for tiles near and far.
-const DETAIL: [usize; 3] = [1, 4, 16];
-/// Distances at which the next detail is enough, in widths of a tile.
-const DETAIL_ENDS: [f32; 2] = [1.5, 5.0];
-
-/// A square of the ground. The ground is drawn in tiles so that those out of sight cost nothing and
-/// those far away little.
-struct Tile {
-    /// The mesh with the most detail. The others follow it.
-    first: u32,
-    area: Area,
-    /// Of a whole tile. Those at the end may be narrower.
-    width: f32,
-}
-
-impl Tile {
-    fn seen_from(&self, eye: Vec3) -> Instance {
-        let away = self.area.distance(eye) / self.width;
-        let detail = DETAIL_ENDS.iter().filter(|end| away > **end).count();
-        Instance::at(self.first + detail as u32, 0, [0.0; 3])
-    }
-}
-
-fn tiles_of(ground: &Ground) -> (Vec<Tile>, Vec<Mesh>) {
-    let normals = normals_of(ground);
-    let (mut tiles, mut meshes) = (Vec::new(), Vec::new());
-    for row in (0..ground.rows - 1).step_by(TILE) {
-        for column in (0..ground.columns - 1).step_by(TILE) {
-            let last = [
-                (column + TILE).min(ground.columns - 1),
-                (row + TILE).min(ground.rows - 1),
-            ];
-            let corner = |[column, row]: [usize; 2]| {
-                let at = ground.point(row * ground.columns + column);
-                [at.x, at.z]
-            };
-            tiles.push(Tile {
-                width: ground.size * TILE as f32 / (ground.columns - 1) as f32,
-                first: meshes.len() as u32,
-                area: Area {
-                    low: corner([column, row]),
-                    high: corner(last),
-                },
-            });
-            for step in DETAIL {
-                meshes.push(tile_mesh(ground, &normals, [column, row], last, step));
-            }
-        }
-    }
-    (tiles, meshes)
-}
-
-/// The points from `first` to `last` as far as `step` takes them, and a skirt around them that
-/// hides the gaps to neighbours with another detail.
-fn tile_mesh(
-    ground: &Ground,
-    normals: &[Vec3],
-    first: [usize; 2],
-    last: [usize; 2],
-    step: usize,
-) -> Mesh {
-    let along = |axis: usize| -> Vec<usize> {
-        let mut points: Vec<usize> = (first[axis]..last[axis]).step_by(step).collect();
-        points.push(last[axis]);
-        points
-    };
-    let (columns, rows) = (along(0), along(1));
-    let wide = columns.len();
-    let mut vertices = Vec::with_capacity((wide + 2) * (rows.len() + 2));
-    let mut indices = Vec::new();
-    for row in &rows {
-        for column in &columns {
-            let index = row * ground.columns + column;
-            let normal = normals[index].to_array();
-            vertices.push(Vertex::new(ground.point(index).to_array(), normal));
-        }
-    }
-    for row in 0..rows.len() - 1 {
-        for column in 0..wide - 1 {
-            let a = (row * wide + column) as u32;
-            let below = a + wide as u32;
-            indices.extend([a, below, a + 1, a + 1, below, below + 1]);
-        }
-    }
-    if ground.columns <= TILE + 1 && ground.rows <= TILE + 1 {
-        // There are no neighbours.
-        return Mesh { vertices, indices };
-    }
-    // Once around, so that the outside of the skirt faces away from the tile.
-    let bottom = rows.len() - 1;
-    let edge: Vec<usize> = (0..bottom)
-        .map(|row| row * wide)
-        .chain((0..wide - 1).map(|column| bottom * wide + column))
-        .chain((1..=bottom).rev().map(|row| row * wide + wide - 1))
-        .chain((1..wide).rev())
-        .collect();
-    let depth = ground.size / (ground.columns - 1) as f32 * DETAIL[DETAIL.len() - 1] as f32 * 0.5;
-    let start = vertices.len() as u32;
-    for index in &edge {
-        let mut low = vertices[*index];
-        low.position[1] -= depth;
-        vertices.push(low);
-    }
-    for (n, index) in edge.iter().enumerate() {
-        let next = (n + 1) % edge.len();
-        let (a, b) = (*index as u32, edge[next] as u32);
-        let (c, d) = (start + n as u32, start + next as u32);
-        indices.extend([a, c, b, b, c, d]);
-    }
-    Mesh { vertices, indices }
-}
-
-/// The way up at every point of the ground, from the slopes to its neighbours.
-fn normals_of(ground: &Ground) -> Vec<Vec3> {
-    let (columns, rows) = (ground.columns, ground.rows);
-    let height = |column: usize, row: usize| ground.heights[row * columns + column];
-    let slope = |low: f32, high: f32, points: usize, count: usize| {
-        (high - low) / (points as f32 * ground.size / (count - 1) as f32)
-    };
-    let mut normals = Vec::with_capacity(columns * rows);
-    for row in 0..rows {
-        for column in 0..columns {
-            let (left, right) = (column.saturating_sub(1), (column + 1).min(columns - 1));
-            let (up, down) = (row.saturating_sub(1), (row + 1).min(rows - 1));
-            let x = slope(height(left, row), height(right, row), right - left, columns);
-            let z = slope(height(column, up), height(column, down), down - up, rows);
-            normals.push(Vec3::new(-x, 1.0, -z).normalize());
-        }
-    }
-    normals
-}
-
-#[cfg(test)]
-mod tests {
-    use live_link::level::TerrainHeightfield;
-    use live_link::level_document::Terrain;
-
-    use super::*;
-
-    #[test]
-    fn tiles_cover_the_ground_once_and_hang_together() {
-        let count = 130;
-        let height = |n: usize| ((n % count) as f32 * 0.1).sin() + (n / count) as f32 * 0.05;
-        let ground = Ground::new(&Terrain {
-            size: 258.0,
-            height_scale: 1.0,
-            surface: "grass".into(),
-            layers: Vec::new(),
-            mix: None,
-            heightfield: Some(TerrainHeightfield {
-                ncols: count,
-                nrows: count,
-                heights: (0..count * count).map(height).collect(),
-            }),
-            stamps: Vec::new(),
-        });
-        let (tiles, meshes) = tiles_of(&ground);
-        assert_eq!((tiles.len(), meshes.len()), (9, 27));
-        for detail in 0..3 {
-            let mut flat = 0.0;
-            for tile in &tiles {
-                let mesh = &meshes[tile.first as usize + detail];
-                for corners in mesh.indices.as_chunks::<3>().0 {
-                    let [a, b, c] =
-                        corners.map(|i| Vec3::from_array(mesh.vertices[i as usize].position));
-                    let up = (b - a).cross(c - a).y / 2.0;
-                    // Skirts hang straight down.
-                    assert!(up > -1e-2, "{up}");
-                    flat += up;
-                }
-            }
-            assert!((flat - 258.0 * 258.0).abs() < 1.0, "{detail}: {flat}");
-        }
-        // From the middle, the near tiles have the most detail.
-        let near = tiles.iter().map(|tile| tile.seen_from(Vec3::ZERO).mesh % 3);
-        assert_eq!(near.collect::<Vec<_>>(), [0; 9]);
-        let far = tiles[8].seen_from(Vec3::new(-2000.0, 0.0, 0.0));
-        assert_eq!(far.mesh, 26);
-        // Flat ground is two triangles, whatever its size.
-        let flat = Ground::new(&Terrain {
-            size: 5_000.0,
-            height_scale: 1.0,
-            surface: "grass".into(),
-            layers: Vec::new(),
-            mix: None,
-            heightfield: None,
-            stamps: Vec::new(),
-        });
-        let meshes = tiles_of(&flat).1;
-        assert!(meshes.iter().all(|mesh| mesh.indices.len() == 6));
-        let normals = normals_of(&ground);
-        assert!(
-            normals
-                .iter()
-                .all(|n| n.y > 0.9 && (n.length() - 1.0).abs() < 1e-3)
-        );
-    }
 }

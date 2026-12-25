@@ -27,7 +27,8 @@ use super::map::{Area, Cell, Home, Map, cell_of, places};
 use super::memory::Memory;
 use super::models::Animation;
 use super::net::party::Sleep;
-use super::state::{STEP, World};
+use super::solid::{Arrived, Key, SolidGround, Stander, Wait, could_fall};
+use super::state::{STEP, TERRAIN_ENTITY, World};
 
 /// Steps between two looks at what is near.
 const LOOK_EVERY: u32 = 6;
@@ -40,8 +41,12 @@ const JUMP: f32 = 8.0;
 /// Things to collide with that are nearer than this many metres have to be there before time goes
 /// on, or somebody falls through them.
 const NEAR: f32 = 48.0;
-/// Time per frame for waking up and putting away.
-const BUDGET: Duration = Duration::from_millis(2);
+/// Time per frame for waking up and putting away. Physics needs about as much again for what came.
+const BUDGET: Duration = Duration::from_millis(1);
+/// Seconds of movement for which there is ground under things that could fall.
+const SOON: f32 = 0.5;
+/// Tiles of ground per step, besides those that something stands on.
+const TILES_PER_STEP: usize = 2;
 /// Events that wait for an entity that sleeps.
 const MOST_EVENTS: usize = 16;
 /// Slower than this counts as standing still, in metres per second.
@@ -65,10 +70,14 @@ pub struct PartsReport {
     /// Models in memory, and their bytes.
     pub models: usize,
     pub bytes: usize,
+    /// Tiles of large ground that can be stood on.
+    pub ground: usize,
     /// How often time had to stand still because something near was missing.
     pub held: u64,
     /// The longest time that one frame spent on this.
     pub longest: Duration,
+    /// What the last frame spent on it.
+    pub last: Duration,
 }
 
 /// Something that keeps its surroundings loaded.
@@ -94,6 +103,9 @@ struct Coming {
     can_wait: bool,
     /// Once it was looked up.
     group: Option<(Vec<ResolvedEntity>, Vec<Need>)>,
+    /// Places where it has something that could fall, known by then too. Only for ground that
+    /// comes in tiles.
+    stands: Vec<Vec3>,
 }
 
 #[derive(Debug, Default)]
@@ -140,6 +152,8 @@ pub struct Stream {
     /// All groups in the world have to be looked at, not only some.
     all: bool,
     spent: Duration,
+    /// Of this, for tiles of large ground, until somebody asks.
+    on_ground: Duration,
     report: PartsReport,
 }
 
@@ -162,6 +176,17 @@ impl Stream {
     /// Something was put somewhere else.
     pub fn moved(&mut self, from: Vec3, to: Vec3) {
         self.hurry |= (to - from).length() > JUMP;
+    }
+
+    /// For a world that is told by another computer what is in it. Call it once in every step.
+    pub fn is_time_to_look(&mut self) -> bool {
+        self.steps += 1;
+        self.hurry || self.steps.is_multiple_of(LOOK_EVERY)
+    }
+
+    /// What was spent on tiles of large ground since the last call.
+    pub fn take_ground_time(&mut self) -> Duration {
+        std::mem::take(&mut self.on_ground)
     }
 
     /// The places that keep their surroundings loaded, and how far.
@@ -424,7 +449,9 @@ impl World {
             kept: stream.kept.len(),
             models: self.assets.models().count(),
             bytes: self.assets.bytes(),
+            ground: self.solid.as_ref().map_or(0, SolidGround::len),
             longest: stream.report.longest.max(stream.spent),
+            last: stream.spent,
             ..stream.report
         }
     }
@@ -438,7 +465,8 @@ impl World {
     /// Wakes up what is near and puts away what is far. Returns whether time can go on: false if
     /// something near is still on its way.
     pub(super) fn stream(&mut self, scripts: &mut ScriptRuntime) -> bool {
-        if !self.stream.is_active() {
+        let active = self.stream.is_active();
+        if !active && self.solid.is_none() {
             return true;
         }
         let begin = Instant::now();
@@ -447,9 +475,15 @@ impl World {
             false => Duration::MAX,
         };
         self.assets.collect();
-        if self.stream.hurry || self.stream.steps.is_multiple_of(LOOK_EVERY) {
+        let looks = self.stream.hurry || self.stream.steps.is_multiple_of(LOOK_EVERY);
+        if looks && active {
             self.look_around(scripts);
         }
+        let wait = match self.stream.smooth {
+            true => Wait::Never,
+            false => Wait::Always,
+        };
+        let stands = self.follow_ground(scripts, looks, wait);
         self.stream.steps += 1;
         while begin.elapsed() < limit
             && let Some(root) = self.stream.going.pop()
@@ -459,7 +493,7 @@ impl World {
                 self.put_away(root, scripts);
             }
         }
-        let mut missing = false;
+        let mut missing = !stands;
         let mut later = Vec::new();
         for mut coming in std::mem::take(&mut self.stream.coming) {
             let near = coming.distance <= NEAR && !coming.can_wait;
@@ -499,11 +533,24 @@ impl World {
     fn bring(&mut self, coming: &mut Coming) -> Result<bool, String> {
         if coming.group.is_none() {
             coming.group = Some(self.look_up(coming.root)?);
+            if self.solid.is_some() {
+                coming.stands = self.stands_of(coming.root)?;
+            }
         }
         let Some((_, needs)) = &coming.group else {
             return Ok(false);
         };
-        self.files_ready(needs)
+        let ready = self.files_ready(needs)?;
+        let mut stands = true;
+        if let Some(solid) = &mut self.solid {
+            for at in &coming.stands {
+                stands &= solid.holds(*at, &self.crew);
+            }
+            if !stands && !self.stream.smooth {
+                stands = self.settle_ground(Wait::Always);
+            }
+        }
+        Ok(ready && stands)
     }
 
     /// Whether these are in memory. In a game that does not have to be smooth, they are then.
@@ -517,6 +564,80 @@ impl World {
             }
         }
         Ok(ready)
+    }
+
+    /// Where a group has something that could fall.
+    fn stands_of(&self, root: EntityId) -> Result<Vec<Vec3>, String> {
+        let group = self.as_kept(root)?;
+        let places = places(&group.iter().collect::<Vec<_>>());
+        let falls = group.iter().filter(|entity| {
+            let collider = entity.components.collider.as_ref();
+            collider.is_some_and(|collider| could_fall(collider.body))
+        });
+        let places = falls.filter_map(|entity| places.get(&entity.id));
+        Ok(places.map(|at| at.translation).collect())
+    }
+
+    /// Keeps tiles of the ground around everybody who needs them. Returns whether there is enough
+    /// to stand on.
+    pub(super) fn follow_ground(
+        &mut self,
+        scripts: &ScriptRuntime,
+        looks: bool,
+        wait: Wait,
+    ) -> bool {
+        if self.solid.is_none() {
+            return true;
+        }
+        let begin = Instant::now();
+        if looks {
+            // Computers of guests do not look around themselves.
+            if !self.stream.is_active() || !self.party.side.server {
+                self.stream.sources = self.sources(scripts);
+                self.stream.hurry = false;
+            }
+            let sources = self.stream.sources.iter().map(|source| Stander {
+                at: source.at,
+                ahead: source.ahead,
+                near: Some(NEAR),
+            });
+            let bodies = self.bodies.standers().map(|(at, velocity)| Stander {
+                at,
+                ahead: at + velocity * SOON,
+                near: None,
+            });
+            let standers: Vec<_> = sources.chain(bodies).collect();
+            let coming = self.stream.coming.iter().flat_map(|c| &c.stands);
+            let waiting: Vec<_> = coming.copied().collect();
+            if let Some(solid) = &mut self.solid {
+                let gone = solid.look(&standers, &waiting, &self.crew);
+                self.change_ground(&gone, &Vec::new());
+            }
+        }
+        let enough = self.settle_ground(wait);
+        self.stream.on_ground += begin.elapsed();
+        enough
+    }
+
+    /// Takes tiles of the ground that are ready.
+    fn settle_ground(&mut self, wait: Wait) -> bool {
+        let Some(solid) = &mut self.solid else {
+            return true;
+        };
+        let mut problems = Vec::new();
+        let new = solid.take(TILES_PER_STEP, wait, &mut problems);
+        let enough = solid.is_enough();
+        self.change_ground(&[], &new);
+        for problem in problems {
+            self.complain(&format!("the ground: {problem}"));
+        }
+        enough
+    }
+
+    fn change_ground(&mut self, gone: &[Key], new: &Arrived) {
+        if let Err(error) = self.bodies.change_ground(TERRAIN_ENTITY, gone, new) {
+            self.complain(&format!("the ground: {error}"));
+        }
     }
 
     /// The entities of a group that sleeps, and what they need.
@@ -558,6 +679,11 @@ impl World {
     /// A group cannot be loaded. The game goes on without it.
     fn give_up(&mut self, root: EntityId, error: &str) {
         self.stream.broken.insert(root);
+        self.complain(error);
+    }
+
+    /// Says something that is wrong once.
+    fn complain(&mut self, error: &str) {
         if self.stream.told.insert(error.to_owned()) {
             self.log(LogLevel::Error, error);
         }
@@ -902,20 +1028,22 @@ impl World {
 
         // What was looked up already does not have to be looked up again.
         let old = self.stream.coming.drain(..);
-        let mut old: BTreeMap<EntityId, _> = old.map(|c| (c.root, c.group)).collect();
+        let mut old: BTreeMap<EntityId, _> = old.map(|c| (c.root, (c.group, c.stands))).collect();
         let mut waits = BTreeSet::new();
         let mut coming: Vec<Coming> = found
             .into_iter()
             .map(|(root, distance)| {
-                let group = self.level.map.group(root);
-                let layer = group.and_then(|group| group.layer.as_ref());
+                let known = self.level.map.group(root);
+                let layer = known.and_then(|group| group.layer.as_ref());
                 let layer = layer.filter(|layer| self.stream.fresh.contains(*layer));
                 waits.extend(layer.cloned());
+                let (group, stands) = old.remove(&root).unwrap_or_default();
                 Coming {
                     root,
                     distance,
                     can_wait: layer.is_some(),
-                    group: old.remove(&root).flatten(),
+                    group,
+                    stands,
                 }
             })
             .collect();
@@ -1023,6 +1151,7 @@ impl World {
         for coming in &mut self.stream.coming {
             if coming.root == root {
                 coming.group = None;
+                coming.stands.clear();
             }
         }
     }

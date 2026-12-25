@@ -177,7 +177,7 @@ fn build_rq_tlas(
     let mut encoder =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
     encoder.build_acceleration_structures(std::iter::empty(), std::iter::once(pkg));
-    queue.submit(Some(encoder.finish()));
+    crate::submit(queue, Some(encoder.finish()));
     crate::wait_idle(device);
     Ok(())
 }
@@ -553,7 +553,7 @@ impl RayQueryService {
                 blases.push(blas);
             }
 
-            state.queue.submit(std::iter::empty());
+            crate::submit(&state.queue, std::iter::empty());
             crate::wait_idle(&state.device);
             let mut enc_blas = state
                 .device
@@ -582,7 +582,7 @@ impl RayQueryService {
                     .collect();
                 enc_blas.build_acceleration_structures(entries.iter(), std::iter::empty());
             }
-            state.queue.submit(Some(enc_blas.finish()));
+            crate::submit(&state.queue, Some(enc_blas.finish()));
             crate::wait_idle(&state.device);
             let blas_build_ms = t_blas0.elapsed().as_secs_f64() * 1e3;
 
@@ -852,7 +852,7 @@ impl RayQueryService {
         } else {
             None
         };
-        state.queue.submit(Some(enc.finish()));
+        crate::submit(&state.queue, Some(enc.finish()));
         let raw = map_read(&state.device, &readback, hit_bytes as usize)?;
         let elapsed_s = t0.elapsed().as_secs_f64();
         let results: Vec<RayQueryHit> = cast_slice(&raw).to_vec();
@@ -934,7 +934,7 @@ impl RayQueryService {
         } else {
             None
         };
-        state.queue.submit(Some(enc.finish()));
+        crate::submit(&state.queue, Some(enc.finish()));
         let raw = map_read(&state.device, &readback, any_bytes as usize)?;
         let elapsed_s = t0.elapsed().as_secs_f64();
         let results: Vec<u32> = cast_slice(&raw).to_vec();

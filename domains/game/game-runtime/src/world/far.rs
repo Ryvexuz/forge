@@ -561,11 +561,7 @@ mod tests {
     #[test]
     fn a_ball_keeps_its_shape_and_color() {
         // A ball of glass-green pixels, half a metre above its origin.
-        let mut ball = gpu::scene::Mesh::sphere(1.0, 40);
-        // Its front is on the inside.
-        for corners in ball.indices.as_chunks_mut::<3>().0 {
-            corners.swap(1, 2);
-        }
+        let ball = gpu::scene::Mesh::sphere(1.0, 40);
         let pixels = [0, 200, 0, 255].repeat(16 * 16);
         let picture = mediaio::png::export_rgba_png_bytes(16, 16, &pixels).unwrap();
         let at = |v: &gpu::scene::Vertex| [v.position[0], v.position[1] + 0.5, v.position[2]];

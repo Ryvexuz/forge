@@ -158,6 +158,8 @@ impl World {
             .filter_map(|(handle, _)| self.owners.get(&handle).copied())
             .collect();
         found.sort_unstable();
+        // Ground can be there with several tiles.
+        found.dedup();
         Ok(found)
     }
 }

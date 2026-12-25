@@ -23,7 +23,7 @@ use foundation::hash::Fnv1a64Hasher;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
-use game_physics::{ContactEvent, Id, Layer, World as Physics};
+use game_physics::{BodyState, ContactEvent, Id, Layer, World as Physics};
 use game_script::EntityId;
 use live_link::level_document::{Body, BreakPattern, Breakable, Components, Held};
 use scene::gltf::{
@@ -874,6 +874,13 @@ impl Breaking {
                 (a != b).then_some((*event, a, b))
             })
             .collect()
+    }
+
+    /// All parts that nothing holds.
+    pub fn falling<'a>(&'a self, physics: &'a Physics) -> impl Iterator<Item = BodyState> + 'a {
+        let parts = self.destruction.clusters(physics);
+        let loose = parts.filter(|part| !part.anchored);
+        loose.filter_map(|part| physics.body(part.body))
     }
 
     /// Before a step: remembers where the loose parts are.

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use asset_db::catalog::resolve_uri;
 use foundation::vec::{DVec3, Vec3};
-use game_runtime::world::{Ground, LoadedEffect, STEP, ShownEffect};
+use game_runtime::world::{LoadedEffect, STEP, ShownEffect};
 use live_link::level_document::{Sky, Sun, Terrain};
 use preview_stage::{Scene, View};
 use studio_ui::Context;
@@ -148,7 +148,7 @@ pub struct Trial {
     waiting: bool,
     going: Option<(LoadedEffect, Running)>,
     pictures: BTreeMap<String, Arc<gpu::scene::Picture>>,
-    floor: Ground,
+    floor: Terrain,
     seed: u32,
     /// Seconds since it began, for how it moves.
     time: f64,
@@ -231,15 +231,17 @@ impl Default for Trial {
             waiting: false,
             going: None,
             pictures: BTreeMap::new(),
-            floor: Ground::new(&Terrain {
+            floor: Terrain {
                 size: 5000.0,
                 height_scale: 1.0,
                 surface: "grass".to_owned(),
                 layers: Vec::new(),
                 mix: None,
                 heightfield: None,
+                file: None,
+                land: None,
                 stamps: Vec::new(),
-            }),
+            },
             seed: 0,
             time: 0.0,
             left: 0.0,

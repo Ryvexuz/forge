@@ -11,8 +11,11 @@ use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
 use game_editor::level_edit::{Shapes as _, Viewport};
 use game_editor::session::Session;
-use game_runtime::world::{GameOptions, Picture};
-use live_link::level_document::{LevelDocument, Terrain};
+use game_runtime::world::{GameOptions, Picture, STEP};
+use game_script::GameHost as _;
+use live_link::level_document::{
+    Body, Collider, Components, Entity, LevelDocument, Shape, Terrain,
+};
 use viewport_tools::Side;
 
 /// A copy of the example game that is gone when the test is over.
@@ -388,6 +391,76 @@ fn the_editor_shows_objects_where_the_game_puts_them() {
             }
         }
     }
+}
+
+#[test]
+fn large_ground_is_made_saved_and_played() {
+    let folder = Folder::new("land");
+    let mut session = folder.open();
+    session
+        .editor
+        .edit("Remove Ground", |tx| {
+            *tx.terrain() = None;
+            Ok(())
+        })
+        .unwrap();
+    session.create_land(8).unwrap();
+    let file = folder.0.join("levels/gate.land");
+    let empty = fs::read(&file).unwrap();
+    let raise = |session: &mut Session, place: [f64; 2]| {
+        let brush = game_editor::level_edit::Brush::default();
+        let tool = game_editor::level_edit::Tool::Raise { rate: 5.0 };
+        session.editor.begin_stroke(brush, tool).unwrap();
+        session.editor.stroke_to(place, 1.0);
+        session.editor.finish_stroke().unwrap();
+    };
+    let height = |session: &Session, place: [f64; 2]| session.editor.ground_at([place])[0].y;
+    raise(&mut session, [100.0, 60.0]);
+    assert!((height(&session, [100.0, 60.0]) - 5.0).abs() < 0.01);
+
+    // Nothing is written before it is saved, but things in a game stand on it.
+    let collider = Collider::new(Shape::Box([1.0; 3]), Body::Dynamic { mass: 5.0 });
+    let components = Components {
+        collider: Some(collider),
+        ..Components::default()
+    };
+    let block = Entity::new("Block", components).at([100.0, 5.6, 60.0]);
+    let block = session.editor.add(block).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), empty);
+    let mut game = session.play(GameOptions::default()).unwrap();
+    for _ in 0..120 {
+        game.frame(STEP).unwrap();
+    }
+    let at = game.world().transform(block).unwrap().translation;
+    assert!((at.y - 5.5).abs() < 0.03, "{at:?}");
+    drop(game);
+
+    session.save(false).unwrap();
+    assert_ne!(fs::read(&file).unwrap(), empty);
+    assert!(!session.editor.is_dirty());
+    let opened = folder.open();
+    assert_eq!(opened.problems(), []);
+    assert!((height(&opened, [100.0, 60.0]) - 5.0).abs() < 0.01);
+
+    // Another level gets ground of its own.
+    let other = folder.0.join("levels/other.bslevel");
+    session.save_as(&other, false).unwrap();
+    raise(&mut session, [-90.0, 0.0]);
+    session.save(false).unwrap();
+    let [first, second] = [&folder.0.join("levels/gate.bslevel"), &other]
+        .map(|path| height(&Session::open(path).unwrap(), [-90.0, 0.0]));
+    assert_eq!(first, 0.0);
+    assert!((second - 5.0).abs() < 0.01);
+
+    // A step before the last time it was saved can still be taken back.
+    assert!((0..3).all(|_| session.editor.undo()));
+    assert_eq!(height(&session, [100.0, 60.0]), 0.0);
+    session.save(false).unwrap();
+    assert_eq!(height(&Session::open(&other).unwrap(), [100.0, 60.0]), 0.0);
+
+    fs::write(&file, b"nothing").unwrap();
+    let broken = folder.open();
+    assert_eq!(broken.problems().len(), 1, "{:?}", broken.problems());
 }
 
 /// Menus and the like that no object names are in the level for its scripts.

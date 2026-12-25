@@ -353,7 +353,7 @@ impl GpuVectorRenderer {
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
             }
-            self.queue.submit(Some(encoder.finish()));
+            gpu::submit(&self.queue, Some(encoder.finish()));
         }
 
         for cmd in &scene.commands {
@@ -476,7 +476,7 @@ impl GpuVectorRenderer {
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
         encoder.copy_buffer_to_buffer(&out_u32_buf, 0, &staging, 0, mask_bytes);
-        self.queue.submit(Some(encoder.finish()));
+        gpu::submit(&self.queue, Some(encoder.finish()));
 
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -561,7 +561,7 @@ impl GpuVectorRenderer {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
         }
-        self.queue.submit(Some(encoder.finish()));
+        gpu::submit(&self.queue, Some(encoder.finish()));
     }
 
     fn dispatch_mul_clips(
@@ -593,7 +593,7 @@ impl GpuVectorRenderer {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
         }
-        self.queue.submit(Some(encoder.finish()));
+        gpu::submit(&self.queue, Some(encoder.finish()));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -644,7 +644,7 @@ impl GpuVectorRenderer {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
         }
-        self.queue.submit(Some(encoder.finish()));
+        gpu::submit(&self.queue, Some(encoder.finish()));
     }
 }
 

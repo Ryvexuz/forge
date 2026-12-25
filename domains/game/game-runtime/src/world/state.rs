@@ -43,6 +43,7 @@ use super::net::state::{Motion, MotionBody};
 use super::project::{Files, LoadedLevel};
 use super::saves::Saves;
 use super::screen::Screen;
+use super::solid::{SolidGround, could_fall};
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
 use super::walk::Walk;
@@ -89,6 +90,8 @@ pub struct World {
     pub(super) party: Party,
     pub(super) assets: Assets,
     pub(super) stream: Stream,
+    /// Ground that comes in tiles.
+    pub(super) solid: Option<SolidGround>,
     pub(super) far: Far,
     pub(super) walk: Walk,
     pub(super) files: Arc<Files>,
@@ -135,9 +138,13 @@ impl World {
             walk_threads,
         } = setup;
         let mut world = Self {
-            bodies: Bodies::new(Vec3::from_array(level.document.world.gravity))?,
+            bodies: Bodies::new(
+                Vec3::from_array(level.document.world.gravity),
+                level.map.crowd,
+            )?,
             assets: Assets::new(files.clone(), crew.clone(), &level),
             stream: Stream::new(&level.document, smooth),
+            solid: None,
             far: Far::new(level.document.world.parts, &level.map),
             walk: Walk::new(&level.document, walk_threads),
             files,
@@ -181,7 +188,10 @@ impl World {
         self.far = Far::new(level.document.world.parts, &level.map);
         self.walk = Walk::new(&level.document, self.walk.threads());
         self.assets = Assets::new(self.files.clone(), self.crew.clone(), &level);
-        self.bodies = Bodies::new(Vec3::from_array(level.document.world.gravity))?;
+        self.bodies = Bodies::new(
+            Vec3::from_array(level.document.world.gravity),
+            level.map.crowd,
+        )?;
         self.level = level;
         self.entities = Entities::default();
         self.animations.clear();
@@ -244,7 +254,7 @@ impl World {
     }
 
     pub(super) fn add_ground(&mut self, level: &LoadedLevel) -> Result<(), String> {
-        if let Some(ground) = &level.ground {
+        if level.ground.is_some() || level.land.is_some() {
             let entity = ResolvedEntity {
                 id: TERRAIN_ENTITY,
                 name: "Terrain".to_owned(),
@@ -254,7 +264,15 @@ impl World {
                 prefab: None,
             };
             self.entities.add(vec![entity]);
-            let added = self.bodies.add_ground(TERRAIN_ENTITY, ground);
+            let added = match (&level.ground, &level.land) {
+                (Some(ground), _) => self.bodies.add_ground(TERRAIN_ENTITY, ground),
+                (None, Some(land)) => {
+                    let size = level.document.terrain.as_ref().map_or(1.0, |t| t.size);
+                    self.solid = Some(SolidGround::new(land.clone(), size));
+                    self.bodies.add_wide_ground(TERRAIN_ENTITY)
+                }
+                (None, None) => Ok(()),
+            };
             added.map_err(|e| format!("the terrain: {e}"))?;
         }
         Ok(())
@@ -294,6 +312,10 @@ impl World {
             let mesh = |name: &str| assets.model(name).map(|model| &model.solid);
             let collider = self.role(id, collider);
             self.bodies.add(id, &collider, entity.world(), mesh)?;
+            if self.solid.is_some() && could_fall(collider.body) {
+                // There may be no ground under it yet.
+                self.stream.look_soon();
+            }
         }
         if let Some(recipe) = Recipe::of(parts, entity.world().scale)
             && let Some(model) = &parts.model

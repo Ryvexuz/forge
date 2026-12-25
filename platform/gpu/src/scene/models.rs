@@ -1,19 +1,16 @@
 //! Models on the GPU: their buffers and materials, their poses, and what a frame draws of them.
-use super::model::{
-    COLORED, Model, Part, Picture, after, maps_of, mirrors, moved, stretch, turned_box,
-};
+use super::loading::{ModelLoader, Shared};
+use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
 use super::pipelines::{Faces, Layouts, ModelKey, ModelPipelines, Stage};
-use super::renderer::{bind, extent, texture};
+use super::renderer::bind;
 use super::texture::half;
 use super::{Placed, Rows, Vec3};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
-use scene::gltf::{GlbAlphaMode, GlbMaterial, GlbSampler, GlbWrap};
-use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use scene::gltf::{GlbAlphaMode, GlbMaterial};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::{Arc, Weak};
-use wgpu::util::{BufferInitDescriptor, DeviceExt};
+use std::sync::Arc;
 
 type Vec4 = [f32; 4];
 
@@ -39,66 +36,56 @@ mod feature {
 }
 
 /// As in material.wgsl: ten rows, then two for each of the maps.
-type PackedFinish = [Vec4; 44];
+pub(super) type PackedFinish = [Vec4; 44];
 
 /// As in pose.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Job {
-    first: u32,
-    count: u32,
-    targets: u32,
-    deltas: u32,
-    weights: u32,
-    skinned: u32,
-    pad: [u32; 58],
+pub(super) struct Job {
+    pub first: u32,
+    pub count: u32,
+    pub targets: u32,
+    pub deltas: u32,
+    pub weights: u32,
+    pub skinned: u32,
+    pub pad: [u32; 58],
 }
 
 /// A material and the textures it reads.
-struct Look {
-    features: u32,
-    cut: bool,
-    blended: bool,
-    both_sides: bool,
-    group: wgpu::BindGroup,
+pub(super) struct Look {
+    pub features: u32,
+    pub cut: bool,
+    pub blended: bool,
+    pub both_sides: bool,
+    pub group: wgpu::BindGroup,
     /// For passes that only draw depth.
-    holes: Option<wgpu::BindGroup>,
+    pub holes: Option<wgpu::BindGroup>,
 }
 
 /// What it takes to bend a model.
-struct Bending {
-    skin: wgpu::Buffer,
-    deltas: wgpu::Buffer,
-    jobs: wgpu::Buffer,
+pub(super) struct Bending {
+    pub skin: wgpu::Buffer,
+    pub deltas: wgpu::Buffer,
+    pub jobs: wgpu::Buffer,
     /// Vertices of each job.
-    counts: Vec<u32>,
-    vertices: u64,
-}
-
-/// Names what is in a texture: size, whether its colours are sRGB, and a hash of the pixels. How
-/// it is filtered and repeated belongs to samplers, so that makes no difference.
-type Content = (u32, u32, bool, u64);
-
-fn content_of(picture: &Picture, colored: bool) -> Content {
-    let mut hash = DefaultHasher::new();
-    picture.rgba.hash(&mut hash);
-    (picture.width, picture.height, colored, hash.finish())
+    pub counts: Vec<u32>,
+    pub vertices: u64,
 }
 
 /// A model on the graphics card.
 pub(super) struct Shelved {
-    positions: wgpu::Buffer,
-    frames: wgpu::Buffer,
-    looks: wgpu::Buffer,
-    indices: wgpu::Buffer,
-    parts: Vec<Part>,
-    materials: Vec<Option<Look>>,
+    pub positions: wgpu::Buffer,
+    pub frames: wgpu::Buffer,
+    pub looks: wgpu::Buffer,
+    pub indices: wgpu::Buffer,
+    pub parts: Vec<Part>,
+    pub materials: Vec<Option<Look>>,
     /// Keeps the textures of the materials for other models to find.
-    _pictures: Vec<Arc<wgpu::TextureView>>,
-    rest: Vec<Rows>,
+    pub pictures: Vec<Arc<Shared>>,
+    pub rest: Vec<Rows>,
     /// How many weights a pose has.
-    weights: usize,
-    bending: Option<Bending>,
+    pub weights: usize,
+    pub bending: Option<Bending>,
 }
 
 struct Slot {
@@ -163,14 +150,9 @@ pub(super) struct Models {
     slots: Vec<Slot>,
     posed: Vec<Posed>,
     poses: u64,
-    pipelines: ModelPipelines,
+    loader: ModelLoader,
     bend: wgpu::ComputePipeline,
     bend_layout: wgpu::BindGroupLayout,
-    samplers: BTreeMap<[u8; 6], wgpu::Sampler>,
-    white: wgpu::TextureView,
-    /// Textures that models share, for as long as one of them is there.
-    pictures: BTreeMap<Content, Weak<wgpu::TextureView>>,
-    anisotropy: u16,
 }
 
 impl Drawn {
@@ -183,13 +165,7 @@ impl Drawn {
 }
 
 impl Models {
-    pub(super) fn new(
-        ctx: &GpuContext,
-        pipelines: ModelPipelines,
-        pose_source: &str,
-        anisotropy: u16,
-    ) -> Self {
-        let device = &ctx.device;
+    pub(super) fn new(device: &wgpu::Device, loader: ModelLoader, pose_source: &str) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pose"),
             source: wgpu::ShaderSource::Wgsl(pose_source.into()),
@@ -220,25 +196,13 @@ impl Models {
             compilation_options: Default::default(),
             cache: None,
         });
-        let white = device
-            .create_texture_with_data(
-                &ctx.queue,
-                &texture("white", extent(1, 1, 1), wgpu::TextureFormat::Rgba8Unorm, 1),
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &[255; 4],
-            )
-            .create_view(&Default::default());
         Self {
             slots: Vec::new(),
             posed: Vec::new(),
             poses: 0,
-            pipelines,
+            loader,
             bend,
             bend_layout,
-            samplers: BTreeMap::new(),
-            white,
-            pictures: BTreeMap::new(),
-            anisotropy,
         }
     }
 
@@ -296,7 +260,6 @@ impl Models {
     pub(super) fn replace(&mut self, id: ModelId, shelved: Shelved) {
         self.slots[id.slot as usize].model = Some(shelved);
         self.posed.retain(|p| p.model != id);
-        self.forget_unused();
     }
 
     pub(super) fn remove(&mut self, id: ModelId) {
@@ -305,226 +268,12 @@ impl Models {
             slot.model = None;
             slot.turn += 1;
             self.posed.retain(|p| p.model != id);
-            self.forget_unused();
         }
-    }
-
-    fn forget_unused(&mut self) {
-        self.pictures.retain(|_, view| view.strong_count() > 0);
     }
 
     /// How many textures the models have between them.
     pub(super) fn textures(&self) -> usize {
-        self.pictures.len()
-    }
-
-    /// Uploads a model. Unless it is added after that, everything new about it goes again.
-    pub(super) fn shelve(&mut self, ctx: &GpuContext, layouts: &Layouts, model: &Model) -> Shelved {
-        let device = &ctx.device;
-        let bends = |p: &Part| p.skinned || p.geometry.targets > 0;
-        let bending = model.parts.iter().any(bends);
-        use wgpu::BufferUsages as Usage;
-        let buffer = |label, bytes: &[u8], usage| {
-            // Buffers cannot be empty.
-            let contents = if bytes.is_empty() {
-                &[0; 64][..]
-            } else {
-                bytes
-            };
-            device.create_buffer_init(&BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage,
-            })
-        };
-        let bent = if bending {
-            Usage::STORAGE
-        } else {
-            Usage::empty()
-        };
-
-        let mut used = BTreeSet::new();
-        for part in &model.parts {
-            used.insert(part.material);
-        }
-        let mut uploaded = BTreeMap::new();
-        let materials: Vec<_> = (0..model.materials.len())
-            .map(|i| {
-                used.contains(&i)
-                    .then(|| self.look(ctx, layouts, model, i, &mut uploaded))
-            })
-            .collect();
-        for part in &model.parts {
-            if let Some(look) = &materials[part.material] {
-                let key = key_of(look, part, false);
-                self.pipelines.prepare(device, layouts, key);
-            }
-        }
-
-        let bending = bending.then(|| {
-            let mut row = model.rest.len() as u32 * 3;
-            let mut jobs = Vec::new();
-            for part in model.parts.iter().filter(|p| bends(p)) {
-                let shape = &part.geometry;
-                jobs.push(Job {
-                    first: shape.first_vertex,
-                    count: shape.vertices,
-                    targets: shape.targets,
-                    deltas: shape.deltas,
-                    weights: row,
-                    skinned: u32::from(part.skinned),
-                    pad: [0; 58],
-                });
-                row += shape.targets.div_ceil(4);
-            }
-            let mut skin = model.skin.clone();
-            skin.resize(model.positions.len(), [0; 8]);
-            Bending {
-                skin: buffer("skin", cast_slice(&skin), Usage::STORAGE),
-                deltas: buffer("morph targets", cast_slice(&model.deltas), Usage::STORAGE),
-                counts: jobs.iter().map(|j| j.count).collect(),
-                jobs: buffer("pose jobs", cast_slice(&jobs), Usage::UNIFORM),
-                vertices: model.positions.len() as u64,
-            }
-        });
-        Shelved {
-            positions: buffer(
-                "model positions",
-                cast_slice(&model.positions),
-                Usage::VERTEX | bent,
-            ),
-            frames: buffer(
-                "model frames",
-                cast_slice(&model.frames),
-                Usage::VERTEX | bent,
-            ),
-            looks: buffer("model looks", cast_slice(&model.looks), Usage::VERTEX),
-            indices: buffer("model indices", cast_slice(&model.indices), Usage::INDEX),
-            parts: model.parts.clone(),
-            materials,
-            _pictures: uploaded.into_values().collect(),
-            rest: model.rest.clone(),
-            weights: model.weights,
-            bending,
-        }
-    }
-
-    fn look(
-        &mut self,
-        ctx: &GpuContext,
-        layouts: &Layouts,
-        model: &Model,
-        index: usize,
-        uploaded: &mut BTreeMap<(usize, bool), Arc<wgpu::TextureView>>,
-    ) -> Look {
-        let material = &model.materials[index];
-        let maps = maps_of(material);
-        let mut views = Vec::new();
-        let mut ways = Vec::new();
-        for (map, colored) in maps.iter().zip(COLORED) {
-            let image = map.and_then(|m| model.textures[m.index]);
-            let picture = image.and_then(|i| Some((i, model.images[i].as_ref()?)));
-            views.push(match picture {
-                Some((i, picture)) => {
-                    let mine = uploaded.entry((i, colored));
-                    let shared =
-                        mine.or_insert_with(|| self.picture(ctx, layouts, picture, colored));
-                    wgpu::TextureView::clone(shared)
-                }
-                None => self.white.clone(),
-            });
-            let way = map.map(|m| model.samplers[m.index]).unwrap_or_default();
-            ways.push(self.sampler(&ctx.device, way));
-        }
-        let (packed, features) = pack_finish(material);
-        let uniform = ctx.device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("finish"),
-            contents: cast_slice(&packed),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        use wgpu::BindingResource::{Sampler, TextureView};
-        let mut all = vec![uniform.as_entire_binding()];
-        all.extend(views.iter().map(TextureView));
-        all.extend(ways.iter().map(Sampler));
-        let cut = material.alpha_mode == GlbAlphaMode::Mask;
-        Look {
-            features,
-            cut,
-            blended: material.alpha_mode == GlbAlphaMode::Blend,
-            both_sides: material.double_sided,
-            group: bind(&ctx.device, "finish", &layouts.finish, &all),
-            holes: cut.then(|| {
-                let holes = [all[0].clone(), all[1].clone(), all[1 + views.len()].clone()];
-                bind(&ctx.device, "holes", &layouts.holes, &holes)
-            }),
-        }
-    }
-
-    /// The texture of another model with the same picture, or a new one.
-    fn picture(
-        &mut self,
-        ctx: &GpuContext,
-        layouts: &Layouts,
-        picture: &Picture,
-        colored: bool,
-    ) -> Arc<wgpu::TextureView> {
-        let content = content_of(picture, colored);
-        if let Some(there) = self.pictures.get(&content).and_then(Weak::upgrade) {
-            return there;
-        }
-        let format = if colored {
-            wgpu::TextureFormat::Rgba8UnormSrgb
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
-        };
-        let size = (picture.width, picture.height);
-        let pipelines = &self.pipelines;
-        let made = Arc::new(pipelines.upload(ctx, layouts, size, format, &picture.rgba));
-        self.pictures.insert(content, Arc::downgrade(&made));
-        made
-    }
-
-    fn sampler(&mut self, device: &wgpu::Device, way: GlbSampler) -> wgpu::Sampler {
-        let flags = [
-            way.nearest_mag,
-            way.nearest_min,
-            way.nearest_mip,
-            way.no_mips,
-        ];
-        let [a, b, c, d] = flags.map(u8::from);
-        let key = [way.wrap[0] as u8, way.wrap[1] as u8, a, b, c, d];
-        let anisotropy = self.anisotropy;
-        let make = || {
-            let wrap = way.wrap.map(|w| match w {
-                GlbWrap::Repeat => wgpu::AddressMode::Repeat,
-                GlbWrap::Mirror => wgpu::AddressMode::MirrorRepeat,
-                GlbWrap::Clamp => wgpu::AddressMode::ClampToEdge,
-            });
-            let filter = |nearest| {
-                if nearest {
-                    wgpu::FilterMode::Nearest
-                } else {
-                    wgpu::FilterMode::Linear
-                }
-            };
-            let smooth = !flags.contains(&true);
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("model"),
-                address_mode_u: wrap[0],
-                address_mode_v: wrap[1],
-                mag_filter: filter(way.nearest_mag),
-                min_filter: filter(way.nearest_min),
-                mipmap_filter: if way.nearest_mip {
-                    wgpu::MipmapFilterMode::Nearest
-                } else {
-                    wgpu::MipmapFilterMode::Linear
-                },
-                lod_max_clamp: if way.no_mips { 0.0 } else { 32.0 },
-                anisotropy_clamp: if smooth { anisotropy } else { 1 },
-                ..Default::default()
-            })
-        };
-        self.samplers.entry(key).or_insert_with(make).clone()
+        self.loader.textures()
     }
 
     /// Lists every part of every placed model, and gives those that bend a pose.
@@ -726,7 +475,9 @@ impl Models {
                     last.instances.end = at + 1;
                 }
                 _ => {
-                    self.pipelines.need(device, layouts, stage, drawn.key);
+                    self.loader
+                        .pipelines()
+                        .need(device, layouts, stage, drawn.key);
                     out.push(ModelBatch {
                         drawn: i,
                         instances: at..at + 1,
@@ -757,11 +508,11 @@ impl Models {
             let Some(look) = &model.materials[part.material] else {
                 continue;
             };
-            let Some(pipeline) = self.pipelines.get(stage, d.key) else {
+            let Some(pipeline) = self.loader.pipelines().get(stage, d.key) else {
                 continue;
             };
             if last != Some((d.key, d.slot, part.material, d.posed)) {
-                pass.set_pipeline(pipeline);
+                pass.set_pipeline(&pipeline);
                 let (positions, frames) = match d.posed {
                     Some(i) => {
                         let posed = &self.posed[i as usize];
@@ -794,7 +545,11 @@ impl Models {
     }
 
     pub(super) const fn pipelines(&self) -> &ModelPipelines {
-        &self.pipelines
+        self.loader.pipelines()
+    }
+
+    pub(super) const fn loader(&self) -> &ModelLoader {
+        &self.loader
     }
 }
 
@@ -806,7 +561,7 @@ fn weights_of<'a>(part: &'a Part, given: &'a [f32]) -> &'a [f32] {
     }
 }
 
-fn key_of(look: &Look, part: &Part, mirrored: bool) -> ModelKey {
+pub(super) fn key_of(look: &Look, part: &Part, mirrored: bool) -> ModelKey {
     let guided = look.features & (feature::RELIEF | feature::GRAIN | feature::COAT) != 0;
     let tangents = if part.geometry.tangents && guided {
         feature::TANGENTS
@@ -838,7 +593,7 @@ fn join((a, ra): (Vec3, f32), (b, rb): (Vec3, f32)) -> (Vec3, f32) {
     (std::array::from_fn(|k| a[k] + gap[k] * share), radius)
 }
 
-fn pack_finish(m: &GlbMaterial) -> (PackedFinish, u32) {
+pub(super) fn pack_finish(m: &GlbMaterial) -> (PackedFinish, u32) {
     let with = |[x, y, z]: Vec3, w: f32| [x, y, z, w];
     let mut features = 0;
     let mut need = |feature: u32, used: bool| {

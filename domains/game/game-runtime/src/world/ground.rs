@@ -71,6 +71,8 @@ mod tests {
                 radius: 5.0,
                 delta_y: 2.0,
             }],
+            file: None,
+            land: None,
         };
         let ground = Ground::new(&terrain);
         assert_eq!(ground.point(1), Vec3::new(0.0, 3.0, -10.0));

@@ -44,6 +44,23 @@ impl Costs {
         }
     }
 
+    /// So much of the time that belongs to `from` was for `part`.
+    pub(super) fn split(costs: &mut Option<Self>, from: &str, part: &'static str, time: Duration) {
+        let Some(costs) = costs else {
+            return;
+        };
+        let whole = costs.parts.iter_mut().find(|(name, _)| *name == from);
+        let Some((_, whole)) = whole.filter(|_| time > Duration::ZERO) else {
+            return;
+        };
+        let time = time.min(*whole);
+        *whole -= time;
+        match costs.parts.iter_mut().find(|(name, _)| *name == part) {
+            Some((_, sum)) => *sum += time,
+            None => costs.parts.push((part, time)),
+        }
+    }
+
     pub(super) fn end(costs: &mut Option<Self>, lap: Option<Lap>) {
         if let (Some(costs), Some(lap)) = (costs, lap) {
             costs.steps.push(lap.last - lap.begin);
@@ -231,6 +248,21 @@ mod tests {
             ]
         );
         assert_eq!(CostReport::default().step_at(0.5), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_part_can_be_split() {
+        let ms = Duration::from_millis;
+        let mut costs = Some(Costs {
+            parts: vec![("loading", ms(5))],
+            steps: Vec::new(),
+        });
+        for time in [0, 2, 1, 9] {
+            Costs::split(&mut costs, "loading", "ground", ms(time));
+        }
+        Costs::split(&mut costs, "nothing", "ground", ms(1));
+        let parts = costs.unwrap().parts;
+        assert_eq!(parts, [("loading", ms(0)), ("ground", ms(5))]);
     }
 
     #[test]

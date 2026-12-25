@@ -10,6 +10,7 @@ use animation_core::graph_def::GraphDef;
 use asset_db::catalog::resolve_uri;
 use game_physics::Prepared;
 use game_ui::{FileUse, ScreenDef};
+use live_link::land::Land;
 use live_link::level_document::{
     Animation, Asset, AssetKind, Components, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity,
     Shape,
@@ -80,7 +81,9 @@ pub struct LoadedLevel {
     pub effects: BTreeMap<String, Arc<LoadedEffect>>,
     /// Menus and displays that were made in an editor. They name files as the level does.
     pub screens: BTreeMap<String, Arc<ScreenDef>>,
+    /// None if it is too large for that, and then it is in `land`.
     pub ground: Option<Ground>,
+    pub land: Option<Land>,
     /// Animation graphs as in their files.
     pub(super) graph_files: BTreeMap<String, Arc<GraphDef>>,
     /// Those that are ready for the models they are used with. By asset names, the graph first.
@@ -180,6 +183,7 @@ enum Loaded {
     Texture(Vec<u8>),
     Sound(Vec<u8>),
     Font(Vec<u8>),
+    Ground(Land),
     /// Read by the models that name it.
     Data,
 }
@@ -210,6 +214,7 @@ impl Loader {
             entities.shrink_to_fit();
         }
 
+        let terrain = document.terrain.as_ref();
         let mut loaded = LoadedLevel {
             name: name.clone(),
             entities,
@@ -222,7 +227,9 @@ impl Loader {
             banks: LevelSoundBanks::default(),
             effects: BTreeMap::new(),
             screens: BTreeMap::new(),
-            ground: document.terrain.as_ref().map(Ground::new),
+            ground: terrain.filter(|t| t.file.is_none()).map(Ground::new),
+            // What an editor has made of it, or else the file.
+            land: terrain.and_then(|t| t.land.clone()),
             graph_files: BTreeMap::new(),
             graphs: BTreeMap::new(),
             document: document.clone(),
@@ -307,6 +314,21 @@ impl Loader {
                 Ok(Loaded::Font(bytes)) => {
                     loaded.fonts.insert(asset_name, bytes.into());
                 }
+                Ok(Loaded::Ground(land)) => {
+                    let terrain = self.document.terrain.as_ref();
+                    if terrain.is_some_and(|t| t.file.as_ref() == Some(name)) {
+                        let layers = terrain.map_or(0, |t| t.layers.len());
+                        if loaded.land.is_none() && land.layers() != layers {
+                            problems.push(format!(
+                                "level `{}`: the ground has {layers} layers, but `{}` is for {}",
+                                self.name,
+                                asset.path,
+                                land.layers()
+                            ));
+                        }
+                        loaded.land.get_or_insert(land);
+                    }
+                }
                 Ok(Loaded::Data) => {}
                 Err(problem) => problems.push(format!(
                     "level `{}`: asset `{name}` ({}): {problem}",
@@ -355,6 +377,10 @@ impl Loader {
             AssetKind::SoundBank => {
                 Loaded::Bank(SoundBank::from_json(&text()?, asset, &self.document)?)
             }
+            AssetKind::Ground => {
+                let path = asset.verify(&self.files.root).map_err(|e| e.to_string())?;
+                Loaded::Ground(Land::open(&path)?)
+            }
             AssetKind::Data => bytes().map(|_| Loaded::Data)?,
         })
     }
@@ -378,6 +404,11 @@ impl LoadedLevel {
     /// The assets that have to be there at the start of a level in parts, besides what is small.
     fn used(&self) -> BTreeSet<String> {
         let mut out: BTreeSet<String> = self.document.world.sky.texture.iter().cloned().collect();
+        let terrain = self.document.terrain.iter();
+        for layer in terrain.clone().flat_map(|terrain| &terrain.layers) {
+            out.extend(layer.texture.iter().chain(&layer.normal).cloned());
+        }
+        out.extend(terrain.filter_map(|terrain| terrain.file.clone()));
         // Any script can open a screen or start an effect at any time.
         let files = self.screens.values().flat_map(|screen| screen.files());
         let pictures = files.filter(|(what, _)| *what == FileUse::Picture);

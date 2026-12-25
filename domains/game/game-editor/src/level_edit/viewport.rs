@@ -214,7 +214,7 @@ impl Viewport {
     pub fn brush_ring(&self, editor: &LevelEditor) -> Option<(DVec3, Vec<DVec3>)> {
         const POINTS: u32 = 64;
         let (brush, _) = self.sculpt?;
-        let at = editor.ground_under(self.view()?.ray(self.cursor?))?;
+        let at = editor.brush_under(self.view()?.ray(self.cursor?))?;
         let around = (0..POINTS).map(|i| {
             let turn = f64::from(i) / f64::from(POINTS) * std::f64::consts::TAU;
             [
@@ -288,7 +288,7 @@ impl Viewport {
         else {
             return None;
         };
-        let at = editor.ground_under(self.view()?.ray(last))?;
+        let at = editor.brush_under(self.view()?.ray(last))?;
         editor.stroke_to([at.x, at.z], seconds)
     }
 
@@ -637,6 +637,9 @@ fn held(tool: Tool, keys: Keys) -> Tool {
             layer,
             rate,
             amount: 0.0,
+        },
+        Tool::Hole { open } => Tool::Hole {
+            open: open != keys.shift,
         },
         _ if keys.ctrl => Tool::Smooth { rate: 4.0 },
         Tool::Raise { rate } if keys.shift => Tool::Raise { rate: -rate },
