@@ -21,7 +21,10 @@ pub(super) struct File {
     bin: Vec<u8>,
     attributes: String,
     targets: String,
+    /// One or more, with commas between them.
     material: String,
+    /// More primitives after the first, each after a comma.
+    pieces: String,
     /// Properties of the root, each after a comma.
     more: String,
     skinned: bool,
@@ -37,6 +40,7 @@ impl File {
             attributes: String::new(),
             targets: String::new(),
             material: material.into(),
+            pieces: String::new(),
             more: String::new(),
             skinned: false,
         };
@@ -87,6 +91,18 @@ impl File {
         let at = self.floats(values);
         let comma = if self.attributes.is_empty() { "" } else { "," };
         write!(self.attributes, r#"{comma}"{name}":{at}"#).unwrap();
+    }
+
+    /// More triangles between the same corners.
+    fn piece(&mut self, indices: &[u32], material: usize) {
+        let bytes = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        self.accessor(bytes, 5125, "SCALAR", indices.len(), "");
+        let (at, attributes) = (self.count - 1, &self.attributes);
+        write!(
+            self.pieces,
+            r#",{{"attributes":{{{attributes}}},"indices":{at},"material":{material}}}"#
+        )
+        .unwrap();
     }
 
     fn target(&mut self, moves: impl Iterator<Item = Vec3>) {
@@ -149,13 +165,14 @@ impl File {
         let text = format!(
             r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[{nodes}]}}],
             "nodes":[{{"mesh":0{skin}}}]{more}{},"materials":[{}],
-            "meshes":[{{"primitives":[{{"attributes":{{{}}},"indices":0,"material":0{}}}]}}],
+            "meshes":[{{"primitives":[{{"attributes":{{{}}},"indices":0,"material":0{}}}{}]}}],
             "buffers":[{{"uri":"b.bin","byteLength":{}}}],
             "bufferViews":[{}],"accessors":[{}]}}"#,
             self.more,
             self.material,
             self.attributes,
             self.targets,
+            self.pieces,
             self.bin.len(),
             self.views,
             self.accessors,
@@ -692,6 +709,73 @@ fn models_come_and_go_one_by_one() {
     }
     let frame = Frame::new(camera, surrounded(0.0));
     assert!(scene.capture(&frame, 64, 64).is_err());
+}
+
+#[test]
+fn solid_pieces_of_a_model_hide_and_shade_together() {
+    let _gpu = serial();
+    let floor = World {
+        meshes: vec![plane(6.0)],
+        materials: vec![grey(0.5, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0, -1.2, 0.0])],
+        ..World::default()
+    };
+    let whole = ball(24);
+    // Two that hide, one that is cut away altogether, and one to see through.
+    let part = whole.indices.len() / 4;
+    let pieces: Vec<&[u32]> = whole.indices.chunks(part).collect();
+    let paint = |mode: &str, color: [f32; 4]| {
+        let [r, g, b, a] = color;
+        format!(
+            r#"{{"alphaMode":"{mode}","pbrMetallicRoughness":{{"metallicFactor":0,
+            "baseColorFactor":[{r},{g},{b},{a}]}}}}"#
+        )
+    };
+    let paints = [
+        paint("OPAQUE", [0.7, 0.1, 0.1, 1.0]),
+        paint("OPAQUE", [0.1, 0.1, 0.7, 1.0]),
+        paint("MASK", [0.1, 0.7, 0.1, 0.2]),
+        paint("BLEND", [0.7, 0.7, 0.1, 0.5]),
+    ];
+    let mesh = |indices: &[u32]| Mesh {
+        indices: indices.to_vec(),
+        ..whole.clone()
+    };
+    let mut file = File::new(&mesh(pieces[0]), &paints.join(","));
+    for (i, piece) in pieces.iter().enumerate().skip(1) {
+        file.piece(piece, i);
+    }
+    let one = file.read();
+    let apart = pieces.iter().zip(&paints);
+    let apart: Vec<Model> = apart
+        .map(|(piece, paint)| File::new(&mesh(piece), paint).read())
+        .collect();
+
+    let mut scene = capture(&floor);
+    let env = sunny(unit([0.5, 1.0, 0.4]), 3.0);
+    let camera = Camera::look_at([3.0, 2.5, 5.0], [0.0; 3], 0.8);
+    let mut look = |models: &[Model]| {
+        let renderer = scene.renderer_mut();
+        let ids: Vec<ModelId> = models
+            .iter()
+            .map(|m| renderer.add_model(m).unwrap())
+            .collect();
+        // Turned over, too: the bottom of the ball lets light through then.
+        let mirrored = [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], HERE[2]];
+        [HERE, mirrored].map(|place| {
+            let placed: Vec<Placed> = ids.iter().map(|id| Placed::new(*id, place)).collect();
+            let image = shot(&mut scene, camera, &env, &placed);
+            (image, scene.renderer().stats().draws)
+        })
+    };
+    let (together, apart) = (look(&[one]), look(&apart));
+    for ((a, few), (b, many)) in together.iter().zip(&apart) {
+        assert!(furthest(a, b) <= 1, "{}", furthest(a, b));
+        // One draw less for depth, and one for the shadows. The ball is too near for the maps of
+        // the sun that start farther away.
+        assert_eq!(few + 2, *many);
+    }
+    assert!(furthest(&together[0].0, &together[1].0) > 40);
 }
 
 #[test]

@@ -1037,7 +1037,7 @@ impl SceneRenderer {
         }
         let ctx = self.ctx.clone();
         let queue = &ctx.queue;
-        let placed = self.models.gather(&ctx, frame.models);
+        let (placed, solids) = self.models.gather(&ctx, frame.models);
         if placed.iter().any(|d| d.through)
             && let Some(targets) = &self.targets
             && targets.behind.is_none()
@@ -1089,19 +1089,17 @@ impl SceneRenderer {
         let land = || self.grounds.corners(&spreads, view.eye, shadow_distance);
         let casts = |item: &&Item| !item.glass;
         let sphere = |item: &Item| (item.center, item.radius);
-        let stands = |d: &&Drawn| !d.blended && !d.through;
         let ball = |d: &Drawn| (d.center, d.radius);
-        let steady = placed.iter().filter(stands).filter(|d| d.still);
+        let steady = solids.iter().filter(|d| d.still);
         let still = loaded.items.iter().filter(casts).map(sphere);
         let still = depth_range(still.chain(steady.map(ball)).chain(land()), sun);
         let moved = moving.iter().filter(casts).map(sphere);
-        let moved = depth_range(moved.chain(placed.iter().filter(stands).map(ball)), sun);
+        let moved = depth_range(moved.chain(solids.iter().map(ball)), sun);
         let all = [still[0].min(moved[0]), still[1].max(moved[1])];
         let maps = if view.parallel {
             let world = loaded.items.iter().chain(&moving);
             let world = world.filter(casts).map(|i| (i.center, i.radius, i.half));
-            let models = placed.iter().filter(stands);
-            let models = models.map(|d| (d.center, d.radius, d.half));
+            let models = solids.iter().map(|d| (d.center, d.radius, d.half));
             let pieces = spreads.iter().flat_map(|s| &s.pieces);
             let ground = pieces.map(|p| (p.center, p.radius, p.half));
             let all: Vec<_> = world.chain(models).chain(ground).collect();
@@ -1188,10 +1186,7 @@ impl SceneRenderer {
                 .filter(casts)
                 .filter(|i| near(i.center, i.radius))
                 .collect();
-            let models: Vec<&Drawn> = placed
-                .iter()
-                .filter(|d| stands(d) && near(d.center, d.radius))
-                .collect();
+            let models: Vec<&Drawn> = solids.iter().filter(|d| near(d.center, d.radius)).collect();
             for (m, map) in self.lamp_shadows.maps(own).iter().enumerate() {
                 let mut hash = DefaultHasher::new();
                 for item in world.iter().filter(|i| map.view.holds(i.center, i.radius)) {
@@ -1237,16 +1232,16 @@ impl SceneRenderer {
                 let inside = items
                     .filter(casts)
                     .filter(|i| map.holds(i.center, i.radius));
-                let models = (0..).zip(&placed).filter(|(_, d)| {
-                    stands(d) && (i != last || d.still) && map.holds(d.center, d.radius)
-                });
+                let models = (0..)
+                    .zip(&solids)
+                    .filter(|(_, d)| (i != last || d.still) && map.holds(d.center, d.radius));
                 let models = models.map(|(at, _)| at);
                 Some(Casters {
                     world: batch(inside, &mut stream),
                     models: self.models.batch(
                         gpu,
                         Stage::Shadow,
-                        &placed,
+                        &solids,
                         models,
                         false,
                         &mut rows,
@@ -1264,14 +1259,14 @@ impl SceneRenderer {
                 let tile = &self.lamp_shadows.maps(own)[m].view;
                 let items = loaded.items.iter().chain(&moving).filter(casts);
                 let inside = items.filter(|i| tile.holds(i.center, i.radius));
-                let models = (0..).zip(&placed);
-                let models = models.filter(|(_, d)| stands(d) && tile.holds(d.center, d.radius));
+                let models = (0..).zip(&solids);
+                let models = models.filter(|(_, d)| tile.holds(d.center, d.radius));
                 Casters {
                     world: batch(inside, &mut stream),
                     models: self.models.batch(
                         gpu,
                         Stage::Shadow,
-                        &placed,
+                        &solids,
                         models.map(|(at, _)| at),
                         false,
                         &mut rows,
@@ -1293,10 +1288,11 @@ impl SceneRenderer {
         let solid_models =
             self.models
                 .batch(gpu, scene_stage, &placed, seen(upright), false, &mut rows);
-        // The same draws in the same order, so this only makes sure of the pipelines.
-        let deep_models =
+        let deep_models = {
+            let seen = seen_by(&solids, &view, |_| true);
             self.models
-                .batch(gpu, Stage::Depth, &placed, seen(upright), false, &mut rows);
+                .batch(gpu, Stage::Depth, &solids, seen, false, &mut rows)
+        };
         let clear_models = self.models.batch(
             gpu,
             scene_stage,
@@ -1459,7 +1455,11 @@ impl SceneRenderer {
         let draw_models = |pass: &mut wgpu::RenderPass, stage, batches: &[ModelBatch]| {
             if let Some(placements) = &self.placements.buffer {
                 draws.set(draws.get() + batches.len() as u32);
-                models.draw(pass, stage, &placed, batches, placements);
+                let list = match stage {
+                    Stage::Shadow | Stage::Depth => &solids,
+                    _ => &placed,
+                };
+                models.draw(pass, stage, list, batches, placements);
             }
         };
         let draw_ground = |pass: &mut wgpu::RenderPass, stage, batches: &[GroundBatch]| {
@@ -1833,7 +1833,7 @@ impl SceneRenderer {
             .iter()
             .chain(&clear_models)
             .chain(veiled_models)
-            .map(|b| models.triangles(&placed, b));
+            .map(|b| Models::triangles(&placed, b));
         self.stats = SceneStats {
             triangles: solid.iter().chain(veiled).map(triangles).sum::<u64>()
                 + model_triangles.sum::<u64>()

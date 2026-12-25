@@ -79,6 +79,7 @@ pub(super) struct Shelved {
     pub looks: wgpu::Buffer,
     pub indices: wgpu::Buffer,
     pub parts: Vec<Part>,
+    pub solids: Vec<Range<usize>>,
     pub materials: Vec<Option<Look>>,
     /// Keeps the textures of the materials for other models to find.
     pub pictures: Vec<Arc<Shared>>,
@@ -86,6 +87,100 @@ pub(super) struct Shelved {
     /// How many weights a pose has.
     pub weights: usize,
     pub bending: Option<Bending>,
+}
+
+/// Neighbours among the parts that passes without colours can draw as one, because they hide what
+/// is behind them whatever they are made of. Leaves out what does not hide anything.
+pub(super) fn solids(parts: &[Part], materials: &[Option<Look>]) -> Vec<Range<usize>> {
+    let look = |part: &Part| materials[part.material].as_ref();
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let Some(own) = look(part) else { continue };
+        let clear = |l: &Look| l.blended || l.features & feature::THROUGH != 0;
+        if clear(own) {
+            continue;
+        }
+        let joins = |before: &Part| {
+            let (a, b) = (&before.geometry, &part.geometry);
+            let same = look(before)
+                .is_some_and(|l| !l.cut && !own.cut && !clear(l) && l.both_sides == own.both_sides);
+            same && a.first_index + a.indices == b.first_index
+                && before.skinned == part.skinned
+                && before.transform == part.transform
+                && before.weights == part.weights
+                && before.first_weight == part.first_weight
+        };
+        match out.last_mut() {
+            Some(last) if last.end == i && joins(&parts[i - 1]) => last.end = i + 1,
+            _ => out.push(i..i + 1),
+        }
+    }
+    out
+}
+
+impl Shelved {
+    /// These parts of it, as `p` places them.
+    fn drawn(
+        &self,
+        of: u32,
+        p: &Placed,
+        posed: Option<u32>,
+        version: u64,
+        range: Range<usize>,
+    ) -> Option<Drawn> {
+        let parts = &self.parts[range.clone()];
+        let part = parts.first()?;
+        let look = self.materials[part.material].as_ref()?;
+        let joints = if p.joints.is_empty() {
+            &self.rest
+        } else {
+            p.joints
+        };
+        let transform = after(&p.transform, &part.transform);
+        let weights = weights_of(part, p.weights);
+        let grow = stretch(&p.transform);
+        let mut around = (parts.iter())
+            .flat_map(|part| part.spheres_at(joints, weights))
+            .map(|(c, r)| (moved(&p.transform, c), r * grow));
+        let first = around.next().unwrap_or(([0.0; 3], 0.0));
+        let (center, radius) = around.fold(first, join);
+        let bends = part.skinned || weights.iter().any(|w| *w != 0.0);
+        let half = if bends {
+            [radius; 3]
+        } else {
+            let mut half = [0.0_f32; 3];
+            for part in parts {
+                let shape = &part.geometry;
+                let own = moved(&transform, shape.center);
+                let size = turned_box(&transform, shape.half);
+                for k in 0..3 {
+                    half[k] = half[k].max((own[k] - center[k]).abs() + size[k]);
+                }
+            }
+            half
+        };
+        Some(Drawn {
+            of,
+            slot: p.model.slot,
+            part: range.start as u32,
+            first_index: part.geometry.first_index,
+            indices: parts.iter().map(|part| part.geometry.indices).sum(),
+            posed: posed.filter(|_| bends),
+            version: if bends { version } else { 0 },
+            placement: Placement {
+                transform,
+                tint: halves(p.tint),
+                glow: halves(p.glow),
+            },
+            center,
+            radius,
+            half,
+            still: p.still && posed.is_none(),
+            blended: look.blended && look.features & feature::THROUGH == 0,
+            through: look.features & feature::THROUGH != 0,
+            key: key_of(look, part, mirrors(&transform)),
+        })
+    }
 }
 
 struct Slot {
@@ -119,13 +214,16 @@ pub(super) struct Placement {
     glow: [u16; 4],
 }
 
-/// One part of one placed model, ready to draw.
+/// Parts of one placed model that are drawn together.
 #[derive(Clone, Copy)]
 pub(super) struct Drawn {
     /// Which of the placed models it belongs to.
     pub of: u32,
     slot: u32,
+    /// The first of its parts.
     part: u32,
+    first_index: u32,
+    indices: u32,
     posed: Option<u32>,
     /// Of the pose, if it has one.
     version: u64,
@@ -164,7 +262,7 @@ impl Drawn {
     /// Names what its shadow looks like. `placed` is the list it came from.
     pub(super) fn sign(&self, placed: &[Placed], hash: &mut impl Hasher) {
         placed[self.of as usize].model.hash(hash);
-        (self.part, self.version).hash(hash);
+        (self.part, self.indices, self.version).hash(hash);
         hash.write(cast_slice(self.placement.transform.as_flattened()));
     }
 }
@@ -281,66 +379,43 @@ impl Models {
         self.loader.textures()
     }
 
-    /// Lists every part of every placed model, and gives those that bend a pose.
-    pub(super) fn gather(&mut self, ctx: &GpuContext, placed: &[Placed]) -> Vec<Drawn> {
+    /// What the placed models are made of: every part by itself, and then what hides things, with
+    /// as many parts as possible in one.
+    pub(super) fn gather(
+        &mut self,
+        ctx: &GpuContext,
+        placed: &[Placed],
+    ) -> (Vec<Drawn>, Vec<Drawn>) {
         // A pose may skip a few frames, such as when two views take turns. Old ones go before any is
         // handed out, because the parts below find theirs by its place in the list.
         self.posed.retain_mut(|posed| {
             posed.idle += 1;
             posed.idle < 8
         });
-        let mut out = Vec::new();
+        let (mut parts, mut solids) = (Vec::new(), Vec::new());
         for (of, p) in (0..).zip(placed).filter(|(_, p)| p.visible) {
             let posed = self.pose(ctx, p);
             let version = posed.map_or(0, |i| self.posed[i as usize].version);
             let Some(model) = self.get(p.model) else {
                 continue;
             };
-            let joints = if p.joints.is_empty() {
-                &model.rest
-            } else {
-                p.joints
-            };
-            for (i, part) in model.parts.iter().enumerate() {
-                let Some(look) = &model.materials[part.material] else {
-                    continue;
-                };
-                let transform = after(&p.transform, &part.transform);
-                let weights = weights_of(part, p.weights);
-                let spheres = part.spheres_at(joints, weights);
-                let grow = stretch(&p.transform);
-                let mut around = spheres
+            let first = parts.len();
+            let all = (0..model.parts.len()).map(|i| i..i + 1);
+            parts.extend(all.filter_map(|i| model.drawn(of, p, posed, version, i)));
+            for range in &model.solids {
+                // Most have one part, which is there already.
+                let known = parts[first..]
                     .iter()
-                    .map(|(c, r)| (moved(&p.transform, *c), r * grow));
-                let first = around.next().unwrap_or(([0.0; 3], 0.0));
-                let (center, radius) = around.fold(first, join);
-                let bends = part.skinned || weights.iter().any(|w| *w != 0.0);
-                out.push(Drawn {
-                    of,
-                    slot: p.model.slot,
-                    part: i as u32,
-                    posed: posed.filter(|_| bends),
-                    version: if bends { version } else { 0 },
-                    placement: Placement {
-                        transform,
-                        tint: halves(p.tint),
-                        glow: halves(p.glow),
-                    },
-                    center,
-                    radius,
-                    half: if bends {
-                        [radius; 3]
-                    } else {
-                        turned_box(&transform, part.geometry.half)
-                    },
-                    still: p.still && posed.is_none(),
-                    blended: look.blended && look.features & feature::THROUGH == 0,
-                    through: look.features & feature::THROUGH != 0,
-                    key: key_of(look, part, mirrors(&transform)),
-                });
+                    .find(|d: &&Drawn| d.part == range.start as u32);
+                let known = known.filter(|_| range.len() == 1).copied();
+                solids.extend(known.or_else(|| model.drawn(of, p, posed, version, range.clone())));
             }
         }
-        out
+        for solid in &mut solids {
+            // Colours make no difference to these.
+            solid.key.features = 0;
+        }
+        (parts, solids)
     }
 
     /// The buffers of a model's pose, or `None` when it keeps the shape it was loaded with.
@@ -466,7 +541,7 @@ impl Models {
         ordered: bool,
         stream: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
-        let same = |d: &Drawn| (d.key, d.slot, d.part, d.posed);
+        let same = |d: &Drawn| (d.key, d.slot, d.part, d.indices, d.posed);
         let mut chosen: Vec<u32> = chosen.collect();
         if !ordered {
             chosen.sort_by_key(|&i| same(&all[i as usize]));
@@ -537,16 +612,13 @@ impl Models {
                 }
                 last = Some((d.key, d.slot, part.material, d.posed));
             }
-            let shape = &part.geometry;
-            let indices = shape.first_index..shape.first_index + shape.indices;
-            pass.draw_indexed(indices, shape.first_vertex as i32, b.instances.clone());
+            let indices = d.first_index..d.first_index + d.indices;
+            pass.draw_indexed(indices, 0, b.instances.clone());
         }
     }
 
-    pub(super) fn triangles(&self, all: &[Drawn], batch: &ModelBatch) -> u64 {
-        let d = &all[batch.drawn as usize];
-        let model = self.slots[d.slot as usize].model.as_ref();
-        let count = model.map_or(0, |m| m.parts[d.part as usize].geometry.indices / 3);
+    pub(super) fn triangles(all: &[Drawn], batch: &ModelBatch) -> u64 {
+        let count = all[batch.drawn as usize].indices / 3;
         u64::from(count) * batch.instances.len() as u64
     }
 

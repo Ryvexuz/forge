@@ -5,7 +5,7 @@
 //! card has to do. What is left for the renderer is to submit that, in pieces small enough for the
 //! time between two images.
 use super::model::{COLORED, Model, Part, Picture, maps_of};
-use super::models::{Bending, Job, Look, Shelved, key_of, pack_finish};
+use super::models::{Bending, Job, Look, Shelved, key_of, pack_finish, solids};
 use super::pipelines::{Layouts, ModelPipelines};
 use super::renderer::{bind, extent, guarded, texture};
 use crate::{GpuContext, GpuError};
@@ -350,6 +350,7 @@ impl ModelLoader {
                 frames: frames.buffer,
                 looks: looks.buffer,
                 indices: indices.buffer,
+                solids: solids(&model.parts, &materials),
                 parts: model.parts.clone(),
                 materials,
                 pictures: pictures.into_values().collect(),
