@@ -1,4 +1,5 @@
 //! Opt-in local Rust debugging. No target or session lives in the document or script engine.
+use foundation::path::Canonical as _;
 use crate::{
     DesktopStudioApp,
     modes_ui::{UiRect, draw_button},
@@ -45,7 +46,7 @@ fn local(path: &Path) -> Result<PathBuf, String> {
             return Err("Choose a local drive path".into());
         }
     }
-    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let path = path.canonical().map_err(|e| e.to_string())?;
     if !path.is_file() || path.to_str().is_none() {
         return Err("Expected a regular file with UTF-8 path".into());
     }

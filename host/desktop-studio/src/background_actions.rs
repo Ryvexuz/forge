@@ -216,9 +216,15 @@ struct DirectoryIdentity {
     _pin: Option<fs::ReadDir>,
 }
 
+/// The identity of the folder `path` leads to. A link to a folder has its own,
+/// which the link that replaces it can be given again.
+fn folder_id(path: &Path) -> std::io::Result<foundation::file_id::FileId> {
+    foundation::file_id::FileId::from_path(&fs::canonicalize(path)?)
+}
+
 impl DirectoryIdentity {
     fn new(path: &Path, metadata: &fs::Metadata) -> Result<Self, String> {
-        let id = foundation::file_id::FileId::from_path(path)
+        let id = folder_id(path)
             .map_err(|e| format!("inspect output folder {}: {e}", path.display()))?;
         Ok(Self {
             id,
@@ -229,7 +235,7 @@ impl DirectoryIdentity {
     }
 
     fn matches(&self, path: &Path, current: &fs::Metadata) -> bool {
-        let Ok(id) = foundation::file_id::FileId::from_path(path) else {
+        let Ok(id) = folder_id(path) else {
             return false;
         };
         if self.id != id {
@@ -611,32 +617,67 @@ pub(crate) fn output_revision(path: &Path) -> Result<Option<FileRevision>, Strin
 /// Pin the files that the exporter actually created, including partial writes.
 /// An open handle tracks in-place edits without adopting a replacement file.
 #[derive(Default)]
-pub(crate) struct StagedFiles(BTreeMap<PathBuf, File>);
+pub(crate) struct StagedFiles(BTreeMap<PathBuf, Staged>);
+
+enum Staged {
+    Open(File),
+    /// Closed so that its folder can move. The identity and state it had.
+    Closed(FileRevision),
+}
+
+impl Staged {
+    fn revision(&self) -> std::io::Result<FileRevision> {
+        match self {
+            Self::Open(file) => FileRevision::from_file(file),
+            Self::Closed(revision) => Ok(revision.clone()),
+        }
+    }
+}
 
 impl StagedFiles {
     pub(crate) fn create(&mut self, path: &Path) -> std::io::Result<&mut File> {
         use std::collections::btree_map::Entry;
-        match self.0.entry(path.to_owned()) {
-            Entry::Vacant(slot) => Ok(slot.insert(File::create_new(path)?)),
-            Entry::Occupied(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        let Entry::Vacant(slot) = self.0.entry(path.to_owned()) else {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        };
+        match slot.insert(Staged::Open(File::create_new(path)?)) {
+            Staged::Open(file) => Ok(file),
+            Staged::Closed(_) => unreachable!("inserted open"),
         }
     }
 
     pub(crate) fn revision(&self, path: &Path) -> Result<FileRevision, String> {
-        let file = self
+        let staged = self
             .0
             .get(path)
             .ok_or_else(|| format!("unstaged file: {}", path.display()))?;
-        FileRevision::from_file(file).map_err(|e| format!("{}: {e}", path.display()))
+        staged
+            .revision()
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub(crate) fn check(&self, label: &str) -> Result<(), String> {
-        for (path, file) in &self.0 {
-            let owned =
-                FileRevision::from_file(file).map_err(|e| format!("{}: {e}", path.display()))?;
+        for (path, staged) in &self.0 {
+            let owned = staged
+                .revision()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             if output_revision(path)? != Some(owned) {
                 return Err(format!("staged {label} changed: {}", path.display()));
             }
+        }
+        Ok(())
+    }
+
+    /// Checks every file, then lets go of its handle. Windows refuses to move
+    /// a folder while a file below it is open. Later checks and cleanup compare
+    /// against the identity recorded here.
+    pub(crate) fn close(&mut self, label: &str) -> Result<(), String> {
+        self.check(label)?;
+        for (path, staged) in &mut self.0 {
+            let revision = staged
+                .revision()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            *staged = Staged::Closed(revision);
         }
         Ok(())
     }
@@ -648,33 +689,35 @@ impl StagedFiles {
     /// The caller has checked the directory's own identity. Never descend
     /// into other folders or remove entries just because the name matches.
     pub(crate) fn remove_in(&mut self, dir: &Path) {
-        self.0.retain(|path, file| {
+        self.0.retain(|path, staged| {
             if path.parent() != Some(dir) {
                 return true;
             }
-            if let Ok(meta) = file.metadata() {
-                remove_payload(path, file, &meta);
+            // Other hard links of an open file mean someone else is using it.
+            #[cfg(unix)]
+            let shared = matches!(staged, Staged::Open(file) if file
+                .metadata()
+                .is_ok_and(|meta| std::os::unix::fs::MetadataExt::nlink(&meta) != 1));
+            #[cfg(not(unix))]
+            let shared = false;
+            if let Ok(owned) = staged.revision() {
+                remove_payload(path, &owned, shared);
             }
             false
         });
     }
 }
 
-fn remove_payload(path: &Path, file: &File, meta: &fs::Metadata) {
-    let Ok(id) = foundation::file_id::FileId::from_file(file) else {
-        return;
-    };
-    let owned = FileRevision::capture(id, meta);
+fn remove_payload(path: &Path, owned: &FileRevision, shared: bool) {
     let same =
-        |candidate: &Path| matches!(output_revision(candidate), Ok(Some(now)) if now == owned);
+        |candidate: &Path| matches!(output_revision(candidate), Ok(Some(now)) if now == *owned);
     if same(path) {
         let _ = fs::remove_file(path);
         return;
     }
     // A renamed worker file remains ours. Do not follow extra hard links
     // or search outside the checked parent.
-    #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::nlink(meta) != 1 {
+    if shared {
         return;
     }
     if matches!(output_revision(path), Ok(None))
@@ -1721,8 +1764,58 @@ impl DesktopStudioApp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn closed_staged_files_let_their_folder_move_and_are_still_tracked() {
+        use super::StagedFiles;
+        use std::{fs, io::Write};
+        let root = crate::scratch::create_dir(std::env::temp_dir(), "staged");
+        let tree = root.join("tree");
+        fs::create_dir(&tree).unwrap();
+        let mut files = StagedFiles::default();
+        for name in ["kept", "edited", "replaced"] {
+            files
+                .create(&tree.join(name))
+                .unwrap()
+                .write_all(b"ours")
+                .unwrap();
+        }
+        // An open file below the folder stops Windows moving it.
+        #[cfg(windows)]
+        assert!(fs::rename(&tree, root.join("early")).is_err());
+
+        files.close("test").unwrap();
+        files.check("test").unwrap();
+        fs::write(tree.join("edited"), b"someone else's").unwrap();
+        assert!(files.check("test").unwrap_err().contains("edited"));
+        fs::remove_file(tree.join("replaced")).unwrap();
+        fs::write(tree.join("replaced"), b"a newcomer").unwrap();
+
+        // Cleanup removes only what is still as it was left.
+        files.remove_in(&tree);
+        assert!(!tree.join("kept").exists());
+        assert!(tree.join("edited").exists() && tree.join("replaced").exists());
+        fs::rename(&tree, root.join("moved")).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
     use std::cell::Cell;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_a_link_is_identified_as_that_folder() {
+        let root = crate::scratch::create_dir(std::env::temp_dir(), "linked folder");
+        let target = root.join("target");
+        let link = root.join("link");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let held = DirectoryIdentity::new(&link, &fs::metadata(&link).unwrap()).unwrap();
+        assert_eq!(
+            held.id,
+            foundation::file_id::FileId::from_path(&target).unwrap()
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         crate::scratch::create_dir(foundation::native::resolve_scratch_dir(None), name)

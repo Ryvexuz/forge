@@ -5,6 +5,7 @@ use crate::types::{Error, Hit, Id, QueryFilter, Shape};
 use crate::world::{Kind, World};
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
+use rapier3d::parry::bounding_volume::BoundingVolume as _;
 use rapier3d::parry::query::ShapeCastOptions;
 use rapier3d::prelude::{Collider, ColliderHandle, QueryFilter as RapierFilter, Ray};
 
@@ -135,6 +136,33 @@ impl World {
                     distance: hit.time_of_impact,
                 })
             }))
+    }
+
+    /// Everything whose bounds come within `reach` of those of a body, by ascending id.
+    pub fn near(&self, id: Id, reach: f32) -> Vec<Id> {
+        let entity = self.entities.get(&id);
+        let own = entity.and_then(|entity| self.rapier.colliders.get(entity.collider));
+        let Some(own) = own.filter(|_| reach.is_finite() && reach >= 0.0) else {
+            return Vec::new();
+        };
+        let area = own.compute_aabb().loosened(reach);
+        let queries = self.rapier.query_pipeline();
+        let near = queries.intersect_aabb_conservative(area);
+        // The tree keeps wider bounds than those of now.
+        let near = near.filter(|(_, collider)| collider.compute_aabb().intersects(&area));
+        let mut found: Vec<Id> = near
+            .filter_map(|(handle, _)| self.owners.get(&handle).copied())
+            .filter(|other| *other != id)
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// All pairs that touch now, without those of sensors.
+    pub fn touching(&self) -> impl Iterator<Item = (Id, Id)> + '_ {
+        let pairs = self.touching.iter();
+        pairs.filter(|(_, sensor)| !**sensor).map(|(pair, _)| *pair)
     }
 
     /// Everything a shape placed here overlaps, by ascending id.

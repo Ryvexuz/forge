@@ -6293,7 +6293,7 @@ fn record_last_imported_terrain(
     doc: &mut LiveDocument,
 ) -> Result<(), String> {
     let dem_path =
-        std::fs::canonicalize(&config.dem_path).unwrap_or_else(|_| config.dem_path.clone());
+        foundation::path::canonicalize(&config.dem_path).unwrap_or_else(|_| config.dem_path.clone());
     let grid = terrain_from_raster(&dataset.name, &dataset.raster)
         .map_err(|err| err.to_string())
         .and_then(|terrain| {

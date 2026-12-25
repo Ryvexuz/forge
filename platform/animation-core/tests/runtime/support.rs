@@ -70,6 +70,7 @@ pub fn clip(name: &str, duration: f64, tracks: Vec<SampledJointTrack>) -> Sample
         name: name.into(),
         duration,
         tracks,
+        recording: None,
     }
 }
 
@@ -131,6 +132,7 @@ pub fn clip_def(name: &str, looping: bool) -> ClipDef {
         file: None,
         clip: None,
         looping,
+        mirror: false,
         events: Vec::new(),
         sync_markers: Vec::new(),
     }

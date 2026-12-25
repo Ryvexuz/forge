@@ -414,13 +414,21 @@ fn state(
             MotionDef::Clip(name) => (0, name),
             MotionDef::BlendSpace(name) => (1, name),
             MotionDef::Machine(name) => (2, name),
+            MotionDef::Search(name) => (3, name),
         };
-        let lists = [&clips, &spaces, &machines];
-        let make = [MotionDef::Clip, MotionDef::BlendSpace, MotionDef::Machine];
+        let searches = names(&graph.searches, |search| &search.name);
+        let lists = [&clips, &spaces, &machines, &searches];
+        let make = [
+            MotionDef::Clip,
+            MotionDef::BlendSpace,
+            MotionDef::Machine,
+            MotionDef::Search,
+        ];
         let missing = [
             "there is no clip yet",
             "there is no blend space yet",
             "there is no other machine yet",
+            "there is no search in the graph file yet",
         ];
         let place = (graph.machines.iter())
             .position(|m| m.name == machine.name)
@@ -430,7 +438,7 @@ fn state(
                 graph.machines[machine].states[state].motion = motion;
             }
         };
-        let kinds = ["Clip", "Blend space", "Machine"];
+        let kinds = ["Clip", "Blend space", "Machine", "Search"];
         work.document
             .choice(rows, "Plays a", &kinds, Some(kind), |graph, kind| {
                 let first = lists[kind].first();

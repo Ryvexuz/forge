@@ -57,6 +57,17 @@ function mates.standing(worker)
 	return not worker:get("down")
 end
 
+-- Those that still go on. What lies there and is about to burst keeps its tag.
+function mates.machines()
+	local out = {}
+	for _, machine in world.find_all("machine") do
+		if (machine:get("hp") or 1) > 0 then
+			table.insert(out, machine)
+		end
+	end
+	return out
+end
+
 -- Harm to all people and machines around a point.
 function mates.splash(at, reach, people, machines, by)
 	for _, worker in world.find_all("worker") do
@@ -66,7 +77,7 @@ function mates.splash(at, reach, people, machines, by)
 		end
 	end
 	if machines > 0 then
-		for _, machine in world.find_all("machine") do
+		for _, machine in mates.machines() do
 			local far = vector.magnitude(machine.position + vector.create(0, 0.9, 0) - at)
 			if far < reach then
 				machine:send("hit", { amount = machines * (1 - 0.6 * far / reach), at = machine.position, by = by, blast = true })

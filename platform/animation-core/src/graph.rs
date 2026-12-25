@@ -8,12 +8,17 @@ use crate::dangle::Dangles;
 use crate::easing::{CubicBezier, Ease};
 use crate::feet::Feet;
 use crate::graph_def::{
-    CompareOp, EaseDef, GraphDef, LayerMode, MotionDef, ParameterKind, TransitionBlend,
+    ClipDef, CompareOp, EaseDef, GraphDef, LayerMode, MotionDef, NamedTime, ParameterKind,
+    TransitionBlend,
 };
-use crate::math::Transform;
-use crate::motion::{BoundClip, ClipEvent};
+use crate::math::{Transform, Vec3};
+use crate::mirror::{Mirror, other_side};
+use crate::motion::{BoundClip, ClipEvent, Keys, RootMotion, Use};
+use crate::seek::{Moments, Weights, Wish};
 use crate::skeleton::Skeleton;
 use crate::spring_damper::SpringParams;
+use crate::warp::Warp;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Handle to a parameter of one graph.
@@ -40,8 +45,48 @@ pub(crate) struct Space {
     pub clips: Vec<usize>,
 }
 
+/// Seconds in which most of a turn is made up for.
+const STEERS_IN: f64 = 0.25;
+
+/// A [`crate::graph_def::SearchDef`] with its moments.
+#[derive(Debug)]
+pub(crate) struct Search {
+    pub moments: Moments,
+    velocity: [usize; 2],
+    turn: Option<usize>,
+    half_life: f64,
+    pub every: f64,
+    pub blend: f64,
+    /// Radians per second.
+    steer: f64,
+}
+
+impl Search {
+    /// What the parameters ask for. `value` knows them by their place.
+    pub fn wish(&self, value: impl Fn(usize) -> f64) -> Wish {
+        let [x, z] = self.velocity.map(&value);
+        Wish {
+            velocity: Vec3::new(x, 0.0, z),
+            turn: self.turn.map_or(0.0, value).to_radians(),
+            half: self.half_life,
+        }
+    }
+
+    /// How much more it has to turn in a step in which it does `root`.
+    pub fn steer(&self, value: impl Fn(usize) -> f64, root: RootMotion, seconds: f64) -> f64 {
+        let Some(turn) = self.turn.map(value).filter(|_| seconds > 0.0) else {
+            return 0.0;
+        };
+        let speed = root.translation.length() / seconds;
+        let most = self.steer * speed.min(1.0);
+        let left = turn.to_radians() - root.yaw;
+        (left / STEERS_IN).clamp(-most, most) * seconds
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Motion {
+    Search(usize),
     Clip(usize),
     Space(usize),
     Machine(usize),
@@ -119,6 +164,8 @@ pub struct AnimGraph {
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) clips: Vec<BoundClip>,
     pub(crate) spaces: Vec<Space>,
+    pub(crate) searches: Vec<Search>,
+    pub(crate) warps: Vec<Warp>,
     pub(crate) machines: Vec<Machine>,
     pub(crate) layers: Vec<Layer>,
     pub(crate) events: Vec<String>,
@@ -213,6 +260,8 @@ impl AnimGraph {
             def.parameters.len(),
             def.clips.len(),
             def.blend_spaces.len(),
+            def.searches.len(),
+            def.warps.len(),
             def.machines.len(),
         ]
         .iter()
@@ -238,6 +287,8 @@ impl AnimGraph {
             Ok(i)
         };
         let spaces = compile_spaces(def, &clips, &float)?;
+        let searches = compile_searches(def, skeleton, &clips, &float)?;
+        let warps = compile_warps(def, skeleton, &clips)?;
         let machines = compile_machines(def, &clips, &spaces, &float)?;
         let layers = compile_layers(def, skeleton, &float)?;
         check_tree(&machines, &layers)?;
@@ -247,6 +298,8 @@ impl AnimGraph {
             parameters,
             clips,
             spaces,
+            searches,
+            warps,
             machines,
             layers,
             events,
@@ -272,6 +325,11 @@ impl AnimGraph {
             .iter()
             .position(|e| e == name)
             .map(|i| EventId(i as u16))
+    }
+
+    /// The stretches of clips that can end where the game wants, by name.
+    pub fn warps(&self) -> impl Iterator<Item = &str> {
+        self.warps.iter().map(|warp| warp.name.as_str())
     }
 
     /// The feet that are to stand on uneven ground, if there are any.
@@ -327,20 +385,73 @@ fn compile_parameters(def: &GraphDef) -> Result<Vec<Parameter>, AnimError> {
 
 type CompiledClips = (Vec<BoundClip>, Vec<String>, usize);
 
+/// What a clip that a search mirrors is called.
+fn mirrored_name(name: &str) -> String {
+    format!("{name} (mirrored)")
+}
+
+/// The clips that searches look through mirrored, with the place of the one that each is made of.
+fn mirrored_clips(def: &GraphDef) -> Vec<(usize, ClipDef)> {
+    let searches = def.searches.iter().filter(|search| search.mirrored);
+    let wanted: Vec<&String> = searches.flat_map(|search| &search.clips).collect();
+    let events = def.clips.iter().flat_map(|clip| &clip.events);
+    let markers = def.clips.iter().flat_map(|clip| &clip.sync_markers);
+    let names: BTreeSet<&str> = events.chain(markers).map(|at| at.name.as_str()).collect();
+    let exchanged = |all: &[NamedTime]| -> Vec<NamedTime> {
+        let other = |at: &NamedTime| {
+            let other = other_side(&at.name, |name| names.contains(name));
+            NamedTime {
+                name: other.unwrap_or_else(|| at.name.clone()),
+                time: at.time,
+            }
+        };
+        all.iter().map(other).collect()
+    };
+    let clips = def.clips.iter().enumerate();
+    clips
+        .filter(|(_, clip)| wanted.contains(&&clip.name))
+        .map(|(place, clip)| {
+            let other = ClipDef {
+                name: mirrored_name(&clip.name),
+                mirror: !clip.mirror,
+                events: exchanged(&clip.events),
+                sync_markers: exchanged(&clip.sync_markers),
+                ..clip.clone()
+            };
+            (place, other)
+        })
+        .collect()
+}
+
 fn compile_clips(
     def: &GraphDef,
     skeleton: &Skeleton,
     sources: &[SampledClip],
 ) -> Result<CompiledClips, AnimError> {
-    unique("clips", def.clips.iter().map(|c| c.name.as_str()))?;
-    let mut clips = Vec::with_capacity(def.clips.len());
+    let mirrored = mirrored_clips(def);
+    let own = def.clips.iter().enumerate();
+    let all = own.chain(mirrored.iter().map(|(place, clip)| (*place, clip)));
+    let count = def.clips.len() + mirrored.len();
+    if count > usize::from(u16::MAX) {
+        return Err(invalid("clips", "too many entries"));
+    }
+    unique("clips", all.clone().map(|(_, clip)| clip.name.as_str()))?;
+    let mirror = if all.clone().any(|(_, clip)| clip.mirror) {
+        let mirror = Mirror::new(skeleton, &def.sides);
+        Some(Arc::new(mirror.map_err(|e| invalid("clips", e))?))
+    } else {
+        None
+    };
+    // Those of the clips as they are written, for the ones that are made of them.
+    let mut known: Vec<Arc<Keys>> = Vec::with_capacity(def.clips.len());
+    let mut clips = Vec::with_capacity(count);
     let mut names: Vec<String> = Vec::new();
     let mut keys: Vec<(u16, f64)> = Vec::new();
-    for c in &def.clips {
+    for (place, c) in all {
         let path = format!("clips.{}", c.name);
         let source = sources
             .iter()
-            .find(|s| s.name == c.name)
+            .find(|s| s.name == def.clips[place].name)
             .ok_or_else(|| invalid(&path, "no imported clip has this name"))?;
         if !c.looping && !c.sync_markers.is_empty() {
             return Err(invalid(&path, "sync markers need a looping clip"));
@@ -377,13 +488,18 @@ fn compile_clips(
         if markers.windows(2).any(|w| w[0].1 == w[1].1) {
             return Err(invalid(&path, "two sync markers share a time"));
         }
-        let mut clip = BoundClip::new(
-            source,
-            skeleton,
-            c.looping,
-            &markers,
-            def.root_motion.as_ref(),
-        )?;
+        if place == known.len() {
+            known.push(Keys::new(source, skeleton, def.root_motion.as_ref())?);
+        }
+        let usage = Use {
+            name: &c.name,
+            duration: source.duration,
+            looping: c.looping,
+            markers: &markers,
+            root: def.root_motion.as_ref(),
+            mirror: mirror.as_ref().filter(|_| c.mirror),
+        };
+        let mut clip = BoundClip::new(&known[place], skeleton, &usage)?;
         let mut events: Vec<(u16, f64)> = Vec::with_capacity(c.events.len());
         for e in &c.events {
             let name = names.iter().position(|n| *n == e.name).unwrap_or_else(|| {
@@ -493,6 +609,111 @@ fn compile_spaces(
     Ok(out)
 }
 
+fn compile_searches(
+    def: &GraphDef,
+    skeleton: &Skeleton,
+    clips: &[BoundClip],
+    float: &impl Fn(&str, &str) -> Result<usize, AnimError>,
+) -> Result<Vec<Search>, AnimError> {
+    unique("searches", def.searches.iter().map(|s| s.name.as_str()))?;
+    let mut out = Vec::new();
+    for s in &def.searches {
+        let path = format!("searches.{}", s.name);
+        if def.root_motion.is_none() {
+            return Err(invalid(
+                &path,
+                "needs \"root_motion\" to know where clips go",
+            ));
+        }
+        let mirrored = s.clips.iter().filter(|_| s.mirrored);
+        let mirrored: Vec<String> = mirrored.map(|name| mirrored_name(name)).collect();
+        let count = s.clips.len() + mirrored.len();
+        if count == 0 || count > usize::from(u16::MAX) {
+            return Err(invalid(&path, "needs at least one clip"));
+        }
+        let names = clips.iter().map(|c| c.name.as_str());
+        // The clips as they are come first, so what is missing has the name that was written.
+        let members = s.clips.iter().chain(&mirrored);
+        let members = members.map(|name| find(names.clone(), name, &path, "clip"));
+        let members = members.collect::<Result<Vec<_>, _>>()?;
+        let joint = |name: &String| {
+            let joint = skeleton.joint_index(name);
+            joint.ok_or_else(|| invalid(&path, format!("unknown joint \"{name}\"")))
+        };
+        let joints = s.joints.iter().map(joint).collect::<Result<Vec<_>, _>>()?;
+        for (value, name) in [
+            (s.path, "path"),
+            (s.half_life, "half_life"),
+            (s.every, "every"),
+            (s.blend, "blend"),
+            (s.steer, "steer"),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(invalid(&path, format!("{name} must be zero or more")));
+            }
+        }
+        let weights = Weights { way: s.path };
+        let moments = Moments::new(skeleton, clips, &members, joints, weights);
+        out.push(Search {
+            moments: moments.map_err(|e| invalid(&path, e))?,
+            velocity: [float(&s.velocity[0], &path)?, float(&s.velocity[1], &path)?],
+            turn: s.turn.as_deref().map(|p| float(p, &path)).transpose()?,
+            half_life: s.half_life,
+            every: s.every,
+            blend: s.blend,
+            steer: s.steer.to_radians(),
+        });
+    }
+    Ok(out)
+}
+
+fn compile_warps(
+    def: &GraphDef,
+    skeleton: &Skeleton,
+    clips: &[BoundClip],
+) -> Result<Vec<Warp>, AnimError> {
+    let mut out: Vec<Warp> = Vec::new();
+    for w in &def.warps {
+        let path = format!("warps.{}", w.name);
+        if w.name.is_empty() {
+            return Err(invalid("warps", "a name is empty"));
+        }
+        if def.root_motion.is_none() {
+            return Err(invalid(
+                &path,
+                "needs \"root_motion\" to know where the clip goes",
+            ));
+        }
+        let clip = find(
+            clips.iter().map(|c| c.name.as_str()),
+            &w.clip,
+            &path,
+            "clip",
+        )?;
+        let joint = w.joint.as_ref().map(|name| {
+            let joint = skeleton.joint_index(name);
+            joint.ok_or_else(|| invalid(&path, format!("unknown joint \"{name}\"")))
+        });
+        let warp = Warp::new(
+            &w.name,
+            (clip, &clips[clip]),
+            [w.from, w.to],
+            joint.transpose()?,
+            skeleton,
+        );
+        let warp = warp.map_err(|e| invalid(&path, e))?;
+        let same = |other: &&Warp| other.clip == clip && other.meets(&warp);
+        if let Some(other) = out.iter().find(same) {
+            return Err(invalid(
+                &path,
+                format!("overlaps \"{}\" in the same clip", other.name),
+            ));
+        }
+        out.push(warp);
+    }
+    Ok(out)
+}
+
 fn compile_easing(ease: EaseDef, path: &str) -> Result<Easing, AnimError> {
     Ok(Easing::Named(match ease {
         EaseDef::Linear => Ease::Linear,
@@ -535,6 +756,12 @@ fn compile_machines(
         for s in &m.states {
             let at = format!("{path}.states.{}", s.name);
             let motion = match &s.motion {
+                MotionDef::Search(name) => Motion::Search(find(
+                    def.searches.iter().map(|s| s.name.as_str()),
+                    name,
+                    &at,
+                    "search",
+                )?),
                 MotionDef::Clip(name) => Motion::Clip(find(
                     clips.iter().map(|c| c.name.as_str()),
                     name,
@@ -569,7 +796,7 @@ fn compile_machines(
                 looping: match motion {
                     Motion::Clip(c) => clips[c].map.looping,
                     Motion::Space(b) => clips[spaces[b].clips[0]].map.looping,
-                    Motion::Machine(_) => false,
+                    Motion::Machine(_) | Motion::Search(_) => false,
                 },
             });
         }
@@ -597,7 +824,9 @@ fn compile_machines(
                 if !(0.0..=1.0).contains(&e) {
                     return Err(invalid(&at, "exit_time is a phase from 0 to 1"));
                 }
-                if from.is_none_or(|f| matches!(states[f].motion, Motion::Machine(_))) {
+                let phased =
+                    |f: usize| matches!(states[f].motion, Motion::Clip(_) | Motion::Space(_));
+                if !from.is_some_and(phased) {
                     return Err(invalid(
                         &at,
                         "exit_time needs a named source state that plays a clip or blend space",
@@ -648,6 +877,9 @@ fn compile_machines(
                         Motion::Space(b) => members.extend(&spaces[b].clips),
                         Motion::Machine(_) => {
                             return Err(invalid(&at, "a machine state cannot be synced"));
+                        }
+                        Motion::Search(_) => {
+                            return Err(invalid(&at, "a search finds its own phase"));
                         }
                     }
                     if !states[s].looping {

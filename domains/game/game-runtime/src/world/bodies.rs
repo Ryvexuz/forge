@@ -18,7 +18,7 @@ use super::carry::pace;
 use super::entities::Entity;
 use super::ground::Ground;
 use super::joints::Joints;
-use super::limp::{LimpState, Limps};
+use super::limp::{LimpState, Limps, Unsteady};
 use super::models::{Model, Rows};
 use super::solid::{Arrived, Key, could_fall};
 use super::vehicles::Vehicles;
@@ -34,6 +34,8 @@ pub struct Bodies {
     /// What something carries, and has no body until it is let go.
     lifted: BTreeMap<EntityId, Lifted>,
     pub(super) limps: Limps,
+    /// Who is busy keeping their balance.
+    pub(super) unsteady: Unsteady,
     pub(super) joints: Joints,
     pub(super) vehicles: Vehicles,
 }
@@ -76,6 +78,7 @@ impl Bodies {
             breaking: Breaking::default(),
             lifted: BTreeMap::new(),
             limps: Limps::default(),
+            unsteady: Unsteady::new(),
             joints: Joints::default(),
             vehicles: Vehicles::default(),
         })
@@ -285,6 +288,11 @@ impl Bodies {
     /// Whether there is a body that is the entity as a whole.
     pub fn is_whole(&self, id: EntityId) -> bool {
         !self.breaking.is_broken(id) && !self.limps.is_limp(id)
+    }
+
+    /// Whether a joint holds an entity.
+    pub fn is_held(&self, id: EntityId) -> bool {
+        self.joints.hold(id)
     }
 
     /// The body that counts as an entity.
@@ -550,6 +558,38 @@ impl Bodies {
         Ok(())
     }
 
+    /// Velocity and spin of something that falls by itself, zero once it sleeps.
+    pub fn fall(&self, id: EntityId) -> Option<(Vec3, Vec3)> {
+        let state = self.physics.body(id)?;
+        Some(match state.sleeping {
+            true => (Vec3::ZERO, Vec3::ZERO),
+            false => (state.velocity, state.angular_velocity),
+        })
+    }
+
+    pub fn set_fall(&mut self, id: EntityId, velocity: Vec3, spin: Vec3) -> Result<(), String> {
+        let physics = &mut self.physics;
+        physics
+            .set_velocity(id, velocity)
+            .and_then(|()| physics.set_angular_velocity(id, spin))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether something falls, rolls or slides.
+    pub fn is_awake(&self, id: EntityId) -> bool {
+        self.physics.body(id).is_some_and(|body| !body.sleeping)
+    }
+
+    /// Everything whose bounds come within `reach` of those of an entity.
+    pub fn near(&self, id: EntityId, reach: f32) -> Vec<EntityId> {
+        self.physics.near(id, reach)
+    }
+
+    /// All pairs of solid things that touch now.
+    pub fn touching(&self) -> impl Iterator<Item = (EntityId, EntityId)> + '_ {
+        self.physics.touching()
+    }
+
     /// The nearest solid thing when some bodies are not where they are now but at `moved`.
     pub fn raycast_moved(
         &self,
@@ -636,8 +676,8 @@ impl Bodies {
     }
 
     pub fn set_velocity(&mut self, id: EntityId, velocity: Vec3) -> Result<(), String> {
-        if self.limps.is_limp(id) || self.is_lifted(id) {
-            // Whoever steers it has no strength to, or is carried.
+        if self.limps.is_limp(id) || self.is_lifted(id) || self.is_unsteady(id) {
+            // Whoever steers it has no strength to, or other things to do, or is carried.
             return Ok(());
         }
         if let Some(body) = self.breaking.body(id) {
@@ -650,9 +690,13 @@ impl Bodies {
         Ok(())
     }
 
+    pub fn is_unsteady(&self, id: EntityId) -> bool {
+        self.unsteady.get(&id).is_some_and(|one| one.is_busy())
+    }
+
     /// Walks a character along the ground. Falling and jumping go on as before.
     pub fn walk(&mut self, id: EntityId, velocity: Vec3) -> Result<(), String> {
-        if self.limps.is_limp(id) || self.is_lifted(id) {
+        if self.limps.is_limp(id) || self.is_lifted(id) || self.is_unsteady(id) {
             return Ok(());
         }
         self.physics.walk(id, velocity).map_err(|e| e.to_string())

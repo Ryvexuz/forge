@@ -1,9 +1,9 @@
 //! Bind group layouts and pipelines. All of them are built once, with the renderer.
 use super::Line;
-use super::Rows;
 use super::grass::PackedBlade;
 use super::ground::{MAX_GROUND_LAYERS, Piece};
 use super::model::PackedLook;
+use super::models::Placement;
 use super::renderer::{
     PackedInstance, PackedSprite, PackedVertex, bind, color_target, extent, texture,
 };
@@ -139,6 +139,9 @@ impl Layouts {
                     image(Cube),
                     image(D2),
                     image(D2),
+                    storage,
+                    storage,
+                    storage,
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -286,6 +289,8 @@ impl Recipe<'_> {
 }
 
 pub(super) struct Pipelines {
+    /// Empties one of several shadow maps in a texture.
+    pub wipe: wgpu::RenderPipeline,
     pub shadow: wgpu::RenderPipeline,
     pub depth: wgpu::RenderPipeline,
     pub distance: wgpu::RenderPipeline,
@@ -620,6 +625,23 @@ impl Pipelines {
             .build(device)
         };
         Self {
+            wipe: Recipe {
+                label: "shadow wipe",
+                layouts: &[&layouts.caster],
+                module: &shadow,
+                vertex: "vs_wipe",
+                fragment: None,
+                buffers: &[],
+                depth: depth_state(true, wgpu::CompareFunction::Always).map(|state| {
+                    wgpu::DepthStencilState {
+                        format: SHADOW,
+                        ..state
+                    }
+                }),
+                samples: 1,
+                ..mesh.clone()
+            }
+            .build(device),
             shadow: Recipe {
                 label: "shadow",
                 layouts: &[&layouts.caster],
@@ -929,12 +951,15 @@ impl ModelPipelines {
         let position = wgpu::vertex_attr_array![0 => Float32x3];
         let frame = wgpu::vertex_attr_array![1 => Uint32x2];
         let look = wgpu::vertex_attr_array![2 => Float32x4, 3 => Unorm8x4];
-        let placed = wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
+        let placed = wgpu::vertex_attr_array![
+            4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
+            7 => Float16x4, 8 => Float16x4
+        ];
         let buffers = [
             buffer(12, Vertex, &position),
             buffer(8, Vertex, &frame),
             buffer(size_of::<PackedLook>() as u64, Vertex, &look),
-            buffer(size_of::<Rows>() as u64, Instance, &placed),
+            buffer(size_of::<Placement>() as u64, Instance, &placed),
         ];
         use wgpu::CompareFunction::{Equal, Greater, GreaterEqual};
         let front = if key.faces.mirrored {

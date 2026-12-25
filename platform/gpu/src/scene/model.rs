@@ -381,7 +381,9 @@ impl Model {
             });
         }
         let first_index = self.indices.len() as u32;
-        self.indices.extend(&primitive.indices);
+        // Counted from the start of the model, so that one draw can take in several parts.
+        let indices = primitive.indices.iter();
+        self.indices.extend(indices.map(|i| i + first_vertex));
 
         let mut around: BTreeMap<u32, Vec<Vec3>> = BTreeMap::new();
         if let Some((first, held)) = joints {

@@ -35,7 +35,7 @@ fn wall(rest: &str) -> String {
     )
 }
 
-fn table(name: &str, hero: &str, body: &str, guests: u8) -> Table {
+pub(super) fn table(name: &str, hero: &str, body: &str, guests: u8) -> Table {
     let settings = NetSettings::default();
     let mut table = Table::build(name, bad_line(), settings, None, |folder| {
         folder.write("cube.glb", &cube(6));
@@ -60,7 +60,7 @@ fn table(name: &str, hero: &str, body: &str, guests: u8) -> Table {
     table
 }
 
-fn tell(table: &mut Table, name: &str) {
+pub(super) fn tell(table: &mut Table, name: &str) {
     let event = game_script::Event {
         name: name.to_owned(),
         data: None,

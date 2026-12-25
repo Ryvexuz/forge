@@ -78,6 +78,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch sdl3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch openusd-native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml status --strict
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # Bridge builders and debugger tests can add files outside the SDK receipts.
@@ -96,6 +98,11 @@ jobs:
         shell: pwsh
         run: |
           python -I projects/forge/domains/cad/brep-kernel/native/build_bridge.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build OpenUSD C-ABI bridge
+        shell: pwsh
+        run: |
+          python -I projects/forge/core/scene/native/build_bridge.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build
         working-directory: projects/forge

@@ -36,6 +36,10 @@ asset barrel model "models/barrel.glb"
   sha256 f72b5ca9eb30a667cb74ccd681990522681a079507c67d6fa7b9843b400e713a
   bytes 29292
 
+asset barrel_of_gun_script script "scripts/barrel_of_gun.luau"
+  sha256 51480cb01a8bf6bc7bff0ff2d96947c5a4186e105ce6171dee823f74515503ca
+  bytes 566
+
 asset barrel_script script "scripts/barrel.luau"
   sha256 092b0fbc1544091ec741c4bd93081727f123655d70d7b7600906a868da9e877f
   bytes 998
@@ -189,8 +193,8 @@ asset crate_script script "scripts/crate.luau"
   bytes 553
 
 asset display_script script "scripts/display.luau"
-  sha256 4d4b18f15c7860ec3c5f19d0e84198b376bb1ecd739289999cb52eb42c2fde14
-  bytes 18072
+  sha256 aef576531bf2ac3520ad17cc2c25ac0d1a23f7b9730a0ae6c3f8092fcdf4747d
+  bytes 18063
 
 asset done effect "effects/done.bsfx"
   sha256 87a5a38a42215743741956d3ba03539fce3942e0a53fe392248edbe48c398651
@@ -265,8 +269,8 @@ asset ground model "models/ground.glb"
   bytes 342120
 
 asset gun_script script "scripts/gun.luau"
-  sha256 8ace1678a2f45753330152bf41d6d523eb7cd1f25378b3d0f120e1751c32d7cc
-  bytes 2104
+  sha256 a54ab32007acd10dd62866e8a8c8768eb103a0de7c5f9bb4f29a52e051cbf00c
+  bytes 2153
 
 asset hall model "models/hall.glb"
   sha256 653f0ce87ddae66126311d5e7a12330da06684eae8f9118befad01e2648110ce
@@ -315,6 +319,10 @@ asset hit_stone_3 sound "sounds/hit_stone_3.wav"
 asset hit_stone_4 sound "sounds/hit_stone_4.wav"
   sha256 07d17a9c8075994ee7a84589cc784a4784680c14f9cf4e42e0a4f30583b82354
   bytes 15374
+
+asset hod model "models/hod.glb"
+  sha256 1aa85a4f381fcb47c821f75ed086a4a4c933feefb443ef2302e109b6f273ad00
+  bytes 19932
 
 asset horn_1 sound "sounds/horn_1.wav"
   sha256 4eed6378d599a7e3484de885c56f52ec91c5b58d9abcb705491e07cd4f6c9aea
@@ -397,12 +405,12 @@ asset lost_1 sound "sounds/lost_1.wav"
   bytes 150138
 
 asset machine_script script "scripts/machine.luau"
-  sha256 0f798f425d17d42bca3e45f1323026059107ccdd8e106f19103e600c9bc26d84
-  bytes 15101
+  sha256 a908f7fb0124d7690cf4d853408e4042b11e38366b285286316701bff270cade
+  bytes 16807
 
 asset mates_script script "scripts/lib/mates.luau"
-  sha256 411661ebb83f424c1a0be6f3a684dbf769d072be2f78ddf2dd62cd70ec000f8e
-  bytes 2215
+  sha256 5817dcece1c3436c622417f4aadf7ad852d4a1f914acffc6bf72cd36d6a18403
+  bytes 2473
 
 asset melt_color_texture texture "textures/melt_color.jpg"
   sha256 892f0637746de0e392e3d558a63f5f4c453411a1dcbf12b006edbc59d97d5a3b
@@ -535,6 +543,14 @@ asset rivet_3 sound "sounds/rivet_3.wav"
 asset rivet_4 sound "sounds/rivet_4.wav"
   sha256 847bb12b302c3211150238df987456f99c82f67d0e7a167998ffb6c18df31d90
   bytes 36940
+
+asset rivet_barrel model "models/rivet_barrel.glb"
+  sha256 7bbb9c7125840d4cc7f97b0c9747dd43e2fb6b691760e0fc44df6f7b38c78173
+  bytes 19564
+
+asset rivet_gun model "models/rivet_gun.glb"
+  sha256 04f8cc8681dc4752102cee56b92be2f311c0ef6ce65d870a61c706b22508c9ff
+  bytes 14316
 
 asset rules_script script "scripts/rules.luau"
   sha256 e3a60a966abdc0364a5c8112295c124a6100d9cd75fd8026e923dd630a461db2
@@ -833,28 +849,28 @@ asset wood_rough_texture texture "textures/wood_rough.jpg"
   bytes 44038
 
 asset worker animation "models/worker.bsanim"
-  sha256 d37cee8d5c58b30c134ff05d5ff2aa2ae869a68f90192cf003b8e12bf41327f3
-  bytes 4291
+  sha256 e343d87757f09b790ed9dfe3eea714ff96cfdbf9422498717d6b607fa9412969
+  bytes 3815
 
 asset worker_1 model "models/worker_1.glb"
-  sha256 e5f9d8b08421c31579801e4ffa31421e17c0acbff12d298fa5b52584aa061fd9
-  bytes 427796
+  sha256 ba3b367ca5b38e18fc5b0e2d927c980a2a84d25259a253b41343f9ae003e94c8
+  bytes 348996
 
 asset worker_2 model "models/worker_2.glb"
-  sha256 9c95ae28403053be96d67a0205548a808a8e3d76642f9a4c8190404f9b1b0f2d
-  bytes 427796
+  sha256 b6aca880288f5795ede353a4278f3d4daf41645b9db4ad2356fc0b4d87a8852e
+  bytes 348996
 
 asset worker_3 model "models/worker_3.glb"
-  sha256 4c35821eaacb680af4ffda65d29879cc812dc24d62be68d84a790ae13d6ef62d
-  bytes 427796
+  sha256 737fc4fd6c3f02777bfea21fa9fefa1a4b2dfd1ac68538662fcf1b55c0cbcf88
+  bytes 348996
 
 asset worker_4 model "models/worker_4.glb"
-  sha256 fbfd3f6a431fa7ca6a06bc4fcad8ecd7e132a1d0d1bdb9b392bfdb36b803a0b2
-  bytes 427796
+  sha256 6478001ab2c39ab5180c0ba7d800c1f5d2c37c23a6511287e403433e75414789
+  bytes 348996
 
 asset worker_script script "scripts/worker.luau"
-  sha256 dcbb9ad90dea32e8a6a14c037a84b1b0dcb8e160c2a9a45fad73900812106d38
-  bytes 12505
+  sha256 a20021a756925cbd19ef4aa22b18a04177a87b7520359f485f85f302ce1fdc3a
+  bytes 14875
 
 asset wreck_a model "models/wreck_a.glb"
   sha256 b703e301bcadf2f30787038190eb7a19c22f76734152367aafd2c68e280672a1
@@ -873,8 +889,8 @@ asset wreck_d model "models/wreck_d.glb"
   bytes 6808
 
 asset wreck_script script "scripts/wreck.luau"
-  sha256 fa94b71734d6b39f3376186e64384fd708066568ab8b8a3df962dc0a9438e365
-  bytes 1003
+  sha256 972509aea5e3dd36257b8640264dd123c7df6f6d65caa2bb3ca1dd1efa621f24
+  bytes 1192
 
 asset yard_air_1 sound "sounds/yard_air_1.wav"
   sha256 fd3256863971e68e72a423b1e173bdf8074007c66ede65523fc0f298aad95ab2
@@ -988,11 +1004,26 @@ prefab worker_4
     script worker_script
     tags worker
 
+prefab rivet_gun
+  node 1 "Rivet gun"
+    model rivet_gun
+    collider box 0.1 0.22 0.6 dynamic 5 friction 0.7 offset 0 -0.02 -0.2
+  node 2 "Barrel"
+    parent 1
+    model rivet_barrel
+    script barrel_of_gun_script
+
+prefab hod
+  node 1 "Hod"
+    model hod
+    collider box 0.4 0.24 0.34 dynamic 12 friction 0.8
+
 prefab scrapper
   node 1 "Scrapper"
     model scrapper animation "walk"
     collider capsule 0.42 1.3 kinematic friction 0.2 bounce 0 offset 0 0.65 0
     walker speed 3.7 acceleration 10 priority 40 size small
+    ragdoll mass 90
     script machine_script
     param kind text "scrapper"
     tags machine
@@ -1002,6 +1033,7 @@ prefab breaker
     model breaker animation "walk"
     collider capsule 0.95 2.2 kinematic friction 0.2 bounce 0 offset 0 1.1 0
     walker speed 1.9 acceleration 5 priority 160 size big
+    ragdoll mass 500
     script machine_script
     param kind text "breaker"
     tags machine
@@ -1015,6 +1047,7 @@ prefab spitter
     model spitter animation "walk"
     collider capsule 0.52 2.0 kinematic friction 0.2 bounce 0 offset 0 1.0 0
     walker speed 2.3 acceleration 10 priority 90 size small
+    ragdoll mass 160
     script machine_script
     param kind text "spitter"
     tags machine
@@ -1024,6 +1057,7 @@ prefab colossus
     model colossus animation "walk"
     collider capsule 1.0 4.2 kinematic friction 0.2 bounce 0 offset 0 2.1 0
     walker speed 1.5 acceleration 5 priority 250 size giant
+    ragdoll mass 2000
     script machine_script
     param kind text "colossus"
     tags machine

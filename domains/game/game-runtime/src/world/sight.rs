@@ -72,8 +72,12 @@ impl SightHost for World {
     }
 
     fn controls(&self, action: &str, device: Device) -> Result<Vec<ControlName>, String> {
-        let controls = self.input.map().controls(action, device);
+        let controls = self.input.controls(action, device);
         controls.ok_or_else(|| no_action(action))
+    }
+
+    fn gamepad(&self) -> Option<&'static str> {
+        self.input.gamepad().map(|kind| kind.brand().as_str())
     }
 
     fn finish(&mut self, finish: Option<Finish>, seconds: f32) {

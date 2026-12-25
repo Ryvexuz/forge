@@ -1,8 +1,7 @@
-//! In-memory audio asset decoding for WAV, FLAC, Ogg Vorbis, and Ogg Opus.
+//! In-memory audio asset decoding for WAV, FLAC, Ogg Vorbis, Ogg Opus, and MP3.
 //!
-//! - WAV is decoded directly in pure Rust via `mediaio::wav::decode_wav` (U8, I16, I24, I32, F32).
-//! - FLAC, Ogg Vorbis, and Ogg Opus are decoded via `mediaio::pipeline::AudioStreamReader` backed
-//!   by the workspace's dynamically linked, unmodified LGPL-2.1+ FFmpeg 9.1 royalty-free decoders.
+//! - WAV is decoded directly via `mediaio::wav::decode_wav` (U8, I16, I24, I32, F32).
+//! - The compressed ones are decoded by [`crate::compressed`]; nothing needs to be installed.
 //!
 //! All paths enforce [`AudioLimits`] on file size, decoded memory, duration, sample rate, and
 //! channel count, and refuse damaged, truncated, empty, or non-finite inputs with clear errors.
@@ -13,10 +12,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mediaio::audio::{AudioBuffer, AudioSampleFormat};
-use mediaio::codec::{AudioCodec, CodecRegistry};
-use mediaio::pipeline::{AudioStreamReader, StreamReaderOptions};
 use mediaio::wav::decode_wav;
 
+use crate::compressed::CompressedReader;
 use crate::error::AudioError;
 use crate::limits::AudioLimits;
 use crate::resampler::{LoopRegion, SincTable};
@@ -30,6 +28,7 @@ pub enum AudioFileFormat {
     Wav,
     Flac,
     Ogg,
+    Mp3,
 }
 
 /// Named timeline marker stored on a [`SoundData`] clip.
@@ -227,6 +226,17 @@ pub fn detect_format_magic(header: &[u8]) -> Result<AudioFileFormat, AudioError>
     if &header[0..4] == b"OggS" {
         return Ok(AudioFileFormat::Ogg);
     }
+    // A tag in front of the sound, or the sound itself: MPEG-1, 2 or 2.5, layer III, with a bit
+    // rate and a sample rate that exist.
+    let sound = header[0] == 0xFF
+        && header[1] & 0xE0 == 0xE0
+        && header[1] & 0x18 != 0x08
+        && header[1] & 0x06 == 0x02
+        && header[2] & 0xF0 != 0xF0
+        && header[2] & 0x0C != 0x0C;
+    if sound || &header[0..3] == b"ID3" {
+        return Ok(AudioFileFormat::Mp3);
+    }
     Err(AudioError::UnsupportedFormat(format!(
         "unrecognized audio header magic {:02X?}",
         &header[..header.len().min(12)]
@@ -347,7 +357,7 @@ pub(crate) fn probe_audio_file(
     Ok((fmt, len))
 }
 
-/// Decodes an audio file (`WAV`, `FLAC`, `Ogg Vorbis`, or `Ogg Opus`) completely into memory,
+/// Decodes an audio file (`WAV`, `FLAC`, `Ogg Vorbis`, `Ogg Opus`, or `MP3`) completely into memory,
 /// enforcing `limits` before and during decoding.
 pub fn load_file(path: &Path, limits: &AudioLimits) -> Result<SoundData, AudioError> {
     let (format, file_len) = probe_audio_file(path, limits)?;
@@ -363,65 +373,24 @@ pub fn load_file(path: &Path, limits: &AudioLimits) -> Result<SoundData, AudioEr
         return load_wav_bytes(&bytes, limits);
     }
 
-    // FLAC, Ogg Vorbis, Ogg Opus via mediaio's royalty-free LGPL FFmpeg AudioStreamReader.
-    let mediaio_limits = limits.to_mediaio_limits();
-    let registry = CodecRegistry::royalty_free_only();
-    let mut reader = AudioStreamReader::open_with_registry(
-        &registry,
-        path,
-        &mediaio_limits,
-        StreamReaderOptions::default(),
-    )
-    .map_err(|e| match e {
-        mediaio::codec::CodecError::LimitsExceeded(msg) => AudioError::LimitsExceeded(msg),
-        mediaio::codec::CodecError::Unavailable { guidance, .. } => {
-            AudioError::UnsupportedFormat(guidance)
-        }
-        other => AudioError::DamagedFile(other.to_string()),
-    })?;
-
-    let cfg = reader.config().clone();
-    match cfg.codec {
-        AudioCodec::Flac | AudioCodec::Vorbis | AudioCodec::Opus => {}
-        other => {
-            return Err(AudioError::UnsupportedFormat(format!(
-                "codec `{other}` is not supported for game-audio decoding"
-            )));
-        }
-    }
-    limits.check_format(cfg.sample_rate, cfg.channels)?;
-
-    let mut chunk = AudioBuffer {
-        sample_rate: cfg.sample_rate,
-        channels: cfg.channels,
-        format: cfg.sample_format,
-        data: Vec::new(),
-    };
+    let mut reader = CompressedReader::open(path, limits)?;
+    let (sample_rate, channels) = (reader.sample_rate(), reader.channels());
     let mut samples: Vec<f32> = Vec::new();
+    if format != AudioFileFormat::Mp3
+        && let Some(frames) = reader.length()
+    {
+        let bytes = limits.check_decoded(sample_rate, channels, frames)?;
+        samples.reserve_exact(bytes / size_of::<f32>());
+    }
     let mut total_frames: u64 = 0;
-
     loop {
-        let got = reader.read_audio_into(&mut chunk).map_err(|e| match e {
-            mediaio::codec::CodecError::LimitsExceeded(msg) => AudioError::LimitsExceeded(msg),
-            other => AudioError::DamagedFile(other.to_string()),
-        })?;
-        if !got {
+        let got = reader.read(&mut samples)?;
+        if got == 0 {
             break;
         }
-        if chunk.channels != cfg.channels || chunk.sample_rate != cfg.sample_rate {
-            return Err(AudioError::DamagedFile(format!(
-                "mid-stream format change from {} Hz/{} ch to {} Hz/{} ch",
-                cfg.sample_rate, cfg.channels, chunk.sample_rate, chunk.channels
-            )));
-        }
-        let chunk_frames = chunk.frame_count() as u64;
-        let next_total = total_frames
-            .checked_add(chunk_frames)
-            .ok_or_else(|| AudioError::LimitsExceeded("decoded frame count overflow".into()))?;
-        // Enforce limits BEFORE copying the chunk into memory (decompression bomb defense).
-        limits.check_decoded(cfg.sample_rate, cfg.channels, next_total)?;
-        append_audio_buffer_as_f32(&chunk, &mut samples)?;
-        total_frames = next_total;
+        // A small file can hold a very long sound, so the limits are checked on the way.
+        total_frames += got as u64;
+        limits.check_decoded(sample_rate, channels, total_frames)?;
     }
 
     if total_frames == 0 {
@@ -434,8 +403,8 @@ pub fn load_file(path: &Path, limits: &AudioLimits) -> Result<SoundData, AudioEr
         .map_err(|_| AudioError::LimitsExceeded("frame count exceeds usize".into()))?;
     Ok(SoundData {
         samples,
-        sample_rate: cfg.sample_rate,
-        channels: cfg.channels,
+        sample_rate,
+        channels,
         frames,
         markers: Vec::new(),
     })

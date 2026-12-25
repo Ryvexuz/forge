@@ -287,7 +287,7 @@ fn publish(root: &Path, n: u16, entries: &[(&str, &str)]) -> Result<(), String> 
     if latest(root)? + 1 != n || crate::path_requests::target_exists(&dir) {
         return Err("Trail destination changed before save".into());
     }
-    fs::rename(&tmp, &dir).map_err(err)
+    foundation::path::rename_folder(&tmp, &dir).map_err(err)
 }
 
 #[cfg(test)]

@@ -815,7 +815,7 @@ impl WorkflowPlanInspector {
         relative_path: &str,
     ) -> Result<String, WorkflowInspectError> {
         let rel = validate_relative_path(relative_path)?;
-        let canonical_root = fs::canonicalize(root).map_err(|e| {
+        let canonical_root = foundation::path::canonicalize(root).map_err(|e| {
             WorkflowInspectError::Io(format!("cannot access root '{}': {e}", root.display()))
         })?;
         if !canonical_root.is_dir() {
@@ -879,7 +879,7 @@ impl WorkflowPlanInspector {
             });
         }
 
-        let canonical_target = fs::canonicalize(&cursor).map_err(|e| {
+        let canonical_target = foundation::path::canonicalize(&cursor).map_err(|e| {
             WorkflowInspectError::Io(format!("failed to resolve '{relative_path}': {e}"))
         })?;
         if !canonical_target.starts_with(&canonical_root) {

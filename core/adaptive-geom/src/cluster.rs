@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use crate::trig::sin_cos;
+
 use crate::quant::{
     compute_aabb, compute_bounding_sphere, compute_normal_cone, compute_scale_inv, cross3,
     decode_oct_normal, dequantize_pos, dot3, encode_oct_normal, len_sq3, normalize3_or,
@@ -759,7 +761,7 @@ fn append_closed_frustum(
     for i in 0..sides {
         // CCW around +Y when viewed from +Y: angle decreases or uses (cos, -sin)
         let theta = (i as f32 / sides as f32) * std::f32::consts::TAU;
-        let (st, ct) = theta.sin_cos();
+        let (st, ct) = sin_cos(theta);
         positions.push([
             base_center[0] + r_bot * ct,
             base_center[1],
@@ -771,7 +773,7 @@ fn append_closed_frustum(
     let top_ring_start = positions.len() as u32;
     for i in 0..sides {
         let theta = (i as f32 / sides as f32) * std::f32::consts::TAU;
-        let (st, ct) = theta.sin_cos();
+        let (st, ct) = sin_cos(theta);
         positions.push([
             base_center[0] + r_top * ct,
             base_center[1] + height,
@@ -975,7 +977,7 @@ fn build_filleted_bracket(
             ];
             for s in 0..=segments {
                 let ang = (s as f32 / segments as f32) * std::f32::consts::FRAC_PI_2;
-                let (sa, ca) = ang.sin_cos();
+                let (sa, ca) = sin_cos(ang);
                 let pt = [
                     center[0] - dout[0] * (r_xy * ca) + din[0] * (r_xy * sa),
                     center[1] - dout[1] * (r_xy * ca) + din[1] * (r_xy * sa),
@@ -1158,7 +1160,7 @@ fn build_flanged_plate(
             for (cx, cz, start_ang) in corner_defs {
                 for s in 0..=segments {
                     let ang = start_ang + (s as f32 / segments as f32) * std::f32::consts::FRAC_PI_2;
-                    let (sa, ca) = ang.sin_cos();
+                    let (sa, ca) = sin_cos(ang);
                     pts.push([cx + r_c * sa, y, cz + r_c * ca]);
                 }
             }
@@ -1187,7 +1189,7 @@ fn build_flanged_plate(
         for k in 1..=segments {
             let t = k as f32 / segments as f32;
             let ang = t * std::f32::consts::FRAC_PI_2;
-            let (sa, ca) = ang.sin_cos();
+            let (sa, ca) = sin_cos(ang);
             let w_x = 1.0 - sa;
             let w_y = 1.0 - ca;
             let hx = boss_hx + (base_hx - boss_hx) * w_x;

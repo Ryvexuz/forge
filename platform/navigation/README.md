@@ -15,6 +15,11 @@ every agent, `Crowd::step`, then gives each body its `state(id).wanted`.
 
 To build beside the game, `take_jobs` takes waiting tiles out as `TileJob`s that any thread can
 `build`, and `install_built` puts them in. Until a tile is back, another change to it waits.
+Sorting a large piece of ground into tiles is slow as well: a `Sorter` of the mesh does it on any
+thread, and `set_sorted` puts the result in, in 13 µs instead of 350 µs for two pieces of 32 m by 32 m.
+
+`waits_between` says whether tiles of one part of the surface are still to come. On a surface that
+moves along with somebody some always are, so whoever finds no way asks around that way only.
 
 ## What to know
 

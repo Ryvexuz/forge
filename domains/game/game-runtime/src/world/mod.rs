@@ -35,6 +35,7 @@ mod map;
 mod meet;
 mod memory;
 mod models;
+mod nav_picture;
 mod nearby;
 mod net;
 mod online;
@@ -65,7 +66,7 @@ pub use bank::{
     MusicSegmentDef, MusicStart, MusicStateDef, MusicTransitionDef, SnapshotDef, SoundBank,
 };
 pub use breaking::{CutLine, CutPreview, Cuts};
-pub use costs::CostReport;
+pub use costs::{CostReport, LongStep};
 pub use cover::CoverScreen;
 pub use effects::{LoadedEffect, Surroundings, air, place_of, tuning_of};
 pub use entities::{Entities, Entity};
@@ -79,6 +80,7 @@ pub use meet::Doors;
 pub use models::{
     Animation, GraphEvent, Model, ReadyGraph, Rig, Rows, ShownPose, ToldClip, Triangles,
 };
+pub use nav_picture::{NAV_AREA_COLORS, nav_area_color};
 pub use net::{Connection, HostOptions, JoinOptions, NETWORK_FILE, NetReport, NetSettings, Role};
 pub use online::{Company, Online, USUAL_PORT, attend, invitation, serve};
 pub use overlay::{Overlay, draw_paint};

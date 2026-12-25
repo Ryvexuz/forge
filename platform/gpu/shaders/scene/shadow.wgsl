@@ -4,6 +4,12 @@ struct Caster {
 
 @group(0) @binding(0) var<uniform> caster: Caster;
 
+// Covers one map with nothing, where others in the same texture have to stay.
+@vertex
+fn vs_wipe(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 1.0, 1.0);
+}
+
 @vertex
 fn vs_shadow(
     @location(0) pos: vec3<f32>,

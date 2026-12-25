@@ -17,6 +17,11 @@ Ada: go me -17 0 by camera
 Ada: hold e
 Ada: until 90 me loaded = true
 Ada: let go e
+# Bo has the coal in Ada's hands, too, and not beside them.
+wait 60
+Bo: expect Hod x > -17.5
+Bo: expect Hod x < -16.5
+Bo: expect Hod y > 0.8
 Ada: go me -19 5 by camera
 Ada: go me -18 14 by camera
 Ada: go me 0 14 by camera
@@ -49,5 +54,6 @@ Bo: expect closed pause
 # Whoever leaves takes their worker along.
 leave Bo
 wait 60
+expect gone "Rivet gun#2"
 expect Rules phase = fight
 Ada: expect playing

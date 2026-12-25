@@ -611,7 +611,7 @@ fn absolute(path: &Path) -> PathBuf {
     if !full.components().any(|c| c == Component::ParentDir) {
         return full;
     }
-    match fs::canonicalize(&full) {
+    match foundation::path::canonicalize(&full) {
         Ok(real) => match real.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
             Some(plain) if plain.get(1..2) == Some(":") => PathBuf::from(plain),
             _ => real,

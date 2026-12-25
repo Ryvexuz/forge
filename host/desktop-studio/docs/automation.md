@@ -164,7 +164,7 @@ A successful verb can still be followed by a missing declared output.
 Check the workflow status and the observations for new, changed, unchanged,
 removed or missing records. An existing record can satisfy an output
 declaration. Compare the file bytes and dependency versions separately.
-The [failure tests](../tests/agent_workflow_effects.rs) also cover a failed
+The [failure tests](../tests/agent/agent_workflow_effects.rs) also cover a failed
 retry with previously created records.
 
 ### Inspect a built-in example from a script
@@ -207,6 +207,6 @@ operation, change one physical input and compare the downstream records.
 | `game_asset_lineage` | Character, levels of detail, material, game and lineage report | Changing character height changed the lineage evidence. The game payload stayed the same. Inspect the actual report and the database independently. |
 
 These comparisons are specific to the tested inputs. See the
-[recipe comparisons](../tests/recipe_dataflow.rs) and
+[recipe comparisons](../tests/agent/recipe_dataflow.rs) and
 [binding tests](../../agent-model/tests/workflow_bindings.rs) for the
 measurements and controls.

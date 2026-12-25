@@ -70,7 +70,69 @@ pub(crate) struct Search {
     closest: (f32, u32),
 }
 
+/// A way that is looked for a piece at a time, so that a long one holds up nothing. See
+/// [`NavMesh::advance_path`].
+pub struct PathQuery {
+    from: Vec3,
+    to: Vec3,
+    filter: Filter,
+    search: Search,
+    /// Where on the surface it began, and on which state of the surface.
+    begun: Option<(NavPoint, NavPoint, u64)>,
+}
+
+impl PathQuery {
+    /// From `from` to `to`, both taken to the closest ground.
+    pub fn new(from: Vec3, to: Vec3, filter: Filter) -> Self {
+        Self {
+            from,
+            to,
+            filter,
+            search: Search::default(),
+            begun: None,
+        }
+    }
+}
+
 impl NavMesh {
+    /// Goes on with a way for about `allowance` polygons. Returns how much it used and, once it
+    /// is done, what [`NavMesh::find_path`] would have. It begins again if the surface changed
+    /// under what it found.
+    pub fn advance_path(
+        &self,
+        query: &mut PathQuery,
+        allowance: usize,
+    ) -> (usize, Option<Result<Path, PathError>>) {
+        let (start, goal, revision) = match query.begun {
+            Some(begun) => begun,
+            None => {
+                let extent = self.default_extent();
+                let Some(start) = self.nearest(query.from, extent, &query.filter) else {
+                    return (8, Some(Err(PathError::StartOffMesh)));
+                };
+                let Some(goal) = self.nearest(query.to, extent, &query.filter) else {
+                    return (8, Some(Err(PathError::GoalOffMesh)));
+                };
+                self.begin_search(&mut query.search, start, goal, &query.filter);
+                let begun = (start, goal, self.revision());
+                query.begun = Some(begun);
+                begun
+            }
+        };
+        let (used, found) = self.advance_search(&mut query.search, &query.filter, allowance);
+        let Some((corridor, complete)) = found else {
+            return (used, None);
+        };
+        // Finding the ends and drawing the line cost something too.
+        let used = used + 8 + corridor.len();
+        if revision != self.revision() && !self.still_there(&corridor) {
+            query.begun = None;
+            return (used, None);
+        }
+        let path = self.path_along(start, goal, corridor, complete);
+        (used, Some(Ok(path)))
+    }
+
     /// The point of the surface closest to `point` within `extent` of it on
     /// each axis. A polygon under or over the point within a step's height
     /// counts as distance 0.

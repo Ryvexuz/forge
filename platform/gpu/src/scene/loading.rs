@@ -4,21 +4,59 @@
 //! textures and pipelines, copies the bytes to where the card can read them and records what the
 //! card has to do. What is left for the renderer is to submit that, in pieces small enough for the
 //! time between two images.
-use super::model::{COLORED, Model, Part, maps_of};
-use super::models::{Bending, Job, Look, Shelved, key_of, pack_finish};
+use super::model::{COLORED, Model, Part, Picture, maps_of};
+use super::models::{Bending, Job, Look, Shelved, key_of, pack_finish, solids};
 use super::pipelines::{Layouts, ModelPipelines};
 use super::renderer::{bind, extent, guarded, texture};
 use crate::{GpuContext, GpuError};
 use bytemuck::cast_slice;
 use scene::gltf::{GlbAlphaMode, GlbSampler, GlbWrap};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 /// Bytes that the card copies at a time, unless one row of a picture is longer.
 const PIECE: usize = 2 << 20;
 
 type Samplers = Arc<Mutex<BTreeMap<[u8; 6], wgpu::Sampler>>>;
+
+/// Names what is in a texture: size, whether its colours are sRGB, and a hash of the pixels. How
+/// it is filtered and repeated belongs to samplers, so that makes no difference.
+type Content = (u32, u32, bool, u64);
+
+type Pictures = Arc<Mutex<BTreeMap<Content, Weak<Shared>>>>;
+
+/// A texture for all models with the same picture. It is there as long as one of them is.
+#[derive(Default)]
+pub(super) struct Shared {
+    made: OnceLock<Made>,
+}
+
+struct Made {
+    view: wgpu::TextureView,
+    /// What the card has yet to copy. Whichever model is taken first sends it.
+    pieces: Mutex<VecDeque<Piece>>,
+}
+
+fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    fn pieces(&self) -> Option<MutexGuard<'_, VecDeque<Piece>>> {
+        self.made.get().map(|made| lock(&made.pieces))
+    }
+
+    fn next(&self) -> Option<Piece> {
+        self.pieces()?.pop_front()
+    }
+
+    fn bytes_left(&self) -> u64 {
+        let pieces = self.pieces();
+        pieces.map_or(0, |all| all.iter().map(|piece| piece.bytes).sum())
+    }
+}
 
 /// Makes models ready for one [`super::SceneRenderer`], on any thread. Get it from
 /// [`super::SceneRenderer::loader`].
@@ -28,6 +66,7 @@ pub struct ModelLoader {
     layouts: Layouts,
     pipelines: ModelPipelines,
     samplers: Samplers,
+    pictures: Pictures,
     white: wgpu::TextureView,
     anisotropy: u16,
 }
@@ -36,6 +75,7 @@ pub struct ModelLoader {
 /// [`super::SceneRenderer::take_model`] until that returns its id.
 pub struct LoadedModel {
     shelved: Option<Shelved>,
+    /// Without those of its pictures.
     pieces: VecDeque<Piece>,
     ctx: Arc<GpuContext>,
 }
@@ -66,10 +106,22 @@ impl std::fmt::Debug for LoadedModel {
 }
 
 impl LoadedModel {
-    /// What the graphics card still has to copy.
+    /// What the graphics card still has to copy. Another model with the same pictures may take
+    /// some of it over.
     #[must_use]
     pub fn bytes_left(&self) -> u64 {
-        self.pieces.iter().map(|piece| piece.bytes).sum()
+        let own: u64 = self.pieces.iter().map(|piece| piece.bytes).sum();
+        let pictures = self.pictures().iter().map(|picture| picture.bytes_left());
+        own + pictures.sum::<u64>()
+    }
+
+    fn pictures(&self) -> &[Arc<Shared>] {
+        self.shelved.as_ref().map_or(&[], |model| &model.pictures)
+    }
+
+    fn next(&mut self) -> Option<Piece> {
+        let picture = self.pictures().iter().find_map(|picture| picture.next());
+        picture.or_else(|| self.pieces.pop_front())
     }
 
     pub(super) fn is_for(&self, ctx: &Arc<GpuContext>) -> bool {
@@ -80,7 +132,7 @@ impl LoadedModel {
     pub(super) fn send(&mut self, budget: &mut u64) {
         let mut next = Vec::new();
         while *budget > 0
-            && let Some(piece) = self.pieces.pop_front()
+            && let Some(piece) = self.next()
         {
             *budget = budget.saturating_sub(piece.bytes);
             next.push(piece.commands);
@@ -92,7 +144,8 @@ impl LoadedModel {
 
     /// The model, once, when nothing of it is missing.
     pub(super) fn finished(&mut self) -> Option<Shelved> {
-        self.shelved.take_if(|_| self.pieces.is_empty())
+        let done = self.bytes_left() == 0;
+        self.shelved.take_if(|_| done)
     }
 }
 
@@ -158,6 +211,7 @@ impl ModelLoader {
             layouts: layouts.clone(),
             pipelines,
             samplers: Samplers::default(),
+            pictures: Pictures::default(),
             white,
             anisotropy,
         }
@@ -165,6 +219,12 @@ impl ModelLoader {
 
     pub(super) const fn pipelines(&self) -> &ModelPipelines {
         &self.pipelines
+    }
+
+    /// How many textures the models have between them.
+    pub(super) fn textures(&self) -> usize {
+        let known = lock(&self.pictures);
+        known.values().filter(|p| p.strong_count() > 0).count()
     }
 
     /// Prepares a model. This takes as long as copying all of it and, for the first model with
@@ -283,16 +343,6 @@ impl ModelLoader {
                 cargo.push(Cargo::Bytes(filled.buffer.clone(), at, bytes));
             }
         }
-        let shown = |i: usize| model.images[i].as_ref();
-        for ((i, _), (made, _)) in &pictures {
-            let Some(picture) = shown(*i) else { continue };
-            let row = made.width() as usize * 4;
-            let rows = (PIECE / Cargo::pitch(made)).max(1);
-            for (i, bytes) in picture.rgba.chunks(rows * row).enumerate() {
-                cargo.push(Cargo::Rows(made, (i * rows) as u32, bytes));
-            }
-            cargo.push(Cargo::Halve(made));
-        }
         let pieces = self.pack(&cargo);
         LoadedModel {
             shelved: Some(Shelved {
@@ -300,8 +350,10 @@ impl ModelLoader {
                 frames: frames.buffer,
                 looks: looks.buffer,
                 indices: indices.buffer,
+                solids: solids(&model.parts, &materials),
                 parts: model.parts.clone(),
                 materials,
+                pictures: pictures.into_values().collect(),
                 rest: model.rest.clone(),
                 weights: model.weights,
                 bending: bending.map(|[skin, deltas, places]| Bending {
@@ -395,7 +447,7 @@ impl ModelLoader {
         &self,
         model: &Model,
         index: usize,
-        pictures: &mut BTreeMap<(usize, bool), (wgpu::Texture, wgpu::TextureView)>,
+        pictures: &mut BTreeMap<(usize, bool), Arc<Shared>>,
     ) -> Look {
         let device = &self.ctx.device;
         let material = &model.materials[index];
@@ -407,18 +459,10 @@ impl ModelLoader {
             let picture = image.and_then(|i| Some((i, model.images[i].as_ref()?)));
             views.push(match picture {
                 Some((i, picture)) => {
-                    let (_, view) = pictures.entry((i, colored)).or_insert_with(|| {
-                        let format = if colored {
-                            wgpu::TextureFormat::Rgba8UnormSrgb
-                        } else {
-                            wgpu::TextureFormat::Rgba8Unorm
-                        };
-                        let size = (picture.width, picture.height);
-                        let made = ModelPipelines::picture(device, size, format);
-                        let view = made.create_view(&Default::default());
-                        (made, view)
-                    });
-                    view.clone()
+                    let shared = pictures.entry((i, colored));
+                    let shared = shared.or_insert_with(|| self.share(picture, colored));
+                    let made = (shared.made).get_or_init(|| self.upload(picture, colored));
+                    made.view.clone()
                 }
                 None => self.white.clone(),
             });
@@ -446,6 +490,42 @@ impl ModelLoader {
                 let holes = [all[0].clone(), all[1].clone(), all[1 + views.len()].clone()];
                 bind(device, "holes", &self.layouts.holes, &holes)
             }),
+        }
+    }
+
+    /// What another model has with the same picture, or something new to fill.
+    fn share(&self, picture: &Picture, colored: bool) -> Arc<Shared> {
+        let mut hash = DefaultHasher::new();
+        picture.rgba.hash(&mut hash);
+        let content = (picture.width, picture.height, colored, hash.finish());
+        let mut known = lock(&self.pictures);
+        known.retain(|_, shared| shared.strong_count() > 0);
+        if let Some(there) = known.get(&content).and_then(Weak::upgrade) {
+            return there;
+        }
+        let new = Arc::default();
+        known.insert(content, Arc::downgrade(&new));
+        new
+    }
+
+    fn upload(&self, picture: &Picture, colored: bool) -> Made {
+        let format = if colored {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let size = (picture.width, picture.height);
+        let made = ModelPipelines::picture(&self.ctx.device, size, format);
+        let row = made.width() as usize * 4;
+        let rows = (PIECE / Cargo::pitch(&made)).max(1);
+        let chunks = picture.rgba.chunks(rows * row).enumerate();
+        let mut cargo: Vec<Cargo> = chunks
+            .map(|(i, bytes)| Cargo::Rows(&made, (i * rows) as u32, bytes))
+            .collect();
+        cargo.push(Cargo::Halve(&made));
+        Made {
+            view: made.create_view(&Default::default()),
+            pieces: Mutex::new(self.pack(&cargo)),
         }
     }
 
@@ -488,7 +568,7 @@ impl ModelLoader {
                 ..Default::default()
             })
         };
-        let mut known = (self.samplers.lock()).unwrap_or_else(PoisonError::into_inner);
+        let mut known = lock(&self.samplers);
         known.entry(key).or_insert_with(make).clone()
     }
 }

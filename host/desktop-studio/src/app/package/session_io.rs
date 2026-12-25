@@ -627,6 +627,9 @@ impl DesktopStudioApp {
         }
         data.studio_docs = self.unmanaged_project_docs();
         project_docs::capture_all_to(self, &mut data, path)?;
+        if let Some(path) = path {
+            self.rebase_terrain_doc(&mut data, path)?;
+        }
         let separate = path.is_some_and(session::archive::selected);
         self.attach_imported_mesh(&mut data, separate);
         let omitted_mesh = self.omitted_mesh_notice(&data);

@@ -879,7 +879,10 @@ mod tests {
             assert_eq!(required_scope(spec(alias)), PermissionScope::SceneMutate);
             assert!(!has_path_argument(spec(alias)));
         }
-        let out = std::env::temp_dir().join(format!("studio-sim-roles-{}", std::process::id()));
+        // Steps hold paths as the disk spells them, not by a short name.
+        let out = foundation::path::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("studio-sim-roles-{}", std::process::id()));
         let tools = StudioTools::new(Some(&out));
         let case = tools
             .step(

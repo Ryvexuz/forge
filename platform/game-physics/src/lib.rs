@@ -44,4 +44,5 @@ pub use ground::GroundTile;
 pub use mesh::{Mesh, Prepared};
 pub use shape::ReadyShape;
 pub use types::*;
+pub use vehicle::guess_engine;
 pub use world::World;

@@ -157,7 +157,7 @@ impl ViewPanel {
             }
         }
         let dragged = held.is_some_and(|held| !held.dropped);
-        self.navigation.update(ui, session);
+        self.navigation.update(ui, session, viewport.camera.pivot);
         self.cuts.update(ui, session);
 
         if ui.is_rect_visible(rect) {

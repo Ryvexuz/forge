@@ -23,6 +23,7 @@ use foundation::flat_toml::{self, FlatTomlOptions, FlatTomlValue, SectionPolicy}
 use game_script::{ControlName, Device};
 use window_input::desktop::DesktopEvent;
 use window_input::events::{GamepadAxis, GamepadButton, MouseButton};
+use window_input::gamepad::GamepadKind;
 
 use crate::win32_game::{
     GAMEPAD_STICK_DEADZONE, GAMEPAD_TRIGGER_DEADZONE, apply_radial_stick_deadzone,
@@ -146,8 +147,8 @@ impl Control {
         }
     }
 
-    /// For players to read. Buttons of gamepads have the names of an Xbox controller.
-    pub fn label(self) -> String {
+    /// For players to read, on such a gamepad.
+    pub fn label(self, gamepad: GamepadKind) -> String {
         let label = match self {
             Self::Key(code) => {
                 // `left` alone would not say what it is.
@@ -162,29 +163,8 @@ impl Control {
             Self::Mouse(MouseButton::Middle) => "Middle mouse button",
             Self::MouseX | Self::MouseY => "Mouse",
             Self::Wheel => "Mouse wheel",
-            Self::Pad(button) => match button {
-                GamepadButton::South => "A",
-                GamepadButton::East => "B",
-                GamepadButton::West => "X",
-                GamepadButton::North => "Y",
-                GamepadButton::Back => "View",
-                GamepadButton::Guide => "Guide",
-                GamepadButton::Start => "Menu",
-                GamepadButton::LeftStick => "LS",
-                GamepadButton::RightStick => "RS",
-                GamepadButton::LeftShoulder => "LB",
-                GamepadButton::RightShoulder => "RB",
-                GamepadButton::DPadUp => "D-pad up",
-                GamepadButton::DPadDown => "D-pad down",
-                GamepadButton::DPadLeft => "D-pad left",
-                GamepadButton::DPadRight => "D-pad right",
-            },
-            Self::PadAxis(axis) => match axis {
-                GamepadAxis::LeftX | GamepadAxis::LeftY => "Left stick",
-                GamepadAxis::RightX | GamepadAxis::RightY => "Right stick",
-                GamepadAxis::LeftTrigger => "LT",
-                GamepadAxis::RightTrigger => "RT",
-            },
+            Self::Pad(button) => gamepad.button(button),
+            Self::PadAxis(axis) => gamepad.axis(axis),
         };
         label.to_owned()
     }
@@ -337,8 +317,13 @@ impl InputMap {
             .map(|(name, list)| (name.as_str(), list.as_slice()))
     }
 
-    /// What drives an action on a device, each control once.
-    pub(super) fn controls(&self, action: &str, device: Device) -> Option<Vec<ControlName>> {
+    /// What drives an action on a device, each control once, with the names of such a gamepad.
+    fn controls(
+        &self,
+        action: &str,
+        device: Device,
+        gamepad: GamepadKind,
+    ) -> Option<Vec<ControlName>> {
         let mut out = Vec::<ControlName>::new();
         for binding in self.actions.get(action)? {
             let control = Binding {
@@ -346,7 +331,7 @@ impl InputMap {
                 ..*binding
             };
             let name = ControlName {
-                label: control.control.label(),
+                label: control.control.label(gamepad),
                 control: control.name(),
             };
             if control.control.device() == device && !out.contains(&name) {
@@ -434,6 +419,10 @@ pub struct Input {
     /// What the next step still has to hear of, from ticks without a step.
     kept: Once,
     device: Device,
+    /// The gamepads that are connected, by number. Later ones have higher numbers.
+    gamepads: BTreeMap<u32, GamepadKind>,
+    /// The one that somebody touched last, until it is gone.
+    gamepad: Option<u32>,
 }
 
 /// Presses and movements, which count once.
@@ -490,12 +479,29 @@ impl Input {
             fresh: Once::default(),
             kept: Once::default(),
             device: Device::default(),
+            gamepads: BTreeMap::new(),
+            gamepad: None,
         }
     }
 
     /// What the player used last.
     pub fn device(&self) -> Device {
         self.device
+    }
+
+    /// The gamepad that was used last, or else the one that was connected last.
+    pub fn gamepad(&self) -> Option<GamepadKind> {
+        match self.gamepad {
+            // Without a word from the window it counts as the usual one.
+            Some(used) => Some(self.gamepads.get(&used).copied().unwrap_or_default()),
+            None => self.gamepads.values().next_back().copied(),
+        }
+    }
+
+    /// What drives an action on a device, each control once.
+    pub(super) fn controls(&self, action: &str, device: Device) -> Option<Vec<ControlName>> {
+        let gamepad = self.gamepad().unwrap_or_default();
+        self.map.controls(action, device, gamepad)
     }
 
     pub fn map(&self) -> &InputMap {
@@ -596,9 +602,15 @@ impl Input {
         }
     }
 
-    /// The one that somebody touches, not one that lies there and trembles.
+    /// The one that somebody touches, not one that lies there and trembles. Also which gamepads
+    /// there are.
     pub(super) fn notice_device(&mut self, event: &DesktopEvent) {
-        self.device = match *event {
+        let touched = match *event {
+            DesktopEvent::GamepadConnected { gamepad, kind } => {
+                self.gamepads.insert(gamepad, kind);
+                return;
+            }
+            DesktopEvent::GamepadRemoved { gamepad } => return self.remove_gamepad(gamepad),
             DesktopEvent::KeyDown { .. }
             | DesktopEvent::MouseButton { down: true, .. }
             | DesktopEvent::MouseWheel { .. } => Device::Keyboard,
@@ -608,12 +620,40 @@ impl Input {
             {
                 Device::Keyboard
             }
-            DesktopEvent::GamepadButton { down: true, .. } => Device::Gamepad,
-            DesktopEvent::GamepadAxis { axis, value, .. } if axis.normalize(value).abs() > 0.5 => {
+            DesktopEvent::GamepadButton {
+                gamepad,
+                down: true,
+                ..
+            } => {
+                self.gamepad = Some(gamepad);
+                Device::Gamepad
+            }
+            DesktopEvent::GamepadAxis {
+                gamepad,
+                axis,
+                value,
+                ..
+            } if axis.normalize(value).abs() > 0.5 => {
+                self.gamepad = Some(gamepad);
                 Device::Gamepad
             }
             _ => return,
         };
+        self.device = touched;
+    }
+
+    /// Nothing on it is held any more. Without another one the player has only the keyboard.
+    fn remove_gamepad(&mut self, gamepad: u32) {
+        self.gamepads.remove(&gamepad);
+        self.held
+            .retain(|button| !matches!(button, Button::Pad(pad, _) if *pad == gamepad));
+        self.axes.retain(|(pad, _), _| *pad != gamepad);
+        if self.gamepad == Some(gamepad) {
+            self.gamepad = None;
+        }
+        if self.gamepad().is_none() {
+            self.device = Device::Keyboard;
+        }
     }
 
     /// Fixes the action values for the next step. Movement and short presses count once.
@@ -750,6 +790,8 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
+    use window_input::gamepad::GamepadModel;
+
     use super::*;
 
     fn key(vk: usize, down: bool) -> DesktopEvent {
@@ -988,7 +1030,7 @@ mod tests {
         let mut input = Input::new(InputMap::default());
         assert_eq!(input.device(), Device::Keyboard);
         let named = |input: &Input, action: &str| -> Vec<(String, String)> {
-            let list = input.map().controls(action, input.device()).unwrap();
+            let list = input.controls(action, input.device()).unwrap();
             list.into_iter().map(|c| (c.label, c.control)).collect()
         };
         let pair = |label: &str, control: &str| (label.to_owned(), control.to_owned());
@@ -1016,7 +1058,66 @@ mod tests {
         assert_eq!(input.device(), Device::Gamepad);
         input.event(&mouse(11, 10));
         assert_eq!(input.device(), Device::Keyboard);
-        assert_eq!(input.map().controls("jmup", Device::Keyboard), None);
+        assert_eq!(input.controls("jmup", Device::Keyboard), None);
+    }
+
+    #[test]
+    fn names_follow_the_gamepad_that_is_used() {
+        let mut input = Input::new(InputMap::default());
+        let connect = |gamepad, model: GamepadModel| DesktopEvent::GamepadConnected {
+            gamepad,
+            kind: model.into(),
+        };
+        let press = |gamepad, down| DesktopEvent::GamepadButton {
+            gamepad,
+            button: GamepadButton::South,
+            down,
+            t0_us: 0,
+        };
+        let jump = |input: &Input| -> String {
+            let list = input.controls("jump", Device::Gamepad).unwrap();
+            assert_eq!(list[0].control, "pad:south");
+            list[0].label.clone()
+        };
+        let brand = |input: &Input| input.gamepad().map(|kind| kind.brand().as_str());
+        assert_eq!((brand(&input), jump(&input)), (None, "A".to_owned()));
+
+        // The last one that came, until another one is used.
+        input.event(&connect(3, GamepadModel::PlayStation5));
+        input.event(&connect(4, GamepadModel::Switch));
+        assert_eq!(input.device(), Device::Keyboard);
+        assert_eq!(
+            (brand(&input), jump(&input)),
+            (Some("nintendo"), "B".to_owned())
+        );
+        step(&mut input, &[press(3, true)]);
+        assert_eq!(
+            (brand(&input), jump(&input)),
+            (Some("playstation"), "Cross".to_owned())
+        );
+        assert_eq!(now(&input, "jump"), 1.0);
+
+        // It goes while the button is down.
+        step(&mut input, &[DesktopEvent::GamepadRemoved { gamepad: 3 }]);
+        assert_eq!(now(&input, "jump"), 0.0);
+        assert_eq!(
+            (input.device(), jump(&input)),
+            (Device::Gamepad, "B".to_owned())
+        );
+        input.event(&DesktopEvent::GamepadRemoved { gamepad: 4 });
+        assert_eq!((input.device(), brand(&input)), (Device::Keyboard, None));
+
+        input.event(&connect(5, GamepadModel::Other));
+        assert_eq!(
+            (brand(&input), jump(&input)),
+            (Some("other"), "Bottom button".to_owned())
+        );
+        // One that the window never spoke of.
+        step(&mut input, &[press(9, true)]);
+        assert_eq!(
+            (brand(&input), jump(&input)),
+            (Some("xbox"), "A".to_owned())
+        );
     }
 
     #[test]

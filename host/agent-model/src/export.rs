@@ -316,7 +316,7 @@ pub fn sandboxed_path(root: &Path, stem: &str, ext: &str) -> Result<PathBuf, Mod
     {
         return Err(rejected(format!("invalid file extension `{ext}`")));
     }
-    let root = fs::canonicalize(root)
+    let root = foundation::path::canonicalize(root)
         .map_err(|e| rejected(format!("export root {} is unusable: {e}", root.display())))?;
     if !root.is_dir() {
         return Err(rejected(format!(

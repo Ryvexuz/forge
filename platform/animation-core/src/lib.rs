@@ -24,13 +24,18 @@ pub mod graph_edit;
 pub mod ik;
 mod inertial;
 pub mod math;
+mod mirror;
 mod motion;
+pub mod recording;
 pub mod retarget;
+mod seek;
 pub mod skeleton;
 pub mod spring_damper;
 pub mod squad;
+mod warp;
 
 pub use motion::{RootMotion, RootMotionDef, rotate_yaw};
+pub use warp::Warping;
 
 use std::fmt;
 

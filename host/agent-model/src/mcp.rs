@@ -585,7 +585,7 @@ impl McpServer {
                 Err(e) => return Err(unusable(&e)),
             }
         }
-        match std::fs::canonicalize(&root) {
+        match foundation::path::canonicalize(&root) {
             Ok(r) if r.is_dir() => Ok(root),
             Ok(_) => Err(not_dir("not a directory")),
             Err(e) => Err(unusable(&e)),

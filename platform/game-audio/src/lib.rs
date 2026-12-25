@@ -1,8 +1,7 @@
 //! Real-time 3D game audio engine (`platform/game-audio`).
 //!
 //! Provides:
-//! - Safe decoding of WAV (pure Rust via `mediaio::wav`) and FLAC / Ogg Vorbis / Ogg Opus
-//!   (via `mediaio::pipeline::AudioStreamReader` backed by dynamically linked LGPL-2.1+ FFmpeg 9.1),
+//! - Decoding of WAV, FLAC, Ogg Vorbis, Ogg Opus and MP3 with nothing installed on the computer,
 //!   with hard limits on file size, decoded memory, duration, sample rate, and channels.
 //! - Background worker-thread disk streaming for long music/ambience tracks into lock-free rings.
 //! - Lock-free, zero-allocation, zero-deallocation real-time mixer (`>= 128` real voices + pre-allocated
@@ -22,6 +21,7 @@
 //!   `platform/audio-device`.
 
 pub mod command;
+mod compressed;
 pub mod concurrency;
 pub mod convolver;
 pub mod cue;

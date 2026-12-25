@@ -506,9 +506,12 @@ impl ScriptRuntime {
 
     /// Whether the script of the entity runs and has the hook `control`.
     pub fn has_control(&self, entity: EntityId) -> bool {
-        self.instances
-            .get(&entity)
-            .is_some_and(|instance| !instance.stopped && instance.hooks.get("control").is_some())
+        self.has_hook(entity, "control")
+    }
+
+    /// Whether the script of the entity runs and does something in every step.
+    pub fn has_step(&self, entity: EntityId) -> bool {
+        self.has_hook(entity, "fixed_update")
     }
 
     /// The entities that have `control`, in ascending order.

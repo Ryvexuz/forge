@@ -9,7 +9,7 @@ use std::rc::Rc;
 use foundation::quat::Quat;
 use game_net::{BitReader, BitWriter, OutOfBits};
 use game_script::{
-    Call, EffectRequest, EntityId, MusicRequest, MusicSync, PlayerId, Push, ScriptValue,
+    Blow, Call, EffectRequest, EntityId, MusicRequest, MusicSync, PlayerId, Push, ScriptValue,
     SoundRequest, StingerRequest,
 };
 
@@ -19,7 +19,7 @@ use super::state::{
 };
 
 /// Both sides have to be built from the same version of all this.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 19;
 
 pub const MAX_NAME: usize = 32;
 /// Commands in one packet, a third of a second.
@@ -115,8 +115,7 @@ pub struct BlowLine {
     pub round: u32,
     pub step: Step,
     pub entity: EntityId,
-    pub push: Push,
-    pub stiff: f32,
+    pub blow: Blow,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -416,12 +415,13 @@ impl FromServer {
                 out.varint(u64::from(line.round), 6);
                 out.varint(u64::from(line.step), 8);
                 write_id(&mut out, line.entity);
-                write_vec(&mut out, line.push.impulse);
-                out.flag(line.push.at.is_some());
-                if let Some(at) = line.push.at {
+                write_vec(&mut out, line.blow.push.impulse);
+                out.flag(line.blow.push.at.is_some());
+                if let Some(at) = line.blow.push.at {
                     write_vec(&mut out, at);
                 }
-                out.f32(line.stiff);
+                out.f32(line.blow.stiff);
+                out.flag(line.blow.balance);
             }
             Self::StopEffect { round, handle } => {
                 out = head(13);
@@ -633,8 +633,11 @@ impl FromServer {
                     round,
                     step,
                     entity,
-                    push: Push { impulse, at },
-                    stiff: finite(input.f32()?)?.clamp(0.0, 1.0),
+                    blow: Blow {
+                        push: Push { impulse, at },
+                        stiff: finite(input.f32()?)?.clamp(0.0, 1.0),
+                        balance: input.flag()?,
+                    },
                 })
             }
         })
@@ -1096,11 +1099,14 @@ mod tests {
                 round: 2,
                 step: 4_000,
                 entity: 77,
-                push: Push {
-                    impulse: Vec3::new(1.0, -20.0, 300.5),
-                    at: Some(Vec3::new(0.25, 1.5, -9.0)),
+                blow: Blow {
+                    push: Push {
+                        impulse: Vec3::new(1.0, -20.0, 300.5),
+                        at: Some(Vec3::new(0.25, 1.5, -9.0)),
+                    },
+                    stiff: 0.4,
+                    balance: true,
                 },
-                stiff: 0.4,
             }),
             FromServer::StopEffect {
                 round: 1,

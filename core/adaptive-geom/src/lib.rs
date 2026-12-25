@@ -10,6 +10,7 @@ pub mod optimize;
 pub mod quant;
 pub mod scene;
 pub mod scenery;
+mod trig;
 pub mod voxel;
 
 pub use cluster::{

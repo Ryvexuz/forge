@@ -15,7 +15,7 @@ use mlua::{
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, GameHost, GraphMotion, GraphValue, LevelRequest,
     LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit, ScreenText,
-    SoundRequest, StingerRequest,
+    SoundRequest, StingerRequest, WarpTo,
 };
 use crate::interface;
 use crate::net;
@@ -544,6 +544,24 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                 .map_err(Error::runtime)
         });
         let s = shared.clone();
+        r.add_method(
+            "warp",
+            move |_, this, (name, place, facing): (String, Option<Vector>, Option<f64>)| {
+                s.need_running("entity:warp")?;
+                let place = place.map(|place| vec3("the place", place)).transpose()?;
+                let facing = facing.map(|facing| finite("facing", facing)).transpose()?;
+                if place.is_none() && facing.is_some() {
+                    return fail("entity:warp needs a place to face from");
+                }
+                if s.is_replay() {
+                    return Ok(());
+                }
+                let to = place.map(|place| WarpTo { place, facing });
+                s.host(|host| host.warp(this.0, &name, to))?
+                    .map_err(Error::runtime)
+            },
+        );
+        let s = shared.clone();
         r.add_method("animation_motion", move |_, this, ()| {
             let motion = s.host(|host| host.graph_motion(this.0))?;
             let GraphMotion { velocity, turn } = motion.ok_or_else(|| {
@@ -644,12 +662,13 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     let together = Library::new(lua, shared, "net")?;
     net::library(&together)?;
     crate::meet::library(&together)?;
-    crate::nav::library(&Library::new(lua, shared, "nav")?)?;
+    let nav = Library::new(lua, shared, "nav")?;
+    crate::nav::library(&nav)?;
     let tasks = Library::new(lua, shared, "task")?;
     task(&tasks)?;
     lua.load(include_str!("prelude.luau"))
         .set_name("=engine")
-        .call::<()>(tasks.table)
+        .call::<()>((tasks.table, nav.table))
 }
 
 fn world(lib: &Library<'_>) -> Result<()> {
@@ -1206,6 +1225,14 @@ fn game(lib: &Library<'_>) -> Result<()> {
     })?;
     lib.add("restart", |_, s, ()| {
         request(s, "game.restart", LevelRequest::Restart)
+    })?;
+    lib.add("set_quality", |_, s, level: String| {
+        s.need_running("game.set_quality")?;
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.set_quality(&level))?
+            .map_err(Error::runtime)
     })?;
     crate::clock::library(lib)
 }

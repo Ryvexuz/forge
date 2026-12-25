@@ -11,6 +11,7 @@ use game_script::{
     EntityId, Event, Fault, GameHost as _, LevelRequest, LogLevel, ScriptLimits, ScriptRuntime,
     ScriptValue,
 };
+use gpu::scene::Quality;
 use window_input::desktop::DesktopEvent;
 
 use super::costs::{CostReport, Costs, Lap};
@@ -485,10 +486,13 @@ impl Game {
             Costs::split(&mut self.costs, NETWORK, GROUND, ground);
             self.send_scenes();
             self.step_graphs()?;
+            self.world.step_balance()?;
             self.lap(&mut lap, "animation");
             // Only for walkers that this computer alone has.
-            self.world.walk_step(&self.scripts)?;
-            self.lap(&mut lap, "navigation");
+            let costs = &mut self.costs;
+            self.world.walk_step(&self.scripts, &mut |part| {
+                Costs::lap(costs, &mut lap, part);
+            })?;
             self.world.step_feet();
             self.lap(&mut lap, "animation");
             self.world.step_effects();
@@ -540,10 +544,13 @@ impl Game {
         let contacts = self.world.simulate()?;
         self.lap(&mut lap, "physics");
         self.step_graphs()?;
+        self.world.step_balance()?;
         self.lap(&mut lap, "animation");
         // After the graphs, so that what scripts say in this step goes before what walkers do.
-        self.world.walk_step(&self.scripts)?;
-        self.lap(&mut lap, "navigation");
+        let costs = &mut self.costs;
+        self.world.walk_step(&self.scripts, &mut |part| {
+            Costs::lap(costs, &mut lap, part);
+        })?;
         self.world.step_feet();
         self.lap(&mut lap, "animation");
         self.world.step_effects();
@@ -827,6 +834,15 @@ impl Game {
 
     pub fn world_mut(&mut self) -> &mut World {
         &mut self.world
+    }
+
+    /// How much work a picture is, as `game.set_quality` in a script says.
+    pub fn quality(&self) -> Quality {
+        self.world.quality
+    }
+
+    pub fn set_quality(&mut self, quality: Quality) {
+        self.world.quality = quality;
     }
 
     /// What went wrong in scripts since the last call. The world's log has it too.

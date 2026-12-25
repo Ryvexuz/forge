@@ -127,7 +127,7 @@ impl LevelDocument {
             for layer in &terrain.layers {
                 for asset in [&layer.texture, &layer.normal].into_iter().flatten() {
                     let at = format!("terrain layer `{}`", layer.name);
-                    self.check_asset(&at, asset, AssetKind::Texture)?;
+                    self.check_picture(&at, asset)?;
                 }
             }
         }
@@ -207,6 +207,18 @@ impl LevelDocument {
             kind.as_str(),
             asset.kind.as_str()
         )))
+    }
+
+    /// A picture whose white is as bright as it gets. Only the sky can be brighter.
+    fn check_picture(&self, at: &str, name: &str) -> Checked {
+        self.check_asset(at, name, AssetKind::Texture)?;
+        match self.assets.get(name) {
+            Some(asset) if asset.path.ends_with(".hdr") => Err(malformed(format!(
+                "{at} uses `{}`, but only the sky can be an .hdr file",
+                asset.path
+            ))),
+            _ => Ok(()),
+        }
     }
 
     fn check_value(
@@ -512,7 +524,7 @@ impl LevelDocument {
         }
         at_least_zero(format_args!("{at} colour inside"), &b.inside_color)?;
         if let Some(texture) = &b.inside {
-            self.check_asset(at, texture, AssetKind::Texture)?;
+            self.check_picture(at, texture)?;
         }
         if let Some(effect) = &b.dust {
             self.check_asset(at, effect, AssetKind::Effect)?;

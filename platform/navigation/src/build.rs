@@ -9,6 +9,7 @@ use rerecast::{
     HeightfieldBuilder, PolygonNavmesh,
 };
 
+use crate::erode::erode;
 use crate::geom::{cross, flat};
 use crate::tile::{BORDER, Detail, MAX_CORNERS, NO_NEIGHBOR, Poly, TileData};
 use crate::types::{AgentShape, BuildSettings, Volume};
@@ -23,13 +24,14 @@ pub(crate) struct Triangle {
 }
 
 /// The settings in voxels.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Grid {
     pub cell: f32,
     pub cell_height: f32,
     pub tile_cells: u16,
     pub border: u16,
-    pub radius: u16,
+    /// The agent's radius in metres.
+    pub agent_radius: f32,
     pub height: u16,
     pub climb: u16,
     pub min_slope_normal: f32,
@@ -43,7 +45,7 @@ impl Grid {
             cell_height: settings.cell_height,
             tile_cells: settings.tile_cells,
             border: radius + 3,
-            radius,
+            agent_radius: shape.radius,
             height: ((shape.height / settings.cell_height - 1.0e-3).ceil() as u16).max(3),
             climb: (shape.max_climb / settings.cell_height + 1.0e-3).floor() as u16,
             min_slope_normal: libm::cosf(shape.max_slope),
@@ -144,10 +146,15 @@ pub(crate) fn build_tile(
         area,
     };
     // Blocked ground goes first, so that agents keep their radius away from it.
-    for volume in volumes.iter().filter(|volume| volume.area.is_none()) {
+    let blocked: Vec<&Volume> = volumes
+        .iter()
+        .copied()
+        .filter(|volume| volume.area.is_none())
+        .collect();
+    for volume in &blocked {
         open.mark_convex_poly_area(&convex(volume, AreaType::NOT_WALKABLE));
     }
-    open.erode_walkable_area(grid.radius);
+    erode(&mut open, grid, grid.agent_radius, triangles, &blocked);
     for volume in volumes {
         if let Some(area) = volume.area {
             open.mark_convex_poly_area(&convex(volume, AreaType(area + 1)));
