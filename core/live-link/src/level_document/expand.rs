@@ -160,7 +160,9 @@ impl Override {
         type Map = std::collections::BTreeMap<String, Value>;
         /// What to add to `old` to get `new`, or nothing if something has to go.
         fn added(old: &Map, new: &Map) -> Option<Map> {
-            let more = new.iter().filter(|(key, value)| old.get(*key) != Some(value));
+            let more = new
+                .iter()
+                .filter(|(key, value)| old.get(*key) != Some(value));
             old.keys()
                 .all(|key| new.contains_key(key))
                 .then(|| more.map(|(k, v)| (k.clone(), v.clone())).collect())
@@ -234,6 +236,7 @@ impl Override {
         replace(&mut components.collider, &set.collider);
         replace(&mut components.light, &set.light);
         replace(&mut components.sound, &set.sound);
+        replace(&mut components.reverb, &set.reverb);
         replace(&mut components.camera, &set.camera);
         replace(&mut components.spawn, &set.spawn);
         replace(&mut components.script, &set.script);
@@ -252,6 +255,7 @@ impl Components {
             ComponentKind::Collider => self.collider = None,
             ComponentKind::Light => self.light = None,
             ComponentKind::Sound => self.sound = None,
+            ComponentKind::Reverb => self.reverb = None,
             ComponentKind::Camera => self.camera = None,
             ComponentKind::Spawn => self.spawn = None,
             ComponentKind::Script => self.script = None,

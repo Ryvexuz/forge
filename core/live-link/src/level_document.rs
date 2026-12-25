@@ -339,6 +339,7 @@ pub enum ComponentKind {
     Collider,
     Light,
     Sound,
+    Reverb,
     Camera,
     Spawn,
     Script,
@@ -347,11 +348,12 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Model,
         Self::Collider,
         Self::Light,
         Self::Sound,
+        Self::Reverb,
         Self::Camera,
         Self::Spawn,
         Self::Script,
@@ -365,6 +367,7 @@ impl ComponentKind {
             Self::Collider => "collider",
             Self::Light => "light",
             Self::Sound => "sound",
+            Self::Reverb => "reverb",
             Self::Camera => "camera",
             Self::Spawn => "spawn",
             Self::Script => "script",
@@ -380,6 +383,7 @@ pub struct Components {
     pub collider: Option<Collider>,
     pub light: Option<Light>,
     pub sound: Option<Sound>,
+    pub reverb: Option<ReverbZone>,
     pub camera: Option<Camera>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,
@@ -486,13 +490,57 @@ pub enum LightKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sound {
+    /// Sound asset name, event name in a sound bank, or bank asset name when `event` is set.
     pub asset: String,
+    /// Event name inside the sound bank named by `asset`.
+    pub event: Option<String>,
     pub volume: f32,
     pub pitch: f32,
     /// Distance in metres at which it falls silent. Zero plays it everywhere.
     pub range: f32,
     pub looping: bool,
     pub autoplay: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReverbShape {
+    Sphere {
+        radius: f32,
+    },
+    /// Full side lengths in metres.
+    Box([f32; 3]),
+}
+
+/// Environmental reverb room/zone picked up by the listener.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReverbZone {
+    pub shape: ReverbShape,
+    /// Higher priority wins when zones overlap.
+    pub priority: i32,
+    /// Fade distance in metres outside the zone boundary.
+    pub fade: f32,
+    /// RT60 decay time in seconds.
+    pub decay: f32,
+    /// High-frequency damping (`0..=1`).
+    pub damping: f32,
+    /// Wet return mix (`0..=1`).
+    pub wet: f32,
+    /// Extra reverb send for voices inside the zone (`0..=1`).
+    pub send: f32,
+}
+
+impl Default for ReverbZone {
+    fn default() -> Self {
+        Self {
+            shape: ReverbShape::Box([10.0, 4.0, 10.0]),
+            priority: 0,
+            fade: 2.0,
+            decay: 2.0,
+            damping: 0.35,
+            wet: 0.35,
+            send: 0.5,
+        }
+    }
 }
 
 /// Looks along the entity's -Z axis, as in glTF.
