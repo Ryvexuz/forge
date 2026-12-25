@@ -13,7 +13,7 @@ use live_link::level_document::{
 
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
-use super::models::Model;
+use super::models::{Model, Rig};
 use super::net::{NETWORK_FILE, NetSettings};
 
 /// Whether a file says that it is a level this module plays.
@@ -58,9 +58,9 @@ pub struct LoadedLevel {
     pub textures: BTreeMap<String, Vec<u8>>,
     pub sounds: BTreeMap<String, Vec<u8>>,
     pub ground: Option<Ground>,
-    /// Animation graphs, made ready for the models they are used with. By asset names, the graph
-    /// first.
-    pub graphs: BTreeMap<(String, String), Arc<AnimGraph>>,
+    /// Animation graphs, made ready for the models they are used with, and those models with the
+    /// clips of the graph. By asset names, the graph first.
+    pub graphs: BTreeMap<(String, String), (Arc<Rig>, Arc<AnimGraph>)>,
 }
 
 /// The model and the graph of components that have both.
@@ -253,9 +253,15 @@ impl Project {
                 continue;
             };
             let ready = match &on.rig {
-                Ok(Some(rig)) => rig.compile(def),
-                Ok(None) => Err("the model has no skeleton".to_owned()),
-                Err(error) => Err(error.clone()),
+                Some(rig) => rig
+                    .with_clips_of(def, |file| {
+                        self.figure(document, graph, file, &loaded.models)
+                    })
+                    .and_then(|rig| {
+                        let ready = rig.compile(def)?;
+                        Ok((Arc::new(rig), ready))
+                    }),
+                None => Err("nothing in the model can move".to_owned()),
             };
             match ready {
                 Ok(ready) => {
@@ -272,6 +278,30 @@ impl Project {
         } else {
             Err(problems.join("\n"))
         }
+    }
+
+    /// What moves in a file that the graph `graph` takes clips from.
+    fn figure(
+        &self,
+        level: &LevelDocument,
+        graph: &str,
+        file: &str,
+        models: &BTreeMap<String, Arc<Model>>,
+    ) -> Result<Arc<Rig>, String> {
+        let path = |asset: &Asset| {
+            let folder = asset.path.rsplit_once('/').map_or("", |(folder, _)| folder);
+            resolve_uri(folder, file)
+        };
+        let path = level.assets.get(graph).and_then(path);
+        let known = path.and_then(|path| {
+            let mut assets = level.assets.iter();
+            assets.find(|(_, asset)| asset.path == path)
+        });
+        let (name, _) = known.ok_or_else(|| format!("`{file}` is no asset of the level"))?;
+        let model = models.get(name);
+        let model = model.ok_or_else(|| format!("`{file}` is no model in the level"))?;
+        let rig = model.rig.clone();
+        rig.ok_or_else(|| format!("nothing in `{file}` moves"))
     }
 
     /// Reads a file that a model names, which has to be an asset of the level too.

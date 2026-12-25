@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use animation_core::graph_def::GraphDef;
 use asset_db::catalog::{gltf_json, resolve_uri};
 use foundation::json::JsonValue;
 use foundation::vec::{DVec3, Vec3};
@@ -162,8 +163,18 @@ impl Session {
             return refuse(format!("`{path}` is no file that a level can use"));
         };
         let mut paths = vec![(kind, path.to_owned())];
-        if kind == AssetKind::Model {
-            paths.extend(self.parts_of(path)?);
+        match kind {
+            AssetKind::Model => paths.extend(self.parts_of(path)?),
+            AssetKind::Animation => {
+                for file in self.files_of_graph(path)? {
+                    let parts = self.parts_of(&file)?;
+                    paths.push((AssetKind::Model, file));
+                    paths.extend(parts);
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                paths.retain(|(_, path)| seen.insert(path.clone()));
+            }
+            _ => {}
         }
         let table = &self.editor.level().assets;
         let mut new: Vec<(String, Asset)> = Vec::new();
@@ -186,6 +197,25 @@ impl Session {
             Some(name) => Ok((name, new)),
             None => refuse(format!("`{path}` is not in the level")),
         }
+    }
+
+    /// The models that an animation graph takes clips from.
+    fn files_of_graph(&self, path: &str) -> Result<Vec<String>, EditError> {
+        let bytes = Asset::from_file(&self.root, AssetKind::Animation, path)?.read(&self.root)?;
+        let wrong = |e: &dyn std::fmt::Display| EditError::Refused(format!("`{path}`: {e}"));
+        let text = String::from_utf8(bytes).map_err(|e| wrong(&e))?;
+        let graph = GraphDef::from_json(&text).map_err(|e| wrong(&e))?;
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let files = graph.clips.iter().filter_map(|clip| clip.file.as_ref());
+        let files = files.map(|file| {
+            let part = resolve_uri(folder, file)
+                .ok_or_else(|| wrong(&format!("it points outside the project: `{file}`")))?;
+            match kind_of(&part) {
+                Some(AssetKind::Model) => Ok(part),
+                _ => Err(wrong(&format!("`{file}` is no model"))),
+            }
+        });
+        files.collect()
     }
 
     /// The buffers and pictures of a glTF file.

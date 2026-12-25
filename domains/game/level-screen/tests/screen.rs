@@ -322,7 +322,9 @@ fn a_model_is_chosen_from_the_files_of_the_project() {
 #[test]
 fn an_animation_graph_is_a_file_of_the_project_too() {
     let folder = Folder::new("graph");
-    std::fs::write(folder.0.join("models/moves.bsanim"), "{}").unwrap();
+    let graph = r#"{"format":"animation-graph","version":1,
+        "clips":[{"name":"watch","file":"guard.glb","clip":"idle"}]}"#;
+    std::fs::write(folder.0.join("models/moves.bsanim"), graph).unwrap();
     let mut h = new(&folder, boxes());
     h.click(Role::TreeItem, "Post 1");
     let file = h.find(Role::TreeItem, "models");
@@ -347,6 +349,9 @@ fn an_animation_graph_is_a_file_of_the_project_too() {
         panic!("{:?}", animation(&h));
     };
     assert_eq!(level(&h).assets[&graph].path, "models/moves.bsanim");
+    // The file it takes a clip from comes along.
+    let has = |h: &Screen, path: &str| level(h).assets.values().any(|asset| asset.path == path);
+    assert!(has(&h, "models/guard.glb"));
     // It stays when another figure takes over.
     give(&mut h, "guard.glb", "Model file");
     assert_eq!(animation(&h), Some(Animation::Graph(graph)));

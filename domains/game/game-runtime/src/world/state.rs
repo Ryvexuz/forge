@@ -490,13 +490,9 @@ fn rig_of<'a>(level: &'a LoadedLevel, entity: &Entity) -> Result<(&'a str, &'a A
         .models
         .get_key_value(asset)
         .ok_or_else(|| format!("there is no model `{asset}`"))?;
-    match &model.rig {
-        Ok(Some(rig)) => Ok((asset, rig)),
-        Ok(None) => Err(format!(
-            "model `{asset}`: it has no skeleton, so it cannot play clips"
-        )),
-        Err(error) => Err(format!("model `{asset}`: {error}")),
-    }
+    let rig = model.rig.as_ref();
+    let rig = rig.ok_or_else(|| format!("nothing in model `{asset}` can move"))?;
+    Ok((asset, rig))
 }
 
 fn start_clip(
@@ -511,9 +507,9 @@ fn start_clip(
 }
 
 fn start_graph(level: &LoadedLevel, entity: &Entity, graph: &str) -> Result<Animation, String> {
-    let (asset, rig) = rig_of(level, entity)?;
+    let (asset, _) = rig_of(level, entity)?;
     let ready = level.graphs.get(&(graph.to_owned(), asset.to_owned()));
-    let ready = ready.ok_or_else(|| format!("there is no animation graph `{graph}`"))?;
+    let (rig, ready) = ready.ok_or_else(|| format!("there is no animation graph `{graph}`"))?;
     Animation::with_graph(rig.clone(), ready.clone())
         .map_err(|e| format!("animation graph `{graph}`: {e}"))
 }

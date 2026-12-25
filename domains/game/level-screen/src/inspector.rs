@@ -642,7 +642,7 @@ fn model(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     let clips: Vec<String> = match shown.first() {
         Some(first) if shown.iter().all(|other| other == first) => {
             let rig = work.session.model(first).map(|model| model.rig.clone());
-            let clips = rig.and_then(|rig| rig.ok().flatten());
+            let clips = rig.flatten();
             clips.map_or_else(Vec::new, |rig| rig.clip_names())
         }
         _ => Vec::new(),

@@ -50,7 +50,9 @@ Children go with their parents, except `dynamic` ones, which only start there.
 
 ## Animation
 
-`model hero animation "idle"` repeats a clip of the model. `model hero graph moves` follows an
+`model hero animation "idle"` repeats a clip of the model. That needs no skeleton: whatever nodes the
+clips of a glTF file move, such as doors or wheels, move in the game. Only shapes of faces (morph
+targets) stay as they are for now. `model hero graph moves` follows an
 animation graph instead: an asset of the kind `animation`, a JSON file with the ending `.bsanim`.
 Scripts say what is going on, and the graph decides which clips play and how they go over into each
 other.
@@ -90,8 +92,14 @@ end
 - States hold a clip, a blend space over one or two values, or another machine. Later layers go on
   top of the first, for all joints or by a `mask`. The fields are those of
   [graph_def.rs](../../../../platform/animation-core/src/graph_def.rs).
-- Clips are those of the model. A graph that does not fit a model it is used with is refused when the
-  level loads, also in prefabs.
+- Clips are those of the model. `"file": "../moves/run.glb"` takes one from another model, by the
+  path from the folder of the graph, and `"clip": "Run_F"` names it if it is called differently
+  there. That file has to be an asset of the level too; the editor adds it with the graph. A clip
+  for another skeleton is converted when the level loads: joints with the same names, whatever the
+  capitals, `_` and a prefix like `mixamorig:`, turn alike, sizes and units may differ, and one
+  figure may rest with its arms out and the other with its arms down. `"joints": { "Pelvis": "hips" }`
+  at the top of the graph pairs names that differ, theirs first.
+- A graph that does not fit a model it is used with is refused when the level loads, also in prefabs.
 - `entity:play_animation` plays a clip over the graph, such as a hit. Without `loop` the graph takes
   over again at the end of the clip, otherwise at `entity:stop_animation()`.
 - With `"root_motion": { "joint": "hips" }` the figure stays in place, and
