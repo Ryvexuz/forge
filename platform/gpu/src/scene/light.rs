@@ -132,7 +132,7 @@ pub(super) struct Tile {
     pub matrix: [f32; 16],
     /// Metres per texel at one metre.
     pub texel: f32,
-    pub eye: Vec3,
+    eye: Vec3,
     axes: [Vec3; 3],
     tan: f32,
     range: f32,

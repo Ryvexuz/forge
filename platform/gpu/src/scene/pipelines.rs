@@ -485,13 +485,6 @@ fn module(device: &wgpu::Device, name: &str) -> wgpu::ShaderModule {
 
 /// The text of a module in [`SHADERS`].
 pub(super) fn source(name: &str) -> &'static str {
-    if let Ok(dir) = std::env::var("FORGE_SHADERS") {
-        let list = std::fs::read_to_string(format!("{dir}/list")).unwrap();
-        let line = list.lines().find(|l| l.split('|').next() == Some(name)).unwrap_or_else(|| panic!("no {name}"));
-        let mut text = String::new();
-        for part in line.split('|').skip(1) { text += &std::fs::read_to_string(format!("{dir}/{part}")).unwrap(); text += "\n"; }
-        return Box::leak(text.into_boxed_str());
-    }
     let found = SHADERS.iter().find(|(label, _)| *label == name);
     found.unwrap_or_else(|| panic!("no shader {name}")).1
 }

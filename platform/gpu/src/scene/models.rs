@@ -241,36 +241,6 @@ pub(super) struct Drawn {
     key: ModelKey,
 }
 
-/// Which draws come first. What lies behind the ones before it costs the card little.
-#[derive(Clone, Copy)]
-pub(super) enum Order {
-    AsGiven,
-    /// What is nearest to a place.
-    From(Vec3),
-    /// What light from this direction meets first.
-    Toward(Vec3),
-}
-
-fn probe() -> f32 {
-    static P: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *P.get_or_init(|| std::env::var("RANK").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0))
-}
-
-impl Order {
-    /// Less for what comes first.
-    fn rank(self, d: &Drawn) -> f32 {
-        let (center, extra) = (d.center, probe() * d.radius);
-        match self {
-            Self::AsGiven => 0.0,
-            Self::From(eye) => {
-                let gap = super::sub(center, eye);
-                super::dot(gap, gap).sqrt() + extra
-            }
-            Self::Toward(light) => extra - super::dot(center, light),
-        }
-    }
-}
-
 pub(super) struct ModelBatch {
     drawn: u32,
     pub instances: Range<u32>,
@@ -595,18 +565,13 @@ impl Models {
         stage: Stage,
         all: &[Drawn],
         chosen: impl Iterator<Item = u32>,
-        order: Order,
+        ordered: bool,
         stream: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
         let same = |d: &Drawn| (d.key, d.slot, d.part, d.indices, d.posed);
         let mut chosen: Vec<u32> = chosen.collect();
-        let grouped = !matches!(order, Order::AsGiven);
-        if grouped {
-            chosen.sort_by(|&a, &b| {
-                let (a, b) = (&all[a as usize], &all[b as usize]);
-                let nearer = || order.rank(a).total_cmp(&order.rank(b));
-                same(a).cmp(&same(b)).then_with(nearer)
-            });
+        if !ordered {
+            chosen.sort_by_key(|&i| same(&all[i as usize]));
         }
         let mut out: Vec<ModelBatch> = Vec::new();
         for i in chosen {
@@ -627,10 +592,6 @@ impl Models {
                     });
                 }
             }
-        }
-        if grouped && probe() < 5.0 {
-            let rank = |batch: &ModelBatch| order.rank(&all[batch.drawn as usize]);
-            out.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
         }
         out
     }

@@ -15,7 +15,7 @@ use super::light::{
 use super::loading::{LoadedModel, ModelLoader};
 use super::marks::{Canvas, Marks, Mask, covered};
 use super::model::{Model, Picture, half_box, pack_direction, sphere, stretch, turned_box};
-use super::models::{Drawn, ModelBatch, ModelId, Models, Order, Shelved};
+use super::models::{Drawn, ModelBatch, ModelId, Models, Shelved};
 use super::particles::{Cloud, Layer, Particles, PictureId, Scene};
 use super::pipelines::{
     COMPACT, DEPTH, DISTANCE, HDR, Layouts, ModelPipelines, OCCLUSION, Pipelines, SAMPLES, SHADOW,
@@ -1270,7 +1270,7 @@ impl SceneRenderer {
                         Stage::Shadow,
                         &solids,
                         models,
-                        Order::Toward(sun),
+                        false,
                         &mut rows,
                     ),
                     ground: Grounds::batch(&spreads, |c, r| map.holds(c, r), &mut pieces),
@@ -1295,7 +1295,7 @@ impl SceneRenderer {
                         Stage::Shadow,
                         &solids,
                         models.map(|(at, _)| at),
-                        Order::From(tile.eye),
+                        false,
                         &mut rows,
                     ),
                     ground: Grounds::batch(&spreads, |c, r| tile.holds(c, r), &mut pieces),
@@ -1306,7 +1306,6 @@ impl SceneRenderer {
         let items = || loaded.items.iter().chain(&moving).filter(visible);
         let solid = batch(items().filter(casts), &mut stream);
         let ground = Grounds::batch(&spreads, |c, r| view.sees(c, r), &mut pieces);
-        let near = Order::From(view.eye);
         let seen = |wanted: fn(&Drawn) -> bool| seen_by(&placed, &view, wanted);
         let upright = |d: &Drawn| !d.blended && !d.through;
         let (scene_stage, mesh_pipeline) = match &self.pipelines.wire {
@@ -1315,18 +1314,18 @@ impl SceneRenderer {
         };
         let solid_models =
             self.models
-                .batch(gpu, scene_stage, &placed, seen(upright), near, &mut rows);
+                .batch(gpu, scene_stage, &placed, seen(upright), false, &mut rows);
         let deep_models = {
             let seen = seen_by(&solids, &view, |_| true);
             self.models
-                .batch(gpu, Stage::Depth, &solids, seen, near, &mut rows)
+                .batch(gpu, Stage::Depth, &solids, seen, false, &mut rows)
         };
         let clear_models = self.models.batch(
             gpu,
             scene_stage,
             &placed,
             seen(|d| d.through),
-            near,
+            false,
             &mut rows,
         );
         let mut outlined: Vec<Option<Outlined>> = Vec::new();
@@ -1344,7 +1343,7 @@ impl SceneRenderer {
                 models: [Stage::MarkAll, Stage::MarkSeen].map(|stage| {
                     let chosen = chosen.iter().copied();
                     self.models
-                        .batch(gpu, stage, &placed, chosen, near, &mut rows)
+                        .batch(gpu, stage, &placed, chosen, false, &mut rows)
                 }),
                 world: batch(items.into_iter(), &mut stream),
                 area,
@@ -1396,14 +1395,9 @@ impl SceneRenderer {
                 });
                 runs.push(VeilBatch {
                     world: append(world, &mut stream),
-                    models: self.models.batch(
-                        gpu,
-                        scene_stage,
-                        &placed,
-                        models,
-                        Order::AsGiven,
-                        &mut rows,
-                    ),
+                    models: self
+                        .models
+                        .batch(gpu, scene_stage, &placed, models, true, &mut rows),
                     cloud,
                 });
             }
