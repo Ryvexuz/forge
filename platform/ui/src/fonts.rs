@@ -1,7 +1,9 @@
 //! Bundled fonts, and a way to find a system font for everything they lack.
 //!
 //! Inter and JetBrains Mono are part of the program (both SIL OFL 1.1, licence
-//! texts in `assets/fonts`). Together they cover Latin, Greek and Cyrillic.
+//! texts in `assets/fonts`). Together they cover Latin, Greek and Cyrillic. The
+//! code font is the one without ligatures: `!=` has to look like the two
+//! characters it is, with room for the caret between them.
 //! Chinese, Japanese and Korean fonts are far too large to bundle, so the first
 //! character that needs one makes [`SystemFonts`] look for an installed font.
 
@@ -19,7 +21,7 @@ use crate::theme;
 pub const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 pub const INTER_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
 pub const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
-pub const JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+pub const JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMonoNL-Regular.ttf");
 
 /// Every font family the theme uses.
 pub fn families() -> [FontFamily; 4] {

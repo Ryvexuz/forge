@@ -150,6 +150,30 @@ fn the_bundled_fonts_have_every_character_the_controls_use() {
     }
 }
 
+#[test]
+fn code_shows_the_characters_that_were_typed() {
+    let ctx = studio_ui::Context::default();
+    studio_ui::install(&ctx, Theme::Dark);
+    ctx.run_ui(Default::default(), |_| {})
+        .drop_without_applying_deltas();
+    // Twelve whole pixels a character, so each one is drawn at the same place
+    // within a pixel.
+    let font = studio_ui::FontId::monospace(20.0);
+    let glyphs = |text: &str| {
+        let galley =
+            ctx.fonts_mut(|view| view.layout_no_wrap(text.into(), font.clone(), Color32::WHITE));
+        let row = galley.rows[0].glyphs.iter();
+        row.map(|glyph| glyph.uv_rect).collect::<Vec<_>>()
+    };
+    for text in ["!=", "####", "=>", "->", "==", "<=", "&&", "//", "www"] {
+        let one_by_one: Vec<_> = text
+            .chars()
+            .flat_map(|character| glyphs(&character.to_string()))
+            .collect();
+        assert_eq!(glyphs(text), one_by_one, "{text} changes its shape");
+    }
+}
+
 /// Needs a font with Chinese, Japanese and Korean, which Linux desktops and
 /// Windows have. Without one the test says so and checks nothing.
 #[test]
