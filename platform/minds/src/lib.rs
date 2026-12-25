@@ -20,6 +20,6 @@ pub use def::{Again, Does, Goal, Join, MindDef, NodeDef, Score, Service, Shape, 
 pub use edit::Taken;
 pub use file::{MAX_FILE_BYTES, MIND_FORMAT, MIND_VERSION};
 pub use run::{Body, Mind, Plan, Shown, Status};
-pub use senses::{Hearing, Known, News, Noise, Seen, Senses, SensesDef, Sight};
+pub use senses::{Hearing, Known, LOOKS, News, Noise, Seen, Senses, SensesDef, Sight};
 pub use spots::{Spot, SpotsDef, best_spot};
 pub use test::{Measure, Op, Test};

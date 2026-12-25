@@ -7,7 +7,7 @@
 //! Only the computer that decides about an entity thinks for it, which is the server for what
 //! everybody sees. Minds are not saved: they begin anew from what is known.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use foundation::quat::Quat;
@@ -20,8 +20,8 @@ use game_script::{
 };
 use live_link::level_document::{self, AssetKind, Components};
 use minds::{
-    Body, Does, Goal, Hearing, Measure, Mind, MindDef, News, Noise, Plan, Seen, Senses, SensesDef,
-    Sight, Spot, SpotsDef, Status, Value, best_spot,
+    Body, Does, Goal, Hearing, LOOKS, Measure, Mind, MindDef, News, Noise, Plan, Seen, Senses,
+    SensesDef, Sight, Spot, SpotsDef, Status, Value, best_spot,
 };
 
 use super::project::{LoadedLevel, neighbour};
@@ -30,6 +30,12 @@ use super::walk::GoalTo;
 
 /// Everybody looks around once in so many steps, and not all in the same one.
 const LOOK_EVERY: u64 = 6;
+/// How many looks at others everybody together has in a step. In a crowd each has fewer, and takes
+/// longer to get through all.
+const MOST_LOOKS: usize = 300;
+/// How many begin to think in one step. The rest of a crowd that arrives at once begins later,
+/// because all of them look for a first place to go to.
+const MOST_BEGIN: usize = 48;
 /// Seconds after which it is worked out again whether a way leads somewhere.
 const WAY_AGAIN: f64 = 1.0;
 /// How far up the head is, in parts of the way from the middle to the top.
@@ -86,10 +92,55 @@ struct Thinker {
     said: BTreeSet<String>,
 }
 
+/// Things by where they are along the ground, to find those near a place without asking all.
+#[derive(Debug)]
+struct Around<T>(HashMap<[i32; 2], Vec<(Vec3, T)>>);
+
+impl<T> Default for Around<T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<T: Copy> Around<T> {
+    /// Metres along a side of a cell.
+    const CELL: f32 = 8.0;
+
+    fn put(&mut self, at: Vec3, what: T) {
+        let cell = [at.x, at.z].map(|v| (v / Self::CELL).floor() as i32);
+        self.0.entry(cell).or_default().push((at, what));
+    }
+
+    /// All within `reach` metres along the ground, in the order of `key`.
+    fn near<K: Ord>(&self, at: Vec3, reach: f32, key: impl Fn(&T) -> K) -> Vec<(Vec3, T)> {
+        let span = |v: f32| {
+            let cell = |v: f32| (v / Self::CELL).floor() as i32;
+            cell(v - reach)..=cell(v + reach)
+        };
+        let mut out = Vec::new();
+        for x in span(at.x) {
+            for z in span(at.z) {
+                let all = self.0.get(&[x, z]).into_iter().flatten();
+                let near = all.filter(|(there, _)| (there.x - at.x).hypot(there.z - at.z) <= reach);
+                out.extend(near.copied());
+            }
+        }
+        out.sort_by_key(|(_, what)| key(what));
+        out
+    }
+}
+
+/// Where those with one mind stand, and with `true` where they go.
+type Taken = Around<(EntityId, bool)>;
+
 #[derive(Debug)]
 pub(super) struct Minds {
     all: BTreeMap<EntityId, Thinker>,
     noises: Vec<Noise>,
+    /// By the asset of their mind, as far as somebody has asked in this step.
+    taken: HashMap<String, Taken>,
+    /// How many began to think in this step.
+    begun: usize,
     /// Seconds since the start.
     now: f64,
     steps: u64,
@@ -102,6 +153,8 @@ impl Minds {
         Self {
             all: BTreeMap::new(),
             noises: Vec::new(),
+            taken: HashMap::new(),
+            begun: 0,
             now: 0.0,
             steps: 0,
             seed,
@@ -407,6 +460,8 @@ impl World {
         }
         self.minds.now += STEP;
         self.minds.steps += 1;
+        self.minds.taken.clear();
+        self.minds.begun = 0;
         let ids: Vec<EntityId> = self.minds.all.keys().copied().collect();
         self.use_senses(&ids, &noises, scripts);
         for id in ids {
@@ -416,10 +471,13 @@ impl World {
 
     fn use_senses(&mut self, ids: &[EntityId], noises: &[Noise], scripts: &mut ScriptRuntime) {
         // Those with a tag, for all who look out for them in this step.
-        let mut tagged: BTreeMap<String, Vec<Seen>> = BTreeMap::new();
+        let mut tagged: BTreeMap<String, Around<Seen>> = BTreeMap::new();
         let (steps, now) = (self.minds.steps, self.minds.now);
+        let looks = |id: EntityId| (steps + id).is_multiple_of(LOOK_EVERY);
+        let lookers = ids.iter().filter(|id| looks(**id)).count();
+        let most = (MOST_LOOKS / lookers.max(1)).clamp(2, LOOKS);
         for &id in ids {
-            let looks = (steps + id).is_multiple_of(LOOK_EVERY);
+            let looks = looks(id);
             if !looks && noises.is_empty() {
                 continue;
             }
@@ -450,25 +508,32 @@ impl World {
                     if tagged.contains_key(tag) {
                         continue;
                     }
-                    let all = self.entities.tagged(tag);
-                    let seen = all.filter_map(|entity| {
-                        let there = self.stature(entity)?;
-                        Some(Seen {
-                            entity,
-                            at: there.middle,
-                            up: there.up * HEAD,
-                        })
-                    });
-                    let seen: Vec<Seen> = seen.collect();
+                    let mut seen = Around::default();
+                    for entity in self.entities.tagged(tag) {
+                        if let Some(there) = self.stature(entity) {
+                            let new = Seen {
+                                entity,
+                                at: there.middle,
+                                up: there.up * HEAD,
+                            };
+                            seen.put(there.middle, new);
+                        }
+                    }
                     tagged.insert(tag.clone(), seen);
                 }
+                // Whoever is seen already stays so a little further out.
+                let reach = def
+                    .sight
+                    .map_or(0.0, |sight| sight.range.max(sight.near) * 1.2);
                 let mut others: Vec<Seen> = Vec::new();
                 for tag in &def.of {
-                    let near = tagged.get(tag).into_iter().flatten();
+                    let near = tagged.get(tag);
+                    let near = near.map(|all| all.near(own.eyes(), reach, |seen| seen.entity));
+                    let near = near.into_iter().flatten().map(|(_, seen)| seen);
                     let new = near.filter(|seen| seen.entity != id);
                     // Somebody can have two of the tags.
                     let known = others.len();
-                    others.extend(new.copied());
+                    others.extend(new);
                     if known > 0 {
                         others.sort_by_key(|seen| seen.entity);
                         others.dedup_by_key(|seen| seen.entity);
@@ -476,7 +541,7 @@ impl World {
                 }
                 let eyes = (own.eyes(), self.ahead(id));
                 let clear = |from, to, other| self.clear(from, to, &things, Some(other));
-                let time = (now, LOOK_EVERY as f32 * STEP as f32);
+                let time = (now, LOOK_EVERY as f32 * STEP as f32, most);
                 news.extend(senses.look(&def, eyes, time, others, clear));
             }
             self.tell_news(id, own, &senses, &news, scripts);
@@ -554,7 +619,12 @@ impl World {
         let next = thinker.next.take();
         let Some(mut mind) = thinker.mind.take() else {
             if let Some(Some(asset)) = next {
-                self.give_mind(id, asset);
+                if self.minds.begun < MOST_BEGIN {
+                    self.minds.begun += 1;
+                    self.give_mind(id, asset);
+                } else {
+                    thinker.next = Some(Some(asset));
+                }
             }
             return;
         };
@@ -618,21 +688,41 @@ impl World {
         spots.collect()
     }
 
-    /// Where others with the same mind are, and where they go.
-    fn taken(&self, id: EntityId) -> Vec<Vec3> {
-        let own = self.minds.all.get(&id).and_then(|own| own.asset.as_ref());
-        let all = self.minds.all.iter();
-        let others = all.filter(|(other, one)| **other != id && one.asset.as_ref() == own);
-        let mut out = Vec::new();
-        for (&other, _) in others {
-            out.extend(self.stature(other).map(|there| there.feet));
-            if let Some(GoalTo::Target(WalkTarget::Point(to))) =
-                self.walk.goal(other).map(|goal| goal.to)
-            {
-                out.push(to);
+    /// Where others with the same mind are, and where they go, near a place.
+    fn taken(&mut self, id: EntityId, middle: Vec3, reach: f32) -> Vec<Vec3> {
+        let Some(asset) = self.minds.all.get(&id).and_then(|own| own.asset.clone()) else {
+            return Vec::new();
+        };
+        if !self.minds.taken.contains_key(&asset) {
+            let mut taken = Taken::default();
+            for (&other, one) in &self.minds.all {
+                if one.asset.as_ref() != Some(&asset) {
+                    continue;
+                }
+                if let Some(there) = self.stature(other) {
+                    taken.put(there.feet, (other, false));
+                }
+                if let Some(to) = self.heads_for(other) {
+                    taken.put(to, (other, true));
+                }
             }
+            self.minds.taken.insert(asset.clone(), taken);
         }
-        out
+        let near = self.minds.taken[&asset].near(middle, reach, |what| *what);
+        let others = near.into_iter().filter(|(_, (other, _))| *other != id);
+        // Some may have changed their minds since.
+        let others = others.filter(|(at, (other, goes))| {
+            !goes || self.heads_for(*other).is_some_and(|to| to == *at)
+        });
+        others.map(|(at, _)| at).collect()
+    }
+
+    /// The place that somebody walks to, unless that is an entity.
+    fn heads_for(&self, id: EntityId) -> Option<Vec3> {
+        match self.walk.goal(id)?.to {
+            GoalTo::Target(WalkTarget::Point(to)) => Some(to),
+            _ => None,
+        }
     }
 }
 
@@ -751,8 +841,20 @@ impl Doer<'_> {
             arrive: (near > 0.0).then_some(near),
             size: None,
         };
+        let before = self.world.heads_for(self.id);
         match self.world.walk_to(self.id, to, options) {
-            Ok(true) => self.busy(node, Busy::Walks),
+            Ok(true) => {
+                if let WalkTarget::Point(to) = to
+                    && before != Some(to)
+                {
+                    let minds = &mut self.world.minds;
+                    let asset = minds.all.get(&self.id).and_then(|own| own.asset.as_ref());
+                    if let Some(taken) = asset.and_then(|asset| minds.taken.get_mut(asset)) {
+                        taken.put(to, (self.id, true));
+                    }
+                }
+                self.busy(node, Busy::Walks)
+            }
             Ok(false) => self.complain(
                 "cannot walk; it needs `walker` and a collider, and the level `navigation`",
             ),
@@ -931,7 +1033,7 @@ impl Doer<'_> {
         let count = (spots.tries as f32 / share.max(0.25)).ceil() as usize;
         let places = self.world.places(self.id, middle, most, count);
         let taken = match spots.apart > 0.0 {
-            true => self.world.taken(self.id),
+            true => self.world.taken(self.id, middle, most + spots.apart),
             false => Vec::new(),
         };
         let place = |key: &str| self.place(key);

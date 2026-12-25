@@ -133,9 +133,8 @@ pub enum News {
     Forgets(u64),
 }
 
-/// How many a character makes sure of at one look. In a crowd half of them are the nearest, and the
-/// others take turns.
-const MOST_LOOKS: usize = 8;
+/// How many a character should make sure of at one look, if there is time.
+pub const LOOKS: usize = 8;
 
 /// The senses of one character.
 #[derive(Clone, Debug, Default)]
@@ -171,12 +170,13 @@ impl Senses {
     }
 
     /// Looks around from `eyes` towards `ahead`, `dt` seconds after the last time. `clear` says
-    /// whether nothing is between two points but the entity.
+    /// whether nothing is between two points but the entity, and is asked for at most `most` others:
+    /// half of them are the nearest, and the rest take turns.
     pub fn look(
         &mut self,
         def: &SensesDef,
         (eyes, ahead): (Vec3, Vec3),
-        (now, dt): (f64, f32),
+        (now, dt, most): (f64, f32, usize),
         others: impl IntoIterator<Item = Seen>,
         mut clear: impl FnMut(Vec3, Vec3, u64) -> bool,
     ) -> Vec<News> {
@@ -203,7 +203,7 @@ impl Senses {
                 near.push((far, other));
             }
         }
-        for (_, later) in self.take_turns(&mut near) {
+        for (_, later) in self.take_turns(&mut near, most.max(2)) {
             // Nobody looked, so it goes on as before.
             if let Some(known) = self.known.get_mut(&later.entity)
                 && (known.seen || !known.noticed())
@@ -260,17 +260,17 @@ impl Senses {
     }
 
     /// Leaves those that are looked at now, and returns the others.
-    fn take_turns(&mut self, near: &mut Vec<(f32, Seen)>) -> Vec<(f32, Seen)> {
-        if near.len() <= MOST_LOOKS {
+    fn take_turns(&mut self, near: &mut Vec<(f32, Seen)>, most: usize) -> Vec<(f32, Seen)> {
+        if near.len() <= most {
             return Vec::new();
         }
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut rest = near.split_off(MOST_LOOKS / 2);
+        let mut rest = near.split_off(most / 2);
         rest.sort_by_key(|(_, seen)| seen.entity);
         let next = rest.partition_point(|(_, seen)| seen.entity <= self.turn);
         let turn = next % rest.len();
         rest.rotate_left(turn);
-        near.extend(rest.drain(..MOST_LOOKS / 2));
+        near.extend(rest.drain(..most - most / 2));
         self.turn = near.last().map_or(0, |(_, seen)| seen.entity);
         rest
     }
@@ -343,9 +343,13 @@ mod tests {
     fn look(senses: &mut Senses, now: f64, others: &[Seen], wall: bool) -> Vec<News> {
         let eyes = (Vec3::new(0.0, 1.7, 0.0), AHEAD);
         let all = others.iter().copied();
-        senses.look(&SensesDef::default(), eyes, (now, 0.1), all, |_, _, _| {
-            !wall
-        })
+        senses.look(
+            &SensesDef::default(),
+            eyes,
+            (now, 0.1, LOOKS),
+            all,
+            |_, _, _| !wall,
+        )
     }
 
     #[test]
@@ -362,7 +366,7 @@ mod tests {
         let mut asked = 0;
         let mut look = |senses: &mut Senses, step: u32, hidden: u64| {
             let mut most = 0;
-            let time = (f64::from(step) * 0.1, 0.1);
+            let time = (f64::from(step) * 0.1, 0.1, LOOKS);
             let news = senses.look(
                 &def,
                 (Vec3::ZERO, AHEAD),
@@ -386,7 +390,7 @@ mod tests {
             lost.extend(look(&mut senses, step, 57));
         }
         assert_eq!(lost, [News::Lost(57)]);
-        assert!(asked <= 2 * MOST_LOOKS, "{asked}");
+        assert!(asked <= 2 * LOOKS, "{asked}");
     }
 
     #[test]

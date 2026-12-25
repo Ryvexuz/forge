@@ -76,6 +76,9 @@ impl Bounds {
     }
 }
 
+/// Where a track is, which way is up there, and how strong it is.
+pub type TrackPoint = (Vec3, Vec3, f32);
+
 /// The host side of [`HeadlessGame`]: the level, the screen, saved values and the log.
 #[derive(Debug)]
 pub struct World {
@@ -130,7 +133,7 @@ pub struct World {
     /// Minds that scripts gave to entities.
     pub minds: BTreeMap<EntityId, String>,
     /// Tracks with their places, how strong they are there, and whether they are finished.
-    pub tracks: BTreeMap<u64, (TrackRequest, Vec<(Vec3, Vec3, f32)>, bool)>,
+    pub tracks: BTreeMap<u64, (TrackRequest, Vec<TrackPoint>, bool)>,
     /// Looks that scripts gave to entities, and whether everybody is to see them.
     pub looks: Vec<(EntityId, Look, bool)>,
     pub effect_changes: Vec<(u64, EffectChange, bool)>,
