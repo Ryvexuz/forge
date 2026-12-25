@@ -401,6 +401,23 @@ wind and gravity, and hit its physics shapes. *View, Moving Effects* (V) lets th
 Effects decide nothing. Every computer moves its own particles, a dedicated server has none, and
 whoever joins later sees those that go on.
 
+
+## Decals
+
+A decal is a mark that lies on whatever is there: a bullet hole, a burn, a poster, a puddle, the track of
+a tyre. Its file ([format](../../../../platform/decals/docs/DECALS.md)) says which pictures it has, how
+large it is, what takes it and how long it stays. The level puts one up with `decal` on an entity, which
+points down at first; turned by 90 degrees about X it hangs on a wall.
+
+Scripts leave marks with `decals.place`. A mark that says what it is `on` goes along with that and is
+gone when that is destroyed. Its place is kept in the space of the entity, so it stays where it was made
+when a crate falls over. Of every kind there are as many as its file allows, then the oldest makes room.
+
+As with effects, a mark that server code makes shows for everybody, also for those who come later and
+for things that come back into sight. Whoever steers sees a mark from `control` at once. Tracks belong
+to one computer: scripts draw them in `frame_update` from what `entity:wheels()` or the feet of a figure
+say. Marks and tracks are not in saved games.
+
 ## Menus and displays
 
 Studio makes and edits them ([menu-screen](../../menu-screen/src/lib.rs)): *Create, Menu or Display…* in

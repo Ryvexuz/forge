@@ -812,6 +812,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "decal-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "decals",
+ "effect-screen",
+ "foundation",
+ "game-runtime",
+ "gpu",
+ "live-link",
+ "preview-stage",
+ "studio-ui",
+]
+
+[[package]]
 name = "decals"
 version = "0.1.0"
 dependencies = [
@@ -1509,6 +1524,7 @@ dependencies = [
  "agent-api",
  "animation-core",
  "asset-db",
+ "decals",
  "foundation",
  "game-runtime",
  "game-script",
@@ -1547,6 +1563,7 @@ dependencies = [
  "animation-core",
  "asset-db",
  "audio-device",
+ "decals",
  "destruction-kit",
  "foundation",
  "game-audio",
@@ -2180,6 +2197,8 @@ name = "level-screen"
 version = "0.1.0"
 dependencies = [
  "asset-db",
+ "decal-screen",
+ "decals",
  "effect-screen",
  "foundation",
  "game-editor",

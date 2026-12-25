@@ -9,6 +9,8 @@ description = "The level editor as a screen of Studio: objects, 3D view, propert
 
 [dependencies]
 asset-db = { path = "../../../core/asset-db" }
+decal-screen = { path = "../decal-screen" }
+decals = { path = "../../../platform/decals" }
 effect-screen = { path = "../effect-screen" }
 foundation = { path = "../../../core/foundation" }
 game-editor = { path = "../game-editor" }

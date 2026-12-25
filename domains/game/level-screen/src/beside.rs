@@ -1,9 +1,10 @@
 //! Files with an editor of their own that are open beside the level, each in a
-//! panel: animation graphs, sound banks, particle effects and menus.
+//! panel: animation graphs, sound banks, particle effects, decals and menus.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use decal_screen::DecalScreen;
 use effect_screen::EffectScreen;
 use game_editor::session::Session;
 use graph_screen::GraphScreen;
@@ -23,6 +24,7 @@ pub enum Editor {
     Graph(Box<GraphScreen>),
     Bank(Box<SoundScreen>),
     Effect(Box<EffectScreen>),
+    Decal(Box<DecalScreen>),
     Menu(Box<MenuScreen>),
 }
 
@@ -33,6 +35,7 @@ macro_rules! each {
             Editor::Graph($screen) => $call,
             Editor::Bank($screen) => $call,
             Editor::Effect($screen) => $call,
+            Editor::Decal($screen) => $call,
             Editor::Menu($screen) => $call,
         }
     };
@@ -51,6 +54,9 @@ impl Editor {
             }
             Some(AssetKind::Effect) => {
                 Self::Effect(Box::new(EffectScreen::open(session.root(), path)?))
+            }
+            Some(AssetKind::Decal) => {
+                Self::Decal(Box::new(DecalScreen::open(session.root(), path)?))
             }
             Some(AssetKind::Screen) => {
                 Self::Menu(Box::new(MenuScreen::open(session.root(), path)?))
@@ -89,6 +95,7 @@ impl Editor {
             Self::Graph(graph) => graph.trial().scene(),
             Self::Bank(_) | Self::Menu(_) => None,
             Self::Effect(effect) => effect.trial().scene(),
+            Self::Decal(decal) => decal.trial().scene(),
         }
     }
 
@@ -224,6 +231,7 @@ impl Beside {
         ui.push_id(path, |ui| match editor {
             Editor::Graph(graph) => graph.show(ui, of(AssetKind::Model), picture),
             Editor::Effect(effect) => effect.show(ui, of(AssetKind::Texture), picture),
+            Editor::Decal(decal) => decal.show(ui, of(AssetKind::Texture), picture),
             Editor::Menu(menu) => {
                 let available = Available {
                     pictures: of(AssetKind::Texture),

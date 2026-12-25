@@ -9,6 +9,7 @@ description = "Undoable game level editor, isolated PIE session, visual scriptin
 [dependencies]
 animation-core = { path = "../../../platform/animation-core" }
 asset-db = { path = "../../../core/asset-db" }
+decals = { path = "../../../platform/decals" }
 foundation = { path = "../../../core/foundation" }
 live-link = { path = "../../../core/live-link" }
 game-runtime = { path = "../game-runtime" }

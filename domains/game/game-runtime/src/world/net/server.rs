@@ -19,7 +19,7 @@ use super::super::goals;
 use super::super::input::InputMap;
 use super::super::map::{Area, Cell, Home, cell_of};
 use super::super::project::LoadedLevel;
-use super::super::state::World;
+use super::super::state::{STEP, World};
 use super::apart::Apart;
 use super::party::{Acting, FIRST_PLAYER, NewMusic, Party, Sleep};
 use super::past::{Past, Sight};
@@ -510,7 +510,7 @@ impl Server {
 
     /// Seconds from the start of the level to the end of the current step.
     pub fn time(&self) -> f64 {
-        f64::from(self.step - self.round_start) * super::super::state::STEP
+        f64::from(self.step - self.round_start) * STEP
     }
 
     pub fn stats(&self) -> game_net::PeerStats {

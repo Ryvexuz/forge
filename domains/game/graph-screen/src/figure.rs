@@ -293,6 +293,8 @@ impl Trial {
                 pose: self.pose(),
             }),
             effects: Vec::new(),
+            decals: Vec::new(),
+            tracks: Vec::new(),
             pictures: Vec::new(),
         })
     }

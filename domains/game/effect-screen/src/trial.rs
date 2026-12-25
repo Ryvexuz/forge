@@ -82,7 +82,8 @@ impl Light {
         ("Night", Self::Night),
     ];
 
-    fn around(self) -> (Sky, Sun) {
+    /// The sky and the sun of it.
+    pub fn around(self) -> (Sky, Sun) {
         let (sky, sun) = (Sky::default(), Sun::default());
         let share = match self {
             Self::Day => return (sky, sun),
@@ -400,6 +401,8 @@ impl Trial {
                 running,
                 part: (self.left / STEP).clamp(0.0, 1.0) as f32,
             }],
+            decals: Vec::new(),
+            tracks: Vec::new(),
             pictures: (self.pictures.iter())
                 .map(|(path, picture)| (path.as_str(), picture))
                 .collect(),

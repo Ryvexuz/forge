@@ -65,7 +65,7 @@ fn places(game: &Game) -> Vec<Vec3> {
     all
 }
 
-fn say(game: &mut Game, name: &str) {
+pub fn say(game: &mut Game, name: &str) {
     let event = Event {
         name: name.to_owned(),
         data: None,

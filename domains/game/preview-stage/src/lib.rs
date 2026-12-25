@@ -13,7 +13,9 @@ mod sheet;
 pub use extent::{Extent, Floor, LOOK_STEP, extent};
 pub use sheet::{Sheet, SheetStage};
 
-use game_runtime::world::{self, Model, Show, ShownEffect, ShownModel, ShownPose, lamps_of};
+use game_runtime::world::{
+    self, Model, Show, ShownDecal, ShownEffect, ShownModel, ShownPose, ShownTrack, lamps_of,
+};
 use gpu::scene::{Detail, SceneRenderer};
 use live_link::level_document::{Sky, Sun, Terrain};
 use studio_ui::egui::WidgetInfo;
@@ -110,7 +112,9 @@ pub struct Scene<'a> {
     pub ground: Option<&'a Terrain>,
     pub figure: Option<Figure<'a>>,
     pub effects: Vec<ShownEffect<'a>>,
-    /// For the effects, by the names that they give them.
+    pub decals: Vec<ShownDecal<'a>>,
+    pub tracks: Vec<ShownTrack<'a>>,
+    /// For the effects and decals, by the names that they give them.
     pub pictures: Vec<(&'a str, &'a Arc<gpu::scene::Picture>)>,
 }
 
@@ -208,6 +212,8 @@ impl PreviewStage {
                 far: Vec::new(),
                 lights: lamps_of(&scene.effects).collect(),
                 effects: scene.effects.clone(),
+                decals: scene.decals.clone(),
+                tracks: scene.tracks.clone(),
                 finishing: world::Finishing::default(),
             };
             let target = self.target.view(output, size, "Preview");

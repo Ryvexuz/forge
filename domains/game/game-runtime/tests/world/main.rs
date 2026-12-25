@@ -5,6 +5,7 @@ mod balance;
 mod banks;
 mod breaking;
 mod carry;
+mod decals;
 mod effects;
 mod feet;
 mod graphs;
