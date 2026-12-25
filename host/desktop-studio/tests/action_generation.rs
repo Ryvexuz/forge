@@ -4,6 +4,7 @@ mod workspace_bin;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -490,6 +491,15 @@ fn a_ready_movie_does_not_recreate_a_parent_moved_after_encoding() {
     let job = app.start_mp4_export(&parent.join("reel.mp4"), 1).unwrap();
     ready(&mut app, job);
     let moved = tmp.0.join("moved");
+    if cfg!(windows) {
+        // The staged files are held open, so Windows keeps their parent in place.
+        let refused = fs::rename(&parent, &moved).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+        app.step_and_render().unwrap();
+        assert!(parent.join("reel.mp4").is_file());
+        assert!(app.workspace.context.doc.db.get_by_uri(REEL).is_some());
+        return;
+    }
     fs::rename(&parent, &moved).unwrap();
     app.step_and_render().unwrap();
     assert!(!parent.exists());
@@ -692,6 +702,15 @@ fn a_ready_package_cannot_publish_from_a_replaced_staging_folder() {
         .unwrap()
         .path();
     let detached = tmp.0.join("detached");
+    if cfg!(windows) {
+        // The staged files are held open, so Windows keeps their folder in place.
+        let refused = fs::rename(&stage, &detached).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+        app.step_and_render().unwrap();
+        assert!(game.is_dir(), "{}", app.mode_status);
+        tmp.no_staging();
+        return;
+    }
     fs::rename(&stage, &detached).unwrap();
     fs::create_dir(&stage).unwrap();
     // Even the exact same verified members do not authorize use of this folder.
