@@ -503,7 +503,7 @@ mod tests {
     use super::*;
     use crate::clip::{SampledClip, SampledJointTrack, TrackKeys};
     use crate::math::{Mat4, Quat};
-    use crate::motion::RootMotionDef;
+    use crate::motion::{Keys, RootMotionDef, Use};
     use crate::skeleton::Joint;
 
     /// Numbers that look random, from 0 to 1.
@@ -576,7 +576,16 @@ mod tests {
         let clips: Vec<BoundClip> = [("a", 61.3, false), ("b", 0.2, false), ("c", 33.0, true)]
             .map(|(name, seconds, looping)| {
                 let clip = wander(name, seconds, dice);
-                BoundClip::new(&clip, &skeleton, looping, &[], Some(&root)).unwrap()
+                let keys = Keys::new(&clip, &skeleton, Some(&root)).unwrap();
+                let usage = Use {
+                    name,
+                    duration: clip.duration,
+                    looping,
+                    markers: &[],
+                    root: Some(&root),
+                    mirror: None,
+                };
+                BoundClip::new(&keys, &skeleton, &usage).unwrap()
             })
             .into();
         Moments::new(&skeleton, &clips, &[2, 0, 1], vec![2], Weights { way: 1.0 }).unwrap()

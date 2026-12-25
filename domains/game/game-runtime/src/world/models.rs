@@ -12,7 +12,7 @@ use animation_core::feet::{Feet, Footing};
 use animation_core::figure::Figure;
 use animation_core::figure::flinch::Flinch;
 use animation_core::graph::AnimGraph;
-use animation_core::graph_def::GraphDef;
+use animation_core::graph_def::{ClipDef, GraphDef};
 use animation_core::math::Mat4;
 use animation_core::skeleton::Pose;
 use foundation::json::{JsonValue, parse_json};
@@ -1204,8 +1204,19 @@ impl Rig {
         mut other: impl FnMut(&str) -> Result<Arc<Self>, String>,
     ) -> Result<Self, String> {
         let mut out = self.clone();
-        for def in &graph.clips {
+        // A clip that is used twice, such as once mirrored, is in memory once.
+        let mut again: Vec<(&str, &str)> = Vec::new();
+        for (i, def) in graph.clips.iter().enumerate() {
             let named = def.clip.as_ref().unwrap_or(&def.name);
+            let same = |other: &&ClipDef| {
+                other.file == def.file && other.clip.as_ref().unwrap_or(&other.name) == named
+            };
+            if let Some(first) = graph.clips[..i].iter().find(same)
+                && def.name != *named
+            {
+                again.push((&first.name, &def.name));
+                continue;
+            }
             let in_clip = |e: String| format!("clip `{}`: {e}", def.name);
             let from = match &def.file {
                 Some(file) => other(file).map_err(in_clip)?,
@@ -1221,6 +1232,12 @@ impl Rig {
             out.0.clips.push(clip);
         }
         out.0.pack().map_err(|e| e.to_string())?;
+        for (first, name) in again {
+            let mut clip = out.0.clips[out.find(first)?].clone();
+            name.clone_into(&mut clip.name);
+            out.0.clips.retain(|known| known.name != name);
+            out.0.clips.push(clip);
+        }
         Ok(out)
     }
 

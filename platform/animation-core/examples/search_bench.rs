@@ -94,12 +94,13 @@ fn takes(minutes: usize) -> Vec<SampledClip> {
     (0..minutes).map(minute).collect()
 }
 
-fn graph(clips: &[SampledClip], every: f64) -> Result<Arc<AnimGraph>, AnimError> {
+fn graph(clips: &[SampledClip], every: f64, mirrored: bool) -> Result<Arc<AnimGraph>, AnimError> {
     let mut search = SearchDef::new("move", ["x", "z"]);
     search.clips = clips.iter().map(|clip| clip.name.clone()).collect();
     search.joints = vec!["j8".into(), "j16".into()];
     search.turn = Some("turn".into());
     search.every = every;
+    search.mirrored = mirrored;
     let float = |name: &str| ParameterDef {
         name: name.into(),
         kind: ParameterKind::Float {
@@ -112,6 +113,7 @@ fn graph(clips: &[SampledClip], every: f64) -> Result<Arc<AnimGraph>, AnimError>
         file: None,
         clip: None,
         looping: false,
+        mirror: false,
         events: Vec::new(),
         sync_markers: Vec::new(),
     };
@@ -144,6 +146,8 @@ fn graph(clips: &[SampledClip], every: f64) -> Result<Arc<AnimGraph>, AnimError>
             vertical: false,
             rotation: true,
         }),
+        // Nothing here has another side, and what is in the middle is as much work.
+        sides: [("j0".to_owned(), "j0".to_owned())].into(),
         ..GraphDef::default()
     };
     AnimGraph::compile(&def, &skeleton()?, clips)
@@ -204,11 +208,12 @@ fn main() -> Result<(), AnimError> {
             after as f64 / 1e6
         );
     }
+    let mirrored = args.iter().any(|arg| arg == "--mirrored");
     let start = Instant::now();
-    let often = graph(&clips, 0.1)?;
+    let often = graph(&clips, 0.1, mirrored)?;
     println!("{minutes} minutes made ready in {:.1?}", start.elapsed());
     let often = measure(&often, characters)?;
-    let seldom = measure(&graph(&clips, 0.2)?, characters)?;
+    let seldom = measure(&graph(&clips, 0.2, mirrored)?, characters)?;
     println!("a step of a character: {often:.2?}, looking half as often {seldom:.2?}");
     // One step in 6 looks, or one in 12.
     println!("a look: {:.1?}", often.saturating_sub(seldom) * 12);

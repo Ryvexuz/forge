@@ -346,6 +346,50 @@ fn a_graph_takes_clips_from_other_files() {
     );
 }
 
+#[test]
+fn a_clip_can_play_with_left_and_right_exchanged() {
+    let other = GRAPH
+        .replace(
+            "{ \"name\": \"idle\" }",
+            "{ \"name\": \"idle\" }, { \"name\": \"other\", \"clip\": \"walk\", \"mirror\": true }",
+        )
+        .replace("\"go\", \"clip\": \"walk\"", "\"go\", \"clip\": \"other\"");
+    let folder = Folder::new("graph-mirrored");
+    files(&folder, GRAPH, &player(), &[]);
+    folder.write("other.bsanim", other.as_bytes());
+    let level = folder.level(
+        "walk",
+        &[MODEL, MOVES, ("other", "other.bsanim")],
+        "entity 1 \"One\"\n  model figure graph moves\nentity 2 \"Two\"\n  model figure graph other\n",
+    );
+    let mut game = start(&level);
+    for id in [1, 2] {
+        let speed = GraphValue::Number(2.0);
+        let world = game.world_mut();
+        world.set_graph_value(id, "speed", speed, true).unwrap();
+    }
+    wait(&mut game, 30);
+    let mut most = 0.0_f32;
+    for _ in 0..30 {
+        step(&mut game);
+        let models = &game.picture().models;
+        let [one, two] = [0, 1].map(|i| &models[i].pose.as_ref().unwrap().joints);
+        // Hips, chest and head, and then the left and the right arm and leg.
+        for (joint, other) in [0, 1, 2, 4, 3, 6, 5].into_iter().enumerate() {
+            for row in 0..3 {
+                for column in 0..4 {
+                    let across = (row == 0) != (column == 0);
+                    let there = one[joint][row][column] * if across { -1.0 } else { 1.0 };
+                    let here = two[other][row][column];
+                    assert!((there - here).abs() < 1e-4, "{joint}: {there} {here}");
+                }
+            }
+        }
+        most = most.max((one[5][1][2] - two[5][1][2]).abs());
+    }
+    assert!(most > 0.3, "both have the same leg ahead: {most}");
+}
+
 /// A door on a hinge that opens by a quarter turn within a second. It has no skin.
 fn hinged_door() -> Vec<u8> {
     let half = std::f32::consts::FRAC_1_SQRT_2;

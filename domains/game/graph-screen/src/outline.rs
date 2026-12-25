@@ -221,6 +221,7 @@ fn clips(
                     name: name.clone(),
                     file: None,
                     looping: true,
+                    mirror: false,
                     events: Vec::new(),
                     sync_markers: Vec::new(),
                 });

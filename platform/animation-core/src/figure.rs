@@ -44,6 +44,9 @@ struct Shape {
     joint: usize,
 }
 
+/// What the names of joints that stand for shapes begin with.
+pub(crate) const SHAPE: &str = "shape ";
+
 /// The joint that holds most of what a shape moves, as a node.
 fn holder(document: &GlbDocument, node: usize, target: usize) -> Option<usize> {
     let known = &document.nodes[node];
@@ -247,7 +250,7 @@ impl Figure {
             let mut parts = mesh.iter().flat_map(|mesh| &mesh.primitives);
             let written = parts.find_map(|part| part.morph_targets.get(target)?.name.clone());
             let name = written.unwrap_or_else(|| format!("shape {target}"));
-            let base = format!("shape {name}");
+            let base = format!("{SHAPE}{name}");
             let mut joint = base.clone();
             let mut copy = 2;
             while !taken.insert(joint.clone()) {
