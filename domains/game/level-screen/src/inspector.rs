@@ -10,8 +10,8 @@ use foundation::vec::Vec3;
 use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, Shapes};
 use game_editor::session::Session;
 use live_link::level_document::{
-    AssetKind, Body, Camera, Collider, Components, LevelDocument, Light, LightKind,
-    MAX_AUTHORED_ENTITY_ID, Model, Script, Shape, Sound, Value,
+    Animation, AssetKind, Body, Camera, Collider, Components, Effect, LevelDocument, Light,
+    LightKind, MAX_AUTHORED_ENTITY_ID, Model, Script, Shape, Sound, Value,
 };
 use studio_ui::controls::color::ColorSpec;
 use studio_ui::controls::menu::{MenuEntry, menu_button};
@@ -362,6 +362,8 @@ pub fn file_icon(kind: AssetKind) -> Icon {
         AssetKind::Texture => Icon::Image,
         AssetKind::Sound => Icon::Sound,
         AssetKind::Script => Icon::Script,
+        AssetKind::Animation => Icon::Curve,
+        AssetKind::Effect => Icon::Sparks,
         AssetKind::Data => Icon::File,
     }
 }
@@ -575,7 +577,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 7] = [
+    let sections: [(&str, Has, Take, Show); 8] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -584,6 +586,12 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             collider,
         ),
         ("Light", |c| c.light.is_some(), |c| c.light = None, light),
+        (
+            "Effect",
+            |c| c.effect.is_some(),
+            |c| c.effect = None,
+            effect,
+        ),
         ("Sound", |c| c.sound.is_some(), |c| c.sound = None, sound),
         (
             "Camera",
@@ -614,12 +622,34 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
 
 fn model(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     model_file(rows, work, "Model file");
+    work.file(
+        rows,
+        "Animation graph",
+        AssetKind::Animation,
+        |parts| match &parts.model.as_ref()?.animation {
+            Some(Animation::Graph(asset)) => Some(asset),
+            _ => None,
+        },
+        |parts, asset| {
+            if let Some(model) = &mut parts.model {
+                model.animation = asset.map(Animation::Graph);
+            }
+        },
+    );
+    // The graph decides which clips play.
+    let has_graph = |c: &Components| {
+        let animation = c.model.as_ref().and_then(|model| model.animation.as_ref());
+        matches!(animation, Some(Animation::Graph(_)))
+    };
+    if work.parts.iter().any(has_graph) {
+        return;
+    }
     // Clips can only be chosen from a model that all share.
     let shown = work.values(|c| c.model.as_ref().map(|m| m.asset.clone()));
     let clips: Vec<String> = match shown.first() {
         Some(first) if shown.iter().all(|other| other == first) => {
             let rig = work.session.model(first).map(|model| model.rig.clone());
-            let clips = rig.and_then(|rig| rig.ok().flatten());
+            let clips = rig.flatten();
             clips.map_or_else(Vec::new, |rig| rig.clip_names())
         }
         _ => Vec::new(),
@@ -635,13 +665,18 @@ fn model(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
         "Animation",
         &options,
         |parts| {
-            let clip = parts.model.as_ref().and_then(|m| m.animation.as_ref());
-            clip.and_then(|clip| clips.iter().position(|c| c == clip))
-                .map_or(0, |at| at + 1)
+            let animation = parts.model.as_ref().and_then(|m| m.animation.as_ref());
+            let clip = match animation {
+                Some(Animation::Clip(clip)) => clips.iter().position(|c| c == clip),
+                _ => None,
+            };
+            clip.map_or(0, |at| at + 1)
         },
         |parts, choice| {
             if let Some(model) = &mut parts.model {
-                model.animation = choice.checked_sub(1).map(|at| clips[at].clone());
+                model.animation = choice
+                    .checked_sub(1)
+                    .map(|at| Animation::Clip(clips[at].clone()));
             }
         },
     );
@@ -654,10 +689,10 @@ fn model_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
         AssetKind::Model,
         |parts| parts.model.as_ref().map(|model| &model.asset),
         |parts, asset| {
-            parts.model = asset.map(|asset| Model {
-                asset,
-                animation: None,
-            });
+            // A graph may suit the other model too, a clip belongs to its file.
+            let animation = parts.model.take().and_then(|model| model.animation);
+            let animation = animation.filter(|now| matches!(now, Animation::Graph(_)));
+            parts.model = asset.map(|asset| Model { asset, animation });
         },
     );
 }
@@ -734,6 +769,42 @@ pub fn spot(range: f32) -> LightKind {
         inner: 20.0,
         outer: 30.0,
     }
+}
+
+fn effect(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    effect_file(rows, work, "Effect file");
+    let share = || NumberSpec::percent().range(0.0, 10.0);
+    work.number(rows, "Amount", share(), Some(1.0), |c| {
+        Some(&mut c.effect.as_mut()?.amount)
+    });
+    work.number(rows, "Size", share(), Some(1.0), |c| {
+        Some(&mut c.effect.as_mut()?.size)
+    });
+    work.number(rows, "Speed", share(), Some(1.0), |c| {
+        Some(&mut c.effect.as_mut()?.speed)
+    });
+    work.color(rows, "Tint", |c| {
+        c.effect.as_mut()?.tint.first_chunk_mut::<3>()
+    });
+    let opacity = NumberSpec::percent().range(0.0, 1.0);
+    work.number(rows, "Opacity", opacity, Some(1.0), |c| {
+        c.effect.as_mut()?.tint.last_mut()
+    });
+}
+
+fn effect_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
+    work.file(
+        rows,
+        name,
+        AssetKind::Effect,
+        |parts| parts.effect.as_ref().map(|effect| &effect.asset),
+        |parts, asset| {
+            parts.effect = asset.map(|asset| match parts.effect.take() {
+                Some(effect) => Effect { asset, ..effect },
+                None => Effect::new(asset),
+            });
+        },
+    );
 }
 
 fn sound(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
@@ -813,6 +884,9 @@ fn missing(
 ) -> Option<&'static str> {
     if !work.all(|c| c.model.is_some()) {
         model_file(rows, work, "Model");
+    }
+    if !work.all(|c| c.effect.is_some()) {
+        effect_file(rows, work, "Effect");
     }
     if !work.all(|c| c.sound.is_some()) {
         sound_file(rows, work, "Sound");

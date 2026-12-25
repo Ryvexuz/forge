@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
@@ -77,15 +78,54 @@ pub struct SoundRequest {
     pub everyone: bool,
 }
 
+/// Particles from an effect file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectRequest {
+    /// Asset name of the effect.
+    pub effect: String,
+    /// What it goes along with. When that is gone, no new particles appear.
+    pub entity: Option<EntityId>,
+    /// In the space of `entity`, or of the level without one.
+    pub at: Vec3,
+    pub rotation: Quat,
+    /// Changes to the effect in this place. 1 leaves everything as it is.
+    pub amount: f32,
+    pub size: f32,
+    pub speed: f32,
+    /// Linear red, green and blue, and opacity.
+    pub tint: [f32; 4],
+    /// As in [`SoundRequest`].
+    pub everyone: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnimationRequest {
-    pub clip: String,
+    /// `None` goes back to what the animation graph of the entity says.
+    pub clip: Option<String>,
     pub looping: bool,
     pub speed: f32,
     /// Seconds to blend from the clip that plays now.
     pub blend: f32,
     /// As in [`SoundRequest`].
     pub everyone: bool,
+}
+
+/// What a script gives an animation graph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GraphValue {
+    Number(f64),
+    Switch(bool),
+    /// Stays set until the graph has used it.
+    Trigger,
+}
+
+/// How an animation graph moves its entity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GraphMotion {
+    /// Metres per second, in world space.
+    pub velocity: Vec3,
+    /// Radians per second about the upright axis.
+    pub turn: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -176,8 +216,24 @@ pub trait GameHost {
     /// Returns a handle for [`GameHost::stop_sound`].
     fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String>;
     fn stop_sound(&mut self, handle: u64);
+    /// Returns a handle for [`GameHost::stop_effect`].
+    fn play_effect(&mut self, request: EffectRequest) -> Result<u64, String>;
+    /// Lets no new particles appear. Those that are there live on.
+    fn stop_effect(&mut self, handle: u64);
     fn play_animation(&mut self, entity: EntityId, request: AnimationRequest)
     -> Result<(), String>;
+    /// Gives a value to the animation graph of an entity. `everyone` is as in [`SoundRequest`].
+    fn set_graph_value(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        value: GraphValue,
+        everyone: bool,
+    ) -> Result<(), String>;
+    /// The state that a machine of the entity's animation graph is in or going to.
+    fn graph_state(&self, entity: EntityId, machine: &str) -> Result<Option<String>, String>;
+    /// `None` if the entity has no animation graph.
+    fn graph_motion(&self, entity: EntityId) -> Option<GraphMotion>;
 
     /// State of an input action at this step, 0 to 1 for buttons and -1 to 1 for axes. Unknown
     /// actions are an error, so that typing mistakes show up. For replays the game records these.

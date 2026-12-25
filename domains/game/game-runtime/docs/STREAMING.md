@@ -66,7 +66,8 @@ A camera that is not on a player needs `always`.
 ### Without a pause
 
 Files are read, checked and decoded beside the game, by up to four threads. So are the shapes to
-collide with, models for the renderer and sounds. What is left for the main thread, putting entities
+collide with, animation graphs with the clips they take from other files, models for the renderer and
+sounds. Scripts, graph files, effects and the pictures of effects are small and read at the start. What is left for the main thread, putting entities
 into the world and starting their scripts, gets 2 ms per frame, the nearest first. A single group is
 not split, so one with very many entities can take longer.
 
@@ -86,11 +87,13 @@ loop.
 ### What is remembered
 
 What differs from the level file when a group is put away is kept and comes back with it: places,
-speeds, properties, values that scripts `persist`, children that were destroyed, copies of prefabs
+speeds, properties, the clip that is played, values of animation graphs, values that scripts `persist`, children that were destroyed, copies of prefabs
 that were spawned. What was destroyed stays so.
 
 For scripts, something that sleeps has `entity.valid` false and `entity.asleep` true. Time stands
-still for it: its timers and tasks end, and `on_return` runs when it is back. Up to 16 events
+still for it: its timers and tasks end, and `on_return` runs when it is back. Its animation graph
+begins anew with the values it had. Particles that hang on it end, and those that the level gives it
+start again; what a script started, the script starts again. Up to 16 events
 wait for it. Destroying it works, without `on_destroy`. How fast something was turning is not
 kept, and what only one computer shows, such as sparks, does not sleep.
 
@@ -122,8 +125,9 @@ on 10 km. Finer ground on large worlds needs height files for each tile. That do
 ### Several players
 
 The server loads around every player, a client gets what is around its own. Nothing is sent about what
-sleeps, except that it does, and `world.is_loaded` on a client says whether its files are there. Layers
-are the same for everybody. A client without an entity of its own gets what is always there.
+sleeps, except that it does, and `world.is_loaded` on a client says whether its files are there. A
+fire that a script lit goes out for whoever leaves and burns again when they are back. Layers are the
+same for everybody. A client without an entity of its own gets what is always there.
 
 A level is read beside the line. The server goes on talking to everybody while it loads the next level,
 and so does a client, however long that takes. Clients begin when the server is done.

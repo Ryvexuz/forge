@@ -13,8 +13,8 @@ use mlua::{
 };
 
 use crate::host::{
-    AnimationRequest, EntityId, GameHost, LevelRequest, LoadCenter, LoadPoint, LogLevel, Menu, Ray,
-    RayHit, ScreenText, SoundRequest,
+    AnimationRequest, EffectRequest, EntityId, GameHost, GraphMotion, GraphValue, LevelRequest,
+    LoadCenter, LoadPoint, LogLevel, Menu, Ray, RayHit, ScreenText, SoundRequest,
 };
 use crate::net;
 use crate::runtime::Event;
@@ -447,7 +447,7 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                 s.need_running("entity:play_animation")?;
                 let options = Options::new(options, &["loop", "speed", "blend"])?;
                 let request = AnimationRequest {
-                    clip,
+                    clip: Some(clip),
                     looping: options.flag("loop")?,
                     speed: options.number("speed", 1.0)?,
                     blend: options.number("blend", 0.2)?.max(0.0),
@@ -460,6 +460,60 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                     .map_err(Error::runtime)
             },
         );
+        let s = shared.clone();
+        r.add_method("stop_animation", move |_, this, blend: Option<f64>| {
+            s.need_running("entity:stop_animation")?;
+            let request = AnimationRequest {
+                clip: None,
+                looping: false,
+                speed: 1.0,
+                blend: finite("blend", blend.unwrap_or(0.2))?.max(0.0),
+                everyone: s.is_for_everyone(),
+            };
+            if s.is_replay() {
+                return Ok(());
+            }
+            s.host(|host| host.play_animation(this.0, request))?
+                .map_err(Error::runtime)
+        });
+        let s = shared.clone();
+        r.add_method(
+            "animate",
+            move |_, this, (name, value): (String, Option<Value>)| {
+                s.need_running("entity:animate")?;
+                let value = match value {
+                    None | Some(Value::Nil) => GraphValue::Trigger,
+                    Some(Value::Boolean(value)) => GraphValue::Switch(value),
+                    Some(Value::Integer(value)) => GraphValue::Number(value as f64),
+                    Some(Value::Number(value)) => GraphValue::Number(value),
+                    Some(other) => {
+                        return Err(Error::runtime(format!(
+                            "an animation graph takes numbers and booleans, not a {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                if s.is_replay() {
+                    return Ok(());
+                }
+                let everyone = s.is_for_everyone();
+                s.host(|host| host.set_graph_value(this.0, &name, value, everyone))?
+                    .map_err(Error::runtime)
+            },
+        );
+        let s = shared.clone();
+        r.add_method("animation_state", move |_, this, machine: String| {
+            s.host(|host| host.graph_state(this.0, &machine))?
+                .map_err(Error::runtime)
+        });
+        let s = shared.clone();
+        r.add_method("animation_motion", move |_, this, ()| {
+            let motion = s.host(|host| host.graph_motion(this.0))?;
+            let GraphMotion { velocity, turn } = motion.ok_or_else(|| {
+                Error::runtime("the entity has no animation graph, so nothing moves it")
+            })?;
+            Ok((vector(velocity), turn.to_degrees()))
+        });
 
         r.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
             Ok(other.borrow::<EntityRef>().is_ok_and(|other| other.0 == this.0))
@@ -501,6 +555,7 @@ fn send(
         name,
         data,
         sender: Some(shared.entity.get()),
+        everywhere: false,
     };
     shared.events.borrow_mut().push((target, event));
     Ok(())
@@ -544,6 +599,7 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     globals(lua, shared)?;
     world(&Library::new(lua, shared, "world")?)?;
     audio(&Library::new(lua, shared, "audio")?)?;
+    effects(&Library::new(lua, shared, "effects")?)?;
     input(&Library::new(lua, shared, "input")?)?;
     ui(&Library::new(lua, shared, "ui")?)?;
     save(&Library::new(lua, shared, "save")?)?;
@@ -715,6 +771,76 @@ fn audio(lib: &Library<'_>) -> Result<()> {
     })?;
     lib.add("stop", |_, s, handle: f64| {
         s.host(|host| host.stop_sound(handle as u64))
+    })
+}
+
+/// The shortest turn that points up along `direction`.
+fn up_along(direction: Vec3) -> Result<Quat> {
+    let to = direction
+        .try_normalize_scaled()
+        .ok_or_else(|| Error::runtime("the direction must not be zero"))?;
+    if to.y < -0.999_999 {
+        return Ok(Quat::from_axis_angle(Vec3::X, std::f32::consts::PI));
+    }
+    let across = Vec3::Y.cross(to);
+    Ok(Quat::new(1.0 + to.y, across.x, across.y, across.z).normalize())
+}
+
+fn effects(lib: &Library<'_>) -> Result<()> {
+    lib.add(
+        "play",
+        |lua, s, (effect, options): (String, Option<Table>)| {
+            s.need_running("effects.play")?;
+            // A burst of particles costs more than a call.
+            s.charge(lua, 20)?;
+            let options = Options::new(
+                options,
+                &[
+                    "at",
+                    "on",
+                    "direction",
+                    "amount",
+                    "size",
+                    "speed",
+                    "tint",
+                    "opacity",
+                ],
+            )?;
+            let entity = options.get::<AnyUserData>("on")?;
+            let tint = match options.get("tint")? {
+                Some(tint) => vec3("tint", tint)?.max(Vec3::ZERO),
+                None => Vec3::ONE,
+            };
+            let opacity = options.number("opacity", 1.0)?.clamp(0.0, 1.0);
+            let request = EffectRequest {
+                effect,
+                entity: entity.as_ref().map(entity_id).transpose()?,
+                at: match options.get("at")? {
+                    Some(at) => vec3("at", at)?,
+                    None if entity.is_some() => Vec3::ZERO,
+                    None => return fail("say where with `at` or on which entity with `on`"),
+                },
+                rotation: match options.get("direction")? {
+                    Some(direction) => up_along(vec3("direction", direction)?)?,
+                    None => Quat::IDENTITY,
+                },
+                amount: options.number("amount", 1.0)?.max(0.0),
+                size: options.number("size", 1.0)?.max(0.0),
+                speed: options.number("speed", 1.0)?.max(0.0),
+                tint: [tint.x, tint.y, tint.z, opacity],
+                everyone: s.is_for_everyone(),
+            };
+            if s.is_replay() {
+                return Ok(0.0);
+            }
+            let handle = s
+                .host(|host| host.play_effect(request))?
+                .map_err(Error::runtime)?;
+            Ok(handle as f64)
+        },
+    )?;
+    lib.add("stop", |_, s, handle: f64| {
+        s.host(|host| host.stop_effect(handle as u64))
     })
 }
 

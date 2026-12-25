@@ -401,7 +401,7 @@ fn members(block: &str) -> BTreeSet<String> {
 fn type_definitions_match_the_api() {
     let mut check = String::from("function start()\n");
     for name in [
-        "world", "audio", "input", "ui", "save", "game", "net", "task",
+        "world", "audio", "effects", "input", "ui", "save", "game", "net", "task",
     ] {
         check += &format!("for key in {name} do print(\"{name}.\" .. key) end\n");
     }
@@ -426,7 +426,7 @@ fn type_definitions_match_the_api() {
     let found: BTreeSet<String> = printed(&game).into_iter().map(str::to_owned).collect();
     let mut expected = BTreeSet::new();
     for name in [
-        "world", "audio", "input", "ui", "save", "game", "net", "task",
+        "world", "audio", "effects", "input", "ui", "save", "game", "net", "task",
     ] {
         let entries = members(&format!("declare {name}: {{"));
         expected.extend(entries.iter().map(|entry| format!("{name}.{entry}")));

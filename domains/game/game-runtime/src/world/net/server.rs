@@ -9,8 +9,8 @@ use game_net::{
     BitReader, BitWriter, Channel, Config, Endpoint, Event, Link, PeerId, PublicKey, Reason,
 };
 use game_script::{
-    Call, CallTarget, EntityId, GameHost as _, LevelRequest, LogLevel, PlayerId, PlayerInfo,
-    ScriptRuntime, ScriptValue, Side,
+    Call, CallTarget, EntityId, GameHost as _, GraphValue, LevelRequest, LogLevel, PlayerId,
+    PlayerInfo, ScriptRuntime, ScriptValue, Side,
 };
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID};
 
@@ -22,12 +22,12 @@ use super::party::{Acting, FIRST_PLAYER, Party, Sleep};
 use super::past::{Past, Sight};
 use super::settings::NetSettings;
 use super::state::{
-    Clip, EntityState, NameBook, NameWriter, Place, Prop, Seen, Step, write_id, write_motion,
-    write_state,
+    Clip, EntityState, GraphKey, NameBook, NameWriter, Place, Prop, Seen, Step, write_id,
+    write_motion, write_state,
 };
 use super::wire::{
-    Command, Commands, FromPlayer, FromServer, Identity, Loose, PlayerLine, SnapshotHead,
-    SoundLine, Steering, VERSION, clean_name, read_loose, start_loose, write_args,
+    Command, Commands, EffectLine, FromPlayer, FromServer, Identity, Loose, PlayerLine,
+    SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose, write_args,
 };
 use super::{HostOptions, fingerprint, take_first};
 
@@ -378,6 +378,8 @@ pub struct Server {
     layers: BTreeMap<String, bool>,
     /// Sounds that go on until they are stopped, for whoever joins later.
     loops: BTreeMap<u64, SoundLine>,
+    /// Effects that go on in the same way.
+    effects: BTreeMap<u64, EffectLine>,
     outcome: Option<LevelRequest>,
     /// Properties that are too long to be sent were reported once.
     too_long: BTreeSet<(EntityId, String)>,
@@ -444,6 +446,7 @@ impl Server {
             reach: settings.distance,
             layers: BTreeMap::new(),
             loops: BTreeMap::new(),
+            effects: BTreeMap::new(),
             outcome: None,
             too_long: BTreeSet::new(),
             players_due: 0,
@@ -497,6 +500,7 @@ impl Server {
         self.reach = self.settings.distance.min(reach);
         self.layers = world.stream.layers.clone();
         self.loops.clear();
+        self.effects.clear();
         self.too_long.clear();
         self.outcome = None;
         self.level = FromServer::Level {
@@ -719,6 +723,9 @@ impl Server {
                 }
                 for line in self.loops.values().cloned().collect::<Vec<_>>() {
                     self.tell(peer, &FromServer::Sound(line));
+                }
+                for line in self.effects.values().cloned().collect::<Vec<_>>() {
+                    self.tell(peer, &FromServer::Effect(line));
                 }
                 if let Some(outcome) = self.outcome_message() {
                     self.tell(peer, &outcome);
@@ -1002,7 +1009,7 @@ impl Server {
             .collect()
     }
 
-    /// Sends calls, sounds and the end of the level.
+    /// Sends calls, sounds, effects and the end of the level.
     fn tell_news(&mut self, world: &mut World) {
         let ready = self.ready();
         for new in std::mem::take(&mut world.party.news.sounds) {
@@ -1033,6 +1040,44 @@ impl Server {
                 let round = self.round;
                 for (peer, _) in &ready {
                     self.tell(*peer, &FromServer::StopSound { round, handle });
+                }
+            }
+        }
+        // What an effect hangs on may be gone, and the effect with it.
+        for (handle, line) in &self.effects {
+            let entity = line.request.entity;
+            if entity.is_some_and(|id| !world.exists(id)) {
+                world.party.news.ended.push(*handle);
+            }
+        }
+        for new in std::mem::take(&mut world.party.news.effects) {
+            let line = EffectLine {
+                round: self.round,
+                handle: new.handle,
+                step: self.step,
+                goes_on: new.goes_on,
+                request: new.request,
+            };
+            if new.goes_on {
+                self.effects.insert(new.handle, line.clone());
+            }
+            let message = FromServer::Effect(line);
+            for (peer, player) in &ready {
+                if new.except == Some(*player) {
+                    continue;
+                }
+                if new.goes_on {
+                    self.tell(*peer, &message);
+                } else {
+                    self.tell_loosely(*peer, &message);
+                }
+            }
+        }
+        for handle in std::mem::take(&mut world.party.news.ended) {
+            if self.effects.remove(&handle).is_some() {
+                let round = self.round;
+                for (peer, _) in &ready {
+                    self.tell(*peer, &FromServer::StopEffect { round, handle });
                 }
             }
         }
@@ -1270,7 +1315,9 @@ impl Server {
             place,
             owner: world.party.owners.get(&id).copied(),
             clip: world.party.clips.get(&id).map(|played| Clip {
-                name: self.names.number(&played.request.clip),
+                name: self
+                    .names
+                    .number(played.request.clip.as_deref().unwrap_or("")),
                 looping: played.request.looping,
                 speed: played.request.speed,
                 blend: played.request.blend,
@@ -1282,6 +1329,24 @@ impl Server {
         };
         if is_root && let Some(group) = self.groups.get(&id) {
             state.missing.clone_from(&group.missing);
+        }
+        for (name, given) in world.party.graph_values.get(&id).into_iter().flatten() {
+            let key = GraphKey {
+                name,
+                trigger: given.value == GraphValue::Trigger,
+                steered: given.steered,
+            };
+            let value = match given.value {
+                // As precise as anybody can see.
+                GraphValue::Number(value) => ScriptValue::Number(f64::from(value as f32)),
+                GraphValue::Switch(value) => ScriptValue::Bool(value),
+                GraphValue::Trigger => ScriptValue::Number(f64::from(given.at)),
+            };
+            let prop = Prop {
+                owner_only: false,
+                value: Some(Rc::new(value)),
+            };
+            state.props.insert(self.names.number(&key.text()), prop);
         }
         let mut too_long = Vec::new();
         scripts.with_replicated(id, |keys| {

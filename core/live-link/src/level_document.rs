@@ -100,6 +100,8 @@ pub struct WorldSettings {
     pub size: [f32; 3],
     /// Metres per second squared.
     pub gravity: [f32; 3],
+    /// Metres per second. It carries smoke and other particles along.
+    pub wind: [f32; 3],
     pub sky: Sky,
     pub sun: Option<Sun>,
     pub fog: Option<Fog>,
@@ -145,6 +147,7 @@ impl Default for WorldSettings {
         Self {
             size: [100.0, 100.0, 100.0],
             gravity: [0.0, -9.81, 0.0],
+            wind: [0.0; 3],
             sky: Sky::default(),
             sun: Some(Sun::default()),
             fog: None,
@@ -387,6 +390,7 @@ pub enum ComponentKind {
     Model,
     Collider,
     Light,
+    Effect,
     Sound,
     Camera,
     Spawn,
@@ -396,10 +400,11 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Model,
         Self::Collider,
         Self::Light,
+        Self::Effect,
         Self::Sound,
         Self::Camera,
         Self::Spawn,
@@ -413,6 +418,7 @@ impl ComponentKind {
             Self::Model => "model",
             Self::Collider => "collider",
             Self::Light => "light",
+            Self::Effect => "effect",
             Self::Sound => "sound",
             Self::Camera => "camera",
             Self::Spawn => "spawn",
@@ -428,6 +434,7 @@ pub struct Components {
     pub model: Option<Model>,
     pub collider: Option<Collider>,
     pub light: Option<Light>,
+    pub effect: Option<Effect>,
     pub sound: Option<Sound>,
     pub camera: Option<Camera>,
     /// Name of the group that starts here, for example `player`.
@@ -441,8 +448,16 @@ pub struct Components {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub asset: String,
-    /// Clip of the model to play from the start.
-    pub animation: Option<String>,
+    /// How it moves from the start.
+    pub animation: Option<Animation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Animation {
+    /// A clip of the model, over and over.
+    Clip(String),
+    /// An animation graph from the asset table. Scripts give it its values.
+    Graph(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -523,6 +538,30 @@ pub enum LightKind {
         inner: f32,
         outer: f32,
     },
+}
+
+/// Particles that come from here from the start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Effect {
+    pub asset: String,
+    /// Changes to the effect in this place. 1 leaves everything as it is.
+    pub amount: f32,
+    pub size: f32,
+    pub speed: f32,
+    /// Linear red, green and blue, and opacity.
+    pub tint: [f32; 4],
+}
+
+impl Effect {
+    pub fn new(asset: impl Into<String>) -> Self {
+        Self {
+            asset: asset.into(),
+            amount: 1.0,
+            size: 1.0,
+            speed: 1.0,
+            tint: [1.0; 4],
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

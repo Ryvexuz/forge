@@ -5,17 +5,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use animation_core::graph::AnimGraph;
+use animation_core::graph_def::GraphDef;
 use asset_db::catalog::resolve_uri;
 use game_physics::Prepared;
 use live_link::level_document::{
-    Asset, AssetKind, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity, Shape,
+    Animation, Asset, AssetKind, Components, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity,
+    Shape,
 };
 
 use super::crew::Crew;
+use super::effects::LoadedEffect;
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
 use super::map::{Home, Map, places};
-use super::models::{Model, size_of_file};
+use super::models::{Model, Rig, size_of_file};
 use super::net::{NETWORK_FILE, NetSettings};
 
 /// Whether a file says that it is a level this module plays.
@@ -64,11 +68,28 @@ pub struct LoadedLevel {
     pub textures: BTreeMap<String, Vec<u8>>,
     /// None in a level with parts.
     pub sounds: BTreeMap<String, Vec<u8>>,
+    pub effects: BTreeMap<String, Arc<LoadedEffect>>,
     pub ground: Option<Ground>,
+    /// Animation graphs as in their files.
+    pub(super) graph_files: BTreeMap<String, Arc<GraphDef>>,
+    /// Those that are ready for the models they are used with. By asset names, the graph first.
+    pub graphs: BTreeMap<(String, String), ReadyGraph>,
     /// Shapes to collide with that are ready for the start.
     _solids: Vec<Prepared>,
     /// What players compare to know that they have the same level, if anybody else plays.
     pub(super) fingerprint: Option<[u8; 32]>,
+}
+
+/// A figure with the clips of an animation graph, and the graph made ready for it.
+pub type ReadyGraph = (Arc<Rig>, Arc<AnimGraph>);
+
+/// The model and the graph of components that have both.
+fn graph_of(parts: &Components) -> Option<(&str, &str)> {
+    let model = parts.model.as_ref()?;
+    match &model.animation {
+        Some(Animation::Graph(graph)) => Some((graph, &model.asset)),
+        _ => None,
+    }
 }
 
 /// Where the files of a game are, for every thread that reads them.
@@ -97,13 +118,7 @@ impl Files {
 
     /// Reads a file that a model names, which has to be an asset of the level too.
     fn beside(&self, level: &LevelDocument, model: &Asset, uri: &str) -> Result<Vec<u8>, String> {
-        let folder = model.path.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let path = resolve_uri(folder, uri)
-            .ok_or_else(|| format!("it points outside the project: `{uri}`"))?;
-        let mut assets = level.assets.iter();
-        let (name, _) = assets
-            .find(|(_, asset)| asset.path == path)
-            .ok_or_else(|| format!("it needs `{path}`, which is no asset of the level"))?;
+        let (name, _) = neighbour(level, model, uri)?;
         self.bytes(level, name)
     }
 }
@@ -123,6 +138,8 @@ pub struct Loader {
 /// What became of a file.
 enum Loaded {
     Script(String),
+    Graph(GraphDef),
+    Effect(LoadedEffect),
     Model(Arc<Model>),
     Texture(Vec<u8>),
     Sound(Vec<u8>),
@@ -155,31 +172,6 @@ impl Loader {
             entities.shrink_to_fit();
         }
 
-        let used: BTreeSet<&str> = (entities.iter())
-            .flat_map(|entity| {
-                let shape = entity.components.collider.as_ref().map(|c| &c.shape);
-                let solid = match shape {
-                    Some(Shape::Mesh(asset)) => Some(asset.as_str()),
-                    _ => None,
-                };
-                let model = entity.components.model.as_ref();
-                model
-                    .map(|model| model.asset.as_str())
-                    .into_iter()
-                    .chain(solid)
-            })
-            .collect();
-        let sky = document.world.sky.texture.as_deref();
-        let wanted = |name: &str, asset: &Asset| match asset.kind {
-            AssetKind::Script => true,
-            AssetKind::Model => !parts || used.contains(name),
-            AssetKind::Texture => !parts || sky == Some(name),
-            AssetKind::Sound | AssetKind::Data => !parts,
-        };
-        let assets = document.assets.iter();
-        let assets: Vec<_> = assets.filter(|(name, asset)| wanted(name, asset)).collect();
-        let files = side_by_side(&assets, |(name, asset)| self.file(name, asset));
-
         let mut loaded = LoadedLevel {
             name: name.clone(),
             entities,
@@ -188,18 +180,61 @@ impl Loader {
             models: BTreeMap::new(),
             textures: BTreeMap::new(),
             sounds: BTreeMap::new(),
+            effects: BTreeMap::new(),
             ground: document.terrain.as_ref().map(Ground::new),
+            graph_files: BTreeMap::new(),
+            graphs: BTreeMap::new(),
             document: document.clone(),
             _solids: Vec::new(),
             fingerprint: None,
         };
         // One run shows everything that is wrong.
         let mut problems = Vec::new();
-        for ((asset_name, asset), file) in assets.into_iter().zip(files) {
-            let asset_name = asset_name.clone();
+        // These are small and say what else is needed.
+        let small = |kind| {
+            matches!(
+                kind,
+                AssetKind::Script | AssetKind::Animation | AssetKind::Effect
+            )
+        };
+        self.read(&mut loaded, &mut problems, |_, asset| small(asset.kind));
+        let used = loaded.used();
+        self.read(&mut loaded, &mut problems, |name, asset| {
+            !small(asset.kind) && (!parts || used.contains(name))
+        });
+        loaded.make_graphs(!parts, &mut problems);
+        if !problems.is_empty() {
+            return Err(problems.join("\n"));
+        }
+        loaded._solids = loaded.prepare();
+        if self.linked {
+            let text = document.to_text().map_err(|e| e.to_string())?;
+            loaded.fingerprint = Some(foundation::sha256::sha256(text.as_bytes()));
+        }
+        Ok(loaded)
+    }
+
+    /// Reads the assets that are `wanted`, several at a time.
+    fn read(
+        &self,
+        loaded: &mut LoadedLevel,
+        problems: &mut Vec<String>,
+        wanted: impl Fn(&str, &Asset) -> bool,
+    ) {
+        let assets = self.document.assets.iter();
+        let assets: Vec<_> = assets.filter(|(name, asset)| wanted(name, asset)).collect();
+        let files = side_by_side(&assets, |(name, asset)| self.file(name, asset));
+        for ((name, asset), file) in assets.into_iter().zip(files) {
+            let asset_name = name.clone();
             match file {
                 Ok(Loaded::Script(text)) => {
                     loaded.scripts.insert(asset.path.clone(), text);
+                }
+                Ok(Loaded::Graph(graph)) => {
+                    loaded.graph_files.insert(asset_name, Arc::new(graph));
+                }
+                Ok(Loaded::Effect(effect)) => {
+                    loaded.effects.insert(asset_name, Arc::new(effect));
                 }
                 Ok(Loaded::Model(model)) => {
                     loaded.models.insert(asset_name, model);
@@ -212,20 +247,11 @@ impl Loader {
                 }
                 Ok(Loaded::Data) => {}
                 Err(problem) => problems.push(format!(
-                    "level `{name}`: asset `{asset_name}` ({}): {problem}",
-                    asset.path
+                    "level `{}`: asset `{name}` ({}): {problem}",
+                    self.name, asset.path
                 )),
             }
         }
-        if !problems.is_empty() {
-            return Err(problems.join("\n"));
-        }
-        loaded._solids = loaded.prepare();
-        if self.linked {
-            let text = document.to_text().map_err(|e| e.to_string())?;
-            loaded.fingerprint = Some(foundation::sha256::sha256(text.as_bytes()));
-        }
-        Ok(loaded)
     }
 
     fn file(&self, name: &str, asset: &Asset) -> Result<Loaded, String> {
@@ -233,11 +259,19 @@ impl Loader {
             return Ok(Loaded::Model(model.clone()));
         }
         let bytes = || self.files.bytes(&self.document, name);
+        let text = || String::from_utf8(bytes()?).map_err(|_| "is not UTF-8 text".to_owned());
         Ok(match asset.kind {
-            AssetKind::Script => {
-                let text = String::from_utf8(bytes()?);
-                Loaded::Script(text.map_err(|_| "is not UTF-8 text")?)
+            AssetKind::Script => Loaded::Script(text()?),
+            AssetKind::Animation => {
+                Loaded::Graph(GraphDef::from_json(&text()?).map_err(|e| e.to_string())?)
             }
+            AssetKind::Effect => Loaded::Effect(LoadedEffect::new(bytes()?, |file| {
+                let (name, picture) = neighbour(&self.document, asset, file)?;
+                match picture.kind {
+                    AssetKind::Texture => Ok(name.clone()),
+                    _ => Err(format!("`{file}` is no picture")),
+                }
+            })?),
             AssetKind::Model => Loaded::Model(Arc::new(self.files.model(&self.document, name)?)),
             AssetKind::Texture => Loaded::Texture(bytes()?),
             AssetKind::Sound => Loaded::Sound(bytes()?),
@@ -261,6 +295,58 @@ impl Loader {
 }
 
 impl LoadedLevel {
+    /// The assets that have to be there at the start of a level in parts, besides what is small.
+    fn used(&self) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = self.document.world.sky.texture.iter().cloned().collect();
+        // Any script can start an effect at any time.
+        let effects = self.effects.values();
+        out.extend(effects.flat_map(|effect| effect.pictures.values().cloned()));
+        for entity in &self.entities {
+            let parts = &entity.components;
+            if let Some(Shape::Mesh(asset)) = parts.collider.as_ref().map(|c| &c.shape) {
+                out.insert(asset.clone());
+            }
+            out.extend(parts.model.iter().map(|model| model.asset.clone()));
+            if let Some((graph, _)) = graph_of(parts)
+                && let Some(def) = self.graph_files.get(graph)
+                && let Ok(files) = clip_files(&self.document, graph, def)
+            {
+                out.extend(files.into_values());
+            }
+        }
+        out
+    }
+
+    /// Makes animation graphs ready for the models that have them. `all` counts those of prefabs
+    /// too, which are spawned later.
+    fn make_graphs(&mut self, all: bool, problems: &mut Vec<String>) {
+        let prefabs = self.document.prefabs.values().filter(|_| all);
+        let nodes = prefabs.flat_map(|prefab| prefab.nodes.values());
+        let parts = self.entities.iter().map(|entity| &entity.components);
+        let parts = parts.chain(nodes.map(|node| &node.components));
+        for (graph, model) in parts.filter_map(graph_of).collect::<BTreeSet<_>>() {
+            // What is not there has been said already.
+            let (Some(def), Some(on)) = (self.graph_files.get(graph), self.models.get(model))
+            else {
+                continue;
+            };
+            let ready = clip_files(&self.document, graph, def).and_then(|files| {
+                make_graph(on, def, |file| self.models.get(files.get(file)?).cloned())
+            });
+            match ready {
+                Ok(ready) => {
+                    let key = (graph.to_owned(), model.to_owned());
+                    self.graphs.insert(key, ready);
+                }
+                Err(error) => problems.push(format!(
+                    "level `{}`: {}: {error}",
+                    self.name,
+                    graph_on(graph, model)
+                )),
+            }
+        }
+    }
+
     /// Builds the shapes of models that something collides with from the start.
     fn prepare(&self) -> Vec<Prepared> {
         let places = places(&self.entities.iter().collect::<Vec<_>>());
@@ -279,6 +365,47 @@ impl LoadedLevel {
         // What does not work is reported for the entity that needs it.
         made.into_iter().flatten().collect()
     }
+}
+
+/// The models that an animation graph takes clips from, by their path as written in the graph.
+pub(super) fn clip_files(
+    level: &LevelDocument,
+    graph: &str,
+    def: &GraphDef,
+) -> Result<BTreeMap<String, String>, String> {
+    let asset = level.assets.get(graph);
+    let asset = asset.ok_or_else(|| "it is no asset of the level".to_owned())?;
+    let mut out = BTreeMap::new();
+    for clip in &def.clips {
+        let Some(file) = &clip.file else { continue };
+        let found = neighbour(level, asset, file).and_then(|(name, other)| match other.kind {
+            AssetKind::Model => Ok(name.clone()),
+            _ => Err(format!("`{file}` is no model")),
+        });
+        let name = found.map_err(|e| format!("clip `{}`: {e}", clip.name))?;
+        out.insert(file.clone(), name);
+    }
+    Ok(out)
+}
+
+/// Makes a graph ready for a model. `other` knows the models of [`clip_files`] by path.
+pub(super) fn make_graph(
+    on: &Model,
+    def: &GraphDef,
+    other: impl Fn(&str) -> Option<Arc<Model>>,
+) -> Result<ReadyGraph, String> {
+    let rig = on.rig.as_ref().ok_or("nothing in the model can move")?;
+    let rig = rig.with_clips_of(def, |file| {
+        let model = other(file).ok_or_else(|| format!("`{file}` is no model in the level"))?;
+        let rig = model.rig.clone();
+        rig.ok_or_else(|| format!("nothing in `{file}` moves"))
+    })?;
+    let ready = rig.compile(def)?;
+    Ok((Arc::new(rig), ready))
+}
+
+pub(super) fn graph_on(graph: &str, model: &str) -> String {
+    format!("animation graph `{graph}` on model `{model}`")
 }
 
 /// Does something with every item, on several threads if there are several items.
@@ -460,6 +587,21 @@ impl Project {
         }
         Ok(paths)
     }
+}
+
+/// The asset that another one names by its path from there.
+fn neighbour<'a>(
+    level: &'a LevelDocument,
+    asset: &Asset,
+    file: &str,
+) -> Result<(&'a String, &'a Asset), String> {
+    let folder = asset.path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let path = resolve_uri(folder, file)
+        .ok_or_else(|| format!("it points outside the project: `{file}`"))?;
+    let mut assets = level.assets.iter();
+    assets
+        .find(|(_, asset)| asset.path == path)
+        .ok_or_else(|| format!("it needs `{path}`, which is no asset of the level"))
 }
 
 fn stem(path: &Path) -> Option<String> {

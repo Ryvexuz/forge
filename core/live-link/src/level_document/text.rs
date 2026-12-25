@@ -10,10 +10,10 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
 use super::{
-    Asset, AssetKind, Body, Camera, Collider, ComponentKind, Components, Content, Entity, Fog,
-    GroundLayer, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind,
-    MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, Override, Parts, Prefab,
-    PrefabInstance, PrefabNode, Script, Shape, Sound, Sun, Terrain, Value, WorldSettings,
+    Animation, Asset, AssetKind, Body, Camera, Collider, ComponentKind, Components, Content,
+    Effect, Entity, Fog, GroundLayer, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light,
+    LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, Override, Parts,
+    Prefab, PrefabInstance, PrefabNode, Script, Shape, Sound, Sun, Terrain, Value, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -89,8 +89,14 @@ impl Writer {
     fn components(&mut self, c: &Components) {
         if let Some(model) = &c.model {
             let mut line = format!("model {}", model.asset);
-            if let Some(clip) = &model.animation {
-                let _ = write!(line, " animation {}", quoted(clip));
+            match &model.animation {
+                Some(Animation::Clip(clip)) => {
+                    let _ = write!(line, " animation {}", quoted(clip));
+                }
+                Some(Animation::Graph(asset)) => {
+                    let _ = write!(line, " graph {asset}");
+                }
+                None => {}
             }
             self.line(&line);
         }
@@ -116,6 +122,22 @@ impl Writer {
                 number(light.intensity)
             );
             line.push_str(if light.shadows { " shadows" } else { "" });
+            self.line(&line);
+        }
+        if let Some(effect) = &c.effect {
+            let mut line = format!("effect {}", effect.asset);
+            for (word, value) in [
+                ("amount", effect.amount),
+                ("size", effect.size),
+                ("speed", effect.speed),
+            ] {
+                if value != 1.0 {
+                    let _ = write!(line, " {word} {}", number(value));
+                }
+            }
+            if effect.tint != [1.0; 4] {
+                let _ = write!(line, " tint {}", numbers(&effect.tint));
+            }
             self.line(&line);
         }
         if let Some(sound) = &c.sound {
@@ -180,6 +202,9 @@ impl Writer {
         self.start("world");
         self.line(&format!("size {}", numbers(&world.size)));
         self.line(&format!("gravity {}", numbers(&world.gravity)));
+        if world.wind != [0.0; 3] {
+            self.line(&format!("wind {}", numbers(&world.wind)));
+        }
         self.line(&format!("sky-top {}", numbers(&world.sky.top)));
         self.line(&format!("sky-horizon {}", numbers(&world.sky.horizon)));
         self.line(&format!("sky-ambient {}", number(world.sky.ambient)));
@@ -502,9 +527,12 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "model" => {
             c.model = Some(Model {
                 asset: line.name("a model asset")?,
-                animation: match line.take("animation") {
-                    true => Some(line.text("a clip name")?),
-                    false => None,
+                animation: if line.take("animation") {
+                    Some(Animation::Clip(line.text("a clip name")?))
+                } else if line.take("graph") {
+                    Some(Animation::Graph(line.name("an animation asset")?))
+                } else {
+                    None
                 },
             });
         }
@@ -544,6 +572,22 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             }
             light.shadows = line.take("shadows");
             c.light = Some(light);
+        }
+        "effect" => {
+            let mut effect = Effect::new(line.name("an effect asset")?);
+            for (word, slot) in [
+                ("amount", &mut effect.amount),
+                ("size", &mut effect.size),
+                ("speed", &mut effect.speed),
+            ] {
+                if line.take(word) {
+                    *slot = line.parse(word)?;
+                }
+            }
+            if line.take("tint") {
+                effect.tint = line.floats("a tint")?;
+            }
+            c.effect = Some(effect);
         }
         "sound" => {
             let mut sound = Sound {
@@ -925,6 +969,7 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
     match key {
         "size" => world.size = line.floats("a size")?,
         "gravity" => world.gravity = line.floats("a gravity")?,
+        "wind" => world.wind = line.floats("a wind")?,
         "sky-top" => world.sky.top = line.floats("a colour")?,
         "sky-horizon" => world.sky.horizon = line.floats("a colour")?,
         "sky-ambient" => world.sky.ambient = line.parse("a strength")?,

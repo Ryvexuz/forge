@@ -15,7 +15,6 @@ path = "src/main.rs"
 foundation = { path = "../../core/foundation" }
 game-editor = { path = "../../domains/game/game-editor" }
 game-runtime = { path = "../../domains/game/game-runtime" }
-gpu = { path = "../../platform/gpu" }
 level-screen = { path = "../../domains/game/level-screen" }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 studio-ui = { path = "../../platform/ui" }

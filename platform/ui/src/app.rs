@@ -62,6 +62,18 @@ pub trait Screens {
 
     /// A window is about to go away. Nothing may use it after this.
     fn close(&mut self, id: ViewportId);
+
+    /// Why nothing can be drawn any more, such as a graphics card that was
+    /// reset. The runner then calls [`Self::restart`].
+    fn lost(&self) -> Option<String> {
+        None
+    }
+
+    /// Starts again after a loss, for all windows that are open. The runner
+    /// tries again later if it fails. The interface itself is not affected.
+    fn restart(&mut self, _: &[(ViewportId, &UiWindow)]) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,6 +122,21 @@ impl Alarms {
     }
 }
 
+/// How often to try to get drawing back, with a longer pause each time: a
+/// graphics driver can take seconds to be ready again.
+const ATTEMPTS: u32 = 7;
+const FIRST_PAUSE: Duration = Duration::from_millis(125);
+/// A loss this soon after the last one counts as the same trouble.
+const SAME_TROUBLE: Duration = Duration::from_secs(10);
+
+/// Getting drawing back after a loss.
+#[derive(Default)]
+struct Recovery {
+    attempts: u32,
+    last: Option<Instant>,
+    next: Option<Instant>,
+}
+
 struct OpenWindow {
     window: UiWindow,
     input: InputTranslator,
@@ -135,6 +162,7 @@ struct Shared<S> {
     problems: Vec<String>,
     /// A failure inside an immediate window, reported by the next step.
     failed: Option<String>,
+    recovery: Recovery,
 }
 
 /// Runs an interface in one or more windows. Create and use it on the main
@@ -162,6 +190,7 @@ impl<S: Screens + 'static> Runner<S> {
             commands: Vec::new(),
             problems: Vec::new(),
             failed: None,
+            recovery: Recovery::default(),
         };
         let builder = ViewportBuilder::default().with_title(title);
         shared.open(ViewportId::ROOT, ViewportId::ROOT, builder, options.window)?;
@@ -241,7 +270,15 @@ impl<S: Screens + 'static> Runner<S> {
     /// Takes the events that arrived and draws the windows that need it.
     /// Returns `false` once the main window is closed.
     pub fn step(&mut self, app: &mut dyn FnMut(&mut Ui)) -> Result<bool, String> {
-        let due = self.shared.borrow_mut().take_events();
+        let due = {
+            let mut shared = self.shared.borrow_mut();
+            // Events are kept while there is nothing to draw with.
+            let due = shared.take_events();
+            if !shared.recover()? {
+                return Ok(true);
+            }
+            due
+        };
         if due.is_empty() {
             return Ok(true);
         }
@@ -288,6 +325,10 @@ impl<S: Screens + 'static> Runner<S> {
             && let Some(left) = (last + pause).checked_duration_since(now)
         {
             std::thread::sleep(left);
+        }
+        if let Some(next) = shared.recovery.next {
+            main.window.wait(next.saturating_duration_since(now));
+            return;
         }
         let next = shared
             .windows
@@ -390,6 +431,52 @@ impl<S: Screens> Shared<S> {
             .collect();
         list.sort_by_key(|id| id.0.value());
         list
+    }
+
+    /// Starts drawing again after a loss. Returns `false` while there is
+    /// nothing to draw with, and an error once it gives up.
+    fn recover(&mut self) -> Result<bool, String> {
+        let Some(reason) = self.screens.lost() else {
+            return Ok(true);
+        };
+        let now = Instant::now();
+        let recovery = &mut self.recovery;
+        if recovery.next.is_some_and(|next| now < next) {
+            return Ok(false);
+        }
+        if recovery
+            .last
+            .is_none_or(|last| now.duration_since(last) > SAME_TROUBLE)
+        {
+            recovery.attempts = 0;
+        }
+        if recovery.attempts == ATTEMPTS {
+            return Err(format!("the graphics card stopped working: {reason}"));
+        }
+        let mut windows: Vec<_> = self
+            .windows
+            .iter()
+            .map(|(&id, open)| (id, &open.window))
+            .collect();
+        windows.sort_by_key(|(id, _)| (*id != ViewportId::ROOT, id.0.value()));
+        let result = self.screens.restart(&windows);
+        let recovery = &mut self.recovery;
+        recovery.attempts += 1;
+        let pause = FIRST_PAUSE * 2u32.pow(recovery.attempts - 1);
+        // A restart can take long itself.
+        let now = Instant::now();
+        recovery.last = Some(now);
+        recovery.next = result.is_err().then(|| now + pause);
+        if recovery.next.is_some() {
+            return Ok(false);
+        }
+        self.problems.push(format!(
+            "The graphics card was reset and drawing started again ({reason})."
+        ));
+        for &id in self.windows.keys() {
+            self.alarms.set(id, now);
+        }
+        Ok(true)
     }
 
     /// What egui knows about every window.

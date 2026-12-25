@@ -42,6 +42,8 @@ pub struct Stage {
     /// What the renderer has of the level, outside of a game.
     level: Option<Level>,
     problems: Vec<String>,
+    /// [`GpuOutput::generation`] of the device that all of this is on.
+    generation: u64,
 }
 
 struct Level {
@@ -54,20 +56,29 @@ struct Level {
 impl Stage {
     /// Uses the device of the interface.
     pub fn new(output: &GpuOutput) -> Result<Self, String> {
-        let ctx = output.context().clone();
-        let detail = Detail::suited_to(&ctx);
-        let renderer = SceneRenderer::new(ctx, output.format(), detail);
-        let mut renderer = renderer.map_err(|e| e.to_string())?;
-        renderer.set_budget(BUDGET_MS);
         Ok(Self {
-            renderer,
+            renderer: renderer(output)?,
             show: Show::default(),
             target: None,
             current: false,
             drawn: None,
             level: None,
             problems: Vec::new(),
+            generation: output.generation(),
         })
+    }
+
+    /// Go on with the new device of the interface after the old one was lost.
+    fn renew(&mut self, output: &GpuOutput) -> Result<(), String> {
+        self.renderer = renderer(output)?;
+        self.show = Show::default();
+        self.generation = output.generation();
+        if let Some(target) = &mut self.target {
+            // The id stays, the texture behind it is gone.
+            target.size = [0, 0];
+        }
+        self.forget();
+        Ok(())
     }
 
     /// The picture for [`LevelScreen::show`]. `None` until there is one, and
@@ -88,7 +99,8 @@ impl Stage {
     /// then the picture and the handles over it belong to the same moment.
     ///
     /// `true` if [`Self::picture`] changed, so that the screen has to be shown
-    /// again. After an error make another stage.
+    /// again. After an error make another stage. While the graphics device is
+    /// lost there is no picture, and with the next one it comes back.
     pub fn draw(
         &mut self,
         output: &mut GpuOutput,
@@ -97,7 +109,11 @@ impl Stage {
     ) -> Result<bool, String> {
         let before = self.picture();
         self.current = false;
-        if size.contains(&0) {
+        let lost = output.context().lost().is_some();
+        if !lost && self.generation != output.generation() {
+            self.renew(output)?;
+        }
+        if lost || size.contains(&0) {
             return Ok(self.picture() != before);
         }
         let drew = if let Some((game, seconds)) = screen.game() {
@@ -137,7 +153,11 @@ impl Stage {
         } else {
             Ok(false)
         };
-        self.current = drew.map_err(|e| e.to_string())?;
+        self.current = match drew {
+            Ok(drew) => drew,
+            Err(_) if output.context().lost().is_some() => false,
+            Err(error) => return Err(error.to_string()),
+        };
         Ok(self.picture() != before)
     }
 
@@ -204,6 +224,15 @@ impl Stage {
         self.current = false;
         self.drawn = None;
     }
+}
+
+fn renderer(output: &GpuOutput) -> Result<SceneRenderer, String> {
+    let ctx = output.context().clone();
+    let detail = Detail::suited_to(&ctx);
+    let renderer = SceneRenderer::new(ctx, output.format(), detail);
+    let mut renderer = renderer.map_err(|e| e.to_string())?;
+    renderer.set_budget(BUDGET_MS);
+    Ok(renderer)
 }
 
 /// The texture for a picture of `size`, made anew if the size changed.

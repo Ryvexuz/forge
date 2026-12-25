@@ -7,11 +7,11 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 
 use super::{
-    AssetKind, Body, Collider, ComponentKind, Components, Content, LevelDocument, LightKind,
-    MAX_AUTHORED_ENTITY_ID, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES, MAX_DOCUMENT_PREFABS,
-    MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PARENT_DEPTH, MAX_PREFAB_NODE_ID,
-    MAX_PREFAB_NODES, MAX_REACH_CELLS, MAX_WORLD_LAYERS, MIN_CELL, Override, Parts, Prefab,
-    PrefabInstance, Shape, Terrain, Value, WorldSettings, prefab_child_id,
+    Animation, AssetKind, Body, Collider, ComponentKind, Components, Content, LevelDocument,
+    LightKind, MAX_AUTHORED_ENTITY_ID, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES,
+    MAX_DOCUMENT_PREFABS, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PARENT_DEPTH,
+    MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, MAX_REACH_CELLS, MAX_WORLD_LAYERS, MIN_CELL, Override,
+    Parts, Prefab, PrefabInstance, Shape, Terrain, Value, WorldSettings, prefab_child_id,
 };
 use crate::level::{LevelError, MAX_LEVEL_STAMPS};
 
@@ -228,6 +228,7 @@ impl LevelDocument {
     fn check_world(&self, world: &WorldSettings) -> Checked {
         positive("world size", &world.size)?;
         finite("world gravity", &world.gravity)?;
+        finite("world wind", &world.wind)?;
         at_least_zero("sky colour", &world.sky.top)?;
         at_least_zero("sky colour", &world.sky.horizon)?;
         at_least_zero("sky ambient", &[world.sky.ambient])?;
@@ -265,7 +266,13 @@ impl LevelDocument {
     ) -> Checked {
         if let Some(model) = &c.model {
             self.check_asset(at, &model.asset, AssetKind::Model)?;
-            model.animation.as_deref().map_or(Ok(()), display_name)?;
+            match &model.animation {
+                Some(Animation::Clip(clip)) => display_name(clip)?,
+                Some(Animation::Graph(asset)) => {
+                    self.check_asset(at, asset, AssetKind::Animation)?;
+                }
+                None => {}
+            }
         }
         if let Some(collider) = &c.collider {
             self.check_collider(at, collider)?;
@@ -290,6 +297,14 @@ impl LevelDocument {
                     }
                 }
             }
+        }
+        if let Some(effect) = &c.effect {
+            self.check_asset(at, &effect.asset, AssetKind::Effect)?;
+            at_least_zero(
+                format_args!("{at} effect amount, size and speed"),
+                &[effect.amount, effect.size, effect.speed],
+            )?;
+            at_least_zero(format_args!("{at} effect tint"), &effect.tint)?;
         }
         if let Some(sound) = &c.sound {
             self.check_asset(at, &sound.asset, AssetKind::Sound)?;

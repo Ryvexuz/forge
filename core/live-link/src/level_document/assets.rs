@@ -23,16 +23,22 @@ pub enum AssetKind {
     Texture,
     Sound,
     Script,
+    /// An animation graph: how a figure goes from one movement to another.
+    Animation,
+    /// A particle effect, such as fire or smoke.
+    Effect,
     /// Files that only other assets read, such as the buffers of a `.gltf`.
     Data,
 }
 
 impl AssetKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Model,
         Self::Texture,
         Self::Sound,
         Self::Script,
+        Self::Animation,
+        Self::Effect,
         Self::Data,
     ];
 
@@ -42,6 +48,8 @@ impl AssetKind {
             Self::Texture => "texture",
             Self::Sound => "sound",
             Self::Script => "script",
+            Self::Animation => "animation",
+            Self::Effect => "effect",
             Self::Data => "data",
         }
     }
@@ -52,6 +60,8 @@ impl AssetKind {
             Self::Texture => &["png", "jpg", "jpeg"],
             Self::Sound => &["wav", "ogg", "flac", "mp3"],
             Self::Script => &["luau"],
+            Self::Animation => &["bsanim"],
+            Self::Effect => &["bsfx"],
             Self::Data => &["bin"],
         }
     }
@@ -60,7 +70,8 @@ impl AssetKind {
         match self {
             Self::Model | Self::Data => 1024 * MIB,
             Self::Texture | Self::Sound => 256 * MIB,
-            Self::Script => MIB,
+            Self::Script | Self::Effect => MIB,
+            Self::Animation => 16 * MIB,
         }
     }
 }
@@ -102,7 +113,7 @@ impl Asset {
         }
         if self.bytes > self.kind.max_bytes() {
             return Err(format!(
-                "{} bytes is too large, a {} may have {}",
+                "{} bytes is too large, {} files may have {}",
                 self.bytes,
                 self.kind.as_str(),
                 self.kind.max_bytes()

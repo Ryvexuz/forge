@@ -48,7 +48,7 @@ fn walk(table: &mut Table, guest: usize, x: f32, z: f32, frames: usize) {
 
 fn clip(game: &Game, id: EntityId) -> String {
     let animation = game.world().animation(id);
-    animation.map_or(String::new(), |a| a.clip().to_owned())
+    animation.map_or(String::new(), |a| a.clip().unwrap_or_default().to_owned())
 }
 
 #[test]

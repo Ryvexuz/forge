@@ -7,9 +7,10 @@ use game_runtime::world::{
 };
 use game_script::{GameHost as _, ScriptValue};
 
+use crate::effects::{FILES, count, files};
 use crate::support::Folder;
 
-use super::{Table, bad_line, host_role, join_role, no_line, options};
+use super::{Table, bad_line, host_role, join_role, no_line, options, pairs, write_scripts};
 
 /// Everybody gets a runner, who starts far from the others.
 const RULES: &str = r#"
@@ -80,6 +81,7 @@ fn tell(game: &mut Game, to: Option<u64>, name: &str) {
         name: name.to_owned(),
         data: None,
         sender: None,
+        everywhere: false,
     };
     game.send_event(to, event);
 }
@@ -237,4 +239,54 @@ fn a_level_that_takes_long_to_read_keeps_the_connection() {
     table.all_playing();
     assert!(waited.iter().all(|frames| *frames > 900), "{waited:?}");
     assert_eq!(table.guests[0].notice(), None);
+}
+
+#[test]
+fn an_effect_burns_again_for_whoever_comes_back() {
+    let post = r#"
+        function on_event(name)
+            if name == "burn" then fire = effects.play("fire", { on = entity }) end
+            if name == "out" then effects.stop(fire) end
+        end
+    "#;
+    let scripts = [("rules", RULES), ("runner", RUNNER), ("post", post)];
+    let build = |folder: &Folder| {
+        files(folder);
+        let mut assets = write_scripts(folder, &scripts);
+        assets.extend(FILES.map(|(name, path)| (name.to_owned(), path.to_owned())));
+        folder.level("world", &pairs(&assets), &body("parts 32 reach 100"))
+    };
+    let mut table = Table::build("fires", bad_line(), NetSettings::default(), None, build);
+    table.join(1);
+    table.join(2);
+    table.all_playing();
+    table.wait(60);
+    // The posts at 800, where the first player is, and at 1200, where the second one stays.
+    for post in [40, 60] {
+        tell(&mut table.server, Some(10 + 2 * post), "burn");
+    }
+    table.wait(120);
+    let sparks = |table: &Table, guest: usize| count(&table.guests[guest], "sparks");
+    assert!(sparks(&table, 0) > 40 && sparks(&table, 1) > 40);
+    assert_eq!(table.guests[0].picture().effects.len(), 1);
+
+    // The first player goes to the second one, sees that fire, and leaves it again.
+    run(&mut table, 0, 100.0);
+    table.until(900, "it burns there too", |table| {
+        posts(&table.guests[0]).contains(&60) && sparks(table, 0) > 40
+    });
+    run(&mut table, 0, 200.0);
+    table.until(900, "nothing burns without its post", |table| {
+        !posts(&table.guests[0]).contains(&60) && table.guests[0].picture().effects.is_empty()
+    });
+    run(&mut table, 0, -200.0);
+    table.until(900, "it burns again", |table| {
+        posts(&table.guests[0]).contains(&60) && sparks(table, 0) > 10
+    });
+    run(&mut table, 0, 0.0);
+    tell(&mut table.server, Some(10 + 2 * 60), "out");
+    table.wait(200);
+    for guest in &table.guests {
+        assert!(guest.picture().effects.is_empty());
+    }
 }

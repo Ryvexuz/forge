@@ -21,7 +21,7 @@ use std::sync::Arc;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use game_script::{AnimationRequest, EntityId, KeptScript, ScriptValue};
+use game_script::{AnimationRequest, EntityId, GraphValue, KeptScript, ScriptValue};
 
 use super::kept::{Kept, Member};
 use super::saves::{line, read_line};
@@ -208,16 +208,29 @@ fn member(one: &Member) -> ScriptValue {
     });
     let clip = one.clip.as_ref().map(|clip| {
         map([
-            ("clip", Some(ScriptValue::Text(clip.clip.clone()))),
+            ("clip", clip.clip.clone().map(ScriptValue::Text)),
             ("looping", Some(ScriptValue::Bool(clip.looping))),
             ("speed", Some(ScriptValue::Number(f64::from(clip.speed)))),
         ])
     });
     let velocity = one.velocity.map(|v| ScriptValue::Vec3(v.to_array()));
+    let values = one.graph_values.iter().filter_map(|(name, value)| {
+        let value = match value {
+            GraphValue::Number(value) => ScriptValue::Number(*value),
+            GraphValue::Switch(value) => ScriptValue::Bool(*value),
+            GraphValue::Trigger => return None,
+        };
+        Some((name.clone(), value))
+    });
+    let values: BTreeMap<_, _> = values.collect();
     map([
         ("place", place),
         ("velocity", velocity),
         ("clip", clip),
+        (
+            "graph",
+            (!values.is_empty()).then_some(ScriptValue::Map(values)),
+        ),
         // They follow, and they are all there are.
         (
             "properties",
@@ -283,12 +296,20 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
             _ => None,
         };
         Some(AnimationRequest {
-            clip: text_of(fields.take("clip")?)?,
+            clip: Some(text_of(fields.take("clip")?)?),
             looping: fields.take("looping")? == ScriptValue::Bool(true),
             speed: number(fields.take("speed")?)?,
             blend: 0.0,
             everyone: true,
         })
+    })?;
+    let values = fields.read("graph", |value| {
+        let values = table(value)?.into_iter().map(|(name, value)| match value {
+            ScriptValue::Number(value) => Some((name, GraphValue::Number(value))),
+            ScriptValue::Bool(value) => Some((name, GraphValue::Switch(value))),
+            _ => None,
+        });
+        values.collect::<Option<_>>()
     })?;
     Ok(Member {
         place: fields.read("place", place)?,
@@ -296,6 +317,7 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
         properties: fields.take("properties").map(|_| BTreeMap::new()),
         script: None,
         clip,
+        graph_values: values.unwrap_or_default(),
         owner: None,
         rules: None,
     })
@@ -345,12 +367,16 @@ mod tests {
                 seed: u64::MAX - 1,
             }),
             clip: Some(AnimationRequest {
-                clip: "open".to_owned(),
+                clip: Some("open".to_owned()),
                 looping: false,
                 speed: 1.5,
                 blend: 0.0,
                 everyone: true,
             }),
+            graph_values: BTreeMap::from([
+                ("speed".to_owned(), GraphValue::Number(0.1)),
+                ("sits".to_owned(), GraphValue::Switch(true)),
+            ]),
             owner: None,
             rules: None,
         };

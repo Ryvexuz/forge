@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use game_script::{AnimationRequest, EntityId, KeptScript, NetRules, PlayerId, ScriptValue};
+use game_script::{
+    AnimationRequest, EntityId, GraphValue, KeptScript, NetRules, PlayerId, ScriptValue,
+};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Kept {
@@ -26,6 +28,8 @@ pub struct Member {
     pub properties: Option<BTreeMap<String, ScriptValue>>,
     pub script: Option<KeptScript>,
     pub clip: Option<AnimationRequest>,
+    /// What scripts gave its animation graph, except for triggers. The graph begins anew.
+    pub graph_values: BTreeMap<String, GraphValue>,
     pub owner: Option<PlayerId>,
     pub rules: Option<NetRules>,
 }

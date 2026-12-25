@@ -14,7 +14,7 @@ use live_link::level_document::Parts;
 use mediaio::image::SampleFormat;
 use mediaio::limits::DecodeLimits;
 use mediaio::{jpeg::decode_jpeg, png::decode_png};
-use scene::gltf::{GlbDocument, GlbMaterial, GlbMesh, GlbNode, GlbPrimitive};
+use scene::gltf::{GlbDocument, GlbMaterial, GlbMesh, GlbNode, GlbPlace, GlbPrimitive};
 
 use super::crew::Task;
 use super::map::{Area, Cell, Home, Map, places};
@@ -345,6 +345,11 @@ fn merge(mut things: Vec<(Shared, Transform)>, smallest: f32) -> Option<Model> {
             mesh: Some(0),
             skin: None,
             morph_weights: None,
+            place: GlbPlace {
+                translation: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0; 3],
+            },
             local_matrix: still,
             world_matrix: still,
         }],
@@ -357,6 +362,7 @@ fn merge(mut things: Vec<(Shared, Transform)>, smallest: f32) -> Option<Model> {
         samplers: Vec::new(),
         images: Vec::new(),
         skins: Vec::new(),
+        animations: Vec::new(),
         shown: vec![true],
         vrm: None,
     }))
@@ -373,35 +379,59 @@ fn thin_out(document: &GlbDocument) -> Thin {
     let all = shown.iter().flat_map(|(_, mesh)| &mesh.primitives);
     let all: usize = all.map(|part| part.indices.len() / 3).sum();
     for (node, mesh) in shown {
+        // Where the joints put what hangs on a skeleton, in the pose of the file.
+        let skin = node.skin.and_then(|skin| document.skins.get(skin));
+        let joints: Vec<[[f64; 4]; 4]> = match skin {
+            Some(skin) => {
+                let joints = skin.joints.iter().zip(&skin.inverse_bind);
+                let joints = joints.filter_map(|(joint, bind)| {
+                    Some(product(&document.nodes.get(*joint)?.world_matrix, bind))
+                });
+                joints.collect()
+            }
+            None => vec![node.world_matrix],
+        };
+        let Some(first) = joints.first() else {
+            continue;
+        };
         let [x, y, z] = [0, 1, 2].map(|column| {
-            let row = |row: usize| node.world_matrix[row][column] as f32;
+            let row = |row: usize| first[row][column] as f32;
             Vec3::new(row(0), row(1), row(2))
         });
-        let mirrored = node.skin.is_none() && x.cross(y).dot(z) < 0.0;
+        let mirrored = x.cross(y).dot(z) < 0.0;
         for part in &mesh.primitives {
-            let place = |[x, y, z]: [f32; 3]| {
-                if node.skin.is_some() {
-                    return Vec3::new(x, y, z);
-                }
-                let at = [f64::from(x), f64::from(y), f64::from(z), 1.0];
-                let row = |row: usize| {
-                    let row = &node.world_matrix[row];
-                    row.iter().zip(at).map(|(m, v)| m * v).sum::<f64>() as f32
+            let place = |index: usize| {
+                let [x, y, z] = part.positions[index].map(f64::from);
+                let mut out = Vec3::ZERO;
+                let mut add = |matrix: &[[f64; 4]; 4], weight: f32| {
+                    let row = |row: usize| {
+                        let [a, b, c, d] = matrix[row];
+                        (a * x + b * y + c * z + d) as f32
+                    };
+                    out += Vec3::new(row(0), row(1), row(2)) * weight;
                 };
-                Vec3::new(row(0), row(1), row(2))
+                match (skin, part.joints.get(index), part.weights.get(index)) {
+                    (Some(_), Some(on), Some(weights)) => {
+                        for (joint, weight) in on.iter().zip(weights) {
+                            if let Some(matrix) = joints.get(usize::from(*joint)) {
+                                add(matrix, *weight);
+                            }
+                        }
+                    }
+                    _ => add(first, 1.0),
+                }
+                out
             };
             // Corners at one place are one, whatever their picture or normal. A place is as exact as
             // matters here, because the two sides of a seam are often a little apart.
-            let far = part
-                .positions
-                .iter()
-                .flat_map(|position| place(*position).to_array());
+            let placed: Vec<Vec3> = (0..part.positions.len()).map(place).collect();
+            let far = placed.iter().flat_map(|point| point.to_array());
             let grain = far.fold(0.0, |far: f32, v| far.max(v.abs())) / 10_000.0;
             let mut known = BTreeMap::new();
             let mut points: Vec<[f32; 3]> = Vec::new();
             let mut same = Vec::with_capacity(part.positions.len());
-            for position in &part.positions {
-                let point = place(*position).to_array();
+            for point in placed {
+                let point = point.to_array();
                 let index = *known
                     .entry(point.map(|v| (v / grain).round() as i32))
                     .or_insert_with(|| {
@@ -442,6 +472,12 @@ impl Thin {
             self.indices.push(now);
         }
     }
+}
+
+fn product(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    std::array::from_fn(|row| {
+        std::array::from_fn(|column| (0..4).map(|k| a[row][k] * b[k][column]).sum())
+    })
 }
 
 /// The way out at each point, from the faces around it. Larger ones count for more.
@@ -606,6 +642,22 @@ mod tests {
             assert!(way.dot(a - Vec3::new(5.0, 2.0, 0.0)) > 0.0);
         }
         assert!(gpu::scene::Model::from_document(&both.document).is_ok());
+    }
+
+    #[test]
+    fn a_figure_stands_as_in_its_file() {
+        let example = "../../../platform/game-script/examples/key_and_door/models/player.glb";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(example);
+        let model = Model::new(std::fs::read(path).unwrap(), |uri| Err(uri.into())).unwrap();
+        assert!(!model.document.skins.is_empty());
+        let ends = |points: &[Vec3]| {
+            let low = points.iter().copied().reduce(Vec3::min).unwrap();
+            (low, points.iter().copied().reduce(Vec3::max).unwrap())
+        };
+        let (low, high) = ends(model.solid.vertices());
+        let (far_low, far_high) = ends(&thin_out(&model.document).points);
+        assert!((low - far_low).length() < 0.2, "{low:?} {far_low:?}");
+        assert!((high - far_high).length() < 0.2, "{high:?} {far_high:?}");
     }
 
     fn one_part(part: GlbPrimitive) -> GlbDocument {

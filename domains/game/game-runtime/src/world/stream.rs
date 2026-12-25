@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::{
-    EntityId, Event, GameHost as _, KeptScript, LoadCenter, LoadPoint, LogLevel, PlayerId,
-    ScriptBinding, ScriptRuntime,
+    EntityId, Event, GameHost as _, GraphValue, KeptScript, LoadCenter, LoadPoint, LogLevel,
+    PlayerId, ScriptBinding, ScriptRuntime,
 };
 use live_link::level_document::{
     Body, FIRST_RUNTIME_ENTITY_ID, LevelDocument, Parts, PrefabInstance, ResolvedEntity,
@@ -25,6 +25,7 @@ use super::assets::{Need, needs};
 use super::kept::{Kept, Member};
 use super::map::{Area, Cell, Home, Map, cell_of, places};
 use super::memory::Memory;
+use super::models::Animation;
 use super::net::party::Sleep;
 use super::state::{STEP, World};
 
@@ -594,6 +595,9 @@ impl World {
             if let Some(clip) = &member.clip {
                 self.play_animation(*id, clip.clone())?;
             }
+            for (name, value) in &member.graph_values {
+                self.set_graph_value(*id, name, *value, true)?;
+            }
             if let Some(entry) = scripts.iter_mut().find(|(script, ..)| script == id) {
                 entry.2.clone_from(&member.script);
             }
@@ -670,16 +674,22 @@ impl World {
                 && given
                     .zip(&entity.properties)
                     .all(|((a, first), (b, now))| a == b && *now == first.into());
+            let has_graph = self.animation(id).is_some_and(Animation::has_graph);
+            // Over a graph, a clip that does not repeat is over at some time.
+            let clip = self.party.clips.get(&id).filter(|played| {
+                played.request.clip.is_some() && (played.request.looping || !has_graph)
+            });
+            let values = self.party.graph_values.get(&id).into_iter().flatten();
+            let values = values.filter(|(_, given)| given.value != GraphValue::Trigger);
             let member = Member {
                 place: moved.then(|| entity.local()),
                 velocity: velocity.filter(|v| v.length() > STILL),
                 properties: (!same).then(|| entity.properties.clone()),
                 script: script(id),
-                clip: self
-                    .party
-                    .clips
-                    .get(&id)
-                    .map(|played| played.request.clone()),
+                clip: clip.map(|played| played.request.clone()),
+                graph_values: values
+                    .map(|(name, given)| (name.clone(), given.value))
+                    .collect(),
                 owner: self.party.owners.get(&id).copied(),
                 rules: self.party.rules.get(&id).cloned(),
             };

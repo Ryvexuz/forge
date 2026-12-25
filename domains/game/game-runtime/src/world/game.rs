@@ -16,6 +16,7 @@ use window_input::events::MouseButton;
 
 use super::crew::Task;
 use super::input::{ActionState, Input};
+use super::models::GraphEvent;
 use super::net::client::{Client, Wish};
 use super::net::party::{Acting, FIRST_PLAYER, Party};
 use super::net::past::Past;
@@ -381,6 +382,8 @@ impl Game {
         if let Line::Client(client) = &mut self.line {
             let rest = self.rest;
             client.step(&mut self.world, &mut self.scripts, rest)?;
+            self.step_graphs()?;
+            self.world.step_effects();
             self.use_menu();
             return Ok(true);
         }
@@ -406,6 +409,8 @@ impl Game {
         self.world.party.steering = false;
         self.world.party.acting = Acting::Here;
         let contacts = self.world.simulate()?;
+        self.step_graphs()?;
+        self.world.step_effects();
         self.use_menu();
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
         self.world.party.give_up_entities();
@@ -458,6 +463,24 @@ impl Game {
         Ok(())
     }
 
+    /// Animation graphs go on, and scripts hear of what their clips mark.
+    fn step_graphs(&mut self) -> Result<(), String> {
+        for (id, GraphEvent { name, weight }) in self.world.step_graphs()? {
+            let data = BTreeMap::from([
+                ("name".to_owned(), ScriptValue::Text(name)),
+                ("weight".to_owned(), ScriptValue::Number(weight.into())),
+            ]);
+            let event = Event {
+                name: "animation".to_owned(),
+                data: Some(ScriptValue::Map(data)),
+                sender: None,
+                everywhere: true,
+            };
+            self.send_event(Some(id), event);
+        }
+        Ok(())
+    }
+
     fn use_menu(&mut self) {
         let input = &self.world.input;
         let by = isize::from(input.pressed("menu_down")) - isize::from(input.pressed("menu_up"));
@@ -483,6 +506,7 @@ impl Game {
             name: "menu".to_owned(),
             data: Some(ScriptValue::Map(data)),
             sender: None,
+            everywhere: false,
         };
         self.send_event(None, event);
     }

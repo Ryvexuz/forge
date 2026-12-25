@@ -1,12 +1,16 @@
 //! Levels that are loaded in parts: what comes, what goes, and what is still so afterwards.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_runtime::world::{Game, GameOptions, Project, STEP, Saves};
-use game_script::{GameHost as _, ScriptValue};
+use game_script::{GameHost as _, GraphValue, ScriptValue};
 
+use crate::effects;
+use crate::graphs::{self, GRAPH, MODEL, MOVES};
 use crate::support::{Folder, key_and_door, position, start, step, wait};
 
 /// Goes where the property `way` says.
@@ -285,6 +289,7 @@ fn a_level_that_remembers_goes_on_where_it_was() {
                 name: name.to_owned(),
                 data: None,
                 sender: None,
+                everywhere: false,
             };
             game.send_event(Some(11), event);
             wait(game, 12);
@@ -379,6 +384,7 @@ fn layers_and_points_load_what_scripts_ask_for() {
             name: name.to_owned(),
             data: None,
             sender: None,
+            everywhere: false,
         };
         game.send_event(Some(10), event);
         wait(game, 15);
@@ -486,6 +492,7 @@ fn far_things_have_stand_ins_until_somebody_is_near() {
             name: name.to_owned(),
             data: None,
             sender: None,
+            everywhere: false,
         };
         game.send_event(Some(10), event);
         wait(game, 5);
@@ -556,5 +563,98 @@ fn far_from_the_origin_the_game_is_exact_enough() {
         assert!(walk < 0.02, "{at} m: {walk}");
         assert!(height < 0.001, "{at} m: {height}");
         assert!(stack < 0.01, "{at} m: {stack}");
+    }
+}
+
+/// The clip of the graph is in a file of its own, which nothing else needs.
+#[test]
+fn graphs_and_effects_come_and_go_with_what_has_them() {
+    let graph = GRAPH.replace(
+        "\"walk\", \"events\"",
+        "\"walk\", \"file\": \"others/guard.glb\", \"events\"",
+    );
+    let folder = Folder::new("dancer");
+    graphs::files(&folder, &graph, &graphs::player(), &[("walker", WALKER)]);
+    effects::files(&folder);
+    let guard = std::fs::read(key_and_door().join("models/guard.glb")).unwrap();
+    folder.write("others/guard.glb", &guard);
+    let mut assets = vec![
+        ("walker", "walker.luau"),
+        MODEL,
+        MOVES,
+        ("guard", "others/guard.glb"),
+    ];
+    assets.extend(effects::FILES);
+    let dancer = "prefab dancer\n  node 1 \"Copy\"\n    model figure graph moves\n\
+                  entity 20 \"Dancer\"\n  position 200 0 8\n  model figure graph moves\n  effect fire\n";
+    let level = folder.level("world", &assets, &plates("parts 16 reach 48", dancer));
+    for smooth in [false, true] {
+        let options = GameOptions {
+            smooth,
+            ..GameOptions::default()
+        };
+        let mut game = Game::new(Project::open(&level).unwrap(), options).unwrap();
+        let go = |game: &mut Game, x: f32| {
+            let id = game.world().find_by_name("Walker").unwrap();
+            let mut there = game.world().transform(id).unwrap();
+            there.translation = Vec3::new(x, 0.0, 8.0);
+            game.world_mut().set_transform(id, there).unwrap();
+        };
+        // What is read beside the game takes as long as it takes.
+        let becomes = |game: &mut Game, what: &str, right: &dyn Fn(&Game) -> bool| {
+            for _ in 0..1000 {
+                game.frame(STEP).unwrap();
+                if right(game) {
+                    return;
+                }
+                if smooth {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            panic!(
+                "not so (smooth: {smooth}): {what}, {:?}",
+                game.world_mut().take_log()
+            );
+        };
+        wait_for(&mut game, 5);
+        assert_eq!(game.world().parts_report().models, 0);
+        assert!(game.picture().effects.is_empty());
+        go(&mut game, 190.0);
+        becomes(&mut game, "it stands and burns", &|game| {
+            has(game, "Dancer")
+                && graphs::state(game, 20).as_deref() == Some("stand")
+                && effects::count(game, "sparks") > 10
+        });
+        let tired = GraphValue::Switch(true);
+        let world = game.world_mut();
+        world.set_graph_value(20, "tired", tired, true).unwrap();
+        becomes(&mut game, "it sleeps", &|game| {
+            graphs::state(game, 20).as_deref() == Some("sleep")
+        });
+        go(&mut game, 600.0);
+        becomes(&mut game, "the fire is out", &|game| {
+            !has(game, "Dancer") && game.picture().effects.is_empty()
+        });
+        go(&mut game, 190.0);
+        becomes(&mut game, "it still sleeps", &|game| {
+            has(game, "Dancer") && graphs::state(game, 20).as_deref() == Some("sleep")
+        });
+        // A copy that nobody has read ahead.
+        let at = Transform {
+            translation: Vec3::new(195.0, 0.0, 8.0),
+            ..Transform::IDENTITY
+        };
+        let copy = game
+            .world_mut()
+            .spawn("dancer", at, BTreeMap::new(), true)
+            .unwrap();
+        assert_eq!(graphs::state(&game, copy.root).as_deref(), Some("stand"));
+        assert!(game.world_mut().take_log().is_empty());
+    }
+}
+
+fn wait_for(game: &mut Game, frames: usize) {
+    for _ in 0..frames {
+        game.frame(STEP).unwrap();
     }
 }

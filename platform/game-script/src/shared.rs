@@ -192,6 +192,8 @@ pub(crate) struct Shared {
     pub side: Cell<Side>,
     /// Whether steps of `control` that ran before are run again.
     pub replay: Cell<bool>,
+    /// Whether an event is running that every computer gets by itself.
+    pub everywhere: Cell<bool>,
     /// The player whose call is running.
     pub caller: Cell<Option<(PlayerId, u32)>>,
     pub nets: RefCell<BTreeMap<EntityId, Rc<NetDeclaration>>>,
@@ -226,6 +228,7 @@ impl Shared {
                 shows: true,
             }),
             replay: Cell::new(false),
+            everywhere: Cell::new(false),
             caller: Cell::new(None),
             nets: RefCell::new(BTreeMap::new()),
             allowances: RefCell::new(BTreeMap::new()),
@@ -400,7 +403,7 @@ impl Shared {
 
     /// Whether what runs now decides the game, rather than what one player sees.
     pub fn is_for_everyone(&self) -> bool {
-        matches!(self.phase.get(), Phase::Step | Phase::Control)
+        matches!(self.phase.get(), Phase::Step | Phase::Control) && !self.everywhere.get()
     }
 
     /// Nothing that can be seen or heard happens twice.

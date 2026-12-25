@@ -38,7 +38,18 @@ declare extern type Entity with
 	-- Whether it stays loaded wherever the players are.
 	function keep_loaded(self, keep: boolean): ()
 	function look_at(self, point: vector): ()
+	-- Plays a clip of the model. Over an animation graph, a clip without loop gives way to the
+	-- graph again at its end.
 	function play_animation(self, clip: string, options: { loop: boolean?, speed: number?, blend: number? }?): ()
+	-- Goes back to the animation graph, in 0.2 seconds unless said otherwise.
+	function stop_animation(self, blend: number?): ()
+	-- Gives the animation graph a number or a boolean. Without one, it sets a trigger.
+	function animate(self, name: string, value: (number | boolean)?): ()
+	-- The state that a machine of the animation graph is in or going to.
+	function animation_state(self, machine: string): string?
+	-- How the animation graph moves the entity: metres per second in world space, and degrees per
+	-- second around the upright axis. For graphs with root motion.
+	function animation_motion(self): (vector, number)
 end
 
 export type RayHit = { entity: Entity, point: vector, normal: vector, distance: number }
@@ -107,6 +118,26 @@ declare audio: {
 		options: { at: vector?, volume: number?, pitch: number?, loop: boolean? }?
 	) -> number,
 	stop: (sound: number) -> (),
+}
+
+declare effects: {
+	-- Particles from an effect of the level. With `on` they go along with an entity, and `at` and
+	-- `direction` are in its space. The effect's up points along `direction`.
+	play: (
+		effect: string,
+		options: {
+			at: vector?,
+			on: Entity?,
+			direction: vector?,
+			amount: number?,
+			size: number?,
+			speed: number?,
+			tint: vector?,
+			opacity: number?,
+		}
+	) -> number,
+	-- No new particles appear. Those that are there live on.
+	stop: (effect: number) -> (),
 }
 
 declare input: {

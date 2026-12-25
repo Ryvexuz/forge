@@ -36,7 +36,7 @@ icons! {
     Select, Move, Rotate, Scale, Keyframe, Curve,
     Info, Warning, Error, Success,
     SortUp, SortDown, Dock, Grid,
-    Flag, Zone,
+    Flag, Zone, Sparks,
 }
 
 /// Maps the 16 by 16 grid onto the screen.
@@ -397,6 +397,23 @@ impl Icon {
                     for (y, dy) in [(2.0, 1.0), (14.0, -1.0)] {
                         p.line(&[(x + 4.0 * dx, y), (x, y), (x, y + 4.0 * dy)]);
                     }
+                }
+            }
+            Self::Sparks => {
+                // One large and one small star with four points.
+                for (x, y, long) in [(6.5, 9.5, 4.0), (11.5, 4.5, 2.0)] {
+                    let short = long * 0.36;
+                    let points = [
+                        (x, y - long),
+                        (x + short, y - short),
+                        (x + long, y),
+                        (x + short, y + short),
+                        (x, y + long),
+                        (x - short, y + short),
+                        (x - long, y),
+                        (x - short, y - short),
+                    ];
+                    p.closed(&points);
                 }
             }
             Self::Record => p.dot(8.0, 8.0, 5.0),

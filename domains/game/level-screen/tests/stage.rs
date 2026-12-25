@@ -256,3 +256,41 @@ fn a_view_without_perspective_shows_as_lines_and_comes_back() {
     window.settled();
     assert!(window.stage.picture().is_some());
 }
+
+/// As after a driver reset, in the editor and in a running game.
+#[test]
+fn the_picture_comes_back_with_a_new_graphics_device() {
+    let _gpu = serial();
+    let folder = Folder::new("stage-lost");
+    let mut window = Window::open(&folder);
+    let lose = |window: &mut Window| {
+        let old = window.output.borrow().context().clone();
+        old.give_up("a test");
+        // The frames until the interface notices.
+        let mut output = window.output.borrow_mut();
+        let size = [640, 360];
+        for _ in 0..2 {
+            let drew = window.stage.draw(&mut output, &window.screen, size);
+            assert!(drew.is_ok(), "{drew:?}");
+            assert!(window.stage.picture().is_none());
+        }
+        output.renew(shared_context().expect("another device"), FORMAT);
+    };
+    let before = window.settled();
+    let id = window.stage.picture();
+    lose(&mut window);
+    let after = window.settled();
+    keep(&after, "new device");
+    assert_eq!(window.stage.picture(), id);
+    assert_eq!(changed(&before, &after), 0);
+
+    window.keys = vec![Key::F5];
+    window.settled();
+    let state = |window: &Window| window.screen.game().expect("it runs").0.checksum();
+    let then = state(&window);
+    lose(&mut window);
+    let game = window.settled();
+    keep(&game, "new device, game");
+    assert!(state(&window) != then, "the game went on");
+    assert!(changed(&after, &game) > 100_000);
+}

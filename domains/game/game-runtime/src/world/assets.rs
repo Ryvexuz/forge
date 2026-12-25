@@ -5,23 +5,25 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use animation_core::graph_def::GraphDef;
 use foundation::vec::Vec3;
 use game_physics::Prepared;
-use live_link::level_document::{LevelDocument, ResolvedEntity, Shape};
+use live_link::level_document::{Animation, LevelDocument, ResolvedEntity, Shape};
 
 use super::crew::{Crew, Task};
 use super::models::Model;
-use super::project::Files;
+use super::project::{Files, LoadedLevel, ReadyGraph, clip_files, graph_on, make_graph};
 
 /// Steps for which something stays that was asked for but is not used.
 const RECENT: u64 = 120;
 
-/// What an entity needs from files: a model, and the shape that others collide with, if this one
-/// has the shape of the model.
+/// What an entity needs from files: a model, the shape that others collide with, if this one has the
+/// shape of the model, and the animation graph that moves it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Need {
     pub model: String,
     pub solid: Option<Vec3>,
+    pub graph: Option<String>,
 }
 
 /// What a group of entities needs. `scale` is the size of an entity in the world.
@@ -31,12 +33,17 @@ pub fn needs(group: &[ResolvedEntity], scale: impl Fn(&ResolvedEntity) -> Vec3) 
         let model = entity.components.model.iter().map(|model| Need {
             model: model.asset.clone(),
             solid: None,
+            graph: match &model.animation {
+                Some(Animation::Graph(graph)) => Some(graph.clone()),
+                _ => None,
+            },
         });
         let solid = entity.components.collider.iter();
         let solid = solid.filter_map(|collider| match &collider.shape {
             Shape::Mesh(asset) => Some(Need {
                 model: asset.clone(),
                 solid: Some(scale(entity)),
+                graph: None,
             }),
             _ => None,
         });
@@ -75,7 +82,18 @@ type Size = (String, [u32; 3]);
 enum Solid {
     Building(Task<Result<Prepared, String>>),
     /// With when somebody last asked for it. It is only kept, so that bodies find it.
-    Ready(#[expect(dead_code, reason = "it is dropped, not read")] Prepared, u64),
+    Ready(
+        #[expect(dead_code, reason = "it is dropped, not read")] Prepared,
+        u64,
+    ),
+    Failed(String),
+}
+
+#[derive(Debug)]
+enum Graph {
+    Building(Task<Result<ReadyGraph, String>>),
+    /// With when somebody last asked for it, unless it stays.
+    Ready(ReadyGraph, Option<u64>),
     Failed(String),
 }
 
@@ -86,6 +104,9 @@ pub struct Assets {
     crew: Arc<Crew>,
     models: BTreeMap<String, Slot>,
     solids: BTreeMap<Size, Solid>,
+    graph_files: BTreeMap<String, Arc<GraphDef>>,
+    /// By the names of the graph and the model.
+    graphs: BTreeMap<(String, String), Graph>,
     /// Bytes that may be in memory before what is idle goes.
     limit: usize,
     step: u64,
@@ -94,13 +115,9 @@ pub struct Assets {
 }
 
 impl Assets {
-    /// Starts with models that are there already and stay.
-    pub fn new(
-        files: Arc<Files>,
-        document: Arc<LevelDocument>,
-        crew: Arc<Crew>,
-        models: &BTreeMap<String, Arc<Model>>,
-    ) -> Self {
+    /// Starts with what the level brings along, which stays.
+    pub fn new(files: Arc<Files>, crew: Arc<Crew>, level: &LoadedLevel) -> Self {
+        let document = level.document.clone();
         let limit = document.world.parts.map_or(usize::MAX, |parts| {
             (parts.memory as usize).saturating_mul(1024 * 1024)
         });
@@ -111,15 +128,17 @@ impl Assets {
             asked: 0,
             stays: true,
         };
-        let models = models
-            .iter()
-            .map(|(name, model)| (name.clone(), slot(model)));
+        let models = (level.models.iter()).map(|(name, model)| (name.clone(), slot(model)));
+        let graphs = level.graphs.iter();
+        let graphs = graphs.map(|(key, ready)| (key.clone(), Graph::Ready(ready.clone(), None)));
         Self {
             files,
             document,
             crew,
             models: models.collect(),
             solids: BTreeMap::new(),
+            graph_files: level.graph_files.clone(),
+            graphs: graphs.collect(),
             limit,
             step: 0,
             busy: 0,
@@ -129,6 +148,13 @@ impl Assets {
     pub fn model(&self, name: &str) -> Option<&Arc<Model>> {
         match &self.models.get(name)?.state {
             State::Ready(model) => Some(model),
+            _ => None,
+        }
+    }
+
+    pub fn graph(&self, graph: &str, model: &str) -> Option<&ReadyGraph> {
+        match self.graphs.get(&(graph.to_owned(), model.to_owned()))? {
+            Graph::Ready(ready, _) => Some(ready),
             _ => None,
         }
     }
@@ -146,6 +172,53 @@ impl Assets {
     /// Whether something is there. If not, it is read, unless too much is on its way already. The
     /// first to ask are the first to get theirs.
     pub fn ready(&mut self, need: &Need) -> Result<bool, String> {
+        match &need.graph {
+            Some(graph) => Ok(self.model_ready(need)? && self.graph_ready(graph, &need.model)?),
+            None => self.model_ready(need),
+        }
+    }
+
+    /// Whether a graph is ready for a model that is there.
+    fn graph_ready(&mut self, graph: &str, model: &str) -> Result<bool, String> {
+        let key = (graph.to_owned(), model.to_owned());
+        let named = |error: &str| format!("{}: {error}", graph_on(graph, model));
+        match self.graphs.get_mut(&key) {
+            Some(Graph::Ready(_, asked)) => {
+                *asked = asked.map(|_| self.step);
+                return Ok(true);
+            }
+            Some(Graph::Building(_)) => return Ok(false),
+            Some(Graph::Failed(error)) => return Err(named(error)),
+            None => {}
+        }
+        let def = self.graph_files.get(graph).cloned();
+        let def = def.ok_or_else(|| named("the level has no such graph"))?;
+        let files = clip_files(&self.document, graph, &def).map_err(|e| named(&e))?;
+        // The files with its clips are models too, which others may need as well.
+        let mut all = true;
+        for name in files.values() {
+            all &= self.model_ready(&Need {
+                model: name.clone(),
+                solid: None,
+                graph: None,
+            })?;
+        }
+        let Some(on) = self.model(model).cloned().filter(|_| all) else {
+            return Ok(false);
+        };
+        if self.busy < 2 * self.crew.size() {
+            let others = files.into_iter();
+            let others = others.filter_map(|(file, name)| Some((file, self.model(&name)?.clone())));
+            let others: BTreeMap<String, Arc<Model>> = others.collect();
+            let make = move || make_graph(&on, &def, |file| others.get(file).cloned());
+            self.graphs
+                .insert(key, Graph::Building(self.crew.run(make)));
+            self.busy += 1;
+        }
+        Ok(false)
+    }
+
+    fn model_ready(&mut self, need: &Need) -> Result<bool, String> {
         let busy = self.busy >= 2 * self.crew.size();
         let named = |error: &String| format!("model `{}`: {error}", need.model);
         let Some(slot) = self.models.get_mut(&need.model) else {
@@ -228,6 +301,14 @@ impl Assets {
                 self.busy -= 1;
             }
         }
+        for graph in self.graphs.values_mut() {
+            if let Graph::Building(task) = graph
+                && let Some(result) = task.poll()
+            {
+                graph.arrive(result.and_then(|result| result), self.step);
+                self.busy -= 1;
+            }
+        }
     }
 
     /// Waits until everything has arrived that is on its way.
@@ -246,6 +327,15 @@ impl Assets {
                     solid.arrive(task.wait().and_then(|result| result), self.step);
                 }
                 other => *solid = other,
+            }
+        }
+        for graph in self.graphs.values_mut() {
+            let nothing = Graph::Failed(String::new());
+            match std::mem::replace(graph, nothing) {
+                Graph::Building(task) => {
+                    graph.arrive(task.wait().and_then(|result| result), self.step);
+                }
+                other => *graph = other,
             }
         }
         self.busy = 0;
@@ -284,6 +374,11 @@ impl Assets {
             Solid::Ready(_, asked) => *asked + RECENT > step,
             _ => true,
         });
+        // The same is true for what moves by a graph.
+        self.graphs.retain(|_, graph| match graph {
+            Graph::Ready(_, Some(asked)) => *asked + RECENT > step,
+            _ => true,
+        });
         let mut bytes = self.bytes();
         while bytes > self.limit {
             let idle = self.models.iter().filter(|(_, slot)| {
@@ -315,6 +410,15 @@ impl Solid {
     fn arrive(&mut self, result: Result<Prepared, String>, step: u64) {
         *self = match result {
             Ok(prepared) => Self::Ready(prepared, step),
+            Err(error) => Self::Failed(error),
+        };
+    }
+}
+
+impl Graph {
+    fn arrive(&mut self, result: Result<ReadyGraph, String>, step: u64) {
+        *self = match result {
+            Ok(ready) => Self::Ready(ready, Some(step)),
             Err(error) => Self::Failed(error),
         };
     }

@@ -213,6 +213,7 @@ end
         name: "pop".into(),
         data: None,
         sender: None,
+        everywhere: false,
     };
     game.send_event(spawner, pop);
     wait(&mut game, 2);
@@ -269,6 +270,7 @@ end
         name: "grow".into(),
         data: None,
         sender: None,
+        everywhere: false,
     };
     let hero = game.world().find_by_name("Hero");
     game.send_event(hero, grow);

@@ -11,30 +11,32 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{
-    AnimationRequest, Call, CallTarget, Contact, EntityId, Event, FIRST_LOCAL_ID, GameHost,
-    LevelRequest, LoadPoint, LogLevel, Menu, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
-    ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, Side, SoundRequest, Spawned,
+    AnimationRequest, Call, CallTarget, Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID,
+    GameHost, GraphMotion, GraphValue, LevelRequest, LoadPoint, LogLevel, Menu, NetRules, PlayerId,
+    PlayerInfo, Ray, RayHit, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, Side,
+    SoundRequest, Spawned,
 };
 use live_link::level_document::{
-    AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
+    self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
 };
 
-use super::assets::{Assets, Need};
+use super::assets::Assets;
 use super::bodies::Bodies;
 use super::crew::Crew;
+use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::far::Far;
 use super::input::{ActionState, Input};
 use super::memory::Memory;
-use super::models::{Animation, Animations};
-use super::net::party::{NewCall, NewSound, Party, PlayedClip};
+use super::models::{Animation, Animations, GraphEvent, Rig};
+use super::net::party::{GivenValue, NewCall, NewEffect, NewSound, Party, PlayedClip};
 use super::net::past::Past;
 use super::net::state::{Motion, MotionBody};
 use super::project::{Files, LoadedLevel};
 use super::saves::Saves;
 use super::screen::Screen;
 use super::sound::Sounds;
-use super::stream::{Scripts, Stream, copy_of};
+use super::stream::{Scripts, Stream, copy_of, needs_of};
 
 /// Length of a step in seconds.
 pub const STEP: f64 = 1.0 / 60.0;
@@ -63,6 +65,7 @@ pub struct World {
     pub(super) screen: Screen,
     pub(super) saves: Saves,
     pub(super) sounds: Sounds,
+    pub(super) effects: Effects,
     pub(super) moment: Moment,
     /// The first win or loss.
     pub(super) outcome: Option<LevelRequest>,
@@ -109,12 +112,7 @@ impl World {
         } = setup;
         let mut world = Self {
             bodies: Bodies::new(Vec3::from_array(level.document.world.gravity))?,
-            assets: Assets::new(
-                files.clone(),
-                level.document.clone(),
-                crew.clone(),
-                &level.models,
-            ),
+            assets: Assets::new(files.clone(), crew.clone(), &level),
             stream: Stream::new(&level.document, smooth),
             far: Far::new(level.document.world.parts, &level.map),
             files,
@@ -126,6 +124,7 @@ impl World {
             screen: Screen::default(),
             saves,
             sounds: Sounds::default(),
+            effects: Effects::default(),
             moment: Moment::Step,
             outcome: None,
             change: None,
@@ -140,23 +139,25 @@ impl World {
         Ok((world, scripts))
     }
 
+    /// Particles go on by one step.
+    pub(super) fn step_effects(&mut self) {
+        let air = effects::air(&self.level.document.world);
+        (self.effects).step(STEP as f32, &self.entities, &self.bodies, &air);
+    }
+
     /// Goes to a level, or back to the start of this one. Input, saves and the log stay.
     pub(super) fn enter(&mut self, level: Rc<LoadedLevel>, past: Past) -> Result<Scripts, String> {
         self.party.forget_entities(past);
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
         self.far = Far::new(level.document.world.parts, &level.map);
-        self.assets = Assets::new(
-            self.files.clone(),
-            level.document.clone(),
-            self.crew.clone(),
-            &level.models,
-        );
+        self.assets = Assets::new(self.files.clone(), self.crew.clone(), &level);
         self.bodies = Bodies::new(Vec3::from_array(level.document.world.gravity))?;
         self.level = level;
         self.entities = Entities::default();
         self.animations.clear();
         self.screen = Screen::default();
         self.sounds.restart();
+        self.effects.restart();
         self.outcome = None;
         self.change = None;
         self.next_id = FIRST_RUNTIME_ENTITY_ID;
@@ -259,16 +260,38 @@ impl World {
             let collider = self.role(id, collider);
             self.bodies.add(id, &collider, entity.world(), mesh)?;
         }
-        if let Some(clip) = parts
-            .model
-            .as_ref()
-            .and_then(|model| model.animation.as_ref())
-        {
-            let animation = start_clip(&self.assets, entity, clip, true, 1.0)?;
+        let model = parts.model.as_ref();
+        let animation = match model.and_then(|model| model.animation.as_ref()) {
+            Some(level_document::Animation::Clip(clip)) => {
+                Some(start_clip(&self.assets, entity, clip, true, 1.0)?)
+            }
+            Some(level_document::Animation::Graph(graph)) => {
+                Some(start_graph(&self.assets, entity, graph)?)
+            }
+            None => None,
+        };
+        if let Some(animation) = animation {
             self.animations.insert(id, animation);
         }
         if let Some(sound) = parts.sound.as_ref().filter(|sound| sound.autoplay) {
             self.sounds.carry(id, sound, entity.world().translation);
+        }
+        if let Some(effect) = parts.effect.as_ref().filter(|_| self.party.side.shows) {
+            let loaded = level.effects.get(&effect.asset);
+            let loaded = loaded.ok_or_else(|| format!("there is no effect `{}`", effect.asset))?;
+            let request = EffectRequest {
+                effect: effect.asset.clone(),
+                entity: Some(id),
+                at: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                amount: effect.amount,
+                size: effect.size,
+                speed: effect.speed,
+                tint: effect.tint,
+                everyone: false,
+            };
+            let air = effects::air(&level.document.world);
+            self.effects.play(loaded, &request, &self.entities, &air);
         }
         if let Some(script) = &parts.script {
             let asset = level.document.assets.get(&script.asset);
@@ -428,6 +451,17 @@ impl World {
         }
     }
 
+    /// Plays one step of all animation graphs, and returns what their clips mark.
+    pub(super) fn step_graphs(&mut self) -> Result<Vec<(EntityId, GraphEvent)>, String> {
+        let mut events = Vec::new();
+        for (&id, animation) in &mut self.animations {
+            let wrong = |e| format!("the animation graph of entity {id}: {e}");
+            animation.step(STEP).map_err(wrong)?;
+            events.extend(animation.take_events().into_iter().map(|event| (id, event)));
+        }
+        Ok(events)
+    }
+
     /// Everything counts as having arrived, and the controls are read.
     pub(super) fn begin_step(&mut self) {
         self.entities.begin_step();
@@ -565,6 +599,7 @@ impl World {
             self.bodies.remove(id);
             self.animations.remove(&id);
             self.sounds.entity_gone(id);
+            self.effects.entity_gone(id);
         }
     }
 }
@@ -591,13 +626,7 @@ fn is_character(entity: &Entity) -> bool {
     matches!(body(entity), Some(Body::Character { .. }))
 }
 
-fn start_clip(
-    assets: &Assets,
-    entity: &Entity,
-    clip: &str,
-    looping: bool,
-    speed: f32,
-) -> Result<Animation, String> {
+fn rig_of<'a>(assets: &'a Assets, entity: &'a Entity) -> Result<(&'a str, &'a Arc<Rig>), String> {
     let model = entity.components.model.as_ref();
     let asset = &model
         .ok_or_else(|| format!("`{}` has no model to animate", entity.name))?
@@ -605,14 +634,28 @@ fn start_clip(
     let model = assets
         .model(asset)
         .ok_or_else(|| format!("there is no model `{asset}`"))?;
-    let in_model = |error: &str| format!("model `{asset}`: {error}");
-    match &model.rig {
-        Ok(Some(rig)) => {
-            Animation::new(rig.clone(), clip, looping, speed).map_err(|e| in_model(&e))
-        }
-        Ok(None) => Err(in_model("it has no skeleton, so it cannot play clips")),
-        Err(error) => Err(in_model(error)),
-    }
+    let rig = model.rig.as_ref();
+    let rig = rig.ok_or_else(|| format!("nothing in model `{asset}` can move"))?;
+    Ok((asset, rig))
+}
+
+fn start_clip(
+    assets: &Assets,
+    entity: &Entity,
+    clip: &str,
+    looping: bool,
+    speed: f32,
+) -> Result<Animation, String> {
+    let (asset, rig) = rig_of(assets, entity)?;
+    Animation::new(rig.clone(), clip, looping, speed).map_err(|e| format!("model `{asset}`: {e}"))
+}
+
+fn start_graph(assets: &Assets, entity: &Entity, graph: &str) -> Result<Animation, String> {
+    let (asset, _) = rig_of(assets, entity)?;
+    let ready = assets.graph(graph, asset);
+    let (rig, ready) = ready.ok_or_else(|| format!("there is no animation graph `{graph}`"))?;
+    Animation::with_graph(rig.clone(), ready.clone())
+        .map_err(|e| format!("animation graph `{graph}`: {e}"))
 }
 
 impl GameHost for World {
@@ -749,15 +792,9 @@ impl GameHost for World {
         }
         let next = root + group.len() as EntityId;
         *next_id = next;
-        for model in group
-            .iter()
-            .flat_map(|entity| models_of(&entity.components))
-        {
+        for need in needs_of(&group) {
             // `world.preload` does this ahead of time.
-            self.assets.fetch(&Need {
-                model: model.to_owned(),
-                solid: None,
-            })?;
+            self.assets.fetch(&need)?;
         }
         let scripts = self.add(group)?;
         let scripts = scripts.into_iter().map(|(id, binding, _)| (id, binding));
@@ -821,6 +858,41 @@ impl GameHost for World {
         self.sounds.stop(handle);
     }
 
+    fn play_effect(&mut self, request: EffectRequest) -> Result<u64, String> {
+        let effect = self.level.effects.get(&request.effect);
+        let effect =
+            effect.ok_or_else(|| format!("the level has no effect `{}`", request.effect))?;
+        if let Some(entity) = request.entity {
+            self.known(entity)?;
+        }
+        let handle = match self.party.side.shows {
+            true => {
+                let air = effects::air(&self.level.document.world);
+                (self.effects).play(effect, &request, &self.entities, &air)
+            }
+            false => self.effects.unseen(),
+        };
+        if self.party.tells() && request.everyone {
+            let goes_on = effect.goes_on();
+            // Whoever steers has seen it on their own computer.
+            let except = self.party.guest().filter(|_| self.party.steering);
+            self.party.news.effects.push(NewEffect {
+                handle,
+                request,
+                goes_on,
+                except,
+            });
+        }
+        Ok(handle)
+    }
+
+    fn stop_effect(&mut self, handle: u64) {
+        if self.party.tells() {
+            self.party.news.ended.push(handle);
+        }
+        self.effects.stop(handle);
+    }
+
     fn play_animation(
         &mut self,
         entity: EntityId,
@@ -833,15 +905,28 @@ impl GameHost for World {
             blend,
             ..
         } = &request;
-        if let Some(animation) = self.animations.get_mut(&entity) {
-            if animation.goes_on(clip, *looping, *speed) {
-                return Ok(());
+        match (clip, self.animations.get_mut(&entity)) {
+            (Some(clip), Some(animation)) => {
+                if animation.goes_on(clip, *looping, *speed) {
+                    return Ok(());
+                }
+                animation.play(clip, *looping, *speed, *blend)?;
             }
-            animation.play(clip, *looping, *speed, *blend)?;
-        } else {
-            let known = self.known(entity)?;
-            let animation = start_clip(&self.assets, known, clip, *looping, *speed)?;
-            self.animations.insert(entity, animation);
+            (Some(clip), None) => {
+                let known = self.known(entity)?;
+                let animation = start_clip(&self.assets, known, clip, *looping, *speed)?;
+                self.animations.insert(entity, animation);
+            }
+            (None, Some(animation)) if animation.has_graph() => {
+                if animation.follows_graph() {
+                    return Ok(());
+                }
+                animation.resume(*blend);
+            }
+            (None, _) => {
+                let name = &self.known(entity)?.name;
+                return Err(format!("`{name}` has no animation graph to go back to"));
+            }
         }
         if self.party.side.server && request.everyone {
             let played = PlayedClip {
@@ -853,6 +938,56 @@ impl GameHost for World {
             self.note(entity);
         }
         Ok(())
+    }
+
+    fn set_graph_value(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        value: GraphValue,
+        everyone: bool,
+    ) -> Result<(), String> {
+        let known = self.entities.get(entity);
+        let known = known.ok_or_else(|| format!("entity {entity} no longer exists"))?;
+        let animation = self.animations.get_mut(&entity);
+        let animation = animation.filter(|animation| animation.has_graph());
+        let animation =
+            animation.ok_or_else(|| format!("`{}` has no animation graph", known.name))?;
+        animation.set(name, value)?;
+        if self.party.side.server && everyone {
+            let given = GivenValue {
+                value,
+                at: self.party.step,
+                steered: self.party.steering,
+            };
+            let values = self.party.graph_values.entry(entity).or_default();
+            let same = values.get(name).is_some_and(|old| {
+                old.value == value && old.steered == given.steered && value != GraphValue::Trigger
+            });
+            if !same {
+                values.insert(name.to_owned(), given);
+                self.note(entity);
+            }
+        }
+        Ok(())
+    }
+
+    fn graph_state(&self, entity: EntityId, machine: &str) -> Result<Option<String>, String> {
+        let known = &self.known(entity)?.name;
+        let animation = self.animations.get(&entity);
+        let animation = animation.filter(|animation| animation.has_graph());
+        let animation = animation.ok_or_else(|| format!("`{known}` has no animation graph"))?;
+        Ok(animation.state(machine).map(str::to_owned))
+    }
+
+    fn graph_motion(&self, entity: EntityId) -> Option<GraphMotion> {
+        let (way, turn) = self.animations.get(&entity)?.motion()?;
+        let at = self.entities.get(entity)?.world();
+        let way = Vec3::new(way.x * at.scale.x, way.y * at.scale.y, way.z * at.scale.z);
+        Some(GraphMotion {
+            velocity: at.rotation.rotate_vec(way) * (1.0 / STEP as f32),
+            turn: turn / STEP as f32,
+        })
     }
 
     fn action(&self, action: &str) -> Result<f32, String> {

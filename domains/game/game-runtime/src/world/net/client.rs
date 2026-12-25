@@ -12,8 +12,8 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_net::{BitReader, Channel, Config, Endpoint, Event, Link, PeerId, PublicKey};
 use game_script::{
-    AnimationRequest, Call, EntityId, GameHost as _, LevelRequest, PlayerInfo, ScriptRuntime,
-    ScriptValue, Side,
+    AnimationRequest, Call, EntityId, GameHost as _, GraphValue, LevelRequest, PlayerInfo,
+    ScriptRuntime, ScriptValue, Side,
 };
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, entity_in_file};
 
@@ -24,12 +24,12 @@ use super::clock::Clock;
 use super::party::{Acting, NewCall, Party};
 use super::server::start_of;
 use super::state::{
-    EntityState, Motion, MotionBody, Names, Prop, Read, Step, read_id, read_motion, read_name,
-    read_state,
+    EntityState, GraphKey, Motion, MotionBody, Names, Prop, Read, Step, read_id, read_motion,
+    read_name, read_state,
 };
 use super::wire::{
-    Command, Commands, FromPlayer, FromServer, Loose, MAX_COMMANDS, SnapshotHead, SoundLine,
-    Steering, VERSION, clean_name, read_loose, start_loose,
+    Command, Commands, EffectLine, FromPlayer, FromServer, Loose, MAX_COMMANDS, SnapshotHead,
+    SoundLine, Steering, VERSION, clean_name, read_loose, start_loose,
 };
 use super::{JoinOptions, NetReport, fingerprint, identity, take_first};
 
@@ -43,6 +43,8 @@ const MOST_STATES: usize = 512;
 const MOST_WAITING: usize = 1024;
 /// How long a call waits for an entity that has not arrived.
 const CALL_WAITS: f64 = 120.0;
+/// Seconds after which an animation graph is not told of a trigger any more.
+const TRIGGER_WAITS: f64 = 1.0;
 /// Whatever moves more metres than this in a step was put there and did not walk.
 const LEAP: f32 = 3.0;
 /// Differences that are not worth a correction: metres, and metres per second.
@@ -236,8 +238,11 @@ pub struct Client {
     last: Rc<Command>,
     calls: Vec<(f64, Call)>,
     sounds: Vec<SoundLine>,
+    effects: Vec<EffectLine>,
     /// Handles of the server and of the world here.
     loops: BTreeMap<u64, u64>,
+    /// Effects that go on, by their handle at the server, with the one here.
+    fires: BTreeMap<u64, (EffectLine, u64)>,
     report: NetReport,
 }
 
@@ -290,6 +295,8 @@ impl Client {
             last: Rc::default(),
             calls: Vec::new(),
             sounds: Vec::new(),
+            effects: Vec::new(),
+            fires: BTreeMap::new(),
             loops: BTreeMap::new(),
             report: NetReport::default(),
         };
@@ -474,6 +481,19 @@ impl Client {
                     }
                 }
             }
+            FromServer::Effect(line) => {
+                if line.round == self.round && self.effects.len() < MOST_WAITING {
+                    self.effects.push(line);
+                }
+            }
+            FromServer::StopEffect { round, handle } => {
+                if round == self.round {
+                    self.effects.retain(|line| line.handle != handle);
+                    if let Some((_, here)) = self.fires.remove(&handle) {
+                        world.stop_effect(here);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -527,6 +547,8 @@ impl Client {
         self.calls.clear();
         self.sounds.clear();
         self.loops.clear();
+        self.effects.clear();
+        self.fires.clear();
         self.stage = Stage::Playing;
         self.tell(&FromPlayer::Ready { round: next.round });
     }
@@ -1163,9 +1185,9 @@ impl Client {
                 None => world.party.owners.remove(&id),
             };
         }
-        // Own ones have the newest values already.
+        // Own ones have the newest properties already.
         let ahead = world.party.predicted.contains(&id);
-        if !ahead && now.props != before.props {
+        if now.props != before.props {
             let names: BTreeSet<u16> = (before.props.keys())
                 .chain(now.props.keys())
                 .copied()
@@ -1177,6 +1199,26 @@ impl Client {
                 let Some(key) = self.names.get(&name).map(ToString::to_string) else {
                     continue;
                 };
+                if let Some(graph) = GraphKey::parse(&key) {
+                    let given = now.props.get(&name).and_then(|prop| prop.value.as_deref());
+                    let value = match given {
+                        // Somebody who comes later has not missed anything.
+                        Some(ScriptValue::Number(step)) if graph.trigger => {
+                            let late = (self.clock.view - step) * STEP;
+                            (late < TRIGGER_WAITS).then_some(GraphValue::Trigger)
+                        }
+                        Some(ScriptValue::Number(value)) => Some(GraphValue::Number(*value)),
+                        Some(ScriptValue::Bool(value)) => Some(GraphValue::Switch(*value)),
+                        _ => None,
+                    };
+                    if let Some(value) = value.filter(|_| !(ahead && graph.steered)) {
+                        world.set_graph_value(id, graph.name, value, false)?;
+                    }
+                    continue;
+                }
+                if ahead {
+                    continue;
+                }
                 let value = self.value(world, id, &key, now);
                 let old = world.property(id, &key);
                 if old != value {
@@ -1191,7 +1233,7 @@ impl Client {
         {
             let name = self.names.get(&clip.name).map(ToString::to_string);
             let request = AnimationRequest {
-                clip: name.unwrap_or_default(),
+                clip: name.filter(|name| !name.is_empty()),
                 looping: clip.looping,
                 speed: clip.speed,
                 blend: clip.blend,
@@ -1210,7 +1252,7 @@ impl Client {
         Ok(())
     }
 
-    /// Hands over calls whose entity is here and sounds whose time has come.
+    /// Hands over calls whose entity is here, and sounds and effects whose time has come.
     fn deliver(&mut self, world: &mut World, scripts: &mut ScriptRuntime) {
         let now = self.steps();
         let me = world.party.me;
@@ -1235,6 +1277,31 @@ impl Client {
                 && line.request.looping
             {
                 self.loops.insert(line.handle, here);
+            }
+        }
+        // What an effect hung on may have gone out of sight. The effect waits for it to be back.
+        let waiting = &mut self.effects;
+        self.fires.retain(|_, (line, _)| {
+            let entity = line.request.entity;
+            let here = entity.is_none_or(|entity| world.exists(entity));
+            if !here {
+                waiting.push(line.clone());
+            }
+            here
+        });
+        for line in std::mem::take(&mut self.effects) {
+            let here = (line.request.entity).is_none_or(|entity| world.exists(entity));
+            if f64::from(line.step) > view || !here {
+                // The entity may be on its way. What does not go on is over soon.
+                if line.goes_on || f64::from(line.step) + CALL_WAITS > view {
+                    self.effects.push(line);
+                }
+                continue;
+            }
+            if let Ok(here) = world.play_effect(line.request.clone())
+                && line.goes_on
+            {
+                self.fires.insert(line.handle, (line, here));
             }
         }
     }
