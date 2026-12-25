@@ -368,14 +368,15 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         var light = g.sun_color.rgb;
         if (i < 0) {
             let facing = dot(smooth_normal, ray.matte);
-            if (facing <= -0.05 || max(light.r, max(light.g, light.b)) <= 0.0) {
+            let shines = max(light.r, max(light.g, light.b)) > 0.0;
+            if (facing <= -0.05 || !shines || !(faces(s.normal, ray) || has(COAT))) {
                 continue;
             }
             light = light * sunlight(in.world, smooth_normal * select(1.0, -1.0, facing < 0.0),
                 turn);
         } else {
             ray = local_light(g.lights[i], in.world, mirror_dir, sqrt(s.alpha * along));
-            if (ray.power <= 0.0) {
+            if (ray.power <= 0.0 || !(faces(s.normal, ray) || has(COAT))) {
                 continue;
             }
             light = g.lights[i].color.rgb

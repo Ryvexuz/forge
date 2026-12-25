@@ -1618,11 +1618,14 @@ impl SceneRenderer {
                 self.particles.resolve(&mut pass, layer, clouds);
             }
         }
-        for (i, (from, to)) in targets.bloom_from.iter().zip(&targets.bloom).enumerate() {
+        let blooms = frame.environment.post.bloom > 0.0;
+        let levels = if blooms { targets.bloom.len() } else { 0 };
+        let steps = targets.bloom_from.iter().zip(&targets.bloom);
+        for (i, (from, to)) in steps.take(levels).enumerate() {
             let pipeline = if i == 0 { &p.bright } else { &p.shrink };
             full(enc, "bloom down", pipeline, from, to, None, clear);
         }
-        for i in (1..targets.bloom.len()).rev() {
+        for i in (1..levels).rev() {
             let (from, to) = (&targets.bloom_from[i + 1], &targets.bloom[i - 1]);
             full(enc, "bloom up", &p.grow, from, to, None, wgpu::LoadOp::Load);
         }

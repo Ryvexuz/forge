@@ -37,7 +37,8 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let turn = turn_at(clip.xy);
     var lit = 0.0;
     let facing = dot(b.face, g.sun_dir.xyz);
-    if (facing > -0.05 || b.thin > 0.0) {
+    let shines = max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) > 0.0;
+    if (shines && ((facing > -0.05 && faces(s.normal, sun_ray())) || b.thin > 0.0)) {
         lit = sunlight(pos, b.face * select(1.0, -1.0, facing < 0.0), turn);
     }
     let sun = g.sun_color.rgb * lit;
@@ -48,7 +49,7 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let mirror_dir = reflect(-s.view, s.normal);
     for (var i = 0; i < i32(g.air.w); i = i + 1) {
         let ray = local_light(g.lights[i], pos, mirror_dir, s.alpha);
-        if (ray.power > 0.0) {
+        if (ray.power > 0.0 && faces(s.normal, ray)) {
             let reach = ray.power * lamplight(g.lights[i], pos, b.face, turn);
             color = color + g.lights[i].color.rgb * reach * reflect_light(s, ray, boost);
         }

@@ -99,13 +99,25 @@ struct Field {
     slope: vec2<f32>,
 };
 
+// Twelve points spread evenly over a disc: a golden angle apart, at the root of their share.
+const DISC = array<vec2<f32>, 12>(
+    vec2<f32>(0.204124, 0.000000), vec2<f32>(-0.260699, 0.238822), vec2<f32>(0.039904, -0.454688),
+    vec2<f32>(0.328595, 0.428593), vec2<f32>(-0.603011, -0.106664), vec2<f32>(0.571225, -0.363367),
+    vec2<f32>(-0.191063, 0.710747), vec2<f32>(-0.364379, -0.701589), vec2<f32>(0.790557, 0.288710),
+    vec2<f32>(-0.822442, 0.339493), vec2<f32>(0.396471, -0.847237), vec2<f32>(0.292983, 0.934074),
+);
+
 // Mean depth of what lies before a surface within `reach` texels, and its share of the samples.
 fn casters_near(f: Field, reach: f32, turn: f32) -> vec2<f32> {
     let side = 1.0 / g.texels.w;
+    let wide = reach * g.texels.w;
+    let c = cos(turn * 2.0 * PI) * wide;
+    let s = sin(turn * 2.0 * PI) * wide;
+    var disc = DISC;
     var sum = vec2<f32>(0.0);
     for (var i = 0; i < 12; i = i + 1) {
-        let angle = (f32(i) * 0.381966 + turn) * 2.0 * PI;
-        let off = vec2<f32>(cos(angle), sin(angle)) * (sqrt((f32(i) + 0.5) / 12.0) * reach * g.texels.w);
+        let p = disc[i];
+        let off = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c);
         let tap = clamp(f.at.xy + off, f.low, f.high);
         let depth = textureLoad(shadows, vec2<i32>(tap * side), f.layer, 0);
         if (depth < f.at.z + dot(f.slope, tap - f.at.xy)) {
@@ -508,6 +520,12 @@ fn local_light(light: Light, pos: vec3<f32>, mirror: vec3<f32>, alpha: f32) -> R
     let wide = alpha / min(alpha + radius / (2.0 * dist), 1.0);
     out.focus = wide * wide;
     return out;
+}
+
+// Whether light along a ray gets to the front of a surface at all. Most of the time goes into
+// shadows, which make no difference to the rest.
+fn faces(normal: vec3<f32>, ray: Ray) -> bool {
+    return max(dot(normal, ray.matte), dot(normal, ray.shine)) > 0.0;
 }
 
 fn sun_ray() -> Ray {
