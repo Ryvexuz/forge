@@ -1,0 +1,13 @@
+[package]
+name = "sequence"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Cutscenes for games: curves, clips, camera cuts, sounds and marks on a common time, saved as files."
+
+[dependencies]
+foundation = { path = "../../core/foundation" }
+
+[lints]
+workspace = true
