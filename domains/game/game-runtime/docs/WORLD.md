@@ -51,9 +51,8 @@ Children go with their parents, except `dynamic` ones, which only start there.
 ## Animation
 
 `model hero animation "idle"` repeats a clip of the model. That needs no skeleton: whatever nodes the
-clips of a glTF file move, such as doors or wheels, move in the game. Only shapes of faces (morph
-targets) stay as they are for now. `model hero graph moves` follows an
-animation graph instead: an asset of the kind `animation`, a JSON file with the ending `.bsanim`.
+clips of a glTF file move, such as doors or wheels, move in the game, and so do shapes of faces (morph
+targets). `model hero graph moves` follows an animation graph instead: an asset of the kind `animation`, a JSON file with the ending `.bsanim`.
 Scripts say what is going on, and the graph decides which clips play and how they go over into each
 other.
 
@@ -105,6 +104,10 @@ end
 - With `"root_motion": { "joint": "hips" }` the figure stays in place, and
   `entity:animation_motion()` says how fast its clips would carry it, for the script to set
   `entity.velocity`. It is one step old.
+- A shape counts as a joint called `shape NAME` that hangs on the joint that holds most of what it
+  moves. So a layer with a `mask` for the head has the face too, and one for `shape smile` nothing
+  else. Clips for another figure bring along the shapes that both have. `entity:set_shape("smile", 0.8)`
+  goes before what clips do, for all parts of the model with that shape, until it is `nil`.
 - Graphs move in steps, and pictures lie between two of them. Events come to `on_event` in the next
   step.
 - With several players each computer plays the graphs by itself, from the values the server sends.

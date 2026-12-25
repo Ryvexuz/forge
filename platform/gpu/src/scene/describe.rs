@@ -243,7 +243,9 @@ pub struct Placed<'a> {
     /// For each joint of the model, the matrix from the model at rest to its pose. When empty the
     /// model keeps the pose of its file.
     pub joints: &'a [Rows],
-    /// How much of each morph target to add. When empty the weights of the file apply.
+    /// How much of each morph target to add, as many as [`super::Model::weights`] says: those of
+    /// the first node that has any, then those of the next. When empty the weights of the file
+    /// apply.
     pub weights: &'a [f32],
     /// Expected to stay where it is. Its far shadow is then kept from frame to frame and only
     /// drawn again when something that is still changes. What moves has no shadow beyond a third

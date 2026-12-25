@@ -36,6 +36,10 @@ use super::saves::Saves;
 use super::screen::Screen;
 use super::sound::Sounds;
 
+/// Shapes are kept and sent like the values of an animation graph, under names that begin with this
+/// and that no graph has.
+const SHAPE: &str = "\u{2}";
+
 /// Length of a step in seconds.
 pub const STEP: f64 = 1.0 / 60.0;
 
@@ -388,6 +392,9 @@ impl World {
     /// Everything counts as having arrived, and the controls are read.
     pub(super) fn begin_step(&mut self) {
         self.entities.begin_step();
+        for animation in self.animations.values_mut() {
+            animation.begin_step();
+        }
         self.input.begin_step(self.screen.has_input());
     }
 
@@ -948,10 +955,26 @@ impl GameHost for World {
         let known = self.entities.get(entity);
         let known = known.ok_or_else(|| format!("entity {entity} no longer exists"))?;
         let animation = self.animations.get_mut(&entity);
-        let animation = animation.filter(|animation| animation.has_graph());
-        let animation =
-            animation.ok_or_else(|| format!("`{}` has no animation graph", known.name))?;
-        animation.set(name, value)?;
+        if let Some(shape) = name.strip_prefix(SHAPE) {
+            let weight = match value {
+                GraphValue::Number(weight) => Some(weight as f32),
+                _ => None,
+            };
+            let animation = match animation {
+                Some(animation) => animation,
+                None => {
+                    let (_, rig) = rig_of(&self.assets, known)?;
+                    let still = Animation::still(rig.clone());
+                    self.animations.entry(entity).or_insert(still)
+                }
+            };
+            animation.set_shape(shape, weight)?;
+        } else {
+            let animation = animation.filter(|animation| animation.has_graph());
+            let animation =
+                animation.ok_or_else(|| format!("`{}` has no animation graph", known.name))?;
+            animation.set(name, value)?;
+        }
         if self.party.tells() && everyone {
             let given = GivenValue {
                 value,
@@ -968,6 +991,36 @@ impl GameHost for World {
             }
         }
         Ok(())
+    }
+
+    fn set_shape(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        weight: Option<f32>,
+        everyone: bool,
+    ) -> Result<(), String> {
+        let value = weight.map_or(GraphValue::Switch(false), |weight| {
+            GraphValue::Number(weight.into())
+        });
+        self.set_graph_value(entity, &format!("{SHAPE}{name}"), value, everyone)
+    }
+
+    fn shapes(&self, entity: EntityId) -> Result<BTreeMap<String, f32>, String> {
+        let known = self.known(entity)?;
+        let still;
+        let animation = match self.animations.get(&entity) {
+            Some(animation) => animation,
+            None => match rig_of(&self.assets, known) {
+                Ok((_, rig)) => {
+                    still = Animation::still(rig.clone());
+                    &still
+                }
+                Err(_) => return Ok(BTreeMap::new()),
+            },
+        };
+        let shapes = animation.shapes().into_iter();
+        Ok(shapes.map(|(name, v)| (name.to_owned(), v)).collect())
     }
 
     fn graph_state(&self, entity: EntityId, machine: &str) -> Result<Option<String>, String> {

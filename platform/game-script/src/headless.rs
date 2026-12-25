@@ -105,6 +105,8 @@ pub struct World {
     pub animations: BTreeMap<EntityId, AnimationRequest>,
     /// The last value of each kind that each entity gave its animation graph.
     pub graph_values: BTreeMap<(EntityId, String), GraphValue>,
+    /// What scripts made of the shapes of models.
+    pub shapes: BTreeMap<(EntityId, String), f32>,
     /// Survives restarts and level changes.
     pub saved: BTreeMap<String, ScriptValue>,
     pub log: Vec<(LogLevel, String)>,
@@ -401,6 +403,7 @@ impl World {
             effects: BTreeMap::new(),
             animations: BTreeMap::new(),
             graph_values: BTreeMap::new(),
+            shapes: BTreeMap::new(),
             saved: BTreeMap::new(),
             log: Vec::new(),
             side: Side {
@@ -807,6 +810,7 @@ impl GameHost for World {
             self.things.remove(&id);
             self.animations.remove(&id);
             self.graph_values.retain(|(entity, _), _| *entity != id);
+            self.shapes.retain(|(entity, _), _| *entity != id);
         }
     }
 
@@ -964,6 +968,28 @@ impl GameHost for World {
         self.thing(entity)?;
         self.graph_values.insert((entity, name.to_owned()), value);
         Ok(())
+    }
+
+    fn set_shape(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        weight: Option<f32>,
+        _everyone: bool,
+    ) -> Result<(), String> {
+        self.thing(entity)?;
+        let key = (entity, name.to_owned());
+        match weight {
+            Some(weight) => self.shapes.insert(key, weight),
+            None => self.shapes.remove(&key),
+        };
+        Ok(())
+    }
+
+    fn shapes(&self, entity: EntityId) -> Result<BTreeMap<String, f32>, String> {
+        self.thing(entity)?;
+        let of = self.shapes.iter().filter(|((of, _), _)| *of == entity);
+        Ok(of.map(|((_, name), v)| (name.clone(), *v)).collect())
     }
 
     fn graph_state(&self, entity: EntityId, _machine: &str) -> Result<Option<String>, String> {

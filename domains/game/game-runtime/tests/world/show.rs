@@ -34,7 +34,7 @@ fn a_picture_lists_everything_there_is_to_draw() {
     let still: Vec<&str> = picture
         .models
         .iter()
-        .filter(|m| m.joints.is_none())
+        .filter(|m| m.pose.is_none())
         .map(|m| m.model)
         .collect();
     assert!(!still.contains(&"guard_model") && still.len() == 9);
@@ -68,7 +68,7 @@ fn scripts_blend_from_standing_to_walking() {
     assert_eq!(clip(&game), "walk");
     let joints = |game: &game_runtime::world::Game| {
         let animation = game.world().animation(player).unwrap();
-        animation.joints(1.0)
+        animation.shown(1.0).joints
     };
     let early = joints(&game);
     wait(&mut game, 20);

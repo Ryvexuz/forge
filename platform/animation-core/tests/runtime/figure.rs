@@ -300,3 +300,109 @@ fn joints_with_other_names_are_paired_by_hand() {
         near(at(&with, 0, 0.7, joint), place, 2e-3);
     }
 }
+
+/// Bones named `bones`, and two meshes on them: a face that hangs on the second bone, with the
+/// shapes `a` and `b`, and teeth beside it that only have `b`. In the clip the face goes to half of
+/// the first shape in a second and to all of the second.
+fn face(bones: [&str; 2], [a, b]: [&str; 2]) -> GlbDocument {
+    let mut document = gltf(
+        &format!(
+            r#"{{"name":"{}","translation":[0,1,0],"children":[1]}},
+               {{"name":"{}","translation":[0,0.5,0]}},
+               {{"name":"face","mesh":0,"skin":0,"weights":[0.0,0.25]}},
+               {{"name":"teeth","mesh":1}}"#,
+            bones[0], bones[1]
+        ),
+        &format!(
+            r#","skins":[{{"joints":[0,1]}}],
+            "meshes":[{{"extras":{{"targetNames":["{a}","{b}"]}},"primitives":[
+                {{"attributes":{{"POSITION":2}},"targets":[{{"POSITION":3}},{{"POSITION":3}}]}}]}},
+                {{"extras":{{"targetNames":["{b}"]}},"primitives":[
+                {{"attributes":{{"POSITION":2}},"targets":[{{"POSITION":3}}]}}]}}],
+            "animations":[{{"name":"laugh",
+                "samplers":[{{"input":0,"output":1}},
+                    {{"input":0,"output":4,"interpolation":"CUBICSPLINE"}}],
+                "channels":[{{"sampler":0,"target":{{"node":2,"path":"weights"}}}},
+                    {{"sampler":1,"target":{{"node":3,"path":"weights"}}}}]}}]"#
+        ),
+        &[
+            ("SCALAR", &[0.0, 1.0]),
+            ("SCALAR", &[0.0, 0.0, 0.5, 1.0]),
+            ("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            ("VEC3", &[0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0]),
+            ("SCALAR", &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        ],
+    );
+    // All that moves hangs on the second bone, and the rest on the first.
+    let skin = &mut document.meshes[0].primitives[0];
+    skin.joints = vec![[0; 4], [1, 0, 0, 0], [0; 4]];
+    skin.weights = vec![[1.0, 0.0, 0.0, 0.0]; 3];
+    document
+}
+
+fn weights(figure: &Figure, clip: usize, time: f64) -> Vec<f32> {
+    let pose = figure.clips[clip].sample(&figure.skeleton, time, false);
+    figure.shape_weights(&pose)
+}
+
+#[test]
+fn faces_change_their_shape() {
+    let document = face(["body", "head"], ["blink", "smile"]);
+    let laughing = figure(&document);
+    let slots: Vec<_> = document.morph_slots().collect();
+    assert_eq!(slots, [(2, 0, 0.0), (2, 1, 0.25), (3, 0, 0.0)]);
+    let shapes: Vec<&str> = laughing.shapes().collect();
+    assert_eq!(shapes, ["blink", "smile", "smile"]);
+    let rest = laughing.skeleton.rest_pose();
+    assert_eq!(laughing.shape_weights(&rest), [0.0, 0.25, 0.0]);
+    assert_eq!(weights(&laughing, 0, 0.5), [0.25, 0.5, 0.5]);
+    assert_eq!(weights(&laughing, 0, 1.0), [0.5, 1.0, 1.0]);
+
+    // They hang on what holds them, so that a mask for the head has them.
+    let joints = &laughing.skeleton.joints;
+    let above = |name: &str| {
+        let joint = laughing.skeleton.joint_index(name).unwrap();
+        joints[joint].parent.map(|p| joints[p].name.as_str())
+    };
+    assert_eq!(above("shape blink"), Some("head"));
+    assert_eq!(above("shape smile"), Some("head"));
+    assert_eq!(above("shape smile (2)"), None, "nothing holds the teeth");
+    // Joints of the skin are where they are without shapes.
+    assert_eq!(laughing.skin_matrices(&rest).unwrap().len(), 2);
+}
+
+#[test]
+fn a_face_is_taken_over_with_and_without_a_body() {
+    let source = figure(&face(
+        ["mixamorig:Body", "mixamorig:Head"],
+        ["Blink", "Smile"],
+    ));
+    let take = |target: &Figure| {
+        let clip = target.adopt(&source.clips[0], &source, &BTreeMap::new());
+        let mut with = target.clone();
+        with.clips = vec![clip.unwrap()];
+        weights(&with, 0, 1.0)
+    };
+    // The names of the joints and the order of the shapes differ.
+    let target = figure(&face(["body", "head"], ["smile", "blink"]));
+    assert_eq!(take(&target), [1.0, 0.5, 0.5]);
+    // Another skeleton altogether.
+    let target = figure(&face(["trunk", "skull"], ["blink", "smile"]));
+    assert_eq!(take(&target), [0.5, 1.0, 1.0]);
+    // Nothing in common.
+    let target = figure(&face(["trunk", "skull"], ["frown", "wink"]));
+    let clip = target.adopt(&source.clips[0], &source, &BTreeMap::new());
+    assert!(clip.is_err());
+}
+
+#[test]
+fn a_model_of_which_only_the_shape_changes_is_a_figure() {
+    let document = gltf(
+        r#"{"name":"drop","mesh":0}"#,
+        r#","meshes":[{"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":0}]}]}]"#,
+        &[("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])],
+    );
+    let drop = figure(&document);
+    assert_eq!(drop.shapes().collect::<Vec<_>>(), ["shape 0"]);
+    assert_eq!(drop.shape_weights(&drop.skeleton.rest_pose()), [0.0]);
+}

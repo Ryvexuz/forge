@@ -482,6 +482,24 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
             },
         );
         let s = shared.clone();
+        r.add_method(
+            "set_shape",
+            move |_, this, (name, weight): (String, Option<f64>)| {
+                s.need_running("entity:set_shape")?;
+                let weight = weight.map(|w| finite("weight", w)).transpose()?;
+                if s.is_replay() {
+                    return Ok(());
+                }
+                let everyone = s.is_for_everyone();
+                s.host(|host| host.set_shape(this.0, &name, weight, everyone))?
+                    .map_err(Error::runtime)
+            },
+        );
+        let s = shared.clone();
+        r.add_method("shapes", move |_, this, ()| {
+            s.host(|host| host.shapes(this.0))?.map_err(Error::runtime)
+        });
+        let s = shared.clone();
         r.add_method("animation_state", move |_, this, machine: String| {
             s.host(|host| host.graph_state(this.0, &machine))?
                 .map_err(Error::runtime)

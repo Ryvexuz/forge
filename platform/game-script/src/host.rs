@@ -323,6 +323,18 @@ pub trait GameHost {
         value: GraphValue,
         everyone: bool,
     ) -> Result<(), String>;
+    /// Sets how much there is of a shape of the entity's model, such as a smile, whatever its
+    /// animation does. `None` leaves it to the animation again. `everyone` is as in
+    /// [`SoundRequest`].
+    fn set_shape(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        weight: Option<f32>,
+        everyone: bool,
+    ) -> Result<(), String>;
+    /// How much there is of each shape now.
+    fn shapes(&self, entity: EntityId) -> Result<BTreeMap<String, f32>, String>;
     /// The state that a machine of the entity's animation graph is in or going to.
     fn graph_state(&self, entity: EntityId, machine: &str) -> Result<Option<String>, String>;
     /// `None` if the entity has no animation graph.

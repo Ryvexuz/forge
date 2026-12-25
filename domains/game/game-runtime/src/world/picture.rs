@@ -8,7 +8,7 @@ use vfx::Running;
 
 use super::effects::LoadedEffect;
 use super::game::Game;
-use super::models::Rows;
+use super::models::{Rows, ShownPose};
 use super::state::forward;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,7 +31,7 @@ pub struct ShownModel<'a> {
     pub place: Rows,
     /// For models that play a clip: one matrix per joint of the skin, from the model at rest to
     /// the model as posed.
-    pub joints: Option<Vec<Rows>>,
+    pub pose: Option<ShownPose>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,9 +130,7 @@ impl Game {
                     entity,
                     model: &model.asset,
                     place: rows(at),
-                    joints: world
-                        .animation(entity)
-                        .map(|animation| animation.joints(part)),
+                    pose: world.animation(entity).map(|moves| moves.shown(part)),
                 });
             }
             if let Some(light) = &parts.light {

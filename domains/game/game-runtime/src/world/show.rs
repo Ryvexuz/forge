@@ -194,9 +194,11 @@ impl Show {
                     None => SETTLED,
                 };
                 self.stood.insert(shown.entity, (shown.place, images));
+                let pose = shown.pose.as_ref();
                 Some(Placed {
-                    joints: shown.joints.as_deref().unwrap_or_default(),
-                    still: images >= SETTLED && shown.joints.is_none(),
+                    joints: pose.map_or(&[], |pose| &pose.joints),
+                    weights: pose.map_or(&[], |pose| &pose.shapes),
+                    still: images >= SETTLED && pose.is_none(),
                     ..Placed::new(id, shown.place)
                 })
             })

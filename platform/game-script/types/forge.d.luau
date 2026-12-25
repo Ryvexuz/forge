@@ -41,6 +41,11 @@ declare extern type Entity with
 	function stop_animation(self, blend: number?): ()
 	-- Gives the animation graph a number or a boolean. Without one, it sets a trigger.
 	function animate(self, name: string, value: (number | boolean)?): ()
+	-- Sets how much there is of a shape of the model, such as a smile, usually from 0 to 1. Clips
+	-- do not change it any more until it is set to nil.
+	function set_shape(self, name: string, weight: number?): ()
+	-- How much there is of each shape of the model now.
+	function shapes(self): { [string]: number }
 	-- The state that a machine of the animation graph is in or going to.
 	function animation_state(self, machine: string): string?
 	-- How the animation graph moves the entity: metres per second in world space, and degrees per

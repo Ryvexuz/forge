@@ -8,6 +8,7 @@ mod moving;
 mod net;
 mod package;
 mod screens;
+mod shapes;
 mod show;
 mod sound;
 mod support;

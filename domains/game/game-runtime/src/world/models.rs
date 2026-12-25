@@ -81,6 +81,16 @@ impl Model {
 /// Rows of an affine matrix.
 pub type Rows = [[f32; 4]; 3];
 
+/// How a model stands in one picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownPose {
+    /// For each joint of each skin of the document, the matrix that takes the model at rest to
+    /// where it is now.
+    pub joints: Vec<Rows>,
+    /// How much there is of each shape, see [`GlbDocument::morph_slots`].
+    pub shapes: Vec<f32>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Playing {
     clip: usize,
@@ -126,6 +136,9 @@ pub struct Animation {
     /// What it takes over from, seconds since then, and how long that takes.
     from: Option<(Motion, f64, f64)>,
     graph: Option<Box<Running>>,
+    /// Shapes that scripts have taken over from the clips, by their place in the figure: how much
+    /// of each there was after the step before, and is now.
+    shapes: BTreeMap<usize, [f32; 2]>,
 }
 
 impl std::fmt::Debug for Animation {
@@ -151,7 +164,19 @@ impl Animation {
             now: Motion::Clip(now),
             from: None,
             graph: None,
+            shapes: BTreeMap::new(),
         })
+    }
+
+    /// Stays as the file has it, for models of which only shapes change.
+    pub fn still(rig: Arc<Rig>) -> Self {
+        Self {
+            rig,
+            now: Motion::Graph,
+            from: None,
+            graph: None,
+            shapes: BTreeMap::new(),
+        }
     }
 
     /// Follows an animation graph that was made for the same skeleton.
@@ -170,6 +195,7 @@ impl Animation {
             now: Motion::Graph,
             from: None,
             graph: Some(running),
+            shapes: BTreeMap::new(),
         })
     }
 
@@ -277,6 +303,59 @@ impl Animation {
         .map_err(|e| e.to_string())
     }
 
+    /// Sets how much there is of a shape, whatever is played, or gives it back with `None`.
+    pub fn set_shape(&mut self, name: &str, weight: Option<f32>) -> Result<(), String> {
+        let named = self.rig.0.shapes().enumerate();
+        let slots: Vec<usize> = named.filter(|(_, n)| *n == name).map(|(i, _)| i).collect();
+        if slots.is_empty() {
+            let mut names: Vec<_> = self.rig.0.shapes().map(|n| format!("`{n}`")).collect();
+            names.sort_unstable();
+            names.dedup();
+            return Err(match names.len() {
+                0 => "its model has no shapes".to_owned(),
+                _ => format!("its model has no shape `{name}`, only {}", names.join(", ")),
+            });
+        }
+        for slot in slots {
+            match weight {
+                Some(weight) => {
+                    let known = self.shapes.entry(slot).or_insert([weight; 2]);
+                    known[1] = weight;
+                }
+                None => {
+                    self.shapes.remove(&slot);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How much there is of each shape, by name. Of several with one name the first counts.
+    pub fn shapes(&self) -> BTreeMap<&str, f32> {
+        let mut out = BTreeMap::new();
+        for (name, weight) in self.rig.0.shapes().zip(self.weights(&self.pose(1.0), 1.0)) {
+            out.entry(name).or_insert(weight);
+        }
+        out
+    }
+
+    /// What scripts set from now on belongs to the next step.
+    pub fn begin_step(&mut self) {
+        for weight in self.shapes.values_mut() {
+            weight[0] = weight[1];
+        }
+    }
+
+    fn weights(&self, pose: &Pose, part: f32) -> Vec<f32> {
+        let mut out = self.rig.0.shape_weights(pose);
+        for (slot, [before, now]) in &self.shapes {
+            if let Some(weight) = out.get_mut(*slot) {
+                *weight = before + (now - before) * part;
+            }
+        }
+        out
+    }
+
     /// Events since this was last asked.
     pub fn take_events(&mut self) -> Vec<GraphEvent> {
         (self.graph.as_mut()).map_or_else(Vec::new, |graph| std::mem::take(&mut graph.events))
@@ -351,15 +430,18 @@ impl Animation {
         }
     }
 
-    /// For each joint of each skin of the document, the matrix that takes the model at rest to where it is now.
-    /// `part` is as in [`Self::pose`].
-    pub fn joints(&self, part: f32) -> Vec<Rows> {
+    /// What the renderer needs to know. `part` is as in [`Self::pose`].
+    pub fn shown(&self, part: f32) -> ShownPose {
+        let pose = self.pose(part);
         // A pose always has the joints of its skeleton.
-        let all = self.rig.0.skin_matrices(&self.pose(part));
+        let all = self.rig.0.skin_matrices(&pose);
         let rows = |m: Mat4| {
             std::array::from_fn(|row| std::array::from_fn(|column| m.cols[column][row] as f32))
         };
-        all.unwrap_or_default().into_iter().map(rows).collect()
+        ShownPose {
+            joints: all.unwrap_or_default().into_iter().map(rows).collect(),
+            shapes: self.weights(&pose, part),
+        }
     }
 }
 

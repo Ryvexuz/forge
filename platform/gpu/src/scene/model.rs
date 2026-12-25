@@ -40,6 +40,7 @@ pub struct Model {
     pub(super) images: Vec<Option<Picture>>,
     /// Where the file itself puts each joint.
     pub(super) rest: Vec<Rows>,
+    pub(super) weights: usize,
 }
 
 /// Two sets of texture coordinates and a colour.
@@ -87,6 +88,8 @@ pub(super) struct Part {
     pub transform: Rows,
     pub skinned: bool,
     pub weights: Vec<f32>,
+    /// Where its weights start among those of the whole model.
+    pub first_weight: usize,
 }
 
 /// Triangles that several parts may share.
@@ -225,6 +228,7 @@ impl Model {
             textures: document.textures.clone(),
             images: Vec::new(),
             rest: Vec::new(),
+            weights: document.morph_slots().count(),
         };
         // For primitives without a material.
         model.materials.push(GlbMaterial::default());
@@ -238,6 +242,12 @@ impl Model {
             }
         }
 
+        let mut first_weight = vec![0; document.nodes.len()];
+        for (at, (node, target, _)) in document.morph_slots().enumerate() {
+            if target == 0 {
+                first_weight[node] = at;
+            }
+        }
         let mut known = BTreeMap::new();
         let nodes = document.nodes.iter().zip(&document.shown);
         for (at_node, (node, _)) in nodes.enumerate().filter(|(_, (_, shown))| **shown) {
@@ -275,6 +285,7 @@ impl Model {
                     },
                     skinned,
                     weights,
+                    first_weight: first_weight[at_node],
                     geometry,
                 });
             }
@@ -305,6 +316,13 @@ impl Model {
     #[must_use]
     pub const fn joints(&self) -> usize {
         self.rest.len()
+    }
+
+    /// How many weights [`super::Placed::weights`] may have, see
+    /// [`GlbDocument::morph_slots`].
+    #[must_use]
+    pub const fn weights(&self) -> usize {
+        self.weights
     }
 
     pub(super) fn largest_picture(&self) -> u32 {

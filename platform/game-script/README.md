@@ -66,7 +66,8 @@ changes are errors there.
 
 `entity:play_animation` can be called in every step with `loop = true`: a looping clip that already
 plays goes on. Without `loop` the clip starts from its beginning each time. An entity with an
-animation graph gets values with `entity:animate`; [WORLD.md](../../domains/game/game-runtime/docs/WORLD.md)
+animation graph gets values with `entity:animate`, and any model with shapes, such as a smile, with
+`entity:set_shape`; [WORLD.md](../../domains/game/game-runtime/docs/WORLD.md)
 shows how.
 
 `audio.play` and `audio.post` play plain sound assets or events from a level's sound banks (`.bsbank`),

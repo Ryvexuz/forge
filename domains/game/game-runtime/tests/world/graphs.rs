@@ -103,7 +103,7 @@ fn a_script_gives_values_and_the_graph_moves_the_figure() {
     wait(&mut game, 5);
     assert_eq!(state(&game, id).as_deref(), Some("stand"));
     assert_eq!(game.world().animation(id).unwrap().clip(), None);
-    let leg = |game: &Game| game.picture().models[0].joints.as_ref().unwrap()[5];
+    let leg = |game: &Game| game.picture().models[0].pose.as_ref().unwrap().joints[5];
     let still = leg(&game);
 
     stick(&mut game, 1.0, 0.0);
@@ -241,7 +241,7 @@ end
     // Ahead is -z, and a quarter turn to the left makes that -x.
     assert!((way.x + 3.0).abs() < 0.03 && way.z.abs() < 0.01, "{way:?}");
     // The figure itself stays where the entity is.
-    let hips = game.picture().models[0].joints.as_ref().unwrap()[0];
+    let hips = game.picture().models[0].pose.as_ref().unwrap().joints[0];
     assert!(hips[2][3].abs() < 0.01, "{hips:?}");
 }
 
@@ -338,7 +338,7 @@ fn a_door_without_a_skeleton_opens_too() {
     let mut game = start(&level);
     wait(&mut game, 90);
     let picture = game.picture();
-    let joints = picture.models[0].joints.as_ref().unwrap();
+    let joints = &picture.models[0].pose.as_ref().unwrap().joints;
     assert_eq!(joints.len(), 1);
     // The far edge at x = 1 now points away along -z, from the frame at z = 3.
     let [x, y, z] = joints[0].map(|row| row[0] + row[3]);

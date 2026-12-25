@@ -78,6 +78,8 @@ struct Shelved {
     parts: Vec<Part>,
     materials: Vec<Option<Look>>,
     rest: Vec<Rows>,
+    /// How many weights a pose has.
+    weights: usize,
     bending: Option<Bending>,
 }
 
@@ -219,10 +221,8 @@ impl Models {
                 model.rest.len()
             ));
         }
-        let targets = model.parts.iter().map(|p| p.geometry.targets).max();
-        let targets = targets.unwrap_or(0) as usize;
-        if placed.weights.len() > targets {
-            let given = placed.weights.len();
+        let (given, targets) = (placed.weights.len(), model.weights);
+        if given != 0 && given != targets {
             return Err(format!("{given} weights for {targets} morph targets"));
         }
         let pose = placed.joints.as_flattened().as_flattened().iter();
@@ -354,6 +354,7 @@ impl Models {
             parts: model.parts.clone(),
             materials,
             rest: model.rest.clone(),
+            weights: model.weights,
             bending,
         }
     }
@@ -724,7 +725,7 @@ fn weights_of<'a>(part: &'a Part, given: &'a [f32]) -> &'a [f32] {
     if given.is_empty() {
         &part.weights
     } else {
-        &given[..given.len().min(part.geometry.targets as usize)]
+        &given[part.first_weight..][..part.geometry.targets as usize]
     }
 }
 
