@@ -93,7 +93,7 @@ The last column says whether this editor has it. **Partly** and **no** say what 
 | Undo and redo for everything | yes | yes | yes |
 | The level shows the time at the playhead, and is as before afterwards | yes | yes | yes |
 | Look through the camera of the cutscene, and fly with it | yes | with Cinemachine | yes |
-| Hear sounds, also while the playhead is dragged | yes | yes | yes, from the roles that they come from. Events of a sound bank only while it plays, not while dragging |
+| Hear sounds, also while the playhead is dragged | yes | yes | yes, from the roles that they come from, files and events of sound banks |
 | Everything with the keyboard, and with a screen reader | partly | partly | yes |
 | Write the cutscene as a video | yes | with Recorder | no |
 | Exchange with other programs (FBX, EDL) | yes | with FBX Exporter | no: models with their clips come from glTF, the file itself is JSON |

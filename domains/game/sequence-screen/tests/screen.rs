@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use game_audio::{AudioEngine, EngineConfig};
 use sequence::{
     Blend, ClipDef, Curve, CutDef, Ease, Fill, HoldDef, Key as CurveKey, LineDef, MarkDef, NoteDef,
-    RoleDef, SequenceDef, ShotDef, SoundDef, ValueDef,
+    RoleDef, SequenceDef, ShotDef, SoundDef, Track, ValueDef,
 };
 use sequence_screen::{Around, Files, Place, Rehearsal, SequenceScreen, Thing};
 use studio_ui::accesskit::{Action, Role, Toggled};
@@ -132,6 +132,8 @@ fn folder(name: &str, def: &SequenceDef) -> Folder {
     fs::create_dir_all(to.join("scenes")).unwrap();
     fs::create_dir_all(to.join("sounds")).unwrap();
     fs::write(to.join("sounds/bell.wav"), wave()).unwrap();
+    let bank = r#"{ "version": 1, "events": { "ring": { "sound": "bell.wav" } } }"#;
+    fs::write(to.join("sounds/main.bsbank"), bank).unwrap();
     let end = SequenceDef {
         length: 4.0,
         ..SequenceDef::default()
@@ -161,32 +163,31 @@ fn stage() -> Rehearsal {
         joints: vec!["hand.r".to_owned()],
         ..Thing::default()
     };
-    Rehearsal {
-        things: BTreeMap::from([
-            (
-                "Guard".to_owned(),
-                thing(&[("walk", 1.5), ("wave", 2.0)], &[]),
+    let mut level = Rehearsal::default();
+    level.things = BTreeMap::from([
+        (
+            "Guard".to_owned(),
+            thing(&[("walk", 1.5), ("wave", 2.0)], &[]),
+        ),
+        (
+            "Lamp".to_owned(),
+            thing(
+                &[],
+                &[
+                    ("light.color", &[1.0; 3]),
+                    ("light.intensity", &[2.0]),
+                    ("visible", &[1.0]),
+                ],
             ),
-            (
-                "Lamp".to_owned(),
-                thing(
-                    &[],
-                    &[
-                        ("light.color", &[1.0; 3]),
-                        ("light.intensity", &[2.0]),
-                        ("visible", &[1.0]),
-                    ],
-                ),
-            ),
-            ("Camera".to_owned(), thing(&[], &[("camera.fov", &[60.0])])),
-            ("Door".to_owned(), thing(&[], &[])),
-        ]),
-        eye: Some(Place {
-            position: [1.0, 2.0, 3.0],
-            ..Place::default()
-        }),
-        ..Rehearsal::default()
-    }
+        ),
+        ("Camera".to_owned(), thing(&[], &[("camera.fov", &[60.0])])),
+        ("Door".to_owned(), thing(&[], &[])),
+    ]);
+    level.eye = Some(Place {
+        position: [1.0, 2.0, 3.0],
+        ..Place::default()
+    });
+    level
 }
 
 fn open_with(folder: &Folder, size: [f32; 2], scale: f32) -> Screen {
@@ -303,6 +304,14 @@ fn focus(h: &mut Screen) {
     h.settle();
 }
 
+/// Writes the window to the folder in `SEQUENCE_SCREEN_PICTURES`, for people to look at.
+fn picture(h: &Screen, name: &str) {
+    if let Some(folder) = std::env::var_os("SEQUENCE_SCREEN_PICTURES") {
+        let path = PathBuf::from(folder).join(format!("{name}.png"));
+        fs::write(path, h.image().encode_png().unwrap()).unwrap();
+    }
+}
+
 #[test]
 fn everything_has_a_name_at_every_size() {
     let folder = folder("names", &scene());
@@ -328,9 +337,15 @@ fn everything_has_a_name_at_every_size() {
             let unnamed = h.unnamed_controls();
             assert!(unnamed.is_empty(), "{name}, {size:?}, {scale}: {unnamed:?}");
         }
+        picture(&h, &format!("items-{}-{scale}", size[0]));
+        // Its button is not higher or lower than those beside it.
+        let height = |name: &str| h.find(Role::Button, name).rect.center().y;
+        assert!((height("Add") - height("Play")).abs() < 0.6, "{size:?}");
+        h.click(Role::TreeItem, "Guard Position");
         h.key(Key::C);
         h.settle();
         assert!(h.try_find(Role::Canvas, "Curves").is_some(), "{size:?}");
+        picture(&h, &format!("curves-{}-{scale}", size[0]));
         assert!(h.unnamed_controls().is_empty());
         assert!(!h.state.screen.is_dirty(), "looking changes nothing");
     }
@@ -760,7 +775,7 @@ fn roles_are_made_from_the_level() {
     let folder = folder("roles", &scene());
     let mut h = open(&folder);
     h.click(Role::Button, "Add");
-    h.click(Role::Button, "Role…");
+    h.click(Role::MenuItem, "Role…");
     h.settle();
     assert!(
         h.try_find(Role::CheckBox, "Guard").is_none(),
@@ -768,14 +783,14 @@ fn roles_are_made_from_the_level() {
     );
     h.click(Role::CheckBox, "Door");
     h.click(Role::CheckBox, "New soldier");
-    h.click(Role::Button, "Add");
+    h.click(Role::Button, "Add Role");
     h.settle();
     let names: Vec<String> = film(&h)
         .roles
         .iter()
         .map(|role| role.name.clone())
         .collect();
-    assert_eq!(names[3..], ["Door", "Soldier"], "{names:?}");
+    assert_eq!(names[3..], ["Door", "soldier"], "{names:?}");
     assert_eq!(film(&h).roles[4].spawn.as_deref(), Some("soldier"));
     assert_eq!(
         h.state.level.cast.get("Door"),
@@ -790,7 +805,7 @@ fn roles_are_made_from_the_level() {
     assert_eq!(film(&h).roles[3].moves.position[0].0[0].at, 2.0);
     // A camera from the view, and the cut to it.
     h.click(Role::Button, "Add");
-    h.click(Role::Button, "Camera From This View");
+    h.click(Role::MenuItem, "Camera From This View");
     h.settle();
     let now = film(&h);
     let camera = now.roles.last().unwrap();
@@ -860,6 +875,9 @@ fn it_saves_and_notices_other_programs() {
     fs::write(&file, other.to_json().unwrap()).unwrap();
     h.state.screen.refresh();
     h.wait(2.0);
+    assert_eq!(film(&h).length, 10.0, "only when somebody says so");
+    h.click(Role::Button, "Read Again");
+    h.settle();
     assert_eq!(film(&h).length, 12.0, "{}", h.tree_text());
     // A mistake in the file of a shot is said, and the old one goes on.
     fs::write(folder.0.join("scenes/end.bsseq"), "{").unwrap();
@@ -968,6 +986,61 @@ fn sounds_are_heard_while_it_plays_and_while_the_playhead_is_dragged() {
     assert_eq!(h.state.screen.problem(), None);
 }
 
+#[test]
+fn events_of_a_bank_begin_in_the_middle_too() {
+    let mut def = scene();
+    // The second half of a tone of a second, from 1 to 1.5.
+    def.sounds[0].sound = "../sounds/main.bsbank".to_owned();
+    def.sounds[0].event = Some("ring".to_owned());
+    def.sounds[0].start = 0.5;
+    let folder = folder("bank", &def);
+    let mut h = open_with(&folder, [1280.0, 900.0], 1.0);
+    go(&mut h, "1.3s");
+    h.click(Role::Button, "Play");
+    // The bank and its files are read on another thread.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while h.state.screen.heard() == 0 {
+        assert!(std::time::Instant::now() < end, "{}", h.tree_text());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.click(Role::Button, "Pause");
+        go(&mut h, "1.3s");
+        h.click(Role::Button, "Play");
+    }
+    assert!(loudness(&mut h, 0.1) > 0.05);
+    loudness(&mut h, 0.2);
+    assert!(loudness(&mut h, 0.3) < 1e-3, "its file is over at 1.5");
+    h.click(Role::Button, "Pause");
+
+    let ruler = h.find(Role::Slider, "Playhead").rect;
+    let on = |h: &Screen, time| pos2(at(h, "Guard", time).x, ruler.bottom() - 4.0);
+    let (first, last) = (on(&h, 1.2), on(&h, 1.8));
+    h.move_to(first);
+    h.button(PointerButton::Primary, true);
+    assert!(loudness(&mut h, 0.1) > 0.05, "a moment of it is heard");
+    loudness(&mut h, 0.2);
+    assert!(loudness(&mut h, 0.2) < 1e-3);
+    h.move_to(last);
+    assert!(loudness(&mut h, 0.2) < 1e-3, "its file is over there");
+    h.button(PointerButton::Primary, false);
+    assert_eq!(h.state.screen.problem(), None);
+}
+
+#[test]
+fn sounds_that_are_switched_off_are_silent() {
+    let mut def = scene();
+    def.off = vec![Track::Sounds];
+    let folder = folder("silent", &def);
+    let mut h = open(&folder);
+    go(&mut h, "0.9s");
+    h.click(Role::Button, "Play");
+    assert!(loudness(&mut h, 0.6) < 1e-3);
+    h.click(Role::Button, "Pause");
+    h.click(Role::Button, "Turn On Sounds");
+    go(&mut h, "0.9s");
+    h.click(Role::Button, "Play");
+    assert!(loudness(&mut h, 0.6) > 0.05);
+}
+
 /// Items of the first role, as name, beginning and end.
 fn clips(h: &Screen) -> Vec<(String, f32, f32)> {
     let film = film(h);
@@ -1003,6 +1076,8 @@ fn what_follows_can_go_along_or_make_way() {
     undo(&mut h);
     named(&h, &[("walk", 0.0, 3.0), ("wave", 4.0, 6.0)]);
     h.key_with(Modifiers::CTRL, Key::Num3);
+    // Undoing chose both, for both had changed.
+    h.click(Role::ListBoxOption, "Guard Clip walk");
     let from = edge(&h);
     h.drag(from, from + vec2(unit * 2.0, 0.0));
     named(&h, &[("walk", 0.0, 5.0), ("wave", 5.0, 6.0)]);
@@ -1018,6 +1093,8 @@ fn what_follows_can_go_along_or_make_way() {
 fn curves_can_be_compared_with_how_they_were() {
     let folder = folder("kept", &scene());
     let mut h = open(&folder);
+    h.click(Role::Button, "Open Guard Position");
+    h.settle();
     let row = track(&h, "Guard Position X").rect.center();
     h.click_at(row);
     h.key(Key::C);

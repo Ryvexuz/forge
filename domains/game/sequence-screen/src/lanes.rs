@@ -886,6 +886,7 @@ impl SequenceScreen {
                 });
                 ui.ctx().accesskit_node_builder(id, |node| {
                     node.set_value(text().1);
+                    node.set_selected(on);
                     node.add_action(accesskit::Action::Click);
                 });
                 let action = accesskit::Action::Click;
@@ -916,7 +917,7 @@ impl SequenceScreen {
                         },
                     )
                 };
-                if say(ui, block.rect, id.with(item), on, &text) {
+                if say(ui, block.rect, id.with(("item", item)), on, &text) {
                     picked = Some(Hit::Item(item));
                 }
             }
@@ -947,7 +948,7 @@ impl SequenceScreen {
                     (format!("{name} Key {}", clock.text(time.into())), value)
                 };
                 let rect = Rect::from_center_size(pos2(x, y), Vec2::splat(KEY * 2.0));
-                let key = id.with((&row.id, time.to_bits()));
+                let key = id.with(("key", &row.id, time.to_bits()));
                 if say(ui, rect, key, on, &text) {
                     picked = Some(Hit::Key(row.id.clone(), time));
                 }

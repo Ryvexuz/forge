@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use sequence::{
     ClipDef, Curve, CutDef, Ease, Fill, Handle, HoldDef, Key, LineDef, MarkDef, NoteDef, Past,
-    RoleDef, ShotDef, SoundDef,
+    RoleDef, ShotDef, SoundDef, Then,
 };
 
 use crate::film::{Chosen, CurveId, Film, Item, Keys, Kind, Timed, is_switch, list, list_mut};
@@ -127,10 +127,12 @@ pub fn stretch(film: &mut Film, chosen: &Chosen, clock: Clock, around: f64, by: 
 
 /// The handles of a key that has been stretched.
 fn slopes(key: &mut Key, by: f64) {
-    if let Ease::Free { arrive, leave } = &mut key.ease {
-        for handle in [arrive, leave] {
-            handle.slope = (f64::from(handle.slope) * by) as f32;
-        }
+    let scale = |handle: &mut Handle| handle.slope = (f64::from(handle.slope) * by) as f32;
+    if let Ease::Free { leave, .. } = &mut key.ease {
+        scale(leave);
+    }
+    if let Some(arrive) = key.ease.arrive_mut() {
+        scale(arrive);
     }
 }
 
@@ -723,14 +725,14 @@ pub enum Way {
 }
 
 impl Way {
-    pub const ALL: [Self; 4] = [Self::Smooth, Self::Linear, Self::Hold, Self::Hand];
-
     pub fn of(ease: Ease) -> Self {
         match ease {
             Ease::Smooth => Self::Smooth,
-            Ease::Linear => Self::Linear,
-            Ease::Hold => Self::Hold,
             Ease::Free { .. } => Self::Hand,
+            Ease::Linear | Ease::Hold | Ease::Into { .. } => match ease.then() {
+                Some(Then::Hold) => Self::Hold,
+                _ => Self::Linear,
+            },
         }
     }
 
@@ -788,7 +790,8 @@ pub fn by_hand(curve: &Curve, at: usize) -> Ease {
     }
     let line = |from: usize| {
         let (a, b) = (curve.0.get(from)?, curve.0.get(from + 1)?);
-        (a.ease == Ease::Linear).then(|| Handle::new((b.value - a.value) / (b.at - a.at)))
+        (a.ease.then() == Some(Then::Linear))
+            .then(|| Handle::new((b.value - a.value) / (b.at - a.at)))
     };
     let [arrive, leave] = curve.handles(at);
     Ease::Free {
@@ -957,7 +960,7 @@ pub fn bake(film: &mut Film, keys: &Keys, clock: Clock) -> Keys {
             })
             .collect();
         let count = new.len();
-        curve.0[first].ease = Ease::Linear;
+        curve.go_on(first, Then::Linear);
         if last > first {
             curve.0.splice(first + 1..last, new);
             now.set(id, (first..=first + count + 1).collect());

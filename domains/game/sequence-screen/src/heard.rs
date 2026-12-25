@@ -21,7 +21,7 @@ use crate::stage::Stage;
 const HUSH: f32 = 0.02;
 /// So far a sound may be from where it should be before it is put right.
 const OFF: f64 = 0.12;
-/// Events of sound banks cannot begin in the middle, so later than this they are left out.
+/// Later than this, a sound that begins in the middle fades in, so that it does not click.
 const LATE: f64 = 0.25;
 /// How much of a sound is heard at once while somebody drags the playhead, in seconds.
 const GRAIN: f64 = 0.1;
@@ -238,7 +238,7 @@ impl Heard {
     }
 
     /// Lets a moment of what is at the playhead be heard, so that somebody who drags it finds a
-    /// word or a beat. Events of banks are left out, because they only begin at their beginning.
+    /// word or a beat.
     fn scrub(&mut self, now: &mut Now<'_>) {
         let clock = self.engine.as_ref().map_or(0.0, seconds);
         if self
@@ -251,9 +251,6 @@ impl Heard {
         self.listen(now);
         let sequence = now.sequence.clone();
         for sound in sequence.heard_at(now.time) {
-            if sound.sound.event.is_some() {
-                continue;
-            }
             if let Err(problem) = self.grain(now, sound) {
                 self.problem = Some(problem);
             }
@@ -261,38 +258,29 @@ impl Heard {
     }
 
     fn grain(&mut self, now: &mut Now<'_>, sound: SoundNow<'_>) -> Result<(), String> {
-        let def = sound.sound;
-        let Some(clip) = self.clip(now, &def.sound)? else {
+        let gone = now.time - sound.began;
+        let Some(voice) = self.begin(now, sound.sound, gone, 1.0)? else {
             return Ok(());
         };
-        let from = f64::from(def.start) + now.time - sound.began;
-        if from >= clip.duration_secs() {
-            return Ok(());
-        }
-        let at = now.place_of(def);
-        let begins = self.engine.is_none();
-        self.running()?;
-        if begins {
-            self.listen(now);
-        }
+        let ids = match voice {
+            Voice::Plain(id) => vec![id],
+            Voice::Event(bank, id) => match self.systems.get(&bank) {
+                Some((_, system)) => system.instance_voices(id),
+                None => Vec::new(),
+            },
+            Voice::Silent => Vec::new(),
+        };
         let engine = self.running()?;
-        let rate = f64::from(engine.sample_rate());
-        let frames = |seconds: f64| (seconds * rate) as u32;
-        let mut params = PlayParams::new(engine.alloc_voice_id());
-        params.bus = BusId::Effects;
-        params.gain = def.volume;
-        params.spatial = at.map(source);
-        params.start_offset_frames = (from * f64::from(clip.sample_rate())) as u64;
-        params.fade_in_frames = frames(0.005);
-        let id = params.voice_id;
-        let end = engine.frame() + u64::from(frames(GRAIN));
-        engine
-            .play_memory_with_params(clip, params)
-            .map_err(|e| e.to_string())?;
-        let fade = Some(frames(HUSH.into()));
-        engine
-            .stop_voice_at(id, end, fade)
-            .map_err(|e| e.to_string())
+        let frames = |seconds: f64| (seconds * f64::from(engine.sample_rate())) as u32;
+        let (end, fade) = (
+            engine.frame() + u64::from(frames(GRAIN)),
+            frames(HUSH.into()),
+        );
+        for id in ids {
+            let done = engine.stop_voice_at(id, end, Some(fade));
+            done.map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// Begins a sound, or puts it right if it is elsewhere than the playhead.
@@ -311,48 +299,52 @@ impl Heard {
                 self.end(voice, HUSH);
             }
         }
-        let def = sound.sound;
-        let at = now.place_of(def);
-        if self.engine.is_none() {
-            self.running()?;
-            self.listen(now);
-        }
-        let voice = match &def.event {
-            None => match self.clip(now, &def.sound)? {
-                None => return Ok(()),
-                Some(clip) => {
-                    let from = f64::from(def.start) + gone;
-                    if from >= clip.duration_secs() {
-                        Voice::Silent
-                    } else {
-                        let engine = self.running()?;
-                        let id = engine.alloc_voice_id();
-                        let mut params = PlayParams::new(id);
-                        params.bus = BusId::Effects;
-                        params.gain = def.volume;
-                        params.spatial = at.map(source);
-                        // Faster is higher, as on a tape.
-                        params.pitch = now.speed as f32;
-                        params.start_offset_frames = (from * f64::from(clip.sample_rate())) as u64;
-                        let begins_late = gone > LATE;
-                        params.fade_in_frames = if begins_late { 240 } else { 0 };
-                        engine
-                            .play_memory_with_params(clip, params)
-                            .map_err(|e| e.to_string())?;
-                        Voice::Plain(id)
-                    }
-                }
-            },
-            Some(_) if gone > LATE => Voice::Silent,
-            Some(event) => match self.event(now, def, event, at)? {
-                None => return Ok(()),
-                Some(id) => Voice::Event(def.sound.clone(), id),
-            },
+        let Some(voice) = self.begin(now, sound.sound, gone, now.speed)? else {
+            return Ok(());
         };
         let clock = self.engine.as_ref().map_or(0.0, seconds);
         let began = clock - gone / now.speed;
         self.voices.insert(sound.which, (voice, began));
         Ok(())
+    }
+
+    /// Plays a sound that began `gone` seconds ago. `None` while its file is being read.
+    fn begin(
+        &mut self,
+        now: &mut Now<'_>,
+        def: &SoundDef,
+        gone: f64,
+        speed: f64,
+    ) -> Result<Option<Voice>, String> {
+        let at = now.place_of(def);
+        if self.engine.is_none() {
+            self.running()?;
+            self.listen(now);
+        }
+        let from = f64::from(def.start) + gone;
+        if let Some(event) = &def.event {
+            let id = self.event(now, (def, event), at, (from, speed))?;
+            return Ok(id.map(|id| Voice::Event(def.sound.clone(), id)));
+        }
+        let Some(clip) = self.clip(now, &def.sound)? else {
+            return Ok(None);
+        };
+        if from >= clip.duration_secs() {
+            return Ok(Some(Voice::Silent));
+        }
+        let engine = self.running()?;
+        let id = engine.alloc_voice_id();
+        let mut params = PlayParams::new(id);
+        params.bus = BusId::Effects;
+        params.gain = def.volume;
+        params.spatial = at.map(source);
+        // Faster is higher, as on a tape.
+        params.pitch = speed as f32;
+        params.start_offset_frames = clip.frame_at(from, None);
+        params.fade_in_frames = if gone > LATE { 240 } else { 0 };
+        let done = engine.play_memory_with_params(clip, params);
+        done.map_err(|e| e.to_string())?;
+        Ok(Some(Voice::Plain(id)))
     }
 
     fn running(&mut self) -> Result<&mut AudioEngine, String> {
@@ -383,9 +375,9 @@ impl Heard {
     fn event(
         &mut self,
         now: &mut Now<'_>,
-        def: &SoundDef,
-        event: &str,
+        (def, event): (&SoundDef, &str),
         at: Option<[f32; 3]>,
+        (from, speed): (f64, f64),
     ) -> Result<Option<EventInstanceId>, String> {
         let (path, volume) = (def.sound.as_str(), def.volume);
         let bank = match self.banks.get(now.ctx, path) {
@@ -425,6 +417,8 @@ impl Heard {
         let options = EventPlayOptions {
             volume_scale: volume,
             range_override: Some(SCRIPT_RANGE),
+            start: from,
+            pitch_scale: speed as f32,
             ..EventPlayOptions::default()
         };
         let start = engine.frame();

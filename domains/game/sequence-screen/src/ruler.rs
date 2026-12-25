@@ -232,12 +232,17 @@ impl SequenceScreen {
             .filter(|(_, rect, _)| rect.right() > area.left() && rect.left() < area.right())
             .collect();
         for (item, rect, text) in &notes {
-            let note = ui.interact(rect.intersect(area), id.with(item), Sense::click_and_drag());
+            let note = ui.interact(
+                rect.intersect(area),
+                id.with(("item", item)),
+                Sense::click_and_drag(),
+            );
             let on = self.chosen.items.contains(item);
             note.widget_info(|| {
                 let role = accesskit::Role::ListBoxOption;
                 WidgetInfo::selected(role, true, on, format!("Note {text}"))
             });
+            (ui.ctx()).accesskit_node_builder(note.id, |node| node.set_selected(on));
             if note.clicked() || note.drag_started() {
                 let held = ui.input(|input| input.modifiers);
                 if !on || note.clicked() {

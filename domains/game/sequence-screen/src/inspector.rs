@@ -1276,7 +1276,8 @@ impl SequenceScreen {
         let free = |(id, at, _): &(CurveId, usize, sequence::Key)| {
             let ease = film.curve(*id)?.0.get(*at)?.ease;
             match ease {
-                Ease::Free { arrive, leave } => Some([arrive, leave]),
+                Ease::Free { arrive, leave } => Some([Some(arrive), Some(leave)]),
+                Ease::Into { arrive, .. } => Some([Some(arrive), None]),
                 _ => None,
             }
         };
@@ -1288,12 +1289,16 @@ impl SequenceScreen {
                 (0, "Slope Before", "Reach Before"),
                 (1, "Slope After", "Reach After"),
             ] {
+                let handles: Option<Vec<_>> = handles.iter().map(|pair| pair[side]).collect();
+                let Some(handles) = handles else {
+                    continue;
+                };
                 for (is_reach, name, spec) in
                     [(false, slope_name, slope), (true, reach_name, reach)]
                 {
-                    let of = |pair: &[sequence::Handle; 2]| match is_reach {
-                        true => f64::from(pair[side].reach),
-                        false => f64::from(pair[side].slope),
+                    let of = |handle: &sequence::Handle| match is_reach {
+                        true => f64::from(handle.reach),
+                        false => f64::from(handle.slope),
                     };
                     let mut values: Vec<f64> = handles.iter().map(of).collect();
                     let edit = rows.number(name, &mut values, spec, None);
@@ -1303,8 +1308,11 @@ impl SequenceScreen {
                             let Some(value) = values.next() else {
                                 return;
                             };
-                            if let Ease::Free { arrive, leave } = &mut curve.0[at].ease {
-                                let handle = if side == 0 { arrive } else { leave };
+                            let handle = match &mut curve.0[at].ease {
+                                Ease::Free { leave, .. } if side == 1 => Some(leave),
+                                ease => ease.arrive_mut(),
+                            };
+                            if let Some(handle) = handle {
                                 match is_reach {
                                     true => handle.reach = *value as f32,
                                     false => handle.slope = *value as f32,

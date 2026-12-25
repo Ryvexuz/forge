@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sequence::{Curve, Ease};
+use sequence::{Curve, Ease, Then};
 use studio_ui::controls::menu::context_menu;
 use studio_ui::egui::{Painter, StrokeKind, UiBuilder, WidgetInfo};
 use studio_ui::{
@@ -213,7 +213,7 @@ fn step(least: f64) -> f64 {
 /// notice of it.
 fn handle(curve: &Curve, at: usize, side: Side) -> Option<(f64, f64)> {
     let key = curve.0.get(at)?;
-    let bends = |key: &sequence::Key| matches!(key.ease, Ease::Smooth | Ease::Free { .. });
+    let bends = |key: &sequence::Key| key.ease.then().is_none();
     let (other, handle) = match side {
         Side::Start => {
             let before = curve.0.get(at.checked_sub(1)?)?;
@@ -235,8 +235,9 @@ fn handle(curve: &Curve, at: usize, side: Side) -> Option<(f64, f64)> {
 }
 
 /// Pulls a handle to a time and a value. The other one stays in line with it
-/// if it was, unless `breaks`.
+/// if it was, unless `breaks`. After a key that is linear or holds, nothing changes.
 fn pull(curve: &mut Curve, at: usize, side: Side, to: (f64, f64), breaks: bool, level: bool) {
+    let then = curve.0.get(at).and_then(|key| key.ease.then());
     let Ease::Free {
         mut arrive,
         mut leave,
@@ -266,7 +267,10 @@ fn pull(curve: &mut Curve, at: usize, side: Side, to: (f64, f64), breaks: bool, 
     if joined && !breaks {
         opposite.slope = slope;
     }
-    curve.0[at].ease = Ease::Free { arrive, leave };
+    curve.0[at].ease = match then {
+        Some(then) => Ease::Into { arrive, then },
+        None => Ease::Free { arrive, leave },
+    };
 }
 
 impl SequenceScreen {
@@ -432,6 +436,7 @@ impl SequenceScreen {
                         let text = format!("{name} Curve");
                         WidgetInfo::selected(accesskit::Role::ListBoxOption, true, on, text)
                     });
+                    (ui.ctx()).accesskit_node_builder(row.id, |node| node.set_selected(on));
                     if row.clicked() {
                         picked = Some((id, ui.input(|input| input.modifiers)));
                     }
@@ -972,6 +977,7 @@ impl SequenceScreen {
             let action = accesskit::Action::Click;
             ui.ctx().accesskit_node_builder(id, |node| {
                 node.set_value(value.as_str());
+                node.set_selected(on);
                 node.add_action(action);
             });
             ui.input(|input| input.has_accesskit_action_request(id, action))
@@ -990,7 +996,7 @@ impl SequenceScreen {
                 let place = self.spot(area, pane, curve_id, key.at.into(), key.value.into());
                 let name = format!("{label} Curve Key {}", clock.text(key.at.into()));
                 let on = self.chosen.keys.contains(curve_id, at);
-                let id = id.with((curve_id, key.at.to_bits()));
+                let id = id.with(("key", curve_id, key.at.to_bits()));
                 if say(place, id, name, format!("{:.3}", key.value), on) {
                     picked = Some(Hit::Key(curve_id, at));
                 }
@@ -1003,7 +1009,7 @@ impl SequenceScreen {
                     "After"
                 };
                 let time = clock.text(curve.0[at].at.into());
-                let id = id.with((curve_id, at, word));
+                let id = id.with(("handle", curve_id, at, word));
                 let name = format!("{label} Handle {word} {time}");
                 let _ = say(place, id, name, format!("{value:.3}"), false);
             }
@@ -1185,7 +1191,7 @@ impl SequenceScreen {
                     let new = curve.0[at];
                     let before = at.checked_sub(1).map(|at| curve.0[at]);
                     // One that holds goes up or down all at once.
-                    let before = before.filter(|before| before.ease == Ease::Hold);
+                    let before = before.filter(|before| before.ease.then() == Some(Then::Hold));
                     for value in before.map(|key| key.value).into_iter().chain([new.value]) {
                         points.push(self.spot(area, pane, id, new.at.into(), value.into()));
                     }
@@ -1219,7 +1225,7 @@ impl SequenceScreen {
             let lit = hover == Some(Hit::Handle(id, at, side));
             let ink = if lit { p.text } else { p.text_weak };
             painter.line_segment([from, to], Stroke::new(1.0, ink));
-            let own = matches!(key.ease, Ease::Free { .. });
+            let own = matches!(key.ease, Ease::Free { .. } | Ease::Into { .. });
             let fill = if own { ink } else { p.field };
             painter.circle(to, 3.0, fill, Stroke::new(1.0, ink));
         }
@@ -1308,6 +1314,12 @@ mod tests {
         pull(&mut curve, 1, Side::End, (1.2, 9.0), false, true);
         near(handle(&curve, 1, Side::End).unwrap(), (1.2, 2.0));
         near(handle(&curve, 1, Side::Start).unwrap(), (0.5, 2.5));
+        // Before a key that is linear a handle can be pulled, and the line stays one.
+        curve.go_on(1, Then::Linear);
+        assert_eq!(handle(&curve, 1, Side::End), None);
+        pull(&mut curve, 1, Side::Start, (0.6, 1.0), false, false);
+        near(handle(&curve, 1, Side::Start).unwrap(), (0.6, 1.0));
+        near((1.5, curve.at(1.5).unwrap().into()), (1.5, 1.0));
         // The ends have only one, and it cannot go past the next key.
         assert_eq!(handle(&curve, 0, Side::Start), None);
         pull(&mut curve, 0, Side::End, (5.0, 1.0), false, false);

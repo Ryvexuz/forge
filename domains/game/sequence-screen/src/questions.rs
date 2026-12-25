@@ -98,7 +98,7 @@ impl SequenceScreen {
                 let taken = self.film().role(name.trim()).is_some();
                 let made: Vec<String> = prefabs.iter().map(|p| format!("{NEW}{p}")).collect();
                 let ready = !picked.is_empty() || (!words.is_empty() && !taken);
-                let answer = Dialog::new("New Role", &["Cancel", "Add"])
+                let answer = Dialog::new("New Role", &["Cancel", "Add Role"])
                     .main_enabled(ready)
                     .width(420.0)
                     .show(ctx, |ui| {

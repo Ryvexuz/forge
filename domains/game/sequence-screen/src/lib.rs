@@ -755,7 +755,11 @@ impl SequenceScreen {
 
     fn toolbar(&mut self, ui: &mut Ui) -> Option<&'static str> {
         let mut picked = None;
+        // As high as its highest part from the beginning, so that all are in the middle of it.
+        let usual = ui.spacing().interact_size.y;
+        ui.spacing_mut().interact_size.y = theme::size::BAR - 2.0;
         ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = usual;
             ui.spacing_mut().item_spacing.x = theme::space::S;
             let all = ui.available_width();
             picked = menu_button(ui, Icon::Plus, "Add", &mut self.commands, &commands::add());
@@ -772,6 +776,7 @@ impl SequenceScreen {
             picked = picked.or(found);
             self.time_field(ui);
         });
+        ui.spacing_mut().interact_size.y = usual;
         picked
     }
 

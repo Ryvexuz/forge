@@ -121,13 +121,6 @@ impl Shots {
         made
     }
 
-    /// The length of a sequence that a film in `folder` names, once it was
-    /// read.
-    pub fn length(&self, folder: &Path, name: &str) -> Option<f64> {
-        let known = self.known.get(&place(folder, name))?;
-        known.made.as_ref().ok().map(|made| made.length())
-    }
-
     /// Forgets files that changed, and those that show them. Says whether there
     /// were any.
     pub fn refresh(&mut self) -> bool {

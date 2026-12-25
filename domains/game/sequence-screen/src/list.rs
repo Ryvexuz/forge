@@ -242,6 +242,7 @@ impl SequenceScreen {
         });
         ui.ctx().accesskit_node_builder(id, |node| {
             node.set_level(row.depth + 1);
+            node.set_selected(on);
             node.add_action(accesskit::Action::Click);
             if let Some(open) = row.open {
                 node.set_expanded(open);

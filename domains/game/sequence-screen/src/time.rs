@@ -155,7 +155,7 @@ pub fn meet(anchors: &[f64], targets: &[f64], by: f64, reach: f64) -> Option<(f6
         for &target in near.into_iter().flatten().filter_map(|at| targets.get(at)) {
             let off = target - to;
             if off.abs() <= reach && best.is_none_or(|(found, _)| off.abs() < (found - by).abs()) {
-                best = Some((by + off, target));
+                best = Some((target - anchor, target));
             }
         }
     }
