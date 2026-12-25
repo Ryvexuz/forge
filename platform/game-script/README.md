@@ -393,9 +393,7 @@ function on_event(name, data)
         entity:go_limp({ push = data.way * 60, at = data.point })
         task.spawn(function()
             task.wait(3)
-            while entity.limp and not entity:get_up() do
-                task.wait(0.5)          -- something lies on top of it
-            end
+            entity:get_up({ when_free = true })     -- something may still lie on top of it
         end)
     end
 end
@@ -417,6 +415,9 @@ end
 - `entity:get_up(seconds)` puts it on its feet near to where it lies, facing the way it will stand, and goes
   back to its animation in that time, 0.5 unless said otherwise. It returns `"back"` or `"front"` for the
   side it lay on, for the right clip, or `nil` if it did not lie there or has no room to stand.
+- `entity:get_up({ seconds = 0.5, when_free = true })` also waits for room: it returns `nil` at first and gets up by
+  itself as soon as nothing is in the way. `entity.limp` says when. Another `entity:go_limp` ends the waiting, and
+  saved games go on with it.
 - Without strength, clips and graphs that are told to play meanwhile begin when it is up.
 
 Somebody who is hit and stays on their feet gives way and comes back, on top of whatever they play:

@@ -75,8 +75,9 @@ declare extern type Entity with
 	-- The limb of its figure that a ray hits first, whatever else is in between, or nil.
 	function limb_at(self, origin: vector, direction: vector, distance: number?): LimbHit?
 	-- Stands up near to where it lies, and goes back to its animation in some seconds, usually 0.5.
-	-- Returns the side it lay on, or nil if it did not lie there or has no room.
-	function get_up(self, seconds: number?): ("back" | "front")?
+	-- Returns the side it lay on, or nil if it did not lie there or has no room. With `when_free` it
+	-- does so by itself as soon as there is room, unless `go_limp` comes before.
+	function get_up(self, options: (number | { seconds: number?, when_free: boolean? })?): ("back" | "front")?
 	-- Whether it lies or falls without strength. Read only.
 	limp: boolean
 	-- Moves along with another entity from now on, or with a joint of its figure. `position` and
@@ -107,10 +108,10 @@ declare extern type Entity with
 	-- Read only.
 	sequence_length: number?
 	function has_tag(self, tag: string): boolean
-	-- Reads a free property from the level or an earlier set.
 	-- Gives it a tag or takes one away, for everybody. `world.find_all` knows at once.
 	function add_tag(self, tag: string): ()
 	function remove_tag(self, tag: string): ()
+	-- Reads a free property from the level or an earlier set.
 	function get(self, key: string): any
 	function set(self, key: string, value: any): ()
 	-- Calls on_event of this entity in the next fixed step, or when it is loaded again.
@@ -164,8 +165,8 @@ declare extern type Entity with
 end
 
 export type LightChange = { on: boolean?, color: vector?, intensity: number?, range: number? }
-export type OwnEffectChange = {
 export type ColorOptions = { material: string?, seconds: number? }
+export type OwnEffectChange = {
 	on: boolean?,
 	amount: number?,
 	size: number?,
