@@ -14,6 +14,7 @@ mod breaking;
 mod carry;
 mod clock;
 mod costs;
+mod cover;
 mod crew;
 mod effects;
 mod entities;
@@ -65,6 +66,7 @@ pub use bank::{
 };
 pub use breaking::{CutLine, CutPreview, Cuts};
 pub use costs::CostReport;
+pub use cover::CoverScreen;
 pub use effects::{LoadedEffect, Surroundings, air, place_of, tuning_of};
 pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};
