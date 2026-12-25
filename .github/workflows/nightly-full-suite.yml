@@ -108,7 +108,7 @@ jobs:
         working-directory: projects/forge
         shell: pwsh
         run: |
-          cargo check --locked --all-targets --keep-going -p desktop-studio -p agent-model -p foundation -p adaptive-geom -p debugger-profiler -p mediaio -p scene -p window-input -p studio-ui -p level-screen -p game-editor -p game-runtime -p game-audio
+          cargo check --locked --all-targets --keep-going -p desktop-studio -p agent-model -p foundation -p adaptive-geom -p debugger-profiler -p mediaio -p scene -p window-input -p studio-ui -p level-screen -p game-editor -p game-runtime -p game-audio -p gpu -p vector2d -p soft-body -p adaptive-render -p render -p sculpt -p raster
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Studio files that failed
         if: always()
