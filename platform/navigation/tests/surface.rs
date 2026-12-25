@@ -509,6 +509,7 @@ fn unusable_input_is_refused_or_ignored_without_panic() {
             vertices: vec![a, b, c],
             triangles: vec![[0, 1, 2]],
             areas: Vec::new(),
+            solid: false,
         })
     };
     let (o, x, z) = (v(0.0, 0.0, 0.0), v(4.0, 0.0, 0.0), v(0.0, 0.0, 4.0));
@@ -523,12 +524,14 @@ fn unusable_input_is_refused_or_ignored_without_panic() {
         vertices: vec![o, x, z],
         triangles: vec![[0, 1, 3]],
         areas: Vec::new(),
+        solid: false,
     });
     assert!(mesh.set_source(1, out_of_range).is_err());
     let wrong_areas = Arc::new(Geometry {
         vertices: vec![o, z, x],
         triangles: vec![[0, 1, 2]],
         areas: vec![0, 0],
+        solid: false,
     });
     assert!(mesh.set_source(1, wrong_areas).is_err());
     assert!(
@@ -586,4 +589,32 @@ fn unusable_input_is_refused_or_ignored_without_panic() {
         };
         assert!(NavMesh::new(shape, BuildSettings::default()).is_err());
     }
+}
+
+#[test]
+fn nothing_walks_inside_a_solid_body() {
+    let body = |is_solid| {
+        let mut geometry = Geometry::default();
+        solid(&mut geometry, v(4.0, 0.0, 4.0), v(8.0, 3.0, 8.0));
+        geometry.solid = is_solid;
+        Arc::new(geometry)
+    };
+    let extent = v(0.2, 0.5, 0.2);
+    let at = |mesh: &NavMesh, y| mesh.nearest(v(6.0, y, 6.0), extent, &Filter::default());
+    let mut mesh = build(floor_only(12.0, 12.0));
+    let set = |mesh: &mut NavMesh, is_solid| {
+        mesh.set_source(2, body(is_solid)).unwrap();
+        assert!(mesh.rebuild().failed.is_empty());
+    };
+    // Faces alone enclose ground, which is higher than the agent.
+    set(&mut mesh, false);
+    assert!(at(&mesh, 0.0).is_some());
+    // The same faces of a solid body do not, and its top is still walked on.
+    set(&mut mesh, true);
+    assert!(at(&mesh, 0.0).is_none(), "{:?}", at(&mesh, 0.0));
+    assert!(at(&mesh, 3.0).is_some());
+    assert!(path(&mesh, v(1.0, 0.0, 6.0), v(11.0, 0.0, 6.0)).complete);
+    assert!(mesh.remove_source(2));
+    assert!(mesh.rebuild().failed.is_empty());
+    assert!(at(&mesh, 0.0).is_some() && at(&mesh, 3.0).is_none());
 }

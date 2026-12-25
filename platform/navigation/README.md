@@ -19,6 +19,8 @@ To build beside the game, `take_jobs` takes waiting tiles out as `TileJob`s that
 ## What to know
 
 - Triangles count counter-clockwise seen from their front. Only fronts that face up are walked on.
+- Faces alone leave the inside of a closed body open, so that a high enough box has ground within
+  it. Mark such a source `solid` if it is a convex body, and nothing walks inside it.
 - The surface keeps the agent's radius away from walls, and one voxel more from a drop. Widths are
   exact to `cell_size`, steps to `cell_height`.
 - A path is the shortest line through the polygons the search chose, which is not always the
@@ -29,9 +31,8 @@ To build beside the game, `take_jobs` takes waiting tiles out as `TileJob`s that
 
 ## What it does not do
 
-Jump and drop links are placed by hand, and a link is a point, with no width. There is no drawing
-of the surface in an editor, no flying or swimming agents and no surface that moves with a
-platform. Avoidance is ORCA only, without quality levels or formations.
+Jump and drop links are placed by hand, and a link is a point, with no width. There are no flying
+or swimming agents and no surface that moves with a platform. Avoidance is ORCA only, without quality levels or formations.
 
 ## Measured
 

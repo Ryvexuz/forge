@@ -28,6 +28,7 @@
 //!     ],
 //!     triangles: vec![[0, 1, 2], [0, 2, 3]],
 //!     areas: Vec::new(),
+//!     solid: false,
 //! };
 //! let mut mesh = NavMesh::new(AgentShape::default(), BuildSettings::default()).unwrap();
 //! mesh.set_source(1, Arc::new(floor)).unwrap();

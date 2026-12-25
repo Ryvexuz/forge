@@ -109,6 +109,8 @@ pub(super) fn solid(collider: &Collider, at: Transform, mesh: Option<&Mesh>) -> 
         vertices,
         triangles,
         areas: Vec::new(),
+        // A model may be hollow on purpose, such as a house.
+        solid: !matches!(collider.shape, Shape::Mesh(_)),
     })
 }
 

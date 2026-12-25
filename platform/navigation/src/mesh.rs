@@ -261,12 +261,13 @@ impl NavMesh {
                 return Err(Error::Invalid("geometry: a triangle covers too many tiles"));
             }
             let area = geometry.areas.get(index).copied().unwrap_or_default();
-            let mut record = [0u8; 37];
+            let mut record = [0u8; 38];
             let values = [a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z];
             for (slot, value) in record.as_chunks_mut::<4>().0.iter_mut().zip(values) {
                 *slot = value.to_bits().to_le_bytes();
             }
             record[36] = area;
+            record[37] = u8::from(geometry.solid);
             for x in first.0..=last.0 {
                 for z in first.1..=last.1 {
                     let (triangles, hash) = tiles
@@ -494,8 +495,15 @@ impl NavMesh {
 
     fn triangles(&self, coord: (i32, i32)) -> Vec<Triangle> {
         let mut triangles = Vec::new();
+        let mut bodies = 0;
         for id in self.tile_sources.get(&coord).into_iter().flatten() {
             let source = &self.sources[id];
+            let solid = if source.geometry.solid {
+                bodies += 1;
+                bodies
+            } else {
+                0
+            };
             for &index in &source.tiles[&coord].triangles {
                 let corners = source.geometry.triangles[index as usize]
                     .map(|vertex| source.geometry.vertices[vertex as usize]);
@@ -505,7 +513,11 @@ impl NavMesh {
                     .get(index as usize)
                     .copied()
                     .unwrap_or_default();
-                triangles.push(Triangle { corners, area });
+                triangles.push(Triangle {
+                    corners,
+                    area,
+                    solid,
+                });
             }
         }
         triangles
