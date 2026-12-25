@@ -1018,7 +1018,7 @@ prefab spitter
 prefab colossus
   node 1 "Colossus"
     model colossus animation "walk"
-    collider capsule 1.1 4.2 kinematic friction 0.2 bounce 0 offset 0 2.1 0
+    collider capsule 1.0 4.2 kinematic friction 0.2 bounce 0 offset 0 2.1 0
     walker speed 1.5 acceleration 5 priority 250 size giant
     script machine_script
     param kind text "colossus"

@@ -1,0 +1,302 @@
+# Holds all seven waves of the night shift, with the easiest grade and all the help there is:
+#   broadsword-game --level levels/menu.bslevel --rehearse rehearsals/win_night.txt
+wait 10
+press "Settings"
+wait 20
+press "A lot"
+wait 5
+press "Done"
+wait 10
+press "Play"
+wait 20
+press "Apprentice"
+wait 5
+press night
+until 300 level night
+wait 30
+expect me help = 2
+expect Rules grade = 1
+
+# Coal, before the first wave comes.
+go me 0 14 by camera
+go me -18 14 by camera
+go me -19 5 by camera
+go me -17 0 by camera
+hold e
+until 90 me loaded = true
+let go e
+go me -19 5 by camera
+go me -18 14 by camera
+go me 0 14 by camera
+go me 0 4.8 by camera
+hold e
+until 90 me loaded = false
+let go e
+expect Rules heat > 85
+
+until 1900 Rules phase = fight
+go me 1 7.5 by camera
+hold mouse:left
+wait 300
+go me 7.6 4.5 by camera
+wait 100
+go me 7.6 -4.5 by camera
+wait 100
+go me 0 -6.6 by camera
+wait 100
+go me -7.4 -4.5 by camera
+wait 100
+go me -7.4 4.5 by camera
+wait 100
+until 1500 Rules left = 0
+let go mouse:left
+until 30 Rules phase = rest
+until 200 open cards
+wait 20
+click 640 330
+until 30 me chosen = 1
+go me 1 7.5 by camera
+go me 0 14 by camera
+go me -18 14 by camera
+go me -19 5 by camera
+go me -17 0 by camera
+hold e
+until 90 me loaded = true
+let go e
+go me -19 5 by camera
+go me -18 14 by camera
+go me 0 14 by camera
+go me 0 4.8 by camera
+hold e
+until 90 me loaded = false
+let go e
+
+until 1900 Rules phase = fight
+go me 1 7.5 by camera
+hold mouse:left
+wait 300
+go me 7.6 4.5 by camera
+wait 100
+go me 7.6 -4.5 by camera
+wait 100
+go me 0 -6.6 by camera
+wait 100
+go me -7.4 -4.5 by camera
+wait 100
+go me -7.4 4.5 by camera
+wait 100
+go me 1 7.5 by camera
+wait 100
+until 1500 Rules left = 0
+let go mouse:left
+until 30 Rules phase = rest
+until 200 open cards
+wait 20
+click 640 330
+until 30 me chosen = 2
+go me 1 7.5 by camera
+go me 0 14 by camera
+go me -18 14 by camera
+go me -19 5 by camera
+go me -17 0 by camera
+hold e
+until 90 me loaded = true
+let go e
+go me -19 5 by camera
+go me -18 14 by camera
+go me 0 14 by camera
+go me 0 4.8 by camera
+hold e
+until 90 me loaded = false
+let go e
+go me 5 5 by camera
+go me 9 4.4 by camera
+wait 5
+hold e
+until 150 heard built
+let go e
+go me 5 5 by camera
+
+until 1900 Rules phase = fight
+go me 1 7.5 by camera
+hold mouse:left
+wait 300
+go me 7.6 4.5 by camera
+wait 100
+go me 7.6 -4.5 by camera
+wait 100
+go me 0 -6.6 by camera
+wait 100
+go me -7.4 -4.5 by camera
+wait 100
+go me -7.4 4.5 by camera
+wait 100
+go me 1 7.5 by camera
+wait 100
+until 1500 Rules left = 0
+let go mouse:left
+until 30 Rules phase = rest
+until 200 open cards
+wait 20
+click 640 330
+until 30 me chosen = 3
+go me 1 7.5 by camera
+go me 0 14 by camera
+go me -18 14 by camera
+go me -19 5 by camera
+go me -17 0 by camera
+hold e
+until 90 me loaded = true
+let go e
+go me -19 5 by camera
+go me -18 14 by camera
+go me 0 14 by camera
+go me 0 4.8 by camera
+hold e
+until 90 me loaded = false
+let go e
+
+until 1900 Rules phase = fight
+go me 1 7.5 by camera
+hold mouse:left
+wait 300
+go me 7.6 4.5 by camera
+wait 100
+go me 7.6 -4.5 by camera
+wait 100
+go me 0 -6.6 by camera
+wait 100
+go me -7.4 -4.5 by camera
+wait 100
+go me -7.4 4.5 by camera
+wait 100
+go me 1 7.5 by camera
+wait 100
+until 1500 Rules left = 0
+let go mouse:left
+until 30 Rules phase = rest
+until 200 open cards
+wait 20
+click 640 330
+until 30 me chosen = 4
+go me 1 7.5 by camera
+go me 0 14 by camera
+go me -18 14 by camera
+go me -19 5 by camera
+go me -17 0 by camera
+hold e
+until 90 me loaded = true
+let go e
+go me -19 5 by camera
+go me -18 14 by camera
+go me 0 14 by camera
+go me 0 4.8 by camera
+hold e
+until 90 me loaded = false
+let go e
+go me -5 6.6 by camera
+wait 5
+hold e
+until 150 heard built
+let go e
+
+until 1900 Rules phase = fight
+go me 1 7.5 by camera
+hold mouse:left
+wait 300
+go me 7.6 4.5 by camera
+wait 100
+go me 7.6 -4.5 by camera
+wait 100
+go me 0 -6.6 by camera
+wait 100
+go me -7.4 -4.5 by camera
+wait 100
+go me -7.4 4.5 by camera
+wait 100
+go me 1 7.5 by camera
+wait 100
+until 1500 Rules left = 0
+let go mouse:left
+until 30 Rules phase = rest
+until 200 open cards
+wait 20
+click 640 330
+until 30 me chosen = 5
+go me 1 7.5 by camera
+go me 0 14 by camera
+go me -18 14 by camera
+go me -19 5 by camera
+go me -17 0 by camera
+hold e
+until 90 me loaded = true
+let go e
+go me -19 5 by camera
+go me -18 14 by camera
+go me 0 14 by camera
+go me 0 4.8 by camera
+hold e
+until 90 me loaded = false
+let go e
+
+until 1900 Rules phase = fight
+go me 1 7.5 by camera
+hold mouse:left
+wait 300
+go me 7.6 4.5 by camera
+wait 100
+go me 7.6 -4.5 by camera
+wait 100
+go me 0 -6.6 by camera
+wait 100
+go me -7.4 -4.5 by camera
+wait 100
+go me -7.4 4.5 by camera
+wait 100
+go me 1 7.5 by camera
+wait 100
+until 1500 Rules left = 0
+let go mouse:left
+until 30 Rules phase = rest
+until 200 open cards
+wait 20
+click 640 330
+until 30 me chosen = 6
+go me 1 7.5 by camera
+go me 0 14 by camera
+go me -18 14 by camera
+go me -19 5 by camera
+go me -17 0 by camera
+hold e
+until 90 me loaded = true
+let go e
+go me -19 5 by camera
+go me -18 14 by camera
+go me 0 14 by camera
+go me 0 4.8 by camera
+hold e
+until 90 me loaded = false
+let go e
+
+until 1900 Rules phase = fight
+go me 1 7.5 by camera
+hold mouse:left
+wait 300
+go me 7.6 4.5 by camera
+wait 100
+go me 7.6 -4.5 by camera
+wait 100
+go me 0 -6.6 by camera
+wait 100
+go me -7.4 -4.5 by camera
+wait 100
+go me -7.4 4.5 by camera
+wait 100
+go me 1 7.5 by camera
+wait 100
+until 1500 Rules left = 0
+let go mouse:left
+until 30 won
+expect level night
+wait 60
+expect reads "The furnace stands"

@@ -126,7 +126,7 @@ def people(level):
 
 def machines(level):
     for kind, wide, high, speed, size, priority in (("scrapper", 0.42, 1.3, 3.7, "small", 40), ("breaker", 0.95, 2.2, 1.9, "big", 160),
-                                                    ("spitter", 0.52, 2.0, 2.3, "small", 90), ("colossus", 1.1, 4.2, 1.5, "giant", 250)):
+                                                    ("spitter", 0.52, 2.0, 2.3, "small", 90), ("colossus", 1.0, 4.2, 1.5, "giant", 250)):
         nodes = [(kind.capitalize(), [
             f'model @models/{kind}.glb animation "walk"', f"collider capsule {wide} {high} kinematic friction 0.2 bounce 0 offset 0 {high / 2} 0",
             f"walker speed {speed} acceleration {10 if size == 'small' else 5} priority {priority} size {size}", "script @scripts/machine.luau", f'param kind text "{kind}"', "tags machine"])]
