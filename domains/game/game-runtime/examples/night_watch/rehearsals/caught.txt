@@ -1,0 +1,8 @@
+# A pebble brings the nearest watchman, and whoever runs into their arms is caught.
+wait 60
+expect Watchman doing_nothing != true
+tap mouse:left
+until 240 Watchman sign = ?
+hold shift
+hold w
+until 1200 lost

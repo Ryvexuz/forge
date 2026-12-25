@@ -1,0 +1,53 @@
+--!strict
+-- What the mind of a watchman cannot do by itself: moving the legs, catching, and a sign over the head.
+local signs = { sees = "!", loses = "?", hears = "?" }
+
+replicate({ sign = "all" })
+
+function start()
+	-- They go about around here.
+	entity:set("post", entity.position)
+end
+
+-- A task of the mind.
+function catch()
+	local target = entity:get("target")
+	if not target then
+		return false
+	end
+	target:send("caught")
+	return true
+end
+
+function on_event(name: string)
+	local sign = signs[name]
+	if sign then
+		entity:set("sign", sign)
+	elseif name == "forgets" then
+		entity:set("sign", nil)
+	elseif name == "over" then
+		entity:use_mind(nil)
+		entity:stop_walking()
+	end
+end
+
+function fixed_update(_dt: number)
+	local velocity = entity.velocity
+	local speed = math.sqrt(velocity.x ^ 2 + velocity.z ^ 2)
+	if speed < 0.15 then
+		entity:play_animation("idle", { loop = true, blend = 0.2 })
+	else
+		-- The clip was made for 3 metres per second.
+		entity:play_animation("walk", { loop = true, speed = speed / 3, blend = 0.15 })
+	end
+end
+
+function frame_update(_dt: number)
+	local name = `sign {entity.id}`
+	local sign = entity:get("sign")
+	if sign then
+		ui.text(name, sign, { at = entity.position + vector.create(0, 1.5, 0), size = 0.05 })
+	else
+		ui.clear(name)
+	end
+end

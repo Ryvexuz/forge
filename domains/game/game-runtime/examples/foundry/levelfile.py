@@ -9,7 +9,7 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 KINDS = {".glb": ("model", "models"), ".luau": ("script", "scripts"), ".bsfx": ("effect", "effects"),
-         ".bsdecal": ("decal", "decals"),
+         ".bsdecal": ("decal", "decals"), ".bsmind": ("mind", "minds"),
          ".wav": ("sound", "sounds"), ".bsbank": ("sound-bank", "audio"), ".bsanim": ("animation", "models"),
          ".jpg": ("texture", "textures"), ".png": ("texture", "textures")}
 
@@ -52,6 +52,13 @@ class Level:
             for slot in ("color", "normal", "surface", "glow"):
                 if slot in made:
                     self.use((Path(file).parent / made[slot]).as_posix())
+        elif kind == "mind":
+            def files(node):
+                if node["do"] == "mind":
+                    self.use((Path(file).parent / node["file"]).as_posix())
+                for child in node.get("children", []):
+                    files(child)
+            files(json.loads(data)["root"])
         elif kind == "sound-bank":
             for sound in sorted(set(re.findall(rb'"\.\./(sounds/[^"]+)"', data))):
                 self.use(sound.decode())

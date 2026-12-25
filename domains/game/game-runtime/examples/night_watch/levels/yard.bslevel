@@ -1,0 +1,311 @@
+BSLEVEL 2
+
+level "Night watch"
+
+world
+  size 100 30 100
+  gravity 0 -9.81 0
+  sky-top 0.02 0.035 0.09
+  sky-horizon 0.06 0.08 0.14
+  sky-ambient 0.5
+  sun -0.4 -0.7 0.35 color 0.55 0.68 1 intensity 0.5 shadows
+  navigation radius 0.45 height 1.8 climb 0.3 slope 45
+
+asset camera_script script "scripts/camera.luau"
+  sha256 41587bca207f7bf49b5dd1b3349811270f0be34038ca9569e410629be7b543aa
+  bytes 701
+
+asset chest model "models/chest.glb"
+  sha256 3767e38e8ea29fe44876e394c2bcd1666eff147c8f83d9950f346ec76a26ad0f
+  bytes 5840
+
+asset crate model "models/crate.glb"
+  sha256 a40840a69b53ff8e833c6eebd0457aecb2151384a991ebafb73ec5c02757f3b7
+  bytes 9188
+
+asset ground model "models/ground.glb"
+  sha256 4c32c83783e224966c1465cad2a0c7b7027b630ca645f2e3492645afd51ee76a
+  bytes 92964
+
+asset guard model "models/guard.glb"
+  sha256 b3827f4c993bc0e95fdab21e8c52654f650105c30b6c68f78c7c056650eebfba
+  bytes 222804
+
+asset pebble model "models/pebble.glb"
+  sha256 390c98bd3a9384102686ae5061f274513f7e97c956a79969be1a3e4199ae8ddb
+  bytes 1852
+
+asset pebble_script script "scripts/pebble.luau"
+  sha256 29218ffbc93ced77163e4cc47ee7c2f345b84f590af343115d8c13910d5a265a
+  bytes 309
+
+asset player model "models/player.glb"
+  sha256 f735459478d1a4c33c58c5e7ae90152b145b7a3d1f87815b5ab089fc67069439
+  bytes 217300
+
+asset post model "models/post.glb"
+  sha256 b5a779e27654b78950b64fb6acf613db99712adcee5112374fb58e7ff83eb745
+  bytes 8528
+
+asset thief_script script "scripts/thief.luau"
+  sha256 583828a98b2906d55ba00f94d0656febd879399102f970b45835b96b577e5312
+  bytes 2399
+
+asset wall model "models/wall.glb"
+  sha256 eaa5429df9b14473eb618545c7ff80dd39544d487cea8387609351f61609d189
+  bytes 4132
+
+asset watchman mind "minds/watchman.bsmind"
+  sha256 7262bcee05ae5147ed73fba2cef77d538be14f5e7088f33745cd2685556b142b
+  bytes 1718
+
+asset watchman_script script "scripts/watchman.luau"
+  sha256 70f58f4eff97a2cce957271f98363e6535c3af576c314880d7c4bc1babae2637
+  bytes 1281
+
+prefab wall
+  node 1 "Wall"
+    model wall
+    collider box 8 2.9 0.4 static offset 0 1.45 0
+
+prefab crate
+  node 1 "Crate"
+    model crate
+    collider box 2 1.5 1.5 static offset 0 0.75 0
+
+prefab post
+  node 1 "Lamp post"
+    model post
+    collider cylinder 0.16 3 static offset 0 1.5 0
+  node 2 "Lamp"
+    parent 1
+    position 0 3 0
+    light point 11 color 1 0.72 0.4 intensity 14 shadows
+
+prefab watchman
+  node 1 "Watchman"
+    model guard animation "idle"
+    collider capsule 0.4 1.8 character 80 friction 0 bounce 0
+    walker speed 2
+    mind watchman
+    senses sight 13 angle 110 near 1.2 notice 0.7 remember 10 of thief
+    script watchman_script
+    tags watchman
+
+prefab pebble
+  node 1 "Pebble"
+    model pebble
+    collider sphere 0.05 dynamic 0.1 friction 0.9 bounce 0.2
+    script pebble_script
+
+entity 1 "Ground"
+  position 0 0 0
+  model ground
+  collider box 40 1 48 static friction 0.9 offset 0 -0.5 0
+
+entity 2 "Wall"
+  position -16 0 -19
+  copy-of wall
+
+entity 3 "Wall"
+  position -16 0 19
+  copy-of wall
+
+entity 4 "Wall"
+  position -19 0 -16
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 5 "Wall"
+  position 19 0 -16
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 6 "Wall"
+  position -8 0 -19
+  copy-of wall
+
+entity 7 "Wall"
+  position -8 0 19
+  copy-of wall
+
+entity 8 "Wall"
+  position -19 0 -8
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 9 "Wall"
+  position 19 0 -8
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 10 "Wall"
+  position 0 0 -19
+  copy-of wall
+
+entity 11 "Wall"
+  position -19 0 0
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 12 "Wall"
+  position 19 0 0
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 13 "Wall"
+  position 8 0 -19
+  copy-of wall
+
+entity 14 "Wall"
+  position 8 0 19
+  copy-of wall
+
+entity 15 "Wall"
+  position -19 0 8
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 16 "Wall"
+  position 19 0 8
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 17 "Wall"
+  position 16 0 -19
+  copy-of wall
+
+entity 18 "Wall"
+  position 16 0 19
+  copy-of wall
+
+entity 19 "Wall"
+  position -19 0 16
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 20 "Wall"
+  position 19 0 16
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 21 "Wall"
+  position -6 0 5
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 22 "Wall"
+  position 6 0 5
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 23 "Wall"
+  position -6 0 -5
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 24 "Wall"
+  position 6 0 -5
+  rotation-degrees 0 90 0
+  copy-of wall
+
+entity 25 "Crate"
+  position -1.5 0 9
+  copy-of crate
+
+entity 26 "Crate"
+  position 3 0 12.5
+  rotation-degrees 0 90 0
+  copy-of crate
+
+entity 27 "Crate"
+  position -11 0 10
+  rotation-degrees 0 20 0
+  copy-of crate
+
+entity 28 "Crate"
+  position 11.5 0 11
+  rotation-degrees 0 80 0
+  copy-of crate
+
+entity 29 "Crate"
+  position -12 0 -1
+  rotation-degrees 0 95 0
+  copy-of crate
+
+entity 30 "Crate"
+  position 12 0 -2
+  rotation-degrees 0 10 0
+  copy-of crate
+
+entity 31 "Crate"
+  position 2 0 -10
+  copy-of crate
+
+entity 32 "Crate"
+  position -9 0 -13
+  rotation-degrees 0 60 0
+  copy-of crate
+
+entity 33 "Crate"
+  position 10 0 -13
+  rotation-degrees 0 130 0
+  copy-of crate
+
+entity 34 "Crate"
+  position -2.5 0 3
+  rotation-degrees 0 90 0
+  copy-of crate
+
+entity 35 "Crate"
+  position -14 0 15
+  rotation-degrees 0 45 0
+  copy-of crate
+
+entity 36 "Lamp post"
+  position -9 0 6
+  copy-of post
+
+entity 37 "Lamp post"
+  position 9 0 2
+  copy-of post
+
+entity 38 "Lamp post"
+  position 0 0 -7
+  copy-of post
+
+entity 39 "Lamp post"
+  position 5 0 16
+  copy-of post
+
+entity 40 "Chest"
+  position 0 0 -3
+  model chest
+  light point 3 color 1 0.75 0.3 intensity 2
+
+entity 41 "Watchman"
+  position 0 0.9 -8
+  rotation-degrees 0 180 0
+  copy-of watchman
+
+entity 42 "Watchman"
+  position -12 0.9 4
+  rotation-degrees 0 90 0
+  copy-of watchman
+
+entity 43 "Watchman"
+  position 12 0.9 6
+  rotation-degrees 0 -90 0
+  copy-of watchman
+
+entity 44 "Thief"
+  position 0 0.9 19.5
+  model player animation "idle"
+  collider capsule 0.4 1.8 character 70 friction 0 bounce 0
+  script thief_script
+  tags thief
+
+entity 45 "Camera"
+  position 0 3 24
+  camera fov 60 near 0.1 far 200 active
+  script camera_script
