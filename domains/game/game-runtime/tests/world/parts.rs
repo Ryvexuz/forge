@@ -504,3 +504,57 @@ fn far_things_have_stand_ins_until_somebody_is_near() {
     wait(&mut game, 60);
     becomes(&mut game, &[256.0]);
 }
+
+/// How exact the game is so many metres from the origin: by which part a slow walk is too
+/// long or too short, at the worst of some speeds, how much the walker's height changes on level ground, and how far the top
+/// of a stack of boxes that fell a little is from where it belongs.
+fn exactness(at: f32) -> [f32; 3] {
+    let mut body = format!(
+        "world\n  size 400000 100 400000\n  parts 128\n\
+         entity 1 \"Walker\"\n  position {at} 0 {at}\n  always\n  \
+         collider capsule 0.4 1.8 character 70 offset 0 0.9 0\n  script walker\n\
+         entity 2 \"Floor\"\n  position {at} -0.5 {at}\n  collider box 600 1 600 static\n"
+    );
+    let aside = Vec3::new(at + 0.37, 0.0, at + 8.21);
+    for n in 0..5 {
+        let _ = write!(
+            body,
+            "entity {} \"Box {n}\"\n  position {} {} {}\n  collider box 1 1 1 dynamic 20\n",
+            10 + n,
+            aside.x,
+            n as f32 * 1.05 + 0.6,
+            aside.z
+        );
+    }
+    let case = Case::new(&format!("exact{at}"), &[], &body);
+    let mut game = case.start();
+    wait(&mut game, 60);
+    let id = game.world().find_by_name("Walker").unwrap();
+    let (mut low, mut high, mut wrong) = (f32::MAX, f32::MIN, 0.0_f32);
+    for speed in [0.7, 1.0, 1.7, 2.2, 3.1] {
+        let way = ScriptValue::Vec3([speed, 0.0, 0.0]);
+        game.world_mut().set_property(id, "way", Some(way)).unwrap();
+        step(&mut game);
+        let start = position(&game, "Walker");
+        for _ in 0..120 {
+            step(&mut game);
+            let y = position(&game, "Walker").y;
+            (low, high) = (low.min(y), high.max(y));
+        }
+        let gone = position(&game, "Walker").x - start.x;
+        wrong = wrong.max((gone / (2.0 * speed) - 1.0).abs());
+    }
+    let top = position(&game, "Box 4") - Vec3::new(aside.x, 4.5, aside.z);
+    [wrong, high - low, top.length()]
+}
+
+/// Up to 16 km from the origin. docs/STREAMING.md says what happens beyond.
+#[test]
+fn far_from_the_origin_the_game_is_exact_enough() {
+    for at in [0.0, 4_100.0, 8_200.0, 16_000.0] {
+        let [walk, height, stack] = exactness(at);
+        assert!(walk < 0.02, "{at} m: {walk}");
+        assert!(height < 0.001, "{at} m: {height}");
+        assert!(stack < 0.01, "{at} m: {stack}");
+    }
+}

@@ -161,6 +161,44 @@ fn sounds_of_the_game_can_be_heard_where_they_are() {
     );
 }
 
+#[test]
+fn sounds_of_a_world_in_parts_are_read_when_they_are_heard() {
+    let folder = Folder::new("hearing_parts");
+    let sound = fs::read(key_and_door().join("sounds/door_open.wav")).unwrap();
+    folder.write("hum.wav", &sound);
+    folder.write("bad.wav", &sound);
+    let level = folder.level(
+        "hearing",
+        &[("hum", "hum.wav"), ("bad", "bad.wav")],
+        "world\n  size 1000 100 1000\n  parts 16 reach 48\n\
+         entity 1 \"Camera\"\n  always\n  camera fov 60 near 0.1 far 100\n\
+         entity 2 \"Radio\"\n  position 4 0 0\n  sound hum volume 1 range 20 loop autoplay\n\
+         entity 3 \"Broken\"\n  position 4 0 0\n  sound bad volume 1 range 20 loop autoplay\n\
+         entity 4 \"Far\"\n  position 400 0 0\n  sound bad volume 1 range 20 loop autoplay\n",
+    );
+    folder.write("bad.wav", &vec![0; sound.len()]);
+    let mut game = start(&level);
+    let mut speaker = Speaker::new(AudioEngine::new_offline(EngineConfig::default()));
+    let (mut loud, mut problems) = (0.0_f64, Vec::new());
+    // It is read beside the game, so it takes as long as it takes.
+    for _ in 0..500 {
+        game.frame(STEP).unwrap();
+        let view = game.picture().view;
+        problems.extend(speaker.play(&mut game, &view));
+        let engine = speaker.engine_mut();
+        let frames = engine.sample_rate() as usize / 60;
+        let heard = engine.render_frames(frames).unwrap();
+        loud += heard.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>();
+        if loud > 0.1 && !problems.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(loud > 0.1, "{loud}");
+    assert_eq!(problems.len(), 1, "it is reported once: {problems:?}");
+    assert!(problems[0].contains("bad"), "{problems:?}");
+}
+
 /// Draws the example on the GPU. `FORGE_WORLD_PICTURE` names a folder to keep the images in.
 #[test]
 fn the_gpu_draws_the_example() {
