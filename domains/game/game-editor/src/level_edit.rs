@@ -819,14 +819,18 @@ impl LevelEditor {
         self.saved = None;
     }
 
-    /// Take over sizes and hashes of files that changed on disk. This is no
-    /// step: the files stay as they are when a step is taken back.
+    /// Take over sizes and hashes of files that changed on disk, and files that
+    /// they need now. This is no step: the files stay as they are when a step
+    /// is taken back.
     pub(crate) fn refresh_assets(&mut self, assets: BTreeMap<String, Asset>) {
         for (name, asset) in assets {
-            if let Some(old) = self.level.assets.get_mut(&name)
-                && old.path == asset.path
-            {
-                *old = asset;
+            let known = self
+                .level
+                .assets
+                .entry(name)
+                .or_insert_with(|| asset.clone());
+            if known.path == asset.path {
+                *known = asset;
             }
         }
     }

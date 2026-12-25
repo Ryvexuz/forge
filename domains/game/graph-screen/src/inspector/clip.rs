@@ -63,15 +63,16 @@ pub fn show(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef, name
     let length = work.rig().and_then(|rig| rig.clip_length(name));
     rows.section("Clip", |rows| {
         source(rows, work, clip);
-        work.toggle(rows, "Repeats", clip.looping, |graph, on| {
-            change(graph, name, |clip| clip.looping = on);
-        });
+        work.document
+            .toggle(rows, "Repeats", clip.looping, |graph, on| {
+                change(graph, name, |clip| clip.looping = on);
+            });
         if let Some(length) = length {
             note(rows, &format!("{length:.2} seconds long"));
         }
         work.name(rows, Part::Clip(name));
     });
-    if work.document.graph().clips.iter().all(|c| c.name != name) {
+    if work.document.now().clips.iter().all(|c| c.name != name) {
         // It has another name since a moment ago.
         return;
     }
@@ -120,7 +121,7 @@ fn source(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, clip: &ClipDef) {
         });
     };
     if let Some(known) = known {
-        work.named(
+        work.document.named(
             rows,
             "In the file",
             &known,
@@ -172,11 +173,12 @@ fn marks(
                 Ok(())
             });
             let spec = seconds().range(0.0, length.unwrap_or(1e4));
-            work.number(rows, "At second", spec, None, mark.time, |graph, to| {
-                change(graph, name, |clip| {
-                    at(which.list_mut(clip), index, |mark| mark.time = to);
+            work.document
+                .number(rows, "At second", spec, None, mark.time, |graph, to| {
+                    change(graph, name, |clip| {
+                        at(which.list_mut(clip), index, |mark| mark.time = to);
+                    });
                 });
-            });
         });
         if gone {
             work.document.edit("Remove", |graph| {

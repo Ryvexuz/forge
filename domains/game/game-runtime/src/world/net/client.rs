@@ -15,9 +15,11 @@ use game_script::{
     AnimationRequest, Call, EntityId, GameHost as _, GraphValue, LevelRequest, PlayerInfo,
     ScriptRuntime, ScriptValue, Side,
 };
-use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, PrefabInstance, ResolvedEntity};
+use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, entity_in_file};
 
+use super::super::assets::Need;
 use super::super::state::{STEP, World};
+use super::super::stream::{copy_of, needs_of, start_scripts};
 use super::clock::Clock;
 use super::party::{Acting, NewCall, Party};
 use super::server::start_of;
@@ -223,6 +225,8 @@ pub struct Client {
     /// that made or removed them last, and whether they are there.
     groups: BTreeMap<EntityId, (u32, bool)>,
     changes: VecDeque<(Step, Change)>,
+    /// Groups whose time has come, but not all their files.
+    held: BTreeMap<EntityId, (Vec<ResolvedEntity>, Vec<Need>)>,
     words: BTreeMap<EntityId, Word>,
     history: VecDeque<Frame>,
     /// The moment of the server that is on the screen.
@@ -235,10 +239,10 @@ pub struct Client {
     calls: Vec<(f64, Call)>,
     sounds: Vec<SoundLine>,
     effects: Vec<EffectLine>,
-    /// Handles of the server and of the world here.
-    loops: BTreeMap<u64, u64>,
-    /// The same for effects that go on.
-    fires: BTreeMap<u64, u64>,
+    /// Sounds that go on, by their handle at the server, with the one here.
+    loops: BTreeMap<u64, (SoundLine, u64)>,
+    /// Effects that go on, by their handle at the server, with the one here.
+    fires: BTreeMap<u64, (EffectLine, u64)>,
     report: NetReport,
 }
 
@@ -282,6 +286,7 @@ impl Client {
             known: BTreeMap::new(),
             groups: BTreeMap::new(),
             changes: VecDeque::new(),
+            held: BTreeMap::new(),
             words: BTreeMap::new(),
             history: VecDeque::new(),
             drawn: 0.0,
@@ -304,6 +309,11 @@ impl Client {
             Stage::Playing => super::Connection::Playing,
             Stage::Ended(why) => super::Connection::Ended(why.clone()),
         }
+    }
+
+    /// How long the server has said nothing.
+    pub fn silence(&self) -> Duration {
+        self.endpoint.silence(self.server).unwrap_or_default()
     }
 
     pub fn is_playing(&self) -> bool {
@@ -458,6 +468,11 @@ impl Client {
                     self.sounds.push(line);
                 }
             }
+            FromServer::Layers { round, layers } => {
+                if round == self.round {
+                    world.stream.layers = layers.into_iter().collect();
+                }
+            }
             FromServer::StopSound {
                 round,
                 handle,
@@ -465,7 +480,7 @@ impl Client {
             } => {
                 if round == self.round {
                     self.sounds.retain(|line| line.handle != handle);
-                    if let Some(here) = self.loops.remove(&handle) {
+                    if let Some((_, here)) = self.loops.remove(&handle) {
                         world.stop_sound(here, fade);
                     }
                 }
@@ -479,12 +494,13 @@ impl Client {
                 if round == self.round {
                     match handle {
                         Some(h) => {
-                            if let Some(&here) = self.loops.get(&h) {
-                                let _ = world.set_sound_param(&name, value, Some(here), false);
+                            if let Some((line, here)) = self.loops.get_mut(&h) {
+                                let _ = world.set_sound_param(&name, value, Some(*here), false);
+                                line.set_param(name, value);
                             } else if let Some(pending) =
                                 self.sounds.iter_mut().find(|line| line.handle == h)
                             {
-                                pending.request.params.push((name, value));
+                                pending.set_param(name, value);
                             }
                         }
                         None => {
@@ -502,12 +518,13 @@ impl Client {
                 if round == self.round {
                     match handle {
                         Some(h) => {
-                            if let Some(&here) = self.loops.get(&h) {
-                                let _ = world.set_sound_state(&name, &value, Some(here), false);
+                            if let Some((line, here)) = self.loops.get_mut(&h) {
+                                let _ = world.set_sound_state(&name, &value, Some(*here), false);
+                                line.set_state(name, value);
                             } else if let Some(pending) =
                                 self.sounds.iter_mut().find(|line| line.handle == h)
                             {
-                                pending.request.states.push((name, value));
+                                pending.set_state(name, value);
                             }
                         }
                         None => {
@@ -542,7 +559,7 @@ impl Client {
             FromServer::StopEffect { round, handle } => {
                 if round == self.round {
                     self.effects.retain(|line| line.handle != handle);
-                    if let Some(here) = self.fires.remove(&handle) {
+                    if let Some((_, here)) = self.fires.remove(&handle) {
                         world.stop_effect(here);
                     }
                 }
@@ -591,6 +608,7 @@ impl Client {
         self.known.clear();
         self.groups.clear();
         self.changes.clear();
+        self.held.clear();
         self.words.clear();
         self.history.clear();
         self.left_at.clear();
@@ -645,7 +663,7 @@ impl Client {
         let shown = if head.step == first { shown } else { head.step };
         while input.flag()? {
             let root = read_id(input)?;
-            self.group_gone(root, head.number, shown);
+            self.group_gone(world, root, head.number, shown);
         }
         while input.flag()? {
             self.record(input, head, shown, world)?;
@@ -653,8 +671,8 @@ impl Client {
         Ok(())
     }
 
-    fn group_gone(&mut self, root: EntityId, number: u32, shown: Step) {
-        let (packet, there) = self.group(root);
+    fn group_gone(&mut self, world: &World, root: EntityId, number: u32, shown: Step) {
+        let (packet, there) = self.group(world, root);
         if packet >= number || !there {
             return;
         }
@@ -664,8 +682,8 @@ impl Client {
         self.changes.push_back((shown, Change::Remove(root)));
     }
 
-    fn group(&self, root: EntityId) -> (u32, bool) {
-        let usual = (0, root < FIRST_RUNTIME_ENTITY_ID);
+    fn group(&self, world: &World, root: EntityId) -> (u32, bool) {
+        let usual = (0, world.level.map.is_fixed(root));
         self.groups.get(&root).copied().unwrap_or(usual)
     }
 
@@ -684,7 +702,7 @@ impl Client {
             } else {
                 None
             };
-            let (packet, there) = self.group(id);
+            let (packet, there) = self.group(world, id);
             if !there && packet < head.number {
                 let made = make_group(world, id, prefab.as_deref()).ok_or(game_net::OutOfBits)?;
                 for entity in &made {
@@ -698,11 +716,10 @@ impl Client {
         // The start is known from the level.
         if !self.known.contains_key(&id)
             && id < FIRST_RUNTIME_ENTITY_ID
-            && self.group(id).1
-            && let Some(entity) = in_level(world, id)
+            && let Some((root, transform)) = in_level(world, id)
+            && self.group(world, root).1
         {
-            let start = start_of(id, entity.parent.is_none(), entity.transform);
-            let root = world.entities.outermost(id);
+            let start = start_of(id, root == id, transform);
             self.known.insert(id, Known::new(root, start));
         }
 
@@ -814,7 +831,9 @@ impl Client {
         let due = self.steps() - rest / STEP;
         self.clock.advance_view(due, 1.0 / self.speed);
         let view = self.clock.view;
+        world.assets.collect();
         self.show(world, scripts, view)?;
+        world.assets.end_step();
         world.simulate()?;
         let kept = self.keep(world, scripts);
         self.history.push_back(Frame {
@@ -1132,20 +1151,40 @@ impl Client {
         while let Some((_, change)) = take_first(&mut self.changes, due) {
             match change {
                 Change::Make(root, entities) => {
-                    if world.exists(root) {
-                        remove(world, scripts, root);
-                    }
-                    made.extend(entities.iter().map(|entity| entity.id));
-                    for (id, binding) in world.add(entities)? {
-                        scripts.attach(id, binding);
-                    }
+                    remove(world, scripts, root);
+                    let needs = needs_of(&entities);
+                    self.held.insert(root, (entities, needs));
                 }
                 Change::Remove(root) => {
                     // It may be on its way back already.
+                    self.held.remove(&root);
                     remove(world, scripts, root);
+                    if let Some(group) = world.level.map.group(root) {
+                        world.stream.lay_down(root, group.home);
+                    }
                 }
             }
         }
+
+        for root in self.held.keys().copied().collect::<Vec<_>>() {
+            let ready = |(_, needs): &(_, Vec<Need>)| world.files_ready(needs);
+            match self.held.get(&root).map_or(Ok(false), ready) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    // The game goes on without it.
+                    world.log(game_script::LogLevel::Error, &error);
+                    self.held.remove(&root);
+                    continue;
+                }
+            }
+            if let Some((entities, _)) = self.held.remove(&root) {
+                made.extend(entities.iter().map(|entity| entity.id));
+                start_scripts(scripts, world.add(entities)?);
+                world.stream.pick_up(root);
+            }
+        }
+        world.stream.held = self.held.len();
 
         let mut moved: Vec<(usize, EntityId, Transform, bool)> = Vec::new();
         let mut told: Vec<(EntityId, Rc<EntityState>, Rc<EntityState>)> = Vec::new();
@@ -1298,38 +1337,55 @@ impl Client {
             false
         });
         let view = self.clock.view;
-        let (due, later) = std::mem::take(&mut self.sounds)
-            .into_iter()
-            .partition(|line| f64::from(line.step) <= view);
-        self.sounds = later;
-        for line in due {
-            // The level has the same sounds, or the fingerprint would differ.
-            let mut req = line.request.clone();
-            req.everyone = false;
-            if let Some(id) = req.on
-                && !world.exists(id)
-            {
-                req.on = None;
+        // What a sound or an effect hung on may have gone out of sight. If it goes on, it waits for
+        // that to be back.
+        let waiting = &mut self.sounds;
+        self.loops.retain(|_, (line, _)| {
+            let here = line.request.on.is_none_or(|entity| world.exists(entity));
+            if !here {
+                waiting.push(line.clone());
             }
-            if let Ok(here) = world.play_sound(req)
+            here
+        });
+        for line in std::mem::take(&mut self.sounds) {
+            let here = line.request.on.is_none_or(|entity| world.exists(entity));
+            if f64::from(line.step) > view || (line.is_loop && !here) {
+                self.sounds.push(line);
+                continue;
+            }
+            // The level has the same sounds, or the fingerprint would differ.
+            let mut request = line.request.clone();
+            request.everyone = false;
+            // Otherwise it is heard where the server says that the entity was.
+            request.on = request.on.filter(|_| here);
+            if let Ok(here) = world.play_sound(request)
                 && line.is_loop
             {
-                self.loops.insert(line.handle, here);
+                self.loops.insert(line.handle, (line, here));
             }
         }
+        let waiting = &mut self.effects;
+        self.fires.retain(|_, (line, _)| {
+            let entity = line.request.entity;
+            let here = entity.is_none_or(|entity| world.exists(entity));
+            if !here {
+                waiting.push(line.clone());
+            }
+            here
+        });
         for line in std::mem::take(&mut self.effects) {
             let here = (line.request.entity).is_none_or(|entity| world.exists(entity));
             if f64::from(line.step) > view || !here {
-                // The entity may be on its way, but not for long.
-                if f64::from(line.step) + CALL_WAITS > view {
+                // The entity may be on its way. What does not go on is over soon.
+                if line.goes_on || f64::from(line.step) + CALL_WAITS > view {
                     self.effects.push(line);
                 }
                 continue;
             }
-            if let Ok(here) = world.play_effect(line.request)
+            if let Ok(here) = world.play_effect(line.request.clone())
                 && line.goes_on
             {
-                self.fires.insert(line.handle, here);
+                self.fires.insert(line.handle, (line, here));
             }
         }
     }
@@ -1453,50 +1509,24 @@ fn remove(world: &mut World, scripts: &mut ScriptRuntime, id: EntityId) {
     }
 }
 
-fn in_level(world: &World, id: EntityId) -> Option<&ResolvedEntity> {
-    let entities = &world.level.entities;
-    let index = entities
-        .binary_search_by_key(&id, |entity| entity.id)
-        .ok()?;
-    entities.get(index)
+/// The outermost entity that something of the level belongs to, and where the level has it next to
+/// its parent.
+fn in_level(world: &World, id: EntityId) -> Option<(EntityId, Transform)> {
+    let level = &world.level;
+    let root = level.map.root_of(&level.document, id)?;
+    let inside = level.document.resolve_one(entity_in_file(id)?).ok()?;
+    let entity = inside.iter().find(|entity| entity.id == id)?;
+    Some((root, entity.transform))
 }
 
 /// The entities of a group as they start.
 fn make_group(world: &World, root: EntityId, prefab: Option<&str>) -> Option<Vec<ResolvedEntity>> {
     let level = &world.level;
-    if let Some(prefab) = prefab {
-        let instance = PrefabInstance {
-            prefab: prefab.to_owned(),
-            overrides: BTreeMap::new(),
-        };
-        let mut next = root + 1;
-        let mut child_id = |_| {
-            next += 1;
-            next - 1
-        };
-        let document = &level.document;
-        return document
-            .instantiate(&instance, root, &mut child_id, Transform::IDENTITY)
-            .ok();
-    }
-    let mut ids = BTreeSet::from([root]);
-    in_level(world, root)?;
-    // Parents may come after their children.
-    loop {
-        let before = ids.len();
-        for entity in &level.entities {
-            if entity.parent.is_some_and(|parent| ids.contains(&parent)) {
-                ids.insert(entity.id);
-            }
-        }
-        if ids.len() == before {
-            break;
+    match prefab {
+        Some(prefab) => copy_of(&level.document, root, prefab).ok(),
+        None => {
+            level.map.group(root)?;
+            level.map.resolve(&level.document, root).ok()
         }
     }
-    let all = level.entities.iter();
-    Some(
-        all.filter(|entity| ids.contains(&entity.id))
-            .cloned()
-            .collect(),
-    )
 }

@@ -1,18 +1,21 @@
-//! The files of the project, and what follows for the level and the graphs when they are moved.
+//! The files of the project, and what follows for the level and the other open files when they are moved.
 
 use asset_db::catalog::resolve_uri;
+use live_link::level_document::AssetKind;
 use project_screen::{Notice, OpenFile, Pick};
+use sound_screen::Sounds;
 use studio_ui::Context;
 use studio_ui::controls::toast::ToastKind;
 
-use crate::{LevelScreen, Next, Request, graphs};
+use crate::beside::Editor;
+use crate::{LevelScreen, Next, Request, beside};
 
 /// When [`LevelScreen::say_what_is_open`] was last right.
 #[derive(Default, PartialEq)]
 pub struct Told {
     revision: u64,
     unsaved: bool,
-    graphs: Vec<(String, bool)>,
+    beside: Vec<(String, bool)>,
 }
 
 impl LevelScreen {
@@ -38,7 +41,7 @@ impl LevelScreen {
     pub(crate) fn pick(&mut self, pick: Pick, ctx: &Context) {
         match pick {
             Pick::Level(path) => self.open_level(&path),
-            Pick::Graph(path) => self.open_graph(&path),
+            Pick::Edit(path) => self.open_file(&path),
             Pick::Place(path) => {
                 let at = self.viewport.camera.pivot;
                 let done = self.session.place(&path, at).map(|_| ());
@@ -68,12 +71,12 @@ impl LevelScreen {
         let now = Told {
             revision: editor.revision(),
             unsaved: editor.is_dirty(),
-            graphs: (self.graphs.all())
-                .map(|graph| (graph.path().to_owned(), graph.is_dirty()))
+            beside: (self.beside.all())
+                .map(|(path, editor)| (path.to_owned(), editor.is_dirty()))
                 .collect(),
         };
-        // The graphs do not say when they change.
-        if now == self.told_files && !now.graphs.iter().any(|(_, unsaved)| *unsaved) {
+        // The editors do not say when they change.
+        if now == self.told_files && !now.beside.iter().any(|(_, unsaved)| *unsaved) {
             return;
         }
         let level = self.level_path().map(|path| OpenFile {
@@ -83,23 +86,38 @@ impl LevelScreen {
                 .map(|asset| asset.path.clone())
                 .collect(),
         });
-        let graphs = self.graphs.all().map(|graph| {
-            let path = graph.path();
-            let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-            let files = graph
-                .graph()
-                .clips
-                .iter()
-                .filter_map(|clip| clip.file.as_ref());
-            OpenFile {
-                path: path.to_owned(),
-                unsaved: graph.is_dirty(),
-                uses: files.filter_map(|file| resolve_uri(folder, file)).collect(),
-            }
+        let beside = self.beside.all().map(|(path, editor)| OpenFile {
+            path: path.to_owned(),
+            unsaved: editor.is_dirty(),
+            uses: self.used_by(path, editor),
         });
-        let open = level.into_iter().chain(graphs).collect();
+        let open = level.into_iter().chain(beside).collect();
         self.files.open = open;
         self.told_files = now;
+    }
+
+    /// The files that an open file names now, by their paths in the project.
+    fn used_by(&self, path: &str, editor: &Editor) -> Vec<String> {
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        match editor {
+            Editor::Graph(graph) => (graph.graph().clips.iter())
+                .filter_map(|clip| resolve_uri(folder, clip.file.as_ref()?))
+                .collect(),
+            Editor::Bank(bank) => {
+                let assets = self.session.editor.level().assets.iter();
+                let names = assets.filter(|(_, asset)| asset.kind == AssetKind::Sound);
+                let names = names.map(|(name, asset)| (name.clone(), asset.path.clone()));
+                let files = self.files.by_kind().get(&AssetKind::Sound);
+                let sounds = Sounds {
+                    files: files.map_or(&[], Vec::as_slice),
+                    names: &names.collect(),
+                };
+                let written = bank.bank().sounds();
+                (written.iter())
+                    .map(|written| sounds.place(folder, written))
+                    .collect()
+            }
+        }
     }
 
     /// Read what is open here again, if files were moved. None of it has unsaved changes then.
@@ -114,18 +132,18 @@ impl LevelScreen {
                 .map(|(_, to)| to.as_str())
         };
         let changed = |path: &str| moved.changed.iter().any(|changed| changed == path);
-        let open: Vec<String> = (self.graphs.all())
-            .map(|graph| graph.path().to_owned())
+        let open: Vec<String> = (self.beside.all())
+            .map(|(path, _)| path.to_owned())
             .collect();
         for path in open {
             if let Some(new) = new_path(&path) {
-                self.dock.close(&graphs::panel_of(&path));
-                self.graphs.close(&path);
-                self.open_graph(new);
+                self.dock.close(&beside::panel_of(&path));
+                self.beside.close(&path);
+                self.open_file(new);
             } else if changed(&path) {
-                self.graphs.close(&path);
-                if let Err(error) = self.graphs.open(&self.session, &path) {
-                    self.dock.close(&graphs::panel_of(&path));
+                self.beside.close(&path);
+                if let Err(error) = self.beside.open(&self.session, &path) {
+                    self.dock.close(&beside::panel_of(&path));
                     self.toasts.push(ToastKind::Error, error);
                 }
             }

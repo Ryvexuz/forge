@@ -13,12 +13,13 @@ use game_script::{
     StingerRequest,
 };
 
+use super::super::bank::MAX_PARAMS;
 use super::state::{
     Read, Step, finite, read_id, read_step, read_value, read_vec, write_id, write_value, write_vec,
 };
 
 /// Both sides have to be built from the same version of all this.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 4;
 
 pub const MAX_NAME: usize = 32;
 /// Commands in one packet, a third of a second.
@@ -67,6 +68,25 @@ pub struct SoundLine {
     pub step: Step,
     pub is_loop: bool,
     pub request: SoundRequest,
+}
+
+impl SoundLine {
+    pub fn set_param(&mut self, name: String, value: f32) {
+        set(&mut self.request.params, name, value);
+    }
+
+    pub fn set_state(&mut self, name: String, value: String) {
+        set(&mut self.request.states, name, value);
+    }
+}
+
+fn set<T>(list: &mut Vec<(String, T)>, name: String, value: T) {
+    if let Some((_, slot)) = list.iter_mut().find(|(known, _)| *known == name) {
+        *slot = value;
+    } else if list.len() < MAX_PARAMS {
+        // No bank has more, so nothing would listen to it.
+        list.push((name, value));
+    }
 }
 
 /// Interactive music set by the server for all players.
@@ -147,6 +167,11 @@ pub enum FromServer {
     StopEffect {
         round: u32,
         handle: u64,
+    },
+    /// Which layers of the level are on.
+    Layers {
+        round: u32,
+        layers: Vec<(String, bool)>,
     },
 }
 
@@ -376,6 +401,15 @@ impl FromServer {
                 out.varint(u64::from(*round), 6);
                 out.varint(*handle, 8);
             }
+            Self::Layers { round, layers } => {
+                out = head(14);
+                out.varint(u64::from(*round), 6);
+                out.varint(layers.len() as u64, 6);
+                for (name, on) in layers {
+                    out.text(name);
+                    out.flag(*on);
+                }
+            }
         }
         out.into_bytes()
     }
@@ -433,7 +467,7 @@ impl FromServer {
                     seed: input.bits(64)?,
                     params: {
                         let n = input.varint(4)? as usize;
-                        if n > 32 {
+                        if n > MAX_PARAMS {
                             return Err(OutOfBits);
                         }
                         let mut list = Vec::with_capacity(n);
@@ -444,7 +478,7 @@ impl FromServer {
                     },
                     states: {
                         let n = input.varint(4)? as usize;
-                        if n > 32 {
+                        if n > MAX_PARAMS {
                             return Err(OutOfBits);
                         }
                         let mut list = Vec::with_capacity(n);
@@ -548,6 +582,10 @@ impl FromServer {
             13 => Self::StopEffect {
                 round: read_round(input)?,
                 handle: input.varint(8)?,
+            },
+            14 => Self::Layers {
+                round: read_round(input)?,
+                layers: read_list(input, |input| Ok((input.text()?, input.flag()?)))?,
             },
             _ => return Err(OutOfBits),
         })

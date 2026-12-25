@@ -502,3 +502,75 @@ event drone {
         "custom attenuation curve + cone at 5m expected amp ~0.07071, got {amp:.5}"
     );
 }
+
+#[test]
+fn what_plays_follows_a_bank_that_an_editor_changes() {
+    let bank = |volume: &str, curve: &str, clip: &str| {
+        let text = format!(
+            "version 1\nparam near default 1 min 0 max 1\nevent hum {{\n  volume_db {volume}\n  \
+             mod near -> volume_db {curve}\n  clip \"{clip}\"\n}}\n"
+        );
+        EventBank::from_text(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+    };
+    let mut engine = offline_engine();
+    let first = bank("0", "(0:-20, 1:0)", "hum.wav");
+    let mut events = EventSystem::new(first, 1, &mut engine).unwrap();
+    let whole = make_sine_mono(480.0, SR as usize * 4, 0.4);
+    events.register_memory("hum.wav", whole.clone());
+    events.register_memory("other.wav", whole);
+    events.play("hum", 0, None, &mut engine).unwrap();
+    let full = {
+        engine.render_frames(4_800).unwrap();
+        let block = engine.render_frames(4_800).unwrap();
+        let left: Vec<f32> = block.iter().step_by(2).copied().collect();
+        goertzel_amp(&left, 480.0)
+    };
+
+    let mut step = |events: &mut EventSystem, next: EventBank| {
+        events.swap_bank(next, &mut engine).unwrap();
+        events.follow_bank(&mut engine).unwrap();
+        engine.render_frames(4_800).unwrap();
+        let block = engine.render_frames(4_800).unwrap();
+        let left: Vec<f32> = block.iter().step_by(2).copied().collect();
+        goertzel_amp(&left, 480.0) / full
+    };
+    let quiet = step(&mut events, bank("-6.0206", "(0:-20, 1:0)", "hum.wav"));
+    assert!((quiet - 0.5).abs() < 0.01, "volume: {quiet}");
+    let curve = step(&mut events, bank("0", "(0:-20, 1:-12.0412)", "hum.wav"));
+    assert!((curve - 0.25).abs() < 0.01, "curve: {curve}");
+    // Another sound is for the next time.
+    let other = step(&mut events, bank("0", "(0:-20, 1:0)", "other.wav"));
+    assert!((other - 0.25).abs() < 0.01, "other sound: {other}");
+}
+
+#[test]
+fn one_file_of_an_event_that_plays_follows_the_editor_alone() {
+    let bank = |low: &str, high: &str| {
+        let text = format!(
+            "version 1\nevent engine {{\n  layered {{\n    \
+             layer \"low\" {{\n      clip \"low.wav\" gain_db {low}\n    }}\n    \
+             layer \"high\" {{\n      clip \"high.wav\" gain_db {high}\n    }}\n  }}\n}}\n"
+        );
+        EventBank::from_text(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+    };
+    let mut engine = offline_engine();
+    let mut events = EventSystem::new(bank("0", "0"), 1, &mut engine).unwrap();
+    let tone = |hz| make_sine_mono(hz, SR as usize * 4, 0.2);
+    events.register_memory("low.wav", tone(480.0));
+    events.register_memory("high.wav", tone(1_920.0));
+    let instance = events.play("engine", 0, None, &mut engine).unwrap();
+    let sounds: Vec<_> = events.instance_sounds(instance).collect();
+    assert_eq!(sounds, [("low.wav", 0), ("high.wav", 0)]);
+    let mut levels = |events: &mut EventSystem, next: EventBank| {
+        events.swap_bank(next, &mut engine).unwrap();
+        events.follow_bank(&mut engine).unwrap();
+        engine.render_frames(4_800).unwrap();
+        let block = engine.render_frames(4_800).unwrap();
+        let left: Vec<f32> = block.iter().step_by(2).copied().collect();
+        [480.0, 1_920.0].map(|hz| goertzel_amp(&left, hz))
+    };
+    let [low, high] = levels(&mut events, bank("0", "0"));
+    let after = levels(&mut events, bank("0", "-6.0206"));
+    assert!((after[0] / low - 1.0).abs() < 0.01, "{after:?}");
+    assert!((after[1] / high - 0.5).abs() < 0.01, "{after:?}");
+}

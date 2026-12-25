@@ -19,6 +19,7 @@ use mediaio::wav::decode_wav;
 
 use crate::error::AudioError;
 use crate::limits::AudioLimits;
+use crate::resampler::{LoopRegion, SincTable};
 
 /// Maximum number of timeline markers attached to a single sound asset.
 pub const MAX_MARKERS_PER_CLIP: usize = 32;
@@ -140,6 +141,56 @@ impl SoundData {
     #[must_use]
     pub fn markers(&self) -> &[MarkerDef] {
         &self.markers
+    }
+
+    /// The same sound with `sample_rate` frames in a second, so that lengths in frames of the
+    /// engine fit it. With `loops`, its end goes on at its start. This takes a while for long
+    /// sounds: do it beside the game.
+    #[must_use]
+    pub fn at_rate(self: &Arc<Self>, sample_rate: u32, loops: bool) -> Arc<Self> {
+        if self.sample_rate == sample_rate || sample_rate == 0 {
+            return Arc::clone(self);
+        }
+        let ratio = f64::from(self.sample_rate) / f64::from(sample_rate);
+        let frames = ((self.frames as f64 / ratio).round() as usize).max(1);
+        // The end of the loop has to fall on a frame of the new sound.
+        let ratio = self.frames as f64 / frames as f64;
+        let whole = loops
+            .then(|| LoopRegion::new(0, self.frames as u64))
+            .flatten();
+        let table = SincTable::new();
+        let channels = usize::from(self.channels);
+        let mut samples = vec![0.0; frames * channels];
+        for channel in 0..channels {
+            let from: Vec<f32> = (self.samples.iter().skip(channel).step_by(channels))
+                .copied()
+                .collect();
+            let mut to = vec![0.0; frames];
+            let (mut cursor, mut looped) = (0.0, loops);
+            table.resample_mono_block(
+                &from,
+                self.frames,
+                &mut cursor,
+                &mut looped,
+                ratio,
+                whole,
+                &mut to,
+            );
+            let slots = samples.iter_mut().skip(channel).step_by(channels);
+            slots.zip(to).for_each(|(slot, sample)| *slot = sample);
+        }
+        let last = frames as u64 - 1;
+        let markers = self.markers.iter().map(|marker| MarkerDef {
+            frame: ((marker.frame as f64 / ratio).round() as u64).min(last),
+            ..marker.clone()
+        });
+        Arc::new(Self {
+            samples,
+            sample_rate,
+            channels: self.channels,
+            frames,
+            markers: markers.collect(),
+        })
     }
 
     /// Convenience helper wrapping this buffer in an `Arc` for lock-free sharing with the mixer.

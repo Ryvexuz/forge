@@ -204,7 +204,7 @@ end
     assert!((position(&game, "Ball").y - 0.5).abs() < 0.05);
     let sounds = game.take_sounds();
     assert!(
-        matches!(sounds.last(), Some(SoundCommand::Move(moved, at)) if *moved == hum && at.y < 1.6)
+        matches!(sounds.last(), Some(SoundCommand::Move(moved, at, _)) if *moved == hum && at.y < 1.6)
     );
 
     let before = game.world().entities().len();

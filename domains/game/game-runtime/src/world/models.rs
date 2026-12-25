@@ -2,6 +2,8 @@
 //! play. The renderer takes the look of it from the same [`Model::document`].
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::path::Path;
 use std::sync::Arc;
 
 use animation_core::animator::Animator;
@@ -12,7 +14,9 @@ use animation_core::graph::AnimGraph;
 use animation_core::graph_def::GraphDef;
 use animation_core::math::Mat4;
 use animation_core::skeleton::Pose;
+use foundation::json::{JsonValue, parse_json};
 use foundation::vec::Vec3;
+use game_physics::Mesh;
 use game_script::GraphValue;
 use scene::gltf::{GlbDocument, import_gltf_file};
 
@@ -29,7 +33,8 @@ pub struct Rig(Figure);
 #[derive(Debug)]
 pub struct Model {
     pub document: GlbDocument,
-    pub triangles: Triangles,
+    /// All of its triangles, to collide with.
+    pub solid: Arc<Mesh>,
     /// `None` if nothing in the file moves.
     pub rig: Option<Arc<Rig>>,
 }
@@ -69,14 +74,125 @@ impl Model {
                     .extend(corners.map(|corner| corner.map(|index| first + index)));
             }
         }
+        let Triangles { vertices, indices } = triangles;
         document.skin_moving_parts();
         let rig = Figure::from_gltf(&document).map_err(|e| e.to_string())?;
         Ok(Self {
             document,
-            triangles,
+            solid: Arc::new(Mesh::new(vertices, indices)),
             rig: rig.map(|figure| Arc::new(Rig(figure))),
         })
     }
+
+    /// Something that nothing collides with.
+    pub(super) fn to_look_at(document: GlbDocument) -> Self {
+        Self {
+            document,
+            solid: Arc::new(Mesh::new(Vec::new(), Vec::new())),
+            rig: None,
+        }
+    }
+
+    /// Roughly what it takes in memory, with its pictures as they are in the file.
+    pub fn bytes(&self) -> usize {
+        fn of<T>(list: &[T]) -> usize {
+            size_of_val(list)
+        }
+        let parts = self
+            .document
+            .meshes
+            .iter()
+            .flat_map(|mesh| &mesh.primitives);
+        let parts = parts.map(|part| {
+            let targets = part.morph_targets.iter();
+            let targets = targets.map(|t| of(&t.positions) + of(&t.normals) + of(&t.tangents));
+            of(&part.positions)
+                + of(&part.normals)
+                + of(&part.texcoords)
+                + of(&part.texcoords_1)
+                + of(&part.colors)
+                + of(&part.tangents)
+                + of(&part.joints)
+                + of(&part.weights)
+                + of(&part.indices)
+                + targets.sum::<usize>()
+        });
+        let images = self.document.images.iter().map(|image| image.data.len());
+        let solid = of(self.solid.vertices()) + of(self.solid.indices());
+        parts.sum::<usize>() + images.sum::<usize>() + solid
+    }
+}
+
+/// How far a model file reaches from its origin at most. This reads only the description at the
+/// beginning of the file and does not check it.
+pub fn size_of_file(path: &Path) -> Option<f32> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut start = [0; 20];
+    file.read_exact(&mut start).ok()?;
+    let mut text = Vec::new();
+    if start.starts_with(b"glTF") {
+        let length = u32::from_le_bytes(start[12..16].try_into().ok()?);
+        file.take(u64::from(length)).read_to_end(&mut text).ok()?;
+    } else {
+        text.extend(start);
+        file.read_to_end(&mut text).ok()?;
+    }
+    let json = parse_json(std::str::from_utf8(&text).ok()?).ok()?;
+    let list = |key: &str| json.get(key).and_then(JsonValue::as_array).unwrap_or(&[]);
+    let numbers = |value: Option<&JsonValue>| -> Vec<f64> {
+        let list = value.and_then(JsonValue::as_array).unwrap_or(&[]);
+        list.iter().filter_map(JsonValue::as_f64).collect()
+    };
+    let index = |value: Option<&JsonValue>| value.and_then(JsonValue::as_f64).map(|n| n as usize);
+    let length = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let accessors = list("accessors");
+    let meshes: Vec<f64> = (list("meshes").iter())
+        .map(|mesh| {
+            let parts = mesh.get("primitives").and_then(JsonValue::as_array);
+            let corners = parts.unwrap_or(&[]).iter().filter_map(|part| {
+                let positions = index(part.get("attributes")?.get("POSITION"))?;
+                let positions = accessors.get(positions)?;
+                let ends = ["min", "max"].map(|end| numbers(positions.get(end)));
+                let far = ends[0]
+                    .iter()
+                    .zip(&ends[1])
+                    .map(|(a, b)| a.abs().max(b.abs()));
+                Some(length(&far.collect::<Vec<_>>()))
+            });
+            corners.fold(0.0, f64::max)
+        })
+        .collect();
+    let nodes = list("nodes");
+    // Children may come before their parents, so this goes on until nothing grows any more.
+    let mut reach = vec![0.0; nodes.len()];
+    for _ in 0..nodes.len().min(64) {
+        let mut grows = false;
+        for (at, node) in nodes.iter().enumerate() {
+            let below = numbers(node.get("children")).into_iter();
+            let below = below.filter_map(|child| reach.get(child as usize).copied());
+            let own = index(node.get("mesh")).and_then(|mesh| meshes.get(mesh).copied());
+            let far = below.chain(own).fold(0.0, f64::max);
+            let matrix = numbers(node.get("matrix"));
+            let (scale, away) = if let [columns @ .., _, _, _, _] = matrix.as_slice()
+                && matrix.len() == 16
+            {
+                let scales = columns.chunks(4).map(|column| length(&column[..3]));
+                (scales.fold(0.0, f64::max), length(&matrix[12..15]))
+            } else {
+                let scale = numbers(node.get("scale")).into_iter().map(f64::abs);
+                let scale = scale.reduce(f64::max).unwrap_or(1.0);
+                (scale, length(&numbers(node.get("translation"))))
+            };
+            let new = far * scale + away;
+            grows |= new > reach[at];
+            reach[at] = new;
+        }
+        if !grows {
+            break;
+        }
+    }
+    let far = reach.into_iter().fold(0.0, f64::max);
+    Some(far as f32).filter(|far| far.is_finite())
 }
 
 /// Rows of an affine matrix.

@@ -4,8 +4,6 @@ use foundation::vec::Vec3;
 use live_link::level::TerrainHeightfield;
 use live_link::level_document::Terrain;
 
-use super::models::Triangles;
-
 /// Heights in metres on a square around the origin. X goes along rows, Z from row to row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ground {
@@ -47,22 +45,6 @@ impl Ground {
             along(index / self.columns, self.rows),
         )
     }
-
-    pub fn triangles(&self) -> Triangles {
-        let mut indices = Vec::with_capacity((self.columns - 1) * (self.rows - 1) * 2);
-        for row in 0..self.rows - 1 {
-            for column in 0..self.columns - 1 {
-                let a = (row * self.columns + column) as u32;
-                let below = a + self.columns as u32;
-                indices.push([a, below, a + 1]);
-                indices.push([a + 1, below, below + 1]);
-            }
-        }
-        Triangles {
-            vertices: (0..self.heights.len()).map(|i| self.point(i)).collect(),
-            indices,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -72,7 +54,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn heights_and_strokes_make_triangles_that_face_up() {
+    fn heights_and_strokes_are_where_the_level_has_them() {
         let mut terrain = Terrain {
             size: 20.0,
             height_scale: 1.0,
@@ -93,15 +75,9 @@ mod tests {
         let ground = Ground::new(&terrain);
         assert_eq!(ground.point(1), Vec3::new(0.0, 3.0, -10.0));
         assert_eq!(ground.point(5), Vec3::new(10.0, 5.0, 10.0));
-        let Triangles { vertices, indices } = ground.triangles();
-        assert_eq!(indices.len(), 4);
-        for triangle in indices {
-            let [a, b, c] = triangle.map(|i| vertices[i as usize]);
-            assert!((b - a).cross(c - a).y > 0.0);
-        }
         terrain.heightfield = None;
         assert!(Ground::new(&terrain).rows > 100);
         terrain.stamps.clear();
-        assert_eq!(Ground::new(&terrain).triangles().indices.len(), 2);
+        assert_eq!(Ground::new(&terrain).heights.len(), 4);
     }
 }

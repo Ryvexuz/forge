@@ -13,7 +13,7 @@ use game_editor::session::Session;
 use game_runtime::world::Game;
 use game_script::LogLevel;
 use live_link::level_document::{
-    Body, Collider, Components, Entity, Light, LightKind, MAX_AUTHORED_ENTITY_ID, Shape,
+    AssetKind, Body, Collider, Components, Entity, Light, LightKind, MAX_AUTHORED_ENTITY_ID, Shape,
 };
 use studio_ui::controls::dialog::{Answer, Dialog};
 use studio_ui::controls::dock::{Dock, DockContent, Layout};
@@ -27,6 +27,7 @@ use studio_ui::{
 };
 use viewport_tools::{Mode, Side, Space};
 
+mod beside;
 mod commands;
 mod files;
 mod graphs;
@@ -40,7 +41,8 @@ mod view;
 
 pub use stage::Stage;
 
-use graphs::Graphs;
+use beside::Beside;
+pub use beside::Editor;
 use ground::Ground;
 use inspector::Inspector;
 use messages::Messages;
@@ -114,9 +116,13 @@ enum Question {
         name: String,
         problem: Option<String>,
     },
-    /// The panel of a graph was closed.
-    UnsavedGraph(String),
+    /// The panel of a file was closed.
+    UnsavedFile(String),
     NewGraph {
+        name: String,
+        problem: Option<String>,
+    },
+    NewBank {
         name: String,
         problem: Option<String>,
     },
@@ -154,7 +160,7 @@ pub struct LevelScreen {
     request: Option<Request>,
     playing: Option<Playing>,
     messages: Messages,
-    graphs: Graphs,
+    beside: Beside,
     /// Whether games may be heard.
     pub sound: bool,
     /// Counts what [`Stage`] has to know besides the editor's revision.
@@ -182,14 +188,14 @@ struct Panels<'a> {
     seen: Option<Seen>,
     playing: &'a mut Option<Playing>,
     messages: &'a mut Messages,
-    graphs: &'a mut Graphs,
+    beside: &'a mut Beside,
     /// Whether the game goes on after this frame.
     game: Result<bool, String>,
 }
 
 impl DockContent for Panels<'_> {
     fn title(&self, panel: &str) -> String {
-        if let Some(path) = graphs::path_of(panel) {
+        if let Some(path) = beside::path_of(panel) {
             return file_name(Path::new(path));
         }
         match panel {
@@ -204,13 +210,15 @@ impl DockContent for Panels<'_> {
     }
 
     fn icon(&self, panel: &str) -> Option<Icon> {
+        if let Some(path) = beside::path_of(panel) {
+            return Some(beside::icon_of(path));
+        }
         Some(match panel {
             OBJECTS => Icon::Object,
             FILES => Icon::Folder,
             PROPERTIES => Icon::Settings,
             GROUND => Icon::Curve,
             MESSAGES => Icon::Info,
-            _ if graphs::path_of(panel).is_some() => Icon::Curve,
             VIEW if self.playing.is_some() => Icon::Play,
             _ => Icon::Grid,
         })
@@ -221,8 +229,8 @@ impl DockContent for Panels<'_> {
     }
 
     fn is_modified(&self, panel: &str) -> bool {
-        match graphs::path_of(panel).and_then(|path| self.graphs.get(path)) {
-            Some(graph) => graph.is_dirty(),
+        match beside::path_of(panel).and_then(|path| self.beside.get(path)) {
+            Some(editor) => editor.is_dirty(),
             None => panel == VIEW && self.session.editor.is_dirty(),
         }
     }
@@ -243,8 +251,9 @@ impl DockContent for Panels<'_> {
             self.seen = Some(seen);
             return;
         }
-        if let Some(path) = graphs::path_of(panel) {
-            self.graphs.show(ui, path, self.files.by_kind());
+        if let Some(path) = beside::path_of(panel) {
+            let files = self.files.by_kind();
+            self.beside.show(ui, path, self.session, files);
             return;
         }
         Frame::new().inner_margin(Margin::same(4)).show(ui, |ui| {
@@ -304,7 +313,7 @@ impl LevelScreen {
             request: None,
             playing: None,
             messages: Messages::default(),
-            graphs: Graphs::default(),
+            beside: Beside::default(),
             sound: true,
             changes: 0,
             live: false,
@@ -342,21 +351,24 @@ impl LevelScreen {
 
     /// The animation graph that shows, for making the picture of its figure.
     pub fn graph(&self) -> Option<&graph_screen::GraphScreen> {
-        self.graphs.get(self.graphs.showing.as_deref()?)
+        match self.beside.get(self.beside.showing.as_deref()?)? {
+            Editor::Graph(graph) => Some(graph),
+            Editor::Bank(_) => None,
+        }
     }
 
-    /// An open animation graph, for work on it that does not come from the
+    /// The editor of an open file, for work on it that does not come from the
     /// screen.
-    pub fn graph_mut(&mut self, path: &str) -> Option<&mut graph_screen::GraphScreen> {
-        self.graphs.get_mut(path)
+    pub fn editor_of(&mut self, path: &str) -> Option<&mut Editor> {
+        self.beside.get_mut(path)
     }
 
-    /// Open an animation graph of the project in a panel.
-    pub fn open_graph(&mut self, path: &str) {
-        match self.graphs.open(&self.session, path) {
+    /// Open an animation graph or a sound bank of the project in a panel.
+    pub fn open_file(&mut self, path: &str) {
+        match self.beside.open(&self.session, path) {
             Ok(()) => {
                 // New panels go beside the active one, and this one is large.
-                let panel = graphs::panel_of(path);
+                let panel = beside::panel_of(path);
                 if !self.dock.is_open(&panel) {
                     self.dock.open(VIEW);
                 }
@@ -366,10 +378,10 @@ impl LevelScreen {
         }
     }
 
-    /// The graph whose panel the person works in.
-    fn active_graph(&self) -> Option<&str> {
-        let path = graphs::path_of(self.dock.active_panel()?)?;
-        Some(self.graphs.get(path)?.path())
+    /// The file whose panel the person works in.
+    fn active_file(&self) -> Option<&str> {
+        let path = beside::path_of(self.dock.active_panel()?)?;
+        self.beside.get(path).map(|_| path)
     }
 
     /// Show the person that something outside of the screen went wrong.
@@ -435,10 +447,10 @@ impl LevelScreen {
             seen: None,
             playing: &mut self.playing,
             messages: &mut self.messages,
-            graphs: &mut self.graphs,
+            beside: &mut self.beside,
             game: Ok(true),
         };
-        panels.graphs.showing = None;
+        panels.beside.showing = None;
         let closed = CentralPanel::default()
             .frame(Frame::new().fill(p.window))
             .show(ui, |ui| self.dock.show(ui, &mut panels).closed)
@@ -460,12 +472,12 @@ impl LevelScreen {
                 self.stop();
             }
         }
-        for path in closed.iter().filter_map(|panel| graphs::path_of(panel)) {
-            if self.graphs.get(path).is_some_and(|graph| graph.is_dirty()) {
-                self.dock.open(&graphs::panel_of(path));
-                self.question = Some(Question::UnsavedGraph(path.to_owned()));
+        for path in closed.iter().filter_map(|panel| beside::path_of(panel)) {
+            if self.beside.get(path).is_some_and(Editor::is_dirty) {
+                self.dock.open(&beside::panel_of(path));
+                self.question = Some(Question::UnsavedFile(path.to_owned()));
             } else {
-                self.graphs.close(path);
+                self.beside.close(path);
             }
         }
         if let Some(first) = self.messages.take_errors().first() {
@@ -534,7 +546,7 @@ impl LevelScreen {
             (input.time, input.focused, came_back)
         });
         if came_back {
-            self.graphs.refresh();
+            self.beside.refresh();
             self.files.rescan(ctx, self.session.root());
         }
         // The files change the level themselves when something in it moves.
@@ -550,14 +562,14 @@ impl LevelScreen {
 
     /// Make the commands say what they would do now.
     fn refresh(&mut self) {
-        let graph = self.active_graph().map(str::to_owned);
+        let file = self.active_file().map(str::to_owned);
         let Self {
             session,
             viewport,
             commands,
             view,
             playing,
-            graphs,
+            beside,
             ..
         } = self;
         let editor = &session.editor;
@@ -582,6 +594,7 @@ impl LevelScreen {
             ("add_ground", editor.level().terrain.is_none()),
             ("edit_graph", graphs::of_selection(session).is_some()),
             ("new_graph", graphs::figure_of_selection(session).is_some()),
+            ("edit_bank", bank_of_selection(session).is_some()),
             ("step", playing.as_ref().is_some_and(|game| game.paused)),
         ] {
             set(id, enabled, None);
@@ -609,14 +622,14 @@ impl LevelScreen {
                 None => ("Play".to_owned(), Some(Icon::Play)),
             };
         }
-        let graph = graph.and_then(|path| graphs.get(&path));
-        let (undo, redo) = match graph {
-            Some(graph) => (graph.undo_label(), graph.redo_label()),
+        let file = file.and_then(|path| beside.get(&path));
+        let (undo, redo) = match file {
+            Some(file) => (file.undo_label(), file.redo_label()),
             None => (editor.undo_label(), editor.redo_label()),
         };
         for (id, enabled) in [
-            ("delete", own || graph.is_some()),
-            ("duplicate", any || graph.is_some()),
+            ("delete", own || file.is_some()),
+            ("duplicate", any || file.is_some()),
             ("undo", undo.is_some()),
             ("redo", redo.is_some()),
         ] {
@@ -644,8 +657,8 @@ impl LevelScreen {
         let letters = !flying && !on(self.outline.id) && !files;
         // The game has the keyboard, apart from what stops it.
         let game = self.playing.as_ref().is_some_and(|game| game.focused);
-        // Letters that a graph does not know must not change the level.
-        let graph = self.active_graph().and_then(|path| self.graphs.get(path));
+        // Letters that another editor does not know must not change the level.
+        let file = self.active_file().and_then(|path| self.beside.get(path));
         let mut off = Vec::new();
         let plain: Vec<&'static str> = (self.commands.iter())
             .filter(|command| {
@@ -657,7 +670,7 @@ impl LevelScreen {
                 let types = typed && !(held.ctrl || held.command || held.alt);
                 (game && !commands::PLAY.contains(&command.id))
                     || (types && !letters)
-                    || (types && graph.is_some_and(|graph| !graph.takes(command.id)))
+                    || (types && file.is_some_and(|file| !file.takes(command.id)))
                     // Delete and undo in the files must not change the level.
                     || (command.category == "Edit" && files)
             })
@@ -718,15 +731,15 @@ impl LevelScreen {
     // --- Commands ----------------------------------------------------------
 
     fn run(&mut self, id: &'static str, ctx: &Context) {
-        let graph = self.active_graph().map(str::to_owned);
-        if let Some(path) = graph
-            && let Some(graph) = self.graphs.get_mut(&path)
-            && graph.takes(id)
+        let file = self.active_file().map(str::to_owned);
+        if let Some(path) = file
+            && let Some(file) = self.beside.get_mut(&path)
+            && file.takes(id)
         {
             if id == "save" {
-                self.save_graph(&path);
+                self.save_file(&path);
             } else {
-                graph.command(id);
+                file.command(id);
             }
             return;
         }
@@ -790,7 +803,7 @@ impl LevelScreen {
             "add_ground" => ground::create(editor)?,
             "edit_graph" => {
                 if let Some(path) = graphs::of_selection(&self.session) {
-                    self.open_graph(&path);
+                    self.open_file(&path);
                 }
             }
             "new_graph" => {
@@ -800,6 +813,23 @@ impl LevelScreen {
                         problem: None,
                     });
                 }
+            }
+            "edit_bank" => {
+                if let Some(path) = bank_of_selection(&self.session) {
+                    self.open_file(&path);
+                }
+            }
+            "new_bank" => {
+                let sounds = self.files.by_kind().get(&AssetKind::Sound);
+                let first = sounds.and_then(|sounds| sounds.first()?.rsplit_once('/'));
+                let stem = first.map_or("sounds".to_owned(), |(folder, _)| {
+                    format!("{folder}/sounds")
+                });
+                let ending = sound_screen::ENDING;
+                self.question = Some(Question::NewBank {
+                    name: beside::free_path(self.session.root(), &stem, ending),
+                    problem: None,
+                });
             }
             _ if id.starts_with("add_") => {
                 let mut entity = new_object(id);
@@ -875,6 +905,14 @@ impl LevelScreen {
         let session = &mut self.session;
         match Playing::start(session, self.sound, &mut self.messages) {
             Ok(game) => {
+                self.beside.quiet();
+                let unsaved: Vec<_> = (self.beside.unsaved())
+                    .map(|path| file_name(Path::new(path)))
+                    .collect();
+                if !unsaved.is_empty() {
+                    let text = format!("The game uses {} as last saved", unsaved.join(", "));
+                    self.toasts.push(ToastKind::Info, text);
+                }
                 self.playing = Some(game);
                 self.dock.open(VIEW);
             }
@@ -888,14 +926,14 @@ impl LevelScreen {
         self.changes += 1;
     }
 
-    /// Write a graph, and the level if only its table changes with that: it
-    /// says what is in the file, and the game would refuse another.
-    fn save_graph(&mut self, path: &str) {
+    /// Write the file of a panel, and the level if only its table changes with
+    /// that: it says what is in the file, and the game would refuse another.
+    fn save_file(&mut self, path: &str) {
         let clean = !self.session.editor.is_dirty() && !self.session.changed_outside();
-        let Some(graph) = self.graphs.get_mut(path) else {
+        let Some(file) = self.beside.get_mut(path) else {
             return;
         };
-        if let Err(error) = graph.save() {
+        if let Err(error) = file.save() {
             self.toasts.push(ToastKind::Error, error);
             return;
         }
@@ -931,8 +969,8 @@ impl LevelScreen {
     /// Do something that forgets the level, after asking about changes.
     fn next(&mut self, next: Next) {
         let leaves = matches!(next, Next::Leave(_));
-        let graphs = leaves && self.graphs.unsaved().next().is_some();
-        if self.session.editor.is_dirty() || graphs {
+        let files = leaves && self.beside.unsaved().next().is_some();
+        if self.session.editor.is_dirty() || files {
             self.question = Some(Question::Unsaved(next));
         } else {
             self.go(next);
@@ -954,6 +992,12 @@ impl LevelScreen {
         }
     }
 
+    /// Open a file that was just made.
+    fn open_new(&mut self, ctx: &Context, path: &str) {
+        self.open_file(path);
+        self.files.rescan(ctx, self.session.root());
+    }
+
     // --- Questions ---------------------------------------------------------
 
     fn ask(&mut self, ctx: &Context) {
@@ -968,16 +1012,16 @@ impl LevelScreen {
                     files.push(level);
                 }
                 if matches!(next, Next::Leave(_)) {
-                    let graphs = self.graphs.unsaved();
-                    files.extend(graphs.map(|path| file_name(Path::new(path))));
+                    let unsaved = self.beside.unsaved();
+                    files.extend(unsaved.map(|path| file_name(Path::new(path))));
                 }
                 let title = format!("Save the changes to {}?", files.join(", "));
                 let answer = Dialog::new(&title, &["Cancel", "Don't Save", "Save"])
                     .show(ctx, |ui| ui_text(ui, "They are lost otherwise."));
                 match answer {
                     None => self.question = Some(Question::Unsaved(next)),
-                    Some(Answer::Button(2)) => match self.graphs.save_all() {
-                        // The level last, because it says what is in the graphs.
+                    Some(Answer::Button(2)) => match self.beside.save_all() {
+                        // The level last, because it says what is in the others.
                         Ok(()) => self.save(Some(next)),
                         Err(error) => self.toasts.push(ToastKind::Error, error),
                     },
@@ -1013,55 +1057,59 @@ impl LevelScreen {
                     Some(_) => {}
                 }
             }
-            Question::UnsavedGraph(path) => {
+            Question::UnsavedFile(path) => {
                 let title = format!("Save the changes to {}?", file_name(Path::new(&path)));
                 let answer = Dialog::new(&title, &["Cancel", "Don't Save", "Save"])
                     .show(ctx, |ui| ui_text(ui, "They are lost otherwise."));
                 match answer {
-                    None => self.question = Some(Question::UnsavedGraph(path)),
+                    None => self.question = Some(Question::UnsavedFile(path)),
                     Some(Answer::Button(choice @ 1..)) => {
                         if choice == 2 {
-                            self.save_graph(&path);
+                            self.save_file(&path);
                         }
-                        let saved = (self.graphs.get(&path)).is_none_or(|graph| !graph.is_dirty());
+                        let saved = (self.beside.get(&path)).is_none_or(|file| !file.is_dirty());
                         if choice == 1 || saved {
-                            self.dock.close(&graphs::panel_of(&path));
-                            self.graphs.close(&path);
+                            self.dock.close(&beside::panel_of(&path));
+                            self.beside.close(&path);
                         }
                     }
                     Some(_) => {}
                 }
             }
-            Question::NewGraph { mut name, problem } => {
-                let answer = Dialog::new("Make Animation Graph", &["Cancel", "Make Graph"])
-                    .main_enabled(!name.trim().is_empty())
-                    .show(ctx, |ui| {
-                        let text = "It begins with the first clip of the model, and the object \
-                                    follows it.";
-                        ui_text(ui, text);
-                        let _ = TextField::new("File in the project").show(ui, &mut name);
-                        complaint(ui, problem.as_deref());
-                    });
-                match answer {
-                    None => self.question = Some(Question::NewGraph { name, problem }),
-                    Some(Answer::Button(1)) => {
-                        let mut path = name.trim().to_owned();
-                        let ending = format!(".{}", graph_screen::ENDING);
-                        if !path.ends_with(&ending) {
-                            path += &ending;
+            Question::NewGraph { name, problem } => {
+                let about = "It begins with the first clip of the model, and the object \
+                             follows it.";
+                let what = ("Make Animation Graph", "Make Graph", about);
+                let ending = graph_screen::ENDING;
+                match new_file(ctx, what, ending, name, problem.as_deref()) {
+                    Named::Open(name) => self.question = Some(Question::NewGraph { name, problem }),
+                    Named::Done(name, path) => match graphs::create(&mut self.session, &path) {
+                        Ok(()) => self.open_new(ctx, &path),
+                        Err(error) => {
+                            let problem = Some(error);
+                            self.question = Some(Question::NewGraph { name, problem });
                         }
-                        match graphs::create(&mut self.session, &path) {
-                            Ok(()) => {
-                                self.open_graph(&path);
-                                self.files.rescan(ctx, self.session.root());
-                            }
+                    },
+                    Named::Cancelled => {}
+                }
+            }
+            Question::NewBank { name, problem } => {
+                let about = "It holds sound events, music and mixer settings. Objects play \
+                             its events, and scripts play all of it.";
+                let what = ("New Sound Bank", "Make Bank", about);
+                let ending = sound_screen::ENDING;
+                match new_file(ctx, what, ending, name, problem.as_deref()) {
+                    Named::Open(name) => self.question = Some(Question::NewBank { name, problem }),
+                    Named::Done(name, path) => {
+                        match sound_screen::create(self.session.root(), &path) {
+                            Ok(()) => self.open_new(ctx, &path),
                             Err(error) => {
                                 let problem = Some(error);
-                                self.question = Some(Question::NewGraph { name, problem });
+                                self.question = Some(Question::NewBank { name, problem });
                             }
                         }
                     }
-                    Some(_) => {}
+                    Named::Cancelled => {}
                 }
             }
             Question::SaveAs { mut name, problem } => {
@@ -1207,4 +1255,48 @@ fn new_object(id: &str) -> Entity {
         _ => "Object",
     };
     Entity::new(name, parts)
+}
+
+/// The sound bank that the selected object plays from.
+fn bank_of_selection(session: &Session) -> Option<String> {
+    let editor = &session.editor;
+    let parts = editor.components(*editor.selection().first()?)?;
+    let sound = parts.sound.as_ref().filter(|sound| sound.event.is_some())?;
+    Some(inspector::asset_path(editor.level(), &sound.asset))
+}
+
+/// What came of the question for the name of a new file.
+enum Named {
+    Open(String),
+    /// What was typed, and the path with its ending.
+    Done(String, String),
+    Cancelled,
+}
+
+fn new_file(
+    ctx: &Context,
+    (title, button, about): (&str, &str, &str),
+    ending: &str,
+    mut name: String,
+    problem: Option<&str>,
+) -> Named {
+    let answer = Dialog::new(title, &["Cancel", button])
+        .main_enabled(!name.trim().is_empty())
+        .show(ctx, |ui| {
+            ui_text(ui, about);
+            let _ = TextField::new("File in the project").show(ui, &mut name);
+            complaint(ui, problem);
+        });
+    match answer {
+        None => Named::Open(name),
+        Some(Answer::Button(1)) => {
+            let mut path = name.trim().to_owned();
+            let ending = format!(".{ending}");
+            if !path.ends_with(&ending) {
+                path += &ending;
+            }
+            Named::Done(name, path)
+        }
+        Some(_) => Named::Cancelled,
+    }
 }

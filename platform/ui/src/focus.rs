@@ -7,8 +7,14 @@
 //! application after a click on a toolbar.
 //!
 //! When a dialog closes, the keyboard goes back to what had it before.
+//!
+//! Typing ends before a button that goes down somewhere else counts. It can
+//! choose something else, and the field would then give its text to that.
 
-use egui::{Context, Event, Id, Key, Modifiers, Plugin, Ui, ViewportIdMap};
+use egui::{
+    Context, Event, Id, Key, LayerId, Modifiers, Order, Plugin, PointerButton, Pos2, RawInput, Ui,
+    ViewportIdMap,
+};
 
 /// More than one, because the last control can be gone, such as a menu entry.
 const REMEMBERED: usize = 8;
@@ -152,6 +158,97 @@ fn takes_keyboard(ctx: &Context, id: Id) -> bool {
     })
 }
 
+/// Takes the keyboard from a text field when a button goes down elsewhere.
+///
+/// The press itself waits for the next pass. Lists choose on the press, and the
+/// field has to give its text to what was chosen before.
+#[derive(Default)]
+struct FinishTyping {
+    held: ViewportIdMap<Held>,
+}
+
+enum Held {
+    /// The press that ends the typing, and what came with it.
+    Press(Vec<Event>),
+    /// What came one pass later. The press has a pass of its own, because egui
+    /// looks for what is under the mouse at the end of all moves.
+    Rest(Vec<Event>),
+}
+
+impl Plugin for FinishTyping {
+    fn debug_name(&self) -> &'static str {
+        "finish typing"
+    }
+
+    fn input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
+        let window = input.viewport_id;
+        match self.held.remove(&window) {
+            Some(Held::Press(events)) => {
+                let rest = std::mem::replace(&mut input.events, events);
+                if !rest.is_empty() {
+                    self.held.insert(window, Held::Rest(rest));
+                }
+                return;
+            }
+            Some(Held::Rest(mut events)) => {
+                events.append(&mut input.events);
+                input.events = events;
+            }
+            None => {}
+        }
+        let press = (input.events.iter())
+            .position(|event| pressed_at(event).is_some_and(|pos| leaves_text(ctx, pos)));
+        if let Some(press) = press {
+            let later = input.events.split_off(press);
+            self.held.insert(window, Held::Press(later));
+        }
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx();
+        let Some(held) = self.held.get(&ctx.viewport_id()) else {
+            return;
+        };
+        if matches!(held, Held::Press(_)) {
+            ctx.memory_mut(|memory| memory.stop_text_input());
+        }
+        ctx.request_repaint();
+    }
+}
+
+/// The buttons that choose things.
+fn pressed_at(event: &Event) -> Option<Pos2> {
+    match event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary | PointerButton::Secondary,
+            pressed: true,
+            ..
+        } => Some(*pos),
+        _ => None,
+    }
+}
+
+/// Whether a press there is outside the text field that has the keyboard, and
+/// not in something that field opened, such as its list of suggestions.
+fn leaves_text(ctx: &Context, pos: Pos2) -> bool {
+    if !ctx.text_edit_focused() {
+        return false;
+    }
+    let Some(field) = ctx
+        .memory(|memory| memory.focused())
+        .and_then(|id| ctx.read_response(id))
+    else {
+        return false;
+    };
+    let layer = ctx.layer_id_at(pos).unwrap_or_else(LayerId::background);
+    if layer == field.layer_id {
+        return !field.interact_rect.contains(pos);
+    }
+    layer.order <= field.layer_id.order || layer.order < Order::Foreground
+}
+
 pub(crate) fn install(ctx: &Context) {
+    ctx.add_plugin(FinishTyping::default());
     ctx.add_plugin(KeepPlace::default());
 }

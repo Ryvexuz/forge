@@ -9,11 +9,12 @@ use game_ui::{
     Align, Atlas, Change, Event, Fill, Go, Input as Act, Justify, Key, Kind, Node, Options, Paint,
     Prop, Shadow, Size, TextAlign, Ui, When,
 };
+use live_link::level_document::AssetKind;
 use window_input::desktop::DesktopEvent;
 use window_input::events::MouseButton;
 
 use super::input::{ActionState, Input};
-use super::project::LoadedLevel;
+use super::project::{Files, LoadedLevel};
 
 /// Units from the top to the bottom of a screen.
 const UNITS: f32 = 1080.0;
@@ -70,6 +71,8 @@ pub struct Screen {
     /// Screens that go along with something in the level.
     places: BTreeMap<String, ScreenPlace>,
     fonts: BTreeMap<String, Arc<[u8]>>,
+    /// Hashes of the pictures whose size is known.
+    pictures: BTreeMap<String, String>,
     notice: Option<String>,
     /// Whether the game wants the mouse for itself.
     mouse: bool,
@@ -95,6 +98,7 @@ impl Default for Screen {
             menus: Vec::new(),
             places: BTreeMap::new(),
             fonts: BTreeMap::new(),
+            pictures: BTreeMap::new(),
             notice: None,
             mouse: false,
             size: USUAL,
@@ -204,6 +208,7 @@ impl Screen {
         node: Node,
         options: ScreenOptions,
         level: &LoadedLevel,
+        files: &Files,
     ) -> Result<(), String> {
         if name.starts_with(OWN) {
             return Err("this name is taken".to_owned());
@@ -212,16 +217,18 @@ impl Screen {
         let mut sizes = Vec::new();
         node.assets(
             &mut |picture| {
-                if self.ui.image_size(picture).is_some() && level.textures.contains_key(picture) {
+                let asset = level.document.assets.get(picture);
+                let texture = asset.filter(|asset| asset.kind == AssetKind::Texture);
+                let hash = texture.map(|asset| &asset.sha256);
+                if hash.is_some() && self.pictures.get(picture) == hash {
                     return;
                 }
-                let size = match level.textures.get(picture) {
-                    Some(bytes) => picture_size(bytes)
-                        .ok_or_else(|| format!("texture `{picture}` is neither PNG nor JPEG")),
-                    None => Err(format!("the level has no texture `{picture}`")),
-                };
-                match size {
-                    Ok(size) => sizes.push((picture.to_owned(), size)),
+                match files.picture_size(&level.document, picture) {
+                    Ok(size) => {
+                        sizes.push((picture.to_owned(), size));
+                        let hash = hash.cloned().unwrap_or_default();
+                        self.pictures.insert(picture.to_owned(), hash);
+                    }
                     Err(error) => problem = Some(error),
                 }
             },
@@ -554,7 +561,7 @@ fn menu_node(open: &OpenMenu) -> Node {
 }
 
 /// Width and height of a PNG or JPEG file, from its first bytes.
-fn picture_size(file: &[u8]) -> Option<[u32; 2]> {
+pub(super) fn picture_size(file: &[u8]) -> Option<[u32; 2]> {
     let wide = |at: usize| Some(u32::from_be_bytes(file.get(at..at + 4)?.try_into().ok()?));
     let short = |at: usize| Some(u16::from_be_bytes(file.get(at..at + 2)?.try_into().ok()?));
     if file.starts_with(b"\x89PNG") {

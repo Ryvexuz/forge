@@ -22,11 +22,11 @@ mod vm;
 pub use fault::{Fault, FaultKind};
 pub use host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
-    LevelRequest, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit, ScreenOptions, ScreenPlace,
-    ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
+    LevelRequest, LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit,
+    ScreenOptions, ScreenPlace, ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
-pub use runtime::{Contact, ContactKind, Event, ReloadReport, ScriptRuntime};
+pub use runtime::{Contact, ContactKind, Event, KeptScript, ReloadReport, ScriptRuntime};
 pub use shared::ScriptLimits;
 pub use value::ScriptValue;
 

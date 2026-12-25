@@ -599,7 +599,7 @@ impl ProjectScreen {
         };
         match (FileKind::of(&path), asset_kind(&path)) {
             (FileKind::Level, _) => Some(Pick::Level(path)),
-            (_, Some(AssetKind::Animation)) => Some(Pick::Graph(path)),
+            (_, Some(AssetKind::Animation | AssetKind::SoundBank)) => Some(Pick::Edit(path)),
             (_, Some(_)) => Some(Pick::Place(path)),
             _ => {
                 let text = format!("Nothing in Studio opens {}", name_of(&path));

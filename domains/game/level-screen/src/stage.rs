@@ -123,7 +123,7 @@ impl Stage {
         screen: &mut LevelScreen,
     ) -> Result<bool, String> {
         let lost = output.context().lost().is_some() || self.generation != output.generation();
-        let before = screen.graphs.picture;
+        let before = screen.beside.picture;
         let now = match screen.graph().filter(|_| !lost) {
             Some(graph) => {
                 let stage = match &mut self.figure {
@@ -135,7 +135,7 @@ impl Stage {
             }
             None => None,
         };
-        screen.graphs.picture = now;
+        screen.beside.picture = now;
         Ok(now != before)
     }
 

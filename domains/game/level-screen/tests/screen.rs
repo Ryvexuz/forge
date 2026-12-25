@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use foundation::vec::DVec3;
 use game_editor::session::Session;
-use level_screen::{LevelScreen, Request, ScreenOutput};
+use level_screen::{Editor, LevelScreen, Request, ScreenOutput};
 use live_link::level_document::{
     Animation, Effect, Entity, LevelDocument, LightKind, Shape, Terrain,
 };
@@ -221,6 +221,38 @@ fn typed_numbers_go_to_all_selected_objects_in_one_step() {
     assert_eq!(h.state.screen.session().editor.undo_label(), None);
 }
 
+/// The click that ends the typing chooses something else, in the list or in the
+/// view. What was typed belongs to the object it was typed for.
+#[test]
+fn what_was_typed_goes_to_the_object_it_was_typed_for() {
+    let folder = Folder::new("typed-for");
+    let mut h = new(&folder, boxes());
+    let start = |h: &mut Screen, role, name: &str, value: &str| {
+        let at = h.find(role, name).rect.center();
+        h.double_click_at(at);
+        h.key_with(ctrl(), Key::A);
+        h.type_text(value);
+    };
+    h.click(Role::TreeItem, "Post 1");
+    start(&mut h, Role::TextInput, "Name", "Gate");
+    h.click(Role::TreeItem, "Post 2");
+    assert_eq!(chosen(&h), [2]);
+    let names: Vec<_> = level(&h).entities.values().map(|e| &*e.name).collect();
+    assert_eq!(names, ["Gate", "Post 2", "Post 3"]);
+
+    start(&mut h, Role::SpinButton, "Position Y", "2.5");
+    h.click(Role::TreeItem, "Post 3");
+    assert_eq!(chosen(&h), [3]);
+    assert_eq!([1, 2, 3].map(|id| place(&h, id).y), [0.0, 2.5, 0.0]);
+
+    // Beside everything in the view, which chooses nothing.
+    start(&mut h, Role::SpinButton, "Position Y", "1.5");
+    let at = pos2(view(&h).left() + 5.0, view(&h).top() + 5.0);
+    h.slow_click_at(at);
+    assert!(chosen(&h).is_empty());
+    assert_eq!([1, 2, 3].map(|id| place(&h, id).y), [0.0, 2.5, 1.5]);
+}
+
 #[test]
 fn a_typed_turn_stays_as_it_was_typed() {
     let folder = Folder::new("turn");
@@ -377,7 +409,9 @@ fn a_sound_bank_and_reverb_zone_can_be_edited_in_the_inspector() {
     let folder = Folder::new("sound-bank-ui");
     std::fs::write(
         folder.0.join("sounds/main.bsbank"),
-        r#"{ "format": "sound-bank", "version": 1 }"#,
+        r#"{ "format": "sound-bank", "version": 1, "events": {
+            "torch": { "sound": "alarm.wav" }, "wind": { "sound": "alarm.wav" }
+        } }"#,
     )
     .unwrap();
     let mut h = new(&folder, boxes());
@@ -393,9 +427,10 @@ fn a_sound_bank_and_reverb_zone_can_be_edited_in_the_inspector() {
     h.drag(file, slot);
     let sound = h.state.screen.session().editor.sound(1).expect("sound");
     assert_eq!(level(&h).assets[&sound.asset].path, "sounds/main.bsbank");
-    assert_eq!(sound.event.as_deref(), Some("event"));
+    assert_eq!(sound.event.as_deref(), Some("torch"));
 
-    fill(&mut h, Role::TextInput, "Event", "torch");
+    h.click(Role::ComboBox, "Event");
+    h.click(Role::ListBoxOption, "wind");
     assert_eq!(
         h.state
             .screen
@@ -405,7 +440,7 @@ fn a_sound_bank_and_reverb_zone_can_be_edited_in_the_inspector() {
             .unwrap()
             .event
             .as_deref(),
-        Some("torch")
+        Some("wind")
     );
 
     h.click(Role::Button, "Add part");
@@ -801,4 +836,127 @@ fn the_open_level_moves_with_its_file() {
     }
     until(&mut h, "the request", |h| !h.state.requests.is_empty());
     assert_eq!(h.state.requests, [Request::Open(there)]);
+}
+
+#[test]
+fn an_open_sound_bank_follows_its_sounds() {
+    let folder = Folder::new("bank-moves");
+    let bank = r#"{ "format": "sound-bank", "version": 1, "events": {
+        "ring": { "sound": "alarm.wav" }, "take": { "sound": "sounds/pickup.wav" }
+    } }"#;
+    std::fs::write(folder.0.join("sounds/main.bsbank"), bank).unwrap();
+    let mut h = open(&folder);
+    with_file(&mut h, "sounds", "main.bsbank", Key::Enter);
+    let sounds = |h: &mut Screen| {
+        let Some(Editor::Bank(bank)) = h.state.screen.editor_of("sounds/main.bsbank") else {
+            return Vec::new();
+        };
+        bank.bank().sounds().into_iter().collect()
+    };
+    assert_eq!(sounds(&mut h), ["alarm.wav", "sounds/pickup.wav"]);
+
+    let rename = |h: &mut Screen, old: &str, new: &str| {
+        let at = tile(h, old);
+        h.slow_click_at(at);
+        h.key(Key::F2);
+        h.type_text(new);
+        h.key(Key::Enter);
+        asks(h, &format!("Rename {old} to {new}.wav?"));
+    };
+    rename(&mut h, "alarm.wav", "bell");
+    h.click(Role::Button, "Rename");
+    until(&mut h, "the new name", |h| {
+        text(h).contains("Renamed alarm.wav to bell.wav")
+    });
+    assert_eq!(sounds(&mut h), ["bell.wav", "sounds/pickup.wav"]);
+
+    // With changes that are not saved, what it names has to stay.
+    h.click(Role::Button, "Add Event");
+    h.click(Role::ListBoxOption, "sounds/bell.wav");
+    let editor = h.state.screen.editor_of("sounds/main.bsbank").unwrap();
+    assert!(editor.is_dirty());
+    rename(&mut h, "pickup.wav", "take");
+    assert!(
+        text(&h).contains("main.bsbank has unsaved changes"),
+        "{}",
+        text(&h)
+    );
+    assert!(!h.find(Role::Button, "Rename").enabled);
+    h.key(Key::Escape);
+    assert!(folder.0.join("sounds/pickup.wav").exists());
+}
+
+#[test]
+fn a_sound_bank_is_made_filled_and_used_by_an_object() {
+    let folder = Folder::new("bank-panel");
+    let mut h = open(&folder);
+    let files = level(&h).assets.len();
+    pick_menu(&mut h, "Create", "Sound Bank…");
+    assert!(text(&h).contains("sounds/sounds.bsbank"), "{}", text(&h));
+    h.click(Role::Button, "Make Bank");
+    let path = folder.0.join("sounds/sounds.bsbank");
+    assert!(path.exists(), "{}", text(&h));
+    until(&mut h, "the new file", |h| {
+        !text(h).contains("looking for files")
+    });
+
+    // An object cannot play from a bank without anything in it.
+    let picked = |h: &mut Screen| {
+        let id = (h.state.screen.session().editor.objects())
+            .find(|&id| h.state.screen.session().editor.name(id) == Some("Key"))
+            .expect("there is a key");
+        h.state.screen.session_mut().editor.select([id]);
+        h.settle();
+        id
+    };
+    let key = picked(&mut h);
+    // The key has more parts than fit in the window.
+    fill(&mut h, Role::TextInput, "Filter properties", "sound");
+    let choose = |h: &mut Screen| {
+        h.click(Role::ComboBox, "Sound bank");
+        h.type_text("bsbank");
+        h.key(Key::Enter);
+    };
+    choose(&mut h);
+    assert!(text(&h).contains("has no events yet"), "{}", text(&h));
+
+    // Two events, made and saved in the panel of the bank.
+    let bank = |h: &mut Screen| {
+        let Some(Editor::Bank(bank)) = h.state.screen.editor_of("sounds/sounds.bsbank") else {
+            panic!("the bank is open");
+        };
+        let names = bank.bank().events.events.keys().cloned();
+        (names.collect::<Vec<_>>(), bank.is_dirty())
+    };
+    h.click(Role::Tab, "sounds.bsbank");
+    let objects = level(&h).entities.len();
+    for file in ["sounds/pickup.wav", "sounds/alarm.wav"] {
+        h.click(Role::Button, "Add Event");
+        h.click(Role::ListBoxOption, file);
+    }
+    let made = vec!["alarm".to_owned(), "pickup".to_owned()];
+    assert_eq!(bank(&mut h), (made.clone(), true), "{}", text(&h));
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(bank(&mut h).0, ["pickup"], "steps of the bank only");
+    h.key_with(Modifiers::CTRL | Modifiers::SHIFT, Key::Z);
+    h.key_with(ctrl(), Key::S);
+    h.settle();
+    assert_eq!(bank(&mut h), (made, false));
+    assert_eq!(level(&h).entities.len(), objects);
+    choose(&mut h);
+    let sound = |h: &Screen| {
+        let editor = &h.state.screen.session().editor;
+        editor.components(key).unwrap().into_owned().sound.unwrap()
+    };
+    assert_eq!(sound(&h).event.as_deref(), Some("alarm"), "{}", text(&h));
+    assert_eq!(level(&h).assets.len(), files + 1, "its sounds were there");
+    h.click(Role::ComboBox, "Event");
+    h.click(Role::ListBoxOption, "pickup");
+    assert_eq!(sound(&h).event.as_deref(), Some("pickup"));
+
+    // The closed panel opens again from the object that uses the bank.
+    h.click(Role::Button, "Close sounds.bsbank");
+    assert!(h.state.screen.editor_of("sounds/sounds.bsbank").is_none());
+    h.click(Role::Button, "Edit Bank");
+    assert_eq!(bank(&mut h).0.len(), 2);
 }

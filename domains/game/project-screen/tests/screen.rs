@@ -283,6 +283,52 @@ fn a_new_name_reaches_everything_that_uses_the_file() {
     assert!(field.description.unwrap_or_default().contains("slash"));
 }
 
+/// Names sounds in every way there is: from its folder, from the project and by the name that a
+/// level has for one.
+const BANK: &str = r#"{
+  "format": "sound-bank",
+  "events": { "ring": { "sound": "alarm.wav" }, "take": { "sound": "take_it" } },
+  "music": {
+    "segments": { "a": { "sound": "sounds/pickup.wav", "bpm": 120 } },
+    "transitions": [{ "from": "a", "to": "a", "sync": "beat", "stinger": "door_open.wav" }]
+  }
+}"#;
+
+#[test]
+fn every_sound_of_a_bank_keeps_its_place_in_it() {
+    let folder = Folder::game("bank");
+    folder.write("sounds/main.bsbank", BANK);
+    let mut h = open(&folder);
+    for (old, new) in [
+        ("alarm.wav", "bell.wav"),
+        ("pickup.wav", "take.wav"),
+        ("door_open.wav", "creak.wav"),
+    ] {
+        go(&mut h, "sounds");
+        h.click(Role::ListBoxOption, old);
+        h.key(Key::F2);
+        h.key_with(Modifiers::CTRL, Key::A);
+        h.type_text(new);
+        h.key(Key::Enter);
+        until(&mut h, "the question", |h| h.state.files.is_asking());
+        assert!(h.tree_text().contains("sounds/main.bsbank"), "{old}");
+        h.click(Role::Button, "Rename");
+        until(&mut h, "the new name", |_| {
+            folder.has(&format!("sounds/{new}"))
+        });
+        ready(&mut h);
+    }
+    let bank = folder.text("sounds/main.bsbank");
+    for part in [
+        r#""sound": "bell.wav""#,
+        r#""sound": "take_it""#,
+        r#""sound": "sounds/take.wav""#,
+        r#""stinger": "creak.wav""#,
+    ] {
+        assert!(bank.contains(part), "no {part}\n{bank}");
+    }
+}
+
 #[test]
 fn files_are_dragged_into_folders() {
     let folder = Folder::game("drag");
@@ -568,16 +614,23 @@ fn undo_leaves_unsaved_files_alone() {
 #[test]
 fn a_double_click_opens_what_can_be_opened() {
     let folder = Folder::game("activate");
+    folder.write("models/walk.bsanim", r#"{"clips": []}"#);
+    folder.write("sounds/main.bsbank", BANK);
     let mut h = open(&folder);
     go(&mut h, "levels");
     h.double_click_at(picture(&h, "vault.bslevel"));
     go(&mut h, "models");
     h.double_click_at(picture(&h, "key.glb"));
+    h.double_click_at(picture(&h, "walk.bsanim"));
+    go(&mut h, "sounds");
+    h.double_click_at(picture(&h, "main.bsbank"));
     assert_eq!(
         h.state.picks,
         [
             Pick::Level("levels/vault.bslevel".into()),
-            Pick::Place("models/key.glb".into())
+            Pick::Place("models/key.glb".into()),
+            Pick::Edit("models/walk.bsanim".into()),
+            Pick::Edit("sounds/main.bsbank".into())
         ]
     );
 }

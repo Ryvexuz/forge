@@ -71,6 +71,8 @@ impl LevelDocument {
                         Quat::from_axis_angle(Vec3::Y, old.yaw),
                         Vec3::ONE,
                     ),
+                    always: false,
+                    layer: None,
                     content: Content::Own(Box::new(components)),
                 },
             );

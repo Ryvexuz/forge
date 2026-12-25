@@ -369,3 +369,44 @@ fn the_gpu_draws_a_menu() {
     };
     assert!(light(&paused, 60, 450) < light(&playing, 60, 450));
 }
+
+/// Nothing says before that a picture will be needed, so its file is read when it is shown.
+#[test]
+fn the_gpu_draws_pictures_that_a_world_in_parts_has_not_read() {
+    let folder = Folder::new("parts-gem");
+    let script = "function start() ui.show('hud', ui.image { key = 'gem', 'gem' }) end";
+    folder.write("ui.luau", script.as_bytes());
+    folder.write("gem.png", &gem(64));
+    let level = folder.level(
+        "gems",
+        &[("gem", "gem.png"), ("ui", "ui.luau")],
+        "world\n  parts 16 reach 48\n\
+         entity 1 \"Camera\"\n  always\n  camera fov 60 near 0.1 far 100\n\
+         entity 2 \"Thing\"\n  always\n  script ui\n",
+    );
+    let mut game = start(&level);
+    game.set_window(1080, 1080);
+    wait(&mut game, 2);
+    let rect = game.world().screen().ui().rect("hud", "gem").unwrap();
+    let [x, y, w, h] = rect.map(|v| v as u32);
+    assert!(w >= 64 && w == h, "{rect:?}");
+    let mut capture = SceneCapture::new().unwrap();
+    let (mut show, mut overlay) = (Show::default(), Overlay::default());
+    show.sync(&game, capture.renderer_mut()).unwrap();
+    for _ in 0..500 {
+        let ctx = capture.renderer().context().clone();
+        let format = capture.format();
+        let image = show.frame(&game.picture(), 0.0, |frame| {
+            capture.capture_with(frame, 1080, 1080, |image, size| {
+                overlay.draw(&game, &ctx, format, image, size)
+            })
+        });
+        assert_eq!(overlay.take_notes(), [""; 0]);
+        let [r, g, b] = image.unwrap().pixel(x + w / 2, y + h / 2);
+        if g > 200 && r < 90 && b < 160 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the gem does not show");
+}

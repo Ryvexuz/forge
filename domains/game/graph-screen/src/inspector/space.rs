@@ -25,24 +25,26 @@ pub fn show(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef, name
     let all = numbers(graph);
     rows.section("Blend space", |rows| {
         let across = space.axes.first().map(String::as_str);
-        work.named(rows, "Across", &all, None, across, |graph, to| {
-            change(graph, name, |space| {
-                if let Some((first, to)) = space.axes.first_mut().zip(to) {
-                    *first = to;
-                }
+        work.document
+            .named(rows, "Across", &all, None, across, |graph, to| {
+                change(graph, name, |space| {
+                    if let Some((first, to)) = space.axes.first_mut().zip(to) {
+                        *first = to;
+                    }
+                });
             });
-        });
         let up = space.axes.get(1).map(String::as_str);
-        work.named(rows, "Up", &all, Some(NONE), up, |graph, to| {
-            change(graph, name, |space| {
-                space.axes.truncate(1);
-                space.axes.extend(to);
-                let sides = space.axes.len();
-                for sample in &mut space.samples {
-                    sample.at.resize(sides, 0.0);
-                }
+        work.document
+            .named(rows, "Up", &all, Some(NONE), up, |graph, to| {
+                change(graph, name, |space| {
+                    space.axes.truncate(1);
+                    space.axes.extend(to);
+                    let sides = space.axes.len();
+                    for sample in &mut space.samples {
+                        sample.at.resize(sides, 0.0);
+                    }
+                });
             });
-        });
         map(rows.ui(), work, graph, space);
         work.name(rows, Part::BlendSpace(name));
     });
@@ -52,20 +54,22 @@ pub fn show(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef, name
             let title = format!("Clip {}", index + 1);
             let gone = rows.removable_section(&title, |rows| {
                 let clip = Some(sample.clip.as_str());
-                work.named(rows, "Clip", &clips, None, clip, |graph, to| {
-                    change(graph, name, |space| {
-                        at(&mut space.samples, index, |sample| {
-                            sample.clip = to.unwrap_or_default();
+                work.document
+                    .named(rows, "Clip", &clips, None, clip, |graph, to| {
+                        change(graph, name, |space| {
+                            at(&mut space.samples, index, |sample| {
+                                sample.clip = to.unwrap_or_default();
+                            });
                         });
                     });
-                });
                 for (axis, value) in sample.at.iter().enumerate() {
                     let label = space.axes.get(axis).map_or("", String::as_str);
-                    work.number(rows, label, plain(), None, *value, |graph, to| {
-                        change(graph, name, |space| {
-                            at(&mut space.samples, index, |sample| sample.at[axis] = to);
+                    work.document
+                        .number(rows, label, plain(), None, *value, |graph, to| {
+                            change(graph, name, |space| {
+                                at(&mut space.samples, index, |sample| sample.at[axis] = to);
+                            });
                         });
-                    });
                 }
             });
             if gone {

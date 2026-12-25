@@ -16,9 +16,18 @@ use game_audio::{
 };
 use live_link::level_document::{Asset, AssetKind, LevelDocument};
 
+mod edit;
+mod music;
+mod play;
+mod write;
+
+pub use edit::BankPart;
+pub use play::{BUSES, MusicStart};
+
 /// Hard limits guarding untrusted `.bsbank` JSON files.
 const MAX_EVENTS: usize = 1_024;
-const MAX_PARAMS: usize = 256;
+/// Also for what one sound that plays has of its own.
+pub(super) const MAX_PARAMS: usize = 256;
 const MAX_CONCURRENCY: usize = 64;
 const MAX_DEPTH: usize = 8;
 const MAX_CHILDREN: usize = 64;
@@ -26,7 +35,7 @@ const MAX_SEGMENTS: usize = 256;
 const MAX_SNAPSHOTS: usize = 128;
 
 /// Parsed, validated sound bank ready for a [`super::project::LoadedLevel`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SoundBank {
     /// Compiled `game-audio` event bank (all `ClipRef.path` entries hold canonical level sound asset names).
     pub events: EventBank,
@@ -38,7 +47,7 @@ pub struct SoundBank {
     pub snapshots: BTreeMap<String, SnapshotDef>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MusicBank {
     pub segments: BTreeMap<String, MusicSegmentDef>,
     pub transitions: Vec<MusicTransitionDef>,
@@ -46,7 +55,7 @@ pub struct MusicBank {
     pub states: BTreeMap<String, MusicStateDef>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MusicSegmentDef {
     pub id: String,
     pub bpm: f64,
@@ -57,7 +66,7 @@ pub struct MusicSegmentDef {
     pub markers: Vec<MarkerPoint>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MusicLayerDef {
     pub name: String,
     /// Canonical sound asset name in the level.
@@ -66,7 +75,7 @@ pub struct MusicLayerDef {
     pub param_curve: Option<(String, ParamCurve)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MusicTransitionDef {
     pub from: Option<String>,
     pub to: Option<String>,
@@ -79,26 +88,26 @@ pub struct MusicTransitionDef {
     pub match_position: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MusicPlaylistDef {
     pub mode: PlaylistMode,
     pub segments: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MusicStateDef {
     pub segment: Option<String>,
     pub playlist: Option<String>,
     pub params: BTreeMap<String, f32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SnapshotDef {
     pub default_fade_secs: f32,
     pub buses: BTreeMap<String, BusSnapshot>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BusSnapshot {
     pub volume: Option<f32>,
     pub mute: Option<bool>,
@@ -107,7 +116,7 @@ pub struct BusSnapshot {
 }
 
 /// Merged view of all sound banks loaded for a single level.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LevelSoundBanks {
     pub banks: BTreeMap<String, Arc<SoundBank>>,
     /// Maps every event name across all banks in the level to the bank that defines it.
@@ -233,16 +242,45 @@ impl LevelSoundBanks {
 
 impl SoundBank {
     /// Parses a `.bsbank` JSON document and checks that every sound it references is an
-    /// `AssetKind::Sound` asset of `level`.
+    /// `AssetKind::Sound` asset of `level`. Sounds go by their asset names after that.
     pub fn from_json(
         text: &str,
         bank_asset: &Asset,
         level: &LevelDocument,
     ) -> Result<Self, String> {
+        let mut bank = Self::read(text)?;
+        let folder = folder_of(&bank_asset.path);
+        bank.each_sound(&mut |who, sound| {
+            *sound = resolve_sound_asset(level, folder, who, sound)?;
+            Ok(())
+        })?;
+        Ok(bank)
+    }
+
+    /// Reads a bank by itself. Sounds stay as they are written, which is an asset name of a level,
+    /// a path in the project, or one that starts at the folder of the bank.
+    pub fn read(text: &str) -> Result<Self, String> {
         let root = parse_json(text).map_err(|e| format!("invalid JSON: {e}"))?;
+        Self::from_value(&root)
+    }
+
+    fn from_value(root: &JsonValue) -> Result<Self, String> {
         let obj = root
             .as_object()
             .ok_or_else(|| "sound bank root must be a JSON object".to_owned())?;
+        known(
+            "sound bank",
+            obj,
+            &[
+                "format",
+                "version",
+                "params",
+                "concurrency",
+                "events",
+                "music",
+                "snapshots",
+            ],
+        )?;
 
         if let Some(format) = obj.get("format")
             && format.as_str() != Some("sound-bank")
@@ -260,14 +298,6 @@ impl SoundBank {
                 "unsupported sound bank version {version} (expected {EVENT_FORMAT_VERSION})"
             ));
         }
-
-        let folder = bank_asset
-            .path
-            .rsplit_once('/')
-            .map_or("", |(folder, _)| folder);
-        let resolve_sound = |who: &str, raw: &str| -> Result<String, String> {
-            resolve_sound_asset(level, folder, who, raw)
-        };
 
         let mut params = BTreeMap::new();
         if let Some(val) = obj.get("params") {
@@ -323,8 +353,7 @@ impl SoundBank {
                 if name.is_empty() {
                     return Err("event name must not be empty".to_owned());
                 }
-                let (def, loop_whole) =
-                    parse_event(name, ev_val, &concurrency_groups, &resolve_sound)?;
+                let (def, loop_whole) = parse_event(name, ev_val, &concurrency_groups)?;
                 if loop_whole {
                     loop_whole_events.insert(name.clone());
                 }
@@ -333,7 +362,7 @@ impl SoundBank {
         }
 
         let music = match obj.get("music") {
-            Some(val) => parse_music(val, &resolve_sound)?,
+            Some(val) => parse_music(val)?,
             None => MusicBank::default(),
         };
 
@@ -365,6 +394,18 @@ impl SoundBank {
             snapshots,
         })
     }
+}
+
+/// Refuses what nobody reads, which is a slip of the pen more often than not.
+fn known(who: &str, obj: &BTreeMap<String, JsonValue>, names: &[&str]) -> Result<(), String> {
+    match obj.keys().find(|key| !names.contains(&key.as_str())) {
+        Some(key) => Err(format!("{who}: unknown field `{key}`")),
+        None => Ok(()),
+    }
+}
+
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
 /// Resolves a sound name or path inside a sound bank to a canonical `AssetKind::Sound` asset name
@@ -496,6 +537,7 @@ fn parse_param_def(v: &JsonValue) -> Result<ParamDef, String> {
     let obj = v
         .as_object()
         .ok_or_else(|| "parameter entry must be an object".to_owned())?;
+    known("parameter", obj, &["name", "min", "max", "default"])?;
     let name = as_str(
         obj.get("name").ok_or("parameter missing `name`")?,
         "param.name",
@@ -532,6 +574,7 @@ fn parse_concurrency(v: &JsonValue) -> Result<NamedConcurrencyGroup, String> {
     let obj = v
         .as_object()
         .ok_or_else(|| "concurrency entry must be an object".to_owned())?;
+    known("concurrency group", obj, &["name", "max", "rule"])?;
     let name = as_str(
         obj.get("name").ok_or("concurrency missing `name`")?,
         "concurrency.name",
@@ -565,12 +608,31 @@ fn parse_event(
     name: &str,
     v: &JsonValue,
     groups: &BTreeMap<String, NamedConcurrencyGroup>,
-    resolve_sound: &dyn Fn(&str, &str) -> Result<String, String>,
 ) -> Result<(EventDef, bool), String> {
     let who = format!("event `{name}`");
     let obj = v
         .as_object()
         .ok_or_else(|| format!("{who}: must be a JSON object"))?;
+    known(
+        &who,
+        obj,
+        &[
+            "bus",
+            "priority",
+            "concurrency",
+            "virtual",
+            "volume_db",
+            "pitch_st",
+            "delay_ms",
+            "reverb_send",
+            "loop",
+            "attenuation",
+            "cone",
+            "bindings",
+            "container",
+            "sound",
+        ],
+    )?;
 
     let bus_name = match obj.get("bus") {
         Some(b) => as_str(b, "bus")?.to_owned(),
@@ -660,9 +722,9 @@ fn parse_event(
     }
 
     let root = if let Some(cont) = obj.get("container") {
-        parse_container(&who, cont, 0, resolve_sound)?
+        parse_container(&who, cont, 0)?
     } else if let Some(sound) = obj.get("sound") {
-        let path = resolve_sound(&who, as_str(sound, "sound")?)?;
+        let path = as_str(sound, "sound")?.to_owned();
         ContainerNode::Clip(ClipRef {
             path,
             weight: 1.0,
@@ -699,6 +761,7 @@ fn parse_attenuation(who: &str, v: &JsonValue) -> Result<DistanceModel, String> 
     let obj = v
         .as_object()
         .ok_or_else(|| format!("{who}: attenuation must be an object"))?;
+    known(who, obj, &["type", "ref", "max", "rolloff", "points"])?;
     let kind = obj
         .get("type")
         .map(|t| as_str(t, "attenuation.type"))
@@ -764,6 +827,7 @@ fn parse_cone(who: &str, v: &JsonValue) -> Result<SoundCone, String> {
     let obj = v
         .as_object()
         .ok_or_else(|| format!("{who}: cone must be an object"))?;
+    known(who, obj, &["inner", "outer", "outer_gain", "outer_lpf"])?;
     let inner_angle_deg = obj
         .get("inner")
         .map(|x| as_f32(x, "cone.inner"))
@@ -795,6 +859,7 @@ fn parse_binding(who: &str, v: &JsonValue) -> Result<ParamBinding, String> {
     let obj = v
         .as_object()
         .ok_or_else(|| format!("{who}: binding must be an object"))?;
+    known(who, obj, &["param", "target", "layer", "curve"])?;
     let param = as_str(
         obj.get("param")
             .ok_or_else(|| format!("{who}: binding missing `param`"))?,
@@ -832,12 +897,7 @@ fn parse_binding(who: &str, v: &JsonValue) -> Result<ParamBinding, String> {
     })
 }
 
-fn parse_container(
-    who: &str,
-    v: &JsonValue,
-    depth: usize,
-    resolve_sound: &dyn Fn(&str, &str) -> Result<String, String>,
-) -> Result<ContainerNode, String> {
+fn parse_container(who: &str, v: &JsonValue, depth: usize) -> Result<ContainerNode, String> {
     if depth > MAX_DEPTH {
         return Err(format!("{who}: container nesting exceeds {MAX_DEPTH}"));
     }
@@ -851,13 +911,20 @@ fn parse_container(
     )?;
     match kind {
         "clip" => {
+            known(
+                who,
+                obj,
+                &[
+                    "type", "sound", "path", "weight", "gain_db", "pitch_st", "stream",
+                ],
+            )?;
             let raw = as_str(
                 obj.get("sound")
                     .or_else(|| obj.get("path"))
                     .ok_or_else(|| format!("{who}: clip missing `sound`"))?,
                 "clip.sound",
             )?;
-            let path = resolve_sound(who, raw)?;
+            let path = raw.to_owned();
             let weight = obj
                 .get("weight")
                 .map(|x| as_f32(x, "clip.weight"))
@@ -887,6 +954,7 @@ fn parse_container(
             }))
         }
         "random" => {
+            known(who, obj, &["type", "avoid_repeat", "children"])?;
             let avoid_repeat = obj
                 .get("avoid_repeat")
                 .and_then(JsonValue::as_bool)
@@ -902,7 +970,7 @@ fn parse_container(
             }
             let children = arr
                 .iter()
-                .map(|ch| parse_container(who, ch, depth + 1, resolve_sound))
+                .map(|ch| parse_container(who, ch, depth + 1))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(ContainerNode::Random {
                 avoid_repeat,
@@ -910,6 +978,7 @@ fn parse_container(
             })
         }
         "sequence" => {
+            known(who, obj, &["type", "children"])?;
             let arr = obj
                 .get("children")
                 .and_then(JsonValue::as_array)
@@ -921,11 +990,12 @@ fn parse_container(
             }
             let children = arr
                 .iter()
-                .map(|ch| parse_container(who, ch, depth + 1, resolve_sound))
+                .map(|ch| parse_container(who, ch, depth + 1))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(ContainerNode::Sequence { children })
         }
         "layered" => {
+            known(who, obj, &["type", "layers"])?;
             let arr = obj
                 .get("layers")
                 .and_then(JsonValue::as_array)
@@ -940,6 +1010,7 @@ fn parse_container(
                 let lobj = item
                     .as_object()
                     .ok_or_else(|| format!("{who}: layer entry must be an object"))?;
+                known(who, lobj, &["name", "gain_db", "child", "sound"])?;
                 let name = as_str(
                     lobj.get("name")
                         .ok_or_else(|| format!("{who}: layer missing `name`"))?,
@@ -952,10 +1023,10 @@ fn parse_container(
                     .transpose()?
                     .unwrap_or(0.0);
                 let child = if let Some(c) = lobj.get("child") {
-                    parse_container(who, c, depth + 1, resolve_sound)?
+                    parse_container(who, c, depth + 1)?
                 } else if let Some(s) = lobj.get("sound") {
                     ContainerNode::Clip(ClipRef {
-                        path: resolve_sound(who, as_str(s, "layer.sound")?)?,
+                        path: as_str(s, "layer.sound")?.to_owned(),
                         weight: 1.0,
                         gain_db: 0.0,
                         pitch_st: 0.0,
@@ -973,6 +1044,7 @@ fn parse_container(
             Ok(ContainerNode::Layered { layers })
         }
         "switch" => {
+            known(who, obj, &["type", "state", "cases", "default"])?;
             let state_name = as_str(
                 obj.get("state")
                     .ok_or_else(|| format!("{who}: switch container missing `state`"))?,
@@ -985,14 +1057,11 @@ fn parse_container(
                 .ok_or_else(|| format!("{who}: switch container missing `cases`"))?;
             let mut cases = BTreeMap::new();
             for (k, cval) in cases_obj {
-                cases.insert(
-                    k.clone(),
-                    parse_container(who, cval, depth + 1, resolve_sound)?,
-                );
+                cases.insert(k.clone(), parse_container(who, cval, depth + 1)?);
             }
             let default = obj
                 .get("default")
-                .map(|d| parse_container(who, d, depth + 1, resolve_sound).map(Box::new))
+                .map(|d| parse_container(who, d, depth + 1).map(Box::new))
                 .transpose()?;
             Ok(ContainerNode::Switch {
                 state_name,
@@ -1021,13 +1090,15 @@ fn parse_sync_str(s: &str, grid: Option<u32>, marker: Option<u32>) -> Result<Syn
     }
 }
 
-fn parse_music(
-    v: &JsonValue,
-    resolve_sound: &dyn Fn(&str, &str) -> Result<String, String>,
-) -> Result<MusicBank, String> {
+fn parse_music(v: &JsonValue) -> Result<MusicBank, String> {
     let obj = v
         .as_object()
         .ok_or_else(|| "`music` must be a JSON object".to_owned())?;
+    known(
+        "music",
+        obj,
+        &["segments", "transitions", "playlists", "states"],
+    )?;
     let mut out = MusicBank::default();
 
     if let Some(segs) = obj.get("segments") {
@@ -1045,6 +1116,18 @@ fn parse_music(
             let sobj = sval
                 .as_object()
                 .ok_or_else(|| format!("{who}: must be an object"))?;
+            known(
+                &who,
+                sobj,
+                &[
+                    "bpm",
+                    "time_signature",
+                    "length_frames",
+                    "layers",
+                    "sound",
+                    "markers",
+                ],
+            )?;
             let bpm = sobj
                 .get("bpm")
                 .map(|x| as_f32(x, "bpm").map(f64::from))
@@ -1081,6 +1164,7 @@ fn parse_music(
                     let lobj = litem
                         .as_object()
                         .ok_or_else(|| format!("{who}: layer must be an object"))?;
+                    known(&who, lobj, &["name", "sound", "gain", "param", "curve"])?;
                     let lname = as_str(
                         lobj.get("name")
                             .ok_or_else(|| format!("{who}: layer missing `name`"))?,
@@ -1092,7 +1176,7 @@ fn parse_music(
                             .ok_or_else(|| format!("{who}: layer `{lname}` missing `sound`"))?,
                         "layer.sound",
                     )?;
-                    let sound = resolve_sound(&who, raw_sound)?;
+                    let sound = raw_sound.to_owned();
                     let gain = lobj
                         .get("gain")
                         .map(|x| as_f32(x, "layer.gain"))
@@ -1120,7 +1204,7 @@ fn parse_music(
             } else if let Some(s) = sobj.get("sound") {
                 layers.push(MusicLayerDef {
                     name: "main".to_owned(),
-                    sound: resolve_sound(&who, as_str(s, "sound")?)?,
+                    sound: as_str(s, "sound")?.to_owned(),
                     gain: 1.0,
                     param_curve: None,
                 });
@@ -1137,6 +1221,7 @@ fn parse_music(
                     let mobj = m
                         .as_object()
                         .ok_or_else(|| format!("{who}: marker must be an object"))?;
+                    known(&who, mobj, &["id", "frame"])?;
                     let mid = as_u32(
                         mobj.get("id")
                             .ok_or_else(|| format!("{who}: marker missing `id`"))?,
@@ -1172,6 +1257,21 @@ fn parse_music(
             let tobj = t
                 .as_object()
                 .ok_or_else(|| "music transition must be an object".to_owned())?;
+            known(
+                "music transition",
+                tobj,
+                &[
+                    "from",
+                    "to",
+                    "grid",
+                    "marker",
+                    "sync",
+                    "fade",
+                    "stinger",
+                    "bridge",
+                    "match_position",
+                ],
+            )?;
             let from = tobj
                 .get("from")
                 .map(|x| as_str(x, "transition.from").map(str::to_owned))
@@ -1201,20 +1301,19 @@ fn parse_music(
                 .max(0.0);
             let stinger = tobj
                 .get("stinger")
-                .map(|x| resolve_sound("music transition stinger", as_str(x, "stinger")?))
+                .map(|x| as_str(x, "stinger").map(str::to_owned))
                 .transpose()?;
             let bridge = match tobj.get("bridge") {
                 Some(b) => {
                     let bobj = b
                         .as_object()
                         .ok_or_else(|| "transition `bridge` must be an object".to_owned())?;
-                    let sound = resolve_sound(
-                        "music transition bridge",
-                        as_str(
-                            bobj.get("sound").ok_or("bridge missing `sound`")?,
-                            "bridge.sound",
-                        )?,
-                    )?;
+                    known("bridge", bobj, &["sound", "gain"])?;
+                    let sound = as_str(
+                        bobj.get("sound").ok_or("bridge missing `sound`")?,
+                        "bridge.sound",
+                    )?
+                    .to_owned();
                     let gain = bobj
                         .get("gain")
                         .map(|x| as_f32(x, "bridge.gain"))
@@ -1248,6 +1347,7 @@ fn parse_music(
             let pobj = pval
                 .as_object()
                 .ok_or_else(|| format!("music playlist `{name}` must be an object"))?;
+            known("music playlist", pobj, &["mode", "segments"])?;
             let mode = match pobj
                 .get("mode")
                 .map(|x| as_str(x, "playlist.mode"))
@@ -1295,6 +1395,7 @@ fn parse_music(
             let sobj = sval
                 .as_object()
                 .ok_or_else(|| format!("music state `{name}` must be an object"))?;
+            known("music state", sobj, &["segment", "playlist", "params"])?;
             let segment = sobj
                 .get("segment")
                 .map(|x| as_str(x, "state.segment").map(str::to_owned))
@@ -1344,6 +1445,7 @@ fn parse_snapshot(name: &str, v: &JsonValue) -> Result<SnapshotDef, String> {
     let obj = v
         .as_object()
         .ok_or_else(|| format!("snapshot `{name}` must be a JSON object"))?;
+    known("snapshot", obj, &["fade", "buses"])?;
     let default_fade_secs = obj
         .get("fade")
         .map(|x| as_f32(x, "snapshot.fade"))
@@ -1359,6 +1461,7 @@ fn parse_snapshot(name: &str, v: &JsonValue) -> Result<SnapshotDef, String> {
         let bobj = bval
             .as_object()
             .ok_or_else(|| format!("snapshot `{name}` bus `{bus_name}` must be an object"))?;
+        known("bus", bobj, &["volume", "mute", "low_pass", "reverb_send"])?;
         let volume = bobj
             .get("volume")
             .map(|x| as_f32(x, "bus.volume").map(|v| v.max(0.0)))
