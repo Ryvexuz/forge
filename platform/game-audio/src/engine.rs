@@ -192,6 +192,15 @@ impl AudioEngine {
         }
     }
 
+    /// The loudest sample that was put out since the last time someone asked, for level meters.
+    /// `1.0` is as loud as it gets.
+    pub fn take_peak(&mut self) -> f32 {
+        match &mut self.backend {
+            EngineBackend::Offline(m) => m.take_peak(),
+            EngineBackend::Live(live) => live.take_peak(),
+        }
+    }
+
     /// Lookahead limiter latency in frames (offline mode only; returns `None` in live mode).
     #[must_use]
     pub fn limiter_latency_frames(&self) -> Option<usize> {

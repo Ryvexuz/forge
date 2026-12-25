@@ -9,13 +9,16 @@ use animation_core::graph::AnimGraph;
 use animation_core::graph_def::GraphDef;
 use asset_db::catalog::resolve_uri;
 use game_physics::Prepared;
+use game_ui::{FileUse, ScreenDef};
 use live_link::land::Land;
 use live_link::level_document::{
     Animation, Asset, AssetKind, Components, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity,
     Shape,
 };
 
+use super::assets::Need;
 use super::bank::{LevelSoundBanks, SoundBank};
+use super::breaking::cook;
 use super::crew::Crew;
 use super::effects::LoadedEffect;
 use super::ground::Ground;
@@ -24,6 +27,7 @@ use super::map::{Home, Map, places};
 use super::models::{Model, Rig, size_of_file};
 use super::net::{NETWORK_FILE, NetSettings};
 use super::screen::picture_size;
+use super::stream::{copy_of, needs_of};
 
 /// Whether a file says that it is a level this module plays.
 pub fn is_level(path: &Path) -> bool {
@@ -75,6 +79,8 @@ pub struct LoadedLevel {
     /// Sound banks parsed and checked against the level's sound assets.
     pub banks: LevelSoundBanks,
     pub effects: BTreeMap<String, Arc<LoadedEffect>>,
+    /// Menus and displays that were made in an editor. They name files as the level does.
+    pub screens: BTreeMap<String, Arc<ScreenDef>>,
     /// None if it is too large for that, and then it is in `land`.
     pub ground: Option<Ground>,
     pub land: Option<Land>,
@@ -171,6 +177,7 @@ enum Loaded {
     Script(String),
     Graph(GraphDef),
     Effect(LoadedEffect),
+    Screen(ScreenDef),
     Bank(SoundBank),
     Model(Arc<Model>),
     Texture(Vec<u8>),
@@ -219,6 +226,7 @@ impl Loader {
             fonts: BTreeMap::new(),
             banks: LevelSoundBanks::default(),
             effects: BTreeMap::new(),
+            screens: BTreeMap::new(),
             ground: terrain.filter(|t| t.file.is_none()).map(Ground::new),
             // What an editor has made of it, or else the file.
             land: terrain.and_then(|t| t.land.clone()),
@@ -238,6 +246,7 @@ impl Loader {
                     | AssetKind::Script
                     | AssetKind::Animation
                     | AssetKind::Effect
+                    | AssetKind::Screen
                     | AssetKind::SoundBank
             )
         };
@@ -253,6 +262,7 @@ impl Loader {
             !small(asset.kind) && (!parts || used.contains(name))
         });
         loaded.make_graphs(!parts, &mut problems);
+        loaded.make_pieces(!parts, &self.files, &mut problems);
         if !problems.is_empty() {
             return Err(problems.join("\n"));
         }
@@ -285,6 +295,9 @@ impl Loader {
                 }
                 Ok(Loaded::Effect(effect)) => {
                     loaded.effects.insert(asset_name, Arc::new(effect));
+                }
+                Ok(Loaded::Screen(screen)) => {
+                    loaded.screens.insert(asset_name, Arc::new(screen));
                 }
                 Ok(Loaded::Bank(bank)) => {
                     loaded.banks.banks.insert(asset_name, Arc::new(bank));
@@ -343,6 +356,20 @@ impl Loader {
                     _ => Err(format!("`{file}` is no picture")),
                 }
             })?),
+            AssetKind::Screen => {
+                let mut screen = ScreenDef::from_json(&text()?)?;
+                screen.files_mut(&mut |what, file| {
+                    let (name, found) = neighbour(&self.document, asset, file)?;
+                    match (what, found.kind) {
+                        (FileUse::Picture, AssetKind::Texture)
+                        | (FileUse::Font, AssetKind::Font) => file.clone_from(name),
+                        (FileUse::Picture, _) => return Err(format!("`{file}` is no picture")),
+                        (FileUse::Font, _) => return Err(format!("`{file}` is no font")),
+                    }
+                    Ok(())
+                })?;
+                Loaded::Screen(screen)
+            }
             AssetKind::Model => Loaded::Model(Arc::new(self.files.model(&self.document, name)?)),
             AssetKind::Texture => Loaded::Texture(bytes()?),
             AssetKind::Sound => Loaded::Sound(bytes()?),
@@ -382,7 +409,10 @@ impl LoadedLevel {
             out.extend(layer.texture.iter().chain(&layer.normal).cloned());
         }
         out.extend(terrain.filter_map(|terrain| terrain.file.clone()));
-        // Any script can start an effect at any time.
+        // Any script can open a screen or start an effect at any time.
+        let files = self.screens.values().flat_map(|screen| screen.files());
+        let pictures = files.filter(|(what, _)| *what == FileUse::Picture);
+        out.extend(pictures.map(|(_, name)| name));
         let effects = self.effects.values();
         out.extend(effects.flat_map(|effect| effect.pictures.values().cloned()));
         for entity in &self.entities {
@@ -446,6 +476,43 @@ impl LoadedLevel {
         }
     }
 
+    /// Cuts the models that can break. `all` counts those of prefabs too, at their own size.
+    fn make_pieces(&mut self, all: bool, files: &Files, problems: &mut Vec<String>) {
+        let mut wanted = BTreeMap::new();
+        let mut want = |needs: Vec<Need>| {
+            for need in needs {
+                if let Some(recipe) = need.pieces {
+                    wanted.insert(recipe.name(&need.model), (need.model, recipe));
+                }
+            }
+        };
+        want(needs_of(&self.entities));
+        for prefab in self.document.prefabs.keys().filter(|_| all) {
+            // A copy that cannot be made is reported by whoever makes it.
+            want(copy_of(&self.document, 1, prefab).map_or(Vec::new(), |copy| needs_of(&copy)));
+        }
+        let wanted: Vec<_> = wanted.into_iter().collect();
+        let made = side_by_side(&wanted, |(_, (model, recipe))| {
+            // What is not there has been said already.
+            let model = self.models.get(model)?;
+            let picture = recipe.breakable.inside.as_ref();
+            let picture = picture.map(|name| files.bytes(&self.document, name));
+            let picture = picture.transpose();
+            Some(picture.and_then(|picture| cook(model, recipe, picture)))
+        });
+        for ((name, (model, _)), made) in wanted.into_iter().zip(made) {
+            match made {
+                Some(Ok(pieces)) => {
+                    self.models.insert(name, Arc::new(pieces));
+                }
+                Some(Err(error)) => {
+                    problems.push(format!("level `{}`: model `{model}`: {error}", self.name))
+                }
+                None => {}
+            }
+        }
+    }
+
     /// Builds the shapes of models that something collides with from the start.
     fn prepare(&self) -> Vec<Prepared> {
         let places = places(&self.entities.iter().collect::<Vec<_>>());
@@ -475,10 +542,13 @@ fn heard(
     let nodes = prefabs.flat_map(|prefab| prefab.nodes.values());
     let parts = entities.iter().map(|entity| &entity.components);
     let parts = parts.chain(nodes.map(|node| &node.components));
-    let sounds = parts.filter_map(|parts| parts.sound.as_ref());
-    sounds
-        .map(|sound| (sound.asset.clone(), sound.event.clone()))
-        .collect()
+    let sounds = parts.flat_map(|parts| {
+        let own = parts.sound.iter();
+        let own = own.map(|sound| (sound.asset.clone(), sound.event.clone()));
+        let breaks = parts.breakable.iter().filter_map(|b| b.sound.clone());
+        own.chain(breaks.map(|sound| (sound, None)))
+    });
+    sounds.collect()
 }
 
 /// The models that an animation graph takes clips from, by their path as written in the graph.

@@ -23,8 +23,10 @@
 
 #![forbid(unsafe_code)]
 
+mod bytes;
 mod clip;
 pub mod convex;
+mod cook;
 mod fracture;
 pub mod mass_props;
 mod material;
@@ -32,15 +34,20 @@ mod mesh;
 mod pattern;
 pub mod quickhull;
 mod runtime;
+mod shells;
 mod stress;
 pub mod support_graph;
 mod triangulate;
 
+pub use bytes::LoadError;
 pub use fracture::{Bond, FractureError, Fractured, Piece, Settings};
 pub use material::{Anchor, Breakable, Material};
 pub use mesh::{Mesh, MeshError, RepairReport};
 pub use pattern::{Axis, Pattern};
-pub use runtime::{BreakEvent, Cause, ClusterView, Destruction, Limits, SoundEvent};
+pub use runtime::{
+    BreakEvent, Cause, ClusterView, Destruction, Limits, Marks, SoundEvent, Told,
+};
+pub use shells::Shells;
 
 use foundation::vec::DVec3;
 

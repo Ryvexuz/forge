@@ -6,7 +6,7 @@
 //! joins the thread cleanly without leaking audio resources or panicking.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
 use crate::error::AudioError;
@@ -18,6 +18,9 @@ pub struct LiveOutput {
     device_lost: Arc<AtomicBool>,
     /// How far the mixer has come.
     frame: Arc<AtomicU64>,
+    /// The loudest sample since someone asked, as the bits of a number that is not negative. Those
+    /// are in the same order as the numbers.
+    peak: Arc<AtomicU32>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -49,6 +52,8 @@ impl LiveOutput {
         let lost_clone = Arc::clone(&device_lost);
         let frame = Arc::new(AtomicU64::new(mixer.mixer_frame()));
         let frame_clone = Arc::clone(&frame);
+        let peak = Arc::new(AtomicU32::new(0));
+        let peak_clone = Arc::clone(&peak);
 
         // Pre-allocate render scratch buffer before starting the audio output loop.
         let mut scratch = vec![0.0_f32; block * usize::from(ch)];
@@ -88,6 +93,7 @@ impl LiveOutput {
                     if playback.writable_frames() >= block {
                         mixer.render_block(&mut scratch);
                         frame_clone.store(mixer.mixer_frame(), Ordering::Release);
+                        peak_clone.fetch_max(mixer.take_peak().to_bits(), Ordering::AcqRel);
                         if playback.write(&scratch).is_err() {
                             if playback.is_device_lost() {
                                 lost_clone.store(true, Ordering::Release);
@@ -108,6 +114,7 @@ impl LiveOutput {
                 stop_flag,
                 device_lost,
                 frame,
+                peak,
                 handle: Some(handle),
             }),
             Ok(Err(e)) => {
@@ -136,6 +143,12 @@ impl LiveOutput {
     #[must_use]
     pub fn frame(&self) -> u64 {
         self.frame.load(Ordering::Acquire)
+    }
+
+    /// The loudest sample since the last time someone asked.
+    #[must_use]
+    pub fn take_peak(&self) -> f32 {
+        f32::from_bits(self.peak.swap(0, Ordering::AcqRel))
     }
 
     /// Returns `true` if the underlying audio device reported a disconnect/loss event.

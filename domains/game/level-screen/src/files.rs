@@ -16,6 +16,7 @@ use studio_ui::controls::tree::{Tree, TreeSource, TreeState};
 use studio_ui::egui::DragAndDrop;
 use studio_ui::{Context, Icon, Id, Palette, RichText, Ui, theme};
 
+use crate::beside::has_editor;
 use crate::inspector::{Files, file_icon};
 
 const LEVEL: &str = "bslevel";
@@ -150,8 +151,8 @@ impl TreeSource for Shown {
 pub enum Pick {
     Place(String),
     Open(PathBuf),
-    /// An animation graph.
-    Graph(String),
+    /// A file with an editor of its own, such as an animation graph.
+    Edit(String),
 }
 
 #[derive(Default)]
@@ -322,8 +323,8 @@ impl ProjectFiles {
         if opened.path.ends_with(LEVEL) {
             return Some(Pick::Open(self.root.join(&opened.path)));
         }
-        if opened.kind == Some(AssetKind::Animation) {
-            return Some(Pick::Graph(opened.path.clone()));
+        if opened.kind.is_some_and(has_editor) {
+            return Some(Pick::Edit(opened.path.clone()));
         }
         Some(Pick::Place(opened.path.clone()))
     }

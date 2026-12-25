@@ -243,9 +243,12 @@ impl Models {
 
     /// Lists every part of every placed model, and gives those that bend a pose.
     pub(super) fn gather(&mut self, ctx: &GpuContext, placed: &[Placed]) -> Vec<Drawn> {
-        for posed in &mut self.posed {
+        // A pose may skip a few frames, such as when two views take turns. Old ones go before any is
+        // handed out, because the parts below find theirs by its place in the list.
+        self.posed.retain_mut(|posed| {
             posed.idle += 1;
-        }
+            posed.idle < 8
+        });
         let mut out = Vec::new();
         for (of, p) in (0..).zip(placed) {
             let posed = self.pose(ctx, p);
@@ -291,8 +294,6 @@ impl Models {
                 });
             }
         }
-        // A pose may skip a few frames, such as when two views take turns.
-        self.posed.retain(|p| p.idle < 8);
         out
     }
 

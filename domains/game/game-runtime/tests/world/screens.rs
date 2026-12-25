@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use game_runtime::world::{Game, Overlay, Show};
+use game_runtime::world::{Game, GameOptions, Overlay, Project, Show};
 use game_script::{GameHost as _, ScriptValue};
 use gpu::scene::SceneCapture;
 use live_link::level_document::{Asset, AssetKind};
@@ -409,4 +409,82 @@ fn the_gpu_draws_pictures_that_a_world_in_parts_has_not_read() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     panic!("the gem does not show");
+}
+
+const SHOP: &str = r##"{
+  "format": "game-screen", "version": 1, "modal": true,
+  "root": { "kind": "column", "align": "center", "justify": "center", "children": [
+    { "kind": "image", "name": "gem", "picture": "../gem.png", "width": 200 },
+    { "kind": "button", "name": "buy", "children": [
+      { "kind": "label", "name": "price", "text": "?", "font": "../title.ttf" }
+    ] }
+  ] }
+}"##;
+
+/// A game whose script opens a screen file in a folder of its own.
+fn shop(name: &str, file: &str) -> (Folder, std::path::PathBuf) {
+    let folder = Folder::new(name);
+    let script = r#"
+        function start()
+            ui.open("shop", { price = "12", buy = { on_press = function()
+                entity:set("bought", true)
+                ui.close("shop")
+            end } })
+        end"#;
+    folder.write("ui.luau", script.as_bytes());
+    folder.write("gem.png", &gem(16));
+    let font = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../platform/text/assets/fonts/Inter-SemiBold.ttf"
+    );
+    folder.write("title.ttf", &fs::read(font).unwrap());
+    folder.write("menus/shop.bsui", file.as_bytes());
+    let level = folder.level(
+        name,
+        &[
+            ("green", "gem.png"),
+            ("fat", "title.ttf"),
+            ("shop", "menus/shop.bsui"),
+            ("ui", "ui.luau"),
+        ],
+        "entity 1 \"Camera\"\n  position 0 0 10\n  camera fov 60 near 0.1 far 100\n\
+         entity 2 \"Thing\"\n  script ui\n",
+    );
+    (folder, level)
+}
+
+#[test]
+fn a_screen_from_a_file_works_in_a_game() {
+    let (_folder, level) = shop("shop", SHOP);
+    let mut game = start(&level);
+    game.set_window(1920, 1080);
+    wait(&mut game, 2);
+    // The picture has its size, so it was found under the name that the level has for it.
+    let [_, _, width, height] = game.world().screen().ui().rect("shop", "gem").unwrap();
+    assert_eq!((width, height), (200.0, 200.0));
+    let at = middle(&game, "shop", "buy");
+    click(&mut game, at);
+    wait(&mut game, 2);
+    assert_eq!(saved(&game, "bought"), Some(ScriptValue::Bool(true)));
+    assert!(!game.world().screen().is_open("shop"));
+}
+
+#[test]
+fn a_screen_file_with_a_mistake_is_named() {
+    let project = |file: &str| {
+        let (_folder, level) = shop("mistake", file);
+        Game::new(Project::open(&level).unwrap(), GameOptions::default()).err().unwrap()
+    };
+    let error = project(&SHOP.replace("../gem.png", "gone.png"));
+    assert!(
+        error.contains("asset `shop` (menus/shop.bsui): it needs `menus/gone.png`"),
+        "{error}"
+    );
+    let error = project(&SHOP.replace("../gem.png", "../title.ttf"));
+    assert!(error.contains("`../title.ttf` is no picture"), "{error}");
+    let error = project(&SHOP.replace("\"width\"", "\"wide\""));
+    assert!(
+        error.contains("in the image `gem`: an image has no `wide`"),
+        "{error}"
+    );
 }

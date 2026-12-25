@@ -108,3 +108,19 @@ pub(crate) fn color(value: &Value) -> Result<Color, String> {
         _ => Err(wrong.to_owned()),
     }
 }
+
+/// The shortest code for a colour, rounded to 255 steps.
+pub(crate) fn write_color(color: Color) -> Value {
+    let bytes = color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let shown = if bytes[3] == 255 {
+        &bytes[..3]
+    } else {
+        &bytes[..]
+    };
+    let short = shown.iter().all(|byte| byte % 17 == 0);
+    let digits = shown.iter().map(|byte| match short {
+        true => format!("{:x}", byte / 17),
+        false => format!("{byte:02x}"),
+    });
+    Value::Text(format!("#{}", digits.collect::<String>()))
+}

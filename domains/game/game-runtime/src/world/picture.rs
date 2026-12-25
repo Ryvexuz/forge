@@ -121,13 +121,24 @@ impl Game {
         let settings = &world.level.document.world;
         let mut models = Vec::new();
         let mut lights = Vec::new();
+        let mut broken = world.bodies.pieces(part);
         for (entity, thing) in world.entities().iter() {
             let parts = &thing.components;
             if parts.model.is_none() && parts.light.is_none() {
                 continue;
             }
             let at = thing.drawn(part);
-            if let Some(model) = &parts.model {
+            if let Some((model, joints)) = broken.remove(&entity) {
+                models.push(ShownModel {
+                    entity,
+                    model,
+                    place: rows(Transform::IDENTITY),
+                    pose: Some(ShownPose {
+                        joints,
+                        shapes: Vec::new(),
+                    }),
+                });
+            } else if let Some(model) = &parts.model {
                 models.push(ShownModel {
                     entity,
                     model: &model.asset,
@@ -146,26 +157,13 @@ impl Game {
                 });
             }
         }
-        let mut effects = Vec::new();
-        let mut lamps = Vec::new();
-        for (effect, running) in world.effects.iter() {
-            effects.push(ShownEffect {
-                effect,
-                running,
-                part,
-            });
-            for batch in running.batches() {
-                batch.lamps(part, &mut lamps);
-            }
-        }
-        lights.extend(lamps.iter().map(|lamp| ShownLight {
-            entity: None,
-            kind: LightKind::Point { range: lamp.range },
-            position: lamp.position,
-            direction: Vec3::Y * -1.0,
-            color: Vec3::from_array(lamp.color),
-            shadows: false,
-        }));
+        let effects = world.effects.iter().map(|(effect, running)| ShownEffect {
+            effect,
+            running,
+            part,
+        });
+        let effects: Vec<_> = effects.collect();
+        lights.extend(lamps_of(&effects));
         Picture {
             view: self.view(),
             sky: &settings.sky,
@@ -177,6 +175,24 @@ impl Game {
             effects,
         }
     }
+}
+
+/// The light of particles.
+pub fn lamps_of<'a>(effects: &[ShownEffect<'a>]) -> impl Iterator<Item = ShownLight> + use<'a> {
+    let mut lamps = Vec::new();
+    for shown in effects {
+        for batch in shown.running.batches() {
+            batch.lamps(shown.part, &mut lamps);
+        }
+    }
+    lamps.into_iter().map(|lamp| ShownLight {
+        entity: None,
+        kind: LightKind::Point { range: lamp.range },
+        position: lamp.position,
+        direction: Vec3::Y * -1.0,
+        color: Vec3::from_array(lamp.color),
+        shadows: false,
+    })
 }
 
 /// A look at the whole level from its south side, for levels without a camera.

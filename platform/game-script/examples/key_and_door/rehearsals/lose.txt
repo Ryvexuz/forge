@@ -1,0 +1,9 @@
+# A guard catches the player, who then tries again.
+go Player 6 0
+expect lost
+expect heard alarm
+expect open lost
+press "Try again"
+until 60 playing
+expect closed lost
+expect Player z > 8

@@ -7,7 +7,8 @@ use game_runtime::world::Game;
 use game_script::{GameHost as _, Ray, ScriptValue};
 use live_link::land::Land;
 
-use crate::support::{Folder, position, start, step, wait};
+use crate::breaking::pieces;
+use crate::support::{Folder, cube, position, start, step, wait};
 
 const TILES: usize = 16;
 /// Metres and cells along a side.
@@ -19,6 +20,9 @@ function control(dt)
     entity.velocity = way + vector.create(0, entity.velocity.y, 0)
 end
 "#;
+
+/// Something that comes apart after a second.
+const FALLS: &str = "function start() task.delay(1, function() entity:shatter() end) end";
 
 fn height(x: f32, z: f32) -> f32 {
     8.0 * (x / 60.0).sin() * (z / 45.0).cos() + 0.01 * x
@@ -48,7 +52,14 @@ fn level(folder: &Folder, body: &str) -> PathBuf {
         },
     )
     .unwrap();
-    let assets = [("walker", "walker.luau"), ("wide", "wide.land")];
+    folder.write("falls.luau", FALLS.as_bytes());
+    folder.write("cube.glb", &cube(6));
+    let assets = [
+        ("walker", "walker.luau"),
+        ("falls", "falls.luau"),
+        ("cube", "cube.glb"),
+        ("wide", "wide.land"),
+    ];
     let text = format!(
         "world\n  size {SIDE} 200 {SIDE}\n\
          terrain\n  size {SIDE}\n  file wide\n  layer Grass\n  layer Rock\n{body}"
@@ -124,6 +135,36 @@ fn what_can_fall_has_ground_wherever_it_is() {
         let at = position(&game, &format!("Crate {n}"));
         let off = at.y - height(at.x, at.z);
         assert!((0.3..1.0).contains(&off), "crate {n} is {off} m high");
+    }
+}
+
+/// So do the pieces of what stood there without any ground, because nothing could fall.
+#[test]
+fn pieces_have_ground_wherever_something_breaks() {
+    let folder = Folder::new("land-pieces");
+    let [x, z] = [700.0, 640.0];
+    let ground = height(x, z);
+    let wall = format!(
+        "entity 9 \"Wall\"\n  position {x} {} {z}\n  scale 4 3 0.3\n  model cube\n  \
+         collider box 1 1 1 static\n  script falls\n  breakable chunks 12 held bottom\n",
+        ground + 2.0
+    );
+    let body = walker(-900.0, -900.0) + &wall;
+    let mut game = start(&level(&folder, &body));
+    wait(&mut game, 30);
+    assert_eq!(pieces(&game, "Wall"), None);
+    let before = game.world().parts_report().ground;
+    wait(&mut game, 330);
+    assert!(game.world().parts_report().ground > before);
+    let places = pieces(&game, "Wall").unwrap();
+    assert!(places.len() >= 10, "{}", places.len());
+    // Some are still held where they were. The others lie on the ground, and those that turned are
+    // drawn from up to half the wall away. Without ground they would be 60 m further down by now.
+    let home = Vec3::new(x, ground + 2.0, z);
+    let moved = places.iter().filter(|at| (**at - home).length() > 0.1);
+    assert!(moved.count() >= 4, "{places:?}");
+    for at in places {
+        assert!(at.y > ground - 4.0, "{at:?}");
     }
 }
 

@@ -6,9 +6,9 @@ use animation_core::graph_def::{
 };
 use animation_core::graph_edit::Part;
 use studio_ui::controls::button::Button;
-use studio_ui::controls::property::section_heading;
-use studio_ui::egui::{Popup, WidgetInfo};
-use studio_ui::{Align2, Icon, Palette, Response, ScrollArea, Sense, Ui, accesskit, theme, vec2};
+use studio_ui::controls::parts::{heading, line};
+use studio_ui::egui::Popup;
+use studio_ui::{Icon, Response, ScrollArea, Ui};
 
 use crate::canvas::to_file;
 use crate::document::Document;
@@ -18,54 +18,6 @@ use crate::{Chosen, first_kind};
 /// A part of the graph on its way to the canvas, where it becomes a state.
 pub struct Carried(pub MotionDef);
 
-/// One line. It says what it is and whether it is chosen.
-fn line(ui: &mut Ui, icon: Icon, kind: &str, name: &str, tail: &str, on: bool) -> Response {
-    let size = vec2(ui.available_width(), theme::size::CONTROL);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-    let label = format!("{kind} {name}");
-    response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, &label));
-    ui.ctx()
-        .accesskit_node_builder(response.id, |node| node.set_selected(on));
-    let p = Palette::of(ui);
-    let painter = ui.painter().with_clip_rect(rect);
-    let ink = if on { p.on_selection } else { p.text };
-    if on {
-        painter.rect_filled(rect, theme::RADIUS, p.selection);
-    } else if response.hovered() {
-        painter.rect_filled(rect, theme::RADIUS, p.row_hover);
-    }
-    if response.has_focus() {
-        let ring = studio_ui::Stroke::new(1.0, p.focus);
-        let inside = studio_ui::egui::StrokeKind::Inside;
-        painter.rect_stroke(rect, theme::RADIUS, ring, inside);
-    }
-    let middle = rect.left_center();
-    let place = studio_ui::Rect::from_center_size(middle + vec2(20.0, 0.0), vec2(14.0, 14.0));
-    icon.paint(&painter, place, ink);
-    let at = middle + vec2(34.0, 0.0);
-    painter.text(at, Align2::LEFT_CENTER, name, theme::body(), ink);
-    if !tail.is_empty() {
-        let weak = if on { ink } else { p.text_weak };
-        let at = rect.right_center() - vec2(6.0, 0.0);
-        painter.text(at, Align2::RIGHT_CENTER, tail, theme::small(), weak);
-    }
-    response
-}
-
-/// A heading with a button that adds something. Returns whether the lines
-/// below show, and the button.
-fn heading(ui: &mut Ui, title: &str, add: &str) -> (bool, Response) {
-    let id = ui.scope_id().with(title);
-    let mut open = ui.data(|data| data.get_temp(id)).unwrap_or(true);
-    let top = ui.cursor().left_top();
-    let width = ui.available_width();
-    open = section_heading(ui, title, open);
-    ui.data_mut(|data| data.insert_temp(id, open));
-    let area = studio_ui::Rect::from_min_size(top + vec2(width - 22.0, 2.0), vec2(20.0, 20.0));
-    let button = ui.put(area, Button::icon_only(Icon::Plus, add).size(20.0));
-    (open, button)
-}
-
 pub fn show(
     ui: &mut Ui,
     document: &mut Document,
@@ -73,7 +25,7 @@ pub fn show(
     machine: &mut String,
     chosen: &mut Chosen,
 ) {
-    let graph = document.graph().clone();
+    let graph = document.now().clone();
     ui.spacing_mut().item_spacing.y = 1.0;
     ScrollArea::vertical()
         .id_salt("graph outline")

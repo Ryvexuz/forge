@@ -5,8 +5,8 @@
 use foundation::vec::Vec3;
 use glam::{Vec2 as GVec2, Vec3 as GVec3, Vec3A};
 use rerecast::{
-    Aabb3d, AreaType, BuildContoursFlags, ConvexVolume, DetailNavmesh, HeightfieldBuilder,
-    PolygonNavmesh,
+    Aabb3d, AreaType, BuildContoursFlags, ConvexVolume, DetailNavmesh, Heightfield,
+    HeightfieldBuilder, PolygonNavmesh,
 };
 
 use crate::geom::{cross, flat};
@@ -18,6 +18,8 @@ use crate::types::{AgentShape, BuildSettings, Volume};
 pub(crate) struct Triangle {
     pub corners: [Vec3; 3],
     pub area: u8,
+    /// Which of the tile's solid bodies it closes, counted from 1. 0 is none of them.
+    pub solid: u32,
 }
 
 /// The settings in voxels.
@@ -120,6 +122,7 @@ pub(crate) fn build_tile(
             .map_err(|error| error.to_string())?;
     }
 
+    fill_solids(&mut heights, grid, min, triangles)?;
     heights.filter_low_hanging_walkable_obstacles(grid.climb);
     heights.filter_ledge_spans(grid.height, grid.climb);
     heights.filter_walkable_low_height_spans(grid.height);
@@ -184,6 +187,77 @@ pub(crate) fn build_tile(
     )
     .map_err(|error| error.to_string())?;
     Ok(convert(&polygons, &detail, grid, (origin_x, origin_z)))
+}
+
+/// The faces of a solid body leave its inside open, where the ground that it stands on would
+/// stay. Each column of voxels that it covers is filled from its lowest face to its highest.
+/// The triangles of one body follow each other.
+fn fill_solids(
+    heights: &mut Heightfield,
+    grid: &Grid,
+    min: GVec3,
+    triangles: &[Triangle],
+) -> Result<(), String> {
+    let cell = grid.cell;
+    let last = usize::from(grid.tile_cells + 2 * grid.border) - 1;
+    let column = |at: f32, from: f32| (((at - from) / cell).floor().max(0.0) as usize).min(last);
+    let middle = |column: usize, from: f32| from + (column as f32 + 0.5) * cell;
+    let mut covered = Vec::new();
+    for body in triangles.chunk_by(|a, b| a.solid == b.solid) {
+        if body.first().is_none_or(|triangle| triangle.solid == 0) {
+            continue;
+        }
+        let corners = body.iter().flat_map(|triangle| triangle.corners);
+        let (low, high) = corners.fold(
+            (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+            |(low, high), at| (low.min(at), high.max(at)),
+        );
+        let (left, front) = (column(low.x, min.x), column(low.z, min.z));
+        let (right, back) = (column(high.x, min.x), column(high.z, min.z));
+        let across = right - left + 1;
+        covered.clear();
+        covered.resize(across * (back - front + 1), (f32::MAX, f32::MIN));
+        for triangle in body {
+            let [a, b, c] = triangle.corners;
+            let (ab, ac) = (b - a, c - a);
+            let twice = ab.x * ac.z - ab.z * ac.x;
+            // Upright faces cover no column of their own.
+            if twice.abs() <= 1.0e-9 {
+                continue;
+            }
+            let (from, to) = (a.min(b).min(c), a.max(b).max(c));
+            for z in column(from.z, min.z)..=column(to.z, min.z) {
+                for x in column(from.x, min.x)..=column(to.x, min.x) {
+                    let (px, pz) = (middle(x, min.x) - a.x, middle(z, min.z) - a.z);
+                    let u = (px * ac.z - pz * ac.x) / twice;
+                    let v = (ab.x * pz - ab.z * px) / twice;
+                    if u >= -1.0e-4 && v >= -1.0e-4 && u + v <= 1.0 + 1.0e-4 {
+                        let y = a.y + u * ab.y + v * ac.y;
+                        let (low, high) = &mut covered[(z - front) * across + (x - left)];
+                        (*low, *high) = (low.min(y), high.max(y));
+                    }
+                }
+            }
+        }
+        for (index, &(low, high)) in covered.iter().enumerate() {
+            if low >= high {
+                continue;
+            }
+            // An upright sliver in the middle of the column fills it from end to end.
+            let x = middle(left + index % across, min.x);
+            let z = middle(front + index / across, min.z);
+            let half = 0.25 * cell;
+            let sliver = [
+                Vec3A::new(x - half, low, z),
+                Vec3A::new(x + half, low, z),
+                Vec3A::new(x, high, z),
+            ];
+            heights
+                .rasterize_triangle(sliver, AreaType::NOT_WALKABLE, grid.climb)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn cross3(a: Vec3, b: Vec3) -> Vec3 {

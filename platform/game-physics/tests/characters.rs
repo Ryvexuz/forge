@@ -337,12 +337,14 @@ fn a_character_touching_a_wall_reports_it_once_and_its_leaving() {
                     normal,
                     point,
                     impulse,
+                    closing,
                 } => {
                     assert!(!sensor);
                     // From the wall towards the character.
                     assert!(normal.x < -0.99, "{normal:?}");
                     close(point.x, 2.5, 0.05);
                     // 75 kg arriving at 3 m/s.
+                    close(closing, 3.0, 0.1);
                     close(impulse, 225.0, 25.0);
                     wall.push(true);
                 }

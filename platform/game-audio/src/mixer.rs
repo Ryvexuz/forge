@@ -122,6 +122,8 @@ pub struct Mixer {
     smooth_frames: u32,
     virtualize_threshold: f32,
     mixer_frame: u64,
+    /// The loudest sample since [`Self::take_peak`].
+    peak: f32,
     listener: Listener,
     doppler: DopplerConfig,
     sinc_table: SincTable,
@@ -203,6 +205,7 @@ impl Mixer {
             smooth_frames,
             virtualize_threshold,
             mixer_frame: config.initial_frame,
+            peak: 0.0,
             listener: Listener::default(),
             doppler: config.doppler,
             sinc_table,
@@ -260,6 +263,11 @@ impl Mixer {
         self.mixer_frame
     }
 
+    /// The loudest sample of the output since the last time someone asked, for level meters.
+    pub fn take_peak(&mut self) -> f32 {
+        std::mem::take(&mut self.peak)
+    }
+
     #[must_use]
     pub const fn limiter_latency_frames(&self) -> usize {
         self.limiter.latency_frames()
@@ -314,6 +322,8 @@ impl Mixer {
             self.render_subblock(slice, frames);
             rendered += frames;
         }
+        let samples = out[..rendered * ch].iter();
+        self.peak = samples.fold(self.peak, |peak, sample| peak.max(sample.abs()));
         rendered
     }
 

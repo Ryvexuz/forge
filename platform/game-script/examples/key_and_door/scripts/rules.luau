@@ -1,9 +1,9 @@
 --!strict
 -- Who plays which figure, the clock, winning, losing and trying again.
-local settings = parameters({ seconds = 60, next_level = "" })
-local state = persist({ over = false, lost = false })
+local settings = parameters({ seconds = 60, next_level = "", first_level = "gate" })
+local state = persist({ over = false, lost = false, won = false })
 
-replicate({ left = "all", lost = "all" })
+replicate({ left = "all", lost = "all", won = "all" })
 calls({
 	try_again = {
 		to = "server",
@@ -11,6 +11,15 @@ calls({
 		run = function()
 			if state.lost then
 				game.restart()
+			end
+		end,
+	},
+	play_again = {
+		to = "server",
+		from = "anyone",
+		run = function()
+			if state.won then
+				game.load_level(settings.first_level)
 			end
 		end,
 	},
@@ -76,12 +85,14 @@ on_reload = run_clock
 -- What follows runs on the computer of every player.
 
 local function show()
-	local left, lost = entity:get("left"), entity:get("lost")
+	local left, lost, won = entity:get("left"), entity:get("lost"), entity:get("won")
 	if left then
 		ui.text("clock", string.format("%d", left), { x = 0.48, size = 0.06 })
 	end
 	if lost then
 		ui.menu("lost", lost, { "Try again" })
+	elseif won then
+		ui.menu("won", won, { "Play again" })
 	end
 end
 
@@ -92,6 +103,8 @@ function on_event(name: string, data: any)
 	if name == "menu" then
 		if data.menu == "lost" then
 			entity:call("try_again")
+		elseif data.menu == "won" then
+			entity:call("play_again")
 		end
 	elseif state.over then
 		return
@@ -105,6 +118,9 @@ function on_event(name: string, data: any)
 		end
 		local wins = save.get("wins", 0) + 1
 		save.set("wins", wins)
-		game.win(`You escaped with {entity:get("left")} seconds left.`)
+		state.won = true
+		local text = `You escaped with {entity:get("left")} seconds left.`
+		game.win(text)
+		entity:set("won", text)
 	end
 end

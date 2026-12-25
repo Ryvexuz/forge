@@ -26,7 +26,10 @@ loaded in parts.
 Asset paths start at the project folder. That is the one around `levels`, or the level's own folder
 if it is not called `levels`. The other version 2 levels in the same folder are the ones that
 `game.load_level("name")` can open. A level loads only if every asset is there with the size and hash
-that the level lists.
+that the level lists. After changing files without the level editor, this brings all levels of the
+folder up to date:
+
+    broadsword-game --level levels/gate.bslevel --refresh
 
 ## Steps and frames
 
@@ -122,6 +125,36 @@ end
 - With several players each computer plays the graphs by itself, from the values the server sends.
   Events therefore happen on every computer, and a sound that one starts is heard there only.
 
+## Walking
+
+A level with a `navigation` line has surfaces for its walkers to walk on; the lines are in
+[LEVEL2](../../../../core/live-link/docs/LEVEL2.md#navigation), what scripts say in the
+[game-script README](../../../../platform/game-script/README.md#walking). A level without the line
+builds nothing and pays nothing.
+
+- Ground is the terrain and every static collider, and a kinematic one once it has stood still for
+  10 steps, so a door that has opened is a way through. Dynamic things, characters and kinematic
+  things that move are walked around, as discs.
+- A whole level is built when it is entered, a level in parts where something is loaded: one square
+  of terrain and up to 8 tiles of each size at a time. A played game cuts and builds beside the step
+  and takes what is done; otherwise the game waits, so that the same input gives the same game. A
+  walker that is sent beyond what is loaded goes to the nearest loaded place on the way, and on from
+  there.
+- Walking runs after the graphs and before `fixed_update`, so what a script says in a step wins.
+  Walkers turn where they go, unless their script has turned them, and set the number `speed` of
+  their graph if it has one.
+- Only the server thinks, or a local-only entity's own computer. Others see the walking as they see
+  everything the server moves. Where a walker was going stays with it while its part of the world
+  sleeps and in saved games.
+- A character walks on the physics of the level. A kinematic walker is moved at the height of the
+  surface, which is as exact as its voxels.
+- Nothing walks inside a box, ball or capsule. A model collider counts by its faces only, so a
+  hollow house has floors, and a closed rock that is high enough has unreachable ground inside.
+- The level editor shows the surfaces over its 3D view (View, Navigation), built by `NavPreview`
+  beside the window: everything that is in the level from the start, also for a level in parts.
+  `World::navigation_drawing` gives the surfaces, links and ways of a running game.
+- Platforms that move carry no walkers, and there is no flying or swimming.
+
 ## Input
 
 `input.toml` beside the levels names the actions of a game and their controls. The top of
@@ -161,7 +194,13 @@ a GPU.
 
 A level can list JSON sound banks (`asset main sound-bank "audio/main.bsbank"`). Every sound file
 referenced by a bank (in events, containers, music layers, stingers or bridges) must also be a
-`sound` asset of the level; missing or mismatched files are refused when the level loads.
+`sound` asset of the level; missing or mismatched files are refused when the level loads. A bank
+names a sound by its asset name, its path in the project or its path from the folder of the bank.
+
+Studio makes and edits banks ([sound-screen](../../sound-screen/src/lib.rs)): *Create, Sound Bank…*
+in the level editor, or a double click on the file. Events, music and mixer states can be heard while
+they are changed. The level gets the sound files that a bank needs when the bank is given to an
+object, and later ones when the level is saved or played.
 
 - **Level components:** `sound ASSET ...` plays a plain sound asset; `sound BANK event "name" ...`
   (or `sound event_name ...` when the level has a sound bank) plays an event from a bank.
@@ -189,8 +228,107 @@ come from it from the start. Its up axis is the way they fly. Scripts start and 
 there live on. They move in fixed steps with the level's gravity and `wind`, and hit bodies if the
 effect says so. The pictures of an effect have to be assets of the level too; the editor adds them.
 
+Studio makes and edits effects ([effect-screen](../../effect-screen/src/lib.rs)): *Create, Particle
+Effect…* in the level editor, or a double click on the file. New emitters can come from ready-made
+effects. The effect goes on in its panel while it is changed, standing still or moving, in wind and at
+day or night. An effect file dragged into the level becomes an object, and *Effect* in the properties
+of an object gives it one. In the 3D view of the level, effects go on as they do in the game, with its
+wind and gravity, and hit its physics shapes. *View, Moving Effects* (V) lets their time stand still.
+
 Effects decide nothing. Every computer moves its own particles, a dedicated server has none, and
 whoever joins later sees those that go on.
+
+## Menus and displays
+
+Studio makes and edits them ([menu-screen](../../menu-screen/src/lib.rs)): *Create, Menu or Display…* in
+the level editor, or a double click on a `.bsui` file. A script opens one with `ui.open`;
+[SCREENS.md](../../../../platform/game-ui/docs/SCREENS.md) has the rest.
+
+## Files for scripts
+
+A script can use only files that the level lists. Those that an object names are listed by themselves.
+For menus, sounds, effects and others that only scripts name there is *Files for Scripts* in the
+properties of the level (nothing selected). *Add* takes a file with everything it needs, and the text
+beside it is the name that scripts use. Removing it also removes the parts that nothing else needs.
+
+## Rehearsals
+
+    broadsword-game --level levels/gate.bslevel --rehearse rehearsals/win.txt
+
+plays a level by a list of instructions, without a window and as fast as the computer can. It is for
+testing a game after every change, and for whoever cannot sit in front of it: a program, or a build
+server. A script error or an expectation that is not met ends it with the line, the step and the
+reason. The last line that it prints has a checksum of the world; the same rehearsal gives the same.
+Nothing is saved. The example game has [three](../../../../platform/game-script/examples/key_and_door/rehearsals):
+one that wins, one that loses and tries again, and one for two players over a bad line.
+
+There is one instruction on a line. Quotes hold names with spaces together, and `#` begins a remark. A
+step is 1/60 s.
+
+| Instruction | What it does |
+|---|---|
+| `wait 60` | Plays 60 steps |
+| `until 600 CHECK` | Plays until the check is true, for 600 steps at most |
+| `expect CHECK` | Ends the rehearsal unless the check is true |
+| `tap space` | Presses a control for a step |
+| `hold w`, `hold pad:left_x -0.5`, `let go w` | Holds a control until it is let go |
+| `go Player 3 -4` | Walks an entity to x and z with the left stick, straight ahead. `by camera` after it is for games in which the stick goes the way that the camera looks |
+| `aim 3 1 -4` | Turns the camera towards a place with the mouse |
+| `look 40 -5` | Moves the mouse by pixels while the window holds it |
+| `press "Try again"` | Clicks on the part of a menu that has this text or key |
+| `point 640 360`, `click 640 360` | The mouse at a pixel |
+| `type "Ada"` | Letters, for the text fields of menus |
+| `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given |
+| `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
+| `show Player` | Prints where an entity is, and its properties |
+| `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, and the hooks of each script |
+| `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it, without menus |
+
+Controls have the names that `input.toml` uses. `me` as the name of an entity is the one that belongs to
+the player.
+
+| Check | True when |
+|---|---|
+| `won`, `lost`, `playing` | That is how the game stands |
+| `level vault` | That level is being played |
+| `there "Red key"`, `gone "Red key"` | There is an entity of that name, or none |
+| `heard door_open` | That sound began since the last such check |
+| `open pause`, `closed pause` | A menu or display of that name is open, or not |
+| `reads locked` | The word is somewhere on the screen |
+| `Player health > 20` | A property of an entity compares like that: `=`, `!=`, `>` or `<`. `x`, `y`, `z`, `speed` and `broken` (from 0 to 1) work for every entity |
+
+A rehearsal can have several players, each with a computer, a screen and a line of their own. All of it
+is in memory and in step, so it is fast and the same every time.
+
+| Instruction | What it does |
+|---|---|
+| `join Bo` | Somebody joins, which takes some steps |
+| `Bo: go me 0 -2` | Bo does it, at Bo's computer. `picture`, `press`, `expect` and all others work there too |
+| `leave Bo` | Bo leaves the game |
+| `network delay=100,jitter=20,loss=5` | How bad the line is from now on, in milliseconds and percent |
+| `serve` | As the first instruction: nobody plays at the computer that decides |
+
+Lines without a name are for the first computer, which decides what happens.
+
+## What a game costs
+
+    broadsword-game --level levels/gate.bslevel --stats
+
+shows in a corner of the window how many pictures a second there are, what the GPU takes for one, and
+what a step costs, with the most expensive parts and script hooks. A step has 16.7 ms, minus what
+drawing needs. `measure` in a rehearsal prints all of it:
+
+```text
+600 steps: median 0.37 ms, 95 % below 0.48 ms, longest 0.75 ms
+   0.140 ms  scripts
+   0.109 ms  physics
+   0.055 ms  scripts/guard.luau fixed_update, 1.0 calls
+```
+
+The first lines are parts of the engine and add up to the step. Those with the name of a script belong to
+`scripts`, except `frame_update`, which runs between the steps. What the engine does when a script asks for
+it, such as a ray, counts as time of the script. In a window the picture gets smaller by itself when the GPU
+needs more than 8 ms.
 
 ## Packages
 

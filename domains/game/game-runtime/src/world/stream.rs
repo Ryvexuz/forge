@@ -152,6 +152,8 @@ pub struct Stream {
     /// All groups in the world have to be looked at, not only some.
     all: bool,
     spent: Duration,
+    /// Of this, for tiles of large ground, until somebody asks.
+    on_ground: Duration,
     report: PartsReport,
 }
 
@@ -180,6 +182,17 @@ impl Stream {
     pub fn is_time_to_look(&mut self) -> bool {
         self.steps += 1;
         self.hurry || self.steps.is_multiple_of(LOOK_EVERY)
+    }
+
+    /// What was spent on tiles of large ground since the last call.
+    pub fn take_ground_time(&mut self) -> Duration {
+        std::mem::take(&mut self.on_ground)
+    }
+
+    /// The places that keep their surroundings loaded, and how far.
+    pub fn seen_from(&self) -> impl Iterator<Item = (Vec3, f32)> + '_ {
+        let sources = self.sources.iter();
+        sources.flat_map(|source| [source.at, source.ahead].map(|at| (at, source.reach)))
     }
 
     pub fn is_smooth(&self) -> bool {
@@ -576,6 +589,7 @@ impl World {
         if self.solid.is_none() {
             return true;
         }
+        let begin = Instant::now();
         if looks {
             // Computers of guests do not look around themselves.
             if !self.stream.is_active() || !self.party.side.server {
@@ -600,7 +614,9 @@ impl World {
                 self.change_ground(&gone, &Vec::new());
             }
         }
-        self.settle_ground(wait)
+        let enough = self.settle_ground(wait);
+        self.stream.on_ground += begin.elapsed();
+        enough
     }
 
     /// Takes tiles of the ground that are ready.
@@ -693,6 +709,19 @@ impl World {
             }
         }
         for (id, member) in &kept.members {
+            // A level that was changed since may have other pieces. Then it is whole again.
+            if let Some(broken) = &member.broken {
+                match self.bodies.restore_broken(*id, broken) {
+                    Ok(()) => self.walk_broken(*id),
+                    Err(why) => {
+                        let text = format!("entity {id} is whole again: {why}");
+                        self.log(LogLevel::Warning, &text);
+                    }
+                }
+            }
+            if let Some(goal) = &member.walk {
+                self.walk_restore(*id, goal.clone());
+            }
             let Some(entity) = self.entities.get_mut(*id) else {
                 continue;
             };
@@ -808,6 +837,8 @@ impl World {
                     .collect(),
                 owner: self.party.owners.get(&id).copied(),
                 rules: self.party.rules.get(&id).cloned(),
+                walk: self.walk.goal(id),
+                broken: self.bodies.broken_state(id),
             };
             if member != Member::default() {
                 kept.members.insert(id, member);
@@ -916,7 +947,7 @@ impl World {
     }
 
     /// Where an entity is, also if it sleeps.
-    fn place_of(&self, id: EntityId) -> Option<Vec3> {
+    pub(super) fn place_of(&self, id: EntityId) -> Option<Vec3> {
         if let Some(entity) = self.entities.get(id) {
             return Some(entity.world().translation);
         }

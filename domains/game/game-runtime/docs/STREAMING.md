@@ -172,6 +172,9 @@ What the two have and this does not:
 - A physical material for each layer, for sounds and friction.
 - Slopes at full precision on far tiles: here they are as coarse as the tile, so far mountains look
   smoother.
+- [Navigation](../../../../platform/navigation/README.md): walkers only find ways on what stands on
+  large ground. A level that has both says so in its log.
+- Particles that fall on it in the level editor. In a game they do.
 - Rays and bodies far away from everybody: what is not loaded cannot be hit.
 - Changing the number of points of ground that exists, or ground that is not a square.
 - Painting by rule, such as rock on slopes, over more than 1,024 tiles at once.
@@ -189,6 +192,9 @@ and [Splines](https://dev.epicgames.com/documentation/en-us/unreal-engine/landsc
 Unity [Terrain settings](https://docs.unity3d.com/Manual/terrain-OtherSettings.html),
 [Holes](https://docs.unity3d.com/Manual/terrain-PaintHoles.html) and
 [Neighbours](https://docs.unity3d.com/Manual/terrain-CreateNeighborTerrains.html).
+
+The navigation surfaces of walkers come and go with what is loaded, see
+[WORLD](WORLD.md#walking).
 
 ### Several players
 

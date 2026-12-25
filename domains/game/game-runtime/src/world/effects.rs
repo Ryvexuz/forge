@@ -8,12 +8,15 @@ use std::sync::Arc;
 
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
+use game_physics::Mesh;
 use game_script::{EffectRequest, EntityId, Ray};
-use live_link::level_document;
+use live_link::level_document::{self, Collider};
 use vfx::{Air, Effect, EffectDef, Place, Running, Solid, Tuning};
 
 use super::bodies::Bodies;
 use super::entities::{Entities, Entity};
+use super::ground::Ground;
+use super::state::TERRAIN_ENTITY;
 
 /// Effects going on at a time. The oldest that scripts started make room for new ones.
 const MOST: usize = 500;
@@ -191,6 +194,53 @@ struct Around<'a> {
     bodies: &'a Bodies,
     /// What the effect hangs on. Particles that start inside would never get out.
     except: Option<EntityId>,
+}
+
+/// The solid things of a level that nobody plays, for the particles that an editor shows. They
+/// have the same shapes as in the game.
+#[derive(Debug)]
+pub struct Surroundings(Bodies);
+
+impl Surroundings {
+    /// `mesh` finds the shape of a model. Things without a usable shape are left out.
+    pub fn new<'a, 'm>(
+        things: impl IntoIterator<Item = (EntityId, &'a Collider, Transform)>,
+        ground: Option<&Ground>,
+        mesh: impl Fn(&str) -> Option<&'m Arc<Mesh>>,
+    ) -> Result<Self, String> {
+        let mut bodies = Bodies::new(Vec3::ZERO, 0)?;
+        if let Some(ground) = ground {
+            bodies.add_ground(TERRAIN_ENTITY, ground)?;
+        }
+        for (id, collider, at) in things {
+            // Someone is about to change what is wrong with it.
+            let _ = bodies.add(id, collider, at, &mesh);
+        }
+        Ok(Self(bodies))
+    }
+
+    /// What particles of an effect that hangs on `except` can hit.
+    pub fn around(&self, except: Option<EntityId>) -> impl Solid + '_ {
+        Around {
+            bodies: &self.0,
+            except,
+        }
+    }
+}
+
+/// Where an effect is that hangs on something at `entity`.
+pub fn place_of(entity: Transform) -> Place {
+    placed(entity, Transform::IDENTITY)
+}
+
+/// The changes to an effect that a level has.
+pub fn tuning_of(effect: &level_document::Effect) -> Tuning {
+    Tuning {
+        amount: effect.amount,
+        size: effect.size,
+        speed: effect.speed,
+        tint: effect.tint,
+    }
 }
 
 impl Solid for Around<'_> {

@@ -260,7 +260,7 @@ impl Canvas {
         let back = ui.interact(area, id, Sense::click_and_drag());
         let title = format!("Machine {name}");
         back.widget_info(|| WidgetInfo::labeled(accesskit::Role::Canvas, true, &title));
-        let machine = document.graph().machine(name)?.clone();
+        let machine = document.now().machine(name)?.clone();
         let mut places = places(&machine);
         if self.framed.as_deref() != Some(name) {
             self.framed = Some(name.to_owned());
@@ -375,7 +375,7 @@ impl Canvas {
         }
         let over = |at: Pos2| boxes.iter().position(|(rect, ..)| rect.contains(at));
         self.dragged(ui, area, at, &machine, &over, document, name, chosen);
-        if let Some(now) = document.graph().machine(name) {
+        if let Some(now) = document.now().machine(name) {
             places = self::places(now);
         }
 
@@ -795,7 +795,7 @@ pub fn add_state(
     chosen: &mut Chosen,
 ) {
     let like = about(&motion).1.to_owned();
-    let name = document.graph().free_name(Part::State {
+    let name = document.now().free_name(Part::State {
         machine,
         name: &like,
     });

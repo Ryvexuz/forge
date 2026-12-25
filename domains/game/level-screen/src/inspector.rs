@@ -4,10 +4,11 @@
 //! a change goes to all of them in one undo step.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::SystemTime;
 
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
-use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, Shapes};
+use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, NavKind, Shapes};
 use game_editor::session::Session;
 use live_link::level_document::{
     Animation, AssetKind, Body, Camera, Collider, Components, Effect, LevelDocument, Light,
@@ -22,7 +23,9 @@ use studio_ui::controls::text::TextField;
 use studio_ui::units::Unit;
 use studio_ui::{CommandSet, Edit, Icon, Palette, RichText, ScrollArea, Ui};
 
+mod breakable;
 mod level;
+mod navigation;
 mod shape;
 mod values;
 
@@ -81,6 +84,26 @@ pub struct Inspector {
     /// A value being typed, such as `speed = 5`.
     new_property: String,
     seen: Seen,
+    events: BankEvents,
+}
+
+/// The events of sound bank files, by path, as they were when the file was
+/// last read.
+#[derive(Default)]
+pub struct BankEvents(BTreeMap<String, (Option<SystemTime>, Vec<String>)>);
+
+impl BankEvents {
+    /// Nothing if the file is missing or wrong, which shows elsewhere.
+    fn of(&mut self, session: &Session, path: &str) -> &[String] {
+        let file = session.root().join(path).metadata();
+        let now = file.and_then(|file| file.modified()).ok();
+        let known = self.0.get(path).is_some_and(|(then, _)| *then == now);
+        if !known {
+            let events = session.events_of(path).unwrap_or_default();
+            self.0.insert(path.to_owned(), (now, events));
+        }
+        &self.0[path].1
+    }
 }
 
 /// The parts of the selected objects as they were read last.
@@ -115,6 +138,7 @@ struct Work<'a> {
     ids: &'a [u64],
     parts: &'a [Components],
     files: &'a Files,
+    events: &'a mut BankEvents,
 }
 
 impl Work<'_> {
@@ -336,6 +360,7 @@ pub fn file_icon(kind: AssetKind) -> Icon {
         AssetKind::Script => Icon::Script,
         AssetKind::Animation => Icon::Curve,
         AssetKind::Effect => Icon::Sparks,
+        AssetKind::Screen => Icon::Select,
         AssetKind::Font => Icon::Letter,
         AssetKind::Ground | AssetKind::Data => Icon::File,
     }
@@ -421,6 +446,7 @@ impl Inspector {
             turns,
             new_property,
             seen,
+            events,
         } = self;
         let mut work = Work {
             session,
@@ -428,6 +454,7 @@ impl Inspector {
             ids: &seen.ids,
             parts: &seen.parts,
             files,
+            events,
         };
         // Drafts and open menus belong to the objects they were made for.
         ui.push_id(&seen.ids, |ui| {
@@ -441,10 +468,26 @@ impl Inspector {
                     let mut picked = None;
                     let graph = [("edit_graph", "Edit Graph"), ("new_graph", "Make Graph…")];
                     let offered = |id: &str| commands.get(id).is_some_and(|c| c.enabled);
+                    for (id, title, name, icon) in [
+                        ("edit_bank", "Sound bank file", "Edit Bank", Icon::Sound),
+                        (
+                            "edit_effect",
+                            "Particle effect",
+                            "Edit Effect",
+                            Icon::Sparks,
+                        ),
+                    ] {
+                        if offered(id) {
+                            rows.section(title, |rows| {
+                                let button = Button::new(name).icon(icon);
+                                picked = picked.or(rows.ui().add(button).clicked().then_some(id));
+                            });
+                        }
+                    }
                     if let Some((id, name)) = graph.into_iter().find(|(id, _)| offered(id)) {
                         rows.section("Animation graph", |rows| {
                             let button = Button::new(name).icon(Icon::Curve);
-                            picked = rows.ui().add(button).clicked().then_some(id);
+                            picked = picked.or(rows.ui().add(button).clicked().then_some(id));
                         });
                     }
                     rows.section("Add Part", |rows| {
@@ -558,13 +601,19 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 9] = [
+    let sections: [(&str, Has, Take, Show); 13] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
             |c| c.collider.is_some(),
             |c| c.collider = None,
             collider,
+        ),
+        (
+            "Breaking",
+            |c| c.breakable.is_some(),
+            |c| c.breakable = None,
+            breakable::breakable,
         ),
         ("Light", |c| c.light.is_some(), |c| c.light = None, light),
         (
@@ -591,6 +640,24 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.spawn.is_some(),
             |c| c.spawn = None,
             start,
+        ),
+        (
+            "Walker",
+            |c| c.walker.is_some(),
+            |c| c.walker = None,
+            navigation::walker,
+        ),
+        (
+            "Nav Link",
+            |c| c.nav_link.is_some(),
+            |c| c.nav_link = None,
+            navigation::link,
+        ),
+        (
+            "Nav Volume",
+            |c| c.nav_volume.is_some(),
+            |c| c.nav_volume = None,
+            navigation::volume,
         ),
         (
             "Script",
@@ -797,26 +864,7 @@ fn effect_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
 fn sound(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     sound_file(rows, work, "Sound file");
     sound_bank(rows, work, "Sound bank");
-    if work.all(|c| c.sound.as_ref().is_some_and(|s| s.event.is_some())) {
-        work.text(
-            rows,
-            "Event",
-            |parts| {
-                parts
-                    .sound
-                    .as_ref()
-                    .and_then(|s| s.event.clone())
-                    .unwrap_or_default()
-            },
-            |parts, name| {
-                if let Some(sound) = &mut parts.sound
-                    && !name.is_empty()
-                {
-                    sound.event = Some(name.to_owned());
-                }
-            },
-        );
-    }
+    event(rows, work);
     let loud = NumberSpec::percent().range(0.0, 4.0);
     work.number(rows, "Volume", loud, Some(1.0), |c| {
         Some(&mut c.sound.as_mut()?.volume)
@@ -872,34 +920,85 @@ fn sound_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
 }
 
 fn sound_bank(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
-    work.file(
+    let level = work.session.editor.level();
+    let bank = |parts: &Components| {
+        let sound = parts.sound.as_ref().filter(|sound| sound.event.is_some())?;
+        Some(asset_path(level, &sound.asset))
+    };
+    let mut after: Vec<Option<String>> = work.parts.iter().map(bank).collect();
+    let edit = file_row(rows, name, AssetKind::SoundBank, work.files, &mut after);
+    let ids = work.ids;
+    work.steps.apply(work.session, edit, |session, token| {
+        let Some(Some(path)) = after.first() else {
+            let take = |_, parts: &mut Components| parts.sound = None;
+            return (session.editor).change_components(name, Some(token), ids, take);
+        };
+        let events = session.events_of(path)?;
+        let Some(first) = events.first() else {
+            let why = format!("`{path}` has no events yet. Edit it first.");
+            return Err(EditError::Refused(why));
+        };
+        let asset = session.use_file(path, name, token)?;
+        let change = |_, parts: &mut Components| {
+            let new = || Sound {
+                asset: asset.clone(),
+                event: None,
+                volume: 1.0,
+                pitch: 1.0,
+                range: 20.0,
+                looping: true,
+                autoplay: true,
+            };
+            let sound = parts.sound.get_or_insert_with(new);
+            sound.asset.clone_from(&asset);
+            let old = sound.event.take().filter(|event| events.contains(event));
+            sound.event = old.or_else(|| Some(first.clone()));
+        };
+        (session.editor).change_components(name, Some(token), ids, change)
+    });
+}
+
+/// Which event of a bank an object plays, if all play from the same bank.
+fn event(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    let banks = work.values(|c| {
+        let sound = c.sound.as_ref().filter(|sound| sound.event.is_some())?;
+        Some(sound.asset.clone())
+    });
+    let Some(bank) = banks.first() else {
+        return;
+    };
+    if banks.len() != work.ids.len() || banks.iter().any(|other| other != bank) {
+        return;
+    }
+    let path = asset_path(work.session.editor.level(), bank);
+    let mut names = work.events.of(work.session, &path).to_vec();
+    let known = names.len();
+    let event = |c: &Components| c.sound.as_ref()?.event.clone();
+    for name in work.values(event) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let gone = |(at, name): (usize, &String)| match at < known {
+        true => name.clone(),
+        false => format!("{name} (not in the bank)"),
+    };
+    let shown: Vec<String> = names.iter().enumerate().map(gone).collect();
+    let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+    work.choice(
         rows,
-        name,
-        AssetKind::SoundBank,
-        |parts| {
-            parts
-                .sound
-                .as_ref()
-                .filter(|sound| sound.event.is_some())
-                .map(|sound| &sound.asset)
+        "Event",
+        &shown,
+        |c| {
+            (names
+                .iter()
+                .position(|name| event(c).as_ref() == Some(name)))
+            .unwrap_or(0)
         },
-        |parts, asset| {
-            parts.sound = asset.map(|asset| match parts.sound.take() {
-                Some(sound) => Sound {
-                    asset,
-                    event: sound.event.or_else(|| Some("event".to_owned())),
-                    ..sound
-                },
-                None => Sound {
-                    asset,
-                    event: Some("event".to_owned()),
-                    volume: 1.0,
-                    pitch: 1.0,
-                    range: 20.0,
-                    looping: true,
-                    autoplay: true,
-                },
-            });
+        |c, at| {
+            if let Some(sound) = &mut c.sound {
+                sound.event = Some(names[at].clone());
+            }
         },
     );
 }
@@ -1022,12 +1121,20 @@ fn missing(
     if !work.all(|c| c.script.is_some()) {
         script_file(rows, work, "Script");
     }
-    let kinds: [(&'static str, bool); 5] = [
+    let kinds: [(&'static str, bool); 9] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
+        // Only a model can break.
+        (
+            "part_breakable",
+            work.all(|c| c.breakable.is_some()) || !work.all(|c| c.model.is_some()),
+        ),
         ("part_light", work.all(|c| c.light.is_some())),
         ("part_reverb", work.all(|c| c.reverb.is_some())),
         ("part_camera", work.all(|c| c.camera.is_some())),
         ("part_start", work.all(|c| c.spawn.is_some())),
+        ("part_walker", work.all(|c| c.walker.is_some())),
+        ("part_nav_link", work.all(|c| c.nav_link.is_some())),
+        ("part_nav_volume", work.all(|c| c.nav_volume.is_some())),
     ];
     let entries: Vec<MenuEntry> = (kinds.iter())
         .filter(|(_, there)| !there)
@@ -1043,7 +1150,20 @@ fn missing(
 }
 
 /// Give a part to all selected objects that lack it.
-pub fn add_part(editor: &mut LevelEditor, part: &str) -> Result<(), EditError> {
+pub fn add_part(
+    editor: &mut LevelEditor,
+    part: &str,
+    shapes: &ModelShapes,
+) -> Result<(), EditError> {
+    let navigation = match part {
+        "part_walker" => Some(NavKind::Walker),
+        "part_nav_link" => Some(NavKind::Link),
+        "part_nav_volume" => Some(NavKind::Volume),
+        _ => None,
+    };
+    if let Some(kind) = navigation {
+        return editor.add_navigation_part(kind);
+    }
     let ids: Vec<u64> = editor.selection().iter().copied().collect();
     editor.change_components("Add Part", None, &ids, |_, parts| match part {
         "part_collider" => {
@@ -1054,6 +1174,7 @@ pub fn add_part(editor: &mut LevelEditor, part: &str) -> Result<(), EditError> {
             let new = || Collider::new(shape, Body::Static);
             parts.collider.get_or_insert_with(new);
         }
+        "part_breakable" => breakable::add(parts, shapes),
         "part_light" => {
             parts.light.get_or_insert_with(lamp);
         }

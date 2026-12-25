@@ -3,6 +3,7 @@
 //! `docs/NETWORK.md` explains the design. [`Server`] and [`Client`] are the two ends, everything
 //! else is what they share.
 
+pub(super) mod apart;
 pub(super) mod client;
 mod clock;
 #[cfg(test)]

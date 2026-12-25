@@ -350,6 +350,32 @@ fn joints_and_morph_targets_move_a_model_like_moved_geometry() {
 }
 
 #[test]
+fn a_model_keeps_its_pose_after_one_before_it_has_gone() {
+    let _gpu = serial();
+    let mesh = ball(16);
+    let mut scene = capture(&World::default());
+    let env = lamp([0.0, 0.0, 1.0]);
+    let camera = front(6.0);
+    let mut file = File::new(&mesh, &factors([0.7; 3], 0.0, 0.6));
+    file.skin(mesh.vertices.iter().map(|v| 0.5 + 0.5 * v.position[1]));
+    let file = file.read();
+    let renderer = scene.renderer_mut();
+    let ids = [(); 3].map(|()| renderer.add_model(&file).unwrap());
+    let poses = [-0.8, 0.0, 0.8].map(|x| [HERE, at([x, 0.5, 0.0])]);
+    let [first, second, third] = [0, 1, 2].map(|i| Placed {
+        joints: &poses[i],
+        ..Placed::new(ids[i], at([i as f32 * 2.0 - 2.0, 0.0, 0.0]))
+    });
+    shot(&mut scene, camera, &env, &[first, second, third]);
+    let wanted = shot(&mut scene, camera, &env, &[second, third]);
+    // Long enough for the pose of the first to be forgotten.
+    for _ in 0..12 {
+        let left = shot(&mut scene, camera, &env, &[second, third]);
+        assert_eq!(furthest(&left, &wanted), 0);
+    }
+}
+
+#[test]
 fn holes_in_a_model_let_the_view_and_the_sun_through() {
     let _gpu = serial();
     // The left half of the sheet is there, the right half is not.

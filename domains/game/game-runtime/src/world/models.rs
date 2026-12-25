@@ -20,6 +20,8 @@ use game_physics::Mesh;
 use game_script::GraphValue;
 use scene::gltf::{GlbDocument, import_gltf_file};
 
+use super::breaking::Pieces;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Triangles {
     pub vertices: Vec<Vec3>,
@@ -37,6 +39,8 @@ pub struct Model {
     pub solid: Arc<Mesh>,
     /// `None` if nothing in the file moves.
     pub rig: Option<Arc<Rig>>,
+    /// For a model that was cut: what its joints are.
+    pub pieces: Option<Pieces>,
 }
 
 impl Model {
@@ -81,6 +85,7 @@ impl Model {
             document,
             solid: Arc::new(Mesh::new(vertices, indices)),
             rig: rig.map(|figure| Arc::new(Rig(figure))),
+            pieces: None,
         })
     }
 
@@ -90,6 +95,7 @@ impl Model {
             document,
             solid: Arc::new(Mesh::new(Vec::new(), Vec::new())),
             rig: None,
+            pieces: None,
         }
     }
 
@@ -119,7 +125,9 @@ impl Model {
         });
         let images = self.document.images.iter().map(|image| image.data.len());
         let solid = of(self.solid.vertices()) + of(self.solid.indices());
-        parts.sum::<usize>() + images.sum::<usize>() + solid
+        // The pieces hold about the same once more, and hulls to collide with.
+        let twice = if self.pieces.is_some() { 2 } else { 1 };
+        parts.sum::<usize>() * twice + images.sum::<usize>() + solid
     }
 }
 
@@ -408,6 +416,12 @@ impl Animation {
         let done = graph.animator.update(seconds).map_err(|e| e.to_string());
         graph.collect();
         done
+    }
+
+    /// Whether it has an animation graph with a value of this name.
+    pub fn has_value(&self, name: &str) -> bool {
+        let graph = self.graph.as_ref();
+        graph.is_some_and(|graph| graph.animator.graph().param(name).is_some())
     }
 
     /// Gives the graph a value. It says what a graph has if the name or the type is wrong.

@@ -1,0 +1,1048 @@
+//! Plays a level by a list of instructions, without a window: `broadsword-game --rehearse FILE`.
+//!
+//! It shows whoever makes a game, a person or a program, what the game does, and tests it again
+//! after every change. `docs/WORLD.md` lists the instructions.
+
+use std::f32::consts::{PI, TAU};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use foundation::vec::Vec3;
+use game_net::{Conditions, ServerKey, SimNet};
+use game_script::{EntityId, GameHost as _, ScriptValue};
+use game_ui::Shown;
+use gpu::scene::{CapturedImage, GpuTimes, SceneCapture};
+use window_input::desktop::DesktopEvent;
+use window_input::events::{GamepadAxis, MouseButton};
+
+use super::game::{Game, GameOptions, Outcome};
+use super::input::{Binding, Control, WHEEL_NOTCH};
+use super::net::{Connection, HostOptions, JoinOptions, Role};
+use super::overlay::Overlay;
+use super::project::Project;
+use super::run::{Source, print_log};
+use super::show::Show;
+use super::sound::SoundCommand;
+use super::state::STEP;
+
+/// Images drawn before one that is kept, for what builds up over several.
+const WARM_UP: usize = 4;
+/// The address of the first computer in the network of a rehearsal.
+const SERVER: u16 = 1;
+const JOIN_STEPS: u32 = 1_800;
+const FIGURE_STEPS: u32 = 120;
+/// Steps that a single instruction may take, which is an hour.
+const MOST_STEPS: u32 = 216_000;
+/// How long somebody may take to go somewhere, and how near that is, in metres.
+const GO_STEPS: u32 = 1_800;
+const ARRIVED: f32 = 0.15;
+/// Movements of the mouse to turn the camera, the steps after each, and the angle that is enough.
+const AIM_TRIES: u32 = 40;
+const AIM_SETTLES: u32 = 4;
+const AIMED: f32 = 0.01;
+
+/// One line of a rehearsal.
+#[derive(Clone, Debug, PartialEq)]
+enum Act {
+    Wait(u32),
+    /// Until a check is true, for this many steps at most.
+    Until(u32, Check),
+    Expect(Check),
+    Hold(Binding, f32),
+    LetGo(Binding),
+    Tap(Binding),
+    /// The mouse while the window holds it.
+    Look(f32, f32),
+    Point(i32, i32),
+    Click(i32, i32),
+    /// Clicks on the part of a menu with this text or key.
+    Press(String),
+    Type(String),
+    /// Walks an entity to a place on the ground with the left stick. The stick goes along the axes
+    /// of the world, or of the camera.
+    Go {
+        name: String,
+        to: [f32; 2],
+        by_camera: bool,
+    },
+    /// Turns the camera towards a place with the mouse.
+    Aim([f32; 3]),
+    Size(u32, u32),
+    Picture(PathBuf),
+    Show(String),
+    /// Steps whose cost is printed. With `true` each is drawn, too.
+    Measure(u32, bool),
+    /// Nobody plays at the computer that decides. Only as the first instruction.
+    Serve,
+    /// Somebody comes in from another computer.
+    Join(String),
+    Leave(String),
+    Network(Conditions),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Check {
+    Won,
+    Lost,
+    Playing,
+    Level(String),
+    There(String),
+    Gone(String),
+    /// A property of an entity and how it should compare with a value.
+    Property(String, String, Relation, String),
+    Heard(String),
+    /// A menu or display of that name is open.
+    Open(String),
+    Closed(String),
+    /// These words are somewhere on the screen.
+    Reads(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Relation {
+    Is,
+    IsNot,
+    Above,
+    Below,
+}
+
+/// What a rehearsal came to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rehearsed {
+    pub level: String,
+    pub steps: u64,
+    pub pictures: usize,
+    pub outcome: Outcome,
+    pub checksum: u64,
+}
+
+impl std::fmt::Display for Rehearsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "rehearsed level={} steps={} pictures={} outcome={} checksum={:016x}",
+            self.level,
+            self.steps,
+            self.pictures,
+            match &self.outcome {
+                Outcome::Playing => "playing",
+                Outcome::Won(_) => "won",
+                Outcome::Lost(_) => "lost",
+            },
+            self.checksum
+        )
+    }
+}
+
+/// Splits a line into words. Quotes keep spaces, and `#` begins a remark.
+fn words(line: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut rest = line.trim_start();
+    while !rest.is_empty() && !rest.starts_with('#') {
+        let end;
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let close = quoted.find('"').ok_or("a quote is not closed")?;
+            out.push(quoted[..close].to_owned());
+            end = close + 2;
+        } else {
+            end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            out.push(rest[..end].to_owned());
+        }
+        rest = rest[end..].trim_start();
+    }
+    Ok(out)
+}
+
+fn number<T: std::str::FromStr>(word: &str) -> Result<T, String> {
+    word.parse()
+        .map_err(|_| format!("`{word}` is not a number that fits here"))
+}
+
+fn steps(word: &str) -> Result<u32, String> {
+    let steps = number(word)?;
+    if steps > MOST_STEPS {
+        return Err(format!("{steps} steps are more than an hour"));
+    }
+    Ok(steps)
+}
+
+/// What the player can read, for messages.
+fn quoted<'a>(shown: impl IntoIterator<Item = &'a Shown>) -> String {
+    let words = shown.into_iter().filter(|shown| !shown.text.is_empty());
+    let words: Vec<String> = words.map(|shown| format!("`{}`", shown.text)).collect();
+    if words.is_empty() {
+        return "it is empty".to_owned();
+    }
+    format!("it has {}", words.join(", "))
+}
+
+impl Check {
+    fn parse(words: &[&str]) -> Result<Self, String> {
+        Ok(match words {
+            ["won"] => Self::Won,
+            ["lost"] => Self::Lost,
+            ["playing"] => Self::Playing,
+            ["level", name] => Self::Level((*name).to_owned()),
+            ["there", name] => Self::There((*name).to_owned()),
+            ["gone", name] => Self::Gone((*name).to_owned()),
+            ["heard", sound] => Self::Heard((*sound).to_owned()),
+            ["open", name] => Self::Open((*name).to_owned()),
+            ["closed", name] => Self::Closed((*name).to_owned()),
+            ["reads", text] => Self::Reads((*text).to_owned()),
+            [name, key, relation, value] => {
+                let relation = match *relation {
+                    "=" => Relation::Is,
+                    "!=" => Relation::IsNot,
+                    ">" => Relation::Above,
+                    "<" => Relation::Below,
+                    other => return Err(format!("`{other}` is not one of = != > <")),
+                };
+                if matches!(relation, Relation::Above | Relation::Below) {
+                    number::<f64>(value)?;
+                }
+                let own = |text: &str| text.to_owned();
+                Self::Property(own(name), own(key), relation, own(value))
+            }
+            _ => {
+                return Err(
+                    "expected won, lost, playing, level NAME, there NAME, gone NAME, heard SOUND, \
+                     open MENU, closed MENU, reads TEXT or NAME KEY = VALUE"
+                        .to_owned(),
+                );
+            }
+        })
+    }
+
+    /// Why it is not true.
+    fn fails(&self, game: &Game, heard: &[String]) -> Option<String> {
+        let is_open = |name: &str| {
+            let screen = game.world().screen();
+            screen.is_open(name) || screen.menu().is_some_and(|(menu, _)| menu == name)
+        };
+        let outcome = |right: bool| (!right).then(|| format!("it is {:?}", game.outcome()));
+        match self {
+            Self::Won => outcome(matches!(game.outcome(), Outcome::Won(_))),
+            Self::Lost => outcome(matches!(game.outcome(), Outcome::Lost(_))),
+            Self::Playing => outcome(game.outcome() == Outcome::Playing),
+            Self::Level(name) => {
+                let now = game.level_name();
+                (now != name).then(|| format!("the level is `{now}`"))
+            }
+            Self::There(name) => {
+                let found = find(game, name);
+                found.is_none().then(|| format!("there is no `{name}`"))
+            }
+            Self::Gone(name) => {
+                let found = find(game, name);
+                found.is_some().then(|| format!("`{name}` is there"))
+            }
+            Self::Heard(sound) => {
+                let found = heard.contains(sound);
+                (!found).then(|| format!("no `{sound}` since the last time, only {heard:?}"))
+            }
+            Self::Open(name) => (!is_open(name)).then(|| format!("`{name}` is not open")),
+            Self::Closed(name) => is_open(name).then(|| format!("`{name}` is open")),
+            Self::Reads(text) => {
+                let all = game.world().screen().ui().shown();
+                let found = all.iter().any(|shown| shown.text.contains(text));
+                (!found).then(|| format!("`{text}` is nowhere on the screen: {}", quoted(&all)))
+            }
+            Self::Property(name, key, relation, value) => {
+                let Some(id) = find(game, name) else {
+                    return Some(format!("there is no `{name}`"));
+                };
+                let now = value_of(game, id, key);
+                let says = |text: Option<&String>| text.is_some_and(|text| text == value);
+                let far = |above: bool| {
+                    let limit: f64 = value.parse().unwrap_or(f64::NAN);
+                    let now = now.as_ref().and_then(|text| text.parse::<f64>().ok());
+                    now.is_some_and(|now| if above { now > limit } else { now < limit })
+                };
+                let right = match relation {
+                    Relation::Is => says(now.as_ref()),
+                    Relation::IsNot => !says(now.as_ref()),
+                    Relation::Above => far(true),
+                    Relation::Below => far(false),
+                };
+                let now = now.unwrap_or_else(|| "nothing".to_owned());
+                (!right).then(|| format!("{key} of `{name}` is {now}"))
+            }
+        }
+    }
+}
+
+/// A property as text, or `x`, `y` and `z` of the place, `speed` and `broken`, unless the entity has
+/// properties of that name.
+fn value_of(game: &Game, id: EntityId, key: &str) -> Option<String> {
+    let world = game.world();
+    if let Some(value) = world.property(id, key) {
+        return Some(match value {
+            ScriptValue::Text(text) => text,
+            ScriptValue::Number(number) => number.to_string(),
+            ScriptValue::Bool(value) => value.to_string(),
+            other => other.to_json().ok()?,
+        });
+    }
+    let place = world.transform(id)?.translation;
+    let number = match key {
+        "x" => place.x,
+        "y" => place.y,
+        "z" => place.z,
+        "speed" => world.velocity(id)?.length(),
+        "broken" => game_script::BreakHost::broken(world, id)?,
+        _ => return None,
+    };
+    Some(number.to_string())
+}
+
+impl Act {
+    fn parse(line: &str) -> Result<Option<Self>, String> {
+        let words = words(line)?;
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        Ok(Some(match words[..] {
+            [] => return Ok(None),
+            ["wait", count] => Self::Wait(steps(count)?),
+            ["until", count, ref check @ ..] => Self::Until(steps(count)?, Check::parse(check)?),
+            ["expect", ref check @ ..] => Self::Expect(Check::parse(check)?),
+            ["hold", control] => Self::Hold(held(control)?, 1.0),
+            ["hold", control, value] => {
+                let value: f32 = number(value)?;
+                if !(-1.0..=1.0).contains(&value) {
+                    return Err("a stick goes from -1 to 1".to_owned());
+                }
+                Self::Hold(held(control)?, value)
+            }
+            ["let", "go", control] => Self::LetGo(held(control)?),
+            ["tap", control] => Self::Tap(Binding::parse(control)?),
+            ["look", x, y] => Self::Look(number(x)?, number(y)?),
+            ["point", x, y] => Self::Point(number(x)?, number(y)?),
+            ["click", x, y] => Self::Click(number(x)?, number(y)?),
+            ["go", name, x, z, ref rest @ ..] => Self::Go {
+                name: name.to_owned(),
+                to: [number(x)?, number(z)?],
+                by_camera: match rest {
+                    [] => false,
+                    ["by", "camera"] => true,
+                    _ => return Err("after the place only `by camera` can follow".to_owned()),
+                },
+            },
+            ["aim", x, y, z] => Self::Aim([number(x)?, number(y)?, number(z)?]),
+            ["press", name] => Self::Press(name.to_owned()),
+            ["type", text] => Self::Type(text.to_owned()),
+            ["size", width, height] => {
+                let (width, height) = (number(width)?, number(height)?);
+                if !(16..=7680).contains(&width) || !(16..=4320).contains(&height) {
+                    return Err("pictures are from 16 to 7680 wide and 16 to 4320 high".to_owned());
+                }
+                Self::Size(width, height)
+            }
+            ["picture", path] => Self::Picture(path.into()),
+            ["show", name] => Self::Show(name.to_owned()),
+            ["serve"] => Self::Serve,
+            ["join", name] => Self::Join(name.to_owned()),
+            ["leave", name] => Self::Leave(name.to_owned()),
+            ["network", conditions] => Self::Network(conditions.parse()?),
+            ["measure", count] => Self::Measure(steps(count)?.max(1), false),
+            ["measure", count, "drawn"] => Self::Measure(steps(count)?.max(1), true),
+            [first, ..] => return Err(format!("`{first}` is not an instruction, or lacks words")),
+        }))
+    }
+}
+
+/// A control that can be held.
+fn held(name: &str) -> Result<Binding, String> {
+    let binding = Binding::parse(name)?;
+    if binding.control.is_movement() {
+        return Err(format!("`{name}` cannot be held; use look or tap"));
+    }
+    Ok(binding)
+}
+
+/// An instruction with the number of its line and who carries it out, `None` for the first computer.
+type Line = (usize, Option<String>, Act);
+
+fn read(text: &str) -> Result<Vec<Line>, String> {
+    let mut out = Vec::<Line>::new();
+    let mut names = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let wrong = |e: String| format!("line {}: {e}", index + 1);
+        let (who, rest) = match line.split_once(": ") {
+            Some((who, rest)) if names.iter().any(|name| name == who.trim()) => {
+                (Some(who.trim().to_owned()), rest)
+            }
+            _ => (None, line),
+        };
+        let Some(act) = Act::parse(rest).map_err(wrong)? else {
+            continue;
+        };
+        match &act {
+            Act::Serve if !out.is_empty() => {
+                return Err(wrong("`serve` has to be the first instruction".to_owned()));
+            }
+            Act::Join(name) if names.contains(name) => {
+                return Err(wrong(format!("there was a `{name}` before")));
+            }
+            Act::Join(name) => names.push(name.clone()),
+            Act::Leave(name) if !names.contains(name) => {
+                return Err(wrong(format!("no `{name}` has joined")));
+            }
+            _ => {}
+        }
+        out.push((index + 1, who, act));
+    }
+    Ok(out)
+}
+
+struct Stage {
+    capture: SceneCapture,
+    show: Show,
+    overlay: Overlay,
+}
+
+/// A computer with somebody who plays, or the server.
+struct Seat {
+    /// Empty for the first.
+    name: String,
+    game: Game,
+    size: (u32, u32),
+    /// Sounds since the last check that asked for one.
+    heard: Vec<String>,
+    pointer: (i32, i32),
+    /// Opened for the first picture, so that rehearsals without any need no GPU.
+    stage: Option<Stage>,
+}
+
+impl Seat {
+    fn new(name: &str, project: Project, role: Role) -> Result<Self, String> {
+        let options = GameOptions {
+            role,
+            ..GameOptions::default()
+        };
+        let mut seat = Self {
+            name: name.to_owned(),
+            game: Game::new(project, options)?,
+            size: (1280, 720),
+            heard: Vec::new(),
+            pointer: (0, 0),
+            stage: None,
+        };
+        seat.resize(seat.size);
+        Ok(seat)
+    }
+
+    fn resize(&mut self, size: (u32, u32)) {
+        self.size = size;
+        self.game.set_window(size.0 as usize, size.1 as usize);
+    }
+}
+
+/// Computers that are connected in memory, so that the same rehearsal gives the same game.
+struct Network {
+    net: SimNet,
+    joined: u8,
+}
+
+struct Rehearsal<'a> {
+    source: Source<'a>,
+    seats: Vec<Seat>,
+    /// Who carries out the instruction.
+    at: usize,
+    network: Option<Network>,
+    steps: u64,
+    pictures: usize,
+}
+
+/// Plays the instructions of a file. A script error and an expectation that is not met end it.
+/// Nothing is saved.
+pub fn rehearse(source: Source<'_>, instructions: &Path) -> Result<Rehearsed, String> {
+    let name = instructions.display();
+    let text = std::fs::read_to_string(instructions).map_err(|e| format!("{name}: {e}"))?;
+    let acts = read(&text).map_err(|e| format!("{name}: {e}"))?;
+    let (project, _) = source.open(true)?;
+    let several = |act: &Act| matches!(act, Act::Serve | Act::Join(_));
+    let network = if acts.iter().any(|(_, _, act)| several(act)) {
+        Some(Network {
+            net: SimNet::new(1, Conditions::default()),
+            joined: 0,
+        })
+    } else {
+        None
+    };
+    let role = match &network {
+        None => Role::Alone,
+        Some(network) => {
+            let served = acts.first().is_some_and(|(_, _, act)| *act == Act::Serve);
+            Role::Host(HostOptions {
+                link: Box::new(network.net.link(SERVER)),
+                key: ServerKey::generate()?,
+                player: (!served).then(|| "Host".to_owned()),
+                settings: None,
+                seed: Some(1),
+            })
+        }
+    };
+    let mut rehearsal = Rehearsal {
+        source,
+        seats: vec![Seat::new("", project, role)?],
+        at: 0,
+        network,
+        steps: 0,
+        pictures: 0,
+    };
+    for (line, who, act) in acts {
+        let done = rehearsal.take_seat(who.as_deref());
+        let done = done.and_then(|()| rehearsal.act(act));
+        done.map_err(|e| format!("{name}: line {line}, step {}: {e}", rehearsal.steps))?;
+    }
+    let game = &rehearsal.seats[0].game;
+    Ok(Rehearsed {
+        level: game.level_name().to_owned(),
+        steps: rehearsal.steps,
+        pictures: rehearsal.pictures,
+        outcome: game.outcome(),
+        checksum: game.checksum(),
+    })
+}
+
+/// The entity of a name. `me` is what belongs to whoever plays there and hangs on nothing else.
+fn find(game: &Game, name: &str) -> Option<EntityId> {
+    let world = game.world();
+    if name != "me" {
+        return world.find_by_name(name);
+    }
+    let me = world.local_player()?;
+    let all = world.entities().iter();
+    let mine = all.filter(|(id, entity)| entity.parent.is_none() && world.owner(*id) == Some(me));
+    mine.map(|(id, _)| id).min()
+}
+
+impl Rehearsal<'_> {
+    fn take_seat(&mut self, who: Option<&str>) -> Result<(), String> {
+        let who = who.unwrap_or_default();
+        let at = self.seats.iter().position(|seat| seat.name == who);
+        self.at = at.ok_or_else(|| format!("`{who}` has left"))?;
+        Ok(())
+    }
+
+    fn game(&self) -> &Game {
+        &self.seats[self.at].game
+    }
+
+    fn game_mut(&mut self) -> &mut Game {
+        &mut self.seats[self.at].game
+    }
+
+    fn join(&mut self, name: &str) -> Result<(), String> {
+        let network = self.network.as_mut().ok_or("nobody can join here")?;
+        let server = self.seats[0].game.server_address();
+        let (server, key) = server.ok_or("nobody can join here")?;
+        network.joined += 1;
+        let role = Role::Join(JoinOptions {
+            link: Box::new(network.net.link(SERVER + u16::from(network.joined))),
+            server,
+            key: Some(key),
+            name: name.to_owned(),
+            secret: [network.joined; 32],
+            seed: Some(1 + u64::from(network.joined)),
+        });
+        let (project, _) = self.source.open(false)?;
+        self.seats.push(Seat::new(name, project, role)?);
+        let mut playing = 0;
+        for _ in 0..JOIN_STEPS {
+            self.step()?;
+            let Some(game) = self.seats.last().map(|seat| &seat.game) else {
+                break;
+            };
+            match game.connection() {
+                // Their figure comes a little later. Some games have none.
+                Connection::Playing if playing == FIGURE_STEPS || find(game, "me").is_some() => {
+                    return Ok(());
+                }
+                Connection::Playing => playing += 1,
+                Connection::Ended(why) => return Err(format!("`{name}` could not join: {why}")),
+                _ => {}
+            }
+        }
+        Err(format!(
+            "`{name}` is still joining after {JOIN_STEPS} steps"
+        ))
+    }
+
+    fn leave(&mut self, name: &str) -> Result<(), String> {
+        self.take_seat(Some(name))?;
+        self.game_mut().leave();
+        self.step()?;
+        self.seats.remove(self.at);
+        self.at = 0;
+        Ok(())
+    }
+
+    /// A step for everybody.
+    fn step(&mut self) -> Result<(), String> {
+        self.steps += 1;
+        for seat in &mut self.seats {
+            let who = match seat.name.as_str() {
+                "" => String::new(),
+                name => format!("{name}: "),
+            };
+            seat.game.frame(STEP).map_err(|e| format!("{who}{e}"))?;
+            print_log(&mut seat.game, &who);
+            if let Some(fault) = seat.game.take_faults().first() {
+                return Err(format!("{who}{fault}"));
+            }
+            for command in seat.game.take_sounds() {
+                if let SoundCommand::Start(_, voice) = command {
+                    seat.heard.push(voice.sound);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn act(&mut self, act: Act) -> Result<(), String> {
+        match act {
+            Act::Wait(count) => {
+                for _ in 0..count {
+                    self.step()?;
+                }
+            }
+            Act::Until(count, check) => {
+                for _ in 0..count {
+                    if check
+                        .fails(self.game(), &self.seats[self.at].heard)
+                        .is_none()
+                    {
+                        break;
+                    }
+                    self.step()?;
+                }
+                self.expect(&check)
+                    .map_err(|e| format!("after {count} steps {e}"))?;
+            }
+            Act::Expect(check) => self.expect(&check)?,
+            Act::Hold(binding, value) => self.control(binding, Some(value)),
+            Act::LetGo(binding) => self.control(binding, None),
+            Act::Tap(binding) => {
+                self.control(binding, Some(1.0));
+                self.step()?;
+                self.control(binding, None);
+                self.step()?;
+            }
+            Act::Look(dx, dy) => self.game_mut().event(&DesktopEvent::MouseMotion { dx, dy }),
+            Act::Point(x, y) => self.point(x, y),
+            Act::Press(name) => {
+                let mut all = self.game().world().screen().ui().shown();
+                all.retain(|shown| shown.usable);
+                let named = |shown: &&Shown| {
+                    shown.text == name || shown.key.as_deref() == Some(name.as_str())
+                };
+                let Some(found) = all.iter().find(named) else {
+                    let have = quoted(&all);
+                    return Err(format!("nothing to press is called `{name}`: {have}"));
+                };
+                let [x, y] = found.at.map(|at| at.round() as i32);
+                self.act(Act::Click(x, y))?;
+            }
+            Act::Click(x, y) => {
+                self.point(x, y);
+                self.step()?;
+                let left = Binding {
+                    control: Control::Mouse(MouseButton::Left),
+                    reversed: false,
+                };
+                self.act(Act::Tap(left))?;
+            }
+            Act::Type(text) => {
+                for letter in text.chars() {
+                    self.game_mut().event(&DesktopEvent::Char(letter));
+                    self.step()?;
+                }
+            }
+            Act::Go {
+                name,
+                to,
+                by_camera,
+            } => self.go(&name, to, by_camera)?,
+            Act::Aim(at) => self.aim(Vec3::from_array(at))?,
+            Act::Size(width, height) => self.seats[self.at].resize((width, height)),
+            Act::Serve => {}
+            Act::Join(name) => self.join(&name)?,
+            Act::Leave(name) => self.leave(&name)?,
+            Act::Network(conditions) => {
+                let network = self.network.as_ref();
+                let network = network.ok_or("nobody joins here, so there is no network")?;
+                network.net.set(conditions);
+            }
+            Act::Picture(path) => self.picture(&path)?,
+            Act::Show(name) => println!("{}", self.describe(&name)),
+            Act::Measure(count, drawn) => self.measure(count, drawn)?,
+        }
+        Ok(())
+    }
+
+    fn stick(&mut self, x: f32, y: f32) {
+        for (axis, value) in [(GamepadAxis::LeftX, x), (GamepadAxis::LeftY, y)] {
+            let binding = Binding {
+                control: Control::PadAxis(axis),
+                reversed: false,
+            };
+            self.control(binding, Some(value));
+        }
+    }
+
+    /// Ends early when the level or the outcome changes.
+    fn go(&mut self, name: &str, [x, z]: [f32; 2], by_camera: bool) -> Result<(), String> {
+        let level = self.game().level_name().to_owned();
+        let outcome = self.game().outcome();
+        let mut left = f32::INFINITY;
+        for _ in 0..GO_STEPS {
+            let world = self.game().world();
+            let id = find(self.game(), name);
+            let at = id.and_then(|id| world.transform(id));
+            let at = at.ok_or_else(|| format!("there is no `{name}`"))?;
+            let way = Vec3::new(x - at.translation.x, 0.0, z - at.translation.z);
+            left = way.length();
+            if left < ARRIVED {
+                break;
+            }
+            let way = way * (1.0 / left);
+            let ahead = match by_camera {
+                true => {
+                    let ahead = self.game().picture().view.forward;
+                    let flat = Vec3::new(ahead.x, 0.0, ahead.z).try_normalize_scaled();
+                    flat.ok_or("the camera looks straight down, so it has no way ahead")?
+                }
+                false => Vec3::new(0.0, 0.0, -1.0),
+            };
+            // To the right is where x goes when looking along -z.
+            let right = Vec3::new(-ahead.z, 0.0, ahead.x);
+            self.stick(way.dot(right), -way.dot(ahead));
+            self.step()?;
+            if self.game().level_name() != level || self.game().outcome() != outcome {
+                left = 0.0;
+                break;
+            }
+        }
+        self.stick(0.0, 0.0);
+        self.step()?;
+        if left < ARRIVED {
+            Ok(())
+        } else {
+            Err(format!("`{name}` did not get there, {left:.2} m are left"))
+        }
+    }
+
+    /// Finds out by itself how far the camera turns for a pixel, and in which direction.
+    fn aim(&mut self, at: Vec3) -> Result<(), String> {
+        let angles = |game: &Game| {
+            let view = game.picture().view;
+            let to = (at - view.eye).normalize();
+            let turned = view.forward.x.atan2(-view.forward.z);
+            let wanted = to.x.atan2(-to.z);
+            let around = (wanted - turned + PI).rem_euclid(TAU) - PI;
+            let up = to.y.clamp(-1.0, 1.0).asin() - view.forward.y.clamp(-1.0, 1.0).asin();
+            [around, up]
+        };
+        // Pixels for a radian: around to the right, and up.
+        let mut gain = [300.0_f32, -300.0];
+        let mut before = angles(self.game());
+        for _ in 0..AIM_TRIES {
+            if before.iter().all(|off| off.abs() < AIMED) {
+                return Ok(());
+            }
+            // Not all at once, because the camera may follow with a delay.
+            let moved: [f32; 2] = std::array::from_fn(|i| {
+                let most = before[i].clamp(-0.5, 0.5);
+                (most * gain[i]).clamp(-400.0, 400.0)
+            });
+            self.act(Act::Look(moved[0], moved[1]))?;
+            for _ in 0..AIM_SETTLES {
+                self.step()?;
+            }
+            let now = angles(self.game());
+            for i in 0..2 {
+                let turned = before[i] - now[i];
+                if turned.abs() > 0.02 {
+                    gain[i] = (moved[i] / turned).clamp(-5_000.0, 5_000.0);
+                }
+            }
+            before = now;
+        }
+        let [around, up] = before.map(f32::to_degrees);
+        Err(format!(
+            "the camera did not get there, {around:.1} degrees around and {up:.1} up are left"
+        ))
+    }
+
+    fn expect(&mut self, check: &Check) -> Result<(), String> {
+        let wrong = check.fails(self.game(), &self.seats[self.at].heard);
+        if matches!(check, Check::Heard(_)) {
+            self.seats[self.at].heard.clear();
+        }
+        wrong.map_or(Ok(()), Err)
+    }
+
+    fn point(&mut self, x: i32, y: i32) {
+        self.seats[self.at].pointer = (x, y);
+        self.game_mut().event(&DesktopEvent::MouseMove {
+            x,
+            y,
+            lbutton: false,
+            rbutton: false,
+            mbutton: false,
+            shift: false,
+            t0_us: 0,
+        });
+    }
+
+    /// Presses or moves a control, or lets it go.
+    fn control(&mut self, binding: Binding, value: Option<f32>) {
+        let down = value.is_some();
+        let pointer = self.seats[self.at].pointer;
+        let signed = value.unwrap_or(0.0) * if binding.reversed { -1.0 } else { 1.0 };
+        let event = match binding.control {
+            Control::Key(vk) if down => DesktopEvent::KeyDown {
+                vk,
+                is_repeat: false,
+                ctrl: false,
+                shift: false,
+                t0_us: 0,
+            },
+            Control::Key(vk) => DesktopEvent::KeyUp { vk },
+            Control::Mouse(button) => DesktopEvent::MouseButton {
+                button,
+                down,
+                x: pointer.0,
+                y: pointer.1,
+                shift: false,
+                t0_us: 0,
+            },
+            Control::Pad(button) => DesktopEvent::GamepadButton {
+                gamepad: 0,
+                button,
+                down,
+                t0_us: 0,
+            },
+            Control::PadAxis(axis) => DesktopEvent::GamepadAxis {
+                gamepad: 0,
+                axis,
+                value: (signed * f32::from(i16::MAX)) as i16,
+                normalized: signed,
+                t0_us: 0,
+            },
+            Control::Wheel if down => DesktopEvent::MouseWheel {
+                delta: (signed * WHEEL_NOTCH) as i16,
+            },
+            Control::MouseX if down => DesktopEvent::MouseMotion {
+                dx: signed * 100.0,
+                dy: 0.0,
+            },
+            Control::MouseY if down => DesktopEvent::MouseMotion {
+                dx: 0.0,
+                dy: signed * 100.0,
+            },
+            Control::Wheel | Control::MouseX | Control::MouseY => return,
+        };
+        self.game_mut().event(&event);
+    }
+
+    fn describe(&self, name: &str) -> String {
+        let world = self.game().world();
+        let Some(id) = find(self.game(), name) else {
+            return format!("there is no `{name}`");
+        };
+        let mut out = format!("`{name}` (entity {id})");
+        if let Some(at) = world.transform(id) {
+            let [x, y, z] = at.translation.to_array();
+            let _ = write!(out, " at {x:.3} {y:.3} {z:.3}");
+        }
+        if let Some(velocity) = world.velocity(id) {
+            let [x, y, z] = velocity.to_array();
+            let _ = write!(out, ", moving {x:.2} {y:.2} {z:.2}");
+        }
+        if let Some(broken) = game_script::BreakHost::broken(world, id) {
+            let _ = write!(out, ", broken {broken:.2}");
+        }
+        if let Some(entity) = world.entities().get(id) {
+            for key in entity.properties.keys() {
+                let value = value_of(self.game(), id, key).unwrap_or_default();
+                let _ = write!(out, "\n  {key} = {value}");
+            }
+        }
+        out
+    }
+
+    fn picture(&mut self, path: &Path) -> Result<(), String> {
+        let mut image = None;
+        for _ in 0..WARM_UP {
+            image = Some(self.draw()?);
+        }
+        if let Some(image) = image {
+            let (width, height) = self.seats[self.at].size;
+            let mut rgba = image.rgba;
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+            let data = mediaio::export_rgba_png_bytes(width, height, &rgba)?;
+            if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(folder)
+                    .map_err(|e| format!("{}: {e}", folder.display()))?;
+            }
+            std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()))?;
+            self.pictures += 1;
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self) -> Result<CapturedImage, String> {
+        let wrong = |e: gpu::GpuError| format!("the picture: {e}");
+        let seconds = self.steps as f32 * STEP as f32;
+        let seat = &mut self.seats[self.at];
+        let stage = match &mut seat.stage {
+            Some(stage) => stage,
+            empty => empty.insert(Stage {
+                capture: SceneCapture::new().map_err(wrong)?,
+                show: Show::default(),
+                overlay: Overlay::default(),
+            }),
+        };
+        let (width, height) = seat.size;
+        let game = &seat.game;
+        let ctx = stage.capture.renderer().context().clone();
+        let format = stage.capture.format();
+        stage.show.sync(game, stage.capture.renderer_mut())?;
+        let (capture, overlay) = (&mut stage.capture, &mut stage.overlay);
+        let drawn = stage.show.frame(&game.picture(), seconds, |frame| {
+            capture.capture_with(frame, width, height, |image, size| {
+                overlay.draw(game, &ctx, format, image, size)
+            })
+        });
+        let notes = stage.show.take_notes().into_iter();
+        for note in notes.chain(stage.overlay.take_notes()) {
+            eprintln!("warning: {note}");
+        }
+        drawn.map_err(wrong)
+    }
+
+    /// Draws without menus and without waiting for the pixels, so that the GPU is as busy as in a
+    /// window. Otherwise it saves power and says that everything takes three times as long.
+    fn draw_unread(&mut self) -> Result<Option<GpuTimes>, String> {
+        let seconds = self.steps as f32 * STEP as f32;
+        let seat = &mut self.seats[self.at];
+        let Some(stage) = &mut seat.stage else {
+            return Ok(None);
+        };
+        let (width, height) = seat.size;
+        stage.show.sync(&seat.game, stage.capture.renderer_mut())?;
+        let capture = &mut stage.capture;
+        let picture = seat.game.picture();
+        let drawn = stage.show.frame(&picture, seconds, |frame| {
+            capture.draw(frame, width, height)
+        });
+        drawn.map_err(|e| format!("the picture: {e}"))?;
+        gpu::wait_idle(&capture.renderer().context().device);
+        Ok(capture.renderer_mut().take_gpu_times())
+    }
+
+    fn measure(&mut self, count: u32, drawn: bool) -> Result<(), String> {
+        let mut pictures = Vec::new();
+        if drawn {
+            // Loading is not what a player sees over and over.
+            for _ in 0..WARM_UP {
+                self.draw()?;
+            }
+        }
+        self.game_mut().count_costs(true);
+        for _ in 0..count {
+            self.step()?;
+            if drawn {
+                pictures.extend(self.draw_unread()?);
+            }
+        }
+        let report = self.game_mut().take_costs();
+        self.game_mut().count_costs(false);
+        println!("{report}");
+        let seat = &self.seats[self.at];
+        let Some(stage) = seat.stage.as_ref().filter(|_| drawn) else {
+            return Ok(());
+        };
+        let middle = |of: fn(&GpuTimes) -> f64| {
+            let mut all: Vec<f64> = pictures.iter().map(of).collect();
+            all.sort_by(f64::total_cmp);
+            let at = |share: f64| all.get(((all.len() as f64 - 1.0) * share) as usize);
+            [at(0.5), at(0.95)].map(|ms| ms.copied().unwrap_or(f64::NAN))
+        };
+        let (width, height) = seat.size;
+        let stats = stage.capture.renderer().stats();
+        let [median, most] = middle(|t| t.total_ms);
+        println!(
+            "{} pictures of {width} x {height}: the GPU took {median:.2} ms, 95 % below {most:.2} ms",
+            pictures.len()
+        );
+        let print = |name: &str, of: fn(&GpuTimes) -> f64| {
+            println!("  {:6.3} ms  {name}", middle(of)[0]);
+        };
+        print("shadows", |t| t.shadow_ms);
+        print("depth and ambient occlusion", |t| t.depth_ms);
+        print("scene", |t| t.scene_ms);
+        print("everything after", |t| t.post_ms);
+        println!("  {} triangles, {} draws", stats.triangles, stats.draws);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_can_say_who_does_it() {
+        let acts = read("serve\njoin \"Bo B\"\nBo B: hold w\nleave \"Bo B\"").unwrap();
+        assert_eq!(acts[2].1.as_deref(), Some("Bo B"));
+        assert!(matches!(acts[2].2, Act::Hold(..)));
+        for (text, part) in [
+            ("wait 1\nserve", "line 2: `serve` has to be the first"),
+            ("join Bo\njoin Bo", "line 2: there was a `Bo` before"),
+            ("leave Bo", "line 1: no `Bo` has joined"),
+            ("Bo: hold w", "line 1: `Bo:` is not an instruction"),
+            ("network fog=3", "line 1: there is no `fog`"),
+        ] {
+            let error = read(text).unwrap_err();
+            assert!(error.contains(part), "{error}");
+        }
+    }
+
+    #[test]
+    fn instructions_are_read_and_wrong_ones_are_named() {
+        let text = "# A remark\n\nwait 60\nhold w\nhold pad:left_x -0.5\nlet go w   # stop\n\
+                    tap mouse:wheel\nlook 30 -4\npicture \"out/my picture.png\"\n\
+                    until 90 there \"Big Door\"\nexpect Door open = true\nexpect Door x < 2.5\n";
+        let acts = read(text).unwrap();
+        assert_eq!(acts.len(), 10);
+        assert_eq!(acts[0], (3, None, Act::Wait(60)));
+        assert_eq!(acts[6].2, Act::Picture("out/my picture.png".into()));
+        let there = Check::There("Big Door".to_owned());
+        assert_eq!(acts[7].2, Act::Until(90, there));
+        for (line, part) in [
+            ("jump", "not an instruction"),
+            ("wait long", "not a number"),
+            ("wait 9999999", "an hour"),
+            ("hold hyper", "no control `hyper`"),
+            ("hold mouse:x", "cannot be held"),
+            ("hold pad:left_x 3", "-1 to 1"),
+            ("expect", "expected won"),
+            ("expect Door x ~ 3", "not one of"),
+            ("expect Door x > wide", "not a number"),
+            ("size 1 1", "from 16"),
+            ("press", "lacks words"),
+            ("go Me 1 2 by foot", "by camera"),
+            ("show \"Door", "not closed"),
+        ] {
+            let error = read(&format!("wait 1\n{line}")).unwrap_err();
+            assert!(
+                error.starts_with("line 2: ") && error.contains(part),
+                "{error}"
+            );
+        }
+    }
+}

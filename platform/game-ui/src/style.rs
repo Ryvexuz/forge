@@ -1,6 +1,6 @@
 //! What boxes and texts can look like, property by property.
 
-use crate::value::{Color, Value, color};
+use crate::value::{Color, Value, color, write_color};
 
 /// A length. Lengths are in units: a screen is 1080 units high, whatever its pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -36,6 +36,13 @@ macro_rules! words {
         pub enum $name { $($(#[$more])* $variant),+ }
 
         impl $name {
+            /// How scripts and files write them.
+            pub const WORDS: &[&str] = &[$($word),+];
+
+            const fn word(self) -> &'static str {
+                match self { $(Self::$variant => $word),+ }
+            }
+
             fn parse(value: &Value) -> Result<Self, String> {
                 match value.text()? {
                     $($word => Ok(Self::$variant),)+
@@ -422,6 +429,88 @@ impl Prop {
             _ => return None,
         };
         Some(parsed.map_err(|problem| format!("`{name}` {problem}")))
+    }
+}
+
+impl Size {
+    fn write(self) -> Value {
+        match self {
+            Self::Auto => Value::Text("auto".to_owned()),
+            Self::Units(v) => Value::Number(v),
+            Self::Share(v) => Value::Text(format!("{}%", v * 100.0)),
+        }
+    }
+}
+
+impl Shadow {
+    fn write(&self) -> Value {
+        let [x, y] = self.offset;
+        let mut list = vec![write_color(self.color)];
+        list.extend([self.blur, x, y].map(Value::Number));
+        Value::List(list)
+    }
+}
+
+impl Fill {
+    fn write(&self) -> Value {
+        if self.from == self.to {
+            return write_color(self.from);
+        }
+        let [from, to] = [self.from, self.to].map(write_color);
+        Value::List(vec![from, to, Value::Number(self.angle)])
+    }
+}
+
+impl Prop {
+    /// Its name and value as [`Self::parse`] reads them. `None` for [`Self::At`], which nobody
+    /// writes.
+    pub fn write(&self) -> Option<(&'static str, Value)> {
+        let word = |word: &str| Value::Text(word.to_owned());
+        let list = |list: &[f32]| Value::List(list.iter().copied().map(Value::Number).collect());
+        Some(match self {
+            Self::Width(v) => ("width", v.write()),
+            Self::Height(v) => ("height", v.write()),
+            Self::MinWidth(v) => ("min_width", v.write()),
+            Self::MinHeight(v) => ("min_height", v.write()),
+            Self::MaxWidth(v) => ("max_width", v.write()),
+            Self::MaxHeight(v) => ("max_height", v.write()),
+            Self::Aspect(v) => ("aspect", Value::Number(*v)),
+            Self::Grow(v) => ("grow", Value::Number(*v)),
+            Self::Shrink(v) => ("shrink", Value::Number(*v)),
+            Self::Margin(v) => ("margin", list(v)),
+            Self::Padding(v) => ("padding", list(v)),
+            Self::Gap(v) => ("gap", list(v)),
+            Self::Align(v) => ("align", word(v.word())),
+            Self::Justify(v) => ("justify", word(v.word())),
+            Self::AlignSelf(v) => ("align_self", word(v.word())),
+            Self::Wrap(v) => ("wrap", Value::Flag(*v)),
+            Self::At(_) => return None,
+            Self::Edge(edge, v) => (*["left", "top", "right", "bottom"].get(*edge)?, v.write()),
+            Self::Clip(v) => ("clip", Value::Flag(*v)),
+            Self::Background(v) => ("background", v.write()),
+            Self::Border(v) => ("border", Value::Number(*v)),
+            Self::BorderColor(v) => ("border_color", write_color(*v)),
+            Self::Radius(v) => ("radius", list(v)),
+            Self::Shadow(v) => ("shadow", v.write()),
+            Self::Opacity(v) => ("opacity", Value::Number(*v)),
+            Self::Offset(v) => ("offset", list(v)),
+            Self::Scale(v) => ("scale", Value::Number(*v)),
+            Self::Rotate(v) => ("rotate", Value::Number(*v)),
+            Self::Accent(v) => ("accent", write_color(*v)),
+            Self::Transition(v) => ("transition", Value::Number(*v)),
+            Self::Ease(v) => ("ease", word(v.word())),
+            Self::Through(v) => ("through", Value::Flag(*v)),
+            Self::Color(v) => ("color", write_color(*v)),
+            Self::TextSize(v) => ("text_size", Value::Number(*v)),
+            Self::Weight(v) => ("weight", Value::Number(f32::from(*v))),
+            Self::Italic(v) => ("italic", Value::Flag(*v)),
+            Self::Font(v) => ("font", word(v)),
+            Self::Outline(v) => ("outline", Value::Number(*v)),
+            Self::OutlineColor(v) => ("outline_color", write_color(*v)),
+            Self::TextShadow(v) => ("text_shadow", v.write()),
+            Self::TextAlign(v) => ("text_align", word(v.word())),
+            Self::TextWrap(v) => ("text_wrap", Value::Flag(*v)),
+        })
     }
 }
 

@@ -89,6 +89,13 @@ pub struct Geometry {
     pub triangles: Vec<[u32; 3]>,
     /// The area type of each triangle. Empty means all are [`GROUND`].
     pub areas: Vec<u8>,
+    /// The triangles close a convex body, such as a box or a ball, and nothing walks inside
+    /// it. Its faces alone do not say so: without this, a box higher than an agent has ground
+    /// within it.
+    pub solid: bool,
+    /// Which body each triangle belongs to, in ascending order, if a `solid` geometry is made of
+    /// several, such as the pieces of a broken wall. Empty for one.
+    pub bodies: Vec<u32>,
 }
 
 /// An upright prism that gives the ground inside it an area type, or takes it

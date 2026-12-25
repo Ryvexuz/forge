@@ -25,8 +25,8 @@ use super::clock::Clock;
 use super::party::{Acting, NewCall, Party};
 use super::server::start_of;
 use super::state::{
-    EntityState, GraphKey, Motion, MotionBody, Names, Prop, Read, Step, read_id, read_motion,
-    read_name, read_state,
+    EntityState, GraphKey, Motion, MotionBody, Names, Place, Prop, Read, Step, read_id,
+    read_motion, read_name, read_state,
 };
 use super::wire::{
     Command, Commands, EffectLine, FromPlayer, FromServer, Loose, MAX_COMMANDS, SnapshotHead,
@@ -46,6 +46,8 @@ const MOST_WAITING: usize = 1024;
 const CALL_WAITS: f64 = 120.0;
 /// Seconds after which an animation graph is not told of a trigger any more.
 const TRIGGER_WAITS: f64 = 1.0;
+/// Steps after which something that broke is no news any more, but was found like that.
+const NEWS_STAYS: f64 = 60.0;
 /// Whatever moves more metres than this in a step was put there and did not walk.
 const LEAP: f32 = 3.0;
 /// Differences that are not worth a correction: metres, and metres per second.
@@ -133,6 +135,32 @@ impl Known {
             from.rotation.slerp(to.rotation, part),
             from.scale.lerp(to.scale, part),
         )
+    }
+
+    /// Where the parts of something broken are at that time, or `None` if they are where they were
+    /// `shown`. Those that were not there then jump.
+    fn parts(&self, view: f64) -> Option<BTreeMap<usize, (Transform, bool)>> {
+        let (now, next) = self.around(view);
+        let now = now.apart.as_ref()?;
+        let next = next.and_then(|(next, part)| Some((next.apart.as_ref()?, part)));
+        let before = self.shown.apart.as_ref();
+        let moves = next.is_some_and(|(next, _)| next.parts != now.parts);
+        if !moves && before.is_some_and(|before| before.parts == now.parts) {
+            return None;
+        }
+        let far = LEAP * self.gap(view);
+        let place = |(piece, place): (&u32, &Place)| {
+            let from = place.transform();
+            let to = next.and_then(|(next, part)| Some((next.parts.get(piece)?.transform(), part)));
+            let to = to.filter(|(to, _)| (to.translation - from.translation).length() <= far);
+            let at = to.map_or(from, |(to, part)| {
+                let middle = from.translation.lerp(to.translation, part);
+                Transform::new(middle, from.rotation.slerp(to.rotation, part), Vec3::ONE)
+            });
+            let new = before.is_none_or(|before| !before.parts.contains_key(piece));
+            (*piece as usize, (at, new))
+        };
+        Some(now.parts.iter().map(place).collect())
     }
 
     /// Steps between the samples around `view`.
@@ -1192,6 +1220,7 @@ impl Client {
 
         let mut moved: Vec<(usize, EntityId, Transform, bool)> = Vec::new();
         let mut told: Vec<(EntityId, Rc<EntityState>, Rc<EntityState>)> = Vec::new();
+        let mut parts = Vec::new();
         for (id, known) in &mut self.known {
             let new = made.contains(id);
             if !known.busy && !new || !world.exists(*id) {
@@ -1206,6 +1235,10 @@ impl Client {
                 };
                 told.push((*id, before, state.clone()));
             }
+            if new {
+                known.shown = known.start.clone();
+            }
+            parts.extend(known.parts(view).map(|parts| (*id, parts)));
             if !world.party.predicted.contains(id) {
                 let place = known.place(view);
                 let old = world
@@ -1240,6 +1273,9 @@ impl Client {
         moved.sort_by_key(|(depth, id, _, _)| (*depth, *id));
         for (_, id, place, jump) in moved {
             world.put(id, place, jump)?;
+        }
+        for (id, parts) in parts {
+            world.bodies.guide(id, &parts)?;
         }
         Ok(())
     }
@@ -1318,6 +1354,10 @@ impl Client {
             if let Some(animation) = world.animations.get_mut(&id) {
                 animation.advance(late);
             }
+        }
+        if let Some(apart) = now.apart.as_ref().filter(|_| now.apart != before.apart) {
+            let late = self.clock.view - f64::from(apart.since);
+            world.come_apart_as_told(id, apart, before.apart.as_deref(), late > NEWS_STAYS)?;
         }
         for gone in now.missing.difference(&before.missing) {
             remove(world, scripts, *gone);

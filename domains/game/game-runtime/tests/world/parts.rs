@@ -14,7 +14,7 @@ use crate::graphs::{self, GRAPH, MODEL, MOVES};
 use crate::support::{Folder, key_and_door, position, start, step, wait};
 
 /// Goes where the property `way` says.
-const WALKER: &str = r#"
+pub const WALKER: &str = r#"
 function control(dt)
     local way = entity:get("way") or vector.zero
     entity.velocity = way + vector.create(0, entity.velocity.y, 0)
@@ -22,7 +22,7 @@ end
 "#;
 
 /// The ground is made of plates that are a square each, along x. A walker stands on it.
-fn plates(world: &str, rest: &str) -> String {
+pub fn plates(world: &str, rest: &str) -> String {
     let mut text = format!(
         "world\n  size 4000 100 100\n  {world}\n\
          entity 1 \"Walker\"\n  position 8 0 8\n  always\n  \
@@ -67,7 +67,7 @@ impl Case {
     }
 }
 
-fn walk(game: &mut Game, metres: f32) {
+pub fn walk(game: &mut Game, metres: f32) {
     let speed = 40.0;
     let id = game.world().find_by_name("Walker").unwrap();
     let from = position(game, "Walker").x;

@@ -9,6 +9,7 @@
 //! property 21 "open" true
 //! script 21 812736418273
 //! state 21 "visits" 3
+//! broken 21 90af31bc 4253…
 //! ```
 //!
 //! Lines after `world` belong to that level, those after `group` to that group. Numbers are ids of
@@ -21,10 +22,14 @@ use std::sync::Arc;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use game_script::{AnimationRequest, EntityId, GraphValue, KeptScript, ScriptValue};
+use game_script::{
+    AnimationRequest, EntityId, GraphValue, KeptScript, ScriptValue, WalkOptions, WalkTarget,
+};
 
+use super::breaking::BrokenState;
 use super::kept::{Kept, Member};
 use super::saves::{line, read_line};
+use super::walk::{GoalTo, WalkGoal};
 
 /// Ids in a line, which keeps the lines readable.
 const IDS: usize = 1_000;
@@ -67,6 +72,9 @@ impl Memory {
                     for (name, value) in &script.state {
                         *out += &format!("state {id} {}", line(name, value)?);
                     }
+                }
+                if let Some(broken) = &one.broken {
+                    *out += &format!("broken {id} {} {}\n", broken.recipe, hex(&broken.parts));
                 }
             }
         }
@@ -152,13 +160,21 @@ impl Reader {
                 let one = read_member(ScriptValue::from_json(text)?)?;
                 kept.members.insert(number, one);
             }
-            "property" | "state" | "script" => {
+            "property" | "state" | "script" | "broken" => {
                 let one = kept.members.get_mut(&number);
                 let one = one.ok_or("it belongs to no entity")?;
                 if word == "script" {
                     let seed = text.parse().map_err(|_| "it has no number")?;
                     let state = BTreeMap::new();
                     one.script = Some(KeptScript { state, seed });
+                    return Ok(());
+                }
+                if word == "broken" {
+                    let (recipe, parts) = text.split_once(' ').ok_or("it has no parts")?;
+                    one.broken = Some(BrokenState {
+                        recipe: recipe.to_owned(),
+                        parts: bytes(parts).ok_or("its parts are damaged")?.into(),
+                    });
                     return Ok(());
                 }
                 let values = match word {
@@ -180,6 +196,22 @@ fn ids(word: &str, ids: &BTreeSet<EntityId>, out: &mut String) {
     for ids in ids.chunks(IDS) {
         *out += &format!("{word} {}\n", ids.join(" "));
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let digit = |half: u8| char::from(b"0123456789abcdef"[usize::from(half)]);
+    let digits = bytes.iter().flat_map(|b| [digit(b >> 4), digit(b & 15)]);
+    digits.collect()
+}
+
+fn bytes(hex: &str) -> Option<Vec<u8>> {
+    let half = |c: u8| char::from(c).to_digit(16);
+    let pairs = hex.as_bytes().chunks(2);
+    let bytes = pairs.map(|pair| match pair {
+        [a, b] => Some((half(*a)? * 16 + half(*b)?) as u8),
+        _ => None,
+    });
+    bytes.collect()
 }
 
 fn id(text: &str) -> Result<EntityId, String> {
@@ -236,7 +268,47 @@ fn member(one: &Member) -> ScriptValue {
             "properties",
             one.properties.as_ref().map(|_| ScriptValue::Bool(true)),
         ),
+        ("walk", one.walk.as_ref().map(walk)),
     ])
+}
+
+fn walk(goal: &WalkGoal) -> ScriptValue {
+    let (to, away) = match goal.to {
+        GoalTo::Target(WalkTarget::Point(at)) => (ScriptValue::Vec3(at.to_array()), None),
+        GoalTo::Target(WalkTarget::Entity(id)) => (ScriptValue::Entity(id), None),
+        GoalTo::Follow(id, away) => (ScriptValue::Entity(id), Some(away)),
+    };
+    let number = |value: f32| ScriptValue::Number(f64::from(value));
+    map([
+        ("to", Some(to)),
+        ("follow", away.map(number)),
+        ("speed", goal.options.speed.map(number)),
+        ("arrive", goal.options.arrive.map(number)),
+        ("size", goal.options.size.clone().map(ScriptValue::Text)),
+    ])
+}
+
+fn goal(value: ScriptValue) -> Option<WalkGoal> {
+    let mut fields = Fields(table(value)?);
+    let number = |value| match value {
+        ScriptValue::Number(number) if number.is_finite() => Some(number as f32),
+        _ => None,
+    };
+    let away = fields.read("follow", number).ok()?;
+    let to = match (fields.take("to")?, away) {
+        (ScriptValue::Entity(id), Some(away)) => GoalTo::Follow(id, away),
+        (ScriptValue::Entity(id), None) => GoalTo::Target(WalkTarget::Entity(id)),
+        (value, None) => GoalTo::Target(WalkTarget::Point(vector(value)?)),
+        _ => return None,
+    };
+    Some(WalkGoal {
+        to,
+        options: WalkOptions {
+            speed: fields.read("speed", number).ok()?,
+            arrive: fields.read("arrive", number).ok()?,
+            size: fields.read("size", text_of).ok()?,
+        },
+    })
 }
 
 /// The entries of a map, taken one by one.
@@ -320,6 +392,8 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
         graph_values: values.unwrap_or_default(),
         owner: None,
         rules: None,
+        walk: fields.read("walk", goal)?,
+        broken: None,
     })
 }
 
@@ -379,6 +453,18 @@ mod tests {
             ]),
             owner: None,
             rules: None,
+            walk: Some(WalkGoal {
+                to: GoalTo::Follow(9, 2.5),
+                options: WalkOptions {
+                    speed: Some(1.5),
+                    arrive: None,
+                    size: Some("giant".to_owned()),
+                },
+            }),
+            broken: Some(BrokenState {
+                recipe: "90af".to_owned(),
+                parts: (0..=255).collect(),
+            }),
         };
         let kept = Kept {
             prefab: Some("sack".to_owned()),
@@ -415,6 +501,9 @@ mod tests {
             "entity 3 {}",
             "state 3 \"a\" 1",
             "script 3 x",
+            "broken 3 90af",
+            "broken 3 90af 4",
+            "broken 3 90af 4x",
             "other 3",
         ] {
             let fine = ["group 3 {}", "entity 3 {}"].contains(&line);

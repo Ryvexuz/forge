@@ -240,7 +240,7 @@ pub fn resolve_uri(folder: &str, uri: &str) -> Option<String> {
 }
 
 /// The opposite of [`resolve_uri`].
-fn relative_uri(folder: &str, path: &str) -> String {
+pub fn relative_uri(folder: &str, path: &str) -> String {
     let folder: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
     let parts: Vec<&str> = path.split('/').collect();
     let shared = folder

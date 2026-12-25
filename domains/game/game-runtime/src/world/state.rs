@@ -1,20 +1,22 @@
 //! The running level: the game as its scripts see it.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use destruction_kit::Cause;
 use foundation::hash::Fnv1a64Hasher;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{
-    AnimationRequest, Call, CallTarget, Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID,
-    GameHost, GraphMotion, GraphValue, LevelRequest, LoadPoint, LogLevel, Menu, MusicRequest,
-    NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding,
-    ScriptRuntime, ScriptValue, Side, SoundRequest, Spawned, StingerRequest,
+    AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, Contact, EffectRequest,
+    EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, LevelRequest, LoadPoint,
+    LogLevel, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
+    ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, Side, SoundRequest,
+    Spawned, StingerRequest,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -23,6 +25,7 @@ use live_link::level_document::{
 use super::assets::Assets;
 use super::bank::MAX_PARAMS;
 use super::bodies::Bodies;
+use super::breaking::{News, Recipe};
 use super::crew::Crew;
 use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
@@ -30,6 +33,7 @@ use super::far::Far;
 use super::input::{ActionState, Input};
 use super::memory::Memory;
 use super::models::{Animation, Animations, GraphEvent, Rig};
+use super::net::apart::Apart;
 use super::net::party::{
     GivenValue, NewCall, NewEffect, NewMusic, NewSound, NewSoundParam, NewSoundState, Party,
     PlayedClip,
@@ -42,6 +46,7 @@ use super::screen::Screen;
 use super::solid::{SolidGround, could_fall};
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
+use super::walk::Walk;
 
 /// Shapes are kept and sent like the values of an animation graph, under names that begin with this
 /// and that no graph has.
@@ -88,8 +93,13 @@ pub struct World {
     /// Ground that comes in tiles.
     pub(super) solid: Option<SolidGround>,
     pub(super) far: Far,
+    pub(super) walk: Walk,
     pub(super) files: Arc<Files>,
     pub(super) crew: Arc<Crew>,
+    /// What scripts are still to hear about things that broke.
+    pub(super) breaks: Vec<(EntityId, BreakEvent)>,
+    /// Broken things whose parts moved in the last step.
+    stirred: BTreeSet<EntityId>,
     log: Vec<(LogLevel, String)>,
     next_id: EntityId,
     next_local: EntityId,
@@ -109,6 +119,8 @@ pub(super) struct Setup {
     pub smooth: bool,
     /// For what a sound leaves to chance.
     pub seed: u64,
+    /// Threads that work on navigation. The game is the same with any number.
+    pub walk_threads: usize,
 }
 
 impl World {
@@ -123,6 +135,7 @@ impl World {
             crew,
             smooth,
             seed,
+            walk_threads,
         } = setup;
         let mut world = Self {
             bodies: Bodies::new(
@@ -133,6 +146,7 @@ impl World {
             stream: Stream::new(&level.document, smooth),
             solid: None,
             far: Far::new(level.document.world.parts, &level.map),
+            walk: Walk::new(&level.document, walk_threads),
             files,
             crew,
             level,
@@ -148,6 +162,8 @@ impl World {
             change: None,
             levels,
             party,
+            breaks: Vec::new(),
+            stirred: BTreeSet::new(),
             log: Vec::new(),
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_local: FIRST_LOCAL_ID,
@@ -155,6 +171,7 @@ impl World {
         world.screen.enter(&world.level)?;
         world.recall();
         let scripts = world.fill()?;
+        world.walk_begin()?;
         Ok((world, scripts))
     }
 
@@ -169,6 +186,7 @@ impl World {
         self.party.forget_entities(past);
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
         self.far = Far::new(level.document.world.parts, &level.map);
+        self.walk = Walk::new(&level.document, self.walk.threads());
         self.assets = Assets::new(self.files.clone(), self.crew.clone(), &level);
         self.bodies = Bodies::new(
             Vec3::from_array(level.document.world.gravity),
@@ -180,12 +198,16 @@ impl World {
         self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
+        self.breaks.clear();
+        self.stirred.clear();
         self.outcome = None;
         self.change = None;
         self.next_id = FIRST_RUNTIME_ENTITY_ID;
         self.next_local = FIRST_LOCAL_ID;
         self.recall();
-        self.fill()
+        let scripts = self.fill()?;
+        self.walk_begin()?;
+        Ok(scripts)
     }
 
     /// Whether the saved game keeps what this level is like.
@@ -271,6 +293,7 @@ impl World {
                 return Err(error);
             }
         }
+        self.walk_added(&ids);
         Ok(scripts)
     }
 
@@ -294,6 +317,16 @@ impl World {
                 self.stream.look_soon();
             }
         }
+        if let Some(recipe) = Recipe::of(parts, entity.world().scale)
+            && let Some(model) = &parts.model
+        {
+            let name = recipe.name(&model.asset);
+            let pieces = self.assets.model(&name).cloned();
+            let pieces = pieces.ok_or("the pieces it breaks into are not loaded")?;
+            self.assets.hold(&name);
+            let led = !self.party.side.server && !self.is_local(id);
+            self.bodies.add_pieces(id, &name, pieces, led);
+        }
         let model = parts.model.as_ref();
         let animation = match model.and_then(|model| model.animation.as_ref()) {
             Some(level_document::Animation::Clip(clip)) => {
@@ -308,7 +341,7 @@ impl World {
             self.animations.insert(id, animation);
         }
         if let Some(sound) = parts.sound.as_ref().filter(|sound| sound.autoplay) {
-            self.sounds.carry(id, sound, entity.world().translation);
+            self.sounds.carry(id, sound, &entity.world());
         }
         if let Some(effect) = parts.effect.as_ref().filter(|_| self.party.side.shows) {
             let loaded = level.effects.get(&effect.asset);
@@ -377,8 +410,7 @@ impl World {
         }
         let assets = &self.assets;
         let mesh = |name: &str| assets.model(name).map(|model| &model.solid);
-        self.bodies.remove(id);
-        self.bodies.add(id, &collider, entity.world(), mesh)
+        self.bodies.change(id, &collider, entity.world(), mesh)
     }
 
     /// Puts an entity next to its parent, for places that come from the server. `jump` leaves out
@@ -479,7 +511,7 @@ impl World {
     }
 
     /// Notes that others may have to hear about an entity.
-    fn note(&mut self, id: EntityId) {
+    pub(super) fn note(&mut self, id: EntityId) {
         if self.party.tells() && !self.is_local(id) {
             self.party.news.changed.insert(id);
         }
@@ -541,7 +573,109 @@ impl World {
                 }
             }
         }
+        self.come_apart();
+        if self.party.tells() {
+            let now = self.bodies.stirring();
+            // Whatever has just come to rest moved a little before that.
+            let before = std::mem::replace(&mut self.stirred, now.clone());
+            for id in now.union(&before) {
+                self.note(*id);
+            }
+        }
         Ok(contacts)
+    }
+
+    /// Breaks something like the server did. `before` is what was known until now, and `old` says
+    /// that this is no news any more.
+    pub(super) fn come_apart_as_told(
+        &mut self,
+        id: EntityId,
+        now: &Apart,
+        before: Option<&Apart>,
+        old: bool,
+    ) -> Result<(), String> {
+        if self.bodies.broken_share(id).is_none() {
+            return Ok(());
+        }
+        let news = News {
+            joints: now.joints(),
+            gone: now.gone(),
+            main: now.main.map(|piece| piece as usize),
+            guided: &now.guided(),
+            blast: now.new_blast(before),
+            old,
+        };
+        if let Err(why) = self.bodies.follow(id, news) {
+            // The game goes on, with something whole where the others see it broken.
+            self.log(LogLevel::Error, &why);
+        }
+        Ok(())
+    }
+
+    /// Dust, sound and news for scripts from what broke in this step.
+    fn come_apart(&mut self) {
+        for broke in self.bodies.take_broke() {
+            let id = broke.entity;
+            let Some(entity) = self.entities.get(id) else {
+                continue;
+            };
+            let Some(breakable) = &entity.components.breakable else {
+                continue;
+            };
+            if let Some(sound) = &breakable.sound {
+                let request = SoundRequest {
+                    sound: sound.clone(),
+                    at: Some(broke.at),
+                    on: None,
+                    // A square metre is as loud as it gets.
+                    volume: (0.2 + broke.area.sqrt()).min(1.0),
+                    pitch: 1.0,
+                    looping: false,
+                    params: Vec::new(),
+                    states: Vec::new(),
+                    seed: 0,
+                    everyone: false,
+                };
+                self.sounds.play(request, None);
+            }
+            let dust = breakable.dust.as_ref().filter(|_| self.party.side.shows);
+            if let Some(name) = dust
+                && let Some(loaded) = self.level.effects.get(name)
+            {
+                let air = effects::air(&self.level.document.world);
+                for (at, way, area) in &broke.spots {
+                    let request = EffectRequest {
+                        effect: name.clone(),
+                        entity: None,
+                        at: *at,
+                        rotation: up_to(*way),
+                        amount: (area * 4.0).clamp(0.2, 1.0),
+                        size: 1.0,
+                        speed: 1.0,
+                        tint: [1.0; 4],
+                        everyone: false,
+                    };
+                    self.effects.play(loaded, &request, &self.entities, &air);
+                }
+            }
+            let event = BreakEvent {
+                position: broke.at,
+                strength: broke.strength,
+                area: broke.area,
+                share: broke.share,
+                cause: match broke.cause {
+                    Cause::Impact => BreakCause::Impact,
+                    Cause::Blast => BreakCause::Blast,
+                    Cause::Script => BreakCause::Script,
+                    Cause::Load => BreakCause::Load,
+                },
+            };
+            if self.party.side.server || self.is_local(id) {
+                self.breaks.push((id, event));
+            }
+            self.walk_broken(id);
+            self.note(id);
+        }
     }
 
     pub(super) fn depth(&self, id: EntityId) -> usize {
@@ -551,6 +685,10 @@ impl World {
 
     pub fn entities(&self) -> &Entities {
         &self.entities
+    }
+
+    pub(super) fn screen_mut(&mut self) -> &mut Screen {
+        &mut self.screen
     }
 
     pub fn screen(&self) -> &Screen {
@@ -607,6 +745,15 @@ impl World {
                 value.add_to_hash(hash);
             }
         }
+        self.walk.hash(hash);
+    }
+
+    fn can_break(&self, id: EntityId) -> Result<(), String> {
+        let entity = self.known(id)?;
+        match self.bodies.broken_share(id) {
+            Some(_) => Ok(()),
+            None => Err(format!("`{}` is not breakable", entity.name)),
+        }
     }
 
     fn known(&self, id: EntityId) -> Result<&Entity, String> {
@@ -614,7 +761,7 @@ impl World {
         entity.ok_or_else(|| self.missing(id))
     }
 
-    fn missing(&self, id: EntityId) -> String {
+    pub(super) fn missing(&self, id: EntityId) -> String {
         if self.sleeps(id) {
             format!("entity {id} is in a part of the world that is not loaded")
         } else {
@@ -634,6 +781,9 @@ impl World {
                 for model in models_of(&entity.components) {
                     self.assets.release(model);
                 }
+                if let Some(pieces) = self.bodies.pieces_of(id) {
+                    self.assets.release(pieces);
+                }
             }
         }
         for id in self.entities.remove(entity) {
@@ -642,6 +792,7 @@ impl World {
             self.animations.remove(&id);
             self.sounds.entity_gone(id);
             self.effects.entity_gone(id);
+            self.walk_removed(id);
         }
     }
 }
@@ -701,6 +852,14 @@ fn start_graph(assets: &Assets, entity: &Entity, graph: &str) -> Result<Animatio
 }
 
 impl GameHost for World {
+    fn navigation(&mut self) -> Option<&mut dyn NavHost> {
+        Some(self)
+    }
+
+    fn breaking(&mut self) -> Option<&mut dyn BreakHost> {
+        Some(self)
+    }
+
     fn exists(&self, entity: EntityId) -> bool {
         self.entities.get(entity).is_some()
     }
@@ -886,22 +1045,22 @@ impl GameHost for World {
                 "a sound can have {MAX_PARAMS} parameters and states"
             ));
         }
-        let entity_pos = match request.on {
-            Some(id) => Some(self.known(id)?.world().translation),
+        let of = match request.on {
+            Some(id) => Some(self.known(id)?.world()),
             None => None,
         };
         let is_loop = request.looping || self.level.banks.event_loops(&request.sound);
         if !(self.party.tells() && request.everyone) {
-            return Ok(self.sounds.play(request, entity_pos));
+            return Ok(self.sounds.play(request, of.as_ref()));
         }
         // Whoever steers has heard it from their own computer.
         let except = self.party.guest().filter(|_| self.party.steering);
         let mut request = request;
         request.seed = self.sounds.next_seed(request.seed);
-        let handle = self.sounds.play(request.clone(), entity_pos);
+        let handle = self.sounds.play(request.clone(), of.as_ref());
         let mut net_request = request;
         if net_request.at.is_none() {
-            net_request.at = entity_pos;
+            net_request.at = of.map(|of| of.translation);
         }
         self.party.news.sounds.push(NewSound {
             handle,
@@ -1234,6 +1393,11 @@ impl GameHost for World {
         self.screen.close(name);
     }
 
+    fn screen_file(&self, asset: &str) -> Result<Arc<game_ui::ScreenDef>, String> {
+        let screen = self.level.screens.get(asset).cloned();
+        screen.ok_or_else(|| format!("the level has no screen `{asset}`"))
+    }
+
     fn hold_mouse(&mut self, held: bool) {
         self.screen.hold_mouse(held);
     }
@@ -1400,6 +1564,47 @@ impl GameHost for World {
         let call = call.clone();
         self.party.news.calls.push(NewCall { call, to, reliable });
         Ok(())
+    }
+}
+
+impl BreakHost for World {
+    fn strike(
+        &mut self,
+        entity: EntityId,
+        impulse: f32,
+        at: Option<Vec3>,
+        reach: Option<f32>,
+    ) -> Result<(), String> {
+        let at = at.unwrap_or(self.known(entity)?.world().translation);
+        self.can_break(entity)?;
+        self.bodies.strike(entity, Some((at, impulse, reach)))
+    }
+
+    fn shatter(&mut self, entity: EntityId) -> Result<(), String> {
+        self.can_break(entity)?;
+        self.bodies.strike(entity, None)
+    }
+
+    fn blast(&mut self, at: Vec3, radius: f32, impulse: f32, speed: f32) -> Result<(), String> {
+        self.bodies.blast(at, radius, impulse, speed)
+    }
+
+    fn broken(&self, entity: EntityId) -> Option<f32> {
+        self.bodies.broken_share(entity)
+    }
+
+    fn take_breaks(&mut self) -> Vec<(EntityId, BreakEvent)> {
+        std::mem::take(&mut self.breaks)
+    }
+}
+
+/// The turn that takes the way up to another one.
+fn up_to(way: Vec3) -> Quat {
+    let axis = Vec3::Y.cross(way);
+    match axis.try_normalize_scaled() {
+        Some(axis) => Quat::from_axis_angle(axis, way.y.clamp(-1.0, 1.0).acos()),
+        None if way.y < 0.0 => Quat::from_axis_angle(Vec3::X, std::f32::consts::PI),
+        None => Quat::IDENTITY,
     }
 }
 

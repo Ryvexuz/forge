@@ -18,6 +18,7 @@ use super::super::input::InputMap;
 use super::super::map::{Area, Cell, Home, cell_of};
 use super::super::project::LoadedLevel;
 use super::super::state::World;
+use super::apart::Apart;
 use super::party::{Acting, FIRST_PLAYER, NewMusic, Party, Sleep};
 use super::past::{Past, Sight};
 use super::settings::NetSettings;
@@ -1453,7 +1454,15 @@ impl Server {
             }),
             props: BTreeMap::new(),
             missing: BTreeSet::new(),
+            apart: None,
         };
+        if let Some(outline) = world.bodies.outline(id) {
+            let before = old.as_ref().and_then(|old| old.apart.as_ref());
+            let apart = Apart::new(outline, before.map(|b| &**b), self.step);
+            // The same allocation for the same thing, which makes it quick to compare.
+            let same = before.filter(|before| ***before == apart).cloned();
+            state.apart = Some(same.unwrap_or_else(|| Rc::new(apart)));
+        }
         if is_root && let Some(group) = self.groups.get(&id) {
             state.missing.clone_from(&group.missing);
         }

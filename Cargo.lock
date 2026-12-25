@@ -986,6 +986,20 @@ name = "editor-shell"
 version = "0.1.0"
 
 [[package]]
+name = "effect-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "foundation",
+ "game-runtime",
+ "gpu",
+ "live-link",
+ "preview-stage",
+ "studio-ui",
+ "vfx",
+]
+
+[[package]]
 name = "egui"
 version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1481,6 +1495,7 @@ dependencies = [
  "foundation",
  "game-runtime",
  "game-script",
+ "game-ui",
  "live-link",
  "vfx",
  "viewport-tools",
@@ -1514,6 +1529,7 @@ dependencies = [
  "animation-core",
  "asset-db",
  "audio-device",
+ "destruction-kit",
  "foundation",
  "game-audio",
  "game-net",
@@ -1523,6 +1539,7 @@ dependencies = [
  "gpu",
  "live-link",
  "mediaio",
+ "navigation",
  "rapier3d",
  "scene",
  "text",
@@ -1544,6 +1561,7 @@ dependencies = [
 name = "game-ui"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "taffy",
  "text",
 ]
@@ -1870,9 +1888,9 @@ dependencies = [
  "foundation",
  "game-runtime",
  "game-script",
- "gpu",
  "live-link",
  "nodegraph",
+ "preview-stage",
  "studio-ui",
  "viewport-tools",
 ]
@@ -2143,14 +2161,20 @@ name = "level-screen"
 version = "0.1.0"
 dependencies = [
  "asset-db",
+ "effect-screen",
  "foundation",
  "game-editor",
  "game-runtime",
  "game-script",
+ "game-ui",
  "gpu",
  "graph-screen",
  "live-link",
+ "menu-screen",
+ "preview-stage",
+ "sound-screen",
  "studio-ui",
+ "vfx",
  "viewport-tools",
  "window-input",
 ]
@@ -2324,6 +2348,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "menu-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "game-ui",
+ "gpu",
+ "live-link",
+ "preview-stage",
+ "studio-ui",
 ]
 
 [[package]]
@@ -3166,6 +3202,18 @@ checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
 dependencies = [
  "proc-macro2",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "preview-stage"
+version = "0.1.0"
+dependencies = [
+ "game-runtime",
+ "game-ui",
+ "gpu",
+ "live-link",
+ "studio-ui",
+ "viewport-tools",
 ]
 
 [[package]]
@@ -4014,6 +4062,18 @@ dependencies = [
  "numerics",
  "rigid-body",
  "scene",
+]
+
+[[package]]
+name = "sound-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "foundation",
+ "game-audio",
+ "game-runtime",
+ "live-link",
+ "studio-ui",
 ]
 
 [[package]]

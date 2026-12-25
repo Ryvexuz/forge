@@ -1,0 +1,245 @@
+//! Files with an editor of their own that are open beside the level, each in a
+//! panel: animation graphs, sound banks, particle effects and menus.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use effect_screen::EffectScreen;
+use game_editor::session::Session;
+use graph_screen::GraphScreen;
+use live_link::level_document::AssetKind;
+use menu_screen::{Available, MenuScreen};
+use preview_stage::{Scene, Sheet};
+use sound_screen::{SoundScreen, Sounds};
+use studio_ui::{Icon, TextureId, Ui};
+
+use crate::graphs;
+use crate::inspector::Files;
+
+const PANEL: &str = "file:";
+
+/// What a file is changed with.
+pub enum Editor {
+    Graph(Box<GraphScreen>),
+    Bank(Box<SoundScreen>),
+    Effect(Box<EffectScreen>),
+    Menu(Box<MenuScreen>),
+}
+
+/// Calls the same function of every kind of editor.
+macro_rules! each {
+    ($editor:expr, $screen:ident => $call:expr) => {
+        match $editor {
+            Editor::Graph($screen) => $call,
+            Editor::Bank($screen) => $call,
+            Editor::Effect($screen) => $call,
+            Editor::Menu($screen) => $call,
+        }
+    };
+}
+
+impl Editor {
+    fn open(session: &Session, path: &str) -> Result<Self, String> {
+        Ok(match kind_of(path) {
+            Some(AssetKind::Animation) => {
+                let mut screen = GraphScreen::open(session.root(), path)?;
+                screen.try_on(graphs::figure_for(session, path));
+                Self::Graph(Box::new(screen))
+            }
+            Some(AssetKind::SoundBank) => {
+                Self::Bank(Box::new(SoundScreen::open(session.root(), path)?))
+            }
+            Some(AssetKind::Effect) => {
+                Self::Effect(Box::new(EffectScreen::open(session.root(), path)?))
+            }
+            Some(AssetKind::Screen) => {
+                Self::Menu(Box::new(MenuScreen::open(session.root(), path)?))
+            }
+            _ => return Err(format!("`{path}` has no editor here")),
+        })
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        each!(self, screen => screen.is_dirty())
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        each!(self, screen => screen.undo_label())
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        each!(self, screen => screen.redo_label())
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        each!(self, screen => screen.save())
+    }
+
+    pub fn takes(&self, command: &str) -> bool {
+        each!(self, screen => screen.takes(command))
+    }
+
+    pub fn command(&mut self, id: &str) {
+        each!(self, screen => screen.command(id));
+    }
+
+    /// What its small 3D view shows, if it has one.
+    fn scene(&self) -> Option<Scene<'_>> {
+        match self {
+            Self::Graph(graph) => graph.trial().scene(),
+            Self::Bank(_) | Self::Menu(_) => None,
+            Self::Effect(effect) => effect.trial().scene(),
+        }
+    }
+
+    /// Its flat picture, if it has one.
+    fn sheet(&self) -> Option<Sheet<'_>> {
+        match self {
+            Self::Menu(menu) => menu.sheet(),
+            _ => None,
+        }
+    }
+
+    fn refresh(&mut self) {
+        each!(self, screen => screen.refresh());
+    }
+}
+
+fn kind_of(path: &str) -> Option<AssetKind> {
+    game_editor::session::kind_of(path)
+}
+
+/// Whether a file opens in a panel of its own.
+pub fn has_editor(kind: AssetKind) -> bool {
+    use AssetKind::{Animation, Effect, Screen, SoundBank};
+    matches!(kind, Animation | SoundBank | Effect | Screen)
+}
+
+/// The panel for a file.
+pub fn panel_of(path: &str) -> String {
+    format!("{PANEL}{path}")
+}
+
+/// The file of a panel, if it is one for files.
+pub fn path_of(panel: &str) -> Option<&str> {
+    panel.strip_prefix(PANEL)
+}
+
+pub fn icon_of(path: &str) -> Icon {
+    kind_of(path).map_or(Icon::File, crate::inspector::file_icon)
+}
+
+/// A path that is still free, such as `sounds/house.bsbank` or
+/// `sounds/house_2.bsbank`.
+pub fn free_path(root: &Path, stem: &str, ending: &str) -> String {
+    let free = |path: &String| root.join(path).symlink_metadata().is_err();
+    let first = format!("{stem}.{ending}");
+    let mut numbered = (2..).map(|number| format!("{stem}_{number}.{ending}"));
+    if free(&first) {
+        first
+    } else {
+        numbered.find(free).unwrap_or(first)
+    }
+}
+
+#[derive(Default)]
+pub struct Beside {
+    open: BTreeMap<String, Editor>,
+    /// Of the small 3D views and flat pictures, by the path of the file.
+    pub pictures: BTreeMap<String, TextureId>,
+    /// The files that were shown in this frame.
+    pub showing: BTreeSet<String>,
+}
+
+impl Beside {
+    pub fn get(&self, path: &str) -> Option<&Editor> {
+        self.open.get(path)
+    }
+
+    pub fn get_mut(&mut self, path: &str) -> Option<&mut Editor> {
+        self.open.get_mut(path)
+    }
+
+    pub fn open(&mut self, session: &Session, path: &str) -> Result<(), String> {
+        if !self.open.contains_key(path) {
+            let editor = Editor::open(session, path)?;
+            self.open.insert(path.to_owned(), editor);
+        }
+        Ok(())
+    }
+
+    /// What there is to see in the small 3D views of this frame.
+    pub fn scenes(&self) -> impl Iterator<Item = (&str, Scene<'_>)> {
+        self.showing.iter().filter_map(|path| {
+            let scene = self.open.get(path)?.scene()?;
+            Some((path.as_str(), scene))
+        })
+    }
+
+    /// What there is on the flat pictures of this frame.
+    pub fn sheets(&self) -> impl Iterator<Item = (&str, Sheet<'_>)> {
+        self.showing.iter().filter_map(|path| {
+            let sheet = self.open.get(path)?.sheet()?;
+            Some((path.as_str(), sheet))
+        })
+    }
+
+    pub fn close(&mut self, path: &str) {
+        self.open.remove(path);
+    }
+
+    /// Files with changes that are not saved.
+    pub fn unsaved(&self) -> impl Iterator<Item = &str> {
+        let open = self.open.iter().filter(|(_, editor)| editor.is_dirty());
+        open.map(|(path, _)| path.as_str())
+    }
+
+    pub fn save_all(&mut self) -> Result<(), String> {
+        let mut open = self.open.values_mut().filter(|editor| editor.is_dirty());
+        open.try_for_each(Editor::save)
+    }
+
+    /// Another program may have changed files.
+    pub fn refresh(&mut self) {
+        self.open.values_mut().for_each(Editor::refresh);
+    }
+
+    /// Nothing is heard any more, because the game plays now.
+    pub fn quiet(&mut self) {
+        for editor in self.open.values_mut() {
+            if let Editor::Bank(bank) = editor {
+                bank.trial().stop();
+            }
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, path: &str, session: &Session, files: &Files) {
+        let Some(editor) = self.open.get_mut(path) else {
+            return;
+        };
+        let of = |kind| files.get(&kind).map_or(&[][..], Vec::as_slice);
+        let picture = self.pictures.get(path).copied();
+        self.showing.insert(path.to_owned());
+        ui.push_id(path, |ui| match editor {
+            Editor::Graph(graph) => graph.show(ui, of(AssetKind::Model), picture),
+            Editor::Effect(effect) => effect.show(ui, of(AssetKind::Texture), picture),
+            Editor::Menu(menu) => {
+                let available = Available {
+                    pictures: of(AssetKind::Texture),
+                    fonts: of(AssetKind::Font),
+                };
+                menu.show(ui, available, picture);
+            }
+            Editor::Bank(bank) => {
+                let assets = session.editor.level().assets.iter();
+                let sounds = assets.filter(|(_, asset)| asset.kind == AssetKind::Sound);
+                let names = sounds.map(|(name, asset)| (name.clone(), asset.path.clone()));
+                let sounds = Sounds {
+                    files: of(AssetKind::Sound),
+                    names: &names.collect(),
+                };
+                bank.show(ui, sounds);
+            }
+        });
+    }
+}

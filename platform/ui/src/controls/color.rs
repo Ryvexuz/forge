@@ -286,7 +286,7 @@ fn paint_swatch(ui: &Ui, rect: Rect, color: LinearRgba, spec: ColorSpec) {
     }
 }
 
-fn checkerboard(ui: &Ui, rect: Rect) {
+pub(super) fn checkerboard(ui: &Ui, rect: Rect) {
     const SQUARE: f32 = 5.0;
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Color32::from_gray(150));

@@ -161,6 +161,60 @@ fn a_file_from_the_project_brings_all_it_needs() {
     assert_eq!(*session.editor.level(), before);
 }
 
+/// An editor for sound banks writes the bank, and the level has to follow.
+#[test]
+fn a_sound_bank_brings_its_sounds_now_and_when_it_gets_more() {
+    let folder = Folder::new("bank");
+    let root = &folder.0;
+    fs::create_dir_all(root.join("audio")).unwrap();
+    for name in ["one", "two"] {
+        let to = root.join(format!("audio/{name}.wav"));
+        fs::copy(root.join("sounds/pickup.wav"), to).unwrap();
+    }
+    let write = |sounds: &[&str]| {
+        let events = sounds
+            .iter()
+            .enumerate()
+            .map(|(at, sound)| format!(r#""event_{at}": {{ "sound": "{sound}" }}"#));
+        let events = events.collect::<Vec<_>>().join(", ");
+        let text = format!(r#"{{ "version": 1, "events": {{ {events} }} }}"#);
+        fs::write(root.join("audio/house.bsbank"), text).unwrap();
+    };
+    let mut session = folder.open();
+    let before = session.editor.level().clone();
+    write(&[]);
+    let error = session.place("audio/house.bsbank", DVec3::ZERO);
+    assert!(error.unwrap_err().to_string().contains("no events"));
+    write(&["none.wav"]);
+    let error = session.place("audio/house.bsbank", DVec3::ZERO);
+    assert!(error.unwrap_err().to_string().contains("`none.wav`"));
+    assert_eq!(*session.editor.level(), before);
+
+    // Beside the bank, by the name in the level, and by the path in the project.
+    write(&["one.wav", "alarm", "sounds/door_open.wav"]);
+    let id = session.place("audio/house.bsbank", DVec3::ZERO).unwrap();
+    let level = session.editor.level();
+    assert_eq!(level.assets.len(), before.assets.len() + 2);
+    assert_eq!(level.assets["one"].path, "audio/one.wav");
+    let parts = session.editor.components(id).unwrap();
+    let sound = parts.sound.as_ref().unwrap();
+    assert_eq!(sound.asset, "house");
+    assert_eq!(sound.event.as_deref(), Some("event_0"));
+    session.play(GameOptions::default()).unwrap();
+    session.save(false).unwrap();
+
+    write(&["one.wav", "two.wav"]);
+    let saved = session.editor.level().clone();
+    session.play(GameOptions::default()).unwrap();
+    assert_eq!(*session.editor.level(), saved, "playing changes nothing");
+    session.save(false).unwrap();
+    assert!(!session.editor.is_dirty());
+    assert_eq!(session.editor.level().assets["two"].path, "audio/two.wav");
+    let mut again = folder.open();
+    assert_eq!(again.editor.level(), session.editor.level());
+    again.play(GameOptions::default()).unwrap();
+}
+
 #[test]
 fn models_follow_their_files() {
     let folder = Folder::new("follow");
@@ -407,4 +461,62 @@ fn large_ground_is_made_saved_and_played() {
     fs::write(&file, b"nothing").unwrap();
     let broken = folder.open();
     assert_eq!(broken.problems().len(), 1, "{:?}", broken.problems());
+}
+
+/// Menus and the like that no object names are in the level for its scripts.
+#[test]
+fn files_for_scripts_are_listed_renamed_and_removed_with_their_parts() {
+    let folder = Folder::new("others");
+    let root = &folder.0;
+    let fire = vfx::ReadyMade::named("Campfire").unwrap();
+    fire.bring(root).unwrap();
+    let fire = vfx::EffectDef::from_json(fire.text).unwrap();
+    let picture = *fire.pictures().first().unwrap();
+    for name in ["pause", "score"] {
+        let image = game_ui::PartDef::new(game_ui::Part::Image).with("picture", picture);
+        let screen = game_ui::ScreenDef {
+            root: image,
+            ..Default::default()
+        };
+        let to = root.join(format!("{name}.bsui"));
+        fs::write(to, screen.to_json().unwrap()).unwrap();
+    }
+    let mut session = folder.open();
+    let before = session.editor.level().clone();
+    let names = |session: &mut Session| {
+        let names = session.other_files().iter().map(|file| file.name.clone());
+        names.collect::<Vec<_>>()
+    };
+    let there = names(&mut session);
+    let used = before.used_assets();
+    assert!(there.iter().all(|name| !used.contains(name.as_str())));
+    assert_eq!(there.len() + used.len(), before.assets.len());
+
+    let pause = session.use_file("pause.bsui", "Add File", 1).unwrap();
+    session.use_file("score.bsui", "Add File", 2).unwrap();
+    let assets = &session.editor.level().assets;
+    assert_eq!(assets.len(), before.assets.len() + 3);
+    assert!(assets.values().any(|asset| asset.path == picture));
+    let mut wanted = there.clone();
+    wanted.extend(["pause".to_owned(), "score".to_owned()]);
+    wanted.sort();
+    assert_eq!(names(&mut session), wanted, "the picture is part of them");
+
+    session.rename_file(&pause, "stop", 3).unwrap();
+    assert_eq!(session.editor.level().assets["stop"].path, "pause.bsui");
+    session.play(GameOptions::default()).unwrap();
+    let error = session.rename_file("stop", "score", 4).unwrap_err();
+    assert!(error.to_string().contains("already"), "{error}");
+    assert!(session.rename_file("stop", "no name", 5).is_err());
+    let door = session.remove_file("door", 6).unwrap_err();
+    assert!(door.to_string().contains("uses `door`"), "{door}");
+
+    // The other one still needs the picture.
+    session.remove_file("stop", 7).unwrap();
+    let assets = &session.editor.level().assets;
+    assert_eq!(assets.len(), before.assets.len() + 2);
+    session.remove_file("score", 8).unwrap();
+    assert_eq!(*session.editor.level(), before);
+    session.editor.undo();
+    assert_eq!(names(&mut session).len(), there.len() + 1);
 }

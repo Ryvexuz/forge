@@ -24,7 +24,13 @@ impl Shape {
 
 pub(crate) fn rotation(q: foundation::quat::Quat) -> Rotation {
     let [x, y, z, w] = q.to_xyzw();
-    Rotation::from_xyzw(x, y, z, w).normalize()
+    let turn = Rotation::from_xyzw(x, y, z, w);
+    // One that came out of a world goes back in bit for bit, so that a loaded game runs like
+    // the saved one.
+    if (turn.length_squared() - 1.0).abs() < 1e-6 {
+        return turn;
+    }
+    turn.normalize()
 }
 
 pub(crate) fn quat(q: Rotation) -> foundation::quat::Quat {
@@ -187,6 +193,10 @@ pub(crate) fn validate(spec: &BodySpec) -> Result<(), Error> {
         && !(mass.is_finite() && mass > 0.0)
     {
         return Err(Error::Invalid("mass"));
+    }
+    let still = [spec.sleep_speed, spec.sleep_after];
+    if still.iter().any(|v| !(v.is_finite() && *v >= 0.0)) {
+        return Err(Error::Invalid("sleep"));
     }
     if let Some(frame) = spec.mass_frame {
         let m = frame.moments;

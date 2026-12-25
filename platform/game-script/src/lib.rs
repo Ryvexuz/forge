@@ -8,10 +8,12 @@
 //! See `README.md` for the script API, the order inside a frame and the rules for replays.
 
 mod api;
+mod breaking;
 mod fault;
 pub mod headless;
 mod host;
 mod interface;
+mod nav;
 mod net;
 mod runtime;
 mod shared;
@@ -19,14 +21,18 @@ pub mod space;
 mod value;
 mod vm;
 
+pub use breaking::{BreakCause, BreakEvent, BreakHost};
 pub use fault::{Fault, FaultKind};
 pub use host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
     LevelRequest, LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit,
     ScreenOptions, ScreenPlace, ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
+pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
-pub use runtime::{Contact, ContactKind, Event, KeptScript, ReloadReport, ScriptRuntime};
+pub use runtime::{
+    Contact, ContactKind, Event, KeptScript, ReloadReport, ScriptCost, ScriptRuntime,
+};
 pub use shared::ScriptLimits;
 pub use value::ScriptValue;
 

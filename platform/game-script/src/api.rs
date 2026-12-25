@@ -29,7 +29,7 @@ type Result<T> = mlua::Result<T>;
 const MIN_INTERVAL: f64 = 0.001;
 
 /// What a script holds when it holds an entity. The entity itself may be gone.
-struct EntityRef(EntityId);
+pub(crate) struct EntityRef(pub(crate) EntityId);
 
 pub(crate) fn entity(lua: &Lua, id: EntityId) -> Result<AnyUserData> {
     lua.create_any_userdata(EntityRef(id))
@@ -60,7 +60,7 @@ pub(crate) fn vec3(what: &str, v: Vector) -> Result<Vec3> {
     fail(format_args!("{what} must be made of finite numbers"))
 }
 
-fn finite(what: &str, value: f64) -> Result<f32> {
+pub(crate) fn finite(what: &str, value: f64) -> Result<f32> {
     if (value as f32).is_finite() {
         return Ok(value as f32);
     }
@@ -360,6 +360,10 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
             }
             s.change_transform(this.0, "scale", |t| t.scale = v)
         });
+        crate::nav::entity_fields(r, shared);
+        crate::breaking::entity_fields(r, shared);
+        crate::nav::entity_methods(r, shared);
+        crate::breaking::entity_methods(r, shared);
         let s = shared.clone();
         r.add_field_method_get("forward", move |_, this| {
             let t = s.transform_of(this.0)?;
@@ -625,6 +629,7 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     save(&Library::new(lua, shared, "save")?)?;
     game(&Library::new(lua, shared, "game")?)?;
     net::library(&Library::new(lua, shared, "net")?)?;
+    crate::nav::library(&Library::new(lua, shared, "nav")?)?;
     let tasks = Library::new(lua, shared, "task")?;
     task(&tasks)?;
     lua.load(include_str!("prelude.luau"))
@@ -717,6 +722,7 @@ fn world(lib: &Library<'_>) -> Result<()> {
         let reach = finite("the reach", reach.unwrap_or(0.0))?.max(0.0);
         s.host(|host| host.is_loaded(at, reach))
     })?;
+    crate::breaking::world(lib)?;
     lib.add("preload", |lua, s, prefab: String| {
         s.need_running("world.preload")?;
         s.charge(lua, 50)?;

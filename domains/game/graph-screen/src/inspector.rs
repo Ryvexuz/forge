@@ -22,8 +22,6 @@ use crate::{Chosen, words};
 mod clip;
 mod space;
 
-type Done = Result<(), AnimError>;
-
 /// What rows need to show and change parts of the graph.
 pub struct Work<'a> {
     pub document: &'a mut Document,
@@ -65,83 +63,6 @@ fn note(rows: &mut Rows<'_, '_>, text: &str) {
 }
 
 impl Work<'_> {
-    fn number(
-        &mut self,
-        rows: &mut Rows<'_, '_>,
-        name: &str,
-        spec: NumberSpec,
-        default: Option<f64>,
-        now: f64,
-        set: impl FnOnce(&mut GraphDef, f64),
-    ) {
-        let mut values = [now];
-        let edit = rows.number(name, &mut values, spec, default);
-        self.document.apply(name, edit, |graph| {
-            set(graph, values[0]);
-            Ok(())
-        });
-    }
-
-    fn toggle(
-        &mut self,
-        rows: &mut Rows<'_, '_>,
-        name: &str,
-        now: bool,
-        set: impl FnOnce(&mut GraphDef, bool),
-    ) {
-        let mut values = [now];
-        let edit = rows.toggle(name, &mut values, None);
-        self.document.apply(name, edit, |graph| {
-            set(graph, values[0]);
-            Ok(())
-        });
-    }
-
-    fn choice(
-        &mut self,
-        rows: &mut Rows<'_, '_>,
-        name: &str,
-        options: &[&str],
-        now: Option<usize>,
-        set: impl FnOnce(&mut GraphDef, usize) -> Done,
-    ) {
-        // Something that is not in the list shows by itself.
-        let mut all = options.to_vec();
-        if now.is_none() {
-            all.push("");
-        }
-        let mut values = [now.unwrap_or(options.len())];
-        let edit = rows.choice(name, &mut values, &all, None);
-        if values[0] < options.len() {
-            (self.document).apply(name, edit, |graph| set(graph, values[0]));
-        }
-    }
-
-    /// One of several names, or none if `empty` says what that is called.
-    fn named(
-        &mut self,
-        rows: &mut Rows<'_, '_>,
-        name: &str,
-        names: &[String],
-        empty: Option<&str>,
-        now: Option<&str>,
-        set: impl FnOnce(&mut GraphDef, Option<String>),
-    ) {
-        let first = usize::from(empty.is_some());
-        let options: Vec<&str> = (empty.into_iter())
-            .chain(names.iter().map(String::as_str))
-            .collect();
-        let at = match now {
-            Some(now) => names.iter().position(|name| name == now).map(|i| i + first),
-            None => empty.map(|_| 0),
-        };
-        self.choice(rows, name, &options, at, |graph, at| {
-            let picked = at.checked_sub(first).map(|at| names[at].clone());
-            set(graph, picked);
-            Ok(())
-        });
-    }
-
     /// The name of a part, which changes everywhere.
     fn name(&mut self, rows: &mut Rows<'_, '_>, part: Part<'_>) {
         let mut names = [part.name().to_owned()];
@@ -184,11 +105,12 @@ impl Work<'_> {
                 Ok(())
             });
         } else {
-            self.named(rows, name, &joints, None, Some(now), |graph, to| {
-                if let Some(to) = to {
-                    set(graph, to);
-                }
-            });
+            self.document
+                .named(rows, name, &joints, None, Some(now), |graph, to| {
+                    if let Some(to) = to {
+                        set(graph, to);
+                    }
+                });
         }
     }
 }
@@ -227,7 +149,7 @@ pub fn show(ui: &mut Ui, work: &mut Work<'_>) {
         ui.label(RichText::new(problem).color(Palette::of(ui).error));
     }
     let chosen = work.chosen.clone();
-    let graph = work.document.graph().clone();
+    let graph = work.document.now().clone();
     let machine = graph.machine(work.machine);
     ScrollArea::vertical()
         .id_salt("graph properties")
@@ -284,13 +206,14 @@ fn whole(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef) {
         let joints = work.joints();
         // The first joint is usually the one.
         let first = joints.first().cloned().unwrap_or_default();
-        work.toggle(rows, "Clips move it", moves.is_some(), |graph, on| {
-            graph.root_motion = on.then_some(RootMotionDef {
-                joint: first,
-                rotation: true,
-                vertical: false,
+        work.document
+            .toggle(rows, "Clips move it", moves.is_some(), |graph, on| {
+                graph.root_motion = on.then_some(RootMotionDef {
+                    joint: first,
+                    rotation: true,
+                    vertical: false,
+                });
             });
-        });
         if let Some(moves) = moves {
             fn change(graph: &mut GraphDef, change: impl FnOnce(&mut RootMotionDef)) {
                 graph.root_motion.as_mut().map(change);
@@ -298,12 +221,14 @@ fn whole(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef) {
             work.joint(rows, "Moving joint", &moves.joint, |graph, to| {
                 change(graph, |moves| moves.joint = to);
             });
-            work.toggle(rows, "Turn it too", moves.rotation, |graph, on| {
-                change(graph, |moves| moves.rotation = on);
-            });
-            work.toggle(rows, "Up and down too", moves.vertical, |graph, on| {
-                change(graph, |moves| moves.vertical = on);
-            });
+            work.document
+                .toggle(rows, "Turn it too", moves.rotation, |graph, on| {
+                    change(graph, |moves| moves.rotation = on);
+                });
+            work.document
+                .toggle(rows, "Up and down too", moves.vertical, |graph, on| {
+                    change(graph, |moves| moves.vertical = on);
+                });
         }
     });
     rows.section("Feet on the ground", |rows| {
@@ -314,9 +239,10 @@ fn whole(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef) {
                     at(&mut graph.feet, index, |foot| foot.joint = to);
                 });
                 let spec = NumberSpec::length().range(0.0, 10.0);
-                work.number(rows, "Reach", spec, Some(0.4), foot.reach, |graph, to| {
-                    at(&mut graph.feet, index, |foot| foot.reach = to);
-                });
+                work.document
+                    .number(rows, "Reach", spec, Some(0.4), foot.reach, |graph, to| {
+                        at(&mut graph.feet, index, |foot| foot.reach = to);
+                    });
             });
             if gone {
                 work.document.edit("Remove Foot", |graph| {
@@ -428,26 +354,29 @@ fn state(
             }
         };
         let kinds = ["Clip", "Blend space", "Machine"];
-        work.choice(rows, "Plays a", &kinds, Some(kind), |graph, kind| {
-            let first = lists[kind].first();
-            let first = first.ok_or_else(|| AnimError::InvalidInput(missing[kind].into()))?;
-            set(graph, make[kind](first.clone()));
-            Ok(())
-        });
-        work.named(rows, "Which", lists[kind], None, Some(now), |graph, to| {
-            if let Some(to) = to {
-                set(graph, make[kind](to));
-            }
-        });
+        work.document
+            .choice(rows, "Plays a", &kinds, Some(kind), |graph, kind| {
+                let first = lists[kind].first();
+                let first = first.ok_or_else(|| AnimError::InvalidInput(missing[kind].into()))?;
+                set(graph, make[kind](first.clone()));
+                Ok(())
+            });
+        work.document
+            .named(rows, "Which", lists[kind], None, Some(now), |graph, to| {
+                if let Some(to) = to {
+                    set(graph, make[kind](to));
+                }
+            });
         let spec = plain().range(0.0, 100.0);
-        work.number(rows, "Speed", spec, Some(1.0), state.speed, |graph, to| {
-            if let Some((machine, state)) = place {
-                graph.machines[machine].states[state].speed = to;
-            }
-        });
+        work.document
+            .number(rows, "Speed", spec, Some(1.0), state.speed, |graph, to| {
+                if let Some((machine, state)) = place {
+                    graph.machines[machine].states[state].speed = to;
+                }
+            });
         let follows = state.speed_param.as_deref();
         let all = numbers(graph);
-        work.named(
+        work.document.named(
             rows,
             "Speed times",
             &all,
@@ -501,7 +430,7 @@ fn one_transition(
     let states = names(&machine.states, |state| &state.name);
     rows.section("Transition", |rows| {
         let from = now.from.as_deref();
-        work.named(
+        work.document.named(
             rows,
             "From",
             &states,
@@ -517,9 +446,10 @@ fn one_transition(
                 });
             },
         );
-        work.named(rows, "To", &states, None, Some(&now.to), |graph, to| {
-            transition(graph, own, index, |t| t.to = to.unwrap_or_default());
-        });
+        work.document
+            .named(rows, "To", &states, None, Some(&now.to), |graph, to| {
+                transition(graph, own, index, |t| t.to = to.unwrap_or_default());
+            });
     });
     rows.section("Happens when", |rows| {
         for (number, test) in now.when.iter().enumerate() {
@@ -558,43 +488,50 @@ fn one_transition(
         }
         let waits = now.exit_time;
         if now.from.is_some() {
-            work.toggle(rows, "Wait for the clip", waits.is_some(), |graph, on| {
-                transition(graph, own, index, |t| t.exit_time = on.then_some(1.0));
-            });
+            work.document
+                .toggle(rows, "Wait for the clip", waits.is_some(), |graph, on| {
+                    transition(graph, own, index, |t| t.exit_time = on.then_some(1.0));
+                });
         }
         if let Some(phase) = waits {
-            work.number(rows, "Until", share(), Some(1.0), phase, |graph, to| {
-                transition(graph, own, index, |t| t.exit_time = Some(to));
-            });
+            work.document
+                .number(rows, "Until", share(), Some(1.0), phase, |graph, to| {
+                    transition(graph, own, index, |t| t.exit_time = Some(to));
+                });
         }
         let first = NumberSpec::whole();
         let priority = now.priority as f64;
-        work.number(rows, "Order", first, Some(0.0), priority, |graph, to| {
-            transition(graph, own, index, |t| t.priority = to.round() as i64);
-        });
+        work.document
+            .number(rows, "Order", first, Some(0.0), priority, |graph, to| {
+                transition(graph, own, index, |t| t.priority = to.round() as i64);
+            });
     });
     rows.section("Blend", |rows| {
         let (spec, length) = (seconds(), now.duration);
-        work.number(rows, "Seconds", spec, Some(0.2), length, |graph, to| {
-            transition(graph, own, index, |t| t.duration = to);
-        });
+        work.document
+            .number(rows, "Seconds", spec, Some(0.2), length, |graph, to| {
+                transition(graph, own, index, |t| t.duration = to);
+            });
         let kinds = ["Cross-fade", "Keep the momentum"];
         let kind = usize::from(now.blend == TransitionBlend::Inertial);
-        work.choice(rows, "Kind", &kinds, Some(kind), |graph, kind| {
-            let blend = [TransitionBlend::CrossFade, TransitionBlend::Inertial][kind];
-            transition(graph, own, index, |t| t.blend = blend);
-            Ok(())
-        });
+        work.document
+            .choice(rows, "Kind", &kinds, Some(kind), |graph, kind| {
+                let blend = [TransitionBlend::CrossFade, TransitionBlend::Inertial][kind];
+                transition(graph, own, index, |t| t.blend = blend);
+                Ok(())
+            });
         if now.blend == TransitionBlend::CrossFade {
             ease(rows, work, own, index, now.ease);
         }
         let toggle = now.interruptible;
-        work.toggle(rows, "Others may cut in", toggle, |graph, on| {
-            transition(graph, own, index, |t| t.interruptible = on);
-        });
-        work.toggle(rows, "Keep in step", now.sync, |graph, on| {
-            transition(graph, own, index, |t| t.sync = on);
-        });
+        work.document
+            .toggle(rows, "Others may cut in", toggle, |graph, on| {
+                transition(graph, own, index, |t| t.interruptible = on);
+            });
+        work.document
+            .toggle(rows, "Keep in step", now.sync, |graph, on| {
+                transition(graph, own, index, |t| t.sync = on);
+            });
     });
 }
 
@@ -612,37 +549,40 @@ fn condition(
     let all = names(&graph.parameters, |parameter| &parameter.name);
     let kinds: Vec<ParameterKind> = graph.parameters.iter().map(|p| p.kind).collect();
     let now = Some(test.param.as_str());
-    work.named(rows, "Parameter", &all, None, now, |graph, to| {
-        let Some(to) = to else { return };
-        let kind = all.iter().position(|name| *name == to).map(|at| kinds[at]);
-        change(graph, &mut |test| {
-            test.param.clone_from(&to);
-            let fits = kind.map_or(&[][..], words::tests);
-            if !fits.iter().any(|(op, _)| *op == test.op)
-                && let Some((first, _)) = fits.first()
-            {
-                test.op = *first;
-            }
+    work.document
+        .named(rows, "Parameter", &all, None, now, |graph, to| {
+            let Some(to) = to else { return };
+            let kind = all.iter().position(|name| *name == to).map(|at| kinds[at]);
+            change(graph, &mut |test| {
+                test.param.clone_from(&to);
+                let fits = kind.map_or(&[][..], words::tests);
+                if !fits.iter().any(|(op, _)| *op == test.op)
+                    && let Some((first, _)) = fits.first()
+                {
+                    test.op = *first;
+                }
+            });
         });
-    });
     let kind = graph.parameters.iter().find(|p| p.name == test.param);
     let tests = kind.map_or(&[][..], |parameter| words::tests(parameter.kind));
     if tests.len() > 1 {
         let options: Vec<&str> = tests.iter().map(|(_, name)| *name).collect();
         let now = tests.iter().position(|(op, _)| *op == test.op);
-        work.choice(rows, "Test", &options, now, |graph, to| {
-            change(graph, &mut |test| test.op = tests[to].0);
-            Ok(())
-        });
+        work.document
+            .choice(rows, "Test", &options, now, |graph, to| {
+                change(graph, &mut |test| test.op = tests[to].0);
+                Ok(())
+            });
     }
     let compares = !matches!(
         test.op,
         CompareOp::IsTrue | CompareOp::IsFalse | CompareOp::Triggered
     );
     if compares {
-        work.number(rows, "Value", plain(), None, test.value, |graph, to| {
-            change(graph, &mut |test| test.value = to);
-        });
+        work.document
+            .number(rows, "Value", plain(), None, test.value, |graph, to| {
+                change(graph, &mut |test| test.value = to);
+            });
     }
 }
 
@@ -651,12 +591,13 @@ fn ease(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, own: &str, index: usize, n
     options.push("Own curve");
     let at = words::EASES.iter().position(|(ease, _)| *ease == now);
     let at = at.unwrap_or(words::EASES.len());
-    work.choice(rows, "Curve", &options, Some(at), |graph, to| {
-        let named = words::EASES.get(to).map(|(ease, _)| *ease);
-        let ease = named.unwrap_or(EaseDef::Bezier([0.25, 0.1, 0.25, 1.0]));
-        transition(graph, own, index, |t| t.ease = ease);
-        Ok(())
-    });
+    work.document
+        .choice(rows, "Curve", &options, Some(at), |graph, to| {
+            let named = words::EASES.get(to).map(|(ease, _)| *ease);
+            let ease = named.unwrap_or(EaseDef::Bezier([0.25, 0.1, 0.25, 1.0]));
+            transition(graph, own, index, |t| t.ease = ease);
+            Ok(())
+        });
     if let EaseDef::Bezier([x1, y1, x2, y2]) = now {
         let spec = plain().range(0.0, 1.0);
         for (name, first, point) in [
@@ -691,53 +632,64 @@ fn parameter(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, index: usize, now: &P
             ParameterKind::Bool { .. } => 1,
             ParameterKind::Trigger => 2,
         };
-        work.choice(rows, "Kind", &kinds, Some(kind), |graph, to| {
-            let new = match to {
-                0 => ParameterKind::Float {
-                    default: 0.0,
-                    smoothing_hz: None,
-                },
-                1 => ParameterKind::Bool { default: false },
-                _ => ParameterKind::Trigger,
-            };
-            set(graph, index, new);
-            Ok(())
-        });
+        work.document
+            .choice(rows, "Kind", &kinds, Some(kind), |graph, to| {
+                let new = match to {
+                    0 => ParameterKind::Float {
+                        default: 0.0,
+                        smoothing_hz: None,
+                    },
+                    1 => ParameterKind::Bool { default: false },
+                    _ => ParameterKind::Trigger,
+                };
+                set(graph, index, new);
+                Ok(())
+            });
         match now.kind {
             ParameterKind::Float {
                 default,
                 smoothing_hz,
             } => {
-                work.number(rows, "At first", plain(), None, default, |graph, to| {
-                    let kind = ParameterKind::Float {
-                        default: to,
-                        smoothing_hz,
-                    };
-                    set(graph, index, kind);
-                });
-                let smooth = smoothing_hz.is_some();
-                work.toggle(rows, "Follow softly", smooth, |graph, on| {
-                    let kind = ParameterKind::Float {
-                        default,
-                        smoothing_hz: on.then_some(3.0),
-                    };
-                    set(graph, index, kind);
-                });
-                if let Some(speed) = smoothing_hz {
-                    let spec = plain().range(0.01, 1000.0);
-                    work.number(rows, "How quickly", spec, Some(3.0), speed, |graph, to| {
+                work.document
+                    .number(rows, "At first", plain(), None, default, |graph, to| {
                         let kind = ParameterKind::Float {
-                            default,
-                            smoothing_hz: Some(to),
+                            default: to,
+                            smoothing_hz,
                         };
                         set(graph, index, kind);
                     });
+                let smooth = smoothing_hz.is_some();
+                work.document
+                    .toggle(rows, "Follow softly", smooth, |graph, on| {
+                        let kind = ParameterKind::Float {
+                            default,
+                            smoothing_hz: on.then_some(3.0),
+                        };
+                        set(graph, index, kind);
+                    });
+                if let Some(speed) = smoothing_hz {
+                    let spec = plain().range(0.01, 1000.0);
+                    work.document.number(
+                        rows,
+                        "How quickly",
+                        spec,
+                        Some(3.0),
+                        speed,
+                        |graph, to| {
+                            let kind = ParameterKind::Float {
+                                default,
+                                smoothing_hz: Some(to),
+                            };
+                            set(graph, index, kind);
+                        },
+                    );
                 }
             }
             ParameterKind::Bool { default } => {
-                work.toggle(rows, "On at first", default, |graph, on| {
-                    set(graph, index, ParameterKind::Bool { default: on });
-                });
+                work.document
+                    .toggle(rows, "On at first", default, |graph, on| {
+                        set(graph, index, ParameterKind::Bool { default: on });
+                    });
             }
             ParameterKind::Trigger => {
                 note(rows, "Stays set until a transition that tests it is taken.");
@@ -751,11 +703,12 @@ fn one_machine(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, now: &MachineDef) {
     rows.section("Machine", |rows| {
         let states = names(&now.states, |state| &state.name);
         let first = Some(now.entry.as_str());
-        work.named(rows, "Begins with", &states, None, first, |graph, to| {
-            if let Some(machine) = graph.machine_mut(&now.name) {
-                machine.entry = to.unwrap_or_default();
-            }
-        });
+        work.document
+            .named(rows, "Begins with", &states, None, first, |graph, to| {
+                if let Some(machine) = graph.machine_mut(&now.name) {
+                    machine.entry = to.unwrap_or_default();
+                }
+            });
         work.name(rows, Part::Machine(&now.name));
     });
 }
@@ -773,9 +726,10 @@ fn layer(
     rows.section("Layer", |rows| {
         let machines = names(&graph.machines, |machine| &machine.name);
         let machine = Some(now.machine.as_str());
-        work.named(rows, "Machine", &machines, None, machine, |graph, to| {
-            change(graph, index, |layer| layer.machine = to.unwrap_or_default());
-        });
+        work.document
+            .named(rows, "Machine", &machines, None, machine, |graph, to| {
+                change(graph, index, |layer| layer.machine = to.unwrap_or_default());
+            });
         if index > 0 {
             let modes = [
                 LayerMode::Override,
@@ -788,12 +742,13 @@ fn layer(
                 "Adds to it, from the clip's start",
             ];
             let mode = modes.iter().position(|mode| *mode == now.mode);
-            work.choice(rows, "Effect", &options, mode, |graph, to| {
-                change(graph, index, |layer| layer.mode = modes[to]);
-                Ok(())
-            });
+            work.document
+                .choice(rows, "Effect", &options, mode, |graph, to| {
+                    change(graph, index, |layer| layer.mode = modes[to]);
+                    Ok(())
+                });
         }
-        work.number(
+        work.document.number(
             rows,
             "Weight",
             share(),
@@ -805,7 +760,7 @@ fn layer(
         );
         let follows = now.weight_param.as_deref();
         let all = numbers(graph);
-        work.named(
+        work.document.named(
             rows,
             "Weight times",
             &all,
@@ -856,7 +811,7 @@ fn layer(
                 work.joint(rows, "Joint", &mask.joint, |graph, to| {
                     set(graph, here, |mask| mask.joint = to);
                 });
-                work.number(
+                work.document.number(
                     rows,
                     "Share",
                     share(),
@@ -866,9 +821,10 @@ fn layer(
                         set(graph, here, |mask| mask.weight = to);
                     },
                 );
-                work.toggle(rows, "And all below it", mask.descendants, |graph, on| {
-                    set(graph, here, |mask| mask.descendants = on);
-                });
+                work.document
+                    .toggle(rows, "And all below it", mask.descendants, |graph, on| {
+                        set(graph, here, |mask| mask.descendants = on);
+                    });
             });
             if gone {
                 work.document.edit("Remove Joint", |graph| {

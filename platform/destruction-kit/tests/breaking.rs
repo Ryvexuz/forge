@@ -759,3 +759,207 @@ fn debris_on_its_own_layer_meets_the_ground_but_not_itself() {
         assert!(height > -0.05, "{height}");
     }
 }
+
+/// A load check too long for one update is carried over to the next ones and
+/// ends in the same break.
+#[test]
+fn a_load_check_spread_over_updates_breaks_the_same_joint() {
+    // A cantilever of 60 slices, just too weak to carry itself.
+    let moment: f64 = (1..60).map(|i| 60.0 * G * (f64::from(i) - 0.5) * 0.1).sum();
+    let asset = beam(
+        60,
+        false,
+        Material {
+            tension: (0.99 * 6.0 * moment / 0.5_f64.powi(3)) as f32,
+            ..Material::default()
+        },
+    );
+    let hold = |load_work: usize, threads: usize| {
+        let mut world = world(-9.81, threads);
+        let mut breaking = Destruction::new(FIRST);
+        breaking.limits.load_work = load_work;
+        breaking
+            .add(
+                &mut world,
+                1,
+                asset.clone(),
+                v(0.0, 9.0, 0.0),
+                Quat::IDENTITY,
+            )
+            .unwrap();
+        for update in 1..2000 {
+            step(&mut world, &mut breaking, 1);
+            if let Some(first) = breaking.breaks().first() {
+                assert_eq!(first.cause, Cause::Load);
+                let found: Vec<_> = breaking.breaks().to_vec();
+                return (update, found, masses(&world, &breaking));
+            }
+        }
+        panic!("it never broke");
+    };
+    let (at_once, broke, left) = hold(usize::MAX, 1);
+    assert_eq!(at_once, 1);
+    assert!((broke[0].position.x + 2.9).abs() < 1e-3, "{broke:?}");
+    let (later, broke_later, left_later) = hold(1000, 1);
+    assert!(later > 3, "{later}");
+    assert_eq!(broke_later, broke);
+    assert_eq!(left_later, left);
+    for threads in [2, 4] {
+        assert_eq!(hold(1000, threads), (later, broke.clone(), left.clone()));
+    }
+}
+
+/// A blow while a load check is under way starts it again on what is left.
+#[test]
+fn a_blow_during_a_load_check_starts_it_again() {
+    let mut world = world(-9.81, 1);
+    let mut breaking = Destruction::new(FIRST);
+    breaking.limits.load_work = 200;
+    // Strong enough never to give way, but not beyond checking.
+    let strong = Material {
+        tension: 1.0e9,
+        shear: 1.0e9,
+        ..Material::default()
+    };
+    breaking
+        .add(
+            &mut world,
+            1,
+            beam(60, true, strong),
+            v(0.0, 9.0, 0.0),
+            Quat::IDENTITY,
+        )
+        .unwrap();
+    step(&mut world, &mut breaking, 2);
+    assert_eq!(breaking.checking(), 1);
+    breaking.damage(v(0.0, 9.0, 0.0), 1000.0, Some(0.06));
+    step(&mut world, &mut breaking, 600);
+    assert_eq!(breaking.checking(), 0);
+    let (loose, fixed) = masses(&world, &breaking);
+    assert!(loose.is_empty(), "{loose:?}");
+    near(&fixed, &[1800.0, 1800.0]);
+    breaking.remove(&mut world, 1).unwrap();
+    step(&mut world, &mut breaking, 2);
+    assert_eq!(world.ids().count(), 0);
+}
+
+/// A wall of 0.6 m³ in 300 pieces, each about as big as a 13 cm cube.
+fn gravel_wall() -> Arc<Breakable> {
+    let shape = Fractured::new(
+        &Mesh::cuboid(v(2.0, 1.5, 0.2)),
+        &Settings {
+            levels: vec![Pattern::Voronoi {
+                pieces: 300,
+                seed: 5,
+            }],
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    Arc::new(Breakable::new(shape, Material::default(), &Anchor::None))
+}
+
+#[test]
+fn a_pile_of_small_debris_falls_asleep() {
+    let mut world = world(-9.81, 1);
+    floor(&mut world, 0.0);
+    let mut breaking = Destruction::new(FIRST);
+    breaking.limits.small_lifetime = f32::INFINITY;
+    breaking.limits.lifetime = f32::INFINITY;
+    breaking
+        .add(
+            &mut world,
+            1,
+            gravel_wall(),
+            v(0.0, 0.75, 0.0),
+            Quat::IDENTITY,
+        )
+        .unwrap();
+    step(&mut world, &mut breaking, 1);
+    breaking.blast(v(0.0, 0.75, 0.0), 3.0, 1.0e8, 2.0);
+    step(&mut world, &mut breaking, 600);
+    let awake = breaking
+        .clusters(&world)
+        .filter(|c| !world.body(c.body).unwrap().sleeping)
+        .count();
+    assert_eq!(breaking.clusters(&world).count(), 300);
+    assert_eq!(awake, 0);
+}
+
+#[test]
+fn small_debris_goes_by_its_own_age_and_whole_objects_stay() {
+    let left = |small_size: f32, broken: bool| {
+        let mut world = world(0.0, 1);
+        let mut breaking = Destruction::new(FIRST);
+        breaking.limits.small_size = small_size;
+        breaking.limits.small_lifetime = 1.0;
+        breaking.limits.lifetime = f32::INFINITY;
+        breaking.limits.fade = 0.1;
+        breaking
+            .add(
+                &mut world,
+                1,
+                gravel_wall(),
+                v(0.0, 0.0, 0.0),
+                Quat::IDENTITY,
+            )
+            .unwrap();
+        if broken {
+            breaking.blast(v(0.0, 0.0, 0.0), 3.0, 1.0e8, 2.0);
+        }
+        step(&mut world, &mut breaking, 90);
+        world.ids().count()
+    };
+    assert_eq!(left(0.25, true), 0);
+    assert_eq!(left(0.0, true), 300);
+    // Pieces are 13 cm: under 25 cm they are small, under 5 cm they are not.
+    assert_eq!(left(0.05, true), 300);
+    // Unbroken, it is no debris whatever its size.
+    assert_eq!(left(10.0, false), 1);
+}
+
+/// The blocks left on the rim of a hole weigh far more than a bond can take in
+/// one step, but they are not striking it.
+#[test]
+fn what_rests_on_a_chip_does_not_count_as_blows() {
+    let shape = Fractured::new(
+        &Mesh::cuboid(v(4.0, 2.0, 0.4)),
+        &Settings {
+            levels: vec![Pattern::Voronoi {
+                pieces: 300,
+                seed: 1,
+            }],
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    let asset = Arc::new(Breakable::new(
+        shape,
+        Material::default(),
+        &Anchor::Below(-0.99),
+    ));
+    let mut world = world(-9.81, 1);
+    floor(&mut world, 0.0);
+    let mut breaking = Destruction::new(FIRST);
+    breaking
+        .add(&mut world, 1, asset, v(0.0, 1.0, 0.0), Quat::IDENTITY)
+        .unwrap();
+    step(&mut world, &mut breaking, 30);
+    breaking.damage(v(0.0, 1.0, 0.2), 2000.0, Some(0.6));
+    step(&mut world, &mut breaking, 1);
+    let chipped = breaking.breaks().len();
+    assert!(chipped > 0);
+    // Gravity alone gets nothing to half a metre a second in three steps.
+    for _ in 0..3 {
+        step(&mut world, &mut breaking, 1);
+        assert_eq!(breaking.breaks(), []);
+    }
+    step(&mut world, &mut breaking, 120);
+    let (loose, fixed) = masses(&world, &breaking);
+    let standing: f64 = fixed.iter().sum();
+    assert!(
+        standing > 0.5 * 7680.0,
+        "{standing} kg standing, {} loose bodies",
+        loose.len()
+    );
+}

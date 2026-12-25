@@ -1,12 +1,13 @@
 //! Draws the picture for the 3D view with the renderer of the game, so that a
 //! level looks the same here as it does when it is played.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use game_runtime::world::{Overlay, Show};
+use game_runtime::world::{Overlay, Show, lamps_of};
 use gpu::scene::{Detail, SceneRenderer};
-use graph_screen::FigureStage;
 use live_link::level_document::Terrain;
+use preview_stage::{PreviewStage, SheetStage};
 use studio_ui::TextureId;
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::picture::Picture;
@@ -17,6 +18,8 @@ use crate::LevelScreen;
 /// GPU time for one image. The renderer lowers its resolution to stay below, so
 /// that half of the graphics card stays free.
 const BUDGET_MS: f64 = 8.0;
+/// The same for the small 3D view of a file beside the level.
+const SMALL_MS: f64 = 5.0;
 
 /// What a picture of the level depends on. The same again is not drawn again.
 #[derive(PartialEq)]
@@ -25,6 +28,8 @@ struct Drawn {
     size: [u32; 2],
     changes: u64,
     revision: u64,
+    /// Particles that moved.
+    burning: u64,
 }
 
 pub struct Stage {
@@ -41,8 +46,10 @@ pub struct Stage {
     /// Large ground is still on its way.
     coming: bool,
     problems: Vec<String>,
-    /// For animation graphs, once one is open.
-    figure: Option<FigureStage>,
+    /// For files beside the level that have a 3D view, by path.
+    small: BTreeMap<String, PreviewStage>,
+    /// For the flat pictures of menus.
+    sheets: BTreeMap<String, SheetStage>,
     /// [`GpuOutput::generation`] of the device that all of this is on.
     generation: u64,
 }
@@ -52,6 +59,8 @@ struct Level {
     /// The pictures of its layers, as far as they are read.
     pictures: Vec<Option<Arc<[u8]>>>,
     sky: Option<Arc<[u8]>>,
+    /// The state of the pictures of particles.
+    pictured: u64,
     changes: u64,
     revision: u64,
 }
@@ -69,7 +78,8 @@ impl Stage {
             level: None,
             coming: false,
             problems: Vec::new(),
-            figure: None,
+            small: BTreeMap::new(),
+            sheets: BTreeMap::new(),
             generation: output.generation(),
         })
     }
@@ -82,7 +92,8 @@ impl Stage {
         self.generation = output.generation();
         self.target.renew();
         // Its texture went with the old device.
-        self.figure = None;
+        self.small.clear();
+        self.sheets.clear();
         self.forget();
         Ok(())
     }
@@ -97,8 +108,9 @@ impl Stage {
     pub fn take_problems(&mut self) -> Vec<String> {
         self.problems.extend(self.show.take_notes());
         self.problems.extend(self.overlay.take_notes());
-        let figure = self.figure.as_mut().map(FigureStage::take_problems);
-        self.problems.extend(figure.unwrap_or_default());
+        let small = self.small.values_mut();
+        self.problems
+            .extend(small.flat_map(PreviewStage::take_problems));
         std::mem::take(&mut self.problems)
     }
 
@@ -115,31 +127,60 @@ impl Stage {
         screen: &mut LevelScreen,
         size: [u32; 2],
     ) -> Result<bool, String> {
-        let figure = self.draw_figure(output, screen)?;
-        Ok(self.draw_level(output, screen, size)? || figure)
+        let small = self.draw_small(output, screen)?;
+        Ok(self.draw_level(output, screen, size)? || small)
     }
 
-    /// The figure of the animation graph that shows.
-    fn draw_figure(
+    /// The small 3D views of the files beside the level that show.
+    fn draw_small(
         &mut self,
         output: &mut GpuOutput,
         screen: &mut LevelScreen,
     ) -> Result<bool, String> {
         let lost = output.context().lost().is_some() || self.generation != output.generation();
-        let before = screen.graphs.picture;
-        let now = match screen.graph().filter(|_| !lost) {
-            Some(graph) => {
-                let stage = match &mut self.figure {
-                    Some(stage) => stage,
-                    none => none.insert(FigureStage::new(output)?),
-                };
-                stage.draw(output, graph)?;
-                stage.picture()
+        let mut pictures = BTreeMap::new();
+        if !lost {
+            let shown: Vec<String> = (screen.beside.scenes())
+                .map(|(path, _)| path.to_owned())
+                .collect();
+            for (path, scene) in screen.beside.scenes() {
+                if !self.small.contains_key(path) {
+                    // Take over from a file that does not show, for that is quicker.
+                    let free = self.small.keys().find(|known| !shown.contains(known));
+                    let free = free.cloned().and_then(|known| self.small.remove(&known));
+                    let stage = match free {
+                        Some(mut stage) => {
+                            stage.forget();
+                            stage
+                        }
+                        None => PreviewStage::new(output, SMALL_MS)?,
+                    };
+                    self.small.insert(path.to_owned(), stage);
+                }
+                if let Some(stage) = self.small.get_mut(path) {
+                    stage.draw(output, &scene)?;
+                    pictures.extend(stage.picture().map(|picture| (path.to_owned(), picture)));
+                }
             }
-            None => None,
-        };
-        screen.graphs.picture = now;
-        Ok(now != before)
+        }
+        if !lost {
+            let shown: Vec<String> = (screen.beside.sheets())
+                .map(|(path, _)| path.to_owned())
+                .collect();
+            let gone = self.sheets.extract_if(.., |path, _| !shown.contains(path));
+            for (_, mut stage) in gone {
+                stage.close(output);
+            }
+            for (path, sheet) in screen.beside.sheets() {
+                let stage =
+                    (self.sheets.entry(path.to_owned())).or_insert_with(|| SheetStage::new(output));
+                stage.draw(output, &sheet)?;
+                pictures.extend(stage.picture().map(|picture| (path.to_owned(), picture)));
+            }
+        }
+        let changed = pictures != screen.beside.pictures;
+        screen.beside.pictures = pictures;
+        Ok(changed)
     }
 
     fn draw_level(
@@ -174,18 +215,21 @@ impl Stage {
         } else if let Some(view) = screen.viewport().view() {
             self.update(screen);
             let editor = &screen.session().editor;
-            let Some(picture) = editor.picture(&view) else {
+            let Some(mut picture) = editor.picture(&view) else {
                 return Ok(before.is_some());
             };
             self.coming = (self.show).follow_ground(picture.view.eye, &mut self.renderer);
             if self.coming {
                 self.drawn = None;
             }
+            picture.effects = screen.burning().shown();
+            picture.lights.extend(lamps_of(&picture.effects));
             let now = Drawn {
                 view,
                 size,
                 changes: screen.changes(),
                 revision: editor.revision(),
+                burning: screen.burning().changes(),
             };
             if self.drawn.as_ref() == Some(&now) {
                 Ok(true)
@@ -213,11 +257,17 @@ impl Stage {
     fn update(&mut self, screen: &LevelScreen) {
         let session = screen.session();
         let (changes, revision) = (screen.changes(), session.editor.revision());
+        let (pictured, _) = screen.burning().pictures();
         if let Some(level) = &self.level
-            && (level.changes, level.revision) == (changes, revision)
+            && (level.changes, level.revision, level.pictured) == (changes, revision, pictured)
         {
             return;
         }
+        let (_, pictures) = screen.burning().pictures();
+        let failed = self.show.set_pictures(pictures, &mut self.renderer);
+        let failed = failed.into_iter();
+        self.problems
+            .extend(failed.map(|(name, error)| format!("Picture “{name}”: {error}")));
         let failed = self.show.set_models(session.models(), &mut self.renderer);
         let failed = failed
             .into_iter()
@@ -266,6 +316,7 @@ impl Stage {
             terrain,
             pictures,
             sky: sky.cloned(),
+            pictured,
             changes,
             revision,
         });
@@ -282,8 +333,11 @@ impl Stage {
     /// the output goes, too.
     pub fn close(&mut self, output: &mut GpuOutput) {
         self.target.close(output);
-        if let Some(mut figure) = self.figure.take() {
-            figure.close(output);
+        for mut stage in std::mem::take(&mut self.sheets).into_values() {
+            stage.close(output);
+        }
+        for mut stage in std::mem::take(&mut self.small).into_values() {
+            stage.close(output);
         }
         self.current = false;
         self.drawn = None;

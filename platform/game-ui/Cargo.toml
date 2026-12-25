@@ -7,6 +7,7 @@ publish = false
 description = "Menus and displays inside games: layout, text, images, controls, input and what a renderer needs to draw them."
 
 [dependencies]
+foundation = { path = "../../core/foundation" }
 taffy = { version = "0.17.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "content_size"] }
 text = { path = "../text" }
 

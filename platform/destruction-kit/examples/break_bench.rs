@@ -50,14 +50,18 @@ fn keep_everything(breaking: &mut Destruction) {
     breaking.limits.max_loose = usize::MAX;
     breaking.limits.lifetime = f32::INFINITY;
     breaking.limits.distance = f32::INFINITY;
+    breaking.limits.small_lifetime = f32::INFINITY;
 }
 
 /// Walls side by side, all blown apart at once. Rubble either collides with
-/// itself or only with the ground.
-fn rubble(wall: &Arc<Breakable>, walls: u32, threads: usize, piled: bool) {
+/// itself or only with the ground, and is all kept or held to the default
+/// limits.
+fn rubble(wall: &Arc<Breakable>, walls: u32, threads: usize, piled: bool, keep: bool) {
     let mut world = world(threads, piled);
     let mut breaking = Destruction::new(1000);
-    keep_everything(&mut breaking);
+    if keep {
+        keep_everything(&mut breaking);
+    }
     if !piled {
         breaking.limits.debris_share = 1.0;
         breaking.limits.debris_layer = Some(Layer(1));
@@ -82,7 +86,8 @@ fn rubble(wall: &Arc<Breakable>, walls: u32, threads: usize, piled: bool) {
 
     let (mut step, mut update) = (Vec::new(), Vec::new());
     let mut touching = 0_i64;
-    for _ in 0..300 {
+    let mut asleep = Vec::new();
+    for n in 1..=600 {
         let start = Instant::now();
         world.step(DT).unwrap();
         step.push(ms(start));
@@ -95,11 +100,14 @@ fn rubble(wall: &Arc<Breakable>, walls: u32, threads: usize, piled: bool) {
         let start = Instant::now();
         breaking.update(&mut world, DT).unwrap();
         update.push(ms(start));
+        if n % 300 == 0 {
+            let sleeping = breaking
+                .clusters(&world)
+                .filter(|c| world.body(c.body).unwrap().sleeping)
+                .count();
+            asleep.push((sleeping, breaking.clusters(&world).count()));
+        }
     }
-    let asleep = breaking
-        .clusters(&world)
-        .filter(|c| world.body(c.body).unwrap().sleeping)
-        .count();
     let report = |name: &str, times: &[f64]| {
         let mut sorted = times.to_vec();
         sorted.sort_by(f64::total_cmp);
@@ -112,12 +120,53 @@ fn rubble(wall: &Arc<Breakable>, walls: u32, threads: usize, piled: bool) {
         );
     };
     let kind = if piled { "a pile" } else { "not piling" };
+    let limits = if keep { "all kept" } else { "default limits" };
     println!(
-        "{bodies} loose bodies, {kind}: split in {split:.1} ms; after 5 s {asleep} asleep, \
-         {touching} pairs touching"
+        "{bodies} loose bodies, {kind}, {limits}: split in {split:.1} ms; {touching} pairs \
+         touching at the end"
     );
-    report("step", &step);
-    report("update", &update);
+    for (half, (sleeping, left)) in asleep.iter().enumerate() {
+        println!("  {} s: {sleeping} of {left} asleep", 5 * (half + 1));
+        let of = half * 300..half * 300 + 300;
+        report("step", &step[of.clone()]);
+        report("update", &update[of]);
+    }
+    if keep && piled && walls > 1 {
+        // A small blast into the pile once it lies still.
+        breaking.blast(v(0.0, 0.3, 0.0), 1.5, 1.0e6, 4.0);
+        let mut after = Vec::new();
+        for _ in 0..300 {
+            let start = Instant::now();
+            world.step(DT).unwrap();
+            after.push(ms(start));
+            breaking.update(&mut world, DT).unwrap();
+        }
+        let sleeping = breaking
+            .clusters(&world)
+            .filter(|c| world.body(c.body).unwrap().sleeping)
+            .count();
+        println!("  5 s after a small blast into it: {sleeping} asleep");
+        report("step", &after);
+    }
+}
+
+/// Updates until the load check is through: how many, the longest, all of
+/// them together and the bonds broken.
+fn settle(world: &mut World, breaking: &mut Destruction) -> (usize, f64, f64, usize) {
+    let (mut updates, mut worst, mut total, mut broken) = (0, 0.0_f64, 0.0, 0);
+    loop {
+        world.step(DT).unwrap();
+        let start = Instant::now();
+        breaking.update(world, DT).unwrap();
+        let took = ms(start);
+        updates += 1;
+        worst = worst.max(took);
+        total += took;
+        broken += breaking.breaks().len();
+        if breaking.checking() == 0 {
+            return (updates, worst, total, broken);
+        }
+    }
 }
 
 /// One wall standing on its foot: what it costs to check and to chip.
@@ -134,23 +183,16 @@ fn standing(shape: Fractured, threads: usize) {
     breaking
         .add(&mut world, 0, wall, v(0.0, 1.0, 0.0), Quat::IDENTITY)
         .unwrap();
-    world.step(DT).unwrap();
-    let start = Instant::now();
-    breaking.update(&mut world, DT).unwrap();
-    let check = ms(start);
-    breaking.damage(v(0.0, 1.0, 0.2), 2000.0, Some(0.6));
-    world.step(DT).unwrap();
-    let start = Instant::now();
-    breaking.update(&mut world, DT).unwrap();
-    let chip = ms(start);
-    let broken = breaking.breaks().len();
-    world.step(DT).unwrap();
-    let start = Instant::now();
-    breaking.update(&mut world, DT).unwrap();
-    let after = ms(start);
+    let (updates, worst, total, _) = settle(&mut world, &mut breaking);
     println!(
-        "standing wall of {count}: load check {check:.2} ms; a chip of {broken} bonds {chip:.2} ms, \
-         the check after it {after:.2} ms"
+        "standing wall of {count}: load check in {updates} updates, worst {worst:.2} ms, \
+         {total:.1} ms in all"
+    );
+    breaking.damage(v(0.0, 1.0, 0.2), 2000.0, Some(0.6));
+    let (updates, worst, total, broken) = settle(&mut world, &mut breaking);
+    println!(
+        "  a chip of {broken} bonds and the check after it: {updates} updates, worst {worst:.2} ms, \
+         {total:.1} ms in all"
     );
 }
 
@@ -190,13 +232,15 @@ fn measure(threads: usize) {
             Material::default(),
             &Anchor::None,
         ));
-        rubble(&loose, 1, threads, true);
+        rubble(&loose, 1, threads, true, true);
     }
     let loose = Arc::new(Breakable::new(
         cut(&wall, 1000, threads),
         Material::default(),
         &Anchor::None,
     ));
-    rubble(&loose, 10, threads, true);
-    rubble(&loose, 10, threads, false);
+    rubble(&loose, 10, threads, true, true);
+    rubble(&loose, 10, threads, true, false);
+    rubble(&loose, 10, threads, false, true);
+    standing(cut(&wall, 10_000, threads), threads);
 }

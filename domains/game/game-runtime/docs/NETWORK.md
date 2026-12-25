@@ -75,6 +75,9 @@ broadsword-game --level game/levels/gate.bslevel --server               serve wi
 broadsword-game --level game/levels/gate.bslevel --join 192.0.2.7:7777#5f3c... --name Bo
 ```
 
+To try a game with several players alone and without windows, let a
+[rehearsal](WORLD.md#rehearsals) `join` them.
+
 `--host` and `--server` print the address for `--join` and listen at `0.0.0.0:7777` unless `--listen`
 says otherwise. Exported games take the same options. Typing `stop` ends a server and says goodbye;
 players of a server that is just killed notice after about two seconds, and after 10 if its whole
@@ -113,6 +116,12 @@ they differ, the player hears it. Levels are not sent over the line.
 - In a level with [parts](STREAMING.md) the server has what is around all players.
 - What a client spawns or shows by itself, such as sparks and texts, stays there.
 - Bodies that fall (`dynamic`) are only calculated by the server.
+- Only the server decides what [breaks](../../../../core/live-link/docs/LEVEL2.md#breaking). It says which
+  joints have given way, which takes one or two bytes for each, and the computers of players break the
+  same ones, with dust and sound. The 100 largest loose parts of a thing go where the server says.
+  Crumbs, which are smaller than a cube of 25 cm, fall on each computer by themselves. Characters walk
+  over them, so that nobody stumbles over something that others do not have. Whoever comes later finds
+  the holes and the large parts, but no crumbs.
 
 ### Time
 
@@ -194,8 +203,8 @@ Over 100 ± 20 ms with 5 % loss, from the tests in [tests/world/net](../tests/wo
 
 ## Not there yet
 
-- Prediction of bodies that fall: a crate that a player pushes moves on their screen after the way to
-  the server and back.
+- Prediction of bodies that fall: a crate or a loose part of a wall that a player pushes moves on their
+  screen after the way to the server and back.
 - Voice, matchmaking, finding servers in the local network, and ways through home routers. Whoever
   hosts at home has to open the UDP port.
 - Taking over the server when the host leaves.

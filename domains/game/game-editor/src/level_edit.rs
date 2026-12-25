@@ -14,13 +14,15 @@ use foundation::transform::{DTransform, Transform};
 use foundation::vec::{DVec3, Vec3};
 use live_link::level::LevelError;
 use live_link::level_document::{
-    Asset, AssetKind, ComponentKind, Components, Content, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID,
-    Model, Override, Prefab, PrefabNode, Terrain, Value, WorldSettings, prefab_child_id,
+    Asset, AssetKind, ComponentKind, Components, Content, Entity, LevelDocument,
+    MAX_AUTHORED_ENTITY_ID, Model, Override, Prefab, PrefabNode, Terrain, Value, WorldSettings,
+    prefab_child_id,
 };
 use viewport_tools::Change;
 
 mod land;
 mod marks;
+mod navigation;
 mod paint;
 mod parts;
 mod picture;
@@ -31,6 +33,7 @@ mod terrain;
 mod viewport;
 
 pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
+pub use navigation::{NavKind, NavShape, WALKER_SIZE};
 pub use paint::ShapeRule;
 pub use shapes::{ModelShape, ModelShapes};
 pub use terrain::{Brush, Falloff, Tool};
@@ -528,6 +531,16 @@ impl LevelEditor {
         (self.chain(id).into_iter()).fold(DTransform::IDENTITY, |above, at| place(above, wide(at)))
     }
 
+    /// Where `id` stands in the world, as the game has it.
+    pub fn stands(&self, id: u64) -> Transform {
+        let at = self.world(id);
+        Transform {
+            translation: at.translation.into(),
+            rotation: narrow(at.rotation),
+            scale: at.scale.into(),
+        }
+    }
+
     /// From the object's own space into the world.
     pub fn world_matrix(&self, id: u64) -> DMat4 {
         self.world(id).to_mat4()
@@ -829,15 +842,19 @@ impl LevelEditor {
         self.saved = None;
     }
 
-    /// Take over sizes and hashes of files that changed on disk. This is no
-    /// step: the files stay as they are when a step is taken back.
+    /// Take over sizes and hashes of files that changed on disk, and files that
+    /// they need now. This is no step: the files stay as they are when a step
+    /// is taken back.
     pub(crate) fn refresh_assets(&mut self, assets: BTreeMap<String, Asset>) {
         for (name, asset) in assets {
+            let known = self
+                .level
+                .assets
+                .entry(name)
+                .or_insert_with(|| asset.clone());
             // Only the ground is written by the editor itself, and maybe to another place.
-            if let Some(old) = self.level.assets.get_mut(&name)
-                && (old.path == asset.path || asset.kind == AssetKind::Ground)
-            {
-                *old = asset;
+            if known.path == asset.path || asset.kind == AssetKind::Ground {
+                *known = asset;
             }
         }
     }

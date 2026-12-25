@@ -18,11 +18,9 @@ use live_link::level_document::AssetKind;
 use studio_ui::controls::button::{Button, checkbox_with};
 use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::{AssetSpec, PropertyGrid};
-use studio_ui::egui::WidgetInfo;
 use studio_ui::{
-    Align2, CentralPanel, Color32, Command, CommandSet, Frame, Icon, Key, Margin, Palette, Panel,
-    PointerButton, Pos2, Rect, RichText, Sense, Shortcut, TextureId, Ui, accesskit, pos2, theme,
-    vec2,
+    Align2, CentralPanel, Command, CommandSet, Frame, Icon, Key, Margin, Palette, Panel, Pos2,
+    Rect, RichText, Shortcut, TextureId, Ui, theme, vec2,
 };
 
 mod canvas;
@@ -30,17 +28,16 @@ mod document;
 mod figure;
 mod inspector;
 mod outline;
-mod stage;
 mod words;
 
 pub use figure::Trial;
-pub use stage::FigureStage;
 
 use canvas::Canvas;
-use document::Document;
+use document::{Document, GraphFormat};
 use figure::{EVENT, Library, Now};
 use inspector::Work;
 use outline::Carried;
+use studio_ui::document::Format as _;
 
 /// The ending of graph files.
 pub const ENDING: &str = "bsanim";
@@ -206,12 +203,9 @@ pub fn create(root: &Path, path: &str, clips: &[String]) -> Result<(), String> {
         return Err(format!("`{path}` is already there"));
     }
     let graph = beginning(clips).ok_or("the model has no clips")?;
-    let text = graph.to_json().map_err(|e| document::words(&e))?;
-    document::write(&file, &text)
+    let text = GraphFormat::write(&graph).map_err(|e| GraphFormat::words(&e))?;
+    studio_ui::document::write(&file, &text)
 }
-
-/// Seconds between looks at whether another program changed the file.
-const LOOK: f64 = 1.0;
 
 /// A graph that is open.
 pub struct GraphScreen {
@@ -223,24 +217,19 @@ pub struct GraphScreen {
     chosen: Chosen,
     canvas: Canvas,
     commands: CommandSet,
-    /// Size of the picture of the figure.
-    pixels: [u32; 2],
-    looked: f64,
-    /// Another program changed the file, and nobody said yet what to do.
-    changed: bool,
 }
 
 impl GraphScreen {
     /// `path` starts at the project folder `root`.
     pub fn open(root: &Path, path: &str) -> Result<Self, String> {
         let document = Document::open(root, path)?;
-        let graph = document.graph();
+        let graph = document.now();
         let first = graph.layers.first().map(|layer| layer.machine.clone());
         let new = |id, title: &str| Command::new(id, "Graph", title);
         Ok(Self {
             machine: first.unwrap_or_default(),
             document,
-            library: Library::new(root),
+            library: Library::new(root, figure::read),
             trial: Trial::default(),
             chosen: Chosen::Graph,
             canvas: Canvas::default(),
@@ -259,9 +248,6 @@ impl GraphScreen {
                     .icon(Icon::Trash)
                     .shortcut(Shortcut::plain(Key::Delete)),
             ]),
-            pixels: [1, 1],
-            looked: 0.0,
-            changed: false,
         })
     }
 
@@ -270,7 +256,7 @@ impl GraphScreen {
     }
 
     pub fn graph(&self) -> &GraphDef {
-        self.document.graph()
+        self.document.now()
     }
 
     pub fn chosen(&self) -> &Chosen {
@@ -284,11 +270,6 @@ impl GraphScreen {
     /// The model that tries the graph, by its path in the project.
     pub fn try_on(&mut self, figure: Option<String>) {
         self.trial.choose(figure);
-    }
-
-    /// Size in pixels that the picture of the figure should have.
-    pub fn pixels(&self) -> [u32; 2] {
-        self.pixels
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -305,15 +286,13 @@ impl GraphScreen {
 
     /// Writes the graph, in place of what is in the file now.
     pub fn save(&mut self) -> Result<(), String> {
-        self.document.save()?;
-        self.changed = false;
-        Ok(())
+        self.document.save()
     }
 
     /// Files may have changed while another program had the keyboard.
     pub fn refresh(&mut self) {
         self.library.refresh();
-        self.looked = 0.0;
+        self.document.look_again();
     }
 
     /// The keyboard is on the canvas or on something in it, so that letters
@@ -342,12 +321,12 @@ impl GraphScreen {
                 self.canvas.show_all();
             }
             "select_all" => {
-                let found = self.document.graph().machine(&machine);
+                let found = self.document.now().machine(&machine);
                 let states = found.into_iter().flat_map(|m| &m.states);
                 let all = states.map(|state| state.name.clone()).collect();
                 self.chosen = Chosen::of_states(all);
             }
-            "add_state" => match outline::first_motion(self.document.graph()) {
+            "add_state" => match outline::first_motion(self.document.now()) {
                 Some(motion) => {
                     let at = self.canvas.place;
                     self.add_state(motion, at);
@@ -394,7 +373,7 @@ impl GraphScreen {
         let (Some(state), name) = (self.one_state(), self.machine.clone()) else {
             return;
         };
-        let parameters = &self.document.graph().parameters;
+        let parameters = &self.document.now().parameters;
         let switches = |kind| !matches!(kind, ParameterKind::Float { .. });
         let found = parameters.iter().find(|p| switches(p.kind));
         let Some(found) = found.or(parameters.first()) else {
@@ -501,7 +480,7 @@ impl GraphScreen {
 
     /// What was chosen may be gone after a step was undone.
     fn check(&mut self) {
-        let graph = self.document.graph();
+        let graph = self.document.now();
         if graph.machine(&self.machine).is_none() {
             let first = graph.machines.first();
             self.machine = first.map(|m| m.name.clone()).unwrap_or_default();
@@ -527,20 +506,17 @@ impl GraphScreen {
     }
 
     /// Show the editor in all the space of `ui`. `models` are the paths of the
-    /// models in the project, and `picture` comes from a [`FigureStage`].
+    /// models in the project, and `picture` is of [`Trial::scene`].
     pub fn show(&mut self, ui: &mut Ui, models: &[String], picture: Option<TextureId>) {
         self.check();
         let ctx = ui.ctx().clone();
-        let (time, passed) = ctx.input(|input| (input.time, f64::from(input.stable_dt)));
-        if time - self.looked > LOOK {
-            self.looked = time;
-            self.changed = self.document.changed_outside();
-        }
+        let passed = ctx.input(|input| f64::from(input.stable_dt));
+        self.document.watch(&ctx);
         let now = Now {
             path: self.document.path(),
             revision: self.document.revision(),
         };
-        let graph = self.document.graph();
+        let graph = self.document.now();
         self.trial.update(&ctx, &mut self.library, graph, now);
         self.trial.advance(&ctx, passed);
 
@@ -621,25 +597,11 @@ impl GraphScreen {
 
     /// What is wrong, over the canvas.
     fn banner(&mut self, ui: &mut Ui) {
+        self.document.banner(ui);
         let p = Palette::of(ui);
         let bar = Frame::new()
             .fill(p.bar)
             .inner_margin(Margin::symmetric(8, 4));
-        if self.changed {
-            bar.show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Another program changed the file.").color(p.warning));
-                    if ui.add(Button::new("Read Again")).clicked() {
-                        self.document.problem = self.document.reload().err();
-                        self.changed = false;
-                    }
-                    if ui.add(Button::new("Keep Mine")).clicked() {
-                        self.document.problem = self.document.save().err();
-                        self.changed = false;
-                    }
-                });
-            });
-        }
         let text = match &self.trial.problem {
             Some(problem) => Some((problem.as_str(), p.error)),
             None if self.trial.waiting() => Some(("Reading files…", p.text_weak)),
@@ -676,42 +638,15 @@ impl GraphScreen {
             ui.available_width(),
             (ui.available_width() * 0.85).min(300.0),
         );
-        let (area, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-        response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Canvas, true, "Figure"));
-        let scale = ui.pixels_per_point();
-        self.pixels = [area.width(), area.height()].map(|side| (side * scale).round() as u32);
-        let by = response.drag_delta();
-        let by = [f64::from(by.x), f64::from(by.y)];
-        let points = [f64::from(area.width()), f64::from(area.height())];
         let trial = &mut self.trial;
-        if response.dragged_by(PointerButton::Middle) {
-            trial.camera.pan(by, points);
-            trial.changes += 1;
-        } else if response.dragged() {
-            trial.camera.orbit(by);
-            trial.changes += 1;
-        }
+        let picture = picture.filter(|_| trial.model().is_some());
+        let response = trial.view.show(ui, "Figure", size, picture);
         if response.double_clicked() {
             trial.look_at_figure();
         }
-        if response.contains_pointer() {
-            let steps = ui.input_mut(|input| {
-                let scroll = std::mem::take(&mut input.smooth_scroll_delta).y;
-                f64::from(scroll) / 50.0
-            });
-            if steps != 0.0 {
-                let middle = points.map(|side| side / 2.0);
-                trial.camera.zoom(steps, middle, points);
-                trial.changes += 1;
-            }
-        }
+        let area = response.rect;
         let p = Palette::of(ui);
         let painter = ui.painter().with_clip_rect(area);
-        painter.rect_filled(area, 3.0, p.window);
-        if let Some(picture) = picture.filter(|_| trial.model().is_some()) {
-            let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            painter.image(picture, area, whole, Color32::WHITE);
-        }
         for (line, (name, since)) in trial.events.iter().rev().enumerate() {
             let fade = (1.0 - since / EVENT) as f32;
             let at = area.left_bottom() + vec2(8.0, -6.0 - 16.0 * line as f32);
@@ -738,7 +673,7 @@ impl GraphScreen {
     }
 
     fn values(&mut self, ui: &mut Ui) {
-        let graph = self.document.graph();
+        let graph = self.document.now();
         let trial = &mut self.trial;
         PropertyGrid::new("Values").show(ui, |rows| {
             for parameter in &graph.parameters {

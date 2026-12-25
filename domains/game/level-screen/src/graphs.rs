@@ -1,87 +1,15 @@
-//! Animation graphs that are open beside the level, each in a panel.
+//! Animation graphs of the objects in the level.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use game_editor::session::Session;
-use graph_screen::GraphScreen;
-use live_link::level_document::{Animation, AssetKind};
-use studio_ui::{TextureId, Ui};
+use live_link::level_document::Animation;
 
-use crate::inspector::{Files, asset_path};
-
-const PANEL: &str = "graph:";
-
-#[derive(Default)]
-pub struct Graphs {
-    open: BTreeMap<String, GraphScreen>,
-    /// Of the figure in the graph that shows.
-    pub picture: Option<TextureId>,
-    /// The graph that was shown in this frame.
-    pub showing: Option<String>,
-}
-
-/// The panel for a graph file.
-pub fn panel_of(path: &str) -> String {
-    format!("{PANEL}{path}")
-}
-
-/// The graph file of a panel, if it is one for graphs.
-pub fn path_of(panel: &str) -> Option<&str> {
-    panel.strip_prefix(PANEL)
-}
-
-impl Graphs {
-    pub fn get(&self, path: &str) -> Option<&GraphScreen> {
-        self.open.get(path)
-    }
-
-    pub fn get_mut(&mut self, path: &str) -> Option<&mut GraphScreen> {
-        self.open.get_mut(path)
-    }
-
-    /// Open a graph, with the figure that uses it in the level.
-    pub fn open(&mut self, session: &Session, path: &str) -> Result<(), String> {
-        if self.open.contains_key(path) {
-            return Ok(());
-        }
-        let mut screen = GraphScreen::open(session.root(), path)?;
-        screen.try_on(figure_for(session, path));
-        self.open.insert(path.to_owned(), screen);
-        Ok(())
-    }
-
-    pub fn close(&mut self, path: &str) {
-        self.open.remove(path);
-    }
-
-    /// Files with changes that are not saved.
-    pub fn unsaved(&self) -> impl Iterator<Item = &str> {
-        let open = self.open.values().filter(|graph| graph.is_dirty());
-        open.map(GraphScreen::path)
-    }
-
-    pub fn save_all(&mut self) -> Result<(), String> {
-        let mut open = self.open.values_mut().filter(|graph| graph.is_dirty());
-        open.try_for_each(GraphScreen::save)
-    }
-
-    /// Another program may have changed files.
-    pub fn refresh(&mut self) {
-        self.open.values_mut().for_each(GraphScreen::refresh);
-    }
-
-    pub fn show(&mut self, ui: &mut Ui, path: &str, files: &Files) {
-        let models = files.get(&AssetKind::Model).map_or(&[][..], Vec::as_slice);
-        if let Some(graph) = self.open.get_mut(path) {
-            ui.push_id(path, |ui| graph.show(ui, models, self.picture));
-            self.showing = Some(path.to_owned());
-        }
-    }
-}
+use crate::beside::free_path;
+use crate::inspector::asset_path;
 
 /// The model of an object that moves by the graph, or of the selected one.
-fn figure_for(session: &Session, path: &str) -> Option<String> {
+pub fn figure_for(session: &Session, path: &str) -> Option<String> {
     let editor = &session.editor;
     let level = editor.level();
     let uses = |id: &u64| {
@@ -148,13 +76,5 @@ pub fn create(session: &mut Session, path: &str) -> Result<(), String> {
 /// `models/hero.bsanim`.
 pub fn name_beside(root: &Path, model: &str) -> String {
     let stem = model.rsplit_once('.').map_or(model, |(stem, _)| stem);
-    let free = |path: &String| root.join(path).symlink_metadata().is_err();
-    let ending = graph_screen::ENDING;
-    let first = format!("{stem}.{ending}");
-    let mut numbered = (2..).map(|number| format!("{stem}_{number}.{ending}"));
-    if free(&first) {
-        first
-    } else {
-        numbered.find(free).unwrap_or(first)
-    }
+    free_path(root, stem, graph_screen::ENDING)
 }

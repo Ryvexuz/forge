@@ -1,0 +1,332 @@
+{
+  "format": "game-screen",
+  "looks": {
+    "choice": {
+      "background": "#ffffff14",
+      "border": 1,
+      "border_color": "#ffffff20",
+      "focused": {
+        "background": "#ffb93a",
+        "color": "#1a1206",
+        "offset": [
+          8,
+          0
+        ]
+      },
+      "hover": {
+        "background": "#ffb93a",
+        "color": "#1a1206",
+        "offset": [
+          8,
+          0
+        ]
+      },
+      "justify": "center",
+      "padding": [
+        28,
+        14
+      ],
+      "pressed": {
+        "background": "#e9a020",
+        "scale": 0.98
+      },
+      "radius": 10,
+      "text_size": 28,
+      "transition": 0.14,
+      "weight": 600,
+      "width": 220
+    },
+    "group": {
+      "color": "#ffb93a",
+      "margin": [
+        0,
+        18,
+        0,
+        0
+      ],
+      "text_size": 22,
+      "weight": 700
+    },
+    "heading": {
+      "text_size": 56,
+      "weight": 700
+    },
+    "panel": {
+      "background": [
+        "#1c222cf2",
+        "#12161df2",
+        90
+      ],
+      "border": 1,
+      "border_color": "#ffffff1f",
+      "ease": "out",
+      "enter": {
+        "opacity": 0,
+        "scale": 0.94
+      },
+      "gap": 18,
+      "leave": {
+        "opacity": 0,
+        "scale": 0.97
+      },
+      "padding": 44,
+      "radius": 22,
+      "shadow": [
+        "#000000a0",
+        60,
+        0,
+        24
+      ],
+      "transition": 0.22
+    }
+  },
+  "modal": true,
+  "root": {
+    "align": "center",
+    "background": "#05070cb0",
+    "children": [
+      {
+        "children": [
+          {
+            "kind": "label",
+            "look": "heading",
+            "name": "title",
+            "text": "Settings"
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "look": "group",
+                "text": "Sound"
+              },
+              {
+                "align": "center",
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Everything"
+                  },
+                  {
+                    "kind": "slider",
+                    "name": "volume",
+                    "value": 0.8,
+                    "width": 340
+                  }
+                ],
+                "gap": 40,
+                "justify": "between",
+                "kind": "row"
+              },
+              {
+                "align": "center",
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Music"
+                  },
+                  {
+                    "kind": "slider",
+                    "name": "music",
+                    "value": 0.6,
+                    "width": 340
+                  }
+                ],
+                "gap": 40,
+                "justify": "between",
+                "kind": "row"
+              },
+              {
+                "align": "center",
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Voices"
+                  },
+                  {
+                    "kind": "slider",
+                    "name": "voices",
+                    "value": 1,
+                    "width": 340
+                  }
+                ],
+                "gap": 40,
+                "justify": "between",
+                "kind": "row"
+              },
+              {
+                "kind": "label",
+                "look": "group",
+                "text": "Picture"
+              },
+              {
+                "align": "center",
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Brightness"
+                  },
+                  {
+                    "kind": "slider",
+                    "name": "brightness",
+                    "value": 0.5,
+                    "width": 340
+                  }
+                ],
+                "gap": 40,
+                "justify": "between",
+                "kind": "row"
+              },
+              {
+                "align": "center",
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Whole Screen"
+                  },
+                  {
+                    "kind": "toggle",
+                    "name": "full_screen",
+                    "on": true
+                  }
+                ],
+                "gap": 40,
+                "justify": "between",
+                "kind": "row"
+              },
+              {
+                "align": "center",
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Shaking Camera"
+                  },
+                  {
+                    "kind": "toggle",
+                    "name": "shake",
+                    "on": true
+                  }
+                ],
+                "gap": 40,
+                "justify": "between",
+                "kind": "row"
+              },
+              {
+                "kind": "label",
+                "look": "group",
+                "text": "Play"
+              },
+              {
+                "align": "center",
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Mouse Speed"
+                  },
+                  {
+                    "kind": "slider",
+                    "max": 3,
+                    "min": 0.1,
+                    "name": "mouse_speed",
+                    "step": 0.1,
+                    "value": 1,
+                    "width": 340
+                  }
+                ],
+                "gap": 40,
+                "justify": "between",
+                "kind": "row"
+              },
+              {
+                "align": "center",
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Turn Up and Down Around"
+                  },
+                  {
+                    "kind": "toggle",
+                    "name": "invert"
+                  }
+                ],
+                "gap": 40,
+                "justify": "between",
+                "kind": "row"
+              },
+              {
+                "align": "center",
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Your Name"
+                  },
+                  {
+                    "hint": "Name",
+                    "kind": "field",
+                    "limit": 24,
+                    "name": "player",
+                    "width": 340
+                  }
+                ],
+                "gap": 40,
+                "justify": "between",
+                "kind": "row"
+              }
+            ],
+            "gap": 18,
+            "height": 480,
+            "kind": "scroll",
+            "padding": [
+              0,
+              0,
+              24,
+              0
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Cancel"
+                  }
+                ],
+                "kind": "button",
+                "look": "choice",
+                "name": "back"
+              },
+              {
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Use These"
+                  }
+                ],
+                "focus": true,
+                "kind": "button",
+                "look": "choice",
+                "name": "apply"
+              }
+            ],
+            "gap": 16,
+            "justify": "end",
+            "kind": "row",
+            "margin": [
+              0,
+              14,
+              0,
+              0
+            ]
+          }
+        ],
+        "kind": "column",
+        "look": "panel",
+        "width": 860
+      }
+    ],
+    "justify": "center",
+    "kind": "column"
+  },
+  "version": 1
+}
