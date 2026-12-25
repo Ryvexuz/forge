@@ -1,7 +1,7 @@
 //! The files of a project, used through mouse and keyboard only.
 
 use project_screen::{By, OpenFile, Pick};
-use studio_ui::accesskit::Role;
+use studio_ui::accesskit::{Action, ActionData, Role};
 use studio_ui::{Key, Modifiers, Pos2, vec2};
 
 mod common;
@@ -178,6 +178,11 @@ fn what_uses_what_is_a_click_away() {
     h.click(Role::Button, "scripts/guard.luau");
     ready(&mut h);
     assert_eq!(selected(&h), ["guard.luau"]);
+    // In a folder that shows already, too.
+    h.state.files.reveal("scripts/key.luau");
+    h.settle();
+    assert_eq!(selected(&h), ["key.luau"]);
+    h.click(Role::ListBoxOption, "guard.luau");
     assert!(h.try_find(Role::Button, "levels/gate.bslevel").is_some());
 }
 
@@ -322,6 +327,36 @@ fn files_are_dragged_into_folders() {
     h.state.files.undo();
     ready(&mut h);
     assert!(folder.has("sounds/door_open.wav") && !folder.has("models/sounds"));
+}
+
+#[test]
+fn files_are_dragged_into_folders_in_the_list_too() {
+    let folder = Folder::game("drag-list");
+    let mut h = open(&folder);
+    h.click(Role::Button, "List");
+    let row = |h: &Screen, name: &str| {
+        let cell = h.find(Role::GridCell, name).rect;
+        cell.left_center() + vec2(40.0, 0.0)
+    };
+    h.drag(row(&h, "make_models.py"), row(&h, "sounds"));
+    ready(&mut h);
+    assert!(folder.has("sounds/make_models.py"), "{:?}", said(&h));
+    // A file takes nothing.
+    go(&mut h, "sounds");
+    h.drag(row(&h, "alarm.wav"), row(&h, "pickup.wav"));
+    ready(&mut h);
+    assert!(folder.has("sounds/alarm.wav") && folder.has("sounds/pickup.wav"));
+    assert_eq!(said(&h).len(), 1);
+    // Names are changed in the list as well.
+    let at = h.find(Role::GridCell, "pickup.wav");
+    let text = ActionData::Value("ping.wav".into());
+    h.accessibility_action(&at, Action::SetValue, Some(text));
+    until(&mut h, "the plan", |h| !h.state.files.busy());
+    if h.state.files.is_asking() {
+        h.click(Role::Button, "Rename");
+    }
+    ready(&mut h);
+    assert!(folder.has("sounds/ping.wav"), "{:?}", said(&h));
 }
 
 #[test]

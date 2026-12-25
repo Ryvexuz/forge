@@ -40,6 +40,14 @@ fn moving_into(carried: &Carried, folder: &str) -> Option<Vec<String>> {
     (moves && !is_in(folder, &paths)).then_some(paths)
 }
 
+/// Folders among the files take others.
+fn accept(listed: &Listed) -> impl Fn(&Carried, usize) -> bool {
+    |carried, row| match &listed.rows[row] {
+        Row::Folder(folder) => moving_into(carried, folder).is_some(),
+        Row::File(_) => false,
+    }
+}
+
 impl ProjectScreen {
     /// Show the files in all the space of `ui`. Returns what the person wants done with one.
     pub fn show(&mut self, ui: &mut Ui) -> Option<Pick> {
@@ -454,10 +462,7 @@ impl ProjectScreen {
             self.grid.rename(&source, at);
             self.rename_next = None;
         }
-        let accept = |carried: &Carried, item: usize| match &listed.rows[item] {
-            Row::Folder(folder) => moving_into(carried, folder).is_some(),
-            Row::File(_) => false,
-        };
+        let accept = accept(listed);
         let out = Grid::new("Project files")
             .height(height)
             .empty_text(empty)
@@ -470,12 +475,7 @@ impl ProjectScreen {
         if let Some(rows) = out.drag_started {
             carry_rows(ui, &out.response, listed, &rows);
         }
-        if let Some((carried, item)) = out.dropped {
-            let folder = listed.rows[item].path();
-            if let Some(paths) = moving_into(&carried, folder) {
-                self.move_into(&paths, folder);
-            }
-        }
+        self.drop_on(listed, out.dropped);
         if let Some((item, name)) = out.renamed {
             self.rename(listed.rows[item].path(), &name);
         }
@@ -511,11 +511,13 @@ impl ProjectScreen {
         }
         let shown = sorting(listed.wanted.order, listed.wanted.descending);
         self.table.sort = shown;
+        let accept = accept(listed);
         let out = Table::new("Project files", &COLUMNS)
             .height(height)
             .empty_text(empty)
             .editable()
             .drag_rows()
+            .accept(&accept)
             .show(ui, &mut self.table, &source);
         self.ids[0] = None;
         self.ids[1] = Some(out.response.id);
@@ -529,6 +531,7 @@ impl ProjectScreen {
         if let Some(rows) = out.drag_started {
             carry_rows(ui, &out.response, listed, &rows);
         }
+        self.drop_on(listed, out.dropped);
         if let Some(change) = out.change.filter(|change| change.column == 0) {
             let row = &listed.rows[change.row];
             let name = change.text.trim();
@@ -538,6 +541,15 @@ impl ProjectScreen {
         }
         self.want_pictures(ui, project, listed, std::iter::empty());
         out.activated
+    }
+
+    fn drop_on(&mut self, listed: &Listed, dropped: Option<(Carried, usize)>) {
+        if let Some((carried, row)) = dropped {
+            let folder = listed.rows[row].path();
+            if let Some(paths) = moving_into(&carried, folder) {
+                self.move_into(&paths, folder);
+            }
+        }
     }
 
     /// The same for both ways to show files.

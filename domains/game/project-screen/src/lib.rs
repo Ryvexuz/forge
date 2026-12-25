@@ -312,6 +312,8 @@ impl ProjectScreen {
         self.stop_searching();
         self.show_next = vec![path.to_owned()];
         self.ask_for_list();
+        // It may show already.
+        self.show_waiting();
     }
 
     /// Search the project, as if it was typed.

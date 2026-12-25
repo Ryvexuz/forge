@@ -27,18 +27,17 @@ fn main() {
         Err(error) => println!("models have no pictures: {error}"),
     }
     let start = Instant::now();
-    let mut wait =
-        |h: &mut Harness<ProjectScreen>, what: &str, busy: fn(&ProjectScreen) -> bool| {
-            loop {
-                // A few frames, so that the screen has asked for what it needs.
-                h.settle();
-                if !busy(&h.state) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+    let wait = |h: &mut Harness<ProjectScreen>, what: &str, busy: fn(&ProjectScreen) -> bool| {
+        loop {
+            // A few frames, so that the screen has asked for what it needs.
+            h.settle();
+            if !busy(&h.state) {
+                break;
             }
-            println!("{what} after {:.2} s", start.elapsed().as_secs_f64());
-        };
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!("{what} after {:.2} s", start.elapsed().as_secs_f64());
+    };
     wait(&mut h, "all files are there", ProjectScreen::scanning);
     h.state.reveal(&file);
     std::thread::sleep(Duration::from_millis(100));
