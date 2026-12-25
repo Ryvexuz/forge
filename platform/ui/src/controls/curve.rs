@@ -682,6 +682,20 @@ impl<'a> CurveEditor<'a> {
             let line = Stroke::new(1.5, p.accent);
             painter.add(PathShape::line(outline(map, curve), line));
         }
+        // Over the curve and under the keys, which have to stay in reach.
+        for (y, label) in labels {
+            let galley = painter.layout_no_wrap(label, small(), p.text_weak);
+            let back = Rect::from_min_size(
+                // From the very edge: a bit of curve before the number would
+                // look like a minus sign.
+                pos2(rect.left(), y - galley.size().y / 2.0),
+                galley.size() + vec2(8.0, 0.0),
+            );
+            if back.top() > rect.top() && back.bottom() < rect.bottom() {
+                painter.rect_filled(back, 0.0, p.field);
+                text_at(&painter, rect.left() + 5.0, y, galley);
+            }
+        }
         for &at in &state.selected {
             let key = curve.keys[at];
             if matches!(key.shape, CurveShape::Smooth | CurveShape::Free) {
@@ -719,17 +733,6 @@ impl<'a> CurveEditor<'a> {
                     diamond(KEY_SIZE + 4.0),
                     Stroke::new(1.5, p.focus),
                 ));
-            }
-        }
-        for (y, label) in labels {
-            let galley = painter.layout_no_wrap(label, small(), p.text_weak);
-            let back = Rect::from_min_size(
-                pos2(rect.left() + 3.0, y - galley.size().y / 2.0),
-                galley.size() + vec2(4.0, 0.0),
-            );
-            if back.top() > rect.top() && back.bottom() < rect.bottom() {
-                painter.rect_filled(back, 0.0, p.field);
-                text_at(&painter, rect.left() + 5.0, y, galley);
             }
         }
         if let Some(playhead) = self.playhead {
