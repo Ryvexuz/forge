@@ -48,5 +48,49 @@ class HealthCheckTests(unittest.TestCase):
         self.assertFalse(self.target.exists())
 
 
+class OtherPlatformTests(unittest.TestCase):
+    ENTRY = """
+[[packages]]
+id = "sound"
+version = "1"
+platform = "windows-x86_64"
+license = "Zlib"
+linkage = "dynamic-permissive"
+optional = {optional}
+url = "https://example.invalid/sound.zip"
+sha256 = "{sha}"
+rel_dir = "shared/native/sound-1"
+license_files = ["LICENSE.txt"]
+required_paths = ["sound.dll"]
+"""
+
+    def packages(self, platform, optional="true", sha="0123456789abcdef" * 4):
+        real = Path(__file__).parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "native").mkdir()
+            (root / "forge.toml").write_bytes((real / "forge.toml").read_bytes())
+            manifest = (real / "native/manifest.toml").read_text(encoding="utf-8")
+            (root / "native/manifest.toml").write_text(
+                manifest + self.ENTRY.format(optional=optional, sha=sha), encoding="utf-8"
+            )
+            data = native.verify_manifest(root, target_platform=platform)
+            return {pkg.id for pkg in data.packages}
+
+    def test_an_optional_package_is_left_out_where_it_does_not_apply(self):
+        self.assertIn("sound", self.packages("windows-x86_64"))
+        linux = self.packages("linux-x86_64")
+        self.assertNotIn("sound", linux)
+        self.assertIn("embree", linux)
+
+    def test_a_required_package_must_cover_every_platform(self):
+        with self.assertRaisesRegex(native.NativeDepsError, "does not match"):
+            self.packages("linux-x86_64", optional="false")
+
+    def test_a_bad_entry_fails_even_where_it_does_not_apply(self):
+        with self.assertRaisesRegex(native.NativeDepsError, "sha256"):
+            self.packages("linux-x86_64", sha="nothex")
+
+
 if __name__ == "__main__":
     unittest.main()

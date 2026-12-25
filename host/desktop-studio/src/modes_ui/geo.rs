@@ -4,11 +4,16 @@ use super::*;
 
 pub(super) fn render_geo_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
     let geo = &view.interactive.geo;
+    let dem_label = if view.imported_geo_overlays.is_some() {
+        geo.loaded_dem_name.as_str()
+    } else {
+        geo.preset_name()
+    };
     fb.draw_text(
         32,
         151,
         1,
-        &format!("DEM: {}", truncate(geo.preset_name(), 22)),
+        &format!("DEM: {}", truncate(dem_label, 22)),
         rgb(236, 242, 252),
     );
     draw_button(fb, GEO_CYCLE_BTN, "PRESET", accent, true);
@@ -30,10 +35,15 @@ pub(super) fn render_geo_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<
         accent,
         true,
     );
+    let export_label = if view.imported_geo_overlays.is_some() {
+        "EXPORT PRINT MAP (.SVG + .PNG)"
+    } else {
+        "EXPORT CONTOUR MAP (.SVG)"
+    };
     draw_button(
         fb,
         GEO_EXPORT_SVG_BTN,
-        "EXPORT CONTOUR MAP (.SVG)",
+        export_label,
         rgb(112, 212, 162),
         true,
     );
@@ -52,16 +62,17 @@ pub(super) fn render_geo_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<
         true,
     );
 
-    fb.draw_text(
-        32,
-        284,
-        1,
-        &format!(
+    let grid_line = match view.imported_geo_overlays {
+        Some(overlays) => format!(
+            "GRID: {}x{} | OVL: {} | SVG: {}B",
+            geo.last_dem_dims.0, geo.last_dem_dims.1, overlays, geo.last_svg_bytes
+        ),
+        None => format!(
             "GRID: {}x{} | SVG: {} B",
             geo.last_dem_dims.0, geo.last_dem_dims.1, geo.last_svg_bytes
         ),
-        rgb(186, 200, 222),
-    );
+    };
+    fb.draw_text(32, 284, 1, &grid_line, rgb(186, 200, 222));
     fb.draw_text(
         32,
         300,

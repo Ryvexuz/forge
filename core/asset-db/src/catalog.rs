@@ -1,0 +1,883 @@
+//! A searchable list of every file in a project: what it is, what it uses and what uses it.
+//!
+//! The list holds facts about files, never their contents, so a project of 100,000 files stays
+//! small and quick to search. What a file holds comes from a [`Format`]. Images, sounds and glTF
+//! models are built in. Anything else that refers to other files, such as a level, brings its own.
+//! A file without a format is still listed, but what it refers to is not known.
+//!
+//! The project keeps three small files in [`FOLDER`]: people's labels, the last scan (safe to
+//! delete), and the plan of a move while it is under way.
+
+mod gltf;
+mod media;
+mod moves;
+mod search;
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::UNIX_EPOCH;
+
+use foundation::jobs::ThreadPool;
+use foundation::json::{JsonValue, parse_json, to_json_pretty};
+use foundation::native::validate_relative_path;
+use rkyv::{Archive, Deserialize, Serialize};
+
+pub use gltf::{Gltf, json as gltf_json, resolve_uri};
+pub use media::{Image, Sound};
+pub use moves::{Moves, NewContent, NewFile, Undo};
+pub use search::{Query, Sort, natural_order};
+
+use crate::codec::{decode_rkyv_lz4_with_limit, encode_rkyv_lz4};
+use crate::store::{atomic_write_file, io_err};
+use crate::watcher::classify_extension;
+use crate::{AssetDbError, AssetKind};
+
+/// Where a project keeps the catalogue's own files. Names that start with a dot are not listed.
+pub const FOLDER: &str = ".broadsword";
+const LABELS: &str = "labels.json";
+const CACHE: &str = "catalog.cache";
+/// Raised whenever a built-in format reports something new, so that old scans are not reused.
+const CACHE_VERSION: u32 = 1;
+const MAX_CACHE_BYTES: usize = 1024 * 1024 * 1024;
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum Fact {
+    Number(f64),
+    Text(String),
+}
+
+/// What a [`Format`] found in one file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Details {
+    pub facts: Vec<(String, Fact)>,
+    /// Files this one needs, as project paths. They do not have to exist.
+    pub uses: Vec<String>,
+}
+
+impl Details {
+    pub fn number(&mut self, name: &str, value: f64) {
+        self.facts.push((name.to_owned(), Fact::Number(value)));
+    }
+
+    pub fn text(&mut self, name: &str, value: impl Into<String>) {
+        self.facts.push((name.to_owned(), Fact::Text(value.into())));
+    }
+}
+
+/// Knows one kind of file.
+pub trait Format: Send + Sync {
+    /// Lowercase, without the dot.
+    fn extensions(&self) -> &[&str];
+
+    /// Reads what the file at the project path `path` holds. An error is shown beside the file.
+    fn read(&self, path: &str, file: &mut File) -> Result<Details, String>;
+
+    /// Rewrites the references in `data` after files have moved. The file itself goes from
+    /// `from` to `to`, which may be equal. `files` tells what became of a project path, and
+    /// `None` means that nothing happened to it. Returns `None` if nothing has to change.
+    fn relink(
+        &self,
+        _from: &str,
+        _to: &str,
+        _data: &[u8],
+        _files: &dyn Fn(&str) -> Option<NewFile>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        Err("references in this kind of file cannot be changed".to_owned())
+    }
+}
+
+/// One file of the project.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    /// Relative to the project folder, with `/` between folders.
+    pub path: String,
+    pub kind: AssetKind,
+    pub bytes: u64,
+    /// Nanoseconds since 1970.
+    pub modified: u64,
+    pub facts: Vec<(String, Fact)>,
+    pub uses: Vec<String>,
+    /// Why the file could not be read.
+    pub problem: Option<String>,
+    lower: String,
+}
+
+impl Entry {
+    pub fn name(&self) -> &str {
+        file_name(&self.path)
+    }
+
+    pub fn folder(&self) -> &str {
+        folder_of(&self.path)
+    }
+
+    /// Lowercase, without the dot.
+    pub fn extension(&self) -> &str {
+        extension_of(&self.lower)
+    }
+
+    pub fn fact(&self, name: &str) -> Option<&Fact> {
+        self.facts.iter().find(|(n, _)| n == name).map(|(_, f)| f)
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+fn extension_of(path: &str) -> &str {
+    file_name(path).rsplit_once('.').map_or("", |(_, ext)| ext)
+}
+
+/// What is different after a scan. Paths are in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+    /// Files that someone moved outside the catalogue, old path first. Labels moved with them.
+    pub moved: Vec<(String, String)>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// A file that something needs and that is not there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Missing {
+    pub path: String,
+    pub used_by: Vec<String>,
+    /// Files elsewhere with the same name, ignoring upper and lower case.
+    pub maybe: Vec<String>,
+}
+
+type Formats = HashMap<String, Arc<dyn Format>>;
+
+/// What one scan found, with everything that takes time worked out already.
+struct Listing {
+    /// In byte order of the path.
+    entries: Vec<Arc<Entry>>,
+    /// Which entries use a path, whether that path exists or not.
+    users: HashMap<String, Vec<u32>>,
+    /// Needed files that are not there, in order.
+    missing: Vec<String>,
+    /// The place of every entry when sorted by name and by path.
+    name_ranks: Vec<u32>,
+    path_ranks: Vec<u32>,
+}
+
+impl Listing {
+    fn new(entries: Vec<Arc<Entry>>) -> Self {
+        let mut users: HashMap<String, Vec<u32>> = HashMap::new();
+        for (i, entry) in entries.iter().enumerate() {
+            for used in &entry.uses {
+                match users.get_mut(used) {
+                    Some(list) => list.push(i as u32),
+                    None => {
+                        users.insert(used.clone(), vec![i as u32]);
+                    }
+                }
+            }
+        }
+        let is_there = |path: &String| entries.binary_search_by(|e| e.path.cmp(path)).is_ok();
+        let mut missing: Vec<_> = users.keys().filter(|p| !is_there(p)).cloned().collect();
+        missing.sort_unstable();
+        let rank = |order: &dyn Fn(&Entry, &Entry) -> Ordering| {
+            let mut sorted: Vec<u32> = (0..entries.len() as u32).collect();
+            sorted.sort_unstable_by(|&a, &b| {
+                let (a, b) = (&entries[a as usize], &entries[b as usize]);
+                order(a, b).then_with(|| a.path.cmp(&b.path))
+            });
+            let mut ranks = vec![0; entries.len()];
+            for (rank, i) in sorted.into_iter().enumerate() {
+                ranks[i as usize] = rank as u32;
+            }
+            ranks
+        };
+        Self {
+            name_ranks: rank(&|a, b| natural_order(file_name(&a.lower), file_name(&b.lower))),
+            path_ranks: rank(&|a, b| natural_order(&a.lower, &b.lower)),
+            entries,
+            users,
+            missing,
+        }
+    }
+}
+
+/// The list for one project folder.
+#[derive(Clone)]
+pub struct Catalog {
+    root: PathBuf,
+    formats: Arc<Formats>,
+    listing: Arc<Listing>,
+    labels: BTreeMap<String, BTreeSet<String>>,
+    /// Files and folders the last scan could not list, with the reason.
+    skipped: Vec<(String, String)>,
+}
+
+impl Catalog {
+    /// Opens the project folder `root` with what the last scan found. Call [`Self::refresh`], or
+    /// run a [`Scan`] on another thread, to find out what has changed since.
+    pub fn open(root: &Path, extra: Vec<Arc<dyn Format>>) -> Result<Self, AssetDbError> {
+        if !root.is_dir() {
+            return Err(AssetDbError::NotFound(format!(
+                "project folder {}",
+                root.display()
+            )));
+        }
+        let mut formats = Formats::new();
+        let built_in: [Arc<dyn Format>; 3] = [Arc::new(Image), Arc::new(Sound), Arc::new(Gltf)];
+        for format in built_in.into_iter().chain(extra) {
+            for extension in format.extensions() {
+                formats.insert((*extension).to_owned(), format.clone());
+            }
+        }
+        moves::recover(root)?;
+        let mut catalog = Self {
+            root: root.to_path_buf(),
+            formats: Arc::new(formats),
+            listing: Arc::new(Listing::new(Vec::new())),
+            labels: read_labels(&root.join(FOLDER).join(LABELS))?,
+            skipped: Vec::new(),
+        };
+        // A missing, damaged or outdated scan only costs the time of a new one.
+        if let Some(entries) = catalog.read_cache() {
+            catalog.listing = Arc::new(Listing::new(entries));
+        }
+        Ok(catalog)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Every file, in byte order of the path.
+    pub fn entries(&self) -> &[Arc<Entry>] {
+        &self.listing.entries
+    }
+
+    pub fn get(&self, path: &str) -> Option<&Arc<Entry>> {
+        self.index(path).map(|i| &self.listing.entries[i])
+    }
+
+    fn index(&self, path: &str) -> Option<usize> {
+        self.listing
+            .entries
+            .binary_search_by(|e| e.path.as_str().cmp(path))
+            .ok()
+    }
+
+    pub fn skipped(&self) -> &[(String, String)] {
+        &self.skipped
+    }
+
+    /// The folders and files directly in `folder`, where `""` is the project folder.
+    pub fn list(&self, folder: &str) -> (Vec<String>, Vec<Arc<Entry>>) {
+        let mut folders: Vec<String> = Vec::new();
+        let mut files = Vec::new();
+        for entry in self.inside(folder) {
+            let start = if folder.is_empty() {
+                0
+            } else {
+                folder.len() + 1
+            };
+            match entry.path[start..].split_once('/') {
+                Some((next, _)) => {
+                    let path = &entry.path[..start + next.len()];
+                    if folders.last().is_none_or(|last| last != path) {
+                        folders.push(path.to_owned());
+                    }
+                }
+                None => files.push(entry.clone()),
+            }
+        }
+        folders.sort_by(|a, b| natural_order(a, b));
+        // `a.png` and `a/` sort apart, so a folder can show up twice.
+        folders.dedup();
+        files.sort_by(|a, b| natural_order(&a.path, &b.path));
+        (folders, files)
+    }
+
+    /// Every file below `folder`.
+    pub fn inside(&self, folder: &str) -> &[Arc<Entry>] {
+        if folder.is_empty() {
+            return &self.listing.entries;
+        }
+        let prefix = format!("{folder}/");
+        let start = self.listing.entries.partition_point(|e| e.path < prefix);
+        let len = self.listing.entries[start..].partition_point(|e| e.path.starts_with(&prefix));
+        &self.listing.entries[start..start + len]
+    }
+
+    /// What `path` needs directly.
+    pub fn uses(&self, path: &str) -> &[String] {
+        self.get(path).map_or(&[], |e| &e.uses)
+    }
+
+    /// What needs `path` directly. `path` does not have to exist.
+    pub fn used_by(&self, path: &str) -> Vec<&Arc<Entry>> {
+        self.listing
+            .users
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.listing.entries[i as usize])
+            .collect()
+    }
+
+    /// Everything that needs any of `paths`, directly or through something else.
+    pub fn everything_using(&self, paths: &[&str]) -> Vec<&Arc<Entry>> {
+        let mut found = HashSet::new();
+        let mut queue: VecDeque<&str> = paths.iter().copied().collect();
+        while let Some(path) = queue.pop_front() {
+            for &user in self.listing.users.get(path).into_iter().flatten() {
+                if found.insert(user) {
+                    queue.push_back(&self.listing.entries[user as usize].path);
+                }
+            }
+        }
+        self.pick(found)
+    }
+
+    /// Everything `paths` need, directly or through something else, as far as it exists.
+    pub fn everything_used_by(&self, paths: &[&str]) -> Vec<&Arc<Entry>> {
+        let mut found = HashSet::new();
+        let mut queue: VecDeque<&str> = paths.iter().copied().collect();
+        while let Some(path) = queue.pop_front() {
+            for used in self.uses(path) {
+                if let Some(i) = self.index(used)
+                    && found.insert(i as u32)
+                {
+                    queue.push_back(used);
+                }
+            }
+        }
+        self.pick(found)
+    }
+
+    fn pick(&self, found: HashSet<u32>) -> Vec<&Arc<Entry>> {
+        let mut found: Vec<u32> = found.into_iter().collect();
+        found.sort_unstable();
+        found
+            .into_iter()
+            .map(|i| &self.listing.entries[i as usize])
+            .collect()
+    }
+
+    /// Needed files that are not there.
+    pub fn missing(&self) -> Vec<Missing> {
+        if self.listing.missing.is_empty() {
+            return Vec::new();
+        }
+        let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+        for entry in &self.listing.entries {
+            by_name
+                .entry(file_name(&entry.lower))
+                .or_default()
+                .push(&entry.path);
+        }
+        self.listing
+            .missing
+            .iter()
+            .map(|path| Missing {
+                used_by: self
+                    .used_by(path)
+                    .into_iter()
+                    .map(|e| e.path.clone())
+                    .collect(),
+                maybe: by_name
+                    .get(file_name(&path.to_lowercase()))
+                    .into_iter()
+                    .flatten()
+                    .map(|&p| p.to_owned())
+                    .collect(),
+                path: path.clone(),
+            })
+            .collect()
+    }
+
+    fn is_unused(&self, entry: &Entry) -> bool {
+        // Scenes are what everything else is for, and nobody knows what a generic file is for.
+        !matches!(entry.kind, AssetKind::Scene | AssetKind::Generic)
+            && !self.listing.users.contains_key(&entry.path)
+    }
+
+    /// Labels in use, with the number of files.
+    pub fn labels(&self) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for label in self.labels.values().flatten() {
+            *counts.entry(label.as_str()).or_default() += 1;
+        }
+        counts
+    }
+
+    pub fn labels_of(&self, path: &str) -> impl Iterator<Item = &str> {
+        self.labels
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(|l| l.as_str())
+    }
+
+    /// Adds or removes one label on several files and saves. Returns the files that changed, which
+    /// is what undoing it needs.
+    pub fn set_label(
+        &mut self,
+        paths: &[&str],
+        label: &str,
+        on: bool,
+    ) -> Result<Vec<String>, AssetDbError> {
+        let label = label.trim();
+        if label.is_empty() || label.len() > 64 || label.contains(|c: char| c.is_control()) {
+            return Err(AssetDbError::Refused(
+                "a label has 1 to 64 letters, digits, spaces or signs".to_owned(),
+            ));
+        }
+        let mut labels = self.labels.clone();
+        let mut changed = Vec::new();
+        for &path in paths {
+            if self.index(path).is_none() {
+                return Err(AssetDbError::NotFound(path.to_owned()));
+            }
+            let of_path = labels.entry(path.to_owned()).or_default();
+            let different = if on {
+                of_path.insert(label.to_owned())
+            } else {
+                of_path.remove(label)
+            };
+            if different {
+                changed.push(path.to_owned());
+            }
+        }
+        labels.retain(|_, l| !l.is_empty());
+        if !changed.is_empty() {
+            self.save_labels(labels)?;
+        }
+        Ok(changed)
+    }
+
+    fn save_labels(
+        &mut self,
+        labels: BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<(), AssetDbError> {
+        if labels != self.labels {
+            let text = labels_text(&labels)?;
+            atomic_write_file(&own_folder(&self.root)?.join(LABELS), text.as_bytes())?;
+            self.labels = labels;
+        }
+        Ok(())
+    }
+
+    /// Prepares a scan that can run on another thread while this catalogue stays in use.
+    pub fn scan(&self) -> Scan {
+        Scan {
+            root: self.root.clone(),
+            formats: self.formats.clone(),
+            known: self.listing.clone(),
+        }
+    }
+
+    /// Takes over what a scan found.
+    pub fn apply(&mut self, found: Found) -> Result<Changes, AssetDbError> {
+        let mut changes = Changes::default();
+        self.skipped = found.skipped;
+        if Arc::ptr_eq(&self.listing, &found.listing) {
+            return Ok(changes);
+        }
+        let (old, new) = (&self.listing.entries, &found.listing.entries);
+        merge(old, new, |old, new| match (old, new) {
+            (Some(old), Some(new)) if old != new => changes.changed.push(new.path.clone()),
+            (Some(old), None) => changes.removed.push(old.path.clone()),
+            (None, Some(new)) => changes.added.push(new.path.clone()),
+            _ => {}
+        });
+        follow_moves(old, new, &mut changes);
+        if !changes.moved.is_empty() {
+            let mut labels = self.labels.clone();
+            for (from, to) in &changes.moved {
+                if let Some(old) = labels.remove(from) {
+                    labels.entry(to.clone()).or_default().extend(old);
+                }
+            }
+            self.save_labels(labels)?;
+        }
+        self.listing = found.listing;
+        Ok(changes)
+    }
+
+    /// Scans and applies in one go.
+    pub fn refresh(&mut self) -> Result<Changes, AssetDbError> {
+        let found = self.scan().run()?;
+        self.apply(found)
+    }
+
+    fn read_cache(&self) -> Option<Vec<Arc<Entry>>> {
+        let bytes = fs::read(self.root.join(FOLDER).join(CACHE)).ok()?;
+        let cache = decode_rkyv_lz4_with_limit::<Cache>(&bytes, MAX_CACHE_BYTES)
+            .and_then(|archive| archive.deserialize())
+            .ok()?;
+        let sorted = cache.files.windows(2).all(|two| two[0].path < two[1].path);
+        if cache.version != CACHE_VERSION || cache.formats != format_names(&self.formats) || !sorted
+        {
+            return None;
+        }
+        Some(
+            cache
+                .files
+                .into_iter()
+                .map(|file| {
+                    let mut entry = new_entry(file.path, file.bytes, file.modified);
+                    entry.facts = file.facts;
+                    entry.uses = file.uses;
+                    entry.problem = file.problem;
+                    Arc::new(entry)
+                })
+                .collect(),
+        )
+    }
+}
+
+/// A file that vanished and one that appeared with the same size, time and extension are the
+/// same file, as long as there is only one of each.
+fn follow_moves(old: &[Arc<Entry>], new: &[Arc<Entry>], changes: &mut Changes) {
+    type Same<'a> = (u64, u64, &'a str);
+    fn single<'a>(
+        entries: &'a [Arc<Entry>],
+        paths: &'a [String],
+    ) -> HashMap<Same<'a>, Option<&'a str>> {
+        let mut found = HashMap::new();
+        for path in paths {
+            let Ok(i) = entries.binary_search_by(|e| e.path.cmp(path)) else {
+                continue;
+            };
+            let entry = &entries[i];
+            found
+                .entry((entry.bytes, entry.modified, entry.extension()))
+                .and_modify(|only| *only = None)
+                .or_insert(Some(path.as_str()));
+        }
+        found
+    }
+    let gone = single(old, &changes.removed);
+    let appeared = single(new, &changes.added);
+    let mut moved: Vec<(String, String)> = gone
+        .iter()
+        .filter_map(|(same, from)| {
+            let to = appeared.get(same).copied().flatten()?;
+            Some(((*from)?.to_owned(), to.to_owned()))
+        })
+        .collect();
+    moved.sort_unstable();
+    let from: HashSet<&String> = moved.iter().map(|(from, _)| from).collect();
+    let to: HashSet<&String> = moved.iter().map(|(_, to)| to).collect();
+    changes.removed.retain(|path| !from.contains(path));
+    changes.added.retain(|path| !to.contains(path));
+    changes.moved = moved;
+}
+
+fn write_cache(root: &Path, formats: &Formats, entries: &[Arc<Entry>]) -> Result<(), AssetDbError> {
+    let cache = Cache {
+        version: CACHE_VERSION,
+        formats: format_names(formats),
+        files: entries
+            .iter()
+            .map(|e| CachedFile {
+                path: e.path.clone(),
+                bytes: e.bytes,
+                modified: e.modified,
+                facts: e.facts.clone(),
+                uses: e.uses.clone(),
+                problem: e.problem.clone(),
+            })
+            .collect(),
+    };
+    let bytes = encode_rkyv_lz4(&cache)?;
+    atomic_write_file(&own_folder(root)?.join(CACHE), &bytes)
+}
+
+fn format_names(formats: &Formats) -> Vec<String> {
+    let mut names: Vec<_> = formats.keys().cloned().collect();
+    names.sort_unstable();
+    names
+}
+
+fn new_entry(path: String, bytes: u64, modified: u64) -> Entry {
+    let lower = path.to_lowercase();
+    Entry {
+        kind: classify_extension(extension_of(&lower)),
+        path,
+        bytes,
+        modified,
+        facts: Vec::new(),
+        uses: Vec::new(),
+        problem: None,
+        lower,
+    }
+}
+
+/// Walks two lists in path order side by side.
+fn merge(
+    old: &[Arc<Entry>],
+    new: &[Arc<Entry>],
+    mut each: impl FnMut(Option<&Arc<Entry>>, Option<&Arc<Entry>>),
+) {
+    let (mut old, mut new) = (old.iter().peekable(), new.iter().peekable());
+    loop {
+        let order = match (old.peek(), new.peek()) {
+            (None, None) => return,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(a), Some(b)) => a.path.cmp(&b.path),
+        };
+        match order {
+            Ordering::Less => each(old.next(), None),
+            Ordering::Greater => each(None, new.next()),
+            Ordering::Equal => each(old.next(), new.next()),
+        }
+    }
+}
+
+#[derive(Archive, Serialize, Deserialize)]
+struct Cache {
+    version: u32,
+    formats: Vec<String>,
+    files: Vec<CachedFile>,
+}
+
+#[derive(Archive, Serialize, Deserialize)]
+struct CachedFile {
+    path: String,
+    bytes: u64,
+    modified: u64,
+    facts: Vec<(String, Fact)>,
+    uses: Vec<String>,
+    problem: Option<String>,
+}
+
+fn own_folder(root: &Path) -> Result<PathBuf, AssetDbError> {
+    let folder = root.join(FOLDER);
+    fs::create_dir_all(&folder).map_err(|e| io_err(&folder, e))?;
+    Ok(folder)
+}
+
+/// Labels are people's work, so a damaged file is an error and not an empty list.
+fn read_labels(path: &Path) -> Result<BTreeMap<String, BTreeSet<String>>, AssetDbError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(io_err(path, e)),
+    };
+    let bad = || AssetDbError::CorruptStore(format!("{} is not a list of labels", path.display()));
+    let json = parse_json(&text).map_err(|_| bad())?;
+    let mut labels = BTreeMap::new();
+    for (file, list) in json.as_object().ok_or_else(bad)? {
+        let mut of_file = BTreeSet::new();
+        for label in list.as_array().ok_or_else(bad)? {
+            of_file.insert(label.as_str().ok_or_else(bad)?.to_owned());
+        }
+        labels.insert(file.clone(), of_file);
+    }
+    Ok(labels)
+}
+
+fn labels_text(labels: &BTreeMap<String, BTreeSet<String>>) -> Result<String, AssetDbError> {
+    let text = |s: &String| JsonValue::String(s.clone());
+    let json = JsonValue::Object(
+        labels
+            .iter()
+            .map(|(path, l)| (path.clone(), JsonValue::Array(l.iter().map(text).collect())))
+            .collect(),
+    );
+    let mut out = to_json_pretty(&json).map_err(|e| AssetDbError::CorruptStore(e.to_string()))?;
+    out.push('\n');
+    Ok(out)
+}
+
+/// Accepts only paths that mean the same file on Linux, Windows and macOS.
+pub fn check_path(path: &str) -> Result<(), String> {
+    let clean = validate_relative_path("project", path).map_err(|e| e.to_string())?;
+    let parts: Vec<_> = clean.iter().filter_map(|part| part.to_str()).collect();
+    if parts.join("/") != path {
+        return Err(format!(
+            "path `{path}` must be written `{}`",
+            parts.join("/")
+        ));
+    }
+    if path.len() > 200 {
+        return Err(format!("path `{path}` is longer than 200 bytes"));
+    }
+    for part in parts {
+        if part.contains(['<', '>', ':', '"', '|', '?', '*']) || part.contains(char::is_control) {
+            return Err(format!(
+                "path `{path}` has a character Windows does not allow"
+            ));
+        }
+        if part.ends_with(['.', ' ']) || part.starts_with(' ') {
+            return Err(format!(
+                "path `{path}` has a name that starts or ends with a space or dot"
+            ));
+        }
+        let stem = part.split('.').next().unwrap_or(part).to_ascii_lowercase();
+        let numbered = ["com", "lpt"].iter().any(|device| {
+            stem.strip_prefix(device)
+                .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+        });
+        if numbered || matches!(stem.as_str(), "con" | "prn" | "aux" | "nul") {
+            return Err(format!(
+                "path `{path}` uses the reserved Windows name `{part}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Finds out what is in the project folder and saves that for the next start. Reads only files
+/// whose size or time has changed.
+pub struct Scan {
+    root: PathBuf,
+    formats: Arc<Formats>,
+    known: Arc<Listing>,
+}
+
+/// What a [`Scan`] found, for [`Catalog::apply`].
+pub struct Found {
+    listing: Arc<Listing>,
+    skipped: Vec<(String, String)>,
+    /// How many files had to be opened.
+    pub read: usize,
+}
+
+impl Scan {
+    pub fn run(self) -> Result<Found, AssetDbError> {
+        let mut files = Vec::new();
+        let mut skipped = Vec::new();
+        self.walk(&self.root, "", &mut files, &mut skipped)?;
+        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+
+        let mut entries: Vec<Option<Arc<Entry>>> = Vec::with_capacity(files.len());
+        let mut to_read = Vec::new();
+        for file in files {
+            let same = self
+                .known
+                .entries
+                .binary_search_by(|e| e.path.cmp(&file.path))
+                .ok()
+                .map(|i| &self.known.entries[i])
+                .filter(|e| e.bytes == file.bytes && e.modified == file.modified);
+            if same.is_none() {
+                to_read.push((entries.len(), Mutex::new(Some(file))));
+            }
+            entries.push(same.cloned());
+        }
+
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let read = |(_, slot): &(usize, Mutex<Option<Entry>>)| {
+            let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = slot.as_mut() {
+                self.read(entry);
+            }
+        };
+        if to_read.len() < 32 {
+            to_read.iter().for_each(read);
+        } else {
+            // A panic is a bug in one format. It must not take the whole list down with it.
+            let _ = ThreadPool::new(workers).parallel_for(to_read.len(), |i| read(&to_read[i]));
+        }
+        let count = to_read.len();
+        for (i, slot) in to_read {
+            entries[i] = slot
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .map(Arc::new);
+        }
+        let entries: Vec<_> = entries.into_iter().flatten().collect();
+        let listing = if entries == self.known.entries {
+            self.known
+        } else {
+            // Without it the next start only takes longer, as in a folder nobody may write to.
+            let _ = write_cache(&self.root, &self.formats, &entries);
+            Arc::new(Listing::new(entries))
+        };
+        Ok(Found {
+            listing,
+            skipped,
+            read: count,
+        })
+    }
+
+    fn read(&self, entry: &mut Entry) {
+        let Some(format) = self.formats.get(extension_of(&entry.lower)) else {
+            return;
+        };
+        // Stays if the format panics.
+        entry.problem = Some("the file could not be understood".to_owned());
+        let details = File::open(self.root.join(&entry.path))
+            .map_err(|e| e.to_string())
+            .and_then(|mut file| format.read(&entry.path, &mut file));
+        match details {
+            Ok(mut details) => {
+                details.uses.sort_unstable();
+                details.uses.dedup();
+                entry.facts = details.facts;
+                entry.uses = details.uses;
+                entry.problem = None;
+            }
+            Err(problem) => entry.problem = Some(problem),
+        }
+    }
+
+    fn walk(
+        &self,
+        dir: &Path,
+        prefix: &str,
+        files: &mut Vec<Entry>,
+        skipped: &mut Vec<(String, String)>,
+    ) -> Result<(), AssetDbError> {
+        for item in fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
+            let item = item.map_err(|e| io_err(dir, e))?;
+            let name = item.file_name();
+            let shown = format!("{prefix}{}", name.to_string_lossy());
+            let Some(name) = name.to_str() else {
+                skipped.push((shown, "the name is not valid Unicode".to_owned()));
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            // Does not follow links, which could lead out of the project or in circles.
+            let meta = match item.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    skipped.push((shown, e.to_string()));
+                    continue;
+                }
+            };
+            if meta.is_dir() {
+                if let Err(e) = self.walk(&item.path(), &format!("{shown}/"), files, skipped) {
+                    skipped.push((shown, e.to_string()));
+                }
+            } else if meta.is_file() {
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos() as u64);
+                files.push(new_entry(shown, meta.len(), modified));
+            } else {
+                skipped.push((shown, "links and devices are not listed".to_owned()));
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,146 @@
+//! Level shapes to Rapier colliders.
+
+use crate::types::{BodySpec, BodyType, Error, Shape};
+use foundation::vec::Vec3;
+use rapier3d::parry::shape::{SharedShape, TriMeshFlags};
+use rapier3d::prelude::{Pose, Rotation, Vector};
+
+pub(crate) fn vector(v: Vec3) -> Vector {
+    Vector::new(v.x, v.y, v.z)
+}
+
+pub(crate) fn vec3(v: Vector) -> Vec3 {
+    Vec3::new(v.x, v.y, v.z)
+}
+
+pub(crate) fn rotation(q: foundation::quat::Quat) -> Rotation {
+    let [x, y, z, w] = q.to_xyzw();
+    Rotation::from_xyzw(x, y, z, w).normalize()
+}
+
+pub(crate) fn quat(q: Rotation) -> foundation::quat::Quat {
+    foundation::quat::Quat::from_xyzw([q.x, q.y, q.z, q.w])
+}
+
+pub(crate) fn pose(position: Vec3, turn: foundation::quat::Quat) -> Pose {
+    Pose::from_parts(vector(position), rotation(turn))
+}
+
+pub(crate) fn finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn positive(value: f32) -> Result<f32, Error> {
+    if value.is_finite() && value > 0.0 {
+        Ok(value)
+    } else {
+        Err(Error::Invalid("shape size"))
+    }
+}
+
+fn points(source: &[Vec3], scale: Vec3) -> Result<Vec<Vector>, Error> {
+    source
+        .iter()
+        .map(|p| {
+            let p = Vec3::new(p.x * scale.x, p.y * scale.y, p.z * scale.z);
+            finite(p)
+                .then(|| vector(p))
+                .ok_or(Error::Invalid("shape vertex"))
+        })
+        .collect()
+}
+
+/// Builds the shape at `scale`. `hollow` allows a surface without volume.
+pub(crate) fn build(shape: &Shape, scale: Vec3, hollow: bool) -> Result<SharedShape, Error> {
+    let s = Vec3::new(scale.x.abs(), scale.y.abs(), scale.z.abs());
+    Ok(match shape {
+        Shape::Box(size) => SharedShape::cuboid(
+            positive(size.x * s.x / 2.0)?,
+            positive(size.y * s.y / 2.0)?,
+            positive(size.z * s.z / 2.0)?,
+        ),
+        // Round shapes cannot be squashed, so they take the largest scale that
+        // applies to their radius.
+        Shape::Sphere { radius } => SharedShape::ball(positive(radius * s.x.max(s.y).max(s.z))?),
+        Shape::Capsule { radius, height } => {
+            let r = positive(radius * s.x.max(s.z))?;
+            let half = (positive(height * s.y)? / 2.0 - r).max(0.0);
+            SharedShape::capsule_y(half, r)
+        }
+        Shape::Cylinder { radius, height } => SharedShape::cylinder(
+            positive(height * s.y / 2.0)?,
+            positive(radius * s.x.max(s.z))?,
+        ),
+        Shape::ConvexHull(vertices) => SharedShape::convex_hull(&points(vertices, scale)?)
+            .ok_or(Error::Invalid("convex hull"))?,
+        Shape::TriMesh { vertices, indices } => {
+            let vertices = points(vertices, scale)?;
+            if indices
+                .iter()
+                .flatten()
+                .any(|&i| i as usize >= vertices.len())
+            {
+                return Err(Error::Invalid("triangle index"));
+            }
+            if hollow {
+                // Fixing internal edges stops bodies catching on the seams
+                // between triangles.
+                SharedShape::trimesh_with_flags(
+                    vertices,
+                    indices.clone(),
+                    TriMeshFlags::FIX_INTERNAL_EDGES,
+                )
+                .map_err(|_| Error::Invalid("triangle mesh"))?
+            } else {
+                SharedShape::convex_hull(&vertices).ok_or(Error::Invalid("convex hull"))?
+            }
+        }
+        Shape::Compound(parts) => {
+            if parts.is_empty() {
+                return Err(Error::Invalid("compound"));
+            }
+            let mut built = Vec::with_capacity(parts.len());
+            for (position, turn, part) in parts {
+                if matches!(part, Shape::Compound(_) | Shape::TriMesh { .. }) {
+                    return Err(Error::Invalid("compound part"));
+                }
+                let place = Vec3::new(
+                    position.x * scale.x,
+                    position.y * scale.y,
+                    position.z * scale.z,
+                );
+                built.push((pose(place, *turn), build(part, scale, false)?));
+            }
+            SharedShape::compound(built)
+        }
+    })
+}
+
+/// The collider's place in its body: the offset in entity space, scaled.
+pub(crate) fn offset(spec: &BodySpec) -> Vec3 {
+    let s = spec.transform.scale;
+    Vec3::new(
+        spec.offset.x * s.x,
+        spec.offset.y * s.y,
+        spec.offset.z * s.z,
+    )
+}
+
+pub(crate) fn validate(spec: &BodySpec) -> Result<(), Error> {
+    let t = &spec.transform;
+    if !finite(t.translation) || !finite(t.scale) || !finite(spec.offset) {
+        return Err(Error::Invalid("transform"));
+    }
+    if !finite(spec.velocity) || !finite(spec.angular_velocity) {
+        return Err(Error::Invalid("velocity"));
+    }
+    if !(spec.friction >= 0.0 && spec.bounce >= 0.0 && spec.bounce <= 1.0) {
+        return Err(Error::Invalid("friction or bounce"));
+    }
+    if let BodyType::Dynamic { mass } = spec.body
+        && !(mass.is_finite() && mass > 0.0)
+    {
+        return Err(Error::Invalid("mass"));
+    }
+    Ok(())
+}

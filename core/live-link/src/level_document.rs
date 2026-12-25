@@ -19,12 +19,14 @@ use foundation::vec::Vec3;
 use crate::level::{LevelError, SculptStamp, TerrainHeightfield};
 
 mod assets;
+mod catalog;
 mod convert;
 mod expand;
 mod text;
 mod validate;
 
 pub use assets::{Asset, AssetKind};
+pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, prefab_child_id};
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
@@ -37,6 +39,7 @@ pub const MAX_DOCUMENT_ENTITIES: usize = 100_000;
 pub const MAX_RESOLVED_ENTITIES: usize = 400_000;
 pub const MAX_PARENT_DEPTH: usize = 64;
 pub const MAX_HEIGHTFIELD_SIDE: usize = 1_025;
+pub const MAX_GROUND_LAYERS: usize = 8;
 
 /// Largest id a level file may give an entity. Larger ids belong to prefab children
 /// ([`prefab_child_id`]) and to entities a game creates while it runs
@@ -171,6 +174,94 @@ pub struct Terrain {
     pub surface: String,
     pub heightfield: Option<TerrainHeightfield>,
     pub stamps: Vec<SculptStamp>,
+    /// What the ground is made of. Without any, the game chooses by `surface`.
+    pub layers: Vec<GroundLayer>,
+    /// How the layers are mixed. Without it, the first layer covers everything.
+    pub mix: Option<LayerMix>,
+}
+
+impl Terrain {
+    /// Flat ground with a look the game chooses.
+    pub fn flat(size: f32) -> Self {
+        Self {
+            size,
+            height_scale: 1.0,
+            surface: "default".to_owned(),
+            heightfield: None,
+            stamps: Vec::new(),
+            layers: Vec::new(),
+            mix: None,
+        }
+    }
+
+    /// Turns the round strokes into heights, later ones on top of earlier ones. Ground without
+    /// heights of its own gets a fine flat grid first.
+    pub fn settle(&mut self) -> &mut TerrainHeightfield {
+        const PLAIN_SIDE: usize = 257;
+        let field = self.heightfield.get_or_insert_with(|| TerrainHeightfield {
+            ncols: PLAIN_SIDE,
+            nrows: PLAIN_SIDE,
+            heights: vec![0.0; PLAIN_SIDE * PLAIN_SIDE],
+        });
+        let size = f64::from(self.size);
+        let cell = [field.ncols, field.nrows].map(|n| size / (n - 1) as f64);
+        for stamp in self.stamps.drain(..) {
+            let radius = f64::from(stamp.radius);
+            let away = |index: usize, axis: usize| {
+                let centre = f64::from(stamp.center[axis * 2]);
+                (index as f64 * cell[axis] - size * 0.5 - centre) / radius
+            };
+            for (row, heights) in field.heights.chunks_exact_mut(field.ncols).enumerate() {
+                let z = away(row, 1);
+                for (column, height) in heights.iter_mut().enumerate() {
+                    let near = 1.0 - away(column, 0).powi(2) - z * z;
+                    if near > 0.0 {
+                        let to = f64::from(*height) + f64::from(stamp.delta_y) * near * near;
+                        *height = to as f32;
+                    }
+                }
+            }
+        }
+        field
+    }
+}
+
+/// One material of the ground, such as grass or rock.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroundLayer {
+    pub name: String,
+    /// Colour picture from the asset table, repeated every `tile` metres.
+    pub texture: Option<String>,
+    /// Normal map from the asset table.
+    pub normal: Option<String>,
+    pub tile: f32,
+    /// Linear RGB, multiplied with the texture.
+    pub color: [f32; 3],
+    /// 0 is a mirror, 1 is chalk.
+    pub roughness: f32,
+}
+
+impl GroundLayer {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            texture: None,
+            normal: None,
+            tile: 4.0,
+            color: [1.0; 3],
+            roughness: 0.9,
+        }
+    }
+}
+
+/// The share of every layer at a grid of points that spans the terrain like the heights do. The
+/// two grids can have different numbers of points.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerMix {
+    pub ncols: usize,
+    pub nrows: usize,
+    /// Row by row, and at each point one byte for every layer. They add up to 255.
+    pub shares: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -353,6 +444,11 @@ pub enum Body {
     },
     /// Moved by the game, pushes others.
     Kinematic,
+    /// An upright capsule that walks: it never tips over, climbs steps and slopes, falls, and
+    /// pushes what `mass` allows. Its velocity is where it wants to go.
+    Character {
+        mass: f32,
+    },
     /// Reports overlaps, blocks nothing.
     Sensor,
 }

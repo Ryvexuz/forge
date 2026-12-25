@@ -1,0 +1,200 @@
+//! Plays a game in a window until the player leaves.
+
+use std::time::{Duration, Instant};
+
+use gpu::scene::SceneWindow;
+use gpu::{GpuError, NativeSurfaceTarget};
+use window_input::desktop::{
+    DesktopEvent, DesktopPlacement, DesktopWindow, DesktopWindowOptions, NativeWindowHandle,
+};
+
+use super::game::{Game, GameOptions};
+use super::input::INPUT_FILE;
+use super::run::{Source, print_log};
+use super::saves::{Saves, user_folder};
+use super::show::Show;
+use super::speaker::Speaker;
+
+const WIDTH: usize = 1280;
+const HEIGHT: usize = 720;
+/// GPU time for one image. The renderer lowers its resolution to stay below, so that the picture
+/// keeps up with 60 Hz and half of the GPU stays free.
+const BUDGET_MS: f64 = 8.0;
+/// How long to wait while nothing of the window can be seen.
+const HIDDEN: Duration = Duration::from_millis(50);
+/// A GPU that is lost again this soon after it came back is not going to work.
+const RELAPSE: Duration = Duration::from_secs(30);
+
+/// Plays until the player quits. The saved game is the file `slot` in the user's folder for this
+/// game, where the player's own `input.toml` can be, too.
+pub fn play(source: Source<'_>, slot: &str) -> Result<(), String> {
+    let (mut project, name) = source.open(false)?;
+    let folder = user_folder(|key| std::env::var_os(key), &name)?;
+    let own = folder.join(INPUT_FILE);
+    match std::fs::read_to_string(&own) {
+        Ok(text) => project
+            .input
+            .apply(&text)
+            .map_err(|e| format!("{}: {e}", own.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", own.display())),
+    }
+    let options = GameOptions {
+        saves: Saves::open(&folder, slot)?,
+        seed: seed(),
+        ..GameOptions::default()
+    };
+    let title = project.document(&project.first)?.name.clone();
+    let mut game = Game::new(project, options)?;
+    let mut speaker = match Speaker::live() {
+        Ok(speaker) => Some(speaker),
+        Err(error) => {
+            eprintln!("warning: there is no sound: {error}");
+            None
+        }
+    };
+    let mut display = Display::open(&title)?;
+    let result = turn(&mut game, &mut display, speaker.as_mut());
+    // Also after an error, so that nothing the player did is lost.
+    let saved = game.save();
+    result.and(saved)
+}
+
+/// Different in every session. Scripts get their random numbers from it.
+fn seed() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(1, |now| now.as_nanos() as u64)
+}
+
+fn turn(
+    game: &mut Game,
+    display: &mut Display,
+    mut speaker: Option<&mut Speaker>,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let mut last = start;
+    loop {
+        for event in display.window.pump_events() {
+            game.event(&event);
+            if matches!(event, DesktopEvent::Close) {
+                return Ok(());
+            }
+        }
+        if display.window.close_requested() {
+            return Ok(());
+        }
+        let size = display.window.drawable_size();
+        if let Some((width, height)) = size {
+            game.set_window(width as usize, height as usize);
+        }
+        let now = Instant::now();
+        game.frame((now - last).as_secs_f64())?;
+        last = now;
+        print_log(game);
+        // They are in the log already.
+        game.take_faults();
+        if game.world().input().pressed("quit") {
+            return Ok(());
+        }
+        if let Some(speaker) = &mut speaker {
+            let view = game.picture().view;
+            for problem in speaker.play(game, &view) {
+                eprintln!("warning: {problem}");
+            }
+        }
+        match size {
+            Some(size) => display.draw(game, size, start.elapsed().as_secs_f32())?,
+            None => std::thread::sleep(HIDDEN),
+        }
+    }
+}
+
+struct Display {
+    // Dropped first: its surface belongs to the window.
+    scene: Option<SceneWindow>,
+    window: DesktopWindow,
+    show: Show,
+    reopened: Option<Instant>,
+}
+
+impl Display {
+    fn open(title: &str) -> Result<Self, String> {
+        let options = DesktopWindowOptions {
+            class_name: "BroadswordGameWindow",
+            use_arrow_cursor: true,
+            offscreen_tool_ex_style: false,
+            global_message_pump: false,
+        };
+        let window = DesktopWindow::open(title, WIDTH, HEIGHT, DesktopPlacement::Normal, options)?;
+        let mut display = Self {
+            scene: None,
+            window,
+            show: Show::default(),
+            reopened: None,
+        };
+        display
+            .open_scene()
+            .map_err(|e| format!("this game needs a GPU to be drawn: {e}"))?;
+        display.window.allow_resize();
+        Ok(display)
+    }
+
+    fn open_scene(&mut self) -> Result<(), GpuError> {
+        let target = match self.window.native_handle() {
+            NativeWindowHandle::Win32 { hwnd, hinstance } => {
+                NativeSurfaceTarget::Win32 { hwnd, hinstance }
+            }
+            NativeWindowHandle::Wayland { display, surface } => {
+                NativeSurfaceTarget::Wayland { display, surface }
+            }
+            NativeWindowHandle::Xlib {
+                display,
+                window,
+                screen,
+            } => NativeSurfaceTarget::Xlib {
+                display,
+                window,
+                screen,
+            },
+        };
+        let (width, height) = self
+            .window
+            .drawable_size()
+            .unwrap_or((WIDTH as u32, HEIGHT as u32));
+        // SAFETY: The handles come from a live window of this thread, and `scene` is dropped before
+        // `window`: it is the first field, and a lost one is dropped before the next is opened.
+        let mut scene = unsafe { SceneWindow::open(target, width, height)? };
+        scene.renderer_mut().set_budget(BUDGET_MS);
+        self.window.mark_gpu_surface_created();
+        self.scene = Some(scene);
+        self.show.forget();
+        Ok(())
+    }
+
+    fn draw(&mut self, game: &Game, size: (u32, u32), seconds: f32) -> Result<(), String> {
+        let Some(scene) = &mut self.scene else {
+            return Err("the GPU is gone".to_owned());
+        };
+        self.show.sync(game, scene.renderer_mut())?;
+        for note in self.show.take_notes() {
+            eprintln!("warning: {note}");
+        }
+        let frame = self.show.frame(&game.picture(), size, seconds);
+        let error = match scene.render(&frame, size.0, size.1) {
+            // Without an image from the compositor there is no vsync to wait for either.
+            Ok(false) => {
+                std::thread::sleep(HIDDEN);
+                return Ok(());
+            }
+            Ok(true) => return Ok(()),
+            Err(error) => error,
+        };
+        self.scene = None;
+        if self.reopened.is_some_and(|at| at.elapsed() < RELAPSE) {
+            return Err(format!("the GPU stopped working twice: {error}"));
+        }
+        eprintln!("warning: the GPU stopped working and is started again: {error}");
+        self.reopened = Some(Instant::now());
+        self.open_scene().map_err(|e| e.to_string())
+    }
+}

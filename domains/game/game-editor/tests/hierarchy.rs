@@ -275,7 +275,11 @@ fn world_position_applies_xyz_euler_rotation_and_scale() {
     p_node.rot_euler = [0.0, FRAC_PI_2, 0.0];
     p_node.scale = [2.0, 3.0, 4.0];
 
-    assert_vec3_approx(ed.world_position(parent).unwrap(), [10.0, 20.0, 30.0], 1e-12);
+    assert_vec3_approx(
+        ed.world_position(parent).unwrap(),
+        [10.0, 20.0, 30.0],
+        1e-12,
+    );
     assert_vec3_approx(ed.world_position(child).unwrap(), [22.0, 26.0, 28.0], 1e-12);
 
     // Third level composes parent->child->grandchild transforms in order.
@@ -285,18 +289,14 @@ fn world_position_applies_xyz_euler_rotation_and_scale() {
     c_node.scale = [1.0, 3.0, 1.0];
 
     let in_parent = rotate_xyz_scaled([1.0, 0.0, 0.0], [0.0, 0.0, FRAC_PI_2], [1.0, 3.0, 1.0]);
-    let child_local_grand = [
-        in_parent[0] + 1.0,
-        in_parent[1] + 2.0,
-        in_parent[2] + 3.0,
-    ];
+    let child_local_grand = [in_parent[0] + 1.0, in_parent[1] + 2.0, in_parent[2] + 3.0];
     let in_world = rotate_xyz_scaled(child_local_grand, [0.0, FRAC_PI_2, 0.0], [2.0, 3.0, 4.0]);
-    let expected_grand = [
-        in_world[0] + 10.0,
-        in_world[1] + 20.0,
-        in_world[2] + 30.0,
-    ];
-    assert_vec3_approx(ed.world_position(grandchild).unwrap(), expected_grand, 1e-12);
+    let expected_grand = [in_world[0] + 10.0, in_world[1] + 20.0, in_world[2] + 30.0];
+    assert_vec3_approx(
+        ed.world_position(grandchild).unwrap(),
+        expected_grand,
+        1e-12,
+    );
 
     // Arbitrary combined XYZ Euler angles verify exact Rz * Ry * Rx order.
     let euler = [0.3, -0.5, 0.7];

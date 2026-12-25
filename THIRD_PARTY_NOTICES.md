@@ -7,7 +7,7 @@ This document provides machine-verified third-party license notices, copyright a
 ## Supply-Chain Zero-GPL Summary
 
 - **Root Harness (`crates/broadsword`):** `1` workspace crate, `0` external third-party crates (pure Rust `std`-only).
-- **Forge Workspace (`projects/forge`):** `66` workspace crates, `325` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`).
+- **Forge Workspace (`projects/forge`):** `68` workspace crates, `326` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`).
 - **Native C/C++ Bundles (`shared/native/`):** `10` staged bundles (`0` GPL-linked libraries; dynamic unmodified LGPL only for `ffmpeg-lgpl`, `occt`, `proj-gdal`; `libx264`/`libx265`/`xvid` excluded; `libopenh264` enabled).
 - **Automated Gate:** `python -I -B scripts/check_licenses.py` and `python -I -B scripts/native_deps.py verify-manifest`.
 
@@ -15,7 +15,7 @@ This document provides machine-verified third-party license notices, copyright a
 
 ## 1. Forge Workspace Resolved Third-Party Rust Crates
 
-Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **325**.
+Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **326**.
 
 Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`), `wgpu` (`30.0.2`, `MIT OR Apache-2.0`), `rapier3d` (`0.36.1`, `Apache-2.0`), `parry3d` (`0.31.1`, `Apache-2.0`), `robust` (`1.2.0`, `MIT/Apache-2.0`), `meshopt` (`0.7.0`, `MIT`), `rkyv` (`0.8.18`, `MIT`), `lz4_flex` (`0.14.2`, `MIT`), `rustfft` (`6.4.1`, `MIT OR Apache-2.0`), `tree-sitter` (`0.27.2`, `MIT`), `wasmi` (`2.0.5`, `MIT OR Apache-2.0`), `exr` (`1.74.3`, `BSD-3-Clause`), `png` (`0.17.16`, `MIT OR Apache-2.0`), `rustybuzz` (`0.20.1`, `MIT`), `ttf-parser` (`0.25.1`, `MIT OR Apache-2.0`), and `openusd` / `openusd-schemas` (`0.9.0`, `MIT OR Apache-2.0`).
 
@@ -218,6 +218,7 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `raw-window-handle` | `0.6.2` | `MIT OR Apache-2.0 OR Zlib` | https://github.com/rust-windowing/raw-window-handle | Osspial <osspial@gmail.com> |
 | `raw-window-metal` | `1.1.0` | `MIT OR Apache-2.0` | https://github.com/rust-windowing/raw-window-metal | *(not specified in Cargo metadata)* |
 | `rawpointer` | `0.2.1` | `MIT/Apache-2.0` | https://github.com/bluss/rawpointer/ | bluss |
+| `rayon` | `1.12.0` | `MIT OR Apache-2.0` | https://github.com/rayon-rs/rayon | *(not specified in Cargo metadata)* |
 | `rayon-core` | `1.13.0` | `MIT OR Apache-2.0` | https://github.com/rayon-rs/rayon | *(not specified in Cargo metadata)* |
 | `reborrow` | `0.5.5` | `MIT` | https://github.com/sarah-ek/reborrow/ | sarah <> |
 | `redox_syscall` | `0.5.18` | `MIT` | https://gitlab.redox-os.org/redox-os/syscall | Jeremy Soller <jackpot51@gmail.com> |
@@ -510,6 +511,7 @@ integrity on load in pure Rust (`std`).
 | OpenUSD `Kitchen_set` | `shared/native/openusd-fixtures/` | `TOST-1.0` | Pixar OpenUSD sample scene (`https://openusd.org/files/Kitchen_set.zip`) |
 | Synthetic Test Fonts (`ForgeLatin`, `ForgeLatinBold`, `ForgeArabic`, `ForgeHebrew`, `ForgeDevanagari`) | `projects/forge/platform/text/tests/fonts/*.ttf` | `CC0-1.0 / MIT / Apache-2.0` | Project-authored OpenType/TrueType fixtures generated deterministically by `tests/common/sfnt_builder.rs` |
 | Sounds of the key-and-door example game | `projects/forge/platform/game-script/examples/key_and_door/sounds/` | Same as the project | Project-authored sine tones |
+| Models of the key-and-door example game | `projects/forge/platform/game-script/examples/key_and_door/models/` | Same as the project | Project-authored, written by `make_models.py` in the same example |
 | Vector2D Conformance Suite PNGs | `projects/forge/platform/vector2d/tests/suite/` | `MIT / Apache-2.0` | Self-authored Broadsword / Forge conformance suite |
 
 ---

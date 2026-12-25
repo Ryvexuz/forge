@@ -38,8 +38,12 @@ fn prefabs_propagate_base_updates_while_preserving_instance_overrides() {
         props,
     });
 
-    let c1 = ed.instantiate_prefab("crate_tpl", "crate_a", [0.0; 3]).unwrap();
-    let c2 = ed.instantiate_prefab("crate_tpl", "crate_b", [3.0, 0.0, 0.0]).unwrap();
+    let c1 = ed
+        .instantiate_prefab("crate_tpl", "crate_a", [0.0; 3])
+        .unwrap();
+    let c2 = ed
+        .instantiate_prefab("crate_tpl", "crate_b", [3.0, 0.0, 0.0])
+        .unwrap();
     ed.set_instance_override(c1, "hp", "250").unwrap();
 
     // Update base prefab hp -> only un-overridden crate_b updates, crate_a keeps 250.
@@ -92,10 +96,18 @@ fn vfx_emitter_and_level_streaming_zones_work() {
 #[test]
 fn live_link_cad_part_spawns_into_editor_and_pie() {
     let mut doc = LiveDocument::new();
-    doc.publish_cad_part("bridge_deck", [4.0, 0.5, 2.0], MaterialSpec::structural_steel(), 64, 96)
-        .unwrap();
+    doc.publish_cad_part(
+        "bridge_deck",
+        [4.0, 0.5, 2.0],
+        MaterialSpec::structural_steel(),
+        64,
+        96,
+    )
+    .unwrap();
     let mut ed = SceneEditor::new();
-    let nid = ed.spawn_live_part_node(&doc, "bridge_deck", [0.0, 2.0, 0.0]).unwrap();
+    let nid = ed
+        .spawn_live_part_node(&doc, "bridge_deck", [0.0, 2.0, 0.0])
+        .unwrap();
     assert!((ed.nodes[&nid].mass_kg - (4.0 * 7850.0)).abs() < 1e-9);
     let pie = ed.start_pie(NavGrid::new(4, 4, 1.0));
     assert_eq!(pie.runtime.entities.len(), 1);

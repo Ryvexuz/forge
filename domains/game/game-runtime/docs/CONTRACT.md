@@ -3,8 +3,13 @@
 The [game-runtime package](../Cargo.toml) lives in Forge's game domain at
 `domains/game/game-runtime`. Its [broadsword-game binary](../src/bin/broadsword_game.rs)
 runs independently of Desktop Studio. It uses Core's `adaptive-geom`,
-`asset-db`, `foundation` and `live-link`, Platform's `gpu`, `mediaio` and
-`window-input`, and Platform's `audio-device` on Linux.
+`asset-db`, `foundation`, `live-link`, `reflect` and `scene`, Platform's
+`animation-core`, `game-audio`, `game-physics`, `game-script`, `gpu`, `mediaio`,
+`text` and `window-input`, and Platform's `audio-device` on Linux.
+
+Version 2 levels with their own scripts, models and sounds are played by
+[world](../src/world/mod.rs), which [WORLD.md](WORLD.md) describes. The rest of this
+page is about the campaign and older levels.
 
 ## Runtime responsibilities
 

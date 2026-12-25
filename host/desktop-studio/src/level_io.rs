@@ -25,6 +25,7 @@ pub(super) struct LevelSource {
     session: SessionIdentity,
     path: Option<PathBuf>,
     terrain_world_size: f32,
+    terrain_world_size_z: Option<f32>,
     terrain_height_scale: f32,
     player_spawn: [f32; 3],
     separate_spawn: bool,
@@ -517,6 +518,12 @@ impl DesktopStudioApp {
             })
     }
 
+    pub(crate) fn level_world_size_z(&self) -> Option<f32> {
+        self.level_source
+            .as_ref()
+            .and_then(|source| source.terrain_world_size_z)
+    }
+
     /// BSLEVEL 1 has a world spawn even without a marker. Only a marker
     /// that already supplied the spawn on import should keep driving it.
     /// Fresh Studio levels retain their first-marker or ground fallback.
@@ -545,6 +552,11 @@ impl DesktopStudioApp {
         path: Option<&Path>,
     ) -> Result<(), String> {
         let next_entity_id = checked_next_entity_id(level)?;
+        let (preview_world_x, preview_world_z) = if let Some(size_z) = level.terrain_world_size_z {
+            (level.terrain_world_size, size_z)
+        } else {
+            (TERRAIN_WORLD_SIZE, TERRAIN_WORLD_SIZE)
+        };
         let mut base = if let Some(ref hf) = level.heightfield {
             let vx = TERRAIN_NX + 1;
             let vz = TERRAIN_NZ + 1;
@@ -556,11 +568,12 @@ impl DesktopStudioApp {
                     sampled.push(hf.sample_bilinear(nx, nz));
                 }
             }
-            SourceMesh::from_heightfield(
+            SourceMesh::from_heightfield_rect(
                 vx,
                 vz,
                 &sampled,
-                TERRAIN_WORLD_SIZE,
+                preview_world_x,
+                preview_world_z,
                 level.terrain_height_scale.max(TERRAIN_HEIGHT_SCALE),
             )?
         } else {
@@ -571,9 +584,10 @@ impl DesktopStudioApp {
                 TERRAIN_HEIGHT_SCALE,
             )
         };
-        let half = TERRAIN_WORLD_SIZE * 0.5;
-        let cell_x = TERRAIN_WORLD_SIZE / TERRAIN_NX as f32;
-        let cell_z = TERRAIN_WORLD_SIZE / TERRAIN_NZ as f32;
+        let half_x = preview_world_x * 0.5;
+        let half_z = preview_world_z * 0.5;
+        let cell_x = preview_world_x / TERRAIN_NX as f32;
+        let cell_z = preview_world_z / TERRAIN_NZ as f32;
         let vx = TERRAIN_NX + 1;
 
         // Existing BSLEVEL 1 strokes have no alternate height semantics.
@@ -582,13 +596,13 @@ impl DesktopStudioApp {
             if stamp.radius <= 1e-4 {
                 continue;
             }
-            let ix_min = (((stamp.center[0] - stamp.radius + half) / cell_x).floor() as isize)
+            let ix_min = (((stamp.center[0] - stamp.radius + half_x) / cell_x).floor() as isize)
                 .clamp(0, TERRAIN_NX as isize) as usize;
-            let ix_max = (((stamp.center[0] + stamp.radius + half) / cell_x).ceil() as isize)
+            let ix_max = (((stamp.center[0] + stamp.radius + half_x) / cell_x).ceil() as isize)
                 .clamp(0, TERRAIN_NX as isize) as usize;
-            let iz_min = (((stamp.center[2] - stamp.radius + half) / cell_z).floor() as isize)
+            let iz_min = (((stamp.center[2] - stamp.radius + half_z) / cell_z).floor() as isize)
                 .clamp(0, TERRAIN_NZ as isize) as usize;
-            let iz_max = (((stamp.center[2] + stamp.radius + half) / cell_z).ceil() as isize)
+            let iz_max = (((stamp.center[2] + stamp.radius + half_z) / cell_z).ceil() as isize)
                 .clamp(0, TERRAIN_NZ as isize) as usize;
             let mut touched = false;
             for iz in iz_min..=iz_max {
@@ -645,6 +659,7 @@ impl DesktopStudioApp {
             session: self.session_identity.clone(),
             path: path.map(Path::to_owned),
             terrain_world_size: level.terrain_world_size,
+            terrain_world_size_z: level.terrain_world_size_z,
             terrain_height_scale: level.terrain_height_scale,
             player_spawn: level.player_spawn,
             separate_spawn: level
@@ -828,6 +843,7 @@ impl DesktopStudioApp {
             &mut self.workspace.context.doc,
         )?;
         self.apply_playable_level(&level)?;
+        self.imported_geo_dataset = None;
         let out_path = resolve_scratch_file("geo-terrain.bslevel");
         level.save_to_path(&out_path).map_err(|e| e.to_string())?;
         self.last_level_status = format!("geo DEM saved {}", out_path.display());
@@ -1018,6 +1034,7 @@ mod tests {
             session: app.session_identity.clone(),
             path: Some(path.clone()),
             terrain_world_size: incoming.terrain_world_size,
+            terrain_world_size_z: incoming.terrain_world_size_z,
             terrain_height_scale: incoming.terrain_height_scale,
             player_spawn: incoming.player_spawn,
             separate_spawn: true,

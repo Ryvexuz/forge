@@ -88,6 +88,7 @@ pub fn compile_plan_to_playable_level(
         name: plan.title.clone(),
         biome,
         terrain_world_size: world_size,
+        terrain_world_size_z: None,
         terrain_height_scale: height_scale,
         player_spawn: [0.0, 0.0, 0.0],
         entities: Vec::new(),

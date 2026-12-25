@@ -21,3 +21,6 @@ pub mod soundex;
 pub mod tab_stops;
 pub mod viewport;
 pub mod wire;
+
+/// Studio Grid, a plain font with the characters of ASCII, for interfaces.
+pub const UI_FONT: &[u8] = include_bytes!("../ui.ttf");

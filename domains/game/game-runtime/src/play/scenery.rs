@@ -10,8 +10,7 @@ use foundation::rng::SplitMix64;
 use live_link::level::{LevelBiome, LevelEntityKind, PlayableLevel};
 
 use super::{
-    BiomeTheme, TERRAIN_GRID_N, TERRAIN_WORLD_SIZE, WORLD_HALF, cross3, norm3, prop_dimensions,
-    sample_heights_at,
+    BiomeTheme, TERRAIN_GRID_N, cross3, norm3, prop_dimensions, sample_heights_at_extent,
 };
 
 /// Builds the combined scenery `SourceMesh` (colliding props + non-colliding
@@ -20,6 +19,7 @@ pub(super) fn build_level_props(
     level: Option<&PlayableLevel>,
     theme: &BiomeTheme,
     terrain_heights: &[f32],
+    world_extent: (f32, f32),
     habit: bool,
 ) -> SourceMesh {
     let mut out = SourceMesh {
@@ -51,7 +51,14 @@ pub(super) fn build_level_props(
                     let seed = e.id.max(1) ^ theme.canopy_seed.rotate_left(13);
                     let prop_src = SourceMesh::scenery_prop_for_biome(theme.prop_kind, seed);
                     let foot_r = collider_footprint_radius(theme.prop_kind);
-                    let base_y = grounded_base_y(terrain_heights, e.pos[0], e.pos[2], foot_r, 0.06);
+                    let base_y = grounded_base_y(
+                        terrain_heights,
+                        world_extent,
+                        e.pos[0],
+                        e.pos[2],
+                        foot_r,
+                        0.06,
+                    );
                     append_vertical_prop(
                         &mut out,
                         &prop_src,
@@ -67,7 +74,14 @@ pub(super) fn build_level_props(
     }
 
     if !habit {
-        scatter_biome_ground_props(&mut out, level, theme, terrain_heights, &clear_zones);
+        scatter_biome_ground_props(
+            &mut out,
+            level,
+            theme,
+            terrain_heights,
+            world_extent,
+            &clear_zones,
+        );
     }
 
     out
@@ -85,31 +99,51 @@ fn collider_footprint_radius(kind: BiomePropKind) -> f32 {
 /// so no edge of the prop's base ever floats above the ground.
 pub(super) fn grounded_base_y(
     terrain_heights: &[f32],
+    world_extent: (f32, f32),
     x: f32,
     z: f32,
     foot_radius: f32,
     extra_sink: f32,
 ) -> f32 {
-    let center_y = sample_heights_at(terrain_heights, x, z);
+    let center_y = sample_heights_at_extent(terrain_heights, world_extent.0, world_extent.1, x, z);
     let mut min_y = center_y;
     if foot_radius > 1e-3 {
         for i in 0..8 {
             let ang = (i as f32 / 8.0) * std::f32::consts::TAU;
             let sx = x + foot_radius * ang.cos();
             let sz = z + foot_radius * ang.sin();
-            min_y = min_y.min(sample_heights_at(terrain_heights, sx, sz));
+            min_y = min_y.min(sample_heights_at_extent(
+                terrain_heights,
+                world_extent.0,
+                world_extent.1,
+                sx,
+                sz,
+            ));
         }
     }
     min_y - extra_sink
 }
 
-fn terrain_normal_from_heights(terrain_heights: &[f32], x: f32, z: f32) -> [f32; 3] {
-    let eps = (TERRAIN_WORLD_SIZE / TERRAIN_GRID_N as f32) * 0.5;
-    let hl = sample_heights_at(terrain_heights, x - eps, z);
-    let hr = sample_heights_at(terrain_heights, x + eps, z);
-    let hd = sample_heights_at(terrain_heights, x, z - eps);
-    let hu = sample_heights_at(terrain_heights, x, z + eps);
-    norm3([hl - hr, 2.0 * eps, hd - hu], [0.0, 1.0, 0.0])
+fn terrain_normal_from_heights(
+    terrain_heights: &[f32],
+    world_extent: (f32, f32),
+    x: f32,
+    z: f32,
+) -> [f32; 3] {
+    let eps_x = (world_extent.0 / TERRAIN_GRID_N as f32) * 0.5;
+    let eps_z = (world_extent.1 / TERRAIN_GRID_N as f32) * 0.5;
+    let hl =
+        sample_heights_at_extent(terrain_heights, world_extent.0, world_extent.1, x - eps_x, z);
+    let hr =
+        sample_heights_at_extent(terrain_heights, world_extent.0, world_extent.1, x + eps_x, z);
+    let hd =
+        sample_heights_at_extent(terrain_heights, world_extent.0, world_extent.1, x, z - eps_z);
+    let hu =
+        sample_heights_at_extent(terrain_heights, world_extent.0, world_extent.1, x, z + eps_z);
+    norm3(
+        [(hl - hr) / (2.0 * eps_x), 1.0, (hd - hu) / (2.0 * eps_z)],
+        [0.0, 1.0, 0.0],
+    )
 }
 
 /// Appends a vertical prop rotated around `+Y` by `yaw` and scaled uniformly.
@@ -234,6 +268,7 @@ fn scatter_biome_ground_props(
     level: Option<&PlayableLevel>,
     theme: &BiomeTheme,
     terrain_heights: &[f32],
+    world_extent: (f32, f32),
     clear_zones: &[([f32; 2], f32)],
 ) {
     let name_salt = level.map_or(0_u64, |l| {
@@ -243,7 +278,10 @@ fn scatter_biome_ground_props(
     });
     let mut rng = SplitMix64::new(theme.canopy_seed ^ name_salt ^ 0x5C3E_4E21_8A9B_7741);
     let mut placed: Vec<([f32; 2], f32)> = clear_zones.to_vec();
-    let bound = WORLD_HALF - 4.5;
+    let bounds = (
+        (world_extent.0 * 0.5 - 4.5).max(0.0),
+        (world_extent.1 * 0.5 - 4.5).max(0.0),
+    );
 
     match theme.biome {
         LevelBiome::Alpine => {
@@ -252,8 +290,9 @@ fn scatter_biome_ground_props(
                 out,
                 &mut rng,
                 terrain_heights,
+                world_extent,
                 &mut placed,
-                bound,
+                bounds,
                 34,
                 SceneryPropKind::AlpineBoulder,
                 (0.75, 1.55),
@@ -270,8 +309,9 @@ fn scatter_biome_ground_props(
                 out,
                 &mut rng,
                 terrain_heights,
+                world_extent,
                 &mut placed,
-                bound,
+                bounds,
                 40,
                 SceneryPropKind::ForestFern,
                 (0.85, 1.35),
@@ -282,7 +322,15 @@ fn scatter_biome_ground_props(
                 0.40,
             );
             // Weathered, mossy fallen logs aligned along the ground slope.
-            scatter_fallen_logs(out, &mut rng, terrain_heights, &mut placed, bound, 12);
+            scatter_fallen_logs(
+                out,
+                &mut rng,
+                terrain_heights,
+                world_extent,
+                &mut placed,
+                bounds,
+                12,
+            );
         }
         LevelBiome::Volcanic => {
             // Jagged vesicular scoria outcrops.
@@ -290,8 +338,9 @@ fn scatter_biome_ground_props(
                 out,
                 &mut rng,
                 terrain_heights,
+                world_extent,
                 &mut placed,
-                bound,
+                bounds,
                 28,
                 SceneryPropKind::VolcanicScoria,
                 (0.80, 1.45),
@@ -306,8 +355,9 @@ fn scatter_biome_ground_props(
                 out,
                 &mut rng,
                 terrain_heights,
+                world_extent,
                 &mut placed,
-                bound,
+                bounds,
                 22,
                 SceneryPropKind::VolcanicSlab,
                 (0.85, 1.40),
@@ -326,8 +376,9 @@ fn scatter_kind(
     out: &mut SourceMesh,
     rng: &mut SplitMix64,
     terrain_heights: &[f32],
+    world_extent: (f32, f32),
     placed: &mut Vec<([f32; 2], f32)>,
-    bound: f32,
+    bounds: (f32, f32),
     target_count: usize,
     kind: SceneryPropKind,
     scale_range: (f32, f32),
@@ -344,17 +395,17 @@ fn scatter_kind(
             break;
         }
         // Bias ~45% of scatter into the inner 28m playfield so the hero camera sees rich detail immediately.
-        let r_limit = if spawned % 9 < 4 {
-            26.0_f32.min(bound)
+        let (rx_limit, rz_limit) = if spawned % 9 < 4 {
+            (26.0_f32.min(bounds.0), 26.0_f32.min(bounds.1))
         } else {
-            bound
+            bounds
         };
-        let x = rng.range_f64(-f64::from(r_limit), f64::from(r_limit)) as f32;
-        let z = rng.range_f64(-f64::from(r_limit), f64::from(r_limit)) as f32;
+        let x = rng.range_f64(-f64::from(rx_limit), f64::from(rx_limit)) as f32;
+        let z = rng.range_f64(-f64::from(rz_limit), f64::from(rz_limit)) as f32;
         if !is_clear(x, z, spacing_r, placed) {
             continue;
         }
-        let n = terrain_normal_from_heights(terrain_heights, x, z);
+        let n = terrain_normal_from_heights(terrain_heights, world_extent, x, z);
         if n[1] < min_ny {
             continue;
         }
@@ -362,7 +413,14 @@ fn scatter_kind(
         let yaw = rng.range_f64(0.0, f64::from(std::f32::consts::TAU)) as f32;
         let seed = rng.next_u64();
         let mesh = SourceMesh::scenery_prop(kind, seed);
-        let base_y = grounded_base_y(terrain_heights, x, z, foot_r * scale, extra_sink * scale);
+        let base_y = grounded_base_y(
+            terrain_heights,
+            world_extent,
+            x,
+            z,
+            foot_r * scale,
+            extra_sink * scale,
+        );
         let (bx, by, bz) = slope_basis(n, yaw, slope_align);
         append_oriented_prop(out, &mesh, [x, base_y, z], bx, by, bz, scale);
         placed.push(([x, z], spacing_r * scale + 0.6));
@@ -374,8 +432,9 @@ fn scatter_fallen_logs(
     out: &mut SourceMesh,
     rng: &mut SplitMix64,
     terrain_heights: &[f32],
+    world_extent: (f32, f32),
     placed: &mut Vec<([f32; 2], f32)>,
-    bound: f32,
+    bounds: (f32, f32),
     target_count: usize,
 ) {
     let mut spawned = 0usize;
@@ -384,26 +443,38 @@ fn scatter_fallen_logs(
         if spawned >= target_count {
             break;
         }
-        let r_limit = if spawned < target_count / 2 {
-            28.0_f32.min(bound)
+        let (rx_limit, rz_limit) = if spawned < target_count / 2 {
+            (28.0_f32.min(bounds.0), 28.0_f32.min(bounds.1))
         } else {
-            bound
+            bounds
         };
-        let x = rng.range_f64(-f64::from(r_limit), f64::from(r_limit)) as f32;
-        let z = rng.range_f64(-f64::from(r_limit), f64::from(r_limit)) as f32;
+        let x = rng.range_f64(-f64::from(rx_limit), f64::from(rx_limit)) as f32;
+        let z = rng.range_f64(-f64::from(rz_limit), f64::from(rz_limit)) as f32;
         if !is_clear(x, z, 1.9, placed) {
             continue;
         }
-        let n = terrain_normal_from_heights(terrain_heights, x, z);
+        let n = terrain_normal_from_heights(terrain_heights, world_extent, x, z);
         if n[1] < 0.62 {
             continue;
         }
         let yaw = rng.range_f64(0.0, f64::from(std::f32::consts::TAU)) as f32;
         let (sy, cy) = yaw.sin_cos();
         let half_span = 1.45_f32;
-        let h_neg = sample_heights_at(terrain_heights, x - cy * half_span, z - sy * half_span);
-        let h_mid = sample_heights_at(terrain_heights, x, z);
-        let h_pos = sample_heights_at(terrain_heights, x + cy * half_span, z + sy * half_span);
+        let h_neg = sample_heights_at_extent(
+            terrain_heights,
+            world_extent.0,
+            world_extent.1,
+            x - cy * half_span,
+            z - sy * half_span,
+        );
+        let h_mid = sample_heights_at_extent(terrain_heights, world_extent.0, world_extent.1, x, z);
+        let h_pos = sample_heights_at_extent(
+            terrain_heights,
+            world_extent.0,
+            world_extent.1,
+            x + cy * half_span,
+            z + sy * half_span,
+        );
 
         // Align log's local +X axis along the terrain chord from -half_span to +half_span.
         let bx = norm3(

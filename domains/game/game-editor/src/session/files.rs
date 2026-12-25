@@ -1,0 +1,265 @@
+//! The files of a level: read away from the window's thread, and read again
+//! when another program changes them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use asset_db::catalog::resolve_uri;
+use foundation::native::resolve_under_root;
+use foundation::sha256::sha256_hex;
+use game_runtime::world::Model;
+use live_link::level_document::{Asset, AssetKind};
+
+use crate::level_edit::ModelShape;
+
+/// Time between two looks for changed files.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+
+/// Tells one version of a file from the next without reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stamp {
+    bytes: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    /// `None` if there is no such file.
+    pub fn of(path: &Path) -> Option<Self> {
+        let found = fs::metadata(path).ok().filter(fs::Metadata::is_file)?;
+        Some(Self {
+            bytes: found.len(),
+            modified: found.modified().ok(),
+        })
+    }
+}
+
+type Stamps = BTreeMap<String, Option<Stamp>>;
+
+/// A model ready to be drawn, clicked and played.
+#[derive(Clone)]
+pub(super) struct Ready {
+    pub model: Arc<Model>,
+    /// `None` if the model has no triangles.
+    pub shape: Option<Arc<ModelShape>>,
+    /// SHA-256 of its file, if it needs no others.
+    pub alone: Option<String>,
+}
+
+struct Read {
+    /// Every file that was read, as it was before.
+    stamps: Stamps,
+    result: Result<Ready, String>,
+}
+
+enum Job {
+    Read(String),
+    Look(BTreeSet<String>),
+}
+
+enum Done {
+    Read(String, Read),
+    Looked(Stamps),
+}
+
+#[derive(Default)]
+struct Slot {
+    reading: bool,
+    /// The files it was made of. Empty before the first time.
+    stamps: Stamps,
+    ready: Option<Ready>,
+    problem: Option<String>,
+}
+
+/// What is known about the files of one project folder.
+pub(super) struct Files {
+    root: PathBuf,
+    jobs: Sender<Job>,
+    done: Receiver<Done>,
+    models: BTreeMap<String, Slot>,
+    /// All files of the level as they were at the last look.
+    seen: Stamps,
+    looking: bool,
+    next_look: Instant,
+    /// Table entries that were true for a version of a file.
+    checked: BTreeMap<String, (Stamp, Asset)>,
+}
+
+impl Files {
+    pub fn new(root: PathBuf) -> Self {
+        let (jobs, queue) = channel();
+        let (results, done) = channel();
+        let queue = Arc::new(Mutex::new(queue));
+        let cores = std::thread::available_parallelism().map_or(2, usize::from);
+        for _ in 0..(cores / 2).clamp(1, 4) {
+            let (root, queue, results) = (root.clone(), queue.clone(), results.clone());
+            // They end when `Files` is dropped, because that closes the queue.
+            std::thread::spawn(move || {
+                loop {
+                    let next = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                    let Ok(job) = next else { return };
+                    if results.send(run(&root, job)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        Self {
+            root,
+            jobs,
+            done,
+            models: BTreeMap::new(),
+            seen: Stamps::new(),
+            looking: false,
+            next_look: Instant::now(),
+            checked: BTreeMap::new(),
+        }
+    }
+
+    pub fn model(&self, path: &str) -> Option<&Ready> {
+        self.models.get(path)?.ready.as_ref()
+    }
+
+    /// What is wrong with a file of the level.
+    pub fn problem(&self, path: &str) -> Option<&str> {
+        if let Some(problem) = self.models.get(path).and_then(|slot| slot.problem.as_ref()) {
+            return Some(problem);
+        }
+        (self.seen.get(path) == Some(&None)).then_some("the file is missing")
+    }
+
+    /// Models that are still being read.
+    pub fn loading(&self) -> usize {
+        self.models.values().filter(|slot| slot.reading).count()
+    }
+
+    pub fn known(&self) -> BTreeMap<String, Arc<Model>> {
+        (self.models.values())
+            .filter_map(|slot| slot.ready.as_ref())
+            .filter_map(|ready| Some((ready.alone.clone()?, ready.model.clone())))
+            .collect()
+    }
+
+    /// Take what is finished and start what is needed for `assets`. `true` if
+    /// a model or a problem changed.
+    pub fn update(&mut self, assets: &BTreeMap<String, Asset>) -> bool {
+        let mut changed = false;
+        loop {
+            match self.done.try_recv() {
+                Ok(Done::Read(path, read)) => {
+                    let slot = self.models.entry(path).or_default();
+                    slot.reading = false;
+                    slot.stamps = read.stamps;
+                    match read.result {
+                        Ok(ready) => {
+                            slot.ready = Some(ready);
+                            slot.problem = None;
+                        }
+                        // Half a file may be there while another program is
+                        // writing it. The last good one stays on screen.
+                        Err(problem) => slot.problem = Some(problem),
+                    }
+                    changed = true;
+                }
+                Ok(Done::Looked(stamps)) => {
+                    self.looking = false;
+                    changed |= stamps != self.seen;
+                    self.seen = stamps;
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        for asset in assets.values().filter(|a| a.kind == AssetKind::Model) {
+            let slot = self.models.entry(asset.path.clone()).or_default();
+            let stale = slot.stamps.is_empty()
+                || (slot.stamps.iter())
+                    .any(|(path, was)| self.seen.get(path).is_some_and(|now| now != was));
+            if stale && !slot.reading {
+                slot.reading = self.jobs.send(Job::Read(asset.path.clone())).is_ok();
+            }
+        }
+        if !self.looking && Instant::now() >= self.next_look {
+            let parts = self.models.values().flat_map(|slot| slot.stamps.keys());
+            let paths = assets.values().map(|asset| &asset.path).chain(parts);
+            self.looking = self.jobs.send(Job::Look(paths.cloned().collect())).is_ok();
+            self.next_look = Instant::now() + LOOK_EVERY;
+        }
+        changed
+    }
+
+    /// The table entry of a file as it is now. Reads the file only if it may
+    /// have changed since the last time.
+    pub fn entry(&mut self, kind: AssetKind, path: &str) -> Result<Asset, String> {
+        let full = resolve_under_root(&self.root, "level", path).map_err(|e| e.to_string())?;
+        let now = Stamp::of(&full);
+        if let Some((then, asset)) = self.checked.get(path)
+            && Some(*then) == now
+            && asset.kind == kind
+        {
+            return Ok(asset.clone());
+        }
+        let asset = Asset::from_file(&self.root, kind, path).map_err(|e| e.to_string())?;
+        if let Some(stamp) = now
+            && Stamp::of(&full) == now
+        {
+            (self.checked).insert(path.to_owned(), (stamp, asset.clone()));
+        }
+        Ok(asset)
+    }
+}
+
+fn run(root: &Path, job: Job) -> Done {
+    match job {
+        Job::Read(path) => {
+            let read = read(root, &path);
+            Done::Read(path, read)
+        }
+        Job::Look(paths) => {
+            let look = |path: String| {
+                let full = resolve_under_root(root, "level", &path).ok();
+                (path, full.and_then(|full| Stamp::of(&full)))
+            };
+            Done::Looked(paths.into_iter().map(look).collect())
+        }
+    }
+}
+
+fn read(root: &Path, path: &str) -> Read {
+    let stamps = std::cell::RefCell::new(Stamps::new());
+    let bytes = |path: &str, kind: AssetKind| -> Result<Vec<u8>, String> {
+        let full = resolve_under_root(root, "level", path).map_err(|e| e.to_string())?;
+        let stamp = Stamp::of(&full);
+        stamps.borrow_mut().insert(path.to_owned(), stamp);
+        let size = stamp.ok_or_else(|| format!("`{path}` is missing"))?.bytes;
+        if size > kind.max_bytes() {
+            return Err(format!("`{path}` has {size} bytes, which is too much"));
+        }
+        fs::read(&full).map_err(|e| format!("`{path}`: {e}"))
+    };
+    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    // A broken file may surprise the code that reads it. That must not take
+    // the editor with it.
+    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let data = bytes(path, AssetKind::Model)?;
+        let sha256 = sha256_hex(&data);
+        let model = Model::new(data, |uri| {
+            let part = resolve_uri(folder, uri)
+                .ok_or_else(|| format!("it points outside the project: `{uri}`"))?;
+            bytes(&part, AssetKind::Data)
+        })?;
+        let triangles = &model.triangles;
+        Ok(Ready {
+            shape: ModelShape::new(&triangles.vertices, &triangles.indices).map(Arc::new),
+            alone: (stamps.borrow().len() == 1).then_some(sha256),
+            model: Arc::new(model),
+        })
+    }));
+    let result = made.unwrap_or_else(|_| Err("the file cannot be read".to_owned()));
+    Read {
+        stamps: stamps.into_inner(),
+        result,
+    }
+}

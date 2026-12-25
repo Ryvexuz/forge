@@ -11,6 +11,7 @@ mod habit;
 pub use habit::{HabitPie, HabitProject};
 
 pub mod level_edit;
+pub mod session;
 
 mod scene_doc;
 pub use scene_doc::{SCENE_DOC_MAX_BYTES, SceneDocError, SceneLoadReport};
@@ -109,7 +110,10 @@ impl SceneEditor {
             return Err(format!("duplicate script rule '{}'", rule.name));
         }
         if rule.graph.ops.is_empty() || rule.output >= rule.graph.ops.len() {
-            return Err(format!("script rule '{}' has invalid output node", rule.name));
+            return Err(format!(
+                "script rule '{}' has invalid output node",
+                rule.name
+            ));
         }
         for op in &rule.graph.ops {
             if let ScriptOp::Param(param_name) = op
@@ -257,7 +261,12 @@ impl SceneEditor {
     }
 
     /// Bind an existing asset through the same history as placement edits.
-    pub fn bind_asset(&mut self, id: u64, doc: &LiveDocument, asset: AssetId) -> Result<(), String> {
+    pub fn bind_asset(
+        &mut self,
+        id: u64,
+        doc: &LiveDocument,
+        asset: AssetId,
+    ) -> Result<(), String> {
         if doc.db.get(asset).is_none() {
             return Err(format!("missing asset {}", asset.0));
         }
@@ -295,7 +304,9 @@ impl SceneEditor {
             let mut cur = Some(p);
             while let Some(anc) = cur {
                 if anc == id {
-                    return Err(format!("reparenting node {id} under {p} would create a cycle"));
+                    return Err(format!(
+                        "reparenting node {id} under {p} would create a cycle"
+                    ));
                 }
                 if !visited.insert(anc) {
                     return Err(format!("hierarchy cycle detected at node {anc}"));
@@ -519,7 +530,12 @@ impl SceneEditor {
         Ok(())
     }
 
-    pub fn update_prefab_prop(&mut self, prefab_id: &str, key: &str, val: &str) -> Result<usize, String> {
+    pub fn update_prefab_prop(
+        &mut self,
+        prefab_id: &str,
+        key: &str,
+        val: &str,
+    ) -> Result<usize, String> {
         let tpl = self
             .prefabs
             .get_mut(prefab_id)
@@ -623,7 +639,11 @@ impl SceneEditor {
                 .get("speed")
                 .and_then(|s| s.parse::<f32>().ok())
                 .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(if kind == LevelEntityKind::PatrolDrone { 4.2 } else { 0.0 });
+                .unwrap_or(if kind == LevelEntityKind::PatrolDrone {
+                    4.2
+                } else {
+                    0.0
+                });
             lvl.entities.push(LevelEntity {
                 id: n.id,
                 name: n.name.clone(),
@@ -768,7 +788,11 @@ impl VfxEmitterSpec {
         {
             return Err(format!("invalid VFX origin on emitter '{}'", self.name));
         }
-        if !self.initial_vel.iter().all(|v| v.is_finite() && v.abs() <= 50.0) {
+        if !self
+            .initial_vel
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 50.0)
+        {
             return Err(format!(
                 "invalid VFX initial velocity on emitter '{}'",
                 self.name
@@ -837,7 +861,10 @@ impl ScriptGraph {
         let mut active = vec![false; self.ops.len()];
         let mut values = vec![None::<f64>; self.ops.len()];
         while let Some((i, finish)) = stack.pop() {
-            let op = self.ops.get(i).ok_or_else(|| format!("invalid script node index {i}"))?;
+            let op = self
+                .ops
+                .get(i)
+                .ok_or_else(|| format!("invalid script node index {i}"))?;
             if values[i].is_some() {
                 continue;
             }
@@ -857,7 +884,9 @@ impl ScriptGraph {
             let input = |j: usize| values[j].expect("input visited before parent");
             let value: f64 = match op {
                 Const(v) => *v,
-                Param(k) => *params.get(k).ok_or_else(|| format!("missing script param '{k}' at node {i}"))?,
+                Param(k) => *params
+                    .get(k)
+                    .ok_or_else(|| format!("missing script param '{k}' at node {i}"))?,
                 Add(a, b) => input(*a) + input(*b),
                 Mul(a, b) => input(*a) * input(*b),
                 Clamp { src, min, max } => {
@@ -897,7 +926,12 @@ pub struct VfxEmitter {
 }
 
 impl VfxEmitter {
-    pub fn new(origin: [f64; 3], emit_rate_hz: f64, particle_life_s: f64, initial_vel: [f64; 3]) -> Self {
+    pub fn new(
+        origin: [f64; 3],
+        emit_rate_hz: f64,
+        particle_life_s: f64,
+        initial_vel: [f64; 3],
+    ) -> Self {
         Self {
             origin,
             emit_rate_hz,
@@ -947,7 +981,11 @@ impl StreamingWorld {
         }
     }
 
-    pub fn update_viewer(&mut self, pos: [f64; 3], radius_m: f64) -> (Vec<ChunkCoord>, Vec<ChunkCoord>) {
+    pub fn update_viewer(
+        &mut self,
+        pos: [f64; 3],
+        radius_m: f64,
+    ) -> (Vec<ChunkCoord>, Vec<ChunkCoord>) {
         let min_cx = ((pos[0] - radius_m) / self.chunk_size_m).floor() as i32;
         let max_cx = ((pos[0] + radius_m) / self.chunk_size_m).floor() as i32;
         let min_cz = ((pos[2] - radius_m) / self.chunk_size_m).floor() as i32;

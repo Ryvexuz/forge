@@ -871,6 +871,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "game-audio"
+version = "0.1.0"
+dependencies = [
+ "audio-device",
+ "mediaio",
+]
+
+[[package]]
 name = "game-editor"
 version = "0.1.0"
 dependencies = [
@@ -883,17 +891,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "game-physics"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+ "rapier3d",
+]
+
+[[package]]
 name = "game-runtime"
 version = "0.1.0"
 dependencies = [
  "adaptive-geom",
+ "animation-core",
  "asset-db",
  "audio-device",
  "foundation",
+ "game-audio",
+ "game-physics",
+ "game-script",
  "gpu",
  "live-link",
  "mediaio",
  "rapier3d",
+ "reflect",
+ "scene",
+ "text",
  "window-input",
 ]
 
@@ -1284,6 +1307,8 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -2132,10 +2157,12 @@ dependencies = [
  "foldhash 0.2.0",
  "glamx",
  "hashbrown 0.17.2",
+ "indexmap",
  "log",
  "num-derive",
  "num-traits",
  "ordered-float",
+ "rayon",
  "rstar",
  "simba",
  "slab",
@@ -2377,6 +2404,7 @@ dependencies = [
  "num-traits",
  "parry3d",
  "profiling",
+ "rayon",
  "serde",
  "simba",
  "static_assertions",
@@ -2427,6 +2455,16 @@ name = "rawpointer"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60a357793950651c4ed0f3f52338f53b2f809f32d83a07f72909fa13e4c6c1e3"
+
+[[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
 
 [[package]]
 name = "rayon-core"
@@ -2783,6 +2821,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1a7200d82ff1c7b4235efd12f11e2537a402c91cf83a5cb97ce80eef787fde7"
 dependencies = [
  "approx",
+ "libm",
  "num-complex",
  "num-traits",
  "wide",

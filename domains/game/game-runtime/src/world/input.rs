@@ -1,0 +1,640 @@
+//! Named input actions and the keys, mouse and gamepad controls behind them.
+//!
+//! A level folder may hold an `input.toml`:
+//!
+//! ```toml
+//! # A minus sign turns a control around.
+//! [actions]
+//! move_x = ["d", "right", "-a", "-left", "pad:left_x"]
+//! jump = ["space", "pad:south"]
+//! ```
+//!
+//! Actions it names replace the defaults below, others keep them. A second file with the same form
+//! in the player's own data folder does the same to the game's, which is how a player changes
+//! controls. Several controls of one action add up, and the result stays within -1 and 1.
+//!
+//! `mouse:x`, `mouse:y` and `mouse:wheel` give movement during a step instead of a position: one
+//! per 100 pixels and one per notch, without a limit.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use foundation::flat_toml::{self, FlatTomlOptions, FlatTomlValue, SectionPolicy};
+use window_input::desktop::DesktopEvent;
+use window_input::events::{GamepadAxis, GamepadButton, MouseButton};
+
+use crate::win32_game::{
+    GAMEPAD_STICK_DEADZONE, GAMEPAD_TRIGGER_DEADZONE, apply_radial_stick_deadzone,
+    apply_trigger_deadzone,
+};
+
+/// Name of the file beside the levels, and of the player's own in the data folder.
+pub const INPUT_FILE: &str = "input.toml";
+
+const DEFAULTS: &str = r#"# Which controls drive which action. A minus sign turns a control around.
+[actions]
+move_x = ["d", "right", "-a", "-left", "pad:left_x", "pad:dpad_right", "-pad:dpad_left"]
+move_z = ["s", "down", "-w", "-up", "pad:left_y", "pad:dpad_down", "-pad:dpad_up"]
+look_x = ["mouse:x", "pad:right_x"]
+look_y = ["mouse:y", "pad:right_y"]
+jump = ["space", "pad:south"]
+run = ["shift", "pad:left_stick"]
+use = ["e", "pad:west"]
+fire = ["mouse:left", "pad:right_trigger"]
+aim = ["mouse:right", "pad:left_trigger"]
+pause = ["p", "pad:start"]
+menu_up = ["up", "w", "pad:dpad_up", "-pad:left_y"]
+menu_down = ["down", "s", "pad:dpad_down", "pad:left_y"]
+menu_accept = ["enter", "space", "pad:south"]
+quit = ["escape", "pad:guide"]
+"#;
+
+const PIXELS_PER_UNIT: f32 = 100.0;
+const WHEEL_NOTCH: f32 = 120.0;
+
+const KEYS: [(&str, usize); 25] = [
+    ("backspace", 0x08),
+    ("tab", 0x09),
+    ("enter", 0x0D),
+    ("shift", 0x10),
+    ("ctrl", 0x11),
+    ("alt", 0x12),
+    ("escape", 0x1B),
+    ("space", 0x20),
+    ("page_up", 0x21),
+    ("page_down", 0x22),
+    ("end", 0x23),
+    ("home", 0x24),
+    ("left", 0x25),
+    ("up", 0x26),
+    ("right", 0x27),
+    ("down", 0x28),
+    ("delete", 0x2E),
+    ("keypad_plus", 0x6B),
+    ("keypad_minus", 0x6D),
+    ("equals", 0xBB),
+    ("minus", 0xBD),
+    ("left_bracket", 0xDB),
+    ("right_bracket", 0xDD),
+    // The window layer reports these only on Windows.
+    ("comma", 0xBC),
+    ("period", 0xBE),
+];
+
+const PAD_BUTTONS: [(&str, GamepadButton); 15] = [
+    ("south", GamepadButton::South),
+    ("east", GamepadButton::East),
+    ("west", GamepadButton::West),
+    ("north", GamepadButton::North),
+    ("back", GamepadButton::Back),
+    ("guide", GamepadButton::Guide),
+    ("start", GamepadButton::Start),
+    ("left_stick", GamepadButton::LeftStick),
+    ("right_stick", GamepadButton::RightStick),
+    ("left_shoulder", GamepadButton::LeftShoulder),
+    ("right_shoulder", GamepadButton::RightShoulder),
+    ("dpad_up", GamepadButton::DPadUp),
+    ("dpad_down", GamepadButton::DPadDown),
+    ("dpad_left", GamepadButton::DPadLeft),
+    ("dpad_right", GamepadButton::DPadRight),
+];
+
+const PAD_AXES: [(&str, GamepadAxis); 6] = [
+    ("left_x", GamepadAxis::LeftX),
+    ("left_y", GamepadAxis::LeftY),
+    ("right_x", GamepadAxis::RightX),
+    ("right_y", GamepadAxis::RightY),
+    ("left_trigger", GamepadAxis::LeftTrigger),
+    ("right_trigger", GamepadAxis::RightTrigger),
+];
+
+const MOUSE: [(&str, Control); 6] = [
+    ("left", Control::Mouse(MouseButton::Left)),
+    ("right", Control::Mouse(MouseButton::Right)),
+    ("middle", Control::Mouse(MouseButton::Middle)),
+    ("x", Control::MouseX),
+    ("y", Control::MouseY),
+    ("wheel", Control::Wheel),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    /// Windows virtual key code, which the window layer uses on every system.
+    Key(usize),
+    Mouse(MouseButton),
+    MouseX,
+    MouseY,
+    Wheel,
+    Pad(GamepadButton),
+    PadAxis(GamepadAxis),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub control: Control,
+    pub reversed: bool,
+}
+
+impl Binding {
+    fn parse(text: &str) -> Result<Self, String> {
+        let (reversed, name) = match text.strip_prefix('-') {
+            Some(name) => (true, name),
+            None => (false, text),
+        };
+        let find = |list: &[(&str, Control)], name: &str| {
+            list.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, control)| *control)
+        };
+        let control = if let Some(name) = name.strip_prefix("mouse:") {
+            find(&MOUSE, name)
+        } else if let Some(name) = name.strip_prefix("pad:") {
+            let button = PAD_BUTTONS.iter().find(|(n, _)| *n == name);
+            let axis = PAD_AXES.iter().find(|(n, _)| *n == name);
+            let button = button.map(|(_, button)| Control::Pad(*button));
+            button.or(axis.map(|(_, axis)| Control::PadAxis(*axis)))
+        } else {
+            key_code(name).map(Control::Key)
+        };
+        let control = control.ok_or_else(|| format!("there is no control `{name}`"))?;
+        Ok(Self { control, reversed })
+    }
+
+    fn name(&self) -> String {
+        fn of<T: PartialEq + Copy>(list: &[(&'static str, T)], wanted: T) -> &'static str {
+            // Every control was built from these lists.
+            list.iter()
+                .find(|(_, v)| *v == wanted)
+                .map_or("?", |(n, _)| n)
+        }
+        let name = match self.control {
+            Control::Key(code) => key_name(code),
+            Control::Pad(button) => format!("pad:{}", of(&PAD_BUTTONS, button)),
+            Control::PadAxis(axis) => format!("pad:{}", of(&PAD_AXES, axis)),
+            mouse => format!("mouse:{}", of(&MOUSE, mouse)),
+        };
+        format!("{}{name}", if self.reversed { "-" } else { "" })
+    }
+}
+
+fn key_code(name: &str) -> Option<usize> {
+    if let [letter @ (b'a'..=b'z' | b'0'..=b'9')] = name.as_bytes() {
+        return Some(usize::from(letter.to_ascii_uppercase()));
+    }
+    let number = name.strip_prefix('f').and_then(|n| n.parse::<usize>().ok());
+    if let Some(number @ 1..=12) = number {
+        return Some(0x6F + number);
+    }
+    KEYS.iter().find(|(n, _)| *n == name).map(|(_, code)| *code)
+}
+
+fn key_name(code: usize) -> String {
+    match code {
+        0x30..=0x39 | 0x41..=0x5A => char::from(code as u8).to_ascii_lowercase().to_string(),
+        0x70..=0x7B => format!("f{}", code - 0x6F),
+        _ => {
+            let known = KEYS.iter().find(|(_, c)| *c == code);
+            known.map_or_else(|| format!("key {code}"), |(name, _)| (*name).to_owned())
+        }
+    }
+}
+
+/// Which controls drive which action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputMap {
+    actions: BTreeMap<String, Vec<Binding>>,
+}
+
+impl Default for InputMap {
+    fn default() -> Self {
+        let mut map = Self {
+            actions: BTreeMap::new(),
+        };
+        map.apply(DEFAULTS).expect("the defaults are well-formed");
+        map
+    }
+}
+
+impl InputMap {
+    /// Replaces the actions that `text` names. Nothing changes if it has a mistake.
+    pub fn apply(&mut self, text: &str) -> Result<(), String> {
+        let options = FlatTomlOptions {
+            sections: SectionPolicy::Only(&["actions"]),
+            ..FlatTomlOptions::default()
+        };
+        let file = flat_toml::parse(text, &options).map_err(|e| e.to_string())?;
+        file.root
+            .reject_unknown_keys(&[])
+            .map_err(|e| e.to_string())?;
+        let Some(section) = file.sections.get("actions") else {
+            return Err("the section `[actions]` is missing".to_owned());
+        };
+        let mut changes = BTreeMap::new();
+        for (action, entry) in &section.entries {
+            let wrong = |reason: String| format!("line {}: `{action}`: {reason}", entry.line);
+            let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+            if action.is_empty() || !action.chars().all(plain) {
+                return Err(wrong(
+                    "use small letters, digits and `_` for actions".into(),
+                ));
+            }
+            let controls = entry.value.as_array();
+            let controls = controls.ok_or_else(|| {
+                wrong("expected a list such as [\"space\", \"pad:south\"]".into())
+            })?;
+            let bindings = controls.iter().map(|control| {
+                let text = FlatTomlValue::as_str(control);
+                Binding::parse(text.ok_or("controls are written in quotes")?)
+            });
+            let bindings: Result<Vec<_>, String> = bindings.collect();
+            changes.insert(action.clone(), bindings.map_err(wrong)?);
+        }
+        self.actions.extend(changes);
+        Ok(())
+    }
+
+    /// Gives an action new controls, such as `-pad:left_y`.
+    pub fn bind(&mut self, action: &str, controls: &[&str]) -> Result<(), String> {
+        let bindings = self.actions.get_mut(action);
+        let bindings = bindings.ok_or_else(|| format!("there is no input action `{action}`"))?;
+        *bindings = controls
+            .iter()
+            .map(|c| Binding::parse(c))
+            .collect::<Result<_, _>>()?;
+        Ok(())
+    }
+
+    pub fn actions(&self) -> impl Iterator<Item = (&str, &[Binding])> {
+        self.actions
+            .iter()
+            .map(|(name, list)| (name.as_str(), list.as_slice()))
+    }
+
+    /// The whole map in the form that [`Self::apply`] reads.
+    pub fn to_text(&self) -> String {
+        let mut out = "[actions]\n".to_owned();
+        for (action, bindings) in &self.actions {
+            let names: Vec<_> = bindings
+                .iter()
+                .map(|b| format!("\"{}\"", b.name()))
+                .collect();
+            let _ = writeln!(out, "{action} = [{}]", names.join(", "));
+        }
+        out
+    }
+}
+
+/// What a step or frame sees of an action.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ActionState {
+    pub now: f32,
+    pub before: f32,
+}
+
+/// Turns window events into action values, one set per step.
+#[derive(Debug)]
+pub struct Input {
+    map: InputMap,
+    states: BTreeMap<String, ActionState>,
+    held: BTreeSet<Button>,
+    /// Pressed since the last step, even if let go again by now.
+    pressed: BTreeSet<Button>,
+    /// By gamepad and axis.
+    axes: BTreeMap<(u32, u8), f32>,
+    pointer: Option<(i32, i32)>,
+    travel: [f32; 2],
+    wheel: f32,
+}
+
+/// Something that is either down or up. The number tells gamepads apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Button {
+    Key(usize),
+    Mouse(u8),
+    Pad(u32, u8),
+}
+
+fn axis_number(axis: GamepadAxis) -> u8 {
+    axis as u8
+}
+
+impl Input {
+    pub fn new(map: InputMap) -> Self {
+        let states = map.actions.keys();
+        Self {
+            states: states
+                .map(|name| (name.clone(), ActionState::default()))
+                .collect(),
+            map,
+            held: BTreeSet::new(),
+            pressed: BTreeSet::new(),
+            axes: BTreeMap::new(),
+            pointer: None,
+            travel: [0.0; 2],
+            wheel: 0.0,
+        }
+    }
+
+    pub fn map(&self) -> &InputMap {
+        &self.map
+    }
+
+    /// Takes a new map at once, for a controls menu or an edited file.
+    pub fn set_map(&mut self, map: InputMap) {
+        let names = map.actions.keys();
+        let old = std::mem::take(&mut self.states);
+        let state = |name: &String| old.get(name).copied().unwrap_or_default();
+        self.states = names.map(|name| (name.clone(), state(name))).collect();
+        self.map = map;
+    }
+
+    pub fn state(&self, action: &str) -> Option<ActionState> {
+        self.states.get(action).copied()
+    }
+
+    /// Whether the action went down in this step.
+    pub fn pressed(&self, action: &str) -> bool {
+        self.state(action)
+            .is_some_and(|s| s.now > 0.5 && s.before <= 0.5)
+    }
+
+    pub fn event(&mut self, event: &DesktopEvent) {
+        match *event {
+            DesktopEvent::KeyDown { vk, .. } => self.button(Button::Key(vk), true),
+            DesktopEvent::KeyUp { vk } => self.button(Button::Key(vk), false),
+            DesktopEvent::MouseButton { button, down, .. } => {
+                self.button(Button::Mouse(button as u8), down);
+            }
+            DesktopEvent::MouseMove { x, y, .. } => {
+                if let Some((old_x, old_y)) = self.pointer.replace((x, y)) {
+                    self.travel[0] += (x - old_x) as f32 / PIXELS_PER_UNIT;
+                    self.travel[1] += (y - old_y) as f32 / PIXELS_PER_UNIT;
+                }
+            }
+            DesktopEvent::MouseWheel { delta } => self.wheel += f32::from(delta) / WHEEL_NOTCH,
+            DesktopEvent::GamepadAxis {
+                gamepad,
+                axis,
+                value,
+                ..
+            } => {
+                self.axes
+                    .insert((gamepad, axis_number(axis)), axis.normalize(value));
+            }
+            DesktopEvent::GamepadButton {
+                gamepad,
+                button,
+                down,
+                ..
+            } => {
+                self.button(Button::Pad(gamepad, button as u8), down);
+            }
+            // Keys let go in another window are never reported.
+            DesktopEvent::KillFocus => {
+                self.held.clear();
+                self.pressed.clear();
+                self.axes.clear();
+                self.pointer = None;
+                self.travel = [0.0; 2];
+                self.wheel = 0.0;
+            }
+            _ => {}
+        }
+    }
+
+    fn button(&mut self, button: Button, down: bool) {
+        if !down {
+            self.held.remove(&button);
+        } else if self.held.insert(button) {
+            self.pressed.insert(button);
+        }
+    }
+
+    /// Fixes the action values for the next step. Movement and short presses count once.
+    pub fn begin_step(&mut self) {
+        let mut states = std::mem::take(&mut self.states);
+        for (action, state) in &mut states {
+            state.before = state.now;
+            state.now = self
+                .map
+                .actions
+                .get(action)
+                .map_or(0.0, |list| self.value(list));
+        }
+        self.states = states;
+        self.pressed.clear();
+        self.travel = [0.0; 2];
+        self.wheel = 0.0;
+    }
+
+    /// Later frames without a step in between must not see the same press again.
+    pub fn end_frame(&mut self) {
+        for state in self.states.values_mut() {
+            state.before = state.now;
+        }
+    }
+
+    fn value(&self, bindings: &[Binding]) -> f32 {
+        let (mut position, mut movement) = (0.0, 0.0);
+        for binding in bindings {
+            let sign = if binding.reversed { -1.0 } else { 1.0 };
+            let down = |found: bool| if found { sign } else { 0.0 };
+            let active = || self.held.iter().chain(&self.pressed);
+            match binding.control {
+                Control::Key(code) => {
+                    position += down(active().any(|b| *b == Button::Key(code)));
+                }
+                Control::Mouse(button) => {
+                    position += down(active().any(|b| *b == Button::Mouse(button as u8)));
+                }
+                Control::Pad(button) => {
+                    let same = |b: &Button| matches!(b, Button::Pad(_, n) if *n == button as u8);
+                    position += down(active().any(same));
+                }
+                Control::PadAxis(axis) => position += sign * self.axis(axis),
+                Control::MouseX => movement += sign * self.travel[0],
+                Control::MouseY => movement += sign * self.travel[1],
+                Control::Wheel => movement += sign * self.wheel,
+            }
+        }
+        position.clamp(-1.0, 1.0) + movement
+    }
+
+    /// The gamepad that is pushed furthest counts.
+    fn axis(&self, axis: GamepadAxis) -> f32 {
+        let pads: BTreeSet<u32> = self.axes.keys().map(|(pad, _)| *pad).collect();
+        let read = |pad, axis| {
+            self.axes
+                .get(&(pad, axis_number(axis)))
+                .copied()
+                .unwrap_or(0.0)
+        };
+        let stick = |pad, x, y| {
+            apply_radial_stick_deadzone(read(pad, x), read(pad, y), GAMEPAD_STICK_DEADZONE)
+        };
+        let value = |pad| match axis {
+            GamepadAxis::LeftX => stick(pad, GamepadAxis::LeftX, GamepadAxis::LeftY).0,
+            GamepadAxis::LeftY => stick(pad, GamepadAxis::LeftX, GamepadAxis::LeftY).1,
+            GamepadAxis::RightX => stick(pad, GamepadAxis::RightX, GamepadAxis::RightY).0,
+            GamepadAxis::RightY => stick(pad, GamepadAxis::RightX, GamepadAxis::RightY).1,
+            trigger => apply_trigger_deadzone(read(pad, trigger), GAMEPAD_TRIGGER_DEADZONE),
+        };
+        let values = pads.into_iter().map(value);
+        values.fold(
+            0.0,
+            |best, v| if v.abs() > f32::abs(best) { v } else { best },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(vk: usize, down: bool) -> DesktopEvent {
+        if down {
+            DesktopEvent::KeyDown {
+                vk,
+                is_repeat: false,
+                ctrl: false,
+                shift: false,
+                t0_us: 0,
+            }
+        } else {
+            DesktopEvent::KeyUp { vk }
+        }
+    }
+
+    fn axis(axis: GamepadAxis, value: i16) -> DesktopEvent {
+        DesktopEvent::GamepadAxis {
+            gamepad: 1,
+            axis,
+            value,
+            normalized: axis.normalize(value),
+            t0_us: 0,
+        }
+    }
+
+    fn mouse(x: i32, y: i32) -> DesktopEvent {
+        DesktopEvent::MouseMove {
+            x,
+            y,
+            lbutton: false,
+            rbutton: false,
+            mbutton: false,
+            shift: false,
+            t0_us: 0,
+        }
+    }
+
+    fn step(input: &mut Input, events: &[DesktopEvent]) {
+        events.iter().for_each(|event| input.event(event));
+        input.begin_step();
+    }
+
+    fn now(input: &Input, action: &str) -> f32 {
+        input.state(action).unwrap().now
+    }
+
+    #[test]
+    fn opposite_keys_cancel_and_short_presses_are_not_lost() {
+        let mut input = Input::new(InputMap::default());
+        step(&mut input, &[key(0x44, true)]);
+        assert_eq!(now(&input, "move_x"), 1.0);
+        step(&mut input, &[key(0x25, true)]);
+        assert_eq!(now(&input, "move_x"), 0.0);
+        step(&mut input, &[key(0x44, false)]);
+        assert_eq!(now(&input, "move_x"), -1.0);
+
+        step(&mut input, &[key(0x20, true), key(0x20, false)]);
+        assert!(input.pressed("jump"));
+        input.end_frame();
+        assert!(!input.pressed("jump"));
+        step(&mut input, &[]);
+        assert_eq!(
+            input.state("jump"),
+            Some(ActionState {
+                now: 0.0,
+                before: 1.0
+            })
+        );
+
+        step(&mut input, &[key(0x44, true), DesktopEvent::KillFocus]);
+        assert_eq!(now(&input, "move_x"), 0.0);
+        assert_eq!(input.state("jmup"), None);
+    }
+
+    #[test]
+    fn sticks_have_a_round_dead_zone_and_mouse_movement_counts_once() {
+        let mut input = Input::new(InputMap::default());
+        step(
+            &mut input,
+            &[
+                axis(GamepadAxis::LeftX, 3000),
+                axis(GamepadAxis::LeftY, -3000),
+            ],
+        );
+        assert_eq!(now(&input, "move_x"), 0.0);
+        step(
+            &mut input,
+            &[
+                axis(GamepadAxis::LeftX, 0),
+                axis(GamepadAxis::LeftY, i16::MIN),
+            ],
+        );
+        assert_eq!((now(&input, "move_x"), now(&input, "move_z")), (0.0, -1.0));
+        assert_eq!(now(&input, "menu_up"), 1.0);
+
+        step(&mut input, &[mouse(10, 10), mouse(260, 10)]);
+        assert_eq!(now(&input, "look_x"), 2.5);
+        step(&mut input, &[DesktopEvent::MouseWheel { delta: 120 }]);
+        assert_eq!(now(&input, "look_x"), 0.0);
+    }
+
+    #[test]
+    fn a_file_replaces_the_actions_it_names() {
+        let mut map = InputMap::default();
+        map.apply("[actions]\njump = [\"j\", \"-mouse:wheel\"]\ndive = [\"f5\"]\nfire = []\n")
+            .unwrap();
+        let mut input = Input::new(map.clone());
+        step(
+            &mut input,
+            &[key(0x4A, true), key(0x20, true), key(0x74, true)],
+        );
+        assert_eq!(now(&input, "jump"), 1.0);
+        assert_eq!(now(&input, "dive"), 1.0);
+        step(&mut input, &[key(0x4A, false)]);
+        assert_eq!(now(&input, "jump"), 0.0);
+
+        // Rebinding while a game runs, and the way back through a file.
+        map.bind("jump", &["pad:left_trigger", "-comma"]).unwrap();
+        input.set_map(map.clone());
+        step(&mut input, &[axis(GamepadAxis::LeftTrigger, i16::MAX)]);
+        assert_eq!(now(&input, "jump"), 1.0);
+        let mut again = InputMap::default();
+        again.apply(&map.to_text()).unwrap();
+        assert_eq!(again, map);
+        assert!(map.bind("jupm", &["j"]).unwrap_err().contains("jupm"));
+    }
+
+    #[test]
+    fn mistakes_in_a_file_are_named_and_change_nothing() {
+        for (text, part) in [
+            ("jump = [\"j\"]\n", "jump"),
+            ("[action]\n", "action"),
+            ("", "[actions]"),
+            (
+                "[actions]\nmove_x = [\"d\"]\njump = [\"spcae\"]\n",
+                "line 3: `jump`: there is no control `spcae`",
+            ),
+            ("[actions]\njump = \"space\"\n", "expected a list"),
+            ("[actions]\njump = [1]\n", "in quotes"),
+            ("[actions]\nJump = []\n", "small letters"),
+        ] {
+            let mut map = InputMap::default();
+            let error = map.apply(text).unwrap_err();
+            assert!(error.contains(part), "{text}: {error}");
+            assert_eq!(map, InputMap::default());
+        }
+    }
+}

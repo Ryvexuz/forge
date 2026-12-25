@@ -59,9 +59,16 @@ pub const LAUNCHER_SCRIPT_NAME: &str = if cfg!(windows) {
     "launch_playtest.sh"
 };
 
-/// Linux packages carry the SDL3 library their window, sound and controllers
-/// need, with its licence. Both files are present or neither is.
-pub const PACKAGED_SDL3: &str = "libSDL3.so.0";
+/// Packages carry the SDL3 library, with its licence. Linux needs it for the
+/// window, sound and controllers, Windows for sound. Both files are present or
+/// neither is.
+pub const PACKAGED_SDL3: &str = if cfg!(windows) {
+    WINDOWS_SDL3
+} else {
+    LINUX_SDL3
+};
+const LINUX_SDL3: &str = "libSDL3.so.0";
+const WINDOWS_SDL3: &str = "SDL3.dll";
 pub const PACKAGED_SDL3_LICENSE: &str = "SDL3-LICENSE.txt";
 
 const TEXT: &str = "PACKAGE_MANIFEST.txt";
@@ -263,9 +270,9 @@ fn json_inventory(
         return Err(format!("{JSON} executable.present must be true"));
     }
     let player = string(exe, "package_path")?;
-    let launcher = match player {
-        "broadsword-game" => "launch_playtest.sh",
-        "broadsword-game.exe" => "launch_playtest.bat",
+    let (launcher, sdl3) = match player {
+        "broadsword-game" => ("launch_playtest.sh", LINUX_SDL3),
+        "broadsword-game.exe" => ("launch_playtest.bat", WINDOWS_SDL3),
         _ => return Err(format!("unexpected packaged executable '{player}'")),
     };
     if purpose == PackageUse::Portable && player != GAME_EXE_PACKAGE_NAME {
@@ -294,8 +301,8 @@ fn json_inventory(
             TEXT => "manifest",
             rel if rel == player => "executable",
             rel if rel == launcher => "launcher",
-            PACKAGED_SDL3 if player == "broadsword-game" => "library",
-            PACKAGED_SDL3_LICENSE if player == "broadsword-game" => "license",
+            rel if rel == sdl3 => "library",
+            PACKAGED_SDL3_LICENSE => "license",
             _ => return Err(format!("unexpected package member '{name}'")),
         };
         if entry.get("kind").is_some_and(|v| v.as_str() != Some(role)) {
@@ -318,9 +325,9 @@ fn json_inventory(
             return Err(format!("duplicate {JSON} member '{name}'"));
         }
     }
-    if members.contains_key(PACKAGED_SDL3) != members.contains_key(PACKAGED_SDL3_LICENSE) {
+    if members.contains_key(sdl3) != members.contains_key(PACKAGED_SDL3_LICENSE) {
         return Err(format!(
-            "{JSON} must list {PACKAGED_SDL3} and {PACKAGED_SDL3_LICENSE} together"
+            "{JSON} must list {sdl3} and {PACKAGED_SDL3_LICENSE} together"
         ));
     }
     for name in [LEVEL, MESH, IMAGE, AUDIO, player, launcher] {

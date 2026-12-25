@@ -111,6 +111,12 @@ impl DesktopStudioApp {
                 self.open_daw_workspace()?;
                 String::new()
             }
+            A::ImportGeoOverlay => {
+                if self.imported_geo_dataset.is_none() {
+                    return Err("Import a GeoTIFF DEM first before adding an overlay".into());
+                }
+                String::new()
+            }
             A::ImportFootage
             | A::ImportPicture
             | A::OpenEdaBoard
@@ -189,7 +195,11 @@ impl DesktopStudioApp {
             PathRequestKind::ExportCadStl => format!("{solid}.stl"),
             PathRequestKind::ExportCadGcode => format!("{solid}.nc"),
             PathRequestKind::ExportGeoSvg => {
-                format!("{}_map.svg", self.workspace.interactive.geo.preset_name())
+                if let Some(dataset) = self.imported_geo_dataset.as_ref() {
+                    format!("{}_map.svg", dataset.name)
+                } else {
+                    format!("{}_map.svg", self.workspace.interactive.geo.preset_name())
+                }
             }
             PathRequestKind::ExportImagePng => "hero_albedo.png".into(),
             PathRequestKind::ExportDccHeroGlb => "hero.glb".into(),
@@ -394,7 +404,11 @@ impl DesktopStudioApp {
                 let _ = self.apply_geo_dem_to_terrain()?;
             }
             ModeUiAction::GeoExportSvg => {
-                let _ = self.export_geo_svg_to_scratch()?;
+                if self.imported_geo_dataset.is_some() {
+                    self.request_path(PathRequestKind::ExportGeoSvg)?;
+                } else {
+                    let _ = self.export_geo_svg_to_scratch()?;
+                }
             }
             ModeUiAction::GeoCycleBiome => {
                 let _ = self.cycle_biome();
@@ -405,6 +419,9 @@ impl DesktopStudioApp {
                     "no real GeoTIFF fixture found in domains/geo/gis-core/test_data".to_string()
                 })?;
                 let _ = self.import_real_geo_and_export_map(&cfg)?;
+            }
+            ModeUiAction::GeoPrintSetup => {
+                self.open_geo_print_setup_prompt();
             }
             ModeUiAction::ImagePaintStart { u, v } => self.ui_image_paint_start(u, v)?,
             ModeUiAction::ImagePaintDrag { u, v } => self.ui_image_paint_drag(u, v)?,

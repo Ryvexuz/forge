@@ -133,7 +133,7 @@ impl ScriptValue {
     }
 
     /// Feeds a form that differs for any two different values.
-    pub(crate) fn hash(&self, out: &mut foundation::hash::Fnv1a64Hasher) {
+    pub fn add_to_hash(&self, out: &mut foundation::hash::Fnv1a64Hasher) {
         match self {
             Self::Bool(v) => out.update(&[0, u8::from(*v)]),
             Self::Number(v) => {
@@ -157,14 +157,14 @@ impl ScriptValue {
             Self::List(v) => {
                 out.update(&[5]);
                 out.update(&(v.len() as u64).to_le_bytes());
-                v.iter().for_each(|item| item.hash(out));
+                v.iter().for_each(|item| item.add_to_hash(out));
             }
             Self::Map(v) => {
                 out.update(&[6]);
                 out.update(&(v.len() as u64).to_le_bytes());
                 for (key, item) in v {
-                    Self::Text(key.clone()).hash(out);
-                    item.hash(out);
+                    Self::Text(key.clone()).add_to_hash(out);
+                    item.add_to_hash(out);
                 }
             }
         }

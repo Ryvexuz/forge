@@ -13,6 +13,7 @@ pub mod headless;
 mod host;
 mod runtime;
 mod shared;
+pub mod space;
 mod value;
 mod vm;
 
