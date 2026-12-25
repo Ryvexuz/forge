@@ -162,10 +162,13 @@ impl LevelDocument {
                         Content::Instance(_) => true,
                     });
                     moving::check_wheel(&at, components, above)?;
+                    moving::check_hanging(&at, components, entity.parent.is_some())?;
                 }
                 Content::Instance(instance) => {
                     self.check_instance(&at, instance)?;
-                    self.check_copied_parts(&at, instance, entity.transform.scale.to_array())?;
+                    let below = entity.parent.is_some();
+                    let scale = entity.transform.scale.to_array();
+                    self.check_copied_parts(&at, instance, scale, below)?;
                 }
             }
         }
@@ -432,6 +435,9 @@ impl LevelDocument {
         if let Some(ragdoll) = &c.ragdoll {
             ragdoll.check(at)?;
         }
+        if let Some(joint) = &c.parent_joint {
+            display_name(joint)?;
+        }
         if let Some(group) = &c.spawn {
             identifier("spawn group", group)?;
         }
@@ -661,6 +667,7 @@ impl LevelDocument {
             let above = node.parent.and_then(|above| prefab.nodes.get(&above));
             let above = above.map(|above| above.components.vehicle.is_some());
             moving::check_wheel(&at, &node.components, above)?;
+            moving::check_hanging(&at, &node.components, node.parent.is_some())?;
         }
         check_parents(&format!("prefab `{name}` node"), &prefab.nodes, |node| {
             node.parent
@@ -685,7 +692,13 @@ impl LevelDocument {
 
     /// The walkers and breakable parts of a copy, with what the copy changes. The prefab itself is
     /// checked as a part of the document, but only the copy knows its size.
-    fn check_copied_parts(&self, at: &str, instance: &PrefabInstance, scale: [f32; 3]) -> Checked {
+    fn check_copied_parts(
+        &self,
+        at: &str,
+        instance: &PrefabInstance,
+        scale: [f32; 3],
+        below: bool,
+    ) -> Checked {
         let Some(prefab) = self.prefabs.get(&instance.prefab) else {
             return Ok(());
         };
@@ -698,6 +711,7 @@ impl LevelDocument {
                     || parts.vehicle.is_some()
                     || parts.wheel.is_some()
                     || parts.ragdoll.is_some()
+                    || parts.parent_joint.is_some()
             };
             if !depends(&node.components) && change.is_none_or(|change| !depends(&change.set)) {
                 continue;
@@ -711,7 +725,9 @@ impl LevelDocument {
                 None => scale,
                 Some(_) => transform.scale.to_array(),
             };
-            self.check_whole(&format!("{at} node {id}"), &components, scale)?;
+            let at = format!("{at} node {id}");
+            self.check_whole(&at, &components, scale)?;
+            moving::check_hanging(&at, &components, node.parent.is_some() || below)?;
         }
         Ok(())
     }

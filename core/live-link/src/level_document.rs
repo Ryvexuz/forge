@@ -434,6 +434,7 @@ pub enum ComponentKind {
     Vehicle,
     Wheel,
     Ragdoll,
+    ParentJoint,
     Spawn,
     Script,
     Tags,
@@ -441,7 +442,7 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Model,
         Self::Collider,
         Self::Breakable,
@@ -457,6 +458,7 @@ impl ComponentKind {
         Self::Vehicle,
         Self::Wheel,
         Self::Ragdoll,
+        Self::ParentJoint,
         Self::Spawn,
         Self::Script,
         Self::Tags,
@@ -480,6 +482,7 @@ impl ComponentKind {
             Self::Vehicle => "vehicle",
             Self::Wheel => "wheel",
             Self::Ragdoll => "ragdoll",
+            Self::ParentJoint => "parent-joint",
             Self::Spawn => "spawn",
             Self::Script => "script",
             Self::Tags => "tags",
@@ -505,6 +508,8 @@ pub struct Components {
     pub vehicle: Option<Vehicle>,
     pub wheel: Option<Wheel>,
     pub ragdoll: Option<Ragdoll>,
+    /// A joint in the model of its parent that it hangs on, instead of the parent as a whole.
+    pub parent_joint: Option<String>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,
     pub script: Option<Script>,

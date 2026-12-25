@@ -11,6 +11,7 @@ pub enum FileKind {
     Sound,
     SoundBank,
     Level,
+    Ground,
     Script,
     Animation,
     Effect,
@@ -21,13 +22,14 @@ pub enum FileKind {
 }
 
 impl FileKind {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Picture,
         Self::Model,
         Self::Material,
         Self::Sound,
         Self::SoundBank,
         Self::Level,
+        Self::Ground,
         Self::Script,
         Self::Animation,
         Self::Effect,
@@ -57,6 +59,7 @@ impl FileKind {
             Self::Sound => "Sound",
             Self::SoundBank => "Sound bank",
             Self::Level => "Level",
+            Self::Ground => "Large ground",
             Self::Script => "Script",
             Self::Animation => "Animation",
             Self::Effect => "Effect",
@@ -74,6 +77,7 @@ impl FileKind {
             Self::Material => Icon::Material,
             Self::Sound | Self::SoundBank => Icon::Sound,
             Self::Level => Icon::Grid,
+            Self::Ground => Icon::Zone,
             Self::Script => Icon::Script,
             Self::Animation => Icon::Curve,
             Self::Effect => Icon::Sparks,
@@ -97,6 +101,7 @@ impl FileKind {
             Self::Sound => &["wav", "ogg", "flac", "mp3", "opus"],
             Self::SoundBank => &["bsbank"],
             Self::Level => &["bslevel"],
+            Self::Ground => &["land"],
             Self::Script => &["luau", "lua"],
             Self::Animation => &["bsanim"],
             Self::Effect => &["bsfx"],

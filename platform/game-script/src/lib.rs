@@ -9,6 +9,7 @@
 
 mod api;
 mod breaking;
+mod carry;
 mod fault;
 pub mod headless;
 mod host;
@@ -24,6 +25,7 @@ mod value;
 mod vm;
 
 pub use breaking::{BreakCause, BreakEvent, BreakHost};
+pub use carry::CarryHost;
 pub use fault::{Fault, FaultKind};
 pub use host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,

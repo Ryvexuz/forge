@@ -30,6 +30,7 @@ use game_script::{
 use live_link::level_document::Joint;
 
 use super::breaking::BrokenState;
+use super::entities::Tie;
 use super::joints::KeptJoint;
 use super::kept::{Kept, Member};
 use super::limp::{KeptLimp, LimpState};
@@ -300,7 +301,28 @@ fn member(one: &Member) -> ScriptValue {
         ),
         ("walk", one.walk.as_ref().map(walk)),
         ("joint", one.joint.as_ref().map(joint)),
+        ("tie", one.tie.as_ref().map(tie)),
     ])
+}
+
+/// Without `to` it hangs on nothing.
+fn tie(tie: &Tie) -> ScriptValue {
+    map([
+        ("to", tie.to.map(ScriptValue::Entity)),
+        ("joint", tie.joint.clone().map(ScriptValue::Text)),
+    ])
+}
+
+fn read_tie(value: ScriptValue) -> Option<Tie> {
+    let mut fields = Fields(table(value)?);
+    let entity = |value| match value {
+        ScriptValue::Entity(id) => Some(id),
+        _ => None,
+    };
+    Some(Tie {
+        to: fields.read("to", entity).ok()?,
+        joint: fields.read("joint", text_of).ok()?,
+    })
 }
 
 /// As in a level, with the places where it is at rest. An empty one is gone.
@@ -455,6 +477,7 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
         broken: None,
         limp: None,
         joint: fields.read("joint", read_joint)?,
+        tie: fields.read("tie", read_tie)?,
     })
 }
 
@@ -529,9 +552,14 @@ mod tests {
                 parts: (0..=255).collect(),
             }),
             limp: Some(KeptLimp::Lying(LimpState([7, 0, 255].into()))),
+            tie: Some(Tie {
+                to: Some(9),
+                joint: Some("hand \"r\"".to_owned()),
+            }),
         };
         let up = Member {
             limp: Some(KeptLimp::Up),
+            tie: Some(Tie::default()),
             ..Member::default()
         };
         let kept = Kept {

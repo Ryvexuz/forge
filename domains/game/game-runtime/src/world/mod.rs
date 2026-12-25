@@ -11,6 +11,7 @@ mod assets;
 mod bank;
 mod bodies;
 mod breaking;
+mod carry;
 mod costs;
 mod crew;
 mod effects;

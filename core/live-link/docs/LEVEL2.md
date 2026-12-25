@@ -65,7 +65,7 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `mix`, `mix-row` |
 | `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
-| `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below |
+| `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below. `parent-joint "NAME"` puts a child [on a joint](#on-a-joint) |
 | `entity` | also `always` and `layer NAME`, see [Parts and layers](#parts-and-layers) |
 | `entity` that is a copy | `copy-of PREFAB`, then `override NODE ...` with any component line, a placement, `param`, or `without COMPONENT` |
 
@@ -248,6 +248,21 @@ line. It is there for two things:
 
 The limbs come from the model by themselves: a capsule or a box for each part of the body, as large as the
 skin around it. Knees and elbows bend one way only. What is `breakable` cannot fall like this.
+
+## On a joint
+
+```text
+entity 9 "Sword"
+  parent 8
+  parent-joint "hand.r"
+  position 0 -0.1 0
+  model sword
+```
+
+The child hangs on that joint of its parent's figure, or of a figure on an entity below the parent, and its
+place is next to the joint. It moves with every pose, also when the figure falls. What is `dynamic` or a
+`character` has no body until a script lets go of it with `entity:detach()`. Vehicles and wheels cannot hang like
+this, and neither can the root of a prefab.
 
 ## Ground
 

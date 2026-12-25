@@ -595,6 +595,55 @@ fn place(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, turns: &mut HashMap<u64, 
             place.scale = Vec3::from_array(to);
         })
     });
+    on_joint(rows, work);
+}
+
+/// Which joint of the figure above them objects hang on.
+fn on_joint(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    let ids = work.ids;
+    let editor = &work.session.editor;
+    let mut above = ids.iter().map(|&id| editor.joints_above(id));
+    let Some(mut names) = above.next() else {
+        return;
+    };
+    if !above.all(|other| other == names) {
+        return;
+    }
+    // One that the model does not have any more shows, too.
+    for name in ids.iter().filter_map(|&id| editor.parent_joint(id)) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let names: Vec<String> = names.into_iter().map(str::to_owned).collect();
+    let options: Vec<&str> = std::iter::once("None")
+        .chain(names.iter().map(String::as_str))
+        .collect();
+    let now = |&id: &u64| {
+        let joint = editor.parent_joint(id);
+        joint.map_or(0, |joint| {
+            let at = names.iter().position(|name| name == joint);
+            at.map_or(0, |at| at + 1)
+        })
+    };
+    let before: Vec<usize> = ids.iter().map(now).collect();
+    let mut after = before.clone();
+    let edit = rows.choice("On joint", &mut after, &options, None);
+    work.steps.apply(work.session, edit, |session, token| {
+        let changed = ids.iter().zip(before.iter().zip(&after));
+        let changed = changed.filter(|(_, (before, after))| before != after);
+        let changed: Vec<(u64, usize)> = changed.map(|(id, (_, after))| (*id, *after)).collect();
+        // A choice is the same for all that it changes.
+        let Some(&(_, choice)) = changed.first() else {
+            return Ok(());
+        };
+        let ids: Vec<u64> = changed.into_iter().map(|(id, _)| id).collect();
+        let joint = choice.checked_sub(1).map(|at| names[at].as_str());
+        session.editor.hang(&ids, joint, Some(token))
+    });
 }
 
 const VEHICLE: &str = "Vehicle";

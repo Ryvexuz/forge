@@ -9,6 +9,7 @@ use game_script::{
 };
 
 use super::breaking::BrokenState;
+use super::entities::Tie;
 use super::joints::KeptJoint;
 use super::limp::KeptLimp;
 use super::walk::WalkGoal;
@@ -42,6 +43,8 @@ pub struct Member {
     /// The parts of what came apart.
     pub broken: Option<BrokenState>,
     pub joint: Option<KeptJoint>,
+    /// What it moves along with. Its place is next to that then.
+    pub tie: Option<Tie>,
     /// How it lies on the ground, or that it got up.
     pub limp: Option<KeptLimp>,
 }

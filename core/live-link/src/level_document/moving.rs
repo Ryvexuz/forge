@@ -618,6 +618,24 @@ pub(super) fn check_whole(at: &str, c: &Components) -> Checked {
     Ok(())
 }
 
+/// What hangs on a joint of its parent needs one. `below` says whether it has a parent.
+pub(super) fn check_hanging(at: &str, c: &Components, below: bool) -> Checked {
+    if c.parent_joint.is_none() {
+        return Ok(());
+    }
+    if !below {
+        return Err(malformed(format!(
+            "{at} hangs on a joint of its parent, but has no parent"
+        )));
+    }
+    if c.vehicle.is_some() || c.wheel.is_some() {
+        return Err(malformed(format!(
+            "{at} hangs on a joint of its parent, which vehicles and wheels cannot"
+        )));
+    }
+    Ok(())
+}
+
 /// `above` says whether the entity right above is a vehicle.
 pub(super) fn check_wheel(at: &str, c: &Components, above: Option<bool>) -> Checked {
     if c.wheel.is_none() || above == Some(true) {

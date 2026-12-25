@@ -17,18 +17,59 @@ const SLIDE_KEPT: f32 = 0.84;
 /// Too little to be seen, in metres.
 const SLIDE_END: f32 = 0.001;
 
+/// What something moves along with, when that is not as the level has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tie {
+    /// `None` lets it stay where it is in the world.
+    pub to: Option<EntityId>,
+    /// A joint of the figure of that entity.
+    pub joint: Option<String>,
+}
+
+/// The joint of a figure that something is fastened to.
+#[derive(Clone, Debug)]
+pub struct Seat {
+    /// By its place in the skeleton.
+    pub joint: usize,
+    /// Where the joint is in the space of the figure, after the step before and now. It has no size
+    /// of its own.
+    poses: [Transform; 2],
+    /// Where the last frame has the joint.
+    shown: Option<Transform>,
+}
+
+impl Seat {
+    pub fn new(joint: usize, pose: Transform) -> Self {
+        Self {
+            joint,
+            poses: [pose; 2],
+            shown: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Entity {
     pub name: String,
+    /// What it belongs to: the two come and go together.
     pub parent: Option<EntityId>,
     children: BTreeSet<EntityId>,
-    /// Relative to the parent.
+    /// What it moves along with. That is its parent, unless a script fastened it to something else.
+    base: Option<EntityId>,
+    /// What moves along with this.
+    riders: BTreeSet<EntityId>,
+    seat: Option<Seat>,
+    tie: Option<Tie>,
+    /// Relative to what it moves along with.
     local: Transform,
     world: Transform,
     /// World transform after the step before.
     before: Transform,
     /// Whether `before` may differ from `world`.
     moved: bool,
+    /// Where the last frame has it, for what hangs on a joint. Between two steps a joint does not go
+    /// straight.
+    shown: Option<Transform>,
     /// Placed by a frame rather than a step, so it depends on how fast frames are drawn.
     by_frame: bool,
     /// Next to the parent, when it came into being.
@@ -48,9 +89,27 @@ impl Entity {
         self.world
     }
 
-    /// Next to the parent.
+    /// Next to what it moves along with.
     pub fn local(&self) -> Transform {
         self.local
+    }
+
+    /// What it moves along with.
+    pub fn base(&self) -> Option<EntityId> {
+        self.base
+    }
+
+    /// What it moves along with, if that is not as the level has it.
+    pub fn tie(&self) -> Option<&Tie> {
+        self.tie.as_ref()
+    }
+
+    /// The space that its own place is in, when its base is at `base`.
+    fn space(&self, base: Transform, step: usize) -> Transform {
+        match &self.seat {
+            Some(seat) => place(base, seat.poses[step]),
+            None => base,
+        }
     }
 
     /// Next to the parent, as the level or prefab has it.
@@ -73,6 +132,9 @@ impl Entity {
 
     /// Where to show it, `part` of the way from the last step to this one.
     pub fn drawn(&self, part: f32) -> Transform {
+        if let Some(shown) = self.shown {
+            return shown;
+        }
         let slide = self.slide[0].lerp(self.slide[1], part);
         if !self.moved {
             let at = self.world;
@@ -112,6 +174,8 @@ pub struct Entities {
     tags: BTreeMap<String, BTreeSet<EntityId>>,
     cameras: BTreeSet<EntityId>,
     moved: Vec<EntityId>,
+    /// What is fastened to joints.
+    seated: BTreeSet<EntityId>,
     sliding: BTreeSet<EntityId>,
 }
 
@@ -177,17 +241,25 @@ impl Entities {
             let properties = entity.components.properties.iter();
             let properties = properties.map(|(k, v)| (k.clone(), v.into())).collect();
             // Children that came first have already made themselves known.
-            let children = self.all.remove(&id).map(|early| early.children);
+            let early = self.all.remove(&id);
+            let (children, riders) = early
+                .map(|early| (early.children, early.riders))
+                .unwrap_or_default();
             self.all.insert(
                 id,
                 Entity {
                     name,
                     parent,
-                    children: children.unwrap_or_default(),
+                    children,
+                    base: parent,
+                    riders,
+                    seat: None,
+                    tie: None,
                     local: entity.transform,
                     world: entity.transform,
                     before: entity.transform,
                     moved: false,
+                    shown: None,
                     by_frame: false,
                     start: entity.transform,
                     slide: [Vec3::ZERO; 2],
@@ -197,7 +269,9 @@ impl Entities {
                 },
             );
             if let Some(parent) = parent {
-                self.child_set(parent).insert(id);
+                let parent = self.early(parent);
+                parent.children.insert(id);
+                parent.riders.insert(id);
             }
         }
         for root in roots {
@@ -205,12 +279,17 @@ impl Entities {
         }
     }
 
-    /// The children of `id`, which is made a placeholder until its own turn comes in [`Self::add`].
-    fn child_set(&mut self, id: EntityId) -> &mut BTreeSet<EntityId> {
-        let entity = self.all.entry(id).or_insert_with(|| Entity {
+    /// The entity `id`, or a placeholder until its own turn comes in [`Self::add`].
+    fn early(&mut self, id: EntityId) -> &mut Entity {
+        self.all.entry(id).or_insert_with(|| Entity {
             name: String::new(),
             parent: None,
             children: BTreeSet::new(),
+            base: None,
+            riders: BTreeSet::new(),
+            seat: None,
+            tie: None,
+            shown: None,
             local: Transform::IDENTITY,
             world: Transform::IDENTITY,
             before: Transform::IDENTITY,
@@ -221,22 +300,174 @@ impl Entities {
             roll: None,
             components: Components::default(),
             properties: BTreeMap::new(),
-        });
-        &mut entity.children
+        })
     }
 
     /// Works out the world transforms of new entities.
     fn settle(&mut self, root: EntityId) {
         let mut open = vec![root];
         while let Some(id) = open.pop() {
-            let parent = self.all.get(&id).and_then(|entity| entity.parent);
-            let parent = parent
-                .and_then(|parent| self.all.get(&parent))
-                .map(Entity::world);
+            let space = self.space_of(id);
             if let Some(entity) = self.all.get_mut(&id) {
-                entity.world = parent.map_or(entity.local, |parent| place(parent, entity.local));
+                entity.world = space.map_or(entity.local, |space| place(space, entity.local));
                 entity.before = entity.world;
-                open.extend(&entity.children);
+                open.extend(&entity.riders);
+            }
+        }
+    }
+
+    /// The space that the own place of an entity is in, unless that is the world.
+    fn space_of(&self, id: EntityId) -> Option<Transform> {
+        let entity = self.all.get(&id)?;
+        let base = self.all.get(&entity.base?)?;
+        Some(entity.space(base.world, 1))
+    }
+
+    /// Fastens an entity to something else, or to nothing. It keeps its place in the world. `tie` is
+    /// what is not as in the level then.
+    pub fn fasten(
+        &mut self,
+        id: EntityId,
+        base: Option<EntityId>,
+        seat: Option<Seat>,
+        tie: Option<Tie>,
+    ) {
+        let Some(entity) = self.all.get_mut(&id) else {
+            return;
+        };
+        match seat.is_some() {
+            true => self.seated.insert(id),
+            false => self.seated.remove(&id),
+        };
+        let old = std::mem::replace(&mut entity.base, base);
+        entity.seat = seat;
+        entity.tie = tie;
+        entity.shown = None;
+        let world = entity.world;
+        if let Some(old) = old.and_then(|old| self.all.get_mut(&old)) {
+            old.riders.remove(&id);
+        }
+        if let Some(base) = base.and_then(|base| self.all.get_mut(&base)) {
+            base.riders.insert(id);
+        }
+        let space = self.space_of(id);
+        if let Some(entity) = self.all.get_mut(&id) {
+            entity.local = space.map_or(world, |space| unplace(space, world));
+        }
+    }
+
+    /// What is fastened to joints, what carries others first.
+    pub fn seated(&self) -> Vec<(EntityId, EntityId, usize)> {
+        let all = self.seated.iter().filter_map(|&id| {
+            let entity = self.all.get(&id)?;
+            Some((
+                self.depth(id),
+                id,
+                entity.base?,
+                entity.seat.as_ref()?.joint,
+            ))
+        });
+        let mut all: Vec<_> = all.collect();
+        all.sort_unstable();
+        all.into_iter()
+            .map(|(_, id, base, joint)| (id, base, joint))
+            .collect()
+    }
+
+    /// How many things carry an entity, one on the other.
+    pub fn depth(&self, id: EntityId) -> usize {
+        let above = |id: &EntityId| self.all.get(id).and_then(|entity| entity.base);
+        std::iter::successors(above(&id), above).count()
+    }
+
+    /// What moves right along with an entity, in ascending order.
+    pub fn carried_by(&self, id: EntityId) -> impl Iterator<Item = EntityId> + use<'_> {
+        let entity = self.all.get(&id);
+        entity.into_iter().flat_map(|e| e.riders.iter().copied())
+    }
+
+    /// `id` and everything that moves along with it, in no order.
+    pub fn riders(&self, id: EntityId) -> Vec<EntityId> {
+        let mut found = vec![id];
+        let mut next = 0;
+        while let Some(at) = found.get(next).copied() {
+            found.extend(self.all.get(&at).into_iter().flat_map(|e| &e.riders));
+            next += 1;
+        }
+        found
+    }
+
+    /// The joint that something is fastened to is here after this step. Lists what that moves.
+    pub fn seat_at(
+        &mut self,
+        id: EntityId,
+        pose: Transform,
+        stays: impl Fn(EntityId, &Entity) -> bool,
+        changed: &mut Vec<EntityId>,
+    ) {
+        let Some(entity) = self.all.get_mut(&id) else {
+            return;
+        };
+        let local = entity.local;
+        let Some(seat) = &mut entity.seat else {
+            return;
+        };
+        let old = seat.poses[1];
+        seat.poses = [old, pose];
+        if old == pose {
+            return;
+        }
+        if let Some(space) = self.space_of(id) {
+            self.place(id, place(space, local), stays, changed);
+            // Exactly, and not by way of the place in the world.
+            if let Some(entity) = self.all.get_mut(&id) {
+                entity.local = local;
+            }
+        }
+    }
+
+    /// Draws something that is fastened to a joint where this frame has the joint, in the space of
+    /// the figure, and what moves along with it there, too.
+    pub fn show_seat(&mut self, id: EntityId, joint: Transform, part: f32) {
+        let Some(entity) = self.all.get(&id) else {
+            return;
+        };
+        let base = entity.base.and_then(|base| self.all.get(&base));
+        let Some(base) = base.map(|base| base.drawn(part)) else {
+            return;
+        };
+        let at = place(place(base, joint), entity.local);
+        if let Some(seat) = self
+            .all
+            .get_mut(&id)
+            .and_then(|entity| entity.seat.as_mut())
+        {
+            seat.shown = Some(joint);
+        }
+        let mut open = vec![(id, at)];
+        while let Some((id, at)) = open.pop() {
+            let Some(entity) = self.all.get_mut(&id) else {
+                continue;
+            };
+            let was = entity.world;
+            entity.shown = Some(at);
+            for rider in entity.riders.clone() {
+                let Some(rider_entity) = self.all.get(&rider) else {
+                    continue;
+                };
+                let next = unplace(was, rider_entity.world);
+                open.push((rider, place(at, next)));
+            }
+        }
+    }
+
+    /// Everything is drawn between its last two places again.
+    pub fn forget_shown(&mut self) {
+        for id in self.seated.clone() {
+            for id in self.riders(id) {
+                if let Some(entity) = self.all.get_mut(&id) {
+                    entity.shown = None;
+                }
             }
         }
     }
@@ -266,6 +497,10 @@ impl Entities {
                 continue;
             };
             self.cameras.remove(id);
+            self.seated.remove(id);
+            if let Some(base) = entity.base.and_then(|base| self.all.get_mut(&base)) {
+                base.riders.remove(id);
+            }
             forget(&mut self.names, &entity.name, *id);
             for tag in &entity.components.tags {
                 forget(&mut self.tags, tag, *id);
@@ -282,7 +517,7 @@ impl Entities {
 
     /// Something and what hangs on it did not come here, but is here from now on.
     pub fn arrive(&mut self, id: EntityId) {
-        for id in self.subtree(id) {
+        for id in self.riders(id) {
             if let Some(entity) = self.all.get_mut(&id) {
                 entity.before = entity.world;
                 entity.slide = [Vec3::ZERO; 2];
@@ -292,7 +527,7 @@ impl Entities {
 
     /// Draws something and what hangs on it this far from where it is, and less with every step.
     pub fn slide(&mut self, id: EntityId, by: Vec3) {
-        for id in self.subtree(id) {
+        for id in self.riders(id) {
             if let Some(entity) = self.all.get_mut(&id) {
                 entity.slide = [by; 2];
                 self.sliding.insert(id);
@@ -302,6 +537,7 @@ impl Entities {
 
     /// Everything counts as having arrived where it is.
     pub fn begin_step(&mut self) {
+        self.forget_shown();
         let all = &mut self.all;
         self.sliding.retain(|id| {
             let Some(entity) = all.get_mut(id) else {
@@ -333,14 +569,11 @@ impl Entities {
         stays: impl Fn(EntityId, &Entity) -> bool,
         changed: &mut Vec<EntityId>,
     ) {
-        let parent = self.all.get(&id).and_then(|entity| entity.parent);
-        let parent = parent
-            .and_then(|parent| self.all.get(&parent))
-            .map(Entity::world);
+        let space = self.space_of(id);
         let Some(entity) = self.all.get_mut(&id) else {
             return;
         };
-        entity.local = parent.map_or(world, |parent| unplace(parent, world));
+        entity.local = space.map_or(world, |space| unplace(space, world));
         let mut open = vec![(id, world)];
         while let Some((id, world)) = open.pop() {
             let Some(entity) = self.all.get_mut(&id) else {
@@ -353,29 +586,23 @@ impl Entities {
                 self.moved.push(id);
             }
             changed.push(id);
-            for child in entity.children.clone() {
+            for child in entity.riders.clone() {
                 let Some(entity) = self.all.get_mut(&child) else {
                     continue;
                 };
+                let space = entity.space(world, 1);
                 if stays(child, entity) {
-                    entity.local = unplace(world, entity.world);
+                    entity.local = unplace(space, entity.world);
                 } else {
-                    open.push((child, place(world, entity.local)));
+                    open.push((child, place(space, entity.local)));
                 }
             }
         }
     }
 
-    /// Like [`Self::place`], next to its parent.
-    pub fn place_next_to_parent(
-        &mut self,
-        id: EntityId,
-        local: Transform,
-        changed: &mut Vec<EntityId>,
-    ) {
-        let parent = self.all.get(&id).and_then(|entity| entity.parent);
-        let parent = parent.and_then(|parent| self.all.get(&parent));
-        let world = parent.map_or(local, |parent| place(parent.world, local));
+    /// Like [`Self::place`], next to what it moves along with.
+    pub fn place_next(&mut self, id: EntityId, local: Transform, changed: &mut Vec<EntityId>) {
+        let world = (self.space_of(id)).map_or(local, |space| place(space, local));
         self.place(id, world, |_, _| false, changed);
         // Exactly, and not by way of the place in the world.
         if let Some(entity) = self.all.get_mut(&id) {
@@ -396,12 +623,22 @@ impl Entities {
     }
 
     /// Makes an entity appear at `target` in the frame `part` of the way between two steps, for
-    /// scripts that move things while drawing. It keeps its place next to its parent afterwards.
+    /// scripts that move things while drawing. It keeps its place next to its base afterwards.
     pub fn place_drawn(&mut self, id: EntityId, target: Transform, part: f32) {
-        let parent = self.all.get(&id).and_then(|entity| entity.parent);
-        let parent = parent.and_then(|parent| self.all.get(&parent));
-        let shown = parent.map(|parent| parent.drawn(part));
-        let ends = parent.map(|parent| (parent.before, parent.world));
+        let entity = self.all.get(&id);
+        let base = entity.and_then(|entity| Some((entity, self.all.get(&entity.base?)?)));
+        let shown = base.map(|(entity, base)| {
+            let base = base.drawn(part);
+            let joint = entity.seat.as_ref().and_then(|seat| seat.shown);
+            joint.map_or_else(|| entity.space(base, 1), |joint| place(base, joint))
+        });
+        let ends = base.map(|(entity, base)| {
+            let [before, world] = [(base.before, 0), (base.world, 1)];
+            (
+                entity.space(before.0, before.1),
+                entity.space(world.0, world.1),
+            )
+        });
         let Some(entity) = self.all.get_mut(&id) else {
             return;
         };
@@ -419,14 +656,15 @@ impl Entities {
             entity.before = before;
             entity.world = world;
             entity.by_frame = true;
+            entity.shown = None;
             if !entity.moved {
                 entity.moved = true;
                 self.moved.push(id);
             }
-            for child in entity.children.clone() {
+            for child in entity.riders.clone() {
                 if let Some(child_entity) = self.all.get(&child) {
                     let was = unplace(old, child_entity.before);
-                    let now = place(world, child_entity.local);
+                    let now = place(child_entity.space(world, 1), child_entity.local);
                     open.push((child, place(before, was), now));
                 }
             }

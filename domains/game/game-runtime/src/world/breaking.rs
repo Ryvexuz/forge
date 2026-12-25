@@ -752,6 +752,12 @@ struct Broken {
     main: Option<Id>,
 }
 
+impl Whole {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 /// What can break in a level, and what has.
 pub struct Breaking {
     whole: BTreeMap<EntityId, Whole>,

@@ -15,13 +15,20 @@ use animation_core::graph_def::GraphDef;
 use animation_core::math::Mat4;
 use animation_core::skeleton::Pose;
 use foundation::json::{JsonValue, parse_json};
-use foundation::vec::Vec3;
+use foundation::mat::Mat3;
+use foundation::quat::Quat;
+use foundation::transform::Transform;
+use foundation::vec::{DVec3, Vec3};
 use game_physics::Mesh;
 use game_script::GraphValue;
 use scene::gltf::{GlbDocument, import_gltf_file};
 
 use super::breaking::Pieces;
 use super::limp::Doll;
+use super::state::STEP;
+
+/// So many joints are named when one is not there.
+const NAMES: usize = 12;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Triangles {
@@ -229,7 +236,10 @@ pub struct ShownPose {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Playing {
     clip: usize,
+    /// Where it is after the last step.
     time: f64,
+    /// For how many seconds it has played.
+    played: f64,
     looping: bool,
     speed: f64,
     /// Seconds in which it came in, and goes out over a graph.
@@ -304,6 +314,7 @@ impl Animation {
         let now = Playing {
             clip: rig.find(clip)?,
             time: 0.0,
+            played: 0.0,
             looping,
             speed: f64::from(speed),
             blend: 0.0,
@@ -365,6 +376,7 @@ impl Animation {
         let next = Playing {
             clip: self.rig.find(clip)?,
             time: 0.0,
+            played: 0.0,
             looping,
             speed: f64::from(speed),
             blend: f64::from(blend.max(0.0)),
@@ -478,10 +490,11 @@ impl Animation {
         self.now = next;
     }
 
-    /// Lets time pass between pictures, for clips.
+    /// Lets time pass for clips.
     pub fn advance(&mut self, seconds: f64) {
         if let Motion::Clip(now) = &mut self.now {
             now.time += seconds * now.speed;
+            now.played += seconds;
             let length = self.rig.0.clips[now.clip].duration;
             // It has faded out when the last movement is over.
             let left = (length - now.time.abs()) / now.speed.abs().max(1e-6);
@@ -494,6 +507,7 @@ impl Animation {
         if let Some((old, since, blend)) = &mut self.from {
             if let Motion::Clip(old) = old {
                 old.time += seconds * old.speed;
+                old.played += seconds;
             }
             *since += seconds;
             if *since >= *blend {
@@ -645,6 +659,7 @@ impl Animation {
             return now;
         };
         let old = self.pose_of(old, part);
+        let since = since - (1.0 - f64::from(part)) * STEP;
         let share = (since / blend).clamp(0.0, 1.0);
         let share = share * share * (3.0 - 2.0 * share);
         // Both have the joints of the same skeleton.
@@ -659,7 +674,8 @@ impl Animation {
         match (motion, &self.graph) {
             (Motion::Clip(playing), _) => {
                 let clip = &self.rig.0.clips[playing.clip];
-                let mut time = playing.time;
+                let back = ((1.0 - f64::from(part)) * STEP).min(playing.played);
+                let mut time = playing.time - back * playing.speed;
                 if playing.speed < 0.0 && !playing.looping {
                     // Backwards means from the end.
                     time += clip.duration;
@@ -712,8 +728,8 @@ impl Animation {
         }
     }
 
-    /// What the renderer needs to know. `part` is as in [`Self::pose`].
-    pub fn shown(&self, part: f32) -> ShownPose {
+    /// The pose as it is drawn, with the feet on the ground.
+    fn drawn(&self, part: f32) -> Pose {
         let mut pose = self.pose(part);
         if let Some(graph) = self.graph.as_ref().filter(|_| self.limp.is_none())
             && let Some(feet) = graph.animator.graph().feet()
@@ -724,6 +740,22 @@ impl Animation {
             let above = self.rig.0.above(feet.hips());
             let _ = feet.place(&self.rig.0.skeleton, above, &mut pose, &ground);
         }
+        pose
+    }
+
+    /// Where the joints are after the last step, for what is fastened to them.
+    pub fn joints(&self) -> Joints<'_> {
+        Joints::new(&self.rig, &self.pose(1.0))
+    }
+
+    /// Where the joints are in a picture. `part` is as in [`Self::pose`].
+    pub fn drawn_joints(&self, part: f32) -> Joints<'_> {
+        Joints::new(&self.rig, &self.drawn(part))
+    }
+
+    /// What the renderer needs to know. `part` is as in [`Self::pose`].
+    pub fn shown(&self, part: f32) -> ShownPose {
+        let pose = self.drawn(part);
         // A pose always has the joints of its skeleton.
         let all = self.rig.0.skin_matrices(&pose);
         let rows = |m: Mat4| {
@@ -733,6 +765,49 @@ impl Animation {
             joints: all.unwrap_or_default().into_iter().map(rows).collect(),
             shapes: self.weights(&pose, part),
         }
+    }
+}
+
+/// Where the joints of a figure are in its own space.
+pub struct Joints<'a> {
+    rig: &'a Rig,
+    all: Vec<Mat4>,
+}
+
+impl<'a> Joints<'a> {
+    fn new(rig: &'a Rig, pose: &Pose) -> Self {
+        // A pose always has the joints of its skeleton.
+        let all = rig.0.skeleton.compute_world_transforms(pose);
+        Self {
+            rig,
+            all: all.unwrap_or_default(),
+        }
+    }
+
+    /// Where a joint is and how it is turned. Its size is left out: skeletons are often made in
+    /// centimetres.
+    pub fn get(&self, joint: usize) -> Transform {
+        let Some(at) = self.all.get(joint) else {
+            return Transform::IDENTITY;
+        };
+        let at = self.rig.0.above(joint).mul_mat(*at);
+        let column = |i: usize| {
+            let [x, y, z, _] = at.cols[i];
+            DVec3::new(x, y, z)
+        };
+        let spot = column(3).to_array().map(|v| v as f32);
+        let x = column(0) * (1.0 / column(0).length().max(1e-12));
+        // At a right angle to each other, also if something is squeezed.
+        let z = x.cross(column(1));
+        let turn = if z.length() > 1e-12 {
+            let z = z * (1.0 / z.length());
+            let single = |v: DVec3| Vec3::from_array(v.to_array().map(|v| v as f32));
+            Quat::from_mat3(Mat3::from_cols(single(x), single(z.cross(x)), single(z)))
+        } else {
+            // It is squeezed to nothing.
+            Quat::IDENTITY
+        };
+        Transform::new(Vec3::from_array(spot), turn, Vec3::ONE)
     }
 }
 
@@ -800,6 +875,24 @@ impl Rig {
     pub fn joint_names(&self) -> impl Iterator<Item = &str> {
         let joints = self.0.skeleton.joints.iter();
         joints.map(|joint| joint.name.as_str())
+    }
+
+    /// A joint by its name in the file.
+    pub fn joint(&self, name: &str) -> Result<usize, String> {
+        self.0.skeleton.joint_index(name).ok_or_else(|| {
+            let all = self.0.skeleton.joints.len();
+            let names = self.joint_names().take(NAMES);
+            let mut names = names.map(|n| format!("`{n}`")).collect::<Vec<_>>();
+            if all > NAMES {
+                names.push(format!("{} more", all - NAMES));
+            }
+            format!("there is no joint `{name}`, only {}", names.join(", "))
+        })
+    }
+
+    /// Where the joints are in the model as it is in its file.
+    pub fn at_rest(&self) -> Joints<'_> {
+        Joints::new(self, &self.0.skeleton.rest_pose())
     }
 
     fn find(&self, clip: &str) -> Result<usize, String> {

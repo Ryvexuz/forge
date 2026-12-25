@@ -215,6 +215,7 @@ impl Override {
             vehicle: _,
             wheel: _,
             ragdoll: _,
+            parent_joint: _,
             spawn: _,
             script: _,
             tags: _,
@@ -236,6 +237,7 @@ impl Override {
             vehicle Vehicle,
             wheel Wheel,
             ragdoll Ragdoll,
+            parent_joint ParentJoint,
             spawn Spawn
         );
 
@@ -305,6 +307,7 @@ impl Override {
         replace(&mut components.vehicle, &set.vehicle);
         replace(&mut components.wheel, &set.wheel);
         replace(&mut components.ragdoll, &set.ragdoll);
+        replace(&mut components.parent_joint, &set.parent_joint);
         replace(&mut components.spawn, &set.spawn);
         replace(&mut components.script, &set.script);
         components.tags.extend(set.tags.iter().cloned());
@@ -333,6 +336,7 @@ impl Components {
             ComponentKind::Vehicle => self.vehicle = None,
             ComponentKind::Wheel => self.wheel = None,
             ComponentKind::Ragdoll => self.ragdoll = None,
+            ComponentKind::ParentJoint => self.parent_joint = None,
             ComponentKind::Spawn => self.spawn = None,
             ComponentKind::Script => self.script = None,
             ComponentKind::Tags => self.tags.clear(),

@@ -1438,7 +1438,7 @@ impl Server {
         let place = match &old {
             // What a frame moved is only for the eyes of the player here.
             _ if entity.placed_by_frame() => old.as_ref().map_or(start.place, |old| old.place),
-            _ => Place::new(entity.local()),
+            _ => Place::new(world.place_next_to(id).unwrap_or_else(|| entity.local())),
         };
         let mut state = EntityState {
             place,
@@ -1457,6 +1457,7 @@ impl Server {
             missing: BTreeSet::new(),
             apart: None,
             slack: None,
+            tie: None,
         };
         if let Some(outline) = world.bodies.outline(id) {
             let before = old.as_ref().and_then(|old| old.apart.as_ref());
@@ -1464,6 +1465,11 @@ impl Server {
             // The same allocation for the same thing, which makes it quick to compare.
             let same = before.filter(|before| ***before == apart).cloned();
             state.apart = Some(same.unwrap_or_else(|| Rc::new(apart)));
+        }
+        if let Some(tie) = entity.tie() {
+            let before = old.as_ref().and_then(|old| old.tie.as_ref());
+            let same = before.filter(|before| ***before == *tie).cloned();
+            state.tie = Some(same.unwrap_or_else(|| Rc::new(tie.clone())));
         }
         let limbs = world.bodies.limps.limbs(id);
         let risen = world.party.risen.get(&id);

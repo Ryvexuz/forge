@@ -73,6 +73,15 @@ declare extern type Entity with
 	function get_up(self, seconds: number?): ("back" | "front")?
 	-- Whether it lies or falls without strength. Read only.
 	limp: boolean
+	-- Moves along with another entity from now on, or with a joint of its figure. `position` and
+	-- `rotation` are next to that. With `keep` it stays where it is. It is not a child of it.
+	function attach_to(self, to: Entity, options: { joint: string?, position: vector?, rotation: vector?, keep: boolean? }?): ()
+	-- Lets go. What falls goes on as fast as it was carried.
+	function detach(self): ()
+	-- What it moves along with. Read only.
+	carrier: Entity?
+	-- Where a joint of the figure is in the world, and how it is turned in degrees.
+	function joint_place(self, joint: string): (vector, vector)
 	function has_tag(self, tag: string): boolean
 	-- Reads a free property from the level or an earlier set.
 	function get(self, key: string): any

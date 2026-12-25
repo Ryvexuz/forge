@@ -74,10 +74,14 @@ impl LevelEditor {
                     change.params = detach(&mut script.params, &nodes);
                 }
                 change.set.joint = moving::detach(&mut components.joint, &nodes);
+                let root = at == id;
+                if root {
+                    // What it hangs on is not in the prefab.
+                    change.set.parent_joint = components.parent_joint.take();
+                }
                 if change != Override::default() {
                     instance.overrides.insert(node, change);
                 }
-                let root = at == id;
                 prefab.nodes.insert(
                     node,
                     PrefabNode {

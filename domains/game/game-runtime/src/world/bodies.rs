@@ -13,7 +13,9 @@ use game_physics::{
 use game_script::{Contact, ContactKind, EntityId, Ray, RayHit};
 use live_link::level_document::{Body, Collider, Shape};
 
-use super::breaking::{Breaking, Broke, BrokenState, CHARACTERS, CRUMBS, News, Outline};
+use super::breaking::{Breaking, Broke, BrokenState, CHARACTERS, CRUMBS, News, Outline, Whole};
+use super::carry::pace;
+use super::entities::Entity;
 use super::ground::Ground;
 use super::joints::Joints;
 use super::limp::{LimpState, Limps};
@@ -29,9 +31,26 @@ pub struct Bodies {
     /// Where kinematic bodies were put since the last step.
     puts: BTreeMap<EntityId, Transform>,
     breaking: Breaking,
+    /// What something carries, and has no body until it is let go.
+    lifted: BTreeMap<EntityId, Lifted>,
     pub(super) limps: Limps,
     pub(super) joints: Joints,
     pub(super) vehicles: Vehicles,
+}
+
+/// Nothing is this much faster than a step before, in metres per second: it was put elsewhere.
+const SUDDEN: f32 = 50.0;
+
+/// Something that is carried around.
+#[derive(Default)]
+struct Lifted {
+    /// What it can break into, once it is let go.
+    pieces: Option<Whole>,
+    /// How fast it is carried, in metres and radians per second.
+    velocity: Vec3,
+    spin: Vec3,
+    /// How fast the last step alone looks, which is no speed when the carrier was put elsewhere.
+    last: Vec3,
 }
 
 impl std::fmt::Debug for Bodies {
@@ -55,6 +74,7 @@ impl Bodies {
             drives: BTreeMap::new(),
             puts: BTreeMap::new(),
             breaking: Breaking::default(),
+            lifted: BTreeMap::new(),
             limps: Limps::default(),
             joints: Joints::default(),
             vehicles: Vehicles::default(),
@@ -175,7 +195,68 @@ impl Bodies {
         Ok(())
     }
 
+    /// Takes the body of an entity away while something carries it.
+    pub fn lift(&mut self, id: EntityId) {
+        let pieces = self.breaking.take(id);
+        self.remove(id);
+        let lifted = Lifted {
+            pieces,
+            ..Lifted::default()
+        };
+        self.lifted.insert(id, lifted);
+    }
+
+    /// Whether something carries an entity that would fall or walk otherwise.
+    pub fn is_lifted(&self, id: EntityId) -> bool {
+        self.lifted.contains_key(&id)
+    }
+
+    /// Whether physics decides where an entity goes, whatever it hangs on.
+    pub fn goes_alone(&self, id: EntityId, entity: &Entity) -> bool {
+        let collider = entity.components.collider.as_ref();
+        let falls = collider.is_some_and(|c| matches!(c.body, Body::Dynamic { .. }));
+        falls && !self.is_lifted(id) || self.limps.is_limp(id)
+    }
+
+    /// Notes how fast things are carried. `way` knows where each was before a step and after it.
+    pub fn carry(&mut self, way: impl Fn(EntityId) -> Option<(Transform, Transform)>) {
+        for (id, lifted) in &mut self.lifted {
+            if let Some((before, now)) = way(*id) {
+                let (velocity, spin) = pace(before, now);
+                let sudden = (velocity - lifted.last).length() > SUDDEN;
+                lifted.last = velocity;
+                if !sudden {
+                    (lifted.velocity, lifted.spin) = (velocity, spin);
+                }
+            }
+        }
+    }
+
+    /// Lets go of something that was carried. It goes on as fast.
+    pub fn drop<'a>(
+        &mut self,
+        id: EntityId,
+        collider: &Collider,
+        at: Transform,
+        mesh: impl Fn(&str) -> Option<&'a Arc<Mesh>>,
+    ) -> Result<(), String> {
+        let lifted = self.lifted.remove(&id).unwrap_or_default();
+        self.add(id, collider, at, mesh)?;
+        if let Some(pieces) = lifted.pieces {
+            self.breaking.give(id, pieces);
+        }
+        if could_fall(collider.body) {
+            self.set_velocity(id, lifted.velocity)?;
+        }
+        if matches!(collider.body, Body::Dynamic { .. }) {
+            let set = self.physics.set_angular_velocity(id, lifted.spin);
+            set.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn remove(&mut self, id: EntityId) {
+        self.lifted.remove(&id);
         if !self.kinds.contains_key(&id) {
             // A figure without a body of its own may lie about, too.
             self.limps.remove(id, &mut self.physics);
@@ -244,6 +325,9 @@ impl Bodies {
     /// server decides when.
     pub fn add_pieces(&mut self, id: EntityId, name: &str, model: Arc<Model>, led: bool) {
         self.breaking.add(id, name, model, led);
+        if let Some(lifted) = self.lifted.get_mut(&id) {
+            lifted.pieces = self.breaking.take(id);
+        }
     }
 
     /// Makes an entity something else for physics, at the same place. What is broken stays as it is.
@@ -308,7 +392,8 @@ impl Bodies {
 
     /// The name of the pieces that an entity can break into.
     pub fn pieces_of(&self, id: EntityId) -> Option<&str> {
-        self.breaking.name(id)
+        let lifted = || Some(self.lifted.get(&id)?.pieces.as_ref()?.name());
+        self.breaking.name(id).or_else(lifted)
     }
 
     /// Which parts of a broken entity are at rest, see [`Breaking::resting`].
@@ -544,12 +629,15 @@ impl Bodies {
 
     /// `None` for things that physics does not move.
     pub fn velocity(&self, id: EntityId) -> Option<Vec3> {
+        if let Some(lifted) = self.lifted.get(&id) {
+            return Some(lifted.velocity);
+        }
         self.physics.velocity(self.body(id)?)
     }
 
     pub fn set_velocity(&mut self, id: EntityId, velocity: Vec3) -> Result<(), String> {
-        if self.limps.is_limp(id) {
-            // Whoever steers it has no strength to.
+        if self.limps.is_limp(id) || self.is_lifted(id) {
+            // Whoever steers it has no strength to, or is carried.
             return Ok(());
         }
         if let Some(body) = self.breaking.body(id) {
@@ -564,7 +652,7 @@ impl Bodies {
 
     /// Walks a character along the ground. Falling and jumping go on as before.
     pub fn walk(&mut self, id: EntityId, velocity: Vec3) -> Result<(), String> {
-        if self.limps.is_limp(id) {
+        if self.limps.is_limp(id) || self.is_lifted(id) {
             return Ok(());
         }
         self.physics.walk(id, velocity).map_err(|e| e.to_string())

@@ -320,6 +320,7 @@ impl Game {
         if let Line::Client(client) = &mut self.line {
             client.draws(part);
         }
+        self.world.show_carried(part);
         self.world.moment = Moment::Frame(part);
         if self.loading.is_none() {
             self.scripts.frame_update(&mut self.world, seconds);
@@ -329,9 +330,7 @@ impl Game {
         let back = std::mem::take(&mut self.back);
         self.quit |= quit.is_some_and(ActionState::went_down) && !back;
         self.world.input.end_frame();
-        for animation in self.world.animations.values_mut() {
-            animation.advance(seconds);
-        }
+        self.world.show_carried(part);
         self.show_screens(seconds as f32);
         Ok(steps)
     }

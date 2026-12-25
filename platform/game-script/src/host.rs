@@ -521,6 +521,12 @@ pub trait GameHost {
         None
     }
 
+    /// What moves along with something else, for `entity:attach_to`. A game without it answers
+    /// `None`.
+    fn carrying(&mut self) -> Option<&mut dyn crate::CarryHost> {
+        None
+    }
+
     /// Figures that fall down, for `entity:go_limp`. A game without them answers `None`.
     fn limp(&mut self) -> Option<&mut dyn crate::LimpHost> {
         None

@@ -235,6 +235,9 @@ impl Writer {
         if let Some(ragdoll) = c.ragdoll {
             self.line(&ragdoll.write());
         }
+        if let Some(joint) = &c.parent_joint {
+            self.line(&format!("parent-joint {}", quoted(joint)));
+        }
         if let Some(group) = &c.spawn {
             self.line(&format!("spawn {group}"));
         }
@@ -913,6 +916,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "vehicle" => c.vehicle = Some(Vehicle::read(line)?),
         "wheel" => c.wheel = Some(Wheel::read(line)?),
         "ragdoll" => c.ragdoll = Some(Ragdoll::read(line)?),
+        "parent-joint" => c.parent_joint = Some(line.text("the name of a joint")?),
         "spawn" => c.spawn = Some(line.name("a spawn group")?),
         "script" => {
             c.script = Some(Script {
@@ -1159,7 +1163,7 @@ impl Reader {
             }
             "terrain" => {
                 Block::Terrain(Box::new(Terrain::flat(self.doc.world.size[0])), None, None)
-            },
+            }
             "asset" => {
                 let (name, asset) = asset_line(line)?;
                 Block::Asset(name, asset)

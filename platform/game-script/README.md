@@ -278,6 +278,38 @@ end
 
 In `headless::HeadlessGame` nobody falls.
 
+## Carrying things
+
+A sword in a hand, a rider on a horse, a crate that is picked up and thrown:
+
+```lua
+function on_event(name, data)
+    if name == "pick up" then
+        data.thing:attach_to(entity, { joint = "hand.r", position = vector.create(0, -0.1, 0) })
+    elseif name == "throw" then
+        data.thing:detach()
+        data.thing.velocity = entity.velocity + data.way * 10
+    end
+end
+```
+
+- `entity:attach_to(other, { joint, position, rotation, keep })` lets an entity move along with another one, or
+  with a joint of its figure. `position` and `rotation` in degrees are next to that, and nothing unless they are
+  given. With `keep = true` it stays where it is and is carried from there. The model with the joint can also be
+  on an entity below the other one.
+- What falls or walks by itself has no body while it is carried: it weighs nothing, is in nobody's way and no ray
+  hits it. `entity.velocity` says how fast it is carried, and setting it does nothing. Other colliders, such as a
+  `sensor` on a blade, go along and touch what they meet. A solid one pushes, also whoever carries it.
+- `entity:detach()` lets go. What falls goes on as fast as it was carried and turned. When whatever carries it
+  goes away, it is let go by itself.
+- `entity.carrier` is what it moves along with. `parent` and `children` do not change by any of this, so what was
+  picked up is not destroyed with who has it. For something that is a child in the level, `detach` makes
+  it stay behind, and `attach_to` can bring it back.
+- `entity:joint_place("hand.r")` returns where a joint is and how it is turned, such as for a shot from a muzzle.
+- What is broken, limp or part of a vehicle cannot be carried, and nothing can carry what carries it.
+
+In a level, `parent-joint` starts things on a joint. `headless::HeadlessGame` carries nothing.
+
 ## Worlds that are loaded in parts
 
 A large level is not in memory as a whole. Entities far from every player sleep: they are not in the

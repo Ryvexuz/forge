@@ -996,6 +996,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         vehicle: None,
         wheel: None,
         ragdoll: None,
+        parent_joint: None,
         spawn: Some("player".into()),
         script: Some(Script {
             asset: "door.luau".into(),

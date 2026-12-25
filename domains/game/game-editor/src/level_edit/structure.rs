@@ -8,6 +8,7 @@ use live_link::level_document::{
     Components, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID, prefab_child_id,
 };
 
+use super::hanging::let_go;
 use super::{EditError, LevelEditor, Tx, narrow, refused, unplace};
 
 /// `roots` and every entity below them.
@@ -175,6 +176,7 @@ impl LevelEditor {
             for (id, to) in placed {
                 let entity = tx.entity(id)?;
                 entity.parent = Some(group);
+                let_go(entity);
                 entity.transform = to;
             }
             tx.select([group]);
@@ -207,6 +209,7 @@ impl LevelEditor {
             for (id, to) in placed {
                 let entity = tx.entity(id)?;
                 entity.parent = parent;
+                let_go(entity);
                 entity.transform = to;
             }
             Ok(())
@@ -215,7 +218,7 @@ impl LevelEditor {
 }
 
 /// In the numbers that a level stores.
-fn short(at: DTransform) -> Transform {
+pub(super) fn short(at: DTransform) -> Transform {
     Transform::new(at.translation.into(), narrow(at.rotation), at.scale.into())
 }
 

@@ -290,12 +290,12 @@ impl Shared {
 }
 
 /// Angles in degrees around x, then y, then z.
-fn to_degrees(q: Quat) -> Vector {
+pub(crate) fn to_degrees(q: Quat) -> Vector {
     let (x, y, z) = q.to_euler_xyz();
     Vector::new(x.to_degrees(), y.to_degrees(), z.to_degrees())
 }
 
-fn from_degrees(v: Vec3) -> Quat {
+pub(crate) fn from_degrees(v: Vec3) -> Quat {
     Quat::from_euler_xyz(v.x.to_radians(), v.y.to_radians(), v.z.to_radians())
 }
 
@@ -364,10 +364,12 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         crate::breaking::entity_fields(r, shared);
         crate::joints::entity_fields(r, shared);
         crate::limp::entity_fields(r, shared);
+        crate::carry::entity_fields(r, shared);
         crate::nav::entity_methods(r, shared);
         crate::breaking::entity_methods(r, shared);
         crate::joints::entity_methods(r, shared);
         crate::limp::entity_methods(r, shared);
+        crate::carry::entity_methods(r, shared);
         let s = shared.clone();
         r.add_field_method_get("forward", move |_, this| {
             let t = s.transform_of(this.0)?;

@@ -193,6 +193,13 @@ impl Session {
             })
             .collect();
         self.shapes = ModelShapes(shapes);
+        let models = assets.iter().filter(|(_, a)| a.kind == AssetKind::Model);
+        let figures = models.filter_map(|(name, asset)| {
+            let joints = &self.files.model(&asset.path)?.joints;
+            Some((name.clone(), joints.clone()))
+        });
+        let figures = figures.collect();
+        self.editor.set_figures(figures);
         changed
     }
 

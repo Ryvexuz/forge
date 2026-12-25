@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::Arc;
 
 use foundation::mat::DMat4;
 use foundation::quat::{DQuat, Quat};
@@ -20,6 +21,7 @@ use live_link::level_document::{
 };
 use viewport_tools::Change;
 
+mod hanging;
 mod land;
 mod marks;
 mod moving;
@@ -33,6 +35,7 @@ mod structure;
 mod terrain;
 mod viewport;
 
+pub use hanging::Joints;
 pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
 pub use navigation::{NavKind, NavShape, WALKER_SIZE};
 pub use paint::ShapeRule;
@@ -369,6 +372,7 @@ pub struct LevelEditor {
     drag: Option<Vec<Dragged>>,
     stroke: Option<terrain::Stroke>,
     revision: u64,
+    figures: BTreeMap<String, Arc<Joints>>,
 }
 
 impl LevelEditor {
@@ -385,6 +389,7 @@ impl LevelEditor {
             drag: None,
             stroke: None,
             revision: 0,
+            figures: BTreeMap::new(),
         })
     }
 
@@ -454,16 +459,20 @@ impl LevelEditor {
 
     /// Every entity, and every part that a prefab adds.
     pub fn objects(&self) -> impl Iterator<Item = u64> + '_ {
-        self.level.entities.iter().flat_map(|(&id, entity)| {
-            let nodes = match &entity.content {
-                Content::Instance(instance) => self.level.prefabs.get(&instance.prefab),
-                Content::Own(_) => None,
-            };
-            let parts = (nodes.into_iter().flat_map(|prefab| &prefab.nodes))
-                .filter(|(_, node)| node.parent.is_some())
-                .map(move |(&node, _)| prefab_child_id(id, node));
-            std::iter::once(id).chain(parts)
-        })
+        let entities = self.level.entities.keys();
+        entities.flat_map(|&id| self.with_parts(id))
+    }
+
+    /// An entity and the parts that its prefab adds.
+    fn with_parts(&self, id: u64) -> impl Iterator<Item = u64> + use<'_> {
+        let nodes = match self.level.entities.get(&id).map(|entity| &entity.content) {
+            Some(Content::Instance(instance)) => self.level.prefabs.get(&instance.prefab),
+            _ => None,
+        };
+        let parts = (nodes.into_iter().flat_map(|prefab| &prefab.nodes))
+            .filter(|(_, node)| node.parent.is_some())
+            .map(move |(&node, _)| prefab_child_id(id, node));
+        std::iter::once(id).chain(parts)
     }
 
     /// The prefab copy that `id` is a part of.
@@ -530,18 +539,10 @@ impl LevelEditor {
         Some(at)
     }
 
-    /// Everything above `id` and itself, outermost first.
-    fn chain(&self, id: u64) -> Vec<Transform> {
-        let mut chain: Vec<_> = std::iter::successors(Some(id), |&at| self.parent(at))
-            .filter_map(|at| self.local(at))
-            .collect();
-        chain.reverse();
-        chain
-    }
-
     /// Where `id` stands in the world.
     fn world(&self, id: u64) -> DTransform {
-        (self.chain(id).into_iter()).fold(DTransform::IDENTITY, |above, at| place(above, wide(at)))
+        let space = self.space(id);
+        self.local(id).map_or(space, |at| place(space, wide(at)))
     }
 
     /// Where `id` stands in the world, as the game has it.
@@ -630,19 +631,14 @@ impl LevelEditor {
             let (Some(local), Some(world)) = (self.local(id), self.handle(id)) else {
                 continue;
             };
-            let (above, parent_turn) =
-                self.parent(id)
-                    .map_or((DMat4::IDENTITY, DQuat::IDENTITY), |above| {
-                        let turn = self.handle(above).map_or(DQuat::IDENTITY, |at| at.rotation);
-                        (self.world_matrix(above), turn)
-                    });
-            if let Some(into_parent) = above.inverse() {
+            let space = self.space(id);
+            if let Some(into_parent) = space.to_mat4().inverse() {
                 dragged.push(Dragged {
                     id,
                     local,
                     world,
                     into_parent,
-                    parent_turn,
+                    parent_turn: space.rotation,
                 });
             }
         }

@@ -127,6 +127,10 @@ end
   them; the pose follows the limbs, and joints without one keep the angle they had. A body that lies still
   sleeps and costs next to nothing. Characters walk through bodies, and everything else hits them.
   Bodies stay as they lie in saved games and in parts of the level that sleep.
+- [Swords, riders and crates](../../../../platform/game-script/README.md#carrying-things) go along with a joint or
+  with a whole entity. After each step they are where the pose has the joint, and in each picture exactly where
+  the figure is drawn. What is carried is so in saved games and in parts of the level that sleep, and is loaded where
+  its carrier is. Clips go on in steps like graphs do, so a joint is in the same place at any frame rate.
 - With several players each computer plays the graphs by itself, from the values the server sends.
   Events therefore happen on every computer, and a sound that one starts is heard there only.
 

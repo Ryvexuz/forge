@@ -1512,3 +1512,35 @@ fn a_door_and_a_car_are_made_and_set() {
     h.click(Role::Button, "Remove Ragdoll");
     assert_eq!(ragdoll(&h), None);
 }
+
+#[test]
+fn a_child_of_a_figure_is_hung_on_one_of_its_joints() {
+    let folder = Folder::new("on-joint");
+    let mut h = open(&folder);
+    let mut sword = Entity::new("Sword", Default::default());
+    sword.parent = Some(3);
+    let sword = h.state.screen.session_mut().editor.add(sword).unwrap();
+    until(&mut h, "the figure", |h| {
+        let editor = &h.state.screen.session().editor;
+        !editor.joints_above(sword).is_empty()
+    });
+    let joint = |h: &Screen| {
+        let editor = &h.state.screen.session().editor;
+        editor.parent_joint(sword).map(str::to_owned)
+    };
+    h.click(Role::ComboBox, "On joint");
+    h.click(Role::ListBoxOption, "arm.r");
+    assert_eq!(joint(&h).as_deref(), Some("arm.r"));
+    h.click(Role::ComboBox, "On joint");
+    h.click(Role::ListBoxOption, "None");
+    assert_eq!(joint(&h), None);
+    // One step each.
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(joint(&h).as_deref(), Some("arm.r"));
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(joint(&h), None);
+
+    h.click(Role::TreeItem, "Floor");
+    let shows = h.nodes().iter().any(|node| node.name == "On joint");
+    assert!(!shows, "the floor hangs on nothing");
+}

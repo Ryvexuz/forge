@@ -126,6 +126,10 @@ they differ, the player hears it. Levels are not sent over the line.
   their limbs are while they move, so that a body lies in the same place for everybody. The own figure of a
   player falls when the server says so, and does not follow the controls until it is up again.
 
+- What something is [carried](../../../../platform/game-script/README.md#carrying-things) by comes from the server.
+  Each computer then moves it with the figure it shows, so it never leaves the hand, and nothing is
+  sent for it on the way. `attach_to` and `detach` in `control` wait for the server.
+
 ### Time
 
 Both sides count the same steps of 1/60 s. A client plays its steps ahead of the server, so that

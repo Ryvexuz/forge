@@ -1,4 +1,4 @@
-//! The lines for joints, vehicles, wheels and ragdolls: round trips, prefabs and clear errors.
+//! The lines for joints, vehicles, wheels, ragdolls and what hangs on them: round trips, prefabs and clear errors.
 
 use live_link::level_document::*;
 
@@ -62,6 +62,15 @@ entity 12 \"Body\"
 
 entity 13 \"Both\"
   ragdoll mass 40.5 limp
+
+entity 14 \"Sword\"
+  parent 11
+  parent-joint \"hand \\\"r\\\"\"
+
+entity 15 \"Lamp in a hand\"
+  parent 12
+  copy-of chain
+  override 1 parent-joint \"hand.l\"
 "
     )
     // Links of a change to a copy name entities of the level.
@@ -173,6 +182,17 @@ fn mistakes_are_explained() {
         (
             one(&format!("{BODY}  breakable chunks 4\n  ragdoll\n")),
             "only be one of the two",
+        ),
+        (one("  parent-joint \"hand\"\n"), "but has no parent"),
+        (
+            one(&format!(
+                "{BODY}\nentity 2 \"Car\"\n  parent 1\n  parent-joint \"hand\"\n{BODY}  vehicle\n"
+            )),
+            "which vehicles and wheels cannot",
+        ),
+        (
+            "prefab p\n  node 1 \"Root\"\n    parent-joint \"hand\"\n".to_owned(),
+            "but has no parent",
         ),
     ] {
         let error = read(&text).expect_err(&text);
