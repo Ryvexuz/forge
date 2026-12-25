@@ -1,0 +1,54 @@
+# Two players over a bad line. Nobody plays at the server.
+serve
+network delay=100,jitter=20,loss=3
+join Ada
+join Bo
+wait 90
+Ada: expect open hud
+Bo: expect open hud
+Ada: expect me seat = 1
+Bo: expect me seat = 2
+
+# Ada fetches coal, and both see the fire grow.
+Ada: go me 0 14 by camera
+Ada: go me -18 14 by camera
+Ada: go me -19 5 by camera
+Ada: go me -17 0 by camera
+Ada: hold e
+Ada: until 90 me loaded = true
+Ada: let go e
+Ada: go me -19 5 by camera
+Ada: go me -18 14 by camera
+Ada: go me 0 14 by camera
+Ada: go me 0 5 by camera
+Ada: hold e
+Ada: until 90 me loaded = false
+Ada: let go e
+Bo: until 30 Rules heat > 90
+
+# With two there are more machines. Bo shoots from afar in time.
+Bo: until 1200 Rules phase = fight
+Bo: expect Rules left = 11
+Bo: go me 0 13.4 by camera
+Bo: aim 0 1 24
+Bo: hold mouse:left
+Bo: until 60 heard rivet
+wait 60
+Bo: expect me gun > 20
+Bo: let go mouse:left
+
+# A pause of one does not stop the other.
+Bo: tap escape
+wait 30
+Bo: expect open pause
+Bo: expect reads "The others play on"
+expect Rules paused = false
+Bo: press "Go on"
+wait 30
+Bo: expect closed pause
+
+# Whoever leaves takes their worker along.
+leave Bo
+wait 60
+expect Rules phase = fight
+Ada: expect playing

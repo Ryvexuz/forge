@@ -156,6 +156,7 @@ struct Touch {
     /// From the first of the pair towards the second.
     normal: Vector,
     impulse: f32,
+    closing: f32,
 }
 
 /// How far a kinematic body will carry `point` this step.
@@ -326,7 +327,13 @@ impl World {
             };
             match ground.kind {
                 Kind::Kinematic => travel(body, foot),
-                Kind::Dynamic => body.velocity_at_point(foot) * dt,
+                // Round the arc, not along its tangent, which would creep
+                // outwards on anything that turns.
+                Kind::Dynamic => {
+                    let about = body.center_of_mass();
+                    let turn = Rotation::from_scaled_axis(body.angvel() * dt);
+                    about + turn * (foot - about) + body.linvel() * dt - foot
+                }
                 _ => Vector::ZERO,
             }
         });
@@ -471,6 +478,7 @@ impl World {
                     let kept = slot.get_mut();
                     kept.distance = kept.distance.min(touch.distance);
                     kept.impulse = kept.impulse.max(touch.impulse);
+                    kept.closing = kept.closing.max(touch.closing);
                 }
             }
         }
@@ -495,6 +503,7 @@ impl World {
                     point: vec3(touch.point),
                     normal: vec3(touch.normal),
                     impulse: touch.impulse,
+                    closing: touch.closing,
                 });
             }
         }
@@ -562,6 +571,7 @@ impl World {
                     point: Vector::ZERO,
                     normal: Vector::Y,
                     impulse: 0.0,
+                    closing: 0.0,
                 });
                 continue;
             }
@@ -582,6 +592,9 @@ impl World {
                 .parent()
                 .and_then(|parent| self.rapier.bodies.get(parent))
                 .map_or(Vector::ZERO, |b| b.velocity_at_point(contact.point1));
+            let arrived = (self.moved_at(handle, contact.point1) - vector(character.intent))
+                .dot(contact.normal1)
+                .max(0.0);
             let closing = (theirs - vector(character.intent))
                 .dot(contact.normal1)
                 .max(0.0);
@@ -596,6 +609,7 @@ impl World {
                 point: contact.point1,
                 normal,
                 impulse: (closing * character.spec.mass).max(struck.unwrap_or(0.0)),
+                closing: closing.max(arrived),
             });
         }
         touches

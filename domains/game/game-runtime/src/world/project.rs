@@ -3,20 +3,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use animation_core::graph::AnimGraph;
 use animation_core::graph_def::GraphDef;
 use asset_db::catalog::resolve_uri;
+use game_physics::Prepared;
+use game_ui::{FileUse, ScreenDef};
 use live_link::level_document::{
     Animation, Asset, AssetKind, Components, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity,
+    Shape,
 };
 
+use super::assets::Need;
 use super::bank::{LevelSoundBanks, SoundBank};
+use super::breaking::cook;
+use super::crew::Crew;
 use super::effects::LoadedEffect;
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
-use super::models::{Model, Rig};
+use super::map::{Home, Map, places};
+use super::models::{Model, Rig, size_of_file};
 use super::net::{NETWORK_FILE, NetSettings};
+use super::screen::picture_size;
+use super::stream::{copy_of, needs_of};
 
 /// Whether a file says that it is a level this module plays.
 pub fn is_level(path: &Path) -> bool {
@@ -36,7 +46,7 @@ pub struct Project {
     pub folder: PathBuf,
     /// By file name without the ending. A level that cannot be played is there with the reason, so
     /// that one broken file does not keep the others from being tried.
-    pub levels: BTreeMap<String, Result<LevelDocument, String>>,
+    pub levels: BTreeMap<String, Result<Arc<LevelDocument>, String>>,
     /// The one to start with.
     pub first: String,
     pub input: InputMap,
@@ -47,27 +57,42 @@ pub struct Project {
     pub network: NetSettings,
 }
 
-/// Everything a level needs, read and checked.
+/// Everything a level needs to begin, read and checked. In a level with parts that is what is always
+/// there. The rest is read when somebody comes near.
 #[derive(Debug)]
 pub struct LoadedLevel {
     pub name: String,
-    pub document: LevelDocument,
+    pub document: Arc<LevelDocument>,
+    /// The entities that are there at the start, in ascending order.
     pub entities: Vec<ResolvedEntity>,
+    pub(super) map: Map,
     /// Source text by path.
     pub scripts: BTreeMap<String, String>,
     /// By asset name, like all of the following.
     pub models: BTreeMap<String, Arc<Model>>,
+    /// In a level with parts only those of the sky and of effects.
     pub textures: BTreeMap<String, Vec<u8>>,
+    /// None in a level with parts.
     pub sounds: BTreeMap<String, Vec<u8>>,
     pub fonts: BTreeMap<String, Arc<[u8]>>,
     /// Sound banks parsed and checked against the level's sound assets.
     pub banks: LevelSoundBanks,
     pub effects: BTreeMap<String, Arc<LoadedEffect>>,
+    /// Menus and displays that were made in an editor. They name files as the level does.
+    pub screens: BTreeMap<String, Arc<ScreenDef>>,
     pub ground: Option<Ground>,
-    /// Animation graphs, made ready for the models they are used with, and those models with the
-    /// clips of the graph. By asset names, the graph first.
-    pub graphs: BTreeMap<(String, String), (Arc<Rig>, Arc<AnimGraph>)>,
+    /// Animation graphs as in their files.
+    pub(super) graph_files: BTreeMap<String, Arc<GraphDef>>,
+    /// Those that are ready for the models they are used with. By asset names, the graph first.
+    pub graphs: BTreeMap<(String, String), ReadyGraph>,
+    /// Shapes to collide with that are ready for the start.
+    _solids: Vec<Prepared>,
+    /// What players compare to know that they have the same level, if anybody else plays.
+    pub(super) fingerprint: Option<[u8; 32]>,
 }
+
+/// A figure with the clips of an animation graph, and the graph made ready for it.
+pub type ReadyGraph = (Arc<Rig>, Arc<AnimGraph>);
 
 /// The model and the graph of components that have both.
 fn graph_of(parts: &Components) -> Option<(&str, &str)> {
@@ -76,6 +101,495 @@ fn graph_of(parts: &Components) -> Option<(&str, &str)> {
         Some(Animation::Graph(graph)) => Some((graph, &model.asset)),
         _ => None,
     }
+}
+
+/// Where the files of a game are, for every thread that reads them.
+#[derive(Debug, Default)]
+pub struct Files {
+    root: PathBuf,
+    known: BTreeMap<String, Arc<Model>>,
+}
+
+impl Files {
+    /// Reads and decodes a model of a level.
+    pub fn model(&self, level: &LevelDocument, name: &str) -> Result<Model, String> {
+        let asset = level.assets.get(name);
+        let asset = asset.filter(|asset| asset.kind == AssetKind::Model);
+        let asset = asset.ok_or("the level has no such model")?;
+        let bytes = self.bytes(level, name)?;
+        Model::new(bytes, |uri| self.beside(level, asset, uri))
+    }
+
+    /// Reads a file and compares it with the size and hash in the level.
+    pub fn bytes(&self, level: &LevelDocument, name: &str) -> Result<Vec<u8>, String> {
+        level
+            .read_asset(&self.root, name)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Width and height of a picture, from the start of its file.
+    pub fn picture_size(&self, level: &LevelDocument, name: &str) -> Result<[u32; 2], String> {
+        use std::io::Read as _;
+        let asset = level.assets.get(name);
+        let asset = asset.filter(|asset| asset.kind == AssetKind::Texture);
+        let asset = asset.ok_or_else(|| format!("the level has no texture `{name}`"))?;
+        let shown = |error: std::io::Error| format!("texture `{name}`: {error}");
+        let mut file = std::fs::File::open(self.root.join(&asset.path)).map_err(shown)?;
+        // Photos can have a small picture and a lot of text before their size.
+        let mut start = Vec::new();
+        for most in [1 << 12, asset.bytes] {
+            let more = most.saturating_sub(start.len() as u64);
+            (&mut file)
+                .take(more)
+                .read_to_end(&mut start)
+                .map_err(shown)?;
+            if let Some(size) = picture_size(&start) {
+                return Ok(size);
+            }
+        }
+        Err(format!("texture `{name}` is neither PNG nor JPEG"))
+    }
+
+    /// Reads a file that a model names, which has to be an asset of the level too.
+    fn beside(&self, level: &LevelDocument, model: &Asset, uri: &str) -> Result<Vec<u8>, String> {
+        let (name, _) = neighbour(level, model, uri)?;
+        self.bytes(level, name)
+    }
+}
+
+/// Everything it takes to load a level, on any thread.
+#[derive(Clone, Debug)]
+pub struct Loader {
+    pub files: Arc<Files>,
+    pub name: String,
+    pub document: Arc<LevelDocument>,
+    /// Whether other computers take part.
+    pub linked: bool,
+    /// Whether to read everything, even in a level with parts.
+    pub whole: bool,
+}
+
+/// What became of a file.
+enum Loaded {
+    Script(String),
+    Graph(GraphDef),
+    Effect(LoadedEffect),
+    Screen(ScreenDef),
+    Bank(SoundBank),
+    Model(Arc<Model>),
+    Texture(Vec<u8>),
+    Sound(Vec<u8>),
+    Font(Vec<u8>),
+    /// Read by the models that name it.
+    Data,
+}
+
+impl Loader {
+    /// Reads what the level needs to begin and checks each file against the size and hash in the
+    /// level.
+    pub fn run(&self) -> Result<LoadedLevel, String> {
+        let (name, document) = (&self.name, &self.document);
+        let mut entities = document
+            .resolve()
+            .map_err(|e| format!("level `{name}`: {e}"))?;
+        let parts = document.world.parts.is_some() && !self.whole;
+        let sizes = if parts { self.sizes() } else { BTreeMap::new() };
+        let map = Map::new(document, &entities, |model| {
+            sizes.get(model).copied().unwrap_or(0.0)
+        });
+        let heard = heard(document, &entities);
+        let mut first = BTreeSet::new();
+        for (root, group) in map.groups() {
+            let on = |layer: &String| document.world.layers.get(layer) != Some(&false);
+            if group.home == Home::Always && group.layer.as_ref().is_none_or(on) {
+                first.extend(map.members(document, root));
+            }
+        }
+        if first.len() < entities.len() {
+            entities.retain(|entity| first.contains(&entity.id));
+            entities.shrink_to_fit();
+        }
+
+        let mut loaded = LoadedLevel {
+            name: name.clone(),
+            entities,
+            map,
+            scripts: BTreeMap::new(),
+            models: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            sounds: BTreeMap::new(),
+            fonts: BTreeMap::new(),
+            banks: LevelSoundBanks::default(),
+            effects: BTreeMap::new(),
+            screens: BTreeMap::new(),
+            ground: document.terrain.as_ref().map(Ground::new),
+            graph_files: BTreeMap::new(),
+            graphs: BTreeMap::new(),
+            document: document.clone(),
+            _solids: Vec::new(),
+            fingerprint: None,
+        };
+        // One run shows everything that is wrong.
+        let mut problems = Vec::new();
+        // These are small and say what else is needed.
+        let small = |kind| {
+            matches!(
+                kind,
+                AssetKind::Font
+                    | AssetKind::Script
+                    | AssetKind::Animation
+                    | AssetKind::Effect
+                    | AssetKind::Screen
+                    | AssetKind::SoundBank
+            )
+        };
+        self.read(&mut loaded, &mut problems, |_, asset| small(asset.kind));
+        match LevelSoundBanks::merge(std::mem::take(&mut loaded.banks.banks)) {
+            Ok(banks) => loaded.banks = banks,
+            Err(error) => problems.push(format!("level `{name}`: {error}")),
+        }
+        let unknown = heard.iter().filter_map(|sound| loaded.unknown_sound(sound));
+        problems.extend(unknown.map(|problem| format!("level `{name}`: {problem}")));
+        let used = loaded.used();
+        self.read(&mut loaded, &mut problems, |name, asset| {
+            !small(asset.kind) && (!parts || used.contains(name))
+        });
+        loaded.make_graphs(!parts, &mut problems);
+        loaded.make_pieces(!parts, &self.files, &mut problems);
+        if !problems.is_empty() {
+            return Err(problems.join("\n"));
+        }
+        loaded._solids = loaded.prepare();
+        if self.linked {
+            let text = document.to_text().map_err(|e| e.to_string())?;
+            loaded.fingerprint = Some(foundation::sha256::sha256(text.as_bytes()));
+        }
+        Ok(loaded)
+    }
+
+    /// Reads the assets that are `wanted`, several at a time.
+    fn read(
+        &self,
+        loaded: &mut LoadedLevel,
+        problems: &mut Vec<String>,
+        wanted: impl Fn(&str, &Asset) -> bool,
+    ) {
+        let assets = self.document.assets.iter();
+        let assets: Vec<_> = assets.filter(|(name, asset)| wanted(name, asset)).collect();
+        let files = side_by_side(&assets, |(name, asset)| self.file(name, asset));
+        for ((name, asset), file) in assets.into_iter().zip(files) {
+            let asset_name = name.clone();
+            match file {
+                Ok(Loaded::Script(text)) => {
+                    loaded.scripts.insert(asset.path.clone(), text);
+                }
+                Ok(Loaded::Graph(graph)) => {
+                    loaded.graph_files.insert(asset_name, Arc::new(graph));
+                }
+                Ok(Loaded::Effect(effect)) => {
+                    loaded.effects.insert(asset_name, Arc::new(effect));
+                }
+                Ok(Loaded::Screen(screen)) => {
+                    loaded.screens.insert(asset_name, Arc::new(screen));
+                }
+                Ok(Loaded::Bank(bank)) => {
+                    loaded.banks.banks.insert(asset_name, Arc::new(bank));
+                }
+                Ok(Loaded::Model(model)) => {
+                    loaded.models.insert(asset_name, model);
+                }
+                Ok(Loaded::Texture(bytes)) => {
+                    loaded.textures.insert(asset_name, bytes);
+                }
+                Ok(Loaded::Sound(bytes)) => {
+                    loaded.sounds.insert(asset_name, bytes);
+                }
+                Ok(Loaded::Font(bytes)) => {
+                    loaded.fonts.insert(asset_name, bytes.into());
+                }
+                Ok(Loaded::Data) => {}
+                Err(problem) => problems.push(format!(
+                    "level `{}`: asset `{name}` ({}): {problem}",
+                    self.name, asset.path
+                )),
+            }
+        }
+    }
+
+    fn file(&self, name: &str, asset: &Asset) -> Result<Loaded, String> {
+        if let Some(model) = self.files.known.get(&asset.sha256) {
+            return Ok(Loaded::Model(model.clone()));
+        }
+        let bytes = || self.files.bytes(&self.document, name);
+        let text = || String::from_utf8(bytes()?).map_err(|_| "is not UTF-8 text".to_owned());
+        Ok(match asset.kind {
+            AssetKind::Script => Loaded::Script(text()?),
+            AssetKind::Animation => {
+                Loaded::Graph(GraphDef::from_json(&text()?).map_err(|e| e.to_string())?)
+            }
+            AssetKind::Effect => Loaded::Effect(LoadedEffect::new(bytes()?, |file| {
+                let (name, picture) = neighbour(&self.document, asset, file)?;
+                match picture.kind {
+                    AssetKind::Texture => Ok(name.clone()),
+                    _ => Err(format!("`{file}` is no picture")),
+                }
+            })?),
+            AssetKind::Screen => {
+                let mut screen = ScreenDef::from_json(&text()?)?;
+                screen.files_mut(&mut |what, file| {
+                    let (name, found) = neighbour(&self.document, asset, file)?;
+                    match (what, found.kind) {
+                        (FileUse::Picture, AssetKind::Texture)
+                        | (FileUse::Font, AssetKind::Font) => file.clone_from(name),
+                        (FileUse::Picture, _) => return Err(format!("`{file}` is no picture")),
+                        (FileUse::Font, _) => return Err(format!("`{file}` is no font")),
+                    }
+                    Ok(())
+                })?;
+                Loaded::Screen(screen)
+            }
+            AssetKind::Model => Loaded::Model(Arc::new(self.files.model(&self.document, name)?)),
+            AssetKind::Texture => Loaded::Texture(bytes()?),
+            AssetKind::Sound => Loaded::Sound(bytes()?),
+            AssetKind::Font => Loaded::Font(bytes()?),
+            AssetKind::SoundBank => {
+                Loaded::Bank(SoundBank::from_json(&text()?, asset, &self.document)?)
+            }
+            AssetKind::Data => bytes().map(|_| Loaded::Data)?,
+        })
+    }
+
+    /// How large the models are, to know which entities are larger than a part of the world.
+    fn sizes(&self) -> BTreeMap<&str, f32> {
+        let assets = self.document.assets.iter();
+        let models: Vec<_> = assets
+            .filter(|(_, asset)| asset.kind == AssetKind::Model)
+            .collect();
+        let sizes = side_by_side(&models, |(_, asset)| {
+            // A file that cannot be read is reported when it is needed.
+            size_of_file(&self.files.root.join(&asset.path)).unwrap_or(0.0)
+        });
+        let names = models.into_iter().map(|(name, _)| name.as_str());
+        names.zip(sizes).collect()
+    }
+}
+
+impl LoadedLevel {
+    /// The assets that have to be there at the start of a level in parts, besides what is small.
+    fn used(&self) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = self.document.world.sky.texture.iter().cloned().collect();
+        // Any script can open a screen or start an effect at any time.
+        let files = self.screens.values().flat_map(|screen| screen.files());
+        let pictures = files.filter(|(what, _)| *what == FileUse::Picture);
+        out.extend(pictures.map(|(_, name)| name));
+        let effects = self.effects.values();
+        out.extend(effects.flat_map(|effect| effect.pictures.values().cloned()));
+        for entity in &self.entities {
+            let parts = &entity.components;
+            if let Some(Shape::Mesh(asset)) = parts.collider.as_ref().map(|c| &c.shape) {
+                out.insert(asset.clone());
+            }
+            out.extend(parts.model.iter().map(|model| model.asset.clone()));
+            if let Some((graph, _)) = graph_of(parts)
+                && let Some(def) = self.graph_files.get(graph)
+                && let Ok(files) = clip_files(&self.document, graph, def)
+            {
+                out.extend(files.into_values());
+            }
+        }
+        out
+    }
+
+    /// What is wrong with the names in a sound component.
+    fn unknown_sound(&self, (asset, event): &(String, Option<String>)) -> Option<String> {
+        if let Some(event) = event {
+            // A bank that is not there has been reported already.
+            let bank = self.banks.banks.get(asset)?;
+            return (!bank.events.events.contains_key(event))
+                .then(|| format!("sound bank `{asset}` has no event `{event}`"));
+        }
+        let assets = &self.document.assets;
+        let file = (assets.get(asset)).is_some_and(|asset| asset.kind == AssetKind::Sound);
+        (!file && !self.banks.has_event(asset)).then(|| {
+            format!("sound `{asset}` is neither a sound asset nor an event in any sound bank")
+        })
+    }
+
+    /// Makes animation graphs ready for the models that have them. `all` counts those of prefabs
+    /// too, which are spawned later.
+    fn make_graphs(&mut self, all: bool, problems: &mut Vec<String>) {
+        let prefabs = self.document.prefabs.values().filter(|_| all);
+        let nodes = prefabs.flat_map(|prefab| prefab.nodes.values());
+        let parts = self.entities.iter().map(|entity| &entity.components);
+        let parts = parts.chain(nodes.map(|node| &node.components));
+        for (graph, model) in parts.filter_map(graph_of).collect::<BTreeSet<_>>() {
+            // What is not there has been said already.
+            let (Some(def), Some(on)) = (self.graph_files.get(graph), self.models.get(model))
+            else {
+                continue;
+            };
+            let ready = clip_files(&self.document, graph, def).and_then(|files| {
+                make_graph(on, def, |file| self.models.get(files.get(file)?).cloned())
+            });
+            match ready {
+                Ok(ready) => {
+                    let key = (graph.to_owned(), model.to_owned());
+                    self.graphs.insert(key, ready);
+                }
+                Err(error) => problems.push(format!(
+                    "level `{}`: {}: {error}",
+                    self.name,
+                    graph_on(graph, model)
+                )),
+            }
+        }
+    }
+
+    /// Cuts the models that can break. `all` counts those of prefabs too, at their own size.
+    fn make_pieces(&mut self, all: bool, files: &Files, problems: &mut Vec<String>) {
+        let mut wanted = BTreeMap::new();
+        let mut want = |needs: Vec<Need>| {
+            for need in needs {
+                if let Some(recipe) = need.pieces {
+                    wanted.insert(recipe.name(&need.model), (need.model, recipe));
+                }
+            }
+        };
+        want(needs_of(&self.entities));
+        for prefab in self.document.prefabs.keys().filter(|_| all) {
+            // A copy that cannot be made is reported by whoever makes it.
+            want(copy_of(&self.document, 1, prefab).map_or(Vec::new(), |copy| needs_of(&copy)));
+        }
+        let wanted: Vec<_> = wanted.into_iter().collect();
+        let made = side_by_side(&wanted, |(_, (model, recipe))| {
+            // What is not there has been said already.
+            let model = self.models.get(model)?;
+            let picture = recipe.breakable.inside.as_ref();
+            let picture = picture.map(|name| files.bytes(&self.document, name));
+            let picture = picture.transpose();
+            Some(picture.and_then(|picture| cook(model, recipe, picture)))
+        });
+        for ((name, (model, _)), made) in wanted.into_iter().zip(made) {
+            match made {
+                Some(Ok(pieces)) => {
+                    self.models.insert(name, Arc::new(pieces));
+                }
+                Some(Err(error)) => {
+                    problems.push(format!("level `{}`: model `{model}`: {error}", self.name))
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Builds the shapes of models that something collides with from the start.
+    fn prepare(&self) -> Vec<Prepared> {
+        let places = places(&self.entities.iter().collect::<Vec<_>>());
+        let mut wanted = BTreeMap::new();
+        for entity in &self.entities {
+            let shape = entity.components.collider.as_ref().map(|c| &c.shape);
+            if let (Some(Shape::Mesh(asset)), Some(at)) = (shape, places.get(&entity.id))
+                && let Some(model) = self.models.get(asset)
+            {
+                let scale = at.scale;
+                wanted.insert((asset, scale.to_array().map(f32::to_bits)), (model, scale));
+            }
+        }
+        let wanted: Vec<_> = wanted.into_values().collect();
+        let made = side_by_side(&wanted, |(model, scale)| model.solid.prepare(*scale));
+        // What does not work is reported for the entity that needs it.
+        made.into_iter().flatten().collect()
+    }
+}
+
+/// The names in all sound components of a level, including those that come later.
+fn heard(
+    document: &LevelDocument,
+    entities: &[ResolvedEntity],
+) -> BTreeSet<(String, Option<String>)> {
+    let prefabs = document.prefabs.values();
+    let nodes = prefabs.flat_map(|prefab| prefab.nodes.values());
+    let parts = entities.iter().map(|entity| &entity.components);
+    let parts = parts.chain(nodes.map(|node| &node.components));
+    let sounds = parts.flat_map(|parts| {
+        let own = parts.sound.iter();
+        let own = own.map(|sound| (sound.asset.clone(), sound.event.clone()));
+        let breaks = parts.breakable.iter().filter_map(|b| b.sound.clone());
+        own.chain(breaks.map(|sound| (sound, None)))
+    });
+    sounds.collect()
+}
+
+/// The models that an animation graph takes clips from, by their path as written in the graph.
+pub(super) fn clip_files(
+    level: &LevelDocument,
+    graph: &str,
+    def: &GraphDef,
+) -> Result<BTreeMap<String, String>, String> {
+    let asset = level.assets.get(graph);
+    let asset = asset.ok_or_else(|| "it is no asset of the level".to_owned())?;
+    let mut out = BTreeMap::new();
+    for clip in &def.clips {
+        let Some(file) = &clip.file else { continue };
+        let found = neighbour(level, asset, file).and_then(|(name, other)| match other.kind {
+            AssetKind::Model => Ok(name.clone()),
+            _ => Err(format!("`{file}` is no model")),
+        });
+        let name = found.map_err(|e| format!("clip `{}`: {e}", clip.name))?;
+        out.insert(file.clone(), name);
+    }
+    Ok(out)
+}
+
+/// Makes a graph ready for a model. `other` knows the models of [`clip_files`] by path.
+pub(super) fn make_graph(
+    on: &Model,
+    def: &GraphDef,
+    other: impl Fn(&str) -> Option<Arc<Model>>,
+) -> Result<ReadyGraph, String> {
+    let rig = on.rig.as_ref().ok_or("nothing in the model can move")?;
+    let rig = rig.with_clips_of(def, |file| {
+        let model = other(file).ok_or_else(|| format!("`{file}` is no model in the level"))?;
+        let rig = model.rig.clone();
+        rig.ok_or_else(|| format!("nothing in `{file}` moves"))
+    })?;
+    let ready = rig.compile(def)?;
+    Ok((Arc::new(rig), ready))
+}
+
+pub(super) fn graph_on(graph: &str, model: &str) -> String {
+    format!("animation graph `{graph}` on model `{model}`")
+}
+
+/// Does something with every item, on several threads if there are several items.
+fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = Crew::default().size().min(items.len());
+    if threads < 2 {
+        return items.iter().map(work).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let turn = || {
+        let mut done = Vec::new();
+        while let index = next.fetch_add(1, Ordering::Relaxed)
+            && let Some(item) = items.get(index)
+        {
+            done.push((index, work(item)));
+        }
+        done
+    };
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads).map(|_| scope.spawn(turn)).collect();
+        let mut done = turn();
+        for other in others {
+            match other.join() {
+                Ok(more) => done.extend(more),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
 }
 
 impl Project {
@@ -99,7 +613,7 @@ impl Project {
     /// with changes that are not saved. The file does not have to exist, its folder does.
     pub fn with_document(level: &Path, document: LevelDocument) -> Result<Self, String> {
         let mut project = Self::around(level)?;
-        let checked = quick_check(&document, &project.root).map(|()| document);
+        let checked = quick_check(&document, &project.root).map(|()| Arc::new(document));
         project.levels.insert(project.first.clone(), checked);
         Ok(project)
     }
@@ -131,7 +645,7 @@ impl Project {
             let document = LevelDocument::load_from_path(&path).map_err(|e| shown(&path, &e));
             let document = document.and_then(|document| {
                 quick_check(&document, &root).map_err(|e| shown(&path, &e))?;
-                Ok(document)
+                Ok(Arc::new(document))
             });
             levels.insert(name, document);
         }
@@ -177,188 +691,44 @@ impl Project {
         }
     }
 
-    pub fn document(&self, name: &str) -> Result<&LevelDocument, String> {
+    pub fn document(&self, name: &str) -> Result<&Arc<LevelDocument>, String> {
         let level = self.levels.get(name);
         let level = level.ok_or_else(|| format!("there is no level `{name}`"))?;
         level.as_ref().map_err(Clone::clone)
     }
 
-    /// Reads a level's assets and checks each against the size and hash in the level.
-    pub fn load(&self, name: &str) -> Result<LoadedLevel, String> {
-        let document = self.document(name)?.clone();
-        let mut loaded = LoadedLevel {
+    /// The files, for other threads.
+    pub fn files(&self) -> Files {
+        Files {
+            root: self.root.clone(),
+            known: self.known.clone(),
+        }
+    }
+
+    pub fn loader(&self, name: &str, files: Arc<Files>, linked: bool) -> Result<Loader, String> {
+        Ok(Loader {
+            files,
             name: name.to_owned(),
-            entities: document
-                .resolve()
-                .map_err(|e| format!("level `{name}`: {e}"))?,
-            scripts: BTreeMap::new(),
-            models: BTreeMap::new(),
-            textures: BTreeMap::new(),
-            sounds: BTreeMap::new(),
-            fonts: BTreeMap::new(),
-            banks: LevelSoundBanks::default(),
-            effects: BTreeMap::new(),
-            ground: document.terrain.as_ref().map(Ground::new),
-            graphs: BTreeMap::new(),
-            document,
+            document: self.document(name)?.clone(),
+            linked,
+            whole: false,
+        })
+    }
+
+    /// Reads and checks everything that a level can ever need.
+    pub fn check(&self, name: &str) -> Result<(), String> {
+        let loader = self.loader(name, Arc::new(self.files()), false)?;
+        let whole = Loader {
+            whole: true,
+            ..loader
         };
-        let mut graphs = BTreeMap::new();
-        let mut parsed_banks = BTreeMap::new();
-        let document = &loaded.document;
-        // One run shows everything that is wrong.
-        let mut problems = Vec::new();
-        for (asset_name, asset) in &document.assets {
-            if let Some(model) = self.known.get(&asset.sha256) {
-                loaded.models.insert(asset_name.clone(), model.clone());
-                continue;
-            }
-            let result = document
-                .read_asset(&self.root, asset_name)
-                .map_err(|e| e.to_string());
-            let result = result.and_then(|bytes| {
-                let asset_name = asset_name.clone();
-                match asset.kind {
-                    AssetKind::Script => {
-                        let text = String::from_utf8(bytes);
-                        let text = text.map_err(|_| "is not UTF-8 text".to_owned())?;
-                        loaded.scripts.insert(asset.path.clone(), text);
-                    }
-                    AssetKind::Model => {
-                        let model = Model::new(bytes, |uri| self.beside(document, asset, uri))?;
-                        loaded.models.insert(asset_name, Arc::new(model));
-                    }
-                    AssetKind::Animation => {
-                        let text = String::from_utf8(bytes);
-                        let text = text.map_err(|_| "is not UTF-8 text".to_owned())?;
-                        let graph = GraphDef::from_json(&text).map_err(|e| e.to_string())?;
-                        graphs.insert(asset_name, graph);
-                    }
-                    AssetKind::Effect => {
-                        let picture = |file: &str| {
-                            let (name, picture) = neighbour(document, asset, file)?;
-                            match picture.kind {
-                                AssetKind::Texture => Ok(name.clone()),
-                                _ => Err(format!("`{file}` is no picture")),
-                            }
-                        };
-                        let effect = LoadedEffect::new(bytes, picture)?;
-                        loaded.effects.insert(asset_name, Arc::new(effect));
-                    }
-                    AssetKind::Texture => {
-                        loaded.textures.insert(asset_name, bytes);
-                    }
-                    AssetKind::Font => {
-                        loaded.fonts.insert(asset_name, bytes.into());
-                    }
-                    AssetKind::Sound => {
-                        loaded.sounds.insert(asset_name, bytes);
-                    }
-                    AssetKind::SoundBank => {
-                        let text = String::from_utf8(bytes);
-                        let text = text.map_err(|_| "is not UTF-8 text".to_owned())?;
-                        let bank = SoundBank::from_json(&text, asset, document)?;
-                        parsed_banks.insert(asset_name, Arc::new(bank));
-                    }
-                    // Read by the models that name them.
-                    AssetKind::Data => {}
-                }
-                Ok(())
-            });
-            if let Err(problem) = result {
-                problems.push(format!(
-                    "level `{name}`: asset `{asset_name}` ({}): {problem}",
-                    asset.path
-                ));
-            }
-        }
-        match LevelSoundBanks::merge(parsed_banks) {
-            Ok(merged) => loaded.banks = merged,
-            Err(error) => problems.push(format!("level `{name}`: {error}")),
-        }
-        let nodes = document
-            .prefabs
-            .values()
-            .flat_map(|prefab| prefab.nodes.values());
-        let all = (loaded.entities.iter().map(|entity| &entity.components))
-            .chain(nodes.map(|node| &node.components));
-        for parts in all.clone() {
-            let Some(sound) = &parts.sound else {
-                continue;
-            };
-            if let Some(event) = &sound.event {
-                if let Some(bank) = loaded.banks.banks.get(&sound.asset)
-                    && !bank.events.events.contains_key(event)
-                {
-                    problems.push(format!(
-                        "level `{name}`: sound bank `{}` has no event `{event}`",
-                        sound.asset
-                    ));
-                }
-            } else if !loaded.sounds.contains_key(&sound.asset)
-                && !loaded.banks.has_event(&sound.asset)
-            {
-                problems.push(format!(
-                    "level `{name}`: sound `{}` is neither a sound asset nor an event in any sound bank",
-                    sound.asset
-                ));
-            }
-        }
-        for (graph, model) in all.filter_map(graph_of).collect::<BTreeSet<_>>() {
-            // What is not there has been said already.
-            let (Some(def), Some(on)) = (graphs.get(graph), loaded.models.get(model)) else {
-                continue;
-            };
-            let ready = match &on.rig {
-                Some(rig) => rig
-                    .with_clips_of(def, |file| {
-                        self.figure(document, graph, file, &loaded.models)
-                    })
-                    .and_then(|rig| {
-                        let ready = rig.compile(def)?;
-                        Ok((Arc::new(rig), ready))
-                    }),
-                None => Err("nothing in the model can move".to_owned()),
-            };
-            match ready {
-                Ok(ready) => {
-                    let key = (graph.to_owned(), model.to_owned());
-                    loaded.graphs.insert(key, ready);
-                }
-                Err(error) => problems.push(format!(
-                    "level `{name}`: animation graph `{graph}` on model `{model}`: {error}"
-                )),
-            }
-        }
-        if problems.is_empty() {
-            Ok(loaded)
-        } else {
-            Err(problems.join("\n"))
-        }
+        whole.run().map(|_| ())
     }
 
-    /// What moves in a file that the graph `graph` takes clips from.
-    fn figure(
-        &self,
-        level: &LevelDocument,
-        graph: &str,
-        file: &str,
-        models: &BTreeMap<String, Arc<Model>>,
-    ) -> Result<Arc<Rig>, String> {
-        let graph = level.assets.get(graph);
-        let graph = graph.ok_or_else(|| "it is no asset of the level".to_owned())?;
-        let (name, _) = neighbour(level, graph, file)?;
-        let model = models.get(name);
-        let model = model.ok_or_else(|| format!("`{file}` is no model in the level"))?;
-        let rig = model.rig.clone();
-        rig.ok_or_else(|| format!("nothing in `{file}` moves"))
-    }
-
-    /// Reads a file that a model names, which has to be an asset of the level too.
-    fn beside(&self, level: &LevelDocument, model: &Asset, uri: &str) -> Result<Vec<u8>, String> {
-        let (name, _) = neighbour(level, model, uri)?;
-        level
-            .read_asset(&self.root, name)
-            .map_err(|e| e.to_string())
+    /// Reads what a level needs to begin and checks each file against the size and hash in the
+    /// level.
+    pub fn load(&self, name: &str) -> Result<LoadedLevel, String> {
+        self.loader(name, Arc::new(self.files()), false)?.run()
     }
 
     /// Every asset file of every level, by path.

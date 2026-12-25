@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use game_runtime::world::{Game, Overlay, Show};
+use game_runtime::world::{Game, GameOptions, Overlay, Project, Show};
 use game_script::{GameHost as _, ScriptValue};
 use gpu::scene::SceneCapture;
 use live_link::level_document::{Asset, AssetKind};
@@ -175,6 +175,49 @@ fn the_way_back_ends_a_menu_and_not_the_game() {
 }
 
 #[test]
+fn a_game_holds_the_mouse_except_for_menus() {
+    let script = r#"
+        local way = 0
+        function start()
+            input.hold_mouse(true)
+            ui.show("hud", ui.stack { width = "100%", height = "100%", ui.button { "Hm", width = "100%",
+                height = "100%", on_press = function() entity:set("pressed", true) end } })
+        end
+        function fixed_update()
+            way += input.value("look_x")
+            entity:set("way", way)
+            if input.pressed("jump") then
+                ui.show("menu", ui.column { on_back = function() ui.close("menu") end, ui.button "Go" }, { modal = true })
+            end
+            if input.pressed("use") then input.hold_mouse(false) end
+        end"#;
+    let (_folder, mut game) = game("mouse", script);
+    assert!(!game.holds_mouse());
+    step(&mut game);
+    assert!(game.holds_mouse());
+    game.event(&DesktopEvent::MouseMotion { dx: 250.0, dy: 0.0 });
+    step(&mut game);
+    assert_eq!(saved(&game, "way"), Some(ScriptValue::Number(2.5)));
+    // There is no pointer, so a shot does not press what happens to be on the screen.
+    click(&mut game, [640.0, 360.0]);
+    step(&mut game);
+    assert_eq!(saved(&game, "pressed"), None);
+
+    tap(&mut game, GamepadButton::South);
+    wait(&mut game, 2);
+    assert!(!game.holds_mouse(), "the menu needs it");
+    tap(&mut game, GamepadButton::East);
+    wait(&mut game, 2);
+    assert!(game.holds_mouse());
+    tap(&mut game, GamepadButton::West);
+    wait(&mut game, 2);
+    assert!(!game.holds_mouse());
+    click(&mut game, [640.0, 360.0]);
+    step(&mut game);
+    assert_eq!(saved(&game, "pressed"), Some(ScriptValue::Bool(true)));
+}
+
+#[test]
 fn typed_text_does_not_steer() {
     let script = r#"
         function start()
@@ -325,4 +368,123 @@ fn the_gpu_draws_a_menu() {
         r + g + b
     };
     assert!(light(&paused, 60, 450) < light(&playing, 60, 450));
+}
+
+/// Nothing says before that a picture will be needed, so its file is read when it is shown.
+#[test]
+fn the_gpu_draws_pictures_that_a_world_in_parts_has_not_read() {
+    let folder = Folder::new("parts-gem");
+    let script = "function start() ui.show('hud', ui.image { key = 'gem', 'gem' }) end";
+    folder.write("ui.luau", script.as_bytes());
+    folder.write("gem.png", &gem(64));
+    let level = folder.level(
+        "gems",
+        &[("gem", "gem.png"), ("ui", "ui.luau")],
+        "world\n  parts 16 reach 48\n\
+         entity 1 \"Camera\"\n  always\n  camera fov 60 near 0.1 far 100\n\
+         entity 2 \"Thing\"\n  always\n  script ui\n",
+    );
+    let mut game = start(&level);
+    game.set_window(1080, 1080);
+    wait(&mut game, 2);
+    let rect = game.world().screen().ui().rect("hud", "gem").unwrap();
+    let [x, y, w, h] = rect.map(|v| v as u32);
+    assert!(w >= 64 && w == h, "{rect:?}");
+    let mut capture = SceneCapture::new().unwrap();
+    let (mut show, mut overlay) = (Show::default(), Overlay::default());
+    show.sync(&game, capture.renderer_mut()).unwrap();
+    for _ in 0..500 {
+        let ctx = capture.renderer().context().clone();
+        let format = capture.format();
+        let image = show.frame(&game.picture(), 0.0, |frame| {
+            capture.capture_with(frame, 1080, 1080, |image, size| {
+                overlay.draw(&game, &ctx, format, image, size)
+            })
+        });
+        assert_eq!(overlay.take_notes(), [""; 0]);
+        let [r, g, b] = image.unwrap().pixel(x + w / 2, y + h / 2);
+        if g > 200 && r < 90 && b < 160 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the gem does not show");
+}
+
+const SHOP: &str = r##"{
+  "format": "game-screen", "version": 1, "modal": true,
+  "root": { "kind": "column", "align": "center", "justify": "center", "children": [
+    { "kind": "image", "name": "gem", "picture": "../gem.png", "width": 200 },
+    { "kind": "button", "name": "buy", "children": [
+      { "kind": "label", "name": "price", "text": "?", "font": "../title.ttf" }
+    ] }
+  ] }
+}"##;
+
+/// A game whose script opens a screen file in a folder of its own.
+fn shop(name: &str, file: &str) -> (Folder, std::path::PathBuf) {
+    let folder = Folder::new(name);
+    let script = r#"
+        function start()
+            ui.open("shop", { price = "12", buy = { on_press = function()
+                entity:set("bought", true)
+                ui.close("shop")
+            end } })
+        end"#;
+    folder.write("ui.luau", script.as_bytes());
+    folder.write("gem.png", &gem(16));
+    let font = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../platform/text/assets/fonts/Inter-SemiBold.ttf"
+    );
+    folder.write("title.ttf", &fs::read(font).unwrap());
+    folder.write("menus/shop.bsui", file.as_bytes());
+    let level = folder.level(
+        name,
+        &[
+            ("green", "gem.png"),
+            ("fat", "title.ttf"),
+            ("shop", "menus/shop.bsui"),
+            ("ui", "ui.luau"),
+        ],
+        "entity 1 \"Camera\"\n  position 0 0 10\n  camera fov 60 near 0.1 far 100\n\
+         entity 2 \"Thing\"\n  script ui\n",
+    );
+    (folder, level)
+}
+
+#[test]
+fn a_screen_from_a_file_works_in_a_game() {
+    let (_folder, level) = shop("shop", SHOP);
+    let mut game = start(&level);
+    game.set_window(1920, 1080);
+    wait(&mut game, 2);
+    // The picture has its size, so it was found under the name that the level has for it.
+    let [_, _, width, height] = game.world().screen().ui().rect("shop", "gem").unwrap();
+    assert_eq!((width, height), (200.0, 200.0));
+    let at = middle(&game, "shop", "buy");
+    click(&mut game, at);
+    wait(&mut game, 2);
+    assert_eq!(saved(&game, "bought"), Some(ScriptValue::Bool(true)));
+    assert!(!game.world().screen().is_open("shop"));
+}
+
+#[test]
+fn a_screen_file_with_a_mistake_is_named() {
+    let project = |file: &str| {
+        let (_folder, level) = shop("mistake", file);
+        Game::new(Project::open(&level).unwrap(), GameOptions::default()).err().unwrap()
+    };
+    let error = project(&SHOP.replace("../gem.png", "gone.png"));
+    assert!(
+        error.contains("asset `shop` (menus/shop.bsui): it needs `menus/gone.png`"),
+        "{error}"
+    );
+    let error = project(&SHOP.replace("../gem.png", "../title.ttf"));
+    assert!(error.contains("`../title.ttf` is no picture"), "{error}");
+    let error = project(&SHOP.replace("\"width\"", "\"wide\""));
+    assert!(
+        error.contains("in the image `gem`: an image has no `wide`"),
+        "{error}"
+    );
 }

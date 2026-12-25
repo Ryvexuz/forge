@@ -173,32 +173,11 @@ fn walking_over_the_seams_between_boxes_does_not_stutter() {
 /// A platform that rests, goes one way, stops, comes back and stops, moved by
 /// `pose` of the distance it has travelled. The rider must stay on its spot.
 fn ride(by_velocity: Option<Vec3>, pose: impl Fn(f32) -> (Vec3, Quat), speed: f32) {
-    let mut w = world();
     let (start, turn) = pose(0.0);
     let mut platform = BodySpec::new(cube(v(8.0, 0.5, 8.0)), BodyType::Kinematic, start);
     platform.transform.rotation = turn;
-    w.add(2, &platform).unwrap();
-    hero(&mut w, v(2.0, start.y + 0.25 + 0.91, 0.5));
-    run(&mut w, 0.5);
-    let spot = |w: &World| {
-        let platform = w.body(2).unwrap().transform;
-        let rider = position(w, HERO);
-        platform.rotation.conjugate().rotate_vec(v(
-            rider.x - platform.translation.x,
-            rider.y - platform.translation.y,
-            rider.z - platform.translation.z,
-        ))
-    };
-    let home = spot(&w);
     let mut travelled = 0.0;
-    let mut worst = 0.0f32;
-    let mut when = 0;
-    for step in 0..300 {
-        let direction = match step / 60 {
-            1 => 1.0,
-            3 => -1.0,
-            _ => 0.0,
-        };
+    stays_put(&platform, |w, direction| {
         if let Some(velocity) = by_velocity {
             let v_now = v(
                 velocity.x * direction,
@@ -211,6 +190,36 @@ fn ride(by_velocity: Option<Vec3>, pose: impl Fn(f32) -> (Vec3, Quat), speed: f3
             let (to, turn) = pose(travelled);
             w.set_transform(2, to, turn).unwrap();
         }
+    });
+}
+
+/// Puts a rider on `platform`, which `drive` then sets going one way, stops,
+/// brings back and stops. The rider must stay on its spot.
+fn stays_put(platform: &BodySpec, mut drive: impl FnMut(&mut World, f32)) {
+    let mut w = world();
+    let start = platform.transform.translation;
+    w.add(2, platform).unwrap();
+    hero(&mut w, v(2.0, start.y + 0.25 + 0.91, 0.5));
+    run(&mut w, 0.5);
+    let spot = |w: &World| {
+        let platform = w.body(2).unwrap().transform;
+        let rider = position(w, HERO);
+        platform.rotation.conjugate().rotate_vec(v(
+            rider.x - platform.translation.x,
+            rider.y - platform.translation.y,
+            rider.z - platform.translation.z,
+        ))
+    };
+    let home = spot(&w);
+    let mut worst = 0.0f32;
+    let mut when = 0;
+    for step in 0..300 {
+        let direction = match step / 60 {
+            1 => 1.0,
+            3 => -1.0,
+            _ => 0.0,
+        };
+        drive(&mut w, direction);
         w.step(DT).unwrap();
         let now = spot(&w);
         let off =
@@ -244,6 +253,54 @@ fn a_rider_stays_put_on_a_turning_platform() {
     let turn = |d| (v(0.0, 2.0, 0.0), Quat::from_axis_angle(v(0.0, 1.0, 0.0), d));
     ride(None, turn, 1.0);
     ride(None, turn, 3.0);
+}
+
+#[test]
+fn a_rider_stays_put_on_a_platform_turning_by_angular_velocity() {
+    let kinematic = BodySpec::new(
+        cube(v(8.0, 0.5, 8.0)),
+        BodyType::Kinematic,
+        v(0.0, 2.0, 0.0),
+    );
+    // A turntable of its own, heavy enough not to mind the rider.
+    let mut dynamic = BodySpec::new(
+        cube(v(8.0, 0.5, 8.0)),
+        BodyType::Dynamic { mass: 1.0e6 },
+        v(0.0, 2.0, 0.0),
+    );
+    dynamic.gravity_scale = 0.0;
+    dynamic.locked_rotation = [true, false, true];
+    dynamic.can_sleep = false;
+    for platform in [kinematic, dynamic] {
+        for spin in [1.0, 3.0] {
+            stays_put(&platform, |w, direction| {
+                w.set_angular_velocity(2, v(0.0, spin * direction, 0.0))
+                    .unwrap();
+            });
+        }
+    }
+}
+
+#[test]
+fn a_kinematic_body_turns_and_travels_by_its_velocities() {
+    let mut w = world();
+    let mut spec = BodySpec::new(
+        cube(v(1.0, 1.0, 1.0)),
+        BodyType::Kinematic,
+        v(0.0, 2.0, 0.0),
+    );
+    // Given with the body, as a level gives them.
+    spec.velocity = v(1.0, 0.0, 0.0);
+    spec.angular_velocity = v(0.0, 1.5, 0.0);
+    w.add(1, &spec).unwrap();
+    run(&mut w, 1.0);
+    let state = w.body(1).unwrap();
+    assert_eq!(state.velocity, v(1.0, 0.0, 0.0));
+    assert_eq!(state.angular_velocity, v(0.0, 1.5, 0.0));
+    let ahead = state.transform.rotation.rotate_vec(v(1.0, 0.0, 0.0));
+    assert!((state.transform.translation.x - 1.0).abs() < 1e-4);
+    assert!((ahead.x - 1.5f32.cos()).abs() < 1e-4, "{ahead:?}");
+    assert!((ahead.z + 1.5f32.sin()).abs() < 1e-4, "{ahead:?}");
 }
 
 /// The begin (true) and end (false) events of one pair over some steps.
@@ -280,12 +337,14 @@ fn a_character_touching_a_wall_reports_it_once_and_its_leaving() {
                     normal,
                     point,
                     impulse,
+                    closing,
                 } => {
                     assert!(!sensor);
                     // From the wall towards the character.
                     assert!(normal.x < -0.99, "{normal:?}");
                     close(point.x, 2.5, 0.05);
                     // 75 kg arriving at 3 m/s.
+                    close(closing, 3.0, 0.1);
                     close(impulse, 225.0, 25.0);
                     wall.push(true);
                 }

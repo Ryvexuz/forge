@@ -10,6 +10,7 @@ description = "Fixed-timestep ECS runtime, live asset sync, A* navmesh, delta sn
 adaptive-geom = { path = "../../../core/adaptive-geom" }
 animation-core = { path = "../../../platform/animation-core" }
 asset-db = { path = "../../../core/asset-db" }
+destruction-kit = { path = "../../../platform/destruction-kit" }
 foundation = { path = "../../../core/foundation" }
 game-audio = { path = "../../../platform/game-audio" }
 game-net = { path = "../../../platform/game-net" }
@@ -19,6 +20,7 @@ game-ui = { path = "../../../platform/game-ui" }
 gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 mediaio = { path = "../../../platform/mediaio" }
+navigation = { path = "../../../platform/navigation" }
 scene = { path = "../../../core/scene", default-features = false }
 text = { path = "../../../platform/text" }
 vfx = { path = "../../../platform/vfx" }

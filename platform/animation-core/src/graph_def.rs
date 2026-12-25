@@ -21,10 +21,20 @@ pub struct GraphDef {
     /// The first layer is the base; later layers go on top of it in order.
     pub layers: Vec<LayerDef>,
     pub root_motion: Option<RootMotionDef>,
+    /// Joints that are to stand on the ground where it is not level, see [`crate::feet`].
+    pub feet: Vec<FootDef>,
     /// For clips from other files: names of their joints and the joints of the
     /// figure that move like them. Names that differ only in capitals, spaces,
     /// `_`, `-`, `.` or a part before `:` need no entry.
     pub joints: BTreeMap<String, String>,
+}
+
+/// A foot. The two joints above it are its knee and its leg.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FootDef {
+    pub joint: String,
+    /// How far up and down it goes, in metres of the figure.
+    pub reach: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,6 +110,8 @@ pub struct StateDef {
     pub speed: f64,
     /// Float parameter multiplying `speed`; negative values count as zero.
     pub speed_param: Option<String>,
+    /// Where an editor draws it. It has no other meaning.
+    pub at: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +450,7 @@ fn parse_state(path: String, value: &JsonValue) -> Result<StateDef, AnimError> {
             "machine",
             "speed",
             "speed_param",
+            "at",
         ],
     )?;
     let motions = [
@@ -452,9 +465,18 @@ fn parse_state(path: String, value: &JsonValue) -> Result<StateDef, AnimError> {
             "give exactly one of \"clip\", \"blend_space\" or \"machine\"",
         ));
     };
+    let mut at = None;
+    if let Some(place) = o.map.get("at") {
+        let path = o.at("at");
+        let [x, y] = place.as_array().unwrap_or_default() else {
+            return Err(bad(&path, "expected [x, y]"));
+        };
+        at = Some([number(x, &path)?, number(y, &path)?]);
+    }
     Ok(StateDef {
         name: o.string("name")?,
         motion,
+        at,
         speed: o.number_or("speed", 1.0)?,
         speed_param: o.optional_string("speed_param")?,
     })
@@ -613,6 +635,14 @@ fn parse_layer(path: String, value: &JsonValue) -> Result<LayerDef, AnimError> {
     })
 }
 
+fn parse_foot(path: String, value: &JsonValue) -> Result<FootDef, AnimError> {
+    let o = Object::new(value, path, &["joint", "reach"])?;
+    Ok(FootDef {
+        joint: o.string("joint")?,
+        reach: o.number_or("reach", 0.4)?,
+    })
+}
+
 fn object<const N: usize>(entries: [(&str, JsonValue); N]) -> BTreeMap<String, JsonValue> {
     entries
         .into_iter()
@@ -704,6 +734,9 @@ fn write_state(s: &StateDef) -> JsonValue {
     ]);
     if let Some(p) = &s.speed_param {
         o.insert("speed_param".into(), text(p));
+    }
+    if let Some(at) = &s.at {
+        o.insert("at".into(), array(at, |v| num(*v)));
     }
     JsonValue::Object(o)
 }
@@ -819,6 +852,7 @@ impl GraphDef {
                 "machines",
                 "layers",
                 "root_motion",
+                "feet",
                 "joints",
             ],
         )?;
@@ -865,6 +899,7 @@ impl GraphDef {
             machines: items!("machines", parse_machine),
             layers: items!("layers", parse_layer),
             root_motion,
+            feet: items!("feet", parse_foot),
             joints,
         })
     }
@@ -887,6 +922,12 @@ impl GraphDef {
                 ("rotation", flag(r.rotation)),
             ]);
             o.insert("root_motion".into(), JsonValue::Object(root));
+        }
+        if !self.feet.is_empty() {
+            let foot = |f: &FootDef| {
+                JsonValue::Object(object([("joint", text(&f.joint)), ("reach", num(f.reach))]))
+            };
+            o.insert("feet".into(), array(&self.feet, foot));
         }
         if !self.joints.is_empty() {
             let names = self.joints.iter().map(|(k, v)| (k.clone(), text(v)));

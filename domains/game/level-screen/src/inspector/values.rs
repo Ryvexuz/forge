@@ -80,7 +80,7 @@ fn value_rows(
                     _ => String::new(),
                 };
                 let mut texts: Vec<String> = all().map(text).collect();
-                let edit = once_done(rows, key, &mut texts);
+                let edit = rows.whole_text(key, &mut texts);
                 (edit, texts.into_iter().map(Value::Text).collect())
             }
             Value::Entity(_) => {
@@ -90,7 +90,7 @@ fn value_rows(
                     _ => String::new(),
                 };
                 let mut names: Vec<String> = all().map(name).collect();
-                let edit = once_done(rows, key, &mut names);
+                let edit = rows.whole_text(key, &mut names);
                 if !edit.any() {
                     continue;
                 }

@@ -115,13 +115,12 @@ impl LevelEditor {
     /// Place a copy of a prefab and select it. Returns its id.
     pub fn place_prefab(&mut self, name: &str, at: Transform) -> Result<u64, EditError> {
         self.add(Entity {
-            name: name.to_owned(),
-            parent: None,
             transform: at,
             content: Content::Instance(PrefabInstance {
                 prefab: name.to_owned(),
                 overrides: BTreeMap::new(),
             }),
+            ..Entity::new(name, Components::default())
         })
     }
 
@@ -156,6 +155,8 @@ impl LevelEditor {
                         part.parent.and_then(|above| new_ids.get(&above).copied())
                     },
                     transform: part.transform,
+                    always: root && entity.always,
+                    layer: entity.layer.clone().filter(|_| root),
                     content: Content::Own(Box::new(part.components)),
                 };
                 tx.put_entity(new_ids[&part.id], Some(new));

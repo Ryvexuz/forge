@@ -1,0 +1,165 @@
+{
+ "format": "particle-effect",
+ "version": 1,
+ "emitters": [
+  {
+   "name": "fireball",
+   "looping": true,
+   "rate": 34,
+   "life": [
+    0.25,
+    0.6
+   ],
+   "shape": {
+    "kind": "sphere",
+    "radius": 0.05
+   },
+   "speed": [
+    0,
+    0.3
+   ],
+   "gravity": -0.2,
+   "drag": 4,
+   "size": [
+    0.22,
+    0.42
+   ],
+   "size_over": [
+    [
+     0,
+     0.5
+    ],
+    [
+     0.25,
+     1
+    ],
+    [
+     1,
+     1.4
+    ]
+   ],
+   "angle": [
+    0,
+    360
+   ],
+   "spin": [
+    -60,
+    60
+   ],
+   "color": [
+    [
+     1,
+     0.42,
+     0.1,
+     1
+    ],
+    [
+     1,
+     0.62,
+     0.22,
+     1
+    ]
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.4,
+     1,
+     0.6,
+     0.4,
+     0.9
+    ],
+    [
+     1,
+     0.3,
+     0.1,
+     0.05,
+     0
+    ]
+   ],
+   "glow": 4,
+   "look": {
+    "picture": "../textures/smoke.png",
+    "grid": [
+     4,
+     4
+    ],
+    "frames": "any",
+    "blend": "add",
+    "lit": 0,
+    "soft": 0.4
+   }
+  },
+  {
+   "name": "embers",
+   "rate": 24,
+   "life": [
+    0.3,
+    0.8
+   ],
+   "shape": {
+    "kind": "cone",
+    "angle": 25,
+    "radius": 0.1
+   },
+   "speed": [
+    0.2,
+    0.9
+   ],
+   "gravity": 0.5,
+   "drag": 0.8,
+   "turbulence": {
+    "speed": 1.5,
+    "size": 0.9,
+    "drift": 1
+   },
+   "size": [
+    0.012,
+    0.03
+   ],
+   "color": [
+    1,
+    0.42,
+    0.08,
+    1
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.5,
+     1,
+     0.55,
+     0.3,
+     1
+    ],
+    [
+     1,
+     0.45,
+     0.08,
+     0.02,
+     0
+    ]
+   ],
+   "glow": 14,
+   "look": {
+    "blend": "add",
+    "facing": {
+     "kind": "velocity",
+     "stretch": 0.02
+    }
+   }
+  }
+ ]
+}

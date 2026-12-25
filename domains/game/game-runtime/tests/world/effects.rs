@@ -1,8 +1,9 @@
 //! Particle effects that belong to a level.
 
 use foundation::vec::Vec3;
-use game_runtime::world::{Game, GameOptions, NetSettings, Project, ShownLight};
+use game_runtime::world::{Game, GameOptions, NetSettings, Project, Show, ShownLight};
 use game_script::{Event, GameHost as _};
+use gpu::scene::SceneCapture;
 
 use crate::net::{HERO, RULES, Table, arena, bad_line, no_line, pairs, write_scripts};
 use crate::support::{Folder, start, wait};
@@ -25,13 +26,13 @@ const PUFF: &str = r#"{
     "bursts": [{ "count": 10 }], "speed": 2, "shape": { "kind": "cone", "angle": 0 }
   }]
 }"#;
-const FILES: [(&str, &str); 3] = [
+pub const FILES: [(&str, &str); 3] = [
     ("fire", "effects/fire.bsfx"),
     ("puff", "effects/puff.bsfx"),
     ("spark", "textures/spark.png"),
 ];
 
-fn files(folder: &Folder) {
+pub fn files(folder: &Folder) {
     folder.write(FILES[0].1, FIRE.as_bytes());
     folder.write(FILES[1].1, PUFF.as_bytes());
     folder.write(FILES[2].1, b"a picture");
@@ -49,7 +50,7 @@ fn shown(game: &Game) -> Vec<(String, usize)> {
         .collect()
 }
 
-fn count(game: &Game, emitter: &str) -> usize {
+pub fn count(game: &Game, emitter: &str) -> usize {
     let all = shown(game).into_iter().filter(|(name, _)| name == emitter);
     all.map(|(_, count)| count).sum()
 }
@@ -252,4 +253,80 @@ fn everybody_sees_effects_and_those_who_come_later_see_what_still_burns() {
     for guest in &table.guests {
         assert_eq!(shown(guest), []);
     }
+}
+
+#[test]
+fn the_gpu_draws_particles_with_their_pictures_and_trails() {
+    let folder = Folder::new("effect-drawn");
+    // One that stands still at the left, and one that leaves a trail on its way up at the right.
+    let effect = |picture: &str| {
+        format!(
+            r#"{{
+  "format": "particle-effect", "version": 1,
+  "emitters": [{{
+    "name": "sign", "rate": 0, "looping": false, "bursts": [{{ "count": 1 }}], "life": 100,
+    "shape": {{ "kind": "sphere", "radius": 0 }}, "speed": 0, "size": 2,
+    "velocity": [[0, 0], [0, 0], [0, 0]],
+    "color_over": [[0, 1, 1, 1, 1]], "look": {{ "picture": "{picture}" }}
+  }}, {{
+    "name": "rocket", "rate": 0, "looping": false, "bursts": [{{ "count": 1 }}], "life": 100,
+    "shape": {{ "kind": "cone", "angle": 0 }}, "speed": 2, "size": 0.4,
+    "color": [0, 0, 4, 1], "color_over": [[0, 1, 1, 1, 1]],
+    "trail": {{ "seconds": 1, "points": 10, "alone": true }}
+  }}]
+}}"#
+        )
+    };
+    let halves: Vec<u8> = (0..64 * 64)
+        .flat_map(|i| match i % 64 < 32 {
+            true => [255, 0, 0, 255],
+            false => [0, 255, 0, 255],
+        })
+        .collect();
+    let halves = mediaio::png::export_rgba_png_bytes(64, 64, &halves).unwrap();
+    folder.write("halves.png", &halves);
+    folder.write("broken.png", b"a picture");
+    let mut capture = SceneCapture::new().unwrap();
+    let mut show = Show::default();
+    let mut look = |picture: &str| {
+        folder.write("sign.bsfx", effect(picture).as_bytes());
+        let level = folder.level(
+            "sign",
+            &[("sign", "sign.bsfx"), ("picture", picture)],
+            "world\n  sky-top 0 0 0\n  sky-horizon 0 0 0\n  sky-ambient 0\n\
+             entity 1 \"Camera\"\n  position 0 0 4\n  camera fov 60 near 0.1 far 100\n\
+             entity 2 \"Sign\"\n  effect sign\n",
+        );
+        let mut game = start(&level);
+        wait(&mut game, 60);
+        show.sync(&game, capture.renderer_mut()).unwrap();
+        let image = show.frame(&game.picture(), 0.0, |frame| capture.capture(frame, 96, 96));
+        let image = image.unwrap();
+        if let Some(folder) = std::env::var_os("FORGE_WORLD_PICTURE") {
+            let png = mediaio::png::export_rgba_png_bytes(96, 96, &image.rgba).unwrap();
+            std::fs::write(std::path::Path::new(&folder).join(picture), png).unwrap();
+        }
+        (image, show.take_notes())
+    };
+    let strong = |pixel: [u8; 3], channel: usize| {
+        let other = (0..3).filter(|c| *c != channel).map(|c| pixel[c]).max();
+        pixel[channel] > 100 && i32::from(pixel[channel]) > 2 * i32::from(other.unwrap())
+    };
+    let (image, notes) = look("halves.png");
+    assert_eq!(notes, [""; 0]);
+    // The sign reaches a metre to each side of the middle, which is about 20 pixels.
+    assert!(strong(image.pixel(34, 60), 0), "{:?}", image.pixel(34, 60));
+    assert!(strong(image.pixel(62, 60), 1), "{:?}", image.pixel(62, 60));
+    // Above the sign only the trail of what flew up.
+    assert!(strong(image.pixel(48, 20), 2), "{:?}", image.pixel(48, 20));
+    assert!(!strong(image.pixel(34, 20), 2));
+    // A picture that cannot be read leaves soft dots, and somebody hears of it.
+    let (image, notes) = look("broken.png");
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("texture `picture`"), "{notes:?}");
+    let [r, g, b] = image.pixel(40, 55);
+    assert!(
+        r > 60 && r.abs_diff(g) < 12 && r.abs_diff(b) < 12,
+        "{r} {g} {b}"
+    );
 }

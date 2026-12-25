@@ -19,6 +19,18 @@ pub const fn prefab_child_id(instance: u64, node: u32) -> u64 {
     PREFAB_CHILD_FLAG | (instance << 16) | node as u64
 }
 
+/// The entity in the file that an entity of the running level comes from: for a prefab child the
+/// copy it belongs to, otherwise itself. `None` for what came into being while the level ran.
+pub const fn entity_in_file(id: u64) -> Option<u64> {
+    if id >= super::FIRST_RUNTIME_ENTITY_ID {
+        None
+    } else if id & PREFAB_CHILD_FLAG != 0 {
+        Some((id & !PREFAB_CHILD_FLAG) >> 16)
+    } else {
+        Some(id)
+    }
+}
+
 /// An entity with its prefab, if any, already applied.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedEntity {
@@ -37,32 +49,8 @@ impl LevelDocument {
     pub fn resolve(&self) -> Result<Vec<ResolvedEntity>, LevelError> {
         self.validate()?;
         let mut out = Vec::with_capacity(self.entities.len());
-        for (&id, entity) in &self.entities {
-            match &entity.content {
-                Content::Own(components) => out.push(ResolvedEntity {
-                    id,
-                    name: entity.name.clone(),
-                    parent: entity.parent,
-                    transform: entity.transform,
-                    components: (**components).clone(),
-                    prefab: None,
-                }),
-                Content::Instance(instance) => {
-                    let placed = self.instantiate(
-                        instance,
-                        id,
-                        &mut |node| prefab_child_id(id, node),
-                        entity.transform,
-                    )?;
-                    out.extend(placed.into_iter().map(|mut part| {
-                        if part.id == id {
-                            part.name.clone_from(&entity.name);
-                            part.parent = entity.parent;
-                        }
-                        part
-                    }));
-                }
-            }
+        for &id in self.entities.keys() {
+            out.extend(self.resolve_one(id)?);
             if out.len() > MAX_RESOLVED_ENTITIES {
                 return Err(LevelError::LimitExceeded(format!(
                     "more than {MAX_RESOLVED_ENTITIES} entities once prefabs are unfolded"
@@ -71,6 +59,34 @@ impl LevelDocument {
         }
         out.sort_unstable_by_key(|entity| entity.id);
         Ok(out)
+    }
+
+    /// What one entity of the file becomes: itself, or its copy of a prefab with the root first.
+    /// The document must be valid.
+    pub fn resolve_one(&self, id: u64) -> Result<Vec<ResolvedEntity>, LevelError> {
+        let entity = self.entities.get(&id);
+        let entity =
+            entity.ok_or_else(|| LevelError::Malformed(format!("there is no entity {id}")))?;
+        let instance = match &entity.content {
+            Content::Own(components) => {
+                return Ok(vec![ResolvedEntity {
+                    id,
+                    name: entity.name.clone(),
+                    parent: entity.parent,
+                    transform: entity.transform,
+                    components: (**components).clone(),
+                    prefab: None,
+                }]);
+            }
+            Content::Instance(instance) => instance,
+        };
+        let child_id = &mut |node| prefab_child_id(id, node);
+        let mut placed = self.instantiate(instance, id, child_id, entity.transform)?;
+        if let Some(root) = placed.first_mut() {
+            root.name.clone_from(&entity.name);
+            root.parent = entity.parent;
+        }
+        Ok(placed)
     }
 
     /// Copies one prefab, root first. The root becomes entity `root`, and `child_id` is asked once
@@ -179,7 +195,38 @@ impl Override {
                 }
             )* };
         }
-        whole!(model Model, collider Collider, light Light, sound Sound, camera Camera, spawn Spawn);
+        // Named one by one, so that a new kind of part cannot be forgotten here.
+        let Components {
+            model: _,
+            collider: _,
+            breakable: _,
+            light: _,
+            effect: _,
+            sound: _,
+            reverb: _,
+            camera: _,
+            walker: _,
+            nav_link: _,
+            nav_volume: _,
+            spawn: _,
+            script: _,
+            tags: _,
+            properties: _,
+        } = wanted;
+        whole!(
+            model Model,
+            collider Collider,
+            breakable Breakable,
+            light Light,
+            effect Effect,
+            sound Sound,
+            reverb Reverb,
+            camera Camera,
+            walker Walker,
+            nav_link NavLink,
+            nav_volume NavVolume,
+            spawn Spawn
+        );
 
         self.params.clear();
         if let Some(new) = &wanted.script {
@@ -213,7 +260,7 @@ impl Override {
         self.set = set;
     }
 
-    fn apply(&self, transform: &mut Transform, components: &mut Components) {
+    pub(super) fn apply(&self, transform: &mut Transform, components: &mut Components) {
         if let Some(position) = self.position {
             transform.translation = Vec3::from_array(position);
         }
@@ -234,11 +281,15 @@ impl Override {
         let set = &self.set;
         replace(&mut components.model, &set.model);
         replace(&mut components.collider, &set.collider);
+        replace(&mut components.breakable, &set.breakable);
         replace(&mut components.light, &set.light);
         replace(&mut components.effect, &set.effect);
         replace(&mut components.sound, &set.sound);
         replace(&mut components.reverb, &set.reverb);
         replace(&mut components.camera, &set.camera);
+        replace(&mut components.walker, &set.walker);
+        replace(&mut components.nav_link, &set.nav_link);
+        replace(&mut components.nav_volume, &set.nav_volume);
         replace(&mut components.spawn, &set.spawn);
         replace(&mut components.script, &set.script);
         components.tags.extend(set.tags.iter().cloned());
@@ -254,11 +305,15 @@ impl Components {
         match kind {
             ComponentKind::Model => self.model = None,
             ComponentKind::Collider => self.collider = None,
+            ComponentKind::Breakable => self.breakable = None,
             ComponentKind::Light => self.light = None,
             ComponentKind::Effect => self.effect = None,
             ComponentKind::Sound => self.sound = None,
             ComponentKind::Reverb => self.reverb = None,
             ComponentKind::Camera => self.camera = None,
+            ComponentKind::Walker => self.walker = None,
+            ComponentKind::NavLink => self.nav_link = None,
+            ComponentKind::NavVolume => self.nav_volume = None,
             ComponentKind::Spawn => self.spawn = None,
             ComponentKind::Script => self.script = None,
             ComponentKind::Tags => self.tags.clear(),

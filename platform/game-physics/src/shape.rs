@@ -14,9 +14,23 @@ pub(crate) fn vec3(v: Vector) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
 }
 
+impl Shape {
+    /// Whether a body can be given this shape at its own size. Points all in a
+    /// line, and some slivers, make no convex hull.
+    pub fn is_usable(&self) -> bool {
+        build(self, Vec3::ONE, true).is_ok()
+    }
+}
+
 pub(crate) fn rotation(q: foundation::quat::Quat) -> Rotation {
     let [x, y, z, w] = q.to_xyzw();
-    Rotation::from_xyzw(x, y, z, w).normalize()
+    let turn = Rotation::from_xyzw(x, y, z, w);
+    // One that came out of a world goes back in bit for bit, so that a loaded game runs like
+    // the saved one.
+    if (turn.length_squared() - 1.0).abs() < 1e-6 {
+        return turn;
+    }
+    turn.normalize()
 }
 
 pub(crate) fn quat(q: Rotation) -> foundation::quat::Quat {
@@ -51,6 +65,28 @@ fn points(source: &[Vec3], scale: Vec3) -> Result<Vec<Vector>, Error> {
         .collect()
 }
 
+fn hull(vertices: &[Vec3], scale: Vec3) -> Result<SharedShape, Error> {
+    SharedShape::convex_hull(&points(vertices, scale)?).ok_or(Error::Invalid("convex hull"))
+}
+
+/// Triangles without volume.
+pub(crate) fn surface(
+    vertices: &[Vec3],
+    indices: &[[u32; 3]],
+    scale: Vec3,
+) -> Result<SharedShape, Error> {
+    let vertices = points(vertices, scale)?;
+    let mut corners = indices.iter().flatten();
+    if corners.any(|&i| i as usize >= vertices.len()) {
+        return Err(Error::Invalid("triangle index"));
+    }
+    // Fixing internal edges stops bodies catching on the seams between
+    // triangles.
+    let flags = TriMeshFlags::FIX_INTERNAL_EDGES;
+    SharedShape::trimesh_with_flags(vertices, indices.to_vec(), flags)
+        .map_err(|_| Error::Invalid("triangle mesh"))
+}
+
 /// Builds the shape at `scale`. `hollow` allows a surface without volume.
 pub(crate) fn build(shape: &Shape, scale: Vec3, hollow: bool) -> Result<SharedShape, Error> {
     let s = Vec3::new(scale.x.abs(), scale.y.abs(), scale.z.abs());
@@ -72,30 +108,11 @@ pub(crate) fn build(shape: &Shape, scale: Vec3, hollow: bool) -> Result<SharedSh
             positive(height * s.y / 2.0)?,
             positive(radius * s.x.max(s.z))?,
         ),
-        Shape::ConvexHull(vertices) => SharedShape::convex_hull(&points(vertices, scale)?)
-            .ok_or(Error::Invalid("convex hull"))?,
-        Shape::TriMesh { vertices, indices } => {
-            let vertices = points(vertices, scale)?;
-            if indices
-                .iter()
-                .flatten()
-                .any(|&i| i as usize >= vertices.len())
-            {
-                return Err(Error::Invalid("triangle index"));
-            }
-            if hollow {
-                // Fixing internal edges stops bodies catching on the seams
-                // between triangles.
-                SharedShape::trimesh_with_flags(
-                    vertices,
-                    indices.clone(),
-                    TriMeshFlags::FIX_INTERNAL_EDGES,
-                )
-                .map_err(|_| Error::Invalid("triangle mesh"))?
-            } else {
-                SharedShape::convex_hull(&vertices).ok_or(Error::Invalid("convex hull"))?
-            }
-        }
+        Shape::ConvexHull(vertices) => hull(vertices, scale)?,
+        Shape::TriMesh { vertices, indices } if hollow => surface(vertices, indices, scale)?,
+        Shape::Mesh(mesh) if hollow => mesh.at(scale)?,
+        Shape::TriMesh { vertices, .. } => hull(vertices, scale)?,
+        Shape::Mesh(mesh) => hull(mesh.vertices(), scale)?,
         Shape::Heightfield {
             heights,
             columns,
@@ -132,7 +149,10 @@ pub(crate) fn build(shape: &Shape, scale: Vec3, hollow: bool) -> Result<SharedSh
             for (position, turn, part) in parts {
                 if matches!(
                     part,
-                    Shape::Compound(_) | Shape::TriMesh { .. } | Shape::Heightfield { .. }
+                    Shape::Compound(_)
+                        | Shape::TriMesh { .. }
+                        | Shape::Mesh(_)
+                        | Shape::Heightfield { .. }
                 ) {
                     return Err(Error::Invalid("compound part"));
                 }
@@ -173,6 +193,17 @@ pub(crate) fn validate(spec: &BodySpec) -> Result<(), Error> {
         && !(mass.is_finite() && mass > 0.0)
     {
         return Err(Error::Invalid("mass"));
+    }
+    let still = [spec.sleep_speed, spec.sleep_after];
+    if still.iter().any(|v| !(v.is_finite() && *v >= 0.0)) {
+        return Err(Error::Invalid("sleep"));
+    }
+    if let Some(frame) = spec.mass_frame {
+        let m = frame.moments;
+        let spread = finite(frame.centre) && finite(m) && m.x > 0.0 && m.y > 0.0 && m.z > 0.0;
+        if !spread || t.scale != Vec3::ONE {
+            return Err(Error::Invalid("mass frame"));
+        }
     }
     Ok(())
 }

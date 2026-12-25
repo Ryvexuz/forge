@@ -1,0 +1,862 @@
+//! Questions about the surface.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+
+use foundation::rng::Rng;
+use foundation::vec::{Vec2, Vec3};
+
+use crate::geom::{closest_on_segment, cross, crossing_on_portal, flat, side};
+use crate::mesh::NavMesh;
+use crate::path::{Hop, NavPoint, Path, PathError, PathPoint, Step, Wall};
+use crate::tile::{PolyRef, Portal, Tile};
+use crate::types::{Filter, usable_point};
+
+/// Polygons a search looks at before it settles for the closest one found.
+const SEARCH_LIMIT: usize = 1 << 19;
+/// How far a path point may stray from the ground before points are added.
+const GROUND_TOLERANCE: f32 = 0.05;
+
+struct Node {
+    poly: PolyRef,
+    parent: u32,
+    hop: Option<Hop>,
+    position: Vec3,
+    cost: f32,
+}
+
+struct Open {
+    total: f32,
+    remaining: f32,
+    order: u32,
+    node: u32,
+    cost: f32,
+}
+
+impl PartialEq for Open {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for Open {}
+impl PartialOrd for Open {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Open {
+    /// Smallest first out of a `BinaryHeap`.
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .total
+            .total_cmp(&self.total)
+            .then(other.remaining.total_cmp(&self.remaining))
+            .then(other.order.cmp(&self.order))
+    }
+}
+
+/// Memory of a search, kept to be used again.
+#[derive(Default)]
+pub(crate) struct Search {
+    nodes: Vec<Node>,
+    /// Looked up, never walked through.
+    index: HashMap<PolyRef, u32>,
+    open: BinaryHeap<Open>,
+}
+
+impl NavMesh {
+    /// The point of the surface closest to `point` within `extent` of it on
+    /// each axis. A polygon under or over the point within a step's height
+    /// counts as distance 0.
+    pub fn nearest(&self, point: Vec3, extent: Vec3, filter: &Filter) -> Option<NavPoint> {
+        if !usable_point(point) || !extent.is_finite() {
+            return None;
+        }
+        let low = point - extent.abs();
+        let high = point + extent.abs();
+        let size = self.tile_size();
+        let first = ((low.x / size).floor() as i64, (low.z / size).floor() as i64);
+        let last = (
+            (high.x / size).floor() as i64,
+            (high.z / size).floor() as i64,
+        );
+        let mut best: Option<((f32, f32), NavPoint)> = None;
+        let mut visit = |slot: u32, tile: &Tile| {
+            for (index, &(min, max)) in tile.bounds.iter().enumerate() {
+                if min.x > high.x
+                    || max.x < low.x
+                    || min.z > high.z
+                    || max.z < low.z
+                    || min.y > high.y
+                    || max.y < low.y
+                    || !filter.allows(tile.data.polys[index].area)
+                {
+                    continue;
+                }
+                let (at, over) = tile.closest(index, point);
+                let off = at - point;
+                if off.x.abs() > extent.x || off.y.abs() > extent.y || off.z.abs() > extent.z {
+                    continue;
+                }
+                let rank = if over {
+                    let beyond = (off.y.abs() - self.shape.max_climb).max(0.0);
+                    (beyond * beyond, off.y.abs())
+                } else {
+                    (off.length_sq(), off.y.abs())
+                };
+                let better = best.as_ref().is_none_or(|(held, _)| {
+                    rank.0
+                        .total_cmp(&held.0)
+                        .then(rank.1.total_cmp(&held.1))
+                        .is_lt()
+                });
+                if better {
+                    best = Some((
+                        rank,
+                        NavPoint {
+                            poly: self.reference(slot, index),
+                            position: at,
+                        },
+                    ));
+                }
+            }
+        };
+        let wide = (last.0 - first.0 + 1).saturating_mul(last.1 - first.1 + 1);
+        if wide > self.coords.len() as i64 {
+            for &slot in self.coords.values() {
+                if let Some(tile) = self.slots[slot as usize].tile.as_ref() {
+                    visit(slot, tile);
+                }
+            }
+        } else {
+            for x in first.0..=last.0 {
+                for z in first.1..=last.1 {
+                    let Some(&slot) = self.coords.get(&(x as i32, z as i32)) else {
+                        continue;
+                    };
+                    if let Some(tile) = self.slots[slot as usize].tile.as_ref() {
+                        visit(slot, tile);
+                    }
+                }
+            }
+        }
+        best.map(|(_, found)| found)
+    }
+
+    /// The reach within which a position counts as being on the surface.
+    pub fn default_extent(&self) -> Vec3 {
+        let across = (self.shape.radius * 2.0).max(self.grid.cell * 4.0);
+        Vec3::new(across, self.shape.height.max(self.shape.max_climb), across)
+    }
+
+    /// The way from `start` to `goal`, both taken to the closest ground.
+    pub fn find_path(&self, start: Vec3, goal: Vec3, filter: &Filter) -> Result<Path, PathError> {
+        let extent = self.default_extent();
+        let start = self
+            .nearest(start, extent, filter)
+            .ok_or(PathError::StartOffMesh)?;
+        let goal = self
+            .nearest(goal, extent, filter)
+            .ok_or(PathError::GoalOffMesh)?;
+        Ok(self.path_between(&mut Search::default(), start, goal, filter))
+    }
+
+    pub(crate) fn path_between(
+        &self,
+        search: &mut Search,
+        start: NavPoint,
+        goal: NavPoint,
+        filter: &Filter,
+    ) -> Path {
+        let (corridor, complete) = self.corridor(search, start, goal, filter);
+        let end = match corridor.last() {
+            Some(last) if !complete => {
+                self.poly(last.poly).map_or(start.position, |(tile, poly)| {
+                    tile.closest(poly, goal.position).0
+                })
+            }
+            _ => goal.position,
+        };
+        let points = self.straight(start.position, end, &corridor, true);
+        Path {
+            points,
+            complete,
+            corridor,
+        }
+    }
+
+    /// The polygons to go through, and whether they end at the goal's.
+    pub(crate) fn corridor(
+        &self,
+        search: &mut Search,
+        start: NavPoint,
+        goal: NavPoint,
+        filter: &Filter,
+    ) -> (Vec<Step>, bool) {
+        let Search { nodes, index, open } = search;
+        nodes.clear();
+        index.clear();
+        open.clear();
+        if self.poly(start.poly).is_none() {
+            return (Vec::new(), false);
+        }
+        let cheapest = filter.cheapest();
+        let remaining = |at: Vec3| at.distance(goal.position);
+        nodes.push(Node {
+            poly: start.poly,
+            parent: u32::MAX,
+            hop: None,
+            position: start.position,
+            cost: 0.0,
+        });
+        index.insert(start.poly, 0);
+        let mut order = 0u32;
+        open.push(Open {
+            total: remaining(start.position) * cheapest,
+            remaining: remaining(start.position),
+            order,
+            node: 0,
+            cost: 0.0,
+        });
+        let mut closest = (remaining(start.position), 0u32);
+        let mut reached = None;
+
+        while let Some(next) = open.pop() {
+            let at = next.node as usize;
+            if next.cost > nodes[at].cost {
+                continue;
+            }
+            let (poly, from, cost, parent) = (
+                nodes[at].poly,
+                nodes[at].position,
+                nodes[at].cost,
+                nodes[at].parent,
+            );
+            if poly == goal.poly {
+                reached = Some(next.node);
+                break;
+            }
+            let Some((tile, number)) = self.poly(poly) else {
+                continue;
+            };
+            let here = filter.cost(tile.data.polys[number].area);
+            let came_from = (parent != u32::MAX && nodes[at].hop.is_none())
+                .then(|| nodes[parent as usize].poly);
+
+            let mut offer = |to: PolyRef, position: Vec3, step_cost: f32, hop: Option<Hop>| {
+                let Some((to_tile, to_number)) = self.poly(to) else {
+                    return;
+                };
+                let area = to_tile.data.polys[to_number].area;
+                if !filter.allows(area) {
+                    return;
+                }
+                let mut total_cost = cost + step_cost;
+                let mut left = remaining(position);
+                if to == goal.poly {
+                    total_cost += left * filter.cost(area);
+                    left = 0.0;
+                }
+                let known = index.get(&to).copied();
+                let node = match known {
+                    Some(node) => {
+                        if total_cost >= nodes[node as usize].cost - 1.0e-4 {
+                            return;
+                        }
+                        let entry = &mut nodes[node as usize];
+                        entry.parent = next.node;
+                        entry.hop = hop;
+                        entry.position = position;
+                        entry.cost = total_cost;
+                        node
+                    }
+                    None => {
+                        if nodes.len() >= SEARCH_LIMIT {
+                            return;
+                        }
+                        let node = nodes.len() as u32;
+                        nodes.push(Node {
+                            poly: to,
+                            parent: next.node,
+                            hop,
+                            position,
+                            cost: total_cost,
+                        });
+                        index.insert(to, node);
+                        node
+                    }
+                };
+                if left < closest.0 {
+                    closest = (left, node);
+                }
+                order += 1;
+                open.push(Open {
+                    total: total_cost + left * cheapest,
+                    remaining: left,
+                    order,
+                    node,
+                    cost: total_cost,
+                });
+            };
+
+            for portal in tile.portals(number) {
+                if Some(portal.to) == came_from {
+                    continue;
+                }
+                let t = crossing_on_portal(portal.right, portal.left, from, goal.position);
+                let entry = portal.right.lerp(portal.left, t);
+                offer(portal.to, entry, from.distance(entry) * here, None);
+            }
+            for end in self.poly_links.get(&poly).into_iter().flatten() {
+                let Some(state) = self.links.get(&end.id) else {
+                    continue;
+                };
+                if !state.enabled || !filter.allows(state.link.area) {
+                    continue;
+                }
+                let (Some(start_end), Some(goal_end)) = (state.ends[0], state.ends[1]) else {
+                    continue;
+                };
+                let (near, far) = if end.forward {
+                    (start_end, goal_end)
+                } else {
+                    (goal_end, start_end)
+                };
+                let step_cost = from.distance(near.1) * here
+                    + near.1.distance(far.1) * filter.cost(state.link.area)
+                    + state.link.extra_cost;
+                let hop = Hop {
+                    link: end.id,
+                    from: near.1,
+                    to: far.1,
+                };
+                offer(far.0, far.1, step_cost, Some(hop));
+            }
+        }
+
+        let complete = reached.is_some();
+        let mut at = reached.unwrap_or(closest.1);
+        let mut corridor = Vec::new();
+        while at != u32::MAX {
+            let node = &nodes[at as usize];
+            corridor.push(Step {
+                poly: node.poly,
+                hop: node.hop,
+            });
+            at = node.parent;
+        }
+        corridor.reverse();
+        (corridor, complete)
+    }
+
+    /// The portal from one polygon of a corridor to the next.
+    pub(crate) fn portal_between(&self, from: PolyRef, to: PolyRef) -> Option<Portal> {
+        let (tile, poly) = self.poly(from)?;
+        tile.portals(poly).iter().copied().find(|p| p.to == to)
+    }
+
+    /// The shortest line from `start` to `end` through the corridor. With
+    /// `ground`, also the points where the surface under a leg bends.
+    pub(crate) fn straight(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        corridor: &[Step],
+        ground: bool,
+    ) -> Vec<PathPoint> {
+        let plain = |position| PathPoint {
+            position,
+            link: None,
+        };
+        let mut points = vec![plain(start)];
+        let mut portals = Vec::new();
+        let mut polys: Vec<PolyRef> = corridor.first().map(|step| step.poly).into_iter().collect();
+        let mut from = start;
+        for pair in corridor.windows(2) {
+            match pair[1].hop {
+                None => {
+                    if let Some(portal) = self.portal_between(pair[0].poly, pair[1].poly) {
+                        portals.push((portal.right, portal.left));
+                        polys.push(pair[1].poly);
+                    }
+                }
+                Some(hop) => {
+                    self.walk_to(from, hop.from, &portals, &polys, ground, &mut points);
+                    if let Some(last) = points.last_mut() {
+                        last.link = Some(hop.link);
+                    }
+                    points.push(plain(hop.to));
+                    from = hop.to;
+                    portals.clear();
+                    polys.clear();
+                    polys.push(pair[1].poly);
+                }
+            }
+        }
+        self.walk_to(from, end, &portals, &polys, ground, &mut points);
+        points
+    }
+
+    /// Adds the way from `from` to `to` through one run of walked polygons.
+    fn walk_to(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        portals: &[(Vec3, Vec3)],
+        polys: &[PolyRef],
+        ground: bool,
+        out: &mut Vec<PathPoint>,
+    ) {
+        let corners = pull(from, to, portals);
+        let mut profile = Vec::new();
+        for pair in corners.windows(2) {
+            let ((from, first), (to, last)) = (pair[0], pair[1]);
+            if flat(from).distance(flat(to)) < 1.0e-4 && (from.y - to.y).abs() < 1.0e-4 {
+                continue;
+            }
+            if ground && !polys.is_empty() {
+                profile.clear();
+                let low = first.saturating_sub(1).min(polys.len() - 1);
+                let high = last.min(polys.len() - 1);
+                for &poly in &polys[low..=high.max(low)] {
+                    self.sample_below(poly, from, to, &mut profile);
+                }
+                profile.sort_by(|a, b| a.0.total_cmp(&b.0));
+                bends(from, to, (0.0, from.y), (1.0, to.y), &profile, out);
+            }
+            out.push(PathPoint {
+                position: to,
+                link: None,
+            });
+        }
+    }
+
+    /// Where the line from `from` to `to` passes over an edge of the polygon's
+    /// triangles: how far along, and how high the ground is there.
+    fn sample_below(&self, poly: PolyRef, from: Vec3, to: Vec3, profile: &mut Vec<(f32, f32)>) {
+        let Some((tile, number)) = self.poly(poly) else {
+            return;
+        };
+        let detail = tile.data.details[number];
+        let start = flat(from);
+        let way = flat(to) - start;
+        for &[a, b, c] in
+            &tile.data.detail_triangles[detail.first as usize..][..detail.count as usize]
+        {
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                let edge = flat(q) - flat(p);
+                let denominator = cross(way, edge);
+                if denominator.abs() < 1.0e-9 {
+                    continue;
+                }
+                let offset = flat(p) - start;
+                let t = cross(offset, edge) / denominator;
+                let u = cross(offset, way) / denominator;
+                if (0.0..=1.0).contains(&u) && t > 1.0e-3 && t < 0.999 {
+                    profile.push((t, p.y + (q.y - p.y) * u));
+                }
+            }
+        }
+    }
+
+    /// Walks in a straight line over the surface from `from` towards `target`.
+    /// Returns what it ran into, if anything, and where it got to.
+    pub fn raycast(
+        &self,
+        from: NavPoint,
+        target: Vec3,
+        filter: &Filter,
+    ) -> (Option<Wall>, NavPoint) {
+        self.walk_line(from, target, filter, &mut Vec::new())
+    }
+
+    /// [`NavMesh::raycast`], listing the polygons walked through.
+    pub(crate) fn walk_line(
+        &self,
+        from: NavPoint,
+        target: Vec3,
+        filter: &Filter,
+        visited: &mut Vec<PolyRef>,
+    ) -> (Option<Wall>, NavPoint) {
+        visited.clear();
+        if self.poly(from.poly).is_none() || !usable_point(target) {
+            let wall = Wall {
+                point: from.position,
+                normal: Vec3::ZERO,
+                fraction: 0.0,
+            };
+            return (Some(wall), from);
+        }
+        let start = flat(from.position);
+        let way = flat(target) - start;
+        let mut current = from.poly;
+        visited.push(current);
+        for _ in 0..16_384 {
+            let Some((tile, poly)) = self.poly(current) else {
+                break;
+            };
+            let count = tile.data.polys[poly].count();
+            // Where the line leaves this polygon.
+            let mut exit = f32::MAX;
+            let mut leaving = [(0.0f32, Vec2::ZERO); 6];
+            for (edge, leaves) in leaving.iter_mut().enumerate().take(count) {
+                let (a, b) = tile.edge(poly, edge);
+                let along = flat(b) - flat(a);
+                let outward = Vec2::new(along.y, -along.x);
+                let speed = outward.dot(way);
+                *leaves = if speed > 1.0e-9 {
+                    let t = outward.dot(flat(a) - start) / speed;
+                    (t, outward)
+                } else {
+                    (f32::MAX, outward)
+                };
+                exit = exit.min(leaves.0);
+            }
+            if exit >= 1.0 {
+                let over = flat(target);
+                let at = Vec3::new(target.x, tile.height(poly, over), target.z);
+                return (
+                    None,
+                    NavPoint {
+                        poly: current,
+                        position: at,
+                    },
+                );
+            }
+            let exit = exit.max(0.0);
+            let point = start + way * exit;
+            // Through a corner more than one edge is left at once; try each.
+            let slack = 1.0e-4 / way.length().max(1.0e-4);
+            let mut next = None;
+            let mut blocked_edge = 0;
+            for (edge, leaves) in leaving.iter().enumerate().take(count) {
+                if leaves.0 > exit + slack {
+                    continue;
+                }
+                blocked_edge = edge;
+                for portal in tile.portals(poly) {
+                    if usize::from(portal.edge) != edge {
+                        continue;
+                    }
+                    let (right, left) = (flat(portal.right), flat(portal.left));
+                    let t = closest_on_segment(right, left, point);
+                    let open = self.poly(portal.to).is_some_and(|(other, number)| {
+                        filter.allows(other.data.polys[number].area)
+                    });
+                    if open && right.lerp(left, t).distance(point) <= 1.0e-3 {
+                        next = Some(portal.to);
+                        break;
+                    }
+                }
+                if next.is_some() {
+                    break;
+                }
+            }
+            match next {
+                Some(to) if !visited.contains(&to) => {
+                    current = to;
+                    visited.push(current);
+                }
+                _ => {
+                    let normal = -leaving[blocked_edge].1.normalize();
+                    let at = Vec3::new(point.x, tile.height(poly, point), point.y);
+                    let wall = Wall {
+                        point: at,
+                        normal: Vec3::new(normal.x, 0.0, normal.y),
+                        fraction: exit,
+                    };
+                    return (
+                        Some(wall),
+                        NavPoint {
+                            poly: current,
+                            position: at,
+                        },
+                    );
+                }
+            }
+        }
+        let wall = Wall {
+            point: from.position,
+            normal: Vec3::ZERO,
+            fraction: 0.0,
+        };
+        (Some(wall), from)
+    }
+
+    /// A point anywhere on the surface, each square metre as likely as any
+    /// other. `None` if there is none that `filter` allows.
+    pub fn random_point(&self, rng: &mut Rng, filter: &Filter) -> Option<NavPoint> {
+        let all = self.coords.values().flat_map(|&slot| {
+            let count = self.slots[slot as usize]
+                .tile
+                .as_ref()
+                .map_or(0, |tile| tile.data.polys.len());
+            (0..count).map(move |poly| (slot, poly))
+        });
+        let polys: Vec<PolyRef> = all.map(|(slot, poly)| self.reference(slot, poly)).collect();
+        self.pick(&polys, rng, filter)
+    }
+
+    /// A point that can be walked to from `from`, at most `radius` metres from
+    /// it as the crow flies.
+    pub fn random_reachable_point(
+        &self,
+        from: NavPoint,
+        radius: f32,
+        rng: &mut Rng,
+        filter: &Filter,
+    ) -> Option<NavPoint> {
+        self.poly(from.poly)?;
+        if radius.is_nan() || radius < 0.0 {
+            return None;
+        }
+        let near = |poly: PolyRef| {
+            self.poly(poly).is_some_and(|(tile, number)| {
+                flat(tile.closest(number, from.position).0).distance(flat(from.position)) <= radius
+            })
+        };
+        let mut seen = HashSet::from([from.poly]);
+        let mut queue = VecDeque::from([from.poly]);
+        let mut reached = Vec::new();
+        while let Some(poly) = queue.pop_front() {
+            reached.push(poly);
+            let Some((tile, number)) = self.poly(poly) else {
+                continue;
+            };
+            let walked = tile.portals(number).iter().map(|p| p.to);
+            let linked = self
+                .poly_links
+                .get(&poly)
+                .into_iter()
+                .flatten()
+                .filter_map(|end| {
+                    let state = self.links.get(&end.id)?;
+                    if !state.enabled || !filter.allows(state.link.area) {
+                        return None;
+                    }
+                    state.ends[usize::from(end.forward)].map(|far| far.0)
+                });
+            for to in walked.chain(linked) {
+                let open = self
+                    .poly(to)
+                    .is_some_and(|(t, n)| filter.allows(t.data.polys[n].area));
+                if open && near(to) && seen.insert(to) {
+                    queue.push_back(to);
+                }
+            }
+        }
+        for _ in 0..32 {
+            let found = self.pick(&reached, rng, filter)?;
+            if flat(found.position).distance(flat(from.position)) <= radius {
+                return Some(found);
+            }
+        }
+        Some(from)
+    }
+
+    /// A point on one of `polys`, chosen by area.
+    fn pick(&self, polys: &[PolyRef], rng: &mut Rng, filter: &Filter) -> Option<NavPoint> {
+        let triangles = |reference: PolyRef| {
+            let found = self
+                .poly(reference)
+                .filter(|(tile, poly)| filter.allows(tile.data.polys[*poly].area));
+            found.into_iter().flat_map(|(tile, poly)| {
+                (2..tile.data.polys[poly].count()).map(move |i| {
+                    let corners = [
+                        flat(tile.corner(poly, 0)),
+                        flat(tile.corner(poly, i - 1)),
+                        flat(tile.corner(poly, i)),
+                    ];
+                    let area = side(corners[0], corners[1], corners[2]).max(0.0);
+                    (tile, poly, corners, f64::from(area))
+                })
+            })
+        };
+        let total: f64 = polys.iter().flat_map(|&p| triangles(p)).map(|t| t.3).sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let mut target = rng.next_f64_unit() * total;
+        for &reference in polys {
+            for (tile, poly, [a, b, c], area) in triangles(reference) {
+                target -= area;
+                if target > 0.0 {
+                    continue;
+                }
+                let root = rng.next_f32_unit().sqrt();
+                let second = rng.next_f32_unit();
+                let at = a * (1.0 - root) + b * (root * (1.0 - second)) + c * (root * second);
+                return Some(NavPoint {
+                    poly: reference,
+                    position: Vec3::new(at.x, tile.height(poly, at), at.y),
+                });
+            }
+        }
+        None
+    }
+
+    /// The stretches of edge within `range` of `at` that cannot be crossed,
+    /// each with the surface on its left.
+    pub(crate) fn walls_near(
+        &self,
+        from: PolyRef,
+        at: Vec3,
+        range: f32,
+        filter: &Filter,
+        walls: &mut Vec<(Vec2, Vec2)>,
+    ) {
+        walls.clear();
+        if self.poly(from).is_none() {
+            return;
+        }
+        let centre = flat(at);
+        let close = |a: Vec2, b: Vec2| {
+            a.lerp(b, closest_on_segment(a, b, centre)).distance(centre) <= range
+        };
+        let mut seen = vec![from];
+        let mut next = 0;
+        while next < seen.len() && seen.len() <= 128 {
+            let poly = seen[next];
+            next += 1;
+            let Some((tile, number)) = self.poly(poly) else {
+                continue;
+            };
+            for edge in 0..tile.data.polys[number].count() {
+                let (a, b) = tile.edge(number, edge);
+                let (a2, b2) = (flat(a), flat(b));
+                if !close(a2, b2) {
+                    continue;
+                }
+                let along = b2 - a2;
+                let length_sq = along.length_sq().max(1.0e-12);
+                // The parts of this edge that lead somewhere.
+                let mut open: [(f32, f32); 8] = [(0.0, 0.0); 8];
+                let mut count = 0;
+                for portal in tile.portals(number) {
+                    if usize::from(portal.edge) != edge {
+                        continue;
+                    }
+                    let allowed = self
+                        .poly(portal.to)
+                        .is_some_and(|(t, n)| filter.allows(t.data.polys[n].area));
+                    if !allowed {
+                        continue;
+                    }
+                    if !seen.contains(&portal.to) {
+                        seen.push(portal.to);
+                    }
+                    if count < open.len() {
+                        let t = |p: Vec3| (flat(p) - a2).dot(along) / length_sq;
+                        open[count] = (t(portal.right), t(portal.left));
+                        count += 1;
+                    }
+                }
+                open[..count].sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut covered = 0.0;
+                for &(low, high) in open[..count].iter().chain([&(1.0, 1.0)]) {
+                    if low - covered > 0.02 {
+                        let (p, q) = (a2 + along * covered, a2 + along * low);
+                        if close(p, q) {
+                            walls.push((p, q));
+                        }
+                    }
+                    covered = f32::max(covered, high);
+                }
+            }
+        }
+    }
+}
+
+/// Adds the points of `profile` (distance along, height) that the straight line
+/// between the ends misses by more than the tolerance.
+fn bends(
+    from: Vec3,
+    to: Vec3,
+    low: (f32, f32),
+    high: (f32, f32),
+    profile: &[(f32, f32)],
+    out: &mut Vec<PathPoint>,
+) {
+    let mut worst = (GROUND_TOLERANCE, None);
+    for (index, &(t, y)) in profile.iter().enumerate() {
+        let span = (high.0 - low.0).max(1.0e-6);
+        let line = low.1 + (high.1 - low.1) * (t - low.0) / span;
+        if (y - line).abs() > worst.0 {
+            worst = ((y - line).abs(), Some(index));
+        }
+    }
+    let Some(index) = worst.1 else {
+        return;
+    };
+    let (t, y) = profile[index];
+    bends(from, to, low, (t, y), &profile[..index], out);
+    let mut position = from.lerp(to, t);
+    position.y = y;
+    out.push(PathPoint {
+        position,
+        link: None,
+    });
+    bends(from, to, (t, y), high, &profile[index + 1..], out);
+}
+
+/// The funnel: keeps the widest view from the last corner through the portals,
+/// and adds a corner where a side of it closes. Returns the corners from
+/// `start` to `end`, each with the number of the portal it is at, counted
+/// from 1.
+fn pull(start: Vec3, end: Vec3, portals: &[(Vec3, Vec3)]) -> Vec<(Vec3, usize)> {
+    let gate = |i: usize| {
+        if i < portals.len() {
+            portals[i]
+        } else {
+            (end, end)
+        }
+    };
+    // Corners, each with the number of the portal it is at.
+    let mut corners: Vec<(Vec3, usize)> = vec![(start, 0)];
+    let (mut apex, mut right, mut left) = (start, start, start);
+    let (mut right_at, mut left_at) = (0, 0);
+    let mut i = 0;
+    let mut turns = 0;
+    while i <= portals.len() {
+        let (new_right, new_left) = gate(i);
+        let same = |a: Vec3, b: Vec3| flat(a).distance(flat(b)) < 1.0e-5;
+        if side(flat(apex), flat(right), flat(new_right)) >= 0.0 {
+            if same(apex, right) || side(flat(apex), flat(left), flat(new_right)) < 0.0 {
+                right = new_right;
+                right_at = i + 1;
+            } else {
+                // The right side crossed the left one: turn at the left.
+                corners.push((left, left_at));
+                apex = left;
+                right = apex;
+                right_at = left_at;
+                i = left_at;
+                turns += 1;
+                if turns > 4 * portals.len() + 8 {
+                    break;
+                }
+                continue;
+            }
+        }
+        if side(flat(apex), flat(left), flat(new_left)) <= 0.0 {
+            if same(apex, left) || side(flat(apex), flat(right), flat(new_left)) > 0.0 {
+                left = new_left;
+                left_at = i + 1;
+            } else {
+                corners.push((right, right_at));
+                apex = right;
+                left = apex;
+                left_at = right_at;
+                i = right_at;
+                turns += 1;
+                if turns > 4 * portals.len() + 8 {
+                    break;
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+    corners.push((end, portals.len() + 1));
+    corners
+}

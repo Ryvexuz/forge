@@ -1,0 +1,513 @@
+//! What a level that says `remember` is like, for the saved game.
+//!
+//! ```text
+//! world "island" {"layers":{"night":false},"next":{"$entity":"1125899906842700"}}
+//! gone 12 57 103
+//! group 20 {"at":{"$vec3":[4,0,1]}}
+//! missing 22
+//! entity 21 {"place":[4,0,1,1,0,0,0,1,1,1],"properties":true}
+//! property 21 "open" true
+//! script 21 812736418273
+//! state 21 "visits" 3
+//! broken 21 90af31bc 4253…
+//! ```
+//!
+//! Lines after `world` belong to that level, those after `group` to that group. Numbers are ids of
+//! entities, a group has that of its outermost one. Only what differs from the level file is there,
+//! so a level that was changed since then still works: what no longer exists is left out.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use foundation::quat::Quat;
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+use game_script::{
+    AnimationRequest, EntityId, GraphValue, KeptScript, ScriptValue, WalkOptions, WalkTarget,
+};
+
+use super::breaking::BrokenState;
+use super::kept::{Kept, Member};
+use super::saves::{line, read_line};
+use super::walk::{GoalTo, WalkGoal};
+
+/// Ids in a line, which keeps the lines readable.
+const IDS: usize = 1_000;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Memory {
+    /// The id of what is spawned next.
+    pub next: EntityId,
+    pub layers: BTreeMap<String, bool>,
+    /// Groups of the level that were destroyed.
+    pub gone: BTreeSet<EntityId>,
+    pub groups: BTreeMap<EntityId, Arc<Kept>>,
+}
+
+impl Memory {
+    pub fn write(&self, level: &str, out: &mut String) -> Result<(), String> {
+        let layers = self.layers.iter();
+        let layers = layers.map(|(name, on)| (name.clone(), ScriptValue::Bool(*on)));
+        let head = map([
+            ("next", Some(ScriptValue::Entity(self.next))),
+            ("layers", Some(ScriptValue::Map(layers.collect()))),
+        ]);
+        let level = ScriptValue::Text(level.to_owned()).to_json()?;
+        *out += &format!("world {level} {}\n", head.to_json()?);
+        ids("gone", &self.gone, out);
+        for (id, kept) in &self.groups {
+            let head = map([
+                ("at", Some(ScriptValue::Vec3(kept.at.to_array()))),
+                ("prefab", kept.prefab.clone().map(ScriptValue::Text)),
+            ]);
+            *out += &format!("group {id} {}\n", head.to_json()?);
+            ids("missing", &kept.missing, out);
+            for (id, one) in &kept.members {
+                *out += &format!("entity {id} {}\n", member(one).to_json()?);
+                for (name, value) in one.properties.iter().flatten() {
+                    *out += &format!("property {id} {}", line(name, value)?);
+                }
+                if let Some(script) = &one.script {
+                    *out += &format!("script {id} {}\n", script.seed);
+                    for (name, value) in &script.state {
+                        *out += &format!("state {id} {}", line(name, value)?);
+                    }
+                }
+                if let Some(broken) = &one.broken {
+                    *out += &format!("broken {id} {} {}\n", broken.recipe, hex(&broken.parts));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn begin(text: &str) -> Result<Self, String> {
+        let mut head = Fields::new(ScriptValue::from_json(text)?)?;
+        let next = match head.take("next") {
+            Some(ScriptValue::Entity(id)) => id,
+            _ => return Err("it does not say `next`".to_owned()),
+        };
+        let layers = match head.take("layers") {
+            Some(ScriptValue::Map(layers)) => layers,
+            _ => return Err("it does not say `layers`".to_owned()),
+        };
+        let layers = layers.into_iter().map(|(name, on)| match on {
+            ScriptValue::Bool(on) => Ok((name, on)),
+            _ => Err(format!("the layer `{name}` is neither on nor off")),
+        });
+        Ok(Self {
+            next,
+            layers: layers.collect::<Result<_, String>>()?,
+            gone: BTreeSet::new(),
+            groups: BTreeMap::new(),
+        })
+    }
+}
+
+/// Puts a level together from its lines.
+#[derive(Debug)]
+pub struct Reader {
+    memory: Memory,
+    /// The group that the lines are about.
+    group: Option<(EntityId, Kept)>,
+}
+
+impl Reader {
+    /// From what follows the name of the level.
+    pub fn new(text: &str) -> Result<Self, String> {
+        Ok(Self {
+            memory: Memory::begin(text)?,
+            group: None,
+        })
+    }
+
+    pub fn end(mut self) -> Memory {
+        self.close();
+        self.memory
+    }
+
+    fn close(&mut self) {
+        if let Some((id, kept)) = self.group.take() {
+            self.memory.groups.insert(id, Arc::new(kept));
+        }
+    }
+
+    /// Takes in a line that belongs to the level.
+    pub fn read(&mut self, line: &str) -> Result<(), String> {
+        let (word, rest) = line.split_once(' ').ok_or("there is only one word")?;
+        let numbers = |rest: &str| rest.split(' ').map(id).collect::<Result<Vec<_>, _>>();
+        if word == "gone" {
+            self.memory.gone.extend(numbers(rest)?);
+            return Ok(());
+        }
+        let (number, text) = rest.split_once(' ').unwrap_or((rest, ""));
+        let number = id(number)?;
+        if word == "group" {
+            self.close();
+            let mut fields = Fields::new(ScriptValue::from_json(text)?)?;
+            let kept = Kept {
+                prefab: fields.read("prefab", text_of)?,
+                at: fields.read("at", vector)?.unwrap_or(Vec3::ZERO),
+                ..Kept::default()
+            };
+            self.group = Some((number, kept));
+            return Ok(());
+        }
+        let (_, kept) = self.group.as_mut().ok_or("it belongs to no group")?;
+        match word {
+            "missing" => kept.missing.extend(numbers(rest)?),
+            "entity" => {
+                let one = read_member(ScriptValue::from_json(text)?)?;
+                kept.members.insert(number, one);
+            }
+            "property" | "state" | "script" | "broken" => {
+                let one = kept.members.get_mut(&number);
+                let one = one.ok_or("it belongs to no entity")?;
+                if word == "script" {
+                    let seed = text.parse().map_err(|_| "it has no number")?;
+                    let state = BTreeMap::new();
+                    one.script = Some(KeptScript { state, seed });
+                    return Ok(());
+                }
+                if word == "broken" {
+                    let (recipe, parts) = text.split_once(' ').ok_or("it has no parts")?;
+                    one.broken = Some(BrokenState {
+                        recipe: recipe.to_owned(),
+                        parts: bytes(parts).ok_or("its parts are damaged")?.into(),
+                    });
+                    return Ok(());
+                }
+                let values = match word {
+                    "state" => one.script.as_mut().map(|script| &mut script.state),
+                    _ => one.properties.as_mut(),
+                };
+                let (name, value) = read_line(text)?;
+                values.ok_or("it is not expected")?.insert(name, value);
+            }
+            _ => return Err(format!("`{word}` is not known")),
+        }
+        Ok(())
+    }
+}
+
+/// Lines with the ids of entities, if there are any.
+fn ids(word: &str, ids: &BTreeSet<EntityId>, out: &mut String) {
+    let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    for ids in ids.chunks(IDS) {
+        *out += &format!("{word} {}\n", ids.join(" "));
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let digit = |half: u8| char::from(b"0123456789abcdef"[usize::from(half)]);
+    let digits = bytes.iter().flat_map(|b| [digit(b >> 4), digit(b & 15)]);
+    digits.collect()
+}
+
+fn bytes(hex: &str) -> Option<Vec<u8>> {
+    let half = |c: u8| char::from(c).to_digit(16);
+    let pairs = hex.as_bytes().chunks(2);
+    let bytes = pairs.map(|pair| match pair {
+        [a, b] => Some((half(*a)? * 16 + half(*b)?) as u8),
+        _ => None,
+    });
+    bytes.collect()
+}
+
+fn id(text: &str) -> Result<EntityId, String> {
+    let number = text.parse();
+    number.map_err(|_| format!("`{text}` is not the number of an entity"))
+}
+
+fn map<const N: usize>(fields: [(&str, Option<ScriptValue>); N]) -> ScriptValue {
+    let fields = fields.into_iter();
+    let fields = fields.filter_map(|(name, value)| Some((name.to_owned(), value?)));
+    ScriptValue::Map(fields.collect())
+}
+
+fn numbers(values: &[f32]) -> ScriptValue {
+    let number = |value: &f32| ScriptValue::Number(f64::from(*value));
+    ScriptValue::List(values.iter().map(number).collect())
+}
+
+fn member(one: &Member) -> ScriptValue {
+    let place = one.place.map(|at| {
+        let mut all = at.translation.to_array().to_vec();
+        let turn = at.rotation;
+        all.extend([turn.w, turn.x, turn.y, turn.z]);
+        all.extend(at.scale.to_array());
+        numbers(&all)
+    });
+    let clip = one.clip.as_ref().map(|clip| {
+        map([
+            ("clip", clip.clip.clone().map(ScriptValue::Text)),
+            ("looping", Some(ScriptValue::Bool(clip.looping))),
+            ("speed", Some(ScriptValue::Number(f64::from(clip.speed)))),
+        ])
+    });
+    let velocity = one.velocity.map(|v| ScriptValue::Vec3(v.to_array()));
+    let values = one.graph_values.iter().filter_map(|(name, value)| {
+        let value = match value {
+            GraphValue::Number(value) => ScriptValue::Number(*value),
+            GraphValue::Switch(value) => ScriptValue::Bool(*value),
+            GraphValue::Trigger => return None,
+        };
+        Some((name.clone(), value))
+    });
+    let values: BTreeMap<_, _> = values.collect();
+    map([
+        ("place", place),
+        ("velocity", velocity),
+        ("clip", clip),
+        (
+            "graph",
+            (!values.is_empty()).then_some(ScriptValue::Map(values)),
+        ),
+        // They follow, and they are all there are.
+        (
+            "properties",
+            one.properties.as_ref().map(|_| ScriptValue::Bool(true)),
+        ),
+        ("walk", one.walk.as_ref().map(walk)),
+    ])
+}
+
+fn walk(goal: &WalkGoal) -> ScriptValue {
+    let (to, away) = match goal.to {
+        GoalTo::Target(WalkTarget::Point(at)) => (ScriptValue::Vec3(at.to_array()), None),
+        GoalTo::Target(WalkTarget::Entity(id)) => (ScriptValue::Entity(id), None),
+        GoalTo::Follow(id, away) => (ScriptValue::Entity(id), Some(away)),
+    };
+    let number = |value: f32| ScriptValue::Number(f64::from(value));
+    map([
+        ("to", Some(to)),
+        ("follow", away.map(number)),
+        ("speed", goal.options.speed.map(number)),
+        ("arrive", goal.options.arrive.map(number)),
+        ("size", goal.options.size.clone().map(ScriptValue::Text)),
+    ])
+}
+
+fn goal(value: ScriptValue) -> Option<WalkGoal> {
+    let mut fields = Fields(table(value)?);
+    let number = |value| match value {
+        ScriptValue::Number(number) if number.is_finite() => Some(number as f32),
+        _ => None,
+    };
+    let away = fields.read("follow", number).ok()?;
+    let to = match (fields.take("to")?, away) {
+        (ScriptValue::Entity(id), Some(away)) => GoalTo::Follow(id, away),
+        (ScriptValue::Entity(id), None) => GoalTo::Target(WalkTarget::Entity(id)),
+        (value, None) => GoalTo::Target(WalkTarget::Point(vector(value)?)),
+        _ => return None,
+    };
+    Some(WalkGoal {
+        to,
+        options: WalkOptions {
+            speed: fields.read("speed", number).ok()?,
+            arrive: fields.read("arrive", number).ok()?,
+            size: fields.read("size", text_of).ok()?,
+        },
+    })
+}
+
+/// The entries of a map, taken one by one.
+struct Fields(BTreeMap<String, ScriptValue>);
+
+impl Fields {
+    fn new(value: ScriptValue) -> Result<Self, String> {
+        match value {
+            ScriptValue::Map(fields) => Ok(Self(fields)),
+            other => Err(format!("{} where a table belongs", other.type_name())),
+        }
+    }
+
+    fn take(&mut self, name: &str) -> Option<ScriptValue> {
+        self.0.remove(name)
+    }
+
+    /// Like [`Self::take`], and turns the value into something else.
+    fn read<T>(
+        &mut self,
+        name: &str,
+        turn: impl FnOnce(ScriptValue) -> Option<T>,
+    ) -> Result<Option<T>, String> {
+        let value = self.take(name);
+        let turned = value.map(|value| turn(value).ok_or_else(|| format!("`{name}` is damaged")));
+        turned.transpose()
+    }
+}
+
+fn text_of(value: ScriptValue) -> Option<String> {
+    match value {
+        ScriptValue::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn table(value: ScriptValue) -> Option<BTreeMap<String, ScriptValue>> {
+    match value {
+        ScriptValue::Map(map) => Some(map),
+        _ => None,
+    }
+}
+
+fn vector(value: ScriptValue) -> Option<Vec3> {
+    match value {
+        ScriptValue::Vec3(v) => Some(Vec3::from_array(v)).filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+fn read_member(value: ScriptValue) -> Result<Member, String> {
+    let mut fields = Fields::new(value)?;
+    let clip = fields.read("clip", |value| {
+        let mut fields = Fields(table(value)?);
+        let number = |value| match value {
+            ScriptValue::Number(number) => Some(number as f32),
+            _ => None,
+        };
+        Some(AnimationRequest {
+            clip: Some(text_of(fields.take("clip")?)?),
+            looping: fields.take("looping")? == ScriptValue::Bool(true),
+            speed: number(fields.take("speed")?)?,
+            blend: 0.0,
+            everyone: true,
+        })
+    })?;
+    let values = fields.read("graph", |value| {
+        let values = table(value)?.into_iter().map(|(name, value)| match value {
+            ScriptValue::Number(value) => Some((name, GraphValue::Number(value))),
+            ScriptValue::Bool(value) => Some((name, GraphValue::Switch(value))),
+            _ => None,
+        });
+        values.collect::<Option<_>>()
+    })?;
+    Ok(Member {
+        place: fields.read("place", place)?,
+        velocity: fields.read("velocity", vector)?,
+        properties: fields.take("properties").map(|_| BTreeMap::new()),
+        script: None,
+        clip,
+        graph_values: values.unwrap_or_default(),
+        owner: None,
+        rules: None,
+        walk: fields.read("walk", goal)?,
+        broken: None,
+    })
+}
+
+fn place(value: ScriptValue) -> Option<Transform> {
+    let ScriptValue::List(list) = value else {
+        return None;
+    };
+    let mut all = [0.0; 10];
+    if list.len() != all.len() {
+        return None;
+    }
+    for (slot, value) in all.iter_mut().zip(list) {
+        match value {
+            ScriptValue::Number(number) if number.is_finite() => *slot = number as f32,
+            _ => return None,
+        }
+    }
+    let [x, y, z, a, b, c, d, i, j, k] = all;
+    Some(Transform::new(
+        Vec3::new(x, y, z),
+        Quat::new(a, b, c, d),
+        Vec3::new(i, j, k),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_world_comes_back_from_its_lines() {
+        let member = Member {
+            place: Some(Transform::new(
+                Vec3::new(0.1, -2.0, 1e-7),
+                Quat::new(0.0, 0.6, 0.0, 0.8),
+                Vec3::ONE,
+            )),
+            velocity: Some(Vec3::new(1.0, 2.0, 3.0)),
+            properties: Some(BTreeMap::from([(
+                "$odd \"name\"".to_owned(),
+                ScriptValue::Entity(7),
+            )])),
+            script: Some(KeptScript {
+                state: BTreeMap::from([("a".to_owned(), ScriptValue::Number(0.1))]),
+                seed: u64::MAX - 1,
+            }),
+            clip: Some(AnimationRequest {
+                clip: Some("open".to_owned()),
+                looping: false,
+                speed: 1.5,
+                blend: 0.0,
+                everyone: true,
+            }),
+            graph_values: BTreeMap::from([
+                ("speed".to_owned(), GraphValue::Number(0.1)),
+                ("sits".to_owned(), GraphValue::Switch(true)),
+            ]),
+            owner: None,
+            rules: None,
+            walk: Some(WalkGoal {
+                to: GoalTo::Follow(9, 2.5),
+                options: WalkOptions {
+                    speed: Some(1.5),
+                    arrive: None,
+                    size: Some("giant".to_owned()),
+                },
+            }),
+            broken: Some(BrokenState {
+                recipe: "90af".to_owned(),
+                parts: (0..=255).collect(),
+            }),
+        };
+        let kept = Kept {
+            prefab: Some("sack".to_owned()),
+            at: Vec3::new(1.0, 0.0, -9000.5),
+            members: BTreeMap::from([(1 << 50, member), (2, Member::default())]),
+            missing: BTreeSet::from([5, 6]),
+        };
+        let memory = Memory {
+            next: (1 << 50) + 9,
+            layers: BTreeMap::from([("night".to_owned(), true)]),
+            gone: (1..2_500).collect(),
+            groups: BTreeMap::from([(1 << 50, Arc::new(kept)), (3, Arc::default())]),
+        };
+        let mut lines = String::new();
+        memory.write("a \"b\"", &mut lines).unwrap();
+        let mut lines = lines.lines();
+        let head = lines.next().unwrap();
+        let head = head.strip_prefix("world \"a \\\"b\\\"\" ").unwrap();
+        let mut again = Reader::new(head).unwrap();
+        for line in lines {
+            again.read(line).unwrap();
+        }
+        assert_eq!(again.end(), memory);
+
+        let mut damaged = Reader::new(head).unwrap();
+        for line in [
+            "gone x",
+            "missing 4",
+            "group 3",
+            "group 3 {\"at\":4}",
+            "group 3 {}",
+            "property 3 \"a\" 1",
+            "entity 3 {\"place\":[1]}",
+            "entity 3 {}",
+            "state 3 \"a\" 1",
+            "script 3 x",
+            "broken 3 90af",
+            "broken 3 90af 4",
+            "broken 3 90af 4x",
+            "other 3",
+        ] {
+            let fine = ["group 3 {}", "entity 3 {}"].contains(&line);
+            assert_eq!(damaged.read(line).is_ok(), fine, "{line}");
+        }
+    }
+}

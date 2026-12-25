@@ -2,18 +2,25 @@
 //! play. The renderer takes the look of it from the same [`Model::document`].
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::path::Path;
 use std::sync::Arc;
 
 use animation_core::animator::Animator;
 use animation_core::clip::blend_poses;
+use animation_core::feet::{Feet, Footing};
 use animation_core::figure::Figure;
 use animation_core::graph::AnimGraph;
 use animation_core::graph_def::GraphDef;
 use animation_core::math::Mat4;
 use animation_core::skeleton::Pose;
+use foundation::json::{JsonValue, parse_json};
 use foundation::vec::Vec3;
+use game_physics::Mesh;
 use game_script::GraphValue;
 use scene::gltf::{GlbDocument, import_gltf_file};
+
+use super::breaking::Pieces;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Triangles {
@@ -28,9 +35,12 @@ pub struct Rig(Figure);
 #[derive(Debug)]
 pub struct Model {
     pub document: GlbDocument,
-    pub triangles: Triangles,
+    /// All of its triangles, to collide with.
+    pub solid: Arc<Mesh>,
     /// `None` if nothing in the file moves.
     pub rig: Option<Arc<Rig>>,
+    /// For a model that was cut: what its joints are.
+    pub pieces: Option<Pieces>,
 }
 
 impl Model {
@@ -68,18 +78,143 @@ impl Model {
                     .extend(corners.map(|corner| corner.map(|index| first + index)));
             }
         }
+        let Triangles { vertices, indices } = triangles;
         document.skin_moving_parts();
         let rig = Figure::from_gltf(&document).map_err(|e| e.to_string())?;
         Ok(Self {
             document,
-            triangles,
+            solid: Arc::new(Mesh::new(vertices, indices)),
             rig: rig.map(|figure| Arc::new(Rig(figure))),
+            pieces: None,
         })
     }
+
+    /// Something that nothing collides with.
+    pub(super) fn to_look_at(document: GlbDocument) -> Self {
+        Self {
+            document,
+            solid: Arc::new(Mesh::new(Vec::new(), Vec::new())),
+            rig: None,
+            pieces: None,
+        }
+    }
+
+    /// Roughly what it takes in memory, with its pictures as they are in the file.
+    pub fn bytes(&self) -> usize {
+        fn of<T>(list: &[T]) -> usize {
+            size_of_val(list)
+        }
+        let parts = self
+            .document
+            .meshes
+            .iter()
+            .flat_map(|mesh| &mesh.primitives);
+        let parts = parts.map(|part| {
+            let targets = part.morph_targets.iter();
+            let targets = targets.map(|t| of(&t.positions) + of(&t.normals) + of(&t.tangents));
+            of(&part.positions)
+                + of(&part.normals)
+                + of(&part.texcoords)
+                + of(&part.texcoords_1)
+                + of(&part.colors)
+                + of(&part.tangents)
+                + of(&part.joints)
+                + of(&part.weights)
+                + of(&part.indices)
+                + targets.sum::<usize>()
+        });
+        let images = self.document.images.iter().map(|image| image.data.len());
+        let solid = of(self.solid.vertices()) + of(self.solid.indices());
+        // The pieces hold about the same once more, and hulls to collide with.
+        let twice = if self.pieces.is_some() { 2 } else { 1 };
+        parts.sum::<usize>() * twice + images.sum::<usize>() + solid
+    }
+}
+
+/// How far a model file reaches from its origin at most. This reads only the description at the
+/// beginning of the file and does not check it.
+pub fn size_of_file(path: &Path) -> Option<f32> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut start = [0; 20];
+    file.read_exact(&mut start).ok()?;
+    let mut text = Vec::new();
+    if start.starts_with(b"glTF") {
+        let length = u32::from_le_bytes(start[12..16].try_into().ok()?);
+        file.take(u64::from(length)).read_to_end(&mut text).ok()?;
+    } else {
+        text.extend(start);
+        file.read_to_end(&mut text).ok()?;
+    }
+    let json = parse_json(std::str::from_utf8(&text).ok()?).ok()?;
+    let list = |key: &str| json.get(key).and_then(JsonValue::as_array).unwrap_or(&[]);
+    let numbers = |value: Option<&JsonValue>| -> Vec<f64> {
+        let list = value.and_then(JsonValue::as_array).unwrap_or(&[]);
+        list.iter().filter_map(JsonValue::as_f64).collect()
+    };
+    let index = |value: Option<&JsonValue>| value.and_then(JsonValue::as_f64).map(|n| n as usize);
+    let length = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let accessors = list("accessors");
+    let meshes: Vec<f64> = (list("meshes").iter())
+        .map(|mesh| {
+            let parts = mesh.get("primitives").and_then(JsonValue::as_array);
+            let corners = parts.unwrap_or(&[]).iter().filter_map(|part| {
+                let positions = index(part.get("attributes")?.get("POSITION"))?;
+                let positions = accessors.get(positions)?;
+                let ends = ["min", "max"].map(|end| numbers(positions.get(end)));
+                let far = ends[0]
+                    .iter()
+                    .zip(&ends[1])
+                    .map(|(a, b)| a.abs().max(b.abs()));
+                Some(length(&far.collect::<Vec<_>>()))
+            });
+            corners.fold(0.0, f64::max)
+        })
+        .collect();
+    let nodes = list("nodes");
+    // Children may come before their parents, so this goes on until nothing grows any more.
+    let mut reach = vec![0.0; nodes.len()];
+    for _ in 0..nodes.len().min(64) {
+        let mut grows = false;
+        for (at, node) in nodes.iter().enumerate() {
+            let below = numbers(node.get("children")).into_iter();
+            let below = below.filter_map(|child| reach.get(child as usize).copied());
+            let own = index(node.get("mesh")).and_then(|mesh| meshes.get(mesh).copied());
+            let far = below.chain(own).fold(0.0, f64::max);
+            let matrix = numbers(node.get("matrix"));
+            let (scale, away) = if let [columns @ .., _, _, _, _] = matrix.as_slice()
+                && matrix.len() == 16
+            {
+                let scales = columns.chunks(4).map(|column| length(&column[..3]));
+                (scales.fold(0.0, f64::max), length(&matrix[12..15]))
+            } else {
+                let scale = numbers(node.get("scale")).into_iter().map(f64::abs);
+                let scale = scale.reduce(f64::max).unwrap_or(1.0);
+                (scale, length(&numbers(node.get("translation"))))
+            };
+            let new = far * scale + away;
+            grows |= new > reach[at];
+            reach[at] = new;
+        }
+        if !grows {
+            break;
+        }
+    }
+    let far = reach.into_iter().fold(0.0, f64::max);
+    Some(far as f32).filter(|far| far.is_finite())
 }
 
 /// Rows of an affine matrix.
 pub type Rows = [[f32; 4]; 3];
+
+/// How a model stands in one picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownPose {
+    /// For each joint of each skin of the document, the matrix that takes the model at rest to
+    /// where it is now.
+    pub joints: Vec<Rows>,
+    /// How much there is of each shape, see [`GlbDocument::morph_slots`].
+    pub shapes: Vec<f32>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Playing {
@@ -109,6 +244,8 @@ struct Running {
     before: Pose,
     /// Events that scripts have not heard of yet.
     events: Vec<GraphEvent>,
+    /// The ground under each foot of the graph, after the step before the last and after the last.
+    ground: Vec<[Footing; 2]>,
 }
 
 /// Something that a clip of an animation graph marks, such as a foot on the ground.
@@ -126,6 +263,9 @@ pub struct Animation {
     /// What it takes over from, seconds since then, and how long that takes.
     from: Option<(Motion, f64, f64)>,
     graph: Option<Box<Running>>,
+    /// Shapes that scripts have taken over from the clips, by their place in the figure: how much
+    /// of each there was after the step before, and is now.
+    shapes: BTreeMap<usize, [f32; 2]>,
 }
 
 impl std::fmt::Debug for Animation {
@@ -151,16 +291,30 @@ impl Animation {
             now: Motion::Clip(now),
             from: None,
             graph: None,
+            shapes: BTreeMap::new(),
         })
+    }
+
+    /// Stays as the file has it, for models of which only shapes change.
+    pub fn still(rig: Arc<Rig>) -> Self {
+        Self {
+            rig,
+            now: Motion::Graph,
+            from: None,
+            graph: None,
+            shapes: BTreeMap::new(),
+        }
     }
 
     /// Follows an animation graph that was made for the same skeleton.
     pub fn with_graph(rig: Arc<Rig>, graph: Arc<AnimGraph>) -> Result<Self, String> {
+        let feet = graph.feet().map_or(0, Feet::len);
         let mut animator = Animator::new(graph);
         // The first picture shows the beginning and not the skeleton at rest.
         animator.update(0.0).map_err(|e| e.to_string())?;
         let mut running = Box::new(Running {
             before: animator.pose().clone(),
+            ground: vec![[Footing::LEVEL; 2]; feet],
             animator,
             events: Vec::new(),
         });
@@ -170,6 +324,7 @@ impl Animation {
             now: Motion::Graph,
             from: None,
             graph: Some(running),
+            shapes: BTreeMap::new(),
         })
     }
 
@@ -263,6 +418,12 @@ impl Animation {
         done
     }
 
+    /// Whether it has an animation graph with a value of this name.
+    pub fn has_value(&self, name: &str) -> bool {
+        let graph = self.graph.as_ref();
+        graph.is_some_and(|graph| graph.animator.graph().param(name).is_some())
+    }
+
     /// Gives the graph a value. It says what a graph has if the name or the type is wrong.
     pub fn set(&mut self, name: &str, value: GraphValue) -> Result<(), String> {
         let graph = self.graph.as_mut().ok_or("it has no animation graph")?;
@@ -275,6 +436,59 @@ impl Animation {
             GraphValue::Trigger => animator.set_trigger(id),
         }
         .map_err(|e| e.to_string())
+    }
+
+    /// Sets how much there is of a shape, whatever is played, or gives it back with `None`.
+    pub fn set_shape(&mut self, name: &str, weight: Option<f32>) -> Result<(), String> {
+        let named = self.rig.0.shapes().enumerate();
+        let slots: Vec<usize> = named.filter(|(_, n)| *n == name).map(|(i, _)| i).collect();
+        if slots.is_empty() {
+            let mut names: Vec<_> = self.rig.0.shapes().map(|n| format!("`{n}`")).collect();
+            names.sort_unstable();
+            names.dedup();
+            return Err(match names.len() {
+                0 => "its model has no shapes".to_owned(),
+                _ => format!("its model has no shape `{name}`, only {}", names.join(", ")),
+            });
+        }
+        for slot in slots {
+            match weight {
+                Some(weight) => {
+                    let known = self.shapes.entry(slot).or_insert([weight; 2]);
+                    known[1] = weight;
+                }
+                None => {
+                    self.shapes.remove(&slot);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How much there is of each shape, by name. Of several with one name the first counts.
+    pub fn shapes(&self) -> BTreeMap<&str, f32> {
+        let mut out = BTreeMap::new();
+        for (name, weight) in self.rig.0.shapes().zip(self.weights(&self.pose(1.0), 1.0)) {
+            out.entry(name).or_insert(weight);
+        }
+        out
+    }
+
+    /// What scripts set from now on belongs to the next step.
+    pub fn begin_step(&mut self) {
+        for weight in self.shapes.values_mut() {
+            weight[0] = weight[1];
+        }
+    }
+
+    fn weights(&self, pose: &Pose, part: f32) -> Vec<f32> {
+        let mut out = self.rig.0.shape_weights(pose);
+        for (slot, [before, now]) in &self.shapes {
+            if let Some(weight) = out.get_mut(*slot) {
+                *weight = before + (now - before) * part;
+            }
+        }
+        out
     }
 
     /// Events since this was last asked.
@@ -299,6 +513,13 @@ impl Animation {
     /// The state that a machine of the graph is in or going to.
     pub fn state(&self, machine: &str) -> Option<&str> {
         self.graph.as_ref()?.animator.state(machine)
+    }
+
+    /// Every state that still shows in a machine of the graph, the oldest first, with its share
+    /// and how far it is in its cycle.
+    pub fn blending(&self, machine: &str) -> Vec<(&str, f64, f64)> {
+        let graph = self.graph.as_ref();
+        graph.map_or_else(Vec::new, |graph| graph.animator.blending(machine).collect())
     }
 
     /// Whether [`Self::play`] would only go on with what plays already.
@@ -351,15 +572,63 @@ impl Animation {
         }
     }
 
-    /// For each joint of each skin of the document, the matrix that takes the model at rest to where it is now.
-    /// `part` is as in [`Self::pose`].
-    pub fn joints(&self, part: f32) -> Vec<Rows> {
+    pub fn has_feet(&self) -> bool {
+        self.graph
+            .as_ref()
+            .is_some_and(|graph| !graph.ground.is_empty())
+    }
+
+    /// Where the feet are on level ground, in the space of the figure, and how far up and down
+    /// each can go.
+    pub fn feet(&self) -> Vec<(Vec3, f32)> {
+        let feet = self.graph.as_ref().and_then(|g| g.animator.graph().feet());
+        let spots = feet.map(|feet| {
+            let above = self.rig.0.above(feet.hips());
+            feet.spots(&self.rig.0.skeleton, above, &self.pose(1.0))
+        });
+        let spots = spots.and_then(Result::ok).unwrap_or_default().into_iter();
+        let spot = |(at, reach): (animation_core::math::Vec3, f64)| {
+            let at = at.to_array().map(|v| v as f32);
+            (Vec3::from_array(at), reach as f32)
+        };
+        spots.map(spot).collect()
+    }
+
+    /// Lets the feet go a part of the way to the ground under them. Without any the figure is in
+    /// the air.
+    pub fn follow_ground(&mut self, ground: &[Footing], part: f64) {
+        let feet = self.graph.iter_mut().flat_map(|graph| &mut graph.ground);
+        for (foot, now) in feet.enumerate() {
+            let to = ground.get(foot).copied().unwrap_or(Footing::LEVEL);
+            now[0] = now[1];
+            now[1] = now[0].toward(to, part);
+            if now[1].lift.abs() < 1e-4 && now[1].normal.y > 0.999_999 {
+                now[1] = Footing::LEVEL;
+            }
+        }
+    }
+
+    /// What the renderer needs to know. `part` is as in [`Self::pose`].
+    pub fn shown(&self, part: f32) -> ShownPose {
+        let mut pose = self.pose(part);
+        if let Some(graph) = &self.graph
+            && let Some(feet) = graph.animator.graph().feet()
+        {
+            let ground = graph.ground.iter();
+            let ground: Vec<_> = ground.map(|[a, b]| a.toward(*b, part.into())).collect();
+            // They were counted when the graph began.
+            let above = self.rig.0.above(feet.hips());
+            let _ = feet.place(&self.rig.0.skeleton, above, &mut pose, &ground);
+        }
         // A pose always has the joints of its skeleton.
-        let all = self.rig.0.skin_matrices(&self.pose(part));
+        let all = self.rig.0.skin_matrices(&pose);
         let rows = |m: Mat4| {
             std::array::from_fn(|row| std::array::from_fn(|column| m.cols[column][row] as f32))
         };
-        all.unwrap_or_default().into_iter().map(rows).collect()
+        ShownPose {
+            joints: all.unwrap_or_default().into_iter().map(rows).collect(),
+            shapes: self.weights(&pose, part),
+        }
     }
 }
 
@@ -411,6 +680,18 @@ impl Rig {
     /// The names of the clips, in the order of the file.
     pub fn clip_names(&self) -> Vec<String> {
         self.0.clips.iter().map(|clip| clip.name.clone()).collect()
+    }
+
+    /// Seconds.
+    pub fn clip_length(&self, clip: &str) -> Option<f64> {
+        let clip = self.0.clips.iter().find(|known| known.name == clip)?;
+        Some(clip.duration)
+    }
+
+    /// The names of the joints, each after the one it hangs on.
+    pub fn joint_names(&self) -> impl Iterator<Item = &str> {
+        let joints = self.0.skeleton.joints.iter();
+        joints.map(|joint| joint.name.as_str())
     }
 
     fn find(&self, clip: &str) -> Result<usize, String> {

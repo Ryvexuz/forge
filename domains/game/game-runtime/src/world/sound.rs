@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::{EntityId, MusicRequest, SoundRequest, StingerRequest};
 use live_link::level_document::Sound;
@@ -16,6 +17,8 @@ pub struct Voice {
     pub sound: String,
     /// `None` plays it everywhere at the same volume.
     pub at: Option<Vec3>,
+    /// Where the front of its entity points, for events that are louder on one side.
+    pub facing: Vec3,
     /// Entity this sound is attached to (used for occlusion ignore & tracking).
     pub entity: Option<EntityId>,
     /// Distance in metres at which it falls silent, for sounds with a place.
@@ -34,7 +37,8 @@ pub struct Voice {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SoundCommand {
     Start(u64, Voice),
-    Move(u64, Vec3),
+    /// The new place, and where the front of the entity points.
+    Move(u64, Vec3, Vec3),
     Stop(u64),
     StopFade(u64, f32),
     SetParam {
@@ -63,6 +67,14 @@ pub enum SoundCommand {
     StopAll,
 }
 
+/// A place and where the front points.
+type Spot = (Vec3, Vec3);
+
+/// Where an entity is and where its front points.
+pub fn spot(of: &Transform) -> Spot {
+    (of.translation, of.rotation.rotate_vec(-Vec3::Z))
+}
+
 #[derive(Debug)]
 pub struct Sounds {
     /// Handles never come back, not even in the next level.
@@ -70,7 +82,7 @@ pub struct Sounds {
     /// Deterministic base seed inherited from the game's seed.
     seed: u64,
     /// Sounds attached to an entity (component `sound` or `audio.post(..., { on = entity })`).
-    attached: BTreeMap<u64, (EntityId, Option<Vec3>)>,
+    attached: BTreeMap<u64, (EntityId, Option<Spot>)>,
     commands: Vec<SoundCommand>,
 }
 
@@ -88,10 +100,6 @@ impl Sounds {
             attached: BTreeMap::new(),
             commands: Vec::new(),
         }
-    }
-
-    pub fn set_seed(&mut self, seed: u64) {
-        self.seed = seed;
     }
 
     pub fn restart(&mut self) {
@@ -131,15 +139,14 @@ impl Sounds {
         self.last
     }
 
-    pub fn play(&mut self, request: SoundRequest, entity_pos: Option<Vec3>) -> u64 {
-        let at = match (request.on, entity_pos, request.at) {
-            (Some(_), Some(pos), _) => Some(pos),
-            (_, _, at) => at,
-        };
+    pub fn play(&mut self, request: SoundRequest, of: Option<&Transform>) -> u64 {
+        let of = of.filter(|_| request.on.is_some()).map(spot);
+        let spot = of.or(request.at.map(|at| (at, -Vec3::Z)));
         let entity = request.on;
         let handle = self.start(Voice {
             sound: request.sound,
-            at,
+            at: spot.map(|(at, _)| at),
+            facing: spot.map_or(-Vec3::Z, |(_, facing)| facing),
             entity,
             range: SCRIPT_RANGE,
             volume: request.volume,
@@ -150,18 +157,20 @@ impl Sounds {
             seed: request.seed,
         });
         if let Some(entity) = entity {
-            self.attached.insert(handle, (entity, at));
+            self.attached.insert(handle, (entity, spot));
         }
         handle
     }
 
     /// Starts the sound component of an entity.
-    pub fn carry(&mut self, entity: EntityId, sound: &Sound, at: Vec3) {
+    pub fn carry(&mut self, entity: EntityId, sound: &Sound, of: &Transform) {
+        let (at, facing) = spot(of);
         let at = (sound.range > 0.0).then_some(at);
         let name = sound.event.clone().unwrap_or_else(|| sound.asset.clone());
         let handle = self.start(Voice {
             sound: name,
             at,
+            facing,
             entity: Some(entity),
             range: sound.range,
             volume: sound.volume,
@@ -171,7 +180,8 @@ impl Sounds {
             states: Vec::new(),
             seed: 0,
         });
-        self.attached.insert(handle, (entity, at));
+        let spot = at.map(|at| (at, facing));
+        self.attached.insert(handle, (entity, spot));
     }
 
     pub fn stop(&mut self, handle: u64, fade: Option<f32>) {
@@ -231,13 +241,13 @@ impl Sounds {
     }
 
     /// Moves attached sounds to where their entities are and hands out everything since last time.
-    pub fn take(&mut self, place: impl Fn(EntityId) -> Option<Vec3>) -> Vec<SoundCommand> {
-        for (&handle, (entity, at)) in &mut self.attached {
-            if let (Some(old), Some(new)) = (*at, place(*entity))
+    pub fn take(&mut self, place: impl Fn(EntityId) -> Option<Transform>) -> Vec<SoundCommand> {
+        for (&handle, (entity, known)) in &mut self.attached {
+            if let (Some(old), Some(new)) = (*known, place(*entity).as_ref().map(spot))
                 && old != new
             {
-                *at = Some(new);
-                self.commands.push(SoundCommand::Move(handle, new));
+                *known = Some(new);
+                self.commands.push(SoundCommand::Move(handle, new.0, new.1));
             }
         }
         std::mem::take(&mut self.commands)
@@ -246,6 +256,8 @@ impl Sounds {
 
 #[cfg(test)]
 mod tests {
+    use foundation::quat::Quat;
+
     use super::*;
 
     #[test]
@@ -260,24 +272,33 @@ mod tests {
             looping: true,
             autoplay: true,
         };
-        sounds.carry(7, &hum, Vec3::ZERO);
-        let commands = sounds.take(|_| Some(Vec3::ZERO));
+        let here = Transform::IDENTITY;
+        let there = Transform::new(Vec3::X, Quat::IDENTITY, Vec3::ONE);
+        let right = Quat::from_axis_angle(Vec3::Y, -std::f32::consts::FRAC_PI_2);
+        let turned = Transform::new(Vec3::X, right, Vec3::ONE);
+        sounds.carry(7, &hum, &here);
+        let commands = sounds.take(|_| Some(here));
         let [SoundCommand::Start(handle, voice)] = commands.as_slice() else {
             panic!("{commands:?}");
         };
         assert_eq!((voice.range, voice.at), (8.0, Some(Vec3::ZERO)));
         assert_eq!(
-            sounds.take(|_| Some(Vec3::X)),
-            [SoundCommand::Move(*handle, Vec3::X)]
+            sounds.take(|_| Some(there)),
+            [SoundCommand::Move(*handle, Vec3::X, -Vec3::Z)]
         );
-        assert_eq!(sounds.take(|_| Some(Vec3::X)), []);
+        assert_eq!(sounds.take(|_| Some(there)), []);
+        let commands = sounds.take(|_| Some(turned));
+        let [SoundCommand::Move(_, Vec3::X, facing)] = commands.as_slice() else {
+            panic!("{commands:?}");
+        };
+        assert!((*facing - Vec3::X).length() < 1e-6, "{facing:?}");
         sounds.entity_gone(7);
         assert_eq!(sounds.take(|_| None), [SoundCommand::Stop(*handle)]);
 
         let everywhere = Sound { range: 0.0, ..hum };
-        sounds.carry(8, &everywhere, Vec3::ZERO);
-        assert_eq!(sounds.take(|_| Some(Vec3::X)).len(), 1);
+        sounds.carry(8, &everywhere, &here);
+        assert_eq!(sounds.take(|_| Some(there)).len(), 1);
         sounds.restart();
-        assert_eq!(sounds.take(|_| Some(Vec3::ZERO)), [SoundCommand::StopAll]);
+        assert_eq!(sounds.take(|_| Some(here)), [SoundCommand::StopAll]);
     }
 }

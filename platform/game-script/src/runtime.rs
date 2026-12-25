@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::time::Duration;
 
 use foundation::hash::Fnv1a64Hasher;
 use foundation::native::validate_relative_path;
@@ -13,6 +14,7 @@ use crate::api::{entity, entity_or_nil, from_lua, kind, to_lua, vector};
 use crate::fault::{Fault, FaultKind};
 use crate::host::{EntityId, GameHost, LogLevel, ScriptBinding};
 use crate::interface::Handler;
+use crate::nav::WalkEvent;
 use crate::net::{self, Audience, Call, NetDeclaration, PlayerId};
 use crate::shared::{Action, Loading, Phase, ScriptLimits, Shared, Timer};
 use crate::value::ScriptValue;
@@ -72,6 +74,16 @@ impl ContactKind {
     }
 }
 
+/// What is left of a script while its entity is not loaded. A script that keeps nothing with
+/// `persist` and has no `on_return` leaves nothing and starts anew.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeptScript {
+    /// The `persist` table.
+    pub state: BTreeMap<String, ScriptValue>,
+    /// Where the random numbers go on.
+    pub seed: u64,
+}
+
 /// What a hot reload did.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ReloadReport {
@@ -117,8 +129,11 @@ struct Instance {
     params: BTreeMap<String, ScriptValue>,
     hooks: Hooks,
     persisted: Option<Table>,
-    /// State saved from a stopped script, for the day a reload repairs it.
+    /// State saved from a stopped script, for the day a reload repairs it, or from before the
+    /// entity was put away.
     kept: Option<BTreeMap<String, ScriptValue>>,
+    /// It was there before, so it has `on_return` instead of `start`.
+    returns: bool,
     started: bool,
     stopped: bool,
     rng: Rng,
@@ -135,6 +150,19 @@ enum Ran {
     Skipped,
     Fine,
     Failed(Box<Fault>),
+}
+
+/// Calls and time by script and hook.
+type Costs = BTreeMap<(Rc<str>, &'static str), (u32, Duration)>;
+
+/// What one hook of one script cost, all entities together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptCost {
+    pub script: String,
+    /// Such as `fixed_update`, `event`, `timer` or `call`.
+    pub hook: &'static str,
+    pub calls: u32,
+    pub time: Duration,
 }
 
 /// Runs scripts for one game world.
@@ -158,6 +186,8 @@ pub struct ScriptRuntime {
     call_work: BTreeMap<PlayerId, u32>,
     /// Warnings already logged, so that a thousand copies of a script log each one once.
     warned: BTreeSet<String>,
+    /// By script and hook, while somebody wants to know.
+    costs: Option<Costs>,
     /// Compiles files without running them.
     checker: Lua,
     seed: u64,
@@ -178,6 +208,7 @@ impl ScriptRuntime {
             arrivals: Vec::new(),
             call_work: BTreeMap::new(),
             warned: BTreeSet::new(),
+            costs: None,
             checker: Lua::new(),
             seed,
         }
@@ -295,8 +326,11 @@ impl ScriptRuntime {
             report.scripts.push(script.to_string());
             for (id, loaded) in entities {
                 report.dropped_state.extend(loaded.dropped.iter().cloned());
-                self.shared.timers.borrow_mut().remove_entity(id);
-                self.shared.screens.borrow_mut().leave(id);
+                (self.shared.timers.borrow_mut()).remove_entities(&BTreeSet::from([id]));
+                self.shared
+                    .screens
+                    .borrow_mut()
+                    .leave(&BTreeSet::from([id]));
                 self.install(id, loaded);
                 reloaded.insert(id);
             }
@@ -333,6 +367,7 @@ impl ScriptRuntime {
                 hooks: Hooks::default(),
                 persisted: None,
                 kept: None,
+                returns: false,
                 started: false,
                 stopped: false,
                 rng: Rng::from_seed(streams.next_u64()),
@@ -343,20 +378,71 @@ impl ScriptRuntime {
         );
     }
 
-    /// Takes the script of an entity away without running `on_destroy`.
-    pub fn detach(&mut self, entity: EntityId) {
-        self.instances.remove(&entity);
-        self.waiting.remove(&entity);
-        self.forget(entity);
+    /// Takes the scripts of entities away that will come back, without `on_destroy`. Timers and
+    /// tasks end. Returns what [`Self::bring_back`] needs.
+    pub fn put_away(&mut self, entities: &[EntityId]) -> BTreeMap<EntityId, KeptScript> {
+        let mut out = BTreeMap::new();
+        let mut had = BTreeSet::new();
+        for id in entities {
+            if let Some(kept) = self.kept(*id) {
+                out.insert(*id, kept);
+            }
+            self.waiting.remove(id);
+            if self.instances.remove(id).is_some() {
+                had.insert(*id);
+            }
+        }
+        self.forget_all(&had);
+        out
     }
 
-    /// Drops what the interpreters share about an entity.
-    fn forget(&self, entity: EntityId) {
-        self.shared.timers.borrow_mut().remove_entity(entity);
-        self.shared.screens.borrow_mut().leave(entity);
-        self.shared.nets.borrow_mut().remove(&entity);
+    /// What [`Self::put_away`] would return for an entity, for a saved game.
+    pub fn kept(&self, entity: EntityId) -> Option<KeptScript> {
+        let state = self.state_map(entity).map(|(state, _)| state);
+        let instance = self.instances.get(&entity)?;
+        // One that has not run yet starts as if nothing had been, unless it was there before.
+        let new = self.waiting.contains(&entity) && !instance.returns;
+        if new || (state.is_none() && instance.hooks.get("on_return").is_none()) {
+            return None;
+        }
+        Some(KeptScript {
+            state: state.unwrap_or_default(),
+            seed: instance.rng.clone().next_u64(),
+        })
+    }
+
+    /// Like [`Self::attach`], for an entity that was put away. The body of the script runs with
+    /// what `persist` kept, and then `on_return` in place of `start`, if there is one.
+    pub fn bring_back(&mut self, entity: EntityId, binding: ScriptBinding, kept: KeptScript) {
+        self.attach(entity, binding);
+        if let Some(instance) = self.instances.get_mut(&entity) {
+            instance.kept = Some(kept.state);
+            instance.returns = true;
+            instance.rng = Rng::from_seed(kept.seed);
+        }
+    }
+
+    /// Takes the script of an entity away without running `on_destroy`.
+    pub fn detach(&mut self, entity: EntityId) {
+        self.waiting.remove(&entity);
+        if self.instances.remove(&entity).is_some() {
+            self.forget_all(&BTreeSet::from([entity]));
+        }
+    }
+
+    /// Drops what the interpreters share about entities.
+    fn forget_all(&self, entities: &BTreeSet<EntityId>) {
+        if entities.is_empty() {
+            return;
+        }
+        self.shared.timers.borrow_mut().remove_entities(entities);
+        self.shared.screens.borrow_mut().leave(entities);
+        let mut nets = self.shared.nets.borrow_mut();
+        for id in entities {
+            nets.remove(id);
+        }
         let mut allowances = self.shared.allowances.borrow_mut();
-        allowances.retain(|(id, _, _), _| *id != entity);
+        allowances.retain(|(id, _, _), _| !entities.contains(id));
     }
 
     /// Destroys an entity at the end of the next fixed step, as `entity:destroy()` does. Use this
@@ -532,6 +618,25 @@ impl ScriptRuntime {
         self.declared.get(script)
     }
 
+    /// Begins or ends to count what scripts cost.
+    pub fn count_costs(&mut self, on: bool) {
+        self.costs = on.then(BTreeMap::new);
+    }
+
+    /// What scripts cost since the last call.
+    pub fn take_costs(&mut self) -> Vec<ScriptCost> {
+        let costs = self.costs.as_mut().map(std::mem::take).into_iter();
+        let costs = costs
+            .flatten()
+            .map(|((script, hook), (calls, time))| ScriptCost {
+                script: script.to_string(),
+                hook,
+                calls,
+                time,
+            });
+        costs.collect()
+    }
+
     /// Bytes the interpreter of a script uses now.
     pub fn used_memory(&self, script: &str) -> Option<usize> {
         let vm = self.vms.get(script)?.as_ref().ok()?;
@@ -593,6 +698,8 @@ impl ScriptRuntime {
             }
         }
         self.deliver_contacts(contacts);
+        self.deliver_breaks();
+        self.deliver_walk_events();
         self.run_calls(true);
         self.use_screens();
         self.deliver_events(events);
@@ -733,7 +840,10 @@ impl ScriptRuntime {
         // Separate from loading, so that every script exists before the first one starts.
         let shows = self.shared.side.get().shows;
         for &id in &waiting {
-            let fine = !self.serves(id) || self.call_hook(id, Phase::Step, "start", |_| Ok(()));
+            let back = (self.instances.get(&id))
+                .is_some_and(|i| i.returns && i.hooks.get("on_return").is_some());
+            let hook = if back { "on_return" } else { "start" };
+            let fine = !self.serves(id) || self.call_hook(id, Phase::Step, hook, |_| Ok(()));
             if fine
                 && self.is_running(id)
                 && !self.shared.is_doomed(id)
@@ -766,8 +876,10 @@ impl ScriptRuntime {
         let Some((script, vm)) = self.vms.remove_entry(&script) else {
             return;
         };
+        let instance = self.instances.get(&id);
+        let kept = instance.filter(|i| i.returns).and_then(|i| i.kept.clone());
         let loaded = match &vm {
-            Ok(vm) => self.load_body(vm, id, None).map_err(Some),
+            Ok(vm) => self.load_body(vm, id, kept).map_err(Some),
             // Reported once above, not again for every entity.
             Err(_) => Err(None),
         };
@@ -776,6 +888,50 @@ impl ScriptRuntime {
             Ok(loaded) => self.install(id, loaded),
             Err(fault) => self.stop(id, fault),
         }
+    }
+
+    /// Tells scripts what came apart.
+    fn deliver_breaks(&mut self) {
+        let events = self
+            .shared
+            .host(|host| host.breaking().map(|host| host.take_breaks()));
+        for (id, event) in events.ok().flatten().unwrap_or_default() {
+            self.call_hook(id, Phase::Step, "on_break", |lua| {
+                crate::breaking::event(lua, &event)
+            });
+        }
+    }
+
+    /// Hooks of walkers that arrived, cannot, or stand at a link.
+    fn deliver_walk_events(&mut self) {
+        let events = self
+            .shared
+            .host(|host| host.navigation().map(|nav| nav.take_walk_events()));
+        let Ok(Some(events)) = events else {
+            return;
+        };
+        for (id, event) in events {
+            match event {
+                WalkEvent::Arrived => {
+                    self.call_hook(id, Phase::Step, "on_arrived", |_| Ok(()));
+                }
+                WalkEvent::Unreachable => {
+                    self.call_hook(id, Phase::Step, "on_unreachable", |_| Ok(()));
+                }
+                WalkEvent::Link { from, to } => {
+                    self.call_hook(id, Phase::Step, "on_link", |_| {
+                        Ok((vector(from), vector(to)))
+                    });
+                }
+            }
+        }
+    }
+
+    /// Whether the script of the entity runs and has the hook `name`.
+    pub fn has_hook(&self, entity: EntityId, name: &str) -> bool {
+        self.instances
+            .get(&entity)
+            .is_some_and(|instance| !instance.stopped && instance.hooks.get(name).is_some())
     }
 
     fn deliver_contacts(&mut self, contacts: &[Contact]) {
@@ -839,6 +995,10 @@ impl ScriptRuntime {
     fn deliver_events(&mut self, events: Vec<(Option<EntityId>, Event)>) {
         let everyone = self.ids();
         for (target, event) in events {
+            if let Some(id) = target.filter(|id| !self.instances.contains_key(id)) {
+                let _ = self.shared.host(|host| host.keep_event(id, &event));
+                continue;
+            }
             self.shared.everywhere.set(event.everywhere);
             let receivers = match &target {
                 Some(id) => std::slice::from_ref(id),
@@ -937,11 +1097,11 @@ impl ScriptRuntime {
                 gone.insert(id);
             }
             let _ = self.shared.host(|host| host.destroy(root));
-            for id in all {
-                self.instances.remove(&id);
-                self.waiting.remove(&id);
-                self.forget(id);
+            for id in &all {
+                self.instances.remove(id);
+                self.waiting.remove(id);
             }
+            self.forget_all(&all.into_iter().collect());
             // The game may have removed the entity by itself.
             self.detach(root);
         }
@@ -1024,6 +1184,11 @@ impl ScriptRuntime {
         let result = run(&instance.hooks, &vm.lua);
         std::mem::swap(&mut *shared.rng.borrow_mut(), rng);
         instance.work = shared.work.get();
+        if let Some(costs) = &mut self.costs {
+            let cost = costs.entry((instance.script.clone(), hook)).or_default();
+            cost.0 += 1;
+            cost.1 += shared.call_time();
+        }
         let Some((kind, error)) = shared.verdict(result) else {
             return Ran::Fine;
         };
@@ -1050,8 +1215,11 @@ impl ScriptRuntime {
         instance.kept = kept;
         instance.hooks = Hooks::default();
         instance.persisted = None;
-        self.shared.timers.borrow_mut().remove_entity(id);
-        self.shared.screens.borrow_mut().leave(id);
+        (self.shared.timers.borrow_mut()).remove_entities(&BTreeSet::from([id]));
+        self.shared
+            .screens
+            .borrow_mut()
+            .leave(&BTreeSet::from([id]));
         let Some(fault) = fault else {
             return;
         };

@@ -1,0 +1,39 @@
+# Plays the game to its end:
+#   broadsword-game --level levels/gate.bslevel --rehearse rehearsals/win.txt
+
+# The door is locked, and says so.
+go Player 0 -2
+hold w
+wait 40
+let go w
+expect level gate
+expect Player z > -3.45
+
+# With the key it opens.
+go Player -9 2
+go Player 0 -2
+hold w
+wait 40
+let go w
+expect heard door_open
+wait 80
+go Player 0 -10
+expect level vault
+
+go Player 9 9
+expect gone "Blue key"
+expect there "Red key"
+go Player -9 9
+go Player -9 2
+expect gone "Red key"
+go Player 0 -2
+hold w
+wait 40
+let go w
+wait 80
+go Player 0 -10
+expect won
+expect reads "You escaped with"
+press "Play again"
+until 60 level gate
+expect playing

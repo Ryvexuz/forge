@@ -1,0 +1,338 @@
+{
+ "format": "animation-graph",
+ "version": 1,
+ "parameters": [
+  {
+   "name": "ahead",
+   "type": "float",
+   "smoothing_hz": 5
+  },
+  {
+   "name": "side",
+   "type": "float",
+   "smoothing_hz": 5
+  },
+  {
+   "name": "loaded",
+   "type": "bool"
+  },
+  {
+   "name": "working",
+   "type": "bool"
+  },
+  {
+   "name": "down",
+   "type": "bool"
+  },
+  {
+   "name": "shot",
+   "type": "trigger"
+  }
+ ],
+ "clips": [
+  {
+   "name": "idle"
+  },
+  {
+   "name": "run",
+   "events": [
+    {
+     "name": "step",
+     "time": 0.15
+    },
+    {
+     "name": "step",
+     "time": 0.46
+    }
+   ]
+  },
+  {
+   "name": "back",
+   "events": [
+    {
+     "name": "step",
+     "time": 0.16
+    },
+    {
+     "name": "step",
+     "time": 0.49
+    }
+   ]
+  },
+  {
+   "name": "left",
+   "events": [
+    {
+     "name": "step",
+     "time": 0.15
+    },
+    {
+     "name": "step",
+     "time": 0.46
+    }
+   ]
+  },
+  {
+   "name": "right",
+   "events": [
+    {
+     "name": "step",
+     "time": 0.15
+    },
+    {
+     "name": "step",
+     "time": 0.46
+    }
+   ]
+  },
+  {
+   "name": "fall",
+   "looping": false
+  },
+  {
+   "name": "armed"
+  },
+  {
+   "name": "shot",
+   "looping": false
+  },
+  {
+   "name": "loaded"
+  },
+  {
+   "name": "work"
+  }
+ ],
+ "blend_spaces": [
+  {
+   "name": "moves",
+   "axes": [
+    "side",
+    "ahead"
+   ],
+   "samples": [
+    {
+     "clip": "idle",
+     "at": [
+      0,
+      0
+     ]
+    },
+    {
+     "clip": "run",
+     "at": [
+      0,
+      5
+     ]
+    },
+    {
+     "clip": "back",
+     "at": [
+      0,
+      -5
+     ]
+    },
+    {
+     "clip": "left",
+     "at": [
+      -5,
+      0
+     ]
+    },
+    {
+     "clip": "right",
+     "at": [
+      5,
+      0
+     ]
+    }
+   ]
+  }
+ ],
+ "machines": [
+  {
+   "name": "body",
+   "entry": "moves",
+   "states": [
+    {
+     "name": "moves",
+     "blend_space": "moves"
+    },
+    {
+     "name": "fall",
+     "clip": "fall"
+    }
+   ],
+   "transitions": [
+    {
+     "from": "moves",
+     "to": "fall",
+     "duration": 0.12,
+     "when": [
+      {
+       "param": "down",
+       "op": "is_true"
+      }
+     ]
+    },
+    {
+     "from": "fall",
+     "to": "moves",
+     "duration": 0.35,
+     "when": [
+      {
+       "param": "down",
+       "op": "is_false"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "hands",
+   "entry": "armed",
+   "states": [
+    {
+     "name": "armed",
+     "clip": "armed"
+    },
+    {
+     "name": "shot",
+     "clip": "shot"
+    },
+    {
+     "name": "loaded",
+     "clip": "loaded"
+    },
+    {
+     "name": "work",
+     "clip": "work"
+    }
+   ],
+   "transitions": [
+    {
+     "from": "armed",
+     "to": "loaded",
+     "duration": 0.2,
+     "when": [
+      {
+       "param": "loaded",
+       "op": "is_true"
+      }
+     ]
+    },
+    {
+     "from": "shot",
+     "to": "loaded",
+     "duration": 0.2,
+     "when": [
+      {
+       "param": "loaded",
+       "op": "is_true"
+      }
+     ]
+    },
+    {
+     "from": "work",
+     "to": "loaded",
+     "duration": 0.2,
+     "when": [
+      {
+       "param": "loaded",
+       "op": "is_true"
+      }
+     ]
+    },
+    {
+     "from": "loaded",
+     "to": "armed",
+     "duration": 0.2,
+     "when": [
+      {
+       "param": "loaded",
+       "op": "is_false"
+      }
+     ]
+    },
+    {
+     "from": "armed",
+     "to": "work",
+     "duration": 0.12,
+     "when": [
+      {
+       "param": "working",
+       "op": "is_true"
+      }
+     ]
+    },
+    {
+     "from": "work",
+     "to": "armed",
+     "duration": 0.15,
+     "when": [
+      {
+       "param": "working",
+       "op": "is_false"
+      }
+     ]
+    },
+    {
+     "from": "armed",
+     "to": "shot",
+     "duration": 0.02,
+     "when": [
+      {
+       "param": "shot",
+       "op": "triggered"
+      }
+     ]
+    },
+    {
+     "from": "shot",
+     "to": "shot",
+     "duration": 0.02,
+     "when": [
+      {
+       "param": "shot",
+       "op": "triggered"
+      }
+     ]
+    },
+    {
+     "from": "shot",
+     "to": "armed",
+     "exit_time": 0.95,
+     "duration": 0.05
+    }
+   ]
+  }
+ ],
+ "layers": [
+  {
+   "name": "base",
+   "machine": "body"
+  },
+  {
+   "name": "hands",
+   "machine": "hands",
+   "mask": [
+    {
+     "joint": "gun"
+    },
+    {
+     "joint": "load"
+    }
+   ]
+  }
+ ],
+ "feet": [
+  {
+   "joint": "foot.l",
+   "reach": 0.3
+  },
+  {
+   "joint": "foot.r",
+   "reach": 0.3
+  }
+ ]
+}

@@ -1,0 +1,88 @@
+{
+ "format": "particle-effect",
+ "version": 1,
+ "emitters": [
+  {
+   "name": "dust",
+   "looping": false,
+   "rate": 0,
+   "bursts": [
+    {
+     "count": [
+      16,
+      22
+     ]
+    }
+   ],
+   "life": [
+    0.6,
+    1.3
+   ],
+   "shape": {
+    "kind": "ring",
+    "radius": 0.6,
+    "width": 0.3
+   },
+   "speed": [
+    2.5,
+    5.5
+   ],
+   "velocity": [
+    0,
+    [
+     0.2,
+     0.8
+    ],
+    0
+   ],
+   "drag": 3,
+   "size": [
+    0.6,
+    1.1
+   ],
+   "size_over": [
+    [
+     0,
+     0.4
+    ],
+    [
+     1,
+     1.7
+    ]
+   ],
+   "angle": [
+    0,
+    360
+   ],
+   "spin": [
+    -30,
+    30
+   ],
+   "color": [
+    [
+     0.16,
+     0.13,
+     0.12,
+     0.55
+    ],
+    [
+     0.24,
+     0.2,
+     0.18,
+     0.55
+    ]
+   ],
+   "look": {
+    "picture": "../textures/smoke.png",
+    "grid": [
+     4,
+     4
+    ],
+    "frames": "any",
+    "blend": "alpha",
+    "lit": 1,
+    "soft": 0.4
+   }
+  }
+ ]
+}

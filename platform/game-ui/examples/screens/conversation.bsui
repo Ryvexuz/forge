@@ -1,0 +1,151 @@
+{
+  "format": "game-screen",
+  "looks": {
+    "answer": {
+      "background": "#ffffff14",
+      "border": 1,
+      "border_color": "#ffffff20",
+      "focused": {
+        "background": "#ffb93a",
+        "color": "#1a1206",
+        "offset": [
+          8,
+          0
+        ]
+      },
+      "hover": {
+        "background": "#ffb93a",
+        "color": "#1a1206",
+        "offset": [
+          8,
+          0
+        ]
+      },
+      "justify": "start",
+      "padding": [
+        24,
+        12
+      ],
+      "pressed": {
+        "background": "#e9a020",
+        "scale": 0.98
+      },
+      "radius": 10,
+      "text_size": 28,
+      "transition": 0.14,
+      "weight": 600,
+      "width": "auto"
+    }
+  },
+  "modal": true,
+  "root": {
+    "children": [
+      {
+        "background": [
+          "#141922f0",
+          "#0c0f15f0",
+          90
+        ],
+        "border": 1,
+        "border_color": "#ffffff20",
+        "bottom": 64,
+        "children": [
+          {
+            "color": "#ffb93a",
+            "kind": "label",
+            "name": "speaker",
+            "text": "Old Miller",
+            "text_size": 30,
+            "weight": 700
+          },
+          {
+            "kind": "label",
+            "name": "words",
+            "text": "The bridge went down with the last storm. You could take the old way through the woods, but nobody has come back from there since spring.",
+            "text_size": 30
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "What is in the woods?"
+                  }
+                ],
+                "focus": true,
+                "kind": "button",
+                "look": "answer",
+                "name": "answer_1"
+              },
+              {
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "I will mend the bridge."
+                  }
+                ],
+                "kind": "button",
+                "look": "answer",
+                "name": "answer_2"
+              },
+              {
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Goodbye."
+                  }
+                ],
+                "kind": "button",
+                "look": "answer",
+                "name": "answer_3"
+              }
+            ],
+            "gap": 8,
+            "kind": "column",
+            "margin": [
+              0,
+              14,
+              0,
+              0
+            ],
+            "name": "answers"
+          }
+        ],
+        "enter": {
+          "offset": [
+            0,
+            40
+          ],
+          "opacity": 0
+        },
+        "gap": 14,
+        "kind": "column",
+        "leave": {
+          "offset": [
+            0,
+            40
+          ],
+          "opacity": 0
+        },
+        "left": "12%",
+        "name": "panel",
+        "padding": [
+          44,
+          34
+        ],
+        "radius": 20,
+        "right": "12%",
+        "shadow": [
+          "#000000a0",
+          50,
+          0,
+          20
+        ],
+        "transition": 0.25
+      }
+    ],
+    "kind": "stack"
+  },
+  "version": 1
+}

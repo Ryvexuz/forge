@@ -1,0 +1,1374 @@
+//! Many agents: each follows a way over its surface and keeps out of the way of
+//! the others. The crowd does not move anyone. It says how fast each agent
+//! wants to go; the game moves the bodies and reports where they are.
+//!
+//! A step is made of passes in which every agent is worked out from what was
+//! there before the pass, so the number of threads changes nothing.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+
+use foundation::vec::{Vec2, Vec3};
+
+use crate::geom::{closest_on_segment, flat, flat_distance, side};
+use crate::mesh::NavMesh;
+use crate::orca::{Line, neighbor_line, solve, wall_line};
+use crate::path::{Hop, NavPoint, Path, Step};
+use crate::query::Search;
+use crate::types::{Error, Filter, usable_point};
+use crate::workers::Workers;
+
+/// Polygons ahead that steering looks at.
+const LOOK_AHEAD: usize = 32;
+/// Seconds an agent takes over the last stretch to its goal, at least.
+const ARRIVAL_TIME: f32 = 0.2;
+/// Turning right by 20 degrees, to pass someone who comes the other way.
+const ASIDE: (f32, f32) = (0.939_692_6, 0.342_020_14);
+
+thread_local! {
+    static SEARCH: RefCell<Search> = RefCell::new(Search::default());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrowdSettings {
+    /// Neighbours each agent avoids, the closest first.
+    pub max_neighbors: usize,
+    /// Seconds ahead that collisions with others are avoided.
+    pub time_horizon: f32,
+    /// Seconds ahead that walls are.
+    pub wall_horizon: f32,
+    /// Most path searches in one step; the others wait their turn.
+    pub paths_per_step: usize,
+    /// The result does not depend on it.
+    pub threads: usize,
+}
+
+impl Default for CrowdSettings {
+    fn default() -> Self {
+        Self {
+            max_neighbors: 10,
+            time_horizon: 1.5,
+            wall_horizon: 0.25,
+            paths_per_step: 64,
+            threads: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentParams {
+    /// Which of the surfaces handed to [`Crowd::step`] it walks on.
+    pub surface: usize,
+    pub radius: f32,
+    pub height: f32,
+    pub max_speed: f32,
+    pub max_acceleration: f32,
+    /// This close to the goal it has arrived.
+    pub arrive_distance: f32,
+    /// Others give way to a higher number.
+    pub priority: u8,
+    pub filter: Filter,
+}
+
+impl Default for AgentParams {
+    fn default() -> Self {
+        Self {
+            surface: 0,
+            radius: 0.4,
+            height: 1.8,
+            max_speed: 3.5,
+            max_acceleration: 12.0,
+            arrive_distance: 0.15,
+            priority: 0,
+            filter: Filter::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// No goal.
+    Idle,
+    /// Waits for its path search.
+    Planning,
+    Moving,
+    /// At the goal, or as close to it as others standing there allow.
+    Arrived,
+    /// The goal cannot be walked to; the agent is as close as it can get.
+    Unreachable,
+    /// Crossing a link; see [`AgentState::link`].
+    OnLink,
+    /// No ground of its surface within reach.
+    OffMesh,
+}
+
+/// What the crowd says about one agent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AgentState {
+    pub position: Vec3,
+    /// The velocity to give the body: along the ground, so its height part is
+    /// 0, except that nothing is said about how to cross a link.
+    pub wanted: Vec3,
+    pub status: Status,
+    /// The link to cross now. The game carries the agent from `from` to `to`
+    /// by a jump, a climb or an opened door.
+    pub link: Option<Hop>,
+    /// True while the path ends short of the goal.
+    pub partial: bool,
+    /// Metres of path left.
+    pub remaining: f32,
+}
+
+struct Agent {
+    id: u64,
+    params: AgentParams,
+    position: Vec3,
+    velocity: Vec2,
+    goal: Option<Vec3>,
+    follow: Option<(u64, f32)>,
+    /// Centre and reach of the places of the group it was sent with.
+    group: Option<(Vec2, f32)>,
+    status: Status,
+    ground: Option<NavPoint>,
+    corridor: Vec<Step>,
+    complete: bool,
+    /// Where the corridor ends.
+    end: Vec3,
+    /// The step since which a search is wanted.
+    wants_path: Option<u64>,
+    /// The goal moved: see whether the corridor still leads there.
+    goal_moved: bool,
+    link: Option<Hop>,
+    revision: u64,
+    walls: Vec<(Vec2, Vec2)>,
+    walls_at: Vec3,
+    walls_stale: bool,
+    remaining: f32,
+    /// Path left when progress was last looked at.
+    mark: f32,
+    mark_age: f32,
+    stalls: u8,
+    preferred: Vec2,
+    wanted: Vec2,
+}
+
+impl Agent {
+    fn walking(&self) -> bool {
+        matches!(self.status, Status::Moving | Status::OnLink)
+    }
+
+    /// How much others have to give way to it.
+    fn weight(&self) -> f32 {
+        let moving = if self.walking() { 4.0 } else { 1.0 };
+        moving * (1.0 + f32::from(self.params.priority))
+    }
+
+    fn give_up_path(&mut self) {
+        self.corridor.clear();
+        self.link = None;
+        self.complete = false;
+        self.remaining = 0.0;
+    }
+
+    fn ask(&mut self, step: u64) {
+        self.wants_path.get_or_insert(step);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Obstacle {
+    position: Vec3,
+    velocity: Vec3,
+    radius: f32,
+    height: f32,
+}
+
+/// A body as the others see it in this step.
+#[derive(Clone, Copy)]
+struct Body {
+    id: u64,
+    position: Vec3,
+    velocity: Vec2,
+    radius: f32,
+    height: f32,
+    /// Infinite for an obstacle, which gives way to nobody.
+    weight: f32,
+    walking: bool,
+    /// Where it is going, or has arrived.
+    spot: Option<Vec2>,
+}
+
+/// My part in getting out of the way of `other`; the two parts of a pair of
+/// agents add up to 1.
+fn share(me: &Body, other: &Body) -> f32 {
+    if other.weight.is_infinite() {
+        return 1.0;
+    }
+    // Whoever has arrived holds its place against others who want the same
+    // one, so that they settle beside it instead of pushing it away.
+    let same_spot = me
+        .spot
+        .zip(other.spot)
+        .is_some_and(|(a, b)| a.distance(b) < me.radius + other.radius);
+    match (same_spot, me.walking, other.walking) {
+        (true, false, true) => 0.0,
+        (true, true, false) => 1.0,
+        _ => other.weight / (me.weight + other.weight),
+    }
+}
+
+struct Neighborhood {
+    cell: f32,
+    bodies: Vec<Body>,
+    /// Looked up, never walked through.
+    cells: HashMap<(i32, i32), Vec<u32>>,
+}
+
+impl Neighborhood {
+    fn new(bodies: Vec<Body>, cell: f32) -> Self {
+        let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        for (index, body) in bodies.iter().enumerate() {
+            cells
+                .entry(Self::key(body.position, cell))
+                .or_default()
+                .push(index as u32);
+        }
+        Self {
+            cell,
+            bodies,
+            cells,
+        }
+    }
+
+    fn key(at: Vec3, cell: f32) -> (i32, i32) {
+        ((at.x / cell).floor() as i32, (at.z / cell).floor() as i32)
+    }
+
+    /// Bodies whose centre is within `range`, in a fixed order.
+    fn near(&self, at: Vec3, range: f32, found: &mut Vec<(f32, u32)>) {
+        found.clear();
+        let low = Self::key(at - Vec3::new(range, 0.0, range), self.cell);
+        let high = Self::key(at + Vec3::new(range, 0.0, range), self.cell);
+        for x in low.0..=high.0 {
+            for z in low.1..=high.1 {
+                for &index in self.cells.get(&(x, z)).into_iter().flatten() {
+                    let other = flat(self.bodies[index as usize].position);
+                    let distance = (other - flat(at)).length_sq();
+                    if distance <= range * range {
+                        found.push((distance, index));
+                    }
+                }
+            }
+        }
+        found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    }
+}
+
+pub struct Crowd {
+    settings: CrowdSettings,
+    /// By ascending id.
+    agents: Vec<Agent>,
+    obstacles: BTreeMap<u64, Obstacle>,
+    steps: u64,
+    workers: Workers,
+}
+
+impl Crowd {
+    pub fn new(settings: CrowdSettings) -> Self {
+        Self {
+            settings,
+            agents: Vec::new(),
+            obstacles: BTreeMap::new(),
+            steps: 0,
+            workers: Workers::new(settings.threads),
+        }
+    }
+
+    fn find(&self, id: u64) -> Option<usize> {
+        self.agents.binary_search_by_key(&id, |a| a.id).ok()
+    }
+
+    /// Adds an agent, or gives the one of `id` new parameters and a new place.
+    pub fn add(&mut self, id: u64, params: AgentParams, position: Vec3) -> Result<(), Error> {
+        check_params(&params)?;
+        if !usable_point(position) {
+            return Err(Error::Invalid("agent"));
+        }
+        let agent = Agent {
+            id,
+            params,
+            position,
+            velocity: Vec2::ZERO,
+            goal: None,
+            follow: None,
+            group: None,
+            status: Status::Idle,
+            ground: None,
+            corridor: Vec::new(),
+            complete: false,
+            end: position,
+            wants_path: None,
+            goal_moved: false,
+            link: None,
+            revision: 0,
+            walls: Vec::new(),
+            walls_at: position,
+            walls_stale: true,
+            remaining: 0.0,
+            mark: 0.0,
+            mark_age: 0.0,
+            stalls: 0,
+            preferred: Vec2::ZERO,
+            wanted: Vec2::ZERO,
+        };
+        match self.agents.binary_search_by_key(&id, |a| a.id) {
+            Ok(index) => self.agents[index] = agent,
+            Err(index) => self.agents.insert(index, agent),
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        let Some(index) = self.find(id) else {
+            return false;
+        };
+        self.agents.remove(index);
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.agents.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.agents.is_empty()
+    }
+
+    /// Where the body really is and how it moves, before the next step. False
+    /// for an unknown agent or numbers that are not usable.
+    pub fn set_state(&mut self, id: u64, position: Vec3, velocity: Vec3) -> bool {
+        let Some(index) = self.find(id) else {
+            return false;
+        };
+        if !usable_point(position) || !usable_point(velocity) {
+            return false;
+        }
+        self.agents[index].position = position;
+        self.agents[index].velocity = flat(velocity);
+        true
+    }
+
+    /// Changes how an agent goes, such as its speed, and keeps where it goes.
+    pub fn set_params(&mut self, id: u64, params: AgentParams) -> Result<(), Error> {
+        check_params(&params)?;
+        let Some(index) = self.find(id) else {
+            return Err(Error::Invalid("agent"));
+        };
+        let agent = &mut self.agents[index];
+        if agent.params.surface != params.surface {
+            agent.ground = None;
+            agent.give_up_path();
+            if agent.goal.is_some() {
+                agent.ask(self.steps);
+            }
+        }
+        agent.params = params;
+        Ok(())
+    }
+
+    /// Sends the agent to `goal`. Calling it again with a goal that moved is
+    /// cheap: the path is searched again only when its end no longer fits.
+    pub fn move_to(&mut self, id: u64, goal: Vec3) -> bool {
+        let Some(index) = self.find(id) else {
+            return false;
+        };
+        if !usable_point(goal) {
+            return false;
+        }
+        let agent = &mut self.agents[index];
+        agent.follow = None;
+        agent.group = None;
+        set_goal(agent, goal, self.steps);
+        true
+    }
+
+    /// Keeps the agent within `distance` metres of another one.
+    pub fn follow(&mut self, id: u64, leader: u64, distance: f32) -> bool {
+        let (Some(index), Some(_)) = (self.find(id), self.find(leader)) else {
+            return false;
+        };
+        if id == leader || !(0.0..=1000.0).contains(&distance) {
+            return false;
+        }
+        self.agents[index].follow = Some((leader, distance));
+        self.agents[index].group = None;
+        true
+    }
+
+    pub fn stop(&mut self, id: u64) -> bool {
+        let Some(index) = self.find(id) else {
+            return false;
+        };
+        let agent = &mut self.agents[index];
+        agent.follow = None;
+        agent.group = None;
+        agent.goal = None;
+        agent.wants_path = None;
+        agent.status = Status::Idle;
+        agent.give_up_path();
+        true
+    }
+
+    /// Sends several agents to places around `goal`, so that they do not all
+    /// press for the same spot. Those closest get the far side.
+    pub fn move_group(&mut self, ids: &[u64], goal: Vec3, surfaces: &[NavMesh]) -> bool {
+        let mut members: Vec<usize> = ids.iter().filter_map(|&id| self.find(id)).collect();
+        members.sort_unstable();
+        members.dedup();
+        let Some(&first) = members.first() else {
+            return false;
+        };
+        let params = &self.agents[first].params;
+        let Some(mesh) = surfaces.get(params.surface) else {
+            return false;
+        };
+        let Some(centre) = mesh.nearest(goal, mesh.default_extent(), &params.filter) else {
+            return false;
+        };
+        let spacing = members
+            .iter()
+            .map(|&i| self.agents[i].params.radius)
+            .fold(0.0, f32::max)
+            * 2.5;
+
+        // Places on a honeycomb around the goal that can be walked to from it
+        // in a straight line.
+        let mut places = vec![centre.position];
+        let row = spacing * 0.866_025_4;
+        let mut ring = 1i32;
+        while places.len() < members.len() && ring <= 64 {
+            let mut shell = Vec::new();
+            for r in -ring..=ring {
+                for q in -ring..=ring {
+                    let s = -q - r;
+                    if q.abs().max(r.abs()).max(s.abs()) != ring {
+                        continue;
+                    }
+                    let offset =
+                        Vec3::new(spacing * (q as f32 + 0.5 * r as f32), 0.0, row * r as f32);
+                    let target = centre.position + offset;
+                    let (wall, reached) = mesh.raycast(centre, target, &params.filter);
+                    if wall.is_none() {
+                        shell.push(reached.position);
+                    }
+                }
+            }
+            places.extend(shell);
+            ring += 1;
+        }
+
+        let middle = members
+            .iter()
+            .fold(Vec3::ZERO, |sum, &i| sum + self.agents[i].position)
+            * (1.0 / members.len() as f32);
+        let ahead = flat(centre.position - middle).normalize();
+        places.truncate(members.len());
+        places.sort_by(|a, b| flat(*b).dot(ahead).total_cmp(&flat(*a).dot(ahead)));
+        members.sort_by(|&a, &b| {
+            let away = |i: usize| flat_distance(self.agents[i].position, centre.position);
+            away(a).total_cmp(&away(b)).then(a.cmp(&b))
+        });
+        let reach = places
+            .iter()
+            .map(|&place| flat_distance(place, centre.position))
+            .fold(0.0, f32::max);
+        for (order, &index) in members.iter().enumerate() {
+            let place = places.get(order).copied().unwrap_or(centre.position);
+            let agent = &mut self.agents[index];
+            agent.follow = None;
+            agent.group = Some((flat(centre.position), reach));
+            set_goal(agent, place, self.steps);
+        }
+        true
+    }
+
+    /// Something that moves by itself and that agents walk around.
+    pub fn set_obstacle(
+        &mut self,
+        id: u64,
+        position: Vec3,
+        velocity: Vec3,
+        radius: f32,
+        height: f32,
+    ) -> bool {
+        let usable = usable_point(position)
+            && usable_point(velocity)
+            && (0.01..=1000.0).contains(&radius)
+            && (0.01..=1000.0).contains(&height);
+        if usable {
+            self.obstacles.insert(
+                id,
+                Obstacle {
+                    position,
+                    velocity,
+                    radius,
+                    height,
+                },
+            );
+        }
+        usable
+    }
+
+    pub fn remove_obstacle(&mut self, id: u64) -> bool {
+        self.obstacles.remove(&id).is_some()
+    }
+
+    pub fn state(&self, id: u64) -> Option<AgentState> {
+        let agent = &self.agents[self.find(id)?];
+        Some(AgentState {
+            position: agent.position,
+            wanted: Vec3::new(agent.wanted.x, 0.0, agent.wanted.y),
+            status: agent.status,
+            link: agent.link,
+            partial: !agent.corridor.is_empty() && !agent.complete,
+            remaining: agent.remaining,
+        })
+    }
+
+    /// Ids in ascending order.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.agents.iter().map(|agent| agent.id)
+    }
+
+    /// Works out the wanted velocity of every agent for the next `dt` seconds.
+    pub fn step(&mut self, surfaces: &[NavMesh], dt: f32) {
+        if !(dt > 0.0 && dt <= 1.0) {
+            return;
+        }
+        self.steps += 1;
+        let step = self.steps;
+        self.follow_leaders();
+
+        let settings = self.settings;
+        self.workers.for_each(&mut self.agents, 32, |agent| {
+            match surfaces.get(agent.params.surface) {
+                Some(mesh) => locate(agent, mesh, step),
+                None => {
+                    agent.ground = None;
+                    agent.status = Status::OffMesh;
+                }
+            }
+        });
+
+        self.plan(surfaces);
+
+        self.workers.for_each(&mut self.agents, 32, |agent| {
+            if let Some(mesh) = surfaces.get(agent.params.surface) {
+                steer(agent, mesh, &settings, dt, step);
+            }
+        });
+
+        let neighborhood = self.neighborhood();
+        let mut numbered: Vec<(usize, &mut Agent)> = self.agents.iter_mut().enumerate().collect();
+        self.workers.for_each(&mut numbered, 32, |(index, agent)| {
+            avoid(*index, agent, &neighborhood, &settings, dt, step);
+        });
+        self.part(&neighborhood, dt);
+        self.settle(&neighborhood, dt);
+    }
+
+    fn follow_leaders(&mut self) {
+        let goals: Vec<(usize, Option<(Vec3, f32)>)> = self
+            .agents
+            .iter()
+            .enumerate()
+            .filter_map(|(index, agent)| {
+                let (leader, distance) = agent.follow?;
+                let target = self
+                    .find(leader)
+                    .map(|i| (self.agents[i].position, distance));
+                Some((index, target))
+            })
+            .collect();
+        for (index, target) in goals {
+            let agent = &mut self.agents[index];
+            match target {
+                Some((target, distance)) => {
+                    let gap = flat_distance(agent.position, target);
+                    // Resting near the leader, it waits until the gap has grown.
+                    let slack = if agent.goal.is_none() { 1.25 } else { 1.0 };
+                    if gap <= distance * slack && (agent.position.y - target.y).abs() < 2.0 {
+                        agent.goal = None;
+                        agent.wants_path = None;
+                        agent.give_up_path();
+                        agent.end = agent.position;
+                        agent.status = Status::Arrived;
+                    } else {
+                        set_goal(agent, target, self.steps);
+                    }
+                }
+                None => {
+                    agent.follow = None;
+                    agent.goal = None;
+                    agent.status = Status::Idle;
+                    agent.give_up_path();
+                }
+            }
+        }
+    }
+
+    /// Runs the path searches whose turn it is, longest waiting first.
+    fn plan(&mut self, surfaces: &[NavMesh]) {
+        let mut waiting: Vec<(u64, usize)> = self
+            .agents
+            .iter()
+            .enumerate()
+            .filter(|(_, agent)| agent.ground.is_some() && agent.goal.is_some())
+            .filter_map(|(index, agent)| Some((agent.wants_path?, index)))
+            .collect();
+        waiting.sort_unstable();
+        waiting.truncate(self.settings.paths_per_step.max(1));
+        let jobs: Vec<(usize, NavPoint, Vec3, &AgentParams)> = waiting
+            .iter()
+            .filter_map(|&(_, index)| {
+                let agent = &self.agents[index];
+                Some((index, agent.ground?, agent.goal?, &agent.params))
+            })
+            .collect();
+        let found: Vec<(usize, Option<Path>)> =
+            self.workers.map(&jobs, 1, |&(index, start, goal, params)| {
+                let path = surfaces.get(params.surface).and_then(|mesh| {
+                    let goal = mesh.nearest(goal, mesh.default_extent(), &params.filter)?;
+                    Some(SEARCH.with(|search| {
+                        mesh.path_between(&mut search.borrow_mut(), start, goal, &params.filter)
+                    }))
+                });
+                (index, path)
+            });
+        for (index, path) in found {
+            let agent = &mut self.agents[index];
+            agent.wants_path = None;
+            agent.goal_moved = false;
+            match path {
+                Some(path) => {
+                    agent.end = path.end();
+                    agent.complete = path.complete;
+                    agent.remaining = path.length();
+                    agent.mark = agent.remaining;
+                    agent.mark_age = 0.0;
+                    agent.corridor = path.corridor;
+                    if agent.link.is_none() {
+                        agent.status = Status::Moving;
+                    }
+                }
+                None => {
+                    agent.give_up_path();
+                    agent.status = Status::Unreachable;
+                }
+            }
+        }
+    }
+
+    fn neighborhood(&self) -> Neighborhood {
+        let mut bodies: Vec<Body> = self
+            .agents
+            .iter()
+            .map(|agent| Body {
+                id: agent.id,
+                position: agent.position,
+                velocity: agent.velocity,
+                radius: agent.params.radius,
+                height: agent.params.height,
+                weight: agent.weight(),
+                walking: agent.walking(),
+                spot: (agent.status == Status::Arrived || agent.walking()).then(|| flat(agent.end)),
+            })
+            .collect();
+        bodies.extend(self.obstacles.iter().map(|(&id, obstacle)| Body {
+            id,
+            position: obstacle.position,
+            velocity: flat(obstacle.velocity),
+            radius: obstacle.radius,
+            height: obstacle.height,
+            weight: f32::INFINITY,
+            walking: false,
+            spot: None,
+        }));
+        let cell = bodies
+            .iter()
+            .map(|body| body.radius * 4.0)
+            .fold(3.0, f32::max);
+        Neighborhood::new(bodies, cell)
+    }
+
+    /// Takes out of the wanted velocities whatever would still make two bodies
+    /// overlap by the end of the step.
+    fn part(&mut self, neighborhood: &Neighborhood, dt: f32) {
+        let count = self.agents.len();
+        let bodies = &neighborhood.bodies;
+        let mut pairs = Vec::new();
+        let mut found = Vec::new();
+        let fastest = self
+            .agents
+            .iter()
+            .map(|agent| agent.params.max_speed)
+            .fold(0.0, f32::max);
+        let widest = bodies.iter().map(|body| body.radius).fold(0.0, f32::max);
+        for i in 0..count {
+            let me = &bodies[i];
+            let range = me.radius + widest + 2.0 * fastest * dt + 0.05;
+            neighborhood.near(me.position, range, &mut found);
+            for &(_, j) in &found {
+                let j = j as usize;
+                // Each pair once; obstacles come after all agents.
+                if j <= i {
+                    continue;
+                }
+                let other = &bodies[j];
+                if (other.position.y - me.position.y).abs() < 0.5 * (me.height + other.height) {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        // How fast the two of a pair may still close in, and are doing.
+        let closing = |agents: &[Agent], i: usize, j: usize| {
+            let (me, other) = (&bodies[i], &bodies[j]);
+            let offset = flat(other.position) - flat(me.position);
+            let distance = offset.length();
+            let normal = if distance > 1.0e-5 {
+                offset * (1.0 / distance)
+            } else if me.id <= other.id {
+                Vec2::new(1.0, 0.0)
+            } else {
+                Vec2::new(-1.0, 0.0)
+            };
+            let gap = distance - (me.radius + other.radius);
+            let theirs = agents.get(j).map_or(other.velocity, |agent| agent.wanted);
+            (gap, normal, (agents[i].wanted - theirs).dot(normal))
+        };
+        // First share the correction between the two, so that both go on.
+        for _ in 0..8 {
+            let mut changed = false;
+            for &(i, j) in &pairs {
+                let (gap, normal, closing) = closing(&self.agents, i, j);
+                // Overlapping bodies part over a few steps.
+                let allowed = if gap >= 0.0 {
+                    gap / dt
+                } else {
+                    0.25 * gap / dt
+                };
+                let excess = closing - allowed;
+                if excess <= 1.0e-4 {
+                    continue;
+                }
+                changed = true;
+                let mine = share(&bodies[i], &bodies[j]);
+                self.agents[i].wanted -= normal * (excess * mine);
+                if j < count {
+                    self.agents[j].wanted += normal * (excess * (1.0 - mine));
+                }
+            }
+            for agent in &mut self.agents {
+                keep_off_walls(agent, dt);
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Where walls or a third body still leave two closing in too fast, both
+        // stand still for this step. Each round only stops agents, so it ends,
+        // and then no two bodies of agents overlap more than they already did.
+        loop {
+            let mut changed = false;
+            for &(i, j) in &pairs {
+                let (gap, _, closing) = closing(&self.agents, i, j);
+                if closing <= gap.max(0.0) / dt + 1.0e-3 {
+                    continue;
+                }
+                for index in [i, j] {
+                    if index < count && self.agents[index].wanted != Vec2::ZERO {
+                        self.agents[index].wanted = Vec2::ZERO;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// Who has arrived because others stand where it wanted to, and who makes
+    /// no progress and should search again.
+    fn settle(&mut self, neighborhood: &Neighborhood, dt: f32) {
+        let step = self.steps;
+        let mut found = Vec::new();
+        let mut arrived = Vec::new();
+        for (index, agent) in self.agents.iter().enumerate() {
+            // Members of a group also count as near anywhere among its places:
+            // those that stand there may leave no way through to one of them.
+            let among_group = agent.group.is_some_and(|(centre, reach)| {
+                flat(agent.position).distance(centre) < reach + agent.params.radius * 2.0
+            });
+            let near_end = agent.status == Status::Moving
+                && agent.complete
+                && (flat_distance(agent.position, agent.end) < agent.params.radius * 8.0
+                    || among_group);
+            if !near_end {
+                continue;
+            }
+            neighborhood.near(agent.position, agent.params.radius * 4.0, &mut found);
+            let crowded = found.iter().any(|&(distance, other)| {
+                let other = other as usize;
+                let Some(there) = self.agents.get(other) else {
+                    return false;
+                };
+                let both = agent.params.radius + there.params.radius;
+                let same_spot = flat_distance(there.end, agent.end) < both;
+                // Someone who is done stands in the way: at once if it wanted
+                // the same spot, and otherwise once no progress is being made.
+                // Walkers that all want one spot can also block each other with
+                // none of them there; no progress ends that too.
+                let done = there.status == Status::Arrived && (same_spot || agent.stalls > 0);
+                let jammed = same_spot && agent.stalls > 0;
+                other != index && distance.sqrt() < both + 0.15 && (done || jammed)
+            });
+            if crowded {
+                arrived.push(index);
+            }
+        }
+        for index in arrived {
+            let agent = &mut self.agents[index];
+            agent.status = Status::Arrived;
+            agent.wanted = Vec2::ZERO;
+        }
+        for agent in &mut self.agents {
+            if agent.status != Status::Moving {
+                agent.mark_age = 0.0;
+                agent.stalls = 0;
+                continue;
+            }
+            agent.mark_age += dt;
+            if agent.mark_age < 1.0 {
+                continue;
+            }
+            agent.mark_age = 0.0;
+            if agent.remaining > agent.mark - 0.2 * agent.params.max_speed.min(1.0) {
+                agent.stalls = agent.stalls.saturating_add(1);
+                if agent.stalls.is_multiple_of(3) {
+                    agent.ask(step);
+                }
+            } else {
+                agent.stalls = 0;
+                agent.mark = agent.remaining;
+            }
+        }
+    }
+}
+
+fn check_params(params: &AgentParams) -> Result<(), Error> {
+    let within = |value: f32, low: f32, high: f32| value >= low && value <= high;
+    let usable = within(params.radius, 0.01, 100.0)
+        && within(params.height, 0.01, 1000.0)
+        && within(params.max_speed, 0.0, 1000.0)
+        && within(params.max_acceleration, 0.0, 100_000.0)
+        && within(params.arrive_distance, 0.001, 1000.0);
+    if usable {
+        Ok(())
+    } else {
+        Err(Error::Invalid("agent"))
+    }
+}
+
+fn set_goal(agent: &mut Agent, goal: Vec3, step: u64) {
+    if agent.goal.is_some_and(|old| old.distance(goal) < 0.01) {
+        return;
+    }
+    agent.goal = Some(goal);
+    agent.stalls = 0;
+    if agent.corridor.is_empty() || !agent.complete {
+        agent.ask(step);
+        if agent.link.is_none() {
+            agent.status = Status::Planning;
+        }
+    } else {
+        agent.goal_moved = true;
+        if agent.link.is_none() {
+            agent.status = Status::Moving;
+        }
+    }
+}
+
+/// Finds the ground under the agent and drops the part of its corridor that is
+/// behind it.
+fn locate(agent: &mut Agent, mesh: &NavMesh, step: u64) {
+    if agent.revision != mesh.revision() {
+        agent.revision = mesh.revision();
+        agent.walls_stale = true;
+        let broken = agent.corridor.iter().any(|s| {
+            !mesh.is_valid(s.poly)
+                || s.hop
+                    .is_some_and(|hop| mesh.links.get(&hop.link).is_none_or(|state| !state.enabled))
+        });
+        if broken {
+            // A link already being crossed is finished.
+            agent.corridor.clear();
+            agent.complete = false;
+        }
+        if agent.goal.is_some() && (broken || !agent.complete) {
+            agent.ask(step);
+            if agent.status == Status::Unreachable {
+                agent.status = Status::Planning;
+            }
+        }
+    }
+    if agent.link.is_some() {
+        return;
+    }
+    let at = flat(agent.position);
+    let level = agent.params.height * 0.5 + mesh.shape().max_climb;
+    let walking = agent
+        .corridor
+        .iter()
+        .enumerate()
+        .take(8)
+        .take_while(|(i, s)| *i == 0 || s.hop.is_none());
+    let mut under = None;
+    for (index, s) in walking {
+        if let Some((tile, poly)) = mesh.poly(s.poly)
+            && tile.covers(poly, at)
+        {
+            let height = tile.height(poly, at);
+            if (height - agent.position.y).abs() <= level {
+                under = Some((index, Vec3::new(at.x, height, at.y)));
+            }
+        }
+    }
+    if let Some((index, position)) = under {
+        agent.corridor.drain(..index);
+        agent.ground = Some(NavPoint {
+            poly: agent.corridor[0].poly,
+            position,
+        });
+        return;
+    }
+
+    let found = mesh.nearest(agent.position, mesh.default_extent(), &agent.params.filter);
+    agent.ground = found;
+    let Some(found) = found else {
+        agent.status = Status::OffMesh;
+        agent.walls.clear();
+        return;
+    };
+    if agent.status == Status::OffMesh {
+        agent.status = if agent.goal.is_some() {
+            Status::Planning
+        } else {
+            Status::Idle
+        };
+        if agent.goal.is_some() {
+            agent.ask(step);
+        }
+    }
+    if agent.corridor.is_empty() {
+        return;
+    }
+    let along = agent
+        .corridor
+        .iter()
+        .enumerate()
+        .take(16)
+        .take_while(|(i, s)| *i == 0 || s.hop.is_none())
+        .find(|(_, s)| s.poly == found.poly)
+        .map(|(index, _)| index);
+    match along {
+        Some(index) => {
+            agent.corridor.drain(..index);
+        }
+        None if mesh
+            .portal_between(found.poly, agent.corridor[0].poly)
+            .is_some() =>
+        {
+            agent.corridor.insert(
+                0,
+                Step {
+                    poly: found.poly,
+                    hop: None,
+                },
+            );
+        }
+        None => {
+            agent.corridor.clear();
+            agent.complete = false;
+            if agent.goal.is_some() {
+                agent.ask(step);
+            }
+        }
+    }
+}
+
+/// Sets the velocity the agent would have if it were alone.
+fn steer(agent: &mut Agent, mesh: &NavMesh, settings: &CrowdSettings, dt: f32, step: u64) {
+    agent.preferred = Vec2::ZERO;
+    let params_speed = agent.params.max_speed;
+
+    if agent.goal_moved {
+        agent.goal_moved = false;
+        retarget(agent, mesh, step);
+    }
+
+    if let Some(ground) = agent.ground
+        && (agent.walls_stale || agent.walls_at.distance(agent.position) > 0.25)
+    {
+        let range = agent.params.radius + params_speed * settings.wall_horizon + 0.5;
+        mesh.walls_near(
+            ground.poly,
+            agent.position,
+            range,
+            &agent.params.filter,
+            &mut agent.walls,
+        );
+        agent.walls_at = agent.position;
+        agent.walls_stale = false;
+    }
+
+    let desired = if let Some(hop) = agent.link {
+        let to = flat(hop.to) - flat(agent.position);
+        let distance = to.length();
+        let level = agent.params.height * 0.5;
+        if distance <= agent.params.arrive_distance.max(0.1)
+            && (hop.to.y - agent.position.y).abs() <= level
+        {
+            finish_link(agent, hop);
+            return;
+        }
+        agent.remaining = distance;
+        to.normalize() * params_speed.min(distance / dt)
+    } else {
+        match follow_corridor(agent, mesh, step) {
+            Some(velocity) => velocity,
+            None => return,
+        }
+    };
+
+    agent.preferred = desired;
+}
+
+/// Speeds up and slows down no faster than the agent can.
+fn eased(agent: &Agent, desired: Vec2, dt: f32) -> Vec2 {
+    let change = desired - agent.velocity;
+    let most = agent.params.max_acceleration * dt;
+    if change.length_sq() > most * most {
+        agent.velocity + change.normalize() * most
+    } else {
+        desired
+    }
+}
+
+fn finish_link(agent: &mut Agent, hop: Hop) {
+    agent.link = None;
+    agent.walls_stale = true;
+    let landing = agent
+        .corridor
+        .iter()
+        .position(|s| s.hop.is_some_and(|h| h.link == hop.link));
+    match landing {
+        Some(index) => {
+            agent.corridor.drain(..index);
+            agent.corridor[0].hop = None;
+            agent.status = Status::Moving;
+        }
+        None => {
+            agent.corridor.clear();
+            agent.complete = false;
+            agent.status = if agent.goal.is_some() {
+                agent.wants_path.get_or_insert(0);
+                Status::Planning
+            } else {
+                Status::Idle
+            };
+        }
+    }
+}
+
+/// Keeps the corridor when the goal only moved a little.
+fn retarget(agent: &mut Agent, mesh: &NavMesh, step: u64) {
+    let (Some(goal), Some(last)) = (agent.goal, agent.corridor.last().copied()) else {
+        agent.ask(step);
+        return;
+    };
+    let Some(found) = mesh.nearest(goal, mesh.default_extent(), &agent.params.filter) else {
+        agent.ask(step);
+        return;
+    };
+    if found.poly == last.poly {
+        agent.end = found.position;
+    } else if let Some(at) = agent.corridor.iter().position(|s| s.poly == found.poly) {
+        agent.corridor.truncate(at + 1);
+        agent.end = found.position;
+    } else if mesh.portal_between(last.poly, found.poly).is_some() {
+        agent.corridor.push(Step {
+            poly: found.poly,
+            hop: None,
+        });
+        agent.end = found.position;
+    } else {
+        agent.ask(step);
+    }
+}
+
+fn follow_corridor(agent: &mut Agent, mesh: &NavMesh, step: u64) -> Option<Vec2> {
+    if !matches!(agent.status, Status::Moving | Status::Planning) || agent.corridor.is_empty() {
+        return Some(Vec2::ZERO);
+    }
+    let ground = agent.ground?;
+    let next_hop = agent
+        .corridor
+        .iter()
+        .take(LOOK_AHEAD)
+        .enumerate()
+        .skip(1)
+        .find_map(|(index, s)| Some((index, s.hop?)));
+    let window = next_hop.map_or(agent.corridor.len().min(LOOK_AHEAD), |(index, _)| index);
+    let whole = next_hop.is_none() && window == agent.corridor.len();
+    let target = match next_hop {
+        Some((_, hop)) => hop.from,
+        None if whole => agent.end,
+        None => mesh
+            .portal_between(
+                agent.corridor[window - 2].poly,
+                agent.corridor[window - 1].poly,
+            )
+            .map_or(agent.end, |p| p.right.lerp(p.left, 0.5)),
+    };
+    let from = Vec3::new(agent.position.x, ground.position.y, agent.position.z);
+    let points = mesh.straight(from, target, &agent.corridor[..window], false);
+    let corner = points
+        .iter()
+        .skip(1)
+        .find(|p| flat_distance(p.position, from) > 1.0e-2)
+        .map_or(target, |p| p.position);
+
+    let ahead: f32 = points
+        .windows(2)
+        .map(|pair| pair[0].position.distance(pair[1].position))
+        .sum();
+    agent.remaining = if whole {
+        ahead
+    } else {
+        ahead + target.distance(agent.end)
+    };
+
+    let to_target = flat_distance(agent.position, target);
+    if let Some((_, hop)) = next_hop
+        && window == 1
+        && to_target <= agent.params.radius * 0.5 + agent.params.arrive_distance
+    {
+        if mesh.links.get(&hop.link).is_some_and(|state| state.enabled) {
+            agent.link = Some(hop);
+            agent.status = Status::OnLink;
+        } else {
+            agent.ask(step);
+        }
+        return Some(Vec2::ZERO);
+    }
+    if whole
+        && to_target <= agent.params.arrive_distance
+        && (agent.end.y - agent.position.y).abs() < agent.params.height
+    {
+        if agent.wants_path.is_none() {
+            agent.status = if agent.complete {
+                Status::Arrived
+            } else {
+                Status::Unreachable
+            };
+        }
+        return Some(Vec2::ZERO);
+    }
+
+    // Now and then, look straight at the corner after next, and cut the
+    // corridor short if nothing is in the way.
+    if points.len() > 2 && step.wrapping_add(agent.id).is_multiple_of(8) {
+        shorten(agent, mesh, ground, points[2].position);
+    }
+
+    let mut speed = agent.params.max_speed;
+    let last_leg = whole && flat_distance(corner, agent.end) < 1.0e-3;
+    if last_leg {
+        // Slow down so as to stop on the goal, and early enough that turning
+        // towards it never needs more acceleration than there is: otherwise a
+        // walker that comes in at an angle circles the goal.
+        let braking = (agent.params.max_acceleration * to_target).sqrt();
+        speed = speed.min(braking).min(to_target / ARRIVAL_TIME);
+    }
+    Some((flat(corner) - flat(agent.position)).normalize() * speed)
+}
+
+fn shorten(agent: &mut Agent, mesh: &NavMesh, ground: NavPoint, target: Vec3) {
+    let mut visited = Vec::new();
+    let (wall, _) = mesh.walk_line(ground, target, &agent.params.filter, &mut visited);
+    if wall.is_some() {
+        return;
+    }
+    let limit = agent
+        .corridor
+        .iter()
+        .skip(1)
+        .position(|s| s.hop.is_some())
+        .map_or(agent.corridor.len(), |p| p + 1);
+    // The furthest polygon of the corridor that the straight walk also reaches.
+    let joint = (0..limit.min(LOOK_AHEAD)).rev().find_map(|in_corridor| {
+        visited
+            .iter()
+            .position(|&poly| poly == agent.corridor[in_corridor].poly)
+            .map(|in_line| (in_line, in_corridor))
+    });
+    if let Some((in_line, in_corridor)) = joint
+        && in_line < in_corridor
+    {
+        let straight = visited[..in_line]
+            .iter()
+            .map(|&poly| Step { poly, hop: None });
+        agent
+            .corridor
+            .splice(..in_corridor, straight.collect::<Vec<_>>());
+    }
+}
+
+/// The velocity closest to the preferred one that keeps clear of the others.
+fn avoid(
+    index: usize,
+    agent: &mut Agent,
+    neighborhood: &Neighborhood,
+    settings: &CrowdSettings,
+    dt: f32,
+    step: u64,
+) {
+    agent.wanted = Vec2::ZERO;
+    if agent.ground.is_none() && agent.link.is_none() {
+        return;
+    }
+    // Someone on a link follows it; the others make room.
+    if agent.link.is_some() {
+        agent.wanted = eased(agent, agent.preferred, dt);
+        return;
+    }
+    let params = &agent.params;
+    let me = flat(agent.position);
+    let mut lines: Vec<Line> = Vec::new();
+    let reach = params.max_speed * settings.wall_horizon;
+    for &(a, b) in &agent.walls {
+        let t = closest_on_segment(a, b, me);
+        let along = b - a;
+        let inward = Vec2::new(-along.y, along.x).normalize();
+        let offset = me - a.lerp(b, t);
+        let (away, distance) = if t > 0.0 && t < 1.0 {
+            let distance = (me - a).dot(inward);
+            if distance < -0.05 {
+                continue;
+            }
+            (inward, distance.max(0.0))
+        } else {
+            let distance = offset.length();
+            if distance < 1.0e-3 || offset.dot(inward) < 0.0 {
+                continue;
+            }
+            (offset * (1.0 / distance), distance)
+        };
+        if distance <= reach {
+            lines.push(wall_line(away, distance, settings.wall_horizon));
+        }
+    }
+    let walls = lines.len();
+
+    let body = neighborhood.bodies[index];
+    let range = 2.0 * params.radius + params.max_speed * settings.time_horizon;
+    let mut found = Vec::new();
+    neighborhood.near(agent.position, range, &mut found);
+    let mut preferred = agent.preferred;
+    let mut oncoming = false;
+    let mut taken = 0;
+    for &(_, found) in &found {
+        let other = neighborhood.bodies[found as usize];
+        let is_me = other.id == agent.id && other.weight.is_finite();
+        if is_me
+            || (other.position.y - agent.position.y).abs() >= 0.5 * (params.height + other.height)
+        {
+            continue;
+        }
+        let offset = flat(other.position) - me;
+        if agent.walking()
+            && offset.dot(preferred) > 0.0
+            && other.velocity.dot(preferred) < 0.0
+            && offset.length() < 2.0 * (params.radius + other.radius) + params.max_speed
+        {
+            oncoming = true;
+        }
+        let mine = share(&body, &other);
+        if mine <= 0.0 {
+            continue;
+        }
+        lines.push(neighbor_line(
+            offset,
+            agent.velocity,
+            other.velocity,
+            params.radius + other.radius + 0.01,
+            settings.time_horizon,
+            dt,
+            mine,
+        ));
+        taken += 1;
+        if taken >= settings.max_neighbors {
+            break;
+        }
+    }
+    if oncoming {
+        let (cos, sin) = ASIDE;
+        preferred = Vec2::new(
+            preferred.x * cos + preferred.y * sin,
+            preferred.y * cos - preferred.x * sin,
+        );
+    }
+    // Only now: turning a velocity that was already limited would turn the
+    // agent's own speed a little further every step, until it barely moved.
+    preferred = eased(agent, preferred, dt);
+    if agent.walking() && taken > 0 {
+        // A little unevenness, the same in every run, so that two agents head
+        // on do not wait for each other for ever.
+        let noise = scramble(agent.id, step);
+        let part = |bits: u64| f32::from((bits & 0xffff) as u16) / 32_767.5 - 1.0;
+        preferred += Vec2::new(part(noise), part(noise >> 16)) * (0.02 * params.max_speed);
+    }
+    let speed = params.max_speed;
+    agent.wanted = solve(&lines, walls, speed, preferred);
+}
+
+fn scramble(a: u64, b: u64) -> u64 {
+    let mut x = a.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(b / 30);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Takes out of the velocity what would carry the agent over a wall within the
+/// step.
+fn keep_off_walls(agent: &mut Agent, dt: f32) {
+    let me = flat(agent.position);
+    for &(a, b) in &agent.walls {
+        let along = b - a;
+        let t = closest_on_segment(a, b, me);
+        if t <= 0.0 || t >= 1.0 || side(a, b, me) < -0.05 {
+            continue;
+        }
+        let inward = Vec2::new(-along.y, along.x).normalize();
+        let distance = (me - a).dot(inward).max(0.0);
+        let towards = -agent.wanted.dot(inward);
+        if towards > distance / dt {
+            agent.wanted += inward * (towards - distance / dt);
+        }
+    }
+    let speed = agent.params.max_speed;
+    if agent.wanted.length_sq() > speed * speed {
+        agent.wanted = agent.wanted.normalize() * speed;
+    }
+}

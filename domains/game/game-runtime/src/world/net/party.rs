@@ -84,6 +84,14 @@ pub struct PlayedClip {
     pub steered: bool,
 }
 
+/// What happened to a group of a world that is loaded in parts.
+#[derive(Clone, Debug)]
+pub enum Sleep {
+    /// With the prefab if it was spawned, and what was destroyed of it before.
+    Woke(EntityId, Option<String>, BTreeSet<EntityId>),
+    PutAway(EntityId),
+}
+
 /// The last value that an animation graph got under a name.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GivenValue {
@@ -99,6 +107,8 @@ pub struct News {
     pub changed: BTreeSet<EntityId>,
     /// Copies of prefabs, by their outermost entity.
     pub spawned: Vec<(EntityId, String)>,
+    /// Groups that came into the world or were put away, in this order.
+    pub sleep: Vec<Sleep>,
     /// What was destroyed, together with the outermost entity it belonged to.
     pub gone: Vec<(EntityId, EntityId)>,
     pub sounds: Vec<NewSound>,
@@ -131,6 +141,7 @@ pub struct Party {
     /// The last step of the server.
     pub step: Step,
     pub news: News,
+    /// The last clip that the game chose for each entity.
     pub clips: BTreeMap<EntityId, PlayedClip>,
     /// Values of animation graphs, by name.
     pub graph_values: BTreeMap<EntityId, BTreeMap<String, GivenValue>>,

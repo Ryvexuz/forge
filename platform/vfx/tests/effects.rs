@@ -6,8 +6,8 @@ use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use vfx::{
     After, Air, Blend, Burst, Curve, Drawn, Effect, EffectDef, EmitterDef, Facing, Frames,
-    Gradient, Hits, Lamp, Look, Place, Running, Shape, Solid, Span, Swirl, Trail, Tuning,
-    Turbulence, When,
+    Gradient, Hits, Lamp, Look, Place, READY_MADE, ReadyMade, Running, Shape, Solid, Span, Swirl,
+    Trail, Tuning, Turbulence, When,
 };
 
 const STEP: f32 = 1.0 / 60.0;
@@ -120,7 +120,7 @@ fn everything() -> EffectDef {
             color_over: Gradient::constant([1.0, 1.0, 1.0, 0.5]),
             look: Look {
                 blend: Blend::Add,
-                facing: Facing::Upright,
+                facing: Facing::Upright { foot: 0.25 },
                 ..Look::default()
             },
             alone: true,
@@ -678,12 +678,11 @@ fn warm_effects_are_already_going_and_tuning_changes_them() {
 
 #[test]
 fn the_ready_made_effects_work() {
-    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/effects");
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(folder).unwrap() {
-        let path = entry.unwrap().path();
-        let text = std::fs::read_to_string(&path).unwrap();
-        let def = EffectDef::from_json(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    for ready in READY_MADE {
+        let name = ready.name;
+        let def = EffectDef::from_json(ready.text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let has = ready.pictures.iter().map(|(file, _)| *file).collect();
+        assert_eq!(def.pictures(), has, "{name}");
         let goes_on = def.emitters.iter().any(|e| e.after.is_none() && e.looping);
         let mut effect = started(def, 1);
         let place = Place {
@@ -696,13 +695,120 @@ fn the_ready_made_effects_work() {
             effect.step(STEP, place, &Air::default(), Some(&Floor));
             most = most.max(effect.count());
         }
-        assert!(most > 5, "{}", path.display());
-        assert_eq!(effect.finished(), !goes_on, "{}", path.display());
-        names.push(path.file_stem().unwrap().to_str().unwrap().to_owned());
+        assert!(most > 5, "{name}");
+        assert_eq!(effect.finished(), !goes_on, "{name}");
     }
-    names.sort();
-    assert_eq!(
-        names,
-        ["campfire", "dust", "explosion", "magic", "rain", "sparks"]
+    let names: Vec<&str> = READY_MADE.iter().map(|ready| ready.name).collect();
+    assert!(names.is_sorted());
+    assert_eq!(names.len(), 6);
+}
+
+#[test]
+fn a_ready_made_effect_brings_its_pictures_and_replaces_none() {
+    let folder = std::env::temp_dir().join(format!("vfx-ready-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("smoke.png"), b"my own").unwrap();
+    let fire = ReadyMade::named("Campfire").unwrap();
+    let first = fire.bring(&folder).unwrap();
+    assert_eq!(first.pictures(), ["flame.png", "smoke_2.png"].into());
+    // What is there already is used again.
+    assert_eq!(fire.bring(&folder).unwrap(), first);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
+    assert_eq!(std::fs::read(folder.join("smoke.png")).unwrap(), b"my own");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn an_upright_particle_stands_on_its_foot() {
+    let def = EmitterDef {
+        rate: 0.0,
+        bursts: vec![Burst {
+            at: 0.0,
+            count: Span::just(1.0),
+        }],
+        speed: Span::just(0.0),
+        size: Span::just(2.0),
+        aspect: 1.5,
+        look: Look {
+            facing: Facing::Upright { foot: 0.0 },
+            ..Look::default()
+        },
+        ..EmitterDef::new("flame")
+    };
+    let mut effect = started(
+        EffectDef {
+            warm_up: 0.0,
+            emitters: vec![def],
+        },
+        1,
     );
+    go(&mut effect, 2);
+    assert_eq!(drawn(&effect, 1.0)[0].position, Vec3::new(0.0, 1.5, 0.0));
+    let (middle, radius) = effect.batches().next().unwrap().bounds();
+    assert!((middle - Vec3::new(0.0, 3.0, 0.0)).length() <= radius);
+}
+
+#[test]
+fn a_running_effect_takes_on_changes_and_keeps_its_particles() {
+    let steady = |name: &str| EmitterDef {
+        rate: 60.0,
+        life: Span::just(5.0),
+        ..EmitterDef::new(name)
+    };
+    let first = EffectDef {
+        warm_up: 0.0,
+        emitters: vec![steady("smoke"), steady("fire")],
+    };
+    let mut effect = started(first.clone(), 7);
+    go(&mut effect, 60);
+    let counts = |effect: &Running| effect.batches().map(|b| b.len()).collect::<Vec<_>>();
+    let places = |effect: &Running| {
+        let all = drawn(effect, 1.0).into_iter();
+        all.map(|p| p.position).collect::<Vec<_>>()
+    };
+    let before = places(&effect);
+    assert_eq!(counts(&effect), [60, 60]);
+
+    // The same emitters in another order, one more, and everything that particles keep on the side.
+    let mut next = first.clone();
+    next.emitters.swap(0, 1);
+    next.emitters.insert(1, steady("sparks"));
+    next.emitters[0].hits = Some(Hits {
+        bounce: 0.5,
+        friction: 0.0,
+        wear: 0.0,
+        radius: 0.0,
+    });
+    next.emitters[0].trail = Some(Trail {
+        seconds: 0.5,
+        points: 8,
+        width_over: Curve::constant(1.0),
+        color_over: Gradient::constant([1.0; 4]),
+        look: Look::default(),
+        alone: false,
+    });
+    next.emitters[2].color = [[0.0, 1.0, 0.0, 1.0]; 2];
+    effect.change(Arc::new(Effect::new(next.clone()).unwrap()));
+    // The new one has none yet, so it does not count.
+    assert_eq!(counts(&effect), [60, 60]);
+    assert_eq!(places(&effect)[..60], before[60..], "nothing jumps");
+    assert_eq!(places(&effect)[60..], before[..60]);
+    assert!(drawn(&effect, 1.0)[60..].iter().all(|p| p.color[0] == 0.0));
+    go(&mut effect, 60);
+    assert_eq!(counts(&effect), [120, 60, 120]);
+
+    // A new name alone is still the same emitter.
+    next.emitters[2].name = "steam".to_owned();
+    next.emitters[0].trail = None;
+    next.emitters[0].hits = None;
+    effect.change(Arc::new(Effect::new(next.clone()).unwrap()));
+    assert_eq!(counts(&effect), [120, 60, 120]);
+    // What moves with its emitter starts over, since its places mean something else.
+    next.emitters[2].local = true;
+    next.emitters.remove(1);
+    effect.change(Arc::new(Effect::new(next).unwrap()));
+    assert_eq!(counts(&effect), [120]);
+    go(&mut effect, 60);
+    assert_eq!(counts(&effect), [180, 60]);
 }

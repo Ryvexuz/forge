@@ -263,8 +263,11 @@ pub enum Blend {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Facing {
     Camera,
-    /// Turns to the camera about the vertical only.
-    Upright,
+    /// Turns to the camera about the vertical only. `foot` is the share of its height below its
+    /// place: a flame with 0 stands on the ground where it appeared, one with 0.5 hovers around it.
+    Upright {
+        foot: f32,
+    },
     /// Along its way. `stretch` is how much longer it gets for each metre per second.
     Velocity {
         stretch: f32,

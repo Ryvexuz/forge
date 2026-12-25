@@ -29,6 +29,10 @@ world
   sky-texture dusk
   sun -0.4 -1 -0.3 color 1 0.9 0.8 intensity 3 shadows
   fog 0.5 0.5 0.6 density 0.02 start 10
+  parts 64 reach 200 far 900 memory 512
+  layer day
+  layer night off
+  remember
   property time-limit number 90.5
 
 terrain
@@ -96,6 +100,7 @@ entity 2 "Eye"
 
 entity 3 "Blue door"
   position 0 0 -4
+  layer night
   copy-of door
   override 1 param key text "red"
   override 1 param speed number 2
@@ -106,6 +111,7 @@ entity 3 "Blue door"
   override 2 tags shiny
 
 entity 9 "Rock"
+  always
   model gate graph swing
   collider mesh gate static friction 0.5 bounce 0
   light point 4 color 1 1 1 intensity 1
@@ -605,6 +611,11 @@ fn broken_levels_are_refused_with_the_line_or_the_reason() {
             "entity 1 \"a\"\nparent 2\nentity 2 \"b\"\nparent 1",
             "parent loop",
         ),
+        ("entity 1 \"a\"\nlayer x", "does not list"),
+        ("world\nlayer x\nlayer x off", "layer `x` is given twice"),
+        ("world\nparts 4", "at least 8 m wide"),
+        ("world\nparts 64 reach 4000", "32 times"),
+        ("world\nparts 64 reach 200 far 100", "further than"),
         ("entity 1 \"a\"\nmodel m2", "not listed"),
         (
             "entity 1 \"a\"\nmodel s",
@@ -836,6 +847,10 @@ fn random_levels_round_trip_exactly() {
     for _ in 0..300 {
         let mut doc = LevelDocument::new("random");
         doc.world.gravity = [float(&mut rng), float(&mut rng), float(&mut rng)];
+        if rng.next_u64() & 1 == 0 {
+            doc.world.parts = Some(Parts::new(8.0 + (float(&mut rng).abs() % 1e6)));
+        }
+        doc.world.remember = rng.next_u64() & 1 == 0;
         for _ in 0..rng.gen_range_usize(20) {
             let id = 1 + rng.next_u64() % MAX_AUTHORED_ENTITY_ID;
             let mut components = Components::default();
@@ -923,4 +938,127 @@ entity 5 "Hall"
     // Reverb with out-of-range damping (> 1) is refused.
     let bad_reverb = "BSLEVEL 2\nlevel \"Bad\"\nentity 1 \"X\"\n  reverb sphere 5 damping 1.5\n";
     assert!(LevelDocument::from_text(bad_reverb).is_err());
+}
+
+#[test]
+fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
+    let full = Components {
+        model: Some(Model {
+            asset: "door.glb".into(),
+            animation: None,
+        }),
+        // A walker needs a collider that it or its own speed moves, and that fits its size.
+        collider: Some(Collider::new(
+            Shape::Capsule {
+                radius: 0.3,
+                height: 1.8,
+            },
+            Body::Kinematic,
+        )),
+        // What breaks cannot walk, so it has its turn below.
+        breakable: None,
+        light: Some(Light {
+            kind: LightKind::Point { range: 3.0 },
+            color: [1.0; 3],
+            intensity: 1.0,
+            shadows: false,
+        }),
+        effect: Some(Effect::new("fire.bsfx")),
+        sound: Some(Sound {
+            asset: "wind.wav".into(),
+            event: None,
+            volume: 1.0,
+            pitch: 1.0,
+            range: 20.0,
+            looping: false,
+            autoplay: false,
+        }),
+        reverb: Some(ReverbZone::default()),
+        camera: Some(Camera {
+            fov: 60.0,
+            near: 0.1,
+            far: 100.0,
+            active: false,
+        }),
+        walker: Some(Walker::new(2.0)),
+        nav_link: Some(NavLink {
+            end: [1.0, 0.0, 0.0],
+            one_way: false,
+            area: None,
+            cost: 0.0,
+        }),
+        nav_volume: Some(NavVolume {
+            size: [2.0; 3],
+            area: None,
+        }),
+        spawn: Some("player".into()),
+        script: Some(Script {
+            asset: "door.luau".into(),
+            params: BTreeMap::new(),
+        }),
+        tags: ["one".to_owned()].into(),
+        properties: [("speed".to_owned(), Value::Number(5.0))].into(),
+    };
+    let breaks = Components {
+        model: full.model.clone(),
+        collider: Some(Collider::new(Shape::Box([1.0; 3]), Body::Static)),
+        breakable: Some(Breakable {
+            held: Held::Bottom,
+            dust: Some("fire.bsfx".into()),
+            sound: Some("wind.wav".into()),
+            ..Breakable::new(BreakPattern::Chunks(9))
+        }),
+        ..Components::default()
+    };
+    for (original, wanted) in [
+        (Components::default(), full.clone()),
+        (Components::default(), breaks.clone()),
+        (breaks, full.clone()),
+        (full, Components::default()),
+    ] {
+        let mut level = LevelDocument::new("Copies");
+        level.world.navigation = vec![NavSize {
+            name: None,
+            radius: 0.4,
+            height: 1.8,
+            climb: 0.35,
+            slope: 50.0,
+            cell: None,
+        }];
+        for (kind, path) in [
+            (AssetKind::Model, "door.glb"),
+            (AssetKind::Effect, "fire.bsfx"),
+            (AssetKind::Sound, "wind.wav"),
+            (AssetKind::Script, "door.luau"),
+        ] {
+            let asset = Asset {
+                kind,
+                path: path.into(),
+                sha256: "0".repeat(64),
+                bytes: 1,
+            };
+            level.assets.insert(path.into(), asset);
+        }
+        let root = PrefabNode {
+            name: "Root".into(),
+            parent: None,
+            transform: Transform::IDENTITY,
+            components: original.clone(),
+        };
+        let prefab = Prefab {
+            nodes: [(1, root)].into(),
+        };
+        level.prefabs.insert("thing".into(), prefab);
+        let mut change = Override::default();
+        change.turn_into(&original, &wanted);
+        let copy = Entity {
+            content: Content::Instance(PrefabInstance {
+                prefab: "thing".into(),
+                overrides: [(1, change)].into(),
+            }),
+            ..Entity::new("Copy", Components::default())
+        };
+        level.entities.insert(1, copy);
+        assert_eq!(level.resolve().unwrap()[0].components, wanted);
+    }
 }

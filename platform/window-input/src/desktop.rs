@@ -91,6 +91,11 @@ pub enum DesktopEvent {
         shift: bool,
         t0_us: u64,
     },
+    /// How far the mouse went, in pixels, while the window holds it.
+    MouseMotion {
+        dx: f32,
+        dy: f32,
+    },
     MouseWheel {
         delta: i16,
     },
@@ -118,6 +123,7 @@ mod imp {
         PenPhase, PenSample, PenTimeSource, decode_pen_pressure, decode_pen_rotation,
         decode_pen_tilt, is_promoted_pen,
     };
+    use crate::win32_mouse::{HeldMouse, Told};
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::marker::PhantomData;
@@ -378,6 +384,7 @@ mod imp {
         clock: QpcClock,
         events: RefCell<Vec<DesktopEvent>>,
         direct_pen: std::cell::Cell<bool>,
+        mouse: HeldMouse,
     }
 
     impl WindowState {
@@ -387,6 +394,7 @@ mod imp {
                 clock: QpcClock::new(),
                 events: RefCell::new(Vec::new()),
                 direct_pen: std::cell::Cell::new(false),
+                mouse: HeldMouse::default(),
             }
         }
 
@@ -471,6 +479,11 @@ mod imp {
         if !ptr.is_null() {
             // SAFETY: `GWLP_USERDATA` points to `DesktopWindow::state`, which is cleared before `DestroyWindow` in `Drop`.
             let state = unsafe { &*ptr };
+            match state.mouse.message(hwnd, msg, wparam, lparam) {
+                Some(Told::Moved(dx, dy)) => state.push(DesktopEvent::MouseMotion { dx, dy }),
+                Some(Told::Answer(answer)) => return answer,
+                None => {}
+            }
             match msg {
                 WM_CLOSE => {
                     state.close_requested.store(true, Ordering::SeqCst);
@@ -809,6 +822,12 @@ mod imp {
 
         pub fn set_text_input(&self, _enabled: bool) {}
 
+        /// Hides the mouse, keeps it in the window and reports it as [`DesktopEvent::MouseMotion`],
+        /// or gives it back. Other windows are never disturbed: without the focus it is free.
+        pub fn hold_mouse(&self, held: bool) {
+            self.state.mouse.hold(self.hwnd, held);
+        }
+
         pub fn mark_gpu_surface_created(&self) {}
 
         pub fn width(&self) -> usize {
@@ -1108,6 +1127,8 @@ mod imp {
         }
 
         pub fn set_text_input(&self, _enabled: bool) {}
+
+        pub fn hold_mouse(&self, _held: bool) {}
 
         pub fn mark_gpu_surface_created(&self) {}
 

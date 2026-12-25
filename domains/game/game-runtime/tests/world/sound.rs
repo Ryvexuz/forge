@@ -17,6 +17,10 @@ const SR: u32 = 48_000;
 
 /// Encodes a mono 16-bit PCM WAV sine wave into bytes (zero external files needed).
 fn wav_sine(freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
+    wav_sine_at(SR, freq_hz, frames, amp)
+}
+
+fn wav_sine_at(rate: u32, freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
     let data_bytes = (frames * 2) as u32;
     let mut out = Vec::with_capacity(44 + data_bytes as usize);
     out.extend_from_slice(b"RIFF");
@@ -26,14 +30,14 @@ fn wav_sine(freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes()); // PCM
     out.extend_from_slice(&1u16.to_le_bytes()); // mono
-    out.extend_from_slice(&SR.to_le_bytes());
-    out.extend_from_slice(&(SR * 2).to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
     out.extend_from_slice(&2u16.to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_bytes.to_le_bytes());
     for i in 0..frames {
-        let s = amp * (TAU * freq_hz * (i as f32) / (SR as f32)).sin();
+        let s = amp * (TAU * freq_hz * (i as f32) / (rate as f32)).sin();
         let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
         out.extend_from_slice(&q.to_le_bytes());
     }
@@ -421,6 +425,80 @@ end
 }
 
 #[test]
+fn music_begins_with_the_usual_values_and_loops_without_a_seam_at_any_rate() {
+    let bank = r#"{
+        "version": 1,
+        "params": [{ "name": "tension", "default": 1 }],
+        "music": { "segments": { "explore": { "bpm": 120, "layers": [
+            { "name": "drums", "sound": "drums", "param": "tension", "curve": [[0, 0], [1, 1]] }
+        ] } } }
+    }"#;
+    let folder = Folder::new("music-usual");
+    // One second, two beats, from a file at another rate than the engine's.
+    let wave = wav_sine_at(44_100, 200.0, 44_100, 0.5);
+    folder.write("audio/drums.wav", &wave);
+    folder.write("audio/main.bsbank", bank.as_bytes());
+    let script = "function start() audio.music(\"explore\") end\n";
+    folder.write("scripts/dj.luau", script.as_bytes());
+    let level = folder.level(
+        "dj",
+        &[
+            ("drums", "audio/drums.wav"),
+            ("main", "audio/main.bsbank"),
+            ("dj", "scripts/dj.luau"),
+        ],
+        "entity 1 \"Cam\"\n  camera fov 60 near 0.1 far 100 active\n\
+         entity 2 \"DJ\"\n  script dj\n",
+    );
+    let mut game = start(&level);
+    let mut speaker = offline_speaker(0.0);
+    let pcm = render_steps(&mut game, &mut speaker, 190);
+    let left: Vec<f32> = pcm.iter().step_by(2).skip(4_800).copied().collect();
+    let peak = left.iter().copied().fold(0.0, f32::max);
+    assert!(peak > 0.1, "a value that nobody set: {peak}");
+    let steepest = peak * TAU * 200.0 / SR as f32;
+    let step = left.windows(2).map(|two| (two[1] - two[0]).abs());
+    let step = step.fold(0.0, f32::max);
+    assert!(step < 1.05 * steepest, "a click: {step} over {steepest}");
+}
+
+#[test]
+fn a_directional_sound_follows_the_front_of_its_object() {
+    let bank = r#"{ "version": 1, "events": { "horn": { "sound": "tone", "loop": true,
+        "attenuation": { "type": "linear", "ref": 5, "max": 50 },
+        "cone": { "inner": 60, "outer": 90, "outer_gain": 0.1 } } } }"#;
+    let folder = Folder::new("horn");
+    folder.write("audio/tone.wav", &wav_sine(480.0, 48_000, 0.5));
+    folder.write("audio/main.bsbank", bank.as_bytes());
+    // It begins with its back to the ear and turns round.
+    let script = "local t = 0\nfunction fixed_update()\n  t += 1\n  \
+                  if t == 30 then entity.rotation = vector.create(0, 180, 0) end\nend\n";
+    folder.write("scripts/turn.luau", script.as_bytes());
+    let level = folder.level(
+        "horn",
+        &[
+            ("tone", "audio/tone.wav"),
+            ("main", "audio/main.bsbank"),
+            ("turn", "scripts/turn.luau"),
+        ],
+        "entity 1 \"Cam\"\n  camera fov 60 near 0.1 far 100 active\n\
+         entity 2 \"Horn\"\n  position 0 0 -4\n  \
+         sound main event \"horn\" volume 1 pitch 1 range 30 loop autoplay\n  script turn\n",
+    );
+    let mut game = start(&level);
+    let mut speaker = offline_speaker(0.0);
+    let pcm = render_steps(&mut game, &mut speaker, 60);
+    let ss = (SR as usize / 60) * 2;
+    let back = goertzel_left(&pcm[10 * ss..25 * ss], 480.0);
+    let front = goertzel_left(&pcm[40 * ss..55 * ss], 480.0);
+    assert!(front > 0.1, "{front}");
+    assert!(
+        (back / front - 0.1).abs() < 0.01,
+        "back {back}, front {front}"
+    );
+}
+
+#[test]
 fn reverb_zones_and_physics_raycast_occlusion_affect_mixed_samples() {
     // 1. Reverb zone: inside the room produces a strong reverb tail after a burst stops; outside is dry.
     let run_reverb = |cam_x: f32| -> f64 {
@@ -676,5 +754,136 @@ end
     assert!(
         g1_bells == 1 && g2_bells == 1,
         "server-started event must reach every guest once: g1={g1_bells}, g2={g2_bells}"
+    );
+}
+
+#[test]
+fn banks_and_music_of_a_world_in_parts_are_read_when_they_are_needed() {
+    let bank = r#"{
+        "format": "sound-bank",
+        "version": 1,
+        "events": {
+            "hum": { "loop": true, "sound": "m800" },
+            "never": { "sound": "bad" }
+        },
+        "music": {
+            "segments": {
+                "explore": { "bpm": 120, "layers": [
+                    { "name": "base", "sound": "m200", "gain": 0.4 },
+                    { "name": "drums", "sound": "m300", "gain": 0.4,
+                      "param": "tension", "curve": [[0, 0], [1, 1]] }
+                ] },
+                "combat": { "bpm": 120, "sound": "m500" }
+            },
+            "transitions": [
+                { "from": "explore", "to": "combat", "sync": "immediate", "fade": 0.01,
+                  "stinger": "sting" }
+            ],
+            "states": {
+                "calm": { "segment": "explore", "params": { "tension": 0.0 } },
+                "tense": { "segment": "explore", "params": { "tension": 1.0 } }
+            }
+        }
+    }"#;
+    let script = r#"
+        function on_event(name)
+            if name == "hum" then audio.post("hum") else audio.music(name, { fade = 0.01 }) end
+        end
+    "#;
+    let folder = Folder::new("sound-parts");
+    let mut assets = vec![
+        ("main".to_owned(), "main.bsbank".to_owned()),
+        ("dj".to_owned(), "dj.luau".to_owned()),
+    ];
+    let tones = [("m200", 200.0), ("m300", 300.0), ("m500", 500.0)];
+    for (name, tone) in [tones.as_slice(), &[("m800", 800.0), ("sting", 1_600.0)]].concat() {
+        folder.write(&format!("{name}.wav"), &wav_sine(tone, 48_000, 0.4));
+        assets.push((name.to_owned(), format!("{name}.wav")));
+    }
+    let tone = wav_sine(100.0, 4_800, 0.4);
+    folder.write("bad.wav", &tone);
+    assets.push(("bad".to_owned(), "bad.wav".to_owned()));
+    folder.write("main.bsbank", bank.as_bytes());
+    folder.write("dj.luau", script.as_bytes());
+    let assets: Vec<_> = assets
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let level = folder.level(
+        "parts",
+        &assets,
+        "world\n  size 1000 100 1000\n  parts 16 reach 48\n\
+         entity 1 \"Camera\"\n  always\n  camera fov 60 near 0.1 far 100\n\
+         entity 2 \"DJ\"\n  always\n  script dj\n\
+         entity 3 \"Radio\"\n  position 0 0 -4\n  sound main event \"hum\" range 20 autoplay\n\
+         entity 4 \"Far\"\n  position 400 0 0\n  sound bad volume 1 range 20 autoplay\n",
+    );
+    // Nobody plays it, so nobody notices.
+    folder.write("bad.wav", &vec![0; tone.len()]);
+
+    let mut game = start(&level);
+    let mut speaker = offline_speaker(0.0);
+    speaker.set_idle(std::time::Duration::from_millis(60));
+    // Files are read beside the game, so it takes as long as it takes.
+    let until = |game: &mut Game, speaker: &mut Speaker, on: &[f32], off: &[f32]| {
+        let mut heard = Vec::new();
+        for _ in 0..400 {
+            let pcm = render_steps(game, speaker, 6);
+            let tones = |tones: &[f32]| -> Vec<f64> {
+                tones
+                    .iter()
+                    .map(|tone| goertzel_left(&pcm, *tone))
+                    .collect()
+            };
+            heard = tones(on);
+            if heard.iter().all(|v| *v > 0.05) && tones(off).iter().all(|v| *v < 0.01) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("{on:?} without {off:?}: {heard:?}");
+    };
+    let ask = |game: &mut Game, name: &str| {
+        let event = game_script::Event {
+            name: name.to_owned(),
+            data: None,
+            sender: None,
+            everywhere: false,
+        };
+        game.send_event(Some(2), event);
+    };
+    until(&mut game, &mut speaker, &[800.0], &[200.0]);
+    ask(&mut game, "calm");
+    until(&mut game, &mut speaker, &[200.0, 800.0], &[300.0]);
+    // What plays stays in memory: another state of the same piece needs no file.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let drums = wav_sine(300.0, 48_000, 0.4);
+    folder.write("m300.wav", &vec![0; drums.len()]);
+    ask(&mut game, "tense");
+    until(&mut game, &mut speaker, &[200.0, 300.0], &[]);
+    folder.write("m300.wav", &drums);
+    ask(&mut game, "combat");
+    until(&mut game, &mut speaker, &[500.0, 1_600.0], &[200.0, 300.0]);
+    // By now the first piece has been forgotten, and is read again.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    render_steps(&mut game, &mut speaker, 2);
+    ask(&mut game, "calm");
+    until(&mut game, &mut speaker, &[200.0], &[300.0, 500.0]);
+
+    // So is the event, whose file is broken now. That is said once.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    render_steps(&mut game, &mut speaker, 2);
+    folder.write("m800.wav", &vec![0; drums.len()]);
+    ask(&mut game, "hum");
+    let mut problems = Vec::new();
+    for _ in 0..100 {
+        step(&mut game);
+        let view = game.picture().view;
+        problems.extend(speaker.play(&mut game, &view));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        problems[0].contains("sound `m800` cannot be played"),
+        "{problems:?}"
     );
 }

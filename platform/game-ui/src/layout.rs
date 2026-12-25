@@ -272,6 +272,9 @@ impl Room<'_> {
         };
         let stack = item.node.kind == Kind::Stack;
         let mut out = taffy::Style {
+            // Parts that lie freely are placed in the part they are in, never in
+            // one further up.
+            position: Position::Relative,
             display,
             flex_direction: direction,
             flex_wrap: match style.wrap {

@@ -14,6 +14,7 @@ pub mod access;
 pub mod app;
 pub mod commands;
 pub mod controls;
+pub mod document;
 pub mod edit;
 mod focus;
 pub mod fonts;
@@ -22,7 +23,9 @@ pub mod gpu_screens;
 pub mod harness;
 pub mod icons;
 pub mod input;
+pub mod loading;
 pub mod output;
+pub mod picture;
 pub mod software;
 pub mod software_screens;
 pub mod theme;
@@ -49,5 +52,6 @@ pub fn install(ctx: &Context, theme: Theme) {
     fonts::install(ctx);
     theme::install(ctx);
     focus::install(ctx);
+    ctx.add_plugin(controls::drag::Dragging::default());
     theme.apply(ctx);
 }

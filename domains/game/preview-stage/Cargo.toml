@@ -1,0 +1,19 @@
+[package]
+name = "preview-stage"
+version = "0.1.0"
+edition.workspace = true
+# studio-ui needs it.
+rust-version = "1.95"
+publish = false
+description = "A small 3D view inside an editor of Studio, drawn by the renderer of the game"
+
+[dependencies]
+game-runtime = { path = "../game-runtime" }
+game-ui = { path = "../../../platform/game-ui" }
+gpu = { path = "../../../platform/gpu" }
+live-link = { path = "../../../core/live-link" }
+studio-ui = { path = "../../../platform/ui" }
+viewport-tools = { path = "../../../platform/viewport-tools" }
+
+[lints]
+workspace = true

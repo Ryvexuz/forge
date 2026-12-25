@@ -9,11 +9,12 @@ use game_ui::{
     Align, Atlas, Change, Event, Fill, Go, Input as Act, Justify, Key, Kind, Node, Options, Paint,
     Prop, Shadow, Size, TextAlign, Ui, When,
 };
+use live_link::level_document::AssetKind;
 use window_input::desktop::DesktopEvent;
 use window_input::events::MouseButton;
 
 use super::input::{ActionState, Input};
-use super::project::LoadedLevel;
+use super::project::{Files, LoadedLevel};
 
 /// Units from the top to the bottom of a screen.
 const UNITS: f32 = 1080.0;
@@ -21,6 +22,7 @@ const UNITS: f32 = 1080.0;
 const OWN: char = '\u{1}';
 const TEXTS: &str = "\u{1}texts";
 const NOTICE: &str = "\u{1}notice";
+const STATS: &str = "\u{1}stats";
 /// Layers of what is no screen of a script.
 const BELOW: i32 = -1_000_000;
 const ABOVE: i32 = 1_000_000;
@@ -70,7 +72,11 @@ pub struct Screen {
     /// Screens that go along with something in the level.
     places: BTreeMap<String, ScreenPlace>,
     fonts: BTreeMap<String, Arc<[u8]>>,
+    /// Hashes of the pictures whose size is known.
+    pictures: BTreeMap<String, String>,
     notice: Option<String>,
+    /// Whether the game wants the mouse for itself.
+    mouse: bool,
     size: [f32; 2],
     paint: Paint,
 }
@@ -93,7 +99,9 @@ impl Default for Screen {
             menus: Vec::new(),
             places: BTreeMap::new(),
             fonts: BTreeMap::new(),
+            pictures: BTreeMap::new(),
             notice: None,
+            mouse: false,
             size: USUAL,
             paint: Paint::default(),
         }
@@ -109,6 +117,7 @@ impl Screen {
         self.places.clear();
         self.new_texts = false;
         self.notice = None;
+        self.mouse = false;
         self.paint = Paint::default();
         for (name, bytes) in &level.fonts {
             if self.fonts.get(name).is_some_and(|has| has == bytes) {
@@ -119,6 +128,15 @@ impl Screen {
             self.fonts.insert(name.clone(), bytes.clone());
         }
         Ok(())
+    }
+
+    pub(super) fn hold_mouse(&mut self, held: bool) {
+        self.mouse = held;
+    }
+
+    /// Whether the mouse is to be hidden and kept in the window now.
+    pub(super) fn holds_mouse(&self) -> bool {
+        self.mouse && !self.has_input()
     }
 
     pub(super) fn show_text(&mut self, id: &str, text: ScreenText) {
@@ -191,6 +209,7 @@ impl Screen {
         node: Node,
         options: ScreenOptions,
         level: &LoadedLevel,
+        files: &Files,
     ) -> Result<(), String> {
         if name.starts_with(OWN) {
             return Err("this name is taken".to_owned());
@@ -199,16 +218,18 @@ impl Screen {
         let mut sizes = Vec::new();
         node.assets(
             &mut |picture| {
-                if self.ui.image_size(picture).is_some() && level.textures.contains_key(picture) {
+                let asset = level.document.assets.get(picture);
+                let texture = asset.filter(|asset| asset.kind == AssetKind::Texture);
+                let hash = texture.map(|asset| &asset.sha256);
+                if hash.is_some() && self.pictures.get(picture) == hash {
                     return;
                 }
-                let size = match level.textures.get(picture) {
-                    Some(bytes) => picture_size(bytes)
-                        .ok_or_else(|| format!("texture `{picture}` is neither PNG nor JPEG")),
-                    None => Err(format!("the level has no texture `{picture}`")),
-                };
-                match size {
-                    Ok(size) => sizes.push((picture.to_owned(), size)),
+                match files.picture_size(&level.document, picture) {
+                    Ok(size) => {
+                        sizes.push((picture.to_owned(), size));
+                        let hash = hash.cloned().unwrap_or_default();
+                        self.pictures.insert(picture.to_owned(), hash);
+                    }
                     Err(error) => problem = Some(error),
                 }
             },
@@ -260,7 +281,21 @@ impl Screen {
 
     /// Takes an event of the window. Returns whether it was for the screen and not for the game.
     pub(super) fn event(&mut self, event: &DesktopEvent) -> bool {
+        let of_mouse = matches!(
+            event,
+            DesktopEvent::MouseMove { .. }
+                | DesktopEvent::MouseButton { .. }
+                | DesktopEvent::MouseWheel { .. }
+        );
+        if of_mouse && self.holds_mouse() {
+            // There is no pointer that could be over something.
+            return false;
+        }
         match *event {
+            DesktopEvent::MouseMotion { .. } => {
+                self.ui.input(&Act::Gone);
+                false
+            }
             DesktopEvent::MouseMove { x, y, .. } => {
                 self.ui.input(&Act::Pointer([x as f32, y as f32]));
                 // How far it went is the game's affair.
@@ -409,6 +444,20 @@ impl Screen {
         self.notice = notice;
     }
 
+    /// Numbers for whoever makes the game, in the corner and in front of everything.
+    pub(super) fn show_stats(&mut self, text: &str) {
+        let corner = [
+            Prop::Edge(0, Size::Units(12.0)),
+            Prop::Edge(1, Size::Units(12.0)),
+            Prop::TextSize(20.0),
+            Prop::Background(Fill::plain([0.0, 0.0, 0.0, 0.6])),
+            Prop::Padding([10.0; 4]),
+        ];
+        let node = Node::new(Kind::Stack).with([Prop::Through(true)]);
+        let node = node.holding([Node::text(text).with(corner)]);
+        self.ui.show(STATS, node, layer(ABOVE + 2));
+    }
+
     pub(super) fn set_size(&mut self, size: [f32; 2]) {
         self.size = size;
     }
@@ -527,7 +576,7 @@ fn menu_node(open: &OpenMenu) -> Node {
 }
 
 /// Width and height of a PNG or JPEG file, from its first bytes.
-fn picture_size(file: &[u8]) -> Option<[u32; 2]> {
+pub(super) fn picture_size(file: &[u8]) -> Option<[u32; 2]> {
     let wide = |at: usize| Some(u32::from_be_bytes(file.get(at..at + 4)?.try_into().ok()?));
     let short = |at: usize| Some(u16::from_be_bytes(file.get(at..at + 2)?.try_into().ok()?));
     if file.starts_with(b"\x89PNG") {

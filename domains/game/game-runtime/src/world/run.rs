@@ -81,7 +81,7 @@ pub fn smoke(source: Source<'_>, frames: usize) -> Result<SmokeReport, String> {
     let (mut models, mut sounds) = (0, 0);
     for frame in 0..frames {
         game.frame(STEP)?;
-        print_log(&mut game);
+        print_log(&mut game, "");
         if let Some(fault) = game.take_faults().first() {
             return Err(format!("frame {frame}: {fault}"));
         }
@@ -105,13 +105,14 @@ pub fn smoke(source: Source<'_>, frames: usize) -> Result<SmokeReport, String> {
     })
 }
 
-/// Shows what scripts print, and their errors, where a developer looks for them.
-pub(super) fn print_log(game: &mut Game) {
+/// Shows what scripts print, and their errors, where a developer looks for them. `who` comes before
+/// each line.
+pub(super) fn print_log(game: &mut Game, who: &str) {
     for (level, text) in game.world_mut().take_log() {
         match level {
-            LogLevel::Info => println!("{text}"),
-            LogLevel::Warning => eprintln!("warning: {text}"),
-            LogLevel::Error => eprintln!("error: {text}"),
+            LogLevel::Info => println!("{who}{text}"),
+            LogLevel::Warning => eprintln!("{who}warning: {text}"),
+            LogLevel::Error => eprintln!("{who}error: {text}"),
         }
     }
 }

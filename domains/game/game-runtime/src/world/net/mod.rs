@@ -3,6 +3,7 @@
 //! `docs/NETWORK.md` explains the design. [`Server`] and [`Client`] are the two ends, everything
 //! else is what they share.
 
+pub(super) mod apart;
 pub(super) mod client;
 mod clock;
 #[cfg(test)]
@@ -94,10 +95,8 @@ pub struct NetReport {
 /// Both sides need the same files, so both sides say what theirs are. A level lists the size and
 /// hash of every asset.
 fn fingerprint(level: &LoadedLevel) -> Result<[u8; 32], String> {
-    let text = level.document.to_text().map_err(|e| e.to_string())?;
-    let mut hash = Sha256Hasher::new();
-    hash.update(text.as_bytes());
-    Ok(hash.finalize())
+    let known = level.fingerprint;
+    known.ok_or_else(|| "it was not loaded for several players".to_owned())
 }
 
 /// What a server knows a player by. Another server gets another one, so that it cannot pretend to

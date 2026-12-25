@@ -201,6 +201,7 @@ pub fn serve(source: Source<'_>, slot: &str, online: &Online) -> Result<(), Stri
         saves: Saves::open(&folder, slot)?,
         seed: seed(),
         role: Role::Host(online.host(at, &folder, None)?),
+        smooth: true,
         ..GameOptions::default()
     };
     let mut game = Game::new(project, options)?;
@@ -230,7 +231,7 @@ fn keep_time(game: &mut Game, orders: &mpsc::Receiver<String>) -> Result<(), Str
         let now = Instant::now();
         game.frame((now - last).as_secs_f64())?;
         last = now;
-        print_log(game);
+        print_log(game, "");
         game.take_faults();
         let here = names(game);
         for (player, name) in here.iter().filter(|line| !players.contains(*line)) {

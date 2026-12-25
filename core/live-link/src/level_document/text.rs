@@ -10,11 +10,11 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
 use super::{
-    Animation, Asset, AssetKind, Body, Camera, Collider, ComponentKind, Components, Content,
-    Effect, Entity, Fog, GroundLayer, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light,
-    LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, Override,
-    Prefab, PrefabInstance, PrefabNode, ReverbShape, ReverbZone, Script, Shape, Sound, Sun,
-    Terrain, Value, WorldSettings,
+    Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Collider, ComponentKind,
+    Components, Content, Effect, Entity, Fog, GroundLayer, Held, LEVEL_DOCUMENT_HEADER, LayerMix,
+    LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE,
+    Model, NavLink, NavSize, NavVolume, Override, Parts, Prefab, PrefabInstance, PrefabNode,
+    ReverbShape, ReverbZone, Script, Shape, Sound, Sun, Terrain, Value, Walker, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -104,6 +104,9 @@ impl Writer {
         if let Some(collider) = &c.collider {
             self.line(&collider_line(collider));
         }
+        if let Some(breakable) = &c.breakable {
+            self.breakable(breakable);
+        }
         if let Some(light) = &c.light {
             let mut line = match light.kind {
                 LightKind::Directional => "light directional".to_owned(),
@@ -184,6 +187,41 @@ impl Writer {
             line.push_str(if camera.active { " active" } else { "" });
             self.line(&line);
         }
+        if let Some(walker) = &c.walker {
+            let mut line = format!(
+                "walker speed {} acceleration {}",
+                number(walker.speed),
+                number(walker.acceleration)
+            );
+            if walker.priority != 0 {
+                let _ = write!(line, " priority {}", walker.priority);
+            }
+            if let Some(size) = &walker.size {
+                let _ = write!(line, " size {size}");
+            }
+            self.line(&line);
+        }
+        if let Some(link) = &c.nav_link {
+            let mut line = format!("nav-link end {}", numbers(&link.end));
+            line.push_str(if link.one_way { " one-way" } else { "" });
+            if let Some(area) = &link.area {
+                let _ = write!(line, " area {area}");
+            }
+            if link.cost != 0.0 {
+                let _ = write!(line, " cost {}", number(link.cost));
+            }
+            self.line(&line);
+        }
+        if let Some(volume) = &c.nav_volume {
+            let mut line = format!("nav-volume box {}", numbers(&volume.size));
+            match &volume.area {
+                Some(area) => {
+                    let _ = write!(line, " area {area}");
+                }
+                None => line.push_str(" blocked"),
+            }
+            self.line(&line);
+        }
         if let Some(group) = &c.spawn {
             self.line(&format!("spawn {group}"));
         }
@@ -196,6 +234,41 @@ impl Writer {
             self.line(&format!("tags {}", tags.join(" ")));
         }
         self.values("property", &c.properties);
+    }
+
+    fn breakable(&mut self, b: &Breakable) {
+        let mut line = "breakable ".to_owned();
+        let _ = match b.pattern {
+            BreakPattern::Chunks(count) => write!(line, "chunks {count}"),
+            BreakPattern::Shards(count) => write!(line, "shards {count}"),
+            BreakPattern::Planks { width, length } => {
+                write!(line, "planks {} {}", number(width), number(length))
+            }
+            BreakPattern::Bricks(size) => write!(line, "bricks {}", numbers(&size)),
+        };
+        if b.again != 1 {
+            let _ = write!(line, " again {}", b.again);
+        }
+        let _ = write!(
+            line,
+            " strength {} density {}",
+            number(b.strength),
+            number(b.density)
+        );
+        if let Some(bears) = b.bears {
+            let _ = write!(line, " bears {}", number(bears));
+        }
+        let _ = write!(line, " held {} seed {}", b.held.as_str(), b.seed);
+        if let Some(texture) = &b.inside {
+            let _ = write!(line, " inside {texture}");
+        }
+        let _ = write!(line, " color {}", numbers(&b.inside_color));
+        for (word, name) in [("dust", &b.dust), ("sound", &b.sound)] {
+            if let Some(name) = name {
+                let _ = write!(line, " {word} {name}");
+            }
+        }
+        self.line(&line);
     }
 
     fn instance(&mut self, instance: &PrefabInstance) {
@@ -249,6 +322,45 @@ impl Writer {
                 number(fog.density),
                 number(fog.start)
             ));
+        }
+        if let Some(parts) = &world.parts {
+            let far = match parts.far > 0.0 {
+                true => format!(" far {}", number(parts.far)),
+                false => String::new(),
+            };
+            self.line(&format!(
+                "parts {} reach {}{far} memory {}",
+                number(parts.cell),
+                number(parts.reach),
+                parts.memory
+            ));
+        }
+        for (name, on) in &world.layers {
+            self.line(&format!("layer {name}{}", if *on { "" } else { " off" }));
+        }
+        if world.remember {
+            self.line("remember");
+        }
+        for size in &world.navigation {
+            let mut line = "navigation".to_owned();
+            if let Some(name) = &size.name {
+                let _ = write!(line, " {name}");
+            }
+            let _ = write!(
+                line,
+                " radius {} height {} climb {} slope {}",
+                number(size.radius),
+                number(size.height),
+                number(size.climb),
+                number(size.slope)
+            );
+            if let Some(cell) = size.cell {
+                let _ = write!(line, " cell {}", number(cell));
+            }
+            self.line(&line);
+        }
+        for (name, cost) in &world.nav_areas {
+            self.line(&format!("nav-area {name} cost {}", number(*cost)));
         }
         self.values("property", &world.properties);
     }
@@ -344,15 +456,15 @@ enum Token<'a> {
     Text(String),
 }
 
-struct Line<'a> {
+pub(super) struct Line<'a> {
     number: usize,
     tokens: std::iter::Peekable<std::vec::IntoIter<Token<'a>>>,
 }
 
-type Read<T> = Result<T, LevelError>;
+pub(super) type Read<T> = Result<T, LevelError>;
 
 impl<'a> Line<'a> {
-    fn new(number: usize, raw: &'a str) -> Read<Self> {
+    pub(super) fn new(number: usize, raw: &'a str) -> Read<Self> {
         let mut tokens = Vec::new();
         let mut rest = raw;
         loop {
@@ -395,7 +507,7 @@ impl<'a> Line<'a> {
         LevelError::Malformed(format!("line {}: {message}", self.number))
     }
 
-    fn word(&mut self, what: &str) -> Read<&'a str> {
+    pub(super) fn word(&mut self, what: &str) -> Read<&'a str> {
         match self.tokens.next() {
             Some(Token::Word(word)) => Ok(word),
             Some(Token::Text(_)) => {
@@ -417,7 +529,7 @@ impl<'a> Line<'a> {
         }
     }
 
-    fn parse<T: FromStr>(&mut self, what: &str) -> Read<T> {
+    pub(super) fn parse<T: FromStr>(&mut self, what: &str) -> Read<T> {
         let word = self.word(what)?;
         word.parse()
             .map_err(|_| self.error(format!("{what} cannot be `{}`", word.escape_debug())))
@@ -430,6 +542,15 @@ impl<'a> Line<'a> {
             *slot = self.parse(what)?;
         }
         Ok(out)
+    }
+
+    /// The next word has to be `word`.
+    fn keyword(&mut self, word: &str) -> Read<()> {
+        if self.take(word) {
+            Ok(())
+        } else {
+            Err(self.error(format!("`{word}` is expected here")))
+        }
     }
 
     /// Takes the next word if it is `word`.
@@ -525,6 +646,63 @@ struct Reader {
     has_world: bool,
 }
 
+fn breakable(line: &mut Line<'_>) -> Read<Breakable> {
+    let pattern = match line.word("how it breaks")? {
+        "chunks" => BreakPattern::Chunks(line.parse("how many chunks")?),
+        "shards" => BreakPattern::Shards(line.parse("how many shards")?),
+        "planks" => {
+            let [width, length] = line.floats("the width and length of a plank")?;
+            BreakPattern::Planks { width, length }
+        }
+        "bricks" => BreakPattern::Bricks(line.floats("the size of a brick")?),
+        other => {
+            return Err(line.error(format!(
+                "`{}` is not a way to break (chunks, shards, planks or bricks)",
+                other.escape_debug()
+            )));
+        }
+    };
+    let mut out = Breakable::new(pattern);
+    if line.take("again") {
+        out.again = line.parse("how many smaller pieces")?;
+    }
+    if line.take("strength") {
+        out.strength = line.parse("a strength")?;
+    }
+    if line.take("density") {
+        out.density = line.parse("a density")?;
+    }
+    if line.take("bears") {
+        out.bears = Some(line.parse("what it bears")?);
+    }
+    if line.take("held") {
+        let word = line.word("what holds it")?;
+        let held = Held::ALL.into_iter().find(|held| held.as_str() == word);
+        out.held = held.ok_or_else(|| {
+            line.error(format!(
+                "`{}` is not a way to be held (loose, bottom, top or edges)",
+                word.escape_debug()
+            ))
+        })?;
+    }
+    if line.take("seed") {
+        out.seed = line.parse("a seed")?;
+    }
+    if line.take("inside") {
+        out.inside = Some(line.name("a texture asset")?);
+    }
+    if line.take("color") {
+        out.inside_color = line.floats("a colour")?;
+    }
+    if line.take("dust") {
+        out.dust = Some(line.name("an effect asset")?);
+    }
+    if line.take("sound") {
+        out.sound = Some(line.name("a sound asset or event")?);
+    }
+    Ok(out)
+}
+
 /// Reads one component line. Returns `false` if `key` is no component.
 fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
     match key {
@@ -541,6 +719,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             });
         }
         "collider" => c.collider = Some(collider(line)?),
+        "breakable" => c.breakable = Some(breakable(line)?),
         "light" => {
             let kind = match line.word("a light type")? {
                 "directional" => LightKind::Directional,
@@ -670,6 +849,49 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             }
             camera.active = line.take("active");
             c.camera = Some(camera);
+        }
+        "walker" => {
+            line.keyword("speed")?;
+            let mut walker = Walker::new(line.parse("a speed")?);
+            if line.take("acceleration") {
+                walker.acceleration = line.parse("an acceleration")?;
+            }
+            if line.take("priority") {
+                walker.priority = line.parse("a priority from 0 to 255")?;
+            }
+            if line.take("size") {
+                walker.size = Some(line.name("a navigation size")?);
+            }
+            c.walker = Some(walker);
+        }
+        "nav-link" => {
+            line.keyword("end")?;
+            let mut link = NavLink {
+                end: line.floats("where it leads")?,
+                one_way: line.take("one-way"),
+                area: None,
+                cost: 0.0,
+            };
+            if line.take("area") {
+                link.area = Some(line.name("an area name")?);
+            }
+            if line.take("cost") {
+                link.cost = line.parse("a cost")?;
+            }
+            c.nav_link = Some(link);
+        }
+        "nav-volume" => {
+            line.keyword("box")?;
+            let size = line.floats("a box size")?;
+            let area = if line.take("area") {
+                Some(line.name("an area name")?)
+            } else {
+                line.keyword("blocked").map_err(|_| {
+                    line.error("a volume needs `area NAME` or `blocked` after its size")
+                })?;
+                None
+            };
+            c.nav_volume = Some(NavVolume { size, area });
         }
         "spawn" => c.spawn = Some(line.name("a spawn group")?),
         "script" => {
@@ -806,8 +1028,35 @@ fn once_key(key: &str) -> &str {
 fn repeats(key: &str) -> bool {
     matches!(
         key,
-        "property" | "param" | "override" | "stamp" | "row" | "layer" | "mix-row" | "without"
+        "property"
+            | "param"
+            | "override"
+            | "stamp"
+            | "row"
+            | "layer"
+            | "mix-row"
+            | "without"
+            | "navigation"
+            | "nav-area"
     )
+}
+
+/// The rest of an `asset` line: its name, and the entry without size and hash.
+pub(super) fn asset_line(line: &mut Line<'_>) -> Read<(String, Asset)> {
+    let name = line.name("an asset name")?;
+    let word = line.word("an asset kind")?;
+    let kind = AssetKind::ALL
+        .into_iter()
+        .find(|kind| kind.as_str() == word)
+        .ok_or_else(|| line.error(format!("`{}` is no asset kind", word.escape_debug())))?;
+    let path = line.text("the asset path")?;
+    let asset = Asset {
+        kind,
+        path,
+        sha256: String::new(),
+        bytes: 0,
+    };
+    Ok((name, asset))
 }
 
 impl Reader {
@@ -890,24 +1139,8 @@ impl Reader {
             }
             "terrain" => Block::Terrain(Terrain::flat(self.doc.world.size[0]), None, None),
             "asset" => {
-                let name = line.name("an asset name")?;
-                let word = line.word("an asset kind")?;
-                let kind = AssetKind::ALL
-                    .into_iter()
-                    .find(|kind| kind.as_str() == word)
-                    .ok_or_else(|| {
-                        line.error(format!("`{}` is no asset kind", word.escape_debug()))
-                    })?;
-                let path = line.text("the asset path")?;
-                Block::Asset(
-                    name,
-                    Asset {
-                        kind,
-                        path,
-                        sha256: String::new(),
-                        bytes: 0,
-                    },
-                )
+                let (name, asset) = asset_line(line)?;
+                Block::Asset(name, asset)
             }
             "prefab" => {
                 let name = line.name("a prefab name")?;
@@ -1043,6 +1276,64 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
                 fog.start = line.parse("a distance")?;
             }
             world.fog = Some(fog);
+        }
+        "parts" => {
+            let mut parts = Parts::new(line.parse("a cell size")?);
+            if line.take("reach") {
+                parts.reach = line.parse("a distance")?;
+            }
+            if line.take("far") {
+                parts.far = line.parse("a distance")?;
+            }
+            if line.take("memory") {
+                parts.memory = line.parse("a number of MiB")?;
+            }
+            world.parts = Some(parts);
+        }
+        "layer" => {
+            let name = line.name("a layer name")?;
+            let on = !line.take("off");
+            if world.layers.insert(name.clone(), on).is_some() {
+                return Err(line.error(format!("layer `{name}` is given twice")));
+            }
+        }
+        "remember" => world.remember = true,
+        "navigation" => {
+            let name = if line.take("radius") {
+                None
+            } else {
+                let name = line.name("`radius` or a name")?;
+                line.keyword("radius")?;
+                Some(name)
+            };
+            let radius = line.parse("a radius")?;
+            line.keyword("height")?;
+            let height = line.parse("a height")?;
+            line.keyword("climb")?;
+            let climb = line.parse("a step height")?;
+            line.keyword("slope")?;
+            let slope = line.parse("a slope in degrees")?;
+            let cell = if line.take("cell") {
+                Some(line.parse("a cell size")?)
+            } else {
+                None
+            };
+            world.navigation.push(NavSize {
+                name,
+                radius,
+                height,
+                climb,
+                slope,
+                cell,
+            });
+        }
+        "nav-area" => {
+            let name = line.name("an area name")?;
+            line.keyword("cost")?;
+            let cost = line.parse("a cost")?;
+            if world.nav_areas.insert(name.clone(), cost).is_some() {
+                return Err(line.error(format!("area `{name}` is given twice")));
+            }
         }
         "property" => line.insert_value(&mut world.properties)?,
         _ => return Ok(false),
@@ -1212,6 +1503,16 @@ fn entity_line(
             entity.parent = Some(line.parse("an entity id")?);
             return Ok(true);
         }
+        "always" => {
+            entity.always = true;
+            return Ok(true);
+        }
+        "layer" => {
+            if entity.layer.replace(line.name("a layer name")?).is_some() {
+                return Err(line.error("`layer` is given twice"));
+            }
+            return Ok(true);
+        }
         "copy-of" => {
             if entity.content != Content::Own(Box::default()) {
                 return Err(line.error("`copy-of` must come before every component"));
@@ -1297,6 +1598,12 @@ impl LevelDocument {
                 w.line(&format!("parent {parent}"));
             }
             w.transform(&entity.transform);
+            if entity.always {
+                w.line("always");
+            }
+            if let Some(layer) = &entity.layer {
+                w.line(&format!("layer {layer}"));
+            }
             match &entity.content {
                 Content::Own(components) => w.components(components),
                 Content::Instance(instance) => w.instance(instance),

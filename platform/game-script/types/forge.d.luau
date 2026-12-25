@@ -5,10 +5,12 @@
 -- vector, Entity, lists, and tables with text keys. No functions.
 
 declare extern type Entity with
-	-- Read only: id, valid, name, parent, forward.
+	-- Read only: id, valid, asleep, name, parent, forward.
 	id: number
-	-- False once the entity is gone.
+	-- False once the entity is gone, and while the part of the world it is in is not loaded.
 	valid: boolean
+	-- Whether it is only not loaded. It becomes valid when somebody comes near.
+	asleep: boolean
 	name: string
 	parent: Entity?
 	-- World space, metres.
@@ -22,17 +24,37 @@ declare extern type Entity with
 	-- entities. A character walks at it and jumps when its height part goes up.
 	-- Its old height part, entity.velocity.y, leaves falling to physics.
 	velocity: vector
+	-- What a walker is doing: "idle", "planning", "walking", "arrived", "unreachable" or
+	-- "on_link". Read only.
+	walking: string
+	-- Metres of way a walker still has to go. Read only.
+	path_left: number
+	-- Walkers only. Sends it to a point or an entity, and returns whether it could set off.
+	function walk_to(self, target: vector | Entity, options: WalkOptions?): boolean
+	-- Stays within `distance` metres of another entity, usually 2.
+	function follow(self, other: Entity, distance: number?, options: { speed: number?, size: string? }?): boolean
+	function stop_walking(self): ()
+	-- How much of a breakable entity has come apart, from 0 to 1, or nil if it cannot break.
+	-- Read only.
+	broken: number?
+	-- Breakable entities only. Hits it with some newton seconds at a point, or at its own place.
+	-- Joints within `reach` metres of that feel it.
+	function strike(self, impulse: number, at: vector?, reach: number?): ()
+	-- Breaks it into all of its pieces.
+	function shatter(self): ()
 	function has_tag(self, tag: string): boolean
 	-- Reads a free property from the level or an earlier set.
 	function get(self, key: string): any
 	function set(self, key: string, value: any): ()
-	-- Calls on_event of this entity in the next fixed step.
+	-- Calls on_event of this entity in the next fixed step, or when it is loaded again.
 	function send(self, name: string, data: any?): ()
 	-- Runs a call that the script of this entity declares with `calls`, on the server or on the
 	-- computers of players. For calls to one player, the player comes before the arguments.
 	function call(self, name: string, ...: any): ()
 	-- Goes away at the end of this step, together with its children.
 	function destroy(self): ()
+	-- Whether it stays loaded wherever the players are.
+	function keep_loaded(self, keep: boolean): ()
 	function look_at(self, point: vector): ()
 	-- Plays a clip of the model. Over an animation graph, a clip without loop gives way to the
 	-- graph again at its end.
@@ -41,6 +63,11 @@ declare extern type Entity with
 	function stop_animation(self, blend: number?): ()
 	-- Gives the animation graph a number or a boolean. Without one, it sets a trigger.
 	function animate(self, name: string, value: (number | boolean)?): ()
+	-- Sets how much there is of a shape of the model, such as a smile, usually from 0 to 1. Clips
+	-- do not change it any more until it is set to nil.
+	function set_shape(self, name: string, weight: number?): ()
+	-- How much there is of each shape of the model now.
+	function shapes(self): { [string]: number }
 	-- The state that a machine of the animation graph is in or going to.
 	function animation_state(self, machine: string): string?
 	-- How the animation graph moves the entity: metres per second in world space, and degrees per
@@ -48,7 +75,19 @@ declare extern type Entity with
 	function animation_motion(self): (vector, number)
 end
 
+export type WalkOptions = { speed: number?, arrive: number?, size: string? }
 export type RayHit = { entity: Entity, point: vector, normal: vector, distance: number }
+export type Break = {
+	position: vector,
+	-- Newton seconds behind it.
+	strength: number,
+	-- Square metres that came apart.
+	area: number,
+	-- How much of all joints has given way so far, from 0 to 1.
+	share: number,
+	-- "impact", "blast", "script", or "load" if it could not carry itself.
+	cause: string,
+}
 export type Hit = { point: vector, normal: vector, impulse: number }
 
 -- The entity this script belongs to.
@@ -56,7 +95,7 @@ declare entity: Entity
 
 -- Declares the parameters a level can set, with defaults. Use `entity` as default for an entity.
 declare function parameters<T>(defaults: T): T
--- Declares state that a hot reload keeps.
+-- Declares state that a hot reload keeps, and a part of the world that is not loaded for a while.
 declare function persist<T>(defaults: T): T
 
 -- Lists the properties that players see, by entity:get. "owner" is for the entity's owner only.
@@ -96,6 +135,19 @@ declare world: {
 	broadcast: (name: string, data: any?) -> (),
 	-- The nearest solid thing. Skips `ignore` and its children.
 	raycast: (origin: vector, direction: vector, distance: number, ignore: Entity?) -> RayHit?,
+	-- An explosion. Breaks what is breakable within `radius` metres with up to `impulse` newton
+	-- seconds, and throws what is loose outwards at up to `speed` metres per second, usually 10.
+	blast: (at: vector, radius: number, impulse: number, speed: number?) -> (),
+	-- For worlds that are loaded in parts. Loads what is within `reach` metres of a place or an
+	-- entity as if a player were there, until the same name is given another place or nil.
+	load_around: (name: string, center: (Entity | vector)?, reach: number?) -> (),
+	-- Whether everything within `reach` metres is loaded, 0 without it.
+	is_loaded: (place: vector, reach: number?) -> boolean,
+	-- Reads the models of a prefab ahead of time. Returns whether they are there.
+	preload: (prefab: string) -> boolean,
+	-- Layers are groups of entities that the level names.
+	layer: (name: string) -> boolean,
+	set_layer: (name: string, on: boolean) -> (),
 }
 
 export type SoundOptions = {
@@ -172,6 +224,9 @@ declare input: {
 	down: (action: string) -> boolean,
 	pressed: (action: string) -> boolean,
 	released: (action: string) -> boolean,
+	-- Hides the mouse and keeps it in the window, for games that turn a view with it. Menus and
+	-- modal screens get it back for as long as they are open. A new level starts without.
+	hold_mouse: (held: boolean) -> (),
 }
 
 -- What `ui.row` and the like take and give back.
@@ -218,6 +273,18 @@ declare ui: {
 	) -> (),
 	close: (name: string) -> (),
 	is_open: (name: string) -> boolean,
+
+	-- Opens a screen that was made in the editor, by its asset name. `parts` says what to change,
+	-- by the names of its parts: a text or number is what is inside, a table has the same entries
+	-- as a part (such as on_press), another part goes in its place, and false leaves it out.
+	-- The layer and whether it is modal are those of the file. The screen is called like the file.
+	open: (
+		file: string,
+		parts: { [string]: UiPart | string | number | boolean }?,
+		options: { name: string?, layer: number?, modal: boolean?, on: Entity?, at: vector? }?
+	) -> (),
+	-- The same as a part, to put it into others, such as one row of a list.
+	part: (file: string, parts: { [string]: UiPart | string | number | boolean }?) -> UiPart,
 }
 
 declare save: {
@@ -261,6 +328,20 @@ declare net: {
 	raycast: (origin: vector, direction: vector, distance: number, ignore: Entity?) -> RayHit?,
 }
 
+-- The ground that walkers walk on. `size` names a navigation size of the level.
+declare nav: {
+	-- Corners of the way, and whether it reaches `to`.
+	path: (from: vector, to: vector, options: { size: string? }?) -> ({ vector }, boolean),
+	-- The closest point on the ground within `reach` metres, usually 4.
+	nearest: (point: vector, reach: number?, options: { size: string? }?) -> vector?,
+	-- A point that can be walked to, from the seeded random numbers of the script.
+	random_point: (around: vector, radius: number, options: { size: string? }?) -> vector?,
+	-- Walks straight from `from` toward `to`: whether something stopped it, and where it ends.
+	raycast: (from: vector, to: vector, options: { size: string? }?) -> (boolean, vector),
+	-- Sends several walkers to places around a point.
+	group: (entities: { Entity }, point: vector, options: WalkOptions?) -> boolean,
+}
+
 declare task: {
 	-- Runs now, up to its first task.wait.
 	spawn: <A...>(run: (A...) -> ...any, A...) -> number,
@@ -281,9 +362,13 @@ declare frame_update: (dt: number) -> ()
 declare on_trigger_enter: (other: Entity) -> ()
 declare on_trigger_exit: (other: Entity) -> ()
 declare on_collision: (other: Entity, hit: Hit) -> ()
+-- For breakable entities, once for everything that came apart in a step.
+declare on_break: (event: Break) -> ()
 -- Where the event was sent.
 declare on_event: (name: string, data: any, sender: Entity?) -> ()
 declare on_reload: () -> ()
+-- In place of `start` when the entity was there before and is loaded again.
+declare on_return: () -> ()
 declare on_destroy: () -> ()
 -- Steers an entity by the input of its owner, on the server and at once on the owner's computer.
 declare control: (dt: number) -> ()
@@ -293,3 +378,10 @@ declare client_start: () -> ()
 declare on_net_change: (key: string, new: any, old: any) -> ()
 declare on_player_joined: (player: number) -> ()
 declare on_player_left: (player: number) -> ()
+-- A walker got where it was sent, or within its distance of what it follows.
+declare on_arrived: () -> ()
+-- A walker cannot get there now. It goes as close as it can, and on when the ground changes.
+declare on_unreachable: () -> ()
+-- A walker is at the start of a `nav-link`. A script with this hook takes it to `to` itself;
+-- without it the game carries the walker across.
+declare on_link: (from: vector, to: vector) -> ()

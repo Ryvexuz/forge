@@ -694,3 +694,89 @@ fn the_state_matches_the_recorded_cross_platform_value() {
     let recorded = include_str!("fixtures/cross_platform.hash").trim();
     assert_eq!(format!("{:016x}", busy(4)), recorded);
 }
+
+#[test]
+fn a_creeping_body_sleeps_only_if_its_own_threshold_says_so() {
+    let mut w = World::new(Config {
+        gravity: v(0.0, 0.0, 0.0),
+        ..Config::default()
+    })
+    .unwrap();
+    let mut creeping = BodySpec::new(
+        Shape::Box(v(0.2, 0.2, 0.2)),
+        BodyType::Dynamic { mass: 1.0 },
+        v(0.0, 0.0, 0.0),
+    );
+    creeping.velocity = v(0.15, 0.0, 0.0);
+    w.add(1, &creeping).unwrap();
+    creeping.transform.translation = v(0.0, 3.0, 0.0);
+    creeping.sleep_speed = 0.2;
+    creeping.sleep_after = 0.3;
+    w.add(2, &creeping).unwrap();
+    for _ in 0..60 {
+        w.step(1.0 / 60.0).unwrap();
+    }
+    assert!(!w.body(1).unwrap().sleeping);
+    let slept = w.body(2).unwrap();
+    assert!(slept.sleeping);
+    // It stopped where it fell asleep, at about 0.3 s.
+    assert!(
+        (0.03..0.08).contains(&slept.transform.translation.x),
+        "{}",
+        slept.transform.translation.x
+    );
+    creeping.sleep_speed = -1.0;
+    assert_eq!(w.add(3, &creeping), Err(Error::Invalid("sleep")));
+}
+
+#[test]
+fn a_contact_reports_how_fast_it_closed() {
+    let mut w = World::new(Config::default()).unwrap();
+    let ground = BodySpec::new(
+        Shape::Box(v(20.0, 1.0, 20.0)),
+        BodyType::Static,
+        v(0.0, -0.5, 0.0),
+    );
+    w.add(1, &ground).unwrap();
+    let block = |x: f32, y: f32| {
+        BodySpec::new(
+            Shape::Box(v(1.0, 1.0, 1.0)),
+            BodyType::Dynamic { mass: 500.0 },
+            v(x, y, 0.0),
+        )
+    };
+    // One set down on the ground, one dropped from 1.25 m above it.
+    w.add(2, &block(0.0, 0.5)).unwrap();
+    w.add(3, &block(3.0, 1.75)).unwrap();
+    let mut seen = std::collections::BTreeMap::new();
+    for _ in 0..90 {
+        w.step(1.0 / 60.0).unwrap();
+        for event in w.events() {
+            if let ContactEvent::Begin { b, closing, .. } = *event {
+                seen.entry(b).or_insert(closing);
+            }
+        }
+    }
+    assert!(seen[&2] < 0.2, "{seen:?}");
+    // sqrt(2 g h) is 4.95 m/s; the step it lands in is not counted.
+    assert!((4.4..5.1).contains(&seen[&3]), "{seen:?}");
+}
+
+#[test]
+fn turns_go_back_into_a_world_bit_for_bit() {
+    let mut w = world();
+    for i in 0..200_u64 {
+        let (a, b) = (i as f32 * 0.37, i as f32 * 0.11);
+        let turn = Quat::from_axis_angle(v(a.sin(), b.cos(), 0.3).normalize(), a * 0.5);
+        let mut spec = dynamic(ball(0.5), 1.0, v(i as f32 * 3.0, 50.0, 0.0));
+        spec.transform.rotation = turn;
+        w.add(1000 + i, &spec).unwrap();
+        let once = w.body(1000 + i).unwrap().transform.rotation;
+        spec.transform.rotation = once;
+        w.remove(1000 + i).unwrap();
+        w.add(1000 + i, &spec).unwrap();
+        let twice = w.body(1000 + i).unwrap().transform.rotation;
+        let bits = |q: Quat| q.to_xyzw().map(f32::to_bits);
+        assert_eq!(bits(once), bits(twice), "{i}");
+    }
+}

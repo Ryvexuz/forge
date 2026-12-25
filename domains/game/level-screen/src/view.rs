@@ -15,6 +15,8 @@ use studio_ui::{
 };
 use viewport_tools::{Axis, Handle, View};
 
+use crate::breaking;
+use crate::navigation::{self, Overlay};
 use crate::{commands, outline};
 
 /// Metres a second at first, and the limits of what the wheel makes of it.
@@ -30,6 +32,8 @@ const LONGEST: f64 = 0.1;
 pub struct ViewPanel {
     pub grid: bool,
     pub all_colliders: bool,
+    pub navigation: Overlay,
+    pub cuts: breaking::Overlay,
     /// Flying, in metres a second.
     speed: f64,
     /// When the wheel last changed the speed, to show it for a moment.
@@ -46,6 +50,8 @@ impl Default for ViewPanel {
         Self {
             grid: true,
             all_colliders: false,
+            navigation: Overlay::default(),
+            cuts: breaking::Overlay::default(),
             speed: SPEED,
             speed_changed: f64::NEG_INFINITY,
             held: None,
@@ -133,6 +139,8 @@ impl ViewPanel {
             }
         }
         let dragged = response.dnd_hover_payload::<AssetDrag>().is_some();
+        self.navigation.update(ui, session);
+        self.cuts.update(ui, session);
 
         if ui.is_rect_visible(rect) {
             let painter = ui.painter().with_clip_rect(rect);
@@ -302,6 +310,9 @@ impl ViewPanel {
         } else {
             pen.sketch(session, viewport, self.grid, p);
         }
+        self.navigation
+            .paint(painter, rect, &pen.view, &session.editor);
+        self.cuts.paint(painter, rect, &pen.view);
 
         let options = MarkOptions {
             all_colliders: self.all_colliders,
@@ -316,6 +327,7 @@ impl ViewPanel {
                 Role::Light => p.warning.gamma_multiply(0.7),
                 Role::Sound => p.accent,
                 Role::Camera | Role::Facing => p.text,
+                Role::Navigation => p.warning,
             };
             pen.lines(&mark.lines, Stroke::new(1.0, color));
         }
@@ -339,6 +351,7 @@ impl ViewPanel {
             pen.lines(&lines, Stroke::new(1.5, p.warning));
         }
         self.handles(&pen, session, viewport, p);
+        navigation::end_handle(ui, painter, rect, viewport, &session.editor);
         if let Some(region) = viewport.rectangle() {
             let [least, most] = region.ends().map(|at| outside(rect, at));
             let area = Rect::from_min_max(least, most);

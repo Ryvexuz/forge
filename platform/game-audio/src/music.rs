@@ -494,6 +494,8 @@ impl MusicPlaylist {
 struct ActiveSegmentState {
     id: String,
     origin_frame: u64,
+    /// Where it stops, at the end of a playlist.
+    ends_at: Option<u64>,
     voices: Vec<(usize, VoiceId)>,
 }
 
@@ -545,6 +547,77 @@ impl MusicSystem {
 
     pub fn add_segment(&mut self, segment: MusicSegment) {
         self.segments.insert(segment.id.clone(), segment);
+    }
+
+    /// Forgets a segment that is not [in use](Self::in_use).
+    pub fn remove_segment(&mut self, id: &str) {
+        if !self.in_use().any(|used| used == id) {
+            self.segments.remove(id);
+        }
+    }
+
+    /// The segments that play, that come next, and all of the playlist.
+    pub fn in_use(&self) -> impl Iterator<Item = &str> {
+        let active = self.active.iter().map(|active| &active.id);
+        let pending = self.pending.iter().map(|pending| &pending.to_id);
+        let lists = self.playlist.iter();
+        let listed = lists.flat_map(|list| &list.playlist.entries);
+        active.chain(pending).chain(listed).map(String::as_str)
+    }
+
+    /// Puts an edited segment in place of the one with its name. If that plays and has the same
+    /// sounds and length, it goes on, as loud as the new one says. Returns `false` if it has to
+    /// start again to be heard as it is now.
+    pub fn follow_segment(
+        &mut self,
+        segment: MusicSegment,
+        fade_frames: Option<u32>,
+        engine: &mut AudioEngine,
+    ) -> Result<bool, AudioError> {
+        let active = self.active.iter().map(|a| (&a.id, &a.voices));
+        let pending = self.pending.iter().map(|p| (&p.to_id, &p.dest_voices));
+        let playing: Vec<_> = active
+            .chain(pending)
+            .filter(|(id, _)| **id == segment.id)
+            .flat_map(|(_, voices)| voices.iter().copied())
+            .collect();
+        let old = self.segments.get(&segment.id);
+        let goes_on = playing.is_empty()
+            || old.is_some_and(|old| {
+                old.length_frames == segment.length_frames
+                    && old.layers.len() == segment.layers.len()
+                    && (old.layers.iter().zip(&segment.layers))
+                        .all(|(old, new)| Arc::ptr_eq(&old.clip, &new.clip))
+            });
+        if goes_on {
+            for (layer, voice) in playing {
+                let gain = self.eval_layer_gain(&segment.layers[layer]);
+                engine.set_voice_gain(voice, gain, fade_frames)?;
+            }
+        }
+        self.segments.insert(segment.id.clone(), segment);
+        Ok(goes_on)
+    }
+
+    /// The segment that plays and how many frames of it have passed.
+    #[must_use]
+    pub fn position(&self, now_frame: u64) -> Option<(&str, u64)> {
+        let active = self.active.as_ref()?;
+        let length = self.segments.get(&active.id)?.length_frames.max(1);
+        let passed = now_frame.saturating_sub(active.origin_frame);
+        Some((&active.id, passed % length))
+    }
+
+    /// The segment that comes next, and the frame it starts at.
+    #[must_use]
+    pub fn next(&self) -> Option<(&str, u64)> {
+        let next = self.pending.as_ref()?;
+        Some((&next.to_id, next.dest_start_frame))
+    }
+
+    /// Forgets all rules that were added.
+    pub fn clear_transition_rules(&mut self) {
+        self.rules.clear();
     }
 
     pub fn add_transition_rule(&mut self, rule: TransitionRule) {
@@ -607,6 +680,7 @@ impl MusicSystem {
         self.active = Some(ActiveSegmentState {
             id: segment_id.to_string(),
             origin_frame: start_frame,
+            ends_at: None,
             voices,
         });
         Ok(())
@@ -725,6 +799,7 @@ impl MusicSystem {
             self.active = Some(ActiveSegmentState {
                 id: dest_id.to_string(),
                 origin_frame: now_frame,
+                ends_at: None,
                 voices,
             });
             if let Some(stinger_clip) = stinger_override {
@@ -821,6 +896,7 @@ impl MusicSystem {
             self.active = Some(ActiveSegmentState {
                 id: dest_id.to_string(),
                 origin_frame: dest_origin,
+                ends_at: None,
                 voices: dest_voices,
             });
         } else {
@@ -850,8 +926,15 @@ impl MusicSystem {
             self.active = Some(ActiveSegmentState {
                 id: p.to_id,
                 origin_frame: p.dest_origin_frame,
+                ends_at: None,
                 voices: p.dest_voices,
             });
+        }
+
+        let ended =
+            |active: &ActiveSegmentState| active.ends_at.is_some_and(|end| now_frame >= end);
+        if self.active.as_ref().is_some_and(ended) {
+            self.active = None;
         }
 
         // Schedule next playlist entry sample-exact before `next_boundary_frame`.
@@ -885,10 +968,11 @@ impl MusicSystem {
             };
 
             // Stop current segment voices sample-exact at `boundary`.
-            if let Some(ref active) = self.active {
+            if let Some(active) = &mut self.active {
                 for &(_, vid) in &active.voices {
                     engine.stop_voice_at(vid, boundary, Some(0))?;
                 }
+                active.ends_at = Some(boundary);
             }
 
             if let Some(next_idx) = next_idx_opt {

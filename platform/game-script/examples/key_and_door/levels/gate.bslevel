@@ -71,8 +71,8 @@ asset player_model model "models/player.glb"
   bytes 217300
 
 asset rules script "scripts/rules.luau"
-  sha256 e10e44c584dc73243d97b21479d3a0f9155807063bc436d96d47f879e5435bf5
-  bytes 2444
+  sha256 f7791aaa18992d3f8d2c94706973f063dee0d6847d2af8d6ac13b1646e6faef3
+  bytes 2852
 
 asset steer script "scripts/lib/steer.luau"
   sha256 1d29ebfa120d734e1730ab84b9b776a5bfd3d3f023452d86424f809333b1d454

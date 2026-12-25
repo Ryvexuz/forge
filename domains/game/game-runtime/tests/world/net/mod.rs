@@ -1,8 +1,10 @@
 //! Games of several players on a network in memory, step by step and with the same result each time.
 
+mod breaking;
 mod calls;
 mod coop;
 mod moving;
+mod parts;
 mod party;
 mod processes;
 mod rounds;
@@ -173,14 +175,18 @@ pub fn host_game(
     settings: NetSettings,
     host: Option<&str>,
 ) -> Game {
-    let role = Role::Host(HostOptions {
+    let role = host_role(net, settings, host);
+    Game::new(Project::open(level).unwrap(), options(role)).unwrap()
+}
+
+pub fn host_role(net: &SimNet, settings: NetSettings, host: Option<&str>) -> Role {
+    Role::Host(HostOptions {
         link: Box::new(net.link(1)),
         key: ServerKey::from_secret(&key_bytes()).unwrap(),
         player: host.map(str::to_owned),
         settings: Some(settings),
         seed: Some(1),
-    });
-    Game::new(Project::open(level).unwrap(), options(role)).unwrap()
+    })
 }
 
 /// Always the same key, for the same game every time.
@@ -192,15 +198,19 @@ fn key_bytes() -> Vec<u8> {
 }
 
 pub fn join_game(level: &std::path::Path, net: &SimNet, host: u16, who: u8) -> Game {
-    let role = Role::Join(JoinOptions {
+    let role = join_role(net, host, who);
+    Game::new(Project::open(level).unwrap(), options(role)).unwrap()
+}
+
+pub fn join_role(net: &SimNet, host: u16, who: u8) -> Role {
+    Role::Join(JoinOptions {
         link: Box::new(net.link(host)),
         server: server_address(),
         key: Some(ServerKey::from_secret(&key_bytes()).unwrap().public()),
         name: format!("Guest {who}"),
         secret: [who; 32],
         seed: Some(u64::from(host)),
-    });
-    Game::new(Project::open(level).unwrap(), options(role)).unwrap()
+    })
 }
 
 /// The hero of a player in some game.

@@ -1,9 +1,12 @@
 //! Screens that scripts build out of tables, and what happens when the player uses them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use game_ui::{Fit, Kind, Node, Prop, Span, State, When};
+use game_ui::{
+    Kind, MAX_DEPTH, MAX_PARTS, Node, Part, PartDef, Prop, ScreenDef, Span, Values, When, is_state,
+    state_props,
+};
 use mlua::{Error, Function, Lua, Table, Value};
 
 use crate::api::{Library, Options, entity_id, fail, kind, plain, show, vec3};
@@ -13,17 +16,6 @@ use crate::value::ScriptValue;
 use foundation::vec::Vec3;
 
 type Result<T> = mlua::Result<T>;
-
-/// Most parts of one screen, and how deep they lie in each other.
-const MAX_NODES: usize = 5_000;
-const MAX_DEPTH: usize = 48;
-/// Characters a text field takes if the script does not say.
-const FIELD_LIMIT: usize = 200;
-
-const KINDS: [&str; 11] = [
-    "row", "column", "stack", "grid", "scroll", "label", "image", "button", "toggle", "slider",
-    "field",
-];
 
 /// A function of a script that a screen calls.
 #[derive(Clone)]
@@ -84,18 +76,18 @@ impl Screens {
         self.old.clear();
     }
 
-    /// Closes what an entity has shown.
-    pub fn leave(&mut self, entity: EntityId) {
+    /// Closes what some entities have shown.
+    pub fn leave(&mut self, entities: &BTreeSet<EntityId>) {
         let closing = &mut self.closing;
         self.owners.retain(|name, owner| {
-            let gone = *owner == entity;
+            let gone = entities.contains(owner);
             if gone {
                 closing.push(name.clone());
             }
             !gone
         });
-        self.handlers.retain(|_, h| h.entity != entity);
-        self.old.retain(|_, h| h.entity != entity);
+        self.handlers.retain(|_, h| !entities.contains(&h.entity));
+        self.old.retain(|_, h| !entities.contains(&h.entity));
     }
 }
 
@@ -113,7 +105,7 @@ impl Shared {
 }
 
 pub(crate) fn library(lib: &Library<'_>) -> Result<()> {
-    for name in KINDS {
+    for &(name, _) in Part::ALL {
         lib.add(name, move |lua, _, value: Value| {
             let table = match value {
                 Value::Table(table) => table,
@@ -142,39 +134,34 @@ pub(crate) fn library(lib: &Library<'_>) -> Result<()> {
                 return Ok(());
             }
             let options = Options::new(options, &["layer", "modal", "on", "at"])?;
-            let layer = options.number("layer", 0.0)?;
-            let on = match options.get::<Value>("on")? {
-                None | Some(Value::Nil) => None,
-                Some(Value::UserData(entity)) => Some(entity_id(&entity)?),
-                Some(other) => {
-                    return fail(format_args!(
-                        "option `on` must be an entity, not a {}",
-                        kind(&other)
-                    ));
-                }
+            let options = screen_options(&options, ScreenOptions::default())?;
+            show_screen(lua, s, &name, &root, options)
+        },
+    )?;
+    lib.add("part", |lua, s, (file, parts): (String, Option<Table>)| {
+        let def = s.host(|host| host.screen_file(&file))?;
+        let def = def.map_err(Error::runtime)?;
+        from_file(lua, s, &file, &def, parts.as_ref())
+    })?;
+    lib.add(
+        "open",
+        |lua, s, (file, parts, options): (String, Option<Table>, Option<Table>)| {
+            s.need_running("ui.open")?;
+            if s.is_replay() || !s.side.get().shows {
+                return Ok(());
+            }
+            let options = Options::new(options, &["name", "layer", "modal", "on", "at"])?;
+            let def = s.host(|host| host.screen_file(&file))?;
+            let def = def.map_err(Error::runtime)?;
+            let name: Option<String> = options.get("name")?;
+            let usual = ScreenOptions {
+                layer: def.layer,
+                modal: def.modal,
+                place: None,
             };
-            let at = options.get("at")?.map(|at| vec3("at", at)).transpose()?;
-            let options = ScreenOptions {
-                layer: layer as i32,
-                modal: options.flag("modal")?,
-                place: (on.is_some() || at.is_some()).then_some(ScreenPlace {
-                    entity: on,
-                    at: at.unwrap_or(Vec3::ZERO),
-                }),
-            };
-            let mut reader = Reader {
-                lua,
-                shared: s,
-                functions: Vec::new(),
-                nodes: 0,
-            };
-            let node = reader.node(&root, 0)?;
-            let functions = reader.functions;
-            s.host(|host| host.show_screen(&name, node, options))?
-                .map_err(Error::runtime)?;
-            let mut screens = s.screens.borrow_mut();
-            screens.replace(&name, Some((s.entity.get(), functions)));
-            Ok(())
+            let options = screen_options(&options, usual)?;
+            let root = from_file(lua, s, &file, &def, parts.as_ref())?;
+            show_screen(lua, s, name.as_ref().unwrap_or(&file), &root, options)
         },
     )?;
     lib.add("close", |_, s, name: String| {
@@ -188,6 +175,51 @@ pub(crate) fn library(lib: &Library<'_>) -> Result<()> {
     lib.add("is_open", |_, s, name: String| {
         Ok(s.screens.borrow().owners.contains_key(name.as_str()))
     })
+}
+
+fn screen_options(options: &Options, usual: ScreenOptions) -> Result<ScreenOptions> {
+    let layer = options.number("layer", usual.layer as f32)?;
+    let on = match options.get::<Value>("on")? {
+        None | Some(Value::Nil) => None,
+        Some(Value::UserData(entity)) => Some(entity_id(&entity)?),
+        Some(other) => {
+            return fail(format_args!(
+                "option `on` must be an entity, not a {}",
+                kind(&other)
+            ));
+        }
+    };
+    let at = options.get("at")?.map(|at| vec3("at", at)).transpose()?;
+    Ok(ScreenOptions {
+        layer: layer as i32,
+        modal: options.get("modal")?.unwrap_or(usual.modal),
+        place: (on.is_some() || at.is_some()).then_some(ScreenPlace {
+            entity: on,
+            at: at.unwrap_or(Vec3::ZERO),
+        }),
+    })
+}
+
+fn show_screen(
+    lua: &Lua,
+    s: &Shared,
+    name: &str,
+    root: &Value,
+    options: ScreenOptions,
+) -> Result<()> {
+    let mut reader = Reader {
+        lua,
+        shared: s,
+        functions: Vec::new(),
+        nodes: 0,
+    };
+    let node = reader.node(root, 0)?;
+    let functions = reader.functions;
+    s.host(|host| host.show_screen(name, node, options))?
+        .map_err(Error::runtime)?;
+    let mut screens = s.screens.borrow_mut();
+    screens.replace(name, Some((s.entity.get(), functions)));
+    Ok(())
 }
 
 struct Reader<'a> {
@@ -228,9 +260,9 @@ impl Reader<'_> {
 
     fn node(&mut self, value: &Value, depth: usize) -> Result<Node> {
         self.nodes += 1;
-        if self.nodes > MAX_NODES || depth > MAX_DEPTH {
+        if self.nodes > MAX_PARTS || depth > MAX_DEPTH {
             return fail(format_args!(
-                "the screen is too large: at most {MAX_NODES} parts and {MAX_DEPTH} levels, and no part may contain itself"
+                "the screen is too large: at most {MAX_PARTS} parts and {MAX_DEPTH} levels, and no part may contain itself"
             ));
         }
         let table = match value {
@@ -252,7 +284,9 @@ impl Reader<'_> {
             _ => {
                 return fail(format_args!(
                     "a plain table is no part of a screen; it has to go through one of {}",
-                    KINDS.map(|kind| format!("ui.{kind}")).join(", ")
+                    (Part::ALL.iter().map(|(kind, _)| format!("ui.{kind}")))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
             }
         };
@@ -270,155 +304,106 @@ impl Reader<'_> {
             error if stopped(shared) => error,
             error => Error::runtime(format!("in the {name}: {}", plain(&error))),
         };
-        let mut node = self.make(&kind, items, &mut names, depth).map_err(inside)?;
+        let Some(part) = Part::named(&kind) else {
+            return fail(format_args!("there is no ui.{kind}"));
+        };
+        let mut node = self.make(part, items, &mut names, depth).map_err(inside)?;
         node.key = key;
-        self.looks(&kind, &mut node, names).map_err(inside)?;
+        self.looks(part, &mut node, names).map_err(inside)?;
         Ok(node)
     }
 
     /// Everything that one kind of part has for itself.
     fn make(
         &mut self,
-        kind: &str,
+        part: Part,
         items: BTreeMap<u64, Value>,
         names: &mut BTreeMap<String, Value>,
         depth: usize,
     ) -> Result<Node> {
-        let mut take = |name: &str| names.remove(name).filter(|v| !v.is_nil());
-        let node = match kind {
-            "row" => Node::new(Kind::Row),
-            "column" => Node::new(Kind::Column),
-            "stack" => Node::new(Kind::Stack),
-            "button" => Node::button(Vec::new()),
-            "grid" => {
-                let columns = number("columns", take("columns"), 2.0)?;
-                if !(1.0..=64.0).contains(&columns) {
-                    return fail("`columns` has to be from 1 to 64");
-                }
-                Node::new(Kind::Grid(columns as u16))
+        let mut own = Values::new();
+        for &name in part.own() {
+            if let Some(value) = names.remove(name).filter(|value| !value.is_nil()) {
+                own.insert(name.to_owned(), self.own(name, &value)?);
             }
-            "scroll" => Node::new(Kind::Scroll {
-                across: flag("across", take("across"))?,
-            }),
-            "label" => {
-                let mut spans = Vec::new();
-                for item in items.values().filter(|item| shown(item)) {
-                    spans.push(self.span(item)?);
-                }
-                return Ok(Node::new(Kind::Text(spans)));
-            }
-            "image" => {
-                let asset = match items.values().find(|item| shown(item)) {
-                    Some(name) => self.text(name)?,
-                    None => return fail("it needs the name of a picture"),
-                };
-                let fit = match (take("fit"), take("slices")) {
-                    (None, None) => Fit::Contain,
-                    (None, Some(slices)) => Fit::Slices(four("slices", &slices)?),
-                    (Some(fit), None) => match &*self.text(&fit)? {
-                        "contain" => Fit::Contain,
-                        "cover" => Fit::Cover,
-                        "fill" => Fit::Fill,
-                        _ => return fail("`fit` has to be one of contain, cover, fill"),
-                    },
-                    _ => return fail("it can have `fit` or `slices`, not both"),
-                };
-                let part = match take("part") {
-                    Some(part) => four("part", &part)?,
-                    None => [0.0, 0.0, 1.0, 1.0],
-                };
-                return Ok(Node::new(Kind::Image { asset, fit, part }));
-            }
-            "toggle" => {
-                let on = flag("on", take("on"))?;
-                nothing_inside(&items)?;
-                return Ok(Node::new(Kind::Toggle { on }));
-            }
-            "slider" => {
-                let min = number("min", take("min"), 0.0)?;
-                let max = number("max", take("max"), 1.0)?;
-                if min >= max {
-                    return fail("`min` has to be less than `max`");
-                }
-                let value = number("value", take("value"), min)?.clamp(min, max);
-                let step = number("step", take("step"), 0.0)?.max(0.0);
-                nothing_inside(&items)?;
-                return Ok(Node::new(Kind::Slider {
-                    value,
-                    min,
-                    max,
-                    step,
-                }));
-            }
-            "field" => {
-                let mut text = |name: &str| match take(name) {
-                    Some(value) => self.text(&value),
-                    None => Ok(String::new()),
-                };
-                let (text, hint) = (text("text")?, text("hint")?);
-                let limit = number("limit", take("limit"), FIELD_LIMIT as f32)?;
-                if !(1.0..=10_000.0).contains(&limit) {
-                    return fail("`limit` has to be from 1 to 10000");
-                }
-                let secret = flag("secret", take("secret"))?;
-                nothing_inside(&items)?;
-                return Ok(Node::new(Kind::Field {
-                    text,
-                    hint,
-                    limit: limit as usize,
-                    secret,
-                }));
-            }
-            other => return fail(format_args!("there is no ui.{other}")),
-        };
-        let mut children = Vec::with_capacity(items.len());
-        for item in items.values().filter(|item| shown(item)) {
-            children.push(self.node(item, depth + 1)?);
         }
-        Ok(node.holding(children))
+        let mut items = items.into_values().filter(shown);
+        if part == Part::Image && !own.contains_key("picture") {
+            let Some(picture) = items.next() else {
+                return fail("it needs the name of a picture");
+            };
+            let picture = game_ui::Value::Text(self.text(&picture)?);
+            own.insert("picture".to_owned(), picture);
+        }
+        let mut node = Node::make(part, &own).map_err(Error::runtime)?;
+        if let Kind::Text(spans) = &mut node.kind {
+            for item in items {
+                spans.push(self.span(&item)?);
+            }
+        } else if part.holds() {
+            for item in items {
+                node.children.push(self.node(&item, depth + 1)?);
+            }
+        } else if part != Part::Image && items.next().is_some() {
+            return fail("it takes only named entries, nothing can be inside");
+        }
+        Ok(node)
+    }
+
+    /// A value that only one kind of part has. Numbers can stand for text.
+    fn own(&self, name: &str, value: &Value) -> Result<game_ui::Value> {
+        if matches!(name, "text" | "hint" | "picture") {
+            return self.text(value).map(game_ui::Value::Text);
+        }
+        match loose(value, 0) {
+            Some(value) => Ok(value),
+            None => fail(format_args!("`{name}` cannot be a {}", kind(value))),
+        }
     }
 
     /// What all parts can have.
-    fn looks(&mut self, kind: &str, node: &mut Node, names: BTreeMap<String, Value>) -> Result<()> {
-        // A colour of its own holds in every state that does not say otherwise.
-        if names.get("background").is_some_and(|v| !v.is_nil()) {
-            for (_, props) in &mut node.states {
-                props.retain(|prop| !matches!(prop, Prop::Background(_)));
+    fn looks(&mut self, part: Part, node: &mut Node, names: BTreeMap<String, Value>) -> Result<()> {
+        let mut states = Vec::new();
+        for (name, value) in names.into_iter().filter(|(_, value)| !value.is_nil()) {
+            if is_state(&name) {
+                states.push((name, value));
+            } else if let Some((_, when)) = When::ALL.iter().find(|(known, _)| *known == name) {
+                let Value::Function(run) = value else {
+                    return fail(format_args!(
+                        "`{name}` needs a function, not a {}",
+                        kind(&value)
+                    ));
+                };
+                let mut screens = self.shared.screens.borrow_mut();
+                screens.next += 1;
+                self.functions.push((screens.next, run));
+                node.handlers.push((*when, screens.next));
+            } else {
+                let value = self.loose(&name, &value)?;
+                node.set(part, &name, &value).map_err(Error::runtime)?;
             }
         }
-        for (name, value) in names.into_iter().filter(|(_, value)| !value.is_nil()) {
-            let state = State::ALL.iter().find(|(known, _)| *known == name);
-            let when = When::ALL.iter().find(|(known, _)| *known == name);
-            match (&*name, state, when) {
-                ("disabled", ..) => node.disabled = flag("disabled", Some(value))?,
-                ("focus", ..) => node.focus = flag("focus", Some(value))?,
-                ("enter", ..) => node.enter = self.props(&name, &value)?,
-                ("leave", ..) => node.leave = self.props(&name, &value)?,
-                (_, Some((_, state)), _) => {
-                    let props = self.props(&name, &value)?;
-                    node.states.push((*state, props));
-                }
-                (_, _, Some((_, when))) => {
-                    let Value::Function(run) = value else {
-                        return fail(format_args!(
-                            "`{name}` needs a function, not a {}",
-                            crate::api::kind(&value)
-                        ));
-                    };
-                    let mut screens = self.shared.screens.borrow_mut();
-                    screens.next += 1;
-                    self.functions.push((screens.next, run));
-                    node.handlers.push((*when, screens.next));
-                }
-                _ => {
-                    let prop = self.prop(&name, &value)?;
-                    let prop =
-                        prop.ok_or_else(|| Error::runtime(format!("a {kind} has no `{name}`")))?;
-                    node.props.push(prop);
-                }
-            }
+        for (name, value) in states {
+            let props = self.props(&name, &value)?;
+            node.set_state(&name, props);
         }
         Ok(())
+    }
+
+    fn loose(&self, name: &str, value: &Value) -> Result<game_ui::Value> {
+        match loose(value, 0) {
+            Some(value) => Ok(value),
+            None => fail(format_args!("`{name}` cannot be a {}", kind(value))),
+        }
+    }
+
+    fn values(&self, names: BTreeMap<String, Value>) -> Result<Values> {
+        let names = names.into_iter().filter(|(_, value)| !value.is_nil());
+        let values = names.map(|(name, value)| {
+            let value = self.loose(&name, &value)?;
+            Ok((name, value))
+        });
+        values.collect()
     }
 
     /// Properties for a state, or for coming and going.
@@ -430,23 +415,10 @@ impl Reader<'_> {
             ));
         };
         let (items, names) = self.entries(table)?;
-        nothing_inside(&items)?;
-        let mut props = Vec::with_capacity(names.len());
-        for (name, value) in names.iter().filter(|(_, value)| !value.is_nil()) {
-            match self.prop(name, value)? {
-                Some(prop) => props.push(prop),
-                None => return fail(format_args!("`{what}` cannot have `{name}`")),
-            }
+        if !items.is_empty() {
+            return fail(format_args!("`{what}` takes only named entries"));
         }
-        Ok(props)
-    }
-
-    fn prop(&self, name: &str, value: &Value) -> Result<Option<Prop>> {
-        let Some(value) = loose(value, 0) else {
-            return fail(format_args!("`{name}` cannot be a {}", kind(value)));
-        };
-        let prop = Prop::parse(name, &value).transpose();
-        prop.map_err(Error::runtime)
+        state_props(what, &self.values(names)?).map_err(Error::runtime)
     }
 
     /// A piece of a label: plain, or a table with the text and its look.
@@ -463,14 +435,7 @@ impl Reader<'_> {
         for item in items.values().filter(|item| shown(item)) {
             text.push_str(&self.text(item)?);
         }
-        let mut props = Vec::new();
-        for (name, value) in names.iter().filter(|(_, value)| !value.is_nil()) {
-            match self.prop(name, value)? {
-                Some(prop) if prop.is_about_text() => props.push(prop),
-                _ => return fail(format_args!("a piece of a label has no `{name}`")),
-            }
-        }
-        Ok(Span { text, props })
+        Span::make(text, &self.values(names)?).map_err(Error::runtime)
     }
 
     fn text(&self, value: &Value) -> Result<String> {
@@ -494,60 +459,170 @@ fn stopped(shared: &Shared) -> bool {
     shared.stop.borrow().is_some()
 }
 
+/// Lua's form of a value from a file.
+fn tight(lua: &Lua, value: &game_ui::Value) -> Result<Value> {
+    use game_ui::Value as Loose;
+    Ok(match value {
+        Loose::Flag(v) => Value::Boolean(*v),
+        Loose::Number(v) => Value::Number(f64::from(*v)),
+        Loose::Text(v) => Value::String(lua.create_string(v)?),
+        Loose::List(list) => {
+            let list = list.iter().map(|value| tight(lua, value));
+            Value::Table(lua.create_sequence_from(list.collect::<Result<Vec<_>>>()?)?)
+        }
+    })
+}
+
+/// The parts of a screen file as tables, just as if a script had written them, with what `parts`
+/// says about them by their names.
+fn from_file(
+    lua: &Lua,
+    shared: &Shared,
+    file: &str,
+    def: &ScreenDef,
+    parts: Option<&Table>,
+) -> Result<Value> {
+    let mut filler = Filler {
+        lua,
+        shared,
+        def,
+        parts,
+        used: BTreeSet::new(),
+    };
+    let root = filler.part(&def.root)?;
+    let Some(parts) = parts else {
+        return Ok(root);
+    };
+    for pair in parts.pairs::<Value, Value>() {
+        let name = show(&pair?.0)?;
+        if !filler.used.contains(name.as_str()) {
+            let mut known = Vec::new();
+            def.root.walk(&mut |_, part| {
+                if !part.name.is_empty() {
+                    known.push(format!("`{}`", part.name));
+                }
+            });
+            // Parts that were left out have parts that nobody needs.
+            if known.contains(&format!("`{name}`")) {
+                continue;
+            }
+            return fail(format_args!(
+                "the screen `{file}` has no part `{name}`, only {}",
+                known.join(", ")
+            ));
+        }
+    }
+    Ok(root)
+}
+
+struct Filler<'a> {
+    lua: &'a Lua,
+    shared: &'a Shared,
+    def: &'a ScreenDef,
+    parts: Option<&'a Table>,
+    used: BTreeSet<&'a str>,
+}
+
+impl<'a> Filler<'a> {
+    fn table(&self, values: &Values) -> Result<Table> {
+        let table = self.lua.create_table()?;
+        for (name, value) in values {
+            table.raw_set(name.as_str(), tight(self.lua, value)?)?;
+        }
+        Ok(table)
+    }
+
+    /// `false` for one that is left out.
+    fn part(&mut self, part: &'a PartDef) -> Result<Value> {
+        self.shared.charge(self.lua, 1)?;
+        let told = match self.parts {
+            Some(parts) if !part.name.is_empty() => {
+                self.used.insert(&part.name);
+                parts.get::<Value>(part.name.as_str())?
+            }
+            _ => Value::Nil,
+        };
+        if matches!(told, Value::Boolean(false)) {
+            return Ok(told);
+        }
+        if let Value::Table(other) = &told
+            && other.contains_key("kind")?
+        {
+            // Another part altogether, in its place.
+            if !other.contains_key("key")? {
+                other.set("key", part.name.as_str())?;
+            }
+            return Ok(told);
+        }
+        let (values, states) = self.def.looks_of(part);
+        let table = self.table(&values)?;
+        for (state, values) in &states {
+            table.raw_set(state.as_str(), self.table(values)?)?;
+        }
+        table.raw_set("kind", part.part.word())?;
+        if !part.name.is_empty() {
+            table.raw_set("key", part.name.as_str())?;
+        }
+        let new_inside = match &told {
+            Value::Nil => false,
+            Value::Table(told) => self.tell(&table, told)?,
+            Value::String(_) | Value::Integer(_) | Value::Number(_) => {
+                table.raw_push(told.clone())?;
+                true
+            }
+            other => {
+                return fail(format_args!(
+                    "part `{}` cannot become a {}",
+                    part.name,
+                    kind(other)
+                ));
+            }
+        };
+        if new_inside {
+            // A picture may be named like the first thing inside.
+            table.raw_remove("picture")?;
+            return Ok(Value::Table(table));
+        }
+        for piece in &part.text {
+            let piece_table = self.table(&piece.values)?;
+            piece_table.raw_push(piece.text.as_str())?;
+            table.raw_push(piece_table)?;
+        }
+        for child in &part.children {
+            table.raw_push(self.part(child)?)?;
+        }
+        Ok(Value::Table(table))
+    }
+
+    /// Puts what a script says over what the file says. Returns whether there is something new
+    /// inside.
+    fn tell(&self, table: &Table, told: &Table) -> Result<bool> {
+        let mut new_inside = false;
+        for pair in told.pairs::<Value, Value>() {
+            self.shared.charge(self.lua, 1)?;
+            let (name, value) = pair?;
+            new_inside |= matches!(name, Value::Integer(_) | Value::Number(_));
+            // Of looks in a state, what is not named stays.
+            if let (Value::String(state), Value::Table(more)) = (&name, &value)
+                && is_state(&state.to_string_lossy())
+                && let Value::Table(below) = table.raw_get(state)?
+            {
+                for pair in more.pairs::<Value, Value>() {
+                    self.shared.charge(self.lua, 1)?;
+                    let (name, value) = pair?;
+                    below.raw_set(name, value)?;
+                }
+                continue;
+            }
+            table.raw_set(name, value)?;
+        }
+        Ok(new_inside)
+    }
+}
+
 /// `false` stands for nothing, as in `lost and ui.label("Lost")`.
 fn shown(item: &Value) -> bool {
     !matches!(item, Value::Nil | Value::Boolean(false))
-}
-
-fn nothing_inside(items: &BTreeMap<u64, Value>) -> Result<()> {
-    if items.is_empty() {
-        return Ok(());
-    }
-    fail("it takes only named entries, nothing can be inside")
-}
-
-fn number(name: &str, value: Option<Value>, default: f32) -> Result<f32> {
-    let value = match value {
-        None => return Ok(default),
-        Some(Value::Integer(v)) => v as f32,
-        Some(Value::Number(v)) => v as f32,
-        Some(other) => {
-            return fail(format_args!(
-                "`{name}` needs a number, not a {}",
-                kind(&other)
-            ));
-        }
-    };
-    if value.is_finite() {
-        return Ok(value);
-    }
-    fail(format_args!("`{name}` must be a finite number"))
-}
-
-fn flag(name: &str, value: Option<Value>) -> Result<bool> {
-    match value {
-        None => Ok(false),
-        Some(Value::Boolean(v)) => Ok(v),
-        Some(other) => fail(format_args!(
-            "`{name}` needs true or false, not a {}",
-            kind(&other)
-        )),
-    }
-}
-
-fn four(name: &str, value: &Value) -> Result<[f32; 4]> {
-    let numbers = match loose(value, 0) {
-        Some(game_ui::Value::List(list)) => list
-            .iter()
-            .map(|item| match item {
-                game_ui::Value::Number(v) if v.is_finite() => Some(*v),
-                _ => None,
-            })
-            .collect(),
-        _ => None,
-    };
-    let four = numbers.and_then(|list: Vec<f32>| <[f32; 4]>::try_from(list).ok());
-    four.ok_or_else(|| Error::runtime(format!("`{name}` needs four numbers")))
 }
 
 /// A value of a property. `None` for what no property can be.

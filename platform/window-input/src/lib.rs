@@ -13,6 +13,8 @@ pub mod pen;
 pub mod ui_window;
 pub mod win32;
 #[cfg(windows)]
+mod win32_mouse;
+#[cfg(windows)]
 mod win32_ui;
 
 #[cfg(target_os = "linux")]

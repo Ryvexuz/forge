@@ -1,8 +1,8 @@
 //! Key and door for two over real sockets: the server is `broadsword-game --server`, one player is
 //! this process, and the other one is a second copy of it.
 
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::process::{Child, Command, Stdio};
+use std::io::{BufRead as _, BufReader, Lines, Write as _};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use game_runtime::world::{Connection, JoinOptions, Outcome, PublicKey, Role, UdpLink};
@@ -143,16 +143,42 @@ fn the_second_player() {
 
 fn second_player(invitation: &str) -> Running {
     let child = Command::new(std::env::current_exe().unwrap())
-        .args(["net::processes::the_second_player", "--exact"])
+        // So that a failure there says why.
+        .args([
+            "net::processes::the_second_player",
+            "--exact",
+            "--nocapture",
+        ])
         .env(INVITATION, invitation)
         .stdout(Stdio::null())
         .spawn();
     Running(child.unwrap())
 }
 
+/// Whoever plays there does not have to wait for ten seconds.
 #[test]
-fn two_players_and_a_server_in_processes_of_their_own() {
-    let folder = Folder::new("net-processes");
+fn a_server_that_breaks_down_is_missed_soon() {
+    let folder = Folder::new("net-killed");
+    let (mut server, _said, invitation) = start_server(&folder);
+    let mut game = join(&invitation, 1);
+    until(&mut game, "the game", |game| {
+        game.connection() == Connection::Playing
+    });
+    server.0.kill().unwrap();
+    server.0.wait().unwrap();
+    let start = Instant::now();
+    until(&mut game, "the end", |game| {
+        matches!(game.connection(), Connection::Ended(_))
+    });
+    let end = Connection::Ended("the server is not running any more".to_owned());
+    // Not every system says that nobody listens. This one does.
+    if cfg!(target_os = "linux") {
+        assert_eq!(game.connection(), end);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}
+
+fn start_server(folder: &Folder) -> (Running, Lines<BufReader<ChildStdout>>, String) {
     let server = Command::new(env!("CARGO_BIN_EXE_broadsword-game"))
         .arg("--level")
         .arg(key_and_door().join("levels/gate.bslevel"))
@@ -168,6 +194,13 @@ fn two_players_and_a_server_in_processes_of_their_own() {
     let mut said = BufReader::new(server.0.stdout.take().unwrap()).lines();
     let line = said.next().unwrap().unwrap();
     let invitation = line.strip_prefix("listening: ").unwrap().to_owned();
+    (server, said, invitation)
+}
+
+#[test]
+fn two_players_and_a_server_in_processes_of_their_own() {
+    let folder = Folder::new("net-processes");
+    let (mut server, said, invitation) = start_server(&folder);
 
     let mut game = join(&invitation, 1);
     until(&mut game, "a figure", |game| {
@@ -177,7 +210,10 @@ fn two_players_and_a_server_in_processes_of_their_own() {
 
     // The second player's computer breaks down, and comes back as the same player.
     let mut second = second_player(&invitation);
-    until(&mut game, "company", |game| own_figure(game, 3).is_some());
+    // The figure and the list of players come in messages of their own, in any order.
+    until(&mut game, "company", |game| {
+        own_figure(game, 3).is_some() && game.world().players() == [2, 3]
+    });
     second.0.kill().unwrap();
     second.0.wait().unwrap();
     let figure = own_figure(&game, 3);
@@ -192,6 +228,11 @@ fn two_players_and_a_server_in_processes_of_their_own() {
     });
 
     play_to_the_end(&mut game);
+    // The word of the victory is still on its way to the other one.
+    let won = Instant::now();
+    until(&mut game, "a moment", |_| {
+        won.elapsed() > Duration::from_secs(1)
+    });
     writeln!(server.0.stdin.as_mut().unwrap(), "stop").unwrap();
     until(&mut game, "the end", |game| {
         matches!(game.connection(), Connection::Ended(_))

@@ -1,14 +1,16 @@
 //! Draws the picture for the 3D view with the renderer of the game, so that a
 //! level looks the same here as it does when it is played.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use game_runtime::world::{Ground, Overlay, Show};
+use game_runtime::world::{Ground, Overlay, Show, lamps_of};
 use gpu::scene::{Detail, SceneRenderer};
-use gpu::wgpu;
 use live_link::level_document::Terrain;
+use preview_stage::{PreviewStage, SheetStage};
 use studio_ui::TextureId;
 use studio_ui::gpu_output::GpuOutput;
+use studio_ui::picture::Picture;
 use viewport_tools::View;
 
 use crate::LevelScreen;
@@ -16,12 +18,8 @@ use crate::LevelScreen;
 /// GPU time for one image. The renderer lowers its resolution to stay below, so
 /// that half of the graphics card stays free.
 const BUDGET_MS: f64 = 8.0;
-
-struct Target {
-    view: wgpu::TextureView,
-    size: [u32; 2],
-    id: TextureId,
-}
+/// The same for the small 3D view of a file beside the level.
+const SMALL_MS: f64 = 5.0;
 
 /// What a picture of the level depends on. The same again is not drawn again.
 #[derive(PartialEq)]
@@ -30,6 +28,8 @@ struct Drawn {
     size: [u32; 2],
     changes: u64,
     revision: u64,
+    /// Particles that moved.
+    burning: u64,
 }
 
 pub struct Stage {
@@ -37,13 +37,17 @@ pub struct Stage {
     show: Show,
     /// Menus and displays of the running game.
     overlay: Overlay,
-    target: Option<Target>,
+    target: Picture,
     /// Whether the picture is of what the screen shows now.
     current: bool,
     drawn: Option<Drawn>,
     /// What the renderer has of the level, outside of a game.
     level: Option<Level>,
     problems: Vec<String>,
+    /// For files beside the level that have a 3D view, by path.
+    small: BTreeMap<String, PreviewStage>,
+    /// For the flat pictures of menus.
+    sheets: BTreeMap<String, SheetStage>,
     /// [`GpuOutput::generation`] of the device that all of this is on.
     generation: u64,
 }
@@ -51,6 +55,8 @@ pub struct Stage {
 struct Level {
     terrain: Option<Terrain>,
     sky: Option<Arc<[u8]>>,
+    /// The state of the pictures of particles.
+    pictured: u64,
     changes: u64,
     revision: u64,
 }
@@ -62,11 +68,13 @@ impl Stage {
             renderer: renderer(output)?,
             show: Show::default(),
             overlay: Overlay::default(),
-            target: None,
+            target: Picture::default(),
             current: false,
             drawn: None,
             level: None,
             problems: Vec::new(),
+            small: BTreeMap::new(),
+            sheets: BTreeMap::new(),
             generation: output.generation(),
         })
     }
@@ -77,10 +85,10 @@ impl Stage {
         self.show = Show::default();
         self.overlay.forget();
         self.generation = output.generation();
-        if let Some(target) = &mut self.target {
-            // The id stays, the texture behind it is gone.
-            target.size = [0, 0];
-        }
+        self.target.renew();
+        // Its texture went with the old device.
+        self.small.clear();
+        self.sheets.clear();
         self.forget();
         Ok(())
     }
@@ -88,14 +96,16 @@ impl Stage {
     /// The picture for [`LevelScreen::show`]. `None` until there is one, and
     /// for views that the renderer cannot draw.
     pub fn picture(&self) -> Option<TextureId> {
-        let target = self.target.as_ref().filter(|_| self.current)?;
-        Some(target.id)
+        self.target.id().filter(|_| self.current)
     }
 
     /// What is wrong with files that the renderer was given.
     pub fn take_problems(&mut self) -> Vec<String> {
         self.problems.extend(self.show.take_notes());
         self.problems.extend(self.overlay.take_notes());
+        let small = self.small.values_mut();
+        self.problems
+            .extend(small.flat_map(PreviewStage::take_problems));
         std::mem::take(&mut self.problems)
     }
 
@@ -107,6 +117,68 @@ impl Stage {
     /// again. After an error make another stage. While the graphics device is
     /// lost there is no picture, and with the next one it comes back.
     pub fn draw(
+        &mut self,
+        output: &mut GpuOutput,
+        screen: &mut LevelScreen,
+        size: [u32; 2],
+    ) -> Result<bool, String> {
+        let small = self.draw_small(output, screen)?;
+        Ok(self.draw_level(output, screen, size)? || small)
+    }
+
+    /// The small 3D views of the files beside the level that show.
+    fn draw_small(
+        &mut self,
+        output: &mut GpuOutput,
+        screen: &mut LevelScreen,
+    ) -> Result<bool, String> {
+        let lost = output.context().lost().is_some() || self.generation != output.generation();
+        let mut pictures = BTreeMap::new();
+        if !lost {
+            let shown: Vec<String> = (screen.beside.scenes())
+                .map(|(path, _)| path.to_owned())
+                .collect();
+            for (path, scene) in screen.beside.scenes() {
+                if !self.small.contains_key(path) {
+                    // Take over from a file that does not show, for that is quicker.
+                    let free = self.small.keys().find(|known| !shown.contains(known));
+                    let free = free.cloned().and_then(|known| self.small.remove(&known));
+                    let stage = match free {
+                        Some(mut stage) => {
+                            stage.forget();
+                            stage
+                        }
+                        None => PreviewStage::new(output, SMALL_MS)?,
+                    };
+                    self.small.insert(path.to_owned(), stage);
+                }
+                if let Some(stage) = self.small.get_mut(path) {
+                    stage.draw(output, &scene)?;
+                    pictures.extend(stage.picture().map(|picture| (path.to_owned(), picture)));
+                }
+            }
+        }
+        if !lost {
+            let shown: Vec<String> = (screen.beside.sheets())
+                .map(|(path, _)| path.to_owned())
+                .collect();
+            let gone = self.sheets.extract_if(.., |path, _| !shown.contains(path));
+            for (_, mut stage) in gone {
+                stage.close(output);
+            }
+            for (path, sheet) in screen.beside.sheets() {
+                let stage =
+                    (self.sheets.entry(path.to_owned())).or_insert_with(|| SheetStage::new(output));
+                stage.draw(output, &sheet)?;
+                pictures.extend(stage.picture().map(|picture| (path.to_owned(), picture)));
+            }
+        }
+        let changed = pictures != screen.beside.pictures;
+        screen.beside.pictures = pictures;
+        Ok(changed)
+    }
+
+    fn draw_level(
         &mut self,
         output: &mut GpuOutput,
         screen: &LevelScreen,
@@ -125,7 +197,7 @@ impl Stage {
             self.level = None;
             self.drawn = None;
             self.show.sync(game, &mut self.renderer)?;
-            let view = target(&mut self.target, output, size);
+            let view = self.target.view(output, size, "3D view");
             let renderer = &mut self.renderer;
             let done = self.show.frame(&game.picture(), seconds, |frame| {
                 renderer.render(frame, view, size.into())
@@ -137,19 +209,22 @@ impl Stage {
         } else if let Some(view) = screen.viewport().view() {
             self.update(screen);
             let editor = &screen.session().editor;
-            let Some(picture) = editor.picture(&view) else {
+            let Some(mut picture) = editor.picture(&view) else {
                 return Ok(before.is_some());
             };
+            picture.effects = screen.burning().shown();
+            picture.lights.extend(lamps_of(&picture.effects));
             let now = Drawn {
                 view,
                 size,
                 changes: screen.changes(),
                 revision: editor.revision(),
+                burning: screen.burning().changes(),
             };
             if self.drawn.as_ref() == Some(&now) {
                 Ok(true)
             } else {
-                let view = target(&mut self.target, output, size);
+                let view = self.target.view(output, size, "3D view");
                 let renderer = &mut self.renderer;
                 let done = self.show.frame(&picture, 0.0, |frame| {
                     renderer.render(frame, view, size.into())
@@ -172,11 +247,17 @@ impl Stage {
     fn update(&mut self, screen: &LevelScreen) {
         let session = screen.session();
         let (changes, revision) = (screen.changes(), session.editor.revision());
+        let (pictured, _) = screen.burning().pictures();
         if let Some(level) = &self.level
-            && (level.changes, level.revision) == (changes, revision)
+            && (level.changes, level.revision, level.pictured) == (changes, revision, pictured)
         {
             return;
         }
+        let (_, pictures) = screen.burning().pictures();
+        let failed = self.show.set_pictures(pictures, &mut self.renderer);
+        let failed = failed.into_iter();
+        self.problems
+            .extend(failed.map(|(name, error)| format!("Picture “{name}”: {error}")));
         let failed = self.show.set_models(session.models(), &mut self.renderer);
         let failed = failed
             .into_iter()
@@ -210,6 +291,7 @@ impl Stage {
         self.level = Some(Level {
             terrain,
             sky: sky.cloned(),
+            pictured,
             changes,
             revision,
         });
@@ -225,8 +307,12 @@ impl Stage {
     /// Let go of the picture. Call this before the stage is dropped, unless
     /// the output goes, too.
     pub fn close(&mut self, output: &mut GpuOutput) {
-        if let Some(target) = self.target.take() {
-            output.remove_view(target.id);
+        self.target.close(output);
+        for mut stage in std::mem::take(&mut self.sheets).into_values() {
+            stage.close(output);
+        }
+        for mut stage in std::mem::take(&mut self.small).into_values() {
+            stage.close(output);
         }
         self.current = false;
         self.drawn = None;
@@ -240,41 +326,4 @@ fn renderer(output: &GpuOutput) -> Result<SceneRenderer, String> {
     let mut renderer = renderer.map_err(|e| e.to_string())?;
     renderer.set_budget(BUDGET_MS);
     Ok(renderer)
-}
-
-/// The texture for a picture of `size`, made anew if the size changed.
-fn target<'a>(
-    slot: &'a mut Option<Target>,
-    output: &mut GpuOutput,
-    size: [u32; 2],
-) -> &'a wgpu::TextureView {
-    let old = slot.take();
-    let id = old.as_ref().map(|old| old.id);
-    if let Some(old) = old.filter(|old| old.size == size) {
-        return &slot.insert(old).view;
-    }
-    let device = &output.context().device;
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("3D view"),
-        size: wgpu::Extent3d {
-            width: size[0],
-            height: size[1],
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: output.format(),
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let id = match id {
-        Some(id) => {
-            output.replace_view(id, &view);
-            id
-        }
-        None => output.add_view(&view),
-    };
-    &slot.insert(Target { view, size, id }).view
 }

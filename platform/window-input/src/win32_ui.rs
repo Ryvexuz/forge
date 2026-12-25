@@ -6,8 +6,9 @@ use crate::events::{EventKind, InputEvent, KeyModifiers, MouseButton, WindowId};
 use crate::latency::{Clock, QpcClock};
 use crate::pen::{PenPhase, PenSample, PenTimeSource};
 use crate::ui_window::{CaretArea, ClipboardImage, Cursor, UiWindowOptions};
+use crate::win32_mouse::{HeldMouse, Told};
 use core::ffi::c_void;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::marker::PhantomData;
 use std::ptr::{null, null_mut};
 use std::time::Duration;
@@ -65,6 +66,15 @@ struct MinMaxInfo {
     max_position: Point,
     min_track: Point,
     max_track: Point,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MonitorInfo {
+    size: u32,
+    monitor: Rect,
+    work: Rect,
+    flags: u32,
 }
 
 #[repr(C)]
@@ -171,6 +181,13 @@ unsafe extern "system" {
     fn RegisterClipboardFormatW(name: *const u16) -> u32;
     fn GetDC(hwnd: Hwnd) -> isize;
     fn ReleaseDC(hwnd: Hwnd, hdc: isize) -> i32;
+    fn SetTimer(hwnd: Hwnd, id: usize, milliseconds: u32, function: usize) -> usize;
+    fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
+    fn MonitorFromRect(rect: *const Rect, flags: u32) -> isize;
+    fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> isize;
+    fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+    fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn ScreenToClient(hwnd: Hwnd, point: *mut Point) -> i32;
 }
 
 #[allow(clashing_extern_declarations)]
@@ -201,6 +218,24 @@ unsafe extern "system" {
     fn GlobalLock(memory: isize) -> *mut c_void;
     fn GlobalUnlock(memory: isize) -> i32;
     fn GlobalSize(memory: isize) -> usize;
+    fn ConvertThreadToFiberEx(parameter: *mut c_void, flags: u32) -> *mut c_void;
+    fn CreateFiberEx(
+        commit: usize,
+        reserve: usize,
+        flags: u32,
+        start: unsafe extern "system" fn(*mut c_void),
+        parameter: *mut c_void,
+    ) -> *mut c_void;
+    fn SwitchToFiber(fiber: *mut c_void);
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn OleInitialize(reserved: *mut c_void) -> i32;
+    fn OleUninitialize();
+    fn RegisterDragDrop(hwnd: Hwnd, target: *mut c_void) -> i32;
+    fn RevokeDragDrop(hwnd: Hwnd) -> i32;
+    fn ReleaseStgMedium(medium: *mut StorageMedium);
 }
 
 #[link(name = "imm32")]
@@ -252,6 +287,11 @@ const WM_XBUTTONDOWN: u32 = 0x020B;
 const WM_XBUTTONUP: u32 = 0x020C;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_TIMER: u32 = 0x0113;
+const WM_ENTERMENULOOP: u32 = 0x0211;
+const WM_EXITMENULOOP: u32 = 0x0212;
+const WM_ENTERSIZEMOVE: u32 = 0x0231;
+const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_DROPFILES: u32 = 0x0233;
 const WM_POINTERUPDATE: u32 = 0x0245;
 const WM_POINTERDOWN: u32 = 0x0246;
@@ -262,12 +302,26 @@ const WM_DPICHANGED: u32 = 0x02E0;
 
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const CW_USEDEFAULT: i32 = i32::MIN;
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_EX_TOPMOST: u32 = 0x0008;
 const GWLP_USERDATA: i32 = -21;
+const GWLP_OWNER: i32 = -8;
+const GWL_STYLE: i32 = -16;
+const GWL_EXSTYLE: i32 = -20;
+const HWND_TOP: Hwnd = 0;
+const HWND_TOPMOST: Hwnd = -1;
+const HWND_NOTOPMOST: Hwnd = -2;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+const FIBER_FLAG_FLOAT_SWITCH: u32 = 1;
+/// Fires while Windows keeps control in a loop of its own.
+const LOOP_TIMER: usize = 1;
 const SIZE_MINIMIZED: usize = 1;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
 const SW_SHOWNORMAL: i32 = 1;
 const SW_RESTORE: i32 = 9;
 const PM_REMOVE: u32 = 1;
@@ -336,6 +390,93 @@ impl Drop for RealPixels {
     }
 }
 
+/// Windows does not return from a message while a person moves or resizes a
+/// window or has its menu open. The interface would stand still. So messages are
+/// handled on a second stack, a fiber: when such a loop has news, it is left
+/// waiting there and `pump` returns with the events. The next `pump` goes on
+/// where the loop was.
+#[derive(Clone, Copy)]
+struct Fibers {
+    main: *mut c_void,
+    messages: *mut c_void,
+}
+
+thread_local! {
+    /// `None` inside if the system gave no fiber; the loops then block.
+    static FIBERS: OnceCell<Option<Fibers>> = const { OnceCell::new() };
+    static ON_MESSAGE_FIBER: Cell<bool> = const { Cell::new(false) };
+    /// How many of Windows' own loops are running.
+    static LOOPS: Cell<u32> = const { Cell::new(0) };
+}
+
+fn fibers() -> Option<Fibers> {
+    FIBERS.with(|fibers| {
+        *fibers.get_or_init(|| {
+            // SAFETY: this thread becomes a fiber once and stays one. The second
+            // fiber runs `message_fiber`, which never returns, for as long as
+            // the thread lives.
+            unsafe {
+                let main = ConvertThreadToFiberEx(null_mut(), FIBER_FLAG_FLOAT_SWITCH);
+                if main.is_null() {
+                    return None;
+                }
+                let messages =
+                    CreateFiberEx(0, 0, FIBER_FLAG_FLOAT_SWITCH, message_fiber, null_mut());
+                (!messages.is_null()).then_some(Fibers { main, messages })
+            }
+        })
+    })
+}
+
+/// Handles the messages that are there.
+fn handle_messages() {
+    if ON_MESSAGE_FIBER.get() {
+        return; // a handler asked for more; the loop below goes on by itself
+    }
+    match fibers() {
+        Some(fibers) => {
+            ON_MESSAGE_FIBER.set(true);
+            // SAFETY: the fiber is live, and it is not the running one.
+            unsafe { SwitchToFiber(fibers.messages) };
+        }
+        None => drain_messages(),
+    }
+}
+
+/// Goes back to `pump`, if one of Windows' loops is what runs now.
+fn give_way() {
+    if ON_MESSAGE_FIBER.get()
+        && LOOPS.get() > 0
+        && let Some(fibers) = fibers()
+    {
+        ON_MESSAGE_FIBER.set(false);
+        // SAFETY: the main fiber waits in `handle_messages`.
+        unsafe { SwitchToFiber(fibers.main) };
+    }
+}
+
+unsafe extern "system" fn message_fiber(_: *mut c_void) {
+    loop {
+        drain_messages();
+        ON_MESSAGE_FIBER.set(false);
+        if let Some(fibers) = fibers() {
+            // SAFETY: the main fiber waits in `handle_messages`.
+            unsafe { SwitchToFiber(fibers.main) };
+        }
+    }
+}
+
+fn drain_messages() {
+    let mut msg = Msg::default();
+    // SAFETY: handles this thread's messages on this thread.
+    unsafe {
+        while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 struct State {
     clock: QpcClock,
     events: RefCell<Vec<(u64, EventKind)>>,
@@ -345,11 +486,14 @@ struct State {
     caret: Cell<Option<CaretArea>>,
     cursor: Cell<isize>,
     watching_leave: Cell<bool>,
+    mouse: HeldMouse,
     /// Which buttons are held, by our button numbers.
     buttons: Cell<u32>,
     pointer: Cell<(i32, i32)>,
     pen_at: Cell<(i32, i32)>,
     min_size: (u32, u32),
+    /// Files over the window, while they are.
+    hovered: RefCell<Vec<String>>,
 }
 
 impl State {
@@ -527,23 +671,257 @@ impl State {
     fn files(&self, drop: isize) {
         let mut at = Point::default();
         // SAFETY: `drop` comes from WM_DROPFILES and is finished once.
-        unsafe {
+        let names = unsafe {
             DragQueryPoint(drop, &mut at);
-            let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
-            for index in 0..count {
-                let length = DragQueryFileW(drop, index, null_mut(), 0);
-                let mut name = vec![0; length as usize + 1];
-                let copied = DragQueryFileW(drop, index, name.as_mut_ptr(), length + 1);
-                self.push(EventKind::FileDrop {
-                    path: String::from_utf16_lossy(&name[..copied as usize]),
-                    x: at.x,
-                    y: at.y,
-                });
-            }
+            let names = file_names(drop);
             DragFinish(drop);
+            names
+        };
+        self.dropped(names, at);
+    }
+
+    fn dropped(&self, names: Vec<String>, at: Point) {
+        for path in names {
+            self.push(EventKind::FileDrop {
+                path,
+                x: at.x,
+                y: at.y,
+            });
         }
         self.push(EventKind::FileLeave);
     }
+}
+
+/// # Safety
+/// `drop` is a live list of files, in the form the shell passes them.
+unsafe fn file_names(drop: isize) -> Vec<String> {
+    // SAFETY: asks for each length first and then passes a buffer of that size.
+    unsafe {
+        let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
+        (0..count)
+            .map(|index| {
+                let length = DragQueryFileW(drop, index, null_mut(), 0);
+                let mut name = vec![0; length as usize + 1];
+                let copied = DragQueryFileW(drop, index, name.as_mut_ptr(), length + 1);
+                String::from_utf16_lossy(&name[..copied as usize])
+            })
+            .collect()
+    }
+}
+
+#[repr(C)]
+struct Guid(u32, u16, u16, [u8; 8]);
+
+impl Guid {
+    fn is(&self, first: u32) -> bool {
+        // Both interfaces here end like all of OLE's own.
+        self.0 == first && self.1 == 0 && self.2 == 0 && self.3 == [0xC0, 0, 0, 0, 0, 0, 0, 0x46]
+    }
+}
+
+const IUNKNOWN: u32 = 0;
+const IDROPTARGET: u32 = 0x122;
+
+#[repr(C)]
+struct FormatRequest {
+    format: u16,
+    device: *const c_void,
+    aspect: u32,
+    index: i32,
+    medium: u32,
+}
+
+#[repr(C)]
+struct StorageMedium {
+    kind: u32,
+    /// The member of the union for memory.
+    memory: isize,
+    release: *mut c_void,
+}
+
+/// The start of `IDataObject`: only `GetData` is used.
+#[repr(C)]
+struct DataObject {
+    table: *const DataObjectTable,
+}
+
+#[repr(C)]
+struct DataObjectTable {
+    unknown: [usize; 3],
+    get_data:
+        unsafe extern "system" fn(*mut DataObject, *const FormatRequest, *mut StorageMedium) -> i32,
+}
+
+const CF_HDROP: u16 = 15;
+const DVASPECT_CONTENT: u32 = 1;
+const TYMED_HGLOBAL: u32 = 1;
+const DROPEFFECT_NONE: u32 = 0;
+const DROPEFFECT_COPY: u32 = 1;
+const S_OK: i32 = 0;
+const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
+
+/// Tells the shell about files over the window. Belongs to one window, which
+/// takes it back before it goes, so the count of references is not needed.
+#[repr(C)]
+struct DropTarget {
+    table: *const DropTargetTable,
+    hwnd: Hwnd,
+    state: *const State,
+}
+
+#[repr(C)]
+struct DropTargetTable {
+    query: unsafe extern "system" fn(*mut DropTarget, *const Guid, *mut *mut c_void) -> i32,
+    add: unsafe extern "system" fn(*mut DropTarget) -> u32,
+    release: unsafe extern "system" fn(*mut DropTarget) -> u32,
+    enter: unsafe extern "system" fn(*mut DropTarget, *mut DataObject, u32, Point, *mut u32) -> i32,
+    over: unsafe extern "system" fn(*mut DropTarget, u32, Point, *mut u32) -> i32,
+    leave: unsafe extern "system" fn(*mut DropTarget) -> i32,
+    drop: unsafe extern "system" fn(*mut DropTarget, *mut DataObject, u32, Point, *mut u32) -> i32,
+}
+
+static DROP_TARGET: DropTargetTable = DropTargetTable {
+    query: target_query,
+    add: target_count,
+    release: target_count,
+    enter: target_enter,
+    over: target_over,
+    leave: target_leave,
+    drop: target_drop,
+};
+
+unsafe extern "system" fn target_query(
+    this: *mut DropTarget,
+    wanted: *const Guid,
+    out: *mut *mut c_void,
+) -> i32 {
+    // SAFETY: COM passes a valid id and a writable pointer.
+    unsafe {
+        if (*wanted).is(IUNKNOWN) || (*wanted).is(IDROPTARGET) {
+            *out = this.cast();
+            S_OK
+        } else {
+            *out = null_mut();
+            E_NOINTERFACE
+        }
+    }
+}
+
+unsafe extern "system" fn target_count(_: *mut DropTarget) -> u32 {
+    1
+}
+
+/// # Safety
+/// `data` is the live object of a drag.
+unsafe fn dragged_files(data: *mut DataObject) -> Vec<String> {
+    let request = FormatRequest {
+        format: CF_HDROP,
+        device: null(),
+        aspect: DVASPECT_CONTENT,
+        index: -1,
+        medium: TYMED_HGLOBAL,
+    };
+    let mut medium = StorageMedium {
+        kind: 0,
+        memory: 0,
+        release: null_mut(),
+    };
+    // SAFETY: the object fills in the medium, which is released once.
+    unsafe {
+        if data.is_null() || ((*(*data).table).get_data)(data, &request, &mut medium) != S_OK {
+            return Vec::new(); // text or something else
+        }
+        let names = if medium.kind == TYMED_HGLOBAL {
+            file_names(medium.memory)
+        } else {
+            Vec::new()
+        };
+        ReleaseStgMedium(&mut medium);
+        names
+    }
+}
+
+impl DropTarget {
+    fn inside(&self, mut at: Point) -> Point {
+        // SAFETY: a live window and a writable point.
+        unsafe {
+            ScreenToClient(self.hwnd, &mut at);
+        }
+        at
+    }
+
+    fn hover(&self, at: Point) -> u32 {
+        // SAFETY: the state outlives the registration of this target.
+        let state = unsafe { &*self.state };
+        if state.hovered.borrow().is_empty() {
+            return DROPEFFECT_NONE;
+        }
+        let at = self.inside(at);
+        state.push(EventKind::FileHover { x: at.x, y: at.y });
+        DROPEFFECT_COPY
+    }
+}
+
+unsafe extern "system" fn target_enter(
+    this: *mut DropTarget,
+    data: *mut DataObject,
+    _: u32,
+    at: Point,
+    effect: *mut u32,
+) -> i32 {
+    // SAFETY: COM passes our own target, a live object and a writable effect.
+    unsafe {
+        let names = dragged_files(data);
+        *(*(*this).state).hovered.borrow_mut() = names;
+        *effect = (*this).hover(at);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn target_over(
+    this: *mut DropTarget,
+    _: u32,
+    at: Point,
+    effect: *mut u32,
+) -> i32 {
+    // SAFETY: as in `target_enter`.
+    unsafe {
+        *effect = (*this).hover(at);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn target_leave(this: *mut DropTarget) -> i32 {
+    // SAFETY: as in `target_enter`.
+    let state = unsafe { &*(*this).state };
+    if !state.hovered.take().is_empty() {
+        state.push(EventKind::FileLeave);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn target_drop(
+    this: *mut DropTarget,
+    data: *mut DataObject,
+    _: u32,
+    at: Point,
+    effect: *mut u32,
+) -> i32 {
+    // SAFETY: as in `target_enter`.
+    unsafe {
+        let names = dragged_files(data);
+        let state = &*(*this).state;
+        state.hovered.take();
+        *effect = if names.is_empty() {
+            DROPEFFECT_NONE
+        } else {
+            DROPEFFECT_COPY
+        };
+        if !names.is_empty() {
+            state.dropped(names, (*this).inside(at));
+        }
+    }
+    S_OK
 }
 
 /// # Safety
@@ -606,7 +984,17 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: 
     // Handlers never keep a borrow of `events` across a call into Windows,
     // which can call back here.
     let state = unsafe { &*state };
-    let at = (low(lparam), high(lparam));
+    match state.mouse.message(hwnd, msg, wparam, lparam) {
+        Some(Told::Moved(dx, dy)) => state.push(EventKind::MouseMotion { dx, dy }),
+        Some(Told::Answer(answer)) => return answer,
+        None => {}
+    }
+    let at = if state.mouse.is_held() {
+        // The hidden pointer wanders about, but for the interface it stays.
+        state.pointer.get()
+    } else {
+        (low(lparam), high(lparam))
+    };
     match msg {
         WM_CLOSE => {
             state.push(EventKind::Close);
@@ -629,7 +1017,29 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: 
                     width: u32::from(lparam as u16),
                     height: u32::from((lparam >> 16) as u16),
                 });
+                // The new size is drawn before the frame around it moves on.
+                give_way();
             }
+            return 0;
+        }
+        WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => {
+            LOOPS.set(LOOPS.get() + 1);
+            // SAFETY: a timer of this thread's window, without a callback.
+            unsafe {
+                SetTimer(hwnd, LOOP_TIMER, 10, 0);
+            }
+            return 0;
+        }
+        WM_EXITSIZEMOVE | WM_EXITMENULOOP => {
+            LOOPS.set(LOOPS.get().saturating_sub(1));
+            // SAFETY: stops the timer from above.
+            unsafe {
+                KillTimer(hwnd, LOOP_TIMER);
+            }
+            return 0;
+        }
+        WM_TIMER if wparam == LOOP_TIMER => {
+            give_way();
             return 0;
         }
         WM_DPICHANGED => {
@@ -804,6 +1214,43 @@ fn outer_size(points: (u32, u32), dpi: u32) -> (i32, i32) {
     (rect.right - rect.left, rect.bottom - rect.top)
 }
 
+/// # Safety
+/// `monitor` comes from Windows.
+unsafe fn monitor_info(monitor: isize) -> Option<MonitorInfo> {
+    let mut info = MonitorInfo {
+        size: size_of::<MonitorInfo>() as u32,
+        ..MonitorInfo::default()
+    };
+    // SAFETY: a writable structure that says its size.
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info)
+}
+
+/// Asks the shell to tell about files over the window. If another part of the
+/// program set this thread up in a way OLE can not use, files still arrive when
+/// they are let go.
+///
+/// # Safety
+/// The window is live, and the state lives until `RevokeDragDrop`.
+unsafe fn accept_files(hwnd: Hwnd, state: &State) -> *mut DropTarget {
+    // SAFETY: the target lives until the window takes it back in `drop`.
+    unsafe {
+        if OleInitialize(null_mut()) >= 0 {
+            let target = Box::into_raw(Box::new(DropTarget {
+                table: &DROP_TARGET,
+                hwnd,
+                state,
+            }));
+            if RegisterDragDrop(hwnd, target.cast()) == S_OK {
+                return target;
+            }
+            drop(Box::from_raw(target));
+            OleUninitialize();
+        }
+        DragAcceptFiles(hwnd, 1);
+        null_mut()
+    }
+}
+
 /// Ends another window's [`UiWindow::wait`] from any thread.
 #[derive(Clone)]
 pub struct Waker(Hwnd);
@@ -818,10 +1265,20 @@ impl Waker {
     }
 }
 
+/// What a window looked like before it covered the screen.
+#[derive(Clone, Copy)]
+struct Before {
+    style: isize,
+    place: Rect,
+}
+
 pub struct UiWindow {
     hwnd: Hwnd,
     instance: isize,
     state: Box<State>,
+    /// Null if the shell only tells about files that were let go.
+    drop_target: *mut DropTarget,
+    before_full_screen: Cell<Option<Before>>,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -862,14 +1319,13 @@ impl UiWindow {
             }
             let guess = GetDpiForSystem().max(1);
             let (w, h) = outer_size(options.size, guess);
-            let (x, y) = options.position.unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
             let hwnd = CreateWindowExW(
                 0,
                 class_name.as_ptr(),
                 title.as_ptr(),
                 WS_OVERLAPPEDWINDOW,
-                x,
-                y,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
                 w,
                 h,
                 0,
@@ -891,24 +1347,31 @@ impl UiWindow {
                 caret: Cell::new(None),
                 cursor: Cell::new(arrow),
                 watching_leave: Cell::new(false),
+                mouse: HeldMouse::default(),
                 buttons: Cell::new(0),
                 pointer: Cell::new((0, 0)),
                 pen_at: Cell::new((0, 0)),
                 min_size: options.min_size,
+                hovered: RefCell::default(),
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const *state as isize);
             // No input method until a text field has the keyboard.
             ImmAssociateContextEx(hwnd, 0, 0);
-            DragAcceptFiles(hwnd, 1);
+            let drop_target = accept_files(hwnd, &state);
             let this = Self {
                 hwnd,
                 instance,
                 state,
+                drop_target,
+                before_full_screen: Cell::new(None),
                 _not_send: PhantomData,
             };
             // It may have opened on a screen with another scale.
             if GetDpiForWindow(hwnd) != guess {
                 this.set_size(options.size);
+            }
+            if let Some((x, y)) = options.position {
+                this.set_position(x, y);
             }
             if options.visible {
                 this.show();
@@ -939,14 +1402,7 @@ impl UiWindow {
 
     /// Everything that happened to this window since the last call.
     pub fn pump(&mut self) -> Vec<InputEvent> {
-        let mut msg = Msg::default();
-        // SAFETY: handles this thread's messages on this thread.
-        unsafe {
-            while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
+        handle_messages();
         let now = self.state.clock.now_us();
         self.state
             .events
@@ -999,10 +1455,37 @@ impl UiWindow {
         (unsafe { ClientToScreen(self.hwnd, &mut point) } != 0).then_some((point.x, point.y))
     }
 
+    /// Moves the content's corner there, or as near as keeps the title bar
+    /// within reach: a saved place can be on a screen that is gone.
     pub fn set_position(&self, x: i32, y: i32) {
         let _pixels = RealPixels::new();
-        // SAFETY: a live window of this thread.
+        let (width, height) = self.size();
+        let size = (width as i32, height as i32);
+        let area = Rect {
+            left: x,
+            top: y,
+            right: x + size.0,
+            bottom: y + size.1,
+        };
+        // SAFETY: a live window of this thread and writable outputs.
         unsafe {
+            let monitor = MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
+            let (mut x, mut y) = (x, y);
+            if let Some(info) = monitor_info(monitor) {
+                let work = info.work;
+                let screen = (
+                    work.left,
+                    work.top,
+                    work.right - work.left,
+                    work.bottom - work.top,
+                );
+                (x, y) = crate::ui_window::within_reach((x, y), size, screen);
+            }
+            // Windows moves the outer corner.
+            let (mut outer, mut inner) = (Rect::default(), Point::default());
+            GetWindowRect(self.hwnd, &mut outer);
+            ClientToScreen(self.hwnd, &mut inner);
+            let (x, y) = (x - (inner.x - outer.left), y - (inner.y - outer.top));
             let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
             SetWindowPos(self.hwnd, 0, x, y, 0, 0, flags);
         }
@@ -1026,6 +1509,101 @@ impl UiWindow {
     pub fn is_minimised(&self) -> bool {
         // SAFETY: a live window.
         unsafe { IsIconic(self.hwnd) != 0 }
+    }
+
+    /// Whether nobody can see it. Windows does not tell without a swapchain.
+    pub fn is_covered(&self) -> bool {
+        false
+    }
+
+    /// Keeps this window above `owner` and minimises it together with it. Drop
+    /// it before the owner.
+    pub fn set_owner(&self, owner: &UiWindow) {
+        // SAFETY: two live windows of this thread.
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_OWNER, owner.hwnd);
+        }
+    }
+
+    /// Covers the whole screen the window is on, or goes back to the size
+    /// before.
+    pub fn set_full_screen(&self, on: bool) {
+        if on == self.is_full_screen() {
+            return;
+        }
+        let _pixels = RealPixels::new();
+        // SAFETY: a live window of this thread and writable outputs.
+        unsafe {
+            if on {
+                let mut place = Rect::default();
+                GetWindowRect(self.hwnd, &mut place);
+                let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let Some(info) = monitor_info(monitor) else {
+                    return;
+                };
+                let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                self.before_full_screen.set(Some(Before { style, place }));
+                let plain = style & !(WS_OVERLAPPEDWINDOW as isize) | WS_POPUP as isize;
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, plain);
+                let area = info.monitor;
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOP,
+                    area.left,
+                    area.top,
+                    area.right - area.left,
+                    area.bottom - area.top,
+                    SWP_FRAMECHANGED,
+                );
+            } else if let Some(Before { style, place }) = self.before_full_screen.take() {
+                // It can have been shown or hidden meanwhile.
+                let visible = GetWindowLongPtrW(self.hwnd, GWL_STYLE) & WS_VISIBLE as isize;
+                let style = style & !(WS_VISIBLE as isize) | visible;
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
+                SetWindowPos(
+                    self.hwnd,
+                    0,
+                    place.left,
+                    place.top,
+                    place.right - place.left,
+                    place.bottom - place.top,
+                    SWP_FRAMECHANGED | SWP_NOZORDER,
+                );
+            }
+        }
+    }
+
+    pub fn is_full_screen(&self) -> bool {
+        self.before_full_screen.get().is_some()
+    }
+
+    /// Keeps the window above those of other programs.
+    pub fn set_always_on_top(&self, on: bool) -> Result<(), String> {
+        let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        // SAFETY: a live window of this thread.
+        if unsafe { SetWindowPos(self.hwnd, after, 0, 0, 0, 0, flags) } != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        }
+    }
+
+    pub fn is_always_on_top(&self) -> bool {
+        // SAFETY: a live window.
+        unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0 }
+    }
+
+    /// Windows has no selection that is shared between programs.
+    pub fn selected_text(&self) -> Option<String> {
+        None
+    }
+
+    pub fn set_selected_text(&self, _: &str) {}
+
+    /// Files over the window, while they are.
+    pub fn hovered_files(&self) -> Vec<String> {
+        self.state.hovered.borrow().clone()
     }
 
     pub fn set_title(&self, title: &str) {
@@ -1062,9 +1640,19 @@ impl UiWindow {
             } else {
                 LoadCursorW(0, cursor_name(cursor))
             };
-            if self.state.cursor.replace(handle) != handle {
+            if self.state.cursor.replace(handle) != handle && !self.state.mouse.is_held() {
                 SetCursor(handle);
             }
+        }
+    }
+
+    /// Hides the mouse, keeps it in the window and reports it as [`EventKind::MouseMotion`], or
+    /// gives it back. Other windows are never disturbed: without the focus it is free.
+    pub fn hold_mouse(&self, held: bool) {
+        self.state.mouse.hold(self.hwnd, held);
+        if !held {
+            // SAFETY: a shared system cursor or none.
+            unsafe { SetCursor(self.state.cursor.get()) };
         }
     }
 
@@ -1306,8 +1894,13 @@ fn cursor_name(cursor: Cursor) -> usize {
 impl Drop for UiWindow {
     fn drop(&mut self) {
         // SAFETY: takes the state away before the window sends its last
-        // messages, and destroys the window once.
+        // messages, and destroys the window and its drop target once.
         unsafe {
+            if !self.drop_target.is_null() {
+                RevokeDragDrop(self.hwnd);
+                drop(Box::from_raw(self.drop_target));
+                OleUninitialize();
+            }
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             DestroyWindow(self.hwnd);
         }

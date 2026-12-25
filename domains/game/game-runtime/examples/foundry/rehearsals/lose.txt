@@ -1,0 +1,14 @@
+# Nobody does anything, and the machines have their way.
+wait 10
+until 1600 Rules phase = fight
+until 20000 lost
+until 30 open end
+wait 60
+expect reads "The fire is out"
+expect heard lost
+press "Again"
+until 120 playing
+until 60 Rules phase = rest
+expect Rules iron = 100
+wait 5
+expect closed end

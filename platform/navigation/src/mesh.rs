@@ -1,0 +1,876 @@
+//! A surface: its inputs, its tiles, and the ways between them.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+use foundation::hash::Fnv1a64Hasher;
+use foundation::vec::Vec3;
+
+use crate::build::{Grid, Triangle, build_tile};
+use crate::tile::{BORDER, NO_NEIGHBOR, PolyRef, Portal, Tile, TileData};
+use crate::types::{
+    AREA_COUNT, AgentShape, BuildSettings, Error, Filter, Geometry, Link, MAX_COORDINATE, Volume,
+    usable_point,
+};
+use crate::workers::Workers;
+
+/// The most tiles one triangle may lie over.
+const MAX_TILES_PER_TRIANGLE: i64 = 1 << 16;
+
+/// Which side of a tile a border edge is on, and where the tile behind it is.
+const SIDES: [(i32, i32); 4] = [(-1, 0), (0, 1), (1, 0), (0, -1)];
+
+pub(crate) struct Bucket {
+    triangles: Vec<u32>,
+    hash: u64,
+}
+
+pub(crate) struct Source {
+    geometry: Arc<Geometry>,
+    tiles: BTreeMap<(i32, i32), Bucket>,
+}
+
+#[derive(Default)]
+pub(crate) struct Slot {
+    pub version: u16,
+    pub tile: Option<Tile>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LinkState {
+    pub link: Link,
+    pub enabled: bool,
+    /// The polygon and point at `start` and at `end`, if there is ground there.
+    pub ends: [Option<(PolyRef, Vec3)>; 2],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LinkEnd {
+    pub id: u64,
+    /// Entered at `start`.
+    pub forward: bool,
+}
+
+/// What a call of [`NavMesh::rebuild`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildReport {
+    pub built: usize,
+    /// Tiles whose inputs turned out to be what they were built from.
+    pub unchanged: usize,
+    pub removed: usize,
+    /// Tiles that could not be built and are now missing, with the reason.
+    pub failed: Vec<((i32, i32), String)>,
+}
+
+impl BuildReport {
+    fn add(&mut self, other: Self) {
+        self.built += other.built;
+        self.unchanged += other.unchanged;
+        self.removed += other.removed;
+        self.failed.extend(other.failed);
+    }
+}
+
+/// One tile to build away from its mesh, with everything it is built from. See
+/// [`NavMesh::take_jobs`].
+pub struct TileJob {
+    coord: (i32, i32),
+    hash: u64,
+    grid: Grid,
+    settings: BuildSettings,
+    triangles: Vec<Triangle>,
+    volumes: Vec<Volume>,
+}
+
+impl TileJob {
+    /// The slow part, on whatever thread has time.
+    pub fn build(self) -> BuiltTile {
+        let volumes: Vec<&Volume> = self.volumes.iter().collect();
+        let data = build_tile(
+            self.coord,
+            &self.grid,
+            &self.settings,
+            &self.triangles,
+            &volumes,
+        );
+        BuiltTile {
+            coord: self.coord,
+            hash: self.hash,
+            data,
+        }
+    }
+}
+
+/// A tile that waits to be put into its mesh with [`NavMesh::install_built`].
+pub struct BuiltTile {
+    coord: (i32, i32),
+    hash: u64,
+    data: Result<TileData, String>,
+}
+
+/// The walkable surface for one [`AgentShape`].
+///
+/// Hand it geometry under ids of your choice, call [`NavMesh::rebuild`], then
+/// ask it for paths. A change marks the tiles it touches and the next rebuild
+/// builds only those.
+pub struct NavMesh {
+    pub(crate) shape: AgentShape,
+    pub(crate) settings: BuildSettings,
+    pub(crate) grid: Grid,
+    sources: BTreeMap<u64, Source>,
+    tile_sources: BTreeMap<(i32, i32), BTreeSet<u64>>,
+    volumes: BTreeMap<u64, Volume>,
+    dirty: BTreeSet<(i32, i32)>,
+    /// Tiles whose jobs were taken and are not installed yet.
+    building: BTreeSet<(i32, i32)>,
+    pub(crate) slots: Vec<Slot>,
+    pub(crate) coords: BTreeMap<(i32, i32), u32>,
+    free: Vec<u32>,
+    pub(crate) links: BTreeMap<u64, LinkState>,
+    /// Looked up, never walked through: its order is not fixed.
+    pub(crate) poly_links: HashMap<PolyRef, Vec<LinkEnd>>,
+    revision: u64,
+    workers: Workers,
+}
+
+impl NavMesh {
+    pub fn new(shape: AgentShape, settings: BuildSettings) -> Result<Self, Error> {
+        check(&shape, &settings)?;
+        Ok(Self {
+            shape,
+            settings,
+            grid: Grid::new(&shape, &settings),
+            sources: BTreeMap::new(),
+            tile_sources: BTreeMap::new(),
+            volumes: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            building: BTreeSet::new(),
+            slots: Vec::new(),
+            coords: BTreeMap::new(),
+            free: Vec::new(),
+            links: BTreeMap::new(),
+            poly_links: HashMap::new(),
+            revision: 0,
+            workers: Workers::new(settings.threads),
+        })
+    }
+
+    pub fn shape(&self) -> AgentShape {
+        self.shape
+    }
+
+    pub fn settings(&self) -> BuildSettings {
+        self.settings
+    }
+
+    /// Rises with every change of the tiles or the links.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Width of a tile in metres.
+    pub fn tile_size(&self) -> f32 {
+        self.grid.tile_size()
+    }
+
+    /// Adds geometry, or replaces what `id` had before.
+    pub fn set_source(&mut self, id: u64, geometry: Arc<Geometry>) -> Result<(), Error> {
+        let tiles = self.sort_into_tiles(&geometry)?;
+        let old = self.sources.remove(&id);
+        let old_tiles = old.as_ref().map(|source| &source.tiles);
+        for (coord, bucket) in &tiles {
+            let before = old_tiles.and_then(|tiles| tiles.get(coord));
+            if before.is_none_or(|before| before.hash != bucket.hash) {
+                self.dirty.insert(*coord);
+            }
+            self.tile_sources.entry(*coord).or_default().insert(id);
+        }
+        for coord in old_tiles.into_iter().flat_map(|tiles| tiles.keys()) {
+            if !tiles.contains_key(coord) {
+                self.forget(*coord, id);
+            }
+        }
+        self.sources.insert(id, Source { geometry, tiles });
+        Ok(())
+    }
+
+    /// Takes the geometry of `id` away. False if there was none.
+    pub fn remove_source(&mut self, id: u64) -> bool {
+        let Some(source) = self.sources.remove(&id) else {
+            return false;
+        };
+        for coord in source.tiles.keys() {
+            self.forget(*coord, id);
+        }
+        true
+    }
+
+    fn forget(&mut self, coord: (i32, i32), id: u64) {
+        if let Some(ids) = self.tile_sources.get_mut(&coord) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.tile_sources.remove(&coord);
+            }
+        }
+        self.dirty.insert(coord);
+    }
+
+    fn sort_into_tiles(&self, geometry: &Geometry) -> Result<BTreeMap<(i32, i32), Bucket>, Error> {
+        if !geometry.areas.is_empty() && geometry.areas.len() != geometry.triangles.len() {
+            return Err(Error::Invalid("geometry: one area per triangle or none"));
+        }
+        if geometry.areas.iter().any(|&area| area >= AREA_COUNT) {
+            return Err(Error::Invalid("geometry: area type"));
+        }
+        let several = !geometry.bodies.is_empty();
+        if several
+            && (geometry.bodies.len() != geometry.triangles.len() || !geometry.bodies.is_sorted())
+        {
+            return Err(Error::Invalid("geometry: bodies in ascending order"));
+        }
+        if !geometry.vertices.iter().all(|&at| usable_point(at)) {
+            return Err(Error::Invalid(
+                "geometry: a vertex is not finite or too far",
+            ));
+        }
+        let size = self.grid.tile_size();
+        let margin = self.grid.margin();
+        let mut tiles: BTreeMap<(i32, i32), (Vec<u32>, Fnv1a64Hasher)> = BTreeMap::new();
+        for (index, triangle) in geometry.triangles.iter().enumerate() {
+            let mut corners = [Vec3::ZERO; 3];
+            for (corner, &vertex) in corners.iter_mut().zip(triangle) {
+                *corner = *geometry
+                    .vertices
+                    .get(vertex as usize)
+                    .ok_or(Error::Invalid("geometry: index out of range"))?;
+            }
+            let [a, b, c] = corners;
+            let low = a.min(b).min(c);
+            let high = a.max(b).max(c);
+            // No surface at all: a point or a line.
+            let flat_area = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+            let up_x = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
+            let up_z = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+            if flat_area == 0.0 && up_x == 0.0 && up_z == 0.0 {
+                continue;
+            }
+            let first = (
+                ((low.x - margin) / size).floor() as i32,
+                ((low.z - margin) / size).floor() as i32,
+            );
+            let last = (
+                ((high.x + margin) / size).floor() as i32,
+                ((high.z + margin) / size).floor() as i32,
+            );
+            let spread = i64::from(last.0 - first.0 + 1) * i64::from(last.1 - first.1 + 1);
+            if spread > MAX_TILES_PER_TRIANGLE {
+                return Err(Error::Invalid("geometry: a triangle covers too many tiles"));
+            }
+            let area = geometry.areas.get(index).copied().unwrap_or_default();
+            let mut record = [0u8; 42];
+            let values = [a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z];
+            for (slot, value) in record.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                *slot = value.to_bits().to_le_bytes();
+            }
+            record[36] = area;
+            record[37] = u8::from(geometry.solid);
+            let body = geometry.bodies.get(index).copied().unwrap_or_default();
+            record[38..].copy_from_slice(&body.to_le_bytes());
+            for x in first.0..=last.0 {
+                for z in first.1..=last.1 {
+                    let (triangles, hash) = tiles
+                        .entry((x, z))
+                        .or_insert_with(|| (Vec::new(), Fnv1a64Hasher::new()));
+                    triangles.push(index as u32);
+                    hash.update(&record);
+                }
+            }
+        }
+        Ok(tiles
+            .into_iter()
+            .map(|(coord, (triangles, hash))| {
+                (
+                    coord,
+                    Bucket {
+                        triangles,
+                        hash: hash.finish(),
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// Adds a volume, or replaces the one of `id`.
+    pub fn set_volume(&mut self, id: u64, volume: Volume) -> Result<(), Error> {
+        let usable = volume.outline.len() >= 3
+            && volume.outline.len() <= 64
+            && volume
+                .outline
+                .iter()
+                .all(|&[x, z]| usable_point(Vec3::new(x, 0.0, z)))
+            && usable_point(Vec3::new(0.0, volume.min_y, volume.max_y))
+            && volume.min_y <= volume.max_y
+            && volume.area.is_none_or(|area| area < AREA_COUNT);
+        if !usable {
+            return Err(Error::Invalid("volume"));
+        }
+        if let Some(old) = self.volumes.get(&id).cloned() {
+            self.mark_volume(&old);
+        }
+        self.mark_volume(&volume);
+        self.volumes.insert(id, volume);
+        Ok(())
+    }
+
+    pub fn remove_volume(&mut self, id: u64) -> bool {
+        let Some(old) = self.volumes.remove(&id) else {
+            return false;
+        };
+        self.mark_volume(&old);
+        true
+    }
+
+    fn overlaps(&self, volume: &Volume, coord: (i32, i32)) -> bool {
+        let size = self.grid.tile_size();
+        let margin = self.grid.margin();
+        let low = (
+            coord.0 as f32 * size - margin,
+            coord.1 as f32 * size - margin,
+        );
+        let high = (low.0 + size + 2.0 * margin, low.1 + size + 2.0 * margin);
+        let xs = volume.outline.iter().map(|p| p[0]);
+        let zs = volume.outline.iter().map(|p| p[1]);
+        xs.clone().fold(f32::MAX, f32::min) <= high.0
+            && xs.fold(f32::MIN, f32::max) >= low.0
+            && zs.clone().fold(f32::MAX, f32::min) <= high.1
+            && zs.fold(f32::MIN, f32::max) >= low.1
+    }
+
+    fn mark_volume(&mut self, volume: &Volume) {
+        let touched: Vec<_> = self
+            .tile_sources
+            .keys()
+            .copied()
+            .filter(|&coord| self.overlaps(volume, coord))
+            .collect();
+        self.dirty.extend(touched);
+    }
+
+    /// Marks every tile for the next rebuild, which then drops the ones that
+    /// no geometry lies over and builds those whose inputs changed. After
+    /// [`NavMesh::from_bytes`], add the geometry again and call this.
+    pub fn refresh(&mut self) {
+        self.dirty.extend(self.tile_sources.keys().copied());
+        self.dirty.extend(self.coords.keys().copied());
+    }
+
+    /// Tiles that wait to be built, or are being built.
+    pub fn pending_tiles(&self) -> usize {
+        self.dirty.len() + self.building.len()
+    }
+
+    /// Builds every tile that a change touched.
+    pub fn rebuild(&mut self) -> BuildReport {
+        self.rebuild_some(usize::MAX)
+    }
+
+    /// Builds at most `limit` of the waiting tiles, in a fixed order, so that a
+    /// large change can be spread over several steps of a game.
+    pub fn rebuild_some(&mut self, limit: usize) -> BuildReport {
+        let mut report = BuildReport::default();
+        let mut left = limit;
+        // Built in blocks, so that the input of a large world is not all held at once.
+        let block = 64 * self.workers.threads();
+        while left > 0 && self.dirty.iter().any(|at| !self.building.contains(at)) {
+            let take = left.min(block);
+            left -= take;
+            let (jobs, checked) = self.take_jobs(take, &[]);
+            report.add(checked);
+            let built = self.workers.map_owned(jobs, TileJob::build);
+            report.add(self.install_built(built));
+        }
+        report
+    }
+
+    /// Takes at most `limit` of the waiting tiles out to be built elsewhere,
+    /// those closest to one of the points `near` first. The report says which
+    /// ones needed no building after all. Until a tile has come back through
+    /// [`NavMesh::install_built`], another change to it waits, so tiles never
+    /// arrive out of order.
+    pub fn take_jobs(&mut self, limit: usize, near: &[Vec3]) -> (Vec<TileJob>, BuildReport) {
+        let mut report = BuildReport::default();
+        let free = self
+            .dirty
+            .iter()
+            .filter(|coord| !self.building.contains(coord));
+        let batch: Vec<(i32, i32)> = if near.is_empty() {
+            free.copied().take(limit).collect()
+        } else {
+            let size = self.grid.tile_size();
+            let away = |(x, z): (i32, i32)| {
+                let middle = ((x as f32 + 0.5) * size, (z as f32 + 0.5) * size);
+                near.iter()
+                    .map(|at| (at.x - middle.0).hypot(at.z - middle.1))
+                    .fold(f32::MAX, f32::min)
+            };
+            let mut all: Vec<(f32, (i32, i32))> = free.map(|&coord| (away(coord), coord)).collect();
+            all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            all.into_iter()
+                .take(limit)
+                .map(|(_, coord)| coord)
+                .collect()
+        };
+        let mut jobs = Vec::new();
+        let mut removed = BTreeSet::new();
+        for coord in batch {
+            self.dirty.remove(&coord);
+            if !self.tile_sources.contains_key(&coord) {
+                if self.remove_tile(coord) {
+                    report.removed += 1;
+                    removed.insert(coord);
+                }
+                continue;
+            }
+            let hash = self.input_hash(coord);
+            if self.tile(coord).is_some_and(|tile| tile.input_hash == hash) {
+                report.unchanged += 1;
+                continue;
+            }
+            let volumes = self
+                .volumes
+                .values()
+                .filter(|volume| self.overlaps(volume, coord))
+                .cloned()
+                .collect();
+            self.building.insert(coord);
+            jobs.push(TileJob {
+                coord,
+                hash,
+                grid: self.grid,
+                settings: self.settings,
+                triangles: self.triangles(coord),
+                volumes,
+            });
+        }
+        self.tiles_changed(&removed);
+        (jobs, report)
+    }
+
+    /// Builds jobs on the mesh's own threads, for when waiting is fine.
+    pub fn build_jobs(&self, jobs: Vec<TileJob>) -> Vec<BuiltTile> {
+        self.workers.map_owned(jobs, TileJob::build)
+    }
+
+    /// Puts built tiles into the mesh.
+    pub fn install_built(&mut self, built: Vec<BuiltTile>) -> BuildReport {
+        let mut report = BuildReport::default();
+        let mut changed = BTreeSet::new();
+        for BuiltTile { coord, hash, data } in built {
+            self.building.remove(&coord);
+            // What lay over it may have been taken away meanwhile.
+            let data = self.tile_sources.contains_key(&coord).then_some(data);
+            match data {
+                Some(Ok(data)) => {
+                    self.install(coord, hash, data);
+                    report.built += 1;
+                    changed.insert(coord);
+                }
+                Some(Err(why)) => {
+                    if self.remove_tile(coord) {
+                        changed.insert(coord);
+                    }
+                    report.failed.push((coord, why));
+                }
+                None => {
+                    if self.remove_tile(coord) {
+                        report.removed += 1;
+                        changed.insert(coord);
+                    }
+                }
+            }
+        }
+        self.tiles_changed(&changed);
+        report
+    }
+
+    fn tiles_changed(&mut self, changed: &BTreeSet<(i32, i32)>) {
+        if !changed.is_empty() {
+            self.reconnect(changed);
+            self.attach_links();
+            self.revision += 1;
+        }
+    }
+
+    fn triangles(&self, coord: (i32, i32)) -> Vec<Triangle> {
+        let mut triangles = Vec::new();
+        let mut bodies = 0;
+        for id in self.tile_sources.get(&coord).into_iter().flatten() {
+            let source = &self.sources[id];
+            let mut last = None;
+            for &index in &source.tiles[&coord].triangles {
+                let body = source.geometry.bodies.get(index as usize).copied();
+                let mut solid = 0;
+                if source.geometry.solid {
+                    if last != Some(body) {
+                        last = Some(body);
+                        bodies += 1;
+                    }
+                    solid = bodies;
+                }
+                let corners = source.geometry.triangles[index as usize]
+                    .map(|vertex| source.geometry.vertices[vertex as usize]);
+                let area = source
+                    .geometry
+                    .areas
+                    .get(index as usize)
+                    .copied()
+                    .unwrap_or_default();
+                triangles.push(Triangle {
+                    corners,
+                    area,
+                    solid,
+                });
+            }
+        }
+        triangles
+    }
+
+    fn input_hash(&self, coord: (i32, i32)) -> u64 {
+        let mut hash = Fnv1a64Hasher::new();
+        for id in self.tile_sources.get(&coord).into_iter().flatten() {
+            hash.update(&self.sources[id].tiles[&coord].hash.to_le_bytes());
+        }
+        for volume in self.volumes.values() {
+            if self.overlaps(volume, coord) {
+                for value in volume
+                    .outline
+                    .iter()
+                    .flatten()
+                    .chain([&volume.min_y, &volume.max_y])
+                {
+                    hash.update(&value.to_bits().to_le_bytes());
+                }
+                hash.update(&[volume.area.unwrap_or(u8::MAX), 0xa5]);
+            }
+        }
+        hash.finish()
+    }
+
+    pub(crate) fn tile(&self, coord: (i32, i32)) -> Option<&Tile> {
+        let slot = *self.coords.get(&coord)?;
+        self.slots[slot as usize].tile.as_ref()
+    }
+
+    /// The tile and number of a polygon that still exists.
+    pub(crate) fn poly(&self, reference: PolyRef) -> Option<(&Tile, usize)> {
+        let slot = self.slots.get(reference.slot())?;
+        let tile = slot.tile.as_ref()?;
+        (slot.version == reference.version() && reference.poly() < tile.data.polys.len())
+            .then_some((tile, reference.poly()))
+    }
+
+    /// Whether the polygon still exists.
+    pub fn is_valid(&self, reference: PolyRef) -> bool {
+        self.poly(reference).is_some()
+    }
+
+    pub(crate) fn reference(&self, slot: u32, poly: usize) -> PolyRef {
+        PolyRef::new(slot, self.slots[slot as usize].version, poly as u16)
+    }
+
+    pub(crate) fn install(&mut self, coord: (i32, i32), hash: u64, data: TileData) {
+        let slot = match self.coords.get(&coord) {
+            Some(&slot) => slot,
+            None => {
+                let slot = self.free.pop().unwrap_or_else(|| {
+                    self.slots.push(Slot::default());
+                    (self.slots.len() - 1) as u32
+                });
+                self.coords.insert(coord, slot);
+                slot
+            }
+        };
+        let entry = &mut self.slots[slot as usize];
+        entry.version = entry.version.wrapping_add(1).max(1);
+        entry.tile = Some(Tile::new(coord, hash, data));
+    }
+
+    fn remove_tile(&mut self, coord: (i32, i32)) -> bool {
+        let Some(slot) = self.coords.remove(&coord) else {
+            return false;
+        };
+        self.slots[slot as usize].tile = None;
+        self.free.push(slot);
+        true
+    }
+
+    /// Works out the portals of the changed tiles and of the tiles beside them.
+    pub(crate) fn reconnect(&mut self, changed: &BTreeSet<(i32, i32)>) {
+        let mut stale = BTreeSet::new();
+        for &(x, z) in changed {
+            stale.insert((x, z));
+            for (dx, dz) in SIDES {
+                stale.insert((x + dx, z + dz));
+            }
+        }
+        for coord in stale {
+            let Some(&slot) = self.coords.get(&coord) else {
+                continue;
+            };
+            let (start, portals) = self.portals_of(slot);
+            if let Some(tile) = self.slots[slot as usize].tile.as_mut() {
+                tile.portal_start = start;
+                tile.portals = portals;
+            }
+        }
+    }
+
+    fn portals_of(&self, slot: u32) -> (Vec<u32>, Vec<Portal>) {
+        let Some(tile) = self.slots[slot as usize].tile.as_ref() else {
+            return (vec![0], Vec::new());
+        };
+        let mut start = Vec::with_capacity(tile.data.polys.len() + 1);
+        let mut portals = Vec::new();
+        for (index, poly) in tile.data.polys.iter().enumerate() {
+            start.push(portals.len() as u32);
+            for (edge, &behind) in poly.neighbors.iter().enumerate().take(poly.count()) {
+                if behind == NO_NEIGHBOR {
+                    continue;
+                }
+                let (a, b) = tile.edge(index, edge);
+                if behind & BORDER == 0 {
+                    portals.push(Portal {
+                        to: self.reference(slot, usize::from(behind)),
+                        edge: edge as u8,
+                        right: a,
+                        left: b,
+                    });
+                } else {
+                    self.border_portals(tile, usize::from(behind & 3), edge, (a, b), &mut portals);
+                }
+            }
+        }
+        start.push(portals.len() as u32);
+        (start, portals)
+    }
+
+    /// The ways from one border edge into the tile behind it.
+    fn border_portals(
+        &self,
+        tile: &Tile,
+        side: usize,
+        edge: usize,
+        (a, b): (Vec3, Vec3),
+        portals: &mut Vec<Portal>,
+    ) {
+        let (dx, dz) = SIDES[side];
+        let Some(&slot) = self.coords.get(&(tile.coord.0 + dx, tile.coord.1 + dz)) else {
+            return;
+        };
+        let Some(other) = self.slots[slot as usize].tile.as_ref() else {
+            return;
+        };
+        let facing = BORDER | ((side as u16 + 2) % 4);
+        // The coordinate that runs along this side.
+        let along = |at: Vec3| if dx != 0 { at.z } else { at.x };
+        let at_point = |from: Vec3, to: Vec3, value: f32| {
+            let length = along(to) - along(from);
+            let t = if length.abs() > 1.0e-6 {
+                ((value - along(from)) / length).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            from.lerp(to, t)
+        };
+        let tolerance = self.shape.max_climb + self.grid.cell_height;
+        for (index, poly) in other.data.polys.iter().enumerate() {
+            for (their, &behind) in poly.neighbors.iter().enumerate().take(poly.count()) {
+                if behind != facing {
+                    continue;
+                }
+                let (c, d) = other.edge(index, their);
+                let low = along(a).min(along(b)).max(along(c).min(along(d)));
+                let high = along(a).max(along(b)).min(along(c).max(along(d)));
+                if high - low < 1.0e-3 {
+                    continue;
+                }
+                let middle = 0.5 * (low + high);
+                if (at_point(a, b, middle).y - at_point(c, d, middle).y).abs() > tolerance {
+                    continue;
+                }
+                // The edge runs from the right end to the left end.
+                let (first, second) = if along(a) <= along(b) {
+                    (low, high)
+                } else {
+                    (high, low)
+                };
+                portals.push(Portal {
+                    to: self.reference(slot, index),
+                    edge: edge as u8,
+                    right: at_point(a, b, first),
+                    left: at_point(a, b, second),
+                });
+            }
+        }
+    }
+
+    /// Adds a link, or replaces the one of `id`. An end with no ground within
+    /// reach leaves the link unused until there is some.
+    pub fn set_link(&mut self, id: u64, link: Link) -> Result<(), Error> {
+        let usable = usable_point(link.start)
+            && usable_point(link.end)
+            && link.snap_radius > 0.0
+            && link.snap_radius <= 100.0
+            && link.area < AREA_COUNT
+            && link.extra_cost >= 0.0
+            && link.extra_cost <= MAX_COORDINATE;
+        if !usable {
+            return Err(Error::Invalid("link"));
+        }
+        let enabled = self.links.get(&id).is_none_or(|state| state.enabled);
+        self.links.insert(
+            id,
+            LinkState {
+                link,
+                enabled,
+                ends: [None, None],
+            },
+        );
+        self.attach_links();
+        self.revision += 1;
+        Ok(())
+    }
+
+    pub fn remove_link(&mut self, id: u64) -> bool {
+        let removed = self.links.remove(&id).is_some();
+        if removed {
+            self.attach_links();
+            self.revision += 1;
+        }
+        removed
+    }
+
+    /// Switches a link off or on again. False if there is no such link.
+    pub fn set_link_enabled(&mut self, id: u64, enabled: bool) -> bool {
+        let Some(state) = self.links.get_mut(&id) else {
+            return false;
+        };
+        if state.enabled != enabled {
+            state.enabled = enabled;
+            self.revision += 1;
+        }
+        true
+    }
+
+    /// Whether both ends of the link are on the surface.
+    pub fn link_is_connected(&self, id: u64) -> bool {
+        self.links
+            .get(&id)
+            .is_some_and(|state| state.ends.iter().all(Option::is_some))
+    }
+
+    pub(crate) fn attach_links(&mut self) {
+        let filter = Filter::default();
+        let ends: Vec<_> = self
+            .links
+            .iter()
+            .map(|(&id, state)| {
+                let link = state.link;
+                let extent = Vec3::new(
+                    link.snap_radius,
+                    link.snap_radius.max(self.shape.max_climb),
+                    link.snap_radius,
+                );
+                let ends = [link.start, link.end].map(|point| {
+                    self.nearest(point, extent, &filter)
+                        .map(|found| (found.poly, found.position))
+                });
+                (id, ends)
+            })
+            .collect();
+        self.poly_links.clear();
+        for (id, ends) in ends {
+            let Some(state) = self.links.get_mut(&id) else {
+                continue;
+            };
+            state.ends = ends;
+            let (Some((from, _)), Some((to, _))) = (ends[0], ends[1]) else {
+                continue;
+            };
+            self.poly_links
+                .entry(from)
+                .or_default()
+                .push(LinkEnd { id, forward: true });
+            if state.link.bidirectional {
+                self.poly_links
+                    .entry(to)
+                    .or_default()
+                    .push(LinkEnd { id, forward: false });
+            }
+        }
+    }
+
+    pub fn tile_count(&self) -> usize {
+        self.coords.len()
+    }
+
+    pub fn polygon_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.tile.as_ref())
+            .map(|tile| tile.data.polys.len())
+            .sum()
+    }
+
+    /// Every polygon with its area type and corners, tile by tile: for drawing
+    /// the surface.
+    pub fn polygons(&self) -> impl Iterator<Item = (PolyRef, u8, Vec<Vec3>)> + '_ {
+        self.coords.values().flat_map(move |&slot| {
+            let tile = self.slots[slot as usize].tile.as_ref();
+            tile.into_iter().flat_map(move |tile| {
+                tile.data
+                    .polys
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, poly)| {
+                        let corners = (0..poly.count()).map(|c| tile.corner(index, c)).collect();
+                        (self.reference(slot, index), poly.area, corners)
+                    })
+            })
+        })
+    }
+}
+
+fn check(shape: &AgentShape, settings: &BuildSettings) -> Result<(), Error> {
+    let within = |value: f32, low: f32, high: f32| value >= low && value <= high;
+    if !within(settings.cell_size, 0.01, 10.0) || !within(settings.cell_height, 0.01, 10.0) {
+        return Err(Error::Invalid("voxel size"));
+    }
+    if !(16..=512).contains(&settings.tile_cells) {
+        return Err(Error::Invalid("tile size: 16 to 512 voxels"));
+    }
+    if !within(shape.radius, 0.0, 64.0 * settings.cell_size) {
+        return Err(Error::Invalid("agent radius: at most 64 voxels"));
+    }
+    if !within(
+        shape.height,
+        settings.cell_height,
+        10_000.0 * settings.cell_height,
+    ) {
+        return Err(Error::Invalid("agent height"));
+    }
+    if !within(shape.max_climb, 0.0, shape.height) {
+        return Err(Error::Invalid("agent climb: at most its height"));
+    }
+    if !within(shape.max_slope, 0.0, 89f32.to_radians()) {
+        return Err(Error::Invalid("agent slope: 0 to 89 degrees"));
+    }
+    if !within(settings.max_edge_length, 0.0, 10_000.0)
+        || !within(settings.max_simplification_error, 0.0, 100.0)
+        || !within(settings.detail_sample_distance, 0.0, 1_000.0)
+        || !within(settings.detail_max_error, 0.0, 1_000.0)
+    {
+        return Err(Error::Invalid("build settings"));
+    }
+    Ok(())
+}

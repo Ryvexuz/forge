@@ -5,10 +5,10 @@ use std::cmp::Ordering;
 
 use studio_ui::accesskit::{Action, Role, SortDirection};
 use studio_ui::controls::button::Button;
-use studio_ui::controls::table::{Column, Table, TableSource, TableState};
+use studio_ui::controls::table::{CellChange, Column, Table, TableSource, TableState};
 use studio_ui::controls::tree::{Tree, TreeChange, TreeSource, TreeState};
 use studio_ui::harness::Harness;
-use studio_ui::{Key, Modifiers, Pos2, vec2};
+use studio_ui::{Key, Modifiers, Pos2, pos2, vec2};
 
 // --- tree --------------------------------------------------------------------
 
@@ -690,4 +690,357 @@ fn a_million_rows_scroll_to_the_end_and_line_up() {
         self::shown(&h).last().map(String::as_str),
         Some("clip_0999999")
     );
+}
+
+// --- changing cells, moving columns, selecting with a rectangle --------------
+
+/// Times that can be typed in, names that can not be empty, and a state that
+/// is only shown.
+struct Editable {
+    clips: Clips,
+    table: TableState,
+    changes: Vec<CellChange>,
+    dragged: Vec<Vec<usize>>,
+    layouts: usize,
+}
+
+struct EditableClips<'a>(&'a Clips);
+
+impl TableSource for EditableClips<'_> {
+    fn revision(&self) -> u64 {
+        self.0.revision
+    }
+    fn row_count(&self) -> usize {
+        self.0.row_count()
+    }
+    fn cell(&self, row: usize, column: usize) -> Cow<'_, str> {
+        match column {
+            1 => format!("{} f", self.0.frames[row]).into(),
+            _ => self.0.cell(row, column),
+        }
+    }
+    fn compare(&self, a: usize, b: usize, column: usize) -> Ordering {
+        self.0.compare(a, b, column)
+    }
+    fn can_edit(&self, _: usize, column: usize) -> bool {
+        column < 2
+    }
+    fn edit_text(&self, row: usize, column: usize) -> String {
+        self.0.cell(row, column).into_owned()
+    }
+    fn check(&self, _: usize, column: usize, text: &str) -> Result<(), String> {
+        match column {
+            1 if text.parse::<u32>().is_err() => Err("Type a whole number".into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn editable(rows: usize) -> Harness<Editable> {
+    let state = Editable {
+        clips: Clips {
+            names: (0..rows).map(|row| format!("clip_{row:03}")).collect(),
+            frames: (0..rows).map(|row| row as u32 * 10).collect(),
+            revision: 0,
+        },
+        table: TableState::default(),
+        changes: Vec::new(),
+        dragged: Vec::new(),
+        layouts: 0,
+    };
+    Harness::new([420.0, 300.0], state, |ui, state| {
+        ui.add(Button::new("Before"));
+        let columns = [
+            Column::new("Name", 160.0),
+            Column::number("Frames", 80.0),
+            Column::new("State", 90.0),
+        ];
+        let out = Table::new("Clips", &columns)
+            .height(240.0)
+            .editable()
+            .drag_rows()
+            .show(ui, &mut state.table, &EditableClips(&state.clips));
+        assert_eq!(out.edit.committed, out.change.is_some());
+        assert_eq!(out.edit.began, out.change.is_some(), "one step");
+        if let Some(change) = out.change {
+            match change.column {
+                0 => state.clips.names[change.row].clone_from(&change.text),
+                1 => state.clips.frames[change.row] = change.text.parse().expect("checked"),
+                column => panic!("column {column} can not be changed"),
+            }
+            state.clips.revision += 1;
+            state.changes.push(change);
+        }
+        state.dragged.extend(out.drag_started);
+        state.layouts += usize::from(out.layout_changed);
+        ui.add(Button::new("After"));
+    })
+}
+
+fn cell(h: &Harness<Editable>, name: &str) -> studio_ui::harness::Node {
+    h.find(Role::GridCell, name)
+}
+
+fn change(row: usize, column: usize, text: &str) -> CellChange {
+    CellChange {
+        row,
+        column,
+        text: text.into(),
+    }
+}
+
+#[test]
+fn a_cell_is_changed_by_double_click_in_one_step() {
+    let mut h = editable(30);
+    let at = cell(&h, "20 f").rect.center();
+    h.double_click_at(at);
+    let field = h.find(Role::TextInput, "Frames");
+    assert!(field.focused, "{}", h.tree_text());
+    assert_eq!(field.value.as_deref(), Some("20"), "without the unit");
+    h.type_text("77");
+    assert_eq!(h.state.changes, [], "nothing while typing");
+    h.key(Key::Enter);
+    assert_eq!(h.state.changes, [change(2, 1, "77")]);
+    assert!(h.try_find(Role::GridCell, "77 f").is_some());
+    assert!(h.find(Role::Grid, "Clips").focused, "the arrows work again");
+
+    // Escape keeps the old text, and so does leaving it as it was.
+    for key in [Key::Escape, Key::Enter] {
+        let at = cell(&h, "77 f").rect.center();
+        h.double_click_at(at);
+        if key == Key::Escape {
+            h.type_text("5");
+        }
+        h.key(key);
+        assert_eq!(h.state.changes.len(), 1, "{key:?}");
+    }
+    // A cell that only shows something opens the row instead.
+    let ready = h.find_all(Role::GridCell, "ready")[1].rect.center();
+    h.double_click_at(ready);
+    assert!(h.try_find(Role::TextInput, "State").is_none());
+}
+
+#[test]
+fn cells_are_changed_with_the_keyboard_alone() {
+    let mut h = editable(30);
+    h.key(Key::Tab);
+    h.key(Key::Tab);
+    h.key(Key::ArrowDown);
+    h.key(Key::ArrowRight);
+    let table = h.find(Role::Grid, "Clips");
+    assert_eq!(
+        table.raw.active_descendant(),
+        Some(cell(&h, "0 f").id),
+        "a screen reader hears the cell"
+    );
+    h.key(Key::F2);
+    h.type_text("5");
+    // On to the next cell that can change: over the state, to the next row.
+    h.key(Key::Tab);
+    assert_eq!(h.state.changes, [change(0, 1, "5")]);
+    assert!(h.find(Role::TextInput, "Name").focused);
+    h.type_text("walk");
+    h.key(Key::Tab);
+    h.key_with(Modifiers::SHIFT, Key::Tab);
+    assert!(h.find(Role::TextInput, "Name").focused, "and back again");
+    h.key(Key::Escape);
+    assert!(h.find(Role::Grid, "Clips").focused);
+    assert_eq!(h.state.changes[1..], [change(1, 0, "walk")]);
+    h.key(Key::ArrowDown);
+    assert_eq!(h.state.table.cursor(), Some(2));
+}
+
+#[test]
+fn a_wrong_text_is_not_taken() {
+    let mut h = editable(30);
+    let at = cell(&h, "20 f").rect.center();
+    h.double_click_at(at);
+    h.type_text("many");
+    h.key(Key::Enter);
+    let field = h.find(Role::TextInput, "Frames");
+    assert!(field.focused, "it stays open");
+    assert_eq!(field.description.as_deref(), Some("Type a whole number"));
+    assert_eq!(h.state.changes, []);
+    h.type_text("");
+    for _ in 0..4 {
+        h.key(Key::Backspace);
+    }
+    h.type_text("8");
+    h.key(Key::Enter);
+    assert_eq!(h.state.changes, [change(2, 1, "8")]);
+}
+
+#[test]
+fn a_changed_cell_of_the_sorted_column_keeps_the_row_in_sight() {
+    let mut h = editable(30);
+    h.click(Role::ColumnHeader, "Frames");
+    let at = cell(&h, "20 f").rect.center();
+    h.double_click_at(at);
+    h.type_text("999");
+    h.key(Key::Enter);
+    assert_eq!(h.state.table.position(2), Some(29), "sorted again");
+    assert_eq!(h.state.table.cursor(), Some(2));
+}
+
+fn headers(h: &Harness<Editable>) -> Vec<String> {
+    let mut all: Vec<_> = h
+        .nodes()
+        .iter()
+        .filter(|node| node.role == Role::ColumnHeader)
+        .collect();
+    all.sort_by(|a, b| a.rect.left().total_cmp(&b.rect.left()));
+    let places: Vec<_> = all.iter().map(|node| node.raw.column_index()).collect();
+    assert_eq!(places, [Some(0), Some(1), Some(2)]);
+    all.iter().map(|node| node.name.clone()).collect()
+}
+
+#[test]
+fn a_header_is_dragged_to_a_new_place() {
+    let mut h = editable(30);
+    let name = h.find(Role::ColumnHeader, "Name").rect;
+    let state = h.find(Role::ColumnHeader, "State").rect;
+    h.drag_hold(name.center(), state.center() + vec2(20.0, 0.0));
+    assert_eq!(
+        headers(&h),
+        ["Name", "Frames", "State"],
+        "not before the end"
+    );
+    assert_eq!(h.state.layouts, 0);
+    h.release();
+    h.settle();
+    assert_eq!(headers(&h), ["Frames", "State", "Name"]);
+    assert_eq!(h.state.layouts, 1);
+    assert_eq!(h.state.table.columns, [1, 2, 0], "this is what gets saved");
+    assert_eq!(h.state.table.sort, None, "a drag does not sort");
+    // The cells and their widths went along.
+    let header = h.find(Role::ColumnHeader, "Name").rect;
+    let first = cell(&h, "clip_000").rect;
+    assert_eq!(header.x_range(), first.x_range());
+    assert_eq!(header.width(), 160.0);
+
+    // Escape gives up.
+    let from = h.find(Role::ColumnHeader, "Name").rect.center();
+    h.drag_hold(from, name.left_center());
+    h.key(Key::Escape);
+    h.release();
+    h.settle();
+    assert_eq!(headers(&h), ["Frames", "State", "Name"]);
+
+    // The keyboard does it too, and stays on the column.
+    h.click(Role::ColumnHeader, "Name");
+    h.key_with(Modifiers::SHIFT, Key::Tab);
+    h.key(Key::Tab);
+    assert!(h.find(Role::ColumnHeader, "Name").focused);
+    let shift = Modifiers::ALT | Modifiers::SHIFT;
+    h.key_with(shift, Key::ArrowLeft);
+    assert_eq!(headers(&h), ["Frames", "Name", "State"]);
+    h.key_with(shift, Key::ArrowLeft);
+    h.key_with(shift, Key::ArrowLeft);
+    assert_eq!(headers(&h), ["Name", "Frames", "State"]);
+    h.key_with(shift, Key::ArrowRight);
+    assert_eq!(headers(&h), ["Frames", "Name", "State"]);
+    assert!(h.find(Role::ColumnHeader, "Name").focused);
+}
+
+fn chosen(h: &Harness<Editable>) -> Vec<usize> {
+    h.state.table.selection.iter().collect()
+}
+
+#[test]
+fn a_rectangle_selects_rows_and_scrolls_on() {
+    let mut h = editable(100);
+    // From the last column, where nothing is taken hold of.
+    let ready: Vec<_> = h.find_all(Role::GridCell, "ready");
+    let (from, to) = (ready[1].rect.center(), ready[4].rect.center());
+    h.drag_hold(from, to);
+    assert_eq!(chosen(&h), [1, 2, 3, 4], "it shows at once");
+    h.move_to(ready[3].rect.center());
+    assert_eq!(chosen(&h), [1, 2, 3], "and shrinks again");
+    h.release();
+    h.settle();
+    assert_eq!(chosen(&h), [1, 2, 3]);
+    assert!(h.state.dragged.is_empty());
+
+    // With Ctrl it adds.
+    h.hold(Modifiers::COMMAND);
+    h.drag(ready[6].rect.center(), ready[5].rect.center());
+    h.hold(Modifiers::NONE);
+    assert_eq!(chosen(&h), [1, 2, 3, 5, 6]);
+
+    // Escape brings the selection from before back.
+    h.drag_hold(ready[4].rect.center(), ready[7].rect.center());
+    assert_eq!(chosen(&h), [4, 5, 6, 7]);
+    h.key(Key::Escape);
+    h.release();
+    h.settle();
+    assert_eq!(chosen(&h), [1, 2, 3, 5, 6]);
+
+    // Below the edge the list scrolls and the rectangle grows.
+    let table = h.find(Role::Grid, "Clips").rect;
+    let below = pos2(from.x, table.bottom() + 20.0);
+    h.drag_hold(ready[4].rect.center() + vec2(0.0, 0.0), below);
+    for _ in 0..120 {
+        h.frame();
+    }
+    let grown = chosen(&h);
+    assert!(grown.len() > 30, "{} rows", grown.len());
+    assert_eq!(grown, (4..4 + grown.len()).collect::<Vec<_>>());
+    h.release();
+    h.settle();
+    assert_eq!(chosen(&h), grown);
+    h.key(Key::Home);
+    assert_eq!(chosen(&h), [0], "and the keyboard still works");
+}
+
+#[test]
+fn a_rectangle_in_the_tree_starts_below_the_rows() {
+    let mut h = open_outliner();
+    let camera = h.find(Role::TreeItem, "Camera").rect;
+    let empty = camera.center_bottom() + vec2(0.0, 12.0);
+    let wheels = row(&h, "Wheels");
+    h.drag(empty, wheels);
+    assert_eq!(h.state.selected(), ["Wheels", "Lamp1", "Lamp2", "Camera"]);
+    assert_eq!(h.state.changes, 0, "nothing moved");
+    h.hold(Modifiers::COMMAND);
+    h.click(Role::TreeItem, "Camera");
+    h.click(Role::TreeItem, "Car");
+    let lamp = row(&h, "Lamp2");
+    h.drag(empty, lamp);
+    h.hold(Modifiers::NONE);
+    assert_eq!(
+        h.state.selected(),
+        ["Car", "Wheels", "Lamp1", "Lamp2", "Camera"]
+    );
+}
+
+#[test]
+fn a_long_table_shows_the_old_order_until_the_new_one_is_ready() {
+    let mut h = browser(300_000);
+    h.click(Role::Row, "clip_0000003");
+    let header = h.find(Role::ColumnHeader, "Name").rect.center();
+    h.move_to(header);
+    h.press();
+    h.release();
+    h.move_to(header);
+    h.press();
+    h.release();
+    let mut frames = 0;
+    while h.state.table.is_sorting() {
+        let first = &shown(&h)[0];
+        assert!(["clip_0000000", "clip_0299999"].contains(&first.as_str()));
+        h.frame();
+        frames += 1;
+        assert!(frames < 5_000, "it ends");
+    }
+    h.settle();
+    assert_eq!(shown(&h)[0], "clip_0299999", "from the end now");
+    assert_eq!(selected(&h), [3]);
+    assert_eq!(h.state.table.position(3), Some(299_996));
+    // A name far away is found, even if it takes several frames.
+    h.click(Role::Row, "clip_0299999");
+    h.type_text("clip_0000007");
+    for _ in 0..200 {
+        h.frame();
+    }
+    assert_eq!(selected(&h), [7]);
 }

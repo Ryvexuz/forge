@@ -1,0 +1,144 @@
+{
+  "format": "game-screen",
+  "looks": {
+    "choice": {
+      "background": "#ffffff14",
+      "border": 1,
+      "border_color": "#ffffff20",
+      "focused": {
+        "background": "#ffb93a",
+        "color": "#1a1206",
+        "offset": [
+          8,
+          0
+        ]
+      },
+      "hover": {
+        "background": "#ffb93a",
+        "color": "#1a1206",
+        "offset": [
+          8,
+          0
+        ]
+      },
+      "justify": "start",
+      "padding": [
+        28,
+        14
+      ],
+      "pressed": {
+        "background": "#e9a020",
+        "scale": 0.98
+      },
+      "radius": 10,
+      "text_size": 32,
+      "transition": 0.14,
+      "weight": 600,
+      "width": 420
+    },
+    "quiet": {
+      "color": "#ffffffa0",
+      "text_size": 24
+    }
+  },
+  "modal": true,
+  "root": {
+    "background": [
+      "#05070ce0",
+      "#05070c00",
+      0
+    ],
+    "children": [
+      {
+        "bottom": 130,
+        "children": [
+          {
+            "kind": "label",
+            "name": "title",
+            "text": "Name of the Game",
+            "text_shadow": [
+              "#000000a0",
+              24,
+              0,
+              6
+            ],
+            "text_size": 104,
+            "weight": 700
+          },
+          {
+            "kind": "label",
+            "look": "quiet",
+            "margin": [
+              4,
+              0,
+              0,
+              44
+            ],
+            "name": "subtitle",
+            "text": "A few words about it",
+            "text_size": 30
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "text": "Continue"
+              }
+            ],
+            "focus": true,
+            "kind": "button",
+            "look": "choice",
+            "name": "continue"
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "text": "New Game"
+              }
+            ],
+            "kind": "button",
+            "look": "choice",
+            "name": "new_game"
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "text": "Settings"
+              }
+            ],
+            "kind": "button",
+            "look": "choice",
+            "name": "settings"
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "text": "Quit"
+              }
+            ],
+            "kind": "button",
+            "look": "choice",
+            "name": "quit"
+          }
+        ],
+        "gap": 14,
+        "kind": "column",
+        "left": 140
+      },
+      {
+        "bottom": 40,
+        "kind": "label",
+        "look": "quiet",
+        "name": "version",
+        "right": 48,
+        "text": "Version 1.0",
+        "text_size": 20
+      }
+    ],
+    "kind": "stack"
+  },
+  "version": 1
+}

@@ -26,6 +26,9 @@ pub enum Icon {
     Effect,
     Sound,
     Spawn,
+    Walker,
+    NavLink,
+    NavVolume,
     Trigger,
     Collider,
     /// Something without parts, such as the parent of a group.
@@ -57,6 +60,8 @@ pub enum Role {
     Camera,
     /// The way that something faces.
     Facing,
+    /// A link or a volume of navigation.
+    Navigation,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,6 +165,7 @@ impl LevelEditor {
             if self.spawn(id).is_some() {
                 line(Role::Facing, arrow(at, ARROW));
             }
+            line(Role::Navigation, self.navigation_lines(id));
         }
         marks
     }
@@ -181,6 +187,12 @@ impl LevelEditor {
             Icon::Sound
         } else if self.spawn(id).is_some() {
             Icon::Spawn
+        } else if self.walker(id).is_some() {
+            Icon::Walker
+        } else if self.nav_link(id).is_some() {
+            Icon::NavLink
+        } else if self.nav_volume(id).is_some() {
+            Icon::NavVolume
         } else {
             match self.collider(id).map(|collider| collider.body) {
                 Some(Body::Sensor) => Icon::Trigger,

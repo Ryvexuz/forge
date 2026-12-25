@@ -154,6 +154,28 @@ impl SupportGraph {
         Ok(())
     }
 
+    /// What the bond at `idx` has left of its strength.
+    #[must_use]
+    pub fn strength(&self, idx: usize) -> Option<f64> {
+        self.bonds.get(idx).map(|b| b.strength)
+    }
+
+    /// Puts back what a saved bond had left; nothing left breaks it.
+    pub fn set_strength(&mut self, idx: usize, left: f64) -> Result<(), SupportGraphError> {
+        if !(left.is_finite() && left >= 0.0) {
+            return Err(SupportGraphError::InvalidParameter);
+        }
+        if left == 0.0 {
+            return self.break_bond(idx);
+        }
+        let broken = self.broken.get(idx).ok_or(SupportGraphError::UnknownBond)?;
+        if *broken {
+            return Err(SupportGraphError::AlreadyBroken);
+        }
+        self.bonds[idx].strength = left;
+        Ok(())
+    }
+
     /// Applies `(bond_idx, impulse)` damage entries atomically (validating all entries before
     /// mutating state).
     ///
@@ -256,6 +278,12 @@ impl SupportGraph {
         }
         detached.sort_unstable();
         detached
+    }
+
+    /// Whether the bond at `idx` has broken. False for one that is not there.
+    #[must_use]
+    pub fn is_broken(&self, idx: usize) -> bool {
+        self.broken.get(idx).copied().unwrap_or(false)
     }
 
     /// Returns the number of unbroken bonds currently in the graph.

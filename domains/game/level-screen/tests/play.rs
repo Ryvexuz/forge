@@ -1,11 +1,15 @@
 //! Playing a level inside the editor.
 
+use std::cell::Cell;
 use std::fs;
+use std::rc::Rc;
 
 use foundation::vec::Vec3;
 use game_editor::session::Session;
+use game_script::{BreakHost as _, GameHost as _};
 use level_screen::LevelScreen;
 use studio_ui::accesskit::Role;
+use studio_ui::egui::{CursorGrab, ViewportCommand};
 use studio_ui::harness::Harness;
 use studio_ui::{Key, Modifiers};
 use window_input::events::{EventKind, MouseButton};
@@ -181,4 +185,67 @@ fn the_pointer_works_where_the_game_is() {
     h.state.leave(level_screen::Request::Close);
     h.frame();
     assert!(h.state.game().is_none());
+}
+
+const HOLDS: &str = "
+local start_before = start
+function start()
+    if start_before then start_before() end
+    input.hold_mouse(true)
+end
+";
+
+#[test]
+fn a_game_holds_the_mouse_until_escape_a_pause_or_its_end() {
+    let folder = Folder::new("play-mouse");
+    let script = folder.0.join("scripts/key.luau");
+    let text = fs::read_to_string(&script).unwrap();
+    fs::write(&script, format!("{text}{HOLDS}")).unwrap();
+    // The window is told in the frame after the one that ended the game.
+    let held = Rc::new(Cell::new(false));
+    let told = held.clone();
+    let mut screen = LevelScreen::new(Session::open(&folder.level()).unwrap());
+    screen.sound = false;
+    let mut h = Harness::new([1200.0, 800.0], screen, move |ui, screen| {
+        screen.show(ui, None);
+        for command in ui.ctx().viewport(|viewport| viewport.commands.clone()) {
+            if let ViewportCommand::CursorGrab(grab) = command {
+                told.set(grab == CursorGrab::Locked);
+            }
+        }
+    });
+    while h.state.session().loading() > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.frame();
+    }
+    let click = |h: &mut Screen| h.click(Role::Canvas, "Game");
+    h.key(Key::F5);
+    assert!(held.get());
+    h.key(Key::F6);
+    assert!(!held.get(), "a pause gives it back");
+    h.key(Key::F6);
+    assert!(held.get());
+    h.click(Role::TreeItem, "Floor");
+    assert!(!held.get(), "somebody works elsewhere");
+    click(&mut h);
+    assert!(held.get());
+    h.key(Key::F5);
+    assert!(h.state.game().is_none());
+    assert!(!held.get(), "the game is over");
+}
+
+#[test]
+fn a_wall_that_was_made_to_break_can_break_when_played() {
+    let folder = Folder::new("play-breaking");
+    let mut h = open(&folder);
+    h.click(Role::TreeItem, "North wall");
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Breaking");
+    h.key(Key::F5);
+    let (game, _) = h.state.game().expect("the game runs");
+    let world = game.world();
+    let wall = world.find_by_name("North wall").unwrap();
+    assert_eq!(world.broken(wall), Some(0.0));
+    let other = world.find_by_name("South wall").unwrap();
+    assert_eq!(world.broken(other), None);
 }

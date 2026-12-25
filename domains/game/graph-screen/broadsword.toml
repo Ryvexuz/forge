@@ -1,0 +1,4 @@
+[crate]
+name = "graph-screen"
+group = "game"
+node = "4.2"

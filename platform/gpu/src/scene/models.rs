@@ -95,6 +95,8 @@ pub(super) struct Shelved {
     /// Keeps the textures of the materials for other models to find.
     _pictures: Vec<Arc<wgpu::TextureView>>,
     rest: Vec<Rows>,
+    /// How many weights a pose has.
+    weights: usize,
     bending: Option<Bending>,
 }
 
@@ -239,10 +241,8 @@ impl Models {
                 model.rest.len()
             ));
         }
-        let targets = model.parts.iter().map(|p| p.geometry.targets).max();
-        let targets = targets.unwrap_or(0) as usize;
-        if placed.weights.len() > targets {
-            let given = placed.weights.len();
+        let (given, targets) = (placed.weights.len(), model.weights);
+        if given != 0 && given != targets {
             return Err(format!("{given} weights for {targets} morph targets"));
         }
         let pose = placed.joints.as_flattened().as_flattened().iter();
@@ -379,6 +379,7 @@ impl Models {
             materials,
             _pictures: uploaded.into_values().collect(),
             rest: model.rest.clone(),
+            weights: model.weights,
             bending,
         }
     }
@@ -503,9 +504,12 @@ impl Models {
 
     /// Lists every part of every placed model, and gives those that bend a pose.
     pub(super) fn gather(&mut self, ctx: &GpuContext, placed: &[Placed]) -> Vec<Drawn> {
-        for posed in &mut self.posed {
+        // A pose may skip a few frames, such as when two views take turns. Old ones go before any is
+        // handed out, because the parts below find theirs by its place in the list.
+        self.posed.retain_mut(|posed| {
             posed.idle += 1;
-        }
+            posed.idle < 8
+        });
         let mut out = Vec::new();
         for (of, p) in (0..).zip(placed) {
             let posed = self.pose(ctx, p);
@@ -551,8 +555,6 @@ impl Models {
                 });
             }
         }
-        // A pose may skip a few frames, such as when two views take turns.
-        self.posed.retain(|p| p.idle < 8);
         out
     }
 
@@ -766,7 +768,7 @@ fn weights_of<'a>(part: &'a Part, given: &'a [f32]) -> &'a [f32] {
     if given.is_empty() {
         &part.weights
     } else {
-        &given[..given.len().min(part.geometry.targets as usize)]
+        &given[part.first_weight..][..part.geometry.targets as usize]
     }
 }
 

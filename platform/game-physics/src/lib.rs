@@ -25,7 +25,9 @@
 #![forbid(unsafe_code)]
 
 mod character;
+mod gap;
 mod joint;
+mod mesh;
 mod query;
 mod shape;
 mod sweep;
@@ -33,5 +35,7 @@ mod types;
 mod vehicle;
 mod world;
 
+pub use gap::{hull_faces, hull_gaps};
+pub use mesh::{Mesh, Prepared};
 pub use types::*;
 pub use world::World;

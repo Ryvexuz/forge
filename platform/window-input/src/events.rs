@@ -249,6 +249,11 @@ pub enum EventKind {
         factor: f32,
     },
     PointerLeft,
+    /// How far the mouse went, in pixels, while the window holds it.
+    MouseMotion {
+        dx: f32,
+        dy: f32,
+    },
     /// A button past the third: 4 is back, 5 is forward.
     ExtraButton {
         button: u8,
@@ -427,6 +432,9 @@ pub fn encode_log(events: &[InputEvent]) -> String {
             EventKind::PointerLeft => {
                 out.push_str(&format!("log,{wid},{t0},{t1},leave\n"));
             }
+            EventKind::MouseMotion { dx, dy } => {
+                out.push_str(&format!("log,{wid},{t0},{t1},motion,{dx},{dy}\n"));
+            }
             EventKind::ExtraButton { button, down, x, y } => {
                 out.push_str(&format!(
                     "log,{wid},{t0},{t1},xbtn,{button},{},{x},{y}\n",
@@ -500,6 +508,10 @@ fn decode_ui_kind(tag: &str, fields: &[&str]) -> Result<EventKind, &'static str>
             factor: positive(factor)?,
         },
         ("leave", []) => EventKind::PointerLeft,
+        ("motion", [dx, dy]) => EventKind::MouseMotion {
+            dx: finite(dx)?,
+            dy: finite(dy)?,
+        },
         ("xbtn", [button, down, x, y]) => EventKind::ExtraButton {
             button: number(button)?,
             down: flag(down)?,

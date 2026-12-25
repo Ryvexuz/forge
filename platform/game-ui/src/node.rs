@@ -238,7 +238,9 @@ impl Node {
 
     /// The pictures and fonts it asks for, with everything in it.
     pub fn assets(&self, picture: &mut dyn FnMut(&str), font: &mut dyn FnMut(&str)) {
-        if let Kind::Image { asset, .. } = &self.kind {
+        if let Kind::Image { asset, .. } = &self.kind
+            && !asset.is_empty()
+        {
             picture(asset);
         }
         let mut spans: &[Span] = &[];

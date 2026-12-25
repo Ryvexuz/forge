@@ -8,7 +8,7 @@ use vfx::Running;
 
 use super::effects::LoadedEffect;
 use super::game::Game;
-use super::models::Rows;
+use super::models::{Rows, ShownPose};
 use super::state::forward;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,7 +31,7 @@ pub struct ShownModel<'a> {
     pub place: Rows,
     /// For models that play a clip: one matrix per joint of the skin, from the model at rest to
     /// the model as posed.
-    pub joints: Option<Vec<Rows>>,
+    pub pose: Option<ShownPose>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +64,8 @@ pub struct Picture<'a> {
     pub fog: Option<&'a Fog>,
     /// In ascending entity order.
     pub models: Vec<ShownModel<'a>>,
+    /// Stand-ins for what is too far away to be loaded, by name, and where they are.
+    pub far: Vec<(&'a str, Rows)>,
     pub lights: Vec<ShownLight>,
     /// Particles light their surroundings with `lights`.
     pub effects: Vec<ShownEffect<'a>>,
@@ -119,20 +121,29 @@ impl Game {
         let settings = &world.level.document.world;
         let mut models = Vec::new();
         let mut lights = Vec::new();
+        let mut broken = world.bodies.pieces(part);
         for (entity, thing) in world.entities().iter() {
             let parts = &thing.components;
             if parts.model.is_none() && parts.light.is_none() {
                 continue;
             }
             let at = thing.drawn(part);
-            if let Some(model) = &parts.model {
+            if let Some((model, joints)) = broken.remove(&entity) {
+                models.push(ShownModel {
+                    entity,
+                    model,
+                    place: rows(Transform::IDENTITY),
+                    pose: Some(ShownPose {
+                        joints,
+                        shapes: Vec::new(),
+                    }),
+                });
+            } else if let Some(model) = &parts.model {
                 models.push(ShownModel {
                     entity,
                     model: &model.asset,
                     place: rows(at),
-                    joints: world
-                        .animation(entity)
-                        .map(|animation| animation.joints(part)),
+                    pose: world.animation(entity).map(|moves| moves.shown(part)),
                 });
             }
             if let Some(light) = &parts.light {
@@ -146,36 +157,42 @@ impl Game {
                 });
             }
         }
-        let mut effects = Vec::new();
-        let mut lamps = Vec::new();
-        for (effect, running) in world.effects.iter() {
-            effects.push(ShownEffect {
-                effect,
-                running,
-                part,
-            });
-            for batch in running.batches() {
-                batch.lamps(part, &mut lamps);
-            }
-        }
-        lights.extend(lamps.iter().map(|lamp| ShownLight {
-            entity: None,
-            kind: LightKind::Point { range: lamp.range },
-            position: lamp.position,
-            direction: Vec3::Y * -1.0,
-            color: Vec3::from_array(lamp.color),
-            shadows: false,
-        }));
+        let effects = world.effects.iter().map(|(effect, running)| ShownEffect {
+            effect,
+            running,
+            part,
+        });
+        let effects: Vec<_> = effects.collect();
+        lights.extend(lamps_of(&effects));
         Picture {
             view: self.view(),
             sky: &settings.sky,
             sun: settings.sun.as_ref(),
             fog: settings.fog.as_ref(),
             models,
+            far: world.far.shown().collect(),
             lights,
             effects,
         }
     }
+}
+
+/// The light of particles.
+pub fn lamps_of<'a>(effects: &[ShownEffect<'a>]) -> impl Iterator<Item = ShownLight> + use<'a> {
+    let mut lamps = Vec::new();
+    for shown in effects {
+        for batch in shown.running.batches() {
+            batch.lamps(shown.part, &mut lamps);
+        }
+    }
+    lamps.into_iter().map(|lamp| ShownLight {
+        entity: None,
+        kind: LightKind::Point { range: lamp.range },
+        position: lamp.position,
+        direction: Vec3::Y * -1.0,
+        color: Vec3::from_array(lamp.color),
+        shadows: false,
+    })
 }
 
 /// A look at the whole level from its south side, for levels without a camera.

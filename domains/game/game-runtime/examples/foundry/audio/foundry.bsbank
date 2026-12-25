@@ -1,0 +1,1089 @@
+{
+ "format": "sound-bank",
+ "version": 1,
+ "params": [
+  {
+   "name": "danger",
+   "min": 0,
+   "max": 1,
+   "default": 0
+  },
+  {
+   "name": "heat",
+   "min": 0,
+   "max": 1,
+   "default": 0.7
+  }
+ ],
+ "concurrency": [
+  {
+   "name": "shots",
+   "max": 8,
+   "rule": "stop_oldest"
+  },
+  {
+   "name": "hits",
+   "max": 6,
+   "rule": "stop_quietest"
+  },
+  {
+   "name": "work",
+   "max": 5,
+   "rule": "stop_oldest"
+  },
+  {
+   "name": "voices",
+   "max": 4,
+   "rule": "stop_oldest"
+  },
+  {
+   "name": "steps",
+   "max": 10,
+   "rule": "stop_farthest"
+  },
+  {
+   "name": "calls",
+   "max": 4,
+   "rule": "stop_lowest_priority"
+  },
+  {
+   "name": "machines",
+   "max": 8,
+   "rule": "stop_farthest"
+  },
+  {
+   "name": "bangs",
+   "max": 6,
+   "rule": "stop_quietest"
+  },
+  {
+   "name": "small",
+   "max": 5,
+   "rule": "stop_oldest"
+  }
+ ],
+ "events": {
+  "rivet": {
+   "bus": "effects",
+   "priority": 150,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "shots",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 6,
+    "max": 70,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "container": {
+    "type": "random",
+    "avoid_repeat": true,
+    "children": [
+     {
+      "type": "clip",
+      "sound": "../sounds/rivet_1.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/rivet_2.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/rivet_3.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/rivet_4.wav"
+     }
+    ]
+   }
+  },
+  "steam_shot": {
+   "bus": "effects",
+   "priority": 120,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "shots",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 5,
+    "max": 60,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "container": {
+    "type": "random",
+    "avoid_repeat": true,
+    "children": [
+     {
+      "type": "clip",
+      "sound": "../sounds/steam_shot_1.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/steam_shot_2.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/steam_shot_3.wav"
+     }
+    ]
+   }
+  },
+  "hit_iron": {
+   "bus": "effects",
+   "priority": 90,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "hits",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 6,
+    "max": 50,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "container": {
+    "type": "random",
+    "avoid_repeat": true,
+    "children": [
+     {
+      "type": "clip",
+      "sound": "../sounds/hit_iron_1.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/hit_iron_2.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/hit_iron_3.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/hit_iron_4.wav"
+     }
+    ]
+   }
+  },
+  "hit_stone": {
+   "bus": "effects",
+   "priority": 70,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "hits",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 5,
+    "max": 40,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "container": {
+    "type": "random",
+    "avoid_repeat": true,
+    "children": [
+     {
+      "type": "clip",
+      "sound": "../sounds/hit_stone_1.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/hit_stone_2.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/hit_stone_3.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/hit_stone_4.wav"
+     }
+    ]
+   }
+  },
+  "overheat": {
+   "bus": "effects",
+   "priority": 190,
+   "volume_db": 0,
+   "pitch_st": [
+    -0.3,
+    0.3
+   ],
+   "concurrency": "work",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 5,
+    "max": 40,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/overheat_1.wav"
+  },
+  "feed": {
+   "bus": "effects",
+   "priority": 190,
+   "volume_db": 0,
+   "pitch_st": [
+    -0.5,
+    0.5
+   ],
+   "concurrency": "work",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 7,
+    "max": 60,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/feed_1.wav"
+  },
+  "coal": {
+   "bus": "effects",
+   "priority": 150,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "work",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 4,
+    "max": 30,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "container": {
+    "type": "random",
+    "avoid_repeat": true,
+    "children": [
+     {
+      "type": "clip",
+      "sound": "../sounds/coal_1.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/coal_2.wav"
+     }
+    ]
+   }
+  },
+  "mend": {
+   "bus": "effects",
+   "priority": 140,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "work",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 5,
+    "max": 40,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/mend_1.wav"
+  },
+  "built": {
+   "bus": "effects",
+   "priority": 170,
+   "volume_db": 0,
+   "pitch_st": [
+    -0.3,
+    0.3
+   ],
+   "concurrency": "work",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 6,
+    "max": 50,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/built_1.wav"
+  },
+  "card": {
+   "bus": "interface",
+   "priority": 200,
+   "volume_db": 0,
+   "pitch_st": 0,
+   "concurrency": "calls",
+   "sound": "../sounds/card_1.wav"
+  },
+  "hurt": {
+   "bus": "effects",
+   "priority": 190,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "voices",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 5,
+    "max": 40,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "container": {
+    "type": "random",
+    "avoid_repeat": true,
+    "children": [
+     {
+      "type": "clip",
+      "sound": "../sounds/hurt_1.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/hurt_2.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/hurt_3.wav"
+     }
+    ]
+   }
+  },
+  "fall": {
+   "bus": "effects",
+   "priority": 200,
+   "volume_db": 0,
+   "pitch_st": [
+    -0.4,
+    0.4
+   ],
+   "concurrency": "voices",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 6,
+    "max": 50,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/fallen_1.wav"
+  },
+  "rise": {
+   "bus": "effects",
+   "priority": 200,
+   "volume_db": 0,
+   "pitch_st": 0,
+   "concurrency": "voices",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 6,
+    "max": 50,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/rise_1.wav"
+  },
+  "step": {
+   "bus": "effects",
+   "priority": 40,
+   "volume_db": [
+    -3,
+    0
+   ],
+   "pitch_st": [
+    -1.4,
+    1.4
+   ],
+   "concurrency": "steps",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 3,
+    "max": 24,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "container": {
+    "type": "random",
+    "avoid_repeat": true,
+    "children": [
+     {
+      "type": "clip",
+      "sound": "../sounds/step_1.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/step_2.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/step_3.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/step_4.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/step_5.wav"
+     }
+    ]
+   }
+  },
+  "stomp": {
+   "bus": "effects",
+   "priority": 80,
+   "volume_db": [
+    -2,
+    0
+   ],
+   "pitch_st": [
+    -1.2,
+    1.2
+   ],
+   "concurrency": "steps",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 6,
+    "max": 50,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "container": {
+    "type": "random",
+    "avoid_repeat": true,
+    "children": [
+     {
+      "type": "clip",
+      "sound": "../sounds/stomp_1.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/stomp_2.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/stomp_3.wav"
+     }
+    ]
+   }
+  },
+  "horn": {
+   "bus": "effects",
+   "priority": 240,
+   "volume_db": 0,
+   "pitch_st": 0,
+   "concurrency": "calls",
+   "sound": "../sounds/horn_1.wav"
+  },
+  "arrive": {
+   "bus": "effects",
+   "priority": 160,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "calls",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 12,
+    "max": 90,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/arrive_1.wav"
+  },
+  "all_clear": {
+   "bus": "effects",
+   "priority": 230,
+   "volume_db": 0,
+   "pitch_st": 0,
+   "concurrency": "calls",
+   "sound": "../sounds/all_clear_1.wav"
+  },
+  "colossus": {
+   "bus": "effects",
+   "priority": 240,
+   "volume_db": 0,
+   "pitch_st": [
+    -0.3,
+    0.3
+   ],
+   "concurrency": "calls",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 16,
+    "max": 120,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/colossus_1.wav"
+  },
+  "won": {
+   "bus": "effects",
+   "priority": 250,
+   "volume_db": 0,
+   "pitch_st": 0,
+   "concurrency": "calls",
+   "sound": "../sounds/won_1.wav"
+  },
+  "lost": {
+   "bus": "effects",
+   "priority": 250,
+   "volume_db": 0,
+   "pitch_st": 0,
+   "concurrency": "calls",
+   "sound": "../sounds/lost_1.wav"
+  },
+  "warn": {
+   "bus": "interface",
+   "priority": 220,
+   "volume_db": 0,
+   "pitch_st": 0,
+   "concurrency": "calls",
+   "sound": "../sounds/warn_1.wav"
+  },
+  "saw": {
+   "bus": "effects",
+   "priority": 110,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.5,
+    1.5
+   ],
+   "concurrency": "machines",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 5,
+    "max": 45,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/saw_1.wav"
+  },
+  "wind_up": {
+   "bus": "effects",
+   "priority": 180,
+   "volume_db": 0,
+   "pitch_st": [
+    -0.4,
+    0.4
+   ],
+   "concurrency": "machines",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 8,
+    "max": 60,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/wind_up_1.wav"
+  },
+  "ram": {
+   "bus": "effects",
+   "priority": 190,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "machines",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 9,
+    "max": 80,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "container": {
+    "type": "random",
+    "avoid_repeat": true,
+    "children": [
+     {
+      "type": "clip",
+      "sound": "../sounds/ram_1.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/ram_2.wav"
+     }
+    ]
+   }
+  },
+  "spit": {
+   "bus": "effects",
+   "priority": 150,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "machines",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 7,
+    "max": 60,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/spit_1.wav"
+  },
+  "splash": {
+   "bus": "effects",
+   "priority": 150,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "machines",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 7,
+    "max": 60,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/splash_1.wav"
+  },
+  "smash": {
+   "bus": "effects",
+   "priority": 160,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "bangs",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 7,
+    "max": 70,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "container": {
+    "type": "random",
+    "avoid_repeat": true,
+    "children": [
+     {
+      "type": "clip",
+      "sound": "../sounds/smash_1.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/smash_2.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/smash_3.wav"
+     }
+    ]
+   }
+  },
+  "boom": {
+   "bus": "effects",
+   "priority": 200,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "bangs",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 10,
+    "max": 100,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "container": {
+    "type": "random",
+    "avoid_repeat": true,
+    "children": [
+     {
+      "type": "clip",
+      "sound": "../sounds/boom_1.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/boom_2.wav"
+     }
+    ]
+   }
+  },
+  "big_boom": {
+   "bus": "effects",
+   "priority": 230,
+   "volume_db": 0,
+   "pitch_st": [
+    -0.3,
+    0.3
+   ],
+   "concurrency": "bangs",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 16,
+    "max": 140,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/big_boom_1.wav"
+  },
+  "wall_falls": {
+   "bus": "effects",
+   "priority": 190,
+   "volume_db": 0,
+   "pitch_st": [
+    -1.0,
+    1.0
+   ],
+   "concurrency": "bangs",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 10,
+    "max": 90,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "container": {
+    "type": "random",
+    "avoid_repeat": true,
+    "children": [
+     {
+      "type": "clip",
+      "sound": "../sounds/wall_falls_1.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/wall_falls_2.wav"
+     }
+    ]
+   }
+  },
+  "furnace_hit": {
+   "bus": "effects",
+   "priority": 225,
+   "volume_db": 0,
+   "pitch_st": [
+    -0.4,
+    0.4
+   ],
+   "concurrency": "bangs",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 14,
+    "max": 120,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/furnace_hit_1.wav"
+  },
+  "scrap": {
+   "bus": "effects",
+   "priority": 100,
+   "volume_db": 0,
+   "pitch_st": [
+    -0.5,
+    0.5
+   ],
+   "concurrency": "small",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 4,
+    "max": 25,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "container": {
+    "type": "random",
+    "avoid_repeat": true,
+    "children": [
+     {
+      "type": "clip",
+      "sound": "../sounds/scrap_1.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/scrap_2.wav"
+     },
+     {
+      "type": "clip",
+      "sound": "../sounds/scrap_3.wav"
+     }
+    ]
+   }
+  },
+  "tick": {
+   "bus": "interface",
+   "priority": 120,
+   "volume_db": 0,
+   "pitch_st": 0,
+   "concurrency": "small",
+   "sound": "../sounds/tick_1.wav"
+  },
+  "bell": {
+   "bus": "effects",
+   "priority": 210,
+   "volume_db": 0,
+   "pitch_st": [
+    -0.1,
+    0.1
+   ],
+   "concurrency": "calls",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 14,
+    "max": 120,
+    "rolloff": 1.0
+   },
+   "virtual": "disabled",
+   "sound": "../sounds/bell_1.wav"
+  },
+  "ui_press": {
+   "bus": "interface",
+   "priority": 200,
+   "volume_db": 0,
+   "pitch_st": 0,
+   "concurrency": "small",
+   "sound": "../sounds/ui_press_1.wav"
+  },
+  "ui_move": {
+   "bus": "interface",
+   "priority": 100,
+   "volume_db": 0,
+   "pitch_st": 0,
+   "concurrency": "small",
+   "sound": "../sounds/ui_move_1.wav"
+  },
+  "ui_back": {
+   "bus": "interface",
+   "priority": 200,
+   "volume_db": 0,
+   "pitch_st": 0,
+   "concurrency": "small",
+   "sound": "../sounds/ui_back_1.wav"
+  },
+  "yard_air": {
+   "bus": "effects",
+   "priority": 60,
+   "loop": true,
+   "virtual": "play_when_silent",
+   "sound": "../sounds/yard_air_1.wav"
+  },
+  "furnace": {
+   "bus": "effects",
+   "priority": 130,
+   "loop": true,
+   "virtual": "play_when_silent",
+   "attenuation": {
+    "type": "inverse",
+    "ref": 5,
+    "max": 60,
+    "rolloff": 1.0
+   },
+   "container": {
+    "type": "layered",
+    "layers": [
+     {
+      "name": "low",
+      "sound": "../sounds/furnace_low_1.wav"
+     },
+     {
+      "name": "high",
+      "sound": "../sounds/furnace_high_1.wav"
+     }
+    ]
+   },
+   "bindings": [
+    {
+     "param": "heat",
+     "target": "layer_blend",
+     "layer": "high",
+     "curve": [
+      [
+       0,
+       0
+      ],
+      [
+       0.3,
+       0.25
+      ],
+      [
+       1,
+       1
+      ]
+     ]
+    },
+    {
+     "param": "heat",
+     "target": "volume_db",
+     "curve": [
+      [
+       0,
+       -14
+      ],
+      [
+       0.25,
+       -5
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    }
+   ]
+  }
+ },
+ "music": {
+  "segments": {
+   "works": {
+    "bpm": 112,
+    "time_signature": [
+     4,
+     4
+    ],
+    "layers": [
+     {
+      "name": "air",
+      "sound": "../sounds/music_air.wav",
+      "gain": 1.0,
+      "param": "danger",
+      "curve": [
+       [
+        0,
+        1
+       ],
+       [
+        0.6,
+        0.8
+       ],
+       [
+        1,
+        0.55
+       ]
+      ]
+     },
+     {
+      "name": "bass",
+      "sound": "../sounds/music_bass.wav",
+      "gain": 1.0,
+      "param": "danger",
+      "curve": [
+       [
+        0,
+        0
+       ],
+       [
+        0.12,
+        0
+       ],
+       [
+        0.3,
+        1
+       ],
+       [
+        1,
+        1
+       ]
+      ]
+     },
+     {
+      "name": "drums",
+      "sound": "../sounds/music_drums.wav",
+      "gain": 1.0,
+      "param": "danger",
+      "curve": [
+       [
+        0,
+        0
+       ],
+       [
+        0.25,
+        0
+       ],
+       [
+        0.45,
+        0.8
+       ],
+       [
+        1,
+        1
+       ]
+      ]
+     },
+     {
+      "name": "strings",
+      "sound": "../sounds/music_strings.wav",
+      "gain": 1.0,
+      "param": "danger",
+      "curve": [
+       [
+        0,
+        0
+       ],
+       [
+        0.45,
+        0
+       ],
+       [
+        0.65,
+        1
+       ],
+       [
+        1,
+        1
+       ]
+      ]
+     },
+     {
+      "name": "horns",
+      "sound": "../sounds/music_horns.wav",
+      "gain": 1.0,
+      "param": "danger",
+      "curve": [
+       [
+        0,
+        0
+       ],
+       [
+        0.68,
+        0
+       ],
+       [
+        0.88,
+        1
+       ],
+       [
+        1,
+        1
+       ]
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "snapshots": {
+  "normal": {
+   "fade": 0.4,
+   "buses": {
+    "effects": {
+     "volume": 1.0
+    }
+   }
+  }
+ }
+}

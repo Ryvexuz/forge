@@ -1,0 +1,23 @@
+# A gamepad alone: walk, look, shoot, jump, carry coal.
+wait 30
+hold pad:left_y -1
+wait 30
+let go pad:left_y
+expect me z < 6
+hold pad:right_x 1
+wait 32
+let go pad:right_x
+expect me yaw < 300
+expect me yaw > 240
+hold pad:right_trigger 1
+wait 60
+let go pad:right_trigger
+expect heard rivet
+expect me gun > 20
+wait 200
+expect me gun = 0
+tap pad:south
+wait 10
+expect me y > 0.4
+wait 60
+expect me y < 0.05
