@@ -29,6 +29,7 @@ pub mod decode;
 pub mod effects;
 pub mod engine;
 pub mod error;
+pub mod events;
 pub mod hrtf;
 pub mod limits;
 pub mod mixer;
@@ -54,17 +55,26 @@ pub use decode::{
     AudioFileFormat, MAX_MARKERS_PER_CLIP, MarkerDef, SoundData, load_file, load_wav_bytes,
 };
 pub use effects::{
-    BusId, DuckingConfig, FdnReverb, LimiterConfig, LookaheadLimiter, ReverbParams,
-    SidechainDucker, db_to_linear, linear_to_db,
+    BusId, DuckingConfig, FdnReverb, HdrConfig, HdrWindow, LfoWaveform, LimiterConfig,
+    LookaheadLimiter, ReverbParams, SidechainDucker, VoiceEnvelope, VoiceLfo, VoiceModConfig,
+    VoiceModTarget, db_to_linear, linear_to_db,
 };
 pub use engine::{AudioEngine, EngineConfig};
 pub use error::AudioError;
+pub use events::{
+    AssetRequirement, ClipRef, ContainerNode, EVENT_FORMAT_VERSION, EventAsset, EventBank,
+    EventDef, EventInstanceId, EventParseError, EventParseLimits, EventSystem, LayerNode,
+    NamedConcurrencyGroup, ParamBinding, ParamCurve, ParamDef, ParamTarget,
+};
 pub use hrtf::{HRTF_TAPS, HrtfDataset, HrtfEntry};
 pub use limits::AudioLimits;
 pub use mixer::{
     DEFAULT_MAX_VIRTUAL_VOICES, DEFAULT_VIRTUALIZE_THRESHOLD, MIN_VOICES, Mixer, MixerConfig,
 };
-pub use music::{InteractiveMusic, MusicLayer};
+pub use music::{
+    BridgeSegment, InteractiveMusic, MusicLayer, MusicPlaylist, MusicSegment, MusicSegmentLayer,
+    MusicSystem, PlaylistMode, SyncPoint, TimeSignature, TransitionMode, TransitionRule,
+};
 pub use output::LiveOutput;
 pub use queue::{QueueConsumer, QueueProducer, spsc_queue};
 pub use resampler::{LoopRegion, SincTable};
