@@ -177,6 +177,9 @@ declare input: {
 	down: (action: string) -> boolean,
 	pressed: (action: string) -> boolean,
 	released: (action: string) -> boolean,
+	-- Hides the mouse and keeps it in the window, for games that turn a view with it. Menus and
+	-- modal screens get it back for as long as they are open. A new level starts without.
+	hold_mouse: (held: boolean) -> (),
 }
 
 -- What `ui.row` and the like take and give back.

@@ -26,9 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{
-    Context, DeferredViewportUiCallback, Event, FullOutput, ImmediateViewport, OutputCommand, Pos2,
-    RawInput, Rect, Ui, ViewportBuilder, ViewportClass, ViewportCommand, ViewportEvent, ViewportId,
-    ViewportInfo, vec2,
+    Context, CursorGrab, DeferredViewportUiCallback, Event, FullOutput, ImmediateViewport,
+    OutputCommand, Pos2, RawInput, Rect, Ui, ViewportBuilder, ViewportClass, ViewportCommand,
+    ViewportEvent, ViewportId, ViewportInfo, vec2,
 };
 use window_input::events::EventKind;
 use window_input::ui_window::{UiWindow, UiWindowOptions, Waker};
@@ -653,6 +653,9 @@ impl OpenWindow {
                 self.window.show();
             }
             // Asked about in the next frame, like a click on the title bar.
+            ViewportCommand::CursorGrab(grab) => {
+                self.window.hold_mouse(grab == CursorGrab::Locked);
+            }
             ViewportCommand::Close => self.input.request_close(),
             ViewportCommand::CancelClose => self.closing = false,
             // The rest is for title bars drawn by the application, full screen

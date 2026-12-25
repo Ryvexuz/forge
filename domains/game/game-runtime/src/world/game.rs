@@ -500,6 +500,12 @@ impl Game {
         }
     }
 
+    /// Whether the window should hide the mouse, keep it and report it as
+    /// [`DesktopEvent::MouseMotion`].
+    pub fn holds_mouse(&self) -> bool {
+        self.world.screen.holds_mouse()
+    }
+
     /// Whether the player pressed the action `quit`.
     pub fn wants_to_quit(&self) -> bool {
         self.quit

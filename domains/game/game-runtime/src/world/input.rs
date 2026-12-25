@@ -437,6 +437,11 @@ impl Input {
                     self.travel[1] += (y - old_y) as f32 / PIXELS_PER_UNIT;
                 }
             }
+            DesktopEvent::MouseMotion { dx, dy } => {
+                self.pointer = None;
+                self.travel[0] += dx / PIXELS_PER_UNIT;
+                self.travel[1] += dy / PIXELS_PER_UNIT;
+            }
             DesktopEvent::MouseWheel { delta } => self.wheel += f32::from(delta) / WHEEL_NOTCH,
             DesktopEvent::GamepadAxis {
                 gamepad,
@@ -702,6 +707,23 @@ mod tests {
         assert_eq!(frame(&mut input, "look_x").0, 3.5);
         assert_eq!(frame(&mut input, "look_x").0, 0.0);
         assert_eq!(input.frame_state("jmup"), None);
+    }
+
+    #[test]
+    fn a_held_mouse_tells_ways_and_does_not_jump_afterwards() {
+        let mut input = Input::new(InputMap::default());
+        let way = |dx, dy| DesktopEvent::MouseMotion { dx, dy };
+        step(
+            &mut input,
+            &[mouse(10, 10), way(150.0, -50.0), way(50.0, 0.5)],
+        );
+        assert_eq!(
+            (now(&input, "look_x"), now(&input, "look_y")),
+            (2.0, -0.495)
+        );
+        // It comes back somewhere else.
+        step(&mut input, &[mouse(900, 500), mouse(910, 500)]);
+        assert_eq!(now(&input, "look_x"), 0.1);
     }
 
     #[test]

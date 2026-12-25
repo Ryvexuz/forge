@@ -1011,6 +1011,13 @@ fn input(lib: &Library<'_>) -> Result<()> {
     lib.add("released", |_, s, action: String| {
         let (now, before) = both(s, &action)?;
         Ok(!down(now) && down(before))
+    })?;
+    lib.add("hold_mouse", |_, s, held: bool| {
+        s.need_running("input.hold_mouse")?;
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.hold_mouse(held))
     })
 }
 

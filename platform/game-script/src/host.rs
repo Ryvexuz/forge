@@ -363,6 +363,10 @@ pub trait GameHost {
     ) -> Result<(), String>;
     fn close_screen(&mut self, name: &str);
 
+    /// Hides the mouse and keeps it in the window while the game has the input, so that turning a
+    /// view never ends at the edge of the screen.
+    fn hold_mouse(&mut self, held: bool);
+
     fn save_value(&mut self, key: &str, value: Option<ScriptValue>) -> Result<(), String>;
     fn load_value(&self, key: &str) -> Option<ScriptValue>;
 

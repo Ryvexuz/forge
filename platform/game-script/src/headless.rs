@@ -85,6 +85,7 @@ pub struct World {
     pub texts: BTreeMap<String, ScreenText>,
     pub menus: BTreeMap<String, Menu>,
     pub screens: BTreeMap<String, (Node, ScreenOptions)>,
+    pub mouse_held: bool,
     /// Sounds that were started and not stopped, by handle.
     pub sounds: BTreeMap<u64, SoundRequest>,
     /// Global sound parameters set by scripts.
@@ -393,6 +394,7 @@ impl World {
             texts: BTreeMap::new(),
             menus: BTreeMap::new(),
             screens: BTreeMap::new(),
+            mouse_held: false,
             sounds: BTreeMap::new(),
             sound_params: BTreeMap::new(),
             sound_states: BTreeMap::new(),
@@ -1053,6 +1055,10 @@ impl GameHost for World {
 
     fn close_screen(&mut self, name: &str) {
         self.screens.remove(name);
+    }
+
+    fn hold_mouse(&mut self, held: bool) {
+        self.mouse_held = held;
     }
 
     fn save_value(&mut self, key: &str, value: Option<ScriptValue>) -> Result<(), String> {

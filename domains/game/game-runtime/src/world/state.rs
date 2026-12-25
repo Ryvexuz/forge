@@ -1079,6 +1079,10 @@ impl GameHost for World {
         self.screen.close(name);
     }
 
+    fn hold_mouse(&mut self, held: bool) {
+        self.screen.hold_mouse(held);
+    }
+
     fn save_value(&mut self, key: &str, value: Option<ScriptValue>) -> Result<(), String> {
         self.saves.set(key, value)
     }

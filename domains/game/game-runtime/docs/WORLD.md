@@ -124,7 +124,13 @@ end
 [input.rs](../src/world/input.rs) describes the form. Without the file these defaults hold:
 `move_x`, `move_z`, `look_x`, `look_y`, `jump`, `run`, `use`, `fire`, `aim`, `pause`, `menu_up`,
 `menu_down`, `menu_left`, `menu_right`, `menu_accept`, `menu_back` and `quit`. A player's own `input.toml` in the folder of the saved games
-goes before the one of the game. `frame_update` sees all input since the last frame, and none twice.
+goes before the one of the game.
+
+`input.hold_mouse(true)` hides the mouse and keeps it in the window, so that `look_x` and `look_y` never
+stop at the edge of the screen. Menus and modal screens have it for as long as they are open. In
+Studio, Escape gives it back until the next click into the game.
+
+`frame_update` sees all input since the last frame, and none twice.
 
 ## Menus and displays
 

@@ -446,6 +446,38 @@ fn a_pen_stroke_keeps_its_pressure_and_ends_at_zero() {
 }
 
 #[test]
+fn a_window_that_holds_the_mouse_tells_how_far_it_went() {
+    on_dummy_sdl_thread(|rt| {
+        let (mut window, mut other) = (open(rt), open(rt));
+        window.pump();
+        other.pump();
+        let motion = |window: &UiWindow| SdlMouseMotionEvent {
+            r#type: SDL_EVENT_MOUSE_MOTION,
+            reserved: 0,
+            timestamp: 0,
+            window_id: window.id,
+            which: 1,
+            state: 0,
+            x: 10.0,
+            y: 20.0,
+            xrel: -7.5,
+            yrel: 1.0,
+        };
+        window.hold_mouse(true);
+        for window in [&window, &other] {
+            push(window, motion(window));
+        }
+        let way = EventKind::MouseMotion { dx: -7.5, dy: 1.0 };
+        let place = EventKind::MouseMove { x: 10, y: 20 };
+        assert_eq!(kinds(&mut window), [way]);
+        assert_eq!(kinds(&mut other), std::slice::from_ref(&place));
+        window.hold_mouse(false);
+        push(&window, motion(&window));
+        assert_eq!(kinds(&mut window), [place]);
+    });
+}
+
+#[test]
 fn both_kinds_of_window_share_the_queue_without_losing_events() {
     on_dummy_sdl_thread(|rt| {
         let mut first = open(rt);

@@ -158,6 +158,9 @@ mod unsupported {
         pub fn focus(&self) {
             match self.0 {}
         }
+        pub fn hold_mouse(&self, _held: bool) {
+            match self.0 {}
+        }
         pub fn set_cursor(&mut self, _cursor: Cursor) {
             match self.0 {}
         }

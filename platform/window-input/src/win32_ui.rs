@@ -6,6 +6,7 @@ use crate::events::{EventKind, InputEvent, KeyModifiers, MouseButton, WindowId};
 use crate::latency::{Clock, QpcClock};
 use crate::pen::{PenPhase, PenSample, PenTimeSource};
 use crate::ui_window::{CaretArea, ClipboardImage, Cursor, UiWindowOptions};
+use crate::win32_mouse::{HeldMouse, Told};
 use core::ffi::c_void;
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
@@ -345,6 +346,7 @@ struct State {
     caret: Cell<Option<CaretArea>>,
     cursor: Cell<isize>,
     watching_leave: Cell<bool>,
+    mouse: HeldMouse,
     /// Which buttons are held, by our button numbers.
     buttons: Cell<u32>,
     pointer: Cell<(i32, i32)>,
@@ -606,7 +608,17 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: 
     // Handlers never keep a borrow of `events` across a call into Windows,
     // which can call back here.
     let state = unsafe { &*state };
-    let at = (low(lparam), high(lparam));
+    match state.mouse.message(hwnd, msg, wparam, lparam) {
+        Some(Told::Moved(dx, dy)) => state.push(EventKind::MouseMotion { dx, dy }),
+        Some(Told::Answer(answer)) => return answer,
+        None => {}
+    }
+    let at = if state.mouse.is_held() {
+        // The hidden pointer wanders about, but for the interface it stays.
+        state.pointer.get()
+    } else {
+        (low(lparam), high(lparam))
+    };
     match msg {
         WM_CLOSE => {
             state.push(EventKind::Close);
@@ -891,6 +903,7 @@ impl UiWindow {
                 caret: Cell::new(None),
                 cursor: Cell::new(arrow),
                 watching_leave: Cell::new(false),
+                mouse: HeldMouse::default(),
                 buttons: Cell::new(0),
                 pointer: Cell::new((0, 0)),
                 pen_at: Cell::new((0, 0)),
@@ -1062,9 +1075,19 @@ impl UiWindow {
             } else {
                 LoadCursorW(0, cursor_name(cursor))
             };
-            if self.state.cursor.replace(handle) != handle {
+            if self.state.cursor.replace(handle) != handle && !self.state.mouse.is_held() {
                 SetCursor(handle);
             }
+        }
+    }
+
+    /// Hides the mouse, keeps it in the window and reports it as [`EventKind::MouseMotion`], or
+    /// gives it back. Other windows are never disturbed: without the focus it is free.
+    pub fn hold_mouse(&self, held: bool) {
+        self.state.mouse.hold(self.hwnd, held);
+        if !held {
+            // SAFETY: a shared system cursor or none.
+            unsafe { SetCursor(self.state.cursor.get()) };
         }
     }
 

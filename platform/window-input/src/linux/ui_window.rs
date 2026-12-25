@@ -198,6 +198,7 @@ struct Queue {
     pen: Pen,
     /// Whether SDL is delivering text itself, through the input method.
     composing: bool,
+    mouse_held: bool,
 }
 
 // SDL has one process-wide queue, owned by the thread that owns video.
@@ -372,6 +373,10 @@ impl Queue {
                         selection,
                     });
                 }
+                SDL_EVENT_MOUSE_MOTION if self.mouse_held => push(EventKind::MouseMotion {
+                    dx: event.motion.xrel,
+                    dy: event.motion.yrel,
+                }),
                 SDL_EVENT_MOUSE_MOTION => {
                     let (x, y) = self.pixels(event.motion.x, event.motion.y);
                     self.events.push((time, EventKind::MouseMove { x, y }));
@@ -595,6 +600,7 @@ impl UiWindow {
                     modifiers: KeyModifiers::default(),
                     pen: Pen::default(),
                     composing: false,
+                    mouse_held: false,
                 },
             )
         });
@@ -766,6 +772,21 @@ impl UiWindow {
                     (self.ui.set_cursor)(handle);
                 }
                 (self.ui.show_cursor)();
+            }
+        });
+    }
+
+    /// Hides the mouse, keeps it in the window and reports it as [`EventKind::MouseMotion`], or
+    /// gives it back. Other windows are never disturbed: without the focus it is free.
+    pub fn hold_mouse(&self, held: bool) {
+        QUEUES.with_borrow_mut(|queues| {
+            let Some(queue) = queues.get_mut(&self.id).filter(|q| q.mouse_held != held) else {
+                return;
+            };
+            // SAFETY: a live window on its owning thread. SDL only notes the change here and sends
+            // what follows from it as events.
+            if unsafe { (self.api.set_window_relative_mouse_mode)(self.window.as_ptr(), held) } {
+                queue.mouse_held = held;
             }
         });
     }

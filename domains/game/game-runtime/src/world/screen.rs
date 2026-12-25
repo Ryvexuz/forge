@@ -71,6 +71,8 @@ pub struct Screen {
     places: BTreeMap<String, ScreenPlace>,
     fonts: BTreeMap<String, Arc<[u8]>>,
     notice: Option<String>,
+    /// Whether the game wants the mouse for itself.
+    mouse: bool,
     size: [f32; 2],
     paint: Paint,
 }
@@ -94,6 +96,7 @@ impl Default for Screen {
             places: BTreeMap::new(),
             fonts: BTreeMap::new(),
             notice: None,
+            mouse: false,
             size: USUAL,
             paint: Paint::default(),
         }
@@ -109,6 +112,7 @@ impl Screen {
         self.places.clear();
         self.new_texts = false;
         self.notice = None;
+        self.mouse = false;
         self.paint = Paint::default();
         for (name, bytes) in &level.fonts {
             if self.fonts.get(name).is_some_and(|has| has == bytes) {
@@ -119,6 +123,15 @@ impl Screen {
             self.fonts.insert(name.clone(), bytes.clone());
         }
         Ok(())
+    }
+
+    pub(super) fn hold_mouse(&mut self, held: bool) {
+        self.mouse = held;
+    }
+
+    /// Whether the mouse is to be hidden and kept in the window now.
+    pub(super) fn holds_mouse(&self) -> bool {
+        self.mouse && !self.has_input()
     }
 
     pub(super) fn show_text(&mut self, id: &str, text: ScreenText) {
@@ -260,7 +273,21 @@ impl Screen {
 
     /// Takes an event of the window. Returns whether it was for the screen and not for the game.
     pub(super) fn event(&mut self, event: &DesktopEvent) -> bool {
+        let of_mouse = matches!(
+            event,
+            DesktopEvent::MouseMove { .. }
+                | DesktopEvent::MouseButton { .. }
+                | DesktopEvent::MouseWheel { .. }
+        );
+        if of_mouse && self.holds_mouse() {
+            // There is no pointer that could be over something.
+            return false;
+        }
         match *event {
+            DesktopEvent::MouseMotion { .. } => {
+                self.ui.input(&Act::Gone);
+                false
+            }
             DesktopEvent::MouseMove { x, y, .. } => {
                 self.ui.input(&Act::Pointer([x as f32, y as f32]));
                 // How far it went is the game's affair.

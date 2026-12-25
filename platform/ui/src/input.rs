@@ -301,6 +301,9 @@ impl InputTranslator {
                     self.events.push(Event::PointerGone);
                 }
             }
+            &EventKind::MouseMotion { dx, dy } => {
+                self.events.push(Event::MouseMoved(egui::vec2(dx, dy)));
+            }
             &EventKind::Wheel { x, y } => self.events.push(Event::MouseWheel {
                 unit: MouseWheelUnit::Line,
                 // Turning right shows what is to the right: the content moves left.

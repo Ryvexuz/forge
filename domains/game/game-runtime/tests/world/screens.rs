@@ -175,6 +175,49 @@ fn the_way_back_ends_a_menu_and_not_the_game() {
 }
 
 #[test]
+fn a_game_holds_the_mouse_except_for_menus() {
+    let script = r#"
+        local way = 0
+        function start()
+            input.hold_mouse(true)
+            ui.show("hud", ui.stack { width = "100%", height = "100%", ui.button { "Hm", width = "100%",
+                height = "100%", on_press = function() entity:set("pressed", true) end } })
+        end
+        function fixed_update()
+            way += input.value("look_x")
+            entity:set("way", way)
+            if input.pressed("jump") then
+                ui.show("menu", ui.column { on_back = function() ui.close("menu") end, ui.button "Go" }, { modal = true })
+            end
+            if input.pressed("use") then input.hold_mouse(false) end
+        end"#;
+    let (_folder, mut game) = game("mouse", script);
+    assert!(!game.holds_mouse());
+    step(&mut game);
+    assert!(game.holds_mouse());
+    game.event(&DesktopEvent::MouseMotion { dx: 250.0, dy: 0.0 });
+    step(&mut game);
+    assert_eq!(saved(&game, "way"), Some(ScriptValue::Number(2.5)));
+    // There is no pointer, so a shot does not press what happens to be on the screen.
+    click(&mut game, [640.0, 360.0]);
+    step(&mut game);
+    assert_eq!(saved(&game, "pressed"), None);
+
+    tap(&mut game, GamepadButton::South);
+    wait(&mut game, 2);
+    assert!(!game.holds_mouse(), "the menu needs it");
+    tap(&mut game, GamepadButton::East);
+    wait(&mut game, 2);
+    assert!(game.holds_mouse());
+    tap(&mut game, GamepadButton::West);
+    wait(&mut game, 2);
+    assert!(!game.holds_mouse());
+    click(&mut game, [640.0, 360.0]);
+    step(&mut game);
+    assert_eq!(saved(&game, "pressed"), Some(ScriptValue::Bool(true)));
+}
+
+#[test]
 fn typed_text_does_not_steer() {
     let script = r#"
         function start()

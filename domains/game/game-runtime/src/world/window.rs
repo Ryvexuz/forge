@@ -105,6 +105,7 @@ fn turn(
         if game.wants_to_quit() {
             return Ok(());
         }
+        display.window.hold_mouse(game.holds_mouse());
         if let Some(speaker) = &mut speaker {
             let view = game.picture().view;
             for problem in speaker.play(game, &view) {
