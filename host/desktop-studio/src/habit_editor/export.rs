@@ -174,7 +174,7 @@ impl DesktopStudioApp {
             return Err("Game files changed during export".into());
         }
         check_destination()?;
-        fs::rename(&packed, &dest).map_err(err)?;
+        foundation::path::rename_folder(&packed, &dest).map_err(err)?;
         Ok(format!(
             "Verified {name} in project folder. Open habit-player to play."
         ))

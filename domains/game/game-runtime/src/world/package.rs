@@ -86,7 +86,7 @@ pub fn export(
         .to_string_lossy();
     let staged = target.with_file_name(format!(".{name}.{}.partial", std::process::id()));
     let result = write(project, &staged, game, player).and_then(|mut package| {
-        fs::rename(&staged, target).map_err(|e| shown(target, &e))?;
+        foundation::path::rename_folder(&staged, target).map_err(|e| shown(target, &e))?;
         package.folder = target.to_path_buf();
         Ok(package)
     });

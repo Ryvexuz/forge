@@ -582,7 +582,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
                 progress(1.0, "publishing".into())?;
                 self.references.check()?;
                 ensure_absent(target, "export destination appeared during export")?;
-                fs::rename(&staging, target).map_err(err)?;
+                foundation::path::rename_folder(&staging, target).map_err(err)?;
                 report.dir = target.to_path_buf();
                 Ok(report)
             });
