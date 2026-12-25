@@ -93,6 +93,7 @@ impl DesktopStudioApp {
         out_dir: &Path,
         exe_override: Option<&Path>,
     ) -> Result<String, String> {
+        let out_dir = &self.named_path(out_dir);
         self.build_game_package(PackageTarget::update(out_dir)?, exe_override)
     }
 
@@ -103,6 +104,7 @@ impl DesktopStudioApp {
         dir: &Path,
         create_missing_parents: bool,
     ) -> Result<String, String> {
+        let dir = &self.named_path(dir);
         self.build_game_package(
             PackageTarget::new_folder(dir, create_missing_parents)?,
             None,
@@ -141,6 +143,7 @@ impl DesktopStudioApp {
         out_dir: &Path,
         exe_override: Option<&Path>,
     ) -> Result<u64, String> {
+        let out_dir = &self.named_path(out_dir);
         self.start_package_job(PackageTarget::update(out_dir)?, exe_override)
     }
 
@@ -152,6 +155,7 @@ impl DesktopStudioApp {
         create_missing_parents: bool,
         exe_override: Option<&Path>,
     ) -> Result<u64, String> {
+        let dir = &self.named_path(dir);
         self.start_package_job(
             PackageTarget::new_folder(dir, create_missing_parents)?,
             exe_override,

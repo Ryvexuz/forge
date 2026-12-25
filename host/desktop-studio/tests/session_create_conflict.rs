@@ -128,7 +128,7 @@ fn every_save_mode_ignores_an_unrelated_active_library() {
 
 #[cfg(unix)]
 #[test]
-fn links_are_refused_before_reading_or_creating_under_a_redirected_folder() {
+fn linked_files_are_refused_and_linked_folders_are_followed_once() {
     use std::os::unix::fs::symlink;
 
     let here = Folder::new();
@@ -141,7 +141,9 @@ fn links_are_refused_before_reading_or_creating_under_a_redirected_folder() {
     let original = fs::read(&real).unwrap();
     symlink(&outside.0, &redirect).unwrap();
     symlink(&real, &leaf).unwrap();
-    for path in [&leaf, &redirect.join("original.bssession")] {
+    symlink(&real, outside.0.join("alias.bssession")).unwrap();
+    // A project file that is a link is refused, however it is reached.
+    for path in [&leaf, &redirect.join("alias.bssession")] {
         let error = StudioSessionData::load_from_path(path).unwrap_err();
         assert!(error.contains("link"), "{error}");
         let mut fresh = App::new_cpu_preview();
@@ -149,6 +151,15 @@ fn links_are_refused_before_reading_or_creating_under_a_redirected_folder() {
         assert!(error.contains("link"), "{error}");
         assert!(fresh.project_path().is_none());
     }
+    // Studio follows a linked folder above the file once, when it is named.
+    // The library reader is given the path as it is and still refuses it.
+    let through = redirect.join("original.bssession");
+    let error = StudioSessionData::load_from_path(&through).unwrap_err();
+    assert!(error.contains("link"), "{error}");
+    let mut fresh = App::new_cpu_preview();
+    fresh.load_session_from_path(&through).unwrap();
+    assert_eq!(fresh.project_path(), Some(real.clone()));
+    // A save that cannot succeed still creates no folder through the link.
     assert!(
         app.save_session_to_path(&redirect.join("new/sub.bssession"))
             .is_err()

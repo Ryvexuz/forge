@@ -607,6 +607,35 @@ fn links_under_out_are_not_followed() {
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_linked_folder_above_out_is_followed_once() {
+    use std::os::unix::fs::symlink;
+
+    let dir = Scratch::new("linked-above-out");
+    let real = dir.0.join("real");
+    let other = dir.0.join("other");
+    fs::create_dir_all(real.join("out")).unwrap();
+    fs::create_dir_all(other.join("out")).unwrap();
+    let via = dir.0.join("via");
+    symlink(&real, &via).unwrap();
+    let mut c = Client::new(Some(via.join("out")), MUTATE);
+    c.save("demo").unwrap();
+    // Paths may be spelled below `--out` as it was typed, or below its real path.
+    c.open(via.join("out/demo.bssession").to_str().unwrap())
+        .unwrap();
+    c.save(real.join("out/second").to_str().unwrap()).unwrap();
+
+    // Retargeting the link does not move the grant.
+    fs::remove_file(&via).unwrap();
+    symlink(&other, &via).unwrap();
+    c.save("third").unwrap();
+    for name in ["demo", "second", "third"] {
+        assert!(real.join("out").join(format!("{name}.bssession")).is_file());
+    }
+    assert_eq!(fs::read_dir(other.join("out")).unwrap().count(), 0);
+}
+
 /// A real server process with its working and scratch folders under watch. Verbs that name
 /// no output file fall back to the scratch folder when no project is open.
 #[test]

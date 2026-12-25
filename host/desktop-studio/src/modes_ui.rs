@@ -1324,7 +1324,8 @@ fn truncate(s: &str, max_chars: usize) -> String {
 
 /// Resolves a scratch output path via `foundation::native::resolve_scratch_dir`.
 pub fn resolve_scratch_file(filename: &str) -> PathBuf {
-    foundation::native::resolve_scratch_dir(None).join(filename)
+    let scratch = foundation::native::resolve_scratch_dir(None);
+    crate::session::storage::real_folder(&scratch).join(filename)
 }
 
 /// Locates `(forge_root, repo_root)` by walking ancestors from CWD or the running executable.

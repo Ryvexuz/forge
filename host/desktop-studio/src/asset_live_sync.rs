@@ -214,6 +214,7 @@ impl DesktopStudioApp {
         let Some(dir) = resolve_assets_dir(explicit, cwd) else {
             return Ok(None);
         };
+        let dir = crate::session::storage::real_path(&dir);
         let meta = std::fs::symlink_metadata(&dir)
             .map_err(|e| format!("--assets {}: {e}", dir.display()))?;
         if meta.file_type().is_symlink() {

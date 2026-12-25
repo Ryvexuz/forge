@@ -40,6 +40,7 @@ impl DesktopStudioApp {
         output: &Path,
         range: Option<Range<u64>>,
     ) -> Result<DeliveryReport, String> {
+        let output = &self.named_path(output);
         let config = MediaWorkspaceConfig::LIVE;
         let ws = workspace_from_studio(&self.workspace.interactive.media, config)?;
         if ws.frame_count() == 0 {

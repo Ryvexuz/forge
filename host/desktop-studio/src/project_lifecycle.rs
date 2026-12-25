@@ -303,6 +303,19 @@ impl DesktopStudioApp {
         *self.project.docs.borrow_mut() = docs;
     }
 
+    /// A path the user or a script just named, with links above its last
+    /// name followed once. The open project's path is already resolved and is
+    /// kept, so a link that appears in it later is refused, not followed.
+    /// Under an agent's grant paths arrive resolved and checked.
+    pub(crate) fn named_path(&self, path: &Path) -> PathBuf {
+        let absolute = std::path::absolute(path).ok();
+        match self.project_path() {
+            Some(open) if open == path || absolute.as_ref() == Some(&open) => open,
+            _ if self.session_files.policy.is_some() => path.to_owned(),
+            _ => crate::session::storage::real_path(path),
+        }
+    }
+
     /// Name a project that does not exist yet. Save creates it.
     pub(crate) fn set_project_target(&self, path: &Path) {
         *self.project.path.borrow_mut() = Some(path.to_owned());
@@ -365,7 +378,7 @@ impl DesktopStudioApp {
     /// Open a project file in a fresh Studio state. Unsaved work is refused.
     pub fn open_project(&mut self, path: &Path) -> Result<PathBuf, String> {
         self.open_project_with_report(path)?;
-        Ok(path.to_owned())
+        Ok(self.project_path().unwrap_or_else(|| path.to_owned()))
     }
 
     pub(crate) fn open_project_with_report(
@@ -427,6 +440,7 @@ impl DesktopStudioApp {
     }
 
     fn install_project(&mut self, path: &Path) -> Result<OpenedProject, String> {
+        let path = &self.named_path(path);
         if let Some(policy) = &self.session_files.policy {
             policy.check(path)?;
         }

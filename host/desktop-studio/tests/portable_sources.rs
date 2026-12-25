@@ -910,11 +910,12 @@ fn stage_sources_behind_linked_folders_are_carried_but_linked_files_are_not() {
     assert_stage(&exported);
 }
 
-/// Groups sit beside the project and Studio opens no project through a link, so
-/// no linked folder leads to one. A group that is itself a link is refused.
+/// Groups sit beside the project, so the only linked folder that can lead to one
+/// is the project folder or one above it. A group that is itself a link is
+/// refused either way.
 #[cfg(unix)]
 #[test]
-fn a_linked_group_or_project_folder_is_refused() {
+fn a_linked_group_or_project_file_is_refused_below_a_linked_project_folder() {
     let root = Root::new();
     let (project, _) = grouped(&root);
     as_link(&root.0.join("My Project/material-03.bsg"), || {
@@ -922,7 +923,18 @@ fn a_linked_group_or_project_folder_is_refused() {
     });
     let shortcut = root.0.join("shortcut");
     std::os::unix::fs::symlink(root.0.join("My Project"), &shortcut).unwrap();
-    root.refused(&shortcut.join("edit.bsproject"), &["links refused"]);
+    // The folder may be a link. It is followed once, and what is inside it
+    // stays under the rule for the project's own files.
+    let through = shortcut.join("edit.bsproject");
+    assert!(
+        root.export(&through, "through")
+            .join("edit.bsproject")
+            .is_file()
+    );
+    as_link(&root.0.join("My Project/material-03.bsg"), || {
+        root.refused(&through, &["material-03.bsg"]);
+    });
+    as_link(&project, || root.refused(&through, &["links refused"]));
 }
 
 /// The strict side: a file the artifact index records stays under the rule for

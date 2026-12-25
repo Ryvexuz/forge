@@ -38,7 +38,7 @@ pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
 // Windows canonicalization adds a verbatim prefix to local drive paths.
 // Match that spelling without canonicalizing an untrusted path to prove
 // membership. Other namespaces (UNC, device paths) remain distinct.
-fn local_disk(path: &Path) -> &Path {
+pub(crate) fn local_disk(path: &Path) -> &Path {
     #[cfg(windows)]
     if let Some(Component::Prefix(prefix)) = path.components().next()
         && matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_))
@@ -49,9 +49,10 @@ fn local_disk(path: &Path) -> &Path {
     path
 }
 
-/// The folder every studio tool path must stay in.
+/// The folder every studio tool path must stay in: its real path, fixed when
+/// the session started, and the spelling `--out` was given in.
 #[derive(Debug, Clone)]
-pub(crate) struct FilePolicy(PathBuf);
+pub(crate) struct FilePolicy(PathBuf, PathBuf);
 
 impl FilePolicy {
     /// `raw` as an absolute path below `--out`. Accepts a relative path, or an absolute one
@@ -76,7 +77,10 @@ impl FilePolicy {
         } else {
             Path::new(raw)
         };
-        let relative = given.strip_prefix(&self.0).unwrap_or(given);
+        let relative = given
+            .strip_prefix(&self.0)
+            .or_else(|_| given.strip_prefix(&self.1))
+            .unwrap_or(given);
         let mut path = self.0.clone();
         for part in relative.components() {
             let name = match part {
@@ -201,9 +205,10 @@ impl StudioTools {
             .out
             .as_ref()
             .ok_or_else(|| denied("no output directory granted (start with --out <dir>)"))?;
-        std::path::absolute(out)
-            .map(FilePolicy)
-            .map_err(|e| denied(format!("--out {}: {e}", out.display())))
+        let absolute = |path: &Path| {
+            std::path::absolute(path).map_err(|e| denied(format!("--out {}: {e}", path.display())))
+        };
+        Ok(FilePolicy(absolute(out)?, absolute(&self.named_out)?))
     }
 
     /// Last checks on the current session, then the output folder. Runs right before each

@@ -397,6 +397,8 @@ fn bind<'a>(
 #[derive(Default)]
 pub(crate) struct StudioTools {
     out: Option<PathBuf>,
+    /// `--out` as typed, so paths spelled that way are still found below it.
+    named_out: PathBuf,
     app: Option<Box<DesktopStudioApp>>,
     // A dirty check can resolve linked groups on disk. Discovery reuses the
     // last actual call's report instead of capturing the project again.
@@ -406,7 +408,9 @@ pub(crate) struct StudioTools {
 impl StudioTools {
     pub(crate) fn new(out: Option<&Path>) -> Self {
         Self {
-            out: out.map(Path::to_path_buf),
+            // Links above the granted folder are followed once, here.
+            out: out.map(crate::session::storage::real_path),
+            named_out: out.map(Path::to_path_buf).unwrap_or_default(),
             app: None,
             last_unsaved: false,
         }

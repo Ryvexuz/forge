@@ -645,6 +645,7 @@ impl DesktopStudioApp {
     /// without its imported mesh.
     /// Save the default level separately with [`Self::export_level_to_path`].
     pub fn save_session_to_path(&self, path: &Path) -> Result<(), String> {
+        let path = &self.named_path(path);
         let ProjectCapture { data, omitted_mesh } = self.capture_project_to(Some(path))?;
         if let Some(notice) = omitted_mesh {
             return Err(notice);
@@ -674,6 +675,7 @@ impl DesktopStudioApp {
 
     pub(crate) fn read_project_file(&mut self, path: &Path) -> Result<StudioSessionData, String> {
         self.check_session_replacement()?;
+        let path = &self.named_path(path);
         let (data, key, digest) =
             session::storage::Projects::open_with_policy(path, self.session_files.policy.as_ref())?;
         let folder = key.parent().ok_or("Missing project folder")?;

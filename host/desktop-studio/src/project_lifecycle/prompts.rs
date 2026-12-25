@@ -304,6 +304,12 @@ impl DesktopStudioApp {
         allow_overwrite: bool,
         create_missing_parents: bool,
     ) -> Result<PathBuf, String> {
+        // Opening resolves a project itself, and only reads anything else.
+        let path = &if kind.is_write() {
+            self.named_path(path)
+        } else {
+            path.to_path_buf()
+        };
         match kind {
             PathKind::Studio(kind) => {
                 self.execute_studio_path(kind, path, allow_overwrite, create_missing_parents)

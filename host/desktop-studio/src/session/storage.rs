@@ -1,7 +1,7 @@
 //! Shared by normal Studio saves and automatic recovery copies.
 //! An observed project is replaceable only at its observed revision.
 use super::{MAX_FILE_BYTES, StudioSessionData, archive};
-use crate::agent_studio_tools::access::FilePolicy;
+use crate::agent_studio_tools::access::{FilePolicy, local_disk};
 use foundation::file_id::FileId;
 use foundation::sha256::sha256;
 use std::{
@@ -34,6 +34,61 @@ pub(super) fn is_link(meta: &Metadata) -> bool {
         }
     }
     meta.is_symlink()
+}
+
+/// `folder` with every link in it followed. Parts that do not exist yet are
+/// kept as typed. Returns `folder` as given when no link is involved.
+///
+/// Call this once, on a folder the user or Studio has just named, and keep the
+/// result. Everything below refuses links, so a link planted or retargeted
+/// later is never followed into another folder.
+pub(crate) fn real_folder(folder: &Path) -> PathBuf {
+    let Ok(absolute) = std::path::absolute(folder) else {
+        return folder.to_owned();
+    };
+    for existing in absolute.ancestors() {
+        // Windows junctions and symlinks are both followed here.
+        let Ok(mut real) = existing.canonicalize() else {
+            // Missing, dangling or unreadable. The strict checks report it.
+            continue;
+        };
+        if let Ok(rest) = absolute.strip_prefix(existing) {
+            real.extend(rest.components());
+        }
+        let real = local_disk(&real);
+        // Keep the typed spelling of a network share: its long Windows form
+        // is not accepted as a project or output folder.
+        if !on_local_disk(real) || real == absolute {
+            break;
+        }
+        return real.to_owned();
+    }
+    folder.to_owned()
+}
+
+/// [`real_folder`] for the folder that holds `path`. The last name is kept,
+/// so a link in its place is still judged by the caller's own rule.
+pub(crate) fn real_path(path: &Path) -> PathBuf {
+    let Ok(absolute) = std::path::absolute(path) else {
+        return path.to_owned();
+    };
+    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+        return path.to_owned();
+    };
+    let real = real_folder(parent);
+    if real == parent {
+        path.to_owned()
+    } else {
+        real.join(name)
+    }
+}
+
+fn on_local_disk(path: &Path) -> bool {
+    !cfg!(windows)
+        || matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+        )
 }
 
 /// Flush a newly published name, so that a power loss cannot undo a save that
@@ -463,6 +518,36 @@ mod tests {
         )
         .canonicalize()
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_path_has_the_links_above_it_followed() {
+        let folder = scratch();
+        fs::create_dir(folder.join("real")).unwrap();
+        std::os::unix::fs::symlink(folder.join("real"), folder.join("via")).unwrap();
+        std::os::unix::fs::symlink(folder.join("nowhere"), folder.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(folder.join("real"), folder.join("real/last")).unwrap();
+
+        // Missing folders stay as typed below the real one. The last name is
+        // never followed.
+        assert_eq!(
+            real_path(&folder.join("via/new/file")),
+            folder.join("real/new/file")
+        );
+        assert_eq!(
+            real_path(&folder.join("via/last")),
+            folder.join("real/last")
+        );
+        // Without a link the caller's own spelling is kept.
+        for typed in [folder.join("real/file"), PathBuf::from("relative/file")] {
+            assert_eq!(real_path(&typed), typed);
+        }
+        // A dangling link is not resolved, so the strict walk refuses it.
+        let dangling = folder.join("dangling/file");
+        assert_eq!(real_path(&dangling), dangling);
+        assert!(ProjectPath::resolve(&real_path(&dangling), true).is_err());
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

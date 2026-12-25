@@ -19,7 +19,8 @@ pub fn export_deliverables_bundle_with_session(
     out_dir: &Path,
     session: Option<&Path>,
 ) -> Result<String, String> {
-    let out_dir = bridge_support::validate_output_dir(out_dir).map_err(|e| e.to_string())?;
+    let out_dir = crate::session::storage::real_path(out_dir);
+    let out_dir = bridge_support::validate_output_dir(&out_dir).map_err(|e| e.to_string())?;
     let mut app = DesktopStudioApp::new();
     app.load_cli_inputs(StudioCliInputs {
         session,

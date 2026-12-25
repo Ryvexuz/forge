@@ -1126,8 +1126,13 @@ impl DesktopStudioApp {
     }
 
     fn change_material_library(&mut self, dir: &Path) -> Result<(), String> {
+        let dir = &if self.material_library_dir() == dir {
+            dir.to_owned()
+        } else {
+            self.named_path(dir)
+        };
         self.check_material_library_at(dir)?;
-        if self.material_library_dir() != dir {
+        if self.material_library_dir() != *dir {
             self.clear_graph_scan();
         }
         self.material_panel.set_folder(dir.to_path_buf());

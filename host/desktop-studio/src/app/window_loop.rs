@@ -445,7 +445,7 @@ impl DesktopStudioApp {
         }
         for project in [
             resolve_scratch_file(UNTITLED),
-            std::env::temp_dir().join(UNTITLED),
+            crate::session::storage::real_path(&std::env::temp_dir().join(UNTITLED)),
         ] {
             if result.is_some() {
                 break;
@@ -690,6 +690,8 @@ fn run_window_session(
         }
     }
     if let Some(path) = session_path {
+        // A loaded session already holds its real path. Do not resolve again.
+        let path = &app.project_path().unwrap_or_else(|| app.named_path(path));
         app.material_panel.beside(path);
         // A missing --session file names the project that Save creates.
         if app.project_path().is_none() {

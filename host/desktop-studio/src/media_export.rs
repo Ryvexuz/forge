@@ -283,6 +283,7 @@ impl DesktopStudioApp {
         frames: usize,
         rate: Rate,
     ) -> Result<usize, String> {
+        let out_path = &self.named_path(out_path);
         let movie = self.render_movie_to(out_path, out_path, frames, rate)?;
         Ok(self.record_movie(movie))
     }
@@ -341,6 +342,7 @@ impl DesktopStudioApp {
         create_missing_parents: bool,
         allow_overwrite: bool,
     ) -> Result<u64, String> {
+        let out_path = &self.named_path(out_path);
         self.check_action_free(BackgroundAction::ExportMp4)?;
         if !self.can_export_mp4_in_background() {
             return Err("Switch to Media to export an MP4 in the background".into());

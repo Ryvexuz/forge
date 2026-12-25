@@ -237,6 +237,7 @@ impl DesktopStudioApp {
         output: &Path,
         range: Option<Range<u64>>,
     ) -> Result<DeliveryReport, String> {
+        let output = &self.named_path(output);
         let config = MediaWorkspaceConfig::LIVE;
         let timeline = footage_timeline(self, config)?;
         if timeline.frame_count() == 0 {

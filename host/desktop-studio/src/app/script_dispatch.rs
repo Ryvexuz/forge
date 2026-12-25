@@ -584,7 +584,8 @@ impl DesktopStudioApp {
         match line.tokens {
             ["load_session", path] => self.load_session_from_path(Path::new(path)).map(drop),
             ["checkpoint_session", path] => {
-                let mut recovery = session::recovery::Recovery::new(Path::new(path));
+                let mut recovery =
+                    session::recovery::Recovery::new(&self.named_path(Path::new(path)));
                 recovery.checkpoint(self)?;
                 let copy = recovery.path().ok_or("missing recovery copy")?;
                 out.queries
