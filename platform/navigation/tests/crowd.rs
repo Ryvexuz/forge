@@ -302,6 +302,32 @@ fn a_goal_that_moves_is_followed_without_a_new_search_each_step() {
 }
 
 #[test]
+fn meeting_others_head_on_does_not_slow_a_walker() {
+    let surfaces = [build(floor_only(40.0, 20.0))];
+    // One walker, and three coming the other way, 4 m apart.
+    let mut crowd = crowd_of(&[(2.0, 10.0), (26.0, 10.3), (30.0, 9.7), (34.0, 10.3)]);
+    crowd.move_to(1, v(38.0, 0.0, 10.0));
+    for id in 2..=4 {
+        crowd.move_to(id, v(2.0, 0.0, 4.0 + 3.0 * id as f32));
+    }
+    let (mut steps, mut slowest) = (0, f32::MAX);
+    while status(&crowd, 1) != Status::Arrived && steps < 1200 {
+        tick(&mut crowd, &surfaces);
+        steps += 1;
+        let state = crowd.state(1).unwrap();
+        // Between setting off and braking.
+        if state.position.x > 4.0 && state.position.x < 36.0 {
+            slowest = slowest.min(state.wanted.length());
+        }
+    }
+    // 36 m at 3.5 m/s is 10.3 s; speeding up, braking and stepping aside
+    // take under a second more.
+    assert!(steps as f32 * STEP < 11.3, "{steps}");
+    assert!(slowest > 2.5, "{slowest}");
+    assert!(closest_pair(&crowd) > 0.78);
+}
+
+#[test]
 fn walkers_go_around_a_moving_obstacle_and_unusable_input_changes_nothing() {
     let surfaces = [build(floor_only(20.0, 10.0))];
     let mut crowd = crowd_of(&[(2.0, 5.0)]);

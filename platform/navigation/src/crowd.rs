@@ -1025,14 +1025,18 @@ fn steer(agent: &mut Agent, mesh: &NavMesh, settings: &CrowdSettings, dt: f32, s
         }
     };
 
-    // Speed up and slow down no faster than the agent can.
+    agent.preferred = desired;
+}
+
+/// Speeds up and slows down no faster than the agent can.
+fn eased(agent: &Agent, desired: Vec2, dt: f32) -> Vec2 {
     let change = desired - agent.velocity;
     let most = agent.params.max_acceleration * dt;
-    agent.preferred = if change.length_sq() > most * most {
+    if change.length_sq() > most * most {
         agent.velocity + change.normalize() * most
     } else {
         desired
-    };
+    }
 }
 
 fn finish_link(agent: &mut Agent, hop: Hop) {
@@ -1220,7 +1224,7 @@ fn avoid(
     }
     // Someone on a link follows it; the others make room.
     if agent.link.is_some() {
-        agent.wanted = agent.preferred;
+        agent.wanted = eased(agent, agent.preferred, dt);
         return;
     }
     let params = &agent.params;
@@ -1299,6 +1303,9 @@ fn avoid(
             preferred.y * cos - preferred.x * sin,
         );
     }
+    // Only now: turning a velocity that was already limited would turn the
+    // agent's own speed a little further every step, until it barely moved.
+    preferred = eased(agent, preferred, dt);
     if agent.walking() && taken > 0 {
         // A little unevenness, the same in every run, so that two agents head
         // on do not wait for each other for ever.
