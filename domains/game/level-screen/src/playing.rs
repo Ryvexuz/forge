@@ -190,6 +190,15 @@ impl Playing {
         Ok(going)
     }
 
+    /// The keyboard belongs to something else now.
+    pub fn lose_keyboard(&mut self) {
+        self.mouse.free();
+        if std::mem::take(&mut self.focused) {
+            // Nobody tells the game that a key was let go from now on.
+            self.game.event(&DesktopEvent::KillFocus);
+        }
+    }
+
     fn pass(
         &mut self,
         ui: &Ui,
@@ -220,10 +229,10 @@ impl Playing {
                 self.game.event(&event);
             }
         }
-        if std::mem::replace(&mut self.focused, focused) && !focused {
-            // Nobody tells the game that a key was let go from now on.
-            self.game.event(&DesktopEvent::KillFocus);
+        if !focused {
+            self.lose_keyboard();
         }
+        self.focused = focused;
 
         let now = ui.input(|input| input.time);
         let passed = self.last.replace(now).map_or(0.0, |last| now - last);

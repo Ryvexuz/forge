@@ -230,6 +230,11 @@ impl ScriptScreen {
         self.document.look_again();
     }
 
+    /// Gives the keyboard to the text in the next frame.
+    pub fn focus(&mut self) {
+        self.wants_focus = true;
+    }
+
     /// Puts the caret at a place and shows it.
     pub fn go_to(&mut self, at: Place) {
         let at = self.document.text().offset(at);

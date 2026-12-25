@@ -103,7 +103,7 @@ fn a_script_that_does_not_parse_is_no_reason_to_stop_the_game() {
 
 const RIGHT: &str = "
 function fixed_update(dt)
-    if world.time > 0.2 then
+    if world.time() > 0.2 then
         world.broadcast(\"late\", {})
     end
 end
@@ -160,6 +160,7 @@ fn a_new_script_for_an_object_and_its_way_into_the_game() {
     h.settle();
     h.key_with(Modifiers::CTRL, Key::End);
     h.event(Event::Paste(RIGHT.to_owned()));
+    h.settle();
     h.key_with(Modifiers::CTRL, Key::S);
     messages(&mut h);
     until(&mut h, "the new version", |h| {

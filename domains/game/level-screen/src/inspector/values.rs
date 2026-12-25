@@ -13,6 +13,14 @@ pub(super) fn script(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
                 .on_hover_text(problem);
         });
     }
+    rows.row("Text", None, |ui, _, _| {
+        if ui
+            .add(Button::new("Edit Script").icon(Icon::Script))
+            .clicked()
+        {
+            work.picked = Some("edit_script");
+        }
+    });
     value_rows(rows, work, |parts| {
         parts.script.as_mut().map(|script| &mut script.params)
     });

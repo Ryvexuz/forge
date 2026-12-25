@@ -172,6 +172,8 @@ struct Work<'a> {
     events: &'a mut BankEvents,
     casts: &'a mut Casts,
     wrong: &'a BTreeMap<String, String>,
+    /// A command that a row of a part asked for.
+    picked: Option<&'static str>,
 }
 
 impl Work<'_> {
@@ -493,6 +495,7 @@ impl Inspector {
             events,
             casts,
             wrong,
+            picked: None,
         };
         // Drafts and open menus belong to the objects they were made for.
         ui.push_id(&seen.ids, |ui| {
@@ -503,7 +506,7 @@ impl Inspector {
                     rows.section("Place", |rows| place(rows, &mut work, turns));
                     parts(rows, &mut work);
                     values(rows, &mut work, new_property);
-                    let mut picked = None;
+                    let mut picked = work.picked.take();
                     let graph = [("edit_graph", "Edit Graph"), ("new_graph", "Make Graph…")];
                     let offered = |id: &str| commands.get(id).is_some_and(|c| c.enabled);
                     for (id, title, name, icon) in [
@@ -525,21 +528,6 @@ impl Inspector {
                     if let Some((id, name)) = graph.into_iter().find(|(id, _)| offered(id)) {
                         rows.section("Animation graph", |rows| {
                             let button = Button::new(name).icon(Icon::Curve);
-                            picked = picked.or(rows.ui().add(button).clicked().then_some(id));
-                        });
-                    }
-                    // Every object can have one, so there is no question to ask first.
-                    let script = [
-                        ("edit_script", "Edit Script"),
-                        ("new_script", "New Script…"),
-                    ];
-                    let has = offered("edit_script");
-                    if let Some((id, name)) = script
-                        .into_iter()
-                        .find(|(id, _)| has == (*id == "edit_script"))
-                    {
-                        rows.section("Script text", |rows| {
-                            let button = Button::new(name).icon(Icon::Script);
                             picked = picked.or(rows.ui().add(button).clicked().then_some(id));
                         });
                     }

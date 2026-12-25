@@ -48,6 +48,14 @@ can tell, such as a value that may be `nil`. `--!nocheck` turns the check off fo
 `examples/key_and_door` is strict. The parameters of functions that the game calls, such as
 `on_trigger_enter(other)`, have their types without being written down.
 
+Scripts open in the level editor, beside the level: from Project Files, from the script of an object
+in its properties, or from a mistake under Messages. New Script makes one with a commented start and
+gives it to the object that is selected. Saving puts it into a game that is running. Besides the usual
+keys there are F12 for where a name is made, Shift+F12 for its uses, F2 to rename a local name,
+Ctrl+Space for suggestions, Ctrl+I to explain what is at the caret, F8 for the next mistake, Ctrl+D
+for one more caret at the next equal text, Ctrl+Alt+Up and Down for one more above or below, Ctrl+/ for
+comments and Ctrl+M to let Tab leave the text.
+
 Other editors can do the same with the Luau Language Server. Pass `types/forge.d.luau` as definition
 file:
 

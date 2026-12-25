@@ -209,6 +209,8 @@ struct Panels<'a> {
     scripts: &'a mut Scripts,
     /// Whether the game goes on after this frame.
     game: Result<bool, String>,
+    /// Whether the game was in front in this frame.
+    game_seen: bool,
 }
 
 impl DockContent for Panels<'_> {
@@ -264,6 +266,7 @@ impl DockContent for Panels<'_> {
             let id = ui.make_persistent_id("game");
             self.view.measure(ui, ui.available_rect_before_wrap());
             self.game = playing.show(ui, id, self.picture, self.messages);
+            self.game_seen = true;
             return;
         }
         if panel == VIEW {
@@ -423,6 +426,10 @@ impl LevelScreen {
                     self.dock.open(VIEW);
                 }
                 self.dock.open(&panel);
+                // Whoever opens a script wants to write, even while a game has the keyboard.
+                if let Some(Editor::Script(script)) = self.beside.get_mut(path) {
+                    script.focus();
+                }
             }
             Err(error) => self.toasts.push(ToastKind::Error, error),
         }
@@ -521,6 +528,7 @@ impl LevelScreen {
             beside: &mut self.beside,
             scripts: &mut self.scripts,
             game: Ok(true),
+            game_seen: false,
         };
         panels.beside.showing.clear();
         let closed = CentralPanel::default()
@@ -534,9 +542,14 @@ impl LevelScreen {
             brush,
             seen,
             game,
+            game_seen,
             place,
             ..
         } = panels;
+        if let Some(playing) = self.playing.as_mut().filter(|_| !game_seen) {
+            // Another panel lies in front of it.
+            playing.lose_keyboard();
+        }
         match game {
             Ok(true) => {}
             Ok(false) => self.stop(),
