@@ -9,14 +9,13 @@ use desktop_studio::{
         load_rigged_gltf, load_usd_stage_with_geometry, scrub_gltf_rig_pose,
     },
 };
-use reflect::base64_codec::{Alphabet, Padding, decode};
+use foundation::base64_codec::{Alphabet, Padding, decode};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
-const RIG: &str =
-    include_str!("../../../platform/animation-core/tests/fixtures/rigged_biped.gltf");
+const RIG: &str = include_str!("../../../platform/animation-core/tests/fixtures/rigged_biped.gltf");
 const TEXTURE: &[u8] = include_bytes!("../../../platform/mediaio/tests/fixtures/png/filter_0.png");
 const FIN: &str = r#"#usda 1.0
 

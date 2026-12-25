@@ -23,6 +23,11 @@ pub struct Region {
 }
 
 impl Region {
+    /// The upper left and the lower right corner.
+    pub fn ends(&self) -> [[f64; 2]; 2] {
+        [self.min, self.max]
+    }
+
     pub fn new(from: [f64; 2], to: [f64; 2]) -> Self {
         Self {
             min: [from[0].min(to[0]), from[1].min(to[1])],

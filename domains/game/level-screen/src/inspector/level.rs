@@ -1,0 +1,248 @@
+//! Properties of the level itself: gravity, wind, sky, sun and fog.
+
+use std::f64::consts::FRAC_PI_2;
+
+use game_editor::session::Session;
+use live_link::level_document::{AssetKind, Fog, Sun, WorldSettings};
+use studio_ui::controls::color::ColorSpec;
+use studio_ui::controls::number::NumberSpec;
+use studio_ui::controls::property::{PropertyGrid, Rows};
+use studio_ui::{Edit, Ui};
+
+use super::{Files, Steps, asset_path, file_row, from_zero, keep, once_done, tidy};
+
+struct World<'a> {
+    session: &'a mut Session,
+    steps: &'a mut Steps,
+}
+
+impl World<'_> {
+    fn now(&self) -> &WorldSettings {
+        &self.session.editor.level().world
+    }
+
+    fn apply(&mut self, label: &str, edit: Edit, change: impl FnOnce(&mut WorldSettings)) {
+        self.steps.apply(self.session, edit, |session, token| {
+            session.editor.edit_live(label, token, |tx| {
+                change(tx.world());
+                Ok(())
+            })
+        });
+    }
+
+    fn number(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        name: &str,
+        spec: NumberSpec,
+        value: f32,
+        set: impl FnOnce(&mut WorldSettings, f32),
+    ) {
+        let mut number = [tidy(value)];
+        let edit = rows.number(name, &mut number, spec, None);
+        self.apply(name, edit, |world| set(world, number[0] as f32));
+    }
+
+    fn vector(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        name: &str,
+        spec: NumberSpec,
+        value: [f32; 3],
+        set: impl FnOnce(&mut WorldSettings, [f32; 3]),
+    ) {
+        let before = value.map(tidy);
+        let mut after = [before];
+        let edit = rows.vector(name, &mut after, spec, None);
+        self.apply(name, edit, |world| {
+            let mut value = value;
+            keep(&mut value, before, after[0]);
+            set(world, value);
+        });
+    }
+
+    fn color(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        name: &str,
+        [r, g, b]: [f32; 3],
+        set: impl FnOnce(&mut WorldSettings, [f32; 3]),
+    ) {
+        // Skies can be brighter than white.
+        let spec = ColorSpec {
+            alpha: false,
+            hdr: true,
+        };
+        let mut color = [[r, g, b, 1.0]];
+        let edit = rows.color(name, &mut color, spec, None);
+        let [[r, g, b, _]] = color;
+        self.apply(name, edit, |world| set(world, [r, g, b]));
+    }
+}
+
+pub fn show(ui: &mut Ui, session: &mut Session, steps: &mut Steps, filter: &str, files: &Files) {
+    let missing: Vec<String> = (session.problems().into_iter())
+        .map(|(name, problem)| format!("{name}: {problem}"))
+        .collect();
+    let mut world = World { session, steps };
+    PropertyGrid::new("Level").filter(filter).show(ui, |rows| {
+        if !missing.is_empty() {
+            rows.section("Files With Problems", |rows| {
+                for problem in &missing {
+                    rows.ui().label(problem);
+                }
+            });
+        }
+        rows.section("Level", |rows| {
+            let mut name = [world.session.editor.level().name.clone()];
+            let edit = once_done(rows, "Name", &mut name);
+            world.steps.apply(world.session, edit, |session, token| {
+                session.editor.edit_live("Rename Level", token, |tx| {
+                    name[0].trim().clone_into(tx.name());
+                    Ok(())
+                })
+            });
+            let size = NumberSpec::length().range(1.0, 1e6);
+            let now = world.now().size;
+            world.vector(rows, "Extent", size, now, |world, to| world.size = to);
+            let now = world.now().gravity;
+            let pull = NumberSpec::default();
+            world.vector(rows, "Gravity", pull, now, |world, to| world.gravity = to);
+            let now = world.now().wind;
+            let blow = NumberSpec::default();
+            world.vector(rows, "Wind", blow, now, |world, to| world.wind = to);
+        });
+        rows.section("Sky", |rows| sky(rows, &mut world, files));
+        rows.section("Sun", |rows| sun(rows, &mut world));
+        rows.section("Fog", |rows| fog(rows, &mut world));
+    });
+}
+
+fn strength() -> NumberSpec {
+    from_zero(NumberSpec::default())
+}
+
+fn sky(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
+    let sky = world.now().sky.clone();
+    world.color(rows, "Above", sky.top, |world, to| world.sky.top = to);
+    world.color(rows, "Horizon", sky.horizon, |world, to| {
+        world.sky.horizon = to;
+    });
+    world.number(rows, "Light", strength(), sky.ambient, |world, to| {
+        world.sky.ambient = to;
+    });
+    let level = world.session.editor.level();
+    let mut picture = [sky.texture.as_ref().map(|name| asset_path(level, name))];
+    let edit = file_row(rows, "Panorama", AssetKind::Texture, files, &mut picture);
+    world.steps.apply(world.session, edit, |session, token| {
+        let name = match &picture[0] {
+            Some(path) => Some(session.use_file(path, "Panorama", token)?),
+            None => None,
+        };
+        session.editor.edit_live("Panorama", token, |tx| {
+            tx.world().sky.texture = name;
+            Ok(())
+        })
+    });
+}
+
+fn sun(rows: &mut Rows<'_, '_>, world: &mut World<'_>) {
+    let mut on = [world.now().sun.is_some()];
+    let edit = rows.toggle("Shines", &mut on, None);
+    world.apply("Sun", edit, |world| world.sun = on[0].then(Sun::default));
+    let Some(sun) = world.now().sun.clone() else {
+        return;
+    };
+    // Which way it shines, as two angles that people know from the sky.
+    let (height, from) = sky_angles(sun.direction);
+    let mut angles = [[height], [from]];
+    let limits = NumberSpec::angle().range(-FRAC_PI_2, FRAC_PI_2);
+    let up = rows.number("Height", &mut angles[0], limits, None);
+    let around = rows.number("From", &mut angles[1], NumberSpec::angle(), None);
+    world.apply("Sun Direction", up | around, |world| {
+        if let Some(sun) = &mut world.sun {
+            sun.direction = shining_from(angles[0][0], angles[1][0]);
+        }
+    });
+    world.color(rows, "Color", sun.color, |world, to| {
+        if let Some(sun) = &mut world.sun {
+            sun.color = to;
+        }
+    });
+    world.number(rows, "Strength", strength(), sun.intensity, |world, to| {
+        if let Some(sun) = &mut world.sun {
+            sun.intensity = to;
+        }
+    });
+    let mut shadows = [sun.shadows];
+    let edit = rows.toggle("Shadows", &mut shadows, None);
+    world.apply("Sun Shadows", edit, |world| {
+        if let Some(sun) = &mut world.sun {
+            sun.shadows = shadows[0];
+        }
+    });
+}
+
+/// Height above the horizon and the side it stands on, in radians, for light
+/// that travels along `direction`.
+fn sky_angles(direction: [f32; 3]) -> (f64, f64) {
+    let [x, y, z] = direction.map(f64::from);
+    ((-y).atan2(x.hypot(z)), (-x).atan2(-z))
+}
+
+/// The opposite of [`sky_angles`].
+fn shining_from(height: f64, side: f64) -> [f32; 3] {
+    // Straight above still remembers the side it came from.
+    let level = height.cos().max(1e-4);
+    [-side.sin() * level, -height.sin(), -side.cos() * level].map(|v| v as f32)
+}
+
+fn fog(rows: &mut Rows<'_, '_>, world: &mut World<'_>) {
+    let mut on = [world.now().fog.is_some()];
+    let edit = rows.toggle("Covers", &mut on, None);
+    world.apply("Fog", edit, |world| {
+        world.fog = on[0].then_some(Fog {
+            color: world.sky.horizon,
+            density: 0.01,
+            start: 10.0,
+        });
+    });
+    let Some(fog) = world.now().fog.clone() else {
+        return;
+    };
+    world.color(rows, "Color", fog.color, |world, to| {
+        if let Some(fog) = &mut world.fog {
+            fog.color = to;
+        }
+    });
+    let thin = strength().speed(0.0002).decimals(0, 4);
+    world.number(rows, "Density", thin, fog.density, |world, to| {
+        if let Some(fog) = &mut world.fog {
+            fog.density = to;
+        }
+    });
+    let far = from_zero(NumberSpec::length());
+    world.number(rows, "Begins at", far, fog.start, |world, to| {
+        if let Some(fog) = &mut world.fog {
+            fog.start = to;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sun_comes_back_to_where_it_was_put() {
+        for height in [-80f64, -10.0, 0.0, 35.0, 90.0] {
+            for side in [-170f64, -45.0, 0.0, 60.0, 180.0] {
+                let direction = shining_from(height.to_radians(), side.to_radians());
+                let (up, from) = sky_angles(direction);
+                assert!((up.to_degrees() - height).abs() < 0.01, "{height} {side}");
+                let off = (from.to_degrees() - side).rem_euclid(360.0);
+                assert!(off.min(360.0 - off) < 0.05, "{height} {side}: {from}");
+            }
+        }
+    }
+}

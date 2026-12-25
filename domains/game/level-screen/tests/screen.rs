@@ -1,0 +1,605 @@
+//! The level editor, used through mouse and keyboard only.
+
+use std::fs;
+use std::time::{Duration, Instant};
+
+use foundation::vec::DVec3;
+use game_editor::session::Session;
+use level_screen::{LevelScreen, Request, ScreenOutput};
+use live_link::level_document::{
+    Animation, Effect, Entity, LevelDocument, LightKind, Shape, Terrain,
+};
+use studio_ui::accesskit::Role;
+use studio_ui::harness::Harness;
+use studio_ui::{Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
+use viewport_tools::Mode;
+
+mod common;
+
+use common::Folder;
+
+struct State {
+    screen: LevelScreen,
+    out: ScreenOutput,
+    requests: Vec<Request>,
+}
+
+type Screen = Harness<State>;
+
+fn shown(session: Session) -> Screen {
+    let state = State {
+        screen: LevelScreen::new(session),
+        out: ScreenOutput::default(),
+        requests: Vec::new(),
+    };
+    let mut h = Harness::new([1440.0, 860.0], state, |ui, state| {
+        state.out = state.screen.show(ui, None);
+        state.requests.extend(state.out.request.clone());
+    });
+    until(&mut h, "the files", |h| {
+        h.state.screen.session().loading() == 0 && !text(h).contains("looking for files")
+    });
+    h
+}
+
+fn open(folder: &Folder) -> Screen {
+    shown(Session::open(&folder.level()).unwrap())
+}
+
+/// A new level in the folder of the example game.
+fn new(folder: &Folder, level: LevelDocument) -> Screen {
+    shown(Session::create(&folder.0.join("levels/new.bslevel"), level).unwrap())
+}
+
+fn until(h: &mut Screen, what: &str, done: impl Fn(&Screen) -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done(h) {
+        assert!(Instant::now() < end, "waited too long for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+        h.frame();
+    }
+    h.settle();
+}
+
+fn text(h: &Screen) -> String {
+    h.tree_text()
+}
+
+fn view(h: &Screen) -> Rect {
+    h.find(Role::Canvas, "3D view").rect
+}
+
+/// Where a place in the level shows in the window.
+fn spot(h: &Screen, at: DVec3) -> Pos2 {
+    let there = h.state.screen.viewport().view().unwrap().project(at);
+    let [x, y] = there.expect("the place is in view");
+    view(h).min + vec2(x as f32, y as f32)
+}
+
+fn place(h: &Screen, id: u64) -> DVec3 {
+    let editor = &h.state.screen.session().editor;
+    editor.world_matrix(id).cols[3].truncate()
+}
+
+fn chosen(h: &Screen) -> Vec<u64> {
+    let editor = &h.state.screen.session().editor;
+    editor.selection().iter().copied().collect()
+}
+
+fn level(h: &Screen) -> &LevelDocument {
+    h.state.screen.session().editor.level()
+}
+
+fn ctrl() -> Modifiers {
+    Modifiers::CTRL
+}
+
+fn pick_menu(h: &mut Screen, menu: &str, item: &str) {
+    h.click(Role::MenuItem, menu);
+    h.click(Role::MenuItem, item);
+}
+
+/// Types into a field as a person does: click, replace, Enter.
+fn fill(h: &mut Screen, role: Role, name: &str, value: &str) {
+    let at = h.find(role, name).rect.center();
+    h.double_click_at(at);
+    h.key_with(ctrl(), Key::A);
+    h.type_text(value);
+    h.key(Key::Enter);
+}
+
+fn boxes() -> LevelDocument {
+    let mut level = LevelDocument::new("Boxes");
+    for (id, x) in [(1, -4.0), (2, 0.0), (3, 4.0)] {
+        let entity = Entity::new(format!("Post {id}"), Default::default());
+        level.entities.insert(id, entity.at([x, 0.0, 0.0]));
+    }
+    level
+}
+
+#[test]
+fn everything_shows_and_every_control_has_a_name() {
+    let folder = Folder::new("names");
+    let mut h = open(&folder);
+    let tree = text(&h);
+    for name in ["Objects", "Project files", "Level"] {
+        assert!(tree.contains(name), "no {name}\n{tree}");
+    }
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+    // Each object in turn, so that every kind of part shows once.
+    let ids: Vec<u64> = h.state.screen.session().editor.objects().collect();
+    for id in ids {
+        h.state.screen.session_mut().editor.select([id]);
+        h.settle();
+        assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+    }
+    assert!(!h.state.screen.session().editor.is_dirty());
+}
+
+#[test]
+fn a_click_selects_in_the_view_and_in_the_list() {
+    let folder = Folder::new("select");
+    let mut h = new(&folder, boxes());
+    let at = spot(&h, place(&h, 2));
+    h.click_at(at);
+    assert_eq!(chosen(&h), [2]);
+    let rows: Vec<_> = (h.nodes().iter())
+        .filter(|node| node.role == Role::TreeItem && node.selected == Some(true))
+        .map(|node| node.name.clone())
+        .collect();
+    assert_eq!(rows, ["Post 2"]);
+
+    h.click(Role::TreeItem, "Post 3");
+    assert_eq!(chosen(&h), [3]);
+    h.key_with(ctrl(), Key::A);
+    assert_eq!(chosen(&h), [1, 2, 3]);
+    // Empty space selects nothing.
+    let corner = view(&h).left_top() + vec2(6.0, 6.0);
+    h.slow_click_at(corner);
+    assert!(chosen(&h).is_empty());
+}
+
+#[test]
+fn dragging_an_arrow_moves_an_object_and_undo_brings_it_back() {
+    let folder = Folder::new("move");
+    let mut h = new(&folder, boxes());
+    h.click(Role::TreeItem, "Post 2");
+    let from = spot(&h, DVec3::ZERO);
+    let toward = spot(&h, DVec3::X) - from;
+    let grip = from + toward.normalized() * 70.0;
+    h.drag(grip, grip + toward.normalized() * 60.0);
+    let moved = place(&h, 2);
+    assert!(moved.x > 0.1, "{moved:?}");
+    assert!(moved.y.abs() < 1e-6 && moved.z.abs() < 1e-6, "{moved:?}");
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(place(&h, 2), DVec3::ZERO);
+
+    // Escape gives up a drag that is under way.
+    h.drag_hold(grip, grip + toward.normalized() * 60.0);
+    assert!(place(&h, 2).x > 0.1);
+    h.key(Key::Escape);
+    assert_eq!(place(&h, 2), DVec3::ZERO);
+    h.release();
+    h.settle();
+    assert_eq!(place(&h, 2), DVec3::ZERO);
+}
+
+#[test]
+fn typed_numbers_go_to_all_selected_objects_in_one_step() {
+    let folder = Folder::new("numbers");
+    let mut h = new(&folder, boxes());
+    h.key_with(ctrl(), Key::A);
+    fill(&mut h, Role::SpinButton, "Position Y", "2.5");
+    for (id, x) in [(1, -4.0), (2, 0.0), (3, 4.0)] {
+        assert_eq!(place(&h, id), DVec3::new(x, 2.5, 0.0));
+    }
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(place(&h, 3), DVec3::new(4.0, 0.0, 0.0));
+    assert_eq!(h.state.screen.session().editor.undo_label(), None);
+
+    // A drag on a number is one step too, however many frames it takes.
+    let field = h.find(Role::SpinButton, "Position X").rect.center();
+    h.drag(field, field + vec2(80.0, 0.0));
+    let moved = place(&h, 1).x;
+    assert!(moved > -4.0, "{moved}");
+    assert!(
+        (place(&h, 3).x - moved - 8.0).abs() < 1e-3,
+        "the same for all"
+    );
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(place(&h, 1).x, -4.0);
+    assert_eq!(h.state.screen.session().editor.undo_label(), None);
+}
+
+#[test]
+fn a_typed_turn_stays_as_it_was_typed() {
+    let folder = Folder::new("turn");
+    let mut h = new(&folder, boxes());
+    h.click(Role::TreeItem, "Post 1");
+    fill(&mut h, Role::SpinButton, "Turn Y", "135");
+    fill(&mut h, Role::SpinButton, "Turn X", "10");
+    let shown = |h: &Screen, name: &str| h.find(Role::SpinButton, name).number.unwrap();
+    assert!((shown(&h, "Turn Y") - 135.0).abs() < 0.01, "{}", text(&h));
+    assert!((shown(&h, "Turn X") - 10.0).abs() < 0.01, "{}", text(&h));
+}
+
+#[test]
+fn objects_and_parts_are_made_from_menus() {
+    let folder = Folder::new("create");
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    pick_menu(&mut h, "Create", "Spot Light");
+    let id = chosen(&h)[0];
+    let editor = &h.state.screen.session().editor;
+    assert!(matches!(
+        editor.light(id).unwrap().kind,
+        LightKind::Spot { .. }
+    ));
+    assert!(h.try_find(Role::SpinButton, "Strength").is_some());
+
+    // A physics shape on top, then as a ball.
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Physics Shape");
+    h.click(Role::ComboBox, "Shape");
+    h.click(Role::ListBoxOption, "Ball");
+    let editor = &h.state.screen.session().editor;
+    let shape = &editor.collider(id).unwrap().shape;
+    assert!(
+        matches!(shape, Shape::Sphere { radius } if *radius == 0.5),
+        "{shape:?}"
+    );
+    h.click(Role::Button, "Remove Light");
+    assert_eq!(h.state.screen.session().editor.light(id), None);
+    h.key_with(ctrl(), Key::Z);
+    assert!(h.state.screen.session().editor.light(id).is_some());
+}
+
+#[test]
+fn a_walker_becomes_a_capsule_of_the_same_height() {
+    let folder = Folder::new("walker");
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    pick_menu(&mut h, "Create", "Blocking Box");
+    let id = chosen(&h)[0];
+    fill(&mut h, Role::TextInput, "Name", "Guard");
+    assert_eq!(level(&h).entities[&id].name, "Guard");
+    h.click(Role::ComboBox, "Moves");
+    h.click(Role::ListBoxOption, "Walks");
+    let editor = &h.state.screen.session().editor;
+    let collider = editor.collider(id).unwrap();
+    assert_eq!(
+        collider.shape,
+        Shape::Capsule {
+            radius: 1.0,
+            height: 2.0
+        }
+    );
+    assert!(h.find(Role::SpinButton, "Mass").number.unwrap() > 0.0);
+}
+
+#[test]
+fn a_file_dragged_into_the_view_stands_on_the_surface() {
+    let folder = Folder::new("drop");
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    fill(&mut h, Role::TextInput, "Find a file", "key.glb");
+    let file = h.find(Role::TreeItem, "key.glb").rect.center();
+    let to = spot(&h, DVec3::new(1.0, 0.0, 1.0));
+    h.drag(file, to);
+    let id = chosen(&h)[0];
+    let at = place(&h, id);
+    assert!((at - DVec3::new(1.0, 0.0, 1.0)).length() < 1e-3, "{at:?}");
+    assert_eq!(level(&h).entities[&id].name, "key");
+    assert_eq!(level(&h).assets.len(), 1);
+    until(&mut h, "the model", |h| {
+        h.state.screen.session().loading() == 0
+    });
+
+    // A double click places a file too.
+    let row = h.find(Role::TreeItem, "key.glb").rect.center();
+    h.double_click_at(row);
+    assert_eq!(level(&h).entities.len(), 2);
+}
+
+#[test]
+fn a_model_is_chosen_from_the_files_of_the_project() {
+    let folder = Folder::new("slot");
+    let mut h = new(&folder, boxes());
+    h.click(Role::TreeItem, "Post 1");
+    let file = h.find(Role::TreeItem, "models");
+    h.double_click_at(file.rect.center());
+    let file = h.find(Role::TreeItem, "door.glb").rect.center();
+    let slot = (h.nodes().iter())
+        .find(|node| node.name == "Model" && node.role != Role::Label)
+        .unwrap_or_else(|| panic!("no slot\n{}", text(&h)))
+        .rect
+        .center();
+    h.drag(file, slot);
+    let editor = &h.state.screen.session().editor;
+    let asset = &editor.model(1).expect("a model").asset;
+    assert_eq!(level(&h).assets[asset].path, "models/door.glb");
+    // The entry in the table and its use are one step.
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(level(&h).assets.len(), 0);
+    assert_eq!(h.state.screen.session().editor.model(1), None);
+}
+
+#[test]
+fn an_animation_graph_is_a_file_of_the_project_too() {
+    let folder = Folder::new("graph");
+    let graph = r#"{"format":"animation-graph","version":1,
+        "clips":[{"name":"watch","file":"guard.glb","clip":"idle"}]}"#;
+    std::fs::write(folder.0.join("models/moves.bsanim"), graph).unwrap();
+    let mut h = new(&folder, boxes());
+    h.click(Role::TreeItem, "Post 1");
+    let file = h.find(Role::TreeItem, "models");
+    h.double_click_at(file.rect.center());
+    let give = |h: &mut Screen, file: &str, slot: &str| {
+        let file = h.find(Role::TreeItem, file).rect.center();
+        let slot = (h.nodes().iter())
+            .find(|node| node.name == slot && node.role != Role::Label)
+            .unwrap_or_else(|| panic!("no slot {slot}\n{}", text(h)))
+            .rect
+            .center();
+        h.drag(file, slot);
+    };
+    let animation = |h: &Screen| {
+        let model = h.state.screen.session().editor.model(1);
+        model.and_then(|model| model.animation.clone())
+    };
+    give(&mut h, "player.glb", "Model");
+    assert_eq!(animation(&h), None);
+    give(&mut h, "moves.bsanim", "Animation graph");
+    let Some(Animation::Graph(graph)) = animation(&h) else {
+        panic!("{:?}", animation(&h));
+    };
+    assert_eq!(level(&h).assets[&graph].path, "models/moves.bsanim");
+    // The file it takes a clip from comes along.
+    let has = |h: &Screen, path: &str| level(h).assets.values().any(|asset| asset.path == path);
+    assert!(has(&h, "models/guard.glb"));
+    // It stays when another figure takes over.
+    give(&mut h, "guard.glb", "Model file");
+    assert_eq!(animation(&h), Some(Animation::Graph(graph)));
+    h.key_with(ctrl(), Key::Z);
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(animation(&h), None);
+}
+
+#[test]
+fn a_sound_bank_and_reverb_zone_can_be_edited_in_the_inspector() {
+    let folder = Folder::new("sound-bank-ui");
+    std::fs::write(
+        folder.0.join("sounds/main.bsbank"),
+        r#"{ "format": "sound-bank", "version": 1 }"#,
+    )
+    .unwrap();
+    let mut h = new(&folder, boxes());
+    h.click(Role::TreeItem, "Post 1");
+    let sounds_dir = h.find(Role::TreeItem, "sounds");
+    h.double_click_at(sounds_dir.rect.center());
+    let file = h.find(Role::TreeItem, "main.bsbank").rect.center();
+    let slot = (h.nodes().iter())
+        .find(|node| node.name == "Sound bank" && node.role != Role::Label)
+        .unwrap_or_else(|| panic!("no Sound bank slot\n{}", text(&h)))
+        .rect
+        .center();
+    h.drag(file, slot);
+    let sound = h.state.screen.session().editor.sound(1).expect("sound");
+    assert_eq!(level(&h).assets[&sound.asset].path, "sounds/main.bsbank");
+    assert_eq!(sound.event.as_deref(), Some("event"));
+
+    fill(&mut h, Role::TextInput, "Event", "torch");
+    assert_eq!(
+        h.state
+            .screen
+            .session()
+            .editor
+            .sound(1)
+            .unwrap()
+            .event
+            .as_deref(),
+        Some("torch")
+    );
+
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Reverb Zone");
+    let reverb = h.state.screen.session().editor.reverb(1).expect("reverb");
+    assert_eq!(reverb.decay, 2.0);
+    fill(&mut h, Role::SpinButton, "Decay", "3.5");
+    assert_eq!(
+        h.state.screen.session().editor.reverb(1).unwrap().decay,
+        3.5
+    );
+    h.click(Role::Button, "Remove Reverb Zone");
+    assert_eq!(h.state.screen.session().editor.reverb(1), None);
+}
+
+#[test]
+fn an_effect_is_placed_with_its_picture_and_tuned() {
+    let folder = Folder::new("effect");
+    std::fs::create_dir_all(folder.0.join("effects")).unwrap();
+    let fire = r#"{"format":"particle-effect","version":1,
+        "emitters":[{"name":"flame","look":{"picture":"flame.png"}}]}"#;
+    std::fs::write(folder.0.join("effects/fire.bsfx"), fire).unwrap();
+    std::fs::write(folder.0.join("effects/flame.png"), "a picture").unwrap();
+    let mut h = new(&folder, boxes());
+    let row = h.find(Role::TreeItem, "effects");
+    h.double_click_at(row.rect.center());
+    let row = h.find(Role::TreeItem, "fire.bsfx").rect.center();
+    h.double_click_at(row);
+    let id = *h.state.screen.session().editor.selection().first().unwrap();
+    let effect = |h: &Screen| h.state.screen.session().editor.effect(id).cloned();
+    let now = effect(&h).expect("an effect");
+    assert_eq!(level(&h).assets[&now.asset].path, "effects/fire.bsfx");
+    let paths: Vec<_> = level(&h).assets.values().map(|a| a.path.clone()).collect();
+    assert!(paths.contains(&"effects/flame.png".to_owned()), "{paths:?}");
+    assert_eq!(now, Effect::new(now.asset.clone()));
+    for row in ["Amount", "Size", "Speed", "Tint", "Opacity"] {
+        let there = h.nodes().iter().any(|node| node.name.contains(row));
+        assert!(there, "no {row}\n{}", text(&h));
+    }
+}
+
+#[test]
+fn letters_fly_the_camera_only_while_it_looks_around() {
+    let folder = Folder::new("fly");
+    let mut h = new(&folder, boxes());
+    let mode = |h: &Screen| h.state.screen.viewport().gizmo.mode;
+    let eye = |h: &Screen| h.state.screen.viewport().camera.eye();
+    h.key(Key::E);
+    assert_eq!(mode(&h), Mode::Rotate);
+    let before = eye(&h);
+
+    h.move_to(view(&h).center());
+    h.button(PointerButton::Secondary, true);
+    h.event(studio_ui::egui::Event::Key {
+        key: Key::W,
+        physical_key: Some(Key::W),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    for _ in 0..30 {
+        h.frame();
+    }
+    let forward = h.state.screen.viewport().camera.forward();
+    let gone = eye(&h) - before;
+    assert!(gone.dot(forward) > 1.0, "{gone:?}");
+    assert!(gone.cross(forward).length() < 1e-6, "{gone:?}");
+    h.button(PointerButton::Secondary, false);
+    assert_eq!(mode(&h), Mode::Rotate, "W flew and did not pick a tool");
+
+    // In a list, letters look for a name.
+    h.click(Role::TreeItem, "Post 1");
+    h.key(Key::R);
+    assert_eq!(mode(&h), Mode::Rotate);
+}
+
+#[test]
+fn the_brush_shapes_the_ground_where_the_mouse_is() {
+    let folder = Folder::new("ground");
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    pick_menu(&mut h, "Create", "Ground");
+    let flat = level(&h).terrain.clone();
+    assert!(matches!(
+        &flat,
+        Some(Terrain {
+            heightfield: None,
+            ..
+        })
+    ));
+    pick_menu(&mut h, "View", "Show Selection");
+    h.key(Key::B);
+    assert!(h.state.screen.viewport().sculpt.is_some());
+
+    let at = view(&h).center();
+    h.move_to(at);
+    h.press();
+    for _ in 0..30 {
+        h.frame();
+    }
+    let changed = h.state.out.ground;
+    assert!(changed.is_some(), "the picture has to know what changed");
+    h.release();
+    h.settle();
+    let ground = h.state.screen.session().editor.ground_at([[0.0, 0.0]]);
+    assert!(ground[0].y > 0.5, "{ground:?}");
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(level(&h).terrain, flat);
+    h.key(Key::W);
+    assert!(h.state.screen.viewport().sculpt.is_none());
+}
+
+#[test]
+fn unsaved_changes_are_asked_about() {
+    let folder = Folder::new("unsaved");
+    let mut h = open(&folder);
+    let before = fs::read(folder.level()).unwrap();
+    pick_menu(&mut h, "Create", "Camera");
+    h.state.screen.leave(Request::Close);
+    h.settle();
+    h.click(Role::Button, "Cancel");
+    assert_eq!(h.state.requests, []);
+    assert_eq!(fs::read(folder.level()).unwrap(), before);
+
+    h.key_with(ctrl(), Key::W);
+    // The tool bar has a button with this name too, so by the keyboard.
+    h.key(Key::Enter);
+    assert_eq!(h.state.requests, [Request::Close]);
+    let saved = LevelDocument::load_from_path(&folder.level()).unwrap();
+    assert_eq!(saved, *level(&h));
+}
+
+#[test]
+fn changes_by_another_program_are_noticed_and_never_lost_silently() {
+    let folder = Folder::new("outside");
+    let mut h = open(&folder);
+    let write = |name: &str| {
+        let mut other = LevelDocument::load_from_path(&folder.level()).unwrap();
+        other.name = name.to_owned();
+        other.save_to_path(&folder.level()).unwrap();
+    };
+    write("Longer name from outside");
+    h.frame_after(2.0);
+    h.settle();
+    h.click(Role::Button, "Read Again");
+    assert_eq!(level(&h).name, "Longer name from outside");
+
+    pick_menu(&mut h, "Create", "Camera");
+    write("An even longer name from outside");
+    h.frame_after(2.0);
+    h.settle();
+    h.click(Role::Button, "Keep Mine");
+    h.key_with(ctrl(), Key::S);
+    let disk = || LevelDocument::load_from_path(&folder.level()).unwrap();
+    assert_eq!(disk().name, "An even longer name from outside");
+    h.click(Role::Button, "Replace");
+    assert_eq!(disk(), *level(&h));
+}
+
+#[test]
+fn a_group_keeps_everything_in_place() {
+    let folder = Folder::new("group");
+    let mut h = new(&folder, boxes());
+    h.key_with(ctrl(), Key::A);
+    h.key_with(ctrl(), Key::G);
+    let group = chosen(&h)[0];
+    let editor = &h.state.screen.session().editor;
+    for (id, x) in [(1, -4.0), (2, 0.0), (3, 4.0)] {
+        assert_eq!(editor.parent(id), Some(group));
+        assert_eq!(place(&h, id), DVec3::new(x, 0.0, 0.0));
+    }
+    assert_eq!(place(&h, group), DVec3::ZERO);
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(level(&h).entities.len(), 3);
+}
+
+#[test]
+fn a_prefab_copy_is_changed_alone() {
+    let folder = Folder::new("prefab");
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    pick_menu(&mut h, "Create", "Point Light");
+    h.click(Role::MenuItem, "Edit");
+    h.click(Role::MenuItem, "Prefab");
+    h.click(Role::MenuItem, "Make Prefab…");
+    h.click(Role::Button, "Make Prefab");
+    assert_eq!(level(&h).prefabs.len(), 1);
+    let first = chosen(&h)[0];
+    h.key_with(ctrl(), Key::D);
+    let second = chosen(&h)[0];
+    assert_ne!(first, second);
+    fill(&mut h, Role::SpinButton, "Strength", "9");
+    let editor = &h.state.screen.session().editor;
+    assert_eq!(editor.light(second).unwrap().intensity, 9.0);
+    assert_eq!(editor.light(first).unwrap().intensity, 5.0);
+}
+
+#[test]
+fn a_narrow_window_still_works() {
+    let folder = Folder::new("narrow");
+    let mut h = new(&folder, boxes());
+    h.resize([420.0, 300.0]);
+    h.key_with(ctrl(), Key::A);
+    h.resize([1.0, 1.0]);
+    h.resize([1440.0, 860.0]);
+    let at = pos2(view(&h).left() + 5.0, view(&h).top() + 5.0);
+    h.slow_click_at(at);
+    assert!(chosen(&h).is_empty());
+}

@@ -11,7 +11,12 @@ broadsword-game --level game/levels/gate.bslevel                       play in a
 broadsword-game --level game/levels/gate.bslevel --slot second         continue another saved game
 broadsword-game --level game/levels/gate.bslevel --smoke-frames 300    check without a window
 broadsword-game --level game/levels/gate.bslevel --export out/game     write a package
+broadsword-game --level game/levels/gate.bslevel --host                play and let others join
+broadsword-game --level game/levels/gate.bslevel --server              let others join, no window
+broadsword-game --level game/levels/gate.bslevel --join <address>      play in the game of another
 ```
+
+[NETWORK.md](NETWORK.md) explains playing together.
 
 [key_and_door](../../../../platform/game-script/examples/key_and_door) is a complete example.
 
@@ -38,16 +43,86 @@ computer that would need more than eight steps in a frame plays in slow motion i
 | `kinematic` | moves by its velocity, or to where a script or its parent puts it, and pushes others |
 | `character MASS` | a capsule that stays upright, climbs steps and rides platforms |
 
-Setting the velocity of a character walks it. It jumps when the height part is more than before.
+Setting the velocity of a character walks it. The height part counts too: more than before is a jump
+or a ladder, while the old value, `entity.velocity.y`, leaves falling to physics. On the ground, 0
+does the same. A character that changes its size keeps its feet where they are.
 Children go with their parents, except `dynamic` ones, which only start there.
+
+## Animation
+
+`model hero animation "idle"` repeats a clip of the model. That needs no skeleton: whatever nodes the
+clips of a glTF file move, such as doors or wheels, move in the game. Only shapes of faces (morph
+targets) stay as they are for now. `model hero graph moves` follows an
+animation graph instead: an asset of the kind `animation`, a JSON file with the ending `.bsanim`.
+Scripts say what is going on, and the graph decides which clips play and how they go over into each
+other.
+
+```json
+{ "format": "animation-graph", "version": 1,
+  "parameters": [
+    { "name": "speed", "type": "float", "smoothing_hz": 4 },
+    { "name": "jump", "type": "trigger" } ],
+  "clips": [
+    { "name": "idle" },
+    { "name": "walk", "events": [{ "name": "step", "time": 0.1 }, { "name": "step", "time": 0.46 }] },
+    { "name": "run", "events": [{ "name": "step", "time": 0.05 }, { "name": "step", "time": 0.3 }] },
+    { "name": "jump", "looping": false } ],
+  "blend_spaces": [{ "name": "moves", "axes": ["speed"], "samples": [
+    { "clip": "idle", "at": [0] }, { "clip": "walk", "at": [1.5] }, { "clip": "run", "at": [5] } ] }],
+  "machines": [{ "name": "body", "entry": "ground",
+    "states": [
+      { "name": "ground", "blend_space": "moves" }, { "name": "jump", "clip": "jump" } ],
+    "transitions": [
+      { "from": "ground", "to": "jump", "duration": 0.1,
+        "when": [{ "param": "jump", "op": "triggered" }] },
+      { "from": "jump", "to": "ground", "exit_time": 0.9, "duration": 0.2 } ] }],
+  "layers": [{ "name": "base", "machine": "body" }] }
+```
+
+```lua
+function control()
+    entity:animate("speed", vector.magnitude(entity.velocity))
+    if input.pressed("jump") then entity:animate("jump") end     -- no value: a trigger
+end
+function on_event(name, data)
+    if name == "animation" and data.name == "step" and data.weight > 0.5 then audio.play("step") end
+end
+```
+
+- States hold a clip, a blend space over one or two values, or another machine. Later layers go on
+  top of the first, for all joints or by a `mask`. The fields are those of
+  [graph_def.rs](../../../../platform/animation-core/src/graph_def.rs).
+- Clips are those of the model. `"file": "../moves/run.glb"` takes one from another model, by the
+  path from the folder of the graph, and `"clip": "Run_F"` names it if it is called differently
+  there. That file has to be an asset of the level too; the editor adds it with the graph. A clip
+  for another skeleton is converted when the level loads: joints with the same names, whatever the
+  capitals, `_` and a prefix like `mixamorig:`, turn alike, sizes and units may differ, and one
+  figure may rest with its arms out and the other with its arms down. `"joints": { "Pelvis": "hips" }`
+  at the top of the graph pairs names that differ, theirs first.
+- A graph that does not fit a model it is used with is refused when the level loads, also in prefabs.
+- `entity:play_animation` plays a clip over the graph, such as a hit. Without `loop` the graph takes
+  over again at the end of the clip, otherwise at `entity:stop_animation()`.
+- With `"root_motion": { "joint": "hips" }` the figure stays in place, and
+  `entity:animation_motion()` says how fast its clips would carry it, for the script to set
+  `entity.velocity`. It is one step old.
+- Graphs move in steps, and pictures lie between two of them. Events come to `on_event` in the next
+  step.
+- With several players each computer plays the graphs by itself, from the values the server sends.
+  Events therefore happen on every computer, and a sound that one starts is heard there only.
 
 ## Input
 
 `input.toml` beside the levels names the actions of a game and their controls. The top of
 [input.rs](../src/world/input.rs) describes the form. Without the file these defaults hold:
 `move_x`, `move_z`, `look_x`, `look_y`, `jump`, `run`, `use`, `fire`, `aim`, `pause`, `menu_up`,
-`menu_down`, `menu_accept` and `quit`. A player's own `input.toml` in the folder of the saved games
-goes before the one of the game.
+`menu_down`, `menu_left`, `menu_right`, `menu_accept`, `menu_back` and `quit`. A player's own `input.toml` in the folder of the saved games
+goes before the one of the game. `frame_update` sees all input since the last frame, and none twice.
+
+## Menus and displays
+
+`ui.show` puts screens of scripts over the picture; [SCREENS.md](../../../../platform/game-ui/docs/SCREENS.md)
+says how. `ui.text` and `ui.menu` are short ways to a line of text and a plain list. Pictures are textures
+of the level and fonts are `font` assets. [Overlay](../src/world/overlay.rs) draws all of it.
 
 ## Saved games
 
@@ -60,14 +135,49 @@ it is.
 
 `Game::picture` lists what a frame shows and `Game::take_sounds` what starts, moves and stops, as
 plain data. [Show](../src/world/show.rs) hands the picture to `gpu::scene`,
-[Speaker](../src/world/speaker.rs) the sounds to `game-audio`. Not drawn yet, each with one warning
-per level: textures of models, sky panoramas, and directional lights besides the sun. Screen texts
-have the characters of ASCII only. Nothing is drawn without a GPU.
+[Speaker](../src/world/speaker.rs) the sounds to `game-audio`. Directional lights besides the sun are
+not drawn yet, with one warning per level. Nothing is drawn without
+a GPU.
+
+## Sound banks, music, reverb zones and occlusion
+
+A level can list JSON sound banks (`asset main sound-bank "audio/main.bsbank"`). Every sound file
+referenced by a bank (in events, containers, music layers, stingers or bridges) must also be a
+`sound` asset of the level; missing or mismatched files are refused when the level loads.
+
+- **Level components:** `sound ASSET ...` plays a plain sound asset; `sound BANK event "name" ...`
+  (or `sound event_name ...` when the level has a sound bank) plays an event from a bank.
+  `reverb sphere R ...` or `reverb box X Y Z ...` defines an environmental reverb room picked up by
+  the listener.
+- **Scripts:** `audio.play` and `audio.post` accept either a sound asset or a bank event name,
+  optionally at a point (`at = vec`) or following an entity (`on = entity`), with initial `params`
+  and `state`. `audio.set_param` and `audio.set_state` drive parameter curves and switch containers;
+  `audio.stop(handle, fade)` stops with a fade in seconds; `audio.music`, `audio.stinger` and
+  `audio.stop_music` control interactive music; `audio.bus` and `audio.snapshot` adjust mixer buses.
+- **Occlusion:** `Speaker` casts physics rays from the listener to every 3D voice (skipping sensors
+  and the voice's own entity) and applies smooth attenuation and low-pass filtering when solid
+  geometry blocks line of sight.
+- **Replays and multiplayer:** Random containers draw from deterministic seeds derived from the game
+  seed (never the clock). Events started on the server reach every player with the same seed; a
+  steering player hears theirs immediately and not twice. Music is per computer unless the server
+  passes `everyone = true`. Late joiners receive ongoing loops (including looping bank events) and
+  server-wide music.
+
+## Particle effects
+
+`effect fire` in an entity lets particles of an [effect file](../../../../platform/vfx/docs/EFFECTS.md)
+come from it from the start. Its up axis is the way they fly. Scripts start and stop others with
+`effects.play` and `effects.stop`. When the entity is gone, no new ones appear, and those that are out
+there live on. They move in fixed steps with the level's gravity and `wind`, and hit bodies if the
+effect says so. The pictures of an effect have to be assets of the level too; the editor adds them.
+
+Effects decide nothing. Every computer moves its own particles, a dedicated server has none, and
+whoever joins later sees those that go on.
 
 ## Packages
 
-A package has the levels, exactly the assets they list, `input.toml`, the program, SDL3, the licence
-notices and a launcher. `export_manifest.json` lists each file with size and SHA-256. The
-folder can be moved. Checks without `--play` read every file and name those that changed. Compressed
-sounds (FLAC and Ogg) need FFmpeg on the player's computer, which packages do not have yet. WAV works
-everywhere.
+A package has the levels, exactly the assets they list, `input.toml`, `network.toml` if the game has
+one, the program, SDL3, the licence notices and a launcher. `export_manifest.json` lists each
+file with size and SHA-256. The folder can be moved. Checks without `--play` read every file and name
+those that changed. Compressed sounds (FLAC and Ogg) need FFmpeg on the player's computer, which
+packages do not have yet. WAV works everywhere.

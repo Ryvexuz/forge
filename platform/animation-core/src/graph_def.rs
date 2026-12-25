@@ -21,6 +21,10 @@ pub struct GraphDef {
     /// The first layer is the base; later layers go on top of it in order.
     pub layers: Vec<LayerDef>,
     pub root_motion: Option<RootMotionDef>,
+    /// For clips from other files: names of their joints and the joints of the
+    /// figure that move like them. Names that differ only in capitals, spaces,
+    /// `_`, `-`, `.` or a part before `:` need no entry.
+    pub joints: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,7 +57,12 @@ pub struct NamedTime {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClipDef {
+    /// The name in the graph, and in the file unless `clip` says otherwise.
     pub name: String,
+    /// A model file with the clip, by its path from the folder of the graph.
+    /// `None` is the file of the figure itself.
+    pub file: Option<String>,
+    pub clip: Option<String>,
     pub looping: bool,
     pub events: Vec<NamedTime>,
     /// Clips with the same marker names, in the same cyclic order, are kept in
@@ -372,7 +381,11 @@ fn parse_named_time(path: String, value: &JsonValue) -> Result<NamedTime, AnimEr
 }
 
 fn parse_clip_def(path: String, value: &JsonValue) -> Result<ClipDef, AnimError> {
-    let o = Object::new(value, path, &["name", "looping", "events", "sync_markers"])?;
+    let o = Object::new(
+        value,
+        path,
+        &["name", "file", "clip", "looping", "events", "sync_markers"],
+    )?;
     let times = |key| -> Result<Vec<NamedTime>, AnimError> {
         o.list(key)?
             .into_iter()
@@ -381,6 +394,8 @@ fn parse_clip_def(path: String, value: &JsonValue) -> Result<ClipDef, AnimError>
     };
     Ok(ClipDef {
         name: o.string("name")?,
+        file: o.optional_string("file")?,
+        clip: o.optional_string("clip")?,
         looping: o.flag_or("looping", true)?,
         events: times("events")?,
         sync_markers: times("sync_markers")?,
@@ -648,12 +663,18 @@ fn write_parameter(p: &ParameterDef) -> JsonValue {
 fn write_clip_def(c: &ClipDef) -> JsonValue {
     let time =
         |t: &NamedTime| JsonValue::Object(object([("name", text(&t.name)), ("time", num(t.time))]));
-    JsonValue::Object(object([
+    let mut o = object([
         ("name", text(&c.name)),
         ("looping", flag(c.looping)),
         ("events", array(&c.events, time)),
         ("sync_markers", array(&c.sync_markers, time)),
-    ]))
+    ]);
+    for (key, value) in [("file", &c.file), ("clip", &c.clip)] {
+        if let Some(value) = value {
+            o.insert(key.into(), text(value));
+        }
+    }
+    JsonValue::Object(o)
 }
 
 fn write_blend_space(b: &BlendSpaceDef) -> JsonValue {
@@ -798,6 +819,7 @@ impl GraphDef {
                 "machines",
                 "layers",
                 "root_motion",
+                "joints",
             ],
         )?;
         macro_rules! items {
@@ -808,6 +830,19 @@ impl GraphDef {
                     .collect::<Result<Vec<_>, _>>()?
             };
         }
+        let joints = match o.map.get("joints") {
+            None | Some(JsonValue::Null) => BTreeMap::new(),
+            Some(value) => {
+                let path = o.at("joints");
+                let names = value
+                    .as_object()
+                    .ok_or_else(|| bad(&path, "expected an object"))?;
+                let names = names.iter().map(|(theirs, ours)| {
+                    Ok((theirs.clone(), string(ours, &format!("{path}.{theirs}"))?))
+                });
+                names.collect::<Result<_, AnimError>>()?
+            }
+        };
         let root_motion = match o.map.get("root_motion") {
             None | Some(JsonValue::Null) => None,
             Some(value) => {
@@ -830,6 +865,7 @@ impl GraphDef {
             machines: items!("machines", parse_machine),
             layers: items!("layers", parse_layer),
             root_motion,
+            joints,
         })
     }
 
@@ -851,6 +887,10 @@ impl GraphDef {
                 ("rotation", flag(r.rotation)),
             ]);
             o.insert("root_motion".into(), JsonValue::Object(root));
+        }
+        if !self.joints.is_empty() {
+            let names = self.joints.iter().map(|(k, v)| (k.clone(), text(v)));
+            o.insert("joints".into(), JsonValue::Object(names.collect()));
         }
         to_json_pretty(&JsonValue::Object(o)).map_err(|e| AnimError::MalformedFormat(e.0))
     }

@@ -8,6 +8,7 @@ description = "Gameplay scripts in sandboxed Luau: entity hooks, events, timers 
 
 [dependencies]
 foundation = { path = "../../core/foundation" }
+game-ui = { path = "../game-ui" }
 live-link = { path = "../../core/live-link" }
 mlua = { version = "0.12.3", default-features = false, features = ["luau"] }
 

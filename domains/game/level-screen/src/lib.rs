@@ -1,0 +1,1023 @@
+//! The level editor as a screen: the list of objects, the 3D view, properties,
+//! the files of the project and ground brushes, in panels that can be moved.
+//!
+//! All changes go through [`game_editor::session::Session`], so everything done
+//! here can be undone, and an agent that uses the session sees the same level.
+//! [`Stage`] draws the picture of the level, and of the game while it is played.
+
+use std::path::{Path, PathBuf};
+
+use foundation::vec::{DVec3, Vec3};
+use game_editor::level_edit::{EditError, Viewport};
+use game_editor::session::Session;
+use game_runtime::world::Game;
+use game_script::LogLevel;
+use live_link::level_document::{
+    Body, Collider, Components, Entity, Light, LightKind, MAX_AUTHORED_ENTITY_ID, Shape,
+};
+use studio_ui::controls::dialog::{Answer, Dialog};
+use studio_ui::controls::dock::{Dock, DockContent, Layout};
+use studio_ui::controls::menu::{Menu, menu_bar};
+use studio_ui::controls::palette::CommandPalette;
+use studio_ui::controls::text::TextField;
+use studio_ui::controls::toast::{ToastKind, Toasts};
+use studio_ui::controls::toolbar::toolbar;
+use studio_ui::{
+    CentralPanel, CommandSet, Context, Frame, Icon, Margin, Palette, Panel, RichText, TextureId, Ui,
+};
+use viewport_tools::{Mode, Side, Space};
+
+mod commands;
+mod files;
+mod ground;
+mod inspector;
+mod messages;
+mod outline;
+mod playing;
+mod stage;
+mod view;
+
+pub use stage::Stage;
+
+use files::{Pick, ProjectFiles};
+use ground::Ground;
+use inspector::Inspector;
+use messages::Messages;
+use outline::Outline;
+use playing::Playing;
+use view::{Seen, ViewPanel};
+
+const OBJECTS: &str = "objects";
+const VIEW: &str = "view";
+const FILES: &str = "files";
+const PROPERTIES: &str = "properties";
+const GROUND: &str = "ground";
+const MESSAGES: &str = "messages";
+const PANELS: [&str; 6] = [OBJECTS, VIEW, FILES, PROPERTIES, GROUND, MESSAGES];
+
+/// Seconds between looks at whether another program changed the level file.
+const LOOK: f64 = 1.0;
+
+fn arrangement() -> Layout {
+    Layout::row([
+        (
+            0.2,
+            Layout::column([
+                (0.6, Layout::tabs([OBJECTS])),
+                (0.4, Layout::tabs([FILES, MESSAGES])),
+            ]),
+        ),
+        (0.57, Layout::tabs([VIEW])),
+        (0.23, Layout::tabs([PROPERTIES, GROUND])),
+    ])
+}
+
+/// Something that the application around the screen has to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// Show another level instead. Everything here is saved or given up.
+    Open(PathBuf),
+    /// Ask the person for another level. This one stays open until then.
+    Choose,
+    /// Close the screen. Everything here is saved or given up.
+    Close,
+    /// End the application. Everything here is saved or given up.
+    Quit,
+}
+
+/// What a frame of the screen needs from outside.
+#[derive(Debug, Default)]
+pub struct ScreenOutput {
+    pub request: Option<Request>,
+    /// Size in pixels that the picture of the level should have next time.
+    pub picture: [u32; 2],
+    /// The part of the ground that a brush changed in this frame: its least
+    /// and greatest X and Z.
+    pub ground: Option<[[f64; 2]; 2]>,
+}
+
+/// A question that has to be answered before anything else.
+enum Question {
+    /// Changes would be lost by what comes next.
+    Unsaved(Next),
+    /// Another program changed the file.
+    Changed,
+    /// It did, and now the level is to be saved.
+    Replace(Option<Next>),
+    SaveAs {
+        name: String,
+        problem: Option<String>,
+    },
+    Prefab {
+        name: String,
+        problem: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Next {
+    Reload,
+    Leave(Request),
+}
+
+pub struct LevelScreen {
+    session: Session,
+    viewport: Viewport,
+    commands: CommandSet,
+    menus: Vec<Menu>,
+    palette: CommandPalette,
+    toasts: Toasts,
+    dock: Dock,
+    view: ViewPanel,
+    outline: Outline,
+    inspector: Inspector,
+    ground: Ground,
+    files: ProjectFiles,
+    question: Option<Question>,
+    /// Whether the change of the file by another program was already shown.
+    told: bool,
+    looked: f64,
+    /// Whether the camera has looked at the level once.
+    framed: bool,
+    started: bool,
+    /// The place under the mouse, for the line at the bottom.
+    under: Option<DVec3>,
+    request: Option<Request>,
+    playing: Option<Playing>,
+    messages: Messages,
+    /// Whether games may be heard.
+    pub sound: bool,
+    /// Counts what [`Stage`] has to know besides the editor's revision.
+    changes: u64,
+    /// Whether the mouse was changing the level in the last frame.
+    live: bool,
+}
+
+/// The panels, with what they show and change.
+struct Panels<'a> {
+    session: &'a mut Session,
+    viewport: &'a mut Viewport,
+    commands: &'a mut CommandSet,
+    view: &'a mut ViewPanel,
+    outline: &'a mut Outline,
+    inspector: &'a mut Inspector,
+    ground: &'a mut Ground,
+    files: &'a mut ProjectFiles,
+    picture: Option<TextureId>,
+    picked: Vec<&'static str>,
+    file: Option<Pick>,
+    problems: Vec<EditError>,
+    /// The brush was changed, so it is wanted in the view.
+    brush: bool,
+    seen: Option<Seen>,
+    playing: &'a mut Option<Playing>,
+    messages: &'a mut Messages,
+    /// Whether the game goes on after this frame.
+    game: Result<bool, String>,
+}
+
+impl DockContent for Panels<'_> {
+    fn title(&self, panel: &str) -> String {
+        match panel {
+            OBJECTS => "Objects".into(),
+            FILES => "Project Files".into(),
+            PROPERTIES => "Properties".into(),
+            GROUND => "Ground".into(),
+            MESSAGES => "Messages".into(),
+            VIEW if self.playing.is_some() => "Game".into(),
+            _ => self.session.editor.level().name.clone(),
+        }
+    }
+
+    fn icon(&self, panel: &str) -> Option<Icon> {
+        Some(match panel {
+            OBJECTS => Icon::Object,
+            FILES => Icon::Folder,
+            PROPERTIES => Icon::Settings,
+            GROUND => Icon::Curve,
+            MESSAGES => Icon::Info,
+            VIEW if self.playing.is_some() => Icon::Play,
+            _ => Icon::Grid,
+        })
+    }
+
+    fn can_close(&self, panel: &str) -> bool {
+        panel != VIEW
+    }
+
+    fn is_modified(&self, panel: &str) -> bool {
+        panel == VIEW && self.session.editor.is_dirty()
+    }
+
+    fn show(&mut self, ui: &mut Ui, panel: &str) {
+        if panel == VIEW
+            && let Some(playing) = self.playing
+        {
+            let id = ui.make_persistent_id("game");
+            self.view.measure(ui, ui.available_rect_before_wrap());
+            self.game = playing.show(ui, id, self.picture, self.messages);
+            return;
+        }
+        if panel == VIEW {
+            let seen = self
+                .view
+                .show(ui, self.session, self.viewport, self.commands, self.picture);
+            self.seen = Some(seen);
+            return;
+        }
+        Frame::new().inner_margin(Margin::same(4)).show(ui, |ui| {
+            match panel {
+                OBJECTS => {
+                    let shown = self
+                        .outline
+                        .show(ui, &mut self.session.editor, self.commands);
+                    match shown {
+                        Ok(picked) => self.picked.extend(picked),
+                        Err(error) => self.problems.push(error),
+                    }
+                }
+                FILES => self.file = self.files.show(ui),
+                PROPERTIES => {
+                    let files = &self.files.by_kind;
+                    let picked = self.inspector.show(ui, self.session, self.commands, files);
+                    self.picked.extend(picked);
+                }
+                GROUND => {
+                    let steps = &mut self.inspector.steps;
+                    let files = &self.files.by_kind;
+                    match self.ground.show(ui, self.session, steps, files) {
+                        Ok(used) => self.brush |= used,
+                        Err(error) => self.problems.push(error),
+                    }
+                }
+                MESSAGES => self.messages.show(ui),
+                _ => {}
+            };
+        });
+    }
+}
+
+impl LevelScreen {
+    pub fn new(session: Session) -> Self {
+        Self {
+            session,
+            viewport: Viewport::default(),
+            commands: commands::all(),
+            menus: commands::menus(),
+            palette: CommandPalette::default(),
+            toasts: Toasts::default(),
+            dock: Dock::new("level editor", arrangement()),
+            view: ViewPanel::default(),
+            outline: Outline::default(),
+            inspector: Inspector::default(),
+            ground: Ground::default(),
+            files: ProjectFiles::default(),
+            question: None,
+            told: false,
+            looked: 0.0,
+            framed: false,
+            started: false,
+            under: None,
+            request: None,
+            playing: None,
+            messages: Messages::default(),
+            sound: true,
+            changes: 0,
+            live: false,
+        }
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// For work on the level that does not come from the screen, such as an
+    /// agent's. Its steps can be undone here too.
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
+    /// The camera and the handles, for making the picture.
+    pub fn viewport(&self) -> &Viewport {
+        &self.viewport
+    }
+
+    pub fn viewport_mut(&mut self) -> &mut Viewport {
+        &mut self.viewport
+    }
+
+    /// The game that runs in the place of the 3D view, and for how many
+    /// seconds it has.
+    pub fn game(&self) -> Option<(&Game, f32)> {
+        self.playing.as_ref().map(Playing::game)
+    }
+
+    fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Show the person that something outside of the screen went wrong.
+    pub fn warn(&mut self, problem: impl Into<String>) {
+        self.toasts.push(ToastKind::Warning, problem.into());
+    }
+
+    /// The arrangement of the panels, to keep for the next time.
+    pub fn arrangement(&self) -> String {
+        self.dock.save()
+    }
+
+    pub fn arrange(&mut self, saved: &str) -> Result<(), String> {
+        self.dock.restore(saved, |panel| PANELS.contains(&panel))
+    }
+
+    /// Leave the level, as when the window is closed. Asks about changes
+    /// first. The answer comes as a [`Request`] in a later frame.
+    pub fn leave(&mut self, request: Request) {
+        self.next(Next::Leave(request));
+    }
+
+    /// Show the screen in all the space of `ui`. `picture` comes from a
+    /// [`Stage`]. Without one, the level shows as lines.
+    pub fn show(&mut self, ui: &mut Ui, picture: Option<TextureId>) -> ScreenOutput {
+        let ctx = ui.ctx().clone();
+        self.watch(&ctx);
+        self.refresh();
+        let mut picked = self.shortcuts(&ctx);
+
+        let p = Palette::of(ui);
+        let bar = |y| {
+            Frame::new()
+                .fill(p.bar)
+                .inner_margin(Margin::symmetric(4, y))
+        };
+        Panel::top("level menu").frame(bar(2)).show(ui, |ui| {
+            picked.extend(menu_bar(ui, &mut self.commands, &self.menus));
+        });
+        Panel::top("level tools").frame(bar(1)).show(ui, |ui| {
+            let items = &commands::TOOLBAR;
+            picked.extend(toolbar(ui, "Tools", &mut self.commands, items));
+        });
+        Panel::bottom("level status").frame(bar(3)).show(ui, |ui| {
+            let text = self.status();
+            ui.label(RichText::new(text).color(p.text_weak));
+        });
+
+        let mut panels = Panels {
+            session: &mut self.session,
+            viewport: &mut self.viewport,
+            commands: &mut self.commands,
+            view: &mut self.view,
+            outline: &mut self.outline,
+            inspector: &mut self.inspector,
+            ground: &mut self.ground,
+            files: &mut self.files,
+            picture,
+            picked,
+            file: None,
+            problems: Vec::new(),
+            brush: false,
+            seen: None,
+            playing: &mut self.playing,
+            messages: &mut self.messages,
+            game: Ok(true),
+        };
+        CentralPanel::default()
+            .frame(Frame::new().fill(p.window))
+            .show(ui, |ui| {
+                self.dock.show(ui, &mut panels);
+            });
+        let Panels {
+            mut picked,
+            file,
+            problems,
+            brush,
+            seen,
+            game,
+            ..
+        } = panels;
+        match game {
+            Ok(true) => {}
+            Ok(false) => self.stop(),
+            Err(error) => {
+                self.messages.add(LogLevel::Error, error);
+                self.stop();
+            }
+        }
+        if let Some(first) = self.messages.take_errors().first() {
+            let line = first.lines().next().unwrap_or_default();
+            self.toasts.push(ToastKind::Error, line);
+            self.dock.open(MESSAGES);
+        }
+        let live = self.session.editor.dragging() || self.session.editor.stroking();
+        if std::mem::replace(&mut self.live, live) || live {
+            self.changes += 1;
+        }
+        for problem in problems {
+            self.complain(&problem);
+        }
+        let mut out = ScreenOutput {
+            picture: self.view.pixels,
+            ..ScreenOutput::default()
+        };
+        if let Some(seen) = seen {
+            picked.extend(seen.picked);
+            for problem in &seen.problems {
+                self.complain(problem);
+            }
+            out.ground = seen.ground;
+            self.under = seen.under;
+            if !self.framed && self.session.loading() == 0 {
+                self.framed = true;
+                self.viewport
+                    .frame(&self.session.editor, self.session.shapes());
+            }
+        }
+        if brush {
+            self.viewport.sculpt = Some(self.ground.brush());
+        }
+        match file {
+            Some(Pick::Open(path)) => self.next(Next::Leave(Request::Open(path))),
+            Some(Pick::Place(path)) => {
+                let at = self.viewport.camera.pivot;
+                let done = self.session.place(&path, at).map(|_| ());
+                self.report(done);
+            }
+            None => {}
+        }
+
+        picked.extend(self.palette.show(&ctx, &mut self.commands));
+        picked.extend(self.toasts.show(&ctx));
+        for id in picked {
+            self.run(id, &ctx);
+        }
+        self.ask(&ctx);
+        out.request = self.request.take();
+        out
+    }
+
+    /// Notice what happened outside: files that finished loading, new files
+    /// and changes of the level by other programs.
+    fn watch(&mut self, ctx: &Context) {
+        if !std::mem::replace(&mut self.started, true) {
+            self.files.rescan(ctx, self.session.root());
+        }
+        if self.session.update() {
+            self.changes += 1;
+        }
+        self.files.update();
+        if self.session.loading() > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        let (time, focused, came_back) = ctx.input(|input| {
+            let came_back = input
+                .events
+                .contains(&studio_ui::egui::Event::WindowFocused(true));
+            (input.time, input.focused, came_back)
+        });
+        if came_back {
+            self.files.rescan(ctx, self.session.root());
+        }
+        if focused && (came_back || time - self.looked > LOOK) {
+            self.looked = time;
+            if !self.told && self.question.is_none() && self.session.changed_outside() {
+                self.told = true;
+                self.question = Some(Question::Changed);
+            }
+        }
+    }
+
+    /// Make the commands say what they would do now.
+    fn refresh(&mut self) {
+        let Self {
+            session,
+            viewport,
+            commands,
+            view,
+            playing,
+            ..
+        } = self;
+        let editor = &session.editor;
+        let mut set = |id: &str, enabled: bool, checked: Option<bool>| {
+            if let Some(command) = commands.get_mut(id) {
+                command.enabled = enabled;
+                command.checked = checked.or(command.checked);
+            }
+        };
+        let chosen = editor.selection();
+        let any = !chosen.is_empty();
+        let own = any && chosen.iter().all(|&id| id <= MAX_AUTHORED_ENTITY_ID);
+        let one = chosen.iter().next().copied().filter(|_| chosen.len() == 1);
+        let copy = one.is_some_and(|id| editor.prefab_of(id).is_some());
+        for (id, enabled) in [
+            ("undo", editor.undo_label().is_some()),
+            ("redo", editor.redo_label().is_some()),
+            ("delete", own),
+            ("duplicate", any),
+            ("group", own),
+            ("to_top", own),
+            ("prefab_make", one.is_some() && own && !copy),
+            ("prefab_reset", copy),
+            ("prefab_unpack", copy),
+            ("reload", session.path().exists()),
+            ("add_ground", editor.level().terrain.is_none()),
+            ("step", playing.as_ref().is_some_and(|game| game.paused)),
+        ] {
+            set(id, enabled, None);
+        }
+        let brush = viewport.sculpt.is_some();
+        let mode = |mode| Some(!brush && viewport.gizmo.mode == mode);
+        for (id, checked) in [
+            ("move", mode(Mode::Move)),
+            ("rotate", mode(Mode::Rotate)),
+            ("scale", mode(Mode::Scale)),
+            ("ground", Some(brush)),
+            ("local", Some(viewport.gizmo.space == Space::Local)),
+            ("snap", Some(viewport.snapping)),
+            ("flat", Some(viewport.camera.orthographic)),
+            ("grid", Some(view.grid)),
+            ("colliders", Some(view.all_colliders)),
+        ] {
+            set(id, true, checked);
+        }
+        let paused = playing.as_ref().is_some_and(|game| game.paused);
+        set("pause", playing.is_some(), Some(paused));
+        if let Some(command) = commands.get_mut("play") {
+            (command.title, command.icon) = match playing {
+                Some(_) => ("Stop".to_owned(), Some(Icon::Stop)),
+                None => ("Play".to_owned(), Some(Icon::Play)),
+            };
+        }
+        for (id, name, step) in [
+            ("undo", "Undo", editor.undo_label()),
+            ("redo", "Redo", editor.redo_label()),
+        ] {
+            if let Some(command) = commands.get_mut(id) {
+                command.title = step.map_or(name.to_owned(), |step| format!("{name} {step}"));
+            }
+        }
+    }
+
+    /// Commands whose keys were pressed. Letters belong to the camera while
+    /// it flies, and to a list that is searched by typing.
+    fn shortcuts(&mut self, ctx: &Context) -> Vec<&'static str> {
+        if self.question.is_some() || self.palette.is_open() {
+            return Vec::new();
+        }
+        let focus = ctx.memory(|memory| memory.focused());
+        let on = |id: Option<studio_ui::Id>| id.is_some() && focus == id;
+        let flying = self.view.takes_letters(&self.viewport);
+        let letters = !flying && !on(self.outline.id) && !on(self.files.id);
+        // The game has the keyboard, apart from what stops it.
+        let game = self.playing.as_ref().is_some_and(|game| game.focused);
+        // Delete in the list of files must not delete objects.
+        let delete = !on(self.files.id);
+        let mut off = Vec::new();
+        let plain: Vec<&'static str> = (self.commands.iter())
+            .filter(|command| {
+                let Some(shortcut) = command.shortcut.filter(|_| command.enabled) else {
+                    return false;
+                };
+                let held = shortcut.modifiers;
+                let typed = shortcut.key.name().chars().count() == 1;
+                let types = typed && !(held.ctrl || held.command || held.alt);
+                (game && !commands::PLAY.contains(&command.id))
+                    || (types && !letters)
+                    || (command.id == "delete" && !delete)
+            })
+            .map(|command| command.id)
+            .collect();
+        for id in plain {
+            if let Some(command) = self.commands.get_mut(id) {
+                command.enabled = false;
+                off.push(id);
+            }
+        }
+        let pressed = self.commands.take_shortcuts(ctx);
+        for id in off {
+            if let Some(command) = self.commands.get_mut(id) {
+                command.enabled = true;
+            }
+        }
+        pressed
+    }
+
+    fn status(&self) -> String {
+        let editor = &self.session.editor;
+        let chosen = editor.selection();
+        let mut parts = vec![match (chosen.len(), chosen.first()) {
+            (1, Some(&id)) => editor.name(id).unwrap_or("Unnamed").to_owned(),
+            (0, _) => format!("{} objects", editor.level().entities.len()),
+            (many, _) => format!("{many} selected"),
+        }];
+        if let Some(at) = self.under {
+            parts.push(format!("{:.2}, {:.2}, {:.2} m", at.x, at.y, at.z));
+        }
+        match self.session.loading() {
+            0 => {}
+            1 => parts.push("reading 1 file".to_owned()),
+            many => parts.push(format!("reading {many} files")),
+        }
+        match self.session.problems().len() {
+            0 => {}
+            1 => parts.push("1 file has a problem".to_owned()),
+            many => parts.push(format!("{many} files have problems")),
+        }
+        if self.files.scanning() {
+            parts.push("looking for files".to_owned());
+        }
+        parts.join("   ·   ")
+    }
+
+    fn complain(&mut self, error: &EditError) {
+        self.toasts.push(ToastKind::Error, error.to_string());
+    }
+
+    fn report(&mut self, done: Result<(), EditError>) {
+        if let Err(error) = done {
+            self.complain(&error);
+        }
+    }
+
+    // --- Commands ----------------------------------------------------------
+
+    fn run(&mut self, id: &'static str, ctx: &Context) {
+        let done = self.command(id, ctx);
+        self.report(done);
+    }
+
+    fn command(&mut self, id: &'static str, ctx: &Context) -> Result<(), EditError> {
+        let editor = &mut self.session.editor;
+        match id {
+            "save" => self.save(None),
+            "save_as" => {
+                let name = self.session.path().file_name();
+                self.question = Some(Question::SaveAs {
+                    name: name.unwrap_or_default().to_string_lossy().into_owned(),
+                    problem: None,
+                });
+            }
+            "reload" => self.next(Next::Reload),
+            "open" => self.request = Some(Request::Choose),
+            "close" => self.next(Next::Leave(Request::Close)),
+            "quit" => self.next(Next::Leave(Request::Quit)),
+            "undo" => {
+                editor.undo();
+            }
+            "redo" => {
+                editor.redo();
+            }
+            "duplicate" => {
+                editor.duplicate_selected()?;
+            }
+            "delete" => {
+                editor.delete_selected()?;
+            }
+            "select_all" => {
+                let all: Vec<u64> = editor.level().entities.keys().copied().collect();
+                editor.select(all);
+            }
+            "select_none" => editor.select([]),
+            "group" => {
+                editor.group_selected("Group")?;
+            }
+            "to_top" => editor.reparent_selected(None)?,
+            "prefab_make" => {
+                let id = editor.selection().first().copied().unwrap_or(0);
+                let name = prefab_name(editor.name(id).unwrap_or_default());
+                self.question = Some(Question::Prefab {
+                    name,
+                    problem: None,
+                });
+            }
+            "prefab_reset" | "prefab_unpack" => {
+                if let Some(&copy) = editor.selection().first() {
+                    if id == "prefab_reset" {
+                        editor.reset_to_prefab(copy)?;
+                    } else {
+                        editor.unpack_prefab(copy)?;
+                    }
+                }
+            }
+            "add_ground" => ground::create(editor)?,
+            _ if id.starts_with("add_") => {
+                let mut entity = new_object(id);
+                entity.transform.translation = Vec3::from(self.viewport.camera.pivot);
+                editor.add(entity)?;
+            }
+            _ if id.starts_with("part_") => inspector::add_part(editor, id)?,
+            "move" | "rotate" | "scale" => {
+                self.viewport.sculpt = None;
+                self.viewport.gizmo.mode = match id {
+                    "move" => Mode::Move,
+                    "rotate" => Mode::Rotate,
+                    _ => Mode::Scale,
+                };
+            }
+            "ground" => {
+                if self.viewport.sculpt.take().is_none() {
+                    self.viewport.sculpt = Some(self.ground.brush());
+                    self.dock.open(GROUND);
+                }
+            }
+            "local" => {
+                let space = &mut self.viewport.gizmo.space;
+                *space = match space {
+                    Space::Local => Space::World,
+                    Space::World => Space::Local,
+                };
+            }
+            "snap" => self.viewport.snapping ^= true,
+            "grid" => self.view.grid ^= true,
+            "colliders" => self.view.all_colliders ^= true,
+            "flat" => self.viewport.camera.orthographic ^= true,
+            "frame" => {
+                let shapes = self.session.shapes();
+                self.viewport.frame(&self.session.editor, shapes);
+            }
+            "front" => self.viewport.camera.stand(Side::Front),
+            "back" => self.viewport.camera.stand(Side::Back),
+            "left" => self.viewport.camera.stand(Side::Left),
+            "right" => self.viewport.camera.stand(Side::Right),
+            "top" => self.viewport.camera.stand(Side::Top),
+            "bottom" => self.viewport.camera.stand(Side::Bottom),
+            "panels" => self.dock.set_layout(arrangement()),
+            "panel_objects" => self.dock.open(OBJECTS),
+            "panel_files" => self.dock.open(FILES),
+            "panel_properties" => self.dock.open(PROPERTIES),
+            "panel_ground" => self.dock.open(GROUND),
+            "rescan" => self.files.rescan(ctx, self.session.root()),
+            "palette" => self.palette.open(),
+            "panel_messages" => self.dock.open(MESSAGES),
+            "play" if self.playing.is_some() => self.stop(),
+            "play" => self.play(),
+            "pause" => {
+                if let Some(game) = &mut self.playing {
+                    game.paused ^= true;
+                }
+            }
+            "step" => {
+                if let Some(game) = &mut self.playing {
+                    game.one_step = true;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Run the level as it is now, saved or not.
+    fn play(&mut self) {
+        self.viewport.cancel(&mut self.session.editor);
+        self.messages.clear();
+        let session = &mut self.session;
+        match Playing::start(session, self.sound, &mut self.messages) {
+            Ok(game) => {
+                self.playing = Some(game);
+                self.dock.open(VIEW);
+            }
+            Err(error) => self.messages.add(LogLevel::Error, error),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.playing = None;
+        // The renderer has the game's level now.
+        self.changes += 1;
+    }
+
+    fn save(&mut self, next: Option<Next>) {
+        if self.session.changed_outside() && self.session.path().exists() {
+            self.question = Some(Question::Replace(next));
+        } else {
+            self.write(false, next);
+        }
+    }
+
+    fn write(&mut self, replace: bool, next: Option<Next>) {
+        match self.session.save(replace) {
+            Ok(()) => {
+                self.told = false;
+                match next {
+                    Some(next) => self.go(next),
+                    None => self.toasts.push(ToastKind::Success, "Saved"),
+                }
+            }
+            Err(error) => self.complain(&error),
+        }
+    }
+
+    /// Do something that forgets the level, after asking about changes.
+    fn next(&mut self, next: Next) {
+        if self.session.editor.is_dirty() {
+            self.question = Some(Question::Unsaved(next));
+        } else {
+            self.go(next);
+        }
+    }
+
+    fn go(&mut self, next: Next) {
+        self.stop();
+        match next {
+            Next::Leave(request) => self.request = Some(request),
+            Next::Reload => {
+                self.viewport.cancel(&mut self.session.editor);
+                let done = self.session.reload();
+                self.told = false;
+                self.outline.reset();
+                self.inspector.reset();
+                self.report(done);
+            }
+        }
+    }
+
+    // --- Questions ---------------------------------------------------------
+
+    fn ask(&mut self, ctx: &Context) {
+        let Some(question) = self.question.take() else {
+            return;
+        };
+        let level = file_name(self.session.path());
+        match question {
+            Question::Unsaved(next) => {
+                let title = format!("Save the changes to {level}?");
+                let answer = Dialog::new(&title, &["Cancel", "Don't Save", "Save"])
+                    .show(ctx, |ui| ui_text(ui, "They are lost otherwise."));
+                match answer {
+                    None => self.question = Some(Question::Unsaved(next)),
+                    Some(Answer::Button(2)) => self.save(Some(next)),
+                    Some(Answer::Button(1)) => self.go(next),
+                    Some(_) => {}
+                }
+            }
+            Question::Changed => {
+                let title = format!("{level} was changed by another program");
+                let lost = if self.session.editor.is_dirty() {
+                    "Reading it again gives up your own unsaved changes."
+                } else {
+                    "Read it again to see the changes."
+                };
+                let answer = Dialog::new(&title, &["Keep Mine", "Read Again"])
+                    .show(ctx, |ui| ui_text(ui, lost));
+                match answer {
+                    None => self.question = Some(Question::Changed),
+                    Some(Answer::Button(1)) => self.go(Next::Reload),
+                    Some(_) => {}
+                }
+            }
+            Question::Replace(next) => {
+                let title = format!("Replace {level}?");
+                let answer = Dialog::new(&title, &["Cancel", "Replace"]).show(ctx, |ui| {
+                    let text = "Another program changed the file since it was opened. \
+                                Saving now gives up those changes.";
+                    ui_text(ui, text);
+                });
+                match answer {
+                    None => self.question = Some(Question::Replace(next)),
+                    Some(Answer::Button(1)) => self.write(true, next),
+                    Some(_) => {}
+                }
+            }
+            Question::SaveAs { mut name, problem } => {
+                let there = self.beside(&name).exists();
+                let main = if there { "Replace" } else { "Save" };
+                let answer = Dialog::new("Save Level As", &["Cancel", main])
+                    .main_enabled(!name.trim().is_empty())
+                    .show(ctx, |ui| {
+                        let _ = TextField::new("File name").show(ui, &mut name);
+                        if there {
+                            ui_text(ui, "There is already a file with this name.");
+                        }
+                        complaint(ui, problem.as_deref());
+                    });
+                match answer {
+                    None => self.question = Some(Question::SaveAs { name, problem }),
+                    Some(Answer::Button(1)) => {
+                        let path = self.beside(&name);
+                        match self.session.save_as(&path, there) {
+                            Ok(()) => {
+                                self.told = false;
+                                self.toasts.push(ToastKind::Success, "Saved");
+                                self.files.rescan(ctx, self.session.root());
+                            }
+                            Err(error) => {
+                                let problem = Some(error.to_string());
+                                self.question = Some(Question::SaveAs { name, problem });
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            Question::Prefab { mut name, problem } => {
+                let answer = Dialog::new("Make Prefab", &["Cancel", "Make Prefab"])
+                    .main_enabled(!name.trim().is_empty())
+                    .show(ctx, |ui| {
+                        let text = "The selection becomes a prefab, and a copy of it takes \
+                                    its place.";
+                        ui_text(ui, text);
+                        let _ = TextField::new("Prefab name").show(ui, &mut name);
+                        complaint(ui, problem.as_deref());
+                    });
+                let id = self.session.editor.selection().first().copied();
+                match (answer, id) {
+                    (None, _) => self.question = Some(Question::Prefab { name, problem }),
+                    (Some(Answer::Button(1)), Some(id)) => {
+                        let made = self.session.editor.make_prefab(id, name.trim());
+                        if let Err(error) = made {
+                            let problem = Some(error.to_string());
+                            self.question = Some(Question::Prefab { name, problem });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The path of a level file in the same folder as this one.
+    fn beside(&self, name: &str) -> PathBuf {
+        let mut path = self.session.path().with_file_name(name.trim());
+        if path.extension().is_none() {
+            path.set_extension("bslevel");
+        }
+        path
+    }
+}
+
+fn ui_text(ui: &mut Ui, text: &str) {
+    ui.label(text);
+}
+
+fn complaint(ui: &mut Ui, problem: Option<&str>) {
+    if let Some(problem) = problem {
+        let color = Palette::of(ui).error;
+        ui.label(RichText::new(problem).color(color));
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
+/// A name that prefabs may have, close to that of the object.
+fn prefab_name(object: &str) -> String {
+    let mut name: String = (object.trim().chars())
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        name.insert_str(0, "prefab_");
+    }
+    name
+}
+
+/// What the Create menu makes.
+fn new_object(id: &str) -> Entity {
+    let mut parts = Components::default();
+    let name = match id {
+        "add_start" => {
+            parts.spawn = Some("player".to_owned());
+            "Player Start"
+        }
+        "add_wall" => {
+            parts.collider = Some(Collider::new(Shape::Box([2.0; 3]), Body::Static));
+            "Blocking Box"
+        }
+        "add_zone" => {
+            parts.collider = Some(Collider::new(Shape::Box([2.0; 3]), Body::Sensor));
+            "Trigger Zone"
+        }
+        "add_lamp" => {
+            parts.light = Some(inspector::lamp());
+            "Point Light"
+        }
+        "add_spot" => {
+            parts.light = Some(Light {
+                kind: inspector::spot(15.0),
+                ..inspector::lamp()
+            });
+            "Spot Light"
+        }
+        "add_sun" => {
+            parts.light = Some(Light {
+                kind: LightKind::Directional,
+                intensity: 3.0,
+                shadows: true,
+                ..inspector::lamp()
+            });
+            "Directional Light"
+        }
+        "add_camera" => {
+            parts.camera = Some(inspector::CAMERA);
+            "Camera"
+        }
+        _ => "Object",
+    };
+    Entity::new(name, parts)
+}

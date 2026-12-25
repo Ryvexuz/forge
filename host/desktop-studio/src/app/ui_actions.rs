@@ -560,6 +560,17 @@ impl DesktopStudioApp {
                 }
                 self.start_dev_cargo(repo_root, dev_jobs::DevCargoKind::Clippy)?;
             }
+            ModeUiAction::DevDeadCode => {
+                let Some((_, repo_root)) = resolve_forge_and_repo_roots() else {
+                    return Err("could not locate repository root for dead code".to_string());
+                };
+                // Reported lines come from disk, so the editor must match it.
+                self.workspace.interactive.dev.require_clean_buffers()?;
+                if self.workspace.interactive.dev.crates.is_empty() {
+                    let _ = self.scan_dev_workspace()?;
+                }
+                self.start_dev_cargo(repo_root, dev_jobs::DevCargoKind::DeadCode)?;
+            }
             ModeUiAction::DevToggleEdit => {
                 self.workspace.interactive.dev.toggle_editing();
                 self.mode_status = if self.workspace.interactive.dev.editing {
@@ -602,10 +613,14 @@ impl DesktopStudioApp {
             ModeUiAction::AudioAdjustBpm(delta) => self.ui_audio_adjust_bpm(delta)?,
             ModeUiAction::AudioToggleMute(track) => self.ui_audio_toggle_mute(track)?,
             ModeUiAction::AudioSelectNextTrack => self.ui_audio_select_next_track()?,
-            ModeUiAction::AudioAdjustSelectedGain(delta) => self.ui_audio_adjust_selected_gain(delta)?,
+            ModeUiAction::AudioAdjustSelectedGain(delta) => {
+                self.ui_audio_adjust_selected_gain(delta)?
+            }
             ModeUiAction::AudioCycleMasterFx => self.ui_audio_cycle_master_fx()?,
             ModeUiAction::AudioToggleStereo => self.ui_audio_toggle_stereo()?,
-            ModeUiAction::AudioToggleStep { track, step } => self.ui_audio_toggle_step(track, step)?,
+            ModeUiAction::AudioToggleStep { track, step } => {
+                self.ui_audio_toggle_step(track, step)?
+            }
             ModeUiAction::AudioPublishWav => self.ui_audio_publish_wav()?,
             ModeUiAction::MediaOpenCut
             | ModeUiAction::MediaCloseCut

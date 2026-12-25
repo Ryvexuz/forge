@@ -1,0 +1,169 @@
+//! The list of objects, with children below their parents.
+
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
+
+use game_editor::level_edit::{EditError, Icon as Mark, LevelEditor};
+use live_link::level_document::MAX_AUTHORED_ENTITY_ID;
+use studio_ui::controls::menu::context_menu;
+use studio_ui::controls::tree::{Tree, TreeChange, TreeSource, TreeState};
+use studio_ui::{CommandSet, Icon, Id, Ui};
+
+use crate::commands;
+
+/// How one kind of object shows, in the list and in the view.
+pub fn icon(mark: Mark) -> Icon {
+    match mark {
+        Mark::Sun | Mark::Spot | Mark::Lamp => Icon::Light,
+        Mark::Camera => Icon::Camera,
+        Mark::Effect => Icon::Sparks,
+        Mark::Sound => Icon::Sound,
+        Mark::Spawn => Icon::Flag,
+        Mark::Trigger | Mark::Collider => Icon::Zone,
+        Mark::Empty => Icon::Folder,
+    }
+}
+
+/// Who is below whom, so that rows need no search through the level.
+#[derive(Default)]
+struct Nodes {
+    /// The level these were made from.
+    revision: Option<u64>,
+    version: u64,
+    children: HashMap<Option<u64>, Vec<u64>>,
+}
+
+impl Nodes {
+    fn update(&mut self, editor: &LevelEditor) {
+        if self.revision.replace(editor.revision()) == Some(editor.revision()) {
+            return;
+        }
+        self.version += 1;
+        self.children.clear();
+        for id in editor.objects() {
+            let below = self.children.entry(editor.parent(id)).or_default();
+            below.push(id);
+        }
+        for below in self.children.values_mut() {
+            below.sort_unstable();
+        }
+    }
+}
+
+struct Source<'a> {
+    nodes: &'a Nodes,
+    editor: &'a LevelEditor,
+}
+
+fn authored(id: u64) -> bool {
+    id <= MAX_AUTHORED_ENTITY_ID
+}
+
+impl TreeSource for Source<'_> {
+    type Key = u64;
+
+    fn revision(&self) -> u64 {
+        self.nodes.version
+    }
+    fn children(&self, parent: Option<u64>, out: &mut Vec<u64>) {
+        out.extend(self.nodes.children.get(&parent).into_iter().flatten());
+    }
+    fn has_children(&self, key: u64) -> bool {
+        self.nodes.children.contains_key(&Some(key))
+    }
+    fn parent(&self, key: u64) -> Option<u64> {
+        self.editor.parent(key)
+    }
+    fn contains(&self, key: u64) -> bool {
+        self.editor.exists(key)
+    }
+    fn label(&self, key: u64) -> Cow<'_, str> {
+        match self.editor.name(key) {
+            Some("") | None => "Unnamed".into(),
+            Some(name) => name.into(),
+        }
+    }
+    fn icon(&self, key: u64) -> Option<Icon> {
+        Some(if self.editor.prefab_of(key).is_some() {
+            Icon::Object
+        } else if self.editor.model(key).is_some() {
+            Icon::Mesh
+        } else {
+            icon(self.editor.icon(key))
+        })
+    }
+    // Parts of a prefab copy belong to the prefab.
+    fn can_rename(&self, key: u64) -> bool {
+        authored(key)
+    }
+    fn can_move(&self, key: u64) -> bool {
+        authored(key)
+    }
+    fn can_delete(&self, key: u64) -> bool {
+        authored(key)
+    }
+    fn accepts(&self, parent: Option<u64>, items: &[u64]) -> bool {
+        // Objects show in the order of their ids, so a new place among the
+        // same siblings would change nothing.
+        parent.is_none_or(authored) && items.iter().any(|&id| self.editor.parent(id) != parent)
+    }
+}
+
+#[derive(Default)]
+pub struct Outline {
+    nodes: Nodes,
+    tree: TreeState<u64>,
+    /// The selection that the tree shows.
+    shown: BTreeSet<u64>,
+    /// The tree as a control, to know whether it has the keyboard.
+    pub id: Option<Id>,
+}
+
+impl Outline {
+    /// Call this when another level is open.
+    pub fn reset(&mut self) {
+        self.nodes.revision = None;
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        editor: &mut LevelEditor,
+        commands: &mut CommandSet,
+    ) -> Result<Option<&'static str>, EditError> {
+        self.nodes.update(editor);
+        let source = Source {
+            nodes: &self.nodes,
+            editor,
+        };
+        if *editor.selection() != self.shown {
+            self.shown.clone_from(editor.selection());
+            self.tree.select_all(&source, self.shown.iter().copied());
+        }
+        let out = Tree::new("Objects")
+            .empty_text("Drag a file into the view, or use Create")
+            .show(ui, &mut self.tree, &source);
+        self.id = Some(out.response.id);
+        if out.selection_changed {
+            editor.select(self.tree.selected());
+            self.shown.clone_from(editor.selection());
+        }
+        let mut picked = context_menu(&out.response, commands, &commands::on_objects());
+        if out.activated.is_some() {
+            picked = Some("frame");
+        }
+        match out.change {
+            Some(TreeChange::Rename { key, name }) => editor.rename(key, &name)?,
+            Some(TreeChange::Move { keys, parent, .. }) => {
+                editor.select(keys);
+                editor.reparent_selected(parent)?;
+            }
+            Some(TreeChange::Delete { keys }) => {
+                editor.select(keys);
+                editor.delete_selected()?;
+            }
+            None => {}
+        }
+        Ok(picked)
+    }
+}

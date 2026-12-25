@@ -248,6 +248,7 @@ pub struct DevIntelSnapshot {
     pub total_definitions: usize,
     pub total_references: usize,
     pub call_edge_sources: usize,
+    /// An estimate from matching names. No compiler checked it.
     pub dead_function_count: usize,
     pub symbol_results: Vec<SymbolQueryResult>,
     pub profiler: ProfilerReport,
@@ -636,7 +637,7 @@ fn format_summary_text(snap: &DevIntelSnapshot) -> String {
         SCHEMA_VERSION, snap.project_name
     ));
     lines.push(format!(
-        "CodeIntel: files={} defs={} refs={} call_sources={} dead_fns={}",
+        "CodeIntel: files={} defs={} refs={} call_sources={} unreached_fns_by_name={}",
         snap.file_count,
         snap.total_definitions,
         snap.total_references,

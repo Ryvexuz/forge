@@ -37,3 +37,20 @@ With the SDK configured, `cargo test -p window-input` uses SDL's dummy video
 driver. Run `cargo test -p window-input --test linux_live_window` separately
 on a live Wayland or X11 desktop. Select the driver with `SDL_VIDEO_DRIVER`.
 The X11 test requires `xdotool` on PATH and injects a key and a click.
+
+## Interface windows
+
+`ui_window::UiWindow` is the window for interfaces, on Linux and Windows. It can
+be resized and reports the screen's scale. It takes full text entry with input
+methods, reads and writes text and pictures on the clipboard, sets the pointer
+shape and accepts dropped files. `Waker` ends a wait from another thread.
+
+Its events are ordinary `InputEvent`s, so they can be logged and read back. The
+new kinds (modifiers, text, composition, wheel, pinch, focus, scale, pointer
+left, extra buttons, files) have their own tags; logs written before them still
+read the same.
+
+Differences between the systems:
+
+- Windows reports dragged files only when they are dropped, not while they hover.
+- Wayland does not tell where a window is and ignores requests to move it.

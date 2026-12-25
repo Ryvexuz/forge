@@ -2,6 +2,7 @@
 //! paired with deterministic CPU references for cross-backend parity checks.
 
 pub mod compute_rt;
+pub mod flat;
 pub mod nedo_compute;
 mod offscreen;
 pub mod presenter;
@@ -592,6 +593,8 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     pub features: wgpu::Features,
     pub limits: wgpu::Limits,
+    /// Why the device was lost, from the one callback a device has.
+    lost: Arc<Mutex<Option<String>>>,
 }
 
 impl Drop for GpuContext {
@@ -905,6 +908,12 @@ impl GpuContext {
             trace: wgpu::Trace::Off,
         }))
         .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
+        let lost = Arc::new(Mutex::new(None));
+        let seen = lost.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            let mut slot = seen.lock().unwrap_or_else(|e| e.into_inner());
+            slot.get_or_insert(format!("{reason:?}: {message}"));
+        });
 
         GPU_CONTEXTS_CREATED.fetch_add(1, Ordering::Relaxed);
         let ctx = Self {
@@ -916,6 +925,7 @@ impl GpuContext {
             queue,
             features,
             limits,
+            lost,
         };
         // Report the device actually opened, which can differ from the request.
         if std::env::var_os("FORGE_REPORT_ADAPTER").is_some() {
@@ -927,6 +937,24 @@ impl GpuContext {
             );
         }
         Ok((ctx, surface))
+    }
+
+    /// Why the device was lost, once it is. Nothing can be drawn on it any more, and everything
+    /// that was on it is gone. The context keeps the device's lost callback for itself, so any
+    /// number of renderers on one device can ask here.
+    #[must_use]
+    pub fn lost(&self) -> Option<String> {
+        self.lost.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Gives the device up on purpose, for example when it runs but no longer draws properly.
+    /// Everything that watches [`Self::lost`] then recovers as if the driver had failed.
+    pub fn give_up(&self, reason: &str) {
+        self.lost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(reason.into());
+        self.device.destroy();
     }
 
     #[must_use]
@@ -1019,6 +1047,7 @@ pub fn shared_context_with(options: GpuContextOptions) -> Result<Arc<GpuContext>
     cache.retain(|w| w.strong_count() > 0);
     for weak in cache.iter() {
         if let Some(ctx) = weak.upgrade()
+            && ctx.lost().is_none()
             && context_matches_options(&ctx, &options)
         {
             return Ok(ctx);

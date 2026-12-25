@@ -95,6 +95,8 @@ pub struct WorldSettings {
     pub size: [f32; 3],
     /// Metres per second squared.
     pub gravity: [f32; 3],
+    /// Metres per second. It carries smoke and other particles along.
+    pub wind: [f32; 3],
     pub sky: Sky,
     pub sun: Option<Sun>,
     pub fog: Option<Fog>,
@@ -106,6 +108,7 @@ impl Default for WorldSettings {
         Self {
             size: [100.0, 100.0, 100.0],
             gravity: [0.0, -9.81, 0.0],
+            wind: [0.0; 3],
             sky: Sky::default(),
             sun: Some(Sun::default()),
             fog: None,
@@ -338,7 +341,9 @@ pub enum ComponentKind {
     Model,
     Collider,
     Light,
+    Effect,
     Sound,
+    Reverb,
     Camera,
     Spawn,
     Script,
@@ -347,11 +352,13 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Model,
         Self::Collider,
         Self::Light,
+        Self::Effect,
         Self::Sound,
+        Self::Reverb,
         Self::Camera,
         Self::Spawn,
         Self::Script,
@@ -364,7 +371,9 @@ impl ComponentKind {
             Self::Model => "model",
             Self::Collider => "collider",
             Self::Light => "light",
+            Self::Effect => "effect",
             Self::Sound => "sound",
+            Self::Reverb => "reverb",
             Self::Camera => "camera",
             Self::Spawn => "spawn",
             Self::Script => "script",
@@ -379,7 +388,9 @@ pub struct Components {
     pub model: Option<Model>,
     pub collider: Option<Collider>,
     pub light: Option<Light>,
+    pub effect: Option<Effect>,
     pub sound: Option<Sound>,
+    pub reverb: Option<ReverbZone>,
     pub camera: Option<Camera>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,
@@ -392,8 +403,16 @@ pub struct Components {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub asset: String,
-    /// Clip of the model to play from the start.
-    pub animation: Option<String>,
+    /// How it moves from the start.
+    pub animation: Option<Animation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Animation {
+    /// A clip of the model, over and over.
+    Clip(String),
+    /// An animation graph from the asset table. Scripts give it its values.
+    Graph(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -476,15 +495,83 @@ pub enum LightKind {
     },
 }
 
+/// Particles that come from here from the start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Effect {
+    pub asset: String,
+    /// Changes to the effect in this place. 1 leaves everything as it is.
+    pub amount: f32,
+    pub size: f32,
+    pub speed: f32,
+    /// Linear red, green and blue, and opacity.
+    pub tint: [f32; 4],
+}
+
+impl Effect {
+    pub fn new(asset: impl Into<String>) -> Self {
+        Self {
+            asset: asset.into(),
+            amount: 1.0,
+            size: 1.0,
+            speed: 1.0,
+            tint: [1.0; 4],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sound {
+    /// Sound asset name, event name in a sound bank, or bank asset name when `event` is set.
     pub asset: String,
+    /// Event name inside the sound bank named by `asset`.
+    pub event: Option<String>,
     pub volume: f32,
     pub pitch: f32,
     /// Distance in metres at which it falls silent. Zero plays it everywhere.
     pub range: f32,
     pub looping: bool,
     pub autoplay: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReverbShape {
+    Sphere {
+        radius: f32,
+    },
+    /// Full side lengths in metres.
+    Box([f32; 3]),
+}
+
+/// Environmental reverb room/zone picked up by the listener.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReverbZone {
+    pub shape: ReverbShape,
+    /// Higher priority wins when zones overlap.
+    pub priority: i32,
+    /// Fade distance in metres outside the zone boundary.
+    pub fade: f32,
+    /// RT60 decay time in seconds.
+    pub decay: f32,
+    /// High-frequency damping (`0..=1`).
+    pub damping: f32,
+    /// Wet return mix (`0..=1`).
+    pub wet: f32,
+    /// Extra reverb send for voices inside the zone (`0..=1`).
+    pub send: f32,
+}
+
+impl Default for ReverbZone {
+    fn default() -> Self {
+        Self {
+            shape: ReverbShape::Box([10.0, 4.0, 10.0]),
+            priority: 0,
+            fade: 2.0,
+            decay: 2.0,
+            damping: 0.35,
+            wet: 0.35,
+            send: 0.5,
+        }
+    }
 }
 
 /// Looks along the entity's -Z axis, as in glTF.

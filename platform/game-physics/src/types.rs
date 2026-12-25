@@ -78,6 +78,15 @@ pub enum Shape {
         vertices: Vec<Vec3>,
         indices: Vec<[u32; 3]>,
     },
+    /// Ground given by heights on a regular grid, centred on the body. Static
+    /// bodies only.
+    Heightfield {
+        /// `columns` values along x for each of the rows along z.
+        heights: Vec<f32>,
+        columns: usize,
+        /// Extent along x, factor on the heights, extent along z.
+        size: Vec3,
+    },
     /// Several shapes rigidly joined, each placed in the body's space.
     Compound(Vec<(Vec3, Quat, Shape)>),
 }
@@ -115,6 +124,8 @@ pub struct BodySpec {
     pub can_sleep: bool,
     /// Sweep the body each step so it cannot pass through thin geometry.
     pub continuous: bool,
+    /// World axes (x, y, z) a dynamic body may not turn about.
+    pub locked_rotation: [bool; 3],
     pub gravity_scale: f32,
     pub linear_damping: f32,
     pub angular_damping: f32,
@@ -134,6 +145,7 @@ impl BodySpec {
             angular_velocity: Vec3::ZERO,
             can_sleep: true,
             continuous: false,
+            locked_rotation: [false; 3],
             gravity_scale: 1.0,
             linear_damping: 0.0,
             angular_damping: 0.0,
@@ -250,6 +262,26 @@ pub struct CharacterState {
     pub velocity: Vec3,
     pub grounded: bool,
     /// What it stands on.
+    pub ground: Option<Id>,
+}
+
+/// How a character is moving, for saving it and for playing steps again. See
+/// [`crate::World::motion`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterMotion {
+    /// Position of the entity.
+    pub position: Vec3,
+    /// The horizontal velocity it was told to walk at.
+    pub walk: Vec3,
+    /// How it moved in the last step, without the ground.
+    pub own: Vec3,
+    /// Speed up, or down, from jumping and falling.
+    pub rise: f32,
+    /// Vertical speed that it was given for the next step.
+    pub vertical: Option<f32>,
+    /// A jump that is due in the next step.
+    pub jump: Option<f32>,
+    pub grounded: bool,
     pub ground: Option<Id>,
 }
 

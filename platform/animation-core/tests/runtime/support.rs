@@ -128,6 +128,8 @@ pub fn named(list: &[(&str, f64)]) -> Vec<NamedTime> {
 pub fn clip_def(name: &str, looping: bool) -> ClipDef {
     ClipDef {
         name: name.into(),
+        file: None,
+        clip: None,
         looping,
         events: Vec::new(),
         sync_markers: Vec::new(),
@@ -259,6 +261,7 @@ pub fn locomotion(
         )],
         layers: vec![layer("base", "main")],
         root_motion: root_motion(),
+        joints: Default::default(),
     };
     (def, clips)
 }

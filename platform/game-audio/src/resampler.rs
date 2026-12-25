@@ -181,9 +181,19 @@ impl Default for SincTable {
 }
 
 impl SincTable {
-    /// Builds all normalized polyphase banks and the extreme-ratio fallback prototype table.
+    /// Builds all normalized polyphase banks and the extreme-ratio fallback prototype table,
+    /// enabling runtime-detected SIMD (`AVX2+FMA` on x86/x86_64) when available.
     #[must_use]
     pub fn new() -> Self {
+        Self::new_with_simd(true)
+    }
+
+    /// Builds all normalized polyphase banks with explicit control over SIMD dispatch.
+    ///
+    /// Passing `use_simd = false` forces the portable 8-lane scalar path regardless of host CPU
+    /// features (useful for benchmarking older CPUs and verifying SIMD-vs-scalar parity).
+    #[must_use]
+    pub fn new_with_simd(use_simd: bool) -> Self {
         let mut fallback_proto = Box::new([0.0_f32; PROTO_LEN]);
         let inv_i0 = 1.0 / bessel_i0(KAISER_BETA);
         let h_f64 = SINC_HALF_WIDTH as f64;
@@ -194,10 +204,14 @@ impl SincTable {
         }
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let use_avx2 = std::arch::is_x86_feature_detected!("avx2")
+        let use_avx2 = use_simd
+            && std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma");
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let use_avx2 = false;
+        let use_avx2 = {
+            let _ = use_simd;
+            false
+        };
 
         Self {
             band0: PolyphaseBank::<16>::new(PROTOTYPE_CUTOFF),
@@ -207,6 +221,12 @@ impl SincTable {
             fallback_proto,
             use_avx2,
         }
+    }
+
+    /// Returns `true` if this resampler instance is dispatching to the AVX2+FMA SIMD path.
+    #[must_use]
+    pub const fn is_using_avx2(&self) -> bool {
+        self.use_avx2
     }
 
     /// Evaluates the fallback prototype kernel at non-negative offset `x` via linear interpolation.

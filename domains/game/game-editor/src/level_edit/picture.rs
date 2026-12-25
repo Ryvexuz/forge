@@ -1,0 +1,76 @@
+//! What the camera of the editor sees, as the plain data that a running game
+//! gives the renderer, too.
+
+use foundation::mat::DMat4;
+use foundation::vec::{DVec3, Vec3};
+use game_runtime::world::{Picture, Rows, ShownLight, ShownModel, View as GameView};
+use live_link::level_document::WorldSettings;
+use viewport_tools::{Lens, View};
+
+use super::LevelEditor;
+
+/// Metres. Nearer than a player's camera, because editors look at small things
+/// from close up.
+const NEAR: f32 = 0.02;
+const FAR: f32 = 1e5;
+
+impl LevelEditor {
+    /// The level as it is now, dragged objects included. `None` for a view
+    /// without perspective, which pictures cannot have.
+    pub fn picture(&self, view: &View) -> Option<Picture<'_>> {
+        let Lens::Perspective { fov_y } = view.lens() else {
+            return None;
+        };
+        let WorldSettings { sky, sun, fog, .. } = &self.level.world;
+        let mut models = Vec::new();
+        let mut lights = Vec::new();
+        for entity in self.objects() {
+            let (model, light) = (self.model(entity), self.light(entity));
+            if model.is_none() && light.is_none() {
+                continue;
+            }
+            let at = self.world(entity);
+            if let Some(model) = model {
+                models.push(ShownModel {
+                    entity,
+                    model: &model.asset,
+                    place: rows(at.to_mat4()),
+                    joints: None,
+                });
+            }
+            if let Some(light) = light {
+                lights.push(ShownLight {
+                    entity: Some(entity),
+                    kind: light.kind,
+                    position: at.translation.into(),
+                    direction: at.rotation.rotate_vec(-DVec3::Z).into(),
+                    color: Vec3::from_array(light.color) * light.intensity,
+                    shadows: light.shadows,
+                });
+            }
+        }
+        // The renderer wants them in ascending order.
+        models.sort_by_key(|model| model.entity);
+        Some(Picture {
+            view: GameView {
+                eye: view.eye().into(),
+                forward: view.forward().into(),
+                up: view.up().into(),
+                fov_y: fov_y as f32,
+                near: NEAR,
+                far: FAR,
+            },
+            sky,
+            sun: sun.as_ref(),
+            fog: fog.as_ref(),
+            models,
+            lights,
+            effects: Vec::new(),
+        })
+    }
+}
+
+fn rows(to_world: DMat4) -> Rows {
+    let [x, y, z, _] = to_world.to_rows();
+    [x, y, z].map(|row| row.map(|value| value as f32))
+}

@@ -9,6 +9,7 @@ use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_
 use foundation::sha256::{sha256_hex, sha256_reader};
 
 use super::input::INPUT_FILE;
+use super::net::{NETWORK_FILE, NetSettings};
 use super::project::Project;
 use super::saves::file_name;
 use crate::manifest::{
@@ -138,6 +139,10 @@ fn write(project: &Project, folder: &Path, game: &str, player: &Player) -> Resul
         }
     }
     stage.add(&in_levels(INPUT_FILE), project.input.to_text().as_bytes())?;
+    if project.network != NetSettings::default() {
+        let text = project.network.to_text();
+        stage.add(&in_levels(NETWORK_FILE), text.as_bytes())?;
+    }
     stage.add(
         NOTICES,
         include_bytes!("../../../../../THIRD_PARTY_NOTICES.md"),
@@ -354,9 +359,11 @@ impl Package {
     }
 
     /// The project inside. Assets are checked against the levels when a level starts, so only the
-    /// levels themselves and the input file are compared with the list here.
+    /// levels themselves and the files with settings are compared with the list here.
     pub fn project(&self) -> Result<Project, String> {
-        let plain = |path: &&String| path.ends_with(".bslevel") || path.ends_with(INPUT_FILE);
+        let plain = |path: &&String| {
+            path.ends_with(".bslevel") || path.ends_with(INPUT_FILE) || path.ends_with(NETWORK_FILE)
+        };
         for path in self.files.keys().filter(plain) {
             if measure(&self.folder.join(path))? != self.files[path] {
                 return Err(format!("`{path}` has changed since the export"));

@@ -1,15 +1,15 @@
 //! Swapchain for renderers that draw straight into the window instead of uploading pixels.
 
-use crate::presenter::{
-    NativeSurfaceTarget, NoImage, acquired, choose_alpha_mode, validate_size,
-};
+use crate::presenter::{NativeSurfaceTarget, NoImage, acquired, choose_alpha_mode, validate_size};
 use crate::{GpuContext, GpuContextOptions, GpuError};
 use std::sync::Arc;
 
-/// A vsynced window surface with its own device.
+/// A vsynced window surface.
 ///
-/// The device is deliberately not shared: a host that has to recover from a lost device can drop
-/// this surface and open another without meeting the lost device in the shared cache.
+/// [`Self::from_native`] gives it a device of its own, which is deliberately not in the shared
+/// cache: a host that has to recover from a lost device can drop this surface and open another
+/// without meeting the lost device again. Further windows of the same host can use that device
+/// through [`Self::from_native_with_context`].
 pub struct RenderSurface {
     // Dropped before the context that created it.
     surface: wgpu::Surface<'static>,
@@ -32,6 +32,43 @@ impl RenderSurface {
         let (display, window) = target.raw()?;
         // SAFETY: The caller guarantees these handles' validity and lifetime.
         let (ctx, surface) = unsafe { GpuContext::new_with_surface(options, display, window)? };
+        Self::configured(Arc::new(ctx), surface, width, height)
+    }
+
+    /// Opens a FIFO swapchain for another window on a device that is in use already.
+    ///
+    /// # Safety
+    /// The matching native display and window must be valid for this thread
+    /// and remain live until the surface is dropped.
+    pub unsafe fn from_native_with_context(
+        ctx: Arc<GpuContext>,
+        target: NativeSurfaceTarget,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, GpuError> {
+        let (raw_display_handle, raw_window_handle) = target.raw()?;
+        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(raw_display_handle),
+            raw_window_handle,
+        };
+        // SAFETY: The caller guarantees these handles' validity and lifetime.
+        let surface = unsafe { ctx.instance.create_surface_unsafe(target) }
+            .map_err(|e| GpuError::RequestDevice(format!("create_surface failed: {e}")))?;
+        if !ctx.adapter.is_surface_supported(&surface) {
+            return Err(GpuError::InvalidInput(format!(
+                "adapter '{}' cannot present to this window",
+                ctx.adapter_info.name
+            )));
+        }
+        Self::configured(ctx, surface, width, height)
+    }
+
+    fn configured(
+        ctx: Arc<GpuContext>,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, GpuError> {
         validate_size(&ctx, width, height)?;
         let caps = surface.get_capabilities(&ctx.adapter);
         // An unorm target keeps the display encoding in the renderer's hands. Eight bits per
@@ -63,7 +100,7 @@ impl RenderSurface {
         surface.configure(&ctx.device, &config);
         Ok(Self {
             surface,
-            ctx: Arc::new(ctx),
+            ctx,
             config,
         })
     }
@@ -103,7 +140,9 @@ impl RenderSurface {
                 Ok(None)
             }
             Err(NoImage::NotNow) => Ok(None),
-            Err(e) => Err(GpuError::BufferMap(format!("surface acquire failed: {e:?}"))),
+            Err(e) => Err(GpuError::BufferMap(format!(
+                "surface acquire failed: {e:?}"
+            ))),
         }
     }
 }

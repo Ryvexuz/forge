@@ -1,0 +1,1676 @@
+//! The server's end: who plays, what they said, and what each of them has to see.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
+use std::time::Duration;
+
+use foundation::vec::Vec3;
+use game_net::{
+    BitReader, BitWriter, Channel, Config, Endpoint, Event, Link, PeerId, PublicKey, Reason,
+};
+use game_script::{
+    Call, CallTarget, EntityId, GameHost as _, GraphValue, LevelRequest, LogLevel, PlayerId,
+    PlayerInfo, ScriptRuntime, ScriptValue, Side,
+};
+use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID};
+
+use super::super::input::InputMap;
+use super::super::state::World;
+use super::party::{Acting, FIRST_PLAYER, NewMusic, Party};
+use super::past::{Past, Sight};
+use super::settings::NetSettings;
+use super::state::{
+    Clip, EntityState, GraphKey, NameBook, NameWriter, Place, Prop, Seen, Step, write_id,
+    write_motion, write_state,
+};
+use super::wire::{
+    Command, Commands, EffectLine, FromPlayer, FromServer, Identity, Loose, MusicLine, PlayerLine,
+    SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose, write_args,
+};
+use super::{HostOptions, fingerprint, take_first};
+
+/// Whoever connects has this long to say who they are.
+const HELLO_TIME: Duration = Duration::from_secs(5);
+/// Between two lists of all players, for their pings.
+const PLAYERS_EVERY: Step = 120;
+/// Commands for steps further ahead than this are not kept.
+const MOST_AHEAD: Step = 128;
+/// Newest packets that may still be on their way when a later one has arrived.
+const OUT_OF_ORDER: u32 = 3;
+/// Packets that nobody has confirmed. Older ones count as lost.
+const MOST_IN_FLIGHT: usize = 256;
+/// Bytes that a packet costs on top of what is in it.
+const PACKET_COST: f32 = 60.0;
+/// Calls of a player per second, over all entities.
+const CALLS_PER_SECOND: f64 = 240.0;
+/// Bytes of calls of a player that may wait for their step.
+const MOST_WAITING: usize = 128 * 1024;
+/// Refused calls and broken messages, after which a player has to go. One is forgiven per second.
+const MOST_STRIKES: f64 = 60.0;
+/// Something that was seen stays until it is this much further away than what is just out of sight.
+const STAY: f32 = 1.1;
+/// Distance at which entities count half as much as very near ones.
+const HALF_WEIGHT: f32 = 20.0;
+/// How often more a full snapshot is looked through for something small that still fits.
+const TRY_SMALLER: usize = 8;
+
+/// Somebody who plays or may come back.
+struct Seat {
+    identity: Identity,
+    peer: Option<PeerId>,
+    /// When the connection broke.
+    left: Duration,
+    /// The round in which scripts have heard of the player.
+    joined: Option<u32>,
+}
+
+/// An entity that is not, or no longer, as the level file or prefab has it.
+struct Tracked {
+    state: Rc<EntityState>,
+    /// The step in which it began to change, if it has changed in every step since.
+    since: Step,
+    changed: Step,
+    /// The outermost entity it belongs to.
+    root: EntityId,
+    /// Whoever owns it or what it hangs on.
+    owner: Option<PlayerId>,
+    /// `control` moves it, so its owner predicts it.
+    steered: bool,
+    at: Vec3,
+}
+
+/// Everything that hangs on one outermost entity. It is sent and taken away together.
+struct Group {
+    prefab: Option<u16>,
+    alive: bool,
+    missing: BTreeSet<EntityId>,
+}
+
+/// What a client has of a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presence {
+    Here,
+    /// Sent since this packet, but not confirmed.
+    Coming(u32),
+    /// Taken away since this packet, but not confirmed.
+    Going(u32),
+    Absent,
+}
+
+struct Sent {
+    packet: u32,
+    step: Step,
+    state: Rc<EntityState>,
+    owner: bool,
+}
+
+/// What a client has of an entity.
+#[derive(Default)]
+struct Known {
+    /// The newest state that it has confirmed.
+    base: Option<Sent>,
+    flight: VecDeque<Sent>,
+    /// Whether the newest one that was sent got lost.
+    lost: bool,
+    /// Grows while something waits to be sent.
+    urgency: f32,
+}
+
+impl Known {
+    fn newest(&self) -> Option<&Sent> {
+        self.flight.back().or(self.base.as_ref())
+    }
+
+    fn arrived(&mut self, packet: u32) {
+        while let Some(sent) = take_first(&mut self.flight, |sent| sent.packet <= packet) {
+            if sent.packet == packet {
+                self.base = Some(sent);
+            }
+        }
+    }
+
+    fn got_lost(&mut self, packet: u32) {
+        if self.flight.back().is_some_and(|sent| sent.packet == packet) {
+            self.lost = true;
+        }
+        self.flight.retain(|sent| sent.packet != packet);
+    }
+}
+
+/// What was in a packet that is not confirmed yet.
+#[derive(Default)]
+struct Packet {
+    number: u32,
+    entities: Vec<EntityId>,
+    created: Vec<EntityId>,
+    removed: Vec<EntityId>,
+    names: Vec<u16>,
+}
+
+struct Guest {
+    since: Duration,
+    player: Option<PlayerId>,
+    /// The round whose level is loaded.
+    ready: Option<u32>,
+    /// Number of the newest packet.
+    number: u32,
+    flight: VecDeque<Packet>,
+    groups: BTreeMap<EntityId, Presence>,
+    known: BTreeMap<EntityId, Known>,
+    names: BTreeSet<u16>,
+    commands: BTreeMap<Step, Command>,
+    /// Calls for steps to come, with their size.
+    waiting: VecDeque<(Step, usize, Call)>,
+    last: Rc<Command>,
+    before: Rc<Command>,
+    /// The newest command, how early it was, and how far behind the player saw the others.
+    newest: Step,
+    margin: Option<i32>,
+    behind: f32,
+    /// Bytes that may be sent now.
+    room: f32,
+    strikes: f64,
+    calls: f64,
+    counted: Duration,
+}
+
+impl Guest {
+    fn new(now: Duration) -> Self {
+        Self {
+            since: now,
+            player: None,
+            ready: None,
+            number: 0,
+            flight: VecDeque::new(),
+            groups: BTreeMap::new(),
+            known: BTreeMap::new(),
+            names: BTreeSet::new(),
+            commands: BTreeMap::new(),
+            waiting: VecDeque::new(),
+            last: Rc::default(),
+            before: Rc::default(),
+            newest: 0,
+            margin: None,
+            behind: 0.0,
+            room: 0.0,
+            strikes: 0.0,
+            calls: CALLS_PER_SECOND,
+            counted: now,
+        }
+    }
+
+    fn forget_level(&mut self) {
+        self.ready = None;
+        self.flight.clear();
+        self.groups.clear();
+        self.known.clear();
+        // Clients forget them, too.
+        self.names.clear();
+        self.commands.clear();
+        self.waiting.clear();
+        self.last = Rc::default();
+        self.before = Rc::default();
+        self.newest = 0;
+        self.margin = None;
+    }
+
+    fn presence(&self, root: EntityId) -> Presence {
+        let usual = if root >= FIRST_RUNTIME_ENTITY_ID {
+            Presence::Absent
+        } else {
+            Presence::Here
+        };
+        self.groups.get(&root).copied().unwrap_or(usual)
+    }
+
+    /// Takes note of which packets have arrived.
+    fn confirm(&mut self, seen: u32, mask: u32) {
+        if seen > self.number {
+            return;
+        }
+        let mut waiting = VecDeque::new();
+        for packet in std::mem::take(&mut self.flight) {
+            let age = seen.checked_sub(packet.number);
+            let arrived = match age {
+                Some(0) => true,
+                Some(age @ 1..=32) => mask >> (age - 1) & 1 != 0,
+                _ => false,
+            };
+            if arrived {
+                for id in &packet.entities {
+                    if let Some(known) = self.known.get_mut(id) {
+                        known.arrived(packet.number);
+                    }
+                }
+                for root in &packet.created {
+                    if matches!(self.groups.get(root), Some(Presence::Coming(since)) if *since <= packet.number)
+                    {
+                        self.groups.insert(*root, Presence::Here);
+                    }
+                }
+                for root in &packet.removed {
+                    if matches!(self.groups.get(root), Some(Presence::Going(since)) if *since <= packet.number)
+                    {
+                        self.groups.insert(*root, Presence::Absent);
+                    }
+                }
+                self.names.extend(packet.names);
+            } else if age.is_some_and(|age| age > OUT_OF_ORDER) {
+                self.lose(&packet);
+            } else {
+                waiting.push_back(packet);
+            }
+        }
+        self.flight = waiting;
+    }
+
+    fn lose(&mut self, packet: &Packet) {
+        for id in &packet.entities {
+            if let Some(known) = self.known.get_mut(id) {
+                known.got_lost(packet.number);
+            }
+        }
+    }
+
+    /// The command for a step. If it did not come in time, keys stay as they were, and what moves
+    /// a mouse or wheel makes is over.
+    fn command(&mut self, step: Step, movements: &[bool]) {
+        while let Some(entry) = self.commands.first_entry()
+            && *entry.key() < step
+        {
+            entry.remove();
+        }
+        self.before = self.last.clone();
+        self.last = match self.commands.remove(&step) {
+            Some(command) => Rc::new(command),
+            None => {
+                let mut command = (*self.last).clone();
+                for (value, movement) in command.values.iter_mut().zip(movements) {
+                    if *movement {
+                        *value = 0;
+                    }
+                }
+                Rc::new(command)
+            }
+        };
+    }
+}
+
+pub struct Server {
+    endpoint: Endpoint<Box<dyn Link>>,
+    key: PublicKey,
+    settings: NetSettings,
+    guests: BTreeMap<PeerId, Guest>,
+    seats: BTreeMap<PlayerId, Seat>,
+    next_player: PlayerId,
+    /// In the order of commands, and which of them come from the movement of a mouse or wheel.
+    actions: Vec<String>,
+    movements: Vec<bool>,
+    places: Rc<BTreeMap<String, usize>>,
+    names: NameBook,
+    now: Duration,
+    step: Step,
+    round: u32,
+    round_start: Step,
+    level: FromServer,
+    tracked: BTreeMap<EntityId, Tracked>,
+    groups: BTreeMap<EntityId, Group>,
+    /// Sounds that go on until they are stopped, for whoever joins later.
+    loops: BTreeMap<u64, SoundLine>,
+    /// Ongoing server-wide music, for whoever joins later.
+    music: Option<MusicLine>,
+    /// Global sound parameters & switch states set by the server, for late joiners.
+    global_params: BTreeMap<String, f32>,
+    global_states: BTreeMap<String, String>,
+    /// Effects that go on in the same way.
+    effects: BTreeMap<u64, EffectLine>,
+    outcome: Option<LevelRequest>,
+    /// Properties that are too long to be sent were reported once.
+    too_long: BTreeSet<(EntityId, String)>,
+    players_due: Step,
+}
+
+/// What happened to a player since the last step.
+enum Arrival {
+    Joined(PlayerId),
+    Left(PlayerId),
+}
+
+impl Server {
+    /// Also returns the party that the world of a server starts with.
+    pub fn new(
+        options: HostOptions,
+        settings: NetSettings,
+        input: &InputMap,
+    ) -> Result<(Self, Party), String> {
+        let side = Side {
+            server: true,
+            shows: options.player.is_some(),
+        };
+        let name = clean_name(options.player.as_deref().unwrap_or_default());
+        let party = Party::new(side, true, &name);
+        let config = Config {
+            // One more, who is told that there is no room.
+            max_peers: settings.max_players + 4,
+            min_send_rate: u64::from(settings.bytes_per_second) * 2,
+            seed: options.seed,
+            ..Config::default()
+        };
+        let endpoint = Endpoint::listen(options.link, &options.key, config);
+        let endpoint = endpoint.map_err(|e| e.to_string())?;
+        let actions: Vec<String> = input.actions().map(|(name, _)| name.to_owned()).collect();
+        let places = actions.iter().cloned().zip(0..).collect();
+        let movements = input.actions().map(|(_, bindings)| {
+            let mut controls = bindings.iter().map(|binding| binding.control);
+            controls.any(super::super::input::Control::is_movement)
+        });
+        let server = Self {
+            endpoint,
+            key: options.key.public(),
+            settings,
+            guests: BTreeMap::new(),
+            seats: BTreeMap::new(),
+            next_player: FIRST_PLAYER + 1,
+            movements: movements.collect(),
+            actions,
+            places: Rc::new(places),
+            names: NameBook::default(),
+            now: Duration::ZERO,
+            step: 0,
+            round: 0,
+            round_start: 0,
+            level: FromServer::Players(Vec::new()),
+            tracked: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            loops: BTreeMap::new(),
+            music: None,
+            global_params: BTreeMap::new(),
+            global_states: BTreeMap::new(),
+            effects: BTreeMap::new(),
+            outcome: None,
+            too_long: BTreeSet::new(),
+            players_due: 0,
+        };
+        Ok((server, party))
+    }
+
+    pub fn address(&self) -> std::net::SocketAddr {
+        self.endpoint.address()
+    }
+
+    pub fn key(&self) -> PublicKey {
+        self.key
+    }
+
+    pub fn past(&self) -> Past {
+        let rewind = self.settings.rewind.as_secs_f64() * 60.0;
+        Past::new(self.settings.interval(), rewind.round() as Step)
+    }
+
+    /// Seconds from the start of the level to the end of the current step.
+    pub fn time(&self) -> f64 {
+        f64::from(self.step - self.round_start) * super::super::state::STEP
+    }
+
+    pub fn stats(&self) -> game_net::PeerStats {
+        let mut sum = game_net::PeerStats::default();
+        for stats in self.guests.keys().filter_map(|p| self.endpoint.stats(*p)) {
+            sum.round_trip = sum.round_trip.max(stats.round_trip);
+            sum.packets_sent += stats.packets_sent;
+            sum.packets_lost += stats.packets_lost;
+            sum.bytes_sent += stats.bytes_sent;
+            sum.bytes_received += stats.bytes_received;
+        }
+        sum
+    }
+
+    /// A level begins. Everybody has to load it.
+    pub fn start_round(&mut self, world: &World) -> Result<(), String> {
+        self.round += 1;
+        self.round_start = self.step;
+        self.tracked.clear();
+        self.groups.clear();
+        self.loops.clear();
+        self.music = None;
+        self.global_params.clear();
+        self.global_states.clear();
+        self.effects.clear();
+        self.too_long.clear();
+        self.outcome = None;
+        self.level = FromServer::Level {
+            round: self.round,
+            name: world.level.name.clone(),
+            fingerprint: fingerprint(&world.level)?,
+            start: self.round_start,
+        };
+        for seat in self.seats.values_mut() {
+            seat.joined = None;
+        }
+        let peers: Vec<PeerId> = self.guests.keys().copied().collect();
+        for peer in peers {
+            if let Some(guest) = self.guests.get_mut(&peer) {
+                guest.forget_level();
+                if guest.player.is_some() {
+                    self.tell(peer, &self.level.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn tell(&mut self, peer: PeerId, message: &FromServer) {
+        // Whoever is gone or does not keep up is reported by the next update.
+        let _ = self
+            .endpoint
+            .send(peer, Channel::Reliable(0), &message.write());
+    }
+
+    fn tell_loosely(&mut self, peer: PeerId, message: &FromServer) {
+        let mut out = start_loose(Loose::Message);
+        out.raw(&message.write());
+        let _ = self
+            .endpoint
+            .send(peer, Channel::Unreliable, out.as_bytes());
+    }
+
+    fn drop_guest(&mut self, peer: PeerId, why: &str) {
+        self.endpoint.disconnect(self.now, peer, why);
+        self.guests.remove(&peer);
+    }
+
+    /// Takes in what has arrived.
+    pub fn receive(&mut self, now: Duration, world: &mut World, scripts: &mut ScriptRuntime) {
+        self.now = now;
+        let mut arrivals = Vec::new();
+        for event in self.endpoint.update(now) {
+            match event {
+                Event::Connected { peer, .. } => {
+                    self.guests.insert(peer, Guest::new(now));
+                }
+                Event::Message {
+                    peer,
+                    channel,
+                    data,
+                } => {
+                    let Some(guest) = self.guests.get_mut(&peer) else {
+                        continue;
+                    };
+                    let since = (now.saturating_sub(guest.counted)).as_secs_f64();
+                    guest.counted = now;
+                    guest.strikes = (guest.strikes - since).max(0.0);
+                    guest.calls = (guest.calls + since * CALLS_PER_SECOND).min(CALLS_PER_SECOND);
+                    let result = match channel {
+                        Channel::Reliable(_) => self.message(peer, &data, world, &mut arrivals),
+                        Channel::Unreliable => self.loose(peer, &data, world, &mut arrivals),
+                    };
+                    if let Err(why) = result {
+                        self.strike(peer, &why, world, &mut arrivals);
+                    }
+                }
+                Event::Disconnected { peer, reason } => {
+                    self.guests.remove(&peer);
+                    let on_purpose = matches!(reason, Reason::Closed(_));
+                    self.gone(peer, on_purpose, world, &mut arrivals);
+                }
+            }
+        }
+        let late: Vec<PeerId> = self
+            .guests
+            .iter()
+            .filter(|(_, g)| g.player.is_none() && now.saturating_sub(g.since) > HELLO_TIME)
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in late {
+            self.drop_guest(peer, "nothing was said");
+        }
+        self.give_up_seats(world, &mut arrivals);
+        self.announce(arrivals, scripts);
+    }
+
+    fn announce(&mut self, arrivals: Vec<Arrival>, scripts: &mut ScriptRuntime) {
+        for arrival in arrivals {
+            match arrival {
+                Arrival::Joined(player) => scripts.player_changed(player, true),
+                Arrival::Left(player) => scripts.player_changed(player, false),
+            }
+            self.players_due = self.step;
+        }
+    }
+
+    /// Somebody did what they may not do. Now and then that is a mistake or a message that crossed
+    /// another one.
+    fn strike(&mut self, peer: PeerId, why: &str, world: &mut World, arrivals: &mut Vec<Arrival>) {
+        let Some(guest) = self.guests.get_mut(&peer) else {
+            return;
+        };
+        guest.strikes += 1.0;
+        if guest.strikes == 1.0 {
+            let who = guest.player;
+            let who = who.map_or("somebody".to_owned(), |player| format!("player {player}"));
+            world.log(LogLevel::Warning, &format!("{who}: {why}"));
+        }
+        if guest.strikes > MOST_STRIKES {
+            self.drop_guest(peer, "too many wrong messages");
+            self.gone(peer, false, world, arrivals);
+        }
+    }
+
+    /// The connection of a peer ended.
+    fn gone(
+        &mut self,
+        peer: PeerId,
+        on_purpose: bool,
+        world: &mut World,
+        arrivals: &mut Vec<Arrival>,
+    ) {
+        let seat = self.seats.iter_mut().find(|(_, s)| s.peer == Some(peer));
+        let Some((&player, seat)) = seat else {
+            return;
+        };
+        seat.peer = None;
+        seat.left = self.now;
+        world.party.sights.remove(&player);
+        if let Some(info) = world.party.players.get_mut(&player) {
+            info.connected = false;
+        }
+        self.players_due = self.step;
+        if on_purpose {
+            self.leave(player, world, arrivals);
+        }
+    }
+
+    /// Players who did not come back in time.
+    fn give_up_seats(&mut self, world: &mut World, arrivals: &mut Vec<Arrival>) {
+        let over = |seat: &Seat| {
+            seat.peer.is_none() && self.now.saturating_sub(seat.left) >= self.settings.rejoin
+        };
+        let over: Vec<PlayerId> = (self.seats.iter())
+            .filter(|(_, seat)| over(seat))
+            .map(|(player, _)| *player)
+            .collect();
+        for player in over {
+            self.leave(player, world, arrivals);
+        }
+    }
+
+    fn leave(&mut self, player: PlayerId, world: &mut World, arrivals: &mut Vec<Arrival>) {
+        let seat = self.seats.remove(&player);
+        world.party.players.remove(&player);
+        let own = world.party.owners.iter();
+        let own: Vec<EntityId> = (own.filter(|(_, owner)| **owner == player))
+            .map(|(id, _)| *id)
+            .collect();
+        if seat.is_some_and(|seat| seat.joined == Some(self.round)) {
+            arrivals.push(Arrival::Left(player));
+        }
+        // Scripts hear of it in the next step and can still tell whose it was by asking in
+        // `on_player_left`, so the entities are given up only after that.
+        world
+            .party
+            .leaving
+            .extend(own.into_iter().map(|id| (id, player)));
+    }
+
+    fn message(
+        &mut self,
+        peer: PeerId,
+        data: &[u8],
+        world: &mut World,
+        arrivals: &mut Vec<Arrival>,
+    ) -> Result<(), String> {
+        let message = FromPlayer::read(data).map_err(|e| e.to_string())?;
+        let round = self.round;
+        let Some(guest) = self.guests.get_mut(&peer) else {
+            return Ok(());
+        };
+        match message {
+            FromPlayer::Hello {
+                version,
+                name,
+                identity,
+            } => {
+                if guest.player.is_some() {
+                    return Err("it said hello twice".to_owned());
+                }
+                if version != VERSION {
+                    let why = format!(
+                        "this server runs version {VERSION} of the network protocol, not {version}"
+                    );
+                    self.drop_guest(peer, &why);
+                    return Ok(());
+                }
+                self.welcome(peer, &name, identity, world);
+            }
+            FromPlayer::Ready { round: ready } => {
+                let player = guest.player.ok_or("it is ready before it said hello")?;
+                // It may have been on its way when the next level began.
+                if ready != round || guest.ready == Some(round) {
+                    return Ok(());
+                }
+                guest.ready = Some(round);
+                if let Some(seat) = self.seats.get_mut(&player)
+                    && seat.joined != Some(round)
+                {
+                    seat.joined = Some(round);
+                    arrivals.push(Arrival::Joined(player));
+                }
+                for (name, value) in self.global_params.clone() {
+                    self.tell(
+                        peer,
+                        &FromServer::SoundParam {
+                            round,
+                            handle: None,
+                            name,
+                            value,
+                        },
+                    );
+                }
+                for (name, value) in self.global_states.clone() {
+                    self.tell(
+                        peer,
+                        &FromServer::SoundState {
+                            round,
+                            handle: None,
+                            name,
+                            value,
+                        },
+                    );
+                }
+                for line in self.loops.values().cloned().collect::<Vec<_>>() {
+                    self.tell(peer, &FromServer::Sound(line));
+                }
+                if let Some(music) = self.music.clone() {
+                    self.tell(peer, &FromServer::Music(music));
+                }
+                for line in self.effects.values().cloned().collect::<Vec<_>>() {
+                    self.tell(peer, &FromServer::Effect(line));
+                }
+                if let Some(outcome) = self.outcome_message() {
+                    self.tell(peer, &outcome);
+                }
+            }
+            FromPlayer::Call { round, step, call } => {
+                guest.player.ok_or("it calls before it said hello")?;
+                if round != self.round || guest.ready != Some(round) {
+                    return Ok(());
+                }
+                if guest.calls < 1.0 {
+                    return Err("it calls too often".to_owned());
+                }
+                guest.calls -= 1.0;
+                let held: usize = guest.waiting.iter().map(|(_, bytes, _)| bytes).sum();
+                if held + data.len() > MOST_WAITING {
+                    return Err("it calls with too much at once".to_owned());
+                }
+                let step = step.min(self.step + MOST_AHEAD);
+                guest.waiting.push_back((step, data.len(), call));
+            }
+        }
+        Ok(())
+    }
+
+    fn loose(
+        &mut self,
+        peer: PeerId,
+        data: &[u8],
+        world: &mut World,
+        arrivals: &mut Vec<Arrival>,
+    ) -> Result<(), String> {
+        let mut input = BitReader::new(data);
+        match read_loose(&mut input).map_err(|e| e.to_string())? {
+            Loose::Message => {
+                let rest = input.raw(input.left() / 8).map_err(|e| e.to_string())?;
+                match FromPlayer::read(&rest) {
+                    Ok(FromPlayer::Call { .. }) => self.message(peer, &rest, world, arrivals),
+                    _ => Err("a wrong message".to_owned()),
+                }
+            }
+            Loose::Commands => {
+                let commands = Commands::read(&mut input, self.actions.len());
+                let commands = commands.map_err(|e| e.to_string())?;
+                let next = self.step + 1;
+                let Some(guest) = self.guests.get_mut(&peer) else {
+                    return Ok(());
+                };
+                if guest.ready != Some(commands.round) {
+                    return Ok(());
+                }
+                guest.confirm(commands.seen, commands.mask);
+                if commands.newest > next + MOST_AHEAD {
+                    // Its clock is off. It hears how much.
+                    guest.newest = commands.newest;
+                    guest.margin = Some((commands.newest - next) as i32);
+                    return Ok(());
+                }
+                if commands.newest > guest.newest {
+                    guest.newest = commands.newest;
+                    let margin = i64::from(commands.newest) - i64::from(next);
+                    let margin = margin.clamp(-10_000, 10_000) as i32;
+                    guest.margin = Some(guest.margin.map_or(margin, |least| least.min(margin)));
+                    guest.behind = commands.behind;
+                }
+                let count = commands.list.len() as Step;
+                for (mut command, step) in
+                    (commands.list.into_iter()).zip(commands.newest + 1 - count..)
+                {
+                    if step >= next {
+                        command.limit(&self.movements);
+                        guest.commands.entry(step).or_insert(command);
+                    }
+                }
+                Ok(())
+            }
+            Loose::Snapshot => Err("a wrong message".to_owned()),
+        }
+    }
+
+    fn welcome(&mut self, peer: PeerId, name: &str, who: Identity, world: &mut World) {
+        let back = self.seats.iter().find(|(_, seat)| seat.identity == who);
+        let back = back.map(|(player, _)| *player);
+        let here = usize::from(world.party.me.is_some()) + self.seats.len();
+        if back.is_none() && here >= self.settings.max_players {
+            self.drop_guest(peer, "the server is full");
+            return;
+        }
+        let player = back.unwrap_or_else(|| {
+            self.next_player += 1;
+            self.next_player - 1
+        });
+        let seat = self.seats.entry(player).or_insert(Seat {
+            identity: who,
+            peer: None,
+            left: self.now,
+            joined: None,
+        });
+        // Whoever starts the game again is back before the old connection has timed out.
+        if let Some(old) = seat.peer.replace(peer) {
+            self.drop_guest(old, "you joined again from somewhere else");
+        }
+        let info = PlayerInfo {
+            name: clean_name(name),
+            connected: true,
+            ping: 0.0,
+        };
+        world.party.players.insert(player, info);
+        if let Some(guest) = self.guests.get_mut(&peer) {
+            guest.player = Some(player);
+        }
+        let welcome = FromServer::Welcome {
+            player,
+            interval: self.settings.interval() as u8,
+            actions: self.actions.clone(),
+        };
+        self.tell(peer, &welcome);
+        self.tell(peer, &self.level.clone());
+        self.players_due = self.step;
+    }
+
+    /// Begins the next step: every player's command for it is the one that counts now.
+    pub fn begin_step(&mut self, world: &mut World, scripts: &mut ScriptRuntime) {
+        self.step += 1;
+        world.party.step = self.step;
+        let interval = self.settings.interval();
+        for guest in self.guests.values_mut() {
+            let Some(player) = guest.player.filter(|_| guest.ready == Some(self.round)) else {
+                continue;
+            };
+            guest.command(self.step, &self.movements);
+            let sight = Sight {
+                step: f64::from(self.step) - f64::from(guest.behind),
+                rest: rest_of(player, interval),
+            };
+            world.party.sights.insert(player, sight);
+        }
+        let mut arrivals = Vec::new();
+        for (peer, player) in self.ready() {
+            while let Some(guest) = self.guests.get_mut(&peer)
+                && let Some((step, _, mut call)) =
+                    take_first(&mut guest.waiting, |(step, _, _)| *step <= self.step)
+            {
+                let here = world.exists(call.entity) && !world.is_local(call.entity);
+                let root = world.entities.outermost(call.entity);
+                if !here || !matches!(guest.presence(root), Presence::Here | Presence::Coming(_)) {
+                    // Destroyed in the meantime, most likely.
+                    continue;
+                }
+                call.from = Some(player);
+                call.late = self.step - step;
+                let owner = world.owner(call.entity);
+                let mut length = BitWriter::new();
+                write_args(&mut length, &call.args);
+                let taken = scripts.receive_call(call, length.len().div_ceil(8), owner);
+                if let Err(why) = taken {
+                    self.strike(peer, &why, world, &mut arrivals);
+                }
+            }
+        }
+        self.announce(arrivals, scripts);
+    }
+
+    /// Whose input steers something that belongs to `owner`.
+    pub fn acting(&self, owner: Option<PlayerId>, me: Option<PlayerId>) -> Acting {
+        let Some(player) = owner.filter(|owner| me != Some(*owner)) else {
+            return if me.is_some() {
+                Acting::Here
+            } else {
+                Acting::Nobody
+            };
+        };
+        let peer = self.seats.get(&player).and_then(|seat| seat.peer);
+        let guest = peer.and_then(|peer| self.guests.get(&peer));
+        guest.map_or(Acting::Nobody, |guest| {
+            let steering = Steering {
+                places: self.places.clone(),
+                now: guest.last.clone(),
+                before: guest.before.clone(),
+            };
+            Acting::Player(player, steering)
+        })
+    }
+
+    /// Ends a step: tells everybody what they have to know about it.
+    pub fn end_step(&mut self, world: &mut World, scripts: &ScriptRuntime) {
+        world.record_past(self.step);
+        self.look(world, scripts);
+        self.tell_news(world);
+        self.tell_players(world);
+        let interval = self.settings.interval();
+        let peers: Vec<PeerId> = self.guests.keys().copied().collect();
+        for peer in peers {
+            let Some(mut guest) = self.guests.remove(&peer) else {
+                continue;
+            };
+            if let Some(player) = guest.player
+                && guest.ready == Some(self.round)
+                && self.step % interval == rest_of(player, interval)
+            {
+                self.snapshot(peer, player, &mut guest, world);
+            }
+            self.guests.insert(peer, guest);
+        }
+        // Everybody knows that these are gone.
+        let guests = &self.guests;
+        let tracked = &mut self.tracked;
+        self.groups.retain(|root, group| {
+            let forgotten = |guest: &Guest| {
+                guest.ready.is_none() || matches!(guest.presence(*root), Presence::Absent)
+            };
+            let keep = group.alive || group.prefab.is_none() || !guests.values().all(forgotten);
+            if !keep {
+                tracked.remove(root);
+            }
+            keep
+        });
+    }
+
+    /// Repeats the goodbye to whoever has not heard it and goes on talking.
+    pub fn fade(&mut self, now: Duration) {
+        self.endpoint.update(now);
+        self.endpoint.flush(now);
+    }
+
+    pub fn flush(&mut self, now: Duration) {
+        self.now = now;
+        self.endpoint.flush(now);
+    }
+
+    /// Everything that players can make grow: commands, calls that wait with their bytes, packets
+    /// that nobody confirmed, and seats.
+    #[cfg(test)]
+    pub fn held(&self) -> [usize; 5] {
+        let guests = || self.guests.values();
+        [
+            guests().map(|g| g.commands.len()).sum(),
+            guests().map(|g| g.waiting.len()).sum(),
+            guests().flat_map(|g| &g.waiting).map(|(_, n, _)| n).sum(),
+            guests().map(|g| g.flight.len()).sum(),
+            self.seats.len(),
+        ]
+    }
+
+    /// Ends the game for everybody.
+    pub fn close(&mut self, why: &str) {
+        for peer in std::mem::take(&mut self.guests).into_keys() {
+            self.endpoint.disconnect(self.now, peer, why);
+        }
+        self.endpoint.flush(self.now);
+    }
+
+    fn outcome_message(&self) -> Option<FromServer> {
+        let (won, text) = match self.outcome.as_ref()? {
+            LevelRequest::Win(text) => (true, text),
+            LevelRequest::Lose(text) => (false, text),
+            _ => return None,
+        };
+        Some(FromServer::Outcome {
+            round: self.round,
+            won,
+            text: text.clone(),
+        })
+    }
+
+    fn ready(&self) -> Vec<(PeerId, PlayerId)> {
+        let guests = self.guests.iter();
+        let ready = guests.filter(|(_, guest)| guest.ready == Some(self.round));
+        ready
+            .filter_map(|(peer, guest)| Some((*peer, guest.player?)))
+            .collect()
+    }
+
+    /// Sends calls, sounds, effects and the end of the level.
+    fn tell_news(&mut self, world: &mut World) {
+        let ready = self.ready();
+        for new in std::mem::take(&mut world.party.news.sounds) {
+            let line = SoundLine {
+                round: self.round,
+                handle: new.handle,
+                step: self.step,
+                is_loop: new.is_loop,
+                request: new.request,
+            };
+            let looping = line.is_loop;
+            if looping {
+                self.loops.insert(new.handle, line.clone());
+            }
+            let message = FromServer::Sound(line);
+            for (peer, player) in &ready {
+                if new.except == Some(*player) {
+                    continue;
+                }
+                if looping {
+                    self.tell(*peer, &message);
+                } else {
+                    self.tell_loosely(*peer, &message);
+                }
+            }
+        }
+        for (handle, fade) in std::mem::take(&mut world.party.news.silenced) {
+            if self.loops.remove(&handle).is_some() {
+                let round = self.round;
+                for (peer, _) in &ready {
+                    self.tell(
+                        *peer,
+                        &FromServer::StopSound {
+                            round,
+                            handle,
+                            fade,
+                        },
+                    );
+                }
+            }
+        }
+        for p in std::mem::take(&mut world.party.news.sound_params) {
+            if let Some(h) = p.handle {
+                if let Some(line) = self.loops.get_mut(&h) {
+                    if let Some((_, slot)) =
+                        line.request.params.iter_mut().find(|(k, _)| *k == p.name)
+                    {
+                        *slot = p.value;
+                    } else {
+                        line.request.params.push((p.name.clone(), p.value));
+                    }
+                }
+            } else {
+                self.global_params.insert(p.name.clone(), p.value);
+            }
+            let message = FromServer::SoundParam {
+                round: self.round,
+                handle: p.handle,
+                name: p.name,
+                value: p.value,
+            };
+            for (peer, player) in &ready {
+                if p.except == Some(*player) {
+                    continue;
+                }
+                self.tell(*peer, &message);
+            }
+        }
+        for st in std::mem::take(&mut world.party.news.sound_states) {
+            if let Some(h) = st.handle {
+                if let Some(line) = self.loops.get_mut(&h) {
+                    if let Some((_, slot)) =
+                        line.request.states.iter_mut().find(|(k, _)| *k == st.name)
+                    {
+                        *slot = st.value.clone();
+                    } else {
+                        line.request
+                            .states
+                            .push((st.name.clone(), st.value.clone()));
+                    }
+                }
+            } else {
+                self.global_states.insert(st.name.clone(), st.value.clone());
+            }
+            let message = FromServer::SoundState {
+                round: self.round,
+                handle: st.handle,
+                name: st.name,
+                value: st.value,
+            };
+            for (peer, player) in &ready {
+                if st.except == Some(*player) {
+                    continue;
+                }
+                self.tell(*peer, &message);
+            }
+        }
+        for music in std::mem::take(&mut world.party.news.music) {
+            match music {
+                NewMusic::Play(request) => {
+                    let line = MusicLine {
+                        round: self.round,
+                        step: self.step,
+                        request,
+                    };
+                    self.music = Some(line.clone());
+                    let msg = FromServer::Music(line);
+                    for (peer, _) in &ready {
+                        self.tell(*peer, &msg);
+                    }
+                }
+                NewMusic::Stop(fade) => {
+                    self.music = None;
+                    let msg = FromServer::StopMusic {
+                        round: self.round,
+                        fade,
+                    };
+                    for (peer, _) in &ready {
+                        self.tell(*peer, &msg);
+                    }
+                }
+            }
+        }
+        for request in std::mem::take(&mut world.party.news.stingers) {
+            let msg = FromServer::Stinger {
+                round: self.round,
+                request,
+            };
+            for (peer, _) in &ready {
+                self.tell(*peer, &msg);
+            }
+        }
+        // What an effect hangs on may be gone, and the effect with it.
+        self.effects.retain(|_, line| {
+            let entity = line.request.entity;
+            entity.is_none_or(|id| world.exists(id))
+        });
+        for new in std::mem::take(&mut world.party.news.effects) {
+            let line = EffectLine {
+                round: self.round,
+                handle: new.handle,
+                step: self.step,
+                goes_on: new.goes_on,
+                request: new.request,
+            };
+            if new.goes_on {
+                self.effects.insert(new.handle, line.clone());
+            }
+            let message = FromServer::Effect(line);
+            for (peer, player) in &ready {
+                if new.except == Some(*player) {
+                    continue;
+                }
+                if new.goes_on {
+                    self.tell(*peer, &message);
+                } else {
+                    self.tell_loosely(*peer, &message);
+                }
+            }
+        }
+        for handle in std::mem::take(&mut world.party.news.ended) {
+            if self.effects.remove(&handle).is_some() {
+                let round = self.round;
+                for (peer, _) in &ready {
+                    self.tell(*peer, &FromServer::StopEffect { round, handle });
+                }
+            }
+        }
+        for new in std::mem::take(&mut world.party.news.calls) {
+            let root = world.entities.outermost(new.call.entity);
+            let message = FromServer::Call {
+                round: self.round,
+                call: new.call,
+            };
+            for (peer, player) in &ready {
+                let meant = match new.to {
+                    CallTarget::Player(to) => to == *player,
+                    CallTarget::All => true,
+                    CallTarget::Server => false,
+                };
+                // Something new is sent in this very step, just after this.
+                let new_here = root >= FIRST_RUNTIME_ENTITY_ID;
+                let has = self.guests.get(peer).is_some_and(|guest| {
+                    matches!(guest.presence(root), Presence::Here | Presence::Coming(_))
+                        || (new_here && !guest.groups.contains_key(&root))
+                });
+                if !meant || !has {
+                    continue;
+                }
+                if new.reliable {
+                    self.tell(*peer, &message);
+                } else {
+                    self.tell_loosely(*peer, &message);
+                }
+            }
+        }
+        if self.outcome != world.outcome {
+            self.outcome.clone_from(&world.outcome);
+            if let Some(message) = self.outcome_message() {
+                for (peer, _) in &ready {
+                    self.tell(*peer, &message);
+                }
+            }
+        }
+    }
+
+    /// Tells everybody who plays, at once after a change and now and then for the pings.
+    fn tell_players(&mut self, world: &mut World) {
+        if self.step < self.players_due {
+            return;
+        }
+        self.players_due = self.step + PLAYERS_EVERY;
+        for (player, seat) in &self.seats {
+            let stats = seat.peer.and_then(|peer| self.endpoint.stats(peer));
+            if let (Some(stats), Some(info)) = (stats, world.party.players.get_mut(player)) {
+                info.ping = stats.round_trip.as_secs_f64();
+            }
+        }
+        let lines = world.party.players.iter().map(|(player, info)| PlayerLine {
+            player: *player,
+            name: info.name.clone(),
+            connected: info.connected,
+            ping_ms: (info.ping * 1000.0).round().min(60_000.0) as u16,
+        });
+        let message = FromServer::Players(lines.collect());
+        for (peer, _) in self.guests_with_player() {
+            self.tell(peer, &message);
+        }
+    }
+
+    fn guests_with_player(&self) -> Vec<(PeerId, PlayerId)> {
+        let guests = self.guests.iter();
+        guests
+            .filter_map(|(peer, guest)| Some((*peer, guest.player?)))
+            .collect()
+    }
+
+    /// Finds out what has changed.
+    fn look(&mut self, world: &mut World, scripts: &ScriptRuntime) {
+        let news = &mut world.party.news;
+        for (root, prefab) in std::mem::take(&mut news.spawned) {
+            let group = Group {
+                prefab: Some(self.names.number(&prefab)),
+                alive: true,
+                missing: BTreeSet::new(),
+            };
+            self.groups.insert(root, group);
+        }
+        let gone = std::mem::take(&mut news.gone);
+        let changed = std::mem::take(&mut news.changed);
+        for (id, root) in gone {
+            let known = root < FIRST_RUNTIME_ENTITY_ID || self.groups.contains_key(&root);
+            if !known {
+                // It came and went without anybody else noticing.
+                continue;
+            }
+            let group = self.groups.entry(root).or_insert_with(|| Group {
+                prefab: None,
+                alive: true,
+                missing: BTreeSet::new(),
+            });
+            if id == root {
+                group.alive = false;
+            } else {
+                group.missing.insert(id);
+                world.party.news.changed.insert(root);
+            }
+        }
+        self.tracked.retain(|id, _| world.exists(*id));
+        let changed: BTreeSet<EntityId> = changed
+            .into_iter()
+            .chain(std::mem::take(&mut world.party.news.changed))
+            .collect();
+        for id in changed {
+            if !world.exists(id) {
+                continue;
+            }
+            if scripts.is_waiting(id) {
+                // It is not known yet which of its properties are for others.
+                world.party.news.changed.insert(id);
+            }
+            self.look_at(id, world, scripts);
+        }
+        for (id, tracked) in &mut self.tracked {
+            if let Some(entity) = world.entities.get(*id) {
+                tracked.at = entity.world().translation;
+            }
+        }
+    }
+
+    fn look_at(&mut self, id: EntityId, world: &mut World, scripts: &ScriptRuntime) {
+        let Some(entity) = world.entities.get(id) else {
+            return;
+        };
+        let old = self.tracked.get(&id).map(|tracked| tracked.state.clone());
+        let is_root = entity.parent.is_none();
+        let start = start_of(id, is_root, entity.start());
+        let root = world.entities.outermost(id);
+        let place = match &old {
+            // What a frame moved is only for the eyes of the player here.
+            _ if entity.placed_by_frame() => old.as_ref().map_or(start.place, |old| old.place),
+            _ => Place::new(entity.local()),
+        };
+        let mut state = EntityState {
+            place,
+            owner: world.party.owners.get(&id).copied(),
+            clip: world.party.clips.get(&id).map(|played| Clip {
+                name: self
+                    .names
+                    .number(played.request.clip.as_deref().unwrap_or("")),
+                looping: played.request.looping,
+                speed: played.request.speed,
+                blend: played.request.blend,
+                start: played.start,
+                steered: played.steered,
+            }),
+            props: BTreeMap::new(),
+            missing: BTreeSet::new(),
+        };
+        if is_root && let Some(group) = self.groups.get(&id) {
+            state.missing.clone_from(&group.missing);
+        }
+        for (name, given) in world.party.graph_values.get(&id).into_iter().flatten() {
+            let key = GraphKey {
+                name,
+                trigger: given.value == GraphValue::Trigger,
+                steered: given.steered,
+            };
+            let value = match given.value {
+                // As precise as anybody can see.
+                GraphValue::Number(value) => ScriptValue::Number(f64::from(value as f32)),
+                GraphValue::Switch(value) => ScriptValue::Bool(value),
+                GraphValue::Trigger => ScriptValue::Number(f64::from(given.at)),
+            };
+            let prop = Prop {
+                owner_only: false,
+                value: Some(Rc::new(value)),
+            };
+            state.props.insert(self.names.number(&key.text()), prop);
+        }
+        let mut too_long = Vec::new();
+        scripts.with_replicated(id, |keys| {
+            for (key, audience) in keys {
+                let now = entity.properties.get(key);
+                let first = entity.components.properties.get(key).map(ScriptValue::from);
+                if now == first.as_ref() {
+                    continue;
+                }
+                if now.is_some_and(|value| bytes_of(value) > MAX_PROPERTY) {
+                    too_long.push(key.clone());
+                    continue;
+                }
+                let name = self.names.number(key);
+                // The same allocation for the same value, which makes it quick to compare.
+                let before = old.as_ref().and_then(|old| old.props.get(&name));
+                let value = match before.and_then(|prop| prop.value.as_ref()) {
+                    Some(before) if now == Some(&**before) => Some(before.clone()),
+                    _ => now.cloned().map(Rc::new),
+                };
+                let owner_only = *audience == game_script::Audience::Owner;
+                state.props.insert(name, Prop { owner_only, value });
+            }
+        });
+        let name = entity.name.clone();
+        for key in too_long {
+            if self.too_long.insert((id, key.clone())) {
+                let text = format!(
+                    "property `{key}` of `{name}` is longer than {MAX_PROPERTY} bytes and is not sent to players"
+                );
+                world.log(LogLevel::Error, &text);
+            }
+        }
+        let owner = world.owner(id);
+        let steered =
+            scripts.has_control(id) && !matches!(world.bodies.kind(id), Some(Body::Dynamic { .. }));
+        let at = Vec3::ZERO;
+        let step = self.step;
+        match self.tracked.get_mut(&id) {
+            Some(tracked) => {
+                tracked.owner = owner;
+                tracked.steered = steered;
+                if *tracked.state != state {
+                    if tracked.changed + 1 < step {
+                        tracked.since = step;
+                    }
+                    tracked.changed = step;
+                    tracked.state = Rc::new(state);
+                }
+            }
+            None => {
+                // The clients know as much themselves.
+                let ruled = world.party.rules.contains_key(&id);
+                let usual = id < FIRST_RUNTIME_ENTITY_ID && owner.is_none() && !ruled;
+                if state == start && usual {
+                    return;
+                }
+                let tracked = Tracked {
+                    state: Rc::new(state),
+                    since: step,
+                    changed: step,
+                    root,
+                    owner,
+                    steered,
+                    at,
+                };
+                self.tracked.insert(id, tracked);
+            }
+        }
+    }
+
+    /// Puts together what one player has to see now.
+    fn snapshot(&mut self, peer: PeerId, player: PlayerId, guest: &mut Guest, world: &World) {
+        let interval = self.settings.interval();
+        let share = self.settings.bytes_per_second as f32 * interval as f32 / 60.0;
+        guest.room = (guest.room + share).min(3.0 * share);
+        let (Some(room), Some(longest)) = (
+            self.endpoint.packet_room(peer),
+            self.endpoint.longest_unreliable(peer),
+        ) else {
+            return;
+        };
+        while guest.flight.len() > MOST_IN_FLIGHT {
+            if let Some(packet) = guest.flight.pop_front() {
+                guest.lose(&packet);
+            }
+        }
+        // The player looks from what they steer, or else from anything of theirs.
+        let own = |t: &&Tracked| t.owner == Some(player);
+        let mine = self.tracked.values().filter(own);
+        let eye = mine.max_by_key(|t| t.steered).map(|tracked| tracked.at);
+        self.decide_groups(player, guest, world, eye);
+
+        let mut all: Vec<(f32, EntityId)> = Vec::new();
+        for (id, tracked) in &self.tracked {
+            match guest.presence(tracked.root) {
+                Presence::Here => {}
+                Presence::Coming(_) if *id == tracked.root => {}
+                _ => continue,
+            }
+            let owner = tracked.owner == Some(player);
+            if owner && tracked.steered {
+                // Every time, because the player's computer wants to compare.
+                all.push((f32::INFINITY, *id));
+                continue;
+            }
+            let known = guest.known.entry(*id).or_default();
+            let current = known
+                .newest()
+                .is_some_and(|sent| Rc::ptr_eq(&sent.state, &tracked.state) && sent.owner == owner);
+            if current && !known.lost {
+                continue;
+            }
+            let away = eye.map_or(0.0, |eye| (tracked.at - eye).length());
+            let rules = world.party.rules.get(&tracked.root);
+            let priority = rules.map_or(1.0, |rules| rules.priority);
+            known.urgency += priority / (1.0 + away / HALF_WEIGHT);
+            all.push((known.urgency, *id));
+        }
+        all.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+
+        let mut all = all.into_iter().peekable();
+        let mut first = true;
+        while first || (all.peek().is_some() && guest.room > 0.0) {
+            first = false;
+            let mut packet = Packet {
+                number: guest.number + 1,
+                ..Packet::default()
+            };
+            let mut out = start_loose(Loose::Snapshot);
+            SnapshotHead {
+                round: self.round,
+                number: packet.number,
+                step: self.step,
+                newest: if guest.margin.is_some() {
+                    guest.newest
+                } else {
+                    0
+                },
+                margin: guest.margin.take().unwrap_or(0),
+            }
+            .write(&mut out);
+            for (root, presence) in &guest.groups {
+                if matches!(presence, Presence::Going(_)) && out.len() / 8 + 16 < room {
+                    out.flag(true);
+                    write_id(&mut out, *root);
+                    packet.removed.push(*root);
+                }
+            }
+            out.flag(false);
+            let empty = out.len();
+            let mut tried = 0;
+            let mut put_off = Vec::new();
+            for (urgency, id) in all.by_ref() {
+                // The rest waits until there is room again. What the player steers never waits.
+                if urgency.is_finite() && out.len() as f32 / 8.0 + PACKET_COST > guest.room {
+                    put_off.push((urgency, id));
+                    break;
+                }
+                let mut record = BitWriter::new();
+                let mut names = NameWriter {
+                    book: &self.names,
+                    known: &guest.names,
+                    told: Vec::new(),
+                };
+                let created = self.record(&mut record, &mut names, id, player, guest, world);
+                let told = names.told;
+                // The end needs a bit, and the last byte may not be full.
+                let length = (out.len() + 1 + record.len() + 1).div_ceil(8);
+                let alone = out.len() == empty && length <= longest;
+                if length > room && !alone {
+                    put_off.push((urgency, id));
+                    tried += 1;
+                    if tried > TRY_SMALLER {
+                        break;
+                    }
+                    continue;
+                }
+                out.flag(true);
+                out.append(&record);
+                packet.names.extend(told);
+                packet.entities.push(id);
+                if created {
+                    packet.created.push(id);
+                }
+                if let Some(tracked) = self.tracked.get(&id) {
+                    let known = guest.known.entry(id).or_default();
+                    known.flight.push_back(Sent {
+                        packet: packet.number,
+                        step: self.step,
+                        state: tracked.state.clone(),
+                        owner: tracked.owner == Some(player),
+                    });
+                    known.lost = false;
+                    known.urgency = 0.0;
+                }
+                if length > room {
+                    break;
+                }
+            }
+            out.flag(false);
+            if !put_off.is_empty() {
+                all = put_off
+                    .into_iter()
+                    .chain(all)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .peekable();
+            }
+            guest.room -= out.len() as f32 / 8.0 + PACKET_COST;
+            guest.number = packet.number;
+            guest.flight.push_back(packet);
+            let _ = self
+                .endpoint
+                .send(peer, Channel::Unreliable, out.as_bytes());
+        }
+    }
+
+    /// Which groups a player should have.
+    fn decide_groups(&self, player: PlayerId, guest: &mut Guest, world: &World, eye: Option<Vec3>) {
+        let next = guest.number + 1;
+        let limited = self.settings.distance.is_finite();
+        let level_groups = self.tracked.iter().filter(|(id, tracked)| {
+            let ruled = limited || world.party.rules.contains_key(id);
+            **id == tracked.root && ruled && !self.groups.contains_key(id)
+        });
+        let ids: Vec<EntityId> = (self.groups.keys().copied())
+            .chain(level_groups.map(|(id, _)| *id))
+            .collect();
+        for root in ids {
+            let alive = self.groups.get(&root).is_none_or(|group| group.alive);
+            let presence = guest.presence(root);
+            let there = matches!(presence, Presence::Here | Presence::Coming(_));
+            let wanted = alive && {
+                let rules = world.party.rules.get(&root);
+                let tracked = self.tracked.get(&root);
+                let own = tracked.is_some_and(|tracked| tracked.owner == Some(player));
+                let shown = rules
+                    .and_then(|rules| rules.visible_to.as_ref())
+                    .is_none_or(|players| players.contains(&player));
+                let reach = rules
+                    .and_then(|rules| rules.distance)
+                    .unwrap_or(self.settings.distance);
+                let reach = if there { reach * STAY } else { reach };
+                let away = tracked.zip(eye).map(|(t, eye)| (t.at - eye).length());
+                own || (shown && away.is_none_or(|away| away <= reach))
+            };
+            if wanted == there {
+                continue;
+            }
+            let members = self.tracked.iter().filter(|(_, t)| t.root == root);
+            for (id, _) in members {
+                guest.known.remove(id);
+            }
+            guest.known.remove(&root);
+            let now = if wanted {
+                Presence::Coming(next)
+            } else {
+                Presence::Going(next)
+            };
+            // Nobody has to be told that something is gone that they never had.
+            if !wanted && presence == Presence::Absent {
+                continue;
+            }
+            guest.groups.insert(root, now);
+        }
+        // What came and went, or whose group is forgotten.
+        guest.groups.retain(|root, presence| {
+            *presence != Presence::Absent
+                || self.groups.contains_key(root)
+                || *root < FIRST_RUNTIME_ENTITY_ID
+        });
+    }
+
+    /// Writes one entity. Returns whether the client has to make it first.
+    fn record(
+        &self,
+        out: &mut BitWriter,
+        names: &mut NameWriter<'_>,
+        id: EntityId,
+        player: PlayerId,
+        guest: &Guest,
+        world: &World,
+    ) -> bool {
+        let Some(tracked) = self.tracked.get(&id) else {
+            return false;
+        };
+        write_id(out, id);
+        let created = id == tracked.root && matches!(guest.presence(id), Presence::Coming(_));
+        out.flag(created);
+        if created && let Some(prefab) = self.groups.get(&id).and_then(|group| group.prefab) {
+            names.write(out, prefab);
+        }
+        let known = guest.known.get(&id);
+        let base = known.and_then(|known| known.base.as_ref());
+        let next = guest.number + 1;
+        out.varint(base.map_or(0, |base| u64::from(next - base.packet)), 4);
+        // If it stood still until a moment ago, it does not drift there from its last place.
+        let still = known.and_then(Known::newest).map(|sent| sent.step);
+        let still = still.is_some_and(|step| step + 1 < tracked.since);
+        out.flag(still);
+        if still {
+            out.varint(u64::from(self.step - tracked.since), 2);
+        }
+        let owner = tracked.owner == Some(player);
+        let start;
+        let base = match base {
+            Some(base) => Seen {
+                state: &base.state,
+                owner: base.owner,
+            },
+            None => {
+                let entity = world.entities.get(id);
+                let is_root = id == tracked.root;
+                start = start_of(
+                    id,
+                    is_root,
+                    entity.map_or_else(Default::default, |e| e.start()),
+                );
+                Seen {
+                    state: &start,
+                    owner,
+                }
+            }
+        };
+        let now = Seen {
+            state: &tracked.state,
+            owner,
+        };
+        write_state(out, now, base, names);
+        let motion = (owner && tracked.steered)
+            .then(|| world.motion(id))
+            .flatten();
+        out.flag(motion.is_some());
+        if let Some(motion) = motion {
+            write_motion(out, &motion);
+        }
+        created
+    }
+}
+
+/// Bytes of a property that can be sent.
+const MAX_PROPERTY: usize = 8 * 1024;
+
+fn bytes_of(value: &ScriptValue) -> usize {
+    match value {
+        ScriptValue::Bool(_) | ScriptValue::Number(_) | ScriptValue::Entity(_) => 8,
+        ScriptValue::Vec3(_) => 12,
+        ScriptValue::Text(text) => text.len() + 2,
+        ScriptValue::List(items) => items.iter().map(bytes_of).sum::<usize>() + 2,
+        ScriptValue::Map(map) => {
+            let entries = map
+                .iter()
+                .map(|(key, value)| key.len() + 2 + bytes_of(value));
+            entries.sum::<usize>() + 2
+        }
+    }
+}
+
+/// Players take turns, so that not everybody's snapshot is made in the same step.
+pub fn rest_of(player: PlayerId, interval: Step) -> Step {
+    player % interval
+}
+
+/// How an entity is before anything is said about it. Copies of prefabs start in the middle of the
+/// world, because only the server knows where they were made.
+pub fn start_of(
+    id: EntityId,
+    is_root: bool,
+    start: foundation::transform::Transform,
+) -> EntityState {
+    if is_root && id >= FIRST_RUNTIME_ENTITY_ID {
+        EntityState::start(foundation::transform::Transform::IDENTITY)
+    } else {
+        EntityState::start(start)
+    }
+}

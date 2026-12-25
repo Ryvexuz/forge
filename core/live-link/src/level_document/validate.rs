@@ -7,11 +7,11 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 
 use super::{
-    AssetKind, Body, Collider, ComponentKind, Components, Content, LevelDocument, LightKind,
-    MAX_AUTHORED_ENTITY_ID, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES, MAX_DOCUMENT_PREFABS,
-    MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PARENT_DEPTH, MAX_PREFAB_NODE_ID,
-    MAX_PREFAB_NODES, Override, Prefab, PrefabInstance, Shape, Terrain, Value, WorldSettings,
-    prefab_child_id,
+    Animation, AssetKind, Body, Collider, ComponentKind, Components, Content, LevelDocument,
+    LightKind, MAX_AUTHORED_ENTITY_ID, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES,
+    MAX_DOCUMENT_PREFABS, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PARENT_DEPTH,
+    MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, Override, Prefab, PrefabInstance, ReverbShape, Shape,
+    Terrain, Value, WorldSettings, prefab_child_id,
 };
 use crate::level::{LevelError, MAX_LEVEL_STAMPS};
 
@@ -221,6 +221,7 @@ impl LevelDocument {
     fn check_world(&self, world: &WorldSettings) -> Checked {
         positive("world size", &world.size)?;
         finite("world gravity", &world.gravity)?;
+        finite("world wind", &world.wind)?;
         at_least_zero("sky colour", &world.sky.top)?;
         at_least_zero("sky colour", &world.sky.horizon)?;
         at_least_zero("sky ambient", &[world.sky.ambient])?;
@@ -250,7 +251,13 @@ impl LevelDocument {
     ) -> Checked {
         if let Some(model) = &c.model {
             self.check_asset(at, &model.asset, AssetKind::Model)?;
-            model.animation.as_deref().map_or(Ok(()), display_name)?;
+            match &model.animation {
+                Some(Animation::Clip(clip)) => display_name(clip)?,
+                Some(Animation::Graph(asset)) => {
+                    self.check_asset(at, asset, AssetKind::Animation)?;
+                }
+                None => {}
+            }
         }
         if let Some(collider) = &c.collider {
             self.check_collider(at, collider)?;
@@ -276,13 +283,61 @@ impl LevelDocument {
                 }
             }
         }
+        if let Some(effect) = &c.effect {
+            self.check_asset(at, &effect.asset, AssetKind::Effect)?;
+            at_least_zero(
+                format_args!("{at} effect amount, size and speed"),
+                &[effect.amount, effect.size, effect.speed],
+            )?;
+            at_least_zero(format_args!("{at} effect tint"), &effect.tint)?;
+        }
         if let Some(sound) = &c.sound {
-            self.check_asset(at, &sound.asset, AssetKind::Sound)?;
+            if let Some(event) = &sound.event {
+                self.check_asset(at, &sound.asset, AssetKind::SoundBank)?;
+                display_name(event)?;
+            } else if self.assets.contains_key(&sound.asset)
+                || !self
+                    .assets
+                    .values()
+                    .any(|asset| asset.kind == AssetKind::SoundBank)
+            {
+                self.check_asset(at, &sound.asset, AssetKind::Sound)?;
+            } else {
+                // Event name inside one of the level's sound banks; checked when the banks load.
+                identifier("sound event name", &sound.asset)?;
+            }
             at_least_zero(
                 format_args!("{at} sound volume and range"),
                 &[sound.volume, sound.range],
             )?;
             positive(format_args!("{at} sound pitch"), &[sound.pitch])?;
+        }
+        if let Some(reverb) = &c.reverb {
+            match reverb.shape {
+                ReverbShape::Sphere { radius } => {
+                    positive(format_args!("{at} reverb radius"), &[radius])?;
+                }
+                ReverbShape::Box(size) => {
+                    positive(format_args!("{at} reverb size"), &size)?;
+                }
+            }
+            at_least_zero(format_args!("{at} reverb fade"), &[reverb.fade])?;
+            positive(format_args!("{at} reverb decay"), &[reverb.decay])?;
+            finite(
+                format_args!("{at} reverb mix"),
+                &[reverb.damping, reverb.wet, reverb.send],
+            )?;
+            for (label, value) in [
+                ("damping", reverb.damping),
+                ("wet", reverb.wet),
+                ("send", reverb.send),
+            ] {
+                if !(0.0..=1.0).contains(&value) {
+                    return Err(range(format!(
+                        "{at} reverb {label} must be between 0 and 1"
+                    )));
+                }
+            }
         }
         if let Some(camera) = &c.camera {
             positive(
@@ -330,7 +385,9 @@ impl LevelDocument {
         if matches!(collider.body, Body::Character { .. })
             && !matches!(collider.shape, Shape::Capsule { .. })
         {
-            return Err(malformed(format!("{at} is a character, which needs a capsule")));
+            return Err(malformed(format!(
+                "{at} is a character, which needs a capsule"
+            )));
         }
         if let Body::Dynamic { mass } | Body::Character { mass } = collider.body {
             positive(format_args!("{at} mass"), &[mass])?;

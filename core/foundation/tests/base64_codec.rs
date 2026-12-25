@@ -1,4 +1,4 @@
-use reflect::base64_codec::{
+use foundation::base64_codec::{
     Alphabet, Base64Error, Padding, decode, decoded_len_estimate, encode, encoded_len,
 };
 

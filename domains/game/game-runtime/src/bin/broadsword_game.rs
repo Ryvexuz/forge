@@ -1,5 +1,6 @@
 //! Standalone playable desktop game binary `broadsword-game` (`game-runtime`).
 
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -9,7 +10,7 @@ use game_runtime::play::{
     run_game_smoke_campaign, run_game_smoke_session_with_level, run_interactive_campaign,
     run_interactive_with_level_path,
 };
-use game_runtime::world::{self, Source};
+use game_runtime::world::{self, Company, Conditions, Online, Source};
 use live_link::level::PlayableLevel;
 
 fn main() -> ExitCode {
@@ -23,6 +24,7 @@ fn main() -> ExitCode {
     let mut renderer = RendererChoice::Auto;
     let mut export: Option<PathBuf> = None;
     let mut slot: Option<String> = None;
+    let mut online = OnlineArgs::default();
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -37,7 +39,9 @@ fn main() -> ExitCode {
             "--manifest" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    eprintln!("broadsword_game: error: --manifest requires an export_manifest.json path");
+                    eprintln!(
+                        "broadsword_game: error: --manifest requires an export_manifest.json path"
+                    );
                     return ExitCode::from(1);
                 };
                 manifest_path = Some(PathBuf::from(val));
@@ -58,7 +62,9 @@ fn main() -> ExitCode {
             }
             "--renderer" => {
                 i += 1;
-                let parsed = args.get(i).ok_or("--renderer requires auto, gpu or cpu".to_string());
+                let parsed = args
+                    .get(i)
+                    .ok_or("--renderer requires auto, gpu or cpu".to_string());
                 match parsed.and_then(|val| val.parse()) {
                     Ok(choice) => renderer = choice,
                     Err(err) => {
@@ -83,6 +89,15 @@ fn main() -> ExitCode {
                 };
                 slot = Some(val.clone());
             }
+            "--host" => online.host = true,
+            "--server" => online.server = true,
+            name @ ("--join" | "--listen" | "--name" | "--net-sim") => {
+                i += 1;
+                if let Err(err) = online.take(name, args.get(i)) {
+                    eprintln!("broadsword_game: error: {err}");
+                    return ExitCode::from(1);
+                }
+            }
             "--campaign" => {
                 campaign = true;
             }
@@ -94,7 +109,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json> [--play]] [--smoke-frames <n>] [--corrupt-sim] [--renderer auto|gpu|cpu]\n       broadsword-game --level <version 2 .bslevel> [--smoke-frames <n> | --slot <name> | --export <new folder>]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --manifest checks an exported game and steps it for a few frames. Add --play to open it in a window. --smoke-frames always runs the check.\n  --renderer picks who draws the window: auto uses the GPU and falls back to the CPU, gpu fails without one.\n  --slot names the saved game that a version 2 level continues, `main` by default.\n  --export writes the game around a version 2 level to a folder that runs anywhere."
+                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json> [--play]] [--smoke-frames <n>] [--corrupt-sim] [--renderer auto|gpu|cpu]\n       broadsword-game --level <version 2 .bslevel> [--smoke-frames <n> | --slot <name> | --export <new folder>]\n       broadsword-game --level <version 2 .bslevel> [--host | --server | --join <address>] [--listen <address:port>] [--name <name>] [--net-sim delay=100,jitter=20,loss=5]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --manifest checks an exported game and steps it for a few frames. Add --play to open it in a window. --smoke-frames always runs the check.\n  --renderer picks who draws the window: auto uses the GPU and falls back to the CPU, gpu fails without one.\n  --slot names the saved game that a version 2 level continues, `main` by default.\n  --export writes the game around a version 2 level to a folder that runs anywhere.\n  --host plays and lets others join, --server only lets others join and opens no window. Both print the address for --join, which includes the key of the server, and listen at 0.0.0.0:7777 unless --listen says otherwise.\n  --name is what others see. --net-sim makes the line worse, in milliseconds and percent, to try a game under bad conditions."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -118,11 +133,15 @@ fn main() -> ExitCode {
     if let Some(source) = source {
         let old = campaign || corrupt_sim || renderer == RendererChoice::Cpu;
         let result = if old {
-            Err("--campaign, --corrupt-sim and --renderer cpu do not go with version 2 levels".to_owned())
+            Err(
+                "--campaign, --corrupt-sim and --renderer cpu do not go with version 2 levels"
+                    .to_owned(),
+            )
         } else {
             // Like for older packages, a manifest without --play is only checked.
-            let checked = smoke_frames.or((manifest_path.is_some() && !play).then_some(8));
-            run_world(source, checked, slot.as_deref(), export.as_deref())
+            let packed = manifest_path.is_some() && !play && online == OnlineArgs::default();
+            let checked = smoke_frames.or(packed.then_some(8));
+            run_world(source, checked, slot.as_deref(), export.as_deref(), &online)
         };
         return match result {
             Ok(()) => ExitCode::SUCCESS,
@@ -132,8 +151,10 @@ fn main() -> ExitCode {
             }
         };
     }
-    if export.is_some() || slot.is_some() {
-        eprintln!("broadsword_game: error: --export and --slot need a version 2 level");
+    if export.is_some() || slot.is_some() || online != OnlineArgs::default() {
+        eprintln!(
+            "broadsword_game: error: --export, --slot and playing together need a version 2 level"
+        );
         return ExitCode::from(1);
     }
     let checks_only = smoke_frames.is_some() || corrupt_sim || (manifest_path.is_some() && !play);
@@ -194,7 +215,10 @@ fn main() -> ExitCode {
         Some(ref p) => match PlayableLevel::load_from_path(p) {
             Ok(lvl) => Some(lvl),
             Err(err) => {
-                eprintln!("broadsword_game: failed to load level {}: {err}", p.display());
+                eprintln!(
+                    "broadsword_game: failed to load level {}: {err}",
+                    p.display()
+                );
                 return ExitCode::from(1);
             }
         },
@@ -259,13 +283,68 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Who takes part, as the command line says it.
+#[derive(Debug, Default, PartialEq)]
+struct OnlineArgs {
+    host: bool,
+    server: bool,
+    join: Option<String>,
+    listen: Option<SocketAddr>,
+    name: Option<String>,
+    conditions: Option<Conditions>,
+}
+
+impl OnlineArgs {
+    fn take(&mut self, option: &str, value: Option<&String>) -> Result<(), String> {
+        let value = value.ok_or_else(|| format!("{option} requires a value"))?;
+        let wrong = |e: &dyn std::fmt::Display| format!("{option} {value}: {e}");
+        match option {
+            "--join" => self.join = Some(value.clone()),
+            "--listen" => self.listen = Some(value.parse().map_err(|e| wrong(&e))?),
+            "--name" => self.name = Some(value.clone()),
+            _ => self.conditions = Some(value.parse().map_err(|e| wrong(&e))?),
+        }
+        Ok(())
+    }
+
+    fn address(&self) -> SocketAddr {
+        let usual = (Ipv4Addr::UNSPECIFIED, world::USUAL_PORT).into();
+        self.listen.unwrap_or(usual)
+    }
+
+    fn online(&self) -> Result<Online, String> {
+        let company = match (self.host, self.server, &self.join) {
+            (false, false, None) => Company::Alone,
+            (true, false, None) | (false, true, None) => Company::Host(self.address()),
+            (false, false, Some(address)) => Company::Join(address.clone()),
+            _ => return Err("only one of --host, --server and --join is possible".to_owned()),
+        };
+        if self.listen.is_some() && !matches!(company, Company::Host(_)) {
+            return Err("--listen goes with --host or --server".to_owned());
+        }
+        if company == Company::Alone && *self != Self::default() {
+            return Err("--name and --net-sim go with --host, --server or --join".to_owned());
+        }
+        Ok(Online {
+            company,
+            name: self.name.clone(),
+            conditions: self.conditions,
+        })
+    }
+}
+
 /// Checks, exports or plays a version 2 level.
 fn run_world(
     source: Source<'_>,
     smoke_frames: Option<usize>,
     slot: Option<&str>,
     export: Option<&Path>,
+    together: &OnlineArgs,
 ) -> Result<(), String> {
+    let online = together.online()?;
+    if online.company != Company::Alone && (smoke_frames.is_some() || export.is_some()) {
+        return Err("--smoke-frames and --export do not go with --host, --server or --join".into());
+    }
     match (smoke_frames, export, source) {
         (None, Some(target), Source::Level(level)) => {
             let project = world::Project::open(level)?;
@@ -278,7 +357,8 @@ fn run_world(
             );
             Ok(())
         }
-        (None, None, _) => world::play(source, slot.unwrap_or("main")),
+        (None, None, _) if together.server => world::serve(source, slot.unwrap_or("main"), &online),
+        (None, None, _) => world::play(source, slot.unwrap_or("main"), &online),
         (Some(frames), None, _) => {
             println!("broadsword_game: ok {}", world::smoke(source, frames)?);
             Ok(())

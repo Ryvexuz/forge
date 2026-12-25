@@ -22,17 +22,29 @@ pub enum AssetKind {
     Model,
     Texture,
     Sound,
+    /// A JSON sound bank: events, containers, parameters, music and snapshots.
+    SoundBank,
     Script,
+    /// An animation graph: how a figure goes from one movement to another.
+    Animation,
+    /// A particle effect, such as fire or smoke.
+    Effect,
+    /// A TrueType or OpenType font for texts in the game.
+    Font,
     /// Files that only other assets read, such as the buffers of a `.gltf`.
     Data,
 }
 
 impl AssetKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::Model,
         Self::Texture,
         Self::Sound,
+        Self::SoundBank,
         Self::Script,
+        Self::Animation,
+        Self::Effect,
+        Self::Font,
         Self::Data,
     ];
 
@@ -41,7 +53,11 @@ impl AssetKind {
             Self::Model => "model",
             Self::Texture => "texture",
             Self::Sound => "sound",
+            Self::SoundBank => "sound-bank",
             Self::Script => "script",
+            Self::Animation => "animation",
+            Self::Effect => "effect",
+            Self::Font => "font",
             Self::Data => "data",
         }
     }
@@ -51,7 +67,11 @@ impl AssetKind {
             Self::Model => &["glb", "gltf"],
             Self::Texture => &["png", "jpg", "jpeg"],
             Self::Sound => &["wav", "ogg", "flac", "mp3"],
+            Self::SoundBank => &["bsbank"],
             Self::Script => &["luau"],
+            Self::Animation => &["bsanim"],
+            Self::Effect => &["bsfx"],
+            Self::Font => &["ttf", "otf"],
             Self::Data => &["bin"],
         }
     }
@@ -60,7 +80,10 @@ impl AssetKind {
         match self {
             Self::Model | Self::Data => 1024 * MIB,
             Self::Texture | Self::Sound => 256 * MIB,
-            Self::Script => MIB,
+            Self::Script | Self::Effect => MIB,
+            Self::SoundBank | Self::Animation => 16 * MIB,
+            // Fonts for Chinese and Japanese are the largest.
+            Self::Font => 64 * MIB,
         }
     }
 }
@@ -102,7 +125,7 @@ impl Asset {
         }
         if self.bytes > self.kind.max_bytes() {
             return Err(format!(
-                "{} bytes is too large, a {} may have {}",
+                "{} bytes is too large, {} files may have {}",
                 self.bytes,
                 self.kind.as_str(),
                 self.kind.max_bytes()

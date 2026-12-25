@@ -17,7 +17,6 @@ use live_link::level_document::{LightKind, Sky};
 
 use super::game::Game;
 use super::ground::Ground;
-use super::letters::Letters;
 use super::models::{Model, Rows};
 use super::picture::Picture;
 use super::project::LoadedLevel;
@@ -35,14 +34,14 @@ const LAMP: f32 = 0.05;
 #[derive(Default)]
 pub struct Show {
     level: Option<Rc<LoadedLevel>>,
-    models: BTreeMap<String, (Arc<Model>, ModelId)>,
+    /// Without a number if the renderer cannot draw the model.
+    models: BTreeMap<String, (Arc<Model>, Option<ModelId>)>,
     ground: Option<Instance>,
     /// Whether a picture surrounds the level.
     surrounded: bool,
     /// Where each entity was last drawn, and for how many images it has been there.
     stood: BTreeMap<EntityId, (Rows, u8)>,
     lights: Vec<PointLight>,
-    letters: Letters,
     notes: Vec<String>,
 }
 
@@ -57,10 +56,82 @@ impl Show {
         {
             return Ok(());
         }
-        self.take_models(level, renderer)?;
+        let models = level.models.iter();
+        let failed = self.set_models(models.map(|(name, model)| (name.as_str(), model)), renderer);
+        if let Some((name, error)) = failed.first() {
+            // So that another try fails with the same words.
+            self.forget_models(renderer);
+            return Err(format!("model `{name}`: {error}"));
+        }
+        self.set_ground(level.ground.as_ref(), renderer)?;
+        let sky = match &level.document.world.sky.texture {
+            Some(name) => {
+                let bytes = level.textures.get(name);
+                Some(bytes.ok_or_else(|| format!("sky `{name}`: it is not loaded"))?)
+            }
+            None => None,
+        };
+        self.set_sky(sky.map(|bytes| &**bytes), renderer)
+            .map_err(|e| format!("the sky: {e}"))?;
+        self.level = Some(level.clone());
+        Ok(())
+    }
+
+    /// Uploads the models that the renderer does not have yet and frees those not used any more.
+    /// Returns the new ones that cannot be drawn, which pictures leave out.
+    ///
+    /// Names have to come in order. This and the next two are for levels that change while they
+    /// are shown, such as in an editor. A game has [`Self::sync`].
+    pub fn set_models<'a>(
+        &mut self,
+        models: impl Iterator<Item = (&'a str, &'a Arc<Model>)> + Clone,
+        renderer: &mut SceneRenderer,
+    ) -> Vec<(String, String)> {
+        self.level = None;
+        let known = self.models.iter().map(|(name, (model, _))| (name, model));
+        if models.clone().count() == known.len()
+            && (models.clone().zip(known))
+                .all(|((name, model), (known, has))| name == known && Arc::ptr_eq(model, has))
+        {
+            return Vec::new();
+        }
+        let mut old: Vec<_> = std::mem::take(&mut self.models).into_values().collect();
+        let mut failed = Vec::new();
+        for (name, model) in models {
+            let kept = old.iter().position(|(has, _)| Arc::ptr_eq(has, model));
+            let id = match kept.map(|at| old.swap_remove(at)) {
+                Some((_, id)) => id,
+                None => gpu::scene::Model::from_document(&model.document)
+                    .and_then(|look| renderer.add_model(&look).map_err(|e| e.to_string()))
+                    .map_err(|error| failed.push((name.to_owned(), error)))
+                    .ok(),
+            };
+            self.models.insert(name.to_owned(), (model.clone(), id));
+        }
+        for id in old.into_iter().filter_map(|(_, id)| id) {
+            renderer.remove_model(id);
+        }
+        failed
+    }
+
+    fn forget_models(&mut self, renderer: &mut SceneRenderer) {
+        for id in std::mem::take(&mut self.models).into_values() {
+            if let Some(id) = id.1 {
+                renderer.remove_model(id);
+            }
+        }
+    }
+
+    /// Uploads the ground, in place of the one before.
+    pub fn set_ground(
+        &mut self,
+        ground: Option<&Ground>,
+        renderer: &mut SceneRenderer,
+    ) -> Result<(), String> {
+        self.level = None;
         self.ground = None;
         let mut world = World::default();
-        if let Some(ground) = &level.ground {
+        if let Some(ground) = ground {
             world.meshes.push(ground_mesh(ground));
             world.materials.push(Material::from(Surface {
                 base_color: [0.16, 0.20, 0.09],
@@ -68,62 +139,33 @@ impl Show {
                 roughness: 0.95,
                 ..Surface::default()
             }));
-            self.ground = Some(Instance::at(0, 0, [0.0; 3]));
         }
         renderer.load(&world).map_err(|e| e.to_string())?;
-        let panorama = match &level.document.world.sky.texture {
-            Some(name) => {
-                let bytes = level
-                    .textures
-                    .get(name)
-                    .ok_or("it is not loaded".to_owned());
-                let read = bytes.and_then(|bytes| Panorama::from_file(bytes));
-                Some(read.map_err(|e| format!("sky `{name}`: {e}"))?)
-            }
-            None => None,
-        };
-        self.surrounded = panorama.is_some();
-        let set = renderer.set_panorama(panorama.as_ref());
-        set.map_err(|e| e.to_string())?;
-        self.level = Some(level.clone());
+        self.ground = ground.map(|_| Instance::at(0, 0, [0.0; 3]));
         Ok(())
     }
 
-    /// Uploads the models that the renderer does not have yet and frees those not used any more.
-    fn take_models(
+    /// Surrounds the level with a picture, given as the bytes of its file.
+    pub fn set_sky(
         &mut self,
-        level: &LoadedLevel,
+        file: Option<&[u8]>,
         renderer: &mut SceneRenderer,
     ) -> Result<(), String> {
-        let mut old: Vec<_> = std::mem::take(&mut self.models).into_values().collect();
-        let mut result = Ok(());
-        for (name, model) in &level.models {
-            let kept = old.iter().position(|(has, _)| Arc::ptr_eq(has, model));
-            let id = match kept.map(|at| old.swap_remove(at)) {
-                Some((_, id)) => Ok(id),
-                None => gpu::scene::Model::from_document(&model.document)
-                    .and_then(|look| renderer.add_model(&look).map_err(|e| e.to_string())),
-            };
-            match id {
-                Ok(id) => {
-                    self.models.insert(name.clone(), (model.clone(), id));
-                }
-                Err(e) => {
-                    result = Err(format!("model `{name}`: {e}"));
-                    break;
-                }
-            }
-        }
-        for (_, id) in old {
-            renderer.remove_model(id);
-        }
-        result
+        self.level = None;
+        self.surrounded = false;
+        let panorama = file.map(Panorama::from_file).transpose()?;
+        let set = renderer.set_panorama(panorama.as_ref());
+        set.map_err(|e| e.to_string())?;
+        self.surrounded = panorama.is_some();
+        Ok(())
     }
 
-    /// Makes the next [`Show::sync`] upload the level again, for a new renderer.
+    /// Starts over, for a new renderer.
     pub fn forget(&mut self) {
         self.level = None;
         self.models.clear();
+        self.ground = None;
+        self.surrounded = false;
         self.stood.clear();
     }
 
@@ -132,11 +174,10 @@ impl Show {
         std::mem::take(&mut self.notes)
     }
 
-    /// Draws one image of `width` by `height` pixels with `draw`. `seconds` moves the clouds.
+    /// Draws one image with `draw`. `seconds` moves the clouds.
     pub fn frame<R>(
         &mut self,
         picture: &Picture<'_>,
-        (width, height): (u32, u32),
         seconds: f32,
         draw: impl FnOnce(&Frame<'_>) -> R,
     ) -> R {
@@ -145,8 +186,8 @@ impl Show {
             .models
             .iter()
             .filter_map(|shown| {
-                // A level loads only with every model it uses.
-                let (_, id) = self.models.get(shown.model)?;
+                // An editor may still be reading it.
+                let id = self.models.get(shown.model)?.1?;
                 let images = match before.get(&shown.entity) {
                     Some((place, images)) if *place == shown.place => images.saturating_add(1),
                     Some(_) => 0,
@@ -156,7 +197,7 @@ impl Show {
                 Some(Placed {
                     joints: shown.joints.as_deref().unwrap_or_default(),
                     still: images >= SETTLED && shown.joints.is_none(),
-                    ..Placed::new(*id, shown.place)
+                    ..Placed::new(id, shown.place)
                 })
             })
             .collect();
@@ -216,9 +257,6 @@ impl Show {
             models: &models,
             instances: self.ground.as_slice(),
             lights: &self.lights,
-            overlay: self
-                .letters
-                .draw(&picture.lines, width as usize, height as usize),
             ..Frame::new(camera, environment)
         })
     }

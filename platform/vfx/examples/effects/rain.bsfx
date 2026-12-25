@@ -1,0 +1,36 @@
+{
+  "format": "particle-effect",
+  "version": 1,
+  "warm_up": 2,
+  "emitters": [
+    {
+      "name": "drops",
+      "rate": 2500,
+      "most": 6000,
+      "life": 2,
+      "shape": { "kind": "box", "size": [24, 0.5, 24] },
+      "speed": 0,
+      "velocity": [0, [-10, -8.5], 0],
+      "gravity": 0,
+      "drag": 0.6,
+      "wind": 1,
+      "hits": { "bounce": 0, "friction": 1, "wear": 1, "radius": 0 },
+      "size": [0.006, 0.01],
+      "color": [0.7, 0.75, 0.8, 0.35],
+      "color_over": [[0, 1, 1, 1, 1]],
+      "look": { "facing": { "kind": "velocity", "stretch": 0.035 }, "lit": 0.6 }
+    },
+    {
+      "name": "splashes",
+      "after": { "emitter": "drops", "when": "hit", "count": 0.35 },
+      "most": 1500,
+      "life": [0.15, 0.3],
+      "shape": { "kind": "cone", "angle": 60 },
+      "speed": [0.4, 1.1],
+      "gravity": 1,
+      "size": [0.01, 0.025],
+      "color": [0.75, 0.8, 0.85, 0.5],
+      "look": { "lit": 0.6 }
+    }
+  ]
+}

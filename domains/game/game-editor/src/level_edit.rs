@@ -14,18 +14,22 @@ use foundation::transform::{DTransform, Transform};
 use foundation::vec::{DVec3, Vec3};
 use live_link::level::LevelError;
 use live_link::level_document::{
-    Asset, ComponentKind, Content, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID, Model, Override,
-    Prefab, PrefabNode, Terrain, Value, WorldSettings, prefab_child_id,
+    Asset, ComponentKind, Components, Content, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID,
+    Model, Override, Prefab, PrefabNode, Terrain, Value, WorldSettings, prefab_child_id,
 };
 use viewport_tools::Change;
 
+mod marks;
 mod paint;
+mod parts;
+mod picture;
 mod prefabs;
 mod shapes;
 mod structure;
 mod terrain;
 mod viewport;
 
+pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
 pub use paint::ShapeRule;
 pub use shapes::{ModelShape, ModelShapes};
 pub use terrain::{Brush, Falloff, Tool};
@@ -340,6 +344,7 @@ pub struct LevelEditor {
     saved: Option<u64>,
     drag: Option<Vec<Dragged>>,
     stroke: Option<terrain::Stroke>,
+    revision: u64,
 }
 
 impl LevelEditor {
@@ -355,12 +360,19 @@ impl LevelEditor {
             saved: Some(0),
             drag: None,
             stroke: None,
+            revision: 0,
         })
     }
 
     /// The level as it is now. During a drag it shows the dragged positions.
     pub fn level(&self) -> &LevelDocument {
         &self.level
+    }
+
+    /// A number that changes with every edit, undo and redo. Drags and brush
+    /// strokes count once they are finished.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     // --- Selection ---------------------------------------------------------
@@ -452,6 +464,17 @@ impl LevelEditor {
 
     /// The model that `id` shows, if any.
     pub fn model(&self, id: u64) -> Option<&Model> {
+        self.component(id, ComponentKind::Model, |c| c.model.as_ref())
+    }
+
+    /// One part of an object, as the prefab and the changes of its copy make
+    /// it. `get` must read the same part that `kind` names.
+    fn component<T>(
+        &self,
+        id: u64,
+        kind: ComponentKind,
+        get: impl Fn(&Components) -> Option<&T>,
+    ) -> Option<&T> {
         let (components, change) = match self.level.entities.get(&id).map(|e| &e.content) {
             Some(Content::Own(components)) => (components.as_ref(), None),
             Some(Content::Instance(instance)) => {
@@ -464,9 +487,8 @@ impl LevelEditor {
                 (&part.components, change)
             }
         };
-        let kept = change.is_none_or(|change| !change.remove.contains(&ComponentKind::Model));
-        (change.and_then(|change| change.set.model.as_ref()))
-            .or_else(|| components.model.as_ref().filter(|_| kept))
+        let kept = change.is_none_or(|change| !change.remove.contains(&kind));
+        (change.and_then(|change| get(&change.set))).or_else(|| get(components).filter(|_| kept))
     }
 
     /// Placement relative to the parent.
@@ -699,6 +721,7 @@ impl LevelEditor {
             return Ok(value);
         }
         self.redo.clear();
+        self.revision += 1;
         let id = self.next_step;
         self.next_step += 1;
         let mut step = Step {
@@ -762,9 +785,21 @@ impl LevelEditor {
         true
     }
 
+    /// Forget the steps made with `token`, as if they had never happened. For
+    /// a slider that is let go with Escape. `false` if the last step has
+    /// another token.
+    pub fn take_back(&mut self, token: u64) -> bool {
+        let Some(step) = self.undo.pop_if(|last| last.token == Some(token)) else {
+            return false;
+        };
+        self.swap_step(step);
+        true
+    }
+
     fn swap_step(&mut self, mut step: Step) -> Step {
         step.parts.swap(&mut self.level);
         std::mem::swap(&mut step.selection, &mut self.selection);
+        self.revision += 1;
         // The step is over once it was undone. Later edits start a new one.
         step.token = None;
         step

@@ -166,6 +166,9 @@ fn dispatch_events(api: &Sdl3Api, queues: &mut HashMap<u32, Vec<PendingEvent>>) 
     let shift = || unsafe { (api.get_mod_state)() & SDL_KMOD_SHIFT != 0 };
     // SAFETY: ev is writable and polling is confined to the owner.
     while unsafe { (api.poll_event)(&mut ev) } {
+        if super::ui_window::take_event(api, &ev) {
+            continue;
+        }
         // SAFETY: Each union read below matches the tag returned by SDL.
         let (id, event) = unsafe {
             match ev.r#type {
@@ -242,6 +245,11 @@ fn dispatch_events(api: &Sdl3Api, queues: &mut HashMap<u32, Vec<PendingEvent>>) 
             queue.push(event);
         }
     }
+}
+
+/// Moves everything in SDL's queue to the windows it belongs to.
+pub(super) fn pump_sdl(api: &Sdl3Api) {
+    QUEUES.with_borrow_mut(|queues| dispatch_events(api, queues));
 }
 
 /// Linux SDL3 implementation of `window_input::desktop::DesktopWindow`.
@@ -446,60 +454,7 @@ impl LinuxDesktopWindow {
     /// Reacquire them after software presentation, which may recreate the
     /// native window when SDL initializes the framebuffer.
     pub fn native_handle(&self) -> NativeWindowHandle {
-        let api = self.api;
-        // SAFETY: `self.window` is a live SDL_Window owned by this thread.
-        let props = unsafe { (api.get_window_properties)(self.window.as_ptr()) };
-        match self.backend_name() {
-            "wayland" => {
-                // SAFETY: `props` is a valid SDL_PropertiesID and property names are static C strings.
-                let (display, surface) = unsafe {
-                    (
-                        (api.get_pointer_property)(
-                            props,
-                            SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER.as_ptr(),
-                            null_mut(),
-                        ),
-                        (api.get_pointer_property)(
-                            props,
-                            SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER.as_ptr(),
-                            null_mut(),
-                        ),
-                    )
-                };
-                NativeWindowHandle::Wayland { display, surface }
-            }
-            "x11" => {
-                // SAFETY: `props` is a valid SDL_PropertiesID and property names are static C strings.
-                let (display, window, screen) = unsafe {
-                    (
-                        (api.get_pointer_property)(
-                            props,
-                            SDL_PROP_WINDOW_X11_DISPLAY_POINTER.as_ptr(),
-                            null_mut(),
-                        ),
-                        (api.get_number_property)(
-                            props,
-                            SDL_PROP_WINDOW_X11_WINDOW_NUMBER.as_ptr(),
-                            0,
-                        ) as u64,
-                        (api.get_number_property)(
-                            props,
-                            SDL_PROP_WINDOW_X11_SCREEN_NUMBER.as_ptr(),
-                            0,
-                        ) as i32,
-                    )
-                };
-                NativeWindowHandle::Xlib {
-                    display,
-                    window,
-                    screen,
-                }
-            }
-            _ => NativeWindowHandle::Wayland {
-                display: null_mut(),
-                surface: null_mut(),
-            },
-        }
+        native_window_handle(self.api, self.window.as_ptr())
     }
 
     /// Return the active windowing backend name (`"wayland"`, `"x11"`, or `"dummy"` in headless tests).
@@ -911,65 +866,134 @@ impl LinuxDesktopWindow {
             return Ok(());
         }
 
-        // SAFETY: `self.window` is valid and no GPU surface has been attached (checked above).
-        let surf_ptr = unsafe { (api.get_window_surface)(self.window.as_ptr()) };
-        if surf_ptr.is_null() {
-            return Err(format!("SDL_GetWindowSurface failed: {}", api.last_error()));
-        }
-
-        {
-            // SAFETY: Read only the flags before locking. SDL_LockSurface
-            // may update flags, pitch and the pixel pointer.
-            let needs_lock = unsafe { (*surf_ptr).flags } & SDL_SURFACE_LOCK_NEEDED != 0;
-            if needs_lock {
-                // SAFETY: `surf_ptr` is valid and requires locking before pixel writes.
-                if !unsafe { (api.lock_surface)(surf_ptr) } {
-                    return Err(format!("SDL_LockSurface failed: {}", api.last_error()));
-                }
-            }
-            let _lock_guard = SurfaceLockGuard {
-                api,
-                surface: surf_ptr,
-                locked: needs_lock,
-            };
-
-            // SAFETY: SDL owns this live surface. Snapshot its plain fields
-            // after locking and hold no references across SDL calls.
-            let surf = unsafe { surf_ptr.read() };
-            if surf.w <= 0 || surf.h <= 0 || surf.pitch <= 0 || surf.pixels.is_null() {
-                return Err(format!(
-                    "SDL window surface has invalid geometry {}x{} pitch={}",
-                    surf.w, surf.h, surf.pitch
-                ));
-            }
-            if surf.w as usize != width || surf.h as usize != height {
-                return Err(format!(
-                    "SDL window surface is {}x{} but framebuffer is {}x{}",
-                    surf.w, surf.h, width, height
-                ));
-            }
-            if surf.format == SDL_PIXELFORMAT_UNKNOWN {
-                return Err("SDL window surface reported unknown pixel format".to_string());
-            }
-
-            // SAFETY: SDL provides height rows for this locked window surface.
-            unsafe { write_pixels(api, &surf, bgra_bytes, width, height) }?;
-        }
-
-        // SAFETY: `self.window` is valid and surface is unlocked before update.
-        if !unsafe { (api.update_window_surface)(self.window.as_ptr()) } {
-            return Err(format!(
-                "SDL_UpdateWindowSurface failed: {}",
-                api.last_error()
-            ));
-        }
-        Ok(())
+        blit_window_surface(api, self.window.as_ptr(), bgra_bytes, width, height)
     }
 
     #[cfg(test)]
     pub(crate) fn window_id(&self) -> u32 {
         self.window_id
     }
+}
+
+/// The Wayland or X11 handles of a live window on SDL's owning thread.
+pub(super) fn native_window_handle(api: &Sdl3Api, window: *mut SdlWindow) -> NativeWindowHandle {
+    // SAFETY: the caller passes a live SDL_Window owned by this thread.
+    let props = unsafe { (api.get_window_properties)(window) };
+    match api.current_video_driver().as_deref() {
+        Some("wayland") => {
+            // SAFETY: `props` is a valid SDL_PropertiesID and property names are static C strings.
+            let (display, surface) = unsafe {
+                (
+                    (api.get_pointer_property)(
+                        props,
+                        SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER.as_ptr(),
+                        null_mut(),
+                    ),
+                    (api.get_pointer_property)(
+                        props,
+                        SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER.as_ptr(),
+                        null_mut(),
+                    ),
+                )
+            };
+            NativeWindowHandle::Wayland { display, surface }
+        }
+        Some("x11") => {
+            // SAFETY: `props` is a valid SDL_PropertiesID and property names are static C strings.
+            let (display, window, screen) = unsafe {
+                (
+                    (api.get_pointer_property)(
+                        props,
+                        SDL_PROP_WINDOW_X11_DISPLAY_POINTER.as_ptr(),
+                        null_mut(),
+                    ),
+                    (api.get_number_property)(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER.as_ptr(), 0)
+                        as u64,
+                    (api.get_number_property)(props, SDL_PROP_WINDOW_X11_SCREEN_NUMBER.as_ptr(), 0)
+                        as i32,
+                )
+            };
+            NativeWindowHandle::Xlib {
+                display,
+                window,
+                screen,
+            }
+        }
+        _ => NativeWindowHandle::Wayland {
+            display: null_mut(),
+            surface: null_mut(),
+        },
+    }
+}
+
+/// Copies BGRA rows to a live window without a GPU surface, on SDL's owning
+/// thread.
+pub(super) fn blit_window_surface(
+    api: &Sdl3Api,
+    window: *mut SdlWindow,
+    bgra_bytes: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<(), String> {
+    if Some(bgra_bytes.len()) != width.checked_mul(height).and_then(|n| n.checked_mul(4)) {
+        return Err(format!(
+            "framebuffer is {} bytes, not {width}x{height} pixels",
+            bgra_bytes.len()
+        ));
+    }
+    // SAFETY: the caller passes a live window without a GPU surface.
+    let surf_ptr = unsafe { (api.get_window_surface)(window) };
+    if surf_ptr.is_null() {
+        return Err(format!("SDL_GetWindowSurface failed: {}", api.last_error()));
+    }
+
+    {
+        // SAFETY: Read only the flags before locking. SDL_LockSurface
+        // may update flags, pitch and the pixel pointer.
+        let needs_lock = unsafe { (*surf_ptr).flags } & SDL_SURFACE_LOCK_NEEDED != 0;
+        if needs_lock {
+            // SAFETY: `surf_ptr` is valid and requires locking before pixel writes.
+            if !unsafe { (api.lock_surface)(surf_ptr) } {
+                return Err(format!("SDL_LockSurface failed: {}", api.last_error()));
+            }
+        }
+        let _lock_guard = SurfaceLockGuard {
+            api,
+            surface: surf_ptr,
+            locked: needs_lock,
+        };
+
+        // SAFETY: SDL owns this live surface. Snapshot its plain fields
+        // after locking and hold no references across SDL calls.
+        let surf = unsafe { surf_ptr.read() };
+        if surf.w <= 0 || surf.h <= 0 || surf.pitch <= 0 || surf.pixels.is_null() {
+            return Err(format!(
+                "SDL window surface has invalid geometry {}x{} pitch={}",
+                surf.w, surf.h, surf.pitch
+            ));
+        }
+        if surf.w as usize != width || surf.h as usize != height {
+            return Err(format!(
+                "SDL window surface is {}x{} but framebuffer is {}x{}",
+                surf.w, surf.h, width, height
+            ));
+        }
+        if surf.format == SDL_PIXELFORMAT_UNKNOWN {
+            return Err("SDL window surface reported unknown pixel format".to_string());
+        }
+
+        // SAFETY: SDL provides height rows for this locked window surface.
+        unsafe { write_pixels(api, &surf, bgra_bytes, width, height) }?;
+    }
+
+    // SAFETY: `window` is live and its surface is unlocked before update.
+    if !unsafe { (api.update_window_surface)(window) } {
+        return Err(format!(
+            "SDL_UpdateWindowSurface failed: {}",
+            api.last_error()
+        ));
+    }
+    Ok(())
 }
 
 /// # Safety

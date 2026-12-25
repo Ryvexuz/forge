@@ -22,6 +22,7 @@ level "Key \"and\" door"
 world
   size 40 12 40
   gravity 0 -9.81 0
+  wind 2 0 -0.5
   sky-top 0.1 0.2 0.3
   sky-horizon 0.4 0.5 0.6
   sky-ambient 0.25
@@ -39,6 +40,10 @@ terrain
   row 0 0 0.1 0.2
   row 1 1e-7 -0.25 0.333
 
+asset blaze effect "effects/blaze.bsfx"
+  sha256 {zero}
+  bytes 11
+
 asset ding sound "sounds/ding.wav"
   sha256 {zero}
   bytes 12
@@ -55,6 +60,10 @@ asset gate model "models/gate.glb"
   sha256 {zero}
   bytes 78
 
+asset swing animation "models/swing.bsanim"
+  sha256 {zero}
+  bytes 90
+
 prefab door
   node 1 "Door"
     collider box 2 3 0.25 static friction 0.5 bounce 0
@@ -68,6 +77,7 @@ prefab door
     position 0.5 1 0
     model gate animation "Turn"
     light spot 5 20 35 color 1 0.5 0 intensity 2 shadows
+    effect blaze amount 2 size 0.5 speed 1.5 tint 1 0.5 0.25 0.75
     sound ding volume 0.5 pitch 1 range 8 loop autoplay
 
 entity 1 "Spieler Größe"
@@ -90,13 +100,16 @@ entity 3 "Blue door"
   override 1 param key text "red"
   override 1 param speed number 2
   override 2 without light
+  override 2 without effect
   override 2 position 0 2 0
   override 2 collider sphere 0.5 dynamic 2 friction 0.5 bounce 0.25
   override 2 tags shiny
 
 entity 9 "Rock"
+  model gate graph swing
   collider mesh gate static friction 0.5 bounce 0
   light point 4 color 1 1 1 intensity 1
+  effect blaze
   property look asset gate
   property note text "two\nlines # not a comment"
   property opens entity 3
@@ -862,4 +875,52 @@ fn random_levels_round_trip_exactly() {
             assert_eq!(LevelDocument::from_text(&text).unwrap(), doc, "{text}");
         }
     }
+}
+
+#[test]
+fn sound_bank_events_and_reverb_zones_round_trip_and_validate() {
+    let text = format!(
+        r#"BSLEVEL 2
+
+level "Audio Hall"
+
+asset main sound-bank "audio/main.bsbank"
+  sha256 {h}
+  bytes 128
+
+asset hum sound "audio/hum.wav"
+  sha256 {h}
+  bytes 44
+
+entity 1 "Explicit event"
+  sound main event "torch" volume 0.8 pitch 1.1 range 15 loop autoplay
+
+entity 2 "Bare event"
+  sound footsteps volume 1 pitch 1 range 12
+
+entity 3 "Plain sound"
+  sound hum volume 0.5 pitch 1 range 0 loop autoplay
+
+entity 4 "Cave"
+  reverb sphere 12 decay 3.2 damping 0.3 wet 0.45 send 0.6 fade 2.5 priority 2
+
+entity 5 "Hall"
+  reverb box 10 4 14 decay 1.8 damping 0.4 wet 0.3 send 0.4 fade 1 priority 1
+"#,
+        h = "a".repeat(64)
+    );
+    let doc = LevelDocument::from_text(&text).unwrap();
+    let written = doc.to_text().unwrap();
+    let again = LevelDocument::from_text(&written).unwrap();
+    assert_eq!(doc, again);
+    assert_eq!(doc.assets["main"].kind, AssetKind::SoundBank);
+
+    // Without any sound-bank asset, a bare missing sound name is still refused.
+    let no_bank =
+        "BSLEVEL 2\nlevel \"No bank\"\nentity 1 \"X\"\n  sound missing volume 1 pitch 1 range 5\n";
+    assert!(LevelDocument::from_text(no_bank).is_err());
+
+    // Reverb with out-of-range damping (> 1) is refused.
+    let bad_reverb = "BSLEVEL 2\nlevel \"Bad\"\nentity 1 \"X\"\n  reverb sphere 5 damping 1.5\n";
+    assert!(LevelDocument::from_text(bad_reverb).is_err());
 }

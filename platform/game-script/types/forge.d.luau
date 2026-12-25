@@ -20,6 +20,7 @@ declare extern type Entity with
 	forward: vector
 	-- Metres per second. Can be set on dynamic, kinematic and character
 	-- entities. A character walks at it and jumps when its height part goes up.
+	-- Its old height part, entity.velocity.y, leaves falling to physics.
 	velocity: vector
 	function has_tag(self, tag: string): boolean
 	-- Reads a free property from the level or an earlier set.
@@ -27,10 +28,24 @@ declare extern type Entity with
 	function set(self, key: string, value: any): ()
 	-- Calls on_event of this entity in the next fixed step.
 	function send(self, name: string, data: any?): ()
+	-- Runs a call that the script of this entity declares with `calls`, on the server or on the
+	-- computers of players. For calls to one player, the player comes before the arguments.
+	function call(self, name: string, ...: any): ()
 	-- Goes away at the end of this step, together with its children.
 	function destroy(self): ()
 	function look_at(self, point: vector): ()
+	-- Plays a clip of the model. Over an animation graph, a clip without loop gives way to the
+	-- graph again at its end.
 	function play_animation(self, clip: string, options: { loop: boolean?, speed: number?, blend: number? }?): ()
+	-- Goes back to the animation graph, in 0.2 seconds unless said otherwise.
+	function stop_animation(self, blend: number?): ()
+	-- Gives the animation graph a number or a boolean. Without one, it sets a trigger.
+	function animate(self, name: string, value: (number | boolean)?): ()
+	-- The state that a machine of the animation graph is in or going to.
+	function animation_state(self, machine: string): string?
+	-- How the animation graph moves the entity: metres per second in world space, and degrees per
+	-- second around the upright axis. For graphs with root motion.
+	function animation_motion(self): (vector, number)
 end
 
 export type RayHit = { entity: Entity, point: vector, normal: vector, distance: number }
@@ -43,6 +58,28 @@ declare entity: Entity
 declare function parameters<T>(defaults: T): T
 -- Declares state that a hot reload keeps.
 declare function persist<T>(defaults: T): T
+
+-- Lists the properties that players see, by entity:get. "owner" is for the entity's owner only.
+declare function replicate(keys: { [string]: "all" | "owner" }): ()
+
+export type CallRules = {
+	-- "server" is for players to call. The others are for the server to call.
+	to: "server" | "owner" | "player" | "all",
+	-- "number", "string", "boolean", "vector", "entity" or "table", with ? at the end if it can be nil.
+	args: { string }?,
+	-- Who may call the server: the owner of the entity, unless this is "anyone".
+	from: ("owner" | "anyone")?,
+	-- Most calls of one player for one entity. 20 without it, 60 at most.
+	per_second: number?,
+	-- Longest arguments. 1024 without it, 32768 at most.
+	max_bytes: number?,
+	-- false: may get lost, but never waits for others.
+	reliable: boolean?,
+	-- For "server" the player who called comes before the arguments.
+	run: (...any) -> (),
+}
+-- Declares what can be called with entity:call.
+declare function calls(rules: { [string]: CallRules }): ()
 
 declare world: {
 	-- Seconds of fixed steps since the level started.
@@ -61,12 +98,73 @@ declare world: {
 	raycast: (origin: vector, direction: vector, distance: number, ignore: Entity?) -> RayHit?,
 }
 
+export type SoundOptions = {
+	at: vector?,
+	on: Entity?,
+	volume: number?,
+	pitch: number?,
+	loop: boolean?,
+	params: { [string]: number }?,
+	state: { [string]: string }?,
+}
+
+export type MusicOptions = {
+	fade: number?,
+	sync: ("immediate" | "beat" | "bar" | "grid" | "end")?,
+	grid: number?,
+	marker: number?,
+	stinger: string?,
+	everyone: boolean?,
+}
+
+export type StingerOptions = {
+	sync: ("immediate" | "beat" | "bar" | "grid")?,
+	grid: number?,
+	volume: number?,
+	everyone: boolean?,
+}
+
 declare audio: {
+	-- Plays a sound asset or an event from a sound bank, optionally at a place or on an entity.
+	play: (sound: string, options: SoundOptions?) -> number,
+	-- Posts an event from a sound bank (or a plain sound), optionally at a place or on an entity.
+	post: (event: string, options: SoundOptions?) -> number,
+	-- Stops a playing sound, fading out over `fade` seconds if given.
+	stop: (sound: number, fade: number?) -> (),
+	-- Sets a numeric parameter globally, or on one playing sound if `sound` is given.
+	set_param: (name: string, value: number, sound: number?) -> (),
+	-- Sets a switch state globally, or on one playing sound if `sound` is given.
+	set_state: (name: string, value: string, sound: number?) -> (),
+	-- Starts or switches interactive music (segment, playlist or state). Local unless `everyone = true` on server.
+	music: (name: string, options: MusicOptions?) -> (),
+	-- Stops interactive music with an optional fade in seconds.
+	stop_music: (fade: number?, everyone: boolean?) -> (),
+	-- Plays a one-shot musical stinger synced to the current music grid.
+	stinger: (sound: string, options: StingerOptions?) -> (),
+	-- Sets a mixer bus volume (`master`, `music`, `effects`, `voice`, `interface`) with optional fade.
+	bus: (name: string, volume: number, fade: number?) -> (),
+	-- Smoothly applies a named mixer snapshot from a sound bank.
+	snapshot: (name: string, fade: number?) -> (),
+}
+
+declare effects: {
+	-- Particles from an effect of the level. With `on` they go along with an entity, and `at` and
+	-- `direction` are in its space. The effect's up points along `direction`.
 	play: (
-		sound: string,
-		options: { at: vector?, volume: number?, pitch: number?, loop: boolean? }?
+		effect: string,
+		options: {
+			at: vector?,
+			on: Entity?,
+			direction: vector?,
+			amount: number?,
+			size: number?,
+			speed: number?,
+			tint: vector?,
+			opacity: number?,
+		}
 	) -> number,
-	stop: (sound: number) -> (),
+	-- No new particles appear. Those that are there live on.
+	stop: (effect: number) -> (),
 }
 
 declare input: {
@@ -75,6 +173,9 @@ declare input: {
 	pressed: (action: string) -> boolean,
 	released: (action: string) -> boolean,
 }
+
+-- What `ui.row` and the like take and give back.
+type UiPart = { [any]: any }
 
 declare ui: {
 	-- Position and size are shares of the screen, colours go from 0 to 1.
@@ -87,6 +188,36 @@ declare ui: {
 	-- The choice arrives as event "menu" with { menu = id, choice = 1, 2, ... }.
 	menu: (id: string, title: string, items: { string }) -> (),
 	close_menu: (id: string) -> (),
+
+	-- Screens of your own, built from parts. A plain text or number is a part, too, and `false` and
+	-- nil are none. docs/SCREENS.md of game-ui lists what parts can have.
+	row: (part: UiPart?) -> UiPart,
+	column: (part: UiPart?) -> UiPart,
+	stack: (part: UiPart?) -> UiPart,
+	-- columns = 2
+	grid: (part: UiPart?) -> UiPart,
+	-- across = false
+	scroll: (part: UiPart?) -> UiPart,
+	-- Pieces of text, plain or as { text, color = "#fc0", weight = 700 }.
+	label: (part: (UiPart | string | number)?) -> UiPart,
+	-- { "texture", fit = "contain" | "cover" | "fill" } or { "texture", slices = { 8, 8, 8, 8 } }
+	image: (part: UiPart | string) -> UiPart,
+	button: (part: (UiPart | string | number)?) -> UiPart,
+	-- on = false
+	toggle: (part: UiPart?) -> UiPart,
+	-- value, min = 0, max = 1, step = 0
+	slider: (part: UiPart?) -> UiPart,
+	-- text = "", hint = "", limit = 200, secret = false
+	field: (part: UiPart?) -> UiPart,
+
+	-- Opens a screen or changes the one with that name.
+	show: (
+		name: string,
+		part: UiPart | string | number,
+		options: { layer: number?, modal: boolean?, on: Entity?, at: vector? }?
+	) -> (),
+	close: (name: string) -> (),
+	is_open: (name: string) -> boolean,
 }
 
 declare save: {
@@ -101,6 +232,35 @@ declare game: {
 	restart: () -> (),
 }
 
+-- Playing together. A player is a number from 1 on.
+declare net: {
+	-- Whether this computer decides what happens. True when playing alone.
+	is_server: () -> boolean,
+	-- Whether somebody plays at this computer. False on a dedicated server.
+	is_client: () -> boolean,
+	-- Who plays at this computer.
+	player: () -> number?,
+	players: () -> { number },
+	player_name: (player: number) -> string?,
+	-- False while a player whose connection broke may still come back.
+	is_connected: (player: number) -> boolean,
+	-- Seconds to the player and back.
+	ping: (player: number) -> number,
+	-- Children belong to the owner of what they hang on.
+	owner: (of: Entity) -> number?,
+	is_mine: (of: Entity) -> boolean,
+	set_owner: (of: Entity, player: number?) -> (),
+	-- Who gets to see an entity. `distance` in metres, `priority` 2 is updated twice as often as 1
+	-- when there is little room. The owner always sees it.
+	set_rules: (
+		of: Entity,
+		rules: { distance: number?, priority: number?, visible_to: { number }? }
+	) -> (),
+	-- Like world.raycast. On the server, everything is where the player saw it who calls or whose
+	-- entity is controlled.
+	raycast: (origin: vector, direction: vector, distance: number, ignore: Entity?) -> RayHit?,
+}
+
 declare task: {
 	-- Runs now, up to its first task.wait.
 	spawn: <A...>(run: (A...) -> ...any, A...) -> number,
@@ -112,13 +272,24 @@ declare task: {
 	wait: (seconds: number?) -> (),
 }
 
--- Hooks. Define the ones you need as global functions.
+-- Hooks. Define the ones you need as global functions. In a game of several players they run on
+-- the server, except where it says otherwise.
 declare start: () -> ()
 declare fixed_update: (dt: number) -> ()
+-- On every player's computer.
 declare frame_update: (dt: number) -> ()
 declare on_trigger_enter: (other: Entity) -> ()
 declare on_trigger_exit: (other: Entity) -> ()
 declare on_collision: (other: Entity, hit: Hit) -> ()
+-- Where the event was sent.
 declare on_event: (name: string, data: any, sender: Entity?) -> ()
 declare on_reload: () -> ()
 declare on_destroy: () -> ()
+-- Steers an entity by the input of its owner, on the server and at once on the owner's computer.
+declare control: (dt: number) -> ()
+-- On every player's computer, when the entity appears there.
+declare client_start: () -> ()
+-- On every player's computer, when a replicated property has changed.
+declare on_net_change: (key: string, new: any, old: any) -> ()
+declare on_player_joined: (player: number) -> ()
+declare on_player_left: (player: number) -> ()

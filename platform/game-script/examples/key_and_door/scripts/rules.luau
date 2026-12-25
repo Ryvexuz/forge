@@ -1,10 +1,38 @@
 --!strict
--- The clock, winning, losing and trying again.
+-- Who plays which figure, the clock, winning, losing and trying again.
 local settings = parameters({ seconds = 60, next_level = "" })
-local state = persist({ left = 0, over = false })
+local state = persist({ over = false, lost = false })
 
-local function show_clock()
-	ui.text("clock", string.format("%d", state.left), { x = 0.48, size = 0.06 })
+replicate({ left = "all", lost = "all" })
+calls({
+	try_again = {
+		to = "server",
+		from = "anyone",
+		run = function()
+			if state.lost then
+				game.restart()
+			end
+		end,
+	},
+})
+
+function on_player_joined(player: number)
+	local figure = world.find("Player")
+	if not figure or net.owner(figure) then
+		-- The first one takes the figure that stands in the level, the others stand beside it.
+		local side = if player % 2 == 0 then 1.5 else -1.5
+		local at = vector.create(side * (player // 2 % 7), 0.91, 9)
+		figure = world.spawn("player", at)
+	end
+	net.set_owner(figure :: Entity, player)
+end
+
+function on_player_left(player: number)
+	for _, figure in world.find_all("player") do
+		if net.owner(figure) == player then
+			figure:destroy()
+		end
+	end
 end
 
 local function finish()
@@ -14,8 +42,9 @@ end
 
 local function lose(reason: string)
 	finish()
+	state.lost = true
 	game.lose(reason)
-	ui.menu("lost", reason, { "Try again" })
+	entity:set("lost", reason)
 end
 
 local function run_clock()
@@ -23,9 +52,13 @@ local function run_clock()
 		if state.over then
 			return false
 		end
-		state.left -= 1
-		show_clock()
-		if state.left <= 0 then
+		-- A server waits for its first player.
+		if #net.players() == 0 then
+			return nil
+		end
+		local left = entity:get("left") - 1
+		entity:set("left", left)
+		if left <= 0 then
 			lose("Time is up.")
 		end
 		return nil
@@ -33,17 +66,33 @@ local function run_clock()
 end
 
 function start()
-	state.left = settings.seconds
-	show_clock()
+	entity:set("left", settings.seconds)
 	run_clock()
 end
 
 -- Timers end when the script is reloaded.
 on_reload = run_clock
 
+-- What follows runs on the computer of every player.
+
+local function show()
+	local left, lost = entity:get("left"), entity:get("lost")
+	if left then
+		ui.text("clock", string.format("%d", left), { x = 0.48, size = 0.06 })
+	end
+	if lost then
+		ui.menu("lost", lost, { "Try again" })
+	end
+end
+
+client_start = show
+on_net_change = show
+
 function on_event(name: string, data: any)
-	if name == "menu" and data.menu == "lost" then
-		game.restart()
+	if name == "menu" then
+		if data.menu == "lost" then
+			entity:call("try_again")
+		end
 	elseif state.over then
 		return
 	elseif name == "lost" then
@@ -56,6 +105,6 @@ function on_event(name: string, data: any)
 		end
 		local wins = save.get("wins", 0) + 1
 		save.set("wins", wins)
-		game.win(`You escaped with {state.left} seconds left.`)
+		game.win(`You escaped with {entity:get("left")} seconds left.`)
 	end
 end

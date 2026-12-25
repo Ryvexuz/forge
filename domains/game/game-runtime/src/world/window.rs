@@ -10,6 +10,8 @@ use window_input::desktop::{
 
 use super::game::{Game, GameOptions};
 use super::input::INPUT_FILE;
+use super::online::{Company, Online, announce};
+use super::overlay::Overlay;
 use super::run::{Source, print_log};
 use super::saves::{Saves, user_folder};
 use super::show::Show;
@@ -26,8 +28,9 @@ const HIDDEN: Duration = Duration::from_millis(50);
 const RELAPSE: Duration = Duration::from_secs(30);
 
 /// Plays until the player quits. The saved game is the file `slot` in the user's folder for this
-/// game, where the player's own `input.toml` can be, too.
-pub fn play(source: Source<'_>, slot: &str) -> Result<(), String> {
+/// game, where the player's own `input.toml` can be, too. In the game of somebody else, only the
+/// server saves.
+pub fn play(source: Source<'_>, slot: &str, online: &Online) -> Result<(), String> {
     let (mut project, name) = source.open(false)?;
     let folder = user_folder(|key| std::env::var_os(key), &name)?;
     let own = folder.join(INPUT_FILE);
@@ -40,12 +43,17 @@ pub fn play(source: Source<'_>, slot: &str) -> Result<(), String> {
         Err(error) => return Err(format!("{}: {error}", own.display())),
     }
     let options = GameOptions {
-        saves: Saves::open(&folder, slot)?,
+        saves: match online.company {
+            Company::Join(_) => Saves::in_memory(),
+            _ => Saves::open(&folder, slot)?,
+        },
         seed: seed(),
+        role: online.role(&folder)?,
         ..GameOptions::default()
     };
     let title = project.document(&project.first)?.name.clone();
     let mut game = Game::new(project, options)?;
+    announce(&game);
     let mut speaker = match Speaker::live() {
         Ok(speaker) => Some(speaker),
         Err(error) => {
@@ -57,11 +65,12 @@ pub fn play(source: Source<'_>, slot: &str) -> Result<(), String> {
     let result = turn(&mut game, &mut display, speaker.as_mut());
     // Also after an error, so that nothing the player did is lost.
     let saved = game.save();
+    game.leave_and_wait();
     result.and(saved)
 }
 
 /// Different in every session. Scripts get their random numbers from it.
-fn seed() -> u64 {
+pub(super) fn seed() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     now.map_or(1, |now| now.as_nanos() as u64)
 }
@@ -93,7 +102,7 @@ fn turn(
         print_log(game);
         // They are in the log already.
         game.take_faults();
-        if game.world().input().pressed("quit") {
+        if game.wants_to_quit() {
             return Ok(());
         }
         if let Some(speaker) = &mut speaker {
@@ -114,6 +123,7 @@ struct Display {
     scene: Option<SceneWindow>,
     window: DesktopWindow,
     show: Show,
+    overlay: Overlay,
     reopened: Option<Instant>,
 }
 
@@ -130,6 +140,7 @@ impl Display {
             scene: None,
             window,
             show: Show::default(),
+            overlay: Overlay::default(),
             reopened: None,
         };
         display
@@ -168,6 +179,7 @@ impl Display {
         self.window.mark_gpu_surface_created();
         self.scene = Some(scene);
         self.show.forget();
+        self.overlay.forget();
         Ok(())
     }
 
@@ -176,11 +188,17 @@ impl Display {
             return Err("the GPU is gone".to_owned());
         };
         self.show.sync(game, scene.renderer_mut())?;
-        for note in self.show.take_notes() {
+        let notes = self.show.take_notes();
+        for note in notes.into_iter().chain(self.overlay.take_notes()) {
             eprintln!("warning: {note}");
         }
-        let shown = self.show.frame(&game.picture(), size, seconds, |frame| {
-            scene.render(frame, size.0, size.1)
+        let ctx = scene.renderer().context().clone();
+        let format = scene.format();
+        let overlay = &mut self.overlay;
+        let shown = self.show.frame(&game.picture(), seconds, |frame| {
+            scene.render_with(frame, size.0, size.1, |image, size| {
+                overlay.draw(game, &ctx, format, image, size)
+            })
         });
         let error = match shown {
             // Without an image from the compositor there is no vsync to wait for either.

@@ -12,6 +12,8 @@ use mlua::{Error, Function, Lua, MultiValue, Table, Thread, Value, VmState};
 
 use crate::fault::FaultKind;
 use crate::host::{EntityId, GameHost, ScriptBinding};
+use crate::interface::Screens;
+use crate::net::{Allowance, Call, NetDeclaration, PlayerId, Side};
 use crate::runtime::Event;
 use crate::value::ScriptValue;
 
@@ -54,8 +56,12 @@ impl Default for ScriptLimits {
 pub(crate) enum Phase {
     /// The body of the script runs, before `start`.
     Load,
-    /// Everything that belongs to a fixed step.
+    /// Everything that belongs to a fixed step of the server.
     Step,
+    /// `control`, on the server and ahead of it on the computer of the player.
+    Control,
+    /// Hooks for the computers where somebody plays.
+    Client,
     /// `frame_update`.
     Frame,
 }
@@ -70,6 +76,7 @@ pub(crate) struct Loading {
     pub persisted: Option<Table>,
     /// Kept entries that the new version does not declare, or declares with another type.
     pub dropped: Vec<String>,
+    pub net: NetDeclaration,
 }
 
 pub(crate) enum Action {
@@ -81,6 +88,8 @@ pub(crate) enum Action {
 pub(crate) struct Timer {
     pub id: u64,
     pub entity: EntityId,
+    /// The phase it was made in, in which it runs as well.
+    pub phase: Phase,
     pub action: Action,
 }
 
@@ -177,6 +186,20 @@ pub(crate) struct Shared {
     pub doomed: RefCell<BTreeSet<EntityId>>,
     pub spawned: RefCell<Vec<(EntityId, ScriptBinding)>>,
     pub loading: RefCell<Loading>,
+    pub side: Cell<Side>,
+    /// Whether steps of `control` that ran before are run again.
+    pub replay: Cell<bool>,
+    /// Whether an event is running that every computer gets by itself.
+    pub everywhere: Cell<bool>,
+    /// The player whose call is running.
+    pub caller: Cell<Option<(PlayerId, u32)>>,
+    pub nets: RefCell<BTreeMap<EntityId, Rc<NetDeclaration>>>,
+    pub allowances: RefCell<BTreeMap<(EntityId, PlayerId, String), Allowance>>,
+    /// Calls to run on this computer.
+    pub calls: RefCell<Vec<Call>>,
+    /// Replicated values that changed, with the old value.
+    pub changes: RefCell<Vec<(EntityId, String, Option<ScriptValue>)>>,
+    pub screens: RefCell<Screens>,
 }
 
 impl Shared {
@@ -198,6 +221,18 @@ impl Shared {
             doomed: RefCell::new(BTreeSet::new()),
             spawned: RefCell::new(Vec::new()),
             loading: RefCell::new(Loading::default()),
+            side: Cell::new(Side {
+                server: true,
+                shows: true,
+            }),
+            replay: Cell::new(false),
+            everywhere: Cell::new(false),
+            caller: Cell::new(None),
+            nets: RefCell::new(BTreeMap::new()),
+            allowances: RefCell::new(BTreeMap::new()),
+            calls: RefCell::new(Vec::new()),
+            changes: RefCell::new(Vec::new()),
+            screens: RefCell::new(Screens::default()),
         }
     }
 
@@ -210,6 +245,7 @@ impl Shared {
                 self.0.set(None);
             }
         }
+        self.side.set(host.side());
         let pointer: NonNull<dyn GameHost + '_> = NonNull::from(host);
         // SAFETY: Only the lifetime changes. `TakeBack` clears the slot before this function
         // returns or unwinds, so the pointer is never used after the borrow of `host` ends.
@@ -326,6 +362,13 @@ impl Shared {
     pub fn need_step(&self, what: &str) -> mlua::Result<()> {
         match self.phase.get() {
             Phase::Step => Ok(()),
+            Phase::Control if self.side.get().server => Ok(()),
+            Phase::Control => Err(Error::runtime(format!(
+                "`{what}` is for the server; `control` runs on the player's computer too, so ask `net.is_server()` first"
+            ))),
+            Phase::Client => Err(Error::runtime(format!(
+                "`{what}` changes the game, which only the server can do; ask it with `entity:call`"
+            ))),
             Phase::Load => self.need_running(what),
             Phase::Frame => Err(Error::runtime(format!(
                 "`{what}` changes the game, so it works in fixed steps only, not in `frame_update`"
@@ -341,6 +384,30 @@ impl Shared {
             )));
         }
         Ok(())
+    }
+
+    /// Like [`Self::need_step`], but `control` may change what it controls and everybody may change
+    /// what exists on their own computer only.
+    pub fn need_control(&self, what: &str, id: EntityId) -> mlua::Result<()> {
+        let mine = match self.phase.get() {
+            Phase::Control if !self.side.get().server => {
+                let me = self.entity.get();
+                me == id || self.host(|host| host.subtree(me).contains(&id) || host.is_local(id))?
+            }
+            Phase::Client => self.host(|host| host.is_local(id))?,
+            _ => false,
+        };
+        if mine { Ok(()) } else { self.need_step(what) }
+    }
+
+    /// Whether what runs now decides the game, rather than what one player sees.
+    pub fn is_for_everyone(&self) -> bool {
+        matches!(self.phase.get(), Phase::Step | Phase::Control) && !self.everywhere.get()
+    }
+
+    /// Nothing that can be seen or heard happens twice.
+    pub fn is_replay(&self) -> bool {
+        self.phase.get() == Phase::Control && self.replay.get()
     }
 
     pub fn is_doomed(&self, entity: EntityId) -> bool {
@@ -375,6 +442,7 @@ impl Shared {
             Timer {
                 id,
                 entity: self.entity.get(),
+                phase: self.phase.get(),
                 action: Action::Resume(thread),
             },
         );

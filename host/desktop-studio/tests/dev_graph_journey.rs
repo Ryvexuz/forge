@@ -204,6 +204,16 @@ fn edit_and_build(app: &mut App, src: &Path) {
             }
             send(app, Event::TextEnter);
         }
+        let start = Instant::now();
+        while app.dev_rename_running() {
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "{}",
+                app.mode_status
+            );
+            thread::sleep(Duration::from_millis(20));
+            app.step_and_render().unwrap();
+        }
         assert!(app.mode_status.contains("2 of 2"), "{}", app.mode_status);
         app.step_and_render().unwrap();
         send(app, Event::TextEnter);
