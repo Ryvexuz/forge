@@ -300,6 +300,7 @@ impl Session {
             Some(AssetKind::Sound) => {
                 components.sound = Some(Sound {
                     asset,
+                    event: None,
                     volume: 1.0,
                     pitch: 1.0,
                     range: 20.0,

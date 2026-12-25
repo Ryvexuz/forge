@@ -1610,6 +1610,34 @@ struct InstanceVoice {
     layer_name: Option<String>,
     base_gain_linear: f32,
     base_pitch: f32,
+    spatial: Option<Source3D>,
+}
+
+/// Optional per-call overrides for [`EventSystem::play_with_options`].
+#[derive(Debug, Clone)]
+pub struct EventPlayOptions<'a> {
+    pub volume_scale: f32,
+    pub pitch_scale: f32,
+    pub loop_override: bool,
+    pub range_override: Option<f32>,
+    pub local_params: &'a [(String, f32)],
+    pub local_states: &'a [(String, String)],
+    /// Optional per-play deterministic seed overriding the system RNG for this trigger.
+    pub seed_override: Option<u64>,
+}
+
+impl Default for EventPlayOptions<'_> {
+    fn default() -> Self {
+        Self {
+            volume_scale: 1.0,
+            pitch_scale: 1.0,
+            loop_override: false,
+            range_override: None,
+            local_params: &[],
+            local_states: &[],
+            seed_override: None,
+        }
+    }
 }
 
 struct ActiveEventInstance {
@@ -1764,23 +1792,73 @@ impl EventSystem {
         position: Option<[f32; 3]>,
         engine: &mut AudioEngine,
     ) -> Result<EventInstanceId, AudioError> {
+        self.play_with_options(
+            event_name,
+            base_start_frame,
+            position,
+            &EventPlayOptions::default(),
+            engine,
+        )
+    }
+
+    /// Plays a named event with optional per-call gain/pitch/loop/range/parameter/state/seed
+    /// overrides (used by level components, scripts, and multiplayer replication).
+    pub fn play_with_options(
+        &mut self,
+        event_name: &str,
+        base_start_frame: u64,
+        position: Option<[f32; 3]>,
+        options: &EventPlayOptions<'_>,
+        engine: &mut AudioEngine,
+    ) -> Result<EventInstanceId, AudioError> {
         let def = self.bank.events.get(event_name).cloned().ok_or_else(|| {
             AudioError::InvalidConfig(format!("unknown sound event `{event_name}`"))
         })?;
         let bank_params = Arc::clone(&self.bank_params);
 
-        let rand_vol_db = self.rng.range_f32(def.volume_db.0, def.volume_db.1);
-        let rand_pitch_st = self.rng.range_f32(def.pitch_st.0, def.pitch_st.1);
-        let rand_delay_ms = self.rng.range_f32(def.delay_ms.0, def.delay_ms.1);
+        let mut local_rng = options.seed_override.map(DeterministicRng::seeded);
+        let rand_vol_db = match local_rng.as_mut() {
+            Some(r) => r.range_f32(def.volume_db.0, def.volume_db.1),
+            None => self.rng.range_f32(def.volume_db.0, def.volume_db.1),
+        };
+        let rand_pitch_st = match local_rng.as_mut() {
+            Some(r) => r.range_f32(def.pitch_st.0, def.pitch_st.1),
+            None => self.rng.range_f32(def.pitch_st.0, def.pitch_st.1),
+        };
+        let rand_delay_ms = match local_rng.as_mut() {
+            Some(r) => r.range_f32(def.delay_ms.0, def.delay_ms.1),
+            None => self.rng.range_f32(def.delay_ms.0, def.delay_ms.1),
+        };
         let delay_frames = ((f64::from(rand_delay_ms.max(0.0)) * 1e-3)
             * f64::from(engine.sample_rate()))
         .round() as u64;
         let start_frame = base_start_frame.saturating_add(delay_frames);
 
-        // Resolve container tree into one or more leaf clips (layered produces multiple).
+        // Temporarily overlay per-call switch states if provided.
+        let mut saved_states = Vec::new();
+        for (k, v) in options.local_states {
+            let prev = self.states.insert(k.clone(), v.clone());
+            saved_states.push((k.clone(), prev));
+        }
         let mut leaves = Vec::new();
         let root_hash = fnv1a_str(0xcbf2_9ce4_8422_2325, &def.name);
-        self.resolve_container(&def.root, root_hash, None, 0.0, &mut leaves);
+        if let Some(mut r) = local_rng {
+            std::mem::swap(&mut self.rng, &mut r);
+            self.resolve_container(&def.root, root_hash, None, 0.0, &mut leaves);
+            std::mem::swap(&mut self.rng, &mut r);
+        } else {
+            self.resolve_container(&def.root, root_hash, None, 0.0, &mut leaves);
+        }
+        for (k, prev) in saved_states.into_iter().rev() {
+            match prev {
+                Some(old) => {
+                    self.states.insert(k, old);
+                }
+                None => {
+                    self.states.remove(&k);
+                }
+            }
+        }
         if leaves.is_empty() {
             return Err(AudioError::InvalidConfig(format!(
                 "event `{event_name}` resolved to no clips (check switch state)"
@@ -1793,14 +1871,28 @@ impl EventSystem {
             .as_deref()
             .and_then(|g| self.concurrency_ids.get(g).copied());
 
+        let distance_model = if let Some(max_dist) = options.range_override.filter(|r| *r > 0.0) {
+            def.attenuation.unwrap_or(DistanceModel::Linear {
+                ref_distance: 1.0_f32.min(max_dist * 0.5),
+                max_distance: max_dist,
+            })
+        } else {
+            def.attenuation.unwrap_or_default()
+        };
         let spatial = position.map(|pos| Source3D {
             position: pos,
-            distance_model: def.attenuation.unwrap_or_default(),
+            distance_model,
             cone: def.cone.unwrap_or_default(),
             ..Source3D::default()
         });
 
-        let eval = evaluate_bindings(&def, &bank_params, &self.global_params, &BTreeMap::new());
+        let mut local_params = BTreeMap::new();
+        for (k, v) in options.local_params {
+            let clamped = bank_params.get(k).map_or(*v, |p| p.clamp(*v));
+            local_params.insert(k.clone(), clamped);
+        }
+
+        let eval = evaluate_bindings(&def, &bank_params, &self.global_params, &local_params);
         let mut voices = Vec::with_capacity(leaves.len());
 
         for leaf in leaves {
@@ -1811,8 +1903,10 @@ impl EventSystem {
                 ))
             })?;
 
-            let base_gain = db_to_linear(rand_vol_db + leaf.layer_gain_db + leaf.clip.gain_db);
-            let base_pitch = 2.0_f32.powf((rand_pitch_st + leaf.clip.pitch_st) / 12.0);
+            let base_gain = db_to_linear(rand_vol_db + leaf.layer_gain_db + leaf.clip.gain_db)
+                * options.volume_scale.max(0.0);
+            let base_pitch = 2.0_f32.powf((rand_pitch_st + leaf.clip.pitch_st) / 12.0)
+                * options.pitch_scale.max(0.01);
             let layer_mult = leaf
                 .layer_name
                 .as_deref()
@@ -1829,7 +1923,6 @@ impl EventSystem {
             params.gain = final_gain;
             params.pitch = final_pitch;
             params.start_frame = start_frame;
-            params.loop_region = def.loop_region;
             params.spatial = spatial;
             params.low_pass_hz = eval.low_pass_hz;
             params.reverb_send = def.reverb_send;
@@ -1838,10 +1931,17 @@ impl EventSystem {
 
             match asset {
                 EventAsset::Memory(clip) => {
+                    params.loop_region = def.loop_region.or_else(|| {
+                        options
+                            .loop_override
+                            .then(|| LoopRegion::new(0, clip.frames() as u64))
+                            .flatten()
+                    });
                     params.copy_markers_from(&clip);
                     engine.play_memory_with_params(clip, params)?;
                 }
                 EventAsset::Stream { path, limits } => {
+                    params.loop_region = def.loop_region;
                     engine.play_stream(&path, &limits, def.loop_region, params)?;
                 }
             }
@@ -1851,6 +1951,7 @@ impl EventSystem {
                 layer_name: leaf.layer_name,
                 base_gain_linear: base_gain,
                 base_pitch,
+                spatial,
             });
         }
 
@@ -1861,11 +1962,38 @@ impl EventSystem {
             ActiveEventInstance {
                 def,
                 bank_params,
-                local_params: BTreeMap::new(),
+                local_params,
                 voices,
             },
         );
         Ok(inst_id)
+    }
+
+    /// Moves every spatial voice owned by `instance_id` to `position`.
+    pub fn set_instance_position(
+        &mut self,
+        instance_id: EventInstanceId,
+        position: [f32; 3],
+        engine: &mut AudioEngine,
+    ) -> Result<(), AudioError> {
+        let Some(inst) = self.instances.get_mut(&instance_id) else {
+            return Ok(());
+        };
+        for v in &mut inst.voices {
+            if let Some(ref mut src) = v.spatial {
+                src.position = position;
+                engine.set_voice_spatial(v.voice_id, *src)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes a finished voice ID from tracked instances to keep memory bounded.
+    pub fn remove_finished_voice(&mut self, voice_id: VoiceId) {
+        self.instances.retain(|_, inst| {
+            inst.voices.retain(|v| v.voice_id != voice_id);
+            !inst.voices.is_empty()
+        });
     }
 
     /// Stops all voices belonging to a running event instance smoothly.

@@ -126,8 +126,16 @@ fn heard(game: &mut Game) -> Vec<String> {
         SoundCommand::Start(_, voice) => {
             Some(format!("{} {:?} {}", voice.sound, voice.at, voice.looping))
         }
-        SoundCommand::Stop(_) => Some("stop".to_owned()),
-        SoundCommand::Move(..) | SoundCommand::StopAll => None,
+        SoundCommand::Stop(_) | SoundCommand::StopFade(_, _) => Some("stop".to_owned()),
+        SoundCommand::Move(..)
+        | SoundCommand::StopAll
+        | SoundCommand::SetParam { .. }
+        | SoundCommand::SetState { .. }
+        | SoundCommand::Music(_)
+        | SoundCommand::StopMusic(_)
+        | SoundCommand::Stinger(_)
+        | SoundCommand::BusVolume { .. }
+        | SoundCommand::Snapshot { .. } => None,
     };
     game.take_sounds().into_iter().filter_map(line).collect()
 }

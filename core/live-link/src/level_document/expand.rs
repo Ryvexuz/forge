@@ -237,6 +237,7 @@ impl Override {
         replace(&mut components.light, &set.light);
         replace(&mut components.effect, &set.effect);
         replace(&mut components.sound, &set.sound);
+        replace(&mut components.reverb, &set.reverb);
         replace(&mut components.camera, &set.camera);
         replace(&mut components.spawn, &set.spawn);
         replace(&mut components.script, &set.script);
@@ -256,6 +257,7 @@ impl Components {
             ComponentKind::Light => self.light = None,
             ComponentKind::Effect => self.effect = None,
             ComponentKind::Sound => self.sound = None,
+            ComponentKind::Reverb => self.reverb = None,
             ComponentKind::Camera => self.camera = None,
             ComponentKind::Spawn => self.spawn = None,
             ComponentKind::Script => self.script = None,

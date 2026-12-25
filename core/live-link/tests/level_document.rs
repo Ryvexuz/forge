@@ -876,3 +876,51 @@ fn random_levels_round_trip_exactly() {
         }
     }
 }
+
+#[test]
+fn sound_bank_events_and_reverb_zones_round_trip_and_validate() {
+    let text = format!(
+        r#"BSLEVEL 2
+
+level "Audio Hall"
+
+asset main sound-bank "audio/main.bsbank"
+  sha256 {h}
+  bytes 128
+
+asset hum sound "audio/hum.wav"
+  sha256 {h}
+  bytes 44
+
+entity 1 "Explicit event"
+  sound main event "torch" volume 0.8 pitch 1.1 range 15 loop autoplay
+
+entity 2 "Bare event"
+  sound footsteps volume 1 pitch 1 range 12
+
+entity 3 "Plain sound"
+  sound hum volume 0.5 pitch 1 range 0 loop autoplay
+
+entity 4 "Cave"
+  reverb sphere 12 decay 3.2 damping 0.3 wet 0.45 send 0.6 fade 2.5 priority 2
+
+entity 5 "Hall"
+  reverb box 10 4 14 decay 1.8 damping 0.4 wet 0.3 send 0.4 fade 1 priority 1
+"#,
+        h = "a".repeat(64)
+    );
+    let doc = LevelDocument::from_text(&text).unwrap();
+    let written = doc.to_text().unwrap();
+    let again = LevelDocument::from_text(&written).unwrap();
+    assert_eq!(doc, again);
+    assert_eq!(doc.assets["main"].kind, AssetKind::SoundBank);
+
+    // Without any sound-bank asset, a bare missing sound name is still refused.
+    let no_bank =
+        "BSLEVEL 2\nlevel \"No bank\"\nentity 1 \"X\"\n  sound missing volume 1 pitch 1 range 5\n";
+    assert!(LevelDocument::from_text(no_bank).is_err());
+
+    // Reverb with out-of-range damping (> 1) is refused.
+    let bad_reverb = "BSLEVEL 2\nlevel \"Bad\"\nentity 1 \"X\"\n  reverb sphere 5 damping 1.5\n";
+    assert!(LevelDocument::from_text(bad_reverb).is_err());
+}

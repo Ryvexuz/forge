@@ -12,8 +12,9 @@ use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{
     AnimationRequest, Call, CallTarget, Contact, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost,
-    GraphMotion, GraphValue, LevelRequest, LogLevel, Menu, NetRules, PlayerId, PlayerInfo, Ray,
-    RayHit, ScreenText, ScriptBinding, ScriptValue, Side, SoundRequest, Spawned,
+    GraphMotion, GraphValue, LevelRequest, LogLevel, Menu, MusicRequest, NetRules, PlayerId,
+    PlayerInfo, Ray, RayHit, ScreenText, ScriptBinding, ScriptValue, Side, SoundRequest, Spawned,
+    StingerRequest,
 };
 use live_link::level_document::{
     self, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, PrefabInstance, ResolvedEntity,
@@ -24,7 +25,10 @@ use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::input::{ActionState, Input};
 use super::models::{Animation, Animations, GraphEvent, Rig};
-use super::net::party::{GivenValue, NewCall, NewEffect, NewSound, Party, PlayedClip};
+use super::net::party::{
+    GivenValue, NewCall, NewEffect, NewMusic, NewSound, NewSoundParam, NewSoundState, Party,
+    PlayedClip,
+};
 use super::net::past::Past;
 use super::net::state::{Motion, MotionBody};
 use super::project::LoadedLevel;
@@ -712,28 +716,143 @@ impl GameHost for World {
     }
 
     fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String> {
-        if !self.level.sounds.contains_key(&request.sound) {
-            return Err(format!("the level has no sound `{}`", request.sound));
+        let is_plain = self.level.sounds.contains_key(&request.sound);
+        let is_event = self.level.banks.has_event(&request.sound);
+        if !is_plain && !is_event {
+            return Err(format!(
+                "the level has no sound or event `{}`",
+                request.sound
+            ));
         }
+        let entity_pos = match request.on {
+            Some(id) => Some(self.known(id)?.world().translation),
+            None => None,
+        };
+        let is_loop = request.looping || self.level.banks.event_loops(&request.sound);
         if !(self.party.tells() && request.everyone) {
-            return Ok(self.sounds.play(request));
+            return Ok(self.sounds.play(request, entity_pos));
         }
         // Whoever steers has heard it from their own computer.
         let except = self.party.guest().filter(|_| self.party.steering);
-        let handle = self.sounds.play(request.clone());
+        let mut request = request;
+        request.seed = self.sounds.next_seed(request.seed);
+        let handle = self.sounds.play(request.clone(), entity_pos);
+        let mut net_request = request;
+        if net_request.at.is_none() {
+            net_request.at = entity_pos;
+        }
         self.party.news.sounds.push(NewSound {
             handle,
-            request,
+            request: net_request,
+            is_loop,
             except,
         });
         Ok(handle)
     }
 
-    fn stop_sound(&mut self, handle: u64) {
+    fn stop_sound(&mut self, handle: u64, fade: Option<f32>) {
         if self.party.tells() {
-            self.party.news.silenced.push(handle);
+            self.party.news.silenced.push((handle, fade));
         }
-        self.sounds.stop(handle);
+        self.sounds.stop(handle, fade);
+    }
+
+    fn set_sound_param(
+        &mut self,
+        name: &str,
+        value: f32,
+        handle: Option<u64>,
+        everyone: bool,
+    ) -> Result<(), String> {
+        if self.party.tells() && everyone {
+            let except = self.party.guest().filter(|_| self.party.steering);
+            self.party.news.sound_params.push(NewSoundParam {
+                name: name.to_owned(),
+                value,
+                handle,
+                except,
+            });
+        }
+        self.sounds.set_param(name.to_owned(), value, handle);
+        Ok(())
+    }
+
+    fn set_sound_state(
+        &mut self,
+        name: &str,
+        value: &str,
+        handle: Option<u64>,
+        everyone: bool,
+    ) -> Result<(), String> {
+        if self.party.tells() && everyone {
+            let except = self.party.guest().filter(|_| self.party.steering);
+            self.party.news.sound_states.push(NewSoundState {
+                name: name.to_owned(),
+                value: value.to_owned(),
+                handle,
+                except,
+            });
+        }
+        self.sounds
+            .set_state(name.to_owned(), value.to_owned(), handle);
+        Ok(())
+    }
+
+    fn play_music(&mut self, request: MusicRequest) -> Result<(), String> {
+        if !self.level.banks.has_music_target(&request.name) {
+            return Err(format!(
+                "the level has no music segment, playlist or state `{}`",
+                request.name
+            ));
+        }
+        if self.party.tells() && request.everyone {
+            self.party.news.music.push(NewMusic::Play(request.clone()));
+        }
+        self.sounds.music(request);
+        Ok(())
+    }
+
+    fn stop_music(&mut self, fade: Option<f32>, everyone: bool) -> Result<(), String> {
+        if self.party.tells() && everyone {
+            self.party.news.music.push(NewMusic::Stop(fade));
+        }
+        self.sounds.stop_music(fade);
+        Ok(())
+    }
+
+    fn play_stinger(&mut self, request: StingerRequest) -> Result<(), String> {
+        if !self.level.sounds.contains_key(&request.sound) {
+            return Err(format!(
+                "the level has no stinger sound `{}`",
+                request.sound
+            ));
+        }
+        if self.party.tells() && request.everyone {
+            self.party.news.stingers.push(request.clone());
+        }
+        self.sounds.stinger(request);
+        Ok(())
+    }
+
+    fn set_bus_volume(&mut self, bus: &str, volume: f32, fade: Option<f32>) -> Result<(), String> {
+        const KNOWN: [&str; 5] = ["master", "music", "effects", "voice", "interface"];
+        let lower = bus.to_ascii_lowercase();
+        if !KNOWN.contains(&lower.as_str()) {
+            return Err(format!(
+                "unknown audio bus `{bus}` (expected {})",
+                KNOWN.join(", ")
+            ));
+        }
+        self.sounds.bus_volume(lower, volume, fade);
+        Ok(())
+    }
+
+    fn apply_snapshot(&mut self, name: &str, fade: Option<f32>) -> Result<(), String> {
+        if !self.level.banks.snapshots.contains_key(name) {
+            return Err(format!("the level has no audio snapshot `{name}`"));
+        }
+        self.sounds.snapshot(name.to_owned(), fade);
+        Ok(())
     }
 
     fn play_effect(&mut self, request: EffectRequest) -> Result<u64, String> {

@@ -19,7 +19,8 @@ use live_link::level_document::{
 
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
-    LevelRequest, LogLevel, Menu, Ray, RayHit, ScreenText, ScriptBinding, SoundRequest, Spawned,
+    LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenText, ScriptBinding,
+    SoundRequest, Spawned, StingerRequest,
 };
 use crate::net::{Call, CallTarget, PlayerId, Side};
 use crate::runtime::{Contact, ContactKind, Event, ScriptRuntime};
@@ -84,6 +85,18 @@ pub struct World {
     pub menus: BTreeMap<String, Menu>,
     /// Sounds that were started and not stopped, by handle.
     pub sounds: BTreeMap<u64, SoundRequest>,
+    /// Global sound parameters set by scripts.
+    pub sound_params: BTreeMap<String, f32>,
+    /// Global switch states set by scripts.
+    pub sound_states: BTreeMap<String, String>,
+    /// Last music request, or `None` if stopped.
+    pub music: Option<MusicRequest>,
+    /// Musical stingers requested since the level started.
+    pub stingers: Vec<StingerRequest>,
+    /// Bus volumes set by scripts.
+    pub bus_volumes: BTreeMap<String, f32>,
+    /// Last applied mixer snapshot.
+    pub snapshot: Option<String>,
     /// Effects that were started and not stopped, by handle.
     pub effects: BTreeMap<u64, EffectRequest>,
     /// The last animation each entity was told to play.
@@ -352,6 +365,12 @@ impl World {
             texts: BTreeMap::new(),
             menus: BTreeMap::new(),
             sounds: BTreeMap::new(),
+            sound_params: BTreeMap::new(),
+            sound_states: BTreeMap::new(),
+            music: None,
+            stingers: Vec::new(),
+            bus_volumes: BTreeMap::new(),
+            snapshot: None,
             effects: BTreeMap::new(),
             animations: BTreeMap::new(),
             graph_values: BTreeMap::new(),
@@ -794,7 +813,12 @@ impl GameHost for World {
 
     fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String> {
         let asset = self.level.assets.get(&request.sound);
-        if asset.is_none_or(|asset| asset.kind != AssetKind::Sound) {
+        let has_bank = self
+            .level
+            .assets
+            .values()
+            .any(|asset| asset.kind == AssetKind::SoundBank);
+        if asset.is_none_or(|asset| asset.kind != AssetKind::Sound) && !has_bank {
             return Err(format!("the level has no sound `{}`", request.sound));
         }
         self.next_sound += 1;
@@ -802,8 +826,75 @@ impl GameHost for World {
         Ok(self.next_sound)
     }
 
-    fn stop_sound(&mut self, handle: u64) {
+    fn stop_sound(&mut self, handle: u64, _fade: Option<f32>) {
         self.sounds.remove(&handle);
+    }
+
+    fn set_sound_param(
+        &mut self,
+        name: &str,
+        value: f32,
+        handle: Option<u64>,
+        _everyone: bool,
+    ) -> Result<(), String> {
+        if let Some(handle) = handle {
+            if let Some(sound) = self.sounds.get_mut(&handle) {
+                if let Some((_, slot)) = sound.params.iter_mut().find(|(k, _)| k == name) {
+                    *slot = value;
+                } else {
+                    sound.params.push((name.to_owned(), value));
+                }
+            }
+        } else {
+            self.sound_params.insert(name.to_owned(), value);
+        }
+        Ok(())
+    }
+
+    fn set_sound_state(
+        &mut self,
+        name: &str,
+        value: &str,
+        handle: Option<u64>,
+        _everyone: bool,
+    ) -> Result<(), String> {
+        if let Some(handle) = handle {
+            if let Some(sound) = self.sounds.get_mut(&handle) {
+                if let Some((_, slot)) = sound.states.iter_mut().find(|(k, _)| k == name) {
+                    *slot = value.to_owned();
+                } else {
+                    sound.states.push((name.to_owned(), value.to_owned()));
+                }
+            }
+        } else {
+            self.sound_states.insert(name.to_owned(), value.to_owned());
+        }
+        Ok(())
+    }
+
+    fn play_music(&mut self, request: MusicRequest) -> Result<(), String> {
+        self.music = Some(request);
+        Ok(())
+    }
+
+    fn stop_music(&mut self, _fade: Option<f32>, _everyone: bool) -> Result<(), String> {
+        self.music = None;
+        Ok(())
+    }
+
+    fn play_stinger(&mut self, request: StingerRequest) -> Result<(), String> {
+        self.stingers.push(request);
+        Ok(())
+    }
+
+    fn set_bus_volume(&mut self, bus: &str, volume: f32, _fade: Option<f32>) -> Result<(), String> {
+        self.bus_volumes.insert(bus.to_owned(), volume);
+        Ok(())
+    }
+
+    fn apply_snapshot(&mut self, name: &str, _fade: Option<f32>) -> Result<(), String> {
+        self.snapshot = Some(name.to_owned());
+        Ok(())
     }
 
     fn play_effect(&mut self, request: EffectRequest) -> Result<u64, String> {

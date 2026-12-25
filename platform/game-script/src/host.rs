@@ -51,14 +51,60 @@ pub struct RayHit {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SoundRequest {
-    /// Asset name of the sound.
+    /// Asset name of a plain sound or event name inside a sound bank.
     pub sound: String,
-    /// Where it plays. `None` plays it everywhere at the same volume.
+    /// Where it plays. `None` plays it everywhere at the same volume (unless `on` is set).
     pub at: Option<Vec3>,
+    /// Entity the sound follows until stopped or the entity is destroyed.
+    pub on: Option<EntityId>,
     pub volume: f32,
     pub pitch: f32,
     pub looping: bool,
+    /// Initial per-instance numeric parameters (sorted by name for determinism).
+    pub params: Vec<(String, f32)>,
+    /// Initial per-instance switch states (sorted by name for determinism).
+    pub states: Vec<(String, String)>,
+    /// Deterministic seed drawn from the script RNG (never the wall clock).
+    pub seed: u64,
     /// Asked for by what decides the game, so every player hears it. Otherwise only the one here.
+    pub everyone: bool,
+}
+
+/// Musical sync point for transitions and stingers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MusicSync {
+    #[default]
+    Immediate,
+    NextBeat,
+    NextBar,
+    Grid(u32),
+    Marker(u32),
+    SegmentEnd,
+}
+
+/// Request to start or switch interactive music.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MusicRequest {
+    /// Segment, playlist or state name defined in a sound bank.
+    pub name: String,
+    /// Optional crossfade duration in seconds.
+    pub fade: Option<f32>,
+    /// Optional sync override; `None` uses the bank's transition rule.
+    pub sync: Option<MusicSync>,
+    /// Optional one-shot stinger sound/event played on the transition.
+    pub stinger: Option<String>,
+    /// Music is per computer unless the server sets `everyone = true`.
+    pub everyone: bool,
+}
+
+/// Request to trigger a musical stinger on the next sync point.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StingerRequest {
+    /// Sound asset or event name to play.
+    pub sound: String,
+    pub sync: MusicSync,
+    pub volume: f32,
+    /// Stingers are per computer unless the server sets `everyone = true`.
     pub everyone: bool,
 }
 
@@ -199,7 +245,52 @@ pub trait GameHost {
 
     /// Returns a handle for [`GameHost::stop_sound`].
     fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String>;
-    fn stop_sound(&mut self, handle: u64);
+    fn stop_sound(&mut self, handle: u64, fade: Option<f32>);
+    /// Sets a sound parameter globally (`handle = None`) or on a playing sound (`handle = Some`).
+    fn set_sound_param(
+        &mut self,
+        _name: &str,
+        _value: f32,
+        _handle: Option<u64>,
+        _everyone: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Sets a switch state globally (`handle = None`) or on a playing sound (`handle = Some`).
+    fn set_sound_state(
+        &mut self,
+        _name: &str,
+        _value: &str,
+        _handle: Option<u64>,
+        _everyone: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Starts or switches interactive music.
+    fn play_music(&mut self, _request: MusicRequest) -> Result<(), String> {
+        Ok(())
+    }
+    /// Stops interactive music with an optional fade in seconds.
+    fn stop_music(&mut self, _fade: Option<f32>, _everyone: bool) -> Result<(), String> {
+        Ok(())
+    }
+    /// Plays a musical stinger synced to the current music grid.
+    fn play_stinger(&mut self, _request: StingerRequest) -> Result<(), String> {
+        Ok(())
+    }
+    /// Sets a mixer bus volume (`0.0` upwards) with an optional fade in seconds.
+    fn set_bus_volume(
+        &mut self,
+        _bus: &str,
+        _volume: f32,
+        _fade: Option<f32>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Applies a named mixer snapshot defined in a sound bank.
+    fn apply_snapshot(&mut self, _name: &str, _fade: Option<f32>) -> Result<(), String> {
+        Ok(())
+    }
     /// Returns a handle for [`GameHost::stop_effect`].
     fn play_effect(&mut self, request: EffectRequest) -> Result<u64, String>;
     /// Lets no new particles appear. Those that are there live on.

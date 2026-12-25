@@ -7,6 +7,7 @@
 //!
 //! Steps have a fixed length, frames do not. What is drawn lies between the last two steps.
 
+mod bank;
 mod bodies;
 mod effects;
 mod entities;
@@ -29,6 +30,7 @@ mod speaker;
 mod state;
 mod window;
 
+pub use bank::{LevelSoundBanks, SoundBank};
 pub use effects::LoadedEffect;
 pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};

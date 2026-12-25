@@ -8,7 +8,10 @@ use std::rc::Rc;
 
 use foundation::quat::Quat;
 use game_net::{BitReader, BitWriter, OutOfBits};
-use game_script::{Call, EffectRequest, EntityId, PlayerId, ScriptValue, SoundRequest};
+use game_script::{
+    Call, EffectRequest, EntityId, MusicRequest, MusicSync, PlayerId, ScriptValue, SoundRequest,
+    StingerRequest,
+};
 
 use super::state::{
     Read, Step, finite, read_id, read_step, read_value, read_vec, write_id, write_value, write_vec,
@@ -62,7 +65,16 @@ pub struct SoundLine {
     /// Of the server, to stop it.
     pub handle: u64,
     pub step: Step,
+    pub is_loop: bool,
     pub request: SoundRequest,
+}
+
+/// Interactive music set by the server for all players.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MusicLine {
+    pub round: u32,
+    pub step: Step,
+    pub request: MusicRequest,
 }
 
 /// Particles that the server started.
@@ -108,6 +120,28 @@ pub enum FromServer {
     StopSound {
         round: u32,
         handle: u64,
+        fade: Option<f32>,
+    },
+    SoundParam {
+        round: u32,
+        handle: Option<u64>,
+        name: String,
+        value: f32,
+    },
+    SoundState {
+        round: u32,
+        handle: Option<u64>,
+        name: String,
+        value: String,
+    },
+    Music(MusicLine),
+    StopMusic {
+        round: u32,
+        fade: Option<f32>,
+    },
+    Stinger {
+        round: u32,
+        request: StingerRequest,
     },
     Effect(EffectLine),
     StopEffect {
@@ -225,23 +259,101 @@ impl FromServer {
                 out.varint(u64::from(line.round), 6);
                 out.varint(line.handle, 8);
                 out.varint(u64::from(line.step), 8);
+                out.flag(line.is_loop);
                 let request = &line.request;
                 out.text(&request.sound);
                 out.flag(request.at.is_some());
                 if let Some(at) = request.at {
                     write_vec(&mut out, at);
                 }
+                out.flag(request.on.is_some());
+                if let Some(on) = request.on {
+                    write_id(&mut out, on);
+                }
                 out.f32(request.volume);
                 out.f32(request.pitch);
                 out.flag(request.looping);
+                out.bits(request.seed, 64);
+                out.varint(request.params.len() as u64, 4);
+                for (k, v) in &request.params {
+                    out.text(k);
+                    out.f32(*v);
+                }
+                out.varint(request.states.len() as u64, 4);
+                for (k, v) in &request.states {
+                    out.text(k);
+                    out.text(v);
+                }
             }
-            Self::StopSound { round, handle } => {
+            Self::StopSound {
+                round,
+                handle,
+                fade,
+            } => {
                 out = head(6);
                 out.varint(u64::from(*round), 6);
                 out.varint(*handle, 8);
+                write_opt_f32(&mut out, *fade);
+            }
+            Self::SoundParam {
+                round,
+                handle,
+                name,
+                value,
+            } => {
+                out = head(7);
+                out.varint(u64::from(*round), 6);
+                out.flag(handle.is_some());
+                if let Some(h) = handle {
+                    out.varint(*h, 8);
+                }
+                out.text(name);
+                out.f32(*value);
+            }
+            Self::SoundState {
+                round,
+                handle,
+                name,
+                value,
+            } => {
+                out = head(8);
+                out.varint(u64::from(*round), 6);
+                out.flag(handle.is_some());
+                if let Some(h) = handle {
+                    out.varint(*h, 8);
+                }
+                out.text(name);
+                out.text(value);
+            }
+            Self::Music(line) => {
+                out = head(9);
+                out.varint(u64::from(line.round), 6);
+                out.varint(u64::from(line.step), 8);
+                out.text(&line.request.name);
+                write_opt_f32(&mut out, line.request.fade);
+                out.flag(line.request.sync.is_some());
+                if let Some(sync) = line.request.sync {
+                    write_music_sync(&mut out, sync);
+                }
+                out.flag(line.request.stinger.is_some());
+                if let Some(ref stinger) = line.request.stinger {
+                    out.text(stinger);
+                }
+            }
+            Self::StopMusic { round, fade } => {
+                out = head(10);
+                out.varint(u64::from(*round), 6);
+                write_opt_f32(&mut out, *fade);
+            }
+            Self::Stinger { round, request } => {
+                out = head(11);
+                out.varint(u64::from(*round), 6);
+                out.text(&request.sound);
+                write_music_sync(&mut out, request.sync);
+                out.f32(request.volume);
             }
             Self::Effect(line) => {
-                out = head(7);
+                out = head(12);
                 out.varint(u64::from(line.round), 6);
                 out.varint(line.handle, 8);
                 out.varint(u64::from(line.step), 8);
@@ -260,7 +372,7 @@ impl FromServer {
                 }
             }
             Self::StopEffect { round, handle } => {
-                out = head(8);
+                out = head(13);
                 out.varint(u64::from(*round), 6);
                 out.varint(*handle, 8);
             }
@@ -304,23 +416,100 @@ impl FromServer {
                 round: read_round(input)?,
                 handle: input.varint(8)?,
                 step: read_step(input)?,
+                is_loop: input.flag()?,
                 request: SoundRequest {
                     sound: input.text()?,
                     at: match input.flag()? {
                         true => Some(read_vec(input)?),
                         false => None,
                     },
+                    on: match input.flag()? {
+                        true => Some(read_id(input)?),
+                        false => None,
+                    },
                     volume: finite(input.f32()?)?,
                     pitch: finite(input.f32()?)?,
                     looping: input.flag()?,
+                    seed: input.bits(64)?,
+                    params: {
+                        let n = input.varint(4)? as usize;
+                        if n > 32 {
+                            return Err(OutOfBits);
+                        }
+                        let mut list = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            list.push((input.text()?, finite(input.f32()?)?));
+                        }
+                        list
+                    },
+                    states: {
+                        let n = input.varint(4)? as usize;
+                        if n > 32 {
+                            return Err(OutOfBits);
+                        }
+                        let mut list = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            list.push((input.text()?, input.text()?));
+                        }
+                        list
+                    },
                     everyone: true,
                 },
             }),
             6 => Self::StopSound {
                 round: read_round(input)?,
                 handle: input.varint(8)?,
+                fade: read_opt_f32(input)?,
             },
-            7 => {
+            7 => Self::SoundParam {
+                round: read_round(input)?,
+                handle: match input.flag()? {
+                    true => Some(input.varint(8)?),
+                    false => None,
+                },
+                name: input.text()?,
+                value: finite(input.f32()?)?,
+            },
+            8 => Self::SoundState {
+                round: read_round(input)?,
+                handle: match input.flag()? {
+                    true => Some(input.varint(8)?),
+                    false => None,
+                },
+                name: input.text()?,
+                value: input.text()?,
+            },
+            9 => Self::Music(MusicLine {
+                round: read_round(input)?,
+                step: read_step(input)?,
+                request: MusicRequest {
+                    name: input.text()?,
+                    fade: read_opt_f32(input)?,
+                    sync: match input.flag()? {
+                        true => Some(read_music_sync(input)?),
+                        false => None,
+                    },
+                    stinger: match input.flag()? {
+                        true => Some(input.text()?),
+                        false => None,
+                    },
+                    everyone: true,
+                },
+            }),
+            10 => Self::StopMusic {
+                round: read_round(input)?,
+                fade: read_opt_f32(input)?,
+            },
+            11 => Self::Stinger {
+                round: read_round(input)?,
+                request: StingerRequest {
+                    sound: input.text()?,
+                    sync: read_music_sync(input)?,
+                    volume: finite(input.f32()?)?,
+                    everyone: true,
+                },
+            },
+            12 => {
                 let round = read_round(input)?;
                 let handle = input.varint(8)?;
                 let step = read_step(input)?;
@@ -356,13 +545,56 @@ impl FromServer {
                     },
                 })
             }
-            8 => Self::StopEffect {
+            13 => Self::StopEffect {
                 round: read_round(input)?,
                 handle: input.varint(8)?,
             },
             _ => return Err(OutOfBits),
         })
     }
+}
+
+fn write_opt_f32(out: &mut BitWriter, value: Option<f32>) {
+    out.flag(value.is_some());
+    if let Some(v) = value {
+        out.f32(v);
+    }
+}
+
+fn read_opt_f32(input: &mut BitReader<'_>) -> Read<Option<f32>> {
+    Ok(match input.flag()? {
+        true => Some(finite(input.f32()?)?),
+        false => None,
+    })
+}
+
+fn write_music_sync(out: &mut BitWriter, sync: MusicSync) {
+    match sync {
+        MusicSync::Immediate => out.bits(0, 3),
+        MusicSync::NextBeat => out.bits(1, 3),
+        MusicSync::NextBar => out.bits(2, 3),
+        MusicSync::Grid(div) => {
+            out.bits(3, 3);
+            out.varint(u64::from(div), 4);
+        }
+        MusicSync::Marker(id) => {
+            out.bits(4, 3);
+            out.varint(u64::from(id), 6);
+        }
+        MusicSync::SegmentEnd => out.bits(5, 3),
+    }
+}
+
+fn read_music_sync(input: &mut BitReader<'_>) -> Read<MusicSync> {
+    Ok(match input.bits(3)? {
+        0 => MusicSync::Immediate,
+        1 => MusicSync::NextBeat,
+        2 => MusicSync::NextBar,
+        3 => MusicSync::Grid(u32::try_from(input.varint(4)?).map_err(|_| OutOfBits)?),
+        4 => MusicSync::Marker(u32::try_from(input.varint(6)?).map_err(|_| OutOfBits)?),
+        5 => MusicSync::SegmentEnd,
+        _ => return Err(OutOfBits),
+    })
 }
 
 fn read_list<T>(
@@ -700,18 +932,60 @@ mod tests {
                 round: 1,
                 handle: 77,
                 step: 99,
+                is_loop: true,
                 request: SoundRequest {
                     sound: "alarm".to_owned(),
                     at: Some(Vec3::new(1.0, 2.0, 3.0)),
+                    on: Some(12),
                     volume: 0.5,
                     pitch: 1.0,
                     looping: true,
+                    params: vec![("heat".to_owned(), 0.75)],
+                    states: vec![("surface".to_owned(), "metal".to_owned())],
+                    seed: 0x1234_5678_9abc_def0,
                     everyone: true,
                 },
             }),
             FromServer::StopSound {
                 round: 1,
                 handle: 77,
+                fade: Some(0.25),
+            },
+            FromServer::SoundParam {
+                round: 1,
+                handle: Some(77),
+                name: "heat".to_owned(),
+                value: 0.9,
+            },
+            FromServer::SoundState {
+                round: 1,
+                handle: None,
+                name: "surface".to_owned(),
+                value: "wood".to_owned(),
+            },
+            FromServer::Music(MusicLine {
+                round: 1,
+                step: 100,
+                request: MusicRequest {
+                    name: "combat".to_owned(),
+                    fade: Some(0.5),
+                    sync: Some(MusicSync::NextBar),
+                    stinger: Some("sting".to_owned()),
+                    everyone: true,
+                },
+            }),
+            FromServer::StopMusic {
+                round: 1,
+                fade: Some(1.0),
+            },
+            FromServer::Stinger {
+                round: 1,
+                request: StingerRequest {
+                    sound: "sting".to_owned(),
+                    sync: MusicSync::NextBeat,
+                    volume: 0.8,
+                    everyone: true,
+                },
             },
             FromServer::Effect(EffectLine {
                 round: 1,

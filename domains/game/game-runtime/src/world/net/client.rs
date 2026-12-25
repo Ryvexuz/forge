@@ -458,12 +458,80 @@ impl Client {
                     self.sounds.push(line);
                 }
             }
-            FromServer::StopSound { round, handle } => {
+            FromServer::StopSound {
+                round,
+                handle,
+                fade,
+            } => {
                 if round == self.round {
                     self.sounds.retain(|line| line.handle != handle);
                     if let Some(here) = self.loops.remove(&handle) {
-                        world.stop_sound(here);
+                        world.stop_sound(here, fade);
                     }
+                }
+            }
+            FromServer::SoundParam {
+                round,
+                handle,
+                name,
+                value,
+            } => {
+                if round == self.round {
+                    match handle {
+                        Some(h) => {
+                            if let Some(&here) = self.loops.get(&h) {
+                                let _ = world.set_sound_param(&name, value, Some(here), false);
+                            } else if let Some(pending) =
+                                self.sounds.iter_mut().find(|line| line.handle == h)
+                            {
+                                pending.request.params.push((name, value));
+                            }
+                        }
+                        None => {
+                            let _ = world.set_sound_param(&name, value, None, false);
+                        }
+                    }
+                }
+            }
+            FromServer::SoundState {
+                round,
+                handle,
+                name,
+                value,
+            } => {
+                if round == self.round {
+                    match handle {
+                        Some(h) => {
+                            if let Some(&here) = self.loops.get(&h) {
+                                let _ = world.set_sound_state(&name, &value, Some(here), false);
+                            } else if let Some(pending) =
+                                self.sounds.iter_mut().find(|line| line.handle == h)
+                            {
+                                pending.request.states.push((name, value));
+                            }
+                        }
+                        None => {
+                            let _ = world.set_sound_state(&name, &value, None, false);
+                        }
+                    }
+                }
+            }
+            FromServer::Music(line) => {
+                if line.round == self.round {
+                    let mut req = line.request;
+                    req.everyone = false;
+                    let _ = world.play_music(req);
+                }
+            }
+            FromServer::StopMusic { round, fade } => {
+                if round == self.round {
+                    let _ = world.stop_music(fade, false);
+                }
+            }
+            FromServer::Stinger { round, mut request } => {
+                if round == self.round {
+                    request.everyone = false;
+                    let _ = world.play_stinger(request);
                 }
             }
             FromServer::Effect(line) => {
@@ -1236,8 +1304,15 @@ impl Client {
         self.sounds = later;
         for line in due {
             // The level has the same sounds, or the fingerprint would differ.
-            if let Ok(here) = world.play_sound(line.request.clone())
-                && line.request.looping
+            let mut req = line.request.clone();
+            req.everyone = false;
+            if let Some(id) = req.on
+                && !world.exists(id)
+            {
+                req.on = None;
+            }
+            if let Ok(here) = world.play_sound(req)
+                && line.is_loop
             {
                 self.loops.insert(line.handle, here);
             }

@@ -14,7 +14,7 @@ use mlua::{
 
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, GameHost, GraphMotion, GraphValue, LevelRequest,
-    LogLevel, Menu, Ray, RayHit, ScreenText, SoundRequest,
+    LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit, ScreenText, SoundRequest, StingerRequest,
 };
 use crate::net;
 use crate::runtime::Event;
@@ -683,28 +683,224 @@ pub(crate) fn raycast(
     Ok(Some(table))
 }
 
+fn parse_number_map(table: Option<Table>) -> Result<Vec<(String, f32)>> {
+    let Some(table) = table else {
+        return Ok(Vec::new());
+    };
+    let mut out = BTreeMap::new();
+    for pair in table.pairs::<String, f64>() {
+        let (key, value) = pair?;
+        out.insert(key.clone(), finite(&key, value)?);
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn parse_text_map(table: Option<Table>) -> Result<Vec<(String, String)>> {
+    let Some(table) = table else {
+        return Ok(Vec::new());
+    };
+    let mut out = BTreeMap::new();
+    for pair in table.pairs::<String, String>() {
+        let (key, value) = pair?;
+        out.insert(key, value);
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn parse_music_sync(
+    sync: Option<String>,
+    grid: Option<u32>,
+    marker: Option<u32>,
+) -> Result<Option<MusicSync>> {
+    if let Some(id) = marker {
+        return Ok(Some(MusicSync::Marker(id)));
+    }
+    let Some(word) = sync else {
+        return Ok(grid.map(|div| MusicSync::Grid(div.max(1))));
+    };
+    match word.as_str() {
+        "immediate" => Ok(Some(MusicSync::Immediate)),
+        "beat" => Ok(Some(MusicSync::NextBeat)),
+        "bar" => Ok(Some(MusicSync::NextBar)),
+        "grid" => Ok(Some(MusicSync::Grid(grid.unwrap_or(4).max(1)))),
+        "end" => Ok(Some(MusicSync::SegmentEnd)),
+        other => fail(format_args!(
+            "sync `{other}` is unknown; use immediate, beat, bar, grid or end"
+        )),
+    }
+}
+
+fn play_or_post(s: &Shared, sound: String, options: Option<Table>, what: &str) -> Result<f64> {
+    s.need_running(what)?;
+    let options = Options::new(
+        options,
+        &["at", "on", "volume", "pitch", "loop", "params", "state"],
+    )?;
+    let on = options
+        .get::<AnyUserData>("on")?
+        .as_ref()
+        .map(entity_id)
+        .transpose()?;
+    let request = SoundRequest {
+        sound,
+        at: options.get("at")?.map(|at| vec3("at", at)).transpose()?,
+        on,
+        volume: options.number("volume", 1.0)?.max(0.0),
+        pitch: options.number("pitch", 1.0)?.max(0.01),
+        looping: options.flag("loop")?,
+        params: parse_number_map(options.get("params")?)?,
+        states: parse_text_map(options.get("state")?)?,
+        seed: s.rng.borrow_mut().next_u64(),
+        everyone: s.is_for_everyone(),
+    };
+    if s.is_replay() {
+        return Ok(0.0);
+    }
+    let handle = s
+        .host(|host| host.play_sound(request))?
+        .map_err(Error::runtime)?;
+    Ok(handle as f64)
+}
+
 fn audio(lib: &Library<'_>) -> Result<()> {
     lib.add("play", |_, s, (sound, options): (String, Option<Table>)| {
-        s.need_running("audio.play")?;
-        let options = Options::new(options, &["at", "volume", "pitch", "loop"])?;
-        let request = SoundRequest {
-            sound,
-            at: options.get("at")?.map(|at| vec3("at", at)).transpose()?,
-            volume: options.number("volume", 1.0)?.max(0.0),
-            pitch: options.number("pitch", 1.0)?.max(0.01),
-            looping: options.flag("loop")?,
-            everyone: s.is_for_everyone(),
-        };
-        if s.is_replay() {
-            return Ok(0.0);
-        }
-        let handle = s
-            .host(|host| host.play_sound(request))?
-            .map_err(Error::runtime)?;
-        Ok(handle as f64)
+        play_or_post(s, sound, options, "audio.play")
     })?;
-    lib.add("stop", |_, s, handle: f64| {
-        s.host(|host| host.stop_sound(handle as u64))
+    lib.add("post", |_, s, (event, options): (String, Option<Table>)| {
+        play_or_post(s, event, options, "audio.post")
+    })?;
+    lib.add("stop", |_, s, (handle, fade): (f64, Option<f64>)| {
+        let fade = fade
+            .map(|v| finite("fade", v))
+            .transpose()?
+            .map(|v| v.max(0.0));
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.stop_sound(handle as u64, fade))
+    })?;
+    lib.add(
+        "set_param",
+        |_, s, (name, value, handle): (String, f64, Option<f64>)| {
+            s.need_running("audio.set_param")?;
+            let value = finite("value", value)?;
+            if s.is_replay() {
+                return Ok(());
+            }
+            let handle = handle.map(|h| h as u64);
+            let everyone = s.is_for_everyone();
+            s.host(|host| host.set_sound_param(&name, value, handle, everyone))?
+                .map_err(Error::runtime)
+        },
+    )?;
+    lib.add(
+        "set_state",
+        |_, s, (name, value, handle): (String, String, Option<f64>)| {
+            s.need_running("audio.set_state")?;
+            if s.is_replay() {
+                return Ok(());
+            }
+            let handle = handle.map(|h| h as u64);
+            let everyone = s.is_for_everyone();
+            s.host(|host| host.set_sound_state(&name, &value, handle, everyone))?
+                .map_err(Error::runtime)
+        },
+    )?;
+    lib.add("music", |_, s, (name, options): (String, Option<Table>)| {
+        s.need_running("audio.music")?;
+        let options = Options::new(
+            options,
+            &["fade", "sync", "grid", "marker", "stinger", "everyone"],
+        )?;
+        let fade = options
+            .get::<f64>("fade")?
+            .map(|v| finite("fade", v))
+            .transpose()?
+            .map(|v| v.max(0.0));
+        let grid = options.get::<u32>("grid")?;
+        let marker = options.get::<u32>("marker")?;
+        let sync = parse_music_sync(options.get("sync")?, grid, marker)?;
+        let stinger = options.get::<String>("stinger")?;
+        let everyone = options.flag("everyone")? && s.is_for_everyone();
+        if s.is_replay() {
+            return Ok(());
+        }
+        let request = MusicRequest {
+            name,
+            fade,
+            sync,
+            stinger,
+            everyone,
+        };
+        s.host(|host| host.play_music(request))?
+            .map_err(Error::runtime)
+    })?;
+    lib.add(
+        "stop_music",
+        |_, s, (fade, everyone): (Option<f64>, Option<bool>)| {
+            s.need_running("audio.stop_music")?;
+            let fade = fade
+                .map(|v| finite("fade", v))
+                .transpose()?
+                .map(|v| v.max(0.0));
+            let everyone = everyone.unwrap_or(false) && s.is_for_everyone();
+            if s.is_replay() {
+                return Ok(());
+            }
+            s.host(|host| host.stop_music(fade, everyone))?
+                .map_err(Error::runtime)
+        },
+    )?;
+    lib.add(
+        "stinger",
+        |_, s, (sound, options): (String, Option<Table>)| {
+            s.need_running("audio.stinger")?;
+            let options = Options::new(options, &["sync", "grid", "volume", "everyone"])?;
+            let grid = options.get::<u32>("grid")?;
+            let sync =
+                parse_music_sync(options.get("sync")?, grid, None)?.unwrap_or(MusicSync::NextBeat);
+            let volume = options.number("volume", 1.0)?.max(0.0);
+            let everyone = options.flag("everyone")? && s.is_for_everyone();
+            if s.is_replay() {
+                return Ok(());
+            }
+            let request = StingerRequest {
+                sound,
+                sync,
+                volume,
+                everyone,
+            };
+            s.host(|host| host.play_stinger(request))?
+                .map_err(Error::runtime)
+        },
+    )?;
+    lib.add(
+        "bus",
+        |_, s, (name, volume, fade): (String, f64, Option<f64>)| {
+            s.need_running("audio.bus")?;
+            let volume = finite("volume", volume)?.max(0.0);
+            let fade = fade
+                .map(|v| finite("fade", v))
+                .transpose()?
+                .map(|v| v.max(0.0));
+            if s.is_replay() {
+                return Ok(());
+            }
+            s.host(|host| host.set_bus_volume(&name, volume, fade))?
+                .map_err(Error::runtime)
+        },
+    )?;
+    lib.add("snapshot", |_, s, (name, fade): (String, Option<f64>)| {
+        s.need_running("audio.snapshot")?;
+        let fade = fade
+            .map(|v| finite("fade", v))
+            .transpose()?
+            .map(|v| v.max(0.0));
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.apply_snapshot(&name, fade))?
+            .map_err(Error::runtime)
     })
 }
 

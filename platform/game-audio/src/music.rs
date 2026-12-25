@@ -646,12 +646,69 @@ impl MusicSystem {
         Ok(())
     }
 
+    /// Stops active and pending music cleanly with an optional fade in frames.
+    pub fn stop(
+        &mut self,
+        fade_frames: Option<u32>,
+        engine: &mut AudioEngine,
+    ) -> Result<(), AudioError> {
+        self.playlist = None;
+        self.cancel_pending(engine)?;
+        if let Some(old) = self.active.take() {
+            for (_, vid) in old.voices {
+                engine.stop_voice(vid, fade_frames)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Triggers a one-shot musical stinger synced to the active segment's musical grid (or
+    /// immediately at `now_frame` if no segment is playing).
+    pub fn trigger_stinger(
+        &mut self,
+        clip: Arc<SoundData>,
+        sync: SyncPoint,
+        gain: f32,
+        now_frame: u64,
+        engine: &mut AudioEngine,
+    ) -> Result<u64, AudioError> {
+        let sync_frame = if let Some(ref active) = self.active
+            && let Some(seg) = self.segments.get(&active.id)
+        {
+            seg.next_sync_frame(active.origin_frame, self.sample_rate, now_frame, sync)
+        } else {
+            now_frame
+        };
+        let vid = engine.alloc_voice_id();
+        let mut p = PlayParams::new(vid);
+        p.bus = BusId::Music;
+        p.priority = VoicePriority(250);
+        p.gain = gain.clamp(0.0, 4.0);
+        p.start_frame = sync_frame;
+        engine.play_memory_with_params(clip, p)?;
+        Ok(sync_frame)
+    }
+
     /// Schedules a musical transition to `dest_id` using the highest-specificity matching
     /// [`TransitionRule`], returning the exact sample frame on which the transition begins.
     pub fn request_segment(
         &mut self,
         dest_id: &str,
         now_frame: u64,
+        engine: &mut AudioEngine,
+    ) -> Result<u64, AudioError> {
+        self.request_segment_with_override(dest_id, now_frame, None, None, None, engine)
+    }
+
+    /// Like [`Self::request_segment`], with optional per-call overrides for sync point, crossfade
+    /// frames, and stinger clip.
+    pub fn request_segment_with_override(
+        &mut self,
+        dest_id: &str,
+        now_frame: u64,
+        sync_override: Option<SyncPoint>,
+        fade_override: Option<u32>,
+        stinger_override: Option<Arc<SoundData>>,
         engine: &mut AudioEngine,
     ) -> Result<u64, AudioError> {
         self.playlist = None;
@@ -662,7 +719,22 @@ impl MusicSystem {
             .clone();
 
         let Some(ref active) = self.active else {
-            self.play_segment(dest_id, now_frame, engine)?;
+            let fade_in = fade_override.unwrap_or(0);
+            self.cancel_pending(engine)?;
+            let voices = self.spawn_segment_voices(dest_id, now_frame, 0, fade_in, true, engine)?;
+            self.active = Some(ActiveSegmentState {
+                id: dest_id.to_string(),
+                origin_frame: now_frame,
+                voices,
+            });
+            if let Some(stinger_clip) = stinger_override {
+                let svid = engine.alloc_voice_id();
+                let mut sp = PlayParams::new(svid);
+                sp.bus = BusId::Music;
+                sp.priority = VoicePriority(250);
+                sp.start_frame = now_frame;
+                engine.play_memory_with_params(stinger_clip, sp)?;
+            }
             return Ok(now_frame);
         };
 
@@ -671,7 +743,20 @@ impl MusicSystem {
             .get(&active.id)
             .ok_or_else(|| AudioError::InvalidConfig(format!("unknown segment `{}`", active.id)))?
             .clone();
-        let rule = self.find_rule(&active.id, dest_id).clone();
+        let mut rule = self.find_rule(&active.id, dest_id).clone();
+        if let Some(sync) = sync_override {
+            rule.sync = sync;
+        }
+        if let Some(fade_frames) = fade_override {
+            rule.mode = if fade_frames == 0 {
+                TransitionMode::Cut
+            } else {
+                TransitionMode::Crossfade { fade_frames }
+            };
+        }
+        if let Some(stinger) = stinger_override {
+            rule.stinger = Some(stinger);
+        }
         let sync_frame =
             src_seg.next_sync_frame(active.origin_frame, self.sample_rate, now_frame, rule.sync);
 
