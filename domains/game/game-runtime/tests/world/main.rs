@@ -1,5 +1,6 @@
 //! Tests that play whole levels: real files, scripts, physics and input events.
 
+mod aim;
 mod banks;
 mod breaking;
 mod carry;
@@ -13,6 +14,7 @@ mod land;
 mod levels;
 mod limp;
 mod looks;
+mod loose;
 mod moving;
 mod net;
 mod package;

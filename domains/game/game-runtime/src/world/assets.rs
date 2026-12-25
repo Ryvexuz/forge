@@ -12,8 +12,8 @@ use live_link::level_document::{Animation, LevelDocument, ResolvedEntity, Shape}
 
 use super::breaking::{Recipe, cook};
 use super::crew::{Crew, Task};
-use super::models::Model;
-use super::project::{Files, LoadedLevel, ReadyGraph, clip_files, graph_on, make_graph};
+use super::models::{Model, ReadyGraph};
+use super::project::{Files, LoadedLevel, clip_files, graph_on, make_graph};
 
 /// Steps for which something stays that was asked for but is not used.
 const RECENT: u64 = 120;

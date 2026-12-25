@@ -181,6 +181,148 @@ struct Channels {
     scale: Option<TrackKeys<Vec3>>,
 }
 
+/// Tracks with keys at the same times, as recordings and most tools have them. They are kept moment by
+/// moment, so that a pose is in one place in memory, also in a recording of an hour.
+#[derive(Debug, Clone)]
+struct Takes {
+    times: Vec<f64>,
+    /// The joints of the places and of the turns.
+    places: Vec<usize>,
+    turns: Vec<usize>,
+    /// For each time all places and then all turns.
+    values: Vec<f32>,
+}
+
+/// So many tracks are worth it.
+const TOGETHER: usize = 4;
+
+impl Takes {
+    /// Takes tracks with the same times out of `channels`. Those of `root` stay as exact as they are.
+    fn gather(channels: &mut [(usize, Channels)], root: Option<usize>) -> Vec<Self> {
+        fn times<T>(keys: Option<&TrackKeys<T>>) -> Option<Vec<f64>> {
+            match keys? {
+                TrackKeys::Linear(keys) if keys.len() > 1 => {
+                    Some(keys.iter().map(|key| key.0).collect())
+                }
+                _ => None,
+            }
+        }
+        let mut out: Vec<Self> = Vec::new();
+        let mut add = |times: Vec<f64>, channel: usize, turns: bool| {
+            let known = out.iter().position(|takes| takes.times == times);
+            let known = known.unwrap_or_else(|| {
+                out.push(Self {
+                    times,
+                    places: Vec::new(),
+                    turns: Vec::new(),
+                    values: Vec::new(),
+                });
+                out.len() - 1
+            });
+            let takes = &mut out[known];
+            let joints = if turns {
+                &mut takes.turns
+            } else {
+                &mut takes.places
+            };
+            joints.push(channel);
+        };
+        for (at, (joint, channel)) in channels.iter().enumerate() {
+            if Some(*joint) == root {
+                continue;
+            }
+            if let Some(times) = times(channel.translation.as_ref()) {
+                add(times, at, false);
+            }
+            if let Some(times) = times(channel.rotation.as_ref()) {
+                add(times, at, true);
+            }
+        }
+        out.retain(|takes| takes.places.len() + takes.turns.len() >= TOGETHER);
+        for takes in &mut out {
+            let count = takes.times.len();
+            let width = takes.width();
+            takes.values = vec![0.0; count * width];
+            let mut column = 0;
+            let mut put = |from: &mut dyn Iterator<Item = [f64; 4]>, numbers: usize| {
+                for (row, value) in from.enumerate() {
+                    let row = &mut takes.values[row * width + column..][..numbers];
+                    for (to, from) in row.iter_mut().zip(value) {
+                        *to = from as f32;
+                    }
+                }
+                column += numbers;
+            };
+            // Until now these are places in the list of channels.
+            for place in &mut takes.places {
+                let (joint, channel) = &mut channels[*place];
+                if let Some(TrackKeys::Linear(keys)) = channel.translation.take() {
+                    put(&mut keys.iter().map(|(_, v)| [v.x, v.y, v.z, 0.0]), 3);
+                }
+                *place = *joint;
+            }
+            for place in &mut takes.turns {
+                let (joint, channel) = &mut channels[*place];
+                if let Some(TrackKeys::Linear(keys)) = channel.rotation.take() {
+                    let turns = keys.iter().map(|(_, q)| q.normalized());
+                    put(&mut turns.map(|q| [q.x, q.y, q.z, q.w]), 4);
+                }
+                *place = *joint;
+            }
+        }
+        out
+    }
+
+    fn width(&self) -> usize {
+        self.places.len() * 3 + self.turns.len() * 4
+    }
+
+    /// The last key that is not after a time, and how far it is from there to the next.
+    fn between(&self, time: f64) -> (usize, f64) {
+        let last = self.times.len() - 1;
+        let (first, end) = (self.times[0], self.times[last]);
+        if time <= first {
+            return (0, 0.0);
+        }
+        if time >= end {
+            return (last, 0.0);
+        }
+        // Keys mostly come at even times.
+        let guess = ((time - first) / (end - first) * last as f64) as usize;
+        let fits = |at: usize| self.times[at] <= time && time < self.times[at + 1];
+        let near = guess.saturating_sub(1)..(guess + 2).min(last);
+        let at = near.clone().find(|at| fits(*at));
+        let at = at.unwrap_or_else(|| self.times.partition_point(|key| *key <= time) - 1);
+        let (from, to) = (self.times[at], self.times[at + 1]);
+        (at, (time - from) / (to - from))
+    }
+
+    fn sample(&self, time: f64, out: &mut [Transform]) {
+        let (at, part) = self.between(time);
+        let width = self.width();
+        let next = (at + 1).min(self.times.len() - 1);
+        let row =
+            |at: usize| self.values[at * width..(at + 1) * width].split_at(self.places.len() * 3);
+        let (places, turns) = row(at);
+        let (next_places, next_turns) = row(next);
+        let both = places.as_chunks::<3>().0.iter();
+        let both = both.zip(next_places.as_chunks::<3>().0);
+        for (joint, (a, b)) in self.places.iter().zip(both) {
+            let [a, b] = [a, b].map(|v| Vec3::from_array(v.map(f64::from)));
+            out[*joint].translation = a.lerp(b, part);
+        }
+        let both = turns.as_chunks::<4>().0.iter();
+        let both = both.zip(next_turns.as_chunks::<4>().0);
+        for (joint, (a, b)) in self.turns.iter().zip(both) {
+            let [a, b] = [a, b].map(|q| {
+                let [x, y, z, w] = q.map(f64::from);
+                Quat::new(x, y, z, w)
+            });
+            out[*joint].rotation = Quat::slerp(a, b, part);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RootTrack {
     joint: usize,
@@ -200,6 +342,7 @@ pub(crate) struct BoundClip {
     pub signature: Vec<String>,
     pub events: Vec<ClipEvent>,
     pub rest: Vec<Transform>,
+    takes: Vec<Takes>,
     channels: Vec<(usize, Channels)>,
     root: Option<RootTrack>,
     /// Pose at time 0, the reference for clip-relative additive layers.
@@ -303,12 +446,18 @@ impl BoundClip {
         let signature: Vec<String> = rotated(start).cloned().collect();
         let marker_times: Vec<f64> = (0..count).map(|i| markers[(start + i) % count].1).collect();
 
+        let root = root_def.and_then(|def| skeleton.joint_index(&def.joint));
+        let takes = Takes::gather(&mut channels, root);
+        channels.retain(|(_, channel)| {
+            channel.translation.is_some() || channel.rotation.is_some() || channel.scale.is_some()
+        });
         let mut clip = Self {
             name,
             map: PhaseMap::new(duration, looping, &marker_times),
             signature,
             events: Vec::new(),
             rest: skeleton.joints.iter().map(|j| j.rest).collect(),
+            takes,
             channels,
             root: None,
             start_pose: Vec::new(),
@@ -446,6 +595,9 @@ impl BoundClip {
             time.clamp(0.0, d)
         };
         out.copy_from_slice(&self.rest);
+        for takes in &self.takes {
+            takes.sample(t, out);
+        }
         for (joint, c) in &self.channels {
             apply(c, t, &mut out[*joint]);
         }

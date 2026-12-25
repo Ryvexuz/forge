@@ -498,6 +498,8 @@ impl Game {
             self.lap(&mut lap, "effects");
             self.use_screens();
             self.lap(&mut lap, "menus");
+            self.world.step_loose();
+            self.lap(&mut lap, "animation");
             // What scripts keep for the player here, such as settings.
             self.since_save += 1;
             if let Err(error) = self.save_sometimes(false) {
@@ -558,6 +560,8 @@ impl Game {
         }
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
         self.lap(&mut lap, "scripts");
+        self.world.step_loose();
+        self.lap(&mut lap, "animation");
         self.world.party.give_up_entities();
         if let Line::Server(server) = &mut self.line {
             server.end_step(&mut self.world, &self.scripts);

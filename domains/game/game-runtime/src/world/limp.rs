@@ -194,6 +194,11 @@ impl Doll {
         shapes.zip(self.limbs.rest.iter().copied()).collect()
     }
 
+    /// The joints that the limbs move.
+    pub fn joints(&self) -> impl Iterator<Item = usize> {
+        self.limbs.all.iter().map(|limb| limb.joint)
+    }
+
     /// Kilograms of a figure that is `size` times as large as its model.
     fn weight(&self, size: f32) -> f32 {
         (f64::from(size).powi(3) * self.volume * DENSITY) as f32

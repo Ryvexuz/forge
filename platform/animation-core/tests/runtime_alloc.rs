@@ -52,7 +52,12 @@ fn updates_do_not_allocate() {
     def.parameters.push(trigger("swap"));
     let mut there = on(TransitionDef::new(Some("move"), "walk"), "swap");
     there.blend = TransitionBlend::Inertial;
-    let back = on(TransitionDef::new(Some("walk"), "move"), "swap");
+    let next = on(TransitionDef::new(Some("walk"), "finds"), "swap");
+    let back = on(TransitionDef::new(Some("finds"), "move"), "swap");
+    let mut search = SearchDef::new("moves", ["x", "speed"]);
+    search.clips = vec!["walk".into(), "run".into()];
+    search.joints = vec!["foot_l".into(), "foot_r".into()];
+    def.searches.push(search);
     def.machines = vec![
         machine(
             "main",
@@ -64,8 +69,9 @@ fn updates_do_not_allocate() {
             vec![
                 state("move", MotionDef::BlendSpace("gait".into())),
                 clip_state("walk"),
+                state("finds", MotionDef::Search("moves".into())),
             ],
-            vec![there, back],
+            vec![there, next, back],
         ),
         machine("top", vec![clip_state("run")], Vec::new()),
     ];

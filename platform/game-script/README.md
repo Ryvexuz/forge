@@ -213,6 +213,7 @@ end
   the script are not. Sounds, texts, prints and animations come only once. `math.random` gives the
   same numbers on both sides. What only the server may do, such as spawning or taking health, goes
   behind `if net.is_server() then`.
+  `animation_state` and `animation_motion` answer as they did in that step.
 - **Calls** are refused before they reach the script if the entity has no such call, the caller is not
   the owner (unless `from = "anyone"`), an argument has another type or is not finite, or they are too
   long or too many. The values themselves are for the script to judge: a player can send any number
@@ -457,6 +458,43 @@ end
 - What is broken, limp or part of a vehicle cannot be carried, and nothing can carry what carries it.
 
 In a level, `parent-joint` starts things on a joint. `headless::HeadlessGame` carries nothing.
+
+## Looking, aiming and holding on
+
+Heads and hands can follow something, whatever the figure plays:
+
+```lua
+function on_event(name, data)
+    if name == "somebody came" then
+        entity:aim({ "neck", "head" }, data.who, { joint = "head" })
+    elseif name == "draw" then
+        data.gun:attach_to(entity, { joint = "hand.r" })
+        entity:aim({ "spine", "upper_arm.r" }, data.foe, { front = vector.create(0, -1, 0), limit = 120 })
+        entity:reach("hand.l", data.gun, { position = vector.create(0, 0, -0.3), rotation = vector.zero })
+    elseif name == "relax" then
+        entity:aim("head", nil)
+        entity:reach("hand.l", nil)
+    end
+end
+```
+
+- `entity:aim(joints, target, { joint, position, limit, front, seconds })` turns joints until the last of them points
+  at the target. Name them from the trunk outwards; they share the turn, and joints between them may be left out.
+  They turn by up to `limit` degrees to each side of what the figure plays, 75 unless said otherwise. If the target passes
+  behind, a head goes over to the other shoulder by the front.
+- `front` is what points, in the space of the entity while the figure is as in its file. Without it that is
+  the way that things face, -z. For an arm that hangs down there it is `vector.create(0, -1, 0)`.
+- `entity:reach(joint, target, { joint, position, rotation, seconds })` brings a hand or a foot to the target. The two
+  joints above it bend, an elbow to the side that it is bent to anyway. What is too far away is only reached for.
+  With `rotation` in degrees the hand is turned like that next to the target, and without as its arm has it.
+- The target is a place or an entity, and with `joint` a joint of its figure. `position` is next to that. It is
+  followed until `nil` takes its place or it goes away. It can also be in the other hand of the same figure:
+  both hands are on a gun or a sword in every picture.
+- It gets there in `seconds`, 0.25 unless said otherwise, also from one target to the next, and comes back in as many. A
+  place may be another one in each step, such as where the player looks: small moves are followed at once.
+- A figure can do several of these at the same time, one of each kind for a joint. Everybody sees them, and saved
+  games keep them. Somebody limp does nothing of it, and goes on when they are up again.
+- What it carries, where a joint is and which limb a shot hits all go by it.
 
 ## Cutscenes
 

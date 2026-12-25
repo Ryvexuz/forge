@@ -114,7 +114,7 @@ impl World {
         let shapes = [doll.shapes(&poses[0]), doll.shapes(&poses[1])];
         let [before, now] = shapes;
         let fall = Fall {
-            doll,
+            doll: doll.clone(),
             figure,
             at: place,
             shapes: [before.map_err(&wrong)?, now.map_err(&wrong)?],
@@ -128,7 +128,7 @@ impl World {
         self.bodies.fell(id);
         let [_, now] = poses;
         if let Some(animation) = self.animations.get_mut(&figure) {
-            animation.fall(now, over);
+            animation.fall(&doll, now, over);
         }
         self.stop_walking(id)?;
         self.note(id);

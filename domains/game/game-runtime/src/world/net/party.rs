@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use game_script::{
-    AnimationRequest, Call, CallTarget, EffectChange, EffectRequest, EntityId, GraphValue,
+    AnimationRequest, Call, CallTarget, EffectChange, EffectRequest, EntityId, Goal, GraphValue,
     MusicRequest, NetRules, PlayerId, PlayerInfo, Push, Side, SoundRequest, StingerRequest,
 };
 
+use super::super::models::GraphSaid;
 use super::past::{Past, Sight};
 use super::state::Step;
 use super::wire::Steering;
@@ -142,6 +143,8 @@ pub struct Party {
     pub steering: bool,
     /// Entities that this computer moves ahead of the server.
     pub predicted: BTreeSet<EntityId>,
+    /// While a step is played again: what the animation graphs said when it was played first.
+    pub said: BTreeMap<EntityId, GraphSaid>,
     /// The last step of the server.
     pub step: Step,
     pub news: News,
@@ -149,6 +152,8 @@ pub struct Party {
     pub clips: BTreeMap<EntityId, PlayedClip>,
     /// Values of animation graphs, by name.
     pub graph_values: BTreeMap<EntityId, BTreeMap<String, GivenValue>>,
+    /// What heads and hands follow, by the key of the goal, and whether `control` says so.
+    pub goals: BTreeMap<EntityId, BTreeMap<String, (Goal, bool)>>,
     /// What was limp and got up, with the seconds in which its figure did.
     pub risen: BTreeMap<EntityId, f32>,
     pub past: Past,
@@ -187,6 +192,7 @@ impl Party {
             players,
             owners: BTreeMap::new(),
             rules: BTreeMap::new(),
+            said: BTreeMap::new(),
             acting: Acting::Here,
             steering: false,
             predicted: BTreeSet::new(),
@@ -194,6 +200,7 @@ impl Party {
             news: News::default(),
             clips: BTreeMap::new(),
             graph_values: BTreeMap::new(),
+            goals: BTreeMap::new(),
             risen: BTreeMap::new(),
             past: Past::default(),
             sights: BTreeMap::new(),
@@ -213,6 +220,7 @@ impl Party {
         self.predicted.clear();
         self.clips.clear();
         self.graph_values.clear();
+        self.goals.clear();
         self.risen.clear();
         self.news = News::default();
         self.past = past;
@@ -235,6 +243,7 @@ impl Party {
         self.predicted.remove(&id);
         self.clips.remove(&id);
         self.graph_values.remove(&id);
+        self.goals.remove(&id);
         self.risen.remove(&id);
         self.news.changed.remove(&id);
         self.past.forget(id);
