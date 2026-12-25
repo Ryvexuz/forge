@@ -269,7 +269,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let rough = clamp(look.roughness, 0.0, 1.0);
     s.alpha = max(sqrt(clamp(rough * rough * rough * rough + spread, 0.0, 1.0)), 1e-4);
     let roughness = sqrt(s.alpha);
-    let table = split_at(roughness, s.n_dot_v);
+    let table = split_at(roughness, s.n_dot_v).xy;
     let boost = regained(s.f0, table);
 
     var lit = 0.0;

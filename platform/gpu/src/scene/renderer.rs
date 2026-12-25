@@ -15,7 +15,7 @@ use super::pipelines::{
 use super::surroundings::{Blurrer, Panorama, Surroundings};
 use super::texture::{Texture, half, noise};
 use super::timing::{GpuTimes, Part, Timer};
-use super::{Backdrop, MAX_COVERS, MAX_LIGHTS, Rows, Vec3, dot, sub, unit};
+use super::{Backdrop, MAX_COVERS, MAX_LIGHTS, Rows, Sky, Vec3, dot, sub, unit};
 use crate::{GpuContext, GpuError};
 use bytemuck::{Pod, Zeroable, cast_slice};
 use std::collections::BTreeMap;
@@ -544,7 +544,7 @@ impl SceneRenderer {
             &texture(
                 "split sum",
                 extent(32, 32, 1),
-                wgpu::TextureFormat::Rg16Float,
+                wgpu::TextureFormat::Rgba16Float,
                 1,
             ),
             cast_slice(&split_sum_table()),
@@ -1750,7 +1750,32 @@ fn noise_mips() -> Vec<u8> {
 
 /// Scale and bias on F0 for light from everywhere (Karis 2013), over roughness and N·V. The same
 /// 32 by 32 table with 64 samples per entry as `domains/render/render/src/ibl.rs`.
-fn split_sum_table() -> Vec<[u16; 2]> {
+/// Share of even light that standing fibres send towards the eye, with the terms of model.wgsl.
+fn fibre_share(n_dot_v: f32, roughness: f32) -> f32 {
+    const TALL: u32 = 32;
+    const ROUND: u32 = 24;
+    let inv = 1.0 / (roughness * roughness).max(0.005);
+    let v = [(1.0 - n_dot_v * n_dot_v).max(0.0).sqrt(), 0.0, n_dot_v];
+    let mut sum = 0.0;
+    for i in 0..TALL {
+        // Most of it comes at grazing angles, so samples crowd there.
+        let t = (i as f32 + 0.5) / TALL as f32;
+        let z = t * t;
+        let flat = (1.0 - z * z).sqrt();
+        for j in 0..ROUND {
+            let (s, c) = ((j as f32 + 0.5) / ROUND as f32 * std::f32::consts::PI).sin_cos();
+            let h = unit([flat * c + v[0], flat * s, z + v[2]], [0.0, 0.0, 1.0]);
+            let sin2 = (1.0 - h[2] * h[2]).max(0.007_812_5);
+            let d = (2.0 + inv) * sin2.powf(inv * 0.5);
+            sum += d / (4.0 * (z + n_dot_v - z * n_dot_v)) * z * 2.0 * t;
+        }
+    }
+    (sum / (TALL * ROUND) as f32).min(1.0)
+}
+
+/// For each roughness across and cosine of the view down: scale and bias on F0, and what the fibres
+/// of cloth reflect.
+fn split_sum_table() -> Vec<[u16; 4]> {
     const N: u32 = 32;
     const SAMPLES: u32 = 64;
     let mut table = Vec::with_capacity((N * N) as usize);
@@ -1782,7 +1807,12 @@ fn split_sum_table() -> Vec<[u16; 2]> {
                     bias += fresnel * share;
                 }
             }
-            table.push([half(scale / SAMPLES as f32), half(bias / SAMPLES as f32)]);
+            table.push([
+                half(scale / SAMPLES as f32),
+                half(bias / SAMPLES as f32),
+                half(fibre_share(n_dot_v, roughness)),
+                0,
+            ]);
         }
     }
     table
@@ -1996,18 +2026,24 @@ mod tests {
                 (1.0 + f32::from(bits & 1023) / 1024.0) * 2.0_f32.powi(e - 15)
             }
         };
-        for [scale, bias] in &table {
+        for [scale, bias, ..] in &table {
             assert!(value(*scale) + value(*bias) < 1.01);
         }
         // A smooth surface seen head on reflects exactly F0.
-        let [scale, bias] = table[31 * 32].map(value);
+        let [scale, bias, ..] = table[31 * 32].map(value);
         assert!((scale - 1.0).abs() < 0.01 && bias < 0.01, "{scale} {bias}");
         // Fully rough and head on, D is 1/pi and visibility 0.5 / (1 + N.L), which integrates to
         // 1 - ln 2.
-        let [scale, bias] = table[31 * 32 + 31].map(value);
+        let [scale, bias, ..] = table[31 * 32 + 31].map(value);
         let exact = 1.0 - std::f32::consts::LN_2;
         assert!((scale + bias - exact).abs() < 0.01, "{scale} {bias}");
         assert!(bias < 0.01, "{bias}");
+        // Fibres, against an integral with 160 000 samples.
+        for (n_dot_v, roughness, exact) in [(0.9, 0.8, 0.134), (0.5, 0.5, 0.230), (0.2, 1.0, 0.422)]
+        {
+            let share = fibre_share(n_dot_v, roughness);
+            assert!((share - exact).abs() < 0.01, "{share} not {exact}");
+        }
     }
 
     #[test]

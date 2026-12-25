@@ -799,7 +799,12 @@ fn pack_finish(m: &GlbMaterial) -> (PackedFinish, u32) {
         m.base_color_factor,
         with(
             m.emissive_factor.map(|c| c * m.emissive_strength),
-            m.alpha_cutoff,
+            // Nothing else has holes.
+            if m.alpha_mode == GlbAlphaMode::Mask {
+                m.alpha_cutoff
+            } else {
+                0.0
+            },
         ),
         [
             m.metallic_factor,

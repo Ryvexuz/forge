@@ -198,10 +198,10 @@ fn schlick(f0: vec3<f32>, cosine: f32) -> vec3<f32> {
     return schlick_to(f0, 1.0, cosine);
 }
 
-// Scale and bias on F0 for light from everywhere.
-fn split_at(roughness: f32, n_dot_v: f32) -> vec2<f32> {
+// Scale and bias on F0 for light from everywhere, and the share that fibres reflect.
+fn split_at(roughness: f32, n_dot_v: f32) -> vec3<f32> {
     return textureSampleLevel(split_sum, clamped,
-        vec2<f32>(roughness, n_dot_v) * (31.0 / 32.0) + 0.5 / 32.0, 0.0).rg;
+        vec2<f32>(roughness, n_dot_v) * (31.0 / 32.0) + 0.5 / 32.0, 0.0).rgb;
 }
 
 // How much brighter a highlight is than one bounce off the facets makes it.

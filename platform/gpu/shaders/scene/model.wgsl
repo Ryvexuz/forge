@@ -158,16 +158,6 @@ fn sheen_shine(n_dot_l: f32, n_dot_v: f32, n_dot_h: f32, rough: f32) -> f32 {
     return d / max(4.0 * (n_dot_l + n_dot_v - n_dot_l * n_dot_v), 1e-4);
 }
 
-// Share of even light that the fibres send to the eye. A fit to the terms above.
-fn sheen_share(n_dot_v: f32, rough: f32) -> f32 {
-    let r2 = rough * rough;
-    let low = rough < 0.25;
-    let a = select(-8.48 * r2 + 14.3 * rough - 9.95, -339.2 * r2 + 161.4 * rough - 25.9, low);
-    let b = select(1.97 * r2 - 3.27 * rough + 0.72, 44.0 * r2 - 23.7 * rough + 3.26, low);
-    let share = exp(a * n_dot_v + b) + select(0.1 * (rough - 0.25), 0.0, low);
-    return clamp(share / PI, 0.0, 1.0);
-}
-
 // Colours of a thin film (Belcour and Barla 2017), as the glTF extension writes them.
 fn film_color(eta: f32, cosine: f32, nanometres: f32, f0: vec3<f32>) -> vec3<f32> {
     // Without a film its index is that of air.
@@ -243,6 +233,10 @@ fn behind_level(uv: vec2<f32>, wanted: f32) -> vec4<f32> {
 fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let base = finish.base * in.color
         * textureSample(base_map, base_way, map_at(finish.maps[0], in.uv));
+    // The depth pass cuts the holes of everything else.
+    if (has(THROUGH) && base.a < finish.emissive.w) {
+        discard;
+    }
     let alpha = select(1.0, clamp(base.a, 0.0, 1.0), has(BLENDED));
     if (has(UNLIT)) {
         return vec4<f32>(stored(hazed(base.rgb, in.world) * alpha, in.clip.xy), alpha);
@@ -358,7 +352,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
 
     // ---- Lights ----
-    let table = split_at(roughness, s.n_dot_v);
+    let table = split_at(roughness, s.n_dot_v).xy;
     let boost = regained(s.f0, table);
     var color = vec3<f32>(0.0);
     var fuzz_light = vec3<f32>(0.0);
@@ -443,7 +437,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         map_at(finish.maps[4], in.uv)).rgb;
 
     if (has(SHEEN)) {
-        let share = sheen_share(s.n_dot_v, fuzz_rough);
+        let share = split_at(fuzz_rough, s.n_dot_v).z;
         color = color * (1.0 - max(fuzz.r, max(fuzz.g, fuzz.b)) * share)
             + fuzz * (fuzz_light + around * share);
     }
