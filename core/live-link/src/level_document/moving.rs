@@ -452,10 +452,11 @@ impl Guide {
         if line.take("limits") {
             guide.limits = Some(line.floats("two limits")?);
         }
-        if line.take("motor") {
+        let drive = line.choose(["motor", "spring"]);
+        if drive == Some("motor") {
             let [speed, force] = line.floats("a speed and a force")?;
             guide.drive = Some(Drive::Motor { speed, force });
-        } else if line.take("spring") {
+        } else if drive.is_some() {
             let [target, hertz, damping] = line.floats("a target, hertz and a damping")?;
             guide.drive = Some(Drive::Spring {
                 target,
