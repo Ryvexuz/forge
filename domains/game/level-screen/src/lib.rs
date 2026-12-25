@@ -54,6 +54,7 @@ use messages::Messages;
 use outline::Outline;
 use playing::Playing;
 use project_screen::{Pick, ProjectScreen};
+use script_screen::{Place, Scripts};
 use view::{Seen, ViewPanel};
 
 const OBJECTS: &str = "objects";
@@ -169,6 +170,7 @@ pub struct LevelScreen {
     request: Option<Request>,
     playing: Option<Playing>,
     messages: Messages,
+    scripts: Scripts,
     beside: Beside,
     burning: Burning,
     /// Whether games may be heard.
@@ -198,6 +200,8 @@ struct Panels<'a> {
     seen: Option<Seen>,
     playing: &'a mut Option<Playing>,
     messages: &'a mut Messages,
+    /// Where in a file the person wants to be.
+    place: Option<(String, Place)>,
     beside: &'a mut Beside,
     /// Whether the game goes on after this frame.
     game: Result<bool, String>,
@@ -213,7 +217,10 @@ impl DockContent for Panels<'_> {
             FILES => "Project Files".into(),
             PROPERTIES => "Properties".into(),
             GROUND => "Ground".into(),
-            MESSAGES => "Messages".into(),
+            MESSAGES => match self.messages.mistakes() {
+                0 => "Messages".into(),
+                many => format!("Messages ({many})"),
+            },
             VIEW if self.playing.is_some() => "Game".into(),
             _ => self.session.editor.level().name.clone(),
         }
@@ -228,6 +235,7 @@ impl DockContent for Panels<'_> {
             FILES => Icon::Folder,
             PROPERTIES => Icon::Settings,
             GROUND => Icon::Curve,
+            MESSAGES if self.messages.mistakes() > 0 => Icon::Error,
             MESSAGES => Icon::Info,
             VIEW if self.playing.is_some() => Icon::Play,
             _ => Icon::Grid,
@@ -291,7 +299,7 @@ impl DockContent for Panels<'_> {
                         Err(error) => self.problems.push(error),
                     }
                 }
-                MESSAGES => self.messages.show(ui),
+                MESSAGES => self.place = self.messages.show(ui),
                 _ => {}
             };
         });
@@ -302,6 +310,7 @@ impl LevelScreen {
     pub fn new(session: Session) -> Self {
         Self {
             burning: Burning::new(session.root()),
+            scripts: Scripts::new(session.root()),
             session,
             viewport: Viewport::default(),
             commands: commands::all(),
@@ -413,6 +422,12 @@ impl LevelScreen {
         }
     }
 
+    /// Show a place in a file.
+    fn go_to(&mut self, path: &str, _at: Place) {
+        self.files.reveal(path);
+        self.dock.open(FILES);
+    }
+
     /// The file whose panel the person works in.
     fn active_file(&self) -> Option<&str> {
         let path = beside::path_of(self.dock.active_panel()?)?;
@@ -488,6 +503,7 @@ impl LevelScreen {
             seen: None,
             playing: &mut self.playing,
             messages: &mut self.messages,
+            place: None,
             beside: &mut self.beside,
             game: Ok(true),
         };
@@ -503,6 +519,7 @@ impl LevelScreen {
             brush,
             seen,
             game,
+            place,
             ..
         } = panels;
         match game {
@@ -566,6 +583,10 @@ impl LevelScreen {
             self.pick(file, &ctx);
         }
 
+        if let Some((path, at)) = place {
+            self.go_to(&path, at);
+        }
+
         picked.extend(self.palette.show(&ctx, &mut self.commands));
         picked.extend(self.toasts.show(&ctx));
         for id in picked {
@@ -586,6 +607,7 @@ impl LevelScreen {
             self.changes += 1;
         }
         self.watch_files(ctx);
+        self.watch_scripts(ctx);
         if self.session.loading() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -608,6 +630,25 @@ impl LevelScreen {
                 self.told = true;
                 self.question = Some(Question::Changed);
             }
+        }
+    }
+
+    /// Check scripts that changed, and give them to the game that runs.
+    fn watch_scripts(&mut self, ctx: &Context) {
+        let files = self.files.by_kind().get(&AssetKind::Script);
+        let files = files.map_or(&[][..], Vec::as_slice);
+        self.scripts.update(ctx, files);
+        let changed = self.scripts.take_changed();
+        if let Some(playing) = &mut self.playing {
+            playing.reload(self.session.root(), &changed, &mut self.messages);
+        }
+        if self.messages.follow(&self.scripts) {
+            let wrong = self.scripts.problems().keys().filter_map(|path| {
+                let text = self.scripts.in_short(path)?;
+                Some((path.clone(), text))
+            });
+            self.files.wrong = Arc::new(wrong.collect());
+            self.inspector.wrong = self.files.wrong.clone();
         }
     }
 
@@ -767,6 +808,11 @@ impl LevelScreen {
             0 => {}
             1 => parts.push("1 file has a problem".to_owned()),
             many => parts.push(format!("{many} files have problems")),
+        }
+        match self.messages.mistakes() {
+            0 => {}
+            1 => parts.push("1 mistake in scripts".to_owned()),
+            many => parts.push(format!("{many} mistakes in scripts")),
         }
         if self.files.scanning() {
             parts.push("looking for files".to_owned());

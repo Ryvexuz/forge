@@ -490,7 +490,9 @@ fn files_for_scripts_are_listed_renamed_and_removed_with_their_parts() {
     let there = names(&mut session);
     let used = before.used_assets();
     assert!(there.iter().all(|name| !used.contains(name.as_str())));
-    assert_eq!(there.len() + used.len(), before.assets.len());
+    // The player's script requires `lib/steer`.
+    assert!(!there.contains(&"steer".to_owned()), "{there:?}");
+    assert_eq!(there.len() + 1 + used.len(), before.assets.len());
 
     let pause = session.use_file("pause.bsui", "Add File", 1).unwrap();
     session.use_file("score.bsui", "Add File", 2).unwrap();
@@ -588,4 +590,42 @@ fn a_sword_hangs_in_the_hand_of_a_figure() {
         assert!(editor.undo());
     }
     assert_eq!(editor.level(), &first);
+}
+
+#[test]
+fn a_script_brings_the_modules_it_requires() {
+    let folder = Folder::new("modules");
+    let write = |path: &str, text: &str| {
+        let path = folder.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("scripts/lib/dice.luau", "return 4\n");
+    write(
+        "scripts/lib/luck.luau",
+        "local dice = require('./dice')\nreturn { dice = dice }\n",
+    );
+    write(
+        "scripts/gambler.luau",
+        "local luck = require('./lib/luck')\nprint(luck.dice)\n",
+    );
+    let mut session = folder.open();
+    let paths = |session: &Session| {
+        let assets = session.editor.level().assets.values();
+        assets.map(|asset| asset.path.clone()).collect::<Vec<_>>()
+    };
+    let before = paths(&session).len();
+    session
+        .use_file("scripts/gambler.luau", "Add File", 1)
+        .unwrap();
+    let now = paths(&session);
+    assert_eq!(now.len(), before + 3);
+    assert!(now.contains(&"scripts/lib/dice.luau".to_owned()));
+
+    // One that is required later comes when the level is played or saved.
+    write("scripts/lib/more.luau", "return 5\n");
+    write("scripts/lib/dice.luau", "return require('./more')\n");
+    session.play(GameOptions::default()).unwrap();
+    session.save(false).unwrap();
+    assert!(paths(&session).contains(&"scripts/lib/more.luau".to_owned()));
 }

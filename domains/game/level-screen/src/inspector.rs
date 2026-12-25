@@ -4,6 +4,7 @@
 //! a change goes to all of them in one undo step.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use foundation::quat::Quat;
@@ -88,6 +89,8 @@ pub struct Inspector {
     seen: Seen,
     events: BankEvents,
     casts: Casts,
+    /// What is wrong with files, by their paths.
+    pub wrong: Arc<BTreeMap<String, String>>,
 }
 
 /// The events of sound bank files, by path, as they were when the file was
@@ -168,6 +171,7 @@ struct Work<'a> {
     files: &'a Files,
     events: &'a mut BankEvents,
     casts: &'a mut Casts,
+    wrong: &'a BTreeMap<String, String>,
 }
 
 impl Work<'_> {
@@ -478,6 +482,7 @@ impl Inspector {
             seen,
             events,
             casts,
+            wrong,
         } = self;
         let mut work = Work {
             session,
@@ -487,6 +492,7 @@ impl Inspector {
             files,
             events,
             casts,
+            wrong,
         };
         // Drafts and open menus belong to the objects they were made for.
         ui.push_id(&seen.ids, |ui| {

@@ -2185,6 +2185,7 @@ dependencies = [
  "menu-screen",
  "preview-stage",
  "project-screen",
+ "script-screen",
  "sound-screen",
  "studio-ui",
  "vfx",
@@ -3892,6 +3893,24 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "script-check"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "game-script",
+ "live-link",
+]
+
+[[package]]
+name = "script-screen"
+version = "0.1.0"
+dependencies = [
+ "game-script",
+ "script-check",
+ "studio-ui",
+]
 
 [[package]]
 name = "sculpt"

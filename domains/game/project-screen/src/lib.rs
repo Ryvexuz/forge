@@ -6,6 +6,7 @@
 //! Slow work never holds up the window: `librarian.rs` keeps the catalogue on a thread of its
 //! own, and `previews.rs` makes the pictures of what shows on a few more.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -176,6 +177,8 @@ pub struct ProjectScreen {
     /// Files that are open elsewhere. They are not moved while they have unsaved changes, and not
     /// deleted.
     pub open: Vec<OpenFile>,
+    /// Files that somebody else knows to be wrong, and why. They are marked.
+    pub wrong: Arc<BTreeMap<String, String>>,
 }
 
 impl Default for ProjectScreen {
@@ -217,6 +220,7 @@ impl Default for ProjectScreen {
             moved: Moved::default(),
             ids: [None; 3],
             open: Vec::new(),
+            wrong: Arc::default(),
         }
     }
 }

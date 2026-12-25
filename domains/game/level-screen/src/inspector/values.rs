@@ -4,6 +4,15 @@ use super::*;
 
 pub(super) fn script(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     script_file(rows, work, "Script file");
+    let level = work.session.editor.level();
+    let paths = work.values(|parts| Some(asset_path(level, &parts.script.as_ref()?.asset)));
+    if let Some(problem) = paths.iter().find_map(|path| work.wrong.get(path)) {
+        rows.row("Problem", None, |ui, _, _| {
+            let text = RichText::new(problem).color(Palette::of(ui).error);
+            ui.add(studio_ui::egui::Label::new(text).truncate())
+                .on_hover_text(problem);
+        });
+    }
     value_rows(rows, work, |parts| {
         parts.script.as_mut().map(|script| &mut script.params)
     });

@@ -206,12 +206,10 @@ local function breaker(dt)
 			spot, look = before(wall, 3.4), wall.position
 		else
 			local centre = furnace()
-			local way = mates.unit(mates.flat(entity.position - centre))
 			spot, look = beside_furnace(6.4), centre
 			if vector.magnitude(mates.flat(entity.position - centre)) < 7 then
 				spot = entity.position
 			end
-			_ = way
 		end
 		if vector.magnitude(mates.flat(spot - entity.position)) < 1.1 then
 			entity:stop_walking()
