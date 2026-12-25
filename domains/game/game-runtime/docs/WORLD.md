@@ -113,6 +113,9 @@ end
   the two joints above it bend, and the hips sink. A figure stands on the lower end of the
   character that it belongs to, or else on its own place. In the air the clips alone count. It changes the
   picture only, not where the figure is.
+- Studio edits these files: open one from Project Files, or press Make Graph… in the properties of an
+  object with an animated model. States and transitions are drawn, a figure follows the graph while
+  it changes, and `"at": [x, y]` in a state is where it is drawn.
 - Graphs move in steps, and pictures lie between two of them. Events come to `on_event` in the next
   step.
 - With several players each computer plays the graphs by itself, from the values the server sends.

@@ -603,3 +603,86 @@ fn a_narrow_window_still_works() {
     h.slow_click_at(at);
     assert!(chosen(&h).is_empty());
 }
+
+fn item(h: &Screen, name: &str) -> Pos2 {
+    let at = h.find(Role::TreeItem, name).rect;
+    pos2(at.left() + 60.0, at.center().y)
+}
+
+#[test]
+fn an_animation_graph_is_made_changed_and_saved_beside_the_level() {
+    let folder = Folder::new("graph-panel");
+    let mut h = open(&folder);
+    let guard = (h.state.screen.session().editor.objects())
+        .find(|&id| {
+            let parts = h.state.screen.session().editor.components(id).unwrap();
+            parts
+                .model
+                .as_ref()
+                .is_some_and(|m| m.asset == "guard_model")
+        })
+        .unwrap();
+    h.state.screen.session_mut().editor.select([guard]);
+    h.settle();
+    h.click(Role::Button, "Make Graph…");
+    h.click(Role::Button, "Make Graph");
+    let path = folder.0.join("models/guard.bsanim");
+    assert!(path.exists(), "{}", text(&h));
+    let animation = |h: &Screen| {
+        let editor = &h.state.screen.session().editor;
+        let parts = editor.components(guard).unwrap().into_owned();
+        parts.model.unwrap().animation
+    };
+    assert_eq!(animation(&h), Some(Animation::Graph("guard_2".into())));
+    until(&mut h, "the figure", |h| {
+        let trial = h.state.screen.graph().unwrap().trial();
+        trial.model().is_some() && !trial.waiting()
+    });
+    let trial = h.state.screen.graph().unwrap().trial();
+    assert_eq!(
+        (trial.figure(), &trial.problem),
+        (Some("models/guard.glb"), &None)
+    );
+    h.key_with(ctrl(), Key::S);
+    h.settle();
+
+    // Steps belong to the panel that someone works in.
+    h.click(Role::Button, "State idle");
+    h.key_with(ctrl(), Key::D);
+    let states = |h: &Screen| {
+        let graph = h.state.screen.graph().unwrap().graph();
+        graph.machines[0].states.len()
+    };
+    assert_eq!(states(&h), 2);
+    let objects = level(&h).entities.len();
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!((states(&h), level(&h).entities.len()), (1, objects));
+    assert!(animation(&h).is_some(), "the level's steps stay");
+    h.click(Role::Button, "State idle");
+    h.key_with(ctrl(), Key::D);
+    h.key_with(ctrl(), Key::S);
+    h.settle();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("idle 2"));
+
+    // A closed panel does not lose changes.
+    h.click(Role::Button, "State idle");
+    h.key(Key::Delete);
+    assert_eq!(states(&h), 1);
+    h.click(Role::Button, "Close guard.bsanim");
+    assert!(
+        text(&h).contains("Save the changes to guard.bsanim?"),
+        "{}",
+        text(&h)
+    );
+    h.click(Role::Button, "Don't Save");
+    assert!(h.state.screen.graph().is_none());
+
+    // The file opens it again as it was saved.
+    let folder = item(&h, "models");
+    h.double_click_at(folder);
+    let at = item(&h, "guard.bsanim");
+    h.double_click_at(at);
+    h.settle();
+    assert_eq!(states(&h), 2);
+}

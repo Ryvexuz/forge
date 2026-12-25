@@ -270,7 +270,7 @@ fn the_picture_comes_back_with_a_new_graphics_device() {
         let mut output = window.output.borrow_mut();
         let size = [640, 360];
         for _ in 0..2 {
-            let drew = window.stage.draw(&mut output, &window.screen, size);
+            let drew = window.stage.draw(&mut output, &mut window.screen, size);
             assert!(drew.is_ok(), "{drew:?}");
             assert!(window.stage.picture().is_none());
         }
@@ -293,4 +293,68 @@ fn the_picture_comes_back_with_a_new_graphics_device() {
     keep(&game, "new device, game");
     assert!(state(&window) != then, "the game went on");
     assert!(changed(&after, &game) > 100_000);
+}
+
+const GRAPH: &str = r#"{
+  "format": "animation-graph", "version": 1,
+  "parameters": [{ "name": "speed", "type": "float", "default": 1 }, { "name": "hit", "type": "trigger" }],
+  "clips": [{ "name": "idle" }, { "name": "walk" }],
+  "machines": [{
+    "name": "body", "entry": "stand",
+    "states": [
+      { "name": "stand", "clip": "idle" },
+      { "name": "move", "blend_space": "gait" }
+    ],
+    "transitions": [
+      { "from": "stand", "to": "move", "when": [{ "param": "speed", "op": ">", "value": 0.1 }] },
+      { "from": "move", "to": "stand", "when": [{ "param": "speed", "op": "<=", "value": 0.1 }] },
+      { "from": "*", "to": "stand", "when": [{ "param": "hit", "op": "triggered" }] }
+    ]
+  }],
+  "blend_spaces": [{
+    "name": "gait", "axes": ["speed"],
+    "samples": [{ "clip": "idle", "at": [0] }, { "clip": "walk", "at": [1] }]
+  }],
+  "layers": [{ "name": "base", "machine": "body" }]
+}"#;
+
+#[test]
+fn a_figure_tries_the_animation_graph() {
+    let _gpu = serial();
+    let folder = Folder::new("figure");
+    std::fs::write(folder.0.join("models/guard.bsanim"), GRAPH).unwrap();
+    let mut window = Window::open(&folder);
+    window.screen.open_graph("models/guard.bsanim");
+    let guard = Some("models/guard.glb".to_owned());
+    window
+        .screen
+        .graph_mut("models/guard.bsanim")
+        .unwrap()
+        .try_on(guard);
+    while {
+        window.frame();
+        let trial = window.screen.graph().unwrap().trial();
+        trial.waiting() || trial.model().is_none()
+    } {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let first = window.settled();
+    keep(&first, "graph");
+    let trial = window.screen.graph().unwrap().trial();
+    assert_eq!(trial.problem, None);
+    // The picture of the figure only: the boxes beside it change, too.
+    let part = |image: &Image| {
+        let rows = (120..300).map(|y| y * image.width);
+        let pixels: Vec<Color32> = rows
+            .flat_map(|row| image.pixels[row + 300..row + 510].iter().copied())
+            .collect();
+        Image {
+            width: 210,
+            height: 180,
+            pixels,
+        }
+    };
+    let second = window.settled();
+    let moved = changed(&part(&first), &part(&second));
+    assert!(moved > 100, "it walks, but only {moved} pixels differ");
 }

@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use game_runtime::world::{Ground, Overlay, Show};
 use gpu::scene::{Detail, SceneRenderer};
-use gpu::wgpu;
+use graph_screen::FigureStage;
 use live_link::level_document::Terrain;
 use studio_ui::TextureId;
 use studio_ui::gpu_output::GpuOutput;
+use studio_ui::picture::Picture;
 use viewport_tools::View;
 
 use crate::LevelScreen;
@@ -16,12 +17,6 @@ use crate::LevelScreen;
 /// GPU time for one image. The renderer lowers its resolution to stay below, so
 /// that half of the graphics card stays free.
 const BUDGET_MS: f64 = 8.0;
-
-struct Target {
-    view: wgpu::TextureView,
-    size: [u32; 2],
-    id: TextureId,
-}
 
 /// What a picture of the level depends on. The same again is not drawn again.
 #[derive(PartialEq)]
@@ -37,13 +32,15 @@ pub struct Stage {
     show: Show,
     /// Menus and displays of the running game.
     overlay: Overlay,
-    target: Option<Target>,
+    target: Picture,
     /// Whether the picture is of what the screen shows now.
     current: bool,
     drawn: Option<Drawn>,
     /// What the renderer has of the level, outside of a game.
     level: Option<Level>,
     problems: Vec<String>,
+    /// For animation graphs, once one is open.
+    figure: Option<FigureStage>,
     /// [`GpuOutput::generation`] of the device that all of this is on.
     generation: u64,
 }
@@ -62,11 +59,12 @@ impl Stage {
             renderer: renderer(output)?,
             show: Show::default(),
             overlay: Overlay::default(),
-            target: None,
+            target: Picture::default(),
             current: false,
             drawn: None,
             level: None,
             problems: Vec::new(),
+            figure: None,
             generation: output.generation(),
         })
     }
@@ -77,10 +75,9 @@ impl Stage {
         self.show = Show::default();
         self.overlay.forget();
         self.generation = output.generation();
-        if let Some(target) = &mut self.target {
-            // The id stays, the texture behind it is gone.
-            target.size = [0, 0];
-        }
+        self.target.renew();
+        // Its texture went with the old device.
+        self.figure = None;
         self.forget();
         Ok(())
     }
@@ -88,14 +85,15 @@ impl Stage {
     /// The picture for [`LevelScreen::show`]. `None` until there is one, and
     /// for views that the renderer cannot draw.
     pub fn picture(&self) -> Option<TextureId> {
-        let target = self.target.as_ref().filter(|_| self.current)?;
-        Some(target.id)
+        self.target.id().filter(|_| self.current)
     }
 
     /// What is wrong with files that the renderer was given.
     pub fn take_problems(&mut self) -> Vec<String> {
         self.problems.extend(self.show.take_notes());
         self.problems.extend(self.overlay.take_notes());
+        let figure = self.figure.as_mut().map(FigureStage::take_problems);
+        self.problems.extend(figure.unwrap_or_default());
         std::mem::take(&mut self.problems)
     }
 
@@ -107,6 +105,39 @@ impl Stage {
     /// again. After an error make another stage. While the graphics device is
     /// lost there is no picture, and with the next one it comes back.
     pub fn draw(
+        &mut self,
+        output: &mut GpuOutput,
+        screen: &mut LevelScreen,
+        size: [u32; 2],
+    ) -> Result<bool, String> {
+        let figure = self.draw_figure(output, screen)?;
+        Ok(self.draw_level(output, screen, size)? || figure)
+    }
+
+    /// The figure of the animation graph that shows.
+    fn draw_figure(
+        &mut self,
+        output: &mut GpuOutput,
+        screen: &mut LevelScreen,
+    ) -> Result<bool, String> {
+        let lost = output.context().lost().is_some() || self.generation != output.generation();
+        let before = screen.graphs.picture;
+        let now = match screen.graph().filter(|_| !lost) {
+            Some(graph) => {
+                let stage = match &mut self.figure {
+                    Some(stage) => stage,
+                    none => none.insert(FigureStage::new(output)?),
+                };
+                stage.draw(output, graph)?;
+                stage.picture()
+            }
+            None => None,
+        };
+        screen.graphs.picture = now;
+        Ok(now != before)
+    }
+
+    fn draw_level(
         &mut self,
         output: &mut GpuOutput,
         screen: &LevelScreen,
@@ -125,7 +156,7 @@ impl Stage {
             self.level = None;
             self.drawn = None;
             self.show.sync(game, &mut self.renderer)?;
-            let view = target(&mut self.target, output, size);
+            let view = self.target.view(output, size, "3D view");
             let renderer = &mut self.renderer;
             let done = self.show.frame(&game.picture(), seconds, |frame| {
                 renderer.render(frame, view, size.into())
@@ -149,7 +180,7 @@ impl Stage {
             if self.drawn.as_ref() == Some(&now) {
                 Ok(true)
             } else {
-                let view = target(&mut self.target, output, size);
+                let view = self.target.view(output, size, "3D view");
                 let renderer = &mut self.renderer;
                 let done = self.show.frame(&picture, 0.0, |frame| {
                     renderer.render(frame, view, size.into())
@@ -225,8 +256,9 @@ impl Stage {
     /// Let go of the picture. Call this before the stage is dropped, unless
     /// the output goes, too.
     pub fn close(&mut self, output: &mut GpuOutput) {
-        if let Some(target) = self.target.take() {
-            output.remove_view(target.id);
+        self.target.close(output);
+        if let Some(mut figure) = self.figure.take() {
+            figure.close(output);
         }
         self.current = false;
         self.drawn = None;
@@ -240,41 +272,4 @@ fn renderer(output: &GpuOutput) -> Result<SceneRenderer, String> {
     let mut renderer = renderer.map_err(|e| e.to_string())?;
     renderer.set_budget(BUDGET_MS);
     Ok(renderer)
-}
-
-/// The texture for a picture of `size`, made anew if the size changed.
-fn target<'a>(
-    slot: &'a mut Option<Target>,
-    output: &mut GpuOutput,
-    size: [u32; 2],
-) -> &'a wgpu::TextureView {
-    let old = slot.take();
-    let id = old.as_ref().map(|old| old.id);
-    if let Some(old) = old.filter(|old| old.size == size) {
-        return &slot.insert(old).view;
-    }
-    let device = &output.context().device;
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("3D view"),
-        size: wgpu::Extent3d {
-            width: size[0],
-            height: size[1],
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: output.format(),
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let id = match id {
-        Some(id) => {
-            output.replace_view(id, &view);
-            id
-        }
-        None => output.add_view(&view),
-    };
-    &slot.insert(Target { view, size, id }).view
 }

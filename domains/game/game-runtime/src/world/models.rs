@@ -385,6 +385,13 @@ impl Animation {
         self.graph.as_ref()?.animator.state(machine)
     }
 
+    /// Every state that still shows in a machine of the graph, the oldest first, with its share
+    /// and how far it is in its cycle.
+    pub fn blending(&self, machine: &str) -> Vec<(&str, f64, f64)> {
+        let graph = self.graph.as_ref();
+        graph.map_or_else(Vec::new, |graph| graph.animator.blending(machine).collect())
+    }
+
     /// Whether [`Self::play`] would only go on with what plays already.
     pub fn goes_on(&self, clip: &str, looping: bool, speed: f32) -> bool {
         matches!(&self.now, Motion::Clip(now)
@@ -543,6 +550,18 @@ impl Rig {
     /// The names of the clips, in the order of the file.
     pub fn clip_names(&self) -> Vec<String> {
         self.0.clips.iter().map(|clip| clip.name.clone()).collect()
+    }
+
+    /// Seconds.
+    pub fn clip_length(&self, clip: &str) -> Option<f64> {
+        let clip = self.0.clips.iter().find(|known| known.name == clip)?;
+        Some(clip.duration)
+    }
+
+    /// The names of the joints, each after the one it hangs on.
+    pub fn joint_names(&self) -> impl Iterator<Item = &str> {
+        let joints = self.0.skeleton.joints.iter();
+        joints.map(|joint| joint.name.as_str())
     }
 
     fn find(&self, clip: &str) -> Result<usize, String> {

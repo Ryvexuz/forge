@@ -9,7 +9,7 @@ use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::{PropertyGrid, Rows};
 use studio_ui::{Edit, Icon, ScrollArea, Ui};
 
-use crate::inspector::{Files, Steps, asset_path, file_row, once_done, tidy};
+use crate::inspector::{Files, Steps, asset_path, file_row, tidy};
 
 /// Side of new ground in metres, unless the level is larger.
 const SIDE: f32 = 200.0;
@@ -195,7 +195,7 @@ impl Ground {
             });
         };
         let mut name = [layer.name.clone()];
-        let edit = once_done(rows, "Name", &mut name);
+        let edit = rows.whole_text("Name", &mut name);
         change(edit, "Rename Layer", &|layer| {
             name[0].trim().clone_into(&mut layer.name);
         });

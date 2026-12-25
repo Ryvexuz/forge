@@ -23,6 +23,7 @@ pub mod harness;
 pub mod icons;
 pub mod input;
 pub mod output;
+pub mod picture;
 pub mod software;
 pub mod software_screens;
 pub mod theme;

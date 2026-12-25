@@ -446,6 +446,36 @@ impl<'a> Rows<'_, 'a> {
         })
     }
 
+    /// Text that counts only when it is typed in full, for names and the like
+    /// that a half typed one could not be.
+    pub fn whole_text(&mut self, name: &str, values: &mut [String]) -> Edit {
+        let same = same(values);
+        let mut done = Edit::NONE;
+        self.row(name, None, |ui, id, width| {
+            let draft = id.with("draft");
+            let kept: Option<String> = ui.data(|data| data.get_temp(draft));
+            let first = values.first().filter(|_| same).cloned().unwrap_or_default();
+            let mut text = kept.unwrap_or_else(|| first.clone());
+            let out = TextField::new(name)
+                .hint(if same { "" } else { "Mixed" })
+                .width(width)
+                .id(id)
+                .show(ui, &mut text);
+            if out.edit.committed || out.edit.cancelled {
+                ui.data_mut(|data| data.remove::<String>(draft));
+                if out.edit.committed && text != first {
+                    values.fill(text);
+                    done = Edit::INSTANT;
+                }
+            } else if out.response.has_focus() {
+                ui.data_mut(|data| data.insert_temp(draft, text));
+            } else {
+                ui.data_mut(|data| data.remove::<String>(draft));
+            }
+        });
+        done
+    }
+
     /// A slot for an asset. It takes assets dragged onto it and opens a search
     /// over everything available.
     pub fn asset(

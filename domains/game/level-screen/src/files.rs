@@ -150,6 +150,8 @@ impl TreeSource for Shown {
 pub enum Pick {
     Place(String),
     Open(PathBuf),
+    /// An animation graph.
+    Graph(String),
 }
 
 #[derive(Default)]
@@ -319,6 +321,9 @@ impl ProjectFiles {
         }
         if opened.path.ends_with(LEVEL) {
             return Some(Pick::Open(self.root.join(&opened.path)));
+        }
+        if opened.kind == Some(AssetKind::Animation) {
+            return Some(Pick::Graph(opened.path.clone()));
         }
         Some(Pick::Place(opened.path.clone()))
     }

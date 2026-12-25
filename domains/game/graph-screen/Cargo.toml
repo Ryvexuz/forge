@@ -1,0 +1,23 @@
+[package]
+name = "graph-screen"
+version = "0.1.0"
+edition.workspace = true
+# studio-ui needs it.
+rust-version = "1.95"
+publish = false
+description = "The editor for animation graphs as a panel of Studio: states, transitions, blend spaces and a figure that tries them"
+
+[dependencies]
+animation-core = { path = "../../../platform/animation-core" }
+asset-db = { path = "../../../core/asset-db" }
+foundation = { path = "../../../core/foundation" }
+game-runtime = { path = "../game-runtime" }
+game-script = { path = "../../../platform/game-script" }
+gpu = { path = "../../../platform/gpu" }
+live-link = { path = "../../../core/live-link" }
+nodegraph = { path = "../../../platform/nodegraph" }
+studio-ui = { path = "../../../platform/ui" }
+viewport-tools = { path = "../../../platform/viewport-tools" }
+
+[lints]
+workspace = true

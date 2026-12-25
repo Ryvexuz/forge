@@ -1862,6 +1862,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "graph-screen"
+version = "0.1.0"
+dependencies = [
+ "animation-core",
+ "asset-db",
+ "foundation",
+ "game-runtime",
+ "game-script",
+ "gpu",
+ "live-link",
+ "nodegraph",
+ "studio-ui",
+ "viewport-tools",
+]
+
+[[package]]
 name = "guillotiere"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2132,6 +2148,7 @@ dependencies = [
  "game-runtime",
  "game-script",
  "gpu",
+ "graph-screen",
  "live-link",
  "studio-ui",
  "viewport-tools",

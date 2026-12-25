@@ -13,6 +13,7 @@ use live_link::level_document::{
     Animation, AssetKind, Body, Camera, Collider, Components, Effect, LevelDocument, Light,
     LightKind, MAX_AUTHORED_ENTITY_ID, Model, ReverbShape, ReverbZone, Script, Shape, Sound, Value,
 };
+use studio_ui::controls::button::Button;
 use studio_ui::controls::color::ColorSpec;
 use studio_ui::controls::menu::{MenuEntry, menu_button};
 use studio_ui::controls::number::NumberSpec;
@@ -227,7 +228,7 @@ impl Work<'_> {
         let before: Vec<String> = self.parts.iter().map(get).collect();
         let mut after = before.clone();
         // A half typed text may be refused, so only the whole one counts.
-        let edit = once_done(rows, name, &mut after);
+        let edit = rows.whole_text(name, &mut after);
         self.apply(name, edit, |at, parts| {
             if after[at] != before[at] {
                 set(parts, after[at].trim());
@@ -307,35 +308,6 @@ const COLOR: ColorSpec = ColorSpec {
 pub fn asset_path(level: &LevelDocument, name: &str) -> String {
     let known = level.assets.get(name);
     known.map_or_else(|| name.to_owned(), |asset| asset.path.clone())
-}
-
-/// Lets a text field work without a step for each letter.
-pub fn once_done(rows: &mut Rows<'_, '_>, name: &str, values: &mut [String]) -> Edit {
-    let same = values.windows(2).all(|pair| pair[0] == pair[1]);
-    let mut done = Edit::NONE;
-    rows.row(name, None, |ui, id, width| {
-        let draft = id.with("draft");
-        let kept: Option<String> = ui.data(|data| data.get_temp(draft));
-        let first = values.first().filter(|_| same).cloned().unwrap_or_default();
-        let mut text = kept.unwrap_or_else(|| first.clone());
-        let out = TextField::new(name)
-            .hint(if same { "" } else { "Mixed" })
-            .width(width)
-            .id(id)
-            .show(ui, &mut text);
-        if out.edit.committed || out.edit.cancelled {
-            ui.data_mut(|data| data.remove::<String>(draft));
-            if out.edit.committed && text != first {
-                values.fill(text);
-                done = Edit::INSTANT;
-            }
-        } else if out.response.has_focus() {
-            ui.data_mut(|data| data.insert_temp(draft, text));
-        } else {
-            ui.data_mut(|data| data.remove::<String>(draft));
-        }
-    });
-    done
 }
 
 pub fn file_row(
@@ -467,8 +439,16 @@ impl Inspector {
                     parts(rows, &mut work);
                     values(rows, &mut work, new_property);
                     let mut picked = None;
+                    let graph = [("edit_graph", "Edit Graph"), ("new_graph", "Make Graph…")];
+                    let offered = |id: &str| commands.get(id).is_some_and(|c| c.enabled);
+                    if let Some((id, name)) = graph.into_iter().find(|(id, _)| offered(id)) {
+                        rows.section("Animation graph", |rows| {
+                            let button = Button::new(name).icon(Icon::Curve);
+                            picked = rows.ui().add(button).clicked().then_some(id);
+                        });
+                    }
                     rows.section("Add Part", |rows| {
-                        picked = missing(rows, &mut work, commands)
+                        picked = picked.or(missing(rows, &mut work, commands));
                     });
                     picked
                 })
@@ -487,7 +467,7 @@ fn object(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
         if part {
             rows.row("Name", None, |ui, _, _| ui.label(name[0].as_str()));
         } else {
-            let edit = once_done(rows, "Name", &mut name);
+            let edit = rows.whole_text("Name", &mut name);
             work.steps.apply(work.session, edit, |session, _| {
                 session.editor.rename(id, name[0].trim())
             });
