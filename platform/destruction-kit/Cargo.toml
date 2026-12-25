@@ -1,0 +1,21 @@
+[package]
+name = "destruction-kit"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Breakable objects for games: cutting meshes into pieces, what holds them up, and breaking them on game-physics."
+
+[dependencies]
+foundation = { path = "../../core/foundation" }
+game-physics = { path = "../game-physics" }
+mesh-kernel = { path = "../../core/mesh-kernel" }
+
+[features]
+default = ["parallel"]
+parallel = ["game-physics/parallel"]
+# Bit-identical results across platforms.
+cross-platform-determinism = ["game-physics/cross-platform-determinism"]
+
+[lints]
+workspace = true

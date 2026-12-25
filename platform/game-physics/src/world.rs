@@ -33,10 +33,14 @@ pub(crate) struct Entity {
     /// The shape and offset as given, for scaling again. Characters keep
     /// their own.
     source: Option<(crate::types::Shape, Vec3)>,
+    /// Its mass frame was given, and holds at the size it was added.
+    weighed: bool,
     /// Where a kinematic body was told to be by the end of the next step.
     target: Option<Pose>,
     /// The velocity a kinematic body was given, which carries it every step.
     drive: Option<Vec3>,
+    /// The turn rate a kinematic body was given, which turns it every step.
+    spin: Option<Vec3>,
 }
 
 /// A turn rate without its parts about locked axes, which Rapier would keep
@@ -154,13 +158,27 @@ impl World {
             .friction(spec.friction)
             .restitution(spec.bounce);
         if let BodyType::Dynamic { mass } = spec.body {
-            collider = collider.mass(mass);
+            collider = match spec.mass_frame {
+                Some(frame) => {
+                    // In the collider's space, which the offset moves.
+                    let centre = vector(frame.centre) - vector(shape::offset(spec));
+                    collider.mass_properties(MassProperties::with_principal_inertia_frame(
+                        centre,
+                        mass,
+                        vector(frame.moments),
+                        shape::rotation(frame.axes),
+                    ))
+                }
+                None => collider.mass(mass),
+            };
         }
         self.insert(id, kind, spec.layer, spec.transform.scale, body, collider);
-        self.entities.get_mut(&id).ok_or(Error::Unknown(id))?.source =
-            Some((spec.shape.clone(), spec.offset));
-        if kind == Kind::Kinematic && spec.velocity != Vec3::ZERO {
-            self.entities.get_mut(&id).ok_or(Error::Unknown(id))?.drive = Some(spec.velocity);
+        let entity = self.entities.get_mut(&id).ok_or(Error::Unknown(id))?;
+        entity.source = Some((spec.shape.clone(), spec.offset));
+        entity.weighed = spec.mass_frame.is_some();
+        if kind == Kind::Kinematic {
+            entity.drive = Some(spec.velocity).filter(|&v| v != Vec3::ZERO);
+            entity.spin = Some(spec.angular_velocity).filter(|&v| v != Vec3::ZERO);
         }
         Ok(())
     }
@@ -194,8 +212,10 @@ impl World {
                 kind,
                 scale,
                 source: None,
+                weighed: false,
                 target: None,
                 drive: None,
+                spin: None,
             },
         );
         self.owners.insert(collider, id);
@@ -212,15 +232,20 @@ impl World {
 
     /// Lets queries see a collider that was added or moved since the last step.
     fn refresh(&mut self, collider: ColliderHandle) {
-        self.rapier
-            .bodies
-            .propagate_modified_body_positions_to_colliders(&mut self.rapier.colliders);
-        if let Some(c) = self.rapier.colliders.get(collider) {
-            let aabb = c.compute_aabb();
-            self.rapier
-                .broad_phase
-                .set_aabb(&self.rapier.integration_parameters, collider, aabb);
+        // Only this one: Rapier's own way goes over every body moved since the
+        // last step, which makes adding many cost the square of their number.
+        let Some(c) = self.rapier.colliders.get_mut(collider) else {
+            return;
+        };
+        if let Some(wrt) = c.position_wrt_parent().copied()
+            && let Some(body) = c.parent().and_then(|p| self.rapier.bodies.get(p))
+        {
+            c.set_position(*body.position() * wrt);
         }
+        let aabb = c.compute_aabb();
+        self.rapier
+            .broad_phase
+            .set_aabb(&self.rapier.integration_parameters, collider, aabb);
     }
 
     /// Wakes whatever rests against a collider that is about to move or vanish.
@@ -300,7 +325,7 @@ impl World {
                 entity.scale,
             ),
             velocity: entity.drive.unwrap_or_else(|| vec3(body.linvel())),
-            angular_velocity: vec3(body.angvel()),
+            angular_velocity: entity.spin.unwrap_or_else(|| vec3(body.angvel())),
             sleeping: body.is_sleeping(),
         })
     }
@@ -344,9 +369,18 @@ impl World {
         Ok(())
     }
 
+    /// Sets the turn rate of a dynamic body, or the rate at which a kinematic
+    /// body turns about its origin from now on, in radians per second about
+    /// the world axes.
     pub fn set_angular_velocity(&mut self, id: Id, velocity: Vec3) -> Result<(), Error> {
         if !finite(velocity) {
             return Err(Error::Invalid("velocity"));
+        }
+        if self.entity(id)?.kind == Kind::Kinematic {
+            if let Some(entity) = self.entities.get_mut(&id) {
+                entity.spin = Some(velocity);
+            }
+            return Ok(());
         }
         let body = self.dynamic(id)?;
         let locked = [
@@ -422,6 +456,9 @@ impl World {
             return Err(Error::Invalid("scale"));
         }
         let entity = self.entities.get(&id).ok_or(Error::Unknown(id))?;
+        if entity.weighed {
+            return Err(Error::Invalid("scale of a body with a mass frame"));
+        }
         let (body, collider, kind) = (entity.body, entity.collider, entity.kind);
         let (geometry, offset, lift) = match &entity.source {
             Some((source, offset)) => {
@@ -536,9 +573,13 @@ impl World {
             };
             if let Some(target) = entity.target.take() {
                 body.set_next_kinematic_position(target);
-            } else if let Some(velocity) = entity.drive {
+            } else if entity.drive.is_some() || entity.spin.is_some() {
                 let mut next = *body.position();
-                next.translation += vector(velocity) * dt;
+                next.translation += vector(entity.drive.unwrap_or(Vec3::ZERO)) * dt;
+                if let Some(spin) = entity.spin {
+                    let turn = Rotation::from_scaled_axis(vector(spin) * dt);
+                    next.rotation = (turn * next.rotation).normalize();
+                }
                 body.set_next_kinematic_position(next);
             }
         }
