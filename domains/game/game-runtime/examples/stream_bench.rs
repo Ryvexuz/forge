@@ -126,6 +126,8 @@ fn cross(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     let count = (options.seconds / STEP) as usize;
     let mut times = Vec::with_capacity(count);
     let mut drawing = Vec::new();
+    // Its number, its time and how much of it was for models.
+    let mut slowest = (0, 0.0, 0.0);
     let (mut most_memory, mut most_bytes, mut most_entities, mut still) = (0, 0, 0, 0);
     let begin = Instant::now();
     for n in 0..count {
@@ -136,11 +138,8 @@ fn cross(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
             let frame = Instant::now();
             painter.draw(&game)?;
             let time = frame.elapsed().as_secs_f64() * 1000.0;
-            if time > 16.7 {
-                println!(
-                    "drawing frame {n} took {time:.1} ms, {:.1} of them for models",
-                    painter.models
-                );
+            if time > slowest.1 {
+                slowest = (n, time, painter.models);
             }
             drawing.push(time);
         } else {
@@ -170,6 +169,8 @@ fn cross(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     tell("frame", &mut times);
     if !drawing.is_empty() {
         tell("drawing", &mut drawing);
+        let (n, time, models) = slowest;
+        println!("slowest: number {n} with {time:.1} ms, {models:.1} of them for models");
     }
     if let (Some(painter), Some(file)) = (&mut painter, &options.picture) {
         painter.write(&game, file)?;
@@ -473,7 +474,7 @@ mod painter {
             });
             let image = image.map_err(|e| e.to_string())?;
             let mut data = format!("P6 {} {} 255\n", size.0, size.1).into_bytes();
-            let pixels = image.rgba.chunks_exact(4);
+            let pixels = image.rgba.as_chunks::<4>().0.iter();
             data.extend(pixels.flat_map(|pixel| &pixel[..3]));
             std::fs::write(file, data).map_err(|e| e.to_string())
         }

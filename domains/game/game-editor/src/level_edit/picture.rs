@@ -64,6 +64,7 @@ impl LevelEditor {
             sun: sun.as_ref(),
             fog: fog.as_ref(),
             models,
+            far: Vec::new(),
             lights,
             lines: Vec::new(),
         })
