@@ -9,8 +9,8 @@ use std::rc::Rc;
 use foundation::quat::Quat;
 use game_net::{BitReader, BitWriter, OutOfBits};
 use game_script::{
-    Call, EffectRequest, EntityId, MusicRequest, MusicSync, PlayerId, ScriptValue, SoundRequest,
-    StingerRequest,
+    Call, EffectRequest, EntityId, MusicRequest, MusicSync, PlayerId, Push, ScriptValue,
+    SoundRequest, StingerRequest,
 };
 
 use super::super::bank::MAX_PARAMS;
@@ -19,7 +19,7 @@ use super::state::{
 };
 
 /// Both sides have to be built from the same version of all this.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 11;
 
 pub const MAX_NAME: usize = 32;
 /// Commands in one packet, a third of a second.
@@ -109,6 +109,16 @@ pub struct EffectLine {
     pub request: EffectRequest,
 }
 
+/// A blow on somebody who stood.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlowLine {
+    pub round: u32,
+    pub step: Step,
+    pub entity: EntityId,
+    pub push: Push,
+    pub stiff: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum FromServer {
     Welcome {
@@ -164,6 +174,7 @@ pub enum FromServer {
         request: StingerRequest,
     },
     Effect(EffectLine),
+    Blow(BlowLine),
     StopEffect {
         round: u32,
         handle: u64,
@@ -396,6 +407,18 @@ impl FromServer {
                     out.f32(value);
                 }
             }
+            Self::Blow(line) => {
+                out = head(15);
+                out.varint(u64::from(line.round), 6);
+                out.varint(u64::from(line.step), 8);
+                write_id(&mut out, line.entity);
+                write_vec(&mut out, line.push.impulse);
+                out.flag(line.push.at.is_some());
+                if let Some(at) = line.push.at {
+                    write_vec(&mut out, at);
+                }
+                out.f32(line.stiff);
+            }
             Self::StopEffect { round, handle } => {
                 out = head(13);
                 out.varint(u64::from(*round), 6);
@@ -587,7 +610,23 @@ impl FromServer {
                 round: read_round(input)?,
                 layers: read_list(input, |input| Ok((input.text()?, input.flag()?)))?,
             },
-            _ => return Err(OutOfBits),
+            _ => {
+                let round = read_round(input)?;
+                let step = read_step(input)?;
+                let entity = read_id(input)?;
+                let impulse = read_vec(input)?;
+                let at = match input.flag()? {
+                    true => Some(read_vec(input)?),
+                    false => None,
+                };
+                Self::Blow(BlowLine {
+                    round,
+                    step,
+                    entity,
+                    push: Push { impulse, at },
+                    stiff: finite(input.f32()?)?.clamp(0.0, 1.0),
+                })
+            }
         })
     }
 }
@@ -1041,6 +1080,16 @@ mod tests {
                     tint: [1.0, 0.5, 0.0, 0.75],
                     everyone: true,
                 },
+            }),
+            FromServer::Blow(BlowLine {
+                round: 2,
+                step: 4_000,
+                entity: 77,
+                push: Push {
+                    impulse: Vec3::new(1.0, -20.0, 300.5),
+                    at: Some(Vec3::new(0.25, 1.5, -9.0)),
+                },
+                stiff: 0.4,
             }),
             FromServer::StopEffect {
                 round: 1,

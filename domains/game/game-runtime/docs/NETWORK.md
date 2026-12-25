@@ -150,7 +150,8 @@ is.
 - The server lets [figures fall](../../../../platform/game-script/README.md#falling-down) and sends where
   their limbs are while they move, so that a body lies in the same place for everybody. The own figure of a
   player falls when the server says so, and does not follow the controls until it is up again.
-
+  A blow that somebody [takes standing](../../../../platform/game-script/README.md#falling-down) is sent once, and each
+  computer shows it by itself.
 - What something is [carried](../../../../platform/game-script/README.md#carrying-things) by comes from the server.
   Each computer then moves it with the figure it shows, so it never leaves the hand, and nothing is
   sent for it on the way. `attach_to` and `detach` in `control` wait for the server.

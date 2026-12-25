@@ -15,6 +15,7 @@ use game_script::{
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID};
 
 use super::super::effects::change_request;
+use super::super::goals;
 use super::super::input::InputMap;
 use super::super::map::{Area, Cell, Home, cell_of};
 use super::super::project::LoadedLevel;
@@ -25,12 +26,13 @@ use super::past::{Past, Sight};
 use super::settings::NetSettings;
 use super::slack::Slack;
 use super::state::{
-    Clip, EntityState, GraphKey, NameBook, NameWriter, Place, Prop, Seen, Step, write_id,
-    write_motion, write_state,
+    Clip, EntityState, GraphKey, GraphKind, NameBook, NameWriter, Place, Prop, Seen, Step,
+    write_id, write_motion, write_state,
 };
 use super::wire::{
-    Command, Commands, EffectLine, FromPlayer, FromServer, Identity, Loose, MusicLine, PlayerLine,
-    SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose, write_args,
+    BlowLine, Command, Commands, EffectLine, FromPlayer, FromServer, Identity, Loose, MusicLine,
+    PlayerLine, SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose,
+    write_args,
 };
 use super::{HostOptions, fingerprint, take_first};
 
@@ -1236,6 +1238,18 @@ impl Server {
                 }
             }
         }
+        for (entity, push, stiff) in std::mem::take(&mut world.party.news.blows) {
+            let blow = FromServer::Blow(BlowLine {
+                round: self.round,
+                step: self.step,
+                entity,
+                push,
+                stiff,
+            });
+            for (peer, _) in &ready {
+                self.tell_loosely(*peer, &blow);
+            }
+        }
         for new in std::mem::take(&mut world.party.news.calls) {
             let root = world.entities.outermost(new.call.entity);
             let message = FromServer::Call {
@@ -1517,7 +1531,10 @@ impl Server {
         for (name, given) in world.party.graph_values.get(&id).into_iter().flatten() {
             let key = GraphKey {
                 name,
-                trigger: given.value == GraphValue::Trigger,
+                kind: match given.value {
+                    GraphValue::Trigger => GraphKind::Trigger,
+                    _ => GraphKind::Value,
+                },
                 steered: given.steered,
             };
             let value = match given.value {
@@ -1531,6 +1548,31 @@ impl Server {
                 value: Some(Rc::new(value)),
             };
             state.props.insert(self.names.number(&key.text()), prop);
+        }
+        for (name, (goal, steered)) in world.party.goals.get(&id).into_iter().flatten() {
+            let own = (GraphKind::Goal, Some(goals::to_value(goal)));
+            let place = (GraphKind::GoalPlace, goals::place_of(goal));
+            for (kind, value) in [own, place] {
+                let Some(value) = value else {
+                    continue;
+                };
+                let steered = *steered;
+                let key = GraphKey {
+                    name,
+                    kind,
+                    steered,
+                };
+                let name = self.names.number(&key.text());
+                // The same allocation for the same value, which makes it quick to compare.
+                let before = old.as_ref().and_then(|old| old.props.get(&name));
+                let before = before.and_then(|prop| prop.value.clone());
+                let same = before.filter(|before| **before == value);
+                let prop = Prop {
+                    owner_only: false,
+                    value: Some(same.unwrap_or_else(|| Rc::new(value))),
+                };
+                state.props.insert(name, prop);
+            }
         }
         let mut too_long = Vec::new();
         scripts.with_replicated(id, |keys| {

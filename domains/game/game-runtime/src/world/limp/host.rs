@@ -7,14 +7,17 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_physics::{QueryFilter, Shape as Solid};
-use game_script::{EntityId, GameHost as _, LimpHost, LogLevel, LyingOn, NavHost as _, Push};
+use game_script::{
+    EntityId, Fall as Falling, GameHost as _, LimbHit, LimpHost, LogLevel, LyingOn, NavHost as _,
+    Push, Ray,
+};
 use live_link::level_document::{Body, Collider, Shape};
 
 use super::super::breaking::CRUMBS;
 use super::super::entities::Entity;
 use super::super::models::Animation;
 use super::super::state::{STEP, World};
-use super::{Doll, Fall, LimpState};
+use super::{Doll, Fall, LimpState, into_world, out_of_world, shape_ray, size_of, solid};
 
 /// Seconds in which a figure that others let fall goes over to what they say.
 const OVER: f64 = 0.1;
@@ -44,6 +47,17 @@ fn half_height(shape: &Shape) -> Option<f32> {
 /// How far the origin of an entity is above the lowest point of its collider.
 fn lift_of(collider: &Collider, scale: Vec3) -> f32 {
     half_height(&collider.shape).map_or(0.0, |half| (half - collider.offset[1]) * scale.y)
+}
+
+/// Kilograms, unless it goes by the size of the figure.
+fn weight_of(entity: &Entity) -> Option<f32> {
+    let parts = &entity.components;
+    let body = parts.collider.as_ref().map(|collider| collider.body);
+    let own = body.and_then(|body| match body {
+        Body::Character { mass } | Body::Dynamic { mass } => Some(mass),
+        _ => None,
+    });
+    parts.ragdoll.and_then(|ragdoll| ragdoll.mass).or(own)
 }
 
 /// The turn about the upright axis that takes one way over level ground to another.
@@ -87,14 +101,9 @@ impl World {
         if self.bodies.broken_share(id).is_some() {
             return Err(wrong("it is breakable".to_owned()));
         }
-        let parts = &entity.components;
-        let collider = parts.collider.as_ref();
-        let mass = collider.and_then(|collider| match collider.body {
-            Body::Character { mass } | Body::Dynamic { mass } => Some(mass),
-            _ => None,
-        });
-        let mass = parts.ragdoll.and_then(|ragdoll| ragdoll.mass).or(mass);
+        let mass = weight_of(entity);
         let at = entity.world();
+        let collider = entity.components.collider.as_ref();
         let lift = collider.map(|collider| lift_of(collider, at.scale));
         let (figure, doll) = self.doll_of(id).map_err(&wrong)?;
         let place = self.known(figure)?.world();
@@ -105,7 +114,7 @@ impl World {
         let shapes = [doll.shapes(&poses[0]), doll.shapes(&poses[1])];
         let [before, now] = shapes;
         let fall = Fall {
-            doll,
+            doll: doll.clone(),
             figure,
             at: place,
             shapes: [before.map_err(&wrong)?, now.map_err(&wrong)?],
@@ -119,7 +128,7 @@ impl World {
         self.bodies.fell(id);
         let [_, now] = poses;
         if let Some(animation) = self.animations.get_mut(&figure) {
-            animation.fall(now, over);
+            animation.fall(&doll, now, over);
         }
         self.stop_walking(id)?;
         self.note(id);
@@ -128,6 +137,60 @@ impl World {
             self.stream.look_soon();
         }
         Ok(())
+    }
+
+    /// Gives something limp some strength, or takes it away.
+    fn brace(&mut self, id: EntityId, how: &Falling) -> Result<(), String> {
+        let bodies = &mut self.bodies;
+        let strong = (bodies.limps).brace(id, how.stiff, how.soften, &mut bodies.physics);
+        self.flex_now(id, strong)
+    }
+
+    /// Its muscles begin with the next step.
+    fn flex_now(&mut self, id: EntityId, strong: bool) -> Result<(), String> {
+        let bodies = &mut self.bodies;
+        let Some(limp) = bodies.limps.all.get_mut(&id) else {
+            return Ok(());
+        };
+        let Some(animation) = self.animations.get_mut(&limp.figure) else {
+            return Ok(());
+        };
+        animation.go_on(strong);
+        match animation.wanted() {
+            Some(pose) => limp.flex(&pose, &mut bodies.physics),
+            None => Ok(()),
+        }
+    }
+
+    /// Lets somebody who stands take a blow.
+    fn sway(&mut self, id: EntityId, push: &Push, stiff: f32) -> Result<(), String> {
+        let entity = self.known(id)?;
+        let name = entity.name.clone();
+        let wrong = |why: String| format!("`{name}` cannot flinch: {why}");
+        let mass = weight_of(entity);
+        let (figure, doll) = self.doll_of(id).map_err(&wrong)?;
+        let place = self.known(figure)?.world();
+        let size = size_of(place.scale);
+        let mass = mass.unwrap_or_else(|| doll.weight(size)).max(0.01);
+        let back = |v: Vec3| {
+            let origin = Transform::new(Vec3::ZERO, place.rotation, place.scale);
+            super::single(out_of_world(origin, Transform::new(v, Quat::IDENTITY, Vec3::ONE)).1)
+        };
+        let at = push.at.map(|at| back(at - place.translation));
+        let gained = back(push.impulse * (1.0 / mass));
+        let rig = doll.rig.clone();
+        let animation = self.animations.entry(figure);
+        let animation = animation.or_insert_with(|| Animation::still(rig));
+        animation.flinch(&doll, (at, gained), stiff).map_err(&wrong)
+    }
+
+    /// A blow that the server says somebody took.
+    pub(in super::super) fn sway_as_told(&mut self, id: EntityId, push: &Push, stiff: f32) {
+        if !self.is_limp(id)
+            && let Err(why) = self.sway(id, push, stiff)
+        {
+            self.log(LogLevel::Error, &why);
+        }
     }
 
     /// Something that the server let fall.
@@ -166,7 +229,8 @@ impl World {
 
     /// Poses limp figures after their limbs, when everything has its place in this step.
     pub(in super::super) fn pose_limp(&mut self) -> Result<(), String> {
-        for limp in self.bodies.limps.all.values_mut() {
+        let bodies = &mut self.bodies;
+        for limp in bodies.limps.all.values_mut() {
             let Some(at) = self.entities.get(limp.figure).map(Entity::world) else {
                 continue;
             };
@@ -179,6 +243,14 @@ impl World {
                 };
                 for _ in 0..times {
                     animation.hang(|pose| limp.doll.pose(&shapes, pose))?;
+                }
+                // Whoever has some strength does what is played meanwhile.
+                if limp.braced.is_some() {
+                    let strong = limp.tire(&mut bodies.physics);
+                    animation.go_on(strong);
+                    if let Some(pose) = animation.wanted().filter(|_| strong) {
+                        limp.flex(&pose, &mut bodies.physics)?;
+                    }
                 }
             }
         }
@@ -276,7 +348,10 @@ impl World {
         };
         let restored = self.fall(id, false, 0.0).and_then(|()| {
             let physics = &mut self.bodies.physics;
-            self.bodies.limps.restore(id, state, physics)
+            self.bodies.limps.restore(id, state, physics)?;
+            let limp = self.bodies.limps.all.get(&id);
+            let strong = limp.is_some_and(|limp| limp.braced.is_some());
+            self.flex_now(id, strong)
         });
         if let Err(why) = restored {
             // The model may be another one since.
@@ -291,13 +366,65 @@ impl World {
 }
 
 impl LimpHost for World {
-    fn go_limp(&mut self, entity: EntityId, push: Option<Push>) -> Result<(), String> {
+    fn go_limp(&mut self, entity: EntityId, fall: Falling) -> Result<(), String> {
         self.fall(entity, false, 0.0)?;
-        if let Some(Push { impulse, at }) = push {
+        if fall.stiff.is_some() || fall.soften.is_some() {
+            self.brace(entity, &fall)?;
+        }
+        if let Some(Push { impulse, at }) = fall.push {
             let physics = &mut self.bodies.physics;
             self.bodies.limps.push(entity, impulse, at, physics)?;
         }
         Ok(())
+    }
+
+    fn flinch(&mut self, entity: EntityId, push: Push, stiff: f32) -> Result<(), String> {
+        if self.is_limp(entity) {
+            let physics = &mut self.bodies.physics;
+            return (self.bodies.limps).push(entity, push.impulse, push.at, physics);
+        }
+        self.sway(entity, &push, stiff)?;
+        if self.party.tells() && !self.is_local(entity) {
+            self.party.news.blows.push((entity, push, stiff));
+        }
+        Ok(())
+    }
+
+    fn limb_at(&self, entity: EntityId, ray: Ray) -> Result<Option<LimbHit>, String> {
+        let limp = self.bodies.limps.all.get(&entity);
+        let (doll, size, limbs) = match limp {
+            Some(limp) => (limp.doll.clone(), limp.size, limp.limbs.clone()),
+            None => {
+                let name = self.known(entity)?.name.clone();
+                let wrong = |why: String| format!("`{name}` has no limbs: {why}");
+                let (figure, doll) = self.doll_of(entity).map_err(&wrong)?;
+                let place = self.known(figure)?.world();
+                let shapes = match self.animations.get(&figure) {
+                    Some(animation) => doll.shapes(&animation.pose(1.0)).map_err(wrong)?,
+                    None => doll.limbs.rest.clone(),
+                };
+                let limbs = shapes.into_iter().map(|limb| into_world(place, limb));
+                (doll, size_of(place.scale), limbs.collect())
+            }
+        };
+        let mut nearest: Option<(usize, f32, Vec3)> = None;
+        for (index, (limb, at)) in doll.limbs.all.iter().zip(&limbs).enumerate() {
+            let most = nearest.map_or(ray.max_distance, |(_, far, _)| far);
+            let there = (at.translation, at.rotation);
+            let shape = solid(limb.shape, size);
+            let hit = shape_ray((&shape, there), ray.origin, ray.direction, most);
+            if let Some((far, normal)) = hit.map_err(|e| e.to_string())?
+                && nearest.is_none_or(|(_, before, _)| far < before)
+            {
+                nearest = Some((index, far, normal));
+            }
+        }
+        Ok(nearest.map(|(limb, distance, normal)| LimbHit {
+            limb: doll.name(limb).to_owned(),
+            point: ray.origin + ray.direction * distance,
+            normal,
+            distance,
+        }))
     }
 
     fn get_up(&mut self, entity: EntityId, blend: f32) -> Result<Option<LyingOn>, String> {

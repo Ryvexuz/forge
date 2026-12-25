@@ -12,13 +12,14 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_net::{BitReader, Channel, Config, Endpoint, Event, Link, PeerId, PublicKey};
 use game_script::{
-    AnimationRequest, Call, EntityId, GameHost as _, GraphValue, LevelRequest, PlayerInfo,
+    AnimationRequest, Call, EntityId, GameHost as _, Goal, GraphValue, LevelRequest, PlayerInfo,
     ScriptRuntime, ScriptValue, Side,
 };
 use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, entity_in_file};
 
 use super::super::assets::Need;
 use super::super::effects::change_to;
+use super::super::goals;
 use super::super::solid::Wait;
 use super::super::state::{STEP, World};
 use super::super::stream::{copy_of, needs_of, start_scripts};
@@ -26,12 +27,12 @@ use super::clock::Clock;
 use super::party::{Acting, NewCall, Party};
 use super::server::start_of;
 use super::state::{
-    EntityState, GraphKey, Motion, MotionBody, Names, Place, Prop, Read, Step, read_id,
+    EntityState, GraphKey, GraphKind, Motion, MotionBody, Names, Place, Prop, Read, Step, read_id,
     read_motion, read_name, read_state,
 };
 use super::wire::{
-    Command, Commands, EffectLine, FromPlayer, FromServer, Loose, MAX_COMMANDS, SnapshotHead,
-    SoundLine, Steering, VERSION, clean_name, read_loose, start_loose,
+    BlowLine, Command, Commands, EffectLine, FromPlayer, FromServer, Loose, MAX_COMMANDS,
+    SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose,
 };
 use super::{JoinOptions, NetReport, fingerprint, identity, take_first};
 
@@ -301,6 +302,8 @@ pub struct Client {
     calls: Vec<(f64, Call)>,
     sounds: Vec<SoundLine>,
     effects: Vec<EffectLine>,
+    /// Blows that are still to come.
+    blows: Vec<BlowLine>,
     /// Sounds that go on, by their handle at the server, with the one here.
     loops: BTreeMap<u64, (SoundLine, u64)>,
     /// Effects that go on, by their handle at the server, with the one here.
@@ -358,6 +361,7 @@ impl Client {
             calls: Vec::new(),
             sounds: Vec::new(),
             effects: Vec::new(),
+            blows: Vec::new(),
             fires: BTreeMap::new(),
             loops: BTreeMap::new(),
             report: NetReport::default(),
@@ -618,6 +622,11 @@ impl Client {
                     self.effects.push(line);
                 }
             }
+            FromServer::Blow(line) => {
+                if line.round == self.round && self.blows.len() < MOST_WAITING {
+                    self.blows.push(line);
+                }
+            }
             FromServer::StopEffect { round, handle } => {
                 if round == self.round {
                     self.effects.retain(|line| line.handle != handle);
@@ -680,6 +689,7 @@ impl Client {
         self.sounds.clear();
         self.loops.clear();
         self.effects.clear();
+        self.blows.clear();
         self.fires.clear();
         self.stage = Stage::Playing;
         self.tell(&FromPlayer::Ready { round: next.round });
@@ -1041,6 +1051,20 @@ impl Client {
         Ok(())
     }
 
+    /// What a state says that a head or a hand follows.
+    fn goal(&self, state: &EntityState, name: &str) -> Option<Goal> {
+        let find = |kind: GraphKind| {
+            state.props.iter().find_map(|(number, prop)| {
+                let key = GraphKey::parse(self.names.get(number)?)?;
+                let same = key.kind == kind && key.name == name;
+                prop.value.as_deref().filter(|_| same)
+            })
+        };
+        let goal = goals::from_value(find(GraphKind::Goal)?, find(GraphKind::GoalPlace))?;
+        // It goes by what it is and not by what it is called.
+        (goal.how.key() == name).then_some(goal)
+    }
+
     /// The value that a state gives a property.
     fn value(
         &self,
@@ -1375,6 +1399,7 @@ impl Client {
                 .chain(now.props.keys())
                 .copied()
                 .collect();
+            let mut goals = BTreeSet::new();
             for name in names {
                 if before.props.get(&name) == now.props.get(&name) {
                     continue;
@@ -1383,10 +1408,16 @@ impl Client {
                     continue;
                 };
                 if let Some(graph) = GraphKey::parse(&key) {
+                    if matches!(graph.kind, GraphKind::Goal | GraphKind::GoalPlace) {
+                        if !(ahead && graph.steered) {
+                            goals.insert(graph.name.to_owned());
+                        }
+                        continue;
+                    }
                     let given = now.props.get(&name).and_then(|prop| prop.value.as_deref());
                     let value = match given {
                         // Somebody who comes later has not missed anything.
-                        Some(ScriptValue::Number(step)) if graph.trigger => {
+                        Some(ScriptValue::Number(step)) if graph.kind == GraphKind::Trigger => {
                             let late = (self.clock.view - step) * STEP;
                             (late < TRIGGER_WAITS).then_some(GraphValue::Trigger)
                         }
@@ -1407,6 +1438,12 @@ impl Client {
                 if old != value {
                     world.set_property(id, &key, value)?;
                     scripts.value_changed(id, key, old);
+                }
+            }
+            for name in goals {
+                match self.goal(now, &name) {
+                    Some(goal) => world.goal_as_told(id, goal, false, false),
+                    None => world.end_goal_as_told(id, &name),
                 }
             }
         }
@@ -1487,6 +1524,14 @@ impl Client {
                 self.loops.insert(line.handle, (line, here));
             }
         }
+        self.blows.retain(|line| {
+            let waits = f64::from(line.step) > view;
+            // Whoever is not here yet is over it when they come.
+            if !waits && world.exists(line.entity) {
+                world.sway_as_told(line.entity, &line.push, line.stiff);
+            }
+            waits
+        });
         let waiting = &mut self.effects;
         self.fires.retain(|_, (line, _)| {
             let entity = line.request.entity;

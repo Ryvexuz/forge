@@ -389,10 +389,34 @@ end
   it is another blow. The model can also be on an entity below.
 - The entity goes along and is on the ground below the hips. It has no collider meanwhile: the limbs are what
   others hit. `entity.velocity` and walking do nothing. Rays, explosions and touches name the entity.
+- `stiff`, from 0 to 1, is the strength that is left. The limbs pull toward what the figure plays, and clips and graphs
+  go on meanwhile: at 1 somebody falls like a tree, at 0.3 they sag, and with a clip of somebody who struggles they do
+  that on the ground. `soften = 2` lets the strength go in two seconds. `entity:go_limp({ stiff = 0 })` ends it at once.
+  Nobody keeps their balance by this.
 - `entity:get_up(seconds)` puts it on its feet near to where it lies, facing the way it will stand, and goes
   back to its animation in that time, 0.5 unless said otherwise. It returns `"back"` or `"front"` for the
   side it lay on, for the right clip, or `nil` if it did not lie there or has no room to stand.
-- Clips and graphs that are told to play meanwhile begin when it is up.
+- Without strength, clips and graphs that are told to play meanwhile begin when it is up.
+
+Somebody who is hit and stays on their feet gives way and comes back, on top of whatever they play:
+
+```lua
+function on_event(name, data)
+    if name == "shot" then
+        local hit = entity:limb_at(data.from, data.way)
+        entity:flinch({ push = data.way * 40, at = hit and hit.point })
+        health -= if hit and hit.limb == "head" then 100 else 30
+    end
+end
+```
+
+- `entity:flinch({ push, at, stiff })` turns the limb that is hit, and less and less of what it hangs on. `push` is
+  as for `go_limp`: 20 to 80 newton seconds suit a grown person. `stiff` is 0.4 unless given. Knees and elbows do not
+  bend the wrong way, and feet and collider stay where they are. On somebody limp it is a push.
+- `entity:limb_at(origin, direction, distance)` returns the limb that a ray hits first as `{ limb, point, normal,
+  distance }`, or `nil`. `limb` is the name of the joint. It looks at this figure only, as it is now: `world.raycast` says
+  whether anything is in between. The collider of a character is wider than the figure, so a ray can hit one and
+  not the other.
 
 In `headless::HeadlessGame` nobody falls.
 
@@ -411,10 +435,11 @@ function on_event(name, data)
 end
 ```
 
-- `entity:attach_to(other, { joint, position, rotation, keep })` lets an entity move along with another one, or
+- `entity:attach_to(other, { joint, position, rotation, keep, seconds })` lets an entity move along with another one, or
   with a joint of its figure. `position` and `rotation` in degrees are next to that, and nothing unless they are
   given. With `keep = true` it stays where it is and is carried from there. The model with the joint can also be
-  on an entity below the other one.
+  on an entity below the other one. With `seconds = 0.2` it goes there from where it is instead of jumping, while the
+  hand moves on.
 - What falls or walks by itself has no body while it is carried: it weighs nothing, is in nobody's way and no ray
   hits it. `entity.velocity` says how fast it is carried, and setting it does nothing. Other colliders, such as a
   `sensor` on a blade, go along and touch what they meet. A solid one pushes, also whoever carries it.
@@ -427,6 +452,43 @@ end
 - What is broken, limp or part of a vehicle cannot be carried, and nothing can carry what carries it.
 
 In a level, `parent-joint` starts things on a joint. `headless::HeadlessGame` carries nothing.
+
+## Looking, aiming and holding on
+
+Heads and hands can follow something, whatever the figure plays:
+
+```lua
+function on_event(name, data)
+    if name == "somebody came" then
+        entity:aim({ "neck", "head" }, data.who, { joint = "head" })
+    elseif name == "draw" then
+        data.gun:attach_to(entity, { joint = "hand.r" })
+        entity:aim({ "spine", "upper_arm.r" }, data.foe, { front = vector.create(0, -1, 0), limit = 120 })
+        entity:reach("hand.l", data.gun, { position = vector.create(0, 0, -0.3), rotation = vector.zero })
+    elseif name == "relax" then
+        entity:aim("head", nil)
+        entity:reach("hand.l", nil)
+    end
+end
+```
+
+- `entity:aim(joints, target, { joint, position, limit, front, seconds })` turns joints until the last of them points
+  at the target. Name them from the trunk outwards; they share the turn, and joints between them may be left out.
+  They turn by up to `limit` degrees to each side of what the figure plays, 75 unless said otherwise. If the target passes
+  behind, a head goes over to the other shoulder by the front.
+- `front` is what points, in the space of the entity while the figure is as in its file. Without it that is
+  the way that things face, -z. For an arm that hangs down there it is `vector.create(0, -1, 0)`.
+- `entity:reach(joint, target, { joint, position, rotation, seconds })` brings a hand or a foot to the target. The two
+  joints above it bend, an elbow to the side that it is bent to anyway. What is too far away is only reached for.
+  With `rotation` in degrees the hand is turned like that next to the target, and without as its arm has it.
+- The target is a place or an entity, and with `joint` a joint of its figure. `position` is next to that. It is
+  followed until `nil` takes its place or it goes away. It can also be in the other hand of the same figure:
+  both hands are on a gun or a sword in every picture.
+- It gets there in `seconds`, 0.25 unless said otherwise, also from one target to the next, and comes back in as many. A
+  place may be another one in each step, such as where the player looks: small moves are followed at once.
+- A figure can do several of these at the same time, one of each kind for a joint. Everybody sees them, and saved
+  games keep them. Somebody limp does nothing of it, and goes on when they are up again.
+- What it carries, where a joint is and which limb a shot hits all go by it.
 
 ## Cutscenes
 

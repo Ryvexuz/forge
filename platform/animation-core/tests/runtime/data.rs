@@ -104,6 +104,14 @@ fn a_saved_graph_reads_back_unchanged() {
         joint: "foot_l".into(),
         reach: 0.3,
     }];
+    def.dangle = vec![
+        DangleDef::new("cape"),
+        DangleDef {
+            hertz: 0.0,
+            air: 3.5,
+            ..DangleDef::new("tail")
+        },
+    ];
     def.machines[0].states[1].at = Some([120.0, -40.5]);
     let json = def.to_json().unwrap();
     assert!(json.contains("\"animation-graph\""));

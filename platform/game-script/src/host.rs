@@ -535,6 +535,12 @@ pub trait GameHost {
         None
     }
 
+    /// Joints that follow things, for `entity:aim` and `entity:reach`. A game without them answers
+    /// `None`.
+    fn aiming(&mut self) -> Option<&mut dyn crate::AimHost> {
+        None
+    }
+
     /// Figures that fall down, for `entity:go_limp`. A game without them answers `None`.
     fn limp(&mut self) -> Option<&mut dyn crate::LimpHost> {
         None

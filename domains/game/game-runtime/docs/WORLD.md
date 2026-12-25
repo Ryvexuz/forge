@@ -118,6 +118,13 @@ end
   the two joints above it bend, and the hips sink. A figure stands on the lower end of the
   character that it belongs to, or else on its own place. In the air the clips alone count. It changes the
   picture only, not where the figure is.
+- `"dangle": [{ "joint": "cape" }, { "joint": "ponytail", "hertz": 2 }]` lets a joint and all that hang on it swing by
+  themselves: capes, hair, tails, straps. They lag behind, fly in the wind of the level with its gusts, and slide off the
+  limbs of the figure, which are those that it falls with. Somebody who stands still looks as in the file. `"hertz"` is how
+  often in a second it would swing back to where the clip has it (1, and 0 is as loose as a rope), `"damping"` how
+  quickly that calms down (0.2), `"gravity"` how much it feels its weight (1), `"air"` how much the air takes it along
+  (1), and `"radius"` how thick it is in metres (0.02). This too is only in the picture: things fastened to such a joint
+  are drawn with it, and in the game they are where the clip has it. 20 such joints cost about 0.02 ms per figure.
 - Studio edits these files: open one from Project Files, or press Make Graph… in the properties of an
   object with an animated model. States and transitions are drawn, a figure follows the graph while
   it changes, and `"at": [x, y]` in a state is where it is drawn.
@@ -128,6 +135,12 @@ end
   them; the pose follows the limbs, and joints without one keep the angle they had. A body that lies still
   sleeps and costs next to nothing. Characters walk through bodies, and everything else hits them.
   Bodies stay as they lie in saved games and in parts of the level that sleep.
+- With `stiff` its joints get muscles: springs toward the pose that the figure would be in, as strong as limbs of that
+  size and weight need, some 100 newton metres in a knee of 70 kg. `entity:flinch()` needs no bodies. Every limb
+  has a spring about its joint, on top of the clips and graphs. A blow is over in about a second, and no saved game has it.
+- [Heads look at things and hands hold on to them](../../../../platform/game-script/README.md#looking-aiming-and-holding-on)
+  on top of all that. In each step a figure looks where its targets are after everything has moved, first for what aims,
+  then for hands. A hand is put in place after feet and hips are, so it stays on a rail while its owner climbs a stair.
 - [Swords, riders and crates](../../../../platform/game-script/README.md#carrying-things) go along with a joint or
   with a whole entity. After each step they are where the pose has the joint, and in each picture exactly where
   the figure is drawn. What is carried is so in saved games and in parts of the level that sleep, and is loaded where

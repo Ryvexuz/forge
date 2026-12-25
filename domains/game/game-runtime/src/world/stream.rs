@@ -760,6 +760,9 @@ impl World {
             for (name, value) in &member.graph_values {
                 self.set_graph_value(*id, name, *value, true)?;
             }
+            for goal in &member.goals {
+                self.goal_as_told(*id, goal.clone(), true, true);
+            }
             if let Some(entry) = scripts.iter_mut().find(|(script, ..)| script == id) {
                 entry.2.clone_from(&member.script);
             }
@@ -826,7 +829,7 @@ impl World {
                 kept.at = entity.world().translation;
             }
             // What only frames move is back at its start then.
-            let local = self.place_next_to(id).unwrap_or_default();
+            let local = self.place_at_last(id).unwrap_or_default();
             let tie = entity.tie().cloned();
             let moved = tie.is_some() || local != entity.start();
             let velocity = match self.bodies.kind(id) {
@@ -855,6 +858,10 @@ impl World {
                 graph_values: values
                     .map(|(name, given)| (name.clone(), given.value))
                     .collect(),
+                goals: {
+                    let goals = self.party.goals.get(&id).into_iter().flatten();
+                    goals.map(|(_, (goal, _))| goal.clone()).collect()
+                },
                 owner: self.party.owners.get(&id).copied(),
                 rules: self.party.rules.get(&id).cloned(),
                 life: self.lives.left(id),

@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use animation_core::graph::AnimGraph;
 use animation_core::graph_def::GraphDef;
 use asset_db::catalog::resolve_uri;
 use game_physics::Prepared;
@@ -25,7 +24,7 @@ use super::effects::LoadedEffect;
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
 use super::map::{Home, Map, places};
-use super::models::{Model, Rig, size_of_file};
+use super::models::{Model, ReadyGraph, size_of_file};
 use super::net::{NETWORK_FILE, NetSettings};
 use super::screen::picture_size;
 use super::stream::{copy_of, needs_of};
@@ -96,9 +95,6 @@ pub struct LoadedLevel {
     /// What players compare to know that they have the same level, if anybody else plays.
     pub(super) fingerprint: Option<[u8; 32]>,
 }
-
-/// A figure with the clips of an animation graph, and the graph made ready for it.
-pub type ReadyGraph = (Arc<Rig>, Arc<AnimGraph>);
 
 /// The model and the graph of components that have both.
 fn graph_of(parts: &Components) -> Option<(&str, &str)> {
@@ -671,8 +667,7 @@ pub(super) fn make_graph(
         let rig = model.rig.clone();
         rig.ok_or_else(|| format!("nothing in `{file}` moves"))
     })?;
-    let ready = rig.compile(def)?;
-    Ok((Arc::new(rig), ready))
+    ReadyGraph::new(Arc::new(rig), def, &on.document)
 }
 
 pub(super) fn graph_on(graph: &str, model: &str) -> String {

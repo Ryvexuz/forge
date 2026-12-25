@@ -65,21 +65,35 @@ declare extern type Entity with
 	-- Metres per second the way a vehicle faces, or nil for what is none. Read only.
 	vehicle_speed: number?
 	wheels_on_ground: number?
-	-- Lets a figure with bones fall without strength. `push` is a blow in newton seconds on the limb
-	-- nearest to `at`, or on all of it. One that lies there already is only pushed.
-	function go_limp(self, options: { push: vector?, at: vector? }?): ()
+	-- Lets a figure with bones fall. `push` is a blow in newton seconds on the limb nearest to `at`, or
+	-- on all of it. `stiff`, from 0 to 1 and usually 0, is how firmly its limbs keep to what it plays,
+	-- and `soften` the seconds in which that goes away. One that lies there already is only changed.
+	function go_limp(self, options: { push: vector?, at: vector?, stiff: number?, soften: number? }?): ()
+	-- Gives way to a blow where it stands and comes back, on top of what it plays. `stiff` is from 0
+	-- to 1, usually 0.4.
+	function flinch(self, options: { push: vector, at: vector?, stiff: number? }): ()
+	-- The limb of its figure that a ray hits first, whatever else is in between, or nil.
+	function limb_at(self, origin: vector, direction: vector, distance: number?): LimbHit?
 	-- Stands up near to where it lies, and goes back to its animation in some seconds, usually 0.5.
 	-- Returns the side it lay on, or nil if it did not lie there or has no room.
 	function get_up(self, seconds: number?): ("back" | "front")?
 	-- Whether it lies or falls without strength. Read only.
 	limp: boolean
 	-- Moves along with another entity from now on, or with a joint of its figure. `position` and
-	-- `rotation` are next to that. With `keep` it stays where it is. It is not a child of it.
-	function attach_to(self, to: Entity, options: { joint: string?, position: vector?, rotation: vector?, keep: boolean? }?): ()
+	-- `rotation` are next to that, and it gets there in some `seconds`, usually at once. With `keep` it
+	-- stays where it is. It is not a child of it.
+	function attach_to(self, to: Entity, options: { joint: string?, position: vector?, rotation: vector?, keep: boolean?, seconds: number? }?): ()
 	-- Lets go. What falls goes on as fast as it was carried.
 	function detach(self): ()
 	-- What it moves along with. Read only.
 	carrier: Entity?
+	-- Turns joints, from the trunk outwards, until the last one points at an entity or a place, by up to
+	-- `limit` degrees, usually 75. `front` is what points in the figure at rest, usually -z. `joint` and
+	-- `position` are next to the entity. nil lets the last joint go again.
+	function aim(self, joints: string | {string}, target: (Entity | vector)?, options: { joint: string?, position: vector?, limit: number?, front: vector?, seconds: number? }?): ()
+	-- Brings a hand or a foot to an entity or a place, and turns it by `rotation` next to that if it is
+	-- given. nil lets go. It gets there and back in some `seconds`, usually 0.25.
+	function reach(self, joint: string, target: (Entity | vector)?, options: { joint: string?, position: vector?, rotation: vector?, seconds: number? }?): ()
 	-- Where a joint of the figure is in the world, and how it is turned in degrees.
 	function joint_place(self, joint: string): (vector, vector)
 	-- Plays the cutscene of the level's `sequence` line, or another asset. `from` is seconds from its
@@ -181,6 +195,8 @@ export type Joint = {
 	touch: boolean?,
 }
 export type RayHit = { entity: Entity, point: vector, normal: vector, distance: number }
+-- `limb` is the name of its joint.
+export type LimbHit = { limb: string, point: vector, normal: vector, distance: number }
 export type Break = {
 	position: vector,
 	-- Newton seconds behind it.

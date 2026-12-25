@@ -40,7 +40,7 @@ impl World {
 
     /// The joint of this name in the figure of an entity: in its own model, or in one that hangs on
     /// it.
-    fn find_joint(&self, id: EntityId, joint: &str) -> Result<Spot, String> {
+    pub(super) fn find_joint(&self, id: EntityId, joint: &str) -> Result<Spot, String> {
         let entity = self.known(id)?;
         let mut why = None;
         let below = self.entities.subtree(id);
@@ -69,6 +69,16 @@ impl World {
             Some(animation) => animation.joints().get(*joint),
             None => rig.at_rest().get(*joint),
         }
+    }
+
+    /// The figure that a joint of an entity belongs to, and where the joint is in the space of that.
+    pub(super) fn place_of_joint(
+        &self,
+        id: EntityId,
+        joint: &str,
+    ) -> Result<(EntityId, Transform), String> {
+        let spot = self.find_joint(id, joint)?;
+        Ok((spot.0, self.joint_now(&spot)))
     }
 
     /// Things that are at the beginning of their level hang where it says.
@@ -143,6 +153,7 @@ impl World {
             .map(|spot| Seat::new(spot.1, self.joint_now(spot)));
         self.entities.fasten(id, base, seat, tie);
         self.waiting.remove(&id);
+        self.reaching.remove(&id);
         if let Some(to) = to.filter(|_| there.is_none()) {
             let local = local.unwrap_or(Transform::IDENTITY);
             self.waiting.insert(id, (to, local));
@@ -239,6 +250,30 @@ impl World {
         waits.or_else(|| Some(self.entities.get(id)?.stepped()))
     }
 
+    /// Where an entity is next to what carries it when it has got there.
+    pub(super) fn place_at_last(&self, id: EntityId) -> Option<Transform> {
+        let reach = self.reaching.get(&id).map(|reach| reach.to);
+        reach.or_else(|| self.place_next_to(id))
+    }
+
+    /// Brings what was just picked up a step closer to its place.
+    fn reach(&mut self) -> Result<(), String> {
+        for (id, mut reach) in std::mem::take(&mut self.reaching) {
+            // Scripts may have moved it since, and it may be gone.
+            let now = self.entities.get(id).map(Entity::stepped);
+            if now != Some(reach.now) {
+                continue;
+            }
+            reach.since += STEP as f32;
+            reach.now = reach.place();
+            self.put(id, reach.now, false)?;
+            if reach.since < reach.seconds {
+                self.reaching.insert(id, reach);
+            }
+        }
+        Ok(())
+    }
+
     /// How something hangs that a saved game or a server knows about. What it hangs on may be gone.
     pub(super) fn tie_as_told(&mut self, id: EntityId, tie: Option<&Tie>, local: Transform) {
         if let Err(why) = self.tie(id, tie.cloned(), Some(local)) {
@@ -252,7 +287,14 @@ impl World {
 
     /// What hangs on joints goes where these are after this step.
     pub(super) fn carry(&mut self) -> Result<(), String> {
-        let seated = self.entities.seated();
+        self.reach()?;
+        self.carry_with(None)
+    }
+
+    /// The same for what hangs on one figure, or on any.
+    pub(super) fn carry_with(&mut self, only: Option<EntityId>) -> Result<(), String> {
+        let mut seated = self.entities.seated();
+        seated.retain(|(_, figure, _)| only.is_none_or(|only| *figure == only));
         let mut changed = Vec::new();
         for group in seated.chunk_by(|a, b| a.1 == b.1) {
             let Some((_, figure, _)) = group.first().copied() else {
@@ -306,6 +348,33 @@ impl World {
     }
 }
 
+/// The way of something from where it was to its place next to what carries it. All places are next
+/// to that.
+#[derive(Clone, Copy, Debug)]
+pub struct Reach {
+    from: Transform,
+    to: Transform,
+    /// Where it was put last.
+    now: Transform,
+    since: f32,
+    seconds: f32,
+}
+
+impl Reach {
+    fn place(&self) -> Transform {
+        let part = (self.since / self.seconds).min(1.0);
+        if part >= 1.0 {
+            return self.to;
+        }
+        let part = part * part * (3.0 - 2.0 * part);
+        Transform::new(
+            self.from.translation.lerp(self.to.translation, part),
+            self.from.rotation.slerp(self.to.rotation, part),
+            self.to.scale,
+        )
+    }
+}
+
 impl CarryHost for World {
     fn attach(
         &mut self,
@@ -313,6 +382,7 @@ impl CarryHost for World {
         to: EntityId,
         joint: Option<&str>,
         next: Option<(Vec3, Quat)>,
+        seconds: f32,
     ) -> Result<(), String> {
         let known = self.known(entity)?;
         let (parent, start) = (known.parent, known.components.parent_joint.clone());
@@ -329,8 +399,21 @@ impl CarryHost for World {
         let usual = parent == Some(to) && start == tie.joint && start.is_some();
         self.tie(entity, (!usual).then_some(tie), None)?;
         if let Some((position, rotation)) = next {
-            let scale = self.known(entity)?.local().scale;
-            self.jump_next(entity, Transform::new(position, rotation, scale))?;
+            let from = self.known(entity)?.local();
+            let to = Transform::new(position, rotation, from.scale);
+            // What waits is not here, so nobody sees it get there.
+            if seconds > 0.0 && !self.waiting.contains_key(&entity) {
+                let reach = Reach {
+                    from,
+                    to,
+                    now: from,
+                    since: 0.0,
+                    seconds,
+                };
+                self.reaching.insert(entity, reach);
+            } else {
+                self.jump_next(entity, to)?;
+            }
         }
         Ok(())
     }

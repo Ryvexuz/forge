@@ -5,12 +5,15 @@
 use std::collections::BTreeSet;
 use std::f64::consts::TAU;
 
+use animation_core::figure::limbs::LimbShape;
 use foundation::aabb::DAabb3;
 use foundation::mat::DMat4;
+use foundation::quat::DQuat;
 use foundation::transform::DTransform;
 use foundation::vec::DVec3;
 use live_link::level_document::{
-    Body, Camera, Collider, ComponentKind, Light, LightKind, ReverbShape, ReverbZone, Shape,
+    Body, Camera, Collider, ComponentKind, Light, LightKind, Ragdoll, ReverbShape, ReverbZone,
+    Shape,
 };
 
 use super::{LevelEditor, Shapes, times};
@@ -171,6 +174,9 @@ impl LevelEditor {
             if self.spawn(id).is_some() {
                 line(Role::Facing, arrow(at, ARROW));
             }
+            if self.ragdoll(id).is_some() {
+                line(Role::Moving, self.limb_lines(id, shapes));
+            }
             line(Role::Navigation, self.navigation_lines(id));
             line(Role::Moving, self.moving_lines(id, shapes));
         }
@@ -241,6 +247,44 @@ impl LevelEditor {
         self.component(id, ComponentKind::Reverb, |c| c.reverb.as_ref())
     }
 
+    pub fn ragdoll(&self, id: u64) -> Option<&Ragdoll> {
+        self.component(id, ComponentKind::Ragdoll, |c| c.ragdoll.as_ref())
+    }
+
+    /// The limbs that something falls with: of its own model, or else of the first one below it that
+    /// can fall.
+    fn limb_lines(&self, id: u64, shapes: &impl Shapes) -> Vec<[DVec3; 2]> {
+        let below = |at: u64| {
+            let mut above = std::iter::successors(self.parent(at), |&at| self.parent(at));
+            above.any(|at| at == id)
+        };
+        let parts = std::iter::once(id).chain(self.objects().filter(|at| below(*at)));
+        let mut figures = parts.filter_map(|part| {
+            let limbs = shapes.limbs(&self.model(part)?.asset);
+            (!limbs.is_empty()).then(|| (self.world(part), limbs))
+        });
+        let Some((at, limbs)) = figures.next() else {
+            return Vec::new();
+        };
+        // The game cannot stretch limbs one way only either.
+        let size = (at.scale.x * at.scale.y * at.scale.z).abs().cbrt();
+        let mut lines = Vec::new();
+        for (shape, (turn, middle)) in limbs {
+            let turn = at.rotation * DQuat::new(turn.w, turn.x, turn.y, turn.z);
+            let middle = at.translation + at.rotation.rotate_vec(times(*middle, at.scale));
+            lines.extend(match *shape {
+                LimbShape::Capsule { radius, half } => {
+                    capsule(middle, turn, radius * size, (half - radius) * size)
+                }
+                LimbShape::Box(half) => {
+                    let place = DTransform::new(middle, turn, DVec3::splat(size));
+                    cuboid(DAabb3::new(-half, half), place.to_mat4())
+                }
+            });
+        }
+        lines
+    }
+
     pub fn spawn(&self, id: u64) -> Option<&String> {
         self.component(id, ComponentKind::Spawn, |c| c.spawn.as_ref())
     }
@@ -253,7 +297,7 @@ fn solid(collider: &Collider, at: DTransform, shapes: &impl Shapes) -> Vec<[DVec
     let offset = times(DVec3::from_array(collider.offset.map(f64::from)), at.scale);
     let upright = matches!(collider.body, Body::Character { .. });
     let turn = if upright {
-        foundation::quat::DQuat::IDENTITY
+        DQuat::IDENTITY
     } else {
         at.rotation
     };
@@ -271,19 +315,7 @@ fn solid(collider: &Collider, at: DTransform, shapes: &impl Shapes) -> Vec<[DVec
         Shape::Capsule { radius, height } => {
             let radius = f64::from(*radius) * scale.x.max(scale.z);
             let straight = (f64::from(*height) * scale.y * 0.5 - radius).max(0.0);
-            let [x, y, z] = [DVec3::X, DVec3::Y, DVec3::Z].map(|axis| turn.rotate_vec(axis));
-            let mut lines = Vec::new();
-            for (side, end) in [(1.0, middle + y * straight), (-1.0, middle - y * straight)] {
-                lines.extend(arc(end, x * radius, z * radius, TAU));
-                for across in [x, z] {
-                    lines.extend(arc(end, across * radius, y * (radius * side), TAU * 0.5));
-                }
-            }
-            for across in [x, -x, z, -z] {
-                let edge = middle + across * radius;
-                lines.push([edge - y * straight, edge + y * straight]);
-            }
-            lines
+            capsule(middle, turn, radius, straight)
         }
         // The triangles are the model's own. The box says where they are.
         Shape::Mesh(asset) => shapes.model_bounds(asset).map_or_else(Vec::new, |bounds| {
@@ -291,6 +323,23 @@ fn solid(collider: &Collider, at: DTransform, shapes: &impl Shapes) -> Vec<[DVec
             cuboid(bounds, place.to_mat4())
         }),
     }
+}
+
+/// `straight` is from the middle to where the round ends begin.
+fn capsule(middle: DVec3, turn: DQuat, radius: f64, straight: f64) -> Vec<[DVec3; 2]> {
+    let [x, y, z] = [DVec3::X, DVec3::Y, DVec3::Z].map(|axis| turn.rotate_vec(axis));
+    let mut lines = Vec::new();
+    for (side, end) in [(1.0, middle + y * straight), (-1.0, middle - y * straight)] {
+        lines.extend(arc(end, x * radius, z * radius, TAU));
+        for across in [x, z] {
+            lines.extend(arc(end, across * radius, y * (radius * side), TAU * 0.5));
+        }
+    }
+    for across in [x, -x, z, -z] {
+        let edge = middle + across * radius;
+        lines.push([edge - y * straight, edge + y * straight]);
+    }
+    lines
 }
 
 fn reverb_bounds(reverb: &ReverbZone, at: DTransform) -> Vec<[DVec3; 2]> {
@@ -302,11 +351,7 @@ fn reverb_bounds(reverb: &ReverbZone, at: DTransform) -> Vec<[DVec3; 2]> {
         ),
         ReverbShape::Box(size) => {
             let half = times(DVec3::from_array(size.map(f64::from)), scale) * 0.5;
-            let place = DTransform::new(
-                at.translation,
-                foundation::quat::DQuat::IDENTITY,
-                DVec3::splat(1.0),
-            );
+            let place = DTransform::new(at.translation, DQuat::IDENTITY, DVec3::splat(1.0));
             cuboid(DAabb3::new(-half, half), place.to_mat4())
         }
     }

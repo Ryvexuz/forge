@@ -373,6 +373,7 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         crate::joints::entity_methods(r, shared);
         crate::limp::entity_methods(r, shared);
         crate::carry::entity_methods(r, shared);
+        crate::aim::entity_methods(r, shared);
         crate::sequence::entity_methods(r, shared);
         let s = shared.clone();
         r.add_field_method_get("forward", move |_, this| {

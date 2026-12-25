@@ -4,6 +4,7 @@
 use crate::AnimError;
 use crate::blend_space::BlendGeometry;
 use crate::clip::SampledClip;
+use crate::dangle::Dangles;
 use crate::easing::{CubicBezier, Ease};
 use crate::feet::Feet;
 use crate::graph_def::{
@@ -123,6 +124,7 @@ pub struct AnimGraph {
     pub(crate) events: Vec<String>,
     pub(crate) event_keys: usize,
     feet: Option<Feet>,
+    dangles: Option<Dangles>,
 }
 
 fn invalid(path: impl std::fmt::Display, message: impl std::fmt::Display) -> AnimError {
@@ -250,6 +252,7 @@ impl AnimGraph {
             events,
             event_keys,
             feet: Feet::new(skeleton, &def.feet)?,
+            dangles: Dangles::new(skeleton, &def.dangle)?,
         }))
     }
 
@@ -274,6 +277,11 @@ impl AnimGraph {
     /// The feet that are to stand on uneven ground, if there are any.
     pub fn feet(&self) -> Option<&Feet> {
         self.feet.as_ref()
+    }
+
+    /// What hangs loose on the figure, if anything does.
+    pub fn dangles(&self) -> Option<&Dangles> {
+        self.dangles.as_ref()
     }
 
     pub fn event_name(&self, id: EventId) -> &str {
