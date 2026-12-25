@@ -3211,7 +3211,10 @@ typedef struct AVBSFContext {
 #define AVFMT_NOFILE 0x0001
 #define AVFMT_GLOBALHEADER 0x0040
 #define AVSEEK_FLAG_BACKWARD 1
-typedef struct AVIOContext AVIOContext;
+typedef struct AVIOContext {
+    const void *av_class;
+    unsigned char *buffer;
+} AVIOContext;
 typedef struct AVInputFormat {
     const char *name;
 } AVInputFormat;
