@@ -11,7 +11,7 @@ use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, Shapes};
 use game_editor::session::Session;
 use live_link::level_document::{
     Animation, AssetKind, Body, Camera, Collider, Components, LevelDocument, Light, LightKind,
-    MAX_AUTHORED_ENTITY_ID, Model, Script, Shape, Sound, Value,
+    MAX_AUTHORED_ENTITY_ID, Model, ReverbShape, ReverbZone, Script, Shape, Sound, Value,
 };
 use studio_ui::controls::color::ColorSpec;
 use studio_ui::controls::menu::{MenuEntry, menu_button};
@@ -360,7 +360,7 @@ pub fn file_icon(kind: AssetKind) -> Icon {
     match kind {
         AssetKind::Model => Icon::Mesh,
         AssetKind::Texture => Icon::Image,
-        AssetKind::Sound => Icon::Sound,
+        AssetKind::Sound | AssetKind::SoundBank => Icon::Sound,
         AssetKind::Script => Icon::Script,
         AssetKind::Animation => Icon::Curve,
         AssetKind::Data => Icon::File,
@@ -576,7 +576,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 7] = [
+    let sections: [(&str, Has, Take, Show); 8] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -586,6 +586,12 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
         ),
         ("Light", |c| c.light.is_some(), |c| c.light = None, light),
         ("Sound", |c| c.sound.is_some(), |c| c.sound = None, sound),
+        (
+            "Reverb Zone",
+            |c| c.reverb.is_some(),
+            |c| c.reverb = None,
+            reverb,
+        ),
         (
             "Camera",
             |c| c.camera.is_some(),
@@ -766,6 +772,27 @@ pub fn spot(range: f32) -> LightKind {
 
 fn sound(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     sound_file(rows, work, "Sound file");
+    sound_bank(rows, work, "Sound bank");
+    if work.all(|c| c.sound.as_ref().is_some_and(|s| s.event.is_some())) {
+        work.text(
+            rows,
+            "Event",
+            |parts| {
+                parts
+                    .sound
+                    .as_ref()
+                    .and_then(|s| s.event.clone())
+                    .unwrap_or_default()
+            },
+            |parts, name| {
+                if let Some(sound) = &mut parts.sound
+                    && !name.is_empty()
+                {
+                    sound.event = Some(name.to_owned());
+                }
+            },
+        );
+    }
     let loud = NumberSpec::percent().range(0.0, 4.0);
     work.number(rows, "Volume", loud, Some(1.0), |c| {
         Some(&mut c.sound.as_mut()?.volume)
@@ -792,12 +819,23 @@ fn sound_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
         rows,
         name,
         AssetKind::Sound,
-        |parts| parts.sound.as_ref().map(|sound| &sound.asset),
+        |parts| {
+            parts
+                .sound
+                .as_ref()
+                .filter(|sound| sound.event.is_none())
+                .map(|sound| &sound.asset)
+        },
         |parts, asset| {
             parts.sound = asset.map(|asset| match parts.sound.take() {
-                Some(sound) => Sound { asset, ..sound },
+                Some(sound) => Sound {
+                    asset,
+                    event: None,
+                    ..sound
+                },
                 None => Sound {
                     asset,
+                    event: None,
                     volume: 1.0,
                     pitch: 1.0,
                     range: 20.0,
@@ -807,6 +845,114 @@ fn sound_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
             });
         },
     );
+}
+
+fn sound_bank(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
+    work.file(
+        rows,
+        name,
+        AssetKind::SoundBank,
+        |parts| {
+            parts
+                .sound
+                .as_ref()
+                .filter(|sound| sound.event.is_some())
+                .map(|sound| &sound.asset)
+        },
+        |parts, asset| {
+            parts.sound = asset.map(|asset| match parts.sound.take() {
+                Some(sound) => Sound {
+                    asset,
+                    event: sound.event.or_else(|| Some("event".to_owned())),
+                    ..sound
+                },
+                None => Sound {
+                    asset,
+                    event: Some("event".to_owned()),
+                    volume: 1.0,
+                    pitch: 1.0,
+                    range: 20.0,
+                    looping: true,
+                    autoplay: true,
+                },
+            });
+        },
+    );
+}
+
+fn reverb(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    work.choice(
+        rows,
+        "Shape",
+        &["Box", "Ball"],
+        |parts| match parts.reverb.as_ref().map(|r| r.shape) {
+            Some(ReverbShape::Box(_)) | None => 0,
+            Some(ReverbShape::Sphere { .. }) => 1,
+        },
+        |parts, kind| {
+            let Some(reverb) = &mut parts.reverb else {
+                return;
+            };
+            reverb.shape = match kind {
+                0 => ReverbShape::Box([10.0, 4.0, 10.0]),
+                _ => ReverbShape::Sphere { radius: 8.0 },
+            };
+        },
+    );
+    if work.all(|c| {
+        matches!(
+            c.reverb.as_ref().map(|r| r.shape),
+            Some(ReverbShape::Box(_))
+        )
+    }) {
+        work.vector(rows, "Sides", size(), None, |c| {
+            match &mut c.reverb.as_mut()?.shape {
+                ReverbShape::Box(sides) => Some(sides),
+                _ => None,
+            }
+        });
+    }
+    work.number(rows, "Radius", size(), None, |c| {
+        match &mut c.reverb.as_mut()?.shape {
+            ReverbShape::Sphere { radius } => Some(radius),
+            _ => None,
+        }
+    });
+    let decay = NumberSpec::default().range(0.1, 20.0).speed(0.05);
+    work.number(rows, "Decay", decay, Some(2.0), |c| {
+        Some(&mut c.reverb.as_mut()?.decay)
+    });
+    let unit = NumberSpec::percent().range(0.0, 1.0);
+    work.number(rows, "Damping", unit, Some(0.35), |c| {
+        Some(&mut c.reverb.as_mut()?.damping)
+    });
+    work.number(rows, "Wet", unit, Some(0.35), |c| {
+        Some(&mut c.reverb.as_mut()?.wet)
+    });
+    work.number(rows, "Send", unit, Some(0.5), |c| {
+        Some(&mut c.reverb.as_mut()?.send)
+    });
+    let fade = from_zero(NumberSpec::length());
+    work.number(rows, "Fade", fade, Some(2.0), |c| {
+        Some(&mut c.reverb.as_mut()?.fade)
+    });
+    let prio_before: Vec<f64> = work
+        .parts
+        .iter()
+        .filter_map(|c| c.reverb.as_ref().map(|r| f64::from(r.priority)))
+        .collect();
+    if prio_before.len() == work.ids.len() {
+        let mut prio_after = prio_before.clone();
+        let spec = NumberSpec::default().decimals(0, 0).speed(0.2);
+        let edit = rows.number("Priority", &mut prio_after, spec, Some(0.0));
+        work.apply("Priority", edit, |at, parts| {
+            if prio_after[at] != prio_before[at]
+                && let Some(reverb) = &mut parts.reverb
+            {
+                reverb.priority = prio_after[at].round() as i32;
+            }
+        });
+    }
 }
 
 fn camera(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
@@ -844,13 +990,15 @@ fn missing(
     }
     if !work.all(|c| c.sound.is_some()) {
         sound_file(rows, work, "Sound");
+        sound_bank(rows, work, "Sound bank");
     }
     if !work.all(|c| c.script.is_some()) {
         script_file(rows, work, "Script");
     }
-    let kinds: [(&'static str, bool); 4] = [
+    let kinds: [(&'static str, bool); 5] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
         ("part_light", work.all(|c| c.light.is_some())),
+        ("part_reverb", work.all(|c| c.reverb.is_some())),
         ("part_camera", work.all(|c| c.camera.is_some())),
         ("part_start", work.all(|c| c.spawn.is_some())),
     ];
@@ -881,6 +1029,9 @@ pub fn add_part(editor: &mut LevelEditor, part: &str) -> Result<(), EditError> {
         }
         "part_light" => {
             parts.light.get_or_insert_with(lamp);
+        }
+        "part_reverb" => {
+            parts.reverb.get_or_insert_with(ReverbZone::default);
         }
         "part_camera" => {
             parts.camera.get_or_insert(CAMERA);
