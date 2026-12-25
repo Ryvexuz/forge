@@ -552,7 +552,14 @@ fn everything_drawn_is_inside_the_bounds() {
                 let (middle, radius) = batch.bounds();
                 let mut places = Vec::new();
                 for part in [0.0, 0.5, 1.0] {
-                    batch.draw(part, &mut places, |p| (p.position, p.size * 0.5));
+                    let stretch = match batch.emitter().look.facing {
+                        Facing::Velocity { stretch } => stretch,
+                        _ => 0.0,
+                    };
+                    batch.draw(part, &mut places, |p| {
+                        let long = p.velocity.length() * stretch;
+                        (p.position, (p.size + long) * 0.5)
+                    });
                     batch.trails(part, &mut places, &mut Vec::new(), |p| (p.position, 0.0));
                 }
                 for (at, size) in places {
