@@ -285,6 +285,11 @@ impl View3d {
             return;
         };
         let mut output = output.borrow_mut();
+        if output.context().lost().is_some() {
+            // The interface gets a new device, and the picture comes with it.
+            ctx.request_repaint();
+            return;
+        }
         if let Err(error) = self.try_draw(ctx, &mut output, screen, size) {
             if let Some(mut stage) = self.stage.take() {
                 stage.close(&mut output);
