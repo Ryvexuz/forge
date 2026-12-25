@@ -268,6 +268,11 @@ impl Bodies {
         Ok(())
     }
 
+    /// Walks a character along the ground. Falling and jumping go on as before.
+    pub fn walk(&mut self, id: EntityId, velocity: Vec3) -> Result<(), String> {
+        self.physics.walk(id, velocity).map_err(|e| e.to_string())
+    }
+
     /// The nearest solid thing.
     pub fn raycast(&self, ray: Ray, ignore: &[EntityId]) -> Option<RayHit> {
         let filter = QueryFilter {

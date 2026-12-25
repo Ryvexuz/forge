@@ -37,6 +37,7 @@ mod sound;
 mod speaker;
 mod state;
 mod stream;
+mod walk;
 mod window;
 
 pub use bank::{
@@ -65,4 +66,5 @@ pub use sound::{SoundCommand, Voice};
 pub use speaker::Speaker;
 pub use state::{STEP, TERRAIN_ENTITY, World};
 pub use stream::PartsReport;
+pub use walk::{GoalTo, NavDrawing, NavPreview, WalkGoal};
 pub use window::play;

@@ -947,7 +947,14 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             asset: "door.glb".into(),
             animation: None,
         }),
-        collider: Some(Collider::new(Shape::Sphere { radius: 1.0 }, Body::Static)),
+        // A walker needs a collider that it or its own speed moves, and that fits its size.
+        collider: Some(Collider::new(
+            Shape::Capsule {
+                radius: 0.3,
+                height: 1.8,
+            },
+            Body::Kinematic,
+        )),
         light: Some(Light {
             kind: LightKind::Point { range: 3.0 },
             color: [1.0; 3],
@@ -971,6 +978,17 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             far: 100.0,
             active: false,
         }),
+        walker: Some(Walker::new(2.0)),
+        nav_link: Some(NavLink {
+            end: [1.0, 0.0, 0.0],
+            one_way: false,
+            area: None,
+            cost: 0.0,
+        }),
+        nav_volume: Some(NavVolume {
+            size: [2.0; 3],
+            area: None,
+        }),
         spawn: Some("player".into()),
         script: Some(Script {
             asset: "door.luau".into(),
@@ -984,6 +1002,14 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         (full, Components::default()),
     ] {
         let mut level = LevelDocument::new("Copies");
+        level.world.navigation = vec![NavSize {
+            name: None,
+            radius: 0.4,
+            height: 1.8,
+            climb: 0.35,
+            slope: 50.0,
+            cell: None,
+        }];
         for (kind, path) in [
             (AssetKind::Model, "door.glb"),
             (AssetKind::Effect, "fire.bsfx"),

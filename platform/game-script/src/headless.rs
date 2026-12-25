@@ -24,11 +24,14 @@ use crate::host::{
     LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
     ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
+use crate::nav::NavHost;
 use crate::net::{Call, CallTarget, PlayerId, Side};
 use crate::runtime::{Contact, ContactKind, Event, ScriptRuntime};
 use crate::shared::ScriptLimits;
 use crate::space::{place, scaled, unplace};
 use crate::value::ScriptValue;
+
+mod nav;
 
 /// Length of a fixed step in seconds.
 pub const STEP: f64 = 1.0 / 60.0;
@@ -122,6 +125,7 @@ pub struct World {
     /// Calls to other computers, with whether they have to arrive.
     pub sent: Vec<(Call, CallTarget, bool)>,
     next_local: EntityId,
+    walks: nav::Walks,
 }
 
 /// Levels, scripts and the state of one running game.
@@ -280,6 +284,7 @@ impl HeadlessGame {
                     .control(&mut self.world, id, (time, STEP), false);
             }
         }
+        self.world.walk(STEP as f32);
         let contacts = self.world.simulate(STEP as f32);
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
         self.scripts.frame_update(&mut self.world, STEP);
@@ -454,6 +459,7 @@ impl World {
             owners: BTreeMap::new(),
             sent: Vec::new(),
             next_local: FIRST_LOCAL_ID,
+            walks: nav::Walks::default(),
         }
     }
 
@@ -679,6 +685,10 @@ impl World {
 }
 
 impl GameHost for World {
+    fn navigation(&mut self) -> Option<&mut dyn NavHost> {
+        Some(self)
+    }
+
     fn side(&self) -> Side {
         self.side
     }
@@ -848,6 +858,7 @@ impl GameHost for World {
     fn destroy(&mut self, entity: EntityId) {
         for id in self.subtree(entity) {
             self.things.remove(&id);
+            self.walks.forget(id);
             self.animations.remove(&id);
             self.graph_values.retain(|(entity, _), _| *entity != id);
             self.shapes.retain(|(entity, _), _| *entity != id);

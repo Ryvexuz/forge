@@ -4,10 +4,12 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use foundation::vec::DVec3;
+use foundation::vec::Vec3;
 use game_editor::session::Session;
 use level_screen::{Editor, LevelScreen, Request, ScreenOutput};
 use live_link::level_document::{
-    Animation, Body, Collider, Components, Effect, Entity, LevelDocument, LightKind, Shape, Terrain,
+    Animation, Body, Collider, Components, Content, Effect, Entity, LevelDocument, LightKind,
+    Shape, Terrain,
 };
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
@@ -955,4 +957,139 @@ fn a_menu_is_made_and_put_into_the_level_for_scripts() {
 
     h.click(Role::Button, "Remove menu.bsui");
     assert_eq!(level(&h).assets.len(), files);
+}
+
+/// Turns the surfaces on or off, as from the menu.
+fn navigation(h: &mut Screen) {
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItemCheckBox, "Navigation");
+}
+
+/// Shows the properties that match, or all for nothing.
+fn filter(h: &mut Screen, words: &str) {
+    let at = h.find(Role::TextInput, "Filter properties").rect.center();
+    h.double_click_at(at);
+    h.key_with(ctrl(), Key::A);
+    h.key(Key::Backspace);
+    h.type_text(words);
+    h.settle();
+}
+
+/// Lets frames pass until the surfaces that show are as new as the level.
+fn surfaces(h: &mut Screen) {
+    h.frame();
+    until(h, "the surfaces", |h| {
+        matches!(h.state.screen.navigation(), Some((_, false)))
+    });
+}
+
+/// Whether there is floor to walk on over a place, as the view shows it.
+fn floor(h: &Screen, x: f32, z: f32) -> bool {
+    let (shown, _) = h.state.screen.navigation().expect("surfaces show");
+    shown.drawing.triangles.iter().any(|&([a, b, c], _)| {
+        let side = |p: Vec3, q: Vec3| (q.x - p.x) * (z - p.z) - (q.z - p.z) * (x - p.x);
+        let sides = [side(a, b), side(b, c), side(c, a)];
+        let inside = sides.iter().all(|&s| s >= 0.0) || sides.iter().all(|&s| s <= 0.0);
+        inside && a.y < 0.5
+    })
+}
+
+fn yard() -> LevelDocument {
+    let mut level = LevelDocument::new("Yard");
+    level.terrain = Some(Terrain::flat(20.0));
+    let guard = Entity::new("Guard", Default::default());
+    level.entities.insert(1, guard.at([-3.0, 0.9, 0.0]));
+    let mut wall = Entity::new("Wall", Default::default()).at([3.0, 1.5, 0.0]);
+    let Content::Own(parts) = &mut wall.content else {
+        unreachable!()
+    };
+    parts.collider = Some(Collider::new(Shape::Box([2.0, 3.0, 2.0]), Body::Static));
+    level.entities.insert(2, wall);
+    level
+}
+
+#[test]
+fn a_walker_is_made_and_set_and_its_surface_follows_the_walls() {
+    let folder = Folder::new("navigation");
+    let mut h = new(&folder, yard());
+    h.click(Role::TreeItem, "Guard");
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Walker");
+    let editor = &h.state.screen.session().editor;
+    assert_eq!(editor.walker(1).unwrap().speed, 3.5);
+    assert_eq!(level(&h).world.navigation.len(), 1);
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+
+    fill(&mut h, Role::SpinButton, "Speed", "5");
+    assert_eq!(
+        h.state.screen.session().editor.walker(1).unwrap().speed,
+        5.0
+    );
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(
+        h.state.screen.session().editor.walker(1).unwrap().speed,
+        3.5
+    );
+    // Adding it was one step, the level's navigation with it.
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(h.state.screen.session().editor.walker(1), None);
+    assert!(level(&h).world.navigation.is_empty());
+    h.key_with(ctrl() | Modifiers::SHIFT, Key::Z);
+    assert!(h.state.screen.session().editor.walker(1).is_some());
+
+    assert!(h.state.screen.navigation().is_none());
+    navigation(&mut h);
+    surfaces(&mut h);
+    assert!(floor(&h, 0.0, 0.0));
+    assert!(!floor(&h, 3.0, 0.0), "no floor inside the wall");
+
+    h.click(Role::TreeItem, "Wall");
+    fill(&mut h, Role::SpinButton, "Position X", "-6");
+    surfaces(&mut h);
+    assert!(floor(&h, 3.0, 0.0) && !floor(&h, -6.0, 0.0));
+    h.key_with(ctrl(), Key::Z);
+    surfaces(&mut h);
+    assert!(!floor(&h, 3.0, 0.0) && floor(&h, -6.0, 0.0));
+    navigation(&mut h);
+    assert!(h.state.screen.navigation().is_none());
+}
+
+#[test]
+fn links_volumes_and_area_types_are_made_and_set() {
+    let folder = Folder::new("links");
+    let mut h = new(&folder, yard());
+    pick_menu(&mut h, "Create", "Nav Volume");
+    let id = chosen(&h)[0];
+    assert_eq!(level(&h).world.navigation.len(), 1);
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+
+    // An area type of the level, then the volume is of it.
+    h.state.screen.session_mut().editor.select([]);
+    h.settle();
+    // The settings of the level's navigation are below its sky and fog.
+    filter(&mut h, "area");
+    fill(&mut h, Role::TextInput, "New area type", "mud");
+    assert_eq!(level(&h).world.nav_areas.get("mud"), Some(&1.0));
+    fill(&mut h, Role::SpinButton, "Cost of mud", "4");
+    assert_eq!(level(&h).world.nav_areas.get("mud"), Some(&4.0));
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+    filter(&mut h, "radius");
+    fill(&mut h, Role::SpinButton, "Radius", "0.3");
+    assert_eq!(level(&h).world.navigation[0].radius, 0.3);
+    filter(&mut h, "");
+    h.click(Role::TreeItem, "Nav Volume");
+    h.click(Role::ComboBox, "Ground inside");
+    h.click(Role::ListBoxOption, "mud");
+    let editor = &h.state.screen.session().editor;
+    assert_eq!(editor.nav_volume(id).unwrap().area.as_deref(), Some("mud"));
+
+    pick_menu(&mut h, "Create", "Nav Link");
+    let link = chosen(&h)[0];
+    fill(&mut h, Role::SpinButton, "Leads to X", "3");
+    let editor = &h.state.screen.session().editor;
+    assert_eq!(editor.nav_link(link).unwrap().end, [3.0, 0.0, 0.0]);
+    h.click(Role::CheckBox, "One way");
+    let editor = &h.state.screen.session().editor;
+    assert!(editor.nav_link(link).unwrap().one_way);
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
 }

@@ -449,7 +449,7 @@ fn effects_burn_in_the_level_while_it_is_edited() {
     assert!(moved > 50, "it goes on, but only {moved} pixels differ");
 
     // Time can stand still. The particles stay, and nothing is drawn again.
-    window.keys = vec![Key::P];
+    window.keys = vec![Key::V];
     let still = window.settled();
     assert_eq!(changed(&still, &window.settled()), 0);
     assert!(window.screen.burning().count() > 20);
@@ -486,4 +486,48 @@ fn a_menu_shows_in_its_panel() {
         assert!(drawn > 5000, "{name}: only {drawn} pixels differ");
         assert_eq!(changed(&shown, &window.settled()), 0, "{name} stands still");
     }
+}
+
+#[test]
+fn the_walkable_surfaces_show_over_the_picture() {
+    let _gpu = serial();
+    let folder = Folder::new("stage-navigation");
+    let mut window = Window::open(&folder);
+    let editor = &mut window.screen.session_mut().editor;
+    let volume = editor.add_volume(Vec3::new(-3.0, 0.0, 4.0)).unwrap();
+    editor
+        .edit("Area", |tx| {
+            tx.world().nav_areas.insert("mud".to_owned(), 4.0);
+            Ok(())
+        })
+        .unwrap();
+    editor
+        .change_components("Area", None, &[volume], |_, parts| {
+            if let Some(volume) = &mut parts.nav_volume {
+                volume.area = Some("mud".to_owned());
+            }
+        })
+        .unwrap();
+    editor.add_volume(Vec3::new(3.0, 0.0, 4.0)).unwrap();
+    let link = editor.add_link(Vec3::new(-2.0, 0.0, 7.0)).unwrap();
+    let end = editor.link_end(link).unwrap() + DVec3::new(2.0, 0.0, 0.0);
+    editor.set_link_end(link, end, 1).unwrap();
+    let plain = window.settled();
+
+    window.keys = vec![Key::P];
+    window.frame();
+    while !matches!(window.screen.navigation(), Some((_, false))) {
+        std::thread::sleep(Duration::from_millis(5));
+        window.frame();
+    }
+    let shown = window.settled();
+    keep(&shown, "navigation");
+    let (surfaces, _) = window.screen.navigation().expect("surfaces show");
+    assert_eq!(surfaces.problem, None);
+    assert!(!surfaces.drawing.triangles.is_empty());
+    assert!(changed(&plain, &shown) > 5_000);
+
+    window.keys = vec![Key::P];
+    let gone = window.settled();
+    assert!(changed(&plain, &gone) < 200, "only the menus differ");
 }

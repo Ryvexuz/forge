@@ -13,6 +13,7 @@ use crate::api::{entity, entity_or_nil, from_lua, kind, to_lua, vector};
 use crate::fault::{Fault, FaultKind};
 use crate::host::{EntityId, GameHost, LogLevel, ScriptBinding};
 use crate::interface::Handler;
+use crate::nav::WalkEvent;
 use crate::net::{self, Audience, Call, NetDeclaration, PlayerId};
 use crate::shared::{Action, Loading, Phase, ScriptLimits, Shared, Timer};
 use crate::value::ScriptValue;
@@ -661,6 +662,7 @@ impl ScriptRuntime {
             }
         }
         self.deliver_contacts(contacts);
+        self.deliver_walk_events();
         self.run_calls(true);
         self.use_screens();
         self.deliver_events(events);
@@ -849,6 +851,38 @@ impl ScriptRuntime {
             Ok(loaded) => self.install(id, loaded),
             Err(fault) => self.stop(id, fault),
         }
+    }
+
+    /// Hooks of walkers that arrived, cannot, or stand at a link.
+    fn deliver_walk_events(&mut self) {
+        let events = self
+            .shared
+            .host(|host| host.navigation().map(|nav| nav.take_walk_events()));
+        let Ok(Some(events)) = events else {
+            return;
+        };
+        for (id, event) in events {
+            match event {
+                WalkEvent::Arrived => {
+                    self.call_hook(id, Phase::Step, "on_arrived", |_| Ok(()));
+                }
+                WalkEvent::Unreachable => {
+                    self.call_hook(id, Phase::Step, "on_unreachable", |_| Ok(()));
+                }
+                WalkEvent::Link { from, to } => {
+                    self.call_hook(id, Phase::Step, "on_link", |_| {
+                        Ok((vector(from), vector(to)))
+                    });
+                }
+            }
+        }
+    }
+
+    /// Whether the script of the entity runs and has the hook `name`.
+    pub fn has_hook(&self, entity: EntityId, name: &str) -> bool {
+        self.instances
+            .get(&entity)
+            .is_some_and(|instance| !instance.stopped && instance.hooks.get(name).is_some())
     }
 
     fn deliver_contacts(&mut self, contacts: &[Contact]) {

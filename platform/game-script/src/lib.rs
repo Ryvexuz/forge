@@ -12,6 +12,7 @@ mod fault;
 pub mod headless;
 mod host;
 mod interface;
+mod nav;
 mod net;
 mod runtime;
 mod shared;
@@ -25,6 +26,7 @@ pub use host::{
     LevelRequest, LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit,
     ScreenOptions, ScreenPlace, ScreenText, ScriptBinding, SoundRequest, Spawned, StingerRequest,
 };
+pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
 pub use runtime::{Contact, ContactKind, Event, KeptScript, ReloadReport, ScriptRuntime};
 pub use shared::ScriptLimits;

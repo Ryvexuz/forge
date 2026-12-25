@@ -204,14 +204,26 @@ impl Override {
             sound: _,
             reverb: _,
             camera: _,
+            walker: _,
+            nav_link: _,
+            nav_volume: _,
             spawn: _,
             script: _,
             tags: _,
             properties: _,
         } = wanted;
         whole!(
-            model Model, collider Collider, light Light, effect Effect, sound Sound,
-            reverb Reverb, camera Camera, spawn Spawn
+            model Model,
+            collider Collider,
+            light Light,
+            effect Effect,
+            sound Sound,
+            reverb Reverb,
+            camera Camera,
+            walker Walker,
+            nav_link NavLink,
+            nav_volume NavVolume,
+            spawn Spawn
         );
 
         self.params.clear();
@@ -246,7 +258,7 @@ impl Override {
         self.set = set;
     }
 
-    fn apply(&self, transform: &mut Transform, components: &mut Components) {
+    pub(super) fn apply(&self, transform: &mut Transform, components: &mut Components) {
         if let Some(position) = self.position {
             transform.translation = Vec3::from_array(position);
         }
@@ -272,6 +284,9 @@ impl Override {
         replace(&mut components.sound, &set.sound);
         replace(&mut components.reverb, &set.reverb);
         replace(&mut components.camera, &set.camera);
+        replace(&mut components.walker, &set.walker);
+        replace(&mut components.nav_link, &set.nav_link);
+        replace(&mut components.nav_volume, &set.nav_volume);
         replace(&mut components.spawn, &set.spawn);
         replace(&mut components.script, &set.script);
         components.tags.extend(set.tags.iter().cloned());
@@ -292,6 +307,9 @@ impl Components {
             ComponentKind::Sound => self.sound = None,
             ComponentKind::Reverb => self.reverb = None,
             ComponentKind::Camera => self.camera = None,
+            ComponentKind::Walker => self.walker = None,
+            ComponentKind::NavLink => self.nav_link = None,
+            ComponentKind::NavVolume => self.nav_volume = None,
             ComponentKind::Spawn => self.spawn = None,
             ComponentKind::Script => self.script = None,
             ComponentKind::Tags => self.tags.clear(),

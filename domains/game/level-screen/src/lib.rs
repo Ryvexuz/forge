@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use foundation::vec::{DVec3, Vec3};
 use game_editor::level_edit::{EditError, Viewport};
-use game_editor::session::Session;
+use game_editor::session::{NavShown, Session};
 use game_runtime::world::Game;
 use game_script::LogLevel;
 use live_link::level_document::{
@@ -35,6 +35,7 @@ mod graphs;
 mod ground;
 mod inspector;
 mod messages;
+mod navigation;
 mod outline;
 mod playing;
 mod stage;
@@ -357,6 +358,12 @@ impl LevelScreen {
         self.changes
     }
 
+    /// The walkable surfaces that show over the 3D view, and whether they are older than the
+    /// level.
+    pub fn navigation(&self) -> Option<(&NavShown, bool)> {
+        self.view.navigation.shown()
+    }
+
     /// The animation graph that shows.
     pub fn graph(&self) -> Option<&graph_screen::GraphScreen> {
         self.beside.showing.iter().find_map(|path| {
@@ -640,6 +647,7 @@ impl LevelScreen {
             ("grid", Some(view.grid)),
             ("colliders", Some(view.all_colliders)),
             ("effects", Some(burning.moves)),
+            ("navigation", Some(view.navigation.on)),
         ] {
             set(id, true, checked);
         }
@@ -874,6 +882,14 @@ impl LevelScreen {
                     problem: None,
                 });
             }
+            "add_nav_link" | "add_nav_volume" => {
+                let at = Vec3::from(self.viewport.camera.pivot);
+                if id == "add_nav_link" {
+                    editor.add_link(at)?;
+                } else {
+                    editor.add_volume(at)?;
+                }
+            }
             _ if id.starts_with("add_") => {
                 let mut entity = new_object(id);
                 entity.transform.translation = Vec3::from(self.viewport.camera.pivot);
@@ -905,6 +921,7 @@ impl LevelScreen {
             "grid" => self.view.grid ^= true,
             "colliders" => self.view.all_colliders ^= true,
             "effects" => self.burning.moves ^= true,
+            "navigation" => self.view.navigation.on ^= true,
             "flat" => self.viewport.camera.orthographic ^= true,
             "frame" => {
                 let shapes = self.session.shapes();
@@ -1030,6 +1047,7 @@ impl LevelScreen {
                 self.told = false;
                 self.outline.reset();
                 self.inspector.reset();
+                self.view.navigation.reset();
                 self.report(done);
             }
         }

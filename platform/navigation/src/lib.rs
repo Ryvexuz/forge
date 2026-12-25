@@ -28,6 +28,7 @@
 //!     ],
 //!     triangles: vec![[0, 1, 2], [0, 2, 3]],
 //!     areas: Vec::new(),
+//!     solid: false,
 //! };
 //! let mut mesh = NavMesh::new(AgentShape::default(), BuildSettings::default()).unwrap();
 //! mesh.set_source(1, Arc::new(floor)).unwrap();
@@ -54,7 +55,7 @@ mod types;
 mod workers;
 
 pub use crowd::{AgentParams, AgentState, Crowd, CrowdSettings, Status};
-pub use mesh::{BuildReport, NavMesh};
+pub use mesh::{BuildReport, BuiltTile, NavMesh, TileJob};
 pub use path::{Hop, NavPoint, Path, PathError, PathPoint, Step, Wall};
 pub use tile::PolyRef;
 pub use types::*;

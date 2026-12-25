@@ -13,9 +13,14 @@ example.
 A game calls, in every fixed step: move the sources that changed, `rebuild_some`, `set_state` for
 every agent, `Crowd::step`, then gives each body its `state(id).wanted`.
 
+To build beside the game, `take_jobs` takes waiting tiles out as `TileJob`s that any thread can
+`build`, and `install_built` puts them in. Until a tile is back, another change to it waits.
+
 ## What to know
 
 - Triangles count counter-clockwise seen from their front. Only fronts that face up are walked on.
+- Faces alone leave the inside of a closed body open, so that a high enough box has ground within
+  it. Mark such a source `solid` if it is a convex body, and nothing walks inside it.
 - The surface keeps the agent's radius away from walls, and one voxel more from a drop. Widths are
   exact to `cell_size`, steps to `cell_height`.
 - A path is the shortest line through the polygons the search chose, which is not always the
@@ -26,9 +31,8 @@ every agent, `Crowd::step`, then gives each body its `state(id).wanted`.
 
 ## What it does not do
 
-Jump and drop links are placed by hand, and a link is a point, with no width. There is no drawing
-of the surface in an editor, no building in the background, no flying or swimming agents and no
-surface that moves with a platform. Avoidance is ORCA only, without quality levels or formations.
+Jump and drop links are placed by hand, and a link is a point, with no width. There are no flying
+or swimming agents and no surface that moves with a platform. Avoidance is ORCA only, without quality levels or formations.
 
 ## Measured
 

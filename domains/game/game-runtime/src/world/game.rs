@@ -59,6 +59,9 @@ pub struct GameOptions {
     /// still being read, as somebody who plays wants it. Without it the game waits for them, so
     /// that it does not depend on how fast the computer is.
     pub smooth: bool,
+    /// Threads that build navigation surfaces and lead walkers. The game is the same with any
+    /// number.
+    pub walk_threads: usize,
 }
 
 impl Default for GameOptions {
@@ -69,6 +72,8 @@ impl Default for GameOptions {
             saves: Saves::in_memory(),
             role: Role::Alone,
             smooth: false,
+            walk_threads: std::thread::available_parallelism()
+                .map_or(1, |all| (all.get() / 3).clamp(1, 4)),
         }
     }
 }
@@ -117,6 +122,7 @@ impl Game {
             saves,
             role,
             smooth,
+            walk_threads,
         } = options;
         let files = Arc::new(project.files());
         let linked = !matches!(role, Role::Alone);
@@ -146,6 +152,7 @@ impl Game {
             crew: Arc::default(),
             smooth,
             seed,
+            walk_threads,
         };
         let (world, scripts) = World::new(level.clone(), setup)?;
         let mut game = Self {
@@ -380,10 +387,13 @@ impl Game {
 
     /// Returns whether there was a step. There is none while something near is still being read.
     fn try_step(&mut self) -> Result<bool, String> {
+        self.world.walk_observe();
         if let Line::Client(client) = &mut self.line {
             let rest = self.rest;
             client.step(&mut self.world, &mut self.scripts, rest)?;
             self.step_graphs()?;
+            // Only for walkers that this computer alone has.
+            self.world.walk_step(&self.scripts)?;
             self.world.step_feet();
             self.world.step_effects();
             self.use_screens();
@@ -412,6 +422,8 @@ impl Game {
         self.world.party.acting = Acting::Here;
         let contacts = self.world.simulate()?;
         self.step_graphs()?;
+        // After the graphs, so that what scripts say in this step goes before what walkers do.
+        self.world.walk_step(&self.scripts)?;
         self.world.step_feet();
         self.world.step_effects();
         self.use_screens();

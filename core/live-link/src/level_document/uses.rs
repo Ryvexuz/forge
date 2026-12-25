@@ -56,6 +56,9 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
         camera: _,
         spawn: _,
         script,
+        walker: _,
+        nav_link: _,
+        nav_volume: _,
         tags: _,
         properties,
     } = components;

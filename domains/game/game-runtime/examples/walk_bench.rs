@@ -1,0 +1,302 @@
+//! Walkers in a generated level of rooms and doorways, each going from one place to another:
+//! `cargo run --release -p game-runtime --example walk_bench -- [OPTIONS]`
+//!
+//! - `--walkers 200`, `--size 128` (metres), `--seconds 30` of the game
+//! - `--ground` stands the rooms on hills made as terrain
+//! - `--parts 64` loads the world in parts of so many metres, crossed by a runner at 8 m/s
+//! - `--played` runs as a played game does: real time passes and surfaces are built beside it.
+//!   Without it steps follow one another and each waits for its surfaces.
+//! - `--still` leaves out navigation, which tells what everything else costs
+//! - `--driven` leaves out navigation too, and scripts move the characters back and forth, which
+//!   tells what moving them costs
+//! - `--threads 4` for the surfaces and the walkers
+
+use std::error::Error;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use game_runtime::world::{Game, GameOptions, Project, STEP};
+use game_script::{GameHost as _, NavHost as _, Walking};
+use live_link::level_document::{Asset, AssetKind};
+
+/// Goes somewhere near, and from there somewhere else.
+const WANDERER: &str = "
+local function again()
+    local to = nav.random_point(entity.position, 30)
+    if to then entity:walk_to(to) end
+end
+function on_arrived() again() end
+function on_unreachable() again() end
+function fixed_update(dt)
+    if entity.walking == 'idle' then again() end
+end
+";
+
+const RUNNER: &str = "
+function control(dt)
+    entity.velocity = vector.create(8, entity.velocity.y, 0)
+end
+";
+
+/// Walks without looking where it goes.
+const DRIVEN: &str = "
+local turn = math.random() * 6.28
+local way = vector.create(math.cos(turn) * 3, 0, math.sin(turn) * 3)
+local steps = 0
+function fixed_update(dt)
+    steps += 1
+    if steps % 120 == 0 then way = -way end
+    entity.velocity = vector.create(way.x, entity.velocity.y, way.z)
+end
+";
+
+const ROOM: f32 = 16.0;
+
+struct Options {
+    walkers: usize,
+    size: f32,
+    seconds: f64,
+    parts: Option<f32>,
+    ground: bool,
+    played: bool,
+    still: bool,
+    driven: bool,
+    threads: Option<usize>,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut options = Options {
+        walkers: 200,
+        size: 128.0,
+        seconds: 30.0,
+        parts: None,
+        ground: false,
+        played: false,
+        still: false,
+        driven: false,
+        threads: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{arg} needs a number"));
+        match arg.as_str() {
+            "--walkers" => options.walkers = value()?.parse()?,
+            "--size" => options.size = value()?.parse()?,
+            "--seconds" => options.seconds = value()?.parse()?,
+            "--parts" => options.parts = Some(value()?.parse()?),
+            "--threads" => options.threads = Some(value()?.parse()?),
+            "--ground" => options.ground = true,
+            "--played" => options.played = true,
+            "--still" => options.still = true,
+            "--driven" => options.driven = true,
+            _ => return Err(format!("`{arg}` is not known").into()),
+        }
+    }
+    let folder = std::env::temp_dir().join(format!("forge-walk-bench-{}", std::process::id()));
+    let result = make(&folder, &options).and_then(|level| run(&level, &options));
+    fs::remove_dir_all(&folder)?;
+    result
+}
+
+fn run(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
+    let mut settings = GameOptions {
+        smooth: options.played,
+        ..GameOptions::default()
+    };
+    if let Some(threads) = options.threads {
+        settings.walk_threads = threads;
+    }
+    println!("threads for walking: {}", settings.walk_threads);
+    let start = Instant::now();
+    let mut game = Game::new(Project::open(level)?, settings)?;
+    println!("level is there: {:.2} s", start.elapsed().as_secs_f64());
+
+    let count = (options.seconds / STEP).round() as usize;
+    let mut times = Vec::with_capacity(count);
+    let begin = Instant::now();
+    let mut most_walking = 0;
+    while times.len() < count {
+        let frame = Instant::now();
+        let steps = if options.played {
+            game.frame(STEP)?
+        } else {
+            game.step()?;
+            1
+        };
+        let time = frame.elapsed().as_secs_f64() * 1000.0;
+        if steps > 0 {
+            times.push(time);
+        }
+        if options.played {
+            let due = Duration::from_secs_f64(times.len() as f64 * STEP);
+            std::thread::sleep(
+                due.saturating_sub(begin.elapsed())
+                    .max(Duration::from_millis(1)),
+            );
+        }
+        if times.len() % 60 == 0 {
+            most_walking = most_walking.max(walking(&game));
+        }
+    }
+    if let Some(fault) = game.take_faults().first() {
+        return Err(fault.to_string().into());
+    }
+    let slow = times.iter().filter(|ms| **ms > 2.0).count();
+    let first = times.first().copied().unwrap_or_default();
+    let mean = times.iter().sum::<f64>() / times.len().max(1) as f64;
+    times.sort_by(f64::total_cmp);
+    let at = |part: f64| times[((times.len() - 1) as f64 * part) as usize];
+    println!(
+        "step: mean {mean:.3} ms, median {:.3} ms, 99% {:.3} ms, longest {:.3} ms, \
+         first {first:.3} ms, {slow} of {} over 2 ms",
+        at(0.5),
+        at(0.99),
+        at(1.0),
+        times.len()
+    );
+    println!(
+        "walking at once: {most_walking} of {}, checksum {:016x}",
+        options.walkers,
+        game.checksum()
+    );
+    Ok(())
+}
+
+fn walking(game: &Game) -> usize {
+    let world = game.world();
+    let walks = |id: &u64| matches!(world.walking(*id), Walking::Walking | Walking::OnLink);
+    let walkers = world.find_by_tag("walker");
+    walkers.iter().filter(|id| walks(id)).count()
+}
+
+// ---------------------------------------------------------------- the world
+
+fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
+    fs::create_dir_all(folder.join("levels"))?;
+    let size = options.size;
+    let mut text = "BSLEVEL 2\nlevel \"Rooms\"\n".to_owned();
+    let _ = writeln!(text, "world\n  size {size} 60 {size}");
+    let navigates = !options.still && !options.driven;
+    if navigates {
+        text += "  navigation radius 0.4 height 1.8 climb 0.35 slope 50\n";
+    }
+    if let Some(parts) = options.parts {
+        let _ = writeln!(text, "  parts {parts} far 0");
+    }
+    for (name, code) in [
+        ("wanderer", WANDERER),
+        ("driven", DRIVEN),
+        ("runner", RUNNER),
+    ] {
+        let file = format!("{name}.luau");
+        fs::write(folder.join(&file), code)?;
+        let asset = Asset::from_file(folder, AssetKind::Script, &file)?;
+        let _ = write!(
+            text,
+            "asset {name} {} \"{file}\"\n  sha256 {}\n  bytes {}\n",
+            AssetKind::Script.as_str(),
+            asset.sha256,
+            asset.bytes
+        );
+    }
+    let edge = size / 2.0;
+    let height = |x: f32, z: f32| {
+        if options.ground {
+            (x / 9.0).sin() * (z / 9.0).cos()
+        } else {
+            0.0
+        }
+    };
+    if options.ground {
+        let along = (size as usize).next_power_of_two() + 1;
+        let _ = writeln!(text, "terrain\n  size {size}\n  heights {along} {along}");
+        for row in 0..along {
+            let z = row as f32 / (along - 1) as f32 * size - edge;
+            let _ = write!(text, "  row {row}");
+            for column in 0..along {
+                let x = column as f32 / (along - 1) as f32 * size - edge;
+                let _ = write!(text, " {:.3}", height(x, z));
+            }
+            text += "\n";
+        }
+    } else {
+        let _ = write!(
+            text,
+            "entity 1 \"Floor\"\n  position 0 -0.5 0\n  always\n  collider box {size} 1 {size} static\n"
+        );
+    }
+    let mut id = 10;
+    let mut add = |text: &mut String, body: String| {
+        let _ = write!(text, "entity {id} \"Thing {id}\"\n{body}");
+        id += 1;
+    };
+    // Walls between the rooms, each with a doorway of 3 m in its middle.
+    let rooms = (size / ROOM) as usize;
+    let half = (ROOM - 3.0) / 2.0;
+    for line in 1..rooms {
+        let across = line as f32 * ROOM - edge;
+        for room in 0..rooms {
+            let from = room as f32 * ROOM - edge;
+            for middle in [from + half / 2.0, from + ROOM - half / 2.0] {
+                for (x, z, wide, deep) in [(across, middle, 0.4, half), (middle, across, half, 0.4)]
+                {
+                    let y = height(x, z) + 1.0;
+                    add(
+                        &mut text,
+                        format!(
+                            "  position {x} {y:.3} {z}\n  collider box {wide} 4 {deep} static\n"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    // In rows through every room, away from its walls.
+    let mut placed = 0;
+    for turn in 0.. {
+        for room in 0..rooms * rooms {
+            if placed == options.walkers {
+                break;
+            }
+            let x = (room % rooms) as f32 * ROOM - edge + 2.0 + (turn % 9) as f32 * 1.5;
+            let z = (room / rooms) as f32 * ROOM - edge + 2.0 + (turn / 9) as f32 * 1.5;
+            let y = height(x, z) + 0.1;
+            let walk = if options.still {
+                ""
+            } else if options.driven {
+                "  script driven\n"
+            } else {
+                "  walker speed 3\n  script wanderer\n"
+            };
+            add(
+                &mut text,
+                format!(
+                    "  position {x} {y:.3} {z}\n  \
+                     collider capsule 0.3 1.8 character 70 offset 0 0.9 0\n  tags walker\n{walk}"
+                ),
+            );
+            placed += 1;
+        }
+        if placed == options.walkers {
+            break;
+        }
+    }
+    if options.parts.is_some() {
+        // The doorways of the middle row are on its way.
+        let z = (rooms / 2) as f32 * ROOM - edge + ROOM / 2.0;
+        let from = -edge + 4.0;
+        let y = height(from, z) + 0.1;
+        let _ = write!(
+            text,
+            "entity 2 \"Runner\"\n  position {from} {y:.3} {z}\n  always\n  script runner\n  \
+             collider capsule 0.4 1.8 character 70 offset 0 0.9 0\n\
+             entity 3 \"Eye\"\n  parent 2\n  position 0 1.7 0\n  \
+             camera fov 60 near 0.1 far 200 active\n"
+        );
+    }
+    let level = folder.join("levels/rooms.bslevel");
+    fs::write(&level, text)?;
+    Ok(level)
+}

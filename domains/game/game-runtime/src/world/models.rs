@@ -410,6 +410,12 @@ impl Animation {
         done
     }
 
+    /// Whether it has an animation graph with a value of this name.
+    pub fn has_value(&self, name: &str) -> bool {
+        let graph = self.graph.as_ref();
+        graph.is_some_and(|graph| graph.animator.graph().param(name).is_some())
+    }
+
     /// Gives the graph a value. It says what a graph has if the name or the type is wrong.
     pub fn set(&mut self, name: &str, value: GraphValue) -> Result<(), String> {
         let graph = self.graph.as_mut().ok_or("it has no animation graph")?;
