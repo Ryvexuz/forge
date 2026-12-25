@@ -662,6 +662,7 @@ impl ScriptRuntime {
             }
         }
         self.deliver_contacts(contacts);
+        self.deliver_breaks();
         self.deliver_walk_events();
         self.run_calls(true);
         self.use_screens();
@@ -850,6 +851,18 @@ impl ScriptRuntime {
         match loaded {
             Ok(loaded) => self.install(id, loaded),
             Err(fault) => self.stop(id, fault),
+        }
+    }
+
+    /// Tells scripts what came apart.
+    fn deliver_breaks(&mut self) {
+        let events = self
+            .shared
+            .host(|host| host.breaking().map(|host| host.take_breaks()));
+        for (id, event) in events.ok().flatten().unwrap_or_default() {
+            self.call_hook(id, Phase::Step, "on_break", |lua| {
+                crate::breaking::event(lua, &event)
+            });
         }
     }
 

@@ -1529,6 +1529,7 @@ dependencies = [
  "animation-core",
  "asset-db",
  "audio-device",
+ "destruction-kit",
  "foundation",
  "game-audio",
  "game-net",

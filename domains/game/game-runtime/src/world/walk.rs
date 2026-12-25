@@ -123,8 +123,9 @@ impl Thing {
     fn in_the_way(&self) -> bool {
         match &self.collider {
             Some(collider) => match collider.body {
-                Body::Dynamic { .. } | Body::Character { .. } => true,
-                Body::Kinematic => !self.ground,
+                Body::Character { .. } => true,
+                // What fell apart is ground where its parts lie.
+                Body::Dynamic { .. } | Body::Kinematic => !self.ground,
                 Body::Static | Body::Sensor => false,
             },
             None => false,
@@ -179,6 +180,8 @@ pub(super) struct Walk {
     things: BTreeMap<EntityId, Thing>,
     /// Kinematic things that moved and have not rested long enough.
     settling: BTreeSet<EntityId>,
+    /// What came apart, with its parts that are in the surfaces.
+    broken: BTreeMap<EntityId, Vec<u64>>,
     /// Side of a part of the level, for one that is loaded in parts.
     cell: Option<f32>,
     /// The parts whose terrain is in the surfaces.
@@ -560,6 +563,7 @@ impl World {
             return;
         }
         self.walk.settling.remove(&id);
+        self.walk.broken.remove(&id);
         if let Some(walker) = self.walk.walkers.remove(&id)
             && let Some(crowd) = &mut self.walk.crowd
         {
@@ -604,6 +608,11 @@ impl World {
                 continue;
             }
             thing.pose = at;
+            if let Some(parts) = self.walk.broken.get_mut(&id) {
+                // Looked at again soon, with all its parts.
+                parts.clear();
+                continue;
+            }
             let (link, volume) = (thing.link, thing.volume);
             let mut ground = None;
             if thing.kinematic() {
@@ -644,12 +653,43 @@ impl World {
         }
     }
 
+    /// Something came apart: from now on the surfaces have those of its parts that are at rest.
+    pub(super) fn walk_broken(&mut self, id: EntityId) {
+        if let Some(thing) = self.walk.things.get_mut(&id) {
+            thing.ground = true;
+            self.walk.settling.remove(&id);
+            self.walk.broken.entry(id).or_default();
+            if let Some(crowd) = &mut self.walk.crowd {
+                crowd.remove_obstacle(id);
+            }
+        }
+    }
+
+    /// Follows the parts of what is broken, now and then: most of them soon lie still.
+    fn walk_rubble(&mut self) {
+        if !self.walk.steps.is_multiple_of(LOOK_EVERY) {
+            return;
+        }
+        let mut changed = Vec::new();
+        for (&id, before) in &mut self.walk.broken {
+            let now = self.bodies.resting(id);
+            if *before != now {
+                changed.push((id, ground::rubble(&self.bodies.hulls(id, &now))));
+                *before = now;
+            }
+        }
+        for (id, geometry) in changed {
+            self.walk_change(Change::Source(id, Some(Arc::new(geometry))));
+        }
+    }
+
     /// One step of walking. What scripts say in this step comes after it and wins.
     pub(super) fn walk_step(&mut self, scripts: &ScriptRuntime) -> Result<(), String> {
         if self.walk.off() {
             return Ok(());
         }
         self.walk_settle();
+        self.walk_rubble();
         self.walk_load()?;
         self.walk_build()?;
         self.walk_obstacles();

@@ -34,6 +34,7 @@ mod mesh;
 mod pattern;
 pub mod quickhull;
 mod runtime;
+mod shells;
 mod stress;
 pub mod support_graph;
 mod triangulate;
@@ -44,6 +45,7 @@ pub use material::{Anchor, Breakable, Material};
 pub use mesh::{Mesh, MeshError, RepairReport};
 pub use pattern::{Axis, Pattern};
 pub use runtime::{BreakEvent, Cause, ClusterView, Destruction, Limits, SoundEvent};
+pub use shells::Shells;
 
 use foundation::vec::DVec3;
 

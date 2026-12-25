@@ -89,11 +89,11 @@ pub(crate) struct Surface {
 }
 
 /// Positions closer than this fraction of the mesh's size are one point.
-const WELD: f64 = 1e-6;
+pub(crate) const WELD: f64 = 1e-6;
 /// A hole this far from flat, as a fraction of its size, is still flat.
 const FLAT: f64 = 1e-3;
 
-fn wide(v: Vec3) -> DVec3 {
+pub(crate) fn wide(v: Vec3) -> DVec3 {
     DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z))
 }
 
@@ -107,7 +107,7 @@ pub(crate) fn size_of(points: &[DVec3]) -> f64 {
     (high - low).length()
 }
 
-fn check(mesh: &Mesh) -> Result<(), MeshError> {
+pub(crate) fn check(mesh: &Mesh) -> Result<(), MeshError> {
     let n = mesh.positions.len();
     if mesh.triangles.is_empty() || n == 0 {
         return Err(MeshError::Malformed("no triangles"));
@@ -135,7 +135,7 @@ fn check(mesh: &Mesh) -> Result<(), MeshError> {
 
 /// Merges positions within `tolerance` of each other. Returns the points and,
 /// for each input position, which point it became.
-fn weld(positions: &[Vec3], tolerance: f64) -> (Vec<DVec3>, Vec<u32>) {
+pub(crate) fn weld(positions: &[Vec3], tolerance: f64) -> (Vec<DVec3>, Vec<u32>) {
     let cell =
         |p: DVec3| [p.x, p.y, p.z].map(|v| (v / tolerance.max(f64::MIN_POSITIVE)).floor() as i64);
     let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();

@@ -688,8 +688,8 @@ impl World {
         });
     }
 
-    /// Point, normal from `a`, impulse and closing speed of the contact between
-    /// two colliders.
+    /// Point in the middle of the push, normal from `a`, impulse and closing
+    /// speed of the contact between two colliders.
     fn contact(
         &self,
         a: Id,
@@ -700,7 +700,7 @@ impl World {
         let Some(pair) = self.rapier.narrow_phase.contact_pair(first, second) else {
             return none;
         };
-        let Some((manifold, contact)) = pair.find_deepest_contact() else {
+        let Some((manifold, deepest)) = pair.find_deepest_contact() else {
             return none;
         };
         let place = |collider, sub: Option<&Pose>, local| {
@@ -710,9 +710,21 @@ impl World {
                 None => at * local,
             })
         };
+        // A box that lands flat hits with the middle of its face, not with
+        // the first of its corners.
+        let hits = manifold.points.iter().filter(|p| p.data.impulse > 0.0);
+        let total: f32 = hits.clone().map(|p| p.data.impulse).sum();
+        let (mut in_first, mut in_second) = (deepest.local_p1, deepest.local_p2);
+        if total > 0.0 {
+            (in_first, in_second) = (Vector::ZERO, Vector::ZERO);
+            for hit in hits {
+                in_first += hit.local_p1 * (hit.data.impulse / total);
+                in_second += hit.local_p2 * (hit.data.impulse / total);
+            }
+        }
         let (Some(p1), Some(p2)) = (
-            place(pair.collider1, manifold.subshape_pos1(), contact.local_p1),
-            place(pair.collider2, manifold.subshape_pos2(), contact.local_p2),
+            place(pair.collider1, manifold.subshape_pos1(), in_first),
+            place(pair.collider2, manifold.subshape_pos2(), in_second),
         ) else {
             return none;
         };

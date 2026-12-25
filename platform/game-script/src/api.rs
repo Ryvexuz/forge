@@ -60,7 +60,7 @@ pub(crate) fn vec3(what: &str, v: Vector) -> Result<Vec3> {
     fail(format_args!("{what} must be made of finite numbers"))
 }
 
-fn finite(what: &str, value: f64) -> Result<f32> {
+pub(crate) fn finite(what: &str, value: f64) -> Result<f32> {
     if (value as f32).is_finite() {
         return Ok(value as f32);
     }
@@ -361,7 +361,9 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
             s.change_transform(this.0, "scale", |t| t.scale = v)
         });
         crate::nav::entity_fields(r, shared);
+        crate::breaking::entity_fields(r, shared);
         crate::nav::entity_methods(r, shared);
+        crate::breaking::entity_methods(r, shared);
         let s = shared.clone();
         r.add_field_method_get("forward", move |_, this| {
             let t = s.transform_of(this.0)?;
@@ -720,6 +722,7 @@ fn world(lib: &Library<'_>) -> Result<()> {
         let reach = finite("the reach", reach.unwrap_or(0.0))?.max(0.0);
         s.host(|host| host.is_loaded(at, reach))
     })?;
+    crate::breaking::world(lib)?;
     lib.add("preload", |lua, s, prefab: String| {
         s.need_running("world.preload")?;
         s.charge(lua, 50)?;

@@ -121,13 +121,24 @@ impl Game {
         let settings = &world.level.document.world;
         let mut models = Vec::new();
         let mut lights = Vec::new();
+        let mut broken = world.bodies.pieces(part);
         for (entity, thing) in world.entities().iter() {
             let parts = &thing.components;
             if parts.model.is_none() && parts.light.is_none() {
                 continue;
             }
             let at = thing.drawn(part);
-            if let Some(model) = &parts.model {
+            if let Some((model, joints)) = broken.remove(&entity) {
+                models.push(ShownModel {
+                    entity,
+                    model,
+                    place: rows(Transform::IDENTITY),
+                    pose: Some(ShownPose {
+                        joints,
+                        shapes: Vec::new(),
+                    }),
+                });
+            } else if let Some(model) = &parts.model {
                 models.push(ShownModel {
                     entity,
                     model: &model.asset,

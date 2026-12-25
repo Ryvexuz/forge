@@ -10,11 +10,11 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
 use super::{
-    Animation, Asset, AssetKind, Body, Camera, Collider, ComponentKind, Components, Content,
-    Effect, Entity, Fog, GroundLayer, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light,
-    LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, NavLink,
-    NavSize, NavVolume, Override, Parts, Prefab, PrefabInstance, PrefabNode, ReverbShape,
-    ReverbZone, Script, Shape, Sound, Sun, Terrain, Value, Walker, WorldSettings,
+    Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Collider, ComponentKind,
+    Components, Content, Effect, Entity, Fog, GroundLayer, Held, LEVEL_DOCUMENT_HEADER, LayerMix,
+    LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE,
+    Model, NavLink, NavSize, NavVolume, Override, Parts, Prefab, PrefabInstance, PrefabNode,
+    ReverbShape, ReverbZone, Script, Shape, Sound, Sun, Terrain, Value, Walker, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -103,6 +103,9 @@ impl Writer {
         }
         if let Some(collider) = &c.collider {
             self.line(&collider_line(collider));
+        }
+        if let Some(breakable) = &c.breakable {
+            self.breakable(breakable);
         }
         if let Some(light) = &c.light {
             let mut line = match light.kind {
@@ -231,6 +234,41 @@ impl Writer {
             self.line(&format!("tags {}", tags.join(" ")));
         }
         self.values("property", &c.properties);
+    }
+
+    fn breakable(&mut self, b: &Breakable) {
+        let mut line = "breakable ".to_owned();
+        let _ = match b.pattern {
+            BreakPattern::Chunks(count) => write!(line, "chunks {count}"),
+            BreakPattern::Shards(count) => write!(line, "shards {count}"),
+            BreakPattern::Planks { width, length } => {
+                write!(line, "planks {} {}", number(width), number(length))
+            }
+            BreakPattern::Bricks(size) => write!(line, "bricks {}", numbers(&size)),
+        };
+        if b.again != 1 {
+            let _ = write!(line, " again {}", b.again);
+        }
+        let _ = write!(
+            line,
+            " strength {} density {}",
+            number(b.strength),
+            number(b.density)
+        );
+        if let Some(bears) = b.bears {
+            let _ = write!(line, " bears {}", number(bears));
+        }
+        let _ = write!(line, " held {} seed {}", b.held.as_str(), b.seed);
+        if let Some(texture) = &b.inside {
+            let _ = write!(line, " inside {texture}");
+        }
+        let _ = write!(line, " color {}", numbers(&b.inside_color));
+        for (word, name) in [("dust", &b.dust), ("sound", &b.sound)] {
+            if let Some(name) = name {
+                let _ = write!(line, " {word} {name}");
+            }
+        }
+        self.line(&line);
     }
 
     fn instance(&mut self, instance: &PrefabInstance) {
@@ -608,6 +646,63 @@ struct Reader {
     has_world: bool,
 }
 
+fn breakable(line: &mut Line<'_>) -> Read<Breakable> {
+    let pattern = match line.word("how it breaks")? {
+        "chunks" => BreakPattern::Chunks(line.parse("how many chunks")?),
+        "shards" => BreakPattern::Shards(line.parse("how many shards")?),
+        "planks" => {
+            let [width, length] = line.floats("the width and length of a plank")?;
+            BreakPattern::Planks { width, length }
+        }
+        "bricks" => BreakPattern::Bricks(line.floats("the size of a brick")?),
+        other => {
+            return Err(line.error(format!(
+                "`{}` is not a way to break (chunks, shards, planks or bricks)",
+                other.escape_debug()
+            )));
+        }
+    };
+    let mut out = Breakable::new(pattern);
+    if line.take("again") {
+        out.again = line.parse("how many smaller pieces")?;
+    }
+    if line.take("strength") {
+        out.strength = line.parse("a strength")?;
+    }
+    if line.take("density") {
+        out.density = line.parse("a density")?;
+    }
+    if line.take("bears") {
+        out.bears = Some(line.parse("what it bears")?);
+    }
+    if line.take("held") {
+        let word = line.word("what holds it")?;
+        let held = Held::ALL.into_iter().find(|held| held.as_str() == word);
+        out.held = held.ok_or_else(|| {
+            line.error(format!(
+                "`{}` is not a way to be held (loose, bottom, top or edges)",
+                word.escape_debug()
+            ))
+        })?;
+    }
+    if line.take("seed") {
+        out.seed = line.parse("a seed")?;
+    }
+    if line.take("inside") {
+        out.inside = Some(line.name("a texture asset")?);
+    }
+    if line.take("color") {
+        out.inside_color = line.floats("a colour")?;
+    }
+    if line.take("dust") {
+        out.dust = Some(line.name("an effect asset")?);
+    }
+    if line.take("sound") {
+        out.sound = Some(line.name("a sound asset or event")?);
+    }
+    Ok(out)
+}
+
 /// Reads one component line. Returns `false` if `key` is no component.
 fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
     match key {
@@ -624,6 +719,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             });
         }
         "collider" => c.collider = Some(collider(line)?),
+        "breakable" => c.breakable = Some(breakable(line)?),
         "light" => {
             let kind = match line.word("a light type")? {
                 "directional" => LightKind::Directional,

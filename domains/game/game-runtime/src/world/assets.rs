@@ -10,6 +10,7 @@ use foundation::vec::Vec3;
 use game_physics::Prepared;
 use live_link::level_document::{Animation, LevelDocument, ResolvedEntity, Shape};
 
+use super::breaking::{Recipe, cook};
 use super::crew::{Crew, Task};
 use super::models::Model;
 use super::project::{Files, LoadedLevel, ReadyGraph, clip_files, graph_on, make_graph};
@@ -18,12 +19,13 @@ use super::project::{Files, LoadedLevel, ReadyGraph, clip_files, graph_on, make_
 const RECENT: u64 = 120;
 
 /// What an entity needs from files: a model, the shape that others collide with, if this one has the
-/// shape of the model, and the animation graph that moves it.
-#[derive(Clone, Debug, PartialEq)]
+/// shape of the model, the animation graph that moves it, and the pieces it breaks into.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Need {
     pub model: String,
     pub solid: Option<Vec3>,
     pub graph: Option<String>,
+    pub pieces: Option<Recipe>,
 }
 
 /// What a group of entities needs. `scale` is the size of an entity in the world.
@@ -37,13 +39,14 @@ pub fn needs(group: &[ResolvedEntity], scale: impl Fn(&ResolvedEntity) -> Vec3) 
                 Some(Animation::Graph(graph)) => Some(graph.clone()),
                 _ => None,
             },
+            pieces: Recipe::of(&entity.components, scale(entity)),
         });
         let solid = entity.components.collider.iter();
         let solid = solid.filter_map(|collider| match &collider.shape {
             Shape::Mesh(asset) => Some(Need {
                 model: asset.clone(),
                 solid: Some(scale(entity)),
-                graph: None,
+                ..Need::default()
             }),
             _ => None,
         });
@@ -172,10 +175,42 @@ impl Assets {
     /// Whether something is there. If not, it is read, unless too much is on its way already. The
     /// first to ask are the first to get theirs.
     pub fn ready(&mut self, need: &Need) -> Result<bool, String> {
-        match &need.graph {
-            Some(graph) => Ok(self.model_ready(need)? && self.graph_ready(graph, &need.model)?),
-            None => self.model_ready(need),
+        let mut ready = self.model_ready(need)?;
+        if let Some(graph) = need.graph.as_ref().filter(|_| ready) {
+            ready = self.graph_ready(graph, &need.model)?;
         }
+        if let Some(recipe) = need.pieces.as_ref().filter(|_| ready) {
+            ready = self.pieces_ready(recipe, &need.model)?;
+        }
+        Ok(ready)
+    }
+
+    /// Whether the pieces are ready of a model that is there.
+    fn pieces_ready(&mut self, recipe: &Recipe, model: &str) -> Result<bool, String> {
+        let name = recipe.name(model);
+        let pieces = Need {
+            model: name.clone(),
+            ..Need::default()
+        };
+        if self.models.contains_key(&name) {
+            return self.model_ready(&pieces).map_err(|error| {
+                // Players know the model, not what its pieces are called.
+                error.replace(&name, model)
+            });
+        }
+        if let Some(whole) = self.model(model).cloned()
+            && self.busy < 2 * self.crew.size()
+        {
+            let (files, document) = (self.files.clone(), self.document.clone());
+            let recipe = recipe.clone();
+            let task = self.crew.run(move || {
+                let picture = recipe.breakable.inside.as_ref();
+                let picture = picture.map(|name| files.bytes(&document, name));
+                cook(&whole, &recipe, picture.transpose()?)
+            });
+            self.load(name, task);
+        }
+        Ok(false)
     }
 
     /// Whether a graph is ready for a model that is there.
@@ -199,8 +234,7 @@ impl Assets {
         for name in files.values() {
             all &= self.model_ready(&Need {
                 model: name.clone(),
-                solid: None,
-                graph: None,
+                ..Need::default()
             })?;
         }
         let Some(on) = self.model(model).cloned().filter(|_| all) else {
@@ -269,6 +303,10 @@ impl Assets {
         let (files, document) = (self.files.clone(), self.document.clone());
         let wanted = name.to_owned();
         let task = self.crew.run(move || files.model(&document, &wanted));
+        self.load(name.to_owned(), task);
+    }
+
+    fn load(&mut self, name: String, task: Task<Result<Model, String>>) {
         let slot = Slot {
             state: State::Loading(task),
             users: 0,
@@ -276,7 +314,7 @@ impl Assets {
             asked: self.step,
             stays: false,
         };
-        self.models.insert(name.to_owned(), slot);
+        self.models.insert(name, slot);
         self.busy += 1;
     }
 

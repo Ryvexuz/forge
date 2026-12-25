@@ -583,6 +583,16 @@ impl World {
             }
         }
         for (id, member) in &kept.members {
+            // A level that was changed since may have other pieces. Then it is whole again.
+            if let Some(broken) = &member.broken {
+                match self.bodies.restore_broken(*id, broken) {
+                    Ok(()) => self.walk_broken(*id),
+                    Err(why) => {
+                        let text = format!("entity {id} is whole again: {why}");
+                        self.log(LogLevel::Warning, &text);
+                    }
+                }
+            }
             if let Some(goal) = &member.walk {
                 self.walk_restore(*id, goal.clone());
             }
@@ -702,6 +712,7 @@ impl World {
                 owner: self.party.owners.get(&id).copied(),
                 rules: self.party.rules.get(&id).cloned(),
                 walk: self.walk.goal(id),
+                broken: self.bodies.broken_state(id),
             };
             if member != Member::default() {
                 kept.members.insert(id, member);

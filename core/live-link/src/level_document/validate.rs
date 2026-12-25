@@ -7,12 +7,13 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 
 use super::{
-    Animation, AssetKind, Body, Collider, ComponentKind, Components, Content, LevelDocument,
-    LightKind, MAX_AUTHORED_ENTITY_ID, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES,
-    MAX_DOCUMENT_PREFABS, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_NAV_AREAS, MAX_NAV_SIZES,
-    MAX_PARENT_DEPTH, MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, MAX_REACH_CELLS, MAX_WORLD_LAYERS,
-    MIN_CELL, MIN_NAV_CELL, NAV_GROUND, NavSize, Override, Parts, Prefab, PrefabInstance,
-    ReverbShape, Shape, Terrain, Value, WorldSettings, prefab_child_id,
+    Animation, AssetKind, Body, BreakPattern, Breakable, Collider, ComponentKind, Components,
+    Content, Held, LevelDocument, LightKind, MAX_AUTHORED_ENTITY_ID, MAX_BREAK_AGAIN,
+    MAX_BREAK_PIECES, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES, MAX_DOCUMENT_PREFABS,
+    MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_NAV_AREAS, MAX_NAV_SIZES, MAX_PARENT_DEPTH,
+    MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, MAX_REACH_CELLS, MAX_WORLD_LAYERS, MIN_CELL,
+    MIN_NAV_CELL, NAV_GROUND, NavSize, Override, Parts, Prefab, PrefabInstance, ReverbShape, Shape,
+    Terrain, Value, WorldSettings, prefab_child_id,
 };
 use crate::level::{LevelError, MAX_LEVEL_STAMPS};
 
@@ -150,11 +151,11 @@ impl LevelDocument {
             match &entity.content {
                 Content::Own(components) => {
                     self.check_components(&at, components, &|target| self.names_entity(target))?;
-                    self.check_walker(&at, components, entity.transform.scale.to_array())?;
+                    self.check_whole(&at, components, entity.transform.scale.to_array())?;
                 }
                 Content::Instance(instance) => {
                     self.check_instance(&at, instance)?;
-                    self.check_copied_walkers(&at, instance, entity.transform.scale.to_array())?;
+                    self.check_copied_parts(&at, instance, entity.transform.scale.to_array())?;
                 }
             }
         }
@@ -283,6 +284,9 @@ impl LevelDocument {
         if let Some(collider) = &c.collider {
             self.check_collider(at, collider)?;
         }
+        if let Some(breakable) = &c.breakable {
+            self.check_breaking(at, breakable)?;
+        }
         if let Some(light) = &c.light {
             at_least_zero(format_args!("{at} light colour"), &light.color)?;
             at_least_zero(format_args!("{at} light intensity"), &[light.intensity])?;
@@ -316,16 +320,8 @@ impl LevelDocument {
             if let Some(event) = &sound.event {
                 self.check_asset(at, &sound.asset, AssetKind::SoundBank)?;
                 display_name(event)?;
-            } else if self.assets.contains_key(&sound.asset)
-                || !self
-                    .assets
-                    .values()
-                    .any(|asset| asset.kind == AssetKind::SoundBank)
-            {
-                self.check_asset(at, &sound.asset, AssetKind::Sound)?;
             } else {
-                // Event name inside one of the level's sound banks; checked when the banks load.
-                identifier("sound event name", &sound.asset)?;
+                self.check_sound(at, &sound.asset)?;
             }
             at_least_zero(
                 format_args!("{at} sound volume and range"),
@@ -437,6 +433,83 @@ impl LevelDocument {
             "{at} names the area `{}`, which the world has no `nav-area` line for",
             area.escape_debug()
         )))
+    }
+
+    fn check_sound(&self, at: &str, name: &str) -> Checked {
+        let mut kinds = self.assets.values().map(|asset| asset.kind);
+        if self.assets.contains_key(name) || !kinds.any(|kind| kind == AssetKind::SoundBank) {
+            return self.check_asset(at, name, AssetKind::Sound);
+        }
+        // Event name inside one of the level's sound banks; checked when the banks load.
+        identifier("sound event name", name)
+    }
+
+    fn check_breaking(&self, at: &str, b: &Breakable) -> Checked {
+        let count = match b.pattern {
+            BreakPattern::Chunks(count) | BreakPattern::Shards(count) => count,
+            BreakPattern::Planks { width, length } => {
+                positive(format_args!("{at} plank size"), &[width, length])?;
+                2
+            }
+            BreakPattern::Bricks(size) => {
+                positive(format_args!("{at} brick size"), &size)?;
+                2
+            }
+        };
+        if count < 2 || !(1..=MAX_BREAK_AGAIN).contains(&b.again) {
+            return Err(range(format!(
+                "{at} breaks into 2 pieces or more, and each of those into 1 to {MAX_BREAK_AGAIN}"
+            )));
+        }
+        if count.saturating_mul(b.again) > MAX_BREAK_PIECES {
+            return Err(range(format!(
+                "{at} breaks into more than {MAX_BREAK_PIECES} pieces"
+            )));
+        }
+        positive(
+            format_args!("{at} breaking strength and density"),
+            &[b.strength, b.density],
+        )?;
+        if let Some(bears) = b.bears {
+            positive(format_args!("{at} breaking load"), &[bears])?;
+        }
+        at_least_zero(format_args!("{at} colour inside"), &b.inside_color)?;
+        if let Some(texture) = &b.inside {
+            self.check_asset(at, texture, AssetKind::Texture)?;
+        }
+        if let Some(effect) = &b.dust {
+            self.check_asset(at, effect, AssetKind::Effect)?;
+        }
+        match &b.sound {
+            Some(sound) => self.check_sound(at, sound),
+            None => Ok(()),
+        }
+    }
+
+    /// What depends on several parts of an entity. `c` is a whole entity, not a change to one.
+    fn check_whole(&self, at: &str, c: &Components, scale: [f32; 3]) -> Checked {
+        self.check_walker(at, c, scale)?;
+        let Some(breakable) = &c.breakable else {
+            return Ok(());
+        };
+        if c.model.is_none() {
+            return Err(malformed(format!(
+                "{at} is breakable, which needs a model to break"
+            )));
+        }
+        match c.collider.as_ref().map(|collider| collider.body) {
+            Some(Body::Static) if breakable.held == Held::Loose => Err(malformed(format!(
+                "{at} is breakable and does not fall, so it has to be held by its bottom, top or \
+                 edges"
+            ))),
+            Some(Body::Dynamic { .. }) if breakable.held != Held::Loose => Err(malformed(format!(
+                "{at} is breakable and falls, so nothing can hold it; it has to be loose"
+            ))),
+            Some(Body::Static | Body::Dynamic { .. }) => Ok(()),
+            _ => Err(malformed(format!(
+                "{at} is breakable, which needs a static or dynamic collider"
+            ))),
+        }
     }
 
     /// A walker needs a body to move, and the surface it walks on must be made for one at least
@@ -579,22 +652,16 @@ impl LevelDocument {
         Ok(())
     }
 
-    /// The walkers of a copy, with what the copy changes. The prefab itself is checked as a
-    /// part of the document, but only the copy knows its size.
-    fn check_copied_walkers(
-        &self,
-        at: &str,
-        instance: &PrefabInstance,
-        scale: [f32; 3],
-    ) -> Checked {
+    /// The walkers and breakable parts of a copy, with what the copy changes. The prefab itself is
+    /// checked as a part of the document, but only the copy knows its size.
+    fn check_copied_parts(&self, at: &str, instance: &PrefabInstance, scale: [f32; 3]) -> Checked {
         let Some(prefab) = self.prefabs.get(&instance.prefab) else {
             return Ok(());
         };
         for (&id, node) in &prefab.nodes {
             let change = instance.overrides.get(&id);
-            if node.components.walker.is_none()
-                && change.is_none_or(|change| change.set.walker.is_none())
-            {
+            let depends = |parts: &Components| parts.walker.is_some() || parts.breakable.is_some();
+            if !depends(&node.components) && change.is_none_or(|change| !depends(&change.set)) {
                 continue;
             }
             let mut transform = node.transform;
@@ -606,7 +673,7 @@ impl LevelDocument {
                 None => scale,
                 Some(_) => transform.scale.to_array(),
             };
-            self.check_walker(&format!("{at} node {id}"), &components, scale)?;
+            self.check_whole(&format!("{at} node {id}"), &components, scale)?;
         }
         Ok(())
     }

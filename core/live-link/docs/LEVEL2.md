@@ -69,8 +69,8 @@ A child is placed in its parent's space, and the scales are multiplied along the
 and stretched unevenly this leaves out the skew that an exact product would have.
 
 Components: `model ASSET [animation "clip" | graph ASSET]`, `collider box|sphere|capsule|mesh ... static|dynamic
-MASS|kinematic|character MASS|sensor [friction] [bounce] [offset]`, `light
-directional|point|spot ...`, `effect ASSET [amount A] [size S] [speed S] [tint R G B OPACITY]`,
+MASS|kinematic|character MASS|sensor [friction] [bounce] [offset]`, `breakable ...` (see
+[Breaking](#breaking)), `light directional|point|spot ...`, `effect ASSET [amount A] [size S] [speed S] [tint R G B OPACITY]`,
 `sound ASSET [event "name"] ...`, `reverb sphere R | box X Y Z [decay] [damping] [wet] [send] [fade]
 [priority]`, `camera ...`, `walker ...`, `nav-link ...`, `nav-volume ...` (see
 [Navigation](#navigation)), `spawn GROUP`, `script ASSET` followed
@@ -137,6 +137,36 @@ In an `entity` or `node` block:
   It goes both ways unless it says `one-way`. `cost` is added to its length.
 - `nav-volume box X Y Z (area NAME | blocked)` gives the ground inside the box around the entity
   another kind, or makes it impassable. The box turns with the entity around the vertical.
+
+## Breaking
+
+`breakable` lets the model of an entity come apart where it is hit. The model has to enclose a solid,
+and the collider has to be `static` or `dynamic`. In an `entity` or `node` block:
+
+```text
+breakable chunks 40 again 4 strength 600 density 2400 bears 200000 held bottom seed 3 inside rock color 0.5 0.5 0.5 dust puff sound crack
+```
+
+- The first words say how it breaks: `chunks N` into N lumps like stone, `shards N` into N pieces that
+  are small in the middle like glass, `planks WIDTH LENGTH` into boards along its longest side, `bricks
+  LENGTH HEIGHT DEPTH` into courses. All sizes are in metres.
+- `again N` breaks each of those pieces into N smaller ones under blows two and a half times as
+  strong. One object can have 5,000 pieces in the end.
+- `strength` is the impulse that parts two pieces, in newton seconds per square metre that they share.
+  Weak concrete is about 600.
+- `density` is in kilograms per cubic metre. A `dynamic` collider says the mass itself.
+- `bears` is the stress in pascals that joints stand under the weight of the object. Without it
+  everything stays up that still hangs together.
+- `held` is `bottom`, `top` or `edges` for what is `static`, and `loose` for what is `dynamic`. Pieces
+  that nothing connects to what is held fall.
+- `inside` is a picture for the faces that breaking lays open, `color` is multiplied with it. `dust` is
+  an effect and `sound` a sound or an event of a sound bank, both played where it breaks.
+
+Everything after the pattern can be left out, except `held` for what is `static`.
+
+The model is cut in the size that the entity has in the level, so scripts cannot give it another one.
+What broke stays broken when its part of the level sleeps, and in saved games. Walkers go through the
+holes and around the pieces that lie still.
 
 ## Ground
 

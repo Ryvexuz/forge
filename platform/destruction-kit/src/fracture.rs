@@ -1065,7 +1065,7 @@ impl Fractured {
     }
 }
 
-fn reseed(pattern: &mut Pattern, with: u64) {
+pub(crate) fn reseed(pattern: &mut Pattern, with: u64) {
     match pattern {
         Pattern::Voronoi { seed, .. }
         | Pattern::Clustered { seed, .. }

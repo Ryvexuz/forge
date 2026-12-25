@@ -443,12 +443,20 @@ impl Destruction {
             .map_err(|_| Error::Invalid("breakable without pieces"))?;
         let mut bonds = Vec::new();
         let mut links = vec![Vec::new(); chunks.len()];
+        // Joints of a sliver give way together with those around them, not at every touch.
+        let mut sizes: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+        for bond in &asset.shape.bonds {
+            let (sum, count) = sizes.entry(bond.level).or_default();
+            (*sum, *count) = (*sum + bond.area, *count + 1.0);
+        }
+        let least = |level: usize| sizes.get(&level).map_or(0.0, |(sum, n)| sum / n * 0.5);
         for bond in &asset.shape.bonds {
             let (Some(&a), Some(&b)) = (chunk_of.get(&bond.a), chunk_of.get(&bond.b)) else {
                 continue;
             };
+            let area = bond.area.max(least(bond.level));
             let at = graph
-                .add_bond(a as u32, b as u32, asset.strength(bond.level), bond.area)
+                .add_bond(a as u32, b as u32, asset.strength(bond.level), area)
                 .map_err(|_| Error::Invalid("bond"))?;
             bonds.push(*bond);
             links[a].push((at, b));
@@ -507,6 +515,33 @@ impl Destruction {
             reach,
             cause: Cause::Script,
         });
+    }
+
+    /// Strikes one object at the next update, and nothing else that is near.
+    pub fn strike(
+        &mut self,
+        object: u64,
+        at: Vec3,
+        impulse: f32,
+        reach: Option<f32>,
+        cause: Cause,
+    ) {
+        self.blows.push(Blow {
+            body: None,
+            object: Some(object),
+            at,
+            impulse,
+            reach,
+            cause,
+        });
+    }
+
+    /// Breaks every bond of an object at the next update.
+    pub fn shatter(&mut self, object: u64) -> Result<(), Error> {
+        let entry = self.objects.get(&object).ok_or(Error::Unknown(object))?;
+        let whole = (0..entry.bonds.len()).filter(|&bond| !entry.graph.is_broken(bond));
+        self.cuts.extend(whole.map(|bond| (object, bond)));
+        Ok(())
     }
 
     /// An explosion: damages bonds within `radius`, strongest at the middle,
@@ -568,6 +603,13 @@ impl Destruction {
     /// The object a body belongs to.
     pub fn object_of(&self, body: Id) -> Option<u64> {
         self.clusters.get(&body).map(|c| c.object)
+    }
+
+    /// How much of the joints of an object has given way, from 0 to 1.
+    pub fn broken_share(&self, object: u64) -> Option<f32> {
+        let entry = self.objects.get(&object)?;
+        let whole = entry.graph.bond_count_alive() as f32;
+        Some(1.0 - whole / entry.bonds.len().max(1) as f32)
     }
 
     /// Mass and centre of mass in object space of a body's cluster.

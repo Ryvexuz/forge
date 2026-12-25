@@ -510,6 +510,7 @@ fn unusable_input_is_refused_or_ignored_without_panic() {
             triangles: vec![[0, 1, 2]],
             areas: Vec::new(),
             solid: false,
+            bodies: Vec::new(),
         })
     };
     let (o, x, z) = (v(0.0, 0.0, 0.0), v(4.0, 0.0, 0.0), v(0.0, 0.0, 4.0));
@@ -525,6 +526,7 @@ fn unusable_input_is_refused_or_ignored_without_panic() {
         triangles: vec![[0, 1, 3]],
         areas: Vec::new(),
         solid: false,
+        bodies: Vec::new(),
     });
     assert!(mesh.set_source(1, out_of_range).is_err());
     let wrong_areas = Arc::new(Geometry {
@@ -532,6 +534,7 @@ fn unusable_input_is_refused_or_ignored_without_panic() {
         triangles: vec![[0, 1, 2]],
         areas: vec![0, 0],
         solid: false,
+        bodies: Vec::new(),
     });
     assert!(mesh.set_source(1, wrong_areas).is_err());
     assert!(
@@ -617,4 +620,19 @@ fn nothing_walks_inside_a_solid_body() {
     assert!(mesh.remove_source(2));
     assert!(mesh.rebuild().failed.is_empty());
     assert!(at(&mesh, 0.0).is_some() && at(&mesh, 3.0).is_none());
+
+    // Two bodies in one source, with a gap that one body around both would close.
+    let mut pair = Geometry::default();
+    solid(&mut pair, v(4.0, 0.0, 0.0), v(8.0, 3.0, 5.0));
+    solid(&mut pair, v(4.0, 0.0, 7.0), v(8.0, 3.0, 12.0));
+    pair.solid = true;
+    let half = pair.triangles.len() / 2;
+    pair.bodies = (0..2 * half).map(|i| u32::from(i >= half)).collect();
+    let mut wrong = pair.clone();
+    wrong.bodies.reverse();
+    assert!(mesh.set_source(2, Arc::new(wrong)).is_err());
+    mesh.set_source(2, Arc::new(pair)).unwrap();
+    assert!(mesh.rebuild().failed.is_empty());
+    let ground = |z| mesh.nearest(v(6.0, 0.0, z), extent, &Filter::default());
+    assert!(ground(2.5).is_none() && ground(6.0).is_some() && ground(9.5).is_none());
 }

@@ -955,6 +955,8 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             },
             Body::Kinematic,
         )),
+        // What breaks cannot walk, so it has its turn below.
+        breakable: None,
         light: Some(Light {
             kind: LightKind::Point { range: 3.0 },
             color: [1.0; 3],
@@ -997,8 +999,21 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         tags: ["one".to_owned()].into(),
         properties: [("speed".to_owned(), Value::Number(5.0))].into(),
     };
+    let breaks = Components {
+        model: full.model.clone(),
+        collider: Some(Collider::new(Shape::Box([1.0; 3]), Body::Static)),
+        breakable: Some(Breakable {
+            held: Held::Bottom,
+            dust: Some("fire.bsfx".into()),
+            sound: Some("wind.wav".into()),
+            ..Breakable::new(BreakPattern::Chunks(9))
+        }),
+        ..Components::default()
+    };
     for (original, wanted) in [
         (Components::default(), full.clone()),
+        (Components::default(), breaks.clone()),
+        (breaks, full.clone()),
         (full, Components::default()),
     ] {
         let mut level = LevelDocument::new("Copies");

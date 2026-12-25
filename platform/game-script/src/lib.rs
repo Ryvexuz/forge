@@ -8,6 +8,7 @@
 //! See `README.md` for the script API, the order inside a frame and the rules for replays.
 
 mod api;
+mod breaking;
 mod fault;
 pub mod headless;
 mod host;
@@ -20,6 +21,7 @@ pub mod space;
 mod value;
 mod vm;
 
+pub use breaking::{BreakCause, BreakEvent, BreakHost};
 pub use fault::{Fault, FaultKind};
 pub use host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,

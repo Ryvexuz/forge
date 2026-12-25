@@ -42,6 +42,10 @@ pub const MAX_PARENT_DEPTH: usize = 64;
 pub const MAX_HEIGHTFIELD_SIDE: usize = 1_025;
 pub const MAX_GROUND_LAYERS: usize = 8;
 pub const MAX_WORLD_LAYERS: usize = 64;
+/// Pieces that one object breaks into in the end.
+pub const MAX_BREAK_PIECES: u32 = 5_000;
+/// Smaller ones that each piece can break into.
+pub const MAX_BREAK_AGAIN: u32 = 64;
 /// Sizes of walker in one level, each with a surface of its own.
 pub const MAX_NAV_SIZES: usize = 4;
 /// Ground areas besides `ground`.
@@ -406,6 +410,7 @@ pub struct Override {
 pub enum ComponentKind {
     Model,
     Collider,
+    Breakable,
     Light,
     Effect,
     Sound,
@@ -421,9 +426,10 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Model,
         Self::Collider,
+        Self::Breakable,
         Self::Light,
         Self::Effect,
         Self::Sound,
@@ -442,6 +448,7 @@ impl ComponentKind {
         match self {
             Self::Model => "model",
             Self::Collider => "collider",
+            Self::Breakable => "breakable",
             Self::Light => "light",
             Self::Effect => "effect",
             Self::Sound => "sound",
@@ -462,6 +469,7 @@ impl ComponentKind {
 pub struct Components {
     pub model: Option<Model>,
     pub collider: Option<Collider>,
+    pub breakable: Option<Breakable>,
     pub light: Option<Light>,
     pub effect: Option<Effect>,
     pub sound: Option<Sound>,
@@ -548,6 +556,95 @@ pub enum Body {
     },
     /// Reports overlaps, blocks nothing.
     Sensor,
+}
+
+/// Comes apart where it is hit hard enough. It needs a model that encloses a solid, and a static or
+/// dynamic collider, which it has until the first blow that counts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Breakable {
+    pub pattern: BreakPattern,
+    /// How many smaller ones each of those pieces breaks into in turn, under stronger blows. 1
+    /// leaves them whole.
+    pub again: u32,
+    /// Newton seconds per square metre that part two pieces.
+    pub strength: f32,
+    /// Kilograms per cubic metre. What has a dynamic collider weighs what that says.
+    pub density: f32,
+    /// Pascals that a joint bears under the object's own weight. `None` lets everything stand that
+    /// still hangs together.
+    pub bears: Option<f32>,
+    pub held: Held,
+    /// Another number breaks it another way.
+    pub seed: u32,
+    /// Picture on the faces that breaking lays open, once per metre.
+    pub inside: Option<String>,
+    /// Colour of those faces, linear, multiplied with the picture.
+    pub inside_color: [f32; 3],
+    /// Particles where it breaks.
+    pub dust: Option<String>,
+    /// Sound asset, or event of a sound bank.
+    pub sound: Option<String>,
+}
+
+impl Breakable {
+    pub const DEFAULT_STRENGTH: f32 = 600.0;
+    pub const DEFAULT_DENSITY: f32 = 2400.0;
+
+    /// Like weak concrete, and loose.
+    pub fn new(pattern: BreakPattern) -> Self {
+        Self {
+            pattern,
+            again: 1,
+            strength: Self::DEFAULT_STRENGTH,
+            density: Self::DEFAULT_DENSITY,
+            bears: None,
+            held: Held::Loose,
+            seed: 1,
+            inside: None,
+            inside_color: [0.5; 3],
+            dust: None,
+            sound: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BreakPattern {
+    /// Lumps of about the same size, as stone breaks. How many.
+    Chunks(u32),
+    /// Small in the middle and larger further out, as glass breaks. How many.
+    Shards(u32),
+    /// Boards along the longest side, broken into lengths.
+    Planks { width: f32, length: f32 },
+    /// Courses of bricks: length, height and depth of one.
+    Bricks([f32; 3]),
+}
+
+/// What keeps an object that does not fall in its place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Held {
+    /// Nothing. It needs a dynamic collider.
+    #[default]
+    Loose,
+    /// It stands on its lowest pieces.
+    Bottom,
+    /// It hangs from its highest pieces.
+    Top,
+    /// It sits in a frame, like a pane of glass.
+    Edges,
+}
+
+impl Held {
+    pub const ALL: [Self; 4] = [Self::Loose, Self::Bottom, Self::Top, Self::Edges];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Loose => "loose",
+            Self::Bottom => "bottom",
+            Self::Top => "top",
+            Self::Edges => "edges",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

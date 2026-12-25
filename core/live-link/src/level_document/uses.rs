@@ -49,6 +49,7 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
     let Components {
         model,
         collider,
+        breakable,
         light: _,
         effect,
         sound,
@@ -72,6 +73,10 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
         && let Shape::Mesh(mesh) = &collider.shape
     {
         out.insert(mesh);
+    }
+    if let Some(breakable) = breakable {
+        let names = [&breakable.inside, &breakable.dust, &breakable.sound];
+        out.extend(names.into_iter().flatten().map(String::as_str));
     }
     out.extend(effect.iter().map(|effect| effect.asset.as_str()));
     out.extend(sound.iter().map(|sound| sound.asset.as_str()));

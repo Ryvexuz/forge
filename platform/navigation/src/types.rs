@@ -93,6 +93,9 @@ pub struct Geometry {
     /// it. Its faces alone do not say so: without this, a box higher than an agent has ground
     /// within it.
     pub solid: bool,
+    /// Which body each triangle belongs to, in ascending order, if a `solid` geometry is made of
+    /// several, such as the pieces of a broken wall. Empty for one.
+    pub bodies: Vec<u32>,
 }
 
 /// An upright prism that gives the ground inside it an area type, or takes it

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use game_physics::Mesh;
+use game_physics::{Mesh, hull_faces};
 use game_script::space::scaled;
 use live_link::level_document::{Body, Collider, NavLink, NavVolume, Shape};
 use navigation::{Geometry, Link, Volume};
@@ -111,7 +111,28 @@ pub(super) fn solid(collider: &Collider, at: Transform, mesh: Option<&Mesh>) -> 
         areas: Vec::new(),
         // A model may be hollow on purpose, such as a house.
         solid: !matches!(collider.shape, Shape::Mesh(_)),
+        bodies: Vec::new(),
     })
+}
+
+/// The pieces of something broken.
+pub(super) fn rubble(hulls: &[Vec<Vec3>]) -> Geometry {
+    let mut geometry = Geometry {
+        solid: true,
+        ..Geometry::default()
+    };
+    for (body, hull) in hulls.iter().enumerate() {
+        let Some((corners, faces)) = hull_faces(hull) else {
+            continue;
+        };
+        let first = geometry.vertices.len() as u32;
+        geometry.vertices.extend(corners);
+        let bodies = std::iter::repeat_n(body as u32, faces.len());
+        geometry.bodies.extend(bodies);
+        let faces = faces.into_iter().map(|face| face.map(|i| first + i));
+        geometry.triangles.extend(faces);
+    }
+    geometry
 }
 
 fn boxed(half: Vec3) -> (Vec<Vec3>, Vec<[u32; 3]>) {

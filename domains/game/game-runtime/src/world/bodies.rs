@@ -13,7 +13,9 @@ use game_physics::{
 use game_script::{Contact, ContactKind, EntityId, Ray, RayHit};
 use live_link::level_document::{Body, Collider, Shape};
 
+use super::breaking::{Breaking, Broke, BrokenState};
 use super::ground::Ground;
+use super::models::{Model, Rows};
 
 pub struct Bodies {
     physics: Physics,
@@ -22,6 +24,7 @@ pub struct Bodies {
     drives: BTreeMap<EntityId, Vec3>,
     /// Where kinematic bodies were put since the last step.
     puts: BTreeMap<EntityId, Transform>,
+    breaking: Breaking,
 }
 
 impl std::fmt::Debug for Bodies {
@@ -41,6 +44,7 @@ impl Bodies {
             kinds: BTreeMap::new(),
             drives: BTreeMap::new(),
             puts: BTreeMap::new(),
+            breaking: Breaking::default(),
         })
     }
 
@@ -122,11 +126,96 @@ impl Bodies {
 
     pub fn remove(&mut self, id: EntityId) {
         if self.kinds.remove(&id).is_some() {
-            // It is there: both lists change together.
-            let _ = self.physics.remove(id);
+            if !self.breaking.remove(id, &mut self.physics) {
+                // It is there: both lists change together.
+                let _ = self.physics.remove(id);
+            }
             self.drives.remove(&id);
             self.puts.remove(&id);
         }
+    }
+
+    /// Lets an entity come apart into the pieces of `model`, which has this name.
+    pub fn add_pieces(&mut self, id: EntityId, name: &str, model: Arc<Model>) {
+        self.breaking.add(id, name, model);
+    }
+
+    /// The name of the pieces that an entity can break into.
+    pub fn pieces_of(&self, id: EntityId) -> Option<&str> {
+        self.breaking.name(id)
+    }
+
+    /// Which parts of a broken entity are at rest, see [`Breaking::resting`].
+    pub fn resting(&self, id: EntityId) -> Vec<u64> {
+        self.breaking.resting(id, &self.physics)
+    }
+
+    /// The convex shapes of some parts, see [`Breaking::hulls`].
+    pub fn hulls(&self, id: EntityId, parts: &[u64]) -> Vec<Vec<Vec3>> {
+        self.breaking.hulls(id, parts, &self.physics)
+    }
+
+    /// How a broken entity is, see [`Breaking::state`].
+    pub fn broken_state(&self, id: EntityId) -> Option<BrokenState> {
+        self.breaking.state(id, &self.physics)
+    }
+
+    /// Breaks an entity the way it was, see [`Breaking::restore`].
+    pub fn restore_broken(&mut self, id: EntityId, state: &BrokenState) -> Result<(), String> {
+        self.breaking.restore(id, state, &mut self.physics)
+    }
+
+    /// How much of the joints of an entity has given way, or `None` if it cannot break.
+    pub fn broken_share(&self, id: EntityId) -> Option<f32> {
+        self.breaking.share(id)
+    }
+
+    /// What came apart since the last call.
+    pub fn take_broke(&mut self) -> Vec<Broke> {
+        self.breaking.take_broke()
+    }
+
+    /// Broken entities as models with a joint for each piece, see [`Breaking::shown`].
+    pub fn pieces(&self, part: f32) -> BTreeMap<EntityId, (&str, Vec<Rows>)> {
+        self.breaking.shown(&self.physics, part)
+    }
+
+    /// Strikes a breakable entity with some newton seconds in the next step. `None` breaks it
+    /// completely.
+    pub fn strike(
+        &mut self,
+        id: EntityId,
+        blow: Option<(Vec3, f32, Option<f32>)>,
+    ) -> Result<(), String> {
+        self.breaking.strike(id, blow, &mut self.physics)
+    }
+
+    /// An explosion: breaks what can break and throws what is loose outwards, at up to `speed`.
+    pub fn blast(&mut self, at: Vec3, radius: f32, impulse: f32, speed: f32) -> Result<(), String> {
+        let reach = Solid::Sphere { radius };
+        let all = QueryFilter::default();
+        let near = self.physics.overlap(&reach, at, Quat::IDENTITY, &all);
+        let near = near.map_err(|e| e.to_string())?;
+        for id in &near {
+            let (Some(Body::Dynamic { mass }), false) =
+                (self.kinds.get(id), self.breaking.is_broken(*id))
+            else {
+                continue;
+            };
+            let Some(state) = self.physics.body(*id) else {
+                continue;
+            };
+            let away = state.transform.translation - at;
+            // It may be hit at its edge, with its middle outside.
+            let weight = (1.0 - away.length() / radius).max(0.1);
+            let way = away.try_normalize_scaled().unwrap_or(Vec3::Y);
+            let gained = (impulse / mass).min(speed) * weight;
+            let thrown = self
+                .physics
+                .set_velocity(*id, state.velocity + way * gained);
+            thrown.map_err(|e| e.to_string())?;
+        }
+        (self.breaking).blast((at, radius), (impulse, speed), &near, &mut self.physics)
     }
 
     /// What an entity is for physics.
@@ -142,6 +231,9 @@ impl Bodies {
             Some(_) => at.rotation,
         };
         self.puts.remove(&id);
+        let Some(id) = self.breaking.body(id) else {
+            return Ok(());
+        };
         let placed = self.physics.teleport(id, at.translation, turn);
         placed.map_err(|e| e.to_string())
     }
@@ -149,7 +241,8 @@ impl Bodies {
     /// Where a body is. A script may have sent its entity on already, to arrive after the next
     /// step.
     pub fn stand(&self, id: EntityId) -> Option<Transform> {
-        self.physics.body(id).map(|body| body.transform)
+        let body = self.physics.body(self.breaking.body(id)?);
+        body.map(|body| body.transform)
     }
 
     pub fn motion(&self, id: EntityId) -> Option<CharacterMotion> {
@@ -171,7 +264,9 @@ impl Bodies {
     pub fn loose(&self) -> Vec<(EntityId, BodyState)> {
         let kinds = self.kinds.iter();
         kinds
-            .filter(|(_, kind)| matches!(kind, Body::Dynamic { .. }))
+            .filter(|(id, kind)| {
+                matches!(kind, Body::Dynamic { .. }) && !self.breaking.is_broken(**id)
+            })
             .filter_map(|(id, _)| Some((*id, self.physics.body(*id)?)))
             .collect()
     }
@@ -197,8 +292,10 @@ impl Bodies {
         ignore: &[EntityId],
         moved: &[(EntityId, (Vec3, Quat))],
     ) -> Option<RayHit> {
+        // The parts of something broken are only known where they are now.
+        let moved = moved.iter().filter(|(id, _)| !self.breaking.is_broken(*id));
         let mut others = ignore.to_vec();
-        others.extend(moved.iter().map(|(id, _)| *id));
+        others.extend(moved.clone().map(|(id, _)| *id));
         let mut nearest = self.raycast(ray, &others);
         for (id, (position, turn)) in moved {
             let turn = match self.kinds.get(id) {
@@ -237,6 +334,9 @@ impl Bodies {
             }
             Some(_) => {}
         }
+        let Some(id) = self.breaking.body(id) else {
+            return Ok(());
+        };
         let placed = self.physics.set_transform(id, at.translation, at.rotation);
         placed.map_err(|e| e.to_string())
     }
@@ -247,6 +347,9 @@ impl Bodies {
         let Some(kind) = self.kinds.get(&id) else {
             return Ok(None);
         };
+        if self.breaking.name(id).is_some() {
+            return Err("what is breakable keeps the size that it was cut in".to_owned());
+        }
         let resized = self.physics.set_scale(id, scale);
         resized.map_err(|e| e.to_string())?;
         let state = matches!(kind, Body::Character { .. }).then(|| self.physics.character(id));
@@ -255,13 +358,14 @@ impl Bodies {
 
     /// `None` for things that physics does not move.
     pub fn velocity(&self, id: EntityId) -> Option<Vec3> {
-        self.physics.velocity(id)
+        self.physics.velocity(self.breaking.body(id)?)
     }
 
     pub fn set_velocity(&mut self, id: EntityId, velocity: Vec3) -> Result<(), String> {
-        self.physics
-            .set_velocity(id, velocity)
-            .map_err(|e| e.to_string())?;
+        if let Some(body) = self.breaking.body(id) {
+            let set = self.physics.set_velocity(body, velocity);
+            set.map_err(|e| e.to_string())?;
+        }
         if let Some(Body::Kinematic) = self.kinds.get(&id) {
             self.drives.insert(id, velocity);
         }
@@ -275,13 +379,16 @@ impl Bodies {
 
     /// The nearest solid thing.
     pub fn raycast(&self, ray: Ray, ignore: &[EntityId]) -> Option<RayHit> {
+        let physics = &self.physics;
         let filter = QueryFilter {
-            ignore,
+            ignore: &self.breaking.with_parts(ignore, physics),
             ..QueryFilter::default()
         };
-        let physics = &self.physics;
         let hit = physics.raycast(ray.origin, ray.direction, ray.max_distance, &filter);
-        hit.map(found)
+        hit.map(found).map(|hit| RayHit {
+            entity: self.breaking.owner(hit.entity),
+            ..hit
+        })
     }
 
     /// Advances physics by one step and lists what began or stopped touching.
@@ -293,11 +400,11 @@ impl Bodies {
             let placed = self.physics.set_transform(id, to, at.rotation);
             placed.map_err(|e| e.to_string())?;
         }
+        self.breaking.begin_step(&self.physics);
         self.physics.step(seconds).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for event in self.physics.events() {
-            let (a, b) = event.pair();
-            let kind = match *event {
+        for (event, a, b) in self.breaking.touches(&self.physics) {
+            let kind = match event {
                 ContactEvent::Begin { sensor: true, .. } => ContactKind::TriggerEnter,
                 ContactEvent::End { sensor: true, .. } => ContactKind::TriggerExit,
                 ContactEvent::Begin {
@@ -314,6 +421,7 @@ impl Bodies {
             };
             out.push(Contact { a, b, kind });
         }
+        self.breaking.step(&mut self.physics, seconds)?;
         Ok(out)
     }
 
@@ -323,7 +431,7 @@ impl Bodies {
             if matches!(kind, Body::Static | Body::Sensor) {
                 return None;
             }
-            let state = self.physics.body(*id)?;
+            let state = self.physics.body(self.breaking.body(*id)?)?;
             (!state.sleeping).then_some((*id, state.transform))
         })
     }

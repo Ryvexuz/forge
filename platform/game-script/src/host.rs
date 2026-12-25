@@ -509,6 +509,12 @@ pub trait GameHost {
         Ok(())
     }
 
+    /// Things that come apart, for `entity:strike`, `world.blast` and `on_break`. A game without
+    /// them answers `None`.
+    fn breaking(&mut self) -> Option<&mut dyn crate::BreakHost> {
+        None
+    }
+
     /// Walkers and the ground they walk on, for `entity:walk_to`, `nav.path` and the hooks of
     /// walkers. A game without them answers `None`.
     fn navigation(&mut self) -> Option<&mut dyn crate::NavHost> {

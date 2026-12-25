@@ -34,6 +34,14 @@ declare extern type Entity with
 	-- Stays within `distance` metres of another entity, usually 2.
 	function follow(self, other: Entity, distance: number?, options: { speed: number?, size: string? }?): boolean
 	function stop_walking(self): ()
+	-- How much of a breakable entity has come apart, from 0 to 1, or nil if it cannot break.
+	-- Read only.
+	broken: number?
+	-- Breakable entities only. Hits it with some newton seconds at a point, or at its own place.
+	-- Joints within `reach` metres of that feel it.
+	function strike(self, impulse: number, at: vector?, reach: number?): ()
+	-- Breaks it into all of its pieces.
+	function shatter(self): ()
 	function has_tag(self, tag: string): boolean
 	-- Reads a free property from the level or an earlier set.
 	function get(self, key: string): any
@@ -69,6 +77,17 @@ end
 
 export type WalkOptions = { speed: number?, arrive: number?, size: string? }
 export type RayHit = { entity: Entity, point: vector, normal: vector, distance: number }
+export type Break = {
+	position: vector,
+	-- Newton seconds behind it.
+	strength: number,
+	-- Square metres that came apart.
+	area: number,
+	-- How much of all joints has given way so far, from 0 to 1.
+	share: number,
+	-- "impact", "blast", "script", or "load" if it could not carry itself.
+	cause: string,
+}
 export type Hit = { point: vector, normal: vector, impulse: number }
 
 -- The entity this script belongs to.
@@ -116,6 +135,9 @@ declare world: {
 	broadcast: (name: string, data: any?) -> (),
 	-- The nearest solid thing. Skips `ignore` and its children.
 	raycast: (origin: vector, direction: vector, distance: number, ignore: Entity?) -> RayHit?,
+	-- An explosion. Breaks what is breakable within `radius` metres with up to `impulse` newton
+	-- seconds, and throws what is loose outwards at up to `speed` metres per second, usually 10.
+	blast: (at: vector, radius: number, impulse: number, speed: number?) -> (),
 	-- For worlds that are loaded in parts. Loads what is within `reach` metres of a place or an
 	-- entity as if a player were there, until the same name is given another place or nil.
 	load_around: (name: string, center: (Entity | vector)?, reach: number?) -> (),
@@ -340,6 +362,8 @@ declare frame_update: (dt: number) -> ()
 declare on_trigger_enter: (other: Entity) -> ()
 declare on_trigger_exit: (other: Entity) -> ()
 declare on_collision: (other: Entity, hit: Hit) -> ()
+-- For breakable entities, once for everything that came apart in a step.
+declare on_break: (event: Break) -> ()
 -- Where the event was sent.
 declare on_event: (name: string, data: any, sender: Entity?) -> ()
 declare on_reload: () -> ()

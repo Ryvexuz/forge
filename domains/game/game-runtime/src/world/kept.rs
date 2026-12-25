@@ -8,6 +8,7 @@ use game_script::{
     AnimationRequest, EntityId, GraphValue, KeptScript, NetRules, PlayerId, ScriptValue,
 };
 
+use super::breaking::BrokenState;
 use super::walk::WalkGoal;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -36,6 +37,8 @@ pub struct Member {
     pub rules: Option<NetRules>,
     /// Where a walker was going.
     pub walk: Option<WalkGoal>,
+    /// The parts of what came apart.
+    pub broken: Option<BrokenState>,
 }
 
 impl Kept {

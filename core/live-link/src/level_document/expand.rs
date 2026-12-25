@@ -199,6 +199,7 @@ impl Override {
         let Components {
             model: _,
             collider: _,
+            breakable: _,
             light: _,
             effect: _,
             sound: _,
@@ -215,6 +216,7 @@ impl Override {
         whole!(
             model Model,
             collider Collider,
+            breakable Breakable,
             light Light,
             effect Effect,
             sound Sound,
@@ -279,6 +281,7 @@ impl Override {
         let set = &self.set;
         replace(&mut components.model, &set.model);
         replace(&mut components.collider, &set.collider);
+        replace(&mut components.breakable, &set.breakable);
         replace(&mut components.light, &set.light);
         replace(&mut components.effect, &set.effect);
         replace(&mut components.sound, &set.sound);
@@ -302,6 +305,7 @@ impl Components {
         match kind {
             ComponentKind::Model => self.model = None,
             ComponentKind::Collider => self.collider = None,
+            ComponentKind::Breakable => self.breakable = None,
             ComponentKind::Light => self.light = None,
             ComponentKind::Effect => self.effect = None,
             ComponentKind::Sound => self.sound = None,

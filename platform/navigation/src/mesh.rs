@@ -222,6 +222,12 @@ impl NavMesh {
         if geometry.areas.iter().any(|&area| area >= AREA_COUNT) {
             return Err(Error::Invalid("geometry: area type"));
         }
+        let several = !geometry.bodies.is_empty();
+        if several
+            && (geometry.bodies.len() != geometry.triangles.len() || !geometry.bodies.is_sorted())
+        {
+            return Err(Error::Invalid("geometry: bodies in ascending order"));
+        }
         if !geometry.vertices.iter().all(|&at| usable_point(at)) {
             return Err(Error::Invalid(
                 "geometry: a vertex is not finite or too far",
@@ -261,13 +267,15 @@ impl NavMesh {
                 return Err(Error::Invalid("geometry: a triangle covers too many tiles"));
             }
             let area = geometry.areas.get(index).copied().unwrap_or_default();
-            let mut record = [0u8; 38];
+            let mut record = [0u8; 42];
             let values = [a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z];
             for (slot, value) in record.as_chunks_mut::<4>().0.iter_mut().zip(values) {
                 *slot = value.to_bits().to_le_bytes();
             }
             record[36] = area;
             record[37] = u8::from(geometry.solid);
+            let body = geometry.bodies.get(index).copied().unwrap_or_default();
+            record[38..].copy_from_slice(&body.to_le_bytes());
             for x in first.0..=last.0 {
                 for z in first.1..=last.1 {
                     let (triangles, hash) = tiles
@@ -498,13 +506,17 @@ impl NavMesh {
         let mut bodies = 0;
         for id in self.tile_sources.get(&coord).into_iter().flatten() {
             let source = &self.sources[id];
-            let solid = if source.geometry.solid {
-                bodies += 1;
-                bodies
-            } else {
-                0
-            };
+            let mut last = None;
             for &index in &source.tiles[&coord].triangles {
+                let body = source.geometry.bodies.get(index as usize).copied();
+                let mut solid = 0;
+                if source.geometry.solid {
+                    if last != Some(body) {
+                        last = Some(body);
+                        bodies += 1;
+                    }
+                    solid = bodies;
+                }
                 let corners = source.geometry.triangles[index as usize]
                     .map(|vertex| source.geometry.vertices[vertex as usize]);
                 let area = source

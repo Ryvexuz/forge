@@ -761,3 +761,22 @@ fn a_contact_reports_how_fast_it_closed() {
     // sqrt(2 g h) is 4.95 m/s; the step it lands in is not counted.
     assert!((4.4..5.1).contains(&seen[&3]), "{seen:?}");
 }
+
+#[test]
+fn turns_go_back_into_a_world_bit_for_bit() {
+    let mut w = world();
+    for i in 0..200_u64 {
+        let (a, b) = (i as f32 * 0.37, i as f32 * 0.11);
+        let turn = Quat::from_axis_angle(v(a.sin(), b.cos(), 0.3).normalize(), a * 0.5);
+        let mut spec = dynamic(ball(0.5), 1.0, v(i as f32 * 3.0, 50.0, 0.0));
+        spec.transform.rotation = turn;
+        w.add(1000 + i, &spec).unwrap();
+        let once = w.body(1000 + i).unwrap().transform.rotation;
+        spec.transform.rotation = once;
+        w.remove(1000 + i).unwrap();
+        w.add(1000 + i, &spec).unwrap();
+        let twice = w.body(1000 + i).unwrap().transform.rotation;
+        let bits = |q: Quat| q.to_xyzw().map(f32::to_bits);
+        assert_eq!(bits(once), bits(twice), "{i}");
+    }
+}

@@ -5,16 +5,18 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use destruction_kit::Cause;
 use foundation::hash::Fnv1a64Hasher;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{
-    AnimationRequest, Call, CallTarget, Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID,
-    GameHost, GraphMotion, GraphValue, LevelRequest, LoadPoint, LogLevel, Menu, MusicRequest,
-    NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding,
-    ScriptRuntime, ScriptValue, Side, SoundRequest, Spawned, StingerRequest,
+    AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, Contact, EffectRequest,
+    EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue, LevelRequest, LoadPoint,
+    LogLevel, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
+    ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, Side, SoundRequest,
+    Spawned, StingerRequest,
 };
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
@@ -23,6 +25,7 @@ use live_link::level_document::{
 use super::assets::Assets;
 use super::bank::MAX_PARAMS;
 use super::bodies::Bodies;
+use super::breaking::Recipe;
 use super::crew::Crew;
 use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
@@ -89,6 +92,8 @@ pub struct World {
     pub(super) walk: Walk,
     pub(super) files: Arc<Files>,
     pub(super) crew: Arc<Crew>,
+    /// What scripts are still to hear about things that broke.
+    pub(super) breaks: Vec<(EntityId, BreakEvent)>,
     log: Vec<(LogLevel, String)>,
     next_id: EntityId,
     next_local: EntityId,
@@ -147,6 +152,7 @@ impl World {
             change: None,
             levels,
             party,
+            breaks: Vec::new(),
             log: Vec::new(),
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_local: FIRST_LOCAL_ID,
@@ -178,6 +184,7 @@ impl World {
         self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
+        self.breaks.clear();
         self.outcome = None;
         self.change = None;
         self.next_id = FIRST_RUNTIME_ENTITY_ID;
@@ -282,6 +289,15 @@ impl World {
             let mesh = |name: &str| assets.model(name).map(|model| &model.solid);
             let collider = self.role(id, collider);
             self.bodies.add(id, &collider, entity.world(), mesh)?;
+        }
+        if let Some(recipe) = Recipe::of(parts, entity.world().scale)
+            && let Some(model) = &parts.model
+        {
+            let name = recipe.name(&model.asset);
+            let pieces = self.assets.model(&name).cloned();
+            let pieces = pieces.ok_or("the pieces it breaks into are not loaded")?;
+            self.assets.hold(&name);
+            self.bodies.add_pieces(id, &name, pieces);
         }
         let model = parts.model.as_ref();
         let animation = match model.and_then(|model| model.animation.as_ref()) {
@@ -530,7 +546,72 @@ impl World {
                 }
             }
         }
+        self.come_apart();
         Ok(contacts)
+    }
+
+    /// Dust, sound and news for scripts from what broke in this step.
+    fn come_apart(&mut self) {
+        for broke in self.bodies.take_broke() {
+            let id = broke.entity;
+            let Some(entity) = self.entities.get(id) else {
+                continue;
+            };
+            let Some(breakable) = &entity.components.breakable else {
+                continue;
+            };
+            if let Some(sound) = &breakable.sound {
+                let request = SoundRequest {
+                    sound: sound.clone(),
+                    at: Some(broke.at),
+                    on: None,
+                    // A square metre is as loud as it gets.
+                    volume: (0.2 + broke.area.sqrt()).min(1.0),
+                    pitch: 1.0,
+                    looping: false,
+                    params: Vec::new(),
+                    states: Vec::new(),
+                    seed: 0,
+                    everyone: false,
+                };
+                self.sounds.play(request, None);
+            }
+            let dust = breakable.dust.as_ref().filter(|_| self.party.side.shows);
+            if let Some(name) = dust
+                && let Some(loaded) = self.level.effects.get(name)
+            {
+                let air = effects::air(&self.level.document.world);
+                for (at, way, area) in &broke.spots {
+                    let request = EffectRequest {
+                        effect: name.clone(),
+                        entity: None,
+                        at: *at,
+                        rotation: up_to(*way),
+                        amount: (area * 4.0).clamp(0.2, 1.0),
+                        size: 1.0,
+                        speed: 1.0,
+                        tint: [1.0; 4],
+                        everyone: false,
+                    };
+                    self.effects.play(loaded, &request, &self.entities, &air);
+                }
+            }
+            let event = BreakEvent {
+                position: broke.at,
+                strength: broke.strength,
+                area: broke.area,
+                share: broke.share,
+                cause: match broke.cause {
+                    Cause::Impact => BreakCause::Impact,
+                    Cause::Blast => BreakCause::Blast,
+                    Cause::Script => BreakCause::Script,
+                    Cause::Load => BreakCause::Load,
+                },
+            };
+            self.breaks.push((id, event));
+            self.walk_broken(id);
+            self.note(id);
+        }
     }
 
     pub(super) fn depth(&self, id: EntityId) -> usize {
@@ -599,6 +680,14 @@ impl World {
         self.walk.hash(hash);
     }
 
+    fn can_break(&self, id: EntityId) -> Result<(), String> {
+        let entity = self.known(id)?;
+        match self.bodies.broken_share(id) {
+            Some(_) => Ok(()),
+            None => Err(format!("`{}` is not breakable", entity.name)),
+        }
+    }
+
     fn known(&self, id: EntityId) -> Result<&Entity, String> {
         let entity = self.entities.get(id);
         entity.ok_or_else(|| self.missing(id))
@@ -623,6 +712,9 @@ impl World {
             if let Some(entity) = self.entities.get(id) {
                 for model in models_of(&entity.components) {
                     self.assets.release(model);
+                }
+                if let Some(pieces) = self.bodies.pieces_of(id) {
+                    self.assets.release(pieces);
                 }
             }
         }
@@ -693,6 +785,10 @@ fn start_graph(assets: &Assets, entity: &Entity, graph: &str) -> Result<Animatio
 
 impl GameHost for World {
     fn navigation(&mut self) -> Option<&mut dyn NavHost> {
+        Some(self)
+    }
+
+    fn breaking(&mut self) -> Option<&mut dyn BreakHost> {
         Some(self)
     }
 
@@ -1400,6 +1496,47 @@ impl GameHost for World {
         let call = call.clone();
         self.party.news.calls.push(NewCall { call, to, reliable });
         Ok(())
+    }
+}
+
+impl BreakHost for World {
+    fn strike(
+        &mut self,
+        entity: EntityId,
+        impulse: f32,
+        at: Option<Vec3>,
+        reach: Option<f32>,
+    ) -> Result<(), String> {
+        let at = at.unwrap_or(self.known(entity)?.world().translation);
+        self.can_break(entity)?;
+        self.bodies.strike(entity, Some((at, impulse, reach)))
+    }
+
+    fn shatter(&mut self, entity: EntityId) -> Result<(), String> {
+        self.can_break(entity)?;
+        self.bodies.strike(entity, None)
+    }
+
+    fn blast(&mut self, at: Vec3, radius: f32, impulse: f32, speed: f32) -> Result<(), String> {
+        self.bodies.blast(at, radius, impulse, speed)
+    }
+
+    fn broken(&self, entity: EntityId) -> Option<f32> {
+        self.bodies.broken_share(entity)
+    }
+
+    fn take_breaks(&mut self) -> Vec<(EntityId, BreakEvent)> {
+        std::mem::take(&mut self.breaks)
+    }
+}
+
+/// The turn that takes the way up to another one.
+fn up_to(way: Vec3) -> Quat {
+    let axis = Vec3::Y.cross(way);
+    match axis.try_normalize_scaled() {
+        Some(axis) => Quat::from_axis_angle(axis, way.y.clamp(-1.0, 1.0).acos()),
+        None if way.y < 0.0 => Quat::from_axis_angle(Vec3::X, std::f32::consts::PI),
+        None => Quat::IDENTITY,
     }
 }
 

@@ -10,6 +10,7 @@
 mod assets;
 mod bank;
 mod bodies;
+mod breaking;
 mod crew;
 mod effects;
 mod entities;
