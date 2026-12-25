@@ -104,7 +104,14 @@ jobs:
         run: |
           python -I projects/forge/core/scene/native/build_bridge.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Report every compile error at once
+        working-directory: projects/forge
+        shell: pwsh
+        run: |
+          cargo check --locked --all-targets --keep-going -p desktop-studio -p agent-model -p foundation -p adaptive-geom -p debugger-profiler -p mediaio -p scene -p window-input -p studio-ui -p level-screen -p game-editor -p game-runtime -p game-audio
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Studio files that failed
+        if: always()
         working-directory: projects/forge
         shell: pwsh
         run: |
@@ -122,5 +129,5 @@ jobs:
         working-directory: projects/forge
         shell: pwsh
         run: |
-          cargo test --locked --no-fail-fast -p window-input -p ui -p level-screen -p game-editor -p game-runtime -p game-audio
+          cargo test --locked --no-fail-fast -p window-input -p studio-ui -p level-screen -p game-editor -p game-runtime -p game-audio
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
