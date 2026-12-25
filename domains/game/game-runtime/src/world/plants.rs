@@ -6,6 +6,7 @@
 //! what grows in one place does not depend on another.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use foundation::rng::SplitMix64;
@@ -13,7 +14,7 @@ use foundation::vec::Vec3;
 use game_physics::Post;
 use gpu::scene::Region;
 use live_link::land::{Land, LandTile, TILE, TILE_POINTS, TileId};
-use live_link::level_document::{LayerMix, Plant, Terrain};
+use live_link::level_document::{Clearing, LayerMix, Plant, Terrain};
 
 use super::floor::change;
 use super::ground::Ground;
@@ -45,12 +46,28 @@ pub struct Area {
     pub z: [f64; 2],
 }
 
+impl From<super::map::Area> for Area {
+    fn from(area: super::map::Area) -> Self {
+        let [x, z] = [0, 1].map(|k| [area.low[k], area.high[k]].map(f64::from));
+        Self { x, z }
+    }
+}
+
 impl Area {
     /// All the ground there is.
     pub const ALL: Self = Self {
         x: [f64::NEG_INFINITY, f64::INFINITY],
         z: [f64::NEG_INFINITY, f64::INFINITY],
     };
+
+    pub fn around(clearing: &Clearing) -> Self {
+        let radius = f64::from(clearing.radius);
+        let [x, z] = clearing
+            .at
+            .map(f64::from)
+            .map(|at| [at - radius, at + radius]);
+        Self { x, z }
+    }
 
     /// Whether they have any place in common.
     pub fn meets(&self, other: &Self) -> bool {
@@ -62,12 +79,83 @@ impl Area {
 /// What plants need to know about the ground. Copies share everything.
 #[derive(Clone)]
 pub enum Soil {
-    Grid(Arc<Bed>),
+    Grid(Arc<Bed>, Arc<Cleared>),
     Wide {
         land: Land,
         size: f64,
         layers: Arc<[String]>,
+        cleared: Arc<Cleared>,
     },
+}
+
+/// Where plants are kept away, by squares of the ground, to look a place up quickly.
+#[derive(Clone, Debug, Default)]
+pub struct Cleared {
+    all: Vec<Clearing>,
+    squares: BTreeMap<[i32; 2], Vec<u32>>,
+}
+
+/// Metres along the side of such a square.
+const SQUARE: f32 = 16.0;
+
+impl Cleared {
+    pub fn new(all: &[Clearing]) -> Self {
+        let mut out = Self::default();
+        all.iter().for_each(|clearing| out.push(clearing.clone()));
+        out
+    }
+
+    pub fn push(&mut self, clearing: Clearing) {
+        let ends = clearing.at.map(|at| {
+            let end = |v: f32| (v / SQUARE).floor() as i32;
+            end(at - clearing.radius)..=end(at + clearing.radius)
+        });
+        for j in ends[1].clone() {
+            for i in ends[0].clone() {
+                let square = self.squares.entry([i, j]).or_default();
+                square.push(self.all.len() as u32);
+            }
+        }
+        self.all.push(clearing);
+    }
+
+    /// Whether a kind of plants is kept away from there.
+    fn holds(&self, x: f64, z: f64, plant: &str) -> bool {
+        if self.all.is_empty() {
+            return false;
+        }
+        let square = [x, z].map(|v| (v / f64::from(SQUARE)).floor() as i32);
+        let near = self.squares.get(&square).into_iter().flatten();
+        near.map(|&index| &self.all[index as usize])
+            .any(|clearing| {
+                let [at_x, at_z] = clearing.at.map(f64::from);
+                (x - at_x).hypot(z - at_z) < f64::from(clearing.radius)
+                    && clearing.of.as_ref().is_none_or(|of| of == plant)
+            })
+    }
+
+    /// The surroundings of those that only one of the two has.
+    fn changes(&self, other: &Self) -> Vec<Area> {
+        if self.all == other.all {
+            return Vec::new();
+        }
+        let key = |clearing: &Clearing| {
+            let [x, z] = clearing.at.map(f32::to_bits);
+            (x, z, clearing.radius.to_bits(), clearing.of.clone())
+        };
+        let [old, new] = [self, other].map(|cleared| {
+            let keys = cleared.all.iter().map(|clearing| (key(clearing), clearing));
+            keys.collect::<BTreeMap<_, _>>()
+        });
+        let only = |these: &BTreeMap<_, &Clearing>, those: &BTreeMap<_, &Clearing>| {
+            let gone = these.iter().filter(|(key, _)| !those.contains_key(*key));
+            gone.map(|(_, clearing)| Area::around(clearing))
+                .collect::<Vec<_>>()
+        };
+        let mut out = only(&old, &new);
+        out.extend(only(&new, &old));
+        out
+    }
 }
 
 /// Ground that is there as a whole.
@@ -126,19 +214,22 @@ impl Soil {
     /// A game keeps what it has opened beside its level, as `land`.
     pub fn new(terrain: &Terrain, land: Option<&Land>) -> Option<Self> {
         let layers = terrain.layers.iter().map(|layer| layer.name.clone());
+        let cleared = Arc::new(Cleared::new(&terrain.clearings));
         if let Some(land) = land.or(terrain.land.as_ref()) {
             return Some(Self::Wide {
                 land: land.clone(),
                 size: f64::from(terrain.size),
                 layers: layers.collect(),
+                cleared,
             });
         }
         terrain.file.is_none().then(|| {
-            Self::Grid(Arc::new(Bed {
+            let bed = Bed {
                 ground: Ground::new(terrain),
                 mix: terrain.mix.clone(),
                 layers: layers.collect(),
-            }))
+            };
+            Self::Grid(Arc::new(bed), cleared)
         })
     }
 
@@ -146,8 +237,9 @@ impl Soil {
     pub fn changes(&self, new: &Self) -> Option<Vec<Area>> {
         // More places than this are not worth telling apart.
         const MOST: usize = 256;
+        let mut out = self.cleared().changes(new.cleared());
         match (self, new) {
-            (Self::Grid(old), Self::Grid(new)) => {
+            (Self::Grid(old, _), Self::Grid(new, _)) => {
                 let size = f64::from(old.ground.size);
                 let mixes = |bed: &Bed| bed.mix.as_ref().map(|mix| (mix.ncols, mix.nrows));
                 if (old.ground.size, old.ground.columns, old.ground.rows)
@@ -172,50 +264,63 @@ impl Soil {
                 };
                 let ground = &new.ground;
                 let heights = change(&old.ground.heights, &ground.heights, ground.columns, 1);
-                let mut out: Vec<Area> = (heights.into_iter())
-                    .map(|region| area(region, ground.columns, ground.rows))
-                    .collect();
+                let heights = heights.into_iter();
+                out.extend(heights.map(|region| area(region, ground.columns, ground.rows)));
                 if let (Some(old), Some(mix)) = (&old.mix, &new.mix) {
                     let shares = change(&old.shares, &mix.shares, mix.ncols, new.layers.len());
                     out.extend(shares.map(|region| area(region, mix.ncols, mix.nrows)));
                 }
-                Some(out)
             }
             (
-                Self::Wide { land, size, layers },
+                Self::Wide {
+                    land, size, layers, ..
+                },
                 Self::Wide {
                     land: other,
                     size: wide,
                     layers: names,
+                    ..
                 },
             ) if size == wide && layers == names && land.tiles() == other.tiles() => {
                 let tiles = land.differences(other);
                 let tiles = tiles.iter().filter(|tile| tile.level == 0);
                 let side = size / land.tiles() as f64;
                 let ends = |n: usize| [n as f64, (n + 1) as f64].map(|n| n * side - size * 0.5);
-                let out: Vec<Area> = tiles
-                    .take(MOST + 1)
-                    .map(|tile| Area {
-                        x: ends(tile.column),
-                        z: ends(tile.row),
-                    })
-                    .collect();
-                (out.len() <= MOST).then_some(out)
+                out.extend(tiles.take(MOST + 1).map(|tile| Area {
+                    x: ends(tile.column),
+                    z: ends(tile.row),
+                }));
             }
-            _ => None,
+            _ => return None,
         }
+        (out.len() <= MOST).then_some(out)
+    }
+
+    pub fn cleared(&self) -> &Arc<Cleared> {
+        match self {
+            Self::Grid(_, cleared) | Self::Wide { cleared, .. } => cleared,
+        }
+    }
+
+    /// The same ground where plants are kept away from other places.
+    pub fn with(&self, other: Arc<Cleared>) -> Self {
+        let mut soil = self.clone();
+        match &mut soil {
+            Self::Grid(_, cleared) | Self::Wide { cleared, .. } => *cleared = other,
+        }
+        soil
     }
 
     pub fn size(&self) -> f64 {
         match self {
-            Self::Grid(bed) => f64::from(bed.ground.size),
+            Self::Grid(bed, _) => f64::from(bed.ground.size),
             Self::Wide { size, .. } => *size,
         }
     }
 
     fn layer(&self, name: &str) -> Option<usize> {
         let layers = match self {
-            Self::Grid(bed) => &bed.layers[..],
+            Self::Grid(bed, _) => &bed.layers[..],
             Self::Wide { layers, .. } => layers,
         };
         layers.iter().position(|layer| layer == name)
@@ -226,7 +331,7 @@ impl Digger<'_> {
     /// `None` in a hole.
     fn sample(&mut self, x: f64, z: f64) -> Result<Option<Sample>, String> {
         match self.soil {
-            Soil::Grid(bed) => {
+            Soil::Grid(bed, _) => {
                 let (size, ground) = (self.soil.size(), &bed.ground);
                 let (across, down) = (ground.columns, ground.rows);
                 let ((i, u), (j, v)) = (cell_of(x, size, across - 1), cell_of(z, size, down - 1));
@@ -264,20 +369,23 @@ impl Digger<'_> {
                     share,
                 }))
             }
-            Soil::Wide { land, size, layers } => {
+            Soil::Wide {
+                land, size, layers, ..
+            } => {
                 let cells = land.tiles() * TILE;
                 let ((i, u), (j, v)) = (cell_of(x, *size, cells), cell_of(z, *size, cells));
                 let key = [i / TILE, j / TILE];
-                if !self.tiles.contains_key(&key) {
-                    let [column, row] = key;
-                    let tile = land.tile(TileId {
-                        level: 0,
-                        column,
-                        row,
-                    })?;
-                    self.tiles.insert(key, tile);
-                }
-                let tile = &self.tiles[&key];
+                let tile = match self.tiles.entry(key) {
+                    Entry::Occupied(known) => known.into_mut(),
+                    Entry::Vacant(new) => {
+                        let [column, row] = key;
+                        new.insert(land.tile(TileId {
+                            level: 0,
+                            column,
+                            row,
+                        })?)
+                    }
+                };
                 let (i, j) = (i % TILE, j % TILE);
                 if tile.is_hole(i, j) {
                     return Ok(None);
@@ -376,6 +484,7 @@ pub fn grow(plant: &Plant, soil: &Soil, area: &Area) -> Result<Vec<Grown>, Strin
         layer: layer.flatten(),
         tiles: BTreeMap::new(),
     };
+    let cleared = soil.cleared();
     let half = soil.size() * 0.5;
     let [columns, rows] = spots(plant, area, half);
     let seed = seed_of(&plant.name);
@@ -400,7 +509,7 @@ pub fn grow(plant: &Plant, soil: &Soil, area: &Area) -> Result<Vec<Grown>, Strin
             let [x, z] = spot.map(|n| (f64::from(n) + dice.range_f64(0.06, 0.94)) * every);
             let [size, turn, shade, luck, chance, group, edge] =
                 std::array::from_fn(|_| dice.next_f64_unit());
-            if !inside(x, area.x) || !inside(z, area.z) {
+            if !inside(x, area.x) || !inside(z, area.z) || cleared.holds(x, z, &plant.name) {
                 continue;
             }
             if plant.gaps > 0.0 {
@@ -452,10 +561,26 @@ pub struct Grove {
 impl Grove {
     /// `None` when nothing is in the way, or the file of large ground is not open.
     pub fn new(terrain: &Terrain, land: Option<&Land>) -> Option<Self> {
-        let solid = terrain.plants.iter().filter(|plant| plant.solid.is_some());
+        let solid = terrain.plants.iter().any(|plant| plant.solid.is_some());
+        Self::on(solid.then(|| Soil::new(terrain, land))??, &terrain.plants)
+    }
+
+    /// The same for ground that somebody has already.
+    pub fn on(soil: Soil, plants: &[Plant]) -> Option<Self> {
+        let solid = plants.iter().filter(|plant| plant.solid.is_some());
         let plants: Arc<[Plant]> = solid.cloned().collect();
-        let soil = (!plants.is_empty()).then(|| Soil::new(terrain, land))??;
-        Some(Self { soil, plants })
+        (!plants.is_empty()).then_some(Self { soil, plants })
+    }
+
+    /// The same plants on other ground.
+    pub fn on_other(&self, soil: Soil) -> Self {
+        let plants = self.plants.clone();
+        Self { soil, plants }
+    }
+
+    /// Metres along a side of the ground.
+    pub fn size(&self) -> f64 {
+        self.soil.size()
     }
 
     /// The trunks in an area.
@@ -593,6 +718,51 @@ mod tests {
         };
         let high = grown(&high, &terrain, ALL);
         assert!(high.len() > 2_400 && high.iter().all(|p| p.at.x < -49.9));
+    }
+
+    #[test]
+    fn nothing_grows_in_a_clearing_and_only_its_surroundings_change() {
+        let mut terrain = meadow();
+        let before = Soil::new(&terrain, None).unwrap();
+        let [bushes, ferns] = ["Bush", "Fern"].map(|name| Plant {
+            name: name.into(),
+            ..bush()
+        });
+        let all = grow(&bushes, &before, &ALL).unwrap();
+        let clear = |x: f32, radius: f32, of: Option<&str>| Clearing {
+            at: [x, 7.0],
+            radius,
+            of: of.map(String::from),
+        };
+        terrain.clearings = vec![clear(-50.0, 20.0, None), clear(40.0, 10.0, Some("Bush"))];
+        let after = Soil::new(&terrain, None).unwrap();
+        let away = |p: &Grown, x: f32| (p.at.x - x).hypot(p.at.z - 7.0);
+        let left = grow(&bushes, &after, &ALL).unwrap();
+        let expected = all
+            .iter()
+            .filter(|p| away(p, -50.0) >= 20.0 && away(p, 40.0) >= 10.0);
+        assert!(left.iter().eq(expected), "the others stand where they did");
+        assert!((370..=420).contains(&(all.len() - left.len())));
+        let left = grow(&ferns, &after, &ALL).unwrap();
+        assert!(left.iter().all(|p| away(p, -50.0) >= 20.0));
+        assert!(left.iter().any(|p| away(p, 40.0) < 10.0));
+
+        let ends = |soil: &Soil, new: &Soil| {
+            let areas = soil.changes(new).unwrap();
+            let mut ends: Vec<_> = areas.iter().map(|a| [a.x, a.z]).collect();
+            ends.sort_by(|a, b| a[0][0].total_cmp(&b[0][0]));
+            ends
+        };
+        let both = [
+            [[-70.0, -30.0], [-13.0, 27.0]],
+            [[30.0, 50.0], [-3.0, 17.0]],
+        ];
+        assert_eq!(ends(&before, &after), both);
+        assert_eq!(ends(&after, &before), both);
+        terrain.clearings.remove(0);
+        let last = Soil::new(&terrain, None).unwrap();
+        assert_eq!(ends(&after, &last), both[..1]);
+        assert!(ends(&last, &last).is_empty());
     }
 
     #[test]

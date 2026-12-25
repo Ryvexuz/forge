@@ -612,6 +612,7 @@ have all of them.
 | Bright things shine over their edges | – | yes | yes | yes |
 | Shadow maps of lamps, texels along a side | 256 | 512 | 1024 | 1024 |
 | How many of those are drawn again in a picture | 2 | 6 | 24 | all |
+| Blades of grass that are drawn; models of plants get simpler that much nearer | 40 % | 70 % | all | all |
 | A wave of Foundry on a Radeon 740M | 10.5 ms | 12.7 ms | 14.0 ms | 14.1 ms |
 
 That is the busiest moment of [Foundry](../examples/foundry) with 1920 × 1080 pixels and no limit. At `high`,

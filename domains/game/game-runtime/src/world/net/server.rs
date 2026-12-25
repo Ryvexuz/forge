@@ -40,6 +40,8 @@ use super::{HostOptions, fingerprint, take_first};
 const HELLO_TIME: Duration = Duration::from_secs(5);
 /// Between two lists of all players, for their pings.
 const PLAYERS_EVERY: Step = 120;
+/// Cleared places in one message.
+const CLEARINGS_AT_ONCE: usize = 500;
 /// Commands for steps further ahead than this are not kept.
 const MOST_AHEAD: Step = 128;
 /// Newest packets that may still be on their way when a later one has arrived.
@@ -810,6 +812,17 @@ impl Server {
                 for mark in marks.collect::<Vec<_>>() {
                     self.tell(peer, &mark);
                 }
+                for places in world.planted.felled.chunks(CLEARINGS_AT_ONCE) {
+                    let places = places.to_vec();
+                    self.tell(
+                        peer,
+                        &FromServer::Clear {
+                            round,
+                            step: 0,
+                            places,
+                        },
+                    );
+                }
                 if let Some(outcome) = self.outcome_message() {
                     self.tell(peer, &outcome);
                 }
@@ -1287,6 +1300,17 @@ impl Server {
                 if new.except != Some(*player) {
                     self.tell(*peer, &mark);
                 }
+            }
+        }
+        let felled = std::mem::take(&mut world.party.news.felled);
+        for places in felled.chunks(CLEARINGS_AT_ONCE) {
+            let clear = FromServer::Clear {
+                round: self.round,
+                step: self.step,
+                places: places.to_vec(),
+            };
+            for (peer, _) in &ready {
+                self.tell(*peer, &clear);
             }
         }
         for handle in std::mem::take(&mut world.party.news.wiped) {

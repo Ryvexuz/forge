@@ -291,6 +291,9 @@ impl LevelEditor {
             }
             let layer = terrain.layers.remove(index);
             (terrain.plants).retain(|plant| plant.on.as_ref() != Some(&layer.name));
+            let plants = &terrain.plants;
+            let there = |of: &String| plants.iter().any(|plant| plant.name == *of);
+            (terrain.clearings).retain(|clearing| clearing.of.as_ref().is_none_or(there));
             if layers == 1 {
                 terrain.mix = None;
             }
@@ -315,7 +318,8 @@ impl LevelEditor {
             if index >= terrain.plants.len() {
                 return refused("the ground has no such plants");
             }
-            terrain.plants.remove(index);
+            let plant = terrain.plants.remove(index);
+            (terrain.clearings).retain(|clearing| clearing.of.as_ref() != Some(&plant.name));
             Ok(())
         })
     }

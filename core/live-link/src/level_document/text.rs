@@ -12,13 +12,13 @@ use foundation::vec::Vec3;
 use super::grips::{grip, grip_lines};
 use super::scene::role;
 use super::{
-    Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Collider, ComponentKind,
-    Components, Content, Decal, Effect, Entity, Falling, Fog, GroundLayer, Held, Joint,
-    LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES,
-    MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PLANTS, Model, NavLink, NavSize, NavVolume,
-    Override, Parts, Plant, Prefab, PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone,
-    Script, Senses, Sequence, Shape, Sound, Sun, Terrain, Value, Vehicle, Walker, Wheel,
-    WorldSettings,
+    Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Clearing, Collider,
+    ComponentKind, Components, Content, Decal, Effect, Entity, Falling, Fog, GroundLayer, Held,
+    Joint, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, MAX_CLEARINGS,
+    MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PLANTS, Model, NavLink,
+    NavSize, NavVolume, Override, Parts, Plant, Prefab, PrefabInstance, PrefabNode, Ragdoll,
+    ReverbShape, ReverbZone, Script, Senses, Sequence, Shape, Sound, Sun, Terrain, Value, Vehicle,
+    Walker, Wheel, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -454,6 +454,9 @@ impl Writer {
         }
         for plant in &terrain.plants {
             self.line(&plant.write());
+        }
+        for clearing in &terrain.clearings {
+            self.line(&clearing.write());
         }
         if let Some(mix) = &terrain.mix {
             self.line(&format!("mix {} {}", mix.ncols, mix.nrows));
@@ -1181,6 +1184,7 @@ fn repeats(key: &str) -> bool {
             | "row"
             | "layer"
             | "plant"
+            | "clear"
             | "mix-row"
             | "without"
             | "navigation"
@@ -1596,6 +1600,12 @@ fn ground_line(
                 return Err(line.error(format!("a level has at most {MAX_PLANTS} kinds of plants")));
             }
             terrain.plants.push(Plant::read(line)?);
+        }
+        "clear" => {
+            if terrain.clearings.len() == MAX_CLEARINGS {
+                return Err(line.error(format!("a level has at most {MAX_CLEARINGS} clearings")));
+            }
+            terrain.clearings.push(Clearing::read(line)?);
         }
         "mix" => {
             let columns: usize = line.parse("a column count")?;

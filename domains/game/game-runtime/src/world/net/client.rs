@@ -15,7 +15,9 @@ use game_script::{
     AnimationRequest, Call, EntityId, GameHost as _, Goal, GraphValue, LevelRequest, Pedals,
     PlayerInfo, ScriptRuntime, ScriptValue, Side,
 };
-use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, entity_in_file};
+use live_link::level_document::{
+    Body, Clearing, FIRST_RUNTIME_ENTITY_ID, MAX_CLEARINGS, ResolvedEntity, entity_in_file,
+};
 
 use super::super::assets::Need;
 use super::super::effects::change_to;
@@ -373,6 +375,8 @@ pub struct Client {
     sounds: Vec<SoundLine>,
     effects: Vec<EffectLine>,
     decals: Vec<DecalLine>,
+    /// Places where plants go away, and when.
+    felled: Vec<(Step, Clearing)>,
     /// Blows that are still to come.
     blows: Vec<BlowLine>,
     /// Sounds that go on, by their handle at the server, with the one here.
@@ -435,6 +439,7 @@ impl Client {
             sounds: Vec::new(),
             effects: Vec::new(),
             decals: Vec::new(),
+            felled: Vec::new(),
             blows: Vec::new(),
             fires: BTreeMap::new(),
             loops: BTreeMap::new(),
@@ -702,6 +707,16 @@ impl Client {
                     self.decals.push(line);
                 }
             }
+            FromServer::Clear {
+                round,
+                step,
+                places,
+            } => {
+                if round == self.round && self.felled.len() + places.len() <= MAX_CLEARINGS {
+                    self.felled
+                        .extend(places.into_iter().map(|place| (step, place)));
+                }
+            }
             FromServer::RemoveDecal { round, handle } => {
                 if round == self.round {
                     self.decals.retain(|line| line.handle != handle);
@@ -778,6 +793,7 @@ impl Client {
         self.loops.clear();
         self.effects.clear();
         self.decals.clear();
+        self.felled.clear();
         self.blows.clear();
         self.fires.clear();
         self.stage = Stage::Playing;
@@ -1832,6 +1848,18 @@ impl Client {
             }
             age < 0.0
         });
+        let now = self
+            .felled
+            .iter()
+            .take_while(|(step, _)| f64::from(*step) <= view);
+        let now = now.count();
+        for (_, place) in self.felled.drain(..now) {
+            if world.planted.felled.len() < MAX_CLEARINGS
+                && let Err(error) = world.clear_ground(place)
+            {
+                world.log(game_script::LogLevel::Error, &format!("plants: {error}"));
+            }
+        }
         self.blows.retain(|line| {
             let waits = f64::from(line.step) > view;
             // Whoever is not here yet is over it when they come.

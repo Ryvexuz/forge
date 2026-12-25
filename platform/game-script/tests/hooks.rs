@@ -5,7 +5,7 @@ mod common;
 use common::{build, cube, fault, no_faults, printed, script, single, steps, warnings};
 use foundation::vec::Vec3;
 use game_script::{
-    Coloring, EffectChange, LightChange, Look, ScriptBinding, ScriptValue, TaskState,
+    Coloring, EffectChange, LightChange, Look, PlantFound, ScriptBinding, ScriptValue, TaskState,
 };
 use live_link::level_document::{Asset, AssetKind, Body, Components, Value};
 
@@ -841,4 +841,32 @@ number = 3
             "ends false"
         ]
     );
+}
+
+#[test]
+fn scripts_find_plants_and_take_them_away() {
+    let code = r#"
+function start()
+    local near = plants.near(vector.zero, 6)
+    assert(#near == 2 and near[1].kind == "Bush" and near[2].kind == "Pine")
+    local pine = plants.near(vector.zero, 6, "Pine")[1]
+    assert(pine.at == vector.create(5, 1, 0) and pine.size == 1.5 and pine.turn == 90)
+    assert(#plants.clear(pine.at, 0.1, pine.kind) == 1)
+    assert(#plants.near(vector.zero, 6) == 1)
+end
+function frame_update()
+    assert(not pcall(plants.clear, vector.zero, 6))
+end"#;
+    let mut game = build().script("a", code).entity(1, "a").start();
+    let plant = |kind: &str, x: f32| PlantFound {
+        kind: kind.to_owned(),
+        at: Vec3::new(x, 1.0, 0.0),
+        size: 1.5,
+        turn: std::f32::consts::FRAC_PI_2,
+    };
+    game.parts().1.plants = vec![plant("Pine", 5.0), plant("Pine", 9.0), plant("Bush", 2.0)];
+    steps(&mut game, 1);
+    no_faults(&mut game);
+    let left: Vec<_> = game.world().plants.iter().map(|plant| plant.at.x).collect();
+    assert_eq!(left, [9.0, 2.0]);
 }

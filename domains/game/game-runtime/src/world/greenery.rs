@@ -15,7 +15,7 @@ use live_link::level_document::{Plant, Terrain};
 
 use super::crew::{Crew, Task};
 use super::models::Model;
-use super::plants::{Area, Grown, Soil, grow};
+use super::plants::{Area, Cleared, Grown, Soil, grow};
 
 /// So many patches of a kind lie between the eye and the end of its reach.
 const ACROSS: f64 = 8.0;
@@ -318,10 +318,7 @@ impl Greenery {
             self.soil = None;
             return;
         };
-        let changes = match &self.soil {
-            Some(old) => old.changes(&soil),
-            None => None,
-        };
+        let changes = self.soil.as_ref().and_then(|old| old.changes(&soil));
         self.begins = self.soil.is_none();
         self.soil = Some(soil);
         let mut old = std::mem::take(&mut self.kinds);
@@ -359,6 +356,42 @@ impl Greenery {
         for mut kind in old {
             kind.remove(renderer);
         }
+    }
+
+    /// Lets nothing grow in other places than before. Few trees that are gone are not seen any more
+    /// at once, because something else may lie there now.
+    pub fn clear(&mut self, cleared: &Arc<Cleared>, notes: &mut Vec<String>) {
+        /// So many places are looked at for this, for each kind of plant.
+        const AT_ONCE: f64 = 10_000.0;
+        let Some(old) = &self.soil else {
+            return;
+        };
+        if Arc::ptr_eq(old.cleared(), cleared) {
+            return;
+        }
+        let soil = old.with(cleared.clone());
+        let changes = old.changes(&soil);
+        for kind in &mut self.kinds {
+            let mut patches = std::mem::take(&mut kind.patches);
+            let bounds = kind.bounds().flatten();
+            let mut left = AT_ONCE;
+            for (cell, patch) in &mut patches {
+                let area = kind.area(*cell);
+                let same = |all: &Vec<Area>| !all.iter().any(|change| change.meets(&area));
+                if changes.as_ref().is_some_and(same) {
+                    continue;
+                }
+                left -= (kind.side / f64::from(kind.plant.every)).powi(2);
+                patch.stale = true;
+                if left >= 0.0 && bounds.is_some() && patch.shown.is_some() {
+                    let done = Ok(crop(&kind.plant, &soil, &area, bounds));
+                    patch.shown = Some(take(done, kind, notes));
+                    (patch.coming, patch.stale) = (None, false);
+                }
+            }
+            kind.patches = patches;
+        }
+        self.soil = Some(soil);
     }
 
     /// Goes on around `eye`, a little in each frame. `model` finds a model of the level and what the

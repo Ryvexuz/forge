@@ -450,6 +450,27 @@ declare decals: {
 	finish: (track: number) -> (),
 }
 
+-- A tree, a bush or a stone that grows on the ground of the level.
+export type PlantFound = {
+	-- The name that the level gives its kind.
+	kind: string,
+	-- Its foot.
+	at: vector,
+	-- Times the size of its model.
+	size: number,
+	-- Around the vertical, in degrees.
+	turn: number,
+}
+
+declare plants: {
+	-- What stands within `radius` metres along the ground, the nearest first. With `kind` only plants
+	-- of that name. Grass is not told blade by blade.
+	near: (at: vector, radius: number, kind: string?) -> { PlantFound },
+	-- Takes away what stands there for good, for everybody who plays along and in saved games that keep
+	-- the level. Grass goes too, unless `kind` says otherwise. Returns what was there.
+	clear: (at: vector, radius: number, kind: string?) -> { PlantFound },
+}
+
 declare input: {
 	value: (action: string) -> number,
 	down: (action: string) -> boolean,

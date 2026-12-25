@@ -8,7 +8,7 @@ use foundation::vec::Vec3;
 use game_physics::{Mesh, Post, hull_faces};
 use game_script::space::scaled;
 use live_link::level_document::{Body, Collider, NavLink, NavVolume, Shape};
-use navigation::{Geometry, LOOSE, Link, Volume};
+use navigation::{Geometry, Link, Volume};
 
 use super::super::ground::Ground;
 use super::super::map::Area;
@@ -238,19 +238,16 @@ pub(super) fn terrain(ground: &Ground, square: Option<Area>) -> Geometry {
             }
         }
     }
-    let standing = ground.posts.iter().filter(|post| {
-        square.is_none_or(|area| {
-            let inside = |v: f32, k: usize| v >= area.low[k] && v < area.high[k];
-            inside(post.at.x, 0) && inside(post.at.z, 1)
-        })
-    });
-    planted(geometry, standing)
+    geometry
 }
 
-/// Ground together with what stands on it.
-pub(super) fn planted<'a>(ground: Geometry, posts: impl Iterator<Item = &'a Post>) -> Geometry {
+/// What stands on the ground, one body for each.
+pub(super) fn posts(posts: &[Post]) -> Geometry {
     const SIDES: u32 = 8;
-    let mut out = Geometry::default();
+    let mut out = Geometry {
+        solid: true,
+        ..Geometry::default()
+    };
     for (body, post) in (0..).zip(posts) {
         let first = out.vertices.len() as u32;
         // As wide as the round trunk at the corners and between them on average.
@@ -274,16 +271,6 @@ pub(super) fn planted<'a>(ground: Geometry, posts: impl Iterator<Item = &'a Post
         }
         out.bodies.resize(out.triangles.len(), body);
     }
-    if out.vertices.is_empty() {
-        return ground;
-    }
-    out.solid = true;
-    let first = out.vertices.len() as u32;
-    out.vertices.extend(ground.vertices);
-    let triangles = ground.triangles.into_iter();
-    out.triangles
-        .extend(triangles.map(|t| t.map(|n| n + first)));
-    out.bodies.resize(out.triangles.len(), LOOSE);
     out
 }
 
@@ -392,7 +379,6 @@ mod tests {
             rows: 5,
             heights: vec![0.0; 25],
             surface: String::new(),
-            posts: Vec::new(),
         };
         let whole = terrain(&ground, None);
         assert_eq!(whole.triangles.len(), 32);

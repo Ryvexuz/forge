@@ -14,13 +14,15 @@ use game_script::{
 };
 
 use super::super::bank::MAX_PARAMS;
+use live_link::level_document::{Clearing, MAX_CLEARING};
+
 use super::super::decals::Stuck;
 use super::state::{
     Read, Step, finite, read_id, read_step, read_value, read_vec, write_id, write_value, write_vec,
 };
 
 /// Both sides have to be built from the same version of all this.
-pub const VERSION: u32 = 23;
+pub const VERSION: u32 = 26;
 
 pub const MAX_NAME: usize = 32;
 /// Commands in one packet, a third of a second.
@@ -194,6 +196,12 @@ pub enum FromServer {
     RemoveDecal {
         round: u32,
         handle: u64,
+    },
+    /// Places where plants were taken away.
+    Clear {
+        round: u32,
+        step: Step,
+        places: Vec<Clearing>,
     },
     /// Which layers of the level are on.
     Layers {
@@ -486,6 +494,23 @@ impl FromServer {
                 out.varint(u64::from(*round), 6);
                 out.varint(*handle, 8);
             }
+            Self::Clear {
+                round,
+                step,
+                places,
+            } => {
+                out = news(18);
+                out.varint(u64::from(*round), 6);
+                out.varint(u64::from(*step), 8);
+                out.varint(places.len() as u64, 6);
+                for Clearing { at, radius, of } in places {
+                    [at[0], at[1], *radius].iter().for_each(|v| out.f32(*v));
+                    out.flag(of.is_some());
+                    if let Some(of) = of {
+                        out.text(of);
+                    }
+                }
+            }
             Self::Layers { round, layers } => {
                 out = news(14);
                 out.varint(u64::from(*round), 6);
@@ -678,6 +703,23 @@ impl FromServer {
                 step: read_step(input)?,
                 stuck: read_stuck(input)?,
             }),
+            18 => Self::Clear {
+                round: read_round(input)?,
+                step: read_step(input)?,
+                places: read_list(input, |input| {
+                    let at = [finite(input.f32()?)?, finite(input.f32()?)?];
+                    let radius = finite(input.f32()?)?;
+                    if !(radius > 0.0 && radius <= MAX_CLEARING) {
+                        return Err(OutOfBits);
+                    }
+                    let of = if input.flag()? {
+                        Some(input.text()?)
+                    } else {
+                        None
+                    };
+                    Ok(Clearing { at, radius, of })
+                })?,
+            },
             17 => Self::RemoveDecal {
                 round: read_round(input)?,
                 handle: input.varint(8)?,
@@ -1232,6 +1274,22 @@ mod tests {
             FromServer::RemoveDecal {
                 round: 3,
                 handle: 5_000,
+            },
+            FromServer::Clear {
+                round: 3,
+                step: 812,
+                places: vec![
+                    Clearing {
+                        at: [12.5, -300.0],
+                        radius: 0.1,
+                        of: Some("Pine".to_owned()),
+                    },
+                    Clearing {
+                        at: [0.0, 4.0],
+                        radius: 30.0,
+                        of: None,
+                    },
+                ],
             },
         ]
     }

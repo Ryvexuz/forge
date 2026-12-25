@@ -1278,6 +1278,8 @@ fn a_decal_is_made_given_to_an_object_and_shows_unsaved() {
         };
         screen.is_dirty()
     };
+    // The panel is longer than this window is high.
+    h.click(Role::DisclosureTriangle, "Pictures");
     fill(&mut h, Role::SpinButton, "Width", "3");
     assert!(dirty(&mut h));
     h.click(Role::Tab, "The gate");

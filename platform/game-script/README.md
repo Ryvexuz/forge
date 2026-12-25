@@ -99,6 +99,11 @@ with `decals.extend(track, at, normal, strength)` until `decals.finish(track)`, 
 tyre: `entity:wheels()` says where each one touches and how much it slips. Tracks are for the computer
 that draws them, so they belong into `frame_update`.
 
+`plants.near(hit.point, 1)` finds the trees and bushes that [grow](../../core/live-link/docs/LEVEL2.md#plants) there,
+the nearest first, each with its `kind`, `at`, `size` and `turn`. `plants.clear(tree.at, 0.1, tree.kind)` takes that
+one away and `plants.clear(camp, 8)` everything, grass as well, so that `world.spawn` can put a falling trunk in its
+place. What is gone stays gone for everybody who plays along, for walkers and in saved games that keep the level.
+
 How things look can change while the game goes on:
 
 - `entity.visible = false` hides the entity and all that hangs on it.
