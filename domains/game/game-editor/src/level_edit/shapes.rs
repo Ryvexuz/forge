@@ -43,8 +43,22 @@ impl ModelShape {
 
     /// How far along `ray` the surface is, seen from either side.
     pub fn hit(&self, ray: DRay) -> Option<f64> {
-        Some(self.triangles.closest_hit(ray, f64::INFINITY)?.t)
+        without_cracks(ray, |ray| {
+            Some(self.triangles.closest_hit(ray, f64::INFINITY)?.t)
+        })
     }
+}
+
+/// The nearest hit of a ray. One that runs exactly along the edge between two
+/// triangles can miss both by rounding, which is common in a view straight from
+/// the front or from above. Rays a hair beside it do not.
+pub(super) fn without_cracks(ray: DRay, hit: impl Fn(DRay) -> Option<f64>) -> Option<f64> {
+    let (u, v) = ray.dir.normalize().orthonormal_perp_pair(0.9);
+    let aside = (u * 0.6 + v * 0.8) * (ray.origin.length() * 1e-9);
+    [DVec3::ZERO, aside, -aside]
+        .into_iter()
+        .filter_map(|by| hit(DRay::new(ray.origin + by, ray.dir)))
+        .min_by(f64::total_cmp)
 }
 
 /// The shapes of a level's models by asset name. Those with an animation are

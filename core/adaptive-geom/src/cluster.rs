@@ -34,6 +34,26 @@ impl SourceMesh {
         world_size: f32,
         elevation_scale: f32,
     ) -> Result<Self, String> {
+        Self::from_heightfield_rect(
+            ncols,
+            nrows,
+            heights,
+            world_size,
+            world_size,
+            elevation_scale,
+        )
+    }
+
+    /// Builds a rectangular triangle-mesh heightfield grid spanning `world_size_x` along X and
+    /// `world_size_z` along Z, centred on the origin.
+    pub fn from_heightfield_rect(
+        ncols: usize,
+        nrows: usize,
+        heights: &[f32],
+        world_size_x: f32,
+        world_size_z: f32,
+        elevation_scale: f32,
+    ) -> Result<Self, String> {
         if ncols < 2 || nrows < 2 || ncols > 1024 || nrows > 1024 {
             return Err(format!(
                 "heightfield dimensions {ncols}x{nrows} must be within 2..=1024"
@@ -46,8 +66,15 @@ impl SourceMesh {
                 heights.len()
             ));
         }
-        if !world_size.is_finite() || world_size <= 0.0 {
-            return Err(format!("world_size {world_size} must be finite and > 0"));
+        if !world_size_x.is_finite() || world_size_x <= 0.0 {
+            return Err(format!(
+                "world_size_x {world_size_x} must be finite and > 0"
+            ));
+        }
+        if !world_size_z.is_finite() || world_size_z <= 0.0 {
+            return Err(format!(
+                "world_size_z {world_size_z} must be finite and > 0"
+            ));
         }
         if !elevation_scale.is_finite() || elevation_scale <= 0.0 {
             return Err(format!(
@@ -58,16 +85,17 @@ impl SourceMesh {
         let mut positions = Vec::with_capacity(expected);
         let mut normals = vec![[0.0_f32; 3]; expected];
         let mut colors = Vec::with_capacity(expected);
-        let half = world_size * 0.5;
+        let half_x = world_size_x * 0.5;
+        let half_z = world_size_z * 0.5;
         let inv_nx = 1.0 / (ncols - 1) as f32;
         let inv_nz = 1.0 / (nrows - 1) as f32;
 
         let mut min_h = f32::INFINITY;
         let mut max_h = f32::NEG_INFINITY;
         for iz in 0..nrows {
-            let z = -half + (iz as f32 * inv_nz) * world_size;
+            let z = -half_z + (iz as f32 * inv_nz) * world_size_z;
             for ix in 0..ncols {
-                let x = -half + (ix as f32 * inv_nx) * world_size;
+                let x = -half_x + (ix as f32 * inv_nx) * world_size_x;
                 let y = heights[iz * ncols + ix];
                 if !y.is_finite() {
                     return Err(format!("non-finite height at ({ix}, {iz})"));

@@ -1,6 +1,6 @@
 //! Soft ground contacts for the CPU game renderer. Reconstruct the visible
 //! receiver from inverse depth so a shadow can neither float nor write depth.
-use super::{CamBasis, PLAYER_HEIGHT, PlayableGame, sample_heights_at};
+use super::{CamBasis, PLAYER_HEIGHT, PlayableGame};
 
 impl PlayableGame {
     pub(super) fn shade_contacts(
@@ -63,7 +63,6 @@ impl PlayableGame {
             }
         }
         let depth = &self.depth_buf;
-        let terrain = &self.terrain_heights;
         let render = |first: usize, buf: &mut [u8]| {
             let end = first + buf.len() / (4 * w);
             for &(
@@ -106,7 +105,7 @@ impl PlayableGame {
                         }
                         // Reject nearer trunks, overhangs and other non-ground
                         // geometry. Allow small differences from DAG quantization.
-                        let surface = sample_heights_at(terrain, x + dx, z + dz);
+                        let surface = self.terrain_height_at(x + dx, z + dz);
                         if (ground + dy - surface).abs() > 0.045 {
                             continue;
                         }

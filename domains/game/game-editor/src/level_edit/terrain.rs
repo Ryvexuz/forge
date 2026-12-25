@@ -11,6 +11,7 @@ use live_link::level::TerrainHeightfield;
 use live_link::level_document::{MAX_HEIGHTFIELD_SIDE, Terrain};
 
 use super::paint::Painting;
+use super::shapes::without_cracks;
 use super::{EditError, LevelEditor, refused};
 
 /// How the effect fades from the middle of the brush to its edge.
@@ -763,9 +764,14 @@ fn bumps(at: [f64; 2], seed: u64) -> f64 {
     near * (1.0 - v) + far * v
 }
 
-/// Follow `ray` from cell to cell over the ground and test the two triangles
-/// of each, the same ones the game draws and collides with.
 fn meet(field: &TerrainHeightfield, size: f64, ray: DRay) -> Option<DVec3> {
+    without_cracks(ray, |ray| cross(field, size, ray)).map(|t| ray.at(t))
+}
+
+/// Follow `ray` from cell to cell over the ground and test the two triangles
+/// of each, the same ones the game draws and collides with. Returns how far
+/// along the ray the ground is.
+fn cross(field: &TerrainHeightfield, size: f64, ray: DRay) -> Option<f64> {
     let counts = [field.ncols, field.nrows];
     let half = size * 0.5;
     let cell = counts.map(|n| size / (n - 1) as f64);
@@ -811,8 +817,8 @@ fn meet(field: &TerrainHeightfield, size: f64, ray: DRay) -> Option<DVec3> {
             .filter_map(|[a, b, c]| dray_triangle(ray, DTriangle { a, b, c }))
             .map(|(t, ..)| t)
             .min_by(f64::total_cmp);
-        if let Some(t) = nearest {
-            return Some(ray.at(t));
+        if nearest.is_some() {
+            return nearest;
         }
         // On to the neighbour behind the side the ray leaves through.
         let exit: [f64; 2] = std::array::from_fn(|axis| {

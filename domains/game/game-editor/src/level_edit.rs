@@ -493,23 +493,24 @@ impl LevelEditor {
         chain
     }
 
+    /// Where `id` stands in the world.
+    fn world(&self, id: u64) -> DTransform {
+        (self.chain(id).into_iter()).fold(DTransform::IDENTITY, |above, at| place(above, wide(at)))
+    }
+
     /// From the object's own space into the world.
     pub fn world_matrix(&self, id: u64) -> DMat4 {
-        self.chain(id)
-            .into_iter()
-            .fold(DMat4::IDENTITY, |all, at| all * wide(at).to_mat4())
+        self.world(id).to_mat4()
     }
 
     /// Where handles for `id` go: its place and direction in the world, with
     /// its own size.
     pub fn handle(&self, id: u64) -> Option<DTransform> {
         let own = self.local(id)?;
-        let turn = self
-            .chain(id)
-            .into_iter()
-            .fold(DQuat::IDENTITY, |all, at| all * wide(at).rotation);
-        let place = self.world_matrix(id).cols[3].truncate();
-        Some(DTransform::new(place, turn.normalize(), own.scale.into()))
+        Some(DTransform {
+            scale: own.scale.into(),
+            ..self.world(id)
+        })
     }
 
     fn write_local(
@@ -614,7 +615,7 @@ impl LevelEditor {
     }
 
     /// Take back whatever the mouse is still doing.
-    fn cancel_live(&mut self) {
+    pub(crate) fn cancel_live(&mut self) {
         self.cancel_drag();
         self.cancel_stroke();
     }
@@ -778,6 +779,23 @@ impl LevelEditor {
         self.saved != Some(self.current_step())
     }
 
+    /// Count the level as changed until it is saved, as when it is new.
+    pub fn mark_unsaved(&mut self) {
+        self.saved = None;
+    }
+
+    /// Take over sizes and hashes of files that changed on disk. This is no
+    /// step: the files stay as they are when a step is taken back.
+    pub(crate) fn refresh_assets(&mut self, assets: BTreeMap<String, Asset>) {
+        for (name, asset) in assets {
+            if let Some(old) = self.level.assets.get_mut(&name)
+                && old.path == asset.path
+            {
+                *old = asset;
+            }
+        }
+    }
+
     pub fn mark_saved(&mut self) {
         self.saved = Some(self.current_step());
     }
@@ -806,6 +824,34 @@ impl Dragged {
         }
         to
     }
+}
+
+/// Places `local` in the space of `parent` by the game's rule, which leaves
+/// out the shear under a stretched and turned parent.
+fn place(parent: DTransform, local: DTransform) -> DTransform {
+    DTransform::new(
+        parent.transform_point(local.translation),
+        (parent.rotation * local.rotation).normalize(),
+        times(parent.scale, local.scale),
+    )
+}
+
+/// The opposite of [`place`]. `None` if the parent has no size on an axis.
+fn unplace(parent: DTransform, world: DTransform) -> Option<DTransform> {
+    let back = parent.rotation.conjugate();
+    let shrink = DVec3::from_array(parent.scale.to_array().map(f64::recip));
+    let from_parent = back.rotate_vec(world.translation - parent.translation);
+    shrink.is_finite().then(|| {
+        DTransform::new(
+            times(from_parent, shrink),
+            (back * world.rotation).normalize(),
+            times(world.scale, shrink),
+        )
+    })
+}
+
+fn times(a: DVec3, b: DVec3) -> DVec3 {
+    DVec3::new(a.x * b.x, a.y * b.y, a.z * b.z)
 }
 
 fn wide(at: Transform) -> DTransform {

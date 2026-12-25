@@ -74,23 +74,79 @@ pub fn sample_terrain_height(
     }
 }
 
-/// A square heightfield centred on the origin.
+/// Exact barycentric lookup into a `(grid_n + 1)^2` row-major height grid that spans
+/// `world_size_x` metres along X and `world_size_z` metres along Z, centred on the origin.
+pub fn sample_terrain_height_rect(
+    heights: &[f32],
+    grid_n: usize,
+    world_size_x: f32,
+    world_size_z: f32,
+    x: f32,
+    z: f32,
+) -> f32 {
+    let vx = grid_n + 1;
+    let cell_x = world_size_x / grid_n as f32;
+    let cell_z = world_size_z / grid_n as f32;
+    let half_x = world_size_x * 0.5;
+    let half_z = world_size_z * 0.5;
+    let fx = ((x + half_x) / cell_x).clamp(0.0, (grid_n as f32) - 1e-4);
+    let fz = ((z + half_z) / cell_z).clamp(0.0, (grid_n as f32) - 1e-4);
+    let ix = (fx.floor() as usize).min(grid_n - 1);
+    let iz = (fz.floor() as usize).min(grid_n - 1);
+    let tx = fx - ix as f32;
+    let tz = fz - iz as f32;
+
+    let i00 = iz * vx + ix;
+    let i10 = i00 + 1;
+    let i01 = (iz + 1) * vx + ix;
+    let i11 = i01 + 1;
+
+    let h00 = heights[i00];
+    let h10 = heights[i10];
+    let h01 = heights[i01];
+    let h11 = heights[i11];
+
+    if tx + tz <= 1.0 {
+        h00 + tx * (h10 - h00) + tz * (h01 - h00)
+    } else {
+        h11 + (1.0 - tx) * (h01 - h11) + (1.0 - tz) * (h10 - h11)
+    }
+}
+
+/// A square or rectangular heightfield centred on the origin.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerrainField {
     grid_n: usize,
     world_size: f32,
+    world_size_z: f32,
     heights: Vec<f32>,
 }
 
 impl TerrainField {
     /// `heights` holds `(grid_n + 1)^2` world-space heights, row-major with rows along +z.
     pub fn new(grid_n: usize, world_size: f32, heights: Vec<f32>) -> Result<Self, String> {
+        Self::new_rect(grid_n, world_size, world_size, heights)
+    }
+
+    /// Creates a rectangular heightfield spanning `world_size_x` along X and `world_size_z`
+    /// along Z, centred on the origin.
+    pub fn new_rect(
+        grid_n: usize,
+        world_size_x: f32,
+        world_size_z: f32,
+        heights: Vec<f32>,
+    ) -> Result<Self, String> {
         if grid_n == 0 {
             return Err("terrain grid needs at least one cell".into());
         }
-        if !world_size.is_finite() || world_size <= 0.0 {
+        if !world_size_x.is_finite() || world_size_x <= 0.0 {
             return Err(format!(
-                "terrain world size must be finite and > 0, got {world_size}"
+                "terrain world size must be finite and > 0, got {world_size_x}"
+            ));
+        }
+        if !world_size_z.is_finite() || world_size_z <= 0.0 {
+            return Err(format!(
+                "terrain world size Z must be finite and > 0, got {world_size_z}"
             ));
         }
         let want = (grid_n + 1) * (grid_n + 1);
@@ -105,7 +161,8 @@ impl TerrainField {
         }
         Ok(Self {
             grid_n,
-            world_size,
+            world_size: world_size_x,
+            world_size_z,
             heights,
         })
     }
@@ -118,23 +175,55 @@ impl TerrainField {
         self.world_size
     }
 
+    pub fn world_size_x(&self) -> f32 {
+        self.world_size
+    }
+
+    pub fn world_size_z(&self) -> f32 {
+        self.world_size_z
+    }
+
+    pub fn world_extent(&self) -> (f32, f32) {
+        (self.world_size, self.world_size_z)
+    }
+
     pub fn heights(&self) -> &[f32] {
         &self.heights
     }
 
-    /// Half the side length: the field covers `[-half, half]` on x and z.
+    /// Half the side length along X (and Z for square fields).
     pub fn half_extent(&self) -> f32 {
         self.world_size * 0.5
     }
 
+    pub fn half_extent_x(&self) -> f32 {
+        self.world_size * 0.5
+    }
+
+    pub fn half_extent_z(&self) -> f32 {
+        self.world_size_z * 0.5
+    }
+
     pub fn height_at(&self, x: f32, z: f32) -> f32 {
-        sample_terrain_height(&self.heights, self.grid_n, self.world_size, x, z)
+        if self.world_size == self.world_size_z {
+            sample_terrain_height(&self.heights, self.grid_n, self.world_size, x, z)
+        } else {
+            sample_terrain_height_rect(
+                &self.heights,
+                self.grid_n,
+                self.world_size,
+                self.world_size_z,
+                x,
+                z,
+            )
+        }
     }
 
     /// Whether `(x, z)` lies on the field.
     pub fn contains_xz(&self, x: f32, z: f32) -> bool {
-        let half = self.half_extent();
-        (-half..=half).contains(&x) && (-half..=half).contains(&z)
+        let half_x = self.half_extent_x();
+        let half_z = self.half_extent_z();
+        (-half_x..=half_x).contains(&x) && (-half_z..=half_z).contains(&z)
     }
 }
 
@@ -350,22 +439,26 @@ fn upright_center(base: Vec3, offset: f32) -> Vec3 {
     [base[0], base[1] + offset, base[2]]
 }
 
-/// World-edge clamp bounds `(lo, hi)`, written exactly as the runner's
-/// `-WORLD_HALF + 2.0` / `WORLD_HALF - 2.0`.
-fn edge_bounds(terrain: &TerrainField, margin: f32) -> (f32, f32) {
-    let half = terrain.half_extent();
-    let lo = -half + margin;
-    let hi = half - margin;
-    if lo <= hi { (lo, hi) } else { (0.0, 0.0) }
+/// World-edge clamp bounds `((lo_x, hi_x), (lo_z, hi_z))`, written exactly as the runner's
+/// `-WORLD_HALF + 2.0` / `WORLD_HALF - 2.0` on square fields.
+fn edge_bounds(terrain: &TerrainField, margin: f32) -> ((f32, f32), (f32, f32)) {
+    let axis = |half: f32| {
+        let lo = -half + margin;
+        let hi = half - margin;
+        if lo <= hi { (lo, hi) } else { (0.0, 0.0) }
+    };
+    (axis(terrain.half_extent_x()), axis(terrain.half_extent_z()))
 }
 
 /// Upward unit normal of the terrain triangle under `(x, z)`.
 fn terrain_triangle_normal(t: &TerrainField, x: f32, z: f32) -> Vec3 {
     let n = t.grid_n;
-    let cell = t.world_size / n as f32;
-    let half = t.half_extent();
-    let fx = ((x + half) / cell).clamp(0.0, (n as f32) - 1e-4);
-    let fz = ((z + half) / cell).clamp(0.0, (n as f32) - 1e-4);
+    let cell_x = t.world_size / n as f32;
+    let cell_z = t.world_size_z / n as f32;
+    let half_x = t.half_extent_x();
+    let half_z = t.half_extent_z();
+    let fx = ((x + half_x) / cell_x).clamp(0.0, (n as f32) - 1e-4);
+    let fz = ((z + half_z) / cell_z).clamp(0.0, (n as f32) - 1e-4);
     let ix = (fx.floor() as usize).min(n - 1);
     let iz = (fz.floor() as usize).min(n - 1);
     let vx = n + 1;
@@ -378,7 +471,11 @@ fn terrain_triangle_normal(t: &TerrainField, x: f32, z: f32) -> Vec3 {
             h(ix + 1, iz + 1) - h(ix + 1, iz),
         )
     };
-    normalize([-dhx, cell, -dhz]).unwrap_or([0.0, 1.0, 0.0])
+    if cell_x == cell_z {
+        normalize([-dhx, cell_x, -dhz]).unwrap_or([0.0, 1.0, 0.0])
+    } else {
+        normalize([-dhx * cell_z, cell_x * cell_z, -dhz * cell_x]).unwrap_or([0.0, 1.0, 0.0])
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -473,10 +570,10 @@ impl KinematicFallback {
             b.grounded = false;
             return;
         };
-        let (lo, hi) = edge_bounds(t, s.edge_margin_m);
-        b.base[0] = (b.base[0] + b.linvel[0] * dt).clamp(lo, hi);
+        let ((lo_x, hi_x), (lo_z, hi_z)) = edge_bounds(t, s.edge_margin_m);
+        b.base[0] = (b.base[0] + b.linvel[0] * dt).clamp(lo_x, hi_x);
         b.base[1] += b.linvel[1] * dt;
-        b.base[2] = (b.base[2] + b.linvel[2] * dt).clamp(lo, hi);
+        b.base[2] = (b.base[2] + b.linvel[2] * dt).clamp(lo_z, hi_z);
 
         let ground_y = t.height_at(b.base[0], b.base[2]);
         if b.base[1] <= ground_y {
@@ -510,7 +607,7 @@ impl KinematicFallback {
         if inside0 && d0 <= 0.0 {
             return Some(Self::terrain_hit(t, origin, dir, 0.0));
         }
-        let ds = t.world_size / t.grid_n as f32 * 0.25;
+        let ds = t.world_size.min(t.world_size_z) / t.grid_n as f32 * 0.25;
         let mut s0 = 0.0_f32;
         while s0 < max_toi {
             let s1 = (s0 + ds).min(max_toi);
@@ -784,9 +881,9 @@ impl RapierPhysicsWorld {
         let mut linvel = rb.linvel();
 
         if let Some((terrain, _)) = &self.terrain {
-            let (lo, hi) = edge_bounds(terrain, self.settings.edge_margin_m);
-            center.x = center.x.clamp(lo, hi);
-            center.z = center.z.clamp(lo, hi);
+            let ((lo_x, hi_x), (lo_z, hi_z)) = edge_bounds(terrain, self.settings.edge_margin_m);
+            center.x = center.x.clamp(lo_x, hi_x);
+            center.z = center.z.clamp(lo_z, hi_z);
         }
 
         let ray = Ray::new(center, Vector::new(0.0, -1.0, 0.0));
@@ -847,7 +944,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         let heights = &terrain.heights;
         // parry rows advance along +z and columns along +x, like the TerrainField layout.
         let grid = Array2::from_fn(n1, n1, |row, col| heights[row * n1 + col]);
-        let scale = Vector::new(terrain.world_size, 1.0, terrain.world_size);
+        let scale = Vector::new(terrain.world_size, 1.0, terrain.world_size_z);
         let collider = ColliderBuilder::heightfield_with_flags(
             grid,
             scale,
