@@ -104,30 +104,15 @@ jobs:
         run: |
           python -I projects/forge/core/scene/native/build_bridge.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Report every compile error at once
+      - name: Build
+        working-directory: projects/forge
+        run: cargo build --locked --workspace --all-targets
+      - name: Test workspace & verify native integration suites (single pass, zero skips)
         working-directory: projects/forge
         shell: pwsh
         run: |
-          cargo check --locked --all-targets --keep-going -p desktop-studio -p agent-model -p foundation -p adaptive-geom -p debugger-profiler -p mediaio -p scene -p window-input -p studio-ui -p level-screen -p game-editor -p game-runtime -p game-audio -p gpu -p vector2d -p soft-body -p adaptive-render -p render -p sculpt -p raster
+          python -I -B scripts/test_check_native_suites.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Studio files that failed
-        if: always()
-        working-directory: projects/forge
-        shell: pwsh
-        run: |
-          cargo test --locked --no-fail-fast -p desktop-studio -p agent-model --lib --test generated_set_commit --test action_generation --test agent_journey_e2e --test agent_journey_studios_e2e --test agent_open_part_step --test agent_reference_scope --test agent_studio_tools --test asset_generation_commit --test av_installed_journey --test background_actions --test cad_pre_gap09_golden_parity --test desktop_studio --test dev_graph_journey --test dev_rename_preview --test dev_worker_lifetime --test dev_workspace_roundtrip --test engineering_production --test flagship_material_journey --test game_journey_matrix --test iw4_cross_studio_e2e --test live_generation --test live_runs --test media_delivery_mixed --test media_first_bind --test mesh_study_identity --test mixed_session_recovery --test outside_repo_e2e --test outside_repo_import_e2e --test package_members --test package_privacy --test package_transaction --test paint_commit --test palette_package --test path_requests --test portable_artifacts --test portable_sources --test queued_job_cancel --test stage_references --test user_journey_audio_media_e2e --test user_journey_cad_eda_e2e
+          python -I -B scripts/check_native_suites.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Lower crates
-        if: always()
-        working-directory: projects/forge
-        shell: pwsh
-        run: |
-          cargo test --locked --no-fail-fast -p foundation -p adaptive-geom -p debugger-profiler -p mediaio -p scene
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Newer crates
-        if: always()
-        working-directory: projects/forge
-        shell: pwsh
-        run: |
-          cargo test --locked --no-fail-fast -p window-input -p studio-ui -p level-screen -p game-editor -p game-runtime -p game-audio
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
