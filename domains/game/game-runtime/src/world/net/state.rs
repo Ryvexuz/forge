@@ -1,0 +1,894 @@
+//! What a server says about an entity, in as few bits as possible.
+//!
+//! Both sides know how an entity starts: from the level file or from its prefab. Only what differs
+//! from that is in an [`EntityState`], and only what differs from a state that the client has
+//! confirmed is sent.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::f32::consts::{FRAC_1_SQRT_2, TAU};
+use std::rc::Rc;
+
+use foundation::quat::Quat;
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+use game_net::{BitReader, BitWriter, OutOfBits};
+use game_physics::CharacterMotion;
+use game_script::{EntityId, PlayerId, ScriptValue};
+use live_link::level_document::FIRST_RUNTIME_ENTITY_ID;
+
+/// Counts fixed steps of the server, over all levels.
+pub type Step = u32;
+
+pub type Read<T> = Result<T, OutOfBits>;
+
+/// Places are sent in parts of a metre.
+const PER_METRE: f32 = 512.0;
+const YAW_BITS: u32 = 12;
+const TURN_BITS: u32 = 10;
+/// Tables inside tables in a value.
+const MAX_DEPTH: usize = 16;
+
+/// Where an entity is next to its parent, rounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    at: [i32; 3],
+    /// The last bit says whether it only turns around the upright axis.
+    turn: u64,
+    /// As the bits of floats.
+    scale: [u32; 3],
+}
+
+impl Place {
+    pub fn new(local: Transform) -> Self {
+        Self {
+            at: local
+                .translation
+                .to_array()
+                .map(|x| (x * PER_METRE).round() as i32),
+            turn: pack_turn(local.rotation),
+            scale: local.scale.to_array().map(f32::to_bits),
+        }
+    }
+
+    pub fn transform(&self) -> Transform {
+        Transform::new(
+            Vec3::from_array(self.at.map(|x| x as f32 / PER_METRE)),
+            unpack_turn(self.turn),
+            Vec3::from_array(self.scale.map(f32::from_bits)),
+        )
+    }
+
+    fn write(&self, out: &mut BitWriter, base: &Self) {
+        out.flag(self.at != base.at);
+        if self.at != base.at {
+            for (now, before) in self.at.into_iter().zip(base.at) {
+                out.signed(i64::from(now) - i64::from(before), 5);
+            }
+        }
+        out.flag(self.turn != base.turn);
+        if self.turn != base.turn {
+            let upright = self.turn & 1 != 0;
+            out.flag(upright);
+            let bits = if upright { YAW_BITS } else { 3 * TURN_BITS + 2 };
+            out.bits(self.turn >> 1, bits);
+        }
+    }
+
+    fn read(input: &mut BitReader<'_>, base: &Self) -> Read<Self> {
+        let mut out = *base;
+        if input.flag()? {
+            for x in &mut out.at {
+                let moved = i64::from(*x) + input.signed(5)?;
+                *x = i32::try_from(moved).map_err(|_| OutOfBits)?;
+            }
+        }
+        if input.flag()? {
+            let upright = input.flag()?;
+            let bits = if upright { YAW_BITS } else { 3 * TURN_BITS + 2 };
+            out.turn = input.bits(bits)? << 1 | u64::from(upright);
+        }
+        Ok(out)
+    }
+}
+
+fn pack_turn(turn: Quat) -> u64 {
+    let q = turn.normalize_or_identity(1e-12).to_xyzw();
+    let [x, y, z, w] = q;
+    if x.abs() < 1e-4 && z.abs() < 1e-4 {
+        let part = 2.0 * y.atan2(w) / TAU;
+        let steps = (part * (1 << YAW_BITS) as f32).round() as i64;
+        return ((steps & ((1 << YAW_BITS) - 1)) as u64) << 1 | 1;
+    }
+    // The largest part follows from the others.
+    let largest = (0..4).max_by(|a, b| q[*a].abs().total_cmp(&q[*b].abs()));
+    let largest = largest.unwrap_or(3);
+    let sign = q[largest].signum();
+    let half = ((1 << (TURN_BITS - 1)) - 1) as f32;
+    let mut out = largest as u64;
+    for (index, part) in q.into_iter().enumerate() {
+        if index != largest {
+            let part = (part * sign / FRAC_1_SQRT_2 * half).round() + half;
+            out = out << TURN_BITS | part.clamp(0.0, 2.0 * half) as u64;
+        }
+    }
+    out << 1
+}
+
+fn unpack_turn(packed: u64) -> Quat {
+    let bits = packed >> 1;
+    if packed & 1 != 0 {
+        let half = bits as f32 / (1 << YAW_BITS) as f32 * TAU / 2.0;
+        return Quat::from_xyzw([0.0, half.sin(), 0.0, half.cos()]);
+    }
+    let largest = (bits >> (3 * TURN_BITS)) as usize & 3;
+    let half = ((1 << (TURN_BITS - 1)) - 1) as f32;
+    let mut q = [0.0; 4];
+    let mut rest = 1.0;
+    let others = (0..4).filter(|index| *index != largest);
+    for (place, index) in others.enumerate() {
+        let shift = (2 - place as u32) * TURN_BITS;
+        let part = (bits >> shift) & ((1 << TURN_BITS) - 1);
+        q[index] = (part as f32 - half) / half * FRAC_1_SQRT_2;
+        rest -= q[index] * q[index];
+    }
+    q[largest] = rest.max(0.0).sqrt();
+    Quat::from_xyzw(q).normalize_or_identity(1e-12)
+}
+
+/// An animation that a script started.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clip {
+    /// In the [`NameBook`].
+    pub name: u16,
+    pub looping: bool,
+    pub speed: f32,
+    pub blend: f32,
+    pub start: Step,
+    /// `control` started it, so the computer of the owner did so by itself.
+    pub steered: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prop {
+    pub owner_only: bool,
+    /// `None` if the script took the property away.
+    pub value: Option<Rc<ScriptValue>>,
+}
+
+/// How an entity differs from its start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntityState {
+    pub place: Place,
+    /// Set for the entity itself, not taken over from its parent.
+    pub owner: Option<PlayerId>,
+    pub clip: Option<Clip>,
+    /// By name in the [`NameBook`].
+    pub props: BTreeMap<u16, Prop>,
+    /// Only for the outermost entity of a group: what is gone from below it.
+    pub missing: BTreeSet<EntityId>,
+}
+
+impl EntityState {
+    /// The start of an entity that hangs at `local` on its parent.
+    pub fn start(local: Transform) -> Self {
+        Self {
+            place: Place::new(local),
+            owner: None,
+            clip: None,
+            props: BTreeMap::new(),
+            missing: BTreeSet::new(),
+        }
+    }
+}
+
+/// A state as one client gets it.
+#[derive(Clone, Copy)]
+pub struct Seen<'a> {
+    pub state: &'a EntityState,
+    /// Whether it gets what is for the owner.
+    pub owner: bool,
+}
+
+impl Seen<'_> {
+    fn prop(&self, name: u16) -> Option<&Prop> {
+        let prop = self.state.props.get(&name)?;
+        (self.owner || !prop.owner_only).then_some(prop)
+    }
+}
+
+/// Numbers for the names of properties, animations and prefabs. A name goes along with its number
+/// until the client has confirmed it.
+#[derive(Debug, Default)]
+pub struct NameBook {
+    names: Vec<Rc<str>>,
+    numbers: BTreeMap<Rc<str>, u16>,
+}
+
+impl NameBook {
+    pub fn number(&mut self, name: &str) -> u16 {
+        if let Some(number) = self.numbers.get(name) {
+            return *number;
+        }
+        // Names come from scripts and levels, which do not have that many. If one makes them up,
+        // the last number stands for all of the rest.
+        let number = self.names.len().min(usize::from(u16::MAX)) as u16;
+        let name: Rc<str> = Rc::from(name);
+        self.names.push(name.clone());
+        self.numbers.insert(name, number);
+        number
+    }
+
+    pub fn name(&self, number: u16) -> &str {
+        self.names
+            .get(usize::from(number))
+            .map_or("", |name| &**name)
+    }
+}
+
+/// Writes the names of one packet to one client.
+pub struct NameWriter<'a> {
+    pub book: &'a NameBook,
+    /// What the client knows for sure.
+    pub known: &'a BTreeSet<u16>,
+    /// What this packet tells.
+    pub told: Vec<u16>,
+}
+
+impl NameWriter<'_> {
+    pub fn write(&mut self, out: &mut BitWriter, number: u16) {
+        out.varint(u64::from(number), 5);
+        let known = self.known.contains(&number);
+        out.flag(known);
+        if !known {
+            out.text(self.book.name(number));
+            self.told.push(number);
+        }
+    }
+}
+
+/// The names a client has heard of.
+pub type Names = BTreeMap<u16, Rc<str>>;
+
+pub fn read_name(input: &mut BitReader<'_>, names: &mut Names) -> Read<u16> {
+    let number = u16::try_from(input.varint(5)?).map_err(|_| OutOfBits)?;
+    if !input.flag()? {
+        let name = input.text()?;
+        names.entry(number).or_insert_with(|| Rc::from(name));
+    }
+    names
+        .contains_key(&number)
+        .then_some(number)
+        .ok_or(OutOfBits)
+}
+
+pub fn write_id(out: &mut BitWriter, id: EntityId) {
+    let runtime = id.checked_sub(FIRST_RUNTIME_ENTITY_ID);
+    out.flag(runtime.is_some());
+    out.varint(runtime.unwrap_or(id), 5);
+}
+
+pub fn read_id(input: &mut BitReader<'_>) -> Read<EntityId> {
+    let runtime = input.flag()?;
+    let number = input.varint(5)?;
+    let first = if runtime { FIRST_RUNTIME_ENTITY_ID } else { 0 };
+    number.checked_add(first).ok_or(OutOfBits)
+}
+
+/// Writes how `now` differs from `base`.
+pub fn write_state(out: &mut BitWriter, now: Seen<'_>, base: Seen<'_>, names: &mut NameWriter<'_>) {
+    let (state, old) = (now.state, base.state);
+    state.place.write(out, &old.place);
+    let visible = |seen: Seen<'_>| -> Vec<u16> {
+        let props = seen.state.props.iter();
+        let props = props.filter(|(_, prop)| seen.owner || !prop.owner_only);
+        props.map(|(name, _)| *name).collect()
+    };
+    let changed: Vec<u16> = visible(now)
+        .into_iter()
+        .filter(|name| base.prop(*name).map(|p| &p.value) != now.prop(*name).map(|p| &p.value))
+        .collect();
+    let back: Vec<u16> = visible(base)
+        .into_iter()
+        .filter(|name| now.prop(*name).is_none())
+        .collect();
+    let rest = state.place.scale != old.place.scale
+        || state.owner != old.owner
+        || state.clip != old.clip
+        || state.missing != old.missing
+        || !changed.is_empty()
+        || !back.is_empty();
+    out.flag(rest);
+    if !rest {
+        return;
+    }
+    out.flag(state.place.scale != old.place.scale);
+    if state.place.scale != old.place.scale {
+        let [x, y, z] = state.place.scale;
+        let even = x == y && y == z;
+        out.flag(even);
+        let parts = if even { 1 } else { 3 };
+        for part in &state.place.scale[..parts] {
+            out.bits(u64::from(*part), 32);
+        }
+    }
+    out.flag(state.owner != old.owner);
+    if state.owner != old.owner {
+        out.varint(u64::from(state.owner.unwrap_or(0)), 4);
+    }
+    out.flag(state.clip != old.clip);
+    if state.clip != old.clip {
+        out.flag(state.clip.is_some());
+        if let Some(clip) = state.clip {
+            names.write(out, clip.name);
+            out.flag(clip.looping);
+            out.flag(clip.steered);
+            for number in [clip.speed, clip.blend] {
+                out.f32(number);
+            }
+            out.varint(u64::from(clip.start), 8);
+        }
+    }
+    out.flag(state.missing != old.missing);
+    if state.missing != old.missing {
+        out.varint(state.missing.len() as u64, 4);
+        for id in &state.missing {
+            write_id(out, *id);
+        }
+    }
+    for name in changed {
+        out.flag(true);
+        names.write(out, name);
+        out.flag(true);
+        let value = now.prop(name).and_then(|prop| prop.value.as_ref());
+        out.flag(value.is_some());
+        if let Some(value) = value {
+            write_value(out, value);
+        }
+    }
+    for name in back {
+        out.flag(true);
+        names.write(out, name);
+        out.flag(false);
+    }
+    out.flag(false);
+}
+
+/// Reads a state that was written against `base`.
+pub fn read_state(
+    input: &mut BitReader<'_>,
+    base: &EntityState,
+    names: &mut Names,
+) -> Read<EntityState> {
+    let mut out = base.clone();
+    out.place = Place::read(input, &base.place)?;
+    if !input.flag()? {
+        return Ok(out);
+    }
+    if input.flag()? {
+        if input.flag()? {
+            out.place.scale = [input.bits(32)? as u32; 3];
+        } else {
+            for part in &mut out.place.scale {
+                *part = input.bits(32)? as u32;
+            }
+        }
+        if out
+            .place
+            .scale
+            .iter()
+            .any(|x| !f32::from_bits(*x).is_finite())
+        {
+            return Err(OutOfBits);
+        }
+    }
+    if input.flag()? {
+        let owner = PlayerId::try_from(input.varint(4)?).map_err(|_| OutOfBits)?;
+        out.owner = (owner != 0).then_some(owner);
+    }
+    if input.flag()? {
+        out.clip = None;
+        if input.flag()? {
+            out.clip = Some(Clip {
+                name: read_name(input, names)?,
+                looping: input.flag()?,
+                steered: input.flag()?,
+                speed: finite(input.f32()?)?,
+                blend: finite(input.f32()?)?,
+                start: read_step(input)?,
+            });
+        }
+    }
+    if input.flag()? {
+        out.missing.clear();
+        for _ in 0..input.varint(4)? {
+            out.missing.insert(read_id(input)?);
+        }
+    }
+    while input.flag()? {
+        let name = read_name(input, names)?;
+        if input.flag()? {
+            let value = if input.flag()? {
+                Some(Rc::new(read_value(input, 0)?))
+            } else {
+                None
+            };
+            let owner_only = false;
+            out.props.insert(name, Prop { owner_only, value });
+        } else {
+            out.props.remove(&name);
+        }
+    }
+    Ok(out)
+}
+
+pub fn read_step(input: &mut BitReader<'_>) -> Read<Step> {
+    Step::try_from(input.varint(8)?).map_err(|_| OutOfBits)
+}
+
+pub fn finite(x: f32) -> Read<f32> {
+    if x.is_finite() { Ok(x) } else { Err(OutOfBits) }
+}
+
+pub fn write_vec(out: &mut BitWriter, v: Vec3) {
+    for x in v.to_array() {
+        out.f32(x);
+    }
+}
+
+pub fn read_vec(input: &mut BitReader<'_>) -> Read<Vec3> {
+    Ok(Vec3::new(
+        finite(input.f32()?)?,
+        finite(input.f32()?)?,
+        finite(input.f32()?)?,
+    ))
+}
+
+/// Values keep every bit. Whole numbers and numbers that fit into 32 bits are shorter.
+pub fn write_value(out: &mut BitWriter, value: &ScriptValue) {
+    let mut tag = |tag: u64| out.bits(tag, 4);
+    match value {
+        ScriptValue::Bool(false) => tag(0),
+        ScriptValue::Bool(true) => tag(1),
+        ScriptValue::Number(v) => {
+            let whole = *v as i64;
+            if whole as f64 == *v && whole.abs() < 1 << 40 && !(*v == 0.0 && v.is_sign_negative()) {
+                tag(2);
+                out.signed(whole, 6);
+            } else if f64::from(*v as f32).to_bits() == v.to_bits() {
+                tag(3);
+                out.f32(*v as f32);
+            } else {
+                tag(4);
+                out.f64(*v);
+            }
+        }
+        ScriptValue::Text(v) => {
+            tag(5);
+            out.text(v);
+        }
+        ScriptValue::Vec3(v) => {
+            tag(6);
+            for x in v {
+                out.f32(*x);
+            }
+        }
+        ScriptValue::Entity(v) => {
+            tag(7);
+            out.varint(*v, 6);
+        }
+        ScriptValue::List(items) => {
+            tag(8);
+            out.varint(items.len() as u64, 5);
+            for item in items {
+                write_value(out, item);
+            }
+        }
+        ScriptValue::Map(map) => {
+            tag(9);
+            out.varint(map.len() as u64, 5);
+            for (key, item) in map {
+                out.text(key);
+                write_value(out, item);
+            }
+        }
+    }
+}
+
+pub fn read_value(input: &mut BitReader<'_>, depth: usize) -> Read<ScriptValue> {
+    if depth > MAX_DEPTH {
+        return Err(OutOfBits);
+    }
+    Ok(match input.bits(4)? {
+        0 => ScriptValue::Bool(false),
+        1 => ScriptValue::Bool(true),
+        2 => ScriptValue::Number(input.signed(6)? as f64),
+        3 => ScriptValue::Number(f64::from(input.f32()?)),
+        4 => ScriptValue::Number(input.f64()?),
+        5 => ScriptValue::Text(input.text()?),
+        6 => ScriptValue::Vec3([input.f32()?, input.f32()?, input.f32()?]),
+        7 => ScriptValue::Entity(input.varint(6)?),
+        // Every item takes bits, so a wrong count ends where the packet does.
+        8 => {
+            let mut items = Vec::new();
+            for _ in 0..input.varint(5)? {
+                items.push(read_value(input, depth + 1)?);
+            }
+            ScriptValue::List(items)
+        }
+        9 => {
+            let mut map = BTreeMap::new();
+            for _ in 0..input.varint(5)? {
+                map.insert(input.text()?, read_value(input, depth + 1)?);
+            }
+            ScriptValue::Map(map)
+        }
+        _ => return Err(OutOfBits),
+    })
+}
+
+/// Everything that decides how an entity that a player steers goes on, without any rounding. The
+/// computer of the player compares it with what it expected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Motion {
+    /// Next to the parent.
+    pub local: Transform,
+    pub body: MotionBody,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MotionBody {
+    Character {
+        motion: CharacterMotion,
+        /// Where it is as seen from the ground it stands on, if that can move.
+        ride: Option<Vec3>,
+    },
+    Kinematic {
+        velocity: Vec3,
+    },
+    None,
+}
+
+pub fn write_motion(out: &mut BitWriter, motion: &Motion) {
+    let Transform {
+        translation,
+        rotation: turn,
+        scale,
+    } = motion.local;
+    let upright = turn.x == 0.0 && turn.z == 0.0;
+    out.flag(upright);
+    let [x, y, z, w] = turn.to_xyzw();
+    if !upright {
+        out.f32(x);
+        out.f32(z);
+    }
+    out.f32(y);
+    out.f32(w);
+    out.flag(scale != Vec3::ONE);
+    if scale != Vec3::ONE {
+        write_vec(out, scale);
+    }
+    let some = |out: &mut BitWriter, v: Vec3| {
+        out.flag(v != Vec3::ZERO);
+        if v != Vec3::ZERO {
+            write_vec(out, v);
+        }
+    };
+    write_vec(out, translation);
+    match &motion.body {
+        MotionBody::None => out.bits(0, 2),
+        MotionBody::Kinematic { velocity } => {
+            out.bits(1, 2);
+            some(out, *velocity);
+        }
+        MotionBody::Character { motion, ride } => {
+            out.bits(2, 2);
+            // The place in the world, which is the same for a character that hangs on nothing.
+            out.flag(motion.position != translation);
+            if motion.position != translation {
+                write_vec(out, motion.position);
+            }
+            some(out, motion.walk);
+            out.flag(motion.own == motion.walk);
+            if motion.own != motion.walk {
+                some(out, motion.own);
+            }
+            for speed in [
+                (motion.rise != 0.0).then_some(motion.rise),
+                motion.vertical,
+                motion.jump,
+            ] {
+                out.flag(speed.is_some());
+                if let Some(speed) = speed {
+                    out.f32(speed);
+                }
+            }
+            out.flag(motion.grounded);
+            out.flag(motion.ground.is_some());
+            if let Some(ground) = motion.ground {
+                write_id(out, ground);
+            }
+            out.flag(ride.is_some());
+            if let Some(ride) = ride {
+                write_vec(out, *ride);
+            }
+        }
+    }
+}
+
+pub fn read_motion(input: &mut BitReader<'_>) -> Read<Motion> {
+    let upright = input.flag()?;
+    let (mut x, mut z) = (0.0, 0.0);
+    if !upright {
+        x = finite(input.f32()?)?;
+        z = finite(input.f32()?)?;
+    }
+    let y = finite(input.f32()?)?;
+    let rotation = Quat::from_xyzw([x, y, z, finite(input.f32()?)?]);
+    let scale = if input.flag()? {
+        read_vec(input)?
+    } else {
+        Vec3::ONE
+    };
+    let some = |input: &mut BitReader<'_>| -> Read<Vec3> {
+        if input.flag()? {
+            read_vec(input)
+        } else {
+            Ok(Vec3::ZERO)
+        }
+    };
+    let translation = read_vec(input)?;
+    let body = match input.bits(2)? {
+        0 => MotionBody::None,
+        1 => MotionBody::Kinematic {
+            velocity: some(input)?,
+        },
+        2 => {
+            let position = if input.flag()? {
+                read_vec(input)?
+            } else {
+                translation
+            };
+            let walk = some(input)?;
+            let own = if input.flag()? { walk } else { some(input)? };
+            let mut speeds = [None; 3];
+            for speed in &mut speeds {
+                if input.flag()? {
+                    *speed = Some(finite(input.f32()?)?);
+                }
+            }
+            let [rise, vertical, jump] = speeds;
+            let grounded = input.flag()?;
+            let ground = if input.flag()? {
+                Some(read_id(input)?)
+            } else {
+                None
+            };
+            let ride = if input.flag()? {
+                Some(read_vec(input)?)
+            } else {
+                None
+            };
+            MotionBody::Character {
+                motion: CharacterMotion {
+                    position,
+                    walk,
+                    own,
+                    rise: rise.unwrap_or(0.0),
+                    vertical,
+                    jump,
+                    grounded,
+                    ground,
+                },
+                ride,
+            }
+        }
+        _ => return Err(OutOfBits),
+    };
+    Ok(Motion {
+        local: Transform::new(translation, rotation, scale),
+        body,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use foundation::rng::{Rng, SplitMix64};
+
+    use super::*;
+
+    fn turn(rng: &mut Rng, upright: bool) -> Quat {
+        let mut part = || rng.next_f32_unit() * 2.0 - 1.0;
+        let (x, z) = if upright {
+            (0.0, 0.0)
+        } else {
+            (part(), part())
+        };
+        Quat::from_xyzw([x, part(), z, part()]).normalize_or_identity(1e-9)
+    }
+
+    #[test]
+    fn places_are_rounded_a_little() {
+        let mut rng = Rng::from_seed(SplitMix64::new(3).next_u64());
+        let mut worst = 0.0_f32;
+        for round in 0..20_000 {
+            let position = Vec3::new(
+                rng.next_f32_unit() * 900.0 - 450.0,
+                rng.next_f32_unit() * 50.0,
+                rng.next_f32_unit() * 900.0 - 450.0,
+            );
+            let exact = Transform::new(position, turn(&mut rng, round % 2 == 0), Vec3::ONE);
+            let place = Place::new(exact);
+            let back = place.transform();
+            assert!((back.translation - position).length() < 0.002, "{back:?}");
+            let angle = back.rotation.angular_distance(exact.rotation);
+            worst = worst.max(angle.to_degrees());
+            // Rounding again changes nothing, so a state that comes back is the same state.
+            assert_eq!(Place::new(back).at, place.at);
+        }
+        assert!(worst < 0.25, "{worst} degrees");
+        assert_eq!(
+            Place::new(Transform::IDENTITY).transform(),
+            Transform::IDENTITY
+        );
+    }
+
+    fn values() -> Vec<ScriptValue> {
+        let list = vec![ScriptValue::Number(1.5), ScriptValue::Text("Tür".into())];
+        let map = [("a b".to_owned(), ScriptValue::List(list.clone()))];
+        vec![
+            ScriptValue::Bool(true),
+            ScriptValue::Number(-0.0),
+            ScriptValue::Number(-12.0),
+            ScriptValue::Number(0.1),
+            ScriptValue::Number(0.25),
+            ScriptValue::Number(1e300),
+            ScriptValue::Number(f64::INFINITY),
+            ScriptValue::Entity(FIRST_RUNTIME_ENTITY_ID + 7),
+            ScriptValue::Vec3([1.0, -2.5, 1e-9]),
+            ScriptValue::List(list),
+            ScriptValue::Map(BTreeMap::from(map)),
+        ]
+    }
+
+    #[test]
+    fn values_arrive_unchanged() {
+        for value in values() {
+            let mut out = BitWriter::new();
+            write_value(&mut out, &value);
+            let bytes = out.into_bytes();
+            let back = read_value(&mut BitReader::new(&bytes), 0).unwrap();
+            assert_eq!(back.to_json(), value.to_json());
+        }
+        let mut deep = ScriptValue::Bool(true);
+        for _ in 0..40 {
+            deep = ScriptValue::List(vec![deep]);
+        }
+        let mut out = BitWriter::new();
+        write_value(&mut out, &deep);
+        assert!(read_value(&mut BitReader::new(out.as_bytes()), 0).is_err());
+    }
+
+    fn state(book: &mut NameBook, seed: u64) -> EntityState {
+        let mut rng = Rng::from_seed(seed);
+        let position = Vec3::new(
+            rng.next_f32_unit() * 9.0,
+            rng.next_f32_unit(),
+            rng.next_f32_unit(),
+        );
+        let mut state = EntityState::start(Transform::new(
+            position,
+            turn(&mut rng, false),
+            Vec3::ONE * (1.0 + (seed % 3) as f32),
+        ));
+        state.owner = seed.is_multiple_of(2).then_some(seed as PlayerId + 1);
+        state.clip = (!seed.is_multiple_of(3)).then(|| Clip {
+            name: book.number("walk"),
+            looping: seed.is_multiple_of(4),
+            speed: 1.5,
+            blend: 0.25,
+            start: seed as Step * 100,
+            steered: true,
+        });
+        for (index, value) in values().into_iter().enumerate() {
+            if rng.next_f32_unit() < 0.5 {
+                let owner_only = index % 3 == 0;
+                let value = (index % 4 != 0).then(|| Rc::new(value));
+                let name = book.number(&format!("value {index}"));
+                state.props.insert(name, Prop { owner_only, value });
+            }
+        }
+        state.missing = (0..seed % 4).collect();
+        state
+    }
+
+    #[test]
+    fn a_state_arrives_whatever_it_is_compared_with() {
+        let mut book = NameBook::default();
+        let states: Vec<_> = (0..12).map(|seed| state(&mut book, seed)).collect();
+        let mut names = Names::new();
+        let mut known = BTreeSet::new();
+        for (index, now) in states.iter().enumerate() {
+            for base in &states {
+                for (owner, was_owner) in
+                    [(true, true), (false, false), (true, false), (false, true)]
+                {
+                    // What a client has of a state.
+                    let of = |state: &EntityState, owner: bool| {
+                        let mut state = state.clone();
+                        state.props.retain(|_, prop| owner || !prop.owner_only);
+                        for prop in state.props.values_mut() {
+                            prop.owner_only = false;
+                        }
+                        state
+                    };
+                    let mut writer = NameWriter {
+                        book: &book,
+                        known: &known,
+                        told: Vec::new(),
+                    };
+                    let mut out = BitWriter::new();
+                    let seen = |state, owner| Seen { state, owner };
+                    write_state(
+                        &mut out,
+                        seen(now, owner),
+                        seen(base, was_owner),
+                        &mut writer,
+                    );
+                    let told = writer.told;
+                    let bytes = out.into_bytes();
+                    let mut input = BitReader::new(&bytes);
+                    let back = read_state(&mut input, &of(base, was_owner), &mut names).unwrap();
+                    assert_eq!(back, of(now, owner));
+                    assert!(input.left() < 8);
+                    if index > 5 {
+                        known.extend(told);
+                    }
+                    // Whatever is cut off or changed is an error or another state, no panic.
+                    for cut in 0..bytes.len() {
+                        let _ = read_state(&mut BitReader::new(&bytes[..cut]), base, &mut names);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_motion_arrives_bit_for_bit() {
+        let motion = CharacterMotion {
+            position: Vec3::new(1.1, 2.2, -3.3),
+            walk: Vec3::new(3.0, 0.0, 0.1),
+            own: Vec3::new(2.9, 0.0, 0.1),
+            rise: -0.7,
+            vertical: Some(4.0),
+            jump: None,
+            grounded: true,
+            ground: Some(17),
+        };
+        let bodies = [
+            MotionBody::None,
+            MotionBody::Kinematic {
+                velocity: Vec3::new(0.0, 0.1, 0.0),
+            },
+            MotionBody::Character { motion, ride: None },
+            MotionBody::Character {
+                motion: CharacterMotion {
+                    own: motion.walk,
+                    rise: 0.0,
+                    ground: None,
+                    ..motion
+                },
+                ride: Some(Vec3::new(0.2, 0.3, 0.4)),
+            },
+        ];
+        for body in bodies {
+            for turn in [Quat::IDENTITY, Quat::from_xyzw([0.5, 0.5, -0.5, 0.5])] {
+                let local = Transform::new(motion.position, turn, Vec3::ONE);
+                let motion = Motion { local, body };
+                let mut out = BitWriter::new();
+                write_motion(&mut out, &motion);
+                let bytes = out.into_bytes();
+                assert_eq!(read_motion(&mut BitReader::new(&bytes)), Ok(motion));
+            }
+        }
+    }
+}

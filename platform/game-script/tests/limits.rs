@@ -400,13 +400,23 @@ fn members(block: &str) -> BTreeSet<String> {
 #[test]
 fn type_definitions_match_the_api() {
     let mut check = String::from("function start()\n");
-    for name in ["world", "audio", "input", "ui", "save", "game", "task"] {
+    for name in [
+        "world", "audio", "input", "ui", "save", "game", "net", "task",
+    ] {
         check += &format!("for key in {name} do print(\"{name}.\" .. key) end\n");
     }
     for member in members("declare extern type Entity") {
         check += &format!("local _ = entity.{member}\n");
     }
-    for function in ["parameters", "persist", "require", "print", "warn"] {
+    for function in [
+        "parameters",
+        "persist",
+        "replicate",
+        "calls",
+        "require",
+        "print",
+        "warn",
+    ] {
         check += &format!("assert(type({function}) == 'function')\n");
     }
     check += "end";
@@ -415,7 +425,9 @@ fn type_definitions_match_the_api() {
     no_faults(&mut game);
     let found: BTreeSet<String> = printed(&game).into_iter().map(str::to_owned).collect();
     let mut expected = BTreeSet::new();
-    for name in ["world", "audio", "input", "ui", "save", "game", "task"] {
+    for name in [
+        "world", "audio", "input", "ui", "save", "game", "net", "task",
+    ] {
         let entries = members(&format!("declare {name}: {{"));
         expected.extend(entries.iter().map(|entry| format!("{name}.{entry}")));
     }

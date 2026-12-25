@@ -81,6 +81,7 @@ fn scripts_blend_from_standing_to_walking() {
         looping: true,
         speed: 1.0,
         blend: 0.0,
+        everyone: true,
     };
     let error = game
         .world_mut()

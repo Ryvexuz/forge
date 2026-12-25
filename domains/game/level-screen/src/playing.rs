@@ -148,7 +148,7 @@ impl Playing {
         }
         // They are in the log already.
         self.game.take_faults();
-        Ok(!self.game.quits())
+        Ok(!self.game.wants_to_quit())
     }
 
     /// An event of the window as the game knows it, with places measured from

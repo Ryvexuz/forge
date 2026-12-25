@@ -20,6 +20,7 @@ declare extern type Entity with
 	forward: vector
 	-- Metres per second. Can be set on dynamic, kinematic and character
 	-- entities. A character walks at it and jumps when its height part goes up.
+	-- Its old height part, entity.velocity.y, leaves falling to physics.
 	velocity: vector
 	function has_tag(self, tag: string): boolean
 	-- Reads a free property from the level or an earlier set.
@@ -27,6 +28,9 @@ declare extern type Entity with
 	function set(self, key: string, value: any): ()
 	-- Calls on_event of this entity in the next fixed step.
 	function send(self, name: string, data: any?): ()
+	-- Runs a call that the script of this entity declares with `calls`, on the server or on the
+	-- computers of players. For calls to one player, the player comes before the arguments.
+	function call(self, name: string, ...: any): ()
 	-- Goes away at the end of this step, together with its children.
 	function destroy(self): ()
 	function look_at(self, point: vector): ()
@@ -43,6 +47,28 @@ declare entity: Entity
 declare function parameters<T>(defaults: T): T
 -- Declares state that a hot reload keeps.
 declare function persist<T>(defaults: T): T
+
+-- Lists the properties that players see, by entity:get. "owner" is for the entity's owner only.
+declare function replicate(keys: { [string]: "all" | "owner" }): ()
+
+export type CallRules = {
+	-- "server" is for players to call. The others are for the server to call.
+	to: "server" | "owner" | "player" | "all",
+	-- "number", "string", "boolean", "vector", "entity" or "table", with ? at the end if it can be nil.
+	args: { string }?,
+	-- Who may call the server: the owner of the entity, unless this is "anyone".
+	from: ("owner" | "anyone")?,
+	-- Most calls of one player for one entity. 20 without it, 60 at most.
+	per_second: number?,
+	-- Longest arguments. 1024 without it, 32768 at most.
+	max_bytes: number?,
+	-- false: may get lost, but never waits for others.
+	reliable: boolean?,
+	-- For "server" the player who called comes before the arguments.
+	run: (...any) -> (),
+}
+-- Declares what can be called with entity:call.
+declare function calls(rules: { [string]: CallRules }): ()
 
 declare world: {
 	-- Seconds of fixed steps since the level started.
@@ -101,6 +127,35 @@ declare game: {
 	restart: () -> (),
 }
 
+-- Playing together. A player is a number from 1 on.
+declare net: {
+	-- Whether this computer decides what happens. True when playing alone.
+	is_server: () -> boolean,
+	-- Whether somebody plays at this computer. False on a dedicated server.
+	is_client: () -> boolean,
+	-- Who plays at this computer.
+	player: () -> number?,
+	players: () -> { number },
+	player_name: (player: number) -> string?,
+	-- False while a player whose connection broke may still come back.
+	is_connected: (player: number) -> boolean,
+	-- Seconds to the player and back.
+	ping: (player: number) -> number,
+	-- Children belong to the owner of what they hang on.
+	owner: (of: Entity) -> number?,
+	is_mine: (of: Entity) -> boolean,
+	set_owner: (of: Entity, player: number?) -> (),
+	-- Who gets to see an entity. `distance` in metres, `priority` 2 is updated twice as often as 1
+	-- when there is little room. The owner always sees it.
+	set_rules: (
+		of: Entity,
+		rules: { distance: number?, priority: number?, visible_to: { number }? }
+	) -> (),
+	-- Like world.raycast. On the server, everything is where the player saw it who calls or whose
+	-- entity is controlled.
+	raycast: (origin: vector, direction: vector, distance: number, ignore: Entity?) -> RayHit?,
+}
+
 declare task: {
 	-- Runs now, up to its first task.wait.
 	spawn: <A...>(run: (A...) -> ...any, A...) -> number,
@@ -112,13 +167,24 @@ declare task: {
 	wait: (seconds: number?) -> (),
 }
 
--- Hooks. Define the ones you need as global functions.
+-- Hooks. Define the ones you need as global functions. In a game of several players they run on
+-- the server, except where it says otherwise.
 declare start: () -> ()
 declare fixed_update: (dt: number) -> ()
+-- On every player's computer.
 declare frame_update: (dt: number) -> ()
 declare on_trigger_enter: (other: Entity) -> ()
 declare on_trigger_exit: (other: Entity) -> ()
 declare on_collision: (other: Entity, hit: Hit) -> ()
+-- Where the event was sent.
 declare on_event: (name: string, data: any, sender: Entity?) -> ()
 declare on_reload: () -> ()
 declare on_destroy: () -> ()
+-- Steers an entity by the input of its owner, on the server and at once on the owner's computer.
+declare control: (dt: number) -> ()
+-- On every player's computer, when the entity appears there.
+declare client_start: () -> ()
+-- On every player's computer, when a replicated property has changed.
+declare on_net_change: (key: string, new: any, old: any) -> ()
+declare on_player_joined: (player: number) -> ()
+declare on_player_left: (player: number) -> ()

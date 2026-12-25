@@ -279,3 +279,16 @@ end
         assert!((position(&game, "Hat").y - at - 2.0).abs() < 1e-4);
     }
 }
+
+#[test]
+fn control_steers_before_physics_moves() {
+    let steer = "function control() entity.velocity = vector.create(6, entity.velocity.y, 0) end";
+    let body = format!(
+        "{FLOOR}entity 1 \"Hero\"\n  position 0 0.92 0\n  collider capsule 0.4 1.8 character 70\n  script steer\n"
+    );
+    let (_folder, mut game) = game("steering", &[("steer", steer)], &body);
+    // The script loads in the first step and steers from the second on.
+    wait(&mut game, 11);
+    let x = position(&game, "Hero").x;
+    assert!((x - 1.0).abs() < 1e-3, "{x}");
+}

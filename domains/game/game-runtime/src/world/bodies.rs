@@ -6,10 +6,10 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_physics::{
-    BodySpec, BodyType, CharacterSpec, Config, ContactEvent, QueryFilter, Shape as Solid,
-    World as Physics,
+    BodySpec, BodyState, BodyType, CharacterMotion, CharacterSpec, Config, ContactEvent, Hit,
+    QueryFilter, Shape as Solid, World as Physics,
 };
-use game_script::{Contact, ContactKind, EntityId, RayHit};
+use game_script::{Contact, ContactKind, EntityId, Ray, RayHit};
 use live_link::level_document::{Body, Collider, Shape};
 
 use super::models::Triangles;
@@ -126,6 +126,96 @@ impl Bodies {
         }
     }
 
+    /// What an entity is for physics.
+    pub fn kind(&self, id: EntityId) -> Option<Body> {
+        self.kinds.get(&id).copied()
+    }
+
+    /// Puts something there without the way in between, whatever it is.
+    pub fn jump(&mut self, id: EntityId, at: Transform) -> Result<(), String> {
+        let turn = match self.kinds.get(&id) {
+            None => return Ok(()),
+            Some(Body::Character { .. }) => Quat::IDENTITY,
+            Some(_) => at.rotation,
+        };
+        self.puts.remove(&id);
+        let placed = self.physics.teleport(id, at.translation, turn);
+        placed.map_err(|e| e.to_string())
+    }
+
+    /// Where a body is. A script may have sent its entity on already, to arrive after the next
+    /// step.
+    pub fn stand(&self, id: EntityId) -> Option<Transform> {
+        self.physics.body(id).map(|body| body.transform)
+    }
+
+    pub fn motion(&self, id: EntityId) -> Option<CharacterMotion> {
+        self.physics.motion(id)
+    }
+
+    pub fn set_motion(&mut self, id: EntityId, motion: &CharacterMotion) -> Result<(), String> {
+        self.physics
+            .set_motion(id, motion)
+            .map_err(|e| e.to_string())
+    }
+
+    /// The velocity that a kinematic body was given.
+    pub fn drive(&self, id: EntityId) -> Vec3 {
+        self.drives.get(&id).copied().unwrap_or(Vec3::ZERO)
+    }
+
+    /// How everything that falls by itself moves, to put it back later.
+    pub fn loose(&self) -> Vec<(EntityId, BodyState)> {
+        let kinds = self.kinds.iter();
+        kinds
+            .filter(|(_, kind)| matches!(kind, Body::Dynamic { .. }))
+            .filter_map(|(id, _)| Some((*id, self.physics.body(*id)?)))
+            .collect()
+    }
+
+    pub fn put_back(&mut self, loose: &[(EntityId, BodyState)]) -> Result<(), String> {
+        let physics = &mut self.physics;
+        let mut put = |id: EntityId, state: &BodyState| {
+            let at = state.transform;
+            physics.teleport(id, at.translation, at.rotation)?;
+            physics.set_velocity(id, state.velocity)?;
+            physics.set_angular_velocity(id, state.angular_velocity)
+        };
+        for (id, state) in loose.iter().filter(|(_, state)| !state.sleeping) {
+            put(*id, state).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The nearest solid thing when some bodies are not where they are now but at `moved`.
+    pub fn raycast_moved(
+        &self,
+        ray: Ray,
+        ignore: &[EntityId],
+        moved: &[(EntityId, (Vec3, Quat))],
+    ) -> Option<RayHit> {
+        let mut others = ignore.to_vec();
+        others.extend(moved.iter().map(|(id, _)| *id));
+        let mut nearest = self.raycast(ray, &others);
+        for (id, (position, turn)) in moved {
+            let turn = match self.kinds.get(id) {
+                None | Some(Body::Sensor) => continue,
+                Some(Body::Character { .. }) => Quat::IDENTITY,
+                Some(_) => *turn,
+            };
+            if ignore.contains(id) {
+                continue;
+            }
+            let reach = nearest.map_or(ray.max_distance, |hit| hit.distance);
+            let pose = (*position, turn);
+            let hit = self
+                .physics
+                .raycast_moved(*id, pose, ray.origin, ray.direction, reach);
+            nearest = hit.map(found).or(nearest);
+        }
+        nearest
+    }
+
     /// Follows an entity that the game or its parent moved. Kinematic bodies travel there in the
     /// next step and push what is in the way, the others jump.
     pub fn place(&mut self, id: EntityId, at: Transform) -> Result<(), String> {
@@ -176,26 +266,14 @@ impl Bodies {
     }
 
     /// The nearest solid thing.
-    pub fn raycast(
-        &self,
-        origin: Vec3,
-        direction: Vec3,
-        max_distance: f32,
-        ignore: &[EntityId],
-    ) -> Option<RayHit> {
+    pub fn raycast(&self, ray: Ray, ignore: &[EntityId]) -> Option<RayHit> {
         let filter = QueryFilter {
             ignore,
             ..QueryFilter::default()
         };
-        let hit = self
-            .physics
-            .raycast(origin, direction, max_distance, &filter)?;
-        Some(RayHit {
-            entity: hit.id,
-            point: hit.point,
-            normal: hit.normal,
-            distance: hit.distance,
-        })
+        let physics = &self.physics;
+        let hit = physics.raycast(ray.origin, ray.direction, ray.max_distance, &filter);
+        hit.map(found)
     }
 
     /// Advances physics by one step and lists what began or stopped touching.
@@ -244,5 +322,14 @@ impl Bodies {
 
     pub fn checksum(&self) -> u64 {
         self.physics.state_hash()
+    }
+}
+
+fn found(hit: Hit) -> RayHit {
+    RayHit {
+        entity: hit.id,
+        point: hit.point,
+        normal: hit.normal,
+        distance: hit.distance,
     }
 }

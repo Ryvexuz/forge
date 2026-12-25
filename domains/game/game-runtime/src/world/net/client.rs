@@ -1,0 +1,1370 @@
+//! A player's end: shows what the server says, and runs ahead of it for what the player steers.
+//!
+//! What others do is shown a little late, between two snapshots that have both arrived. The own
+//! character moves at once. When the server's word on a step comes back and differs from what was
+//! expected, the character is put where the server saw it and the steps since then run again.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
+use std::time::Duration;
+
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+use game_net::{BitReader, Channel, Config, Endpoint, Event, Link, PeerId, PublicKey};
+use game_script::{
+    AnimationRequest, Call, EntityId, GameHost as _, LevelRequest, PlayerInfo, ScriptRuntime,
+    ScriptValue, Side,
+};
+use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, PrefabInstance, ResolvedEntity};
+
+use super::super::state::{STEP, World};
+use super::clock::Clock;
+use super::party::{Acting, NewCall, Party};
+use super::server::start_of;
+use super::state::{
+    EntityState, Motion, MotionBody, Names, Prop, Read, Step, read_id, read_motion, read_name,
+    read_state,
+};
+use super::wire::{
+    Command, Commands, FromPlayer, FromServer, Loose, MAX_COMMANDS, SnapshotHead, SoundLine,
+    Steering, VERSION, clean_name, read_loose, start_loose,
+};
+use super::{JoinOptions, NetReport, fingerprint, identity, take_first};
+
+/// Steps of the own player that are remembered.
+const HISTORY: usize = 240;
+/// Steps for which the places of others are remembered, to play own steps again among them.
+const TRAIL: f64 = 90.0;
+/// States of an entity that may be waiting to be referred to.
+const MOST_STATES: usize = 512;
+/// Calls and sounds that wait for their time or their entity.
+const MOST_WAITING: usize = 1024;
+/// How long a call waits for an entity that has not arrived.
+const CALL_WAITS: f64 = 120.0;
+/// Whatever moves more metres than this in a step was put there and did not walk.
+const LEAP: f32 = 3.0;
+/// Differences that are not worth a correction: metres, and metres per second.
+const CLOSE: f32 = 0.005;
+const SLOW: f32 = 0.05;
+/// Moving things this near to the own character are put back in time for steps that run again.
+const NEAR: f32 = 12.0;
+
+/// What a server says about an entity at some time.
+#[derive(Clone, Debug)]
+struct Sample {
+    step: Step,
+    state: Rc<EntityState>,
+}
+
+/// What is known about an entity.
+#[derive(Debug)]
+struct Known {
+    /// The outermost entity it belongs to.
+    root: EntityId,
+    /// By packet, to read later ones against.
+    bases: VecDeque<(u32, Rc<EntityState>)>,
+    start: Rc<EntityState>,
+    /// In the order of steps. The first ones are over.
+    samples: VecDeque<Sample>,
+    /// What the world shows.
+    shown: Rc<EntityState>,
+    /// The number of samples has changed, or the last one is not reached yet.
+    busy: bool,
+}
+
+impl Known {
+    fn new(root: EntityId, start: EntityState) -> Self {
+        let start = Rc::new(start);
+        Self {
+            root,
+            bases: VecDeque::new(),
+            shown: start.clone(),
+            start,
+            samples: VecDeque::new(),
+            busy: false,
+        }
+    }
+
+    fn add(&mut self, sample: Sample) {
+        let later = self.samples.iter().rev();
+        let after = later.take_while(|other| other.step > sample.step).count();
+        let at = self.samples.len() - after;
+        self.samples.insert(at, sample);
+        self.busy = true;
+    }
+
+    /// The sample at or before `view`, the one after it, and how far the way between them is gone.
+    fn around(&self, view: f64) -> (&Rc<EntityState>, Option<(&Rc<EntityState>, f32)>) {
+        let is_over = |sample: &&Sample| f64::from(sample.step) <= view;
+        let over = self.samples.iter().take_while(is_over).count();
+        let now = over
+            .checked_sub(1)
+            .and_then(|index| self.samples.get(index));
+        let Some(now) = now else {
+            return (&self.start, None);
+        };
+        let next = self.samples.get(over).map(|next| {
+            let length = f64::from(next.step - now.step).max(1.0);
+            let part = ((view - f64::from(now.step)) / length) as f32;
+            (&next.state, part)
+        });
+        (&now.state, next)
+    }
+
+    /// Where it is shown at that time, next to its parent.
+    fn place(&self, view: f64) -> Transform {
+        let (now, next) = self.around(view);
+        let from = now.place.transform();
+        let Some((next, part)) = next.filter(|(next, _)| next.place != now.place) else {
+            return from;
+        };
+        let to = next.place.transform();
+        // The gap is at most a few steps, so a leap is easy to tell from running.
+        if (to.translation - from.translation).length() > LEAP * self.gap(view) {
+            return from;
+        }
+        Transform::new(
+            from.translation.lerp(to.translation, part),
+            from.rotation.slerp(to.rotation, part),
+            from.scale.lerp(to.scale, part),
+        )
+    }
+
+    /// Steps between the samples around `view`.
+    fn gap(&self, view: f64) -> f32 {
+        let next = self.samples.iter().position(|s| f64::from(s.step) > view);
+        let Some(next) = next.filter(|next| *next > 0) else {
+            return 1.0;
+        };
+        (self.samples[next].step - self.samples[next - 1].step) as f32
+    }
+}
+
+/// Something that comes into being or goes when its time is shown.
+enum Change {
+    Make(EntityId, Vec<ResolvedEntity>),
+    Remove(EntityId),
+}
+
+/// The last word of the server on something the player steers.
+struct Word {
+    step: Step,
+    motion: Motion,
+    state: Rc<EntityState>,
+    fresh: bool,
+}
+
+/// An own entity after a step.
+#[derive(Clone)]
+struct Kept {
+    motion: Motion,
+    props: Vec<(Rc<str>, Option<ScriptValue>)>,
+}
+
+/// A step of the own player.
+struct Frame {
+    step: Step,
+    steering: Steering,
+    /// The time in which the others were.
+    view: f64,
+    kept: BTreeMap<EntityId, Kept>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Stage {
+    Joining,
+    Playing,
+    Ended(String),
+}
+
+/// What the game has to do after messages came in.
+pub enum Wish {
+    /// Load this level and call [`Client::entered`].
+    Enter(String),
+}
+
+struct NextLevel {
+    round: u32,
+    name: String,
+    fingerprint: [u8; 32],
+    start: Step,
+}
+
+pub struct Client {
+    endpoint: Endpoint<Box<dyn Link>>,
+    server: PeerId,
+    key: Option<PublicKey>,
+    name: String,
+    secret: [u8; 32],
+    stage: Stage,
+    now: Duration,
+    next_level: Option<NextLevel>,
+    round: u32,
+    round_start: Step,
+    interval: Step,
+    /// In the order of commands.
+    actions: Vec<String>,
+    places: Rc<BTreeMap<String, usize>>,
+    names: Names,
+    /// The step of the first snapshot in this level, and the one it is shown as. Scripts start with
+    /// it instead of with the level file.
+    first: Option<(Step, Step)>,
+    clock: Clock,
+    speed: f64,
+    /// Number of the newest packet, and which of the 32 before it have arrived.
+    seen: u32,
+    mask: u32,
+    /// The newest command that the server has.
+    has: Step,
+    known: BTreeMap<EntityId, Known>,
+    /// Groups of runtime entities, and those from the level that are not as in the file: the packet
+    /// that made or removed them last, and whether they are there.
+    groups: BTreeMap<EntityId, (u32, bool)>,
+    changes: VecDeque<(Step, Change)>,
+    words: BTreeMap<EntityId, Word>,
+    history: VecDeque<Frame>,
+    /// The moment of the server that is on the screen.
+    drawn: f64,
+    /// Calls to the server, with the step they belong to.
+    said: Vec<(Step, NewCall)>,
+    /// When a command was sent, for the clock.
+    left_at: VecDeque<(Step, f64)>,
+    last: Rc<Command>,
+    calls: Vec<(f64, Call)>,
+    sounds: Vec<SoundLine>,
+    /// Handles of the server and of the world here.
+    loops: BTreeMap<u64, u64>,
+    report: NetReport,
+}
+
+impl Client {
+    pub fn new(options: JoinOptions) -> Result<(Self, Party), String> {
+        let config = Config {
+            seed: options.seed,
+            // The server says how fast it sends. This only stops nonsense.
+            max_receive_rate: 4.0 * 1024.0 * 1024.0,
+            ..Config::default()
+        };
+        let mut endpoint = Endpoint::dial(options.link, config).map_err(|e| e.to_string())?;
+        let server = endpoint.connect(Duration::ZERO, options.server, options.key);
+        let server = server.map_err(|e| e.to_string())?;
+        endpoint.flush(Duration::ZERO);
+        let side = Side {
+            server: false,
+            shows: true,
+        };
+        let client = Self {
+            endpoint,
+            server,
+            key: options.key,
+            name: clean_name(&options.name),
+            secret: options.secret,
+            stage: Stage::Joining,
+            now: Duration::ZERO,
+            next_level: None,
+            round: 0,
+            round_start: 0,
+            interval: 1,
+            actions: Vec::new(),
+            places: Rc::default(),
+            names: Names::new(),
+            first: None,
+            clock: Clock::new(1),
+            speed: 1.0,
+            seen: 0,
+            mask: 0,
+            has: 0,
+            known: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            changes: VecDeque::new(),
+            words: BTreeMap::new(),
+            history: VecDeque::new(),
+            drawn: 0.0,
+            said: Vec::new(),
+            left_at: VecDeque::new(),
+            last: Rc::default(),
+            calls: Vec::new(),
+            sounds: Vec::new(),
+            loops: BTreeMap::new(),
+            report: NetReport::default(),
+        };
+        Ok((client, Party::new(side, true, "")))
+    }
+
+    pub fn connection(&self) -> super::Connection {
+        match &self.stage {
+            Stage::Joining => super::Connection::Joining,
+            Stage::Playing => super::Connection::Playing,
+            Stage::Ended(why) => super::Connection::Ended(why.clone()),
+        }
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.stage == Stage::Playing && self.clock.is_running()
+    }
+
+    /// Seconds from the start of the level to the end of a step.
+    fn time(&self, step: Step) -> f64 {
+        f64::from(step.saturating_sub(self.round_start)) * STEP
+    }
+
+    /// Now, in steps.
+    fn steps(&self) -> f64 {
+        self.now.as_secs_f64() / STEP
+    }
+
+    pub fn report(&self) -> NetReport {
+        let stats = self.endpoint.stats(self.server).unwrap_or_default();
+        NetReport {
+            ping: stats.round_trip,
+            ahead: f64::from(self.clock.step) - f64::from(self.newest_step()),
+            behind: f64::from(self.newest_step()) - self.clock.view,
+            received: stats.bytes_received,
+            sent: stats.bytes_sent,
+            ..self.report
+        }
+    }
+
+    fn newest_step(&self) -> Step {
+        self.words
+            .values()
+            .map(|word| word.step)
+            .max()
+            .unwrap_or(self.clock.view as Step)
+    }
+
+    fn end(&mut self, why: String) {
+        if !matches!(self.stage, Stage::Ended(_)) {
+            self.endpoint.disconnect(self.now, self.server, "");
+            self.stage = Stage::Ended(why);
+        }
+    }
+
+    pub fn leave(&mut self) {
+        self.end("you left".to_owned());
+        self.endpoint.flush(self.now);
+    }
+
+    fn tell(&mut self, message: &FromPlayer) {
+        // If the server is gone, the next update says so.
+        let _ = self
+            .endpoint
+            .send(self.server, Channel::Reliable(0), &message.write());
+    }
+
+    /// Takes in what has arrived.
+    pub fn receive(&mut self, now: Duration, world: &mut World) -> Option<Wish> {
+        self.now = now;
+        let mut wish = None;
+        for event in self.endpoint.update(now) {
+            if matches!(self.stage, Stage::Ended(_)) {
+                break;
+            }
+            match event {
+                Event::Connected { key, .. } => {
+                    let Some(key) = key.or(self.key) else {
+                        self.end("the server did not say who it is".to_owned());
+                        break;
+                    };
+                    let hello = FromPlayer::Hello {
+                        version: VERSION,
+                        name: self.name.clone(),
+                        identity: identity(&self.secret, &key),
+                    };
+                    self.tell(&hello);
+                }
+                Event::Message { channel, data, .. } => {
+                    let read = match channel {
+                        Channel::Reliable(_) => self.message(&data, world, &mut wish),
+                        Channel::Unreliable => self.loose(&data, world, &mut wish),
+                    };
+                    if read.is_err() {
+                        self.end("the server sent something that makes no sense".to_owned());
+                    }
+                }
+                Event::Disconnected { reason, .. } => {
+                    if !matches!(self.stage, Stage::Ended(_)) {
+                        self.stage = Stage::Ended(reason.to_string());
+                    }
+                }
+            }
+        }
+        wish
+    }
+
+    fn message(&mut self, data: &[u8], world: &mut World, wish: &mut Option<Wish>) -> Read<()> {
+        match FromServer::read(data)? {
+            FromServer::Welcome {
+                player,
+                interval,
+                actions,
+            } => {
+                world.party.me = Some(player);
+                self.interval = Step::from(interval).clamp(1, 60);
+                self.places = Rc::new(actions.iter().cloned().zip(0..).collect());
+                self.actions = actions;
+            }
+            FromServer::Level {
+                round,
+                name,
+                fingerprint,
+                start,
+            } => {
+                self.stage = Stage::Joining;
+                *wish = Some(Wish::Enter(name.clone()));
+                self.next_level = Some(NextLevel {
+                    round,
+                    name,
+                    fingerprint,
+                    start,
+                });
+            }
+            FromServer::Players(lines) => {
+                world.party.players = lines
+                    .into_iter()
+                    .map(|line| {
+                        let info = PlayerInfo {
+                            name: line.name,
+                            connected: line.connected,
+                            ping: f64::from(line.ping_ms) / 1000.0,
+                        };
+                        (line.player, info)
+                    })
+                    .collect();
+            }
+            FromServer::Outcome { round, won, text } => {
+                if round == self.round {
+                    world.outcome = Some(if won {
+                        LevelRequest::Win(text)
+                    } else {
+                        LevelRequest::Lose(text)
+                    });
+                }
+            }
+            FromServer::Call { round, call } => {
+                if round == self.round && self.calls.len() < MOST_WAITING {
+                    self.calls.push((self.steps(), call));
+                }
+            }
+            FromServer::Sound(line) => {
+                if line.round == self.round && self.sounds.len() < MOST_WAITING {
+                    self.sounds.push(line);
+                }
+            }
+            FromServer::StopSound { round, handle } => {
+                if round == self.round {
+                    self.sounds.retain(|line| line.handle != handle);
+                    if let Some(here) = self.loops.remove(&handle) {
+                        world.stop_sound(here);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn loose(&mut self, data: &[u8], world: &mut World, wish: &mut Option<Wish>) -> Read<()> {
+        let mut input = BitReader::new(data);
+        match read_loose(&mut input)? {
+            Loose::Snapshot => self.snapshot(&mut input, world),
+            Loose::Message => {
+                let rest = input.raw(input.left() / 8)?;
+                self.message(&rest, world, wish)
+            }
+            Loose::Commands => Err(game_net::OutOfBits),
+        }
+    }
+
+    /// The level that the server is in was loaded and the world has entered it, or not.
+    pub fn entered(&mut self, world: &mut World, result: Result<(), String>) {
+        let Some(next) = self.next_level.take() else {
+            return;
+        };
+        let checked = result.and_then(|()| {
+            if fingerprint(&world.level)? == next.fingerprint {
+                Ok(())
+            } else {
+                Err("it differs from the one of the server; both need the same version".to_owned())
+            }
+        });
+        if let Err(why) = checked {
+            self.end(format!("level `{}`: {why}", next.name));
+            return;
+        }
+        self.round = next.round;
+        self.round_start = next.start;
+        self.clock = Clock::new(self.interval);
+        self.speed = 1.0;
+        self.seen = 0;
+        self.mask = 0;
+        self.has = 0;
+        self.names.clear();
+        self.first = None;
+        self.known.clear();
+        self.groups.clear();
+        self.changes.clear();
+        self.words.clear();
+        self.history.clear();
+        self.left_at.clear();
+        self.said.clear();
+        self.last = Rc::default();
+        self.calls.clear();
+        self.sounds.clear();
+        self.loops.clear();
+        self.stage = Stage::Playing;
+        self.tell(&FromPlayer::Ready { round: next.round });
+    }
+
+    // ------------------------------------------------------------ snapshots
+
+    fn snapshot(&mut self, input: &mut BitReader<'_>, world: &World) -> Read<()> {
+        let head = SnapshotHead::read(input)?;
+        if head.round != self.round || self.stage != Stage::Playing {
+            return Ok(());
+        }
+        if head.number > self.seen {
+            let by = head.number - self.seen;
+            self.mask = self.mask.checked_shl(by).unwrap_or(0);
+            if self.seen != 0 && by <= 32 {
+                self.mask |= 1 << (by - 1);
+            }
+            self.seen = head.number;
+        } else {
+            let age = self.seen - head.number;
+            // Seen before, or so late that the server has given it up.
+            if age == 0 || age > 32 || self.mask >> (age - 1) & 1 != 0 {
+                return Ok(());
+            }
+            self.mask |= 1 << (age - 1);
+        }
+        self.report.snapshots += 1;
+        let now = self.steps();
+        let stats = self.endpoint.stats(self.server).unwrap_or_default();
+        self.clock
+            .snapshot(now, head.step, stats.round_trip.as_secs_f64() / STEP);
+        if head.newest != 0 {
+            self.has = self.has.max(head.newest);
+            let sent = self.left_at.iter().find(|(step, _)| *step == head.newest);
+            if let Some((step, sent)) = sent {
+                self.clock.margin(now, *sent, *step, head.margin);
+            }
+        }
+        let (first, shown) = *self
+            .first
+            .get_or_insert((head.step, self.clock.view as Step));
+        let shown = if head.step == first { shown } else { head.step };
+        while input.flag()? {
+            let root = read_id(input)?;
+            self.group_gone(root, head.number, shown);
+        }
+        while input.flag()? {
+            self.record(input, head, shown, world)?;
+        }
+        Ok(())
+    }
+
+    fn group_gone(&mut self, root: EntityId, number: u32, shown: Step) {
+        let (packet, there) = self.group(root);
+        if packet >= number || !there {
+            return;
+        }
+        self.groups.insert(root, (number, false));
+        self.known.retain(|_, known| known.root != root);
+        self.words.remove(&root);
+        self.changes.push_back((shown, Change::Remove(root)));
+    }
+
+    fn group(&self, root: EntityId) -> (u32, bool) {
+        let usual = (0, root < FIRST_RUNTIME_ENTITY_ID);
+        self.groups.get(&root).copied().unwrap_or(usual)
+    }
+
+    fn record(
+        &mut self,
+        input: &mut BitReader<'_>,
+        head: SnapshotHead,
+        shown: Step,
+        world: &World,
+    ) -> Read<()> {
+        let id = read_id(input)?;
+        if input.flag()? {
+            let prefab = if id >= FIRST_RUNTIME_ENTITY_ID {
+                let name = read_name(input, &mut self.names)?;
+                self.names.get(&name).cloned()
+            } else {
+                None
+            };
+            let (packet, there) = self.group(id);
+            if !there && packet < head.number {
+                let made = make_group(world, id, prefab.as_deref()).ok_or(game_net::OutOfBits)?;
+                for entity in &made {
+                    let start = start_of(entity.id, entity.id == id, entity.transform);
+                    self.known.insert(entity.id, Known::new(id, start));
+                }
+                self.groups.insert(id, (head.number, true));
+                self.changes.push_back((shown, Change::Make(id, made)));
+            }
+        }
+        // The start is known from the level.
+        if !self.known.contains_key(&id)
+            && id < FIRST_RUNTIME_ENTITY_ID
+            && self.group(id).1
+            && let Some(entity) = in_level(world, id)
+        {
+            let start = start_of(id, entity.parent.is_none(), entity.transform);
+            let root = world.entities.outermost(id);
+            self.known.insert(id, Known::new(root, start));
+        }
+
+        let since = u32::try_from(input.varint(4)?).map_err(|_| game_net::OutOfBits)?;
+        let still = match input.flag()? {
+            true => Some(u32::try_from(input.varint(2)?).map_err(|_| game_net::OutOfBits)?),
+            false => None,
+        };
+        let known = self.known.get_mut(&id);
+        let base = known.as_ref().and_then(|known| {
+            if since == 0 {
+                return Some(known.start.clone());
+            }
+            let packet = head.number.checked_sub(since)?;
+            let bases = known.bases.iter();
+            let (_, base) = bases.rev().find(|(number, _)| *number == packet)?;
+            Some(base.clone())
+        });
+        // Even something that is gone has to be read to get to what comes after it.
+        let missing = base.is_none();
+        let base = base.unwrap_or_else(|| Rc::new(EntityState::start(Transform::IDENTITY)));
+        let state = Rc::new(read_state(input, &base, &mut self.names)?);
+        let motion = match input.flag()? {
+            true => Some(read_motion(input)?),
+            false => None,
+        };
+        let Some(known) = known.filter(|_| !missing) else {
+            return Ok(());
+        };
+        if since != 0 {
+            // Nothing older will be referred to by packets that are sent from now on. One that is
+            // still on its way is not worth waiting for.
+            let base = head.number - since;
+            while take_first(&mut known.bases, |(number, _)| *number < base).is_some() {}
+        }
+        if known.bases.len() >= MOST_STATES {
+            known.bases.pop_front();
+        }
+        known.bases.push_back((head.number, state.clone()));
+        if let Some(motion) = motion {
+            let newer = self.words.get(&id).is_none_or(|word| word.step < head.step);
+            if newer {
+                let word = Word {
+                    step: head.step,
+                    motion,
+                    state: state.clone(),
+                    fresh: true,
+                };
+                self.words.insert(id, word);
+            }
+        }
+        if let Some(ago) = still {
+            let step = head.step.saturating_sub(ago + 1);
+            let last = known.samples.back().map(|sample| sample.step);
+            if last.is_none_or(|last| last < step) {
+                let state = known
+                    .samples
+                    .back()
+                    .map_or(&known.start, |sample| &sample.state);
+                let state = state.clone();
+                known.add(Sample { step, state });
+            }
+        }
+        known.add(Sample { step: shown, state });
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ steps
+
+    /// How much time passes for the game in a frame of `seconds`.
+    pub fn pace(&mut self, seconds: f64, rest: f64) -> f64 {
+        if !self.is_playing() {
+            return seconds;
+        }
+        let pace = self.clock.pace(self.steps(), rest / STEP);
+        self.speed = pace.speed;
+        seconds * pace.speed + pace.jump * STEP
+    }
+
+    /// Plays one step. `rest` seconds of this frame are left after it.
+    pub fn step(
+        &mut self,
+        world: &mut World,
+        scripts: &mut ScriptRuntime,
+        rest: f64,
+    ) -> Result<(), String> {
+        world.begin_step();
+        if !self.is_playing() {
+            // Nobody listens yet.
+            world.party.news.calls.clear();
+            return Ok(());
+        }
+        self.compare(world, scripts)?;
+        self.clock.step += 1;
+        let step = self.clock.step;
+
+        // The same rounding as on the server, so that both see the same input.
+        let input = &world.input;
+        let value = |action: &String| input.state(action).map_or(0.0, |state| state.now);
+        let command = Rc::new(Command::new(self.actions.iter().map(value)));
+        let steering = Steering {
+            places: self.places.clone(),
+            now: command.clone(),
+            before: std::mem::replace(&mut self.last, command),
+        };
+        self.control(world, scripts, step, &steering, false);
+        self.collect_calls(world, step);
+
+        let due = self.steps() - rest / STEP;
+        self.clock.advance_view(due, 1.0 / self.speed);
+        let view = self.clock.view;
+        self.show(world, scripts, view)?;
+        world.simulate()?;
+        let kept = self.keep(world, scripts);
+        self.history.push_back(Frame {
+            step,
+            steering,
+            view,
+            kept,
+        });
+        if self.history.len() > HISTORY {
+            self.history.pop_front();
+        }
+        self.deliver(world, scripts);
+        scripts.client_update(world, self.time(step));
+        self.collect_calls(world, step + 1);
+        self.send();
+        Ok(())
+    }
+
+    fn control(
+        &self,
+        world: &mut World,
+        scripts: &mut ScriptRuntime,
+        step: Step,
+        steering: &Steering,
+        replay: bool,
+    ) {
+        let Some(me) = world.party.me else {
+            return;
+        };
+        world.party.acting = Acting::Player(me, steering.clone());
+        world.party.steering = true;
+        for id in world.party.predicted.clone() {
+            scripts.control(world, id, (self.time(step), STEP), replay);
+        }
+        world.party.steering = false;
+        world.party.acting = Acting::Here;
+    }
+
+    fn keep(&self, world: &World, scripts: &ScriptRuntime) -> BTreeMap<EntityId, Kept> {
+        let ids = world.party.predicted.iter();
+        ids.filter_map(|id| {
+            let motion = world.motion(*id)?;
+            let props = scripts.with_replicated(*id, |keys| {
+                let keys = keys.keys();
+                keys.map(|key| (Rc::from(key.as_str()), world.property(*id, key)))
+                    .collect()
+            });
+            let props = props.unwrap_or_default();
+            Some((*id, Kept { motion, props }))
+        })
+        .collect()
+    }
+
+    /// Compares what the server says about own entities with what they did here, and plays the
+    /// steps since then again if it differs.
+    fn compare(&mut self, world: &mut World, scripts: &mut ScriptRuntime) -> Result<(), String> {
+        let me = world.party.me;
+        let mut began = false;
+        for id in self.words.keys().copied().collect::<Vec<_>>() {
+            let own = world.exists(id) && world.owner(id) == me && scripts.has_control(id);
+            let falls = world
+                .entities
+                .get(id)
+                .and_then(|e| e.components.collider.as_ref());
+            let falls = falls.is_some_and(|c| matches!(c.body, Body::Dynamic { .. }));
+            let ahead = own && !falls;
+            let was_ahead = world.party.predicted.contains(&id);
+            began |= ahead && !was_ahead;
+            world.predict(id, ahead)?;
+            if was_ahead && !ahead && world.exists(id) {
+                self.fall_back(world, scripts, id)?;
+            }
+            if world.exists(id) && world.owner(id) != me {
+                self.words.remove(&id);
+            }
+        }
+        let ids: Vec<EntityId> = world.party.predicted.iter().copied().collect();
+        let fresh = |id: &EntityId| self.words.get(id).filter(|word| word.fresh);
+        let Some(step) = ids.iter().filter_map(fresh).map(|word| word.step).max() else {
+            return Ok(());
+        };
+        let frame = self.history.iter().position(|frame| frame.step == step);
+        // Of the time before the first command there is nothing to compare.
+        let early = self.history.front().is_some_and(|frame| step < frame.step);
+        let mut wrong = began || (frame.is_none() && !early);
+        if let Some(frame) = frame.and_then(|index| self.history.get(index)) {
+            self.report.compared += 1;
+            for id in &ids {
+                let Some(word) = self.words.get(id).filter(|word| word.step == step) else {
+                    continue;
+                };
+                let same = frame.kept.get(id).is_some_and(|kept| {
+                    agrees(&kept.motion, &word.motion)
+                        && self.props_agree(world, *id, &kept.props, &word.state)
+                });
+                wrong |= !same;
+            }
+        }
+        if wrong {
+            self.play_again(world, scripts, &ids, step, frame)?;
+            if !began {
+                self.report.corrections += 1;
+            }
+        }
+        for word in self.words.values_mut() {
+            word.fresh = false;
+        }
+        while take_first(&mut self.history, |frame| frame.step < step).is_some() {}
+        Ok(())
+    }
+
+    /// Something is not steered here any more, so it goes back to what the server says.
+    fn fall_back(
+        &self,
+        world: &mut World,
+        scripts: &mut ScriptRuntime,
+        id: EntityId,
+    ) -> Result<(), String> {
+        let Some(known) = self.known.get(&id) else {
+            return Ok(());
+        };
+        world.put(id, known.place(self.clock.view), true)?;
+        let state = known.around(self.clock.view).0;
+        let keys = scripts.with_replicated(id, |keys| keys.keys().cloned().collect::<Vec<_>>());
+        for key in keys.unwrap_or_default() {
+            let value = self.value(world, id, &key, state);
+            let old = world.property(id, &key);
+            if old != value {
+                world.set_property(id, &key, value)?;
+                scripts.value_changed(id, key, old);
+            }
+        }
+        Ok(())
+    }
+
+    /// The value that a state gives a property.
+    fn value(
+        &self,
+        world: &World,
+        id: EntityId,
+        key: &str,
+        state: &EntityState,
+    ) -> Option<ScriptValue> {
+        let prop = state
+            .props
+            .iter()
+            .find(|(name, _)| self.names.get(name).is_some_and(|name| **name == *key));
+        match prop {
+            Some((_, Prop { value, .. })) => value.as_deref().cloned(),
+            None => {
+                let entity = world.entities.get(id)?;
+                entity.components.properties.get(key).map(ScriptValue::from)
+            }
+        }
+    }
+
+    fn props_agree(
+        &self,
+        world: &World,
+        id: EntityId,
+        kept: &[(Rc<str>, Option<ScriptValue>)],
+        state: &EntityState,
+    ) -> bool {
+        let mut kept = kept.iter();
+        kept.all(|(key, value)| *value == self.value(world, id, key, state))
+    }
+
+    /// Puts own entities where the server saw them after `step` and plays the steps since then.
+    fn play_again(
+        &mut self,
+        world: &mut World,
+        scripts: &mut ScriptRuntime,
+        ids: &[EntityId],
+        step: Step,
+        frame: Option<usize>,
+    ) -> Result<(), String> {
+        // Where each is, and where it is drawn.
+        let place = |id: &EntityId| {
+            let entity = world.entities.get(*id)?;
+            Some((entity.world().translation, entity.drawn(1.0).translation))
+        };
+        let before: Vec<Option<(Vec3, Vec3)>> = ids.iter().map(place).collect();
+        let props = self.keep(world, scripts);
+
+        // The others go back to where they were at that time, if they are near enough to matter.
+        let first = frame.map_or(0, |index| index + 1);
+        let view = frame
+            .and_then(|index| self.history.get(index))
+            .map(|frame| frame.view);
+        let near = self.near(world, &before, view);
+        for id in &near {
+            if let (Some(view), Some(known)) = (view, self.known.get(id)) {
+                world.put(*id, known.place(view), true)?;
+            }
+        }
+        for id in ids {
+            let word = self.words.get(id).filter(|word| word.step == step);
+            if let Some(word) = word {
+                let keys: Vec<Rc<str>> = props
+                    .get(id)
+                    .into_iter()
+                    .flat_map(|kept| kept.props.iter().map(|(key, _)| key.clone()))
+                    .collect();
+                for key in keys {
+                    let value = self.value(world, *id, &key, &word.state);
+                    world.set_property(*id, &key, value)?;
+                }
+                world.set_motion(*id, &word.motion)?;
+            } else if let Some(kept) = frame
+                .and_then(|index| self.history.get(index))
+                .and_then(|frame| frame.kept.get(id))
+            {
+                world.set_motion(*id, &kept.motion)?;
+            }
+        }
+
+        let loose = world.bodies.loose();
+        let mut again: VecDeque<Frame> = self.history.split_off(first.min(self.history.len()));
+        // Before the first command arrived, the server went on without any.
+        let begin = again.iter().map(|frame| frame.step).find(|at| *at > step);
+        for missing in step + 1..begin.unwrap_or(0) {
+            let nothing = Steering {
+                places: self.places.clone(),
+                ..Steering::default()
+            };
+            self.control(world, scripts, missing, &nothing, true);
+            world.simulate()?;
+            self.report.replayed += 1;
+        }
+        for frame in &mut again {
+            if frame.step <= step {
+                continue;
+            }
+            self.control(world, scripts, frame.step, &frame.steering, true);
+            for id in &near {
+                if let Some(known) = self.known.get(id) {
+                    world.put(*id, known.place(frame.view), false)?;
+                }
+            }
+            world.simulate()?;
+            frame.kept = self.keep(world, scripts);
+            self.report.replayed += 1;
+        }
+        self.history.append(&mut again);
+        world.bodies.put_back(&loose)?;
+
+        for (id, before) in ids.iter().zip(before) {
+            // Drawn where it was, and from there it slides to where it should be.
+            let now = world
+                .entities
+                .get(*id)
+                .map(|entity| entity.world().translation);
+            world.entities.arrive(*id);
+            if let (Some((before, drawn)), Some(now)) = (before, now) {
+                let length = f64::from((before - now).length());
+                self.report.corrected += length;
+                self.report.worst = self.report.worst.max(length);
+                let off = drawn - now;
+                if off.length() <= LEAP {
+                    world.entities.slide(*id, off);
+                }
+            }
+        }
+        for (id, kept) in props {
+            for (key, old) in kept.props {
+                if world.property(id, &key) != old {
+                    scripts.value_changed(id, key.to_string(), old);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Things with a collider that others move, near to something of the own player.
+    fn near(
+        &self,
+        world: &World,
+        places: &[Option<(Vec3, Vec3)>],
+        view: Option<f64>,
+    ) -> Vec<EntityId> {
+        let Some(view) = view else {
+            return Vec::new();
+        };
+        let known = self.known.iter().filter(|(id, known)| {
+            let moved = known
+                .samples
+                .back()
+                .is_some_and(|last| f64::from(last.step) > view);
+            moved
+                && !world.party.predicted.contains(id)
+                && world.bodies.kind(**id).is_some()
+                && world.entities.get(**id).is_some_and(|entity| {
+                    let at = entity.world().translation;
+                    let mut places = places.iter().flatten();
+                    entity.parent.is_none()
+                        && places.any(|(place, _)| (*place - at).length() < NEAR)
+                })
+        });
+        known.map(|(id, _)| *id).collect()
+    }
+
+    /// Shows the world of the server as it was at `view`.
+    fn show(
+        &mut self,
+        world: &mut World,
+        scripts: &mut ScriptRuntime,
+        view: f64,
+    ) -> Result<(), String> {
+        let mut made = BTreeSet::new();
+        // Packets that came in another order leave them out of order here, too.
+        self.changes
+            .make_contiguous()
+            .sort_by_key(|(step, _)| *step);
+        let due = |(step, _): &(Step, Change)| f64::from(*step) <= view;
+        while let Some((_, change)) = take_first(&mut self.changes, due) {
+            match change {
+                Change::Make(root, entities) => {
+                    if world.exists(root) {
+                        remove(world, scripts, root);
+                    }
+                    made.extend(entities.iter().map(|entity| entity.id));
+                    for (id, binding) in world.add(entities)? {
+                        scripts.attach(id, binding);
+                    }
+                }
+                Change::Remove(root) => {
+                    // It may be on its way back already.
+                    remove(world, scripts, root);
+                }
+            }
+        }
+
+        let mut moved: Vec<(usize, EntityId, Transform, bool)> = Vec::new();
+        let mut told: Vec<(EntityId, Rc<EntityState>, Rc<EntityState>)> = Vec::new();
+        for (id, known) in &mut self.known {
+            let new = made.contains(id);
+            if !known.busy && !new || !world.exists(*id) {
+                continue;
+            }
+            let state = known.around(view).0.clone();
+            if !Rc::ptr_eq(&state, &known.shown) || new {
+                let before = if new {
+                    known.start.clone()
+                } else {
+                    known.shown.clone()
+                };
+                told.push((*id, before, state.clone()));
+            }
+            if !world.party.predicted.contains(id) {
+                let place = known.place(view);
+                let old = world
+                    .entities
+                    .get(*id)
+                    .map(super::super::entities::Entity::local);
+                let leap =
+                    old.is_none_or(|old| (old.translation - place.translation).length() > LEAP);
+                let same = known.shown.place == state.place
+                    && known
+                        .around(view)
+                        .1
+                        .is_none_or(|(next, _)| next.place == state.place);
+                if !same || new {
+                    moved.push((world.depth(*id), *id, place, leap || new));
+                }
+            }
+            known.shown = state;
+            let end = known.samples.back().map(|sample| f64::from(sample.step));
+            known.busy = end.is_some_and(|end| end + TRAIL > view);
+            while known
+                .samples
+                .get(1)
+                .is_some_and(|sample| f64::from(sample.step) < view - TRAIL)
+            {
+                known.samples.pop_front();
+            }
+        }
+        for (id, before, now) in told {
+            self.tell_world(world, scripts, id, &before, &now)?;
+        }
+        moved.sort_by_key(|(depth, id, _, _)| (*depth, *id));
+        for (_, id, place, jump) in moved {
+            world.put(id, place, jump)?;
+        }
+        Ok(())
+    }
+
+    /// Everything about an entity but its place.
+    fn tell_world(
+        &mut self,
+        world: &mut World,
+        scripts: &mut ScriptRuntime,
+        id: EntityId,
+        before: &EntityState,
+        now: &EntityState,
+    ) -> Result<(), String> {
+        if now.owner != before.owner {
+            match now.owner {
+                Some(owner) => world.party.owners.insert(id, owner),
+                None => world.party.owners.remove(&id),
+            };
+        }
+        // Own ones have the newest values already.
+        let ahead = world.party.predicted.contains(&id);
+        if !ahead && now.props != before.props {
+            let names: BTreeSet<u16> = (before.props.keys())
+                .chain(now.props.keys())
+                .copied()
+                .collect();
+            for name in names {
+                if before.props.get(&name) == now.props.get(&name) {
+                    continue;
+                }
+                let Some(key) = self.names.get(&name).map(ToString::to_string) else {
+                    continue;
+                };
+                let value = self.value(world, id, &key, now);
+                let old = world.property(id, &key);
+                if old != value {
+                    world.set_property(id, &key, value)?;
+                    scripts.value_changed(id, key, old);
+                }
+            }
+        }
+        if let Some(clip) = now
+            .clip
+            .filter(|clip| Some(*clip) != before.clip && !(ahead && clip.steered))
+        {
+            let name = self.names.get(&clip.name).map(ToString::to_string);
+            let request = AnimationRequest {
+                clip: name.unwrap_or_default(),
+                looping: clip.looping,
+                speed: clip.speed,
+                blend: clip.blend,
+                everyone: false,
+            };
+            world.play_animation(id, request)?;
+            let late = (self.clock.view - f64::from(clip.start)).max(0.0) * STEP;
+            if let Some(animation) = world.animations.get_mut(&id) {
+                animation.advance(late);
+            }
+        }
+        for gone in now.missing.difference(&before.missing) {
+            remove(world, scripts, *gone);
+            self.known.remove(gone);
+        }
+        Ok(())
+    }
+
+    /// Hands over calls whose entity is here and sounds whose time has come.
+    fn deliver(&mut self, world: &mut World, scripts: &mut ScriptRuntime) {
+        let now = self.steps();
+        let me = world.party.me;
+        self.calls.retain(|(since, call)| {
+            if !world.exists(call.entity) || scripts.is_waiting(call.entity) {
+                return now - since < CALL_WAITS;
+            }
+            // What the script does not know is a mistake in the script, which the server runs too.
+            if let Err(why) = scripts.receive_call(call.clone(), 0, me) {
+                world.log(game_script::LogLevel::Warning, &why);
+            }
+            false
+        });
+        let view = self.clock.view;
+        let (due, later) = std::mem::take(&mut self.sounds)
+            .into_iter()
+            .partition(|line| f64::from(line.step) <= view);
+        self.sounds = later;
+        for line in due {
+            // The level has the same sounds, or the fingerprint would differ.
+            if let Ok(here) = world.play_sound(line.request.clone())
+                && line.request.looping
+            {
+                self.loops.insert(line.handle, here);
+            }
+        }
+    }
+
+    /// Calls made until now belong to the command of `step`, because the player saw the same as when
+    /// deciding on that.
+    fn collect_calls(&mut self, world: &mut World, step: Step) {
+        let calls = std::mem::take(&mut world.party.news.calls);
+        self.said.extend(calls.into_iter().map(|call| (step, call)));
+    }
+
+    /// Sends the newest commands, and those before that the server may not have.
+    fn send(&mut self) {
+        let newest = self.clock.step;
+        self.left_at.push_back((newest, self.steps()));
+        if self.left_at.len() > HISTORY {
+            self.left_at.pop_front();
+        }
+        let has = self.has;
+        let frames = self.history.iter().rev();
+        let missing = frames
+            .take_while(|frame| frame.step > has)
+            .take(MAX_COMMANDS);
+        let mut list: Vec<Command> = missing.map(|frame| (*frame.steering.now).clone()).collect();
+        list.reverse();
+        let behind = f64::from(newest) - self.drawn;
+        let commands = Commands {
+            round: self.round,
+            seen: self.seen,
+            mask: self.mask,
+            newest,
+            behind: behind as f32,
+            list,
+        };
+        let bytes = commands.write(self.actions.len());
+        let _ = self.endpoint.send(self.server, Channel::Unreliable, &bytes);
+        for (step, new) in std::mem::take(&mut self.said) {
+            let message = FromPlayer::Call {
+                round: self.round,
+                step,
+                call: new.call,
+            };
+            if new.reliable {
+                self.tell(&message);
+            } else {
+                let mut out = start_loose(Loose::Message);
+                out.raw(&message.write());
+                let _ = self
+                    .endpoint
+                    .send(self.server, Channel::Unreliable, out.as_bytes());
+            }
+        }
+    }
+
+    /// A picture is made, `part` of the way from the step before to the last one. What the player
+    /// does from now on is about that.
+    pub fn draws(&mut self, part: f32) {
+        let mut views = self.history.iter().rev().map(|frame| frame.view);
+        let last = views.next().unwrap_or(self.clock.view);
+        let before = views.next().unwrap_or(last);
+        self.drawn = before + (last - before) * f64::from(part);
+    }
+
+    /// Repeats the goodbye to whoever has not heard it and goes on talking.
+    pub fn fade(&mut self, now: Duration) {
+        self.endpoint.update(now);
+        self.endpoint.flush(now);
+    }
+
+    pub fn flush(&mut self, now: Duration) {
+        self.now = now;
+        self.endpoint.flush(now);
+    }
+}
+
+/// Whether the outcome of a step here is as good as that of the server.
+fn agrees(here: &Motion, there: &Motion) -> bool {
+    let close = |a: Vec3, b: Vec3, most: f32| (a - b).length() <= most;
+    let turned = here.local.rotation.dot(there.local.rotation).abs() < 0.999_99;
+    if turned || !close(here.local.scale, there.local.scale, 1e-4) {
+        return false;
+    }
+    match (&here.body, &there.body) {
+        (
+            MotionBody::Character {
+                motion: a,
+                ride: ride_a,
+            },
+            MotionBody::Character {
+                motion: b,
+                ride: ride_b,
+            },
+        ) => {
+            // Something that moves is at another place here, because it is shown later.
+            let places = match (ride_a, ride_b) {
+                (Some(ride_a), Some(ride_b)) if a.ground == b.ground => (*ride_a, *ride_b),
+                _ => (a.position, b.position),
+            };
+            close(places.0, places.1, CLOSE)
+                && close(a.walk, b.walk, SLOW)
+                && a.grounded == b.grounded
+                && (a.rise - b.rise).abs() <= SLOW
+                && a.vertical == b.vertical
+        }
+        (MotionBody::Kinematic { velocity: a }, MotionBody::Kinematic { velocity: b }) => {
+            close(here.local.translation, there.local.translation, CLOSE) && close(*a, *b, SLOW)
+        }
+        (MotionBody::None, MotionBody::None) => {
+            close(here.local.translation, there.local.translation, CLOSE)
+        }
+        _ => false,
+    }
+}
+
+fn remove(world: &mut World, scripts: &mut ScriptRuntime, id: EntityId) {
+    if world.exists(id) {
+        for id in world.subtree(id) {
+            scripts.detach(id);
+        }
+        world.destroy(id);
+    }
+}
+
+fn in_level(world: &World, id: EntityId) -> Option<&ResolvedEntity> {
+    let entities = &world.level.entities;
+    let index = entities
+        .binary_search_by_key(&id, |entity| entity.id)
+        .ok()?;
+    entities.get(index)
+}
+
+/// The entities of a group as they start.
+fn make_group(world: &World, root: EntityId, prefab: Option<&str>) -> Option<Vec<ResolvedEntity>> {
+    let level = &world.level;
+    if let Some(prefab) = prefab {
+        let instance = PrefabInstance {
+            prefab: prefab.to_owned(),
+            overrides: BTreeMap::new(),
+        };
+        let mut next = root + 1;
+        let mut child_id = |_| {
+            next += 1;
+            next - 1
+        };
+        let document = &level.document;
+        return document
+            .instantiate(&instance, root, &mut child_id, Transform::IDENTITY)
+            .ok();
+    }
+    let mut ids = BTreeSet::from([root]);
+    in_level(world, root)?;
+    // Parents may come after their children.
+    loop {
+        let before = ids.len();
+        for entity in &level.entities {
+            if entity.parent.is_some_and(|parent| ids.contains(&parent)) {
+                ids.insert(entity.id);
+            }
+        }
+        if ids.len() == before {
+            break;
+        }
+    }
+    let all = level.entities.iter();
+    Some(
+        all.filter(|entity| ids.contains(&entity.id))
+            .cloned()
+            .collect(),
+    )
+}

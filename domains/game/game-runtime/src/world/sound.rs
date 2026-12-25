@@ -48,6 +48,11 @@ impl Sounds {
         self.commands.push(SoundCommand::StopAll);
     }
 
+    /// Forgets what was to be heard, where nobody listens.
+    pub fn silence(&mut self) {
+        self.commands.clear();
+    }
+
     fn start(&mut self, voice: Voice) -> u64 {
         self.last += 1;
         self.commands.push(SoundCommand::Start(self.last, voice));

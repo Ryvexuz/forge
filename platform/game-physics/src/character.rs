@@ -7,7 +7,7 @@
 
 use crate::shape::{finite, pose, vec3, vector};
 use crate::sweep::{Obstacle, Push, SKIN, Sweeper};
-use crate::types::{CharacterSpec, CharacterState, ContactEvent, Error, Id};
+use crate::types::{CharacterMotion, CharacterSpec, CharacterState, ContactEvent, Error, Id};
 use crate::world::{Kind, World};
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
@@ -225,6 +225,53 @@ impl World {
         let mut state = self.characters.get(&id)?.state;
         state.position = self.body(id)?.transform.translation;
         Some(state)
+    }
+
+    /// All that the next step of a character depends on, apart from the world around it.
+    pub fn motion(&self, id: Id) -> Option<CharacterMotion> {
+        let character = self.characters.get(&id)?;
+        Some(CharacterMotion {
+            position: self.body(id)?.transform.translation,
+            walk: character.walk,
+            own: character.own,
+            rise: character.rise,
+            vertical: character.vertical,
+            jump: character.jump,
+            grounded: character.state.grounded,
+            ground: character.state.ground,
+        })
+    }
+
+    /// Puts a character back into a state that [`World::motion`] gave, here or in another world. From
+    /// there on it moves as it did then, if the world around it is the same.
+    pub fn set_motion(&mut self, id: Id, motion: &CharacterMotion) -> Result<(), Error> {
+        let speeds = [motion.vertical, motion.jump, Some(motion.rise)];
+        let speeds = speeds.into_iter().flatten();
+        let ok = finite(motion.position)
+            && finite(motion.walk)
+            && finite(motion.own)
+            && speeds.into_iter().all(f32::is_finite);
+        if !ok {
+            return Err(Error::Invalid("motion"));
+        }
+        if !self.characters.contains_key(&id) {
+            return Err(Error::Unknown(id));
+        }
+        self.teleport(id, motion.position, Quat::IDENTITY)?;
+        if let Some(character) = self.characters.get_mut(&id) {
+            character.walk = Vec3::new(motion.walk.x, 0.0, motion.walk.z);
+            character.own = motion.own;
+            character.rise = motion.rise;
+            character.vertical = motion.vertical;
+            character.jump = motion.jump;
+            character.state = CharacterState {
+                position: motion.position,
+                velocity: motion.own,
+                grounded: motion.grounded,
+                ground: motion.ground,
+            };
+        }
+        Ok(())
     }
 
     /// Calls `work` for every character, on the solver's threads if there are

@@ -98,12 +98,12 @@ fn play_to_the_win() -> (Game, Vec<u64>) {
 fn the_player_can_leave() {
     let mut game = new_game();
     step(&mut game);
-    assert!(!game.quits());
+    assert!(!game.wants_to_quit());
     // Pressed and let go between two frames, on a slow computer.
     game.event(&key(0x1B, true));
     game.event(&key(0x1B, false));
     game.frame(4.0 * game_runtime::world::STEP).unwrap();
-    assert!(game.quits());
+    assert!(game.wants_to_quit());
 }
 
 #[test]
