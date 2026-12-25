@@ -1,5 +1,5 @@
 //! What a plain room costs on the graphics card, each part of its light, and what decals add. Usage:
-//! `scene_cost [part of a name...]`.
+//! `scene_cost [--pictures <folder>] [part of a name...]`.
 //!
 //! Draws at 1080p for about two seconds in each of several ways, in bursts with as much rest, and
 //! prints the time of each stage. Times only compare at the same clock, so that is there too where the
@@ -115,7 +115,7 @@ fn marks(picture: DecalPictureId, count: usize, size: f32) -> Vec<Decal> {
         // Steps by the golden ratio and its like fill a plane without a pattern.
         let across = (i as f32 * 0.754_877_7).fract() - 0.5;
         let along = (i as f32 * 0.569_840_3).fract() - 0.5;
-        let transform = if i % 3 == 0 {
+        let transform = if i.is_multiple_of(3) {
             let (x, y) = (across * 14.0, 2.0 + along * 3.5);
             [
                 [size, 0.0, 0.0, x],
@@ -162,7 +162,14 @@ struct Way {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let only: Vec<String> = std::env::args().skip(1).collect();
+    let mut only: Vec<String> = std::env::args().skip(1).collect();
+    let mut folder = None;
+    if only.first().is_some_and(|word| word == "--pictures") {
+        folder = Some(PathBuf::from(
+            only.get(1).ok_or("--pictures needs a folder")?,
+        ));
+        only.drain(..2);
+    }
     let context = SceneCapture::new()?.renderer().context().clone();
     gpu::require_named_adapter(&context.adapter_info.name)?;
     println!("{}", context.adapter_info.name);
@@ -247,6 +254,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         let track = [Track::new(1, way.mark, &way.track)];
         if !way.track.is_empty() {
             frame.tracks = &track;
+        }
+        if let Some(folder) = &folder {
+            let image = scene.capture(&frame, SIZE.0, SIZE.1)?;
+            let png = mediaio::png::export_rgba_png_bytes(SIZE.0, SIZE.1, &image.rgba)?;
+            std::fs::write(folder.join(format!("{}.png", name.replace(' ', "-"))), png)?;
         }
         let mut prepared = Vec::new();
         let mut times: [Vec<f64>; 5] = Default::default();

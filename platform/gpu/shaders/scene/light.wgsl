@@ -58,14 +58,14 @@ struct Walk {
     bits: u32,
 };
 
-// The part of the view that holds a place. `rule` leads from its distance to a slice.
-fn cell_at(pos: vec3<f32>, rule: vec2<f32>) -> u32 {
+// The part of the view that holds a place, of so many across and up and 16 into the distance. `rule`
+// leads from its distance to a slice.
+fn cell_at(pos: vec3<f32>, rule: vec2<f32>, grid: vec2<f32>) -> u32 {
     let clip = g.view_proj * vec4<f32>(pos, 1.0);
     let deep = max(clip.w, 1e-4);
-    let at = clamp((clip.xy / deep * 0.5 + 0.5) * vec2<f32>(16.0, 9.0), vec2<f32>(0.0),
-        vec2<f32>(15.0, 8.0));
+    let at = clamp((clip.xy / deep * 0.5 + 0.5) * grid, vec2<f32>(0.0), grid - 1.0);
     let slice = clamp(log2(deep) * rule.x + rule.y, 0.0, 15.0);
-    return (u32(slice) * 9u + u32(at.y)) * 16u + u32(at.x);
+    return (u32(slice) * u32(grid.y) + u32(at.y)) * u32(grid.x) + u32(at.x);
 }
 
 fn lamps_at(pos: vec3<f32>) -> Walk {
@@ -73,7 +73,7 @@ fn lamps_at(pos: vec3<f32>) -> Walk {
     if (words == 0u) {
         return Walk(0u, 0u, 0u, 0u);
     }
-    let first = cell_at(pos, g.cells.xy) * words;
+    let first = cell_at(pos, g.cells.xy, vec2<f32>(16.0, 9.0)) * words;
     return Walk(first, first, first + words, cells[first]);
 }
 

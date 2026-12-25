@@ -9,7 +9,8 @@ const DECAL_ROWS: u32 = 9u;
 const TRACK_POINTS: u32 = 27648u;
 const POINT_ROWS: u32 = 3u;
 const DECAL_CELLS: u32 = 36864u;
-const DECAL_LIST: u32 = 39169u;
+const DECAL_LIST: u32 = 46081u;
+const DECAL_GRID = vec2<f32>(32.0, 18.0);
 const OF_TRACK: u32 = 2147483648u;
 // Next to the bits for the layers that a decal lies on.
 const OWN_NORMAL: u32 = 256u;
@@ -42,18 +43,27 @@ struct Spot {
 fn spot_in_box(item: u32, pos: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> Spot {
     var out: Spot;
     let row = item * DECAL_ROWS;
-    let x = decals[row];
-    let y = decals[row + 1u];
-    let z = decals[row + 2u];
     let p = vec4<f32>(pos, 1.0);
-    let at = vec3<f32>(dot(x, p), dot(y, p), dot(z, p));
-    out.inside = all(abs(at) < vec3<f32>(0.5));
-    out.look = row;
-    if (!out.inside) {
+    // Most of those in a cell are elsewhere in it, and one number is often enough to know.
+    out.inside = false;
+    let x = decals[row];
+    let right = dot(x, p);
+    if (abs(right) >= 0.5) {
         return out;
     }
-    out.at = at.xz;
-    out.height = at.y;
+    let z = decals[row + 2u];
+    let down = dot(z, p);
+    if (abs(down) >= 0.5) {
+        return out;
+    }
+    let height = dot(decals[row + 1u], p);
+    if (abs(height) >= 0.5) {
+        return out;
+    }
+    out.inside = true;
+    out.look = row;
+    out.at = vec2<f32>(right, down);
+    out.height = height;
     out.dx = vec2<f32>(dot(x.xyz, dx), dot(z.xyz, dx));
     out.dy = vec2<f32>(dot(x.xyz, dy), dot(z.xyz, dy));
     out.right = normalize(x.xyz);
@@ -68,18 +78,21 @@ fn spot_in_box(item: u32, pos: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> Spot 
 fn spot_in_track(item: u32, pos: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> Spot {
     var out: Spot;
     let first = TRACK_POINTS + item * POINT_ROWS;
-    let from_at = decals[first];            // w: width
-    let from_up = decals[first + 1u];       // w: opacity, and in whole numbers its track
-    let from_way = decals[first + 2u];      // w: how far along
-    let to_at = decals[first + 3u];
-    let to_up = decals[first + 4u];
-    let to_way = decals[first + 5u];
-    let past = dot(pos - from_at.xyz, from_way.xyz);
-    let left = dot(to_at.xyz - pos, to_way.xyz);
     out.inside = false;
-    if (past < 0.0 || left <= 0.0) {
+    let from_at = decals[first];            // w: width
+    let from_way = decals[first + 2u];      // w: how far along
+    let past = dot(pos - from_at.xyz, from_way.xyz);
+    if (past < 0.0) {
         return out;
     }
+    let to_at = decals[first + 3u];
+    let to_way = decals[first + 5u];
+    let left = dot(to_at.xyz - pos, to_way.xyz);
+    if (left <= 0.0) {
+        return out;
+    }
+    let from_up = decals[first + 1u];       // w: opacity, and in whole numbers its track
+    let to_up = decals[first + 4u];
     let share = past / (past + left);
     let width = max(mix(from_at.w, to_at.w, share), 1e-4);
     let track = floor(from_up.w);
@@ -108,7 +121,7 @@ fn mark(m: ptr<function, Marked>, pos: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, 
     if (lacks(DECALS) || g.decals.z < 0.5 || takes == 0u) {
         return;
     }
-    let cell = DECAL_CELLS + cell_at(pos, g.decals.xy);
+    let cell = DECAL_CELLS + cell_at(pos, g.decals.xy, DECAL_GRID);
     let last = cells[cell + 1u];
     for (var i = cells[cell]; i < last; i = i + 1u) {
         let item = cells[DECAL_LIST + i];
