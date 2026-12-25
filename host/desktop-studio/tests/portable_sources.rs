@@ -426,6 +426,13 @@ fn footage_travels_with_the_project_and_the_originals_are_untouched() {
     // Saving keeps the copies relative, so the folder can move again.
     app.save_project().unwrap();
     let again = root.0.join("moved again");
+    if cfg!(windows) {
+        // Windows does not move a folder with open files below it, so the app
+        // that is playing them has to close first.
+        let refused = fs::rename(&moved, &again).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        drop(app);
+    }
     fs::rename(&moved, &again).unwrap();
     assert_plays(&mut open(&again), &again);
 
@@ -434,6 +441,7 @@ fn footage_travels_with_the_project_and_the_originals_are_untouched() {
     app.save_project_as(&again.join("single.bssession"))
         .unwrap();
     let third = root.0.join("moved a third time");
+    drop(app);
     fs::rename(&again, &third).unwrap();
     let mut single = App::new_cpu_preview();
     single
@@ -443,6 +451,7 @@ fn footage_travels_with_the_project_and_the_originals_are_untouched() {
     assert_plays(&mut single, &third);
 
     let second = root.export(&third.join("edit.bsproject"), "exported again");
+    drop(single);
     fs::remove_dir_all(&third).unwrap();
     assert_eq!(copies(&second), with_sound(&["shot-2.mkv", "shot.mkv"]));
     let mut app = open(&second);
