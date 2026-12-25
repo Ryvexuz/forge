@@ -170,8 +170,8 @@ impl Shelved {
             version: if bends { version } else { 0 },
             placement: Placement {
                 transform,
-                tint: halves(p.tint),
-                glow: halves(p.glow),
+                tint: halves(p.tint, f32::from(p.takes)),
+                glow: halves(p.glow, 0.0),
             },
             center,
             radius,
@@ -210,7 +210,8 @@ struct Posed {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Placement {
     transform: Rows,
-    /// In half floats, the last of each unused.
+    /// In half floats. The last of `tint` has the layers of decals that it takes, and that of `glow`
+    /// is unused.
     tint: [u16; 4],
     glow: [u16; 4],
 }
@@ -306,8 +307,8 @@ impl Drop for Tailor {
     }
 }
 
-fn halves([r, g, b]: Vec3) -> [u16; 4] {
-    [r, g, b, 0.0].map(|v| half(v.max(0.0)))
+fn halves([r, g, b]: Vec3, w: f32) -> [u16; 4] {
+    [r, g, b, w].map(|v| half(v.max(0.0)))
 }
 
 impl Drawn {

@@ -8,6 +8,8 @@ use gpu::scene::{
 use std::f32::consts::PI;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[path = "scene/decals.rs"]
+mod decals;
 #[path = "scene/ground.rs"]
 mod ground;
 #[path = "scene/lights.rs"]
@@ -1025,6 +1027,7 @@ fn edges_are_antialiased_and_transparent_things_blend() {
             mesh: 0,
             material,
             transform,
+            takes: 255,
         }
     };
     let mut env = dark();

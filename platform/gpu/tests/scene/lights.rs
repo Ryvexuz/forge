@@ -110,6 +110,7 @@ fn lamps_cast_shadows_all_around() {
                 mesh,
                 material: 0,
                 transform: turned(axis, side * at),
+                takes: 255,
             });
         }
     }

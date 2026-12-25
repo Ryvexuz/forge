@@ -59,7 +59,7 @@ struct ModelIn {
     @location(4) row_x: vec4<f32>,
     @location(5) row_y: vec4<f32>,
     @location(6) row_z: vec4<f32>,
-    @location(7) tint: vec4<f32>,
+    @location(7) tint: vec4<f32>,       // w: the layers of decals that it takes
     @location(8) glow: vec4<f32>,
 };
 
@@ -73,6 +73,7 @@ struct ModelOut {
     @location(4) color: vec4<f32>,
     @location(5) @interpolate(flat) scale: f32,
     @location(6) @interpolate(flat) glow: vec3<f32>,
+    @location(7) @interpolate(flat) takes: u32,
 };
 
 fn place(pos: vec3<f32>, x: vec4<f32>, y: vec4<f32>, z: vec4<f32>) -> vec3<f32> {
@@ -101,6 +102,7 @@ fn vs_model(in: ModelIn) -> ModelOut {
     out.color = vec4<f32>(in.color.rgb * in.color.rgb * in.tint.rgb, in.color.a);
     out.scale = pow(abs(size), 1.0 / 3.0);
     out.glow = in.glow.rgb;
+    out.takes = u32(in.tint.a);
     return out;
 }
 
@@ -235,15 +237,29 @@ fn behind_level(uv: vec2<f32>, wanted: f32) -> vec4<f32> {
 
 @fragment
 fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let base = finish.base * in.color
+    var glow = in.glow;
+    var base = finish.base * in.color
         * textureSample(base_map, base_way, map_at(finish.maps[0], in.uv));
     // The depth pass cuts the holes of everything else.
     if (has(THROUGH) && base.a < finish.emissive.w) {
         discard;
     }
     let alpha = select(1.0, clamp(base.a, 0.0, 1.0), has(BLENDED));
+    // Where light passes through there is no surface for them to lie on.
+    let bare = lacks(DECALS) || has(BLENDED) || has(THROUGH) || has(UNLIT);
+    let dx = dpdx(in.world);
+    let dy = dpdy(in.world);
     if (is_flat()) {
-        let own = base.rgb + in.glow + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
+        if (!bare) {
+            var m: Marked;
+            m.base = base.rgb;
+            m.normal = normalize(in.normal);
+            m.glow = in.glow;
+            mark(&m, in.world, dx, dy, m.normal * select(-1.0, 1.0, front), in.takes);
+            base = vec4<f32>(m.base, base.a);
+            glow = m.glow;
+        }
+        let own = base.rgb + glow + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
             map_at(finish.maps[4], in.uv)).rgb;
         return vec4<f32>(stored(own * alpha, in.clip.xy), alpha);
     }
@@ -272,8 +288,18 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     let metal_rough = textureSample(metal_rough_map, metal_rough_way,
         map_at(finish.maps[1], in.uv));
-    let metal = clamp(finish.core.x * metal_rough.b, 0.0, 1.0);
-    let rough = clamp(finish.core.y * metal_rough.g, 0.0, 1.0);
+    var metal = clamp(finish.core.x * metal_rough.b, 0.0, 1.0);
+    var rough = clamp(finish.core.y * metal_rough.g, 0.0, 1.0);
+    if (!bare) {
+        var m = Marked(base.rgb, metal, rough, s.normal, glow);
+        mark(&m, in.world, dx, dy, smooth_normal, in.takes);
+        base = vec4<f32>(m.base, base.a);
+        metal = clamp(m.metalness, 0.0, 1.0);
+        rough = clamp(m.roughness, 0.0, 1.0);
+        s.normal = m.normal;
+        s.n_dot_v = clamp(dot(s.normal, s.view), 1e-3, 1.0);
+        glow = m.glow;
+    }
     s.alpha = steady(rough, s.normal);
     let roughness = sqrt(s.alpha);
     let baked_open = mix(1.0, textureSample(occlusion_map, occlusion_way,
@@ -462,7 +488,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let passed = exp(-finish.through.rgb * thickness);
         color = color + beyond.rgb * passed * matte * (share_through * left);
     }
-    color = color + in.glow + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
+    color = color + glow + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
         map_at(finish.maps[4], in.uv)).rgb;
 
     if (has(SHEEN)) {

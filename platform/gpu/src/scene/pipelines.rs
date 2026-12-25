@@ -143,6 +143,9 @@ impl Layouts {
                     storage,
                     storage,
                     storage,
+                    storage,
+                    image(D2Array),
+                    image(D2Array),
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -296,7 +299,8 @@ pub(super) struct Pipelines {
     pub distance: wgpu::RenderPipeline,
     pub occlusion: wgpu::RenderPipeline,
     pub blur: wgpu::RenderPipeline,
-    pub mesh: wgpu::RenderPipeline,
+    /// Without decals, and with them.
+    pub mesh: [wgpu::RenderPipeline; 2],
     pub glass: wgpu::RenderPipeline,
     /// The shape of meshes for an outline, and what is seen of it.
     pub shape: [wgpu::RenderPipeline; 2],
@@ -326,6 +330,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "air.wgsl",
             "lens.wgsl",
             "light.wgsl",
+            "decals.wgsl",
             "shaded.wgsl",
             "scene.wgsl"
         ),
@@ -338,6 +343,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "air.wgsl",
             "lens.wgsl",
             "light.wgsl",
+            "decals.wgsl",
             "shaded.wgsl",
             "land.wgsl",
             "ground_grid.wgsl",
@@ -352,6 +358,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "air.wgsl",
             "lens.wgsl",
             "light.wgsl",
+            "decals.wgsl",
             "shaded.wgsl",
             "wide.wgsl",
             "ground_wide.wgsl",
@@ -460,6 +467,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "air.wgsl",
             "lens.wgsl",
             "light.wgsl",
+            "decals.wgsl",
             "packed.wgsl",
             "material.wgsl",
             "model.wgsl"
@@ -511,6 +519,17 @@ fn shadow_state() -> Option<wgpu::DepthStencilState> {
             slope_scale: 1.6,
             clamp: 0.0,
         },
+    })
+}
+
+/// How a surface is drawn without decals, and with them.
+fn with_and_without(recipe: &Recipe, device: &wgpu::Device) -> [wgpu::RenderPipeline; 2] {
+    [without::DECALS, 0].map(|without| {
+        Recipe {
+            switches: &[("without", f64::from(without))],
+            ..recipe.clone()
+        }
+        .build(device)
     })
 }
 
@@ -716,7 +735,7 @@ impl Pipelines {
                 ..mesh.clone()
             }
             .build(device),
-            mesh: mesh.build(device),
+            mesh: with_and_without(&mesh, device),
             distance: full(
                 "distance",
                 &layouts.distance,
@@ -848,6 +867,7 @@ pub(super) mod without {
     pub const SPECIAL_LAMPS: u32 = 1;
     /// Shadows whose edge widens with distance.
     pub const SOFT_EDGES: u32 = 2;
+    pub const DECALS: u32 = 4;
 }
 
 impl ModelPipelines {
@@ -862,7 +882,7 @@ impl ModelPipelines {
             bloom: module(device, "bloom"),
             light,
             made: Arc::default(),
-            without: Arc::new(AtomicU32::new(without::SPECIAL_LAMPS)),
+            without: Arc::new(AtomicU32::new(without::SPECIAL_LAMPS | without::DECALS)),
             halve: Vec::new(),
             smooth: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("halve"),
@@ -1181,7 +1201,7 @@ pub(super) struct GroundPipelines {
     shadow: wgpu::RenderPipeline,
     depth: wgpu::RenderPipeline,
     wire: Option<wgpu::RenderPipeline>,
-    scene: wgpu::RenderPipeline,
+    scene: [wgpu::RenderPipeline; 2],
     /// Shadow and depth of pieces with holes.
     holed: Option<[wgpu::RenderPipeline; 2]>,
 }
@@ -1263,17 +1283,22 @@ impl GroundPipelines {
             shadow: shadow.build(device),
             depth: depth.build(device),
             wire: wires(device).then(|| scene.clone().wire().build(device)),
-            scene: scene.build(device),
+            scene: with_and_without(&scene, device),
         }
     }
 
-    pub(super) const fn get(&self, stage: Stage, holed: bool) -> Option<&wgpu::RenderPipeline> {
+    pub(super) const fn get(
+        &self,
+        stage: Stage,
+        holed: bool,
+        decals: bool,
+    ) -> Option<&wgpu::RenderPipeline> {
         match (stage, &self.holed) {
             (Stage::Shadow, Some([shadow, _])) if holed => Some(shadow),
             (Stage::Depth, Some([_, depth])) if holed => Some(depth),
             (Stage::Shadow, _) => Some(&self.shadow),
             (Stage::Depth, _) => Some(&self.depth),
-            (Stage::Scene, _) => Some(&self.scene),
+            (Stage::Scene, _) => Some(&self.scene[decals as usize]),
             (Stage::Wire, _) => self.wire.as_ref(),
             (Stage::MarkAll | Stage::MarkSeen, _) => None,
         }
