@@ -116,7 +116,8 @@ impl SolidGround {
         rows.flat_map(move |row| columns.clone().map(move |column| [column, row]))
     }
 
-    fn away(&self, key: Key, at: Vec3) -> f32 {
+    /// Metres from a place to a tile, zero on it.
+    pub fn away(&self, key: Key, at: Vec3) -> f32 {
         let (middle, half) = (self.middle(key), self.side() * 0.5);
         let out = |v: f32| (v.abs() - half).max(0.0);
         out(at.x - middle.x).hypot(out(at.z - middle.z))
@@ -223,6 +224,11 @@ impl SolidGround {
     /// Whether everything is there that somebody stands on.
     pub fn is_enough(&self) -> bool {
         self.needed.is_subset(&self.there)
+    }
+
+    /// The tiles that are there.
+    pub fn there(&self) -> &BTreeSet<Key> {
+        &self.there
     }
 
     /// How many tiles are there.
