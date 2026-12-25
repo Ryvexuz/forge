@@ -1201,6 +1201,14 @@ fn a_ready_shape_collides_as_the_shape_it_was_made_from() {
     assert!(w.add(1, &scaled).is_err());
 }
 
+fn weightless() -> World {
+    World::new(Config {
+        gravity: Vec3::ZERO,
+        ..Config::default()
+    })
+    .unwrap()
+}
+
 /// Two cubes of side 0.2, side by side as one body.
 fn pair() -> Shape {
     let half = v(0.2, 0.2, 0.2);
@@ -1210,39 +1218,62 @@ fn pair() -> Shape {
     ])
 }
 
-/// Rapier by itself sweeps any fast body against what is fixed, which for a
-/// compound costs every part times all it passes. This also notices an upgrade
-/// of Rapier that judges which bodies are fast some other way.
+/// Every body is kept from passing through what is fixed (`tunnelling.rs`).
+/// What `continuous` adds is that a thin wall that moves holds too.
 #[test]
-fn only_a_continuous_body_is_swept() {
-    let mut w = World::new(Config {
-        gravity: Vec3::ZERO,
-        ..Config::default()
-    })
-    .unwrap();
-    w.add(1, &fixed(cube(v(0.05, 20.0, 20.0)), Vec3::ZERO))
+fn only_a_continuous_body_is_swept_against_what_moves() {
+    let mut w = weightless();
+    let wall = cube(v(0.05, 20.0, 20.0));
+    w.add(1, &BodySpec::new(wall, BodyType::Kinematic, Vec3::ZERO))
         .unwrap();
     // Each would be 1.7 m on after one step, clear of the wall it started before.
-    let shapes = [cube(v(0.2, 0.2, 0.2)), pair(), pair()];
-    for (i, shape) in shapes.into_iter().enumerate() {
+    for (i, shape) in [cube(v(0.2, 0.2, 0.2)), pair()].into_iter().enumerate() {
         for continuous in [false, true] {
             let id = 2 + 2 * i as Id + Id::from(continuous);
             let mut spec = dynamic(shape.clone(), 1.0, v(-1.0, id as f32, 0.0));
             spec.velocity = v(100.0, 0.0, 0.0);
             spec.continuous = continuous;
             w.add(id, &spec).unwrap();
-            // The last pair is rebuilt at another size before it moves.
-            if i == 2 {
-                w.set_scale(id, v(1.5, 1.5, 1.5)).unwrap();
-            }
         }
     }
     run(&mut w, 0.1);
-    for id in [2, 4, 6] {
+    for id in [2, 4] {
         assert!(at(&w, id).x > 1.0, "{id} was held at {}", at(&w, id).x);
     }
-    for id in [3, 5, 7] {
+    for id in [3, 5] {
         assert!(at(&w, id).x < 0.0, "{id} passed to {}", at(&w, id).x);
+    }
+}
+
+/// Rapier's sweep casts every part of a compound at all the whole body passes,
+/// so the world keeps compounds out of it and sends a ray from the middle of
+/// each part instead, which a thin post at a part's side slips by. A single
+/// shape is Rapier's to sweep and meets the post. This also notices an upgrade
+/// of Rapier that judges which bodies are fast some other way.
+#[test]
+fn a_fast_compound_is_left_to_the_rays_from_its_parts() {
+    let mut w = weightless();
+    // Beside the middle of the single cube, and of the compounds' parts.
+    for (id, height, aside) in [(1, 0.0, 0.09), (2, 3.0, 0.23), (3, 6.0, 0.35)] {
+        let post = cube(v(0.02, 1.0, 0.02));
+        w.add(id, &fixed(post, v(0.0, height, aside))).unwrap();
+    }
+    for (id, height, shape) in [
+        (4, 0.0, cube(v(0.2, 0.2, 0.2))),
+        (5, 3.0, pair()),
+        (6, 6.0, pair()),
+    ] {
+        let mut spec = dynamic(shape, 1.0, v(-1.0, height, 0.0));
+        spec.velocity = v(100.0, 0.0, 0.0);
+        w.add(id, &spec).unwrap();
+    }
+    // A compound rebuilt at another size is still left out.
+    w.set_scale(6, v(1.5, 1.5, 1.5)).unwrap();
+    run(&mut w, 0.1);
+    // Unhindered, each would be 9 m on. The cube hits the post with its edge.
+    assert!(at(&w, 4).x < 1.0, "the cube flew past, to {}", at(&w, 4).x);
+    for id in [5, 6] {
+        assert!(at(&w, id).x > 8.0, "{id} was swept, to {}", at(&w, id).x);
     }
 }
 
@@ -1267,11 +1298,7 @@ fn being_continuous_does_not_change_how_a_slow_body_moves() {
 /// with the unit it counts lengths in.
 #[test]
 fn a_body_sleeps_below_twice_its_sleep_speed_and_not_above() {
-    let mut w = World::new(Config {
-        gravity: Vec3::ZERO,
-        ..Config::default()
-    })
-    .unwrap();
+    let mut w = weightless();
     for (id, part) in [(1, 1.5), (2, 2.5)] {
         let mut spec = dynamic(ball(0.1), 1.0, v(0.0, id as f32, 0.0));
         spec.velocity = v(spec.sleep_speed * part, 0.0, 0.0);
