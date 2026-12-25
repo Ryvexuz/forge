@@ -29,12 +29,12 @@ const FALLS: &str = "function start() task.delay(1, function() entity:shatter() 
 /// Somebody who loses all strength after a second.
 const DROPS: &str = "function start() task.delay(1, function() entity:go_limp() end) end";
 
-fn height(x: f32, z: f32) -> f32 {
+pub fn height(x: f32, z: f32) -> f32 {
     8.0 * (x / 60.0).sin() * (z / 45.0).cos() + 0.01 * x
 }
 
 /// Where the ground has a square hole.
-fn hole(x: f32, z: f32) -> bool {
+pub fn hole(x: f32, z: f32) -> bool {
     (400.0..404.0).contains(&x) && (0.0..4.0).contains(&z)
 }
 
@@ -43,7 +43,7 @@ fn level(folder: &Folder, body: &str) -> PathBuf {
     level_with(folder, "", &[], body)
 }
 
-fn level_with(folder: &Folder, world: &str, files: &[(&str, &str)], body: &str) -> PathBuf {
+pub fn level_with(folder: &Folder, world: &str, files: &[(&str, &str)], body: &str) -> PathBuf {
     folder.write("walker.luau", WALKER.as_bytes());
     let place = |point: usize| point as f32 - SIDE / 2.0;
     Land::build(
@@ -255,14 +255,14 @@ fn a_land_that_does_not_fit_is_refused() {
     assert!(problems(&text).contains("SHA-256"));
 }
 
-const NAVIGATION: &str = "navigation radius 0.4 height 1.8 climb 0.35 slope 50";
-const GOER: &str = r#"
+pub const NAVIGATION: &str = "navigation radius 0.4 height 1.8 climb 0.35 slope 50";
+pub const GOER: &str = r#"
     local P = parameters({ to = vector.zero })
     function start() entity:walk_to(P.to, { speed = 10 }) end
 "#;
 
 /// One that walks by itself, as a character or as something that only the walk moves.
-fn goer(id: u64, name: &str, body: &str, from: [f32; 2], to: [f32; 2]) -> String {
+pub fn goer(id: u64, name: &str, body: &str, from: [f32; 2], to: [f32; 2]) -> String {
     let [from, to] = [from, to].map(|[x, z]| format!("{x} {} {z}", height(x, z) + 0.05));
     format!(
         "entity {id} \"{name}\"\n  position {from}\n  \
