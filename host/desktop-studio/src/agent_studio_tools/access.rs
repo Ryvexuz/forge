@@ -159,7 +159,13 @@ impl FilePolicy {
     /// An artifact descriptor is untrusted, including its "saved_path".
     /// Check both lexical boundaries before the importer stats that path.
     pub(crate) fn check_source(&self, root: &Path, path: &Path) -> Result<(), String> {
-        if !local_disk(path).starts_with(local_disk(root)) {
+        // The grant has two names, and the root and the descriptor can each use
+        // either one. Compare what is below the grant, as written.
+        let inside = matches!(
+            (self.below(root), self.below(path)),
+            (Some(root), Some(path)) if path.starts_with(root)
+        );
+        if !inside {
             return Err(format!(
                 "{} is outside source root {}",
                 path.display(),
@@ -392,6 +398,50 @@ mod tests {
                 .resolve(out.join("a.txt").to_str().unwrap(), false)
                 .unwrap(),
             spelled.join("a.txt")
+        );
+    }
+
+    #[test]
+    fn a_source_may_name_the_grant_either_way_but_stays_in_its_root() {
+        let scratch = Scratch::new();
+        // `..` in the middle gives the grant a second name on every platform.
+        fs::create_dir(scratch.0.join("other")).unwrap();
+        let out = scratch.0.join("out");
+        fs::create_dir(&out).unwrap();
+        let given = scratch.0.join("other").join("..").join("out");
+        let spelled = foundation::path::canonicalize(&out).unwrap();
+        let policy = FilePolicy {
+            root: spelled.clone(),
+            given: given.clone(),
+        };
+        for root in [&spelled, &given] {
+            for name in [&spelled, &given] {
+                let root = root.join("producer");
+                policy
+                    .check_source(&root, &name.join("producer").join("pixel"))
+                    .unwrap();
+                for outside in [
+                    name.join("pixel"),
+                    name.join("producer2").join("pixel"),
+                    name.join("producer").join("..").join("pixel"),
+                    scratch.0.join("producer").join("pixel"),
+                    PathBuf::from(r"\\server\share\pixel"),
+                    PathBuf::from(r"\\.\PhysicalDrive0"),
+                ] {
+                    assert!(
+                        policy.check_source(&root, &outside).is_err(),
+                        "{} passed",
+                        outside.display()
+                    );
+                }
+            }
+        }
+        // A root outside the grant admits nothing, not even its own files.
+        let elsewhere = scratch.0.join("other");
+        assert!(
+            policy
+                .check_source(&elsewhere, &elsewhere.join("pixel"))
+                .is_err()
         );
     }
 
