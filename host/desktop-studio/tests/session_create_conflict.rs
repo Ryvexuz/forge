@@ -1,4 +1,5 @@
 //! Session publication must validate what a cold open in the destination would read.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use desktop_studio::{DesktopStudioApp as App, StudioSessionData};
@@ -18,7 +19,7 @@ impl Folder {
                 foundation::native::resolve_scratch_dir(None),
                 "session-create",
             )
-            .canonicalize()
+            .canonical()
             .unwrap(),
         )
     }

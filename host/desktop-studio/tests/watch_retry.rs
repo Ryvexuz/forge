@@ -1,5 +1,6 @@
 //! A filesystem change, its durable mirror and consumption by a project have
 //! separate failure boundaries. Exercise them with real files and locks.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use std::{collections::BTreeMap, fs, path::PathBuf};
@@ -36,7 +37,7 @@ impl Site {
         let root =
             scratch::create_dir(foundation::native::resolve_scratch_dir(None), "watch-retry");
         fs::create_dir(root.join("assets")).unwrap();
-        Self(root.canonicalize().unwrap())
+        Self(root.canonical().unwrap())
     }
 
     fn watch(&self) -> PathBuf {

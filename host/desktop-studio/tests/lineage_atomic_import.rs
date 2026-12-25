@@ -1,4 +1,5 @@
 //! Portable imports must adopt the complete artifact set and database together.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use std::collections::BTreeMap;
@@ -29,7 +30,7 @@ impl Fixture {
             foundation::native::resolve_scratch_dir(None),
             "lineage-import",
         )
-        .canonicalize()
+        .canonical()
         .unwrap();
         let source = root.join("source");
         fs::create_dir(&source).unwrap();

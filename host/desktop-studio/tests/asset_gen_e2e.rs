@@ -877,7 +877,7 @@ fn mcp_asset_gen_tool_writes_under_out_and_studio_imports_saved_artifacts() {
     );
     assert!(!out.path().parent().unwrap().join("escape.png").exists());
 
-    let out_canon = fs::canonicalize(out.path()).unwrap();
+    let out_canon = foundation::path::canonicalize(out.path()).unwrap();
     let (generated, is_err) = tool_result(&replies[3]);
     assert!(!is_err, "generate failed: {}", compact(generated));
     assert_eq!(get(generated, &["provider_id"]).as_str(), Some(PROVIDER_ID));

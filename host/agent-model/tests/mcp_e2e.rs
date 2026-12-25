@@ -109,7 +109,7 @@ fn flanged_plate_end_to_end_over_mcp() {
         assert!(!err, "{}", text(&step));
         let step_path = std::path::PathBuf::from(get(&step, &["path"]).as_str().unwrap());
         assert_eq!(step_path.file_name().unwrap(), "flanged_plate.step");
-        assert!(step_path.starts_with(std::fs::canonicalize(&out).unwrap()));
+        assert!(step_path.starts_with(foundation::path::canonicalize(&out).unwrap()));
         let step_bytes = std::fs::read(&step_path).unwrap();
         assert_eq!(
             get(&step, &["bytes"]).as_i64(),

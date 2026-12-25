@@ -1,5 +1,6 @@
 //! Public portable export of a project with an artifact index: recorded files
 //! travel with the project, and anything that cannot be copied safely stops it.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use desktop_studio::{
@@ -21,7 +22,7 @@ impl Folder {
             foundation::native::resolve_scratch_dir(None),
             "portable-artifacts",
         )
-        .canonicalize()
+        .canonical()
         .unwrap();
         fs::create_dir(dir.join("source")).unwrap();
         Self(dir)

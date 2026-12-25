@@ -1097,7 +1097,7 @@ fn a_moved_package_opens_for_play_with_its_own_sdl3() {
             .unwrap()
     };
 
-    let library = fs::canonicalize(moved.join(desktop_studio::PACKAGED_SDL3)).unwrap();
+    let library = foundation::path::canonicalize(moved.join(desktop_studio::PACKAGED_SDL3)).unwrap();
     // The launcher execs the game, so both have this process ID.
     let mut child = start();
     let maps = format!("/proc/{}/maps", child.id());

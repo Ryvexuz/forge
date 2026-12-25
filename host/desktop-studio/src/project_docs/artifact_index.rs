@@ -16,6 +16,7 @@
 //! opens a project and reports such files, and
 //! [`DesktopStudioApp::check_project_artifacts`] checks the open project again.
 
+use foundation::path::Canonical as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
@@ -394,7 +395,7 @@ enum FileState {
 /// the project count as leaving it.
 fn real_root(project_root: &Path) -> Result<PathBuf, String> {
     project_root
-        .canonicalize()
+        .canonical()
         .map_err(|e| format!("project folder {}: {e}", project_root.display()))
 }
 

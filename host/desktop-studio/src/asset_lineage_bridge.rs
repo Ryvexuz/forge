@@ -9,6 +9,7 @@
 //!    strict path-traversal and symlink rejection, and fail-closed tamper detection before
 //!    mutating the destination `AssetDb`.
 
+use foundation::path::Canonical as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -1849,7 +1850,7 @@ fn import_root(dir: &Path, label: &str) -> Result<PathBuf, AssetLineageError> {
         }
     }
     for existing in current.ancestors() {
-        match fs::canonicalize(existing) {
+        match foundation::path::canonicalize(existing) {
             Ok(mut root) => {
                 if current != existing {
                     root.push(current.strip_prefix(existing).expect("ancestor"));
@@ -2311,7 +2312,7 @@ fn ensure_no_symlink_under_root(
             reason: "root directory must not be a symlink".to_owned(),
         });
     }
-    let canon_root = fs::canonicalize(root).map_err(|e| io_err(root, e))?;
+    let canon_root = foundation::path::canonicalize(root).map_err(|e| io_err(root, e))?;
     let mut cur = canon_root.clone();
 
     for comp in rel.components() {
@@ -2337,7 +2338,7 @@ fn ensure_no_symlink_under_root(
         }
     }
 
-    let canon_target = fs::canonicalize(&cur).map_err(|e| io_err(&cur, e))?;
+    let canon_target = foundation::path::canonicalize(&cur).map_err(|e| io_err(&cur, e))?;
     if !canon_target.starts_with(&canon_root) {
         return Err(AssetLineageError::SymlinkRejected {
             path: cur,
@@ -2401,7 +2402,7 @@ fn check_existing_prefix_no_symlink(root: &Path, rel: &Path) -> Result<(), Asset
 
 fn ensure_parent_dirs_no_symlink(root: &Path, rel: &Path) -> Result<PathBuf, AssetLineageError> {
     ensure_real_dir(root)?;
-    let canon_root = fs::canonicalize(root).map_err(|e| io_err(root, e))?;
+    let canon_root = foundation::path::canonicalize(root).map_err(|e| io_err(root, e))?;
     let mut cur = canon_root.clone();
     let components: Vec<Component<'_>> = rel.components().collect();
     if components.is_empty() {
@@ -3077,7 +3078,7 @@ mod import_tests {
                 foundation::native::resolve_scratch_dir(None),
                 "lineage-transaction",
             )
-            .canonicalize()
+            .canonical()
             .unwrap();
             let bundle = root.join("bundle");
             let dest = root.join("dest");

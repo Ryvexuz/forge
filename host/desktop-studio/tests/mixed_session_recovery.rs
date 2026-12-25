@@ -1,5 +1,6 @@
 //! Run the writer and each cold reader in isolated Studio processes, including
 //! their scratch path, material library and undo state.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use desktop_studio::{
@@ -57,7 +58,7 @@ fn mixed_projects_survive_cold_opens() {
     }
     let root = Folder(
         scratch::create_dir(std::env::temp_dir(), "mixed sessions")
-            .canonicalize()
+            .canonical()
             .unwrap(),
     );
     // Any contact remains in the listening socket's pending queue, even if

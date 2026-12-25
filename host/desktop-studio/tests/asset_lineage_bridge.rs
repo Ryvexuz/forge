@@ -24,7 +24,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let base = foundation::path::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

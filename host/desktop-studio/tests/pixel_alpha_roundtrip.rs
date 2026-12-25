@@ -1,5 +1,6 @@
 //! Generated RGBA8 texels have straight alpha. Paint coverage is independent
 //! of both the texel alpha and the opacity required of brush controls.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use std::{fs, path::PathBuf};
@@ -36,7 +37,7 @@ impl Site {
     fn new() -> Self {
         let dir = scratch::create_dir(foundation::native::resolve_scratch_dir(None), "pixel-alpha");
         fs::create_dir(dir.join("producer")).unwrap();
-        Self(dir.canonicalize().unwrap())
+        Self(dir.canonical().unwrap())
     }
 
     fn app(&self) -> App {

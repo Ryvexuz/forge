@@ -1,5 +1,6 @@
 //! DAW user transitions must preserve unplaced input, song bytes and undo.
 //! The input fixture is read only by a Linux child with SDL's disk driver.
+use foundation::path::Canonical as _;
 mod scratch;
 
 #[cfg(target_os = "linux")]
@@ -49,7 +50,7 @@ fn isolated(name: &str, run: impl FnOnce()) {
         foundation::native::resolve_scratch_dir(None),
         "take-transition",
     ));
-    let root = dir.0.canonicalize().unwrap();
+    let root = dir.0.canonical().unwrap();
     fs::write(root.join("case"), name).unwrap();
     let result = Command::new(env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture", "--test-threads", "1"])

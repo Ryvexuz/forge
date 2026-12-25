@@ -961,9 +961,10 @@ fn audio_and_media_ui_journey_import_edit_deliver_save_and_reopen() {
         .iter()
         .find(|f| f.clip_name == "INTRO_SHOT_B")
         .expect("INTRO_SHOT_B inherited footage binding");
+    // The binding keeps the path as picked, which may be spelled another way.
     assert_eq!(
-        right_half.footage.path,
-        fs::canonicalize(&footage_in).unwrap_or(footage_in.clone())
+        foundation::path::canonicalize(&right_half.footage.path).unwrap(),
+        foundation::path::canonicalize(&footage_in).unwrap()
     );
     assert!(
         (right_half.footage.source_in_sec - 2.0).abs() < 0.05,

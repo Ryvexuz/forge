@@ -1,5 +1,6 @@
 //! An opt-in root names immutable, sibling assets. The root goes through
 //! the same staged, revision-checked publication as legacy sessions.
+use foundation::path::Canonical as _;
 mod payload;
 mod publish;
 use super::{
@@ -202,7 +203,7 @@ pub fn export_portable_project(source: &Path, destination: &Path) -> Result<Path
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let parent = parent
-        .canonicalize()
+        .canonical()
         .map_err(|e| format!("resolve portable export parent: {e}"))?;
     let target = parent.join(leaf);
     if !target

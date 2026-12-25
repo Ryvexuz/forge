@@ -1,5 +1,6 @@
 //! A Studio session includes some editors' documents, while others keep
 //! separate files. Exercise the same save and recovery routes with both.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use daw::{decode_pcm16_wav, project::Project};
@@ -352,7 +353,7 @@ fn hidden_active_and_unplaced_audio_are_distinguished_from_the_saved_song_and_ma
     const MODE: &str = "STUDIO_MATRIX_DISK_INPUT";
     if env::var(MODE).as_deref() != Ok(CASE) {
         let temp = Folder::new();
-        let root = temp.0.canonicalize().unwrap();
+        let root = temp.0.canonical().unwrap();
         fs::write(root.join("case"), CASE).unwrap();
         // Decode the checked-in fixture once and submit its existing PCM to
         // SDL's disk input in the float format used by the capture worker.

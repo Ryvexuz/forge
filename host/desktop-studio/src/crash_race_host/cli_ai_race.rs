@@ -159,7 +159,7 @@ fn guard_save_inputs(flags: &Flags<'_>) -> Result<(), String> {
     // Canonical paths resolve aliases and symlinks, but not hard links (out of scope).
     for slot in 1..=flags.cars {
         let path = format!("{prefix}{slot}.input");
-        let Ok(save) = std::fs::canonicalize(&path) else {
+        let Ok(save) = foundation::path::canonicalize(&path) else {
             continue;
         };
         for (flag, input) in [
@@ -167,7 +167,7 @@ fn guard_save_inputs(flags: &Flags<'_>) -> Result<(), String> {
             ("--track", flags.track),
             ("--ai-params", flags.params),
         ] {
-            let source = std::fs::canonicalize(input).map_err(|e| {
+            let source = foundation::path::canonicalize(input).map_err(|e| {
                 format!("--save-inputs {path}: cannot resolve {flag} {input}: {e}")
             })?;
             if save == source {

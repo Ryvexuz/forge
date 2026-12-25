@@ -1,4 +1,5 @@
 //! Exercise complete delivery sets with real staged encoding and decoding.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use desktop_studio::media_delivery::{
@@ -54,7 +55,7 @@ impl Drop for Files {
 impl Files {
     fn new() -> Self {
         let root = scratch::create_dir(std::env::temp_dir(), "studio-movie-set")
-            .canonicalize()
+            .canonical()
             .unwrap();
         // Public delivery permits different sibling directories for all roles.
         for sub in ["picture", "sound", "index"] {

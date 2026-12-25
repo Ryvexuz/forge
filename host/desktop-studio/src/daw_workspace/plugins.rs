@@ -81,7 +81,7 @@ impl DawWorkspace {
             let mut candidates = candidates;
             let mut seen_canon: HashSet<PathBuf> = candidates
                 .iter()
-                .filter_map(|p| fs::canonicalize(p).ok())
+                .filter_map(|p| foundation::path::canonicalize(p).ok())
                 .collect();
             let mut visited_dirs = HashSet::new();
             for dir in search_dirs {
@@ -108,8 +108,8 @@ impl DawWorkspace {
         let id = instance.identity().id.clone();
         if let Some(existing) = self.catalog.get(&id) {
             let existing_canon =
-                fs::canonicalize(&existing.path).unwrap_or_else(|_| existing.path.clone());
-            let new_canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                foundation::path::canonicalize(&existing.path).unwrap_or_else(|_| existing.path.clone());
+            let new_canon = foundation::path::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
             if existing_canon == new_canon {
                 return Ok(existing.clone());
             }
@@ -140,8 +140,8 @@ impl DawWorkspace {
             let id = instance.identity().id.clone();
             if let Some(existing) = self.catalog.get(&id) {
                 let existing_canon =
-                    fs::canonicalize(&existing.path).unwrap_or_else(|_| existing.path.clone());
-                let new_canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                    foundation::path::canonicalize(&existing.path).unwrap_or_else(|_| existing.path.clone());
+                let new_canon = foundation::path::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
                 if existing_canon != new_canon {
                     let dup = (id, path.clone());
                     if !self.duplicate_plugin_ids.contains(&dup) {
@@ -262,7 +262,7 @@ fn collect_linux_so_plugins(
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return;
     }
-    let Ok(canon_dir) = fs::canonicalize(dir) else {
+    let Ok(canon_dir) = foundation::path::canonicalize(dir) else {
         return;
     };
     if !canon_dir.is_dir() || !visited_dirs.insert(canon_dir) {
@@ -281,7 +281,7 @@ fn collect_linux_so_plugins(
             continue;
         }
         if entry.extension().and_then(|e| e.to_str()) == Some("so") && meta.is_file() {
-            let real = fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
+            let real = foundation::path::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
             if seen_canon.insert(real) {
                 out.push(entry);
             }

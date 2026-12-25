@@ -1,5 +1,6 @@
 //! The displayed, committed and packaged assets must come from the bytes
 //! approved at import. Local fixtures exercise Studio's real producer boundary.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use std::collections::BTreeMap;
@@ -61,7 +62,7 @@ impl Site {
             "generated-commit",
         );
         fs::create_dir(dir.join("producer")).unwrap();
-        Self(dir.canonicalize().unwrap())
+        Self(dir.canonical().unwrap())
     }
 
     fn app(&self) -> App {

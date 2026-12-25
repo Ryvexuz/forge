@@ -1,3 +1,4 @@
+use foundation::path::Canonical as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -97,14 +98,14 @@ impl DevWorkspaceState {
             .files
             .get(self.selected_file_idx)
             .ok_or("Select a file")?;
-        let base = root.canonicalize().map_err(|e| e.to_string())?;
+        let base = root.canonical().map_err(|e| e.to_string())?;
         if !Path::new(package)
             .components()
             .chain(Path::new(name).components())
             .all(|p| matches!(p, std::path::Component::Normal(_)))
             || *file != root.join(package).join(name)
             || !file
-                .canonicalize()
+                .canonical()
                 .is_ok_and(|p| p == base.join(package).join(name))
             || !fs::read(file).is_ok_and(|bytes| bytes == original.as_bytes())
         {
@@ -114,7 +115,7 @@ impl DevWorkspaceState {
     }
 
     pub(crate) fn has_debug_draft(&self, path: &Path) -> bool {
-        let same = |p: &PathBuf| p.canonicalize().is_ok_and(|current| current == path);
+        let same = |p: &PathBuf| p.canonical().is_ok_and(|current| current == path);
         self.drafts.keys().any(same)
             || self.loaded.as_ref().is_some_and(|(p, original)| {
                 same(p) && (self.dirty || self.edit_text().as_ref() != Some(original))
@@ -447,13 +448,13 @@ impl DevWorkspaceState {
             }
         }
 
-        let canon_root = fs::canonicalize(forge_root)
+        let canon_root = foundation::path::canonicalize(forge_root)
             .map_err(|e| format!("invalid forge_root '{}': {e}", forge_root.display()))?;
         let target = forge_root.join(&rel_crate).join(&rel_file);
         let parent = target
             .parent()
             .ok_or_else(|| format!("invalid target path '{}'", target.display()))?;
-        let canon_parent = fs::canonicalize(parent)
+        let canon_parent = foundation::path::canonicalize(parent)
             .map_err(|e| format!("target parent missing '{}': {e}", parent.display()))?;
         if !canon_parent.starts_with(&canon_root) {
             return Err(format!(

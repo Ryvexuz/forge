@@ -1,4 +1,5 @@
 //! Public palette and job-panel probes between worker success and frame adoption.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use desktop_studio::{
@@ -388,8 +389,8 @@ fn msh_publication_rechecks_the_quoted_mesh_input_after_compute() {
     // The script handler resolves relative paths from the working directory.
     let relative = std::path::Path::new("../../domains/sim/fem/tests/fixtures/l_bracket.msh");
     assert_eq!(
-        relative.canonicalize().unwrap(),
-        fixture.canonicalize().unwrap()
+        relative.canonical().unwrap(),
+        fixture.canonical().unwrap()
     );
     app.run_script_text("sim_live_msh part ../../domains/sim/fem/tests/fixtures/l_bracket.msh steel unit=m fix=x_min x_max=0:-250:0").unwrap();
     assert_eq!(app.check_project_artifacts().unwrap().intact, 2);

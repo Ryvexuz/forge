@@ -8,6 +8,7 @@
 //! define crash margins and it does not score the Stage 6 pulse report. A comparison
 //! is `unjudged` until the caller sends margins.
 
+use foundation::path::Canonical as _;
 pub mod json_compat;
 mod compare;
 mod rpc;
@@ -225,13 +226,13 @@ pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf, AgentError> {
 pub(crate) fn read_bytes(root: &Path, rel: &str, max: usize) -> Result<Vec<u8>, AgentError> {
     let path = resolve(root, rel)?;
     let root_abs = root
-        .canonicalize()
+        .canonical()
         .map_err(|e| AgentError::refused(format!("working directory cannot be resolved: {e}")))?;
     if !path.exists() {
         return Err(AgentError::params(format!("cannot read {rel}: not found")));
     }
     let file_abs = path
-        .canonicalize()
+        .canonical()
         .map_err(|e| AgentError::params(format!("cannot read {rel}: {e}")))?;
     if !file_abs.starts_with(&root_abs) {
         return Err(AgentError::params("path escapes the working directory"));

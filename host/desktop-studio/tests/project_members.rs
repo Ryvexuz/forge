@@ -1,5 +1,6 @@
 //! `.bsproject` is the opt-in project layout: a root file beside
 //! content-addressed members in `assets/`. `.bssession` stays one file.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use desktop_studio::{
@@ -25,7 +26,7 @@ impl Folder {
                 foundation::native::resolve_scratch_dir(None),
                 "project-members",
             )
-            .canonicalize()
+            .canonical()
             .unwrap(),
         )
     }

@@ -1,4 +1,5 @@
 //! Save As moves the project identity. It cannot claim to copy its dependencies.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use desktop_studio::{DesktopStudioApp as App, project_docs::artifact_index::ArtifactIndex};
@@ -12,7 +13,7 @@ impl Folder {
     fn new() -> Self {
         Self(
             scratch::create_dir(std::env::temp_dir(), "relocation")
-                .canonicalize()
+                .canonical()
                 .unwrap(),
         )
     }

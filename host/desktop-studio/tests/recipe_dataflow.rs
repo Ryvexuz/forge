@@ -3,6 +3,7 @@
 //! independently of each step's declared produces list. Run with --nocapture
 //! for the evidence. An unchanged downstream result is reported, never required.
 
+use foundation::path::Canonical as _;
 mod scratch;
 #[path = "../src/verb_registry.rs"]
 mod verb_registry;
@@ -296,9 +297,9 @@ fn check_references(db: &AssetDb, doc: &Json, key_name: &str, digest_name: &str)
 fn file_matches(artifacts: &Path, reply: &str, key: &str, output: &AssetRecord) {
     let path = artifacts.join(field(reply, key));
     assert!(
-        path.canonicalize()
+        path.canonical()
             .unwrap()
-            .starts_with(artifacts.canonicalize().unwrap())
+            .starts_with(artifacts.canonical().unwrap())
     );
     assert!(
         fs::read(&path).unwrap() == *output.payload,

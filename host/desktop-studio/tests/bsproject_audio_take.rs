@@ -1,5 +1,6 @@
 //! A take too large for `.bssession`, taken through `.bsproject` save,
 //! reopen, unsaved-change tracking and portable export.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use desktop_studio::{
@@ -39,7 +40,7 @@ fn a_long_take_round_trips_through_bsproject_and_portable_export() {
         foundation::native::resolve_scratch_dir(None),
         "bsproject-audio-take",
     )
-    .canonicalize()
+    .canonical()
     .unwrap();
     let project = dir.join("song.bsproject");
 

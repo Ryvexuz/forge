@@ -239,8 +239,8 @@ pub(crate) fn reject_source_alias(source: &Path, output: &Path) -> Result<(), St
         a.dev() == b.dev() && a.ino() == b.ino()
     };
     #[cfg(not(unix))]
-    let same = fs::canonicalize(source).map_err(|e| e.to_string())?
-        == fs::canonicalize(output).map_err(|e| e.to_string())?;
+    let same = foundation::path::canonicalize(source).map_err(|e| e.to_string())?
+        == foundation::path::canonicalize(output).map_err(|e| e.to_string())?;
     if same {
         return Err(conflict());
     }

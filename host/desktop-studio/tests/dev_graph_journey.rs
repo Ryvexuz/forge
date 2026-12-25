@@ -1,5 +1,6 @@
 //! Two real Studio processes share a project and a tiny, private, dependency-free
 //! Rust workspace. The test runner never changes its own cwd or Cargo environment.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use agent_api::asset_gen::{AssetGenJobState, FallbackPolicy};
@@ -696,7 +697,7 @@ fn serve(listener: TcpListener, root: PathBuf) -> Vec<String> {
 #[test]
 fn dev_graph_journey() {
     if let Ok(phase) = env::var(PHASE) {
-        let root = env::current_dir().unwrap().canonicalize().unwrap();
+        let root = env::current_dir().unwrap().canonical().unwrap();
         let forge = root.join("projects/forge");
         assert_eq!(resolve_forge_and_repo_roots().unwrap().0, forge);
         assert_eq!(
@@ -725,7 +726,7 @@ fn dev_graph_journey() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&checkout.0, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let root = checkout.0.canonicalize().unwrap();
+    let root = checkout.0.canonical().unwrap();
     let forge = root.join("projects/forge");
     let src = forge.join("core/widget/src");
     fs::create_dir_all(&src).unwrap();

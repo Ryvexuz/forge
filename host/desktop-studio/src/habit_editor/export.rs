@@ -2,6 +2,7 @@
 //! an executable selected by the level, project directory or search path.
 use super::*;
 use crate::background_actions::{FileRevision, StagingPlan, output_revision};
+use foundation::path::Canonical as _;
 use mediaio::{audio::AudioSampleFormat, ffmpeg_native::FfmpegNative, limits::DecodeLimits};
 use std::process::Command;
 
@@ -230,7 +231,7 @@ mod tests {
             foundation::native::resolve_scratch_dir(None),
             "habit-package",
         )
-        .canonicalize()
+        .canonical()
         .unwrap();
         let mut app = DesktopStudioApp::new_cpu_preview();
         app.execute_mode_ui_action(ModeUiAction::ImageApplyProcGraph)

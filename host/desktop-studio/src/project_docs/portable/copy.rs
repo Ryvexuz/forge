@@ -2,6 +2,7 @@
 //! index records ([`collect`]) and for linked sources ([`super::sources`]).
 //! Each copy must match an expected size and SHA-256.
 
+use foundation::path::Canonical as _;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -108,7 +109,7 @@ pub(super) fn open_root(path: &Path) -> io::Result<Folder> {
             )));
         }
     }
-    let resolved = absolute.canonicalize()?;
+    let resolved = absolute.canonical()?;
     Folder::open(resolved.clone(), &resolved)
 }
 
@@ -262,7 +263,7 @@ impl Output {
         output.sync_all()?;
 
         let path = folder.path().join(name);
-        if opened != FileId::from_path(&via)? || path.canonicalize()? != path {
+        if opened != FileId::from_path(&via)? || path.canonical()? != path {
             return Err(io::Error::other("file changed while it was being read"));
         }
         folder.check()?;
@@ -321,7 +322,7 @@ mod tests {
             foundation::native::resolve_scratch_dir(None),
             "portable-copy",
         )
-        .canonicalize()
+        .canonical()
         .unwrap()
     }
 

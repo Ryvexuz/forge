@@ -1,6 +1,7 @@
 //! Portable export of a project that links to files outside its folder: the
 //! copies travel with it, the originals are only read, and a source that cannot
 //! be carried stops the export without leaving a folder.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use agent_api::asset_gen::adapters::http::base64_decode;
@@ -36,7 +37,7 @@ impl Root {
     fn new() -> Self {
         Self(
             scratch::create_dir(std::env::temp_dir(), "portable sources")
-                .canonicalize()
+                .canonical()
                 .unwrap(),
         )
     }

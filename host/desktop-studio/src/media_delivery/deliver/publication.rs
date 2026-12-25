@@ -1,6 +1,7 @@
 //! Publish verified files in their destination directories. Retire an old
 //! manifest first, install the new one last, and never remove a recovery copy
 //! on a failed restore. The files may live on different filesystems.
+use foundation::path::Canonical as _;
 use super::{
     DELIVERY_STAGING_SUFFIX, DeliveryError, DeliveryPhase, NEXT_DELIVER_STAGE, STAGING_ATTEMPTS,
     is_link, sha256_file, sha256_file_cancellable, validate_output_path,
@@ -657,7 +658,7 @@ mod tests {
                 NEXT_DELIVER_STAGE.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
-            let path = path.canonicalize().unwrap();
+            let path = path.canonical().unwrap();
             if previous {
                 for role in ROLES {
                     fs::write(path.join(role), format!("old {role}")).unwrap();

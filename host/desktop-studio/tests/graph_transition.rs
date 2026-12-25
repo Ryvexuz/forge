@@ -1,4 +1,5 @@
 //! Pending scalar edits, image drafts and the revision behind a linked-group scan.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use desktop_studio::DesktopStudioApp as App;
@@ -459,7 +460,7 @@ fn restored_linked_draft_uses_the_project_library_despite_ambient_state() {
     unrelated.set_material_library_dir(&other.0);
     assert_eq!(
         opened.material_library_dir(),
-        root.0.canonicalize().unwrap()
+        root.0.canonical().unwrap()
     );
     let draft = query(&mut opened, "query graph");
     library(&root.0, "0.85");

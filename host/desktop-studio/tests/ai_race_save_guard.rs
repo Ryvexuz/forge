@@ -1,3 +1,4 @@
+use foundation::path::Canonical as _;
 use crash_race::ai::DriverParams;
 use desktop_studio::crash_race_host::{ProfileParams, RaceSetup};
 use crash_race::track::Track;
@@ -112,7 +113,7 @@ fn cli(args: &[String]) -> Run {
 fn folder(name: &str) -> std::path::PathBuf {
     let root = run_tmp::run_tmp();
     std::fs::create_dir_all(&root).unwrap();
-    let root = root.canonicalize().unwrap();
+    let root = root.canonical().unwrap();
     let dir = root.join(format!("save_guard_{name}"));
     assert_eq!(dir.parent(), Some(root.as_path()));
     if dir.exists() {

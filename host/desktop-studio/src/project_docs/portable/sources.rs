@@ -6,6 +6,7 @@
 //! and a later export verifies it. The original project and files are only
 //! read.
 
+use foundation::path::Canonical as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufRead, Read};
@@ -43,7 +44,7 @@ pub(crate) fn project_folder(path: &Path) -> Option<PathBuf> {
     std::path::absolute(path)
         .ok()?
         .parent()?
-        .canonicalize()
+        .canonical()
         .ok()
 }
 
@@ -505,7 +506,7 @@ fn open_parent(path: &Path) -> io::Result<(Folder, String)> {
         .to_str()
         .ok_or_else(|| io::Error::other("file name is not valid UTF-8"))?
         .to_owned();
-    let resolved = parent.canonicalize()?;
+    let resolved = parent.canonical()?;
     Ok((Folder::open(resolved.clone(), &resolved)?, name))
 }
 
@@ -791,7 +792,7 @@ mod tests {
             foundation::native::resolve_scratch_dir(None),
             "portable-case",
         )
-        .canonicalize()
+        .canonical()
         .unwrap();
         let data = StudioSessionData::from_text("BSSESSION 1\n").unwrap();
         let output = collect(&data, &root.join("a.bsproject"), &root).unwrap();
@@ -813,7 +814,7 @@ mod tests {
             foundation::native::resolve_scratch_dir(None),
             "portable-sources",
         )
-        .canonicalize()
+        .canonical()
         .unwrap();
         let (project, out, file) = (root.join("project"), root.join("out"), root.join("a.bin"));
         std::fs::create_dir(&project).unwrap();

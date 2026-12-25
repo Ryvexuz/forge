@@ -1,6 +1,7 @@
 //! Studio rename review and dead-code listing on an isolated, trusted workspace
 //! with no dependencies. Resolved renames need a working `rust-analyzer`;
 //! without one these tests fail.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use desktop_studio::{
@@ -65,7 +66,7 @@ fn isolated_with(name: &str, tools: bool, case: impl FnOnce(&Path, &mut App)) {
         return;
     }
     let checkout = Checkout(scratch::create_dir(env::temp_dir(), "dev-rename"));
-    let dir = checkout.0.canonicalize().unwrap();
+    let dir = checkout.0.canonical().unwrap();
     let root = dir.join("projects/forge");
     let src = root.join("core/widget/src");
     fs::create_dir_all(&src).unwrap();

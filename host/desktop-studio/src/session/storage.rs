@@ -1,5 +1,6 @@
 //! Shared by normal Studio saves and automatic recovery copies.
 //! An observed project is replaceable only at its observed revision.
+use foundation::path::Canonical as _;
 use super::{MAX_FILE_BYTES, StudioSessionData, archive};
 use crate::agent_studio_tools::access::FilePolicy;
 use foundation::file_id::FileId;
@@ -127,7 +128,7 @@ impl ProjectPath {
                 return Err(io::Error::other("project folder changed or became a link"));
             }
             let directory_id = FileId::from_path(&folder)?;
-            let folder = folder.canonicalize()?;
+            let folder = folder.canonical()?;
             crate::audio_mix::local(&folder).map_err(io::Error::other)?;
             if directory_id != FileId::from_path(&folder)? {
                 return Err(io::Error::other("project folder changed"));
@@ -151,7 +152,7 @@ impl ProjectPath {
         if !meta.is_dir()
             || is_link(&meta)
             || FileId::from_path(parent)? != self.directory
-            || parent.canonicalize()? != parent
+            || parent.canonical()? != parent
         {
             return Err(io::Error::other("project folder changed or became a link"));
         }
@@ -461,7 +462,7 @@ mod tests {
             foundation::native::resolve_scratch_dir(None),
             "session-commit",
         )
-        .canonicalize()
+        .canonical()
         .unwrap()
     }
 

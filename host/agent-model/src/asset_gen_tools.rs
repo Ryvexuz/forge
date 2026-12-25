@@ -13,6 +13,7 @@
 //! - structured JSON responses and actionable offline/provider errors that never crash
 //!   the MCP server.
 
+use foundation::path::Canonical as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -926,7 +927,7 @@ fn validate_path_under_root(
             out_root.display()
         )));
     }
-    let canon_root = fs::canonicalize(out_root)
+    let canon_root = foundation::path::canonicalize(out_root)
         .map_err(|e| invalid(format!("export root {} is unusable: {e}", out_root.display())))?;
     if !canon_root.is_dir() {
         return Err(invalid(format!(
@@ -982,7 +983,7 @@ fn validate_path_under_root(
         abs_path.push(seg);
     }
     if !for_write {
-        let canon_file = fs::canonicalize(&abs_path)
+        let canon_file = foundation::path::canonicalize(&abs_path)
             .map_err(|e| invalid(format!("`{field}` `{raw_rel}` is unusable: {e}")))?;
         if !canon_file.starts_with(&canon_root) {
             return Err(invalid(format!("`{field}` escapes --out")));
@@ -1579,7 +1580,7 @@ mod generated_set {
             let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let root = base.join(format!("model-set-test-{}-{id}", std::process::id()));
             fs::create_dir(&root).unwrap();
-            Self(root.canonicalize().unwrap())
+            Self(root.canonical().unwrap())
         }
 
         fn stage(&self, name: &str) -> GeneratedSet {

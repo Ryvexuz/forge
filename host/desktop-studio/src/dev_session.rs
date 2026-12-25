@@ -1,4 +1,5 @@
 //! Explicit local actions for a trusted Forge checkout. Reopening never builds or runs code.
+use foundation::path::Canonical as _;
 mod cargo_output;
 
 use crate::{
@@ -27,7 +28,7 @@ fn err(e: impl std::fmt::Display) -> String {
 
 const MAX_BOOKMARK: u64 = 16384;
 fn workspace_key(root: &Path) -> Result<String, String> {
-    let root = root.canonicalize().map_err(err)?;
+    let root = root.canonical().map_err(err)?;
     Ok(sha256_hex(
         root.to_str().ok_or("Non-UTF8 workspace")?.as_bytes(),
     ))

@@ -486,8 +486,8 @@ fn only_successful_install_invalidates_job_routes_and_staged_imports() {
     assert_eq!(app.asset_gen().jobs()[0].state, AssetGenJobState::Succeeded);
     assert_eq!(app.asset_gen().imported_assets().len(), 1);
     assert_eq!(
-        fs::canonicalize(app.asset_gen().staging_dir().unwrap()).unwrap(),
-        fs::canonicalize(tmp.0.join("asset_gen")).unwrap()
+        foundation::path::canonicalize(app.asset_gen().staging_dir().unwrap()).unwrap(),
+        foundation::path::canonicalize(tmp.0.join("asset_gen")).unwrap()
     );
 
     let mut bad = app.capture_session();

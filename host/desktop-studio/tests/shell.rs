@@ -1,3 +1,4 @@
+use foundation::path::Canonical as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ fn exe() -> std::path::PathBuf {
 fn dir(name: &str) -> PathBuf {
     let root = run_tmp::run_tmp();
     fs::create_dir_all(&root).unwrap();
-    let root = root.canonicalize().unwrap();
+    let root = root.canonical().unwrap();
     let d = root.join(format!("shell-bin-{name}"));
     assert_eq!(d.parent(), Some(root.as_path()));
     match fs::symlink_metadata(&d) {
@@ -33,7 +34,7 @@ fn dir(name: &str) -> PathBuf {
                 !meta.file_type().is_symlink(),
                 "test folder must not be a link"
             );
-            assert_eq!(d.canonicalize().unwrap(), d);
+            assert_eq!(d.canonical().unwrap(), d);
             fs::remove_dir_all(&d).unwrap();
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}

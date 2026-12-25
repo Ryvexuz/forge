@@ -5,6 +5,7 @@
 //! - Fail-closed invariants: 64-node cap (direct + expanded), 16 KiB cap, invalid/unknown node
 //!   kinds, cycle rejection (wire + self/mutual linked groups), invalid names, and symlinks
 
+use foundation::path::Canonical as _;
 mod scratch;
 
 use desktop_studio::{
@@ -1488,7 +1489,7 @@ fn cold_bssession_reopen_resolves_linked_group_from_project_folder() {
         assert_canvas_matches_luma(&app, |x, _| gradient_luma(x) * 0.5 + 0.1);
         assert_eq!(app.workspace.interactive.paint.pixels, cold_expected);
         assert!(query_graph(&mut app).contains("asset/rust_metal.bsg"));
-        assert_eq!(app.material_library_dir(), cold_dir.canonicalize().unwrap());
+        assert_eq!(app.material_library_dir(), cold_dir.canonical().unwrap());
         // Reload re-resolves from the same project folder.
         app.reload_linked_material_groups().unwrap();
         assert_eq!(app.workspace.interactive.paint.pixels, cold_expected);

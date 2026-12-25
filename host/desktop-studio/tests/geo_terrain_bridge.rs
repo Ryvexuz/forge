@@ -707,7 +707,7 @@ fn real_geotiff_dem_ingestion_with_crs_transect() {
         "expected Mt. Rainier GeoTIFF fixture at {}",
         tif_path.display()
     );
-    let tif_canonical = fs::canonicalize(&tif_path).expect("canonicalize fixture");
+    let tif_canonical = foundation::path::canonicalize(&tif_path).expect("canonicalize fixture");
 
     let tmp = TempDir::new("mt_rainier");
     let spec = GeoTerrainSpec {

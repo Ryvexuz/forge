@@ -1,5 +1,6 @@
 //! Cargo's JSON stream is a protocol, separate from the display log. Parse
 //! every record, retaining one candidate, and check its paths after exit.
+use foundation::path::Canonical as _;
 use super::{DevWorkspaceState, JsonValue, err, parse_json};
 use crate::dev_jobs;
 use std::{
@@ -64,17 +65,17 @@ impl Target<'_> {
                     .and_then(JsonValue::as_str)
                     .ok_or("Missing artifact path")?,
             )
-            .canonicalize()
+            .canonical()
             .map_err(err)
         };
-        let manifest = manifest.canonicalize().map_err(err)?;
-        let build = build.canonicalize().map_err(err)?;
+        let manifest = manifest.canonical().map_err(err)?;
+        let build = build.canonical().map_err(err)?;
         let target = record.get("target").ok_or("Missing target")?;
         let exe = record
             .get("executable")
             .and_then(JsonValue::as_str)
             .ok_or(self.unexpected())?;
-        let exe_path = Path::new(exe).canonicalize().map_err(err)?;
+        let exe_path = Path::new(exe).canonical().map_err(err)?;
         let stem = exe_path.file_stem().and_then(|s| s.to_str());
         let valid_target = match self {
             Self::Library { package } => {
@@ -88,7 +89,7 @@ impl Target<'_> {
                         .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(exe)))
             }
             Self::Named { source, name, .. } => {
-                path(target, "src_path")? == source.canonicalize().map_err(err)?
+                path(target, "src_path")? == source.canonical().map_err(err)?
                     && stem.is_some_and(|s| {
                         s == name || s.starts_with(&format!("{}-", name.replace('-', "_")))
                     })
@@ -231,7 +232,7 @@ mod tests {
 
     #[test]
     fn long_stream_preserves_a_split_candidate_and_validates_real_paths_after_exit() {
-        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let exe = std::env::current_exe().unwrap().canonical().unwrap();
         let name = exe.file_stem().unwrap().to_str().unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let manifest = root.join("Cargo.toml");

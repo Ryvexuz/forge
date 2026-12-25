@@ -1,5 +1,6 @@
 //! Real process lifecycle through the Studio UI, using only a bounded child
 //! compiled from the fixed test source here. No workspace program is built.
+use foundation::path::Canonical as _;
 mod scratch;
 
 use desktop_studio::{
@@ -119,7 +120,7 @@ fn isolated(name: &str, case: impl FnOnce(App, &Path)) {
         return;
     }
     let checkout = Checkout(scratch::create_dir(env::temp_dir(), "dev-process"));
-    let dir = checkout.0.canonicalize().unwrap();
+    let dir = checkout.0.canonical().unwrap();
     let root = dir.join("projects/forge");
     let src = root.join("core/widget/src");
     fs::create_dir_all(&src).unwrap();

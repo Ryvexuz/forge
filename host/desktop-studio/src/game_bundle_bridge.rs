@@ -9,6 +9,7 @@
 //! replication roundtrip, writes portable JSON/binary artifacts to disk, and registers every
 //! artifact in [`asset_db::AssetDb`] with DAG dependency edges and SHA-256 provenance.
 
+use foundation::path::Canonical as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
@@ -1498,7 +1499,7 @@ fn write_safe_file(path: &Path, bytes: &[u8]) -> Result<(), GameBundleError> {
     } else {
         parent
     };
-    let parent = parent.canonicalize().map_err(|e| io(&e))?;
+    let parent = parent.canonical().map_err(|e| io(&e))?;
     bridge_support::atomic_write(&parent.join(name), bytes).map_err(|e| io(&e))
 }
 
