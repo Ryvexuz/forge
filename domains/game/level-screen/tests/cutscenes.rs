@@ -85,7 +85,7 @@ fn open_with(folder: &Folder, intro: &str, guard: Components) -> Screen {
     };
     let eye = Entity::new("Eye", parts).at([0.0, 5.0, 9.0]);
     level.entities.insert(EYE, eye);
-    let session = Session::create(&folder.0.join("levels/new.bslevel"), level).unwrap();
+    let session = Session::create(&folder.level().with_file_name("new.bslevel"), level).unwrap();
     let state = State {
         screen: LevelScreen::new(session),
         out: ScreenOutput::default(),

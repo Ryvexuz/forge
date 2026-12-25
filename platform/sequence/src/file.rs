@@ -96,9 +96,9 @@ impl Form for Key {
 }
 
 fn then(value: &JsonValue) -> Result<Then, String> {
-    let all = [Then::Linear, Then::Hold].into_iter();
-    let known = all.filter(|then| matches!(value, JsonValue::String(text) if text == word(*then)));
-    (known.next_back()).ok_or_else(|| "goes on as linear, hold or with four numbers".to_owned())
+    let mut all = [Then::Linear, Then::Hold].into_iter();
+    all.find(|then| matches!(value, JsonValue::String(text) if text == word(*then)))
+        .ok_or_else(|| "goes on as linear, hold or with four numbers".to_owned())
 }
 
 const fn word(then: Then) -> &'static str {

@@ -984,12 +984,16 @@ fn it_says_which_sounds_go_on_at_a_time() {
         ("music".to_owned(), 2.0, vec![1]),
     );
     assert_eq!(heard(0.9), []);
-    assert_eq!(heard(1.0), [wind.clone()]);
+    assert_eq!(heard(1.0), std::slice::from_ref(&wind));
     assert_eq!(heard(4.9), [wind, music.clone()]);
-    assert_eq!(heard(5.0), [music.clone()], "the end does not belong to it");
+    assert_eq!(
+        heard(5.0),
+        std::slice::from_ref(&music),
+        "the end does not belong to it"
+    );
     // What began before the shot does is not heard, nor what comes after it.
     let steps = ("steps".to_owned(), 11.0, vec![0, 1]);
-    assert_eq!(heard(10.9), [music.clone()]);
+    assert_eq!(heard(10.9), std::slice::from_ref(&music));
     assert_eq!(heard(11.5), [music, steps]);
     assert!(heard(12.5).iter().all(|(name, ..)| name != "late"));
 }
