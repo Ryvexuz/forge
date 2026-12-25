@@ -12,6 +12,7 @@ asset-db = { path = "../../../core/asset-db" }
 foundation = { path = "../../../core/foundation" }
 live-link = { path = "../../../core/live-link" }
 game-runtime = { path = "../game-runtime" }
+game-script = { path = "../../../platform/game-script" }
 game-ui = { path = "../../../platform/game-ui" }
 sequence = { path = "../../../platform/sequence" }
 vfx = { path = "../../../platform/vfx" }
@@ -19,7 +20,6 @@ viewport-tools = { path = "../../../platform/viewport-tools" }
 
 [dev-dependencies]
 agent-api = { path = "../../../core/agent-api" }
-game-script = { path = "../../../platform/game-script" }
 
 [lints]
 workspace = true

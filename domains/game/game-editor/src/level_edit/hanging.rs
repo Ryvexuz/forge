@@ -64,7 +64,11 @@ impl LevelEditor {
         except: u64,
     ) -> impl Iterator<Item = (u64, &[(String, Transform)])> {
         let joints = |id: u64| {
-            let joints = self.figures.get(&self.model(id)?.asset)?;
+            let acted = self.acted(id).and_then(|acted| acted.pose.as_deref());
+            let joints = match acted {
+                Some(posed) => &posed.joints,
+                None => &**self.figures.get(&self.model(id)?.asset)?,
+            };
             Some((id, joints.as_slice()))
         };
         let below = std::iter::once_with(move || {
@@ -86,8 +90,11 @@ impl LevelEditor {
     }
 
     fn base(&self, id: u64) -> Option<Base> {
-        let parent = self.parent(id)?;
-        let on = self.parent_joint(id).and_then(|joint| {
+        let (parent, joint) = match self.acted(id).and_then(|acted| acted.tie.as_ref()) {
+            Some((to, joint)) => (*to, joint.as_deref()),
+            None => (self.parent(id)?, self.parent_joint(id)),
+        };
+        let on = joint.and_then(|joint| {
             let mut figures = self.figures_of(parent, id);
             figures.find_map(|(id, joints)| {
                 let (_, seat) = joints.iter().find(|(name, _)| name == joint)?;
@@ -133,6 +140,15 @@ impl LevelEditor {
         if joint.is_some() && ids.iter().any(|&id| self.parent(id).is_none()) {
             return refused("only a child of a figure can hang on one of its joints");
         }
+        self.as_authored(|editor| editor.hang_here(ids, joint, token))
+    }
+
+    fn hang_here(
+        &mut self,
+        ids: &[u64],
+        joint: Option<&str>,
+        token: Option<u64>,
+    ) -> Result<(), EditError> {
         let before: Vec<DTransform> = ids.iter().map(|&id| self.world(id)).collect();
         const LABEL: &str = "Hang on joint";
         self.change_components(LABEL, token, ids, |_, parts| {

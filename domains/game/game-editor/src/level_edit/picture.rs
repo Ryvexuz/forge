@@ -15,7 +15,7 @@ const NEAR: f32 = 0.02;
 const FAR: f32 = 1e5;
 
 impl LevelEditor {
-    /// The level as it is now, dragged objects included. `None` for a view
+    /// The level as it is now, dragged objects and what a cutscene does included. `None` for a view
     /// without perspective, which pictures cannot have.
     pub fn picture(&self, view: &View) -> Option<Picture<'_>> {
         let Lens::Perspective { fov_y } = view.lens() else {
@@ -31,11 +31,12 @@ impl LevelEditor {
             }
             let at = self.world(entity);
             if let Some(model) = model {
+                let posed = self.acted(entity).and_then(|acted| acted.pose.as_ref());
                 models.push(ShownModel {
                     entity,
                     model: &model.asset,
                     place: rows(at.to_mat4()),
-                    pose: None,
+                    pose: posed.map(|posed| posed.shown.clone()),
                 });
             }
             if let Some(light) = light {
