@@ -84,11 +84,10 @@ impl Camera {
         let (ahead, sky) = up.ground();
         let forward = forward.try_normalize(1e-12).unwrap_or(ahead);
         camera.distance = distance.clamp(NEAREST, FARTHEST);
-        camera.pitch = forward.dot(sky).clamp(-1.0, 1.0).asin();
-        camera.yaw = forward
-            .dot(DVec3::X)
-            .atan2(forward.dot(ahead))
-            .rem_euclid(TAU);
+        let (aside, on) = (forward.dot(DVec3::X), forward.dot(ahead));
+        // More exact than the arc sine where it looks straight up or down.
+        camera.pitch = forward.dot(sky).atan2(aside.hypot(on));
+        camera.yaw = aside.atan2(on).rem_euclid(TAU);
         camera.pivot = eye + camera.forward() * camera.distance;
         camera
     }

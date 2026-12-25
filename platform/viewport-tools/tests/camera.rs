@@ -295,7 +295,14 @@ fn a_camera_stands_where_somebody_looks_from() {
         );
         let now = same.view(SIZE).unwrap();
         assert!(close(now.eye(), view.eye()), "{camera:?} {same:?}");
-        assert!(close(now.forward(), view.forward()) && close(now.up(), view.up()));
+        assert!(close(now.forward(), view.forward()));
+        // Straight up or down, the way that it looks does not say how it is turned.
+        let sky = match camera.up {
+            Up::Y => DVec3::Y,
+            Up::Z => DVec3::Z,
+        };
+        let steep = view.forward().cross(sky).length() < 1e-9;
+        assert!(steep || close(now.up(), view.up()));
         assert!(close(same.pivot, camera.pivot));
     }
     // Straight down it is still one that can be turned.
