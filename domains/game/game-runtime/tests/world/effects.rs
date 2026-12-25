@@ -55,7 +55,7 @@ pub fn count(game: &Game, emitter: &str) -> usize {
     all.map(|(_, count)| count).sum()
 }
 
-fn places(game: &Game) -> Vec<Vec3> {
+pub fn places(game: &Game) -> Vec<Vec3> {
     let mut all = Vec::new();
     for shown in &game.picture().effects {
         for batch in shown.running.batches() {

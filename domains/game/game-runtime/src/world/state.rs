@@ -39,6 +39,7 @@ use super::far::Far;
 use super::input::{ActionState, Input};
 use super::lives::Lives;
 use super::look::{LOOK, Looks};
+use super::looks;
 use super::meet::Meet;
 use super::memory::Memory;
 use super::models::{Animation, Animations, GraphEvent, GraphSaid, Mark, Rig};
@@ -93,6 +94,7 @@ pub struct World {
     pub(super) sounds: Sounds,
     /// What the player has chosen, for all levels.
     pub(super) quality: Quality,
+    pub(super) gpu_ms: Option<f64>,
     pub(super) effects: Effects,
     pub(super) decals: Decals,
     pub(super) looks: Looks,
@@ -186,6 +188,7 @@ impl World {
             saves,
             sounds: Sounds::new(seed),
             quality: Quality::default(),
+            gpu_ms: Some(looks::GPU_MS),
             effects: Effects::default(),
             decals: Decals::default(),
             looks: Looks::default(),
@@ -1487,6 +1490,11 @@ impl GameHost for World {
             let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
             format!("unknown quality `{level}` (expected {known})")
         })?;
+        Ok(())
+    }
+
+    fn set_gpu_time(&mut self, ms: Option<f64>) -> Result<(), String> {
+        self.gpu_ms = looks::checked(ms)?;
         Ok(())
     }
 

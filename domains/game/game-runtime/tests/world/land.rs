@@ -363,3 +363,25 @@ fn walks_on_large_ground_are_the_same_every_time() {
     assert!(one.1.x > 310.0, "{one:?}");
     assert_eq!(one, run(3));
 }
+
+/// Sparks that fall lie on large ground as on any other.
+#[test]
+fn particles_lie_on_large_ground() {
+    let folder = Folder::new("land-sparks");
+    crate::effects::files(&folder);
+    let [x, z] = [-590.0, 24.0];
+    let y = height(x, z) + 3.0;
+    let mut body = walker(-600.0, 20.0);
+    body += &format!("entity 9 \"Torch\"\n  position {x} {y} {z}\n  effect fire amount 0.5\n");
+    let mut game = start(&level_with(&folder, "", &crate::effects::FILES, &body));
+    wait(&mut game, 120);
+    let places = crate::effects::places(&game);
+    assert!(places.len() > 20, "{places:?}");
+    // A spark is 0.05 above the ground when it lies there. The ground is flat between its points,
+    // which are a metre apart.
+    let above = places.iter().map(|at| at.y - height(at.x, at.z));
+    let above: Vec<f32> = above.collect();
+    assert!(above.iter().all(|&up| up > 0.0), "{above:?}");
+    let lying = above.iter().filter(|&&up| up < 0.1).count();
+    assert!(lying >= 5, "{above:?}");
+}

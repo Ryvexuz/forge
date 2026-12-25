@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use foundation::vec::Vec3;
-use navigation::{AgentShape, BuildSettings, Geometry, NavMesh};
+use navigation::{AgentShape, BuildSettings, Filter, Geometry, NavMesh};
 
 /// A floor of 30 m by 16 m with a wall across it that leaves a gap of `width`,
 /// its middle at x = `middle`.
@@ -140,4 +140,52 @@ fn stairs_take_nothing_from_a_wide_walker() {
     let up = path(&mesh, v(2.0, 0.0, 2.0), v(13.0, 2.5, 2.0));
     assert!(up.complete, "{:?}", up.points);
     assert!(up.length() < 12.0, "{}", up.length());
+}
+
+#[test]
+fn at_a_corner_the_surface_comes_no_closer_than_a_cell_and_a_half() {
+    // The straight edges of the polygons cut across the round that a corner leaves.
+    for (radius, cell) in [(1.0, 0.5), (1.0, 0.275), (1.15, 0.2), (0.55, 0.275)] {
+        for shift in [0.0, 0.11, 0.23, 0.37] {
+            let (low, high) = (
+                v(6.0 + shift, 0.0, 6.0 + shift),
+                v(9.0 + shift, 2.5, 9.0 + shift),
+            );
+            let mut pillar = Geometry {
+                solid: true,
+                ..Geometry::default()
+            };
+            solid(&mut pillar, low, high);
+            let shape = AgentShape {
+                radius,
+                height: 2.0,
+                ..AgentShape::default()
+            };
+            let settings = BuildSettings {
+                cell_size: cell,
+                ..BuildSettings::default()
+            };
+            let mut mesh = build_with(floor_only(16.0, 16.0), shape, settings);
+            mesh.set_source(2, std::sync::Arc::new(pillar)).unwrap();
+            mesh.rebuild();
+            let mut closest = f32::MAX;
+            for x in 0..240 {
+                for z in 0..240 {
+                    let at = v(3.0 + x as f32 * 0.04, 0.0, 3.0 + z as f32 * 0.04);
+                    let near = Vec3::new(0.01, 0.5, 0.01);
+                    if mesh.nearest(at, near, &Filter::default()).is_some() {
+                        let off = |low: f32, high: f32, value: f32| {
+                            (low - value).max(value - high).max(0.0)
+                        };
+                        let away = off(low.x, high.x, at.x).hypot(off(low.z, high.z, at.z));
+                        closest = closest.min(away);
+                    }
+                }
+            }
+            assert!(
+                closest > radius - 1.5 * cell && closest < radius + cell,
+                "radius {radius}, cell {cell}, shifted {shift}: {closest}"
+            );
+        }
+    }
 }
