@@ -129,6 +129,13 @@ pub enum Control {
     PadAxis(GamepadAxis),
 }
 
+impl Control {
+    /// Whether it counts how far something moved in a step, instead of being held.
+    pub fn is_movement(self) -> bool {
+        matches!(self, Self::MouseX | Self::MouseY | Self::Wheel)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {
     pub control: Control,

@@ -6,9 +6,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use foundation::transform::Transform;
+use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{EntityId, ScriptValue};
 use live_link::level_document::{Components, ResolvedEntity};
+
+/// The part of a slide that is left after a step: half of it is gone after four.
+const SLIDE_KEPT: f32 = 0.84;
+/// Too little to be seen, in metres.
+const SLIDE_END: f32 = 0.001;
 
 #[derive(Clone, Debug)]
 pub struct Entity {
@@ -24,6 +30,11 @@ pub struct Entity {
     moved: bool,
     /// Placed by a frame rather than a step, so it depends on how fast frames are drawn.
     by_frame: bool,
+    /// Next to the parent, when it came into being.
+    start: Transform,
+    /// Where it is drawn away from where it is, after the step before and now. A correction by the
+    /// server fades out like this.
+    slide: [Vec3; 2],
     pub components: Components,
     pub properties: BTreeMap<String, ScriptValue>,
 }
@@ -33,18 +44,34 @@ impl Entity {
         self.world
     }
 
+    /// Next to the parent.
+    pub fn local(&self) -> Transform {
+        self.local
+    }
+
+    pub fn start(&self) -> Transform {
+        self.start
+    }
+
+    /// Where it was one step ago.
+    pub fn before(&self) -> Transform {
+        self.before
+    }
+
     pub fn placed_by_frame(&self) -> bool {
         self.by_frame
     }
 
     /// Where to show it, `part` of the way from the last step to this one.
     pub fn drawn(&self, part: f32) -> Transform {
+        let slide = self.slide[0].lerp(self.slide[1], part);
         if !self.moved {
-            return self.world;
+            let at = self.world;
+            return Transform::new(at.translation + slide, at.rotation, at.scale);
         }
         let (from, to) = (self.before, self.world);
         Transform::new(
-            from.translation.lerp(to.translation, part),
+            from.translation.lerp(to.translation, part) + slide,
             from.rotation.slerp(to.rotation, part),
             from.scale.lerp(to.scale, part),
         )
@@ -57,6 +84,7 @@ pub struct Entities {
     names: BTreeMap<String, BTreeSet<EntityId>>,
     tags: BTreeMap<String, BTreeSet<EntityId>>,
     moved: Vec<EntityId>,
+    sliding: BTreeSet<EntityId>,
 }
 
 impl Entities {
@@ -119,6 +147,8 @@ impl Entities {
                     before: entity.transform,
                     moved: false,
                     by_frame: false,
+                    start: entity.transform,
+                    slide: [Vec3::ZERO; 2],
                     components: entity.components,
                     properties,
                 },
@@ -143,6 +173,8 @@ impl Entities {
             before: Transform::IDENTITY,
             moved: false,
             by_frame: false,
+            start: Transform::IDENTITY,
+            slide: [Vec3::ZERO; 2],
             components: Components::default(),
             properties: BTreeMap::new(),
         });
@@ -197,8 +229,48 @@ impl Entities {
         gone
     }
 
+    /// What a step moved so far, in no order. Things are there once.
+    pub fn moved(&self) -> impl Iterator<Item = (EntityId, &Entity)> {
+        let ids = self.moved.iter();
+        ids.filter_map(|id| Some((*id, self.all.get(id)?)))
+    }
+
+    /// Something and what hangs on it did not come here, but is here from now on.
+    pub fn arrive(&mut self, id: EntityId) {
+        for id in self.subtree(id) {
+            if let Some(entity) = self.all.get_mut(&id) {
+                entity.before = entity.world;
+                entity.slide = [Vec3::ZERO; 2];
+            }
+        }
+    }
+
+    /// Draws something and what hangs on it this far from where it is, and less with every step.
+    pub fn slide(&mut self, id: EntityId, by: Vec3) {
+        for id in self.subtree(id) {
+            if let Some(entity) = self.all.get_mut(&id) {
+                entity.slide = [by; 2];
+                self.sliding.insert(id);
+            }
+        }
+    }
+
     /// Everything counts as having arrived where it is.
     pub fn begin_step(&mut self) {
+        let all = &mut self.all;
+        self.sliding.retain(|id| {
+            let Some(entity) = all.get_mut(id) else {
+                return false;
+            };
+            let now = entity.slide[1];
+            let next = if now.length() < SLIDE_END {
+                Vec3::ZERO
+            } else {
+                now * SLIDE_KEPT
+            };
+            entity.slide = [now, next];
+            now != Vec3::ZERO
+        });
         for id in self.moved.drain(..) {
             if let Some(entity) = self.all.get_mut(&id) {
                 entity.before = entity.world;
@@ -247,6 +319,29 @@ impl Entities {
                 }
             }
         }
+    }
+
+    /// Like [`Self::place`], next to its parent.
+    pub fn place_next_to_parent(
+        &mut self,
+        id: EntityId,
+        local: Transform,
+        changed: &mut Vec<EntityId>,
+    ) {
+        let parent = self.all.get(&id).and_then(|entity| entity.parent);
+        let parent = parent.and_then(|parent| self.all.get(&parent));
+        let world = parent.map_or(local, |parent| place(parent.world, local));
+        self.place(id, world, |_| false, changed);
+        // Exactly, and not by way of the place in the world.
+        if let Some(entity) = self.all.get_mut(&id) {
+            entity.local = local;
+        }
+    }
+
+    /// The outermost entity that this one hangs on, or itself.
+    pub fn outermost(&self, id: EntityId) -> EntityId {
+        let above = |id: &EntityId| self.all.get(id).and_then(|entity| entity.parent);
+        std::iter::successors(Some(id), above).last().unwrap_or(id)
     }
 
     /// Makes an entity appear at `target` in the frame `part` of the way between two steps, for
@@ -300,7 +395,6 @@ fn forget(index: &mut BTreeMap<String, BTreeSet<EntityId>>, key: &str, id: Entit
 #[cfg(test)]
 mod tests {
     use foundation::quat::Quat;
-    use foundation::vec::Vec3;
 
     use super::*;
 

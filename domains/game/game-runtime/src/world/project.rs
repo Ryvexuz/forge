@@ -8,6 +8,7 @@ use live_link::level_document::{AssetKind, LEVEL_DOCUMENT_HEADER, LevelDocument,
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
 use super::models::Model;
+use super::net::{NETWORK_FILE, NetSettings};
 
 /// Whether a file says that it is a level this module plays.
 pub fn is_level(path: &Path) -> bool {
@@ -31,6 +32,8 @@ pub struct Project {
     /// The one to start with.
     pub first: String,
     pub input: InputMap,
+    /// For games that several people play.
+    pub network: NetSettings,
 }
 
 /// Everything a level needs, read and checked.
@@ -91,12 +94,19 @@ impl Project {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(shown(&file, &error)),
         }
+        let file = folder.join(NETWORK_FILE);
+        let network = match std::fs::read_to_string(&file) {
+            Ok(text) => NetSettings::parse(&text).map_err(|e| shown(&file, &e))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => NetSettings::default(),
+            Err(error) => return Err(shown(&file, &error)),
+        };
         Ok(Self {
             root,
             folder,
             levels,
             first,
             input,
+            network,
         })
     }
 

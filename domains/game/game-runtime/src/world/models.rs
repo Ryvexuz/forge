@@ -254,6 +254,12 @@ impl Animation {
         }
     }
 
+    /// Whether [`Self::play`] would only go on with what plays already.
+    pub fn goes_on(&self, clip: &str, looping: bool, speed: f32) -> bool {
+        let speed = self.now.speed == f64::from(speed);
+        looping && self.now.looping && speed && self.clip() == clip
+    }
+
     pub fn clip(&self) -> &str {
         &self.rig.clips[self.now.clip].name
     }

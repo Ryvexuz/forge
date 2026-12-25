@@ -12,6 +12,20 @@ pub trait Link {
     fn receive(&mut self, now: Duration, buffer: &mut [u8]) -> Option<(usize, SocketAddr)>;
 }
 
+impl<L: Link + ?Sized> Link for Box<L> {
+    fn address(&self) -> SocketAddr {
+        (**self).address()
+    }
+
+    fn send(&mut self, now: Duration, to: SocketAddr, data: &[u8]) {
+        (**self).send(now, to, data);
+    }
+
+    fn receive(&mut self, now: Duration, buffer: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        (**self).receive(now, buffer)
+    }
+}
+
 /// A UDP socket that never waits.
 #[derive(Debug)]
 pub struct UdpLink {

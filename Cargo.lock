@@ -974,6 +974,7 @@ dependencies = [
  "audio-device",
  "foundation",
  "game-audio",
+ "game-net",
  "game-physics",
  "game-script",
  "gpu",
