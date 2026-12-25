@@ -20,6 +20,8 @@ mod marks;
 mod models;
 #[path = "scene/particles.rs"]
 mod particles;
+#[path = "scene/plants.rs"]
+mod plants;
 #[path = "scene/views.rs"]
 mod views;
 

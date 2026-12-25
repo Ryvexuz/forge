@@ -107,8 +107,8 @@ impl Layouts {
             layout(device, label, wgpu::ShaderStages::VERTEX_FRAGMENT, types)
         };
         let mut finish = vec![uniform];
-        finish.extend([image(D2); 17]);
-        finish.extend([filtering; 17]);
+        finish.extend([image(D2); 19]);
+        finish.extend([filtering; 19]);
         let mut land = vec![uniform, texture(float(false), D2, false)];
         land.extend([image(D2); 3 + 2 * MAX_GROUND_LAYERS]);
         let whole = texture(wgpu::TextureSampleType::Uint, D2Array, false);
@@ -470,12 +470,13 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "decals.wgsl",
             "packed.wgsl",
             "material.wgsl",
+            "sway.wgsl",
             "model.wgsl"
         ),
     ),
     (
         "cutout",
-        wgsl!("globals.wgsl", "material.wgsl", "cutout.wgsl"),
+        wgsl!("globals.wgsl", "material.wgsl", "sway.wgsl", "cutout.wgsl"),
     ),
     ("pose", wgsl!("packed.wgsl", "pose.wgsl")),
     (
@@ -591,7 +592,8 @@ impl Pipelines {
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm16x2, 2 => Float32x2, 3 => Unorm8x4];
         let instance =
             wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Uint32];
-        let blade = wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Unorm8x4];
+        let blade =
+            wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Unorm8x4, 3 => Float16x2];
         let sprite = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
         let meshes = [
             buffer(stride::<PackedVertex>(), Vertex, &vertex),

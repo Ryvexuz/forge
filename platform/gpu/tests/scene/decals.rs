@@ -565,7 +565,10 @@ fn a_track_that_grows_is_the_same_as_one_that_was_there_at_once() {
         early.position[0] += 0.02;
         have.push(early);
         let mut draw = |have: &[TrackPoint]| {
-            let tracks = [track(2, 0, have)];
+            let tracks = [Track {
+                tint: [0.02; 3],
+                ..Track::new(2, id, have)
+            }];
             let frame = Frame {
                 tracks: &tracks,
                 ..frame

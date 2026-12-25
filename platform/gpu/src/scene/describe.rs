@@ -302,7 +302,7 @@ pub struct Soup {
 pub struct Blade {
     pub root: [f32; 3],
     pub yaw: f32,
-    /// Metres, up to one.
+    /// Metres.
     pub height: f32,
     /// -1 to 1.
     pub lean: f32,
@@ -923,6 +923,8 @@ pub struct Frame<'a> {
     pub display: Display,
     pub models: &'a [Placed<'a>],
     pub grounds: &'a [GroundId],
+    pub stands: &'a [super::Stand<'a>],
+    pub meadows: &'a [&'a super::Meadow],
     pub instances: &'a [Instance],
     pub soups: &'a [Soup],
     pub lights: &'a [PointLight],
@@ -955,6 +957,8 @@ impl Frame<'_> {
             display: Display::Lit,
             models: &[],
             grounds: &[],
+            stands: &[],
+            meadows: &[],
             instances: &[],
             soups: &[],
             lights: &[],

@@ -34,10 +34,12 @@ mod feature {
     pub const GRAIN: u32 = 64;
     pub const FILM: u32 = 128;
     pub const THROUGH: u32 = 256;
+    pub const LEAF: u32 = 512;
+    pub const FLAT: u32 = 1024;
 }
 
-/// As in material.wgsl: ten rows, then two for each of the maps.
-pub(super) type PackedFinish = [Vec4; 44];
+/// As in material.wgsl: eleven rows, then two for each of the maps.
+pub(super) type PackedFinish = [Vec4; 49];
 
 /// As in pose.wgsl.
 #[repr(C)]
@@ -210,10 +212,35 @@ struct Posed {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Placement {
     transform: Rows,
-    /// In half floats. The last of `tint` has the layers of decals that it takes, and that of `glow`
-    /// is unused.
+    /// In half floats. The last of `tint` has the layers of decals that it takes.
     tint: [u16; 4],
+    /// The last is how far wind bends it. When that is not zero it gives off no light, and the others
+    /// are how high it is, how far above its foot the rows put it, and what tells it from others.
     glow: [u16; 4],
+}
+
+impl Placement {
+    pub(super) const fn new(transform: Rows, tint: [u16; 4], glow: [u16; 4]) -> Self {
+        Self {
+            transform,
+            tint,
+            glow,
+        }
+    }
+
+    /// The same for a part that sits elsewhere in the model, when this one is at its foot.
+    pub(super) fn within(&self, place: &Rows) -> Self {
+        let transform = after(&self.transform, place);
+        let mut glow = self.glow;
+        if glow[3] != 0 {
+            glow[1] = half((transform[1][3] - self.transform[1][3]).max(0.0));
+        }
+        Self {
+            transform,
+            glow,
+            ..*self
+        }
+    }
 }
 
 /// Parts of one placed model that are drawn together.
@@ -307,11 +334,22 @@ impl Drop for Tailor {
     }
 }
 
-fn halves([r, g, b]: Vec3, w: f32) -> [u16; 4] {
+pub(super) fn halves([r, g, b]: Vec3, w: f32) -> [u16; 4] {
     [r, g, b, w].map(|v| half(v.max(0.0)))
 }
 
+impl ModelBatch {
+    /// Copies of one of the parts in a list.
+    pub(super) const fn new(drawn: u32, instances: Range<u32>) -> Self {
+        Self { drawn, instances }
+    }
+}
+
 impl Drawn {
+    pub(super) const fn transform(&self) -> Rows {
+        self.placement.transform
+    }
+
     /// Names what its shadow looks like. `placed` is the list it came from.
     pub(super) fn sign(&self, placed: &[Placed], hash: &mut impl Hasher) {
         placed[self.of as usize].model.hash(hash);
@@ -448,28 +486,59 @@ impl Models {
         });
         let (mut parts, mut solids) = (Vec::new(), Vec::new());
         for (of, p) in (0..).zip(placed).filter(|(_, p)| p.visible) {
-            let posed = self.pose(ctx, p);
-            let version = posed.map_or(0, |i| self.posed[i as usize].version);
-            let Some(model) = self.get(p.model) else {
-                continue;
-            };
-            let first = parts.len();
-            let all = (0..model.parts.len()).map(|i| i..i + 1);
-            parts.extend(all.filter_map(|i| model.drawn(of, p, posed, version, i)));
-            for range in &model.solids {
-                // Most have one part, which is there already.
-                let known = parts[first..]
-                    .iter()
-                    .find(|d: &&Drawn| d.part == range.start as u32);
-                let known = known.filter(|_| range.len() == 1).copied();
-                solids.extend(known.or_else(|| model.drawn(of, p, posed, version, range.clone())));
-            }
-        }
-        for solid in &mut solids {
-            // Colours make no difference to these.
-            solid.key.features = 0;
+            self.shape(ctx, of, p, &mut parts, &mut solids);
         }
         (parts, solids)
+    }
+
+    /// Adds what one of them is made of.
+    pub(super) fn shape(
+        &mut self,
+        ctx: &GpuContext,
+        of: u32,
+        p: &Placed,
+        parts: &mut Vec<Drawn>,
+        solids: &mut Vec<Drawn>,
+    ) {
+        let posed = self.pose(ctx, p);
+        let version = posed.map_or(0, |i| self.posed[i as usize].version);
+        let Some(model) = self.get(p.model) else {
+            return;
+        };
+        let first = parts.len();
+        let all = (0..model.parts.len()).map(|i| i..i + 1);
+        parts.extend(all.filter_map(|i| model.drawn(of, p, posed, version, i)));
+        for range in &model.solids {
+            // Most have one part, which is there already.
+            let known = parts[first..]
+                .iter()
+                .find(|d: &&Drawn| d.part == range.start as u32);
+            let known = known.filter(|_| range.len() == 1).copied();
+            let solid = known.or_else(|| model.drawn(of, p, posed, version, range.clone()));
+            solids.extend(solid.map(|mut solid| {
+                // Colours make no difference to these.
+                solid.key.features = 0;
+                solid
+            }));
+        }
+    }
+
+    pub(super) fn parts(&self, id: ModelId) -> usize {
+        self.get(id).map_or(0, |model| model.parts.len())
+    }
+
+    /// Has the pipelines made that draw these batches.
+    pub(super) fn need(
+        &self,
+        (device, layouts): (&wgpu::Device, &Layouts),
+        stage: Stage,
+        all: &[Drawn],
+        batches: &[ModelBatch],
+    ) {
+        for batch in batches {
+            let key = all[batch.drawn as usize].key;
+            self.loader.pipelines().need(device, layouts, stage, key);
+        }
     }
 
     /// The buffers of a model's pose, or `None` when it keeps the shape it was loaded with.
@@ -634,16 +703,16 @@ impl Models {
 
     /// Has pipelines made for what a picture does without. Until they are there, general ones draw
     /// it. Says whether some are missing, which never happens with `wait`.
-    pub(super) fn fit(
+    pub(super) fn fit<'a>(
         &mut self,
         (device, layouts): (&wgpu::Device, &Layouts),
         without: u32,
-        all: &[Drawn],
+        all: impl Iterator<Item = &'a Drawn> + Clone,
         wait: bool,
     ) -> bool {
         let pipelines = self.loader.pipelines();
         pipelines.set_without(without);
-        let missing = |pipelines: &ModelPipelines| pipelines.missing(all.iter().map(|d| d.key));
+        let missing = |pipelines: &ModelPipelines| pipelines.missing(all.clone().map(|d| d.key));
         let mut keys = missing(pipelines);
         if keys.is_empty() || (self.tailor.busy() && !wait) {
             return !keys.is_empty();
@@ -774,7 +843,8 @@ fn join((a, ra): (Vec3, f32), (b, rb): (Vec3, f32)) -> (Vec3, f32) {
     (std::array::from_fn(|k| a[k] + gap[k] * share), radius)
 }
 
-pub(super) fn pack_finish(m: &GlbMaterial) -> (PackedFinish, u32) {
+/// `flat` says that it is on a picture of something that is not.
+pub(super) fn pack_finish(m: &GlbMaterial, flat: bool) -> (PackedFinish, u32) {
     let with = |[x, y, z]: Vec3, w: f32| [x, y, z, w];
     let mut features = 0;
     let mut need = |feature: u32, used: bool| {
@@ -785,6 +855,7 @@ pub(super) fn pack_finish(m: &GlbMaterial) -> (PackedFinish, u32) {
     need(feature::RELIEF, m.normal_texture.is_some());
     need(feature::BLENDED, m.alpha_mode == GlbAlphaMode::Blend);
     need(feature::UNLIT, m.unlit);
+    need(feature::FLAT, flat);
     let coat = m.clearcoat.unwrap_or_default();
     need(feature::COAT, coat.factor > 0.0);
     let sheen = m.sheen.unwrap_or_default();
@@ -798,6 +869,9 @@ pub(super) fn pack_finish(m: &GlbMaterial) -> (PackedFinish, u32) {
     });
     let through = m.transmission.unwrap_or_default();
     need(feature::THROUGH, through.factor > 0.0);
+
+    let leaf = m.diffuse_transmission.filter(|l| l.factor > 0.0);
+    need(feature::LEAF, leaf.is_some());
 
     // An index of zero stands for a mirror, whatever the angle.
     let head_on = if m.ior == 0.0 {
@@ -816,8 +890,8 @@ pub(super) fn pack_finish(m: &GlbMaterial) -> (PackedFinish, u32) {
     } else {
         0.0
     };
-    let mut out: PackedFinish = [[0.0; 4]; 44];
-    out[..10].copy_from_slice(&[
+    let mut out: PackedFinish = [[0.0; 4]; 49];
+    out[..11].copy_from_slice(&[
         m.base_color_factor,
         with(
             m.emissive_factor.map(|c| c * m.emissive_strength),
@@ -855,13 +929,17 @@ pub(super) fn pack_finish(m: &GlbMaterial) -> (PackedFinish, u32) {
             f32::from(u8::from(grain.texture.is_some())),
         ],
         film,
+        with(
+            leaf.map_or([0.0; 3], |l| l.color),
+            leaf.map_or(0.0, |l| l.factor),
+        ),
     ]);
     for (i, map) in maps_of(m).iter().enumerate() {
         let t = map.map(|m| m.transform).unwrap_or_default();
         let (s, c) = t.rotation.sin_cos();
         let second = f32::from(u8::from(map.is_some_and(|m| m.tex_coord == 1)));
-        out[10 + i * 2] = [c * t.scale[0], s * t.scale[1], t.offset[0], second];
-        out[11 + i * 2] = [-s * t.scale[0], c * t.scale[1], t.offset[1], 0.0];
+        out[11 + i * 2] = [c * t.scale[0], s * t.scale[1], t.offset[0], second];
+        out[12 + i * 2] = [-s * t.scale[0], c * t.scale[1], t.offset[1], 0.0];
     }
     (out, features)
 }
@@ -881,7 +959,7 @@ mod tests {
 
     #[test]
     fn plain_materials_need_no_extra_features() {
-        let (packed, features) = pack_finish(&GlbMaterial::default());
+        let (packed, features) = pack_finish(&GlbMaterial::default(), false);
         assert_eq!(features, 0);
         // Four per cent, as every reference renderer has it.
         assert!((packed[3][0] - 0.04).abs() < 1e-6);
@@ -892,6 +970,6 @@ mod tests {
             }),
             ..GlbMaterial::default()
         };
-        assert_eq!(pack_finish(&glass).1, feature::THROUGH);
+        assert_eq!(pack_finish(&glass, false).1, feature::THROUGH);
     }
 }

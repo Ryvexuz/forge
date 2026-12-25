@@ -707,6 +707,17 @@ pub struct GlbTransmission {
     pub texture: Option<GlbTextureInfo>,
 }
 
+/// `KHR_materials_diffuse_transmission`: light that comes out of the other side scattered, as from
+/// leaves and paper.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlbDiffuseTransmission {
+    pub factor: f32,
+    /// Its alpha multiplies the factor.
+    pub texture: Option<GlbTextureInfo>,
+    pub color: [f32; 3],
+    pub color_texture: Option<GlbTextureInfo>,
+}
+
 /// `KHR_materials_volume`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlbVolume {
@@ -763,6 +774,7 @@ pub struct GlbMaterial {
     pub sheen: Option<GlbSheen>,
     pub specular: Option<GlbSpecular>,
     pub transmission: Option<GlbTransmission>,
+    pub diffuse_transmission: Option<GlbDiffuseTransmission>,
     pub volume: Option<GlbVolume>,
     pub anisotropy: Option<GlbAnisotropy>,
     pub iridescence: Option<GlbIridescence>,
@@ -793,6 +805,7 @@ impl Default for GlbMaterial {
             sheen: None,
             specular: None,
             transmission: None,
+            diffuse_transmission: None,
             volume: None,
             anisotropy: None,
             iridescence: None,
@@ -1545,6 +1558,14 @@ fn parse_glb_extensions(
         m.transmission = Some(GlbTransmission {
             factor: number("transmissionFactor", 0.0)?,
             texture: texture("transmissionTexture")?,
+        });
+    }
+    if let Some((_, number, color, texture)) = read("KHR_materials_diffuse_transmission") {
+        m.diffuse_transmission = Some(GlbDiffuseTransmission {
+            factor: number("diffuseTransmissionFactor", 0.0)?,
+            texture: texture("diffuseTransmissionTexture")?,
+            color: color("diffuseTransmissionColorFactor", [1.0; 3])?,
+            color_texture: texture("diffuseTransmissionColorTexture")?,
         });
     }
     if let Some((_, number, color, texture)) = read("KHR_materials_volume") {

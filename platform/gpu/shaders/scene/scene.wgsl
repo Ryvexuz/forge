@@ -300,12 +300,13 @@ fn vs_blade(
     @location(0) root: vec3<f32>,
     @location(1) shape: vec4<f32>,
     @location(2) tint: vec4<f32>,
+    @location(3) size: vec2<f32>,       // reach and height
 ) -> BladeOut {
     let along = f32(index / 2u) * 0.5;
     let edge = select(1.0, -1.0, (index & 1u) == 0u) * (1.0 - along);
     let dist = looks_away(distance(g.eye.xyz, root));
     // Every blade has its own reach, so a meadow thins with distance instead of ending.
-    let reach = 16.0 + 26.0 * fract(shape.x * 7.31 + shape.w * 3.17);
+    let reach = size.x * (0.38 + 0.62 * shape.w);
     if (dist > reach) {
         // Behind the far side of the clip volume, so nothing more is spent on it.
         var none: BladeOut;
@@ -316,13 +317,13 @@ fn vs_blade(
     let grow = smoothstep(reach, reach * 0.72, dist);
     let yaw = shape.x * 6.2832;
     let across = vec3<f32>(cos(yaw), 0.0, sin(yaw));
-    let tall = shape.y * grow;
+    let tall = size.y * grow;
     let gust = sin(g.eye.w * 1.7 + root.x * 0.35 + root.z * 0.22)
         + 0.5 * sin(g.eye.w * 3.9 + root.x * 1.3 - root.z * 0.9);
     let lean = vec3<f32>(-across.z, 0.0, across.x) * (shape.z * 2.0 - 1.0) * 0.6
-        + vec3<f32>(g.air.y, 0.0, g.air.z) * (0.1 * gust + 0.05);
+        + vec3<f32>(g.air.y, 0.0, g.air.z) * ((0.1 * gust + 0.05) * shape.y);
     // Never much thinner than a pixel, so far blades do not sparkle.
-    let width = max(0.012 + 0.022 * shape.y, widened(dist) * g.right.w * 0.55) * step(0.001, grow);
+    let width = max(0.012 + 0.022 * min(size.y, 1.0), widened(dist) * g.right.w * 0.55) * step(0.001, grow);
     let bend = along * along;
     let pos = root + across * edge * width
         + vec3<f32>(lean.x * bend, along - 0.25 * bend * dot(lean, lean), lean.z * bend) * tall;

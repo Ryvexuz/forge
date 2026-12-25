@@ -118,6 +118,11 @@ impl Cascade {
         }
     }
 
+    /// How far from its middle it goes.
+    pub(super) const fn reaches(&self) -> f32 {
+        self.reach
+    }
+
     /// Whether a sphere can cast a shadow onto anything in this cascade.
     pub(super) fn holds(&self, center: Vec3, radius: f32) -> bool {
         (0..2).all(|k| (dot(center, self.axes[k]) - self.center[k]).abs() < self.reach + radius)

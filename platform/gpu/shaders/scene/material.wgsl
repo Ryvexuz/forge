@@ -15,7 +15,8 @@ struct Finish {
     sheen: vec4<f32>,       // w: roughness
     grain: vec4<f32>,       // strength, cosine and sine of its turn, 1 with a map
     film: vec4<f32>,        // strength, index of refraction, least and most nanometres
-    maps: array<Map, 17>,
+    leaf: vec4<f32>,        // colour of light that comes out of the other side; w: share
+    maps: array<Map, 19>,
 };
 
 fn map_at(finish: Map, uv: vec4<f32>) -> vec2<f32> {

@@ -1,6 +1,7 @@
 // Depth of model parts, where they are solid or where their texture has holes.
 struct Caster {
     light: mat4x4<f32>,
+    air: vec4<f32>,         // seconds and wind, as `swayed` wants them
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -16,6 +17,7 @@ struct CutIn {
     @location(4) row_x: vec4<f32>,
     @location(5) row_y: vec4<f32>,
     @location(6) row_z: vec4<f32>,
+    @location(8) plant: vec4<f32>,
 };
 
 struct CutOut {
@@ -24,9 +26,15 @@ struct CutOut {
     @location(1) alpha: f32,
 };
 
-fn place(pos: vec3<f32>, x: vec4<f32>, y: vec4<f32>, z: vec4<f32>) -> vec3<f32> {
+fn place(pos: vec3<f32>, x: vec4<f32>, y: vec4<f32>, z: vec4<f32>, plant: vec4<f32>,
+    air: vec3<f32>) -> vec3<f32> {
     let p = vec4<f32>(pos, 1.0);
-    return vec3<f32>(dot(x, p), dot(y, p), dot(z, p));
+    let world = vec3<f32>(dot(x, p), dot(y, p), dot(z, p));
+    return swayed(world, vec3<f32>(x.w, y.w, z.w), plant, air);
+}
+
+fn weather() -> vec3<f32> {
+    return vec3<f32>(g.eye.w, g.air.yz);
 }
 
 fn cast_to(world: vec3<f32>) -> vec4<f32> {
@@ -41,8 +49,9 @@ fn vs_depth(
     @location(4) row_x: vec4<f32>,
     @location(5) row_y: vec4<f32>,
     @location(6) row_z: vec4<f32>,
+    @location(8) plant: vec4<f32>,
 ) -> @invariant @builtin(position) vec4<f32> {
-    return g.view_proj * vec4<f32>(place(pos, row_x, row_y, row_z), 1.0);
+    return g.view_proj * vec4<f32>(place(pos, row_x, row_y, row_z, plant, weather()), 1.0);
 }
 
 @vertex
@@ -51,19 +60,21 @@ fn vs_shadow(
     @location(4) row_x: vec4<f32>,
     @location(5) row_y: vec4<f32>,
     @location(6) row_z: vec4<f32>,
+    @location(8) plant: vec4<f32>,
 ) -> @builtin(position) vec4<f32> {
-    return cast_to(place(pos, row_x, row_y, row_z));
+    return cast_to(place(pos, row_x, row_y, row_z, plant, caster.air.xyz));
 }
 
 @vertex
 fn vs_cut_depth(in: CutIn) -> CutOut {
-    let clip = g.view_proj * vec4<f32>(place(in.pos, in.row_x, in.row_y, in.row_z), 1.0);
+    let world = place(in.pos, in.row_x, in.row_y, in.row_z, in.plant, weather());
+    let clip = g.view_proj * vec4<f32>(world, 1.0);
     return CutOut(clip, map_at(finish.maps[0], in.uv), in.color.a);
 }
 
 @vertex
 fn vs_cut_shadow(in: CutIn) -> CutOut {
-    let clip = cast_to(place(in.pos, in.row_x, in.row_y, in.row_z));
+    let clip = cast_to(place(in.pos, in.row_x, in.row_y, in.row_z, in.plant, caster.air.xyz));
     return CutOut(clip, map_at(finish.maps[0], in.uv), in.color.a);
 }
 

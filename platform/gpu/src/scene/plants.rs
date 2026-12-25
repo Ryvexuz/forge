@@ -1,0 +1,545 @@
+//! Thousands of copies of a few models: trees, bushes, stones, tufts.
+//!
+//! Copies come in patches that never change once they are made. For each frame the processor picks
+//! those in reach and in view, how fine each has to be, and draws all copies of a model at once.
+//! Far away a picture stands in for the model, see [`super::Model::impostor`].
+use super::describe::is_finite;
+use super::impostor::{SIDES, facing, side_for};
+use super::light::{Cascade, Tile, View};
+use super::model::{IDENTITY, moved, sphere, stretch};
+use super::models::{Drawn, ModelBatch, Models, Placement, halves};
+use super::{ModelId, Placed, Rows, Vec3, dot, sub};
+use crate::GpuContext;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Where one copy of a model stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StandCopy {
+    /// From the model to the world. It may turn, move, and scale by the same factor along all axes.
+    /// The origin of the model is its foot, which wind does not move.
+    pub place: Rows,
+    /// Linear. Multiplies the base colour of all its materials.
+    pub tint: Vec3,
+    /// How far wind bends it. One suits a tree and zero a stone.
+    pub sway: f32,
+    /// From zero to one, and different for neighbours. Those with less vanish nearer to the eye, so
+    /// that a wood thins with distance instead of ending.
+    pub luck: f32,
+}
+
+/// Copies of one model that stand close together.
+#[derive(Debug)]
+pub struct StandPatch {
+    id: u64,
+    copies: Vec<Copy>,
+    center: Vec3,
+    radius: f32,
+}
+
+/// One fineness of the model of a [`Stand`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StandLevel {
+    pub model: ModelId,
+    /// It is drawn for copies that are at least so many pixels high.
+    pub from: f32,
+}
+
+/// A patch and what it is drawn with.
+#[derive(Clone, Copy, Debug)]
+pub struct Stand<'a> {
+    pub patch: &'a StandPatch,
+    /// One or more, the finest first. All have the same size and origin.
+    pub levels: &'a [StandLevel],
+    /// Made with [`super::Model::impostor`], for copies that are smaller than any of the levels
+    /// asks for. Without it the last level is drawn for them.
+    pub flat: Option<ModelId>,
+    /// Nothing is drawn beyond this many metres from the eye.
+    pub reach: f32,
+    pub shadows: bool,
+}
+
+/// What is known of a copy before anybody looks at it.
+#[derive(Debug)]
+struct Copy {
+    place: Rows,
+    center: Vec3,
+    radius: f32,
+    scale: f32,
+    luck: f32,
+    /// From the foot to the highest place.
+    tall: f32,
+    sway: f32,
+    tint: [u16; 4],
+}
+
+pub(super) fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl StandPatch {
+    /// `bounds` is what [`super::Model::bounds`] says of the model.
+    pub fn new(copies: &[StandCopy], bounds: (Vec3, f32)) -> Result<Self, String> {
+        let mut all = Vec::with_capacity(copies.len());
+        for copy in copies {
+            let numbers = copy.place.as_flattened().iter().chain(&copy.tint);
+            if !numbers
+                .chain([&copy.sway, &copy.luck])
+                .all(|v| v.is_finite())
+            {
+                return Err("a copy with a number that is not finite".into());
+            }
+            let scale = stretch(&copy.place);
+            if scale < 1e-6 {
+                return Err("a copy without size".into());
+            }
+            let center = moved(&copy.place, bounds.0);
+            let radius = bounds.1 * scale;
+            all.push(Copy {
+                place: copy.place,
+                center,
+                radius,
+                scale,
+                luck: copy.luck.clamp(0.0, 1.0),
+                tall: (center[1] + radius - copy.place[1][3]).max(0.01),
+                sway: copy.sway.max(0.0),
+                // It takes no decals.
+                tint: halves(copy.tint, 0.0),
+            });
+        }
+        let (center, _) = sphere(all.iter().map(|copy| copy.center));
+        let radius = all.iter().map(|copy| {
+            let gap = sub(copy.center, center);
+            dot(gap, gap).sqrt() + copy.radius
+        });
+        Ok(Self {
+            id: next_id(),
+            radius: radius.fold(0.0, f32::max),
+            center,
+            copies: all,
+        })
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.copies.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.copies.is_empty()
+    }
+}
+
+impl Copy {
+    fn placement(&self, transform: Rows) -> Placement {
+        // Where the foot is, seen from where the rows put the origin of a part.
+        let below = transform[1][3] - self.place[1][3];
+        let wind = if self.sway > 0.0 {
+            halves([self.tall, below, self.luck], self.sway)
+        } else {
+            [0; 4]
+        };
+        Placement::new(transform, self.tint, wind)
+    }
+
+    /// Itself, smaller or as large as it is.
+    fn grown(&self, grow: f32) -> Rows {
+        self.place
+            .map(|[x, y, z, w]| [x * grow, y * grow, z * grow, w])
+    }
+
+    /// The picture that shows it best to somebody in this direction, turned there.
+    fn flat(&self, toward: Vec3, grow: f32, pushed: f32) -> (usize, Rows) {
+        let inside = 1.0 / self.scale;
+        let own = std::array::from_fn(|k| {
+            (0..3).map(|r| self.place[r][k] * toward[r]).sum::<f32>() * inside
+        });
+        let axes = facing(own);
+        let rows = std::array::from_fn(|r| {
+            let foot = self.place[r][3];
+            let at = foot + (self.center[r] - foot) * grow - toward[r] * pushed * self.radius;
+            let [x, y, z] =
+                axes.map(|axis| (0..3).map(|k| self.place[r][k] * axis[k]).sum::<f32>() * grow);
+            [x, y, z, at]
+        });
+        (side_for(own), rows)
+    }
+}
+
+/// Parts that sit at the same place in their model.
+struct Group {
+    /// `None` when that is the origin.
+    place: Option<Rows>,
+    /// In the list of all parts: what the lit pass draws, and what the others do.
+    parts: Vec<u32>,
+    solids: Vec<u32>,
+}
+
+/// Placements for each shape, before they go to the card.
+#[derive(Default)]
+pub(super) struct Heap(Vec<Vec<Placement>>);
+
+/// All shapes that the stands of a frame need.
+pub(super) struct Shapes {
+    pub list: Vec<Drawn>,
+    /// What copies are collected by. A model has one, and a flat one has one for each side.
+    slots: Vec<Vec<Group>>,
+    first: Vec<(ModelId, usize)>,
+}
+
+impl Shapes {
+    pub(super) fn new(models: &mut Models, ctx: &GpuContext, stands: &[Stand]) -> Self {
+        let mut shapes = Self {
+            list: Vec::new(),
+            slots: Vec::new(),
+            first: Vec::new(),
+        };
+        for stand in stands {
+            for level in stand.levels {
+                shapes.add(models, ctx, level.model, false);
+            }
+            if let Some(flat) = stand.flat {
+                shapes.add(models, ctx, flat, true);
+            }
+        }
+        shapes
+    }
+
+    fn add(&mut self, models: &mut Models, ctx: &GpuContext, model: ModelId, flat: bool) {
+        if self.first.iter().any(|(known, _)| *known == model) {
+            return;
+        }
+        self.first.push((model, self.slots.len()));
+        let (mut parts, mut solids) = (Vec::new(), Vec::new());
+        models.shape(
+            ctx,
+            0,
+            &Placed::new(model, IDENTITY),
+            &mut parts,
+            &mut solids,
+        );
+        // What is seen through would have to be sorted among everything else.
+        parts.retain(|part: &Drawn| !part.blended && !part.through);
+        let mut groups: Vec<Group> = Vec::new();
+        for (all, solid) in [(parts, false), (solids, true)] {
+            for part in all {
+                let at = self.list.len() as u32;
+                let place = Some(part.transform()).filter(|rows| *rows != IDENTITY);
+                self.list.push(part);
+                let known = groups.iter().position(|g| g.place == place && !flat);
+                let known = known.unwrap_or_else(|| {
+                    groups.push(Group {
+                        place,
+                        parts: Vec::new(),
+                        solids: Vec::new(),
+                    });
+                    groups.len() - 1
+                });
+                let group = &mut groups[known];
+                let list = if solid {
+                    &mut group.solids
+                } else {
+                    &mut group.parts
+                };
+                list.push(at);
+            }
+        }
+        if flat {
+            let solids = groups.split_off(groups.len() / 2);
+            for (mut group, solid) in groups.into_iter().zip(solids) {
+                group.solids = solid.solids;
+                self.slots.push(vec![group]);
+            }
+        } else {
+            self.slots.push(groups);
+        }
+    }
+
+    fn slot(&self, model: ModelId) -> usize {
+        let known = self.first.iter().find(|(known, _)| *known == model);
+        known.map_or(0, |(_, slot)| *slot)
+    }
+
+    fn heap(&self) -> Heap {
+        let mut heap = Heap::default();
+        heap.0.resize_with(self.slots.len(), Vec::new);
+        heap
+    }
+
+    /// Lines up what is in a heap, and says how to draw it: for the lit pass, and for the others.
+    fn batch(&self, heap: &Heap, rows: &mut Vec<Placement>) -> [Vec<ModelBatch>; 2] {
+        let mut out = [Vec::new(), Vec::new()];
+        for (groups, copies) in self.slots.iter().zip(&heap.0) {
+            if copies.is_empty() {
+                continue;
+            }
+            for group in groups {
+                let first = rows.len() as u32;
+                match &group.place {
+                    None => rows.extend_from_slice(copies),
+                    Some(place) => rows.extend(copies.iter().map(|copy| copy.within(place))),
+                }
+                let last = rows.len() as u32;
+                for (out, parts) in out.iter_mut().zip([&group.parts, &group.solids]) {
+                    out.extend(parts.iter().map(|&at| ModelBatch::new(at, first..last)));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// What is drawn of the stands of one frame.
+#[derive(Default)]
+pub(super) struct Planted {
+    pub lit: Vec<ModelBatch>,
+    pub deep: Vec<ModelBatch>,
+    /// In the shadow maps that follow the eye.
+    pub near: Vec<Vec<ModelBatch>>,
+    /// How many copies are in view.
+    pub copies: u32,
+}
+
+/// How far behind the middle of a tree its flat shadow stands, by its radius. The flat picture that
+/// the eye sees would lie half in the shadow otherwise.
+const PUSHED: f32 = 0.5;
+
+/// Whether anything of the patch can be seen from there.
+fn in_reach(stand: &Stand, view: &View) -> bool {
+    view.parallel || view.looks_away(stand.patch.center) < stand.reach + stand.patch.radius
+}
+
+impl Shapes {
+    /// What the eye sees of the stands, and the shadows of that in `near`. `height` is that of the
+    /// picture in pixels.
+    pub(super) fn seen(
+        &self,
+        stands: &[Stand],
+        view: &View,
+        height: f32,
+        (sun, near): (Vec3, &[Cascade]),
+        rows: &mut Vec<Placement>,
+    ) -> Planted {
+        // How many pixels a metre takes one metre away.
+        let sharp = 0.5 * height / view.tan[1];
+        let sharp = if view.parallel {
+            sharp * 2.0 * view.tan[1]
+        } else {
+            sharp
+        };
+        let mut lit = self.heap();
+        let mut dark: Vec<Heap> = near.iter().map(|_| self.heap()).collect();
+        let mut copies = 0;
+        let mut order: Vec<(f32, &Stand)> = stands
+            .iter()
+            .filter(|stand| !stand.patch.is_empty() && in_reach(stand, view))
+            .map(|stand| {
+                let gap = sub(stand.patch.center, view.eye);
+                (dot(gap, gap), stand)
+            })
+            .collect();
+        order.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        for (_, stand) in order {
+            let patch = stand.patch;
+            let in_view = view.sees(patch.center, patch.radius);
+            let within: Vec<usize> = (0..near.len())
+                .filter(|i| stand.shadows && near[*i].holds(patch.center, patch.radius))
+                .collect();
+            if !in_view && within.is_empty() {
+                continue;
+            }
+            let levels: Vec<usize> = (stand.levels.iter())
+                .map(|level| self.slot(level.model))
+                .collect();
+            let flat = stand.flat.map(|model| self.slot(model));
+            for copy in &patch.copies {
+                let away = view.looks_away(copy.center);
+                let limit = stand.reach * (0.7 + 0.3 * copy.luck);
+                let grow = if view.parallel {
+                    1.0
+                } else {
+                    ((limit - away) / (0.1 * limit)).min(1.0)
+                };
+                if grow <= 0.0 {
+                    continue;
+                }
+                let visible = in_view && view.sees(copy.center, copy.radius);
+                let shades = |i: &&usize| near[**i].holds(copy.center, copy.radius);
+                if !visible && !within.iter().any(|i| shades(&i)) {
+                    continue;
+                }
+                copies += u32::from(visible);
+                let pixels = 2.0 * copy.radius * sharp / away.max(1e-3);
+                // Neighbours change at different distances.
+                let pixels = pixels * (0.85 + 0.3 * copy.luck);
+                let level = stand.levels.iter().position(|level| pixels >= level.from);
+                let level = level.or_else(|| match flat {
+                    Some(_) => None,
+                    None => Some(levels.len() - 1),
+                });
+                match (level, flat) {
+                    (Some(level), _) => {
+                        let placement = copy.placement(copy.grown(grow));
+                        if visible {
+                            lit.0[levels[level]].push(placement);
+                        }
+                        for i in within.iter().filter(shades) {
+                            dark[*i].0[levels[level]].push(placement);
+                        }
+                    }
+                    (None, Some(flat)) => {
+                        if visible {
+                            let toward = if view.parallel {
+                                view.forward.map(|v| -v)
+                            } else {
+                                sub(view.eye, copy.center).map(|v| v / away.max(1e-3))
+                            };
+                            let (side, rows) = copy.flat(toward, grow, 0.0);
+                            lit.0[flat + side].push(copy.placement(rows));
+                        }
+                        for i in within.iter().filter(shades) {
+                            let (side, rows) = copy.flat(sun, grow, PUSHED);
+                            dark[*i].0[flat + side].push(copy.placement(rows));
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        let [lit, deep] = self.batch(&lit, rows);
+        Planted {
+            lit,
+            deep,
+            near: dark
+                .iter()
+                .map(|heap| {
+                    let [_, solids] = self.batch(heap, rows);
+                    solids
+                })
+                .collect(),
+            copies,
+        }
+    }
+
+    /// Shadows in a map that outlives the frame, so they are the same wherever the eye is.
+    pub(super) fn far(
+        &self,
+        stands: &[Stand],
+        sun: Vec3,
+        map: &Cascade,
+        rows: &mut Vec<Placement>,
+    ) -> Vec<ModelBatch> {
+        let mut heap = self.heap();
+        for stand in stands.iter().filter(|stand| falls_in(stand, map)) {
+            let copies = stand.patch.copies.iter();
+            let copies = copies.filter(|copy| map.holds(copy.center, copy.radius));
+            if let Some(flat) = stand.flat.map(|model| self.slot(model)) {
+                for copy in copies {
+                    let (side, rows) = copy.flat(sun, 1.0, PUSHED);
+                    heap.0[flat + side].push(copy.placement(rows));
+                }
+            } else if let Some(level) = stand.levels.last() {
+                let slot = self.slot(level.model);
+                heap.0[slot].extend(copies.map(|copy| copy.placement(copy.place)));
+            }
+        }
+        let [_, solids] = self.batch(&heap, rows);
+        solids
+    }
+
+    /// Shadows that a lamp throws, with the coarsest level of each model.
+    pub(super) fn lamp(
+        &self,
+        stands: &[Stand],
+        tile: &Tile,
+        rows: &mut Vec<Placement>,
+    ) -> Vec<ModelBatch> {
+        let mut heap = self.heap();
+        for (stand, level) in by_lamp(stands, tile) {
+            let slot = self.slot(level);
+            let copies = stand.patch.copies.iter();
+            let copies = copies.filter(|copy| tile.holds(copy.center, copy.radius));
+            heap.0[slot].extend(copies.map(|copy| copy.placement(copy.place)));
+        }
+        let [_, solids] = self.batch(&heap, rows);
+        solids
+    }
+}
+
+/// Whether it has a shadow in the map for what is far away.
+fn falls_in(stand: &Stand, map: &Cascade) -> bool {
+    // What ends before the map does would leave its shadow behind.
+    stand.shadows
+        && !stand.patch.is_empty()
+        && stand.reach * 0.7 > map.reaches()
+        && map.holds(stand.patch.center, stand.patch.radius)
+}
+
+/// Names all that [`Shapes::far`] draws.
+pub(super) fn far_names(stands: &[Stand], map: &Cascade) -> Vec<(u64, Option<ModelId>)> {
+    let stands = stands.iter().filter(|stand| falls_in(stand, map));
+    let model = |stand: &Stand| {
+        let last = stand.levels.last().map(|level| level.model);
+        stand.flat.or(last)
+    };
+    stands.map(|stand| (stand.patch.id, model(stand))).collect()
+}
+
+/// The stands that a lamp shines on, and which model of each throws the shadow.
+fn by_lamp<'a>(
+    stands: &'a [Stand],
+    tile: &'a Tile,
+) -> impl Iterator<Item = (&'a Stand<'a>, ModelId)> {
+    stands.iter().filter_map(|stand| {
+        let patch = stand.patch;
+        let lit = stand.shadows && !patch.is_empty() && tile.holds(patch.center, patch.radius);
+        let level = stand.levels.last().filter(|_| lit)?;
+        Some((stand, level.model))
+    })
+}
+
+/// Names all that [`Shapes::lamp`] draws.
+pub(super) fn lamp_names<'a>(
+    stands: &'a [Stand],
+    tile: &'a Tile,
+) -> impl Iterator<Item = (u64, ModelId)> {
+    by_lamp(stands, tile).map(|(stand, model)| (stand.patch.id, model))
+}
+
+/// Spheres around all patches whose shadows can be seen.
+pub(super) fn shading<'a>(
+    stands: &'a [Stand],
+    eye: Vec3,
+    distance: f32,
+) -> impl Iterator<Item = (Vec3, f32)> + Clone + use<'a> {
+    let patches = stands.iter().filter(|stand| stand.shadows);
+    let patches = patches.map(|stand| (stand.patch.center, stand.patch.radius));
+    patches.filter(move |(center, radius)| {
+        let gap = sub(*center, eye);
+        *radius > 0.0 && dot(gap, gap) < (distance + radius).powi(2)
+    })
+}
+
+/// Says what is wrong with a stand.
+pub(super) fn check(stand: &Stand, models: &Models) -> Result<(), String> {
+    if stand.levels.is_empty() {
+        return Err("a stand without a model".into());
+    }
+    if !(stand.reach > 0.0 && stand.reach.is_finite()) {
+        return Err(format!("a stand that reaches {} m", stand.reach));
+    }
+    for level in stand.levels {
+        models.check(&Placed::new(level.model, IDENTITY))?;
+    }
+    if let Some(flat) = stand.flat {
+        models.check(&Placed::new(flat, IDENTITY))?;
+        if models.parts(flat) != SIDES {
+            return Err("a flat model that `Model::impostor` has not made".into());
+        }
+    }
+    if !is_finite(stand.patch.center) {
+        return Err("a stand at a place that is not finite".into());
+    }
+    Ok(())
+}

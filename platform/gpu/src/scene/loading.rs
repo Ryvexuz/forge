@@ -469,7 +469,7 @@ impl ModelLoader {
             let way = map.map(|m| model.samplers[m.index]).unwrap_or_default();
             ways.push(self.sampler(way));
         }
-        let (packed, features) = pack_finish(material);
+        let (packed, features) = pack_finish(material, model.flat);
         let uniform = device.create_buffer_init(&BufferInitDescriptor {
             label: Some("finish"),
             contents: cast_slice(&packed),
