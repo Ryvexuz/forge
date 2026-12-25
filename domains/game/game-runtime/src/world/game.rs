@@ -121,7 +121,9 @@ impl Game {
                 (Line::Client(Box::new(client)), party)
             }
         };
-        let (world, scripts) = World::new(level.clone(), levels.collect(), input, saves, party)?;
+        let (mut world, scripts) =
+            World::new(level.clone(), levels.collect(), input, saves, party)?;
+        world.sounds.set_seed(seed);
         let mut game = Self {
             scripts: ScriptRuntime::new(limits, seed),
             script_files: BTreeMap::new(),
@@ -497,6 +499,10 @@ impl Game {
     /// Whether the player pressed the action `quit`.
     pub fn wants_to_quit(&self) -> bool {
         self.quit
+    }
+
+    pub fn seed(&self) -> u64 {
+        self.seed
     }
 
     pub fn level_name(&self) -> &str {

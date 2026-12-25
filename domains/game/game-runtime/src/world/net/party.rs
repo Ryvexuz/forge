@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use game_script::{
-    AnimationRequest, Call, CallTarget, EntityId, GraphValue, NetRules, PlayerId, PlayerInfo, Side,
-    SoundRequest,
+    AnimationRequest, Call, CallTarget, EntityId, GraphValue, MusicRequest, NetRules, PlayerId,
+    PlayerInfo, Side, SoundRequest, StingerRequest,
 };
 
 use super::past::{Past, Sight};
@@ -31,8 +31,32 @@ pub enum Acting {
 pub struct NewSound {
     pub handle: u64,
     pub request: SoundRequest,
+    /// True if the sound or bank event loops and must be sent to late joiners.
+    pub is_loop: bool,
     /// Whoever hears it already, because their own computer played it.
     pub except: Option<PlayerId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewSoundParam {
+    pub name: String,
+    pub value: f32,
+    pub handle: Option<u64>,
+    pub except: Option<PlayerId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewSoundState {
+    pub name: String,
+    pub value: String,
+    pub handle: Option<u64>,
+    pub except: Option<PlayerId>,
+}
+
+#[derive(Clone, Debug)]
+pub enum NewMusic {
+    Play(MusicRequest),
+    Stop(Option<f32>),
 }
 
 #[derive(Clone, Debug)]
@@ -67,7 +91,11 @@ pub struct News {
     /// What was destroyed, together with the outermost entity it belonged to.
     pub gone: Vec<(EntityId, EntityId)>,
     pub sounds: Vec<NewSound>,
-    pub silenced: Vec<u64>,
+    pub silenced: Vec<(u64, Option<f32>)>,
+    pub sound_params: Vec<NewSoundParam>,
+    pub sound_states: Vec<NewSoundState>,
+    pub music: Vec<NewMusic>,
+    pub stingers: Vec<StingerRequest>,
     pub calls: Vec<NewCall>,
 }
 

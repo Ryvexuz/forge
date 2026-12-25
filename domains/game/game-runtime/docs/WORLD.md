@@ -121,7 +121,33 @@ it is.
 
 `Game::picture` lists what a frame shows and `Game::take_sounds` what starts, moves and stops, as
 plain data. [Show](../src/world/show.rs) hands the picture to `gpu::scene`,
-[Speaker](../src/world/speaker.rs) the sounds to `game-audio`. Not drawn yet, each with one warning
+[Speaker](../src/world/speaker.rs) the sounds to `game-audio`.
+
+### Sound banks, music, reverb zones and occlusion
+
+A level can list JSON sound banks (`asset main sound-bank "audio/main.bsbank"`). Every sound file
+referenced by a bank (in events, containers, music layers, stingers or bridges) must also be a
+`sound` asset of the level; missing or mismatched files are refused when the level loads.
+
+- **Level components:** `sound ASSET ...` plays a plain sound asset; `sound BANK event "name" ...`
+  (or `sound event_name ...` when the level has a sound bank) plays an event from a bank.
+  `reverb sphere R ...` or `reverb box X Y Z ...` defines an environmental reverb room picked up by
+  the listener.
+- **Scripts:** `audio.play` and `audio.post` accept either a sound asset or a bank event name,
+  optionally at a point (`at = vec`) or following an entity (`on = entity`), with initial `params`
+  and `state`. `audio.set_param` and `audio.set_state` drive parameter curves and switch containers;
+  `audio.stop(handle, fade)` stops with a fade in seconds; `audio.music`, `audio.stinger` and
+  `audio.stop_music` control interactive music; `audio.bus` and `audio.snapshot` adjust mixer buses.
+- **Occlusion:** `Speaker` casts physics rays from the listener to every 3D voice (skipping sensors
+  and the voice's own entity) and applies smooth attenuation and low-pass filtering when solid
+  geometry blocks line of sight.
+- **Replays and multiplayer:** Random containers draw from deterministic seeds derived from the game
+  seed (never the clock). Events started on the server reach every player with the same seed; a
+  steering player hears theirs immediately and not twice. Music is per computer unless the server
+  passes `everyone = true`. Late joiners receive ongoing loops (including looping bank events) and
+  server-wide music.
+
+Not drawn yet, each with one warning
 per level: textures of models, sky panoramas, and directional lights besides the sun. Screen texts
 have the characters of ASCII only. Nothing is drawn without a GPU.
 

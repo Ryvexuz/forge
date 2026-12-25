@@ -63,8 +63,8 @@ pub use engine::{AudioEngine, EngineConfig};
 pub use error::AudioError;
 pub use events::{
     AssetRequirement, ClipRef, ContainerNode, EVENT_FORMAT_VERSION, EventAsset, EventBank,
-    EventDef, EventInstanceId, EventParseError, EventParseLimits, EventSystem, LayerNode,
-    NamedConcurrencyGroup, ParamBinding, ParamCurve, ParamDef, ParamTarget,
+    EventDef, EventInstanceId, EventParseError, EventParseLimits, EventPlayOptions, EventSystem,
+    LayerNode, NamedConcurrencyGroup, ParamBinding, ParamCurve, ParamDef, ParamTarget,
 };
 pub use hrtf::{HRTF_TAPS, HrtfDataset, HrtfEntry};
 pub use limits::AudioLimits;

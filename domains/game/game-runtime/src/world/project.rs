@@ -11,6 +11,7 @@ use live_link::level_document::{
     Animation, Asset, AssetKind, Components, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity,
 };
 
+use super::bank::{LevelSoundBanks, SoundBank};
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
 use super::models::Model;
@@ -57,6 +58,8 @@ pub struct LoadedLevel {
     pub models: BTreeMap<String, Arc<Model>>,
     pub textures: BTreeMap<String, Vec<u8>>,
     pub sounds: BTreeMap<String, Vec<u8>>,
+    /// Sound banks parsed and checked against the level's sound assets.
+    pub banks: LevelSoundBanks,
     pub ground: Option<Ground>,
     /// Animation graphs, made ready for the models they are used with. By asset names, the graph
     /// first.
@@ -189,11 +192,13 @@ impl Project {
             models: BTreeMap::new(),
             textures: BTreeMap::new(),
             sounds: BTreeMap::new(),
+            banks: LevelSoundBanks::default(),
             ground: document.terrain.as_ref().map(Ground::new),
             graphs: BTreeMap::new(),
             document,
         };
         let mut graphs = BTreeMap::new();
+        let mut parsed_banks = BTreeMap::new();
         let document = &loaded.document;
         // One run shows everything that is wrong.
         let mut problems = Vec::new();
@@ -229,6 +234,12 @@ impl Project {
                     AssetKind::Sound => {
                         loaded.sounds.insert(asset_name, bytes);
                     }
+                    AssetKind::SoundBank => {
+                        let text = String::from_utf8(bytes);
+                        let text = text.map_err(|_| "is not UTF-8 text".to_owned())?;
+                        let bank = SoundBank::from_json(&text, asset, document)?;
+                        parsed_banks.insert(asset_name, Arc::new(bank));
+                    }
                     // Read by the models that name them.
                     AssetKind::Data => {}
                 }
@@ -241,12 +252,38 @@ impl Project {
                 ));
             }
         }
+        match LevelSoundBanks::merge(parsed_banks) {
+            Ok(merged) => loaded.banks = merged,
+            Err(error) => problems.push(format!("level `{name}`: {error}")),
+        }
         let nodes = document
             .prefabs
             .values()
             .flat_map(|prefab| prefab.nodes.values());
         let all = (loaded.entities.iter().map(|entity| &entity.components))
             .chain(nodes.map(|node| &node.components));
+        for parts in all.clone() {
+            let Some(sound) = &parts.sound else {
+                continue;
+            };
+            if let Some(event) = &sound.event {
+                if let Some(bank) = loaded.banks.banks.get(&sound.asset)
+                    && !bank.events.events.contains_key(event)
+                {
+                    problems.push(format!(
+                        "level `{name}`: sound bank `{}` has no event `{event}`",
+                        sound.asset
+                    ));
+                }
+            } else if !loaded.sounds.contains_key(&sound.asset)
+                && !loaded.banks.has_event(&sound.asset)
+            {
+                problems.push(format!(
+                    "level `{name}`: sound `{}` is neither a sound asset nor an event in any sound bank",
+                    sound.asset
+                ));
+            }
+        }
         for (graph, model) in all.filter_map(graph_of).collect::<BTreeSet<_>>() {
             // What is not there has been said already.
             let (Some(def), Some(on)) = (graphs.get(graph), loaded.models.get(model)) else {

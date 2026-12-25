@@ -7,6 +7,7 @@
 //!
 //! Steps have a fixed length, frames do not. What is drawn lies between the last two steps.
 
+mod bank;
 mod bodies;
 mod entities;
 mod game;
@@ -28,6 +29,7 @@ mod speaker;
 mod state;
 mod window;
 
+pub use bank::{LevelSoundBanks, SoundBank};
 pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};
 pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimNet, UdpLink};
