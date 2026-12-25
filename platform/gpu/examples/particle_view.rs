@@ -268,6 +268,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             }),
             &cloud,
         ),
+        (
+            "flipbook, lit",
+            Some(ParticleLook { soft: 0.0, ..puffy }),
+            &cloud,
+        ),
+        (
+            "flipbook, soft",
+            Some(ParticleLook { lit: 0.0, ..puffy }),
+            &cloud,
+        ),
         ("flipbook, lit and soft", Some(puffy), &cloud),
         ("large smoke", Some(puffy), &large),
     ];
@@ -279,9 +289,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             let batches = look.map(|look| batch(look, particles, ([0.0, 2.4, 0.0], 6.0)));
             let mut frame = Frame::new(camera, env);
             frame.particles = batches.as_slice();
+            // Two pictures without particles first. Left idle, a graphics card lowers its clock, and
+            // the ways could not be compared.
+            for _ in 0..2 {
+                scene.draw(&Frame::new(camera, env), SIZE.0, SIZE.1)?;
+            }
+            gpu::wait_idle(&scene.renderer().context().device);
+            scene.renderer_mut().take_gpu_times();
             let start = Instant::now();
             scene.draw(&frame, SIZE.0, SIZE.1)?;
             cpu.push(start.elapsed().as_secs_f64() * 1e3);
+            gpu::wait_idle(&scene.renderer().context().device);
             if let (Some(times), true) = (scene.renderer_mut().take_gpu_times(), step > 20) {
                 parts.push(times.total_ms);
             }
