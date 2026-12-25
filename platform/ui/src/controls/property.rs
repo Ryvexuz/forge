@@ -13,6 +13,7 @@ use egui::{
 use super::button::{Button, checkbox_with};
 use super::choice::choice;
 use super::color::{ColorSpec, LinearRgba, color_field};
+use super::drag;
 use super::number::{NumberField, NumberSpec, same};
 use super::search::{Entry, SearchList, fuzzy_match};
 use super::slider::slider;
@@ -23,8 +24,9 @@ use super::{
 use crate::Icon;
 use crate::theme::{Palette, RADIUS, body, body_medium, size, small, space};
 
-/// An asset that is dragged over the interface. Asset browsers set it as the
-/// drag payload, see [`egui::Response::dnd_set_drag_payload`].
+/// An asset that is dragged over the interface. Asset browsers give a list of
+/// them to [`drag::carry`], which also works from one window to another and with
+/// the keyboard. A slot takes [`egui::Response::dnd_set_drag_payload`] as well.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetDrag {
     /// What sort of asset it is, such as `texture`.
@@ -528,13 +530,25 @@ fn asset_slot(
 
     let mut new: Option<Option<String>> = None;
     let dragged = DragAndDrop::payload::<AssetDrag>(ui.ctx());
-    let fits = enabled && dragged.is_some_and(|asset| asset.kind == spec.kind);
-    let over = response.contains_pointer();
+    let mut fits = enabled && dragged.is_some_and(|asset| asset.kind == spec.kind);
+    let mut over = fits && response.contains_pointer();
     if fits && let Some(asset) = response.dnd_release_payload::<AssetDrag>() {
         new = Some(Some(asset.path.clone()));
     }
+    // Of several assets, the first one that fits.
+    let fitting = |carried: &drag::Carried| {
+        let assets = carried.items::<AssetDrag>()?;
+        assets.iter().find(|asset| asset.kind == spec.kind).cloned()
+    };
+    fits |= enabled && drag::carried(ui.ctx()).is_some_and(|it| fitting(&it).is_some());
+    if let Some(held) = drag::quietly_over(ui, &response, |it| fitting(it).is_some()) {
+        over = true;
+        if held.dropped {
+            new = fitting(&held.carried).map(|asset| Some(asset.path));
+        }
+    }
 
-    let outline = if fits && over {
+    let outline = if over {
         Stroke::new(2.0, p.focus)
     } else if fits {
         Stroke::new(1.0, p.focus)

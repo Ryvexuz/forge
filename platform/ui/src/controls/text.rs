@@ -1,15 +1,21 @@
 //! One-line text entry.
 
-use egui::text::CCursorRange;
-use egui::{FontId, Id, Key, Margin, Response, Stroke, StrokeKind, TextEdit, Ui, vec2};
+use egui::TextBuffer as _;
+use egui::text::{CCursorRange, CharIndex};
+use egui::{
+    FontId, Id, Key, Margin, PointerButton, Response, Stroke, StrokeKind, TextEdit, Ui, vec2,
+};
 
 use super::{Edit, Outcome, focus_ring, load, store};
 use crate::Icon;
+use crate::input::{middle_click_paste, offer_selection};
 use crate::theme::{Palette, RADIUS, body, mono, size};
 
 /// A text field. Typing is one change: it begins with the first keystroke and
 /// is committed by Enter or by leaving the field. Escape brings the old text
 /// back.
+///
+/// On Linux, selected text can be pasted anywhere with the middle mouse button.
 #[must_use = "show it with .show(ui, text)"]
 pub struct TextField<'a> {
     name: &'a str,
@@ -19,12 +25,15 @@ pub struct TextField<'a> {
     font: FontId,
     invalid: Option<&'a str>,
     id: Option<Id>,
+    keep_tab: bool,
 }
 
 #[derive(Clone, Default)]
 struct State {
     /// The text from before the first keystroke, while typing.
     original: Option<String>,
+    /// The selection that was last offered to a middle click.
+    offered: std::ops::Range<CharIndex>,
 }
 
 impl<'a> TextField<'a> {
@@ -37,6 +46,7 @@ impl<'a> TextField<'a> {
             font: body(),
             invalid: None,
             id: None,
+            keep_tab: false,
         }
     }
 
@@ -74,11 +84,17 @@ impl<'a> TextField<'a> {
         self
     }
 
+    /// Tab does not leave the field. Whoever shows it takes the key.
+    pub(crate) fn keep_tab(mut self) -> Self {
+        self.keep_tab = true;
+        self
+    }
+
     pub fn show(self, ui: &mut Ui, text: &mut String) -> Outcome {
         let id = self.id.unwrap_or_else(|| ui.next_auto_id());
         let mut state: State = load(ui, id);
         let before = text.clone();
-        let response = field(ui, id, text, &self);
+        let response = field(ui, id, text, &self, &mut state.offered);
         let mut edit = Edit::NONE;
 
         if response.changed() && *text != before {
@@ -103,7 +119,13 @@ impl<'a> TextField<'a> {
     }
 }
 
-fn field(ui: &mut Ui, id: Id, text: &mut String, field: &TextField<'_>) -> Response {
+fn field(
+    ui: &mut Ui,
+    id: Id,
+    text: &mut String,
+    field: &TextField<'_>,
+    offered: &mut std::ops::Range<CharIndex>,
+) -> Response {
     let p = Palette::of(ui);
     let width = field.width.unwrap_or_else(|| ui.available_width());
     let height = size::CONTROL;
@@ -115,27 +137,56 @@ fn field(ui: &mut Ui, id: Id, text: &mut String, field: &TextField<'_>) -> Respo
     } else {
         p.text_disabled
     };
-    let response = ui.add(
-        TextEdit::singleline(text)
-            .id(id)
-            .font(field.font.clone())
-            .text_color(color)
-            .hint_text(egui::RichText::new(field.hint).color(p.text_weak))
-            .desired_width(width)
-            .min_size(vec2(0.0, height))
-            .align(egui::Align2::LEFT_CENTER)
-            .frame(
-                egui::Frame::new()
-                    .fill(if ui.is_enabled() { p.field } else { p.panel })
-                    .corner_radius(RADIUS)
-                    .inner_margin(Margin {
-                        left,
-                        right: 6,
-                        top: vertical,
-                        bottom: vertical,
-                    }),
-            ),
-    );
+    let mut shown = TextEdit::singleline(text)
+        .id(id)
+        .font(field.font.clone())
+        .text_color(color)
+        .hint_text(egui::RichText::new(field.hint).color(p.text_weak))
+        .desired_width(width)
+        .lock_focus(field.keep_tab)
+        .min_size(vec2(0.0, height))
+        .align(egui::Align2::LEFT_CENTER)
+        .frame(
+            egui::Frame::new()
+                .fill(if ui.is_enabled() { p.field } else { p.panel })
+                .corner_radius(RADIUS)
+                .inner_margin(Margin {
+                    left,
+                    right: 6,
+                    top: vertical,
+                    bottom: vertical,
+                }),
+        )
+        .show(ui);
+    let mut response = shown.response.response.clone();
+    if response.contains_pointer()
+        && ui.is_enabled()
+        && ui.input(|input| input.pointer.button_pressed(PointerButton::Middle))
+        && let Some(paste) = middle_click_paste(ui.ctx())
+        && let Some(pos) = response.interact_pointer_pos().or(response.hover_pos())
+    {
+        let paste = paste.replace(['\n', '\r'], " ");
+        let caret = shown.galley.cursor_from_pos(pos - shown.galley_pos);
+        let after = caret + text.insert_text(&paste, caret.index);
+        shown
+            .state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(after)));
+        shown.state.store(ui.ctx(), id);
+        response.request_focus();
+        response.mark_changed();
+    }
+    // What is selected goes to the middle button once the selection stands.
+    let selected = shown
+        .cursor_range
+        .map(|range| range.as_sorted_char_range())
+        .unwrap_or_default();
+    if selected != *offered && !ui.input(|input| input.pointer.any_down()) {
+        if !selected.is_empty() {
+            offer_selection(ui.ctx(), text.char_range(selected.clone()).to_owned());
+        }
+        *offered = selected;
+    }
     let response = response.accessible_name(field.name);
     let rect = response.rect;
     if ui.is_rect_visible(rect) {

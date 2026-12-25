@@ -28,13 +28,13 @@ use std::time::{Duration, Instant};
 use egui::{
     Context, DeferredViewportUiCallback, Event, FullOutput, ImmediateViewport, OutputCommand, Pos2,
     RawInput, Rect, Ui, ViewportBuilder, ViewportClass, ViewportCommand, ViewportEvent, ViewportId,
-    ViewportInfo, vec2,
+    ViewportInfo, WindowLevel, vec2,
 };
 use window_input::events::EventKind;
 use window_input::ui_window::{UiWindow, UiWindowOptions, Waker};
 
 use crate::access::{ScreenReader, WindowPlace};
-use crate::input::{InputTranslator, apply_output};
+use crate::input::{InputTranslator, apply_output, take_offer};
 use crate::output::Tessellated;
 use crate::theme::Theme;
 
@@ -82,6 +82,9 @@ pub struct Options {
     pub theme: Theme,
     /// Connects to the screen reader. Turned off in tests.
     pub screen_reader: bool,
+    /// Uses window positions where the system tells them. Turned off, windows
+    /// behave as on Wayland. For tests.
+    pub window_positions: bool,
     /// Never draws more often than this, whatever asks for it.
     pub most_frames_per_second: f64,
 }
@@ -92,6 +95,7 @@ impl Default for Options {
             window: UiWindowOptions::default(),
             theme: Theme::Dark,
             screen_reader: true,
+            window_positions: true,
             most_frames_per_second: 120.0,
         }
     }
@@ -148,9 +152,21 @@ struct OpenWindow {
     closing: bool,
     shown: bool,
     visible: bool,
+    has_position: bool,
 }
 
-struct Shared<S> {
+/// A mouse button that was let go outside its window.
+struct Held {
+    window: ViewportId,
+    release: EventKind,
+    until: Instant,
+}
+
+/// Wayland tells the next window about the pointer only after the button was
+/// let go. A drag across windows waits this long for it.
+const HANDOVER: Duration = Duration::from_millis(80);
+
+struct Shared<S: Screens> {
     // Before the windows, which it draws into: fields go away in this order.
     screens: S,
     windows: HashMap<ViewportId, OpenWindow>,
@@ -163,11 +179,30 @@ struct Shared<S> {
     /// A failure inside an immediate window, reported by the next step.
     failed: Option<String>,
     recovery: Recovery,
+    /// The windows by when they had the keyboard, the latest last.
+    front: Vec<ViewportId>,
+    /// The window another one's drag is over.
+    guest: Option<ViewportId>,
+    held: Option<Held>,
+}
+
+impl<S: Screens> Drop for Shared<S> {
+    fn drop(&mut self) {
+        // The others belong to the main window, so they go first.
+        let others: Vec<ViewportId> = self.windows.keys().copied().collect();
+        for id in others {
+            if id != ViewportId::ROOT {
+                self.screens.close(id);
+                self.windows.remove(&id);
+            }
+        }
+        self.screens.close(ViewportId::ROOT);
+    }
 }
 
 /// Runs an interface in one or more windows. Create and use it on the main
 /// thread.
-pub struct Runner<S> {
+pub struct Runner<S: Screens> {
     ctx: Context,
     shared: Rc<RefCell<Shared<S>>>,
     alarms: Arc<Alarms>,
@@ -191,6 +226,9 @@ impl<S: Screens + 'static> Runner<S> {
             problems: Vec::new(),
             failed: None,
             recovery: Recovery::default(),
+            front: Vec::new(),
+            guest: None,
+            held: None,
         };
         let builder = ViewportBuilder::default().with_title(title);
         shared.open(ViewportId::ROOT, ViewportId::ROOT, builder, options.window)?;
@@ -242,9 +280,7 @@ impl<S: Screens + 'static> Runner<S> {
 
     /// Adds an event as if it came from the window, to play back a recording.
     pub fn play(&mut self, id: ViewportId, event: &EventKind) {
-        if let Some(open) = self.shared.borrow_mut().windows.get_mut(&id) {
-            open.input.event(event, &mut open.window);
-        }
+        self.shared.borrow_mut().take_event(id, event);
     }
 
     /// What the application should do, such as open a link.
@@ -333,7 +369,7 @@ impl<S: Screens + 'static> Runner<S> {
         let next = shared
             .windows
             .iter()
-            .filter(|(_, open)| !open.window.is_minimised())
+            .filter(|(_, open)| !open.is_hidden())
             .filter_map(|(&id, _)| self.alarms.get(id))
             .min();
         let timeout = next.map_or(Duration::from_secs(1), |next| {
@@ -371,6 +407,21 @@ impl<S: Screens> Shared<S> {
             ..options
         };
         let window = UiWindow::open(&title, hidden)?;
+        if let Some(main) = self.windows.get(&ViewportId::ROOT) {
+            window.set_owner(&main.window);
+        }
+        if let Some(position) = builder.position {
+            // The scale is that of the screen it opened on.
+            let position = position * window.scale();
+            window.set_position(position.x.round() as i32, position.y.round() as i32);
+        }
+        if builder.fullscreen == Some(true) {
+            window.set_full_screen(true);
+        }
+        if builder.window_level == Some(WindowLevel::AlwaysOnTop) {
+            // Not every desktop allows it, and the window is useful without.
+            self.problems.extend(window.set_always_on_top(true).err());
+        }
         self.screens.open(id, &window)?;
         let reader = self
             .options
@@ -389,6 +440,7 @@ impl<S: Screens> Shared<S> {
                 closing: false,
                 shown: false,
                 visible: options.visible,
+                has_position: self.options.window_positions,
             },
         );
         self.alarms.set(id, Instant::now());
@@ -400,17 +452,28 @@ impl<S: Screens> Shared<S> {
     fn take_events(&mut self) -> Vec<ViewportId> {
         let now = Instant::now();
         let mut due = HashSet::new();
-        for (&id, open) in &mut self.windows {
-            for event in open.window.pump() {
-                open.input.event(&event.kind, &mut open.window);
+        let ids: Vec<ViewportId> = self.windows.keys().copied().collect();
+        for &id in &ids {
+            let Some(open) = self.windows.get_mut(&id) else {
+                continue;
+            };
+            if open.window.has_focus() && self.front.last() != Some(&id) {
+                self.front.retain(|known| *known != id);
+                self.front.push(id);
             }
+            for event in open.window.pump() {
+                self.take_event(id, &event.kind);
+            }
+        }
+        self.hand_over(now);
+        for (&id, open) in &mut self.windows {
             let asked = open.reader.as_ref().is_some_and(ScreenReader::has_requests)
                 || open.reader.as_ref().is_some_and(|reader| {
                     // It has just begun to listen and waits for the first tree.
                     reader.is_active() && !open.input.reader_was_active
                 });
             let alarm = self.alarms.get(id).is_some_and(|at| at <= now);
-            let hidden = open.shown && open.window.is_minimised();
+            let hidden = open.shown && open.is_hidden();
             if (open.input.has_news() || asked || alarm) && !hidden {
                 due.insert(id);
             }
@@ -479,13 +542,132 @@ impl<S: Screens> Shared<S> {
         Ok(true)
     }
 
+    /// Passes an event on to its window. A drag that leaves the window is
+    /// passed on to the window it is over, too.
+    fn take_event(&mut self, id: ViewportId, event: &EventKind) {
+        // What comes after the release must not overtake it.
+        let waits = self.held.as_ref().is_some_and(|held| held.window == id);
+        if waits && *event != EventKind::PointerLeft {
+            self.let_go();
+        }
+        let several = self.windows.len() > 1;
+        let Some(open) = self.windows.get_mut(&id) else {
+            return;
+        };
+        if let &EventKind::MouseButton {
+            down: false, x, y, ..
+        } = event
+            && several
+            && open.input.is_dragging()
+            && open.input.is_outside(x, y)
+            && open.position().is_none()
+            && self.under_pointer(id).is_none()
+        {
+            let until = Instant::now() + HANDOVER;
+            self.held = Some(Held {
+                window: id,
+                release: event.clone(),
+                until,
+            });
+            self.alarms.set(id, until);
+            return;
+        }
+        self.pass_on(id, event);
+    }
+
+    /// The window besides `id` that has the pointer.
+    fn under_pointer(&self, id: ViewportId) -> Option<ViewportId> {
+        let mut others = self.windows.iter().filter(|(other, _)| **other != id);
+        others
+            .find(|(_, open)| open.input.pointer().0)
+            .map(|(&other, _)| other)
+    }
+
+    /// Ends the wait for another window once that has the pointer, or when
+    /// there seems to be none.
+    fn hand_over(&mut self, now: Instant) {
+        if let Some(held) = &self.held
+            && (held.until <= now || self.under_pointer(held.window).is_some())
+        {
+            self.let_go();
+        }
+    }
+
+    fn let_go(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.pass_on(held.window, &held.release);
+        }
+    }
+
+    fn pass_on(&mut self, id: ViewportId, event: &EventKind) {
+        let Some(open) = self.windows.get_mut(&id) else {
+            return;
+        };
+        let was_dragging = open.input.is_dragging();
+        open.input.event(event, &mut open.window);
+        let (x, y, button) = match *event {
+            EventKind::MouseMove { x, y } => (x, y, None),
+            EventKind::MouseButton { button, down, x, y } if !down => (x, y, Some(button)),
+            _ => return,
+        };
+        let outside = open.input.is_outside(x, y);
+        let position = open.position();
+        let guest = if !was_dragging || !outside {
+            None
+        } else if let Some((left, top)) = position {
+            self.window_at(id, left + x, top + y)
+        } else {
+            self.under_pointer(id).map(|other| {
+                let at = self.windows[&other].input.pointer().1;
+                (other, at)
+            })
+        };
+        let before = self.guest.take();
+        if let Some(before) = before
+            && guest.is_none_or(|(id, _)| id != before)
+            && let Some(open) = self.windows.get_mut(&before)
+        {
+            open.input.event(&EventKind::PointerLeft, &mut open.window);
+        }
+        let Some((other, (x, y))) = guest else {
+            return;
+        };
+        let Some(open) = self.windows.get_mut(&other) else {
+            return;
+        };
+        open.input
+            .event(&EventKind::MouseMove { x, y }, &mut open.window);
+        if let Some(button) = button {
+            let down = false;
+            let release = EventKind::MouseButton { button, down, x, y };
+            open.input.event(&release, &mut open.window);
+        } else {
+            self.guest = Some(other);
+        }
+    }
+
+    /// The window at a place on the screen, and that place inside it.
+    fn window_at(&self, except: ViewportId, x: i32, y: i32) -> Option<(ViewportId, (i32, i32))> {
+        let recent = |id: &ViewportId| self.front.iter().position(|known| known == id);
+        self.windows
+            .iter()
+            .filter(|(id, open)| **id != except && open.shown && !open.window.is_minimised())
+            .filter_map(|(&id, open)| {
+                let (left, top) = open.position()?;
+                let at = (x - left, y - top);
+                (!open.input.is_outside(at.0, at.1)).then_some((id, at))
+            })
+            // The main window is below those that belong to it.
+            .max_by_key(|(id, _)| (*id != ViewportId::ROOT, recent(id)))
+    }
+
     /// What egui knows about every window.
     fn info(&self) -> egui::ViewportIdMap<ViewportInfo> {
         self.windows
             .iter()
             .map(|(&id, open)| {
                 let scale = open.input.scale();
-                let area = open.window.position().map(|(x, y)| {
+                let area = open.position().map(|(x, y)| {
                     let (width, height) = open.input.size();
                     Rect::from_min_size(
                         Pos2::new(x as f32, y as f32) / scale,
@@ -499,6 +681,8 @@ impl<S: Screens> Shared<S> {
                     inner_rect: area,
                     focused: Some(open.window.has_focus()),
                     minimized: Some(open.window.is_minimised()),
+                    fullscreen: Some(open.window.is_full_screen()),
+                    occluded: Some(open.window.is_covered()),
                     ..ViewportInfo::default()
                 };
                 (id, info)
@@ -554,7 +738,8 @@ impl<S: Screens> Shared<S> {
         };
         let (width, height) = open.input.size();
         let mut again = false;
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || open.shown && open.is_hidden() {
+            // Waiting for the screen would take forever for some of these.
             self.screens.skip(frame);
         } else {
             again = !self
@@ -576,6 +761,9 @@ impl<S: Screens> Shared<S> {
         let scale = open.input.pixels_per_point();
         let platform = &mut output.platform_output;
         let applied = apply_output(&mut open.window, scale, platform, inside);
+        if let Some(text) = take_offer(ctx) {
+            open.window.set_selected_text(&text);
+        }
         self.commands.extend(applied.commands);
         self.problems.extend(applied.problems);
         if let Some(reader) = &mut open.reader {
@@ -613,7 +801,7 @@ impl<S: Screens> Shared<S> {
                     commands = open.builder.patch(viewport.builder).0;
                 }
                 for command in commands.into_iter().chain(viewport.commands) {
-                    open.command(command);
+                    self.problems.extend(open.command(command).err());
                 }
             }
         }
@@ -626,6 +814,7 @@ impl<S: Screens> Shared<S> {
         for id in gone {
             self.screens.close(id);
             self.windows.remove(&id);
+            self.front.retain(|known| *known != id);
             self.alarms.clear(id);
         }
         Ok(self.windows.get(&id).is_none_or(|open| !open.closing))
@@ -633,7 +822,17 @@ impl<S: Screens> Shared<S> {
 }
 
 impl OpenWindow {
-    fn command(&mut self, command: ViewportCommand) {
+    /// Whether drawing is a waste, because nobody can see it.
+    fn is_hidden(&self) -> bool {
+        self.window.is_minimised() || self.window.is_covered()
+    }
+
+    /// Where its content starts on the screen, if the system tells.
+    fn position(&self) -> Option<(i32, i32)> {
+        self.window.position().filter(|_| self.has_position)
+    }
+
+    fn command(&mut self, command: ViewportCommand) -> Result<(), String> {
         match command {
             ViewportCommand::Title(title) => {
                 self.window.set_title(&title);
@@ -655,10 +854,16 @@ impl OpenWindow {
             // Asked about in the next frame, like a click on the title bar.
             ViewportCommand::Close => self.input.request_close(),
             ViewportCommand::CancelClose => self.closing = false,
-            // The rest is for title bars drawn by the application, full screen
-            // and always-on-top windows, which `UiWindow` does not have.
+            ViewportCommand::Fullscreen(on) => self.window.set_full_screen(on),
+            ViewportCommand::WindowLevel(level) => {
+                let on = level == WindowLevel::AlwaysOnTop;
+                return self.window.set_always_on_top(on);
+            }
+            // The rest is for title bars drawn by the application, which
+            // `UiWindow` does not have.
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -674,9 +879,8 @@ fn window_options(builder: &ViewportBuilder) -> UiWindowOptions {
     UiWindowOptions {
         size,
         min_size: builder.min_inner_size.map_or(small, whole),
-        position: builder
-            .position
-            .map(|pos| (pos.x.round() as i32, pos.y.round() as i32)),
+        // Set once the window has a scale.
+        position: None,
         visible: builder.visible.unwrap_or(true),
     }
 }

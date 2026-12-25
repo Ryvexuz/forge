@@ -1,304 +1,72 @@
-//! Panels in tabs and splits that people arrange themselves.
+//! Panels in tabs and splits that people arrange themselves, in one window or
+//! in several.
 //!
 //! A [`Dock`] knows its panels by name, such as `"viewport"`. What they are
 //! called and what they show comes from [`DockContent`]. The arrangement is a
 //! plain [`Layout`], which saves to readable JSON and comes back exactly.
 //!
-//! With the pointer: drag a tab to move it, drag it to an edge to split, drag
-//! the line between two panels to resize them, double click it to make them
-//! equal, click a tab with the middle button to close it. With the keyboard:
+//! With the pointer: drag a tab to move it, drag it to an edge to split, drag it
+//! out of the window to give it a window of its own, drag the line between two
+//! panels to resize them, double click it to make them equal, click a tab with
+//! the middle button to close it, or with the right one for a menu. A tab from
+//! another window can be dragged back, or goes back to its old place with the
+//! button in its tab bar. With the keyboard:
 //!
 //! | Key | |
 //! |---|---|
 //! | Ctrl+Tab, Ctrl+Shift+Tab | next and previous tab of this group |
-//! | F6, Shift+F6 | next and previous group |
+//! | F6, Shift+F6 | next and previous group, in all windows |
 //! | Ctrl+Alt+arrow | move the tab to a new group on that side, or join the one there |
+//! | Ctrl+Alt+Enter | move the panel to a window of its own, or back |
 //! | arrows on a tab | the tab next to it |
 //! | Delete on a tab | close it |
+//! | Shift+F10 on a tab | its menu |
 //! | arrows on a line between panels | move it |
+//!
+//! On Wayland no program knows where its windows are. There the new window
+//! appears where the desktop puts it, and a tab that is dragged onto another
+//! window shows where it goes only after the drop.
 
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
 
 use egui::accesskit::Role;
 use egui::style::ScrollAnimation;
 use egui::{
-    CursorIcon, HighlightState, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui, UiBuilder,
+    Context, CursorIcon, HighlightState, Id, Key, LayerId, Modifiers, Painter, Pos2, Rect,
+    Response, Sense, Stroke, Ui, UiBuilder, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
     Visuals, WidgetInfo, WidgetText, pos2, vec2,
 };
 use egui_tiles::{
-    Behavior, Container, Linear, LinearDir, SimplificationOptions, TabState, Tabs, Tile, TileId,
-    Tiles, UiResponse,
+    Behavior, Container, LinearDir, SimplificationOptions, TabState, Tabs, Tile, TileId, Tiles,
+    UiResponse,
 };
 use serde::{Deserialize, Serialize};
 
+use super::button::Button;
+use super::menu::{MenuEntry, context_menu};
 use super::{describe, elided, focus_ring, keep_keys, take_key, text_at};
-use crate::theme::{Palette, body, size, space};
-use crate::{Edit, Icon};
+use crate::theme::{Palette, body, size, small, space};
+use crate::{Command, CommandSet, Edit, Icon, Shortcut};
 
-/// How panels are arranged. This is what gets saved.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Layout {
-    /// Panels on top of each other, one of them showing.
-    Tabs {
-        panels: Vec<String>,
-        #[serde(default)]
-        active: usize,
-    },
-    /// Next to each other, from left to right.
-    Row(Vec<Part>),
-    /// Below each other.
-    Column(Vec<Part>),
-}
+mod layout;
 
-/// One part of a row or column. Shares are relative to the other parts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Part {
-    pub share: f32,
-    pub layout: Layout,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side {
-    Left,
-    Right,
-    Above,
-    Below,
-}
+use layout::{Home, tile_of};
+pub use layout::{Layout, Part, Side, Window};
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
     format: String,
     version: u32,
     layout: Option<Layout>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    windows: Vec<Window>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    homes: Vec<Home>,
 }
 
 const FORMAT: &str = "studio dock layout";
 const VERSION: u32 = 1;
-/// Far more than anyone arranges, but a damaged file could hold anything.
-const DEEPEST: usize = 32;
-
-impl Layout {
-    /// Panels in one group. The first one shows.
-    pub fn tabs<'a>(panels: impl IntoIterator<Item = &'a str>) -> Self {
-        Self::Tabs {
-            panels: panels.into_iter().map(str::to_owned).collect(),
-            active: 0,
-        }
-    }
-
-    pub fn row(parts: impl IntoIterator<Item = (f32, Self)>) -> Self {
-        Self::Row(parts.into_iter().map(Part::from).collect())
-    }
-
-    pub fn column(parts: impl IntoIterator<Item = (f32, Self)>) -> Self {
-        Self::Column(parts.into_iter().map(Part::from).collect())
-    }
-
-    /// All panels, in reading order.
-    pub fn panels(&self) -> Vec<&str> {
-        match self {
-            Self::Tabs { panels, .. } => panels.iter().map(String::as_str).collect(),
-            Self::Row(parts) | Self::Column(parts) => {
-                parts.iter().flat_map(|part| part.layout.panels()).collect()
-            }
-        }
-    }
-
-    /// Keeps the panels `keep` agrees to, and leaves out groups that end up
-    /// empty.
-    fn filtered(self, keep: &mut dyn FnMut(&str) -> bool, depth: usize) -> Option<Self> {
-        if depth > DEEPEST {
-            return None;
-        }
-        let parts = |parts: Vec<Part>, keep: &mut dyn FnMut(&str) -> bool| -> Vec<Part> {
-            parts
-                .into_iter()
-                .filter_map(|part| {
-                    let valid = part.share.is_finite() && part.share > 0.0;
-                    Some(Part {
-                        share: if valid { part.share } else { 1.0 },
-                        layout: part.layout.filtered(keep, depth + 1)?,
-                    })
-                })
-                .collect()
-        };
-        match self {
-            Self::Tabs { panels, active } => {
-                let showing = panels.get(active).cloned();
-                let panels: Vec<_> = panels.into_iter().filter(|panel| keep(panel)).collect();
-                let active = panels
-                    .iter()
-                    .position(|panel| Some(panel) == showing.as_ref())
-                    .unwrap_or(0);
-                (!panels.is_empty()).then_some(Self::Tabs { panels, active })
-            }
-            Self::Row(list) => Self::joined(parts(list, keep), Self::Row),
-            Self::Column(list) => Self::joined(parts(list, keep), Self::Column),
-        }
-    }
-
-    fn joined(mut parts: Vec<Part>, join: fn(Vec<Part>) -> Self) -> Option<Self> {
-        match parts.len() {
-            0 => None,
-            1 => parts.pop().map(|part| part.layout),
-            _ => Some(join(parts)),
-        }
-    }
-
-    /// Puts `new` next to the group that holds `panel`.
-    fn split(&mut self, panel: &str, new: Self, side: Side) -> bool {
-        if let Self::Tabs { panels, .. } = self {
-            if !panels.iter().any(|p| p == panel) {
-                return false;
-            }
-            let old = std::mem::replace(self, Self::Row(Vec::new()));
-            let mut parts = vec![Part::from((1.0, old)), Part::from((1.0, new))];
-            if matches!(side, Side::Left | Side::Above) {
-                parts.reverse();
-            }
-            *self = match side {
-                Side::Left | Side::Right => Self::Row(parts),
-                Side::Above | Side::Below => Self::Column(parts),
-            };
-            return true;
-        }
-        let row = matches!(self, Self::Row(_));
-        let (Self::Row(parts) | Self::Column(parts)) = self else {
-            return false;
-        };
-        let Some(at) = parts
-            .iter()
-            .position(|part| part.layout.panels().contains(&panel))
-        else {
-            return false;
-        };
-        let along = row == matches!(side, Side::Left | Side::Right);
-        if along && matches!(parts[at].layout, Self::Tabs { .. }) {
-            // The two halve the space the group had.
-            parts[at].share /= 2.0;
-            let part = Part::from((parts[at].share, new));
-            let after = matches!(side, Side::Right | Side::Below);
-            parts.insert(at + usize::from(after), part);
-            return true;
-        }
-        parts[at].layout.split(panel, new, side)
-    }
-
-    /// The panel that shows in the group with `panel`, and that group's size.
-    fn group(&self, panel: &str) -> Option<&Vec<String>> {
-        match self {
-            Self::Tabs { panels, .. } => panels.iter().any(|p| p == panel).then_some(panels),
-            Self::Row(parts) | Self::Column(parts) => {
-                parts.iter().find_map(|part| part.layout.group(panel))
-            }
-        }
-    }
-
-    /// Adds `new` as the showing tab of the group with `panel`.
-    fn join(&mut self, panel: &str, new: &str) -> bool {
-        match self {
-            Self::Tabs { panels, active } => {
-                let found = panels.iter().any(|p| p == panel);
-                if found {
-                    panels.push(new.to_owned());
-                    *active = panels.len() - 1;
-                }
-                found
-            }
-            Self::Row(parts) | Self::Column(parts) => {
-                parts.iter_mut().any(|part| part.layout.join(panel, new))
-            }
-        }
-    }
-
-    fn build(&self, tiles: &mut Tiles<String>) -> TileId {
-        match self {
-            Self::Tabs { panels, active } => {
-                let children: Vec<TileId> = panels
-                    .iter()
-                    .map(|panel| {
-                        let id = tile_of(panel);
-                        tiles.insert(id, Tile::Pane(panel.clone()));
-                        id
-                    })
-                    .collect();
-                let mut tabs = Tabs::new(children);
-                tabs.active = tabs.children.get(*active).copied();
-                tiles.insert_container(tabs)
-            }
-            Self::Row(parts) | Self::Column(parts) => {
-                let children: Vec<TileId> =
-                    parts.iter().map(|part| part.layout.build(tiles)).collect();
-                let dir = if matches!(self, Self::Row(_)) {
-                    LinearDir::Horizontal
-                } else {
-                    LinearDir::Vertical
-                };
-                let mut linear = Linear::new(dir, children.clone());
-                for (id, part) in children.into_iter().zip(parts) {
-                    linear.shares.set_share(id, part.share);
-                }
-                tiles.insert_container(linear)
-            }
-        }
-    }
-
-    fn read(tiles: &Tiles<String>, id: TileId) -> Option<Self> {
-        match tiles.get(id)? {
-            Tile::Pane(panel) => Some(Self::tabs([panel.as_str()])),
-            Tile::Container(Container::Tabs(tabs)) => {
-                let mut panels = Vec::new();
-                let mut active = 0;
-                for &child in &tabs.children {
-                    // `simplification_options` keeps everything but panels
-                    // out of tabs.
-                    if let Some(panel) = tiles.get_pane(&child) {
-                        if tabs.active == Some(child) {
-                            active = panels.len();
-                        }
-                        panels.push(panel.clone());
-                    }
-                }
-                Some(Self::Tabs { panels, active })
-            }
-            Tile::Container(Container::Linear(linear)) => {
-                let parts = linear
-                    .children
-                    .iter()
-                    .filter_map(|&child| {
-                        Some(Part {
-                            share: linear.shares[child],
-                            layout: Self::read(tiles, child)?,
-                        })
-                    })
-                    .collect();
-                Some(match linear.dir {
-                    LinearDir::Horizontal => Self::Row(parts),
-                    LinearDir::Vertical => Self::Column(parts),
-                })
-            }
-            // Never made here, and nothing a person does makes one.
-            Tile::Container(Container::Grid(_)) => None,
-        }
-    }
-}
-
-impl From<(f32, Layout)> for Part {
-    fn from((share, layout): (f32, Layout)) -> Self {
-        Self { share, layout }
-    }
-}
-
-/// The same panel always gets the same tile, so the keyboard stays on it when
-/// the arrangement changes.
-fn tile_of(panel: &str) -> TileId {
-    let mut hasher = std::hash::DefaultHasher::new();
-    panel.hash(&mut hasher);
-    TileId((hasher.finish() >> 2) | (1 << 61))
-}
 
 /// What the panels are called and show.
 pub trait DockContent {
@@ -317,136 +85,63 @@ pub trait DockContent {
     }
 }
 
-/// The arrangement of panels in one window.
-pub struct Dock {
+/// The panels of one window.
+struct Place {
     tree: egui_tiles::Tree<String>,
-    /// The panel the person works in.
-    active: Option<String>,
-    editing: bool,
-    /// Brings the keyboard to this panel's tab in the next frame.
-    focus: Option<String>,
     /// The active panel whose tab was scrolled into view.
     in_view: Option<String>,
+    /// Where it was drawn last, in points of its window.
+    area: Rect,
+    layer: LayerId,
+    /// How large the panels were that showed last, with their tab bar.
+    sizes: Vec<(String, Vec2)>,
 }
 
-/// What happened in the dock in this frame.
-pub struct DockOutput {
-    /// Changes of the arrangement. Dragging a line is one change.
-    pub edit: Edit,
-    /// Panels the person closed.
-    pub closed: Vec<String>,
-}
-
-impl Dock {
-    pub fn new(name: &str, layout: Layout) -> Self {
-        let mut dock = Self {
-            tree: egui_tiles::Tree::empty(Id::unique(("dock", name))),
-            active: None,
-            editing: false,
-            focus: None,
+impl Place {
+    fn new(id: Id) -> Self {
+        Self {
+            tree: egui_tiles::Tree::empty(id),
             in_view: None,
-        };
-        dock.set_layout(layout);
-        dock
+            area: Rect::NOTHING,
+            layer: LayerId::background(),
+            sizes: Vec::new(),
+        }
     }
 
-    /// The arrangement now. `None` when every panel is closed.
-    pub fn layout(&self) -> Option<Layout> {
+    fn layout(&self) -> Option<Layout> {
         Layout::read(&self.tree.tiles, self.tree.root?)
     }
 
-    /// Replaces the arrangement. A panel that is named twice shows once.
-    pub fn set_layout(&mut self, layout: Layout) {
-        self.set(Some(layout), &|_| true);
-    }
-
-    fn set(&mut self, layout: Option<Layout>, known: &dyn Fn(&str) -> bool) {
-        let mut seen = HashSet::new();
-        let layout = layout.and_then(|layout| {
-            layout.filtered(
-                &mut |panel| known(panel) && seen.insert(panel.to_owned()),
-                0,
-            )
-        });
+    fn set(&mut self, layout: Option<Layout>) {
         let mut tiles = Tiles::default();
         self.tree.root = layout.map(|layout| layout.build(&mut tiles));
         self.tree.tiles = tiles;
         self.tree.simplify(&SIMPLIFY);
+        // Its tab can be out of sight in the new place.
+        self.in_view = None;
     }
 
-    /// The arrangement as JSON text.
-    pub fn save(&self) -> String {
-        let saved = Saved {
-            format: FORMAT.to_owned(),
-            version: VERSION,
-            layout: self.layout(),
-        };
-        serde_json::to_string_pretty(&saved).expect("names and numbers can always be written")
-    }
-
-    /// Brings back a saved arrangement. Panels `known` does not agree to are
-    /// left out, such as those of an extension that is gone. If the text can
-    /// not be read, everything stays as it is.
-    pub fn restore(&mut self, text: &str, known: impl Fn(&str) -> bool) -> Result<(), String> {
-        let saved: Saved =
-            serde_json::from_str(text).map_err(|e| format!("The layout can not be read: {e}"))?;
-        if saved.format != FORMAT {
-            return Err("This is not a layout.".to_owned());
-        }
-        if saved.version != VERSION {
-            return Err(format!(
-                "The layout is from another version of Studio ({}).",
-                saved.version
-            ));
-        }
-        self.set(saved.layout, &known);
-        Ok(())
-    }
-
-    pub fn is_open(&self, panel: &str) -> bool {
+    fn holds(&self, panel: &str) -> bool {
         self.tree.tiles.get(tile_of(panel)).is_some()
     }
 
-    /// Whether the panel shows, and is not behind another tab.
-    pub fn is_showing(&self, panel: &str) -> bool {
-        let id = tile_of(panel);
-        self.tree.active_tiles().contains(&id)
+    fn is_showing(&self, panel: &str) -> bool {
+        self.tree.active_tiles().contains(&tile_of(panel))
     }
 
-    /// The panel the person last clicked or typed in.
-    pub fn active_panel(&self) -> Option<&str> {
-        self.active.as_deref()
-    }
-
-    /// Shows a panel and puts the keyboard on its tab. A closed one opens as a
-    /// tab next to the active panel.
-    pub fn open(&mut self, panel: &str) {
-        if !self.is_open(panel) {
-            let next_to = self
-                .active
-                .clone()
-                .filter(|active| self.is_open(active))
-                .or_else(|| {
-                    let layout = self.layout()?;
-                    layout.panels().first().map(|&panel| panel.to_owned())
-                });
-            let layout = match (self.layout(), next_to) {
-                (Some(mut layout), Some(next_to)) => {
-                    layout.join(&next_to, panel);
-                    layout
-                }
-                _ => Layout::tabs([panel]),
-            };
-            self.set_layout(layout);
-        }
-        self.activate(panel);
-        self.focus = Some(panel.to_owned());
+    /// The panels that are not behind another tab, in reading order.
+    fn showing(&self) -> Vec<String> {
+        let panels = self.layout();
+        let panels = panels.iter().flat_map(Layout::panels);
+        panels
+            .filter(|panel| self.is_showing(panel))
+            .map(str::to_owned)
+            .collect()
     }
 
     fn activate(&mut self, panel: &str) {
         let id = tile_of(panel);
         self.tree.make_active(|tile, _| tile == id);
-        self.active = Some(panel.to_owned());
     }
 
     /// The tab that shows when this one leaves its group.
@@ -458,51 +153,15 @@ impl Dock {
         group.get(at + 1).or(previous).cloned()
     }
 
-    pub fn close(&mut self, panel: &str) {
-        let neighbour = self.next_tab(panel);
-        let was_showing = self.is_showing(panel);
+    fn remove(&mut self, panel: &str) {
+        let neighbour = self.next_tab(panel).filter(|_| self.is_showing(panel));
         let layout = self
             .layout()
             .and_then(|layout| layout.filtered(&mut |p| p != panel, 0));
-        self.set(layout, &|_| true);
-        if self.active.as_deref() == Some(panel) {
-            self.active = None;
-        }
-        if was_showing && let Some(neighbour) = neighbour {
-            self.activate(&neighbour);
-        }
-    }
-
-    /// Moves a panel to one side: into the group that is there, or, when it
-    /// shares its group with others, into a new one.
-    pub fn move_panel(&mut self, panel: &str, side: Side) {
-        let Some(layout) = self.layout() else {
-            return;
-        };
-        let Some(group) = layout.group(panel).cloned() else {
-            return;
-        };
-        let keep_others = |layout: Layout| layout.filtered(&mut |p| p != panel, 0);
-        let moved = if let Some(stays) = group.iter().find(|p| *p != panel) {
-            keep_others(layout).map(|mut layout| {
-                layout.split(stays, Layout::tabs([panel]), side);
-                layout
-            })
-        } else if let Some(next) = self.neighbour(panel, side) {
-            keep_others(layout).map(|mut layout| {
-                layout.join(&next, panel);
-                layout
-            })
-        } else {
-            return;
-        };
-        let neighbour = self.next_tab(panel).filter(|_| self.is_showing(panel));
-        self.set(moved, &|_| true);
+        self.set(layout);
         if let Some(neighbour) = neighbour {
             self.activate(&neighbour);
         }
-        self.activate(panel);
-        self.focus = Some(panel.to_owned());
     }
 
     /// The panel that shows on that side of this one.
@@ -532,153 +191,6 @@ impl Dock {
         best.map(|(_, other)| other.clone())
     }
 
-    /// Shows the panels in all the space there is.
-    pub fn show(&mut self, ui: &mut Ui, content: &mut dyn DockContent) -> DockOutput {
-        let before = self.layout();
-        self.keyboard(ui);
-        if let Some(panel) = self.focus.take()
-            && self.is_open(&panel)
-        {
-            let tab = tile_of(&panel).egui_id(self.tree.id());
-            ui.memory_mut(|memory| memory.request_focus(tab));
-        }
-        let lines = self
-            .tree
-            .tiles
-            .iter()
-            .filter_map(|(&id, tile)| match tile {
-                Tile::Container(Container::Linear(linear)) => Some((id, linear.children.clone())),
-                _ => None,
-            })
-            .collect();
-        let mut inside = Inside {
-            content,
-            tree_id: self.tree.id(),
-            active: self.active.clone(),
-            now_active: None,
-            close: Vec::new(),
-            go: None,
-            before: before.clone(),
-            lines,
-            moved_line: Cell::new(None),
-            reveal: self.active != self.in_view,
-            revealed: false,
-        };
-        if self.tree.root.is_none() {
-            let p = Palette::of(ui);
-            let rect = ui.available_rect_before_wrap();
-            let text = "All panels are closed. Open one from the View menu.";
-            let galley = elided(ui.painter(), text, body(), p.text_weak, rect.width() - 24.0);
-            let x = rect.center().x - galley.size().x / 2.0;
-            text_at(ui.painter(), x, rect.center().y, galley);
-        }
-        self.tree.ui(&mut inside, ui);
-
-        let Inside {
-            now_active,
-            close,
-            go,
-            moved_line,
-            revealed,
-            ..
-        } = inside;
-        if revealed {
-            self.in_view.clone_from(&self.active);
-        }
-        if now_active.is_some() {
-            self.active = now_active;
-        }
-        if let Some((id, index, points)) = moved_line.get() {
-            self.move_line(id, index, points);
-        }
-        if let Some(panel) = go {
-            self.activate(&panel);
-            self.focus = Some(panel);
-        }
-        for panel in &close {
-            let next = self.active.as_deref() == Some(panel);
-            self.close(panel);
-            if next {
-                self.focus = self.active.clone();
-            }
-        }
-
-        let mut edit = Edit::NONE;
-        // While a tab is dragged the arrangement stays as it was.
-        if self.layout() != before {
-            edit.live = true;
-            edit.began = !self.editing;
-            self.editing = true;
-            ui.ctx().request_repaint();
-        }
-        if self.editing && !ui.input(|input| input.pointer.any_down()) {
-            edit.committed = true;
-            self.editing = false;
-        }
-        DockOutput {
-            edit,
-            closed: close,
-        }
-    }
-
-    fn keyboard(&mut self, ui: &Ui) {
-        let ctx = ui.ctx();
-        let ctrl_shift = Modifiers::COMMAND | Modifiers::SHIFT;
-        let step = take_key(ctx, Modifiers::COMMAND, Key::Tab) as i64
-            - take_key(ctx, ctrl_shift, Key::Tab) as i64;
-        let group_step = take_key(ctx, Modifiers::NONE, Key::F6) as i64
-            - take_key(ctx, Modifiers::SHIFT, Key::F6) as i64;
-        let Some(layout) = self.layout() else {
-            return;
-        };
-        let panels = layout.panels();
-        let active = self
-            .active
-            .clone()
-            .filter(|active| panels.contains(&active.as_str()))
-            .or_else(|| {
-                panels
-                    .iter()
-                    .find(|panel| self.is_showing(panel))
-                    .map(|&panel| panel.to_owned())
-            });
-        let Some(active) = active else {
-            return;
-        };
-        if step != 0
-            && let Some(group) = layout.group(&active)
-            && let Some(at) = group.iter().position(|panel| *panel == active)
-        {
-            let next = (at as i64 + step).rem_euclid(group.len() as i64) as usize;
-            let next = group[next].clone();
-            self.activate(&next);
-            self.focus = Some(next);
-        }
-        if group_step != 0 {
-            let showing: Vec<&str> = panels
-                .iter()
-                .copied()
-                .filter(|panel| self.is_showing(panel))
-                .collect();
-            if let Some(at) = showing.iter().position(|panel| *panel == active) {
-                let next = (at as i64 + group_step).rem_euclid(showing.len() as i64) as usize;
-                let next = showing[next].to_owned();
-                self.active = Some(next.clone());
-                self.focus = Some(next);
-            }
-        }
-        for (key, side) in [
-            (Key::ArrowLeft, Side::Left),
-            (Key::ArrowRight, Side::Right),
-            (Key::ArrowUp, Side::Above),
-            (Key::ArrowDown, Side::Below),
-        ] {
-            if take_key(ctx, Modifiers::COMMAND | Modifiers::ALT, key) > 0 {
-                self.move_panel(&active, side);
-            }
-        }
-    }
-
     /// Moves the line behind child `index` of a row or column.
     fn move_line(&mut self, id: TileId, index: usize, points: f32) {
         let tiles = &mut self.tree.tiles;
@@ -704,6 +216,993 @@ impl Dock {
             linear.shares[second] -= moved;
         }
     }
+
+    /// Where a tab from another window goes when it is dropped at `pos`.
+    fn zone(&self, pos: Pos2) -> Zone {
+        let tiles = &self.tree.tiles;
+        for panel in self.showing() {
+            let Some(rect) = tiles.rect(tile_of(&panel)) else {
+                continue;
+            };
+            let bar = rect.with_max_y(rect.top()).with_min_y(rect.top() - TAB_BAR);
+            if bar.contains(pos) {
+                let rect = rect.union(bar);
+                return Zone {
+                    rect,
+                    next_to: Some((panel, None)),
+                };
+            }
+            if !rect.contains(pos) {
+                continue;
+            }
+            let (x, y) = (
+                (pos.x - rect.left()) / rect.width(),
+                (pos.y - rect.top()) / rect.height(),
+            );
+            let (middle, half) = (rect.center(), rect.size() / 2.0);
+            let (depth, side, part) = [
+                (x, Side::Left, rect.with_max_x(middle.x)),
+                (1.0 - x, Side::Right, rect.with_min_x(middle.x)),
+                (y, Side::Above, rect.with_max_y(middle.y)),
+                (1.0 - y, Side::Below, rect.with_min_y(middle.y)),
+            ]
+            .into_iter()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .expect("four sides");
+            // No halves too small to use.
+            let fits = match side {
+                Side::Left | Side::Right => half.x >= SMALLEST,
+                Side::Above | Side::Below => half.y >= SMALLEST,
+            };
+            return if depth < 0.3 && fits {
+                Zone {
+                    rect: part,
+                    next_to: Some((panel, Some(side))),
+                }
+            } else {
+                Zone {
+                    rect,
+                    next_to: Some((panel, None)),
+                }
+            };
+        }
+        // On a line between panels, or in a window without panels.
+        Zone {
+            rect: self.area,
+            next_to: self.showing().into_iter().next().map(|panel| (panel, None)),
+        }
+    }
+}
+
+struct Zone {
+    rect: Rect,
+    /// A panel, and the side of it. Without a side it becomes a tab there.
+    next_to: Option<(String, Option<Side>)>,
+}
+
+/// A window besides the main one.
+struct Floating {
+    /// Names the window as long as it is open.
+    number: u64,
+    place: Place,
+    /// What it opened with. Later the person moves and resizes it.
+    opened_at: Option<Pos2>,
+    opened_size: Vec2,
+    position: Option<Pos2>,
+    size: Vec2,
+}
+
+impl Floating {
+    fn viewport(&self, dock: Id) -> ViewportId {
+        ViewportId::from_hash_of((dock, "window", self.number))
+    }
+}
+
+/// A tab on its way to another place.
+struct Drag {
+    panel: String,
+    from: usize,
+    /// The panels that showed before it began. Resting on a tab shows that tab
+    /// meanwhile, and the group the panel comes from shows another one.
+    showing: Vec<String>,
+    /// What shows in the old group once the panel is gone.
+    next: Option<String>,
+    /// Let go outside its window.
+    dropped: bool,
+}
+
+/// The arrangement of panels, in the main window and further ones.
+pub struct Dock {
+    id: Id,
+    main: Place,
+    main_viewport: ViewportId,
+    floating: Vec<Floating>,
+    homes: Vec<Home>,
+    last_number: u64,
+    /// The panel the person works in.
+    active: Option<String>,
+    editing: bool,
+    /// Brings the keyboard to this panel's tab in the next frame.
+    focus: Option<String>,
+    drag: Option<Drag>,
+}
+
+/// What happened in the dock in this frame.
+pub struct DockOutput {
+    /// Changes of the arrangement. Dragging a line is one change.
+    pub edit: Edit,
+    /// Panels the person closed.
+    pub closed: Vec<String>,
+    /// A window was moved or resized: worth saving, but no undo step.
+    pub window_moved: bool,
+}
+
+/// What the panels in one window asked for during a frame.
+#[derive(Default)]
+struct Asked {
+    now_active: Option<String>,
+    close: Vec<String>,
+    float: Option<String>,
+    put_back: Vec<String>,
+}
+
+impl Dock {
+    pub fn new(name: &str, layout: Layout) -> Self {
+        let id = Id::unique(("dock", name));
+        let mut dock = Self {
+            id,
+            main: Place::new(id),
+            main_viewport: ViewportId::ROOT,
+            floating: Vec::new(),
+            homes: Vec::new(),
+            last_number: 0,
+            active: None,
+            editing: false,
+            focus: None,
+            drag: None,
+        };
+        dock.set_layout(layout);
+        dock
+    }
+
+    /// The arrangement in the main window. `None` when no panel is there.
+    pub fn layout(&self) -> Option<Layout> {
+        self.main.layout()
+    }
+
+    /// The other windows with panels.
+    pub fn windows(&self) -> Vec<Window> {
+        let windows = self.floating.iter();
+        windows
+            .filter_map(|floating| {
+                Some(Window {
+                    layout: floating.place.layout()?,
+                    position: floating.position.map(|pos| [pos.x, pos.y]),
+                    size: floating.size.into(),
+                })
+            })
+            .collect()
+    }
+
+    /// Replaces the arrangement, and closes other windows. A panel that is
+    /// named twice shows once.
+    pub fn set_layout(&mut self, layout: Layout) {
+        self.set(Some(layout), Vec::new(), Vec::new(), &|_| true);
+    }
+
+    fn set(
+        &mut self,
+        layout: Option<Layout>,
+        windows: Vec<Window>,
+        homes: Vec<Home>,
+        known: &dyn Fn(&str) -> bool,
+    ) {
+        let mut seen = HashSet::new();
+        let mut keep = |panel: &str| known(panel) && seen.insert(panel.to_owned());
+        self.main
+            .set(layout.and_then(|layout| layout.filtered(&mut keep, 0)));
+        let mut old = std::mem::take(&mut self.floating);
+        for window in windows {
+            let Some(layout) = window.layout.filtered(&mut keep, 0) else {
+                continue;
+            };
+            // Undo must not close a window and open the same one again.
+            let same = old.iter().position(|floating| {
+                let panels = layout.panels();
+                panels.iter().any(|panel| floating.place.holds(panel))
+            });
+            let mut floating = match same {
+                Some(at) => old.remove(at),
+                None => {
+                    let [x, y] = window.size;
+                    let sound =
+                        |v: f32, least: f32| if v.is_finite() { v.max(least) } else { least };
+                    let size = vec2(sound(x, LEAST_WINDOW.x), sound(y, LEAST_WINDOW.y));
+                    let position = window
+                        .position
+                        .filter(|pos| pos.iter().all(|v| v.is_finite()));
+                    self.new_window(position.map(Pos2::from), size)
+                }
+            };
+            floating.place.set(Some(layout));
+            self.floating.push(floating);
+        }
+        self.homes = homes
+            .into_iter()
+            .filter(|home| self.floating.iter().any(|f| f.place.holds(&home.panel)))
+            .collect();
+        self.drag = None;
+    }
+
+    fn new_window(&mut self, position: Option<Pos2>, size: Vec2) -> Floating {
+        self.last_number += 1;
+        let number = self.last_number;
+        Floating {
+            number,
+            place: Place::new(self.id.with(("window", number))),
+            opened_at: position,
+            opened_size: size,
+            position,
+            size,
+        }
+    }
+
+    /// The arrangement of all windows as JSON text.
+    pub fn save(&self) -> String {
+        let saved = Saved {
+            format: FORMAT.to_owned(),
+            version: VERSION,
+            layout: self.layout(),
+            windows: self.windows(),
+            homes: self.homes.clone(),
+        };
+        serde_json::to_string_pretty(&saved).expect("names and numbers can always be written")
+    }
+
+    /// Brings back a saved arrangement. Panels `known` does not agree to are
+    /// left out, such as those of an extension that is gone. If the text can
+    /// not be read, everything stays as it is.
+    pub fn restore(&mut self, text: &str, known: impl Fn(&str) -> bool) -> Result<(), String> {
+        let saved: Saved =
+            serde_json::from_str(text).map_err(|e| format!("The layout can not be read: {e}"))?;
+        if saved.format != FORMAT {
+            return Err("This is not a layout.".to_owned());
+        }
+        if saved.version != VERSION {
+            return Err(format!(
+                "The layout is from another version of Studio ({}).",
+                saved.version
+            ));
+        }
+        self.set(saved.layout, saved.windows, saved.homes, &known);
+        Ok(())
+    }
+
+    /// The main window is place 0.
+    fn place(&self, at: usize) -> &Place {
+        match at.checked_sub(1) {
+            None => &self.main,
+            Some(at) => &self.floating[at].place,
+        }
+    }
+
+    fn place_mut(&mut self, at: usize) -> &mut Place {
+        match at.checked_sub(1) {
+            None => &mut self.main,
+            Some(at) => &mut self.floating[at].place,
+        }
+    }
+
+    fn places(&self) -> std::ops::RangeInclusive<usize> {
+        0..=self.floating.len()
+    }
+
+    fn place_of(&self, panel: &str) -> Option<usize> {
+        self.places().find(|&at| self.place(at).holds(panel))
+    }
+
+    pub fn is_open(&self, panel: &str) -> bool {
+        self.place_of(panel).is_some()
+    }
+
+    /// Whether the panel shows, and is not behind another tab.
+    pub fn is_showing(&self, panel: &str) -> bool {
+        self.place_of(panel)
+            .is_some_and(|at| self.place(at).is_showing(panel))
+    }
+
+    /// Whether the panel is in a window besides the main one.
+    pub fn is_floating(&self, panel: &str) -> bool {
+        self.place_of(panel).is_some_and(|at| at > 0)
+    }
+
+    /// The panel the person last clicked or typed in.
+    pub fn active_panel(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+
+    /// Shows a panel and puts the keyboard on its tab. A closed one opens as a
+    /// tab next to the active panel.
+    pub fn open(&mut self, panel: &str) {
+        if !self.is_open(panel) {
+            let next_to = self
+                .active
+                .clone()
+                .filter(|active| self.is_open(active))
+                .or_else(|| {
+                    let layout = self.layout()?;
+                    layout.panels().first().map(|&panel| panel.to_owned())
+                });
+            let at = next_to.as_ref().and_then(|next_to| self.place_of(next_to));
+            let place = self.place_mut(at.unwrap_or(0));
+            let layout = match (place.layout(), next_to) {
+                (Some(mut layout), Some(next_to)) => {
+                    layout.join(&next_to, panel);
+                    layout
+                }
+                _ => Layout::tabs([panel]),
+            };
+            place.set(Some(layout));
+        }
+        self.activate(panel);
+        self.focus = Some(panel.to_owned());
+    }
+
+    fn activate(&mut self, panel: &str) {
+        if let Some(at) = self.place_of(panel) {
+            self.place_mut(at).activate(panel);
+        }
+        self.active = Some(panel.to_owned());
+    }
+
+    pub fn close(&mut self, panel: &str) {
+        let Some(at) = self.place_of(panel) else {
+            return;
+        };
+        let next = self.place(at).next_tab(panel);
+        let was_showing = self.place(at).is_showing(panel);
+        self.take(panel);
+        if self.active.as_deref() == Some(panel) {
+            self.active = None;
+        }
+        if was_showing && next.is_some() {
+            self.active = next;
+        }
+    }
+
+    /// Takes a panel out of its window. A window without panels closes.
+    fn take(&mut self, panel: &str) {
+        if let Some(at) = self.place_of(panel) {
+            self.place_mut(at).remove(panel);
+        }
+        self.floating
+            .retain(|floating| floating.place.tree.root.is_some());
+        self.homes.retain(|home| home.panel != panel);
+        // It counts on the windows that were open.
+        self.drag = None;
+    }
+
+    /// Moves a panel to a window of its own.
+    pub fn float(&mut self, panel: &str) {
+        self.tear_off(panel, None);
+    }
+
+    /// Where a panel belongs in the main window.
+    fn home(&self, panel: &str, at: usize) -> Option<Home> {
+        if at > 0 {
+            return self.homes.iter().find(|h| h.panel == panel).cloned();
+        }
+        let mut home = self.main.layout()?.home_of(panel)?;
+        // Others of its group can be away already. They know the whole order.
+        let whole = self.homes.iter().map(|other| &other.group);
+        let whole = whole.filter(|group| group.iter().any(|p| p == panel));
+        if let Some(group) = whole.max_by_key(|group| group.len())
+            && group.len() > home.group.len()
+        {
+            home.group.clone_from(group);
+        }
+        Some(home)
+    }
+
+    fn tear_off(&mut self, panel: &str, position: Option<Pos2>) {
+        let Some(at) = self.place_of(panel) else {
+            return;
+        };
+        let layout = self.place(at).layout();
+        if at > 0 && layout.as_ref().is_some_and(|l| l.panels().len() == 1) {
+            return; // it has one
+        }
+        let home = self.home(panel, at);
+        // As large as it was. Behind another tab it has no size of its own.
+        let group = layout.as_ref().and_then(|layout| layout.group(panel));
+        let sizes = &self.place(at).sizes;
+        let size = sizes
+            .iter()
+            .find(|(shown, _)| group.is_some_and(|group| group.contains(shown)))
+            .map_or(vec2(480.0, 360.0), |&(_, size)| size);
+        self.take(panel);
+        self.homes.extend(home);
+        let mut floating = self.new_window(position, size.max(LEAST_WINDOW));
+        floating.place.set(Some(Layout::tabs([panel])));
+        self.floating.push(floating);
+        self.active = Some(panel.to_owned());
+        self.focus = Some(panel.to_owned());
+    }
+
+    /// Moves a panel from its own window back to where it was in the main one.
+    pub fn put_back(&mut self, panel: &str) {
+        if !self.is_floating(panel) {
+            return;
+        }
+        let home = self.homes.iter().find(|h| h.panel == panel).cloned();
+        self.take(panel);
+        let layout = match (self.main.layout(), home) {
+            (None, _) => Layout::tabs([panel]),
+            (Some(mut layout), Some(home)) => {
+                layout.put_home(&home);
+                layout
+            }
+            (Some(mut layout), None) => {
+                let first = layout.panels()[0].to_owned();
+                layout.join(&first, panel);
+                layout
+            }
+        };
+        self.main.set(Some(layout));
+        self.activate(panel);
+        self.focus = Some(panel.to_owned());
+    }
+
+    /// Moves a panel to one side: into the group that is there, or, when it
+    /// shares its group with others, into a new one.
+    pub fn move_panel(&mut self, panel: &str, side: Side) {
+        let Some(at) = self.place_of(panel) else {
+            return;
+        };
+        let place = self.place_mut(at);
+        let Some(layout) = place.layout() else {
+            return;
+        };
+        let Some(group) = layout.group(panel).cloned() else {
+            return;
+        };
+        let keep_others = |layout: Layout| layout.filtered(&mut |p| p != panel, 0);
+        let moved = if let Some(stays) = group.iter().find(|p| *p != panel) {
+            keep_others(layout).map(|mut layout| {
+                layout.split(stays, Layout::tabs([panel]), side);
+                layout
+            })
+        } else if let Some(next) = place.neighbour(panel, side) {
+            keep_others(layout).map(|mut layout| {
+                layout.join(&next, panel);
+                layout
+            })
+        } else {
+            return;
+        };
+        let neighbour = place.next_tab(panel).filter(|_| place.is_showing(panel));
+        place.set(moved);
+        if let Some(neighbour) = neighbour {
+            place.activate(&neighbour);
+        }
+        self.activate(panel);
+        self.focus = Some(panel.to_owned());
+    }
+
+    /// Everything that makes an undo step.
+    fn arrangement(&self) -> Vec<Option<Layout>> {
+        self.places().map(|at| self.place(at).layout()).collect()
+    }
+
+    /// Shows the panels in all the space there is, and the other windows.
+    pub fn show(&mut self, ui: &mut Ui, content: &mut dyn DockContent) -> DockOutput {
+        let before = self.arrangement();
+        let ctx = ui.ctx().clone();
+        self.main_viewport = ctx.viewport_id();
+        let mut asked = Asked::default();
+        self.show_place(0, ui, content, &mut asked);
+        let mut window_moved = false;
+        let mut closed = Vec::new();
+        let mut at = 1;
+        while at <= self.floating.len() {
+            let number = self.floating[at - 1].number;
+            let (moved, close) = self.show_window(at, &ctx, content, &mut asked);
+            window_moved |= moved;
+            if close {
+                self.close_window(at, content, &mut closed);
+            }
+            // The window can be gone by now.
+            if self
+                .floating
+                .get(at - 1)
+                .is_some_and(|f| f.number == number)
+            {
+                at += 1;
+            }
+        }
+        self.finish_drag(&ctx);
+
+        if asked.now_active.is_some() {
+            self.active = asked.now_active;
+        }
+        for panel in &asked.close {
+            let next = self.active.as_deref() == Some(panel);
+            self.close(panel);
+            if next {
+                self.focus = self.active.clone();
+            }
+        }
+        closed.extend(asked.close);
+        if let Some(panel) = asked.float {
+            self.float(&panel);
+        }
+        for panel in &asked.put_back {
+            self.put_back(panel);
+        }
+
+        let mut edit = Edit::NONE;
+        // While a tab is dragged the arrangement stays as it was.
+        if self.arrangement() != before {
+            edit.live = true;
+            edit.began = !self.editing;
+            self.editing = true;
+            ctx.request_repaint();
+        }
+        if self.editing && self.drag.is_none() && !self.any_button_down(&ctx) {
+            edit.committed = true;
+            self.editing = false;
+        }
+        DockOutput {
+            edit,
+            closed,
+            window_moved,
+        }
+    }
+
+    /// Shows one of the other windows. Returns whether the person moved it and
+    /// whether they closed it.
+    fn show_window(
+        &mut self,
+        at: usize,
+        ctx: &Context,
+        content: &mut dyn DockContent,
+        asked: &mut Asked,
+    ) -> (bool, bool) {
+        let floating = &self.floating[at - 1];
+        let titles: Vec<String> = floating
+            .place
+            .showing()
+            .iter()
+            .map(|panel| content.title(panel))
+            .collect();
+        let mut builder = ViewportBuilder::default()
+            .with_title(titles.join(", "))
+            .with_inner_size(floating.opened_size)
+            .with_min_inner_size(LEAST_WINDOW);
+        if let Some(position) = floating.opened_at {
+            builder = builder.with_position(position);
+        }
+        let viewport = floating.viewport(self.id);
+        ctx.show_viewport_immediate(viewport, builder, |ui, class| {
+            self.show_place(at, ui, content, asked);
+            if class == egui::ViewportClass::EmbeddedWindow {
+                return (false, false);
+            }
+            let (inner, close) = ui.input(|input| {
+                let viewport = input.viewport();
+                (viewport.inner_rect, viewport.close_requested())
+            });
+            let size = ui.ctx().content_rect().size();
+            let floating = &mut self.floating[at - 1];
+            let position = inner.map(|rect| rect.min);
+            let moved = floating.size != size || floating.position != position;
+            floating.size = size;
+            floating.position = position;
+            (moved, close)
+        })
+    }
+
+    /// The person closed a window: its panels close, too. What can not be
+    /// closed goes back to the main window.
+    fn close_window(&mut self, at: usize, content: &dyn DockContent, closed: &mut Vec<String>) {
+        let layout = self.floating[at - 1].place.layout();
+        for panel in layout.iter().flat_map(Layout::panels) {
+            if content.can_close(panel) {
+                self.close(panel);
+                closed.push(panel.to_owned());
+            } else {
+                self.put_back(panel);
+            }
+        }
+    }
+
+    fn show_place(
+        &mut self,
+        at: usize,
+        ui: &mut Ui,
+        content: &mut dyn DockContent,
+        asked: &mut Asked,
+    ) {
+        let ctx = ui.ctx().clone();
+        let embedded = ctx.embed_viewports();
+        // Windows inside the main one share its keyboard.
+        if at == 0 || !embedded {
+            self.keyboard(&ctx, at);
+        }
+        let place = self.place_mut(at);
+        place.area = ui.available_rect_before_wrap();
+        place.layer = ui.layer_id();
+        if let Some(panel) = &self.focus
+            && self.place(at).holds(panel)
+        {
+            let tab = tile_of(panel).egui_id(self.place(at).tree.id());
+            ui.memory_mut(|memory| memory.request_focus(tab));
+            if !embedded && !ui.input(|input| input.focused) {
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+            // A window inside the main one is only measured in its first
+            // frame. Nothing in it can have the keyboard yet.
+            if !ui.is_sizing_pass() {
+                self.focus = None;
+            }
+        }
+        self.follow_drag(at, &ctx);
+
+        let carried = self.drag.as_ref().filter(|drag| drag.from == at);
+        let away = carried.is_some() && self.is_away(at, &ctx);
+        let away = away.then(|| self.window_under_pointer(&ctx, at).is_some());
+        let released = carried.is_some() && ui.input(|input| input.pointer.any_released());
+        // Another window's tab is over this one.
+        let guest = self.drag.as_ref().is_some_and(|drag| drag.from != at)
+            && self
+                .drag
+                .as_ref()
+                .and_then(|drag| self.window_under_pointer(&ctx, drag.from))
+                .is_some_and(|(under, _)| under == at);
+
+        let active = self.active.clone();
+        let tab_ids = self.id;
+        let place = self.place_mut(at);
+        let before = place.layout();
+        let lines = place
+            .tree
+            .tiles
+            .iter()
+            .filter_map(|(&id, tile)| match tile {
+                Tile::Container(Container::Linear(linear)) => Some((id, linear.children.clone())),
+                _ => None,
+            })
+            .collect();
+        let reveal =
+            active != place.in_view && active.as_deref().is_some_and(|panel| place.holds(panel));
+        let mut inside = Inside {
+            content,
+            dock_id: tab_ids,
+            tree_id: place.tree.id(),
+            root: place.tree.root,
+            active: active.clone(),
+            asked,
+            go: None,
+            before: before.clone(),
+            lines,
+            moved_line: Cell::new(None),
+            reveal,
+            revealed: false,
+            floating: at > 0,
+            away,
+        };
+        if place.tree.root.is_none() {
+            let p = Palette::of(ui);
+            let rect = place.area;
+            let text = "No panels here. Open one from the View menu.";
+            let galley = elided(ui.painter(), text, body(), p.text_weak, rect.width() - 24.0);
+            let x = rect.center().x - galley.size().x / 2.0;
+            text_at(ui.painter(), x, rect.center().y, galley);
+        }
+        place.tree.ui(&mut inside, ui);
+        let tiles = &place.tree.tiles;
+        place.sizes = tiles
+            .iter()
+            .filter_map(|(&id, _)| {
+                let size = tiles.rect(id)?.size() + vec2(0.0, TAB_BAR);
+                Some((tiles.get_pane(&id)?.clone(), size))
+            })
+            .collect();
+
+        let Inside {
+            go,
+            moved_line,
+            revealed,
+            ..
+        } = inside;
+        if revealed {
+            place.in_view = active;
+        }
+        if let Some((id, index, points)) = moved_line.get() {
+            place.move_line(id, index, points);
+        }
+        if guest && let Some(pos) = ctx.pointer_latest_pos() {
+            paint_target(ui.painter(), Palette::of(ui), place.zone(pos).rect);
+        }
+        if let Some(panel) = go {
+            self.activate(&panel);
+            self.focus = Some(panel);
+        }
+        if released {
+            if away.is_some() {
+                // The tiles take a tab from anywhere; it was not meant here.
+                self.place_mut(at).set(before);
+                if let Some(drag) = &mut self.drag {
+                    drag.dropped = true;
+                }
+            } else if let Some(drag) = self.drag.take() {
+                self.settle_tabs(&drag, true);
+            }
+        }
+    }
+
+    /// Notices when a tab is picked up, and when Escape puts it down again.
+    fn follow_drag(&mut self, at: usize, ctx: &Context) {
+        let place = self.place(at);
+        let dragged = place.tree.dragged_id(ctx);
+        let dragged = dragged.and_then(|tile| place.tree.tiles.get_pane(&tile));
+        match (&self.drag, dragged) {
+            (None, Some(panel)) => {
+                self.drag = Some(Drag {
+                    panel: panel.clone(),
+                    from: at,
+                    showing: self
+                        .places()
+                        .flat_map(|at| self.place(at).showing())
+                        .collect(),
+                    next: place.next_tab(panel),
+                    dropped: false,
+                });
+            }
+            (Some(drag), None) if drag.from == at => {
+                if let Some(drag) = self.drag.take() {
+                    self.settle_tabs(&drag, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every group shows what it showed before a drag; only the group that got
+    /// the tab shows that.
+    fn settle_tabs(&mut self, drag: &Drag, arrived: bool) {
+        for at in self.places() {
+            let layout = self.place(at).layout();
+            for group in layout.iter().flat_map(Layout::groups) {
+                let has = |panel: &&String| group.contains(panel);
+                let show = arrived
+                    .then_some(&drag.panel)
+                    .filter(has)
+                    .or_else(|| drag.showing.iter().find(has))
+                    .or_else(|| drag.next.as_ref().filter(has));
+                if let Some(show) = show {
+                    self.place_mut(at).activate(show);
+                }
+            }
+        }
+        if arrived {
+            if let Some(at) = self.place_of(&drag.panel) {
+                self.place_mut(at).in_view = None;
+            }
+            self.active = Some(drag.panel.clone());
+        }
+    }
+
+    fn viewport(&self, at: usize) -> ViewportId {
+        match at.checked_sub(1) {
+            None => self.main_viewport,
+            Some(at) => self.floating[at].viewport(self.id),
+        }
+    }
+
+    /// Whether the pointer has left the window it dragged a tab from.
+    fn is_away(&self, at: usize, ctx: &Context) -> bool {
+        // The last known place: letting go outside a window ends there.
+        let Some(pos) = ctx.pointer_interact_pos() else {
+            return false;
+        };
+        if !ctx.embed_viewports() {
+            return !ctx.content_rect().contains(pos);
+        }
+        let own = self.place(at).layer;
+        if at > 0 {
+            let area = ctx.memory(|memory| memory.area_rect(own.id));
+            return !area.is_some_and(|area| area.contains(pos));
+        }
+        !ctx.content_rect().contains(pos) || self.window_under_pointer(ctx, at).is_some()
+    }
+
+    /// Another window with panels that is under the pointer, and where.
+    fn window_under_pointer(&self, ctx: &Context, from: usize) -> Option<(usize, Pos2)> {
+        let others = self.places().rev().filter(|&at| at != from);
+        if ctx.embed_viewports() {
+            let pos = ctx.pointer_interact_pos()?;
+            let top = ctx.layer_id_at(pos);
+            return others
+                .filter(|&at| {
+                    self.place(at).area.contains(pos)
+                        && (top == Some(self.place(at).layer) || at == 0 && top.is_none())
+                })
+                .map(|at| (at, pos))
+                .next();
+        }
+        others
+            .filter_map(|at| {
+                let pos = ctx.input_for(self.viewport(at), |input| input.pointer.latest_pos())?;
+                self.place(at).area.contains(pos).then_some((at, pos))
+            })
+            .next()
+    }
+
+    /// Puts a tab that was dropped outside its window where it belongs.
+    fn finish_drag(&mut self, ctx: &Context) {
+        let Some(drag) = self.drag.take_if(|drag| drag.dropped) else {
+            return;
+        };
+        let panel = drag.panel.as_str();
+        if let Some((at, pos)) = self.window_under_pointer(ctx, drag.from) {
+            let zone = self.place(at).zone(pos);
+            let target = at.checked_sub(1).map(|at| self.floating[at].number);
+            let home = self.home(panel, drag.from);
+            // Its old window can close, so the others change places.
+            self.take(panel);
+            let place = match target {
+                None => &mut self.main,
+                Some(number) => {
+                    self.homes.extend(home);
+                    let window = self.floating.iter_mut().find(|f| f.number == number);
+                    &mut window.expect("only the old window closes").place
+                }
+            };
+            let layout = match (place.layout(), zone.next_to) {
+                (Some(mut layout), Some((next_to, side))) => {
+                    match side {
+                        Some(side) => layout.split(&next_to, Layout::tabs([panel]), side),
+                        None => layout.join(&next_to, panel),
+                    };
+                    layout
+                }
+                _ => Layout::tabs([panel]),
+            };
+            place.set(Some(layout));
+        } else {
+            // The new window comes under the pointer, as if held by the tab.
+            let from = self.viewport(drag.from);
+            let position = ctx.input_for(from, |input| {
+                let window = input.raw.viewports.get(&from)?.inner_rect?;
+                let pos = input.pointer.interact_pos()?;
+                Some(window.min + pos.to_vec2() - vec2(40.0, TAB_BAR / 2.0))
+            });
+            let alone = self
+                .place(drag.from)
+                .layout()
+                .is_some_and(|layout| layout.panels().len() == 1);
+            if drag.from > 0 && alone {
+                if let Some(position) = position.filter(|_| !ctx.embed_viewports()) {
+                    ctx.send_viewport_cmd_to(from, ViewportCommand::OuterPosition(position));
+                }
+            } else {
+                self.tear_off(panel, position);
+            }
+        }
+        self.settle_tabs(&drag, true);
+    }
+
+    fn any_button_down(&self, ctx: &Context) -> bool {
+        if ctx.embed_viewports() {
+            return ctx.input(|input| input.pointer.any_down());
+        }
+        self.places()
+            .any(|at| ctx.input_for(self.viewport(at), |input| input.pointer.any_down()))
+    }
+
+    fn keyboard(&mut self, ctx: &Context, at: usize) {
+        let ctrl_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        let ctrl_alt = Modifiers::COMMAND | Modifiers::ALT;
+        let step = take_key(ctx, Modifiers::COMMAND, Key::Tab) as i64
+            - take_key(ctx, ctrl_shift, Key::Tab) as i64;
+        let group_step = take_key(ctx, Modifiers::NONE, Key::F6) as i64
+            - take_key(ctx, Modifiers::SHIFT, Key::F6) as i64;
+        let here = |panel: &String| ctx.embed_viewports() || self.place(at).holds(panel);
+        let active = self
+            .active
+            .clone()
+            .filter(|panel| self.is_open(panel) && here(panel))
+            .or_else(|| self.place(at).showing().into_iter().next());
+        let Some(active) = active else {
+            return;
+        };
+        if step != 0
+            && let Some(layout) = self
+                .place_of(&active)
+                .and_then(|at| self.place(at).layout())
+            && let Some(group) = layout.group(&active)
+            && let Some(at) = group.iter().position(|panel| *panel == active)
+        {
+            let next = (at as i64 + step).rem_euclid(group.len() as i64) as usize;
+            let next = group[next].clone();
+            self.activate(&next);
+            self.focus = Some(next);
+        }
+        if group_step != 0 {
+            let showing: Vec<String> = self
+                .places()
+                .flat_map(|at| self.place(at).showing())
+                .collect();
+            if let Some(at) = showing.iter().position(|panel| *panel == active) {
+                let next = (at as i64 + group_step).rem_euclid(showing.len() as i64) as usize;
+                self.active = Some(showing[next].clone());
+                self.focus = Some(showing[next].clone());
+            }
+        }
+        for (key, side) in [
+            (Key::ArrowLeft, Side::Left),
+            (Key::ArrowRight, Side::Right),
+            (Key::ArrowUp, Side::Above),
+            (Key::ArrowDown, Side::Below),
+        ] {
+            if take_key(ctx, ctrl_alt, key) > 0 {
+                self.move_panel(&active, side);
+            }
+        }
+        if take_key(ctx, FLOAT_KEY.modifiers, FLOAT_KEY.key) > 0 {
+            if self.is_floating(&active) {
+                self.put_back(&active);
+            } else {
+                self.float(&active);
+            }
+        }
+    }
+}
+
+const FLOAT_KEY: Shortcut = Shortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::Enter);
+const FLOAT: &str = "dock_float";
+const PUT_BACK: &str = "dock_put_back";
+const CLOSE: &str = "dock_close";
+
+/// The menu of a tab.
+fn tab_menu(response: &Response, floating: bool, closable: bool) -> Option<&'static str> {
+    let ctx = &response.ctx;
+    let open = egui::Popup::is_id_open(ctx, egui::Popup::default_response_id(response));
+    if !open && !response.secondary_clicked() && !response.has_focus() {
+        return None;
+    }
+    let (id, title) = if floating {
+        (PUT_BACK, "Put Back into the Main Window")
+    } else {
+        (FLOAT, "Move to a New Window")
+    };
+    let mut commands = CommandSet::new([
+        Command::new(id, "Panels", title)
+            .icon(Icon::Dock)
+            .shortcut(FLOAT_KEY),
+        Command::new(CLOSE, "Panels", "Close Panel")
+            .icon(Icon::Close)
+            .shortcut(Shortcut::plain(Key::Delete))
+            .enabled(closable),
+    ]);
+    let entries = [
+        MenuEntry::Command(id),
+        MenuEntry::Separator,
+        MenuEntry::Command(CLOSE),
+    ];
+    context_menu(response, &mut commands, &entries)
+}
+
+/// Shows where a tab goes when it is let go.
+fn paint_target(painter: &Painter, p: &Palette, rect: Rect) {
+    painter.rect(
+        rect,
+        1.0,
+        p.accent.gamma_multiply(0.25),
+        Stroke::new(2.0, p.accent),
+        egui::StrokeKind::Inside,
+    );
 }
 
 fn overlap(a: Rect, b: Rect, horizontal: bool) -> f32 {
@@ -726,15 +1225,18 @@ const SIMPLIFY: SimplificationOptions = SimplificationOptions {
     join_nested_linear_containers: true,
     flatten_tabs_in_tabs: true,
 };
+/// The smallest window for panels.
+const LEAST_WINDOW: Vec2 = vec2(240.0, 160.0);
 const TAB_BAR: f32 = 26.0;
 const GAP: f32 = 4.0;
 
 struct Inside<'a> {
     content: &'a mut dyn DockContent,
+    dock_id: Id,
     tree_id: Id,
+    root: Option<TileId>,
     active: Option<String>,
-    now_active: Option<String>,
-    close: Vec<String>,
+    asked: &'a mut Asked,
     /// The tab the arrow keys went to.
     go: Option<String>,
     /// The arrangement at the start of the frame.
@@ -745,6 +1247,10 @@ struct Inside<'a> {
     /// The active tab has to come into view, and whether it did.
     reveal: bool,
     revealed: bool,
+    /// Not in the main window.
+    floating: bool,
+    /// A tab is dragged outside this window. `true` if another one is there.
+    away: Option<bool>,
 }
 
 impl Behavior<String> for Inside<'_> {
@@ -755,7 +1261,7 @@ impl Behavior<String> for Inside<'_> {
         // The panel keeps its state wherever it moves.
         let mut child = ui.new_child(
             UiBuilder::new()
-                .scope_id(self.tree_id.with(("panel", panel.as_str())))
+                .scope_id(self.dock_id.with(("panel", panel.as_str())))
                 .max_rect(rect)
                 .accessibility_role(Role::TabPanel)
                 .accessibility_label(self.content.title(panel)),
@@ -766,7 +1272,7 @@ impl Behavior<String> for Inside<'_> {
 
         let pressed = ui.input(|input| input.pointer.any_pressed());
         if pressed && ui.rect_contains_pointer(rect) {
-            self.now_active = Some(panel.clone());
+            self.asked.now_active = Some(panel.clone());
         }
         UiResponse::None
     }
@@ -814,9 +1320,9 @@ impl Behavior<String> for Inside<'_> {
                 self.go = Some(group[next].clone());
             }
             if state.closable && take_key(ctx, Modifiers::NONE, Key::Delete) > 0 {
-                self.now_active = Some(panel.clone());
+                self.asked.now_active = Some(panel.clone());
                 self.active = Some(panel.clone());
-                self.close.push(panel.clone());
+                self.asked.close.push(panel.clone());
             }
         }
         let response = ui.interact(rect, id, Sense::click_and_drag());
@@ -833,7 +1339,7 @@ impl Behavior<String> for Inside<'_> {
             self.revealed = true;
         }
         if response.clicked() || response.drag_started() {
-            self.now_active = Some(panel.clone());
+            self.asked.now_active = Some(panel.clone());
         }
         let modified = self.content.is_modified(&panel);
         if modified {
@@ -857,7 +1363,7 @@ impl Behavior<String> for Inside<'_> {
         if close_button.as_ref().is_some_and(Response::clicked)
             || state.closable && response.middle_clicked()
         {
-            self.close.push(panel.clone());
+            self.asked.close.push(panel.clone());
         }
 
         if ui.is_rect_visible(rect) && !state.is_being_dragged {
@@ -899,7 +1405,32 @@ impl Behavior<String> for Inside<'_> {
                 focus_ring(ui, rect);
             }
         }
+        match tab_menu(&response, self.floating, state.closable) {
+            Some(FLOAT) => self.asked.float = Some(panel),
+            Some(PUT_BACK) => self.asked.put_back.push(panel),
+            Some(CLOSE) => self.asked.close.push(panel),
+            _ => {}
+        }
         response
+    }
+
+    fn top_bar_right_ui(
+        &mut self,
+        tiles: &Tiles<String>,
+        ui: &mut Ui,
+        _: TileId,
+        tabs: &Tabs,
+        _: &mut f32,
+    ) {
+        if !self.floating {
+            return;
+        }
+        ui.add_space(2.0);
+        let button = Button::icon_only(Icon::Dock, "Put back into the main window").size(22.0);
+        if ui.add(button).clicked() {
+            let panels = tabs.children.iter().filter_map(|id| tiles.get_pane(id));
+            self.asked.put_back.extend(panels.cloned());
+        }
     }
 
     fn drag_ui(&mut self, tiles: &Tiles<String>, ui: &mut Ui, tile: TileId) {
@@ -912,7 +1443,16 @@ impl Behavior<String> for Inside<'_> {
             .stroke(Stroke::new(1.0, p.accent))
             .corner_radius(crate::theme::RADIUS)
             .inner_margin(egui::Margin::symmetric(10, 4))
-            .show(ui, |ui| ui.label(title));
+            .show(ui, |ui| {
+                ui.label(title);
+                if self.away == Some(false) && !self.floating {
+                    ui.label(
+                        egui::RichText::new("Let go for a window of its own")
+                            .font(small())
+                            .color(p.text_weak),
+                    );
+                }
+            });
     }
 
     /// Only tabs. The tiles would make the empty part of a bar draggable too,
@@ -923,8 +1463,8 @@ impl Behavior<String> for Inside<'_> {
 
     /// Moves a whole group by the empty part of its bar. This comes before the
     /// tabs, so they stay on top.
-    fn tab_bar_left_ui(&mut self, tiles: &Tiles<String>, ui: &mut Ui, id: TileId, _: &Tabs) {
-        if tiles.parent_of(id).is_none() {
+    fn tab_bar_left_ui(&mut self, _: &Tiles<String>, ui: &mut Ui, id: TileId, _: &Tabs) {
+        if self.root == Some(id) {
             return;
         }
         let bar = self.tree_id.with((id, "bar"));
@@ -1003,11 +1543,10 @@ impl Behavior<String> for Inside<'_> {
         }
     }
 
-    fn drag_preview_stroke(&self, visuals: &Visuals) -> Stroke {
-        Stroke::new(2.0, Palette::of_visuals(visuals).accent)
-    }
-
-    fn drag_preview_color(&self, visuals: &Visuals) -> egui::Color32 {
-        Palette::of_visuals(visuals).accent.gamma_multiply(0.25)
+    fn paint_drag_preview(&self, visuals: &Visuals, painter: &Painter, _: Option<Rect>, to: Rect) {
+        // Outside, the tiles would show the place next to the pointer.
+        if self.away.is_none() {
+            paint_target(painter, Palette::of_visuals(visuals), to);
+        }
     }
 }

@@ -3,12 +3,15 @@
 //! All of them work with the keyboard alone, tell screen readers their name,
 //! role and value, and report changes as an [`Edit`].
 
+mod band;
 pub mod button;
 pub mod choice;
 pub mod color;
 pub mod curve;
 pub mod dialog;
 pub mod dock;
+pub mod drag;
+pub mod grid;
 pub mod menu;
 pub mod number;
 pub mod palette;
@@ -18,6 +21,7 @@ pub mod ruler;
 pub mod scroll;
 pub mod search;
 pub mod slider;
+mod sorting;
 pub mod table;
 pub mod text;
 pub mod toast;
@@ -25,6 +29,7 @@ pub mod toolbar;
 pub mod tree;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui::accesskit::Node;
 use egui::text::{LayoutJob, TextWrapping};
@@ -155,10 +160,24 @@ pub(crate) struct TypeAhead {
     typed: String,
     /// When the last letter came.
     at: f64,
+    looking: Option<Looking>,
+}
+
+/// A search for a row that is not finished.
+#[derive(Clone, Debug)]
+struct Looking {
+    word: String,
+    /// The first row to look at.
+    from: usize,
+    /// Rows looked at so far, out of `rows`.
+    seen: usize,
+    rows: usize,
 }
 
 /// A pause this long starts a new word.
 const TYPING_PAUSE: f64 = 1.0;
+/// Time one frame may spend on looking. Long lists take several.
+const LOOKING: Duration = Duration::from_millis(3);
 
 impl TypeAhead {
     pub(crate) fn is_active(&self, ctx: &Context) -> bool {
@@ -166,7 +185,8 @@ impl TypeAhead {
     }
 
     /// Takes the text typed in this frame and looks for a fitting row, onwards
-    /// from `cursor` and around the end.
+    /// from `cursor` and around the end. In a very long list the answer comes
+    /// a few frames later.
     pub(crate) fn find(
         &mut self,
         ctx: &Context,
@@ -189,22 +209,44 @@ impl TypeAhead {
             // A space on its own is a key, not a name.
             new = new.trim_start().to_owned();
         }
-        if new.is_empty() || rows == 0 {
+        if rows == 0 {
+            self.looking = None;
             return None;
         }
-        self.typed += &new;
-        self.at = ctx.input(|input| input.time);
-        // The same letter again goes to the next row with it.
-        let mut letters = self.typed.chars();
-        let first = letters.next()?;
-        let (word, from) = if letters.all(|c| c == first) {
-            (first.to_string(), cursor + 1)
-        } else {
-            (self.typed.clone(), cursor)
-        };
-        (0..rows)
-            .map(|step| (from + step) % rows)
-            .find(|&row| fits(row, &word))
+        if !new.is_empty() {
+            self.typed += &new;
+            self.at = ctx.input(|input| input.time);
+            // The same letter again goes to the next row with it.
+            let mut letters = self.typed.chars();
+            let first = letters.next()?;
+            let (word, from) = if letters.all(|c| c == first) {
+                (first.to_string(), cursor + 1)
+            } else {
+                (self.typed.clone(), cursor)
+            };
+            self.looking = Some(Looking {
+                word,
+                from,
+                seen: 0,
+                rows,
+            });
+        }
+        // Rows that come or go would be looked at twice or not at all.
+        let mut looking = self.looking.take().filter(|looking| looking.rows == rows)?;
+        let until = Instant::now() + LOOKING;
+        while looking.seen < rows {
+            let row = (looking.from + looking.seen) % rows;
+            if fits(row, &looking.word) {
+                return Some(row);
+            }
+            looking.seen += 1;
+            if looking.seen.is_multiple_of(256) && Instant::now() >= until {
+                self.looking = Some(looking);
+                ctx.request_repaint();
+                return None;
+            }
+        }
+        None
     }
 }
 

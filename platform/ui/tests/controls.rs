@@ -642,6 +642,22 @@ fn a_right_click_opens_the_menu_of_a_thing() {
     h.secondary_click_at(canvas);
     h.click(Role::MenuItem, "Export Image");
     assert_eq!(h.state.ran, ["export"]);
+
+    // With the keyboard, although the pointer is there as well.
+    while !h.find(Role::Button, "Canvas").focused {
+        h.key(Key::Tab);
+    }
+    for _ in 0..2 {
+        h.key_with(Modifiers::SHIFT, Key::F10);
+        assert!(h.find(Role::MenuItemCheckBox, "Show Grid").focused);
+        h.key(Key::Escape);
+        assert!(h.try_find(Role::MenuItem, "Export Image").is_none());
+        assert!(h.find(Role::Button, "Canvas").focused, "back where it was");
+    }
+    h.key_with(Modifiers::SHIFT, Key::F10);
+    h.key(Key::ArrowDown);
+    h.key(Key::Enter);
+    assert_eq!(h.state.ran, ["export", "export"]);
 }
 
 #[test]

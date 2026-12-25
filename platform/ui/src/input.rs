@@ -23,6 +23,17 @@ pub trait Clipboard {
     fn image(&mut self) -> Option<ColorImage>;
     fn set_text(&mut self, text: &str) -> Result<(), String>;
     fn set_image(&mut self, image: &ColorImage) -> Result<(), String>;
+
+    /// The text that is selected somewhere, which a middle click pastes on
+    /// Linux. Other systems have no such thing.
+    fn selected_text(&mut self) -> Option<String> {
+        None
+    }
+
+    /// The files being dragged over the window, if the system names them.
+    fn hovered_files(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 impl Clipboard for UiWindow {
@@ -51,6 +62,14 @@ impl Clipboard for UiWindow {
         let rgba = straight_alpha(image);
         let png = encode_png(width, height, &rgba)?;
         self.set_clipboard_image(png, width, height, &rgba)
+    }
+
+    fn selected_text(&mut self) -> Option<String> {
+        UiWindow::selected_text(self)
+    }
+
+    fn hovered_files(&mut self) -> Vec<String> {
+        UiWindow::hovered_files(self)
     }
 }
 
@@ -137,6 +156,34 @@ fn pen_id(window: ViewportId) -> Id {
     Id::unique(("studio pen points", window))
 }
 
+/// The text a middle click pastes in this frame. On Linux that is what was
+/// selected last, in any program. [`TextField`] takes it by itself.
+///
+/// [`TextField`]: crate::controls::text::TextField
+pub fn middle_click_paste(ctx: &Context) -> Option<Arc<str>> {
+    let id = paste_id(ctx.viewport_id());
+    ctx.data(|data| data.get_temp::<Option<Arc<str>>>(id))
+        .flatten()
+}
+
+fn paste_id(window: ViewportId) -> Id {
+    Id::unique(("studio middle click paste", window))
+}
+
+/// Offers selected text to a middle click, here and in other programs.
+pub fn offer_selection(ctx: &Context, text: String) {
+    ctx.data_mut(|data| data.insert_temp(offer_id(), Some(text)));
+}
+
+pub(crate) fn take_offer(ctx: &Context) -> Option<String> {
+    ctx.data_mut(|data| data.remove_temp::<Option<String>>(offer_id()))
+        .flatten()
+}
+
+fn offer_id() -> Id {
+    Id::unique("studio selected text")
+}
+
 /// A file that was dragged in from a file manager.
 #[derive(Debug)]
 struct FileOnDisk(PathBuf);
@@ -163,10 +210,17 @@ pub struct InputTranslator {
     keys_down: Vec<u32>,
     buttons_down: u32,
     pointer_outside: bool,
+    /// The pointer is over this window now, at `pointer`.
+    has_pointer: bool,
+    pointer: (i32, i32),
     composing: bool,
     focused: bool,
     dragging_files: bool,
+    /// Their names, if the system tells.
+    hovered: Vec<PathBuf>,
     dropped: Vec<PathBuf>,
+    /// What a middle click pastes.
+    middle: Option<Arc<str>>,
     pen: Vec<PenPoint>,
     events: Vec<Event>,
     close_requested: bool,
@@ -187,10 +241,14 @@ impl InputTranslator {
             keys_down: Vec::new(),
             buttons_down: 0,
             pointer_outside: false,
+            has_pointer: false,
+            pointer: (0, 0),
             composing: false,
             focused: true,
             dragging_files: false,
+            hovered: Vec::new(),
             dropped: Vec::new(),
+            middle: None,
             pen: Vec::new(),
             events: Vec::new(),
             close_requested: false,
@@ -230,6 +288,22 @@ impl InputTranslator {
         self.pointer_outside
     }
 
+    /// Whether the pointer is over this window, as far as is known, and where
+    /// it was last, in pixels.
+    pub(crate) fn pointer(&self) -> (bool, (i32, i32)) {
+        (self.has_pointer, self.pointer)
+    }
+
+    /// Whether a mouse button that went down here is still held.
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.buttons_down != 0
+    }
+
+    /// Whether a place in pixels is outside the window.
+    pub(crate) fn is_outside(&self, x: i32, y: i32) -> bool {
+        x < 0 || y < 0 || x >= self.size.0 as i32 || y >= self.size.1 as i32
+    }
+
     /// True once after the person asked to close the window.
     pub fn take_close_request(&mut self) -> bool {
         std::mem::take(&mut self.close_requested)
@@ -267,6 +341,9 @@ impl InputTranslator {
                     MouseButton::Right => PointerButton::Secondary,
                     MouseButton::Middle => PointerButton::Middle,
                 };
+                if down && button == PointerButton::Middle {
+                    self.middle = clipboard.selected_text().map(Arc::from);
+                }
                 self.button(button, down, x, y);
             }
             &EventKind::ExtraButton { button, down, x, y } => match button {
@@ -277,6 +354,7 @@ impl InputTranslator {
             EventKind::PointerLeft => {
                 // During a drag the window still gets the pointer from outside.
                 self.pointer_outside = true;
+                self.has_pointer = false;
                 if self.buttons_down == 0 {
                     self.events.push(Event::PointerGone);
                 }
@@ -316,7 +394,10 @@ impl InputTranslator {
             &EventKind::Scale { factor } => self.scale = factor,
             EventKind::Close => self.close_requested = true,
             &EventKind::FileHover { x, y } => {
-                self.dragging_files = true;
+                if !std::mem::replace(&mut self.dragging_files, true) {
+                    let names = clipboard.hovered_files();
+                    self.hovered = names.into_iter().map(PathBuf::from).collect();
+                }
                 self.pointer_moved(x, y);
             }
             EventKind::FileDrop { path, x, y } => {
@@ -342,6 +423,8 @@ impl InputTranslator {
 
     fn pointer_moved(&mut self, x: i32, y: i32) {
         self.pointer_outside = false;
+        self.has_pointer = true;
+        self.pointer = (x, y);
         self.events.push(Event::PointerMoved(self.point(x, y)));
     }
 
@@ -425,7 +508,10 @@ impl InputTranslator {
         self.zoom = ctx.zoom_factor();
         self.news = false;
         let points = std::mem::take(&mut self.pen);
-        ctx.data_mut(|data| data.insert_temp(pen_id(self.viewport), Arc::new(points)));
+        ctx.data_mut(|data| {
+            data.insert_temp(pen_id(self.viewport), Arc::new(points));
+            data.insert_temp(paste_id(self.viewport), self.middle.take());
+        });
         let size = vec2(self.size.0 as f32, self.size.1 as f32) / self.pixels_per_point();
         let mut raw = RawInput {
             viewport_id: self.viewport,
@@ -433,10 +519,17 @@ impl InputTranslator {
             time: Some(time),
             focused: self.focused,
             events: std::mem::take(&mut self.events),
-            hovered_files: if self.dragging_files {
-                vec![HoveredFile::default()]
-            } else {
-                Vec::new()
+            hovered_files: match (self.dragging_files, &self.hovered[..]) {
+                (false, _) => Vec::new(),
+                // Something is there, but the system does not say what.
+                (true, []) => vec![HoveredFile::default()],
+                (true, names) => names
+                    .iter()
+                    .map(|name| HoveredFile {
+                        path: Some(name.clone()),
+                        ..HoveredFile::default()
+                    })
+                    .collect(),
             },
             dropped_files: std::mem::take(&mut self.dropped)
                 .into_iter()

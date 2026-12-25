@@ -24,6 +24,8 @@ use window_input::ui_window::Cursor;
 struct FakeClipboard {
     text: Option<String>,
     image: Option<ColorImage>,
+    selected: Option<String>,
+    hovered: Vec<String>,
 }
 
 impl Clipboard for FakeClipboard {
@@ -40,6 +42,12 @@ impl Clipboard for FakeClipboard {
     fn set_image(&mut self, image: &ColorImage) -> Result<(), String> {
         self.image = Some(image.clone());
         Ok(())
+    }
+    fn selected_text(&mut self) -> Option<String> {
+        self.selected.clone()
+    }
+    fn hovered_files(&mut self) -> Vec<String> {
+        self.hovered.clone()
     }
 }
 
@@ -568,4 +576,80 @@ fn pointer_shapes_follow_the_control() {
     ] {
         assert_eq!(cursor_for(icon), cursor);
     }
+}
+
+#[test]
+fn a_middle_click_pastes_what_is_selected_where_it_points() {
+    let mut s = text_session("ab", 1.0);
+    s.clipboard.selected = Some("1\n2".into());
+    let field = s.h.find(Role::TextInput, "Title").rect;
+    let (x, y) = s.pixel(field.left_center() + vec2(7.0, 0.0));
+    s.send(EventKind::MouseMove { x, y });
+    s.frame();
+    for down in [true, false] {
+        let button = MouseButton::Middle;
+        s.send(EventKind::MouseButton { button, down, x, y });
+        s.frame();
+    }
+    s.frame();
+    assert_eq!(s.h.state, "1 2ab", "in front, on one line, and once");
+    assert!(s.h.find(Role::TextInput, "Title").focused);
+    s.send(EventKind::Text("3".into()));
+    s.frame();
+    assert_eq!(s.h.state, "1 23ab", "typing goes on behind it");
+    // It is one change, which Escape takes back.
+    s.key(ESCAPE, true);
+    s.key(ESCAPE, false);
+    s.frame();
+    assert_eq!(s.h.state, "ab");
+}
+
+#[test]
+fn files_show_where_they_would_go_and_only_what_fits_arrives() {
+    use studio_ui::controls::drag::{FilesOver, files_over};
+    #[derive(Default)]
+    struct Seen {
+        over: Option<FilesOver>,
+        dropped: Vec<std::path::PathBuf>,
+    }
+    let h = Harness::new([300.0, 200.0], Seen::default(), |ui, seen| {
+        let (_, view) = ui.allocate_exact_size(vec2(100.0, 100.0), Sense::hover());
+        seen.over = files_over(ui, &view, |path| path.extension() == Some("png".as_ref()));
+        if let Some(over) = &seen.over {
+            seen.dropped.extend(over.dropped.iter().cloned());
+        }
+    });
+    let mut s = Session::new(h, (300, 200), 1.0);
+    // Linux: something is there, but nobody knows what.
+    s.send(EventKind::FileHover { x: 40, y: 40 });
+    s.frames(2);
+    let over = s.h.state.over.clone().expect("over the view");
+    assert_eq!((over.pos, over.names.len()), (pos2(40.0, 40.0), 0));
+    s.send(EventKind::FileHover { x: 250, y: 150 });
+    s.frames(2);
+    assert_eq!(s.h.state.over, None, "beside it");
+    s.send(EventKind::FileLeave);
+    s.frame();
+
+    // Windows names them.
+    s.clipboard.hovered = vec!["/a/one.png".into(), "/a/two.txt".into()];
+    s.send(EventKind::FileHover { x: 40, y: 40 });
+    s.frames(2);
+    let over = s.h.state.over.clone().expect("one of them fits");
+    assert_eq!(over.names, ["/a/one.png".as_ref() as &std::path::Path]);
+    for path in s.clipboard.hovered.clone() {
+        s.send(EventKind::FileDrop { path, x: 40, y: 40 });
+    }
+    s.send(EventKind::FileLeave);
+    s.frames(3);
+    assert_eq!(
+        s.h.state.dropped,
+        ["/a/one.png".as_ref() as &std::path::Path]
+    );
+    assert_eq!(s.h.state.over, None);
+
+    s.clipboard.hovered = vec!["/a/two.txt".into()];
+    s.send(EventKind::FileHover { x: 40, y: 40 });
+    s.frames(2);
+    assert_eq!(s.h.state.over, None, "nothing here for the view");
 }
