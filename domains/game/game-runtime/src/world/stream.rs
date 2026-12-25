@@ -839,7 +839,8 @@ impl World {
             let moved = tie.is_some() || local != entity.start();
             let velocity = match self.bodies.kind(id) {
                 Some(Body::Kinematic) => Some(self.bodies.drive(id)),
-                _ if self.bodies.is_lifted(id) => None,
+                // Nobody goes on falling over their feet later.
+                _ if self.bodies.is_lifted(id) || self.bodies.is_unsteady(id) => None,
                 _ => self.bodies.velocity(id),
             };
             let given = entity.components.properties.iter();

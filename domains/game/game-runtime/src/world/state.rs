@@ -991,7 +991,7 @@ fn body(entity: &Entity) -> Option<Body> {
         .map(|collider| collider.body)
 }
 
-fn is_character(entity: &Entity) -> bool {
+pub(super) fn is_character(entity: &Entity) -> bool {
     matches!(body(entity), Some(Body::Character { .. }))
 }
 

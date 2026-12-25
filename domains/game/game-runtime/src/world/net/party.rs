@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use game_script::{
-    AnimationRequest, Call, CallTarget, EffectChange, EffectRequest, EntityId, Goal, GraphValue,
-    MusicRequest, NetRules, PlayerId, PlayerInfo, Push, Side, SoundRequest, StingerRequest,
+    AnimationRequest, Blow, Call, CallTarget, EffectChange, EffectRequest, EntityId, Goal,
+    GraphValue, MusicRequest, NetRules, PlayerId, PlayerInfo, Side, SoundRequest, StingerRequest,
 };
 
 use super::super::models::GraphSaid;
@@ -123,8 +123,8 @@ pub struct News {
     pub tuned: Vec<(u64, EffectChange)>,
     /// Effects that were stopped.
     pub ended: Vec<u64>,
-    /// Blows on those who stood, and how stiff they were.
-    pub blows: Vec<(EntityId, Push, f32)>,
+    /// Blows on those who stood.
+    pub blows: Vec<(EntityId, Blow)>,
     pub calls: Vec<NewCall>,
 }
 

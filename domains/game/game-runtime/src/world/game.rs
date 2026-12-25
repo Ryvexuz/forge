@@ -486,6 +486,7 @@ impl Game {
             Costs::split(&mut self.costs, NETWORK, GROUND, ground);
             self.send_scenes();
             self.step_graphs()?;
+            self.world.step_balance()?;
             self.lap(&mut lap, "animation");
             // Only for walkers that this computer alone has.
             let costs = &mut self.costs;
@@ -543,6 +544,7 @@ impl Game {
         let contacts = self.world.simulate()?;
         self.lap(&mut lap, "physics");
         self.step_graphs()?;
+        self.world.step_balance()?;
         self.lap(&mut lap, "animation");
         // After the graphs, so that what scripts say in this step goes before what walkers do.
         let costs = &mut self.costs;

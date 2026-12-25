@@ -1703,7 +1703,7 @@ impl Client {
             let waits = f64::from(line.step) > view;
             // Whoever is not here yet is over it when they come.
             if !waits && world.exists(line.entity) {
-                world.sway_as_told(line.entity, &line.push, line.stiff);
+                world.sway_as_told(line.entity, &line.blow);
             }
             waits
         });

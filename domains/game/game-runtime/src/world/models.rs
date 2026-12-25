@@ -11,6 +11,7 @@ use animation_core::clip::{SampledClip, blend_poses};
 use animation_core::feet::{Feet, Footing};
 use animation_core::figure::Figure;
 use animation_core::figure::flinch::Flinch;
+use animation_core::figure::legs::Footwork;
 use animation_core::graph::AnimGraph;
 use animation_core::graph_def::{ClipDef, GraphDef};
 use animation_core::math::Mat4;
@@ -389,6 +390,8 @@ pub struct Animation {
     loose: Option<Box<Loose>>,
     /// Blows that it has not got over yet.
     hit: Option<(Arc<Doll>, Flinch)>,
+    /// Where the feet are a step ago and now, of somebody who keeps their balance with them.
+    footed: Option<(Arc<Doll>, [Footwork; 2])>,
     /// What its head and hands follow.
     goals: Followers,
     /// Shapes that scripts have taken over from the clips, by their place in the figure: how much
@@ -437,6 +440,7 @@ impl Animation {
             limp: None,
             loose: None,
             hit: None,
+            footed: None,
             goals: Followers::default(),
             shapes: BTreeMap::new(),
             told: Default::default(),
@@ -453,6 +457,7 @@ impl Animation {
             limp: None,
             loose: None,
             hit: None,
+            footed: None,
             goals: Followers::default(),
             shapes: BTreeMap::new(),
             told: Default::default(),
@@ -482,6 +487,7 @@ impl Animation {
             limp: None,
             loose: loose.map(Box::new),
             hit: None,
+            footed: None,
             goals: Followers::default(),
             shapes: BTreeMap::new(),
             told: Default::default(),
@@ -572,6 +578,7 @@ impl Animation {
         self.change(Motion::Limp, blend);
         let poses = [pose.clone(), pose];
         self.hit = None;
+        self.footed = None;
         self.goals.rest();
         self.limp = Some(Box::new(Hanging {
             poses,
@@ -618,6 +625,31 @@ impl Animation {
     fn shaken(&self, mut pose: Pose, part: f32) -> Pose {
         if let Some((doll, flinch)) = &self.hit {
             doll.bend(flinch, &mut pose, part);
+        }
+        if let Some((doll, [before, now])) = &self.footed {
+            doll.stand(&before.toward(*now, part.into()), &mut pose);
+        }
+        pose
+    }
+
+    /// Puts the feet somewhere else for the next step, or not any more.
+    pub fn stand(&mut self, doll: &Arc<Doll>, work: Option<Footwork>) {
+        self.footed = work.map(|work| {
+            // Nothing of it was to be seen before, where it is now.
+            let begins = Footwork { part: 0.0, ..work };
+            let before = match &self.footed {
+                Some((known, [_, now])) if Arc::ptr_eq(known, doll) => *now,
+                _ => begins,
+            };
+            (doll.clone(), [before, work])
+        });
+    }
+
+    /// The pose without what the feet do to keep the balance.
+    pub fn pose_before_balance(&self) -> Pose {
+        let mut pose = self.played(1.0);
+        if let Some((doll, flinch)) = &self.hit {
+            doll.bend(flinch, &mut pose, 1.0);
         }
         pose
     }
