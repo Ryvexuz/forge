@@ -14,6 +14,9 @@ another game, so there are no foreign licences.
 
 ## Loudness
 
+Everything from four seconds on is Ogg Vorbis, written by the libsndfile of the system, and the rest
+is WAV. There are no other originals: the script makes the same files again.
+
 Of the files, before the gains in the sound bank and the volumes in the settings. "Loudest" is the
 loudest 0.4 seconds, "whole" is gated over the whole file, both after ITU-R BS.1770.
 `make_sounds.py` measures and prints this table.

@@ -189,7 +189,7 @@ fn term(text: &str, plain: usize) -> Result<Option<Test>, String> {
     }
     let test = match name.as_str() {
         "kind" | "type" => Test::Kind(kind(&value).ok_or_else(|| {
-            format!("`{value}` is not a kind. Use texture, model, material, sound, bank, animation, effect, menu, level, script, part or other")
+            format!("`{value}` is not a kind. Use texture, model, material, sound, bank, animation, effect, decal, mind, menu, level, script, part or other")
         })?),
         "in" | "folder" => Test::In(value.replace('\\', "/").trim_matches('/').to_owned()),
         "label" | "tag" => Test::Label(value),

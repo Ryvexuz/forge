@@ -14,12 +14,14 @@ use live_link::level_document::{
     Animation, Asset, AssetKind, Components, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity,
     Shape,
 };
+use minds::{MindDef, Plan};
 use sequence::{FileUse as SceneFile, Sequence, SequenceDef};
 
 use super::assets::Need;
 use super::bank::{LevelSoundBanks, SoundBank};
 use super::breaking::cook;
 use super::crew::Crew;
+use super::decals::LoadedDecal;
 use super::effects::LoadedEffect;
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
@@ -71,7 +73,7 @@ pub struct LoadedLevel {
     pub scripts: BTreeMap<String, String>,
     /// By asset name, like all of the following.
     pub models: BTreeMap<String, Arc<Model>>,
-    /// In a level with parts only those of the sky and of effects.
+    /// In a level with parts only those of the sky, of effects and of decals.
     pub textures: BTreeMap<String, Vec<u8>>,
     /// None in a level with parts.
     pub sounds: BTreeMap<String, Vec<u8>>,
@@ -79,6 +81,10 @@ pub struct LoadedLevel {
     /// Sound banks parsed and checked against the level's sound assets.
     pub banks: LevelSoundBanks,
     pub effects: BTreeMap<String, Arc<LoadedEffect>>,
+    pub decals: BTreeMap<String, Arc<LoadedDecal>>,
+    /// What characters do and when, as in the files until all of them are there.
+    pub(super) mind_files: BTreeMap<String, MindDef>,
+    pub minds: BTreeMap<String, Arc<Plan>>,
     /// Menus and displays that were made in an editor. They name files as the level does.
     pub screens: BTreeMap<String, Arc<ScreenDef>>,
     /// Cutscenes. They name files as the level does.
@@ -176,6 +182,8 @@ enum Loaded {
     Script(String),
     Graph(GraphDef),
     Effect(LoadedEffect),
+    Decal(LoadedDecal),
+    Mind(MindDef),
     Screen(ScreenDef),
     Sequence(SequenceDef),
     Bank(SoundBank),
@@ -226,6 +234,9 @@ impl Loader {
             fonts: BTreeMap::new(),
             banks: LevelSoundBanks::default(),
             effects: BTreeMap::new(),
+            decals: BTreeMap::new(),
+            mind_files: BTreeMap::new(),
+            minds: BTreeMap::new(),
             screens: BTreeMap::new(),
             sequences: BTreeMap::new(),
             ground: terrain.filter(|t| t.file.is_none()).map(Ground::new),
@@ -247,6 +258,8 @@ impl Loader {
                     | AssetKind::Script
                     | AssetKind::Animation
                     | AssetKind::Effect
+                    | AssetKind::Decal
+                    | AssetKind::Mind
                     | AssetKind::Screen
                     | AssetKind::Sequence
                     | AssetKind::SoundBank
@@ -258,6 +271,7 @@ impl Loader {
             Err(error) => problems.push(format!("level `{name}`: {error}")),
         }
         loaded.make_sequences(&sequences, &mut problems);
+        loaded.make_minds(&mut problems);
         let unknown = heard.iter().filter_map(|sound| loaded.unknown_sound(sound));
         problems.extend(unknown.map(|problem| format!("level `{name}`: {problem}")));
         let used = loaded.used();
@@ -300,6 +314,12 @@ impl Loader {
                 }
                 Ok(Loaded::Effect(effect)) => {
                     loaded.effects.insert(asset_name, Arc::new(effect));
+                }
+                Ok(Loaded::Decal(decal)) => {
+                    loaded.decals.insert(asset_name, Arc::new(decal));
+                }
+                Ok(Loaded::Mind(mind)) => {
+                    loaded.mind_files.insert(asset_name, mind);
                 }
                 Ok(Loaded::Screen(screen)) => {
                     loaded.screens.insert(asset_name, Arc::new(screen));
@@ -353,18 +373,21 @@ impl Loader {
         }
         let bytes = || self.files.bytes(&self.document, name);
         let text = || String::from_utf8(bytes()?).map_err(|_| "is not UTF-8 text".to_owned());
+        let picture = |file: &str| {
+            let (name, picture) = neighbour(&self.document, asset, file)?;
+            match picture.kind {
+                AssetKind::Texture => Ok(name.clone()),
+                _ => Err(format!("`{file}` is no picture")),
+            }
+        };
         Ok(match asset.kind {
             AssetKind::Script => Loaded::Script(text()?),
             AssetKind::Animation => {
                 Loaded::Graph(GraphDef::from_json(&text()?).map_err(|e| e.to_string())?)
             }
-            AssetKind::Effect => Loaded::Effect(LoadedEffect::new(bytes()?, |file| {
-                let (name, picture) = neighbour(&self.document, asset, file)?;
-                match picture.kind {
-                    AssetKind::Texture => Ok(name.clone()),
-                    _ => Err(format!("`{file}` is no picture")),
-                }
-            })?),
+            AssetKind::Effect => Loaded::Effect(LoadedEffect::new(bytes()?, picture)?),
+            AssetKind::Decal => Loaded::Decal(LoadedDecal::new(bytes()?, picture)?),
+            AssetKind::Mind => Loaded::Mind(MindDef::from_json(&text()?)?),
             AssetKind::Screen => {
                 let mut screen = ScreenDef::from_json(&text()?)?;
                 screen.files_mut(&mut |what, file| {
@@ -445,6 +468,8 @@ impl LoadedLevel {
         out.extend(files.map(|(_, name)| name));
         let effects = self.effects.values();
         out.extend(effects.flat_map(|effect| effect.pictures.values().cloned()));
+        let decals = self.decals.values();
+        out.extend(decals.flat_map(|decal| decal.pictures.iter().flatten().cloned()));
         for entity in &self.entities {
             let parts = &entity.components;
             if let Some(Shape::Mesh(asset)) = parts.collider.as_ref().map(|c| &c.shape) {
@@ -515,7 +540,10 @@ impl LoadedLevel {
     }
 
     /// What is wrong with the names in a sound component.
-    fn unknown_sound(&self, (asset, event): &(String, Option<String>)) -> Option<String> {
+    pub(super) fn unknown_sound(
+        &self,
+        (asset, event): &(String, Option<String>),
+    ) -> Option<String> {
         if let Some(event) = event {
             // A bank that is not there has been reported already.
             let bank = self.banks.banks.get(asset)?;
@@ -856,7 +884,7 @@ impl Project {
 }
 
 /// The asset that another one names by its path from there.
-fn neighbour<'a>(
+pub(super) fn neighbour<'a>(
     level: &'a LevelDocument,
     asset: &Asset,
     file: &str,

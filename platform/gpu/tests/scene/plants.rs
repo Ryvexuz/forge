@@ -1,0 +1,577 @@
+//! Many copies of a model, the flat pictures that stand in for them, and grass.
+use super::models::{File, at, ball, factors, furthest};
+use super::*;
+use gpu::scene::{
+    Backdrop, Meadow, Model, ModelId, Placed, Quality, Rows, Stand, StandCopy, StandLevel,
+    StandPatch,
+};
+
+/// A trunk, a crown that is not in the middle and a red fruit, so every side looks different. The
+/// crown has the material of leaves, which are cut out.
+fn tree(place: &str) -> Model {
+    let mut mesh = Mesh::default();
+    let add = |mesh: &mut Mesh, piece: Mesh, middle: Vec3, size: f32| {
+        let first = mesh.vertices.len() as u32;
+        mesh.vertices.extend(piece.vertices.iter().map(|v| Vertex {
+            position: std::array::from_fn(|k| v.position[k] * size + middle[k]),
+            ..*v
+        }));
+        let indices = piece.indices.iter();
+        indices.map(|i| i + first).collect::<Vec<_>>()
+    };
+    let trunk = add(
+        &mut mesh,
+        Mesh::cuboid([0.15, 1.0, 0.15]),
+        [0.0, 1.0, 0.0],
+        1.0,
+    );
+    let crown = add(&mut mesh, ball(20), [0.2, 2.6, 0.0], 0.9);
+    let fruit = add(&mut mesh, ball(12), [-0.9, 1.9, 0.3], 0.5);
+    mesh.indices = trunk;
+    let leaves = factors([0.1, 0.5, 0.1], 0.0, 0.9);
+    let leaves = format!(r#"{{"alphaMode":"MASK",{}"#, &leaves[1..]);
+    let bark = factors([0.4, 0.25, 0.1], 0.0, 0.9);
+    let red = factors([0.8, 0.05, 0.05], 0.0, 0.9);
+    let mut file = File::new(&mesh, &format!("{bark},{leaves},{red}"));
+    file.place = place.into();
+    file.piece(&crown, 1);
+    file.piece(&fruit, 2);
+    file.read()
+}
+
+fn copy(place: Rows) -> StandCopy {
+    StandCopy {
+        place,
+        tint: [1.0; 3],
+        sway: 0.0,
+        luck: 1.0,
+    }
+}
+
+/// Turned about the vertical, made larger, and moved.
+fn put(p: Vec3, turn: f32, size: f32) -> Rows {
+    let (s, c) = turn.sin_cos();
+    [
+        [c * size, 0.0, s * size, p[0]],
+        [0.0, size, 0.0, p[1]],
+        [-s * size, 0.0, c * size, p[2]],
+    ]
+}
+
+fn looking(from: Vec3, to: Vec3) -> Camera {
+    Camera {
+        eye: from,
+        forward: unit(std::array::from_fn(|k| to[k] - from[k])),
+        up: [0.0, 1.0, 0.0],
+        fov_y: 2.0 * 0.5_f32.atan(),
+        near: 0.1,
+        parallel: None,
+    }
+}
+
+fn day() -> Environment {
+    let mut env = uniform(0.5);
+    env.sun.direction = unit([0.5, 0.8, 0.4]);
+    env.sun.color = [3.0; 3];
+    env.sun.shadow_distance = 60.0;
+    env
+}
+
+fn shot(scene: &mut SceneCapture, frame: &Frame) -> CapturedImage {
+    let image = scene.capture(frame, 160, 160).expect("capture");
+    if let Ok(dir) = std::env::var("DEBUG_SHOTS") {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::fs::write(format!("{dir}/s{n:03}.rgba"), &image.rgba).unwrap();
+    }
+    image
+}
+
+fn stand<'a>(patch: &'a StandPatch, levels: &'a [StandLevel], flat: Option<ModelId>) -> Stand<'a> {
+    Stand {
+        patch,
+        levels,
+        flat,
+        reach: 1000.0,
+        shadows: true,
+    }
+}
+
+fn always(model: ModelId) -> [StandLevel; 1] {
+    [StandLevel { model, from: 0.0 }]
+}
+
+/// It is only there for the flat one to stand in for.
+fn never(model: ModelId) -> [StandLevel; 1] {
+    [StandLevel {
+        model,
+        from: f32::INFINITY,
+    }]
+}
+
+fn cover(image: &CapturedImage, x: u32, y: u32) -> u8 {
+    image.rgba[(y * image.width + x) as usize * 4 + 3]
+}
+
+/// Pixels that something covers, and their mean colour.
+fn covered(image: &CapturedImage) -> (f32, [f32; 3]) {
+    let (mut count, mut sum) = (0.0, [0.0; 3]);
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let p = image.pixel(x, y);
+            let share = f32::from(cover(image, x, y)) / 255.0;
+            count += share;
+            for k in 0..3 {
+                sum[k] += f32::from(p[k]) * share;
+            }
+        }
+    }
+    (count, sum.map(|v| v / count.max(1.0)))
+}
+
+#[test]
+fn copies_look_like_models_that_are_placed_one_by_one() {
+    let _gpu = serial();
+    let world = World {
+        meshes: vec![plane(20.0)],
+        materials: vec![grey(0.6, 0.9)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    };
+    let mut scene = capture(&world);
+    // One that sits elsewhere in its file, and is smaller there.
+    let model = tree(r#","translation":[0.3,0.1,-0.2],"scale":[0.8,0.8,0.8]"#);
+    let id = scene.renderer_mut().add_model(&model).unwrap();
+    let places = [
+        put([0.0, 0.0, 0.0], 0.3, 1.0),
+        put([-3.0, 0.0, -2.0], 2.0, 1.4),
+        put([2.5, 0.0, 1.0], 4.0, 0.7),
+    ];
+    let env = day();
+    let camera = looking([1.0, 4.0, 11.0], [0.0, 1.2, 0.0]);
+    let models = places.map(|place| Placed::new(id, place));
+    let one_by_one = shot(
+        &mut scene,
+        &Frame {
+            models: &models,
+            ..Frame::new(camera, env)
+        },
+    );
+    let patch = StandPatch::new(&places.map(copy), model.bounds()).unwrap();
+    let levels = always(id);
+    let stands = [stand(&patch, &levels, None)];
+    let together = shot(
+        &mut scene,
+        &Frame {
+            stands: &stands,
+            ..Frame::new(camera, env)
+        },
+    );
+    let off = furthest(&one_by_one, &together);
+    assert!(off <= 2, "{off} levels apart");
+    assert_eq!(scene.renderer_mut().stats().plants, 3);
+    let bare = shot(&mut scene, &Frame::new(camera, env));
+    assert!(furthest(&bare, &together) > 60, "nothing was drawn");
+}
+
+#[test]
+fn a_flat_picture_stands_in_for_a_model_from_every_side() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let model = tree("");
+    let renderer = scene.renderer_mut();
+    let id = renderer.add_model(&model).unwrap();
+    let flat = renderer.add_model(&model.impostor()).unwrap();
+    // Turned, so that the side has to be chosen as the tree has it.
+    let patch = StandPatch::new(&[copy(put([5.0, 1.0, -2.0], 1.1, 1.5))], model.bounds()).unwrap();
+    let mut worst = (0.0_f32, 0.0_f32);
+    for i in 0..12 {
+        let around = i as f32 * 0.55;
+        let up = [0.05, 0.5, 1.1][i % 3];
+        let away = [
+            around.sin() * f32::cos(up),
+            up.sin(),
+            around.cos() * f32::cos(up),
+        ];
+        let middle = [5.0, 3.5, -2.0];
+        let eye = std::array::from_fn(|k| middle[k] + away[k] * 60.0);
+        let frame = Frame {
+            backdrop: Backdrop::Clear,
+            // It is for what is far away, where the eye sees all of it from the same side.
+            ..Frame::new(
+                Camera {
+                    fov_y: 0.13,
+                    ..looking(eye, middle)
+                },
+                day(),
+            )
+        };
+        let mut take = |levels: &[StandLevel], flat| {
+            let stands = [stand(&patch, levels, flat)];
+            shot(
+                &mut scene,
+                &Frame {
+                    stands: &stands,
+                    ..frame
+                },
+            )
+        };
+        let real = covered(&take(&always(id), None));
+        let pretended = covered(&take(&never(id), Some(flat)));
+        assert!(real.0 > 1500.0, "{real:?}");
+        let size = (pretended.0 / real.0 - 1.0).abs();
+        let shade = (0..3).map(|k| (pretended.1[k] - real.1[k]).abs());
+        let shade = shade.fold(0.0, f32::max);
+        worst = (worst.0.max(size), worst.1.max(shade));
+        assert!(size < 0.12, "side {i}: {real:?} and {pretended:?}");
+        assert!(shade < 16.0, "side {i}: {real:?} and {pretended:?}");
+    }
+    println!("at most {worst:?} apart");
+}
+
+#[test]
+fn wind_bends_all_of_a_plant_in_every_pass() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let model = tree(r#","translation":[0.0,0.2,0.0]"#);
+    let id = scene.renderer_mut().add_model(&model).unwrap();
+    let levels = always(id);
+    let mut env = day();
+    env.wind = [3.0, 0.0];
+    let mut take = |sway: f32, time: f32| {
+        let plant = StandCopy {
+            sway,
+            ..copy(at([0.0; 3]))
+        };
+        let patch = StandPatch::new(&[plant], model.bounds()).unwrap();
+        let stands = [stand(&patch, &levels, None)];
+        shot(
+            &mut scene,
+            &Frame {
+                stands: &stands,
+                time,
+                backdrop: Backdrop::Clear,
+                ..Frame::new(looking([0.0, 1.8, 9.0], [0.0, 1.8, 0.0]), env)
+            },
+        )
+    };
+    let (still, later) = (take(0.0, 1.0), take(0.0, 2.0));
+    assert_eq!(furthest(&still, &later), 0, "a stone moves");
+    let calm = covered(&still).0;
+    let mut last = still;
+    for time in [1.0, 1.7, 2.9] {
+        let bent = take(1.0, time);
+        assert!(furthest(&bent, &last) > 60, "nothing moves at {time}");
+        // Holes would show if the passes did not agree on where it is.
+        let share = covered(&bent).0 / calm;
+        assert!((0.95..1.05).contains(&share), "{share} at {time}");
+        // The foot stays where it is.
+        let foot = |image: &CapturedImage| {
+            let row = (0..160).filter(|x| cover(image, *x, 138) > 128);
+            (row.clone().min(), row.max())
+        };
+        assert_eq!(foot(&bent), foot(&last), "at {time}");
+        last = bent;
+    }
+}
+
+#[test]
+fn leaves_glow_with_the_light_behind_them() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let mut quad = plane(1.0);
+    for corner in &mut quad.vertices {
+        let [x, _, z] = corner.position;
+        (corner.position, corner.normal) = ([x, -z, 0.0], [0.0, 0.0, 1.0]);
+    }
+    let matte = factors([0.6, 0.6, 0.6], 0.0, 1.0);
+    let leaf = |share: f32| {
+        let of = format!(
+            r#"{{"doubleSided":true,"extensions":{{"KHR_materials_diffuse_transmission":{{
+            "diffuseTransmissionFactor":{share:?},
+            "diffuseTransmissionColorFactor":[0.6,0.6,0.6]}}}},{}"#,
+            &matte[1..]
+        );
+        File::new(&quad, &of).read()
+    };
+    let mut take = |model: &Model, from: f32| {
+        let id = scene.renderer_mut().add_model(model).unwrap();
+        let mut env = super::dark();
+        env.sun.direction = [0.0, 0.0, from];
+        env.sun.color = [3.0; 3];
+        let frame = Frame {
+            models: &[Placed::new(id, at([0.0; 3]))],
+            backdrop: Backdrop::Clear,
+            ..Frame::new(looking([0.0, 0.0, 3.0], [0.0; 3]), env)
+        };
+        mean(&shot(&mut scene, &frame), 70..90, 70..90)[1]
+    };
+    let plain = take(&File::new(&quad, &matte).read(), 1.0);
+    let through = take(&leaf(1.0), -1.0);
+    assert!((plain - through).abs() < 8.0, "{plain} and {through}");
+    // What goes through is not reflected.
+    let before = take(&leaf(1.0), 1.0);
+    assert!(before < 60.0, "{before}");
+    let half = take(&leaf(0.5), -1.0);
+    assert!(half < through - 20.0 && half > 60.0, "{half}");
+    assert!(take(&leaf(0.0), -1.0) < 2.0);
+}
+
+#[test]
+fn plants_get_simpler_and_then_vanish_with_distance() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let model = tree("");
+    let renderer = scene.renderer_mut();
+    let id = renderer.add_model(&model).unwrap();
+    let flat = renderer.add_model(&model.impostor()).unwrap();
+    let copies: Vec<StandCopy> = (0..100)
+        .map(|i| StandCopy {
+            luck: (i * 37 % 100) as f32 / 100.0,
+            ..copy(put(
+                [(i % 20) as f32 * 4.0 - 38.0, 0.0, (i / 20) as f32 * -4.0],
+                i as f32,
+                1.0,
+            ))
+        })
+        .collect();
+    let patch = StandPatch::new(&copies, model.bounds()).unwrap();
+    let levels = [StandLevel {
+        model: id,
+        from: 18.0,
+    }];
+    let stands = [Stand {
+        reach: 200.0,
+        ..stand(&patch, &levels, Some(flat))
+    }];
+    let mut seen = Vec::new();
+    for away in [30.0, 90.0, 160.0, 190.0, 250.0] {
+        shot(
+            &mut scene,
+            &Frame {
+                stands: &stands,
+                ..Frame::new(looking([0.0, 6.0, away], [0.0, 2.0, 0.0]), day())
+            },
+        );
+        let stats = scene.renderer_mut().stats();
+        seen.push((stats.plants, stats.triangles));
+    }
+    let whole = u64::from(model_triangles());
+    // The nearest row is about twenty pixels high.
+    assert!(seen[0].1 > whole * 4, "{seen:?}");
+    assert_eq!(seen[1], (100, 200), "all of them flat");
+    assert!(
+        (20..100).contains(&seen[2].0) && seen[3].0 < seen[2].0,
+        "{seen:?}"
+    );
+    assert_eq!(seen[4], (0, 0));
+
+    // Lower quality takes the simple ones earlier and leaves none out.
+    scene.renderer_mut().set_quality(Quality::LOW);
+    let camera = looking([0.0, 6.0, 30.0], [0.0, 2.0, 0.0]);
+    shot(
+        &mut scene,
+        &Frame {
+            stands: &stands,
+            ..Frame::new(camera, day())
+        },
+    );
+    let stats = scene.renderer_mut().stats();
+    let count = seen[0].0;
+    assert!(count > 40, "{seen:?}");
+    assert_eq!(
+        (stats.plants, stats.triangles),
+        (count, 2 * u64::from(count))
+    );
+}
+
+fn model_triangles() -> u32 {
+    let balls = ball(20).indices.len() + ball(12).indices.len();
+    (balls + Mesh::cuboid([1.0; 3]).indices.len()) as u32 / 3
+}
+
+#[test]
+fn shadows_of_plants_follow_the_list_near_and_far() {
+    let _gpu = serial();
+    let world = World {
+        meshes: vec![plane(300.0)],
+        materials: vec![grey(0.6, 0.9)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    };
+    let mut scene = capture(&world);
+    let model = tree("");
+    let renderer = scene.renderer_mut();
+    let id = renderer.add_model(&model).unwrap();
+    let flat = renderer.add_model(&model.impostor()).unwrap();
+    let mut env = day();
+    env.sun.direction = unit([1.0, 1.0, 0.0]);
+    env.sun.shadow_distance = 200.0;
+    let (levels, hidden) = (always(id), never(id));
+    for (size, distance) in [(1.0, 12.0_f32), (4.0, 120.0)] {
+        let patch = StandPatch::new(&[copy(put([0.0; 3], 0.0, size))], model.bounds()).unwrap();
+        for (levels, flat) in [(&levels, None), (&hidden, Some(flat))] {
+            // Its crown is 2.6 times its size up, and the sun halfway.
+            let shadow = [-2.4 * size, 0.0, 0.0];
+            let eye = [shadow[0], distance * 0.5, distance];
+            let mut dark = |stands: &[Stand]| {
+                let image = shot(
+                    &mut scene,
+                    &Frame {
+                        stands,
+                        ..Frame::new(looking(eye, shadow), env)
+                    },
+                );
+                mean(&image, 78..82, 78..82)[1]
+            };
+            let bare = dark(&[]);
+            let shaded = dark(&[stand(&patch, levels, flat)]);
+            assert!(shaded < bare - 40.0, "{shaded} of {bare} at {distance} m");
+            assert_eq!(dark(&[]), bare, "it stays at {distance} m");
+        }
+    }
+}
+
+#[test]
+fn lamps_throw_shadows_of_plants() {
+    let _gpu = serial();
+    let world = World {
+        meshes: vec![plane(20.0)],
+        materials: vec![grey(0.6, 0.9)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    };
+    let mut scene = capture(&world);
+    let model = tree("");
+    let id = scene.renderer_mut().add_model(&model).unwrap();
+    let lights = [PointLight {
+        position: [4.0, 4.4, 0.0],
+        color: [60.0; 3],
+        range: 20.0,
+        shadow: true,
+        ..PointLight::default()
+    }];
+    let patch = StandPatch::new(&[copy(at([0.0; 3]))], model.bounds()).unwrap();
+    let levels = always(id);
+    let mut dark = |stands: &[Stand]| {
+        let camera = looking([-5.0, 6.0, 8.0], [-5.5, 0.0, 0.0]);
+        let frame = Frame {
+            stands,
+            lights: &lights,
+            ..Frame::new(camera, dark_sky())
+        };
+        // The maps of lamps take turns.
+        shot(&mut scene, &frame);
+        mean(&shot(&mut scene, &frame), 76..84, 76..84)[1]
+    };
+    let bare = dark(&[]);
+    let shaded = dark(&[stand(&patch, &levels, None)]);
+    assert!(shaded < bare * 0.6, "{shaded} of {bare}");
+    assert_eq!(dark(&[]), bare);
+}
+
+fn dark_sky() -> Environment {
+    super::dark()
+}
+
+#[test]
+fn grass_comes_in_patches_and_thins_with_distance() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let blades: Vec<Blade> = (0..6400)
+        .map(|i| Blade {
+            root: [
+                (i % 80) as f32 * 0.1 - 4.0,
+                0.0,
+                (i / 80) as f32 * 0.1 - 4.0,
+            ],
+            yaw: i as f32 * 2.4,
+            height: 0.4,
+            lean: 0.1,
+            color: [0.1, 0.6, 0.1],
+        })
+        .collect();
+    let meadow = Meadow::new(&blades, 60.0, 1.0).unwrap();
+    let mut counts = Vec::new();
+    for away in [6.0, 40.0, 55.0, 80.0] {
+        let image = shot(
+            &mut scene,
+            &Frame {
+                meadows: &[&meadow],
+                backdrop: Backdrop::Clear,
+                ..Frame::new(looking([0.0, 3.0, away], [0.0, 0.0, 0.0]), day())
+            },
+        );
+        counts.push(scene.renderer_mut().stats().blades);
+        if away == 6.0 {
+            let (count, [r, g, b]) = covered(&image);
+            assert!(
+                count > 3000.0 && g > r * 1.5 && g > b * 1.5,
+                "{count}: {r} {g} {b}"
+            );
+        }
+    }
+    assert_eq!(counts[0], 6400);
+    assert!(
+        counts[1] < 6400 && counts[2] < counts[1] && counts[2] > 0,
+        "{counts:?}"
+    );
+    assert_eq!(counts[3], 0);
+
+    // Quality takes blades away where they are close together, and not once more where they are few.
+    let mut poor = Vec::new();
+    for (away, plants) in [(6.0, 40), (55.0, 40), (55.0, 0)] {
+        let quality = Quality {
+            plants,
+            ..Quality::HIGH
+        };
+        scene.renderer_mut().set_quality(quality);
+        let camera = looking([0.0, 3.0, away], [0.0, 0.0, 0.0]);
+        let meadows = &[&meadow];
+        shot(
+            &mut scene,
+            &Frame {
+                meadows,
+                ..Frame::new(camera, day())
+            },
+        );
+        poor.push(scene.renderer_mut().stats().blades);
+    }
+    assert_eq!(poor, [2560, counts[2].min(2560), 0]);
+}
+
+#[test]
+fn stands_that_cannot_be_drawn_are_refused() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let model = tree("");
+    let id = scene.renderer_mut().add_model(&model).unwrap();
+    let patch = StandPatch::new(&[copy(at([0.0; 3]))], model.bounds()).unwrap();
+    let levels = always(id);
+    let good = stand(&patch, &levels, None);
+    let mut refused = |stand: Stand| {
+        let frame = Frame {
+            stands: &[stand],
+            ..Frame::new(looking([0.0, 1.0, 5.0], [0.0; 3]), day())
+        };
+        matches!(
+            scene.capture(&frame, 64, 64),
+            Err(GpuError::InvalidInput(_))
+        )
+    };
+    assert!(!refused(good));
+    assert!(refused(Stand {
+        levels: &[],
+        ..good
+    }));
+    assert!(refused(Stand { reach: 0.0, ..good }));
+    assert!(refused(Stand {
+        flat: Some(id),
+        ..good
+    }));
+    let mut bad = copy(at([0.0; 3]));
+    bad.place[1][3] = f32::NAN;
+    assert!(StandPatch::new(&[bad], model.bounds()).is_err());
+    bad.place = [[0.0; 4]; 3];
+    assert!(StandPatch::new(&[bad], model.bounds()).is_err());
+}

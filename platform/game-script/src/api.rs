@@ -7,6 +7,7 @@ use std::rc::Rc;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
+use live_link::level_document::is_identifier;
 use mlua::{
     AnyUserData, Error, Function, Lua, MetaMethod, MultiValue, Table, UserDataFields,
     UserDataMethods, Value, Variadic, Vector,
@@ -373,6 +374,7 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         crate::joints::entity_methods(r, shared);
         crate::limp::entity_methods(r, shared);
         crate::carry::entity_methods(r, shared);
+        crate::minds::entity_methods(r, shared);
         crate::aim::entity_methods(r, shared);
         crate::sequence::entity_methods(r, shared);
         let s = shared.clone();
@@ -398,6 +400,23 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         r.add_method("has_tag", move |_, this, tag: String| {
             s.host(|host| host.has_tag(this.0, &tag))
         });
+        for (name, on) in [("add_tag", true), ("remove_tag", false)] {
+            let s = shared.clone();
+            r.add_method(name, move |_, this, tag: String| {
+                // Guests can do that with what is only on their own computer.
+                let own = s.phase.get() == Phase::Client && s.host(|host| host.is_local(this.0))?;
+                if !own {
+                    s.need_step(&format!("entity:{name}"))?;
+                }
+                if !is_identifier(&tag) {
+                    return fail(format_args!(
+                        "a tag has 1 to 64 letters, digits, `_`, `-` or `.`, and starts with a letter or `_`"
+                    ));
+                }
+                s.host(|host| host.set_tag(this.0, &tag, on))?
+                    .map_err(Error::runtime)
+            });
+        }
         let s = shared.clone();
         r.add_method("get", move |lua, this, key: String| {
             match s.host(|host| host.property(this.0, &key))? {
@@ -654,9 +673,13 @@ impl<'a> Library<'a> {
 pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     register_entity(lua, shared)?;
     globals(lua, shared)?;
-    world(&Library::new(lua, shared, "world")?)?;
+    let things = Library::new(lua, shared, "world")?;
+    world(&things)?;
+    crate::minds::world(&things)?;
     audio(&Library::new(lua, shared, "audio")?)?;
     effects(&Library::new(lua, shared, "effects")?)?;
+    crate::decals::library(&Library::new(lua, shared, "decals")?)?;
+    crate::plants::library(&Library::new(lua, shared, "plants")?)?;
     input(&Library::new(lua, shared, "input")?)?;
     ui(&Library::new(lua, shared, "ui")?)?;
     save(&Library::new(lua, shared, "save")?)?;
@@ -884,6 +907,7 @@ fn play_or_post(s: &Shared, sound: String, options: Option<Table>, what: &str) -
         volume: options.number("volume", 1.0)?.max(0.0),
         pitch: options.number("pitch", 1.0)?.max(0.01),
         looping: options.flag("loop")?,
+        start: 0.0,
         params: parse_number_map(options.get("params")?)?,
         states: parse_text_map(options.get("state")?)?,
         seed: s.rng.borrow_mut().next_u64(),

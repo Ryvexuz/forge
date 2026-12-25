@@ -135,7 +135,12 @@ fn mix_of(mix: Option<&LayerMix>) -> Option<GroundMix<'_>> {
 
 /// The smallest rectangle with every point that differs. Both have rows of `columns` points with
 /// `each` values.
-fn change<T: PartialEq>(old: &[T], new: &[T], columns: usize, each: usize) -> Option<Region> {
+pub(super) fn change<T: PartialEq>(
+    old: &[T],
+    new: &[T],
+    columns: usize,
+    each: usize,
+) -> Option<Region> {
     let (mut rows, mut span): (Option<[usize; 2]>, _) = (None, [usize::MAX, 0]);
     let row = columns * each;
     for (z, (a, b)) in old.chunks(row).zip(new.chunks(row)).enumerate() {

@@ -812,6 +812,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "decal-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "decals",
+ "effect-screen",
+ "foundation",
+ "game-runtime",
+ "gpu",
+ "live-link",
+ "preview-stage",
+ "studio-ui",
+]
+
+[[package]]
+name = "decals"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+]
+
+[[package]]
 name = "defer"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1502,11 +1524,13 @@ dependencies = [
  "agent-api",
  "animation-core",
  "asset-db",
+ "decals",
  "foundation",
  "game-runtime",
  "game-script",
  "game-ui",
  "live-link",
+ "minds",
  "sequence",
  "vfx",
  "viewport-tools",
@@ -1540,6 +1564,7 @@ dependencies = [
  "animation-core",
  "asset-db",
  "audio-device",
+ "decals",
  "destruction-kit",
  "foundation",
  "game-audio",
@@ -1550,6 +1575,7 @@ dependencies = [
  "gpu",
  "live-link",
  "mediaio",
+ "minds",
  "navigation",
  "rapier3d",
  "scene",
@@ -2172,7 +2198,10 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 name = "level-screen"
 version = "0.1.0"
 dependencies = [
+ "animation-core",
  "asset-db",
+ "decal-screen",
+ "decals",
  "effect-screen",
  "foundation",
  "game-editor",
@@ -2183,9 +2212,13 @@ dependencies = [
  "graph-screen",
  "live-link",
  "menu-screen",
+ "mind-screen",
+ "minds",
  "preview-stage",
  "project-screen",
  "script-screen",
+ "sequence",
+ "sequence-screen",
  "sound-screen",
  "studio-ui",
  "vfx",
@@ -2395,6 +2428,24 @@ dependencies = [
  "cc",
  "float-cmp",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mind-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "foundation",
+ "live-link",
+ "minds",
+ "studio-ui",
+]
+
+[[package]]
+name = "minds"
+version = "0.1.0"
+dependencies = [
+ "foundation",
 ]
 
 [[package]]
@@ -3299,6 +3350,7 @@ name = "project-screen"
 version = "0.1.0"
 dependencies = [
  "asset-db",
+ "decals",
  "foundation",
  "game-audio",
  "game-runtime",
@@ -3961,6 +4013,19 @@ name = "sequence"
 version = "0.1.0"
 dependencies = [
  "foundation",
+]
+
+[[package]]
+name = "sequence-screen"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+ "game-audio",
+ "game-runtime",
+ "live-link",
+ "sequence",
+ "sound-screen",
+ "studio-ui",
 ]
 
 [[package]]

@@ -27,6 +27,7 @@ pub enum Icon {
     Lamp,
     Camera,
     Effect,
+    Decal,
     Sound,
     Cutscene,
     Spawn,
@@ -196,6 +197,8 @@ impl LevelEditor {
             Icon::Camera
         } else if self.effect(id).is_some() {
             Icon::Effect
+        } else if self.decal(id).is_some() {
+            Icon::Decal
         } else if self.sound(id).is_some() || self.reverb(id).is_some() {
             Icon::Sound
         } else if self.sequence(id).is_some() {
@@ -228,15 +231,25 @@ impl LevelEditor {
     }
 
     pub fn light(&self, id: u64) -> Option<&Light> {
+        if let Some(light) = self.acted(id).and_then(|acted| acted.light.as_ref()) {
+            return Some(light);
+        }
         self.component(id, ComponentKind::Light, |c| c.light.as_ref())
     }
 
     pub fn camera(&self, id: u64) -> Option<&Camera> {
+        if let Some(camera) = self.acted(id).and_then(|acted| acted.camera.as_ref()) {
+            return Some(camera);
+        }
         self.component(id, ComponentKind::Camera, |c| c.camera.as_ref())
     }
 
     pub fn effect(&self, id: u64) -> Option<&live_link::level_document::Effect> {
         self.component(id, ComponentKind::Effect, |c| c.effect.as_ref())
+    }
+
+    pub fn decal(&self, id: u64) -> Option<&live_link::level_document::Decal> {
+        self.component(id, ComponentKind::Decal, |c| c.decal.as_ref())
     }
 
     pub fn sound(&self, id: u64) -> Option<&live_link::level_document::Sound> {

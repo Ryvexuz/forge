@@ -8,7 +8,9 @@ use foundation::intersect::{DRay, DTriangle, dray_triangle};
 use foundation::rng::SplitMix64;
 use foundation::vec::DVec3;
 use live_link::level::TerrainHeightfield;
-use live_link::level_document::{MAX_HEIGHTFIELD_SIDE, Terrain};
+use live_link::level_document::{
+    Clearing, MAX_CLEARING, MAX_CLEARINGS, MAX_HEIGHTFIELD_SIDE, Terrain,
+};
 
 use super::land::{Window, meet_land};
 use super::paint::Painting;
@@ -93,6 +95,8 @@ pub enum Tool {
     Slide { rate: f64, angle: f64 },
     /// Takes the ground away, or puts it back with `open` false. Only large ground can have holes.
     Hole { open: bool },
+    /// Keeps plants away, or lets them grow again. With the index of a kind only those.
+    Clear { plant: Option<usize>, grow: bool },
 }
 
 impl Tool {
@@ -110,6 +114,8 @@ impl Tool {
             Self::Blend { .. } => "Blend Ground",
             Self::Hole { open: true } => "Cut Hole",
             Self::Hole { open: false } => "Fill Hole",
+            Self::Clear { grow: false, .. } => "Clear Plants",
+            Self::Clear { grow: true, .. } => "Let Plants Grow",
         }
     }
 
@@ -123,13 +129,16 @@ impl Tool {
             Self::Flatten { rate, height } => [rate, height.unwrap_or(0.0)],
             Self::Noise { rate, size } => [rate, size],
             Self::Slide { rate, angle } => [rate, angle],
-            Self::Hole { .. } => [0.0; 2],
+            Self::Hole { .. } | Self::Clear { .. } => [0.0; 2],
         };
         if !numbers.iter().all(|n| n.is_finite()) {
             return refused("the brush settings are not numbers");
         }
         let fits = match *self {
-            Self::Raise { .. } | Self::Noise { size: 0.01.., .. } | Self::Hole { .. } => true,
+            Self::Raise { .. }
+            | Self::Noise { size: 0.01.., .. }
+            | Self::Hole { .. }
+            | Self::Clear { .. } => true,
             Self::Noise { .. } => false,
             Self::Slide { rate, angle } => rate >= 0.0 && (0.0..1.55).contains(&angle),
             Self::Paint { rate, amount, .. } => rate >= 0.0 && (0.0..=1.0).contains(&amount),
@@ -194,6 +203,40 @@ fn dabs(from: [f64; 2], at: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
         .collect()
 }
 
+/// Keeps plants away from a place, unless they are already.
+fn clear(
+    all: &mut Vec<Clearing>,
+    at: [f32; 2],
+    radius: f32,
+    of: Option<&String>,
+) -> Result<(), String> {
+    let radius = radius.min(MAX_CLEARING);
+    // What a brush adds on its way overlaps a lot.
+    let known = all.iter().any(|clearing| {
+        let away = (clearing.at[0] - at[0]).hypot(clearing.at[1] - at[1]);
+        away + radius <= clearing.radius + radius * 0.3
+            && (clearing.of.is_none() || clearing.of.as_ref() == of)
+    });
+    if known {
+        return Ok(());
+    }
+    if all.len() == MAX_CLEARINGS {
+        return Err(format!("a level has at most {MAX_CLEARINGS} clearings"));
+    }
+    let of = of.cloned();
+    all.push(Clearing { at, radius, of });
+    Ok(())
+}
+
+/// Takes the clearings away that have their middle there, and larger ones when the brush
+/// is in their inner half.
+fn grow_again(all: &mut Vec<Clearing>, at: [f32; 2], radius: f32, of: Option<&String>) {
+    all.retain(|clearing| {
+        let away = (clearing.at[0] - at[0]).hypot(clearing.at[1] - at[1]);
+        away > radius.max(clearing.radius * 0.5) || (of.is_some() && clearing.of.as_ref() != of)
+    });
+}
+
 impl LevelEditor {
     /// Start shaping the ground. Follow with [`Self::stroke_to`], then
     /// [`Self::finish_stroke`] or [`Self::cancel_stroke`].
@@ -208,6 +251,12 @@ impl LevelEditor {
         };
         let before = terrain.clone();
         let painting = match tool {
+            Tool::Clear { plant, .. } => {
+                if terrain.plants.len() <= plant.unwrap_or(0) {
+                    return refused("the ground has no such plants");
+                }
+                None
+            }
             _ if terrain.file.is_some() => {
                 check_land_tool(terrain, &tool)?;
                 None
@@ -254,7 +303,21 @@ impl LevelEditor {
         let radius = stroke.brush.radius;
         let dabs = dabs(from, at, radius);
         let seconds = seconds / dabs.len() as f64;
-        let cell = if let Some(land) = &mut terrain.land {
+        let cell = if let Tool::Clear { plant, grow } = stroke.tool {
+            let of = plant.and_then(|index| terrain.plants.get(index));
+            let of = of.map(|plant| plant.name.clone());
+            for place in dabs {
+                let place = place.map(|v| v as f32);
+                if grow {
+                    grow_again(&mut terrain.clearings, place, radius as f32, of.as_ref());
+                } else if let Err(problem) =
+                    clear(&mut terrain.clearings, place, radius as f32, of.as_ref())
+                {
+                    stroke.problem = Some(problem);
+                }
+            }
+            [0.0; 2]
+        } else if let Some(land) = &mut terrain.land {
             if stroke.problem.is_some() {
                 return None;
             }
@@ -767,7 +830,7 @@ impl<'a> Grid<'a> {
             }
             Tool::Slide { rate, angle } => self.slide(&brush, at, blend(rate), angle.tan()),
             // These do not change heights.
-            Tool::Paint { .. } | Tool::Blend { .. } | Tool::Hole { .. } => {}
+            Tool::Paint { .. } | Tool::Blend { .. } | Tool::Hole { .. } | Tool::Clear { .. } => {}
         }
     }
 

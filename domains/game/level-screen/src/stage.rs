@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use game_runtime::world::{Overlay, Show, lamps_of};
+use game_runtime::world::{Cover, CoverScreen, Overlay, Show, View as GameView, lamps_of};
 use gpu::scene::{Detail, SceneRenderer};
 use live_link::level_document::Terrain;
 use preview_stage::{PreviewStage, SheetStage};
@@ -25,11 +25,18 @@ const SMALL_MS: f64 = 5.0;
 #[derive(PartialEq)]
 struct Drawn {
     view: View,
+    /// The camera of a cutscene, exactly as the game has it.
+    seen: Option<GameView>,
+    /// What it puts over the picture.
+    cover: Option<Cover>,
+    /// What a cutscene has another way than the level.
+    act: u64,
     size: [u32; 2],
     changes: u64,
     revision: u64,
     /// Particles that moved.
     burning: u64,
+    hanging: u64,
 }
 
 pub struct Stage {
@@ -37,6 +44,8 @@ pub struct Stage {
     show: Show,
     /// Menus and displays of the running game.
     overlay: Overlay,
+    /// What a cutscene puts over the picture of its camera.
+    cover: CoverScreen,
     target: Picture,
     /// Whether the picture is of what the screen shows now.
     current: bool,
@@ -61,6 +70,8 @@ struct Level {
     sky: Option<Arc<[u8]>>,
     /// The state of the pictures of particles.
     pictured: u64,
+    /// The state of the decals and their pictures.
+    hanging: u64,
     changes: u64,
     revision: u64,
 }
@@ -72,6 +83,7 @@ impl Stage {
             renderer: renderer(output)?,
             show: Show::default(),
             overlay: Overlay::default(),
+            cover: CoverScreen::default(),
             target: Picture::default(),
             current: false,
             drawn: None,
@@ -89,6 +101,7 @@ impl Stage {
         self.renderer = renderer(output)?;
         self.show = Show::default();
         self.overlay.forget();
+        self.cover.forget();
         self.generation = output.generation();
         self.target.renew();
         // Its texture went with the old device.
@@ -220,18 +233,25 @@ impl Stage {
             let Some(mut picture) = editor.picture(&view) else {
                 return Ok(before.is_some());
             };
+            let seen = screen.staging().seen();
+            picture.view = seen.unwrap_or(picture.view);
             self.coming = (self.show).follow_ground(picture.view.eye, &mut self.renderer);
             if self.coming {
                 self.drawn = None;
             }
             picture.effects = screen.burning().shown();
+            picture.decals = screen.hanging().shown();
             picture.lights.extend(lamps_of(&picture.effects));
             let now = Drawn {
                 view,
+                seen,
+                cover: screen.staging().cover().cloned(),
+                act: editor.act_changes(),
                 size,
                 changes: screen.changes(),
                 revision: editor.revision(),
                 burning: screen.burning().changes(),
+                hanging: screen.hanging().changes(),
             };
             if self.drawn.as_ref() == Some(&now) {
                 Ok(true)
@@ -240,6 +260,11 @@ impl Stage {
                 let renderer = &mut self.renderer;
                 let done = self.show.frame(&picture, 0.0, |frame| {
                     renderer.render(frame, view, size.into())
+                });
+                let (ctx, format) = (renderer.context(), output.format());
+                let done = done.and_then(|()| match &now.cover {
+                    Some(cover) => (self.cover).draw(cover, ctx, format, view, size.into()),
+                    None => Ok(()),
                 });
                 self.drawn = Some(now);
                 done.map(|()| true)
@@ -260,13 +285,18 @@ impl Stage {
         let session = screen.session();
         let (changes, revision) = (screen.changes(), session.editor.revision());
         let (pictured, _) = screen.burning().pictures();
+        let (hanging, decals) = screen.hanging().loaded();
         if let Some(level) = &self.level
-            && (level.changes, level.revision, level.pictured) == (changes, revision, pictured)
+            && (level.changes, level.revision) == (changes, revision)
+            && (level.pictured, level.hanging) == (pictured, hanging)
         {
             return;
         }
         let (_, pictures) = screen.burning().pictures();
-        let failed = self.show.set_pictures(pictures, &mut self.renderer);
+        let mut failed = self.show.set_pictures(pictures, &mut self.renderer);
+        let decals = decals.map(|(_, decal)| &**decal);
+        let picture = |path: &str| screen.hanging().picture(path);
+        failed.extend(self.show.set_decals(decals, picture, &mut self.renderer));
         let failed = failed.into_iter();
         self.problems
             .extend(failed.map(|(name, error)| format!("Picture “{name}”: {error}")));
@@ -319,6 +349,7 @@ impl Stage {
             pictures,
             sky: sky.cloned(),
             pictured,
+            hanging,
             changes,
             revision,
         });

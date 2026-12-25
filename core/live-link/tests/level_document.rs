@@ -64,6 +64,14 @@ asset gate model "models/gate.glb"
   sha256 {zero}
   bytes 78
 
+asset guard mind "minds/guard.bsmind"
+  sha256 {zero}
+  bytes 80
+
+asset stain decal "decals/stain.bsdecal"
+  sha256 {zero}
+  bytes 79
+
 asset swing animation "models/swing.bsanim"
   sha256 {zero}
   bytes 90
@@ -82,6 +90,7 @@ prefab door
     model gate animation "Turn"
     light spot 5 20 35 color 1 0.5 0 intensity 2 shadows
     effect blaze amount 2 size 0.5 speed 1.5 tint 1 0.5 0.25 0.75
+    decal stain size 2 picture 3 tint 0.5 1 1 0.5
     sound ding volume 0.5 pitch 1 range 8 loop autoplay
 
 entity 1 "Spieler Größe"
@@ -90,6 +99,8 @@ entity 1 "Spieler Größe"
   scale 1 2 1
   collider capsule 0.4 1.8 kinematic friction 0 bounce 0 offset 0 0.9 0
   spawn player
+  mind guard
+  senses sight 30 hearing 0 of player loud
   tags hero player
 
 entity 2 "Eye"
@@ -106,6 +117,7 @@ entity 3 "Blue door"
   override 1 param speed number 2
   override 2 without light
   override 2 without effect
+  override 2 without decal
   override 2 position 0 2 0
   override 2 collider sphere 0.5 dynamic 2 friction 0.5 bounce 0.25
   override 2 tags shiny
@@ -116,6 +128,7 @@ entity 9 "Rock"
   collider mesh gate static friction 0.5 bounce 0
   light point 4 color 1 1 1 intensity 1
   effect blaze
+  decal stain
   property look asset gate
   property note text "two\nlines # not a comment"
   property opens entity 3
@@ -150,6 +163,72 @@ fn text_round_trips_without_loss_and_is_stable() {
         })
         .collect();
     assert_eq!(LevelDocument::from_text(&loose).unwrap(), doc);
+}
+
+#[test]
+fn plants_are_kept_exactly_and_checked() {
+    let text = "BSLEVEL 2\n\nlevel \"Wood\"\n\nterrain\n  size 300\n  layer grass\n  plant Blades on grass\n  plant Pine model pine on grass every 7 size 0.7 1.4 slope 5 30 heights -10 400 groups 60 0.4 leans 0.2 sink 0.1 color 1 0.9 0.8 varied 0.4 sway 0.5 reach 900 no-shadows solid 0.25 4\n  clear 12.5 -40 radius 6\n  clear 0 0 radius 2.5 of Pine\n\nasset pine model \"pine.glb\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n";
+    let doc = LevelDocument::from_text(text).unwrap();
+    let plants = &doc.terrain.as_ref().unwrap().plants;
+    let blades = Plant {
+        on: Some("grass".into()),
+        ..Plant::blades("Blades")
+    };
+    assert_eq!(plants[0], blades);
+    let pine = Plant {
+        on: Some("grass".into()),
+        every: 7.0,
+        size: [0.7, 1.4],
+        slope: [5.0, 30.0],
+        heights: Some([-10.0, 400.0]),
+        groups: 60.0,
+        gaps: 0.4,
+        leans: 0.2,
+        sink: 0.1,
+        color: [1.0, 0.9, 0.8],
+        varied: 0.4,
+        sway: 0.5,
+        reach: 900.0,
+        shadows: false,
+        solid: Some(Trunk {
+            radius: 0.25,
+            height: 4.0,
+        }),
+        ..Plant::of("Pine", "pine")
+    };
+    assert_eq!(plants[1], pine);
+    let clear = |at: [f32; 2], radius: f32, of: Option<&str>| Clearing {
+        at,
+        radius,
+        of: of.map(String::from),
+    };
+    let clearings = &doc.terrain.as_ref().unwrap().clearings;
+    let expected = [
+        clear([12.5, -40.0], 6.0, None),
+        clear([0.0; 2], 2.5, Some("Pine")),
+    ];
+    assert_eq!(clearings[..], expected);
+    let saved = doc.to_text().unwrap();
+    assert_eq!(LevelDocument::from_text(&saved).unwrap(), doc);
+    assert!(doc.used_assets().contains("pine"));
+    for (change, problem) in [
+        ("plant Pine on grass", "given twice"),
+        ("plant Fern on moss", "no layer of the ground"),
+        ("plant Fern model fern", "not listed"),
+        ("plant Fern every 0.01", "at least 0.05 m apart"),
+        ("plant Fern every 0.1 reach 101", "reach at most"),
+        ("plant Fern every 0.2 solid 0.1 1", "at least 0.5 m apart"),
+        ("plant Fern size 2 1", "smaller than the smallest"),
+        ("plant Fern leans 1.5", "must be 0 to 1"),
+        ("clear 0 0", "`radius` is missing"),
+        ("clear 0 0 radius 0", "radius of a clearing"),
+        ("clear 0 0 radius 501", "at most 500 m"),
+        ("clear 0 0 radius 1 of Fern", "no plant of the ground"),
+    ] {
+        let text = text.replace("\n\nasset", &format!("\n  {change}\n\nasset"));
+        let error = LevelDocument::from_text(&text).unwrap_err().to_string();
+        assert!(error.contains(problem), "{change}: {error}");
+    }
 }
 
 #[test]
@@ -1058,6 +1137,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             shadows: false,
         }),
         effect: Some(Effect::new("fire.bsfx")),
+        decal: Some(Decal::new("stain.bsdecal")),
         sound: Some(Sound {
             asset: "wind.wav".into(),
             event: None,
@@ -1091,12 +1171,15 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         wheel: None,
         ragdoll: None,
         parent_joint: None,
+        grips: Some([("hand.r".to_owned(), Grip::default())].into()),
         sequence: Some(Sequence {
             start: true,
             roles: [("Guard".to_owned(), 1)].into(),
             ..Sequence::new("intro.bsseq")
         }),
         spawn: Some("player".into()),
+        mind: Some("guard.bsmind".into()),
+        senses: Some(Senses::default()),
         script: Some(Script {
             asset: "door.luau".into(),
             params: BTreeMap::new(),
@@ -1148,6 +1231,8 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         for (kind, path) in [
             (AssetKind::Model, "door.glb"),
             (AssetKind::Effect, "fire.bsfx"),
+            (AssetKind::Decal, "stain.bsdecal"),
+            (AssetKind::Mind, "guard.bsmind"),
             (AssetKind::Sequence, "intro.bsseq"),
             (AssetKind::Sound, "wind.wav"),
             (AssetKind::Script, "door.luau"),

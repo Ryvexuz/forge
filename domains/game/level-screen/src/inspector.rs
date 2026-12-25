@@ -12,7 +12,7 @@ use foundation::vec::Vec3;
 use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, NavKind, Shapes};
 use game_editor::session::{Cast, Session};
 use live_link::level_document::{
-    Animation, AssetKind, Body, Camera, Collider, Components, Effect, LevelDocument, Light,
+    Animation, AssetKind, Body, Camera, Collider, Components, Decal, Effect, LevelDocument, Light,
     LightKind, MAX_AUTHORED_ENTITY_ID, Model, ReverbShape, ReverbZone, Script, Shape, Sound, Value,
 };
 use studio_ui::controls::button::Button;
@@ -30,6 +30,7 @@ mod moving;
 mod navigation;
 mod sequence;
 mod shape;
+mod thinking;
 mod values;
 
 use shape::collider;
@@ -222,6 +223,30 @@ impl Work<'_> {
         });
     }
 
+    fn whole(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        name: &str,
+        range: std::ops::RangeInclusive<u32>,
+        default: Option<f64>,
+        mut field: impl FnMut(&mut Components) -> Option<&mut u32>,
+    ) {
+        let before = self.read(&mut field, |&number| f64::from(number));
+        if before.len() != self.ids.len() {
+            return;
+        }
+        let mut after = before.clone();
+        let spec = NumberSpec::default().range((*range.start()).into(), (*range.end()).into());
+        let edit = rows.number(name, &mut after, spec.decimals(0, 0).speed(0.3), default);
+        self.apply(name, edit, |at, parts| {
+            if after[at] != before[at]
+                && let Some(field) = field(parts)
+            {
+                *field = after[at].round() as u32;
+            }
+        });
+    }
+
     fn vector(
         &mut self,
         rows: &mut Rows<'_, '_>,
@@ -395,6 +420,8 @@ pub fn file_icon(kind: AssetKind) -> Icon {
         AssetKind::Script => Icon::Script,
         AssetKind::Animation => Icon::Curve,
         AssetKind::Effect => Icon::Sparks,
+        AssetKind::Decal => Icon::Image,
+        AssetKind::Mind => Icon::Tree,
         AssetKind::Sequence => Icon::Camera,
         AssetKind::Screen => Icon::Select,
         AssetKind::Font => Icon::Letter,
@@ -516,6 +543,14 @@ impl Inspector {
                             "Particle effect",
                             "Edit Effect",
                             Icon::Sparks,
+                        ),
+                        ("edit_decal", "Decal", "Edit Decal", Icon::Image),
+                        ("edit_mind", "Mind file", "Edit Mind", Icon::Tree),
+                        (
+                            "edit_sequence",
+                            "Cutscene editor",
+                            "Edit Cutscene",
+                            Icon::Camera,
                         ),
                     ] {
                         if offered(id) {
@@ -693,7 +728,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 19] = [
+    let sections: [(&str, Has, Take, Show); 22] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -744,6 +779,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.effect = None,
             effect,
         ),
+        ("Decal", |c| c.decal.is_some(), |c| c.decal = None, decal),
         ("Sound", |c| c.sound.is_some(), |c| c.sound = None, sound),
         (
             "Reverb Zone",
@@ -774,6 +810,18 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.walker.is_some(),
             |c| c.walker = None,
             navigation::walker,
+        ),
+        (
+            "Mind",
+            |c| c.mind.is_some(),
+            |c| c.mind = None,
+            |rows, work| thinking::file(rows, work, "What it does"),
+        ),
+        (
+            "Senses",
+            |c| c.senses.is_some(),
+            |c| c.senses = None,
+            thinking::senses,
         ),
         (
             "Nav Link",
@@ -990,6 +1038,42 @@ fn effect_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
             parts.effect = asset.map(|asset| match parts.effect.take() {
                 Some(effect) => Effect { asset, ..effect },
                 None => Effect::new(asset),
+            });
+        },
+    );
+}
+
+fn decal(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    decal_file(rows, work, "Decal file");
+    let size = NumberSpec::percent().range(0.01, 100.0);
+    work.number(rows, "Size", size, Some(1.0), |c| {
+        Some(&mut c.decal.as_mut()?.size)
+    });
+    work.whole(rows, "Picture", 0..=4095, Some(0.0), |c| {
+        Some(&mut c.decal.as_mut()?.picture)
+    });
+    work.color(rows, "Tint", |c| {
+        c.decal.as_mut()?.tint.first_chunk_mut::<3>()
+    });
+    let opacity = NumberSpec::percent().range(0.0, 1.0);
+    work.number(rows, "Opacity", opacity, Some(1.0), |c| {
+        c.decal.as_mut()?.tint.last_mut()
+    });
+    rows.row("", None, |ui, _, _| {
+        ui.label("It lies on what is below it. Turn it to put it on a wall.")
+    });
+}
+
+fn decal_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
+    work.file(
+        rows,
+        name,
+        AssetKind::Decal,
+        |parts| parts.decal.as_ref().map(|decal| &decal.asset),
+        |parts, asset| {
+            parts.decal = asset.map(|asset| match parts.decal.take() {
+                Some(decal) => Decal { asset, ..decal },
+                None => Decal::new(asset),
             });
         },
     );
@@ -1242,23 +1326,7 @@ fn missing(
     work: &mut Work<'_>,
     commands: &mut CommandSet,
 ) -> Option<&'static str> {
-    if !work.all(|c| c.model.is_some()) {
-        model_file(rows, work, "Model");
-    }
-    if !work.all(|c| c.effect.is_some()) {
-        effect_file(rows, work, "Effect");
-    }
-    if !work.all(|c| c.sound.is_some()) {
-        sound_file(rows, work, "Sound");
-        sound_bank(rows, work, "Sound bank");
-    }
-    if !work.all(|c| c.sequence.is_some()) {
-        sequence::file(rows, work, "Cutscene");
-    }
-    if !work.all(|c| c.script.is_some()) {
-        script_file(rows, work, "Script");
-    }
-    let kinds: [(&'static str, bool); 14] = [
+    let kinds: [(&'static str, bool); 15] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
         // What breaks falls as its material says.
         (
@@ -1295,6 +1363,7 @@ fn missing(
         ("part_camera", work.all(|c| c.camera.is_some())),
         ("part_start", work.all(|c| c.spawn.is_some())),
         ("part_walker", work.all(|c| c.walker.is_some())),
+        ("part_senses", work.all(|c| c.senses.is_some())),
         ("part_nav_link", work.all(|c| c.nav_link.is_some())),
         ("part_nav_volume", work.all(|c| c.nav_volume.is_some())),
     ];
@@ -1307,6 +1376,28 @@ fn missing(
         rows.row("Other", None, |ui, _, _| {
             picked = menu_button(ui, Icon::Plus, "Add part", commands, &entries);
         });
+    }
+    if !work.all(|c| c.model.is_some()) {
+        model_file(rows, work, "Model");
+    }
+    if !work.all(|c| c.effect.is_some()) {
+        effect_file(rows, work, "Effect");
+    }
+    if !work.all(|c| c.decal.is_some()) {
+        decal_file(rows, work, "Decal");
+    }
+    if !work.all(|c| c.sound.is_some()) {
+        sound_file(rows, work, "Sound");
+        sound_bank(rows, work, "Sound bank");
+    }
+    if !work.all(|c| c.sequence.is_some()) {
+        sequence::file(rows, work, "Cutscene");
+    }
+    if !work.all(|c| c.mind.is_some()) {
+        thinking::file(rows, work, "Mind");
+    }
+    if !work.all(|c| c.script.is_some()) {
+        script_file(rows, work, "Script");
     }
     picked
 }
@@ -1357,6 +1448,9 @@ pub fn add_part(
         }
         "part_camera" => {
             parts.camera.get_or_insert(CAMERA);
+        }
+        "part_senses" => {
+            parts.senses.get_or_insert_default();
         }
         "part_start" => {
             parts.spawn.get_or_insert_with(|| "player".to_owned());

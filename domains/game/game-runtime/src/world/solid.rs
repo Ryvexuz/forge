@@ -6,11 +6,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use foundation::vec::Vec3;
-use game_physics::GroundTile;
+use game_physics::{GroundTile, Post};
 use live_link::land::{Land, TILE, TILE_POINTS, TileId};
 use live_link::level_document::{Body, Terrain};
 
 use super::crew::{Crew, Task};
+use super::plants::{Area, Grove};
 
 /// Tiles that are nearer to a player than this many metres come before they are needed.
 const AHEAD: f32 = 160.0;
@@ -40,6 +41,8 @@ pub struct Stander {
 pub struct SolidGround {
     land: Land,
     size: f32,
+    /// What stands on it.
+    grove: Option<Grove>,
     there: BTreeSet<Key>,
     coming: BTreeMap<Key, Task<Result<GroundTile, String>>>,
     /// Those that something stands on already.
@@ -69,7 +72,12 @@ pub enum Wait {
 pub type Arrived = Vec<(Key, GroundTile, Vec3)>;
 
 /// Builds the shape of a tile.
-fn build(land: &Land, [column, row]: Key, side: f32) -> Result<GroundTile, String> {
+fn build(
+    land: &Land,
+    grove: Option<&Grove>,
+    [column, row]: Key,
+    side: f32,
+) -> Result<GroundTile, String> {
     let tile = land.tile(TileId {
         level: 0,
         column: column as usize,
@@ -81,14 +89,58 @@ fn build(land: &Land, [column, row]: Key, side: f32) -> Result<GroundTile, Strin
         .copied()
         .collect();
     let shape = GroundTile::new(&heights, TILE + 1, [side; 2], |x, z| tile.is_hole(x, z));
-    shape.map_err(|e| e.to_string())
+    let shape = shape.map_err(|e| e.to_string())?;
+    let Some(grove) = grove else {
+        return Ok(shape);
+    };
+    let half = land.tiles() as f64 * 0.5;
+    let edges = |n: u32| [f64::from(n), f64::from(n + 1)].map(|n| (n - half) * f64::from(side));
+    let (x, z) = (edges(column), edges(row));
+    let middle = Vec3::new(
+        ((x[0] + x[1]) * 0.5) as f32,
+        0.0,
+        ((z[0] + z[1]) * 0.5) as f32,
+    );
+    let posts = posts_from(grove, &Area { x, z }, middle)?;
+    shape.with_posts(&posts).map_err(|e| e.to_string())
+}
+
+/// What stands in an area, with places counted from `middle`.
+fn posts_from(grove: &Grove, area: &Area, middle: Vec3) -> Result<Vec<Post>, String> {
+    let mut posts = grove.posts(area)?;
+    for post in &mut posts {
+        post.at -= middle;
+    }
+    Ok(posts)
+}
+
+/// Metres along a side of the squares in which small ground has its posts.
+const LOT: f64 = 64.0;
+
+/// The squares of small ground that an area touches: what the physics call each of them, and where it
+/// is.
+pub fn lots(size: f64, area: &Area) -> impl Iterator<Item = (Key, [i32; 2], Area)> {
+    let half = size * 0.5;
+    let ends = |[low, high]: [f64; 2]| {
+        let (low, high) = (low.clamp(-half, half), high.clamp(-half, half));
+        (low / LOT).floor() as i32..=(high / LOT).floor() as i32
+    };
+    let (columns, rows) = (ends(area.x), ends(area.z));
+    rows.flat_map(move |j| columns.clone().map(move |i| [i, j]))
+        .map(|lot| {
+            let [x, z] = lot.map(|n| [f64::from(n), f64::from(n + 1)].map(|n| n * LOT));
+            // Those of the ground itself begin at zero.
+            let key = lot.map(|n| n.wrapping_add(1 << 30) as u32);
+            (key, lot, Area { x, z })
+        })
 }
 
 impl SolidGround {
-    pub fn new(land: Land, size: f32) -> Self {
+    pub fn new(land: Land, size: f32, grove: Option<Grove>) -> Self {
         Self {
             land,
             size,
+            grove,
             there: BTreeSet::new(),
             coming: BTreeMap::new(),
             needed: BTreeSet::new(),
@@ -98,6 +150,37 @@ impl SolidGround {
     /// Metres along a side of a tile.
     fn side(&self) -> f32 {
         self.size / self.land.tiles() as f32
+    }
+
+    fn area(&self, key: Key) -> Area {
+        let half = self.land.tiles() as f64 * 0.5;
+        let side = f64::from(self.size) / self.land.tiles() as f64;
+        let edges = |n: u32| [f64::from(n), f64::from(n + 1)].map(|n| (n - half) * side);
+        let [x, z] = key.map(edges);
+        Area { x, z }
+    }
+
+    /// Goes on with another grove, which differs from the one before in an area. Returns the posts of
+    /// the tiles there, with their middles.
+    pub fn replant(
+        &mut self,
+        grove: Grove,
+        area: &Area,
+        crew: &Crew,
+    ) -> Result<Vec<(Key, Vec<Post>, Vec3)>, String> {
+        let touches = |key: &&Key| self.area(**key).meets(area);
+        let late: Vec<Key> = self.coming.keys().filter(touches).copied().collect();
+        let there: Vec<Key> = self.there.iter().filter(touches).copied().collect();
+        self.grove = Some(grove.clone());
+        for key in late {
+            self.coming.remove(&key);
+            self.fetch(key, crew);
+        }
+        let posts = there.into_iter().map(|key| {
+            let middle = self.middle(key);
+            Ok((key, posts_from(&grove, &self.area(key), middle)?, middle))
+        });
+        posts.collect()
     }
 
     fn middle(&self, key: Key) -> Vec3 {
@@ -142,8 +225,8 @@ impl SolidGround {
         if self.there.contains(&key) || self.coming.contains_key(&key) {
             return;
         }
-        let (land, side) = (self.land.clone(), self.side());
-        let task = crew.run(move || build(&land, key, side));
+        let (land, grove, side) = (self.land.clone(), self.grove.clone(), self.side());
+        let task = crew.run(move || build(&land, grove.as_ref(), key, side));
         self.coming.insert(key, task);
     }
 
@@ -281,7 +364,8 @@ impl GroundAround {
         let mut solid = known.unwrap_or_else(|| {
             self.revision += u64::from(!self.tiles.is_empty());
             self.tiles.clear();
-            SolidGround::new(land.clone(), size)
+            // Particles go through what grows there.
+            SolidGround::new(land.clone(), size, None)
         });
         solid.change(land);
         let standers: Vec<Stander> = (places.iter())
@@ -331,7 +415,7 @@ mod tests {
 
     fn ground() -> SolidGround {
         // 16 by 16 tiles of 64 metres.
-        SolidGround::new(Land::flat(16, 0).unwrap(), 1024.0)
+        SolidGround::new(Land::flat(16, 0).unwrap(), 1024.0, None)
     }
 
     fn stander(x: f32, z: f32, near: Option<f32>) -> Stander {
@@ -406,7 +490,7 @@ mod tests {
         // The cell from column 130 and row 11 on.
         patch.holes[21 + 10] = true;
         land.put(&patch).unwrap();
-        let tile = build(&land, [1, 0], 128.0).unwrap();
+        let tile = build(&land, None, [1, 0], 128.0).unwrap();
         let mut world = game_physics::World::new(game_physics::Config::default()).unwrap();
         world.add_ground(1).unwrap();
         world

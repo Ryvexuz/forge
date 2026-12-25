@@ -32,20 +32,7 @@ replicate({
 	progress = "owner",
 })
 
-local state = persist({ hurt_at = -10, rises_at = 0, held = 0, held_on = "", gun = nil, hod = nil, tries_at = 0 })
-
--- Where hands go on what they hold, next to its joint.
-local grips = {
-	gun = { ["hand.r"] = vector.create(0, -0.10, 0.02), ["hand.l"] = vector.create(0, -0.08, -0.30) },
-	load = { ["hand.r"] = vector.create(0.21, 0.02, 0.04), ["hand.l"] = vector.create(-0.21, 0.02, 0.04) },
-}
-
-local function hold(thing, joint, seconds)
-	thing:attach_to(entity, { joint = joint, seconds = seconds })
-	for hand, place in grips[joint] do
-		entity:reach(hand, thing, { position = place, seconds = seconds })
-	end
-end
+local state = persist({ hurt_at = -10, rises_at = 0, held = 0, held_on = "", gun = nil, hod = nil })
 
 local function drop(thing)
 	thing:detach()
@@ -54,7 +41,7 @@ end
 
 local function take_coal(heap)
 	state.hod = world.spawn("hod", heap.position + vector.create(0, 1.2, 0))
-	hold(state.hod, "load", 0.35)
+	state.hod:attach_to(entity, { joint = "load", seconds = 0.35 })
 	entity:set("loaded", true)
 end
 
@@ -107,7 +94,7 @@ function start()
 		entity:set(key, value)
 	end
 	state.gun = world.spawn("rivet_gun", entity.position + vector.create(0, 1.2, 0))
-	hold(state.gun, "gun", 0)
+	state.gun:attach_to(entity, { joint = "gun" })
 end
 
 function on_destroy()
@@ -134,7 +121,7 @@ end
 local function target(widest, reach)
 	local from, ahead = eye(), mates.ways(entity:get("yaw"), entity:get("pitch"))
 	local found, best = nil, math.cos(math.rad(widest))
-	for _, machine in mates.machines() do
+	for _, machine in world.find_all("machine") do
 		local way = machine.position + vector.create(0, machine:get("middle") or 0.7, 0) - from
 		local far = vector.magnitude(way)
 		local straight = vector.dot(way, ahead) / math.max(far, 0.1)
@@ -187,7 +174,7 @@ local function shoot()
 		return
 	end
 	local other = hit.entity
-	if other:has_tag("machine") then
+	if mates.is_iron(other) then
 		effects.play(if other:get("armoured") then "weak_sparks" else "sparks", { at = hit.point, direction = hit.normal })
 		audio.play("hit_iron", { at = hit.point })
 	else
@@ -198,7 +185,7 @@ local function shoot()
 		entity:set("strikes", entity:get("strikes") + (if other:has_tag("machine") then 1 else 0))
 		local heat = mates.rules():get("heat")
 		local amount = 10 * entity:get("power") * plan.fire(heat)
-		if other:has_tag("machine") or other:has_tag("barrel") then
+		if mates.is_iron(other) or other:has_tag("barrel") then
 			other:send("hit", { amount = amount, at = hit.point, from = from, by = entity })
 		elseif other:has_tag("wall") then
 			other:strike(240, hit.point - hit.normal * 0.1, 0.42)
@@ -387,15 +374,6 @@ function control(dt)
 	end
 end
 
--- Whoever has no room to stand tries again a little later.
-local function stand_up()
-	if entity:get_up(0.6) then
-		hold(state.gun, "gun", 0.4)
-	else
-		state.tries_at = world.time() + 0.2
-	end
-end
-
 function fixed_update(dt)
 	if mates.halted() then
 		return
@@ -408,9 +386,6 @@ function fixed_update(dt)
 			on_event("rise")
 		end
 		return
-	end
-	if entity.limp and now >= state.tries_at then
-		stand_up()
 	end
 	if now > state.hurt_at + 4 then
 		entity:set("hp", math.min(entity:get("hp_most"), entity:get("hp") + 9 * dt))
@@ -441,7 +416,8 @@ function on_event(name, data)
 		entity:set("hp", hp)
 	elseif name == "rise" and entity:get("down") then
 		entity:set("down", false)
-		stand_up()
+		entity:get_up({ seconds = 0.6, when_free = true })
+		state.gun:attach_to(entity, { joint = "gun", seconds = 0.4 })
 		entity:set("hp", entity:get("hp_most") * 0.6)
 		effects.play("done", { on = entity })
 		audio.play("rise", { at = entity.position })

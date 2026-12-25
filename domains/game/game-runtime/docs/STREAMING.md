@@ -168,7 +168,6 @@ What the two have and this does not:
 - Reading and writing height pictures (PNG, R16, RAW) for large ground.
 - Edit layers, which keep changes apart and can be switched off, and splines for roads and rivers that
   shape the ground.
-- Grass, trees and small things that grow by layer.
 - A physical material for each layer, for sounds and friction.
 - Slopes at full precision on far tiles: here they are as coarse as the tile, so far mountains look
   smoother.
@@ -189,6 +188,46 @@ and [Splines](https://dev.epicgames.com/documentation/en-us/unreal-engine/landsc
 Unity [Terrain settings](https://docs.unity3d.com/Manual/terrain-OtherSettings.html),
 [Holes](https://docs.unity3d.com/Manual/terrain-PaintHoles.html) and
 [Neighbours](https://docs.unity3d.com/Manual/terrain-CreateNeighborTerrains.html).
+
+#### What grows on it
+
+[`plant` lines](../../../../core/live-link/docs/LEVEL2.md#plants) say what grows where. Trees, bushes, stones and
+grass are worked out in squares around the eye, beside the game, from the shape of the ground and its layers. They
+come and go as somebody walks, on ground of any size, and nothing about them is in a file, in a saved game
+or on the line. The part of them that is in the way is there for physics and for ways wherever the ground is.
+Models are drawn as they are up close, with about a quarter of their triangles farther off, and as flat pictures
+from the direction they are seen from beyond that. The game makes both by itself in up to half a second for a
+kind, beside the game. Changing the ground in the editor grows only the squares under the brush again.
+
+Compared with the documentation of Unreal 5.9, Unity 6.7 and Godot 4.8, read in December 2026:
+
+| | Unreal, grass types and Foliage mode | Unity, terrain trees and details | Godot, MultiMesh | Here |
+|---|---|---|---|---|
+| Where they stand | Grass by the layers of the ground, others painted | Painted, or a number of trees all over | Spread once over a surface | By layer, slope, height and in groups |
+| Turned, size, leaning with the ground | All three | All three for details; trees do not say so | Turned, tilted, size | All three |
+| Kept apart | A radius when painting, a grid for grass | Spacing of a stroke | Not stated | By `every` |
+| Simpler with distance | Levels of the mesh, a cluster at a time; Nanite | Pictures for trees; the pages do not say who makes them | Not stated | Made by the game, plant by plant |
+| Wind | The material of the artist | Built in for grass and trees made for it | Not stated | Built in |
+| Player's setting | A share of the density | A share of the density, distances | Not stated | A share of the grass, and how near models get simpler, in the [levels of quality](WORLD.md#quality-of-the-picture) |
+| In the way | Not on those pages | On another page | Not stated | A trunk, also for ways |
+
+A brush in the editor keeps plants away from places, all of them or one kind. Scripts find plants with `plants.near`
+and take them away with `plants.clear`, one tree or a whole field: rays, bodies and walkers know at once, all players
+see it, and saved games that keep the level keep that too. Only the cleared places are sent and stored. What is missing
+here: painting single plants, plants that a script adds, and shadows of grass. Unreal's pages do not name limits for slope and height; its
+material can do that.
+
+Sources: Unreal [Grass](https://dev.epicgames.com/documentation/en-us/unreal-engine/grass-quick-start-in-unreal-engine) and
+[Foliage mode](https://dev.epicgames.com/documentation/en-us/unreal-engine/foliage-mode-in-unreal-engine);
+Unity [Grass](https://docs.unity3d.com/Manual/terrain-Grass.html),
+[Trees](https://docs.unity3d.com/Manual/terrain-Trees.html) and
+[Terrain settings](https://docs.unity3d.com/Manual/terrain-OtherSettings.html);
+Godot [MultiMeshInstance3D](https://docs.godotengine.org/en/stable/tutorials/3d/using_multi_mesh_instance.html).
+How Unreal's materials move leaves is from general knowledge.
+
+The example [wood](../examples/wood/README.md) has eight kinds on 512 by 512 metres. On an AMD 740M, the small
+graphics unit in a processor, a picture of 1920 by 1080 with four samples takes 32 ms: 13 for the lit surfaces, 9 for
+depth, 8 for shadows of the sun. The resolution control brings that down to what the player allows.
 
 The navigation surfaces of walkers come and go with what is loaded, see
 [WORLD](WORLD.md#walking).

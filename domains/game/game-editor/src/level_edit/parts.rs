@@ -15,7 +15,7 @@ use super::{EditError, LevelEditor, refused};
 
 impl LevelEditor {
     pub fn name(&self, id: u64) -> Option<&str> {
-        if let Some(entity) = self.level.entities.get(&id) {
+        if let Some(entity) = self.entity(id) {
             return Some(&entity.name);
         }
         self.part(id).map(|(_, _, part, _)| part.name.as_str())
@@ -33,7 +33,7 @@ impl LevelEditor {
 
     /// The prefab that `id` is a copy of.
     pub fn prefab_of(&self, id: u64) -> Option<&str> {
-        match &self.level.entities.get(&id)?.content {
+        match &self.entity(id)?.content {
             Content::Instance(instance) => Some(&instance.prefab),
             Content::Own(_) => None,
         }
@@ -41,7 +41,7 @@ impl LevelEditor {
 
     /// Everything that `id` consists of, with the changes of its copy.
     pub fn components(&self, id: u64) -> Option<Cow<'_, Components>> {
-        match self.level.entities.get(&id).map(|entity| &entity.content) {
+        match self.entity(id).map(|entity| &entity.content) {
             Some(Content::Own(components)) => Some(Cow::Borrowed(components)),
             _ => self.unfold(id, true).map(Cow::Owned),
         }
@@ -50,7 +50,7 @@ impl LevelEditor {
     /// One object of a prefab copy, with or without the changes of the copy.
     fn unfold(&self, id: u64, changed: bool) -> Option<Components> {
         let copy = owner(id);
-        let Content::Instance(instance) = &self.level.entities.get(&copy)?.content else {
+        let Content::Instance(instance) = &self.entity(copy)?.content else {
             return None;
         };
         let plain = PrefabInstance {
@@ -75,6 +75,12 @@ impl LevelEditor {
         mut change: impl FnMut(u64, &mut Components),
     ) -> Result<(), EditError> {
         self.cancel_live();
+        if ids
+            .iter()
+            .any(|id| self.act.guests.contains_key(&owner(*id)))
+        {
+            return refused("this is only there for the cutscene, so change its prefab instead");
+        }
         let mut changes = Vec::new();
         for &id in ids {
             let Some(mut wanted) = self.components(id).map(Cow::into_owned) else {
@@ -108,7 +114,8 @@ impl LevelEditor {
     }
 
     /// Change where several objects are relative to their parents, as one
-    /// step, like [`Self::change_components`].
+    /// step, like [`Self::change_components`]. The level does not change for those that a cutscene
+    /// leads.
     pub fn change_places(
         &mut self,
         label: &str,
@@ -118,12 +125,25 @@ impl LevelEditor {
     ) -> Result<(), EditError> {
         self.cancel_live();
         let mut changes = Vec::new();
+        let mut led = Vec::new();
         for &id in ids {
             let Some(mut at) = self.local(id) else {
                 return refused(format!("there is no object {id}"));
             };
             change(id, &mut at);
-            changes.push((id, self.original(id), at));
+            match self.is_led(id) {
+                true => led.push((id, at)),
+                false => changes.push((id, self.original(id), at)),
+            }
+        }
+        if !led.is_empty() {
+            let gesture = token.unwrap_or_else(|| self.hands.gesture());
+            for (id, at) in led {
+                self.put_by_hand(id, at, gesture);
+            }
+            if changes.is_empty() {
+                return Ok(());
+            }
         }
         self.edit_as(label, token, |tx| {
             for (id, original, to) in changes {

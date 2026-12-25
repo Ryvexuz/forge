@@ -1,0 +1,13 @@
+[package]
+name = "minds"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "How characters of a game decide what to do: behaviour trees from files, what they see and hear, and finding good places."
+
+[dependencies]
+foundation = { path = "../../core/foundation" }
+
+[lints]
+workspace = true

@@ -23,19 +23,29 @@ mod assets;
 mod catalog;
 mod convert;
 mod expand;
+mod grips;
 mod moving;
+mod plants;
 mod refresh;
 mod scene;
 mod text;
+mod thinking;
 mod uses;
 mod validate;
 
 pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
+pub use grips::{Grip, Grips};
 pub use moving::{BallLimits, Drive, Falling, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
+pub use plants::{
+    Clearing, LEAST_SOLID_SPACING, LEAST_SPACING, MAX_CLEARING, MAX_CLEARINGS, MAX_PLANT_ROWS,
+    MAX_PLANTS, Plant, Trunk,
+};
 pub use refresh::Refreshed;
 pub use scene::Sequence;
+pub use thinking::Senses;
+pub use validate::is_identifier;
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
@@ -46,6 +56,8 @@ pub const MAX_DOCUMENT_ENTITIES: usize = 100_000;
 /// Entities after every prefab has been unfolded.
 pub const MAX_RESOLVED_ENTITIES: usize = 400_000;
 pub const MAX_PARENT_DEPTH: usize = 64;
+/// Hands and feet that hold on to one thing.
+pub const MAX_GRIPS: usize = 16;
 pub const MAX_HEIGHTFIELD_SIDE: usize = 1_025;
 pub const MAX_GROUND_LAYERS: usize = 8;
 pub const MAX_WORLD_LAYERS: usize = 64;
@@ -251,6 +263,10 @@ pub struct Terrain {
     pub layers: Vec<GroundLayer>,
     /// How the layers are mixed. Without it, the first layer covers everything.
     pub mix: Option<LayerMix>,
+    /// What grows on it by itself.
+    pub plants: Vec<Plant>,
+    /// Where it does not.
+    pub clearings: Vec<Clearing>,
     /// An asset with the heights, the mix and the holes, for ground that is too large to be here.
     pub file: Option<String>,
     /// What is in that file, once somebody has opened it, and what an editor has made of it.
@@ -268,8 +284,36 @@ impl Terrain {
             stamps: Vec::new(),
             layers: Vec::new(),
             mix: None,
+            plants: Vec::new(),
+            clearings: Vec::new(),
             file: None,
             land: None,
+        }
+    }
+
+    /// Gives a layer another name, also where plants say that they grow on it.
+    pub fn rename_layer(&mut self, index: usize, name: &str) {
+        let Some(layer) = self.layers.get_mut(index) else {
+            return;
+        };
+        let old = std::mem::replace(&mut layer.name, name.to_owned());
+        for on in self.plants.iter_mut().filter_map(|plant| plant.on.as_mut()) {
+            if *on == old {
+                name.clone_into(on);
+            }
+        }
+    }
+
+    /// Gives a kind of plants another name, also where only it is kept away.
+    pub fn rename_plant(&mut self, index: usize, name: &str) {
+        let Some(plant) = self.plants.get_mut(index) else {
+            return;
+        };
+        let old = std::mem::replace(&mut plant.name, name.to_owned());
+        for of in (self.clearings.iter_mut()).filter_map(|clearing| clearing.of.as_mut()) {
+            if *of == old {
+                name.clone_into(of);
+            }
         }
     }
 
@@ -427,6 +471,7 @@ pub enum ComponentKind {
     Breakable,
     Light,
     Effect,
+    Decal,
     Sound,
     Reverb,
     Camera,
@@ -438,21 +483,25 @@ pub enum ComponentKind {
     Wheel,
     Ragdoll,
     ParentJoint,
+    Grips,
     Sequence,
     Spawn,
+    Mind,
+    Senses,
     Script,
     Tags,
     Properties,
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 26] = [
         Self::Model,
         Self::Collider,
         Self::Falling,
         Self::Breakable,
         Self::Light,
         Self::Effect,
+        Self::Decal,
         Self::Sound,
         Self::Reverb,
         Self::Camera,
@@ -464,8 +513,11 @@ impl ComponentKind {
         Self::Wheel,
         Self::Ragdoll,
         Self::ParentJoint,
+        Self::Grips,
         Self::Sequence,
         Self::Spawn,
+        Self::Mind,
+        Self::Senses,
         Self::Script,
         Self::Tags,
         Self::Properties,
@@ -479,6 +531,7 @@ impl ComponentKind {
             Self::Breakable => "breakable",
             Self::Light => "light",
             Self::Effect => "effect",
+            Self::Decal => "decal",
             Self::Sound => "sound",
             Self::Reverb => "reverb",
             Self::Camera => "camera",
@@ -490,8 +543,11 @@ impl ComponentKind {
             Self::Wheel => "wheel",
             Self::Ragdoll => "ragdoll",
             Self::ParentJoint => "parent-joint",
+            Self::Grips => "grip",
             Self::Sequence => "sequence",
             Self::Spawn => "spawn",
+            Self::Mind => "mind",
+            Self::Senses => "senses",
             Self::Script => "script",
             Self::Tags => "tags",
             Self::Properties => "properties",
@@ -507,6 +563,7 @@ pub struct Components {
     pub breakable: Option<Breakable>,
     pub light: Option<Light>,
     pub effect: Option<Effect>,
+    pub decal: Option<Decal>,
     pub sound: Option<Sound>,
     pub reverb: Option<ReverbZone>,
     pub camera: Option<Camera>,
@@ -519,9 +576,14 @@ pub struct Components {
     pub ragdoll: Option<Ragdoll>,
     /// A joint in the model of its parent that it hangs on, instead of the parent as a whole.
     pub parent_joint: Option<String>,
+    /// Where the hands of whoever carries it go.
+    pub grips: Option<Grips>,
     pub sequence: Option<Sequence>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,
+    /// The asset that says what it does by itself.
+    pub mind: Option<String>,
+    pub senses: Option<Senses>,
     pub script: Option<Script>,
     pub tags: BTreeSet<String>,
     /// Free-form data that scripts and tools can read.
@@ -731,6 +793,29 @@ impl Effect {
             amount: 1.0,
             size: 1.0,
             speed: 1.0,
+            tint: [1.0; 4],
+        }
+    }
+}
+
+/// A mark on everything within a box around the entity, seen from its +Y side.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decal {
+    pub asset: String,
+    /// Times the width and height that its file gives.
+    pub size: f32,
+    /// Which picture of a file with several, from 0.
+    pub picture: u32,
+    /// Linear red, green and blue, and opacity. Times what its file gives.
+    pub tint: [f32; 4],
+}
+
+impl Decal {
+    pub fn new(asset: impl Into<String>) -> Self {
+        Self {
+            asset: asset.into(),
+            size: 1.0,
+            picture: 0,
             tint: [1.0; 4],
         }
     }

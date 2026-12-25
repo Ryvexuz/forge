@@ -456,17 +456,17 @@ end
 -- Hurt machines are hot, and so is a breaker that is about to run. What lies there gets hotter until
 -- it bursts.
 local hot = 0
-function frame_update(dt)
+function frame_update()
 	local hp, most = entity:get("hp"), entity:get("hp_most")
 	if not hp or not most then
 		return
 	end
-	local goal = if hp <= 0 then 1 elseif entity:get("winding") then 0.6 else 0.3 * (1 - hp / most)
-	local before = hot
-	hot += (goal - hot) * (1 - math.exp(-dt * (if hp <= 0 then 1.6 else 5)))
-	if math.abs(goal - before) > 0.004 then
-		entity:set_glow(vector.create(0.32, 0.042, 0.004) * hot * hot)
-		entity:set_tint(vector.one * (1 - 0.35 * hot))
+	local now = if hp <= 0 then 1 elseif entity:get("winding") then 0.6 else 0.3 * (1 - hp / most)
+	if now ~= hot then
+		hot = now
+		local slowly = { seconds = if hp <= 0 then 1.2 else 0.4 }
+		entity:set_glow(vector.create(0.32, 0.042, 0.004) * hot * hot, slowly)
+		entity:set_tint(vector.one * (1 - 0.35 * hot), slowly)
 	end
 end
 
@@ -491,6 +491,8 @@ end
 
 local function die(way, at)
 	state.dead = true
+	entity:remove_tag("machine")
+	entity:add_tag("broken")
 	entity:set("winding", false)
 	entity:stop_walking()
 	effects.play("strong_sparks", { at = at, direction = vector.create(0, 1, 0) - way * 0.5 })

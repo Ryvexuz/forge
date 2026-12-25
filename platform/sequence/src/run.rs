@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::curve::Curve;
-use crate::def::{ClipDef, Ends, HoldDef, LineDef, MarkDef, RoleDef, SequenceDef, SoundDef};
+use crate::def::{
+    Blend, ClipDef, Ends, Fill, HoldDef, LineDef, MarkDef, RoleDef, SequenceDef, SoundDef,
+};
 
 /// How deep sequences can be inside each other.
 const DEEPEST: usize = 8;
@@ -58,6 +60,16 @@ pub struct View<'a> {
     pub from: Option<(Option<&'a str>, f32)>,
 }
 
+/// A sound that has begun.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundNow<'a> {
+    /// Its place among the sounds, after those of the shots that it is in.
+    pub which: Vec<usize>,
+    /// When it began.
+    pub began: f64,
+    pub sound: &'a SoundDef,
+}
+
 /// Something that begins or happens at one moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Happening<'a> {
@@ -66,42 +78,86 @@ pub enum Happening<'a> {
 }
 
 /// From 0 to 1 without a corner at the ends. Two of them that cross add up to 1.
-fn soft(t: f64) -> f64 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+/// What a time may lose that is a sum of many steps, in seconds. Thirty steps of a sixtieth are a
+/// little less than half a second, and what begins there does so in that step and not in the next.
+const LOST: f64 = 1e-6;
 
 fn over(at: f32, length: f32, time: f64) -> bool {
-    let at = f64::from(at);
+    let (at, time) = (f64::from(at), time + LOST);
     time >= at && time < at + f64::from(length)
+}
+
+/// From when to when a clip has a say, with what it fills before and after itself.
+fn reach(clips: &[ClipDef], at: usize) -> (f64, f64) {
+    let clip = &clips[at];
+    let (mut from, mut to) = (f64::from(clip.at), f64::from(clip.end()));
+    if clip.before != Fill::Nothing {
+        from = match at.checked_sub(1).map(|at| &clips[at]) {
+            None => 0.0,
+            // That one fills the time between them itself.
+            Some(other) if other.after != Fill::Nothing => from,
+            Some(other) => from.min((other.end() - other.blend_out.min(other.length)).into()),
+        };
+    }
+    if clip.after != Fill::Nothing {
+        to = clips.get(at + 1).map_or(f64::INFINITY, |next| {
+            to.max((next.at + next.blend_in.min(next.length)).into())
+        });
+    }
+    (from, to)
 }
 
 /// The clips of a role at this time.
 fn clips_at<'a>(clips: &'a [ClipDef], time: f64) -> impl Iterator<Item = ClipNow<'a>> {
     let playing = move |(i, clip): (usize, &'a ClipDef)| {
+        let (from, to) = reach(clips, i);
         let last = i + 1 == clips.len();
         // The last pose stays to the very end, also of the sequence.
-        let stays = last && clip.blend_out == 0.0 && time == f64::from(clip.end());
-        if !over(clip.at, clip.length, time) && !stays {
+        let stays = last && clip.blend_out == 0.0 && time == to;
+        if !(from..to).contains(&(time + LOST)) && !stays {
             return None;
         }
         // Where two overlap, one goes over into the other.
-        let before = i.checked_sub(1).map_or(0.0, |i| clips[i].end() - clip.at);
-        let after = clips.get(i + 1).map_or(0.0, |next| clip.end() - next.at);
-        let ramp = |gone: f64, seconds: f32| match seconds > 0.0 {
-            true => soft(gone / f64::from(seconds)),
+        let before = i.checked_sub(1).map_or(0.0, |i| reach(clips, i).1 - from);
+        let after = match last {
+            true => 0.0,
+            false => to - reach(clips, i + 1).0,
+        };
+        let own = |seconds: f32, fill: Fill| match fill {
+            Fill::Nothing => f64::from(seconds),
+            _ => 0.0,
+        };
+        let ramp = |gone: f64, seconds: f64, how: Blend| match seconds > 0.0 {
+            true => how.at(gone / seconds.min(to - from)),
             false => 1.0,
         };
-        let within = |seconds: f32| seconds.min(clip.length);
-        let comes = ramp(time - f64::from(clip.at), within(clip.blend_in.max(before)));
-        let goes = ramp(
-            f64::from(clip.end()) - time,
-            within(clip.blend_out.max(after)),
+        let comes = ramp(
+            time - from,
+            before.max(own(clip.blend_in, clip.before)),
+            clip.blend,
         );
+        let (goes, how) = match after > 0.0 {
+            true => (
+                after.max(own(clip.blend_out, clip.after)),
+                clips[i + 1].blend,
+            ),
+            false => (own(clip.blend_out, clip.after), clip.blend),
+        };
+        let goes = match goes > 0.0 {
+            true => 1.0 - how.at(1.0 - (to - time) / goes.min(to - from)),
+            false => 1.0,
+        };
+        let mut gone = time - f64::from(clip.at);
+        if clip.before == Fill::Stay {
+            gone = gone.max(0.0);
+        }
+        if clip.after == Fill::Stay {
+            gone = gone.min(clip.length.into());
+        }
         Some(ClipNow {
             file: clip.file.as_deref(),
             clip: &clip.clip,
-            time: f64::from(clip.start) + (time - f64::from(clip.at)) * f64::from(clip.speed),
+            time: f64::from(clip.start) + gone * f64::from(clip.speed),
             looping: clip.looping,
             weight: comes.min(goes) as f32,
         })
@@ -192,6 +248,12 @@ impl Sequence {
         if let Some(name) = named.find(|name| !known.contains(*name)) {
             return Err(format!("there is no role `{name}`, here or in a shot"));
         }
+        let def = def.heard();
+        let shots = if def.shots.is_empty() {
+            Vec::new()
+        } else {
+            shots
+        };
         Ok(Self {
             def,
             shots,
@@ -200,6 +262,7 @@ impl Sequence {
         })
     }
 
+    /// Without what is turned off.
     pub fn def(&self) -> &SequenceDef {
         &self.def
     }
@@ -274,6 +337,45 @@ impl Sequence {
         }
     }
 
+    /// When a role last took hold of something else, or let go, up to `time`. `None` if it has
+    /// moved along with the same thing from the beginning, without being held.
+    pub fn tied_since(&self, role: &str, time: f64) -> Option<f64> {
+        /// Less than any frame, and more than what times lose on their way through shots.
+        const JUST: f64 = 1e-5;
+        let mut edges = Vec::new();
+        self.tie_edges(role, &mut |edge| edges.push(edge));
+        edges.retain(|edge| (0.0..=time + LOST).contains(edge));
+        edges.sort_by(f64::total_cmp);
+        edges.into_iter().rev().find(|&edge| {
+            let held = |time: f64| self.part(role, time).held;
+            let before = (edge > JUST).then(|| held(edge - JUST)).flatten();
+            // At the very end nothing comes after it.
+            before != held((edge + JUST).min(self.length()))
+        })
+    }
+
+    /// The times at which a role may begin or stop to be held.
+    fn tie_edges(&self, role: &str, found: &mut dyn FnMut(f64)) {
+        for hold in self.def.role(role).iter().flat_map(|role| &role.holds) {
+            found(hold.at.into());
+            if let Some(length) = hold.length {
+                found(f64::from(hold.at) + f64::from(length));
+            }
+        }
+        for (shot, inside) in self.def.shots.iter().zip(&self.shots) {
+            let begin = f64::from(shot.at);
+            let end = begin + f64::from(shot.length);
+            found(begin);
+            found(end);
+            inside.tie_edges(role, &mut |edge| {
+                let edge = begin + (edge - f64::from(shot.start)) / f64::from(shot.speed);
+                if edge > begin && edge < end {
+                    found(edge);
+                }
+            });
+        }
+    }
+
     /// Every clip of a role, with the file that it is in, also of its shots.
     pub fn clips(&self, role: &str) -> Vec<(Option<&str>, &str)> {
         let own = self.def.role(role).into_iter().flat_map(|r| &r.clips);
@@ -293,7 +395,7 @@ impl Sequence {
 
     /// Whose camera the picture is from. `None` if the sequence does not say.
     pub fn view(&self, time: f64) -> Option<View<'_>> {
-        let next = (self.def.cuts).partition_point(|cut| f64::from(cut.at) <= time);
+        let next = (self.def.cuts).partition_point(|cut| f64::from(cut.at) <= time + LOST);
         let Some(now) = next.checked_sub(1) else {
             let (shot, inside) = self.shot(time)?;
             return shot.view(inside);
@@ -303,7 +405,7 @@ impl Sequence {
         let gone = (time - f64::from(cut.at)) / f64::from(cut.blend);
         let from = (cut.blend > 0.0 && gone < 1.0).then(|| {
             let before = now.checked_sub(1).and_then(camera);
-            (before, soft(gone) as f32)
+            (before, Blend::Soft.at(gone) as f32)
         });
         Some(View {
             camera: camera(now),
@@ -360,7 +462,7 @@ impl Sequence {
     ) {
         let now = |at: f32| {
             let at = f64::from(at);
-            (at > from || first && at == from) && at <= to
+            (at > from + LOST || first && at >= from) && at <= to + LOST
         };
         for sound in self.def.sounds.iter().filter(|sound| now(sound.at)) {
             found(sound.at.into(), Happening::Sound(sound));
@@ -373,12 +475,12 @@ impl Sequence {
                 f64::from(shot.at),
                 f64::from(shot.at) + f64::from(shot.length),
             );
-            if to < begin || from >= end {
+            if to + LOST < begin || from + LOST >= end {
                 continue;
             }
             let there = |time: f64| f64::from(shot.start) + (time - begin) * f64::from(shot.speed);
             let back = |time: f64| begin + (time - f64::from(shot.start)) / f64::from(shot.speed);
-            let enters = from < begin || first && from == begin;
+            let enters = from + LOST < begin || first && from == begin;
             // The end belongs to what comes next.
             let last = there(to.min(end));
             inside.gather(there(from.max(begin)), last, enters, &mut |time, what| {
@@ -388,6 +490,55 @@ impl Sequence {
                 }
             });
         }
+    }
+
+    /// The sounds that may be heard at a time: they began up to then, and are not to end before.
+    /// Those without an own length may be over all the same.
+    pub fn heard_at(&self, time: f64) -> Vec<SoundNow<'_>> {
+        let mut heard = self.began_by(time);
+        heard.retain(|now| {
+            let length = now.sound.length.map_or(f64::INFINITY, f64::from);
+            time < now.began + length
+        });
+        heard
+    }
+
+    /// The sounds that somebody who comes in at a time has missed the beginning of, and still hears.
+    /// What [`Self::between`] says from there on, with the same `first`, is not among them.
+    pub fn under_way(&self, time: f64, first: bool) -> Vec<SoundNow<'_>> {
+        let mut heard = self.heard_at(time + LOST);
+        heard.retain(|now| now.began < time || !first);
+        heard
+    }
+
+    /// Every sound that began up to a time, also those that are over.
+    fn began_by(&self, time: f64) -> Vec<SoundNow<'_>> {
+        let own = self
+            .def
+            .sounds
+            .iter()
+            .enumerate()
+            .map(|(at, sound)| SoundNow {
+                which: vec![at],
+                began: sound.at.into(),
+                sound,
+            });
+        let mut all: Vec<_> = own.collect();
+        for (number, (shot, inside)) in self.def.shots.iter().zip(&self.shots).enumerate() {
+            let begin = f64::from(shot.at);
+            let end = begin + f64::from(shot.length);
+            if time < begin {
+                continue;
+            }
+            let last = f64::from(shot.start) + (time.min(end) - begin) * f64::from(shot.speed);
+            all.extend(inside.began_by(last).into_iter().filter_map(|mut now| {
+                now.which.insert(0, number);
+                now.began = begin + (now.began - f64::from(shot.start)) / f64::from(shot.speed);
+                (now.began >= begin && now.began < end).then_some(now)
+            }));
+        }
+        all.retain(|now| now.began <= time);
+        all
     }
 
     /// Every sound that it can play, with those of its shots.

@@ -206,6 +206,8 @@ pub struct Instance {
     pub material: u32,
     /// Rows of the affine matrix from mesh to world space.
     pub transform: [[f32; 4]; 3],
+    /// As in [`Placed::takes`].
+    pub takes: u8,
 }
 
 impl Instance {
@@ -216,6 +218,7 @@ impl Instance {
             mesh,
             material,
             transform,
+            takes: u8::MAX,
         }
     }
 
@@ -241,6 +244,16 @@ impl Instance {
     }
 }
 
+/// How one material of a placed model looks, instead of what [`Placed::tint`] and [`Placed::glow`]
+/// say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Paint {
+    /// In the order of the file.
+    pub material: u32,
+    pub tint: [f32; 3],
+    pub glow: [f32; 3],
+}
+
 /// One appearance of a model.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placed<'a> {
@@ -263,8 +276,13 @@ pub struct Placed<'a> {
     /// Linear light that all of its surface gives off, on top of what its materials do and in the
     /// same unit.
     pub glow: [f32; 3],
+    /// For materials that differ from the rest of the model.
+    pub paints: &'a [Paint],
     /// Otherwise it is not there, and neither is its shadow.
     pub visible: bool,
+    /// The layers of decals that may lie on it, a bit for each, as in [`super::Decal::on`]. All of
+    /// them unless it says otherwise. What is blended, unlit or lets light through never takes any.
+    pub takes: u8,
 }
 
 impl Placed<'_> {
@@ -278,7 +296,9 @@ impl Placed<'_> {
             still: false,
             tint: [1.0; 3],
             glow: [0.0; 3],
+            paints: &[],
             visible: true,
+            takes: u8::MAX,
         }
     }
 }
@@ -295,7 +315,7 @@ pub struct Soup {
 pub struct Blade {
     pub root: [f32; 3],
     pub yaw: f32,
-    /// Metres, up to one.
+    /// Metres.
     pub height: f32,
     /// -1 to 1.
     pub lean: f32,
@@ -853,6 +873,9 @@ pub struct Quality {
     /// How many shadow maps of lamps are drawn again in one frame because something in them has
     /// moved. The others wait their turn. A lamp that shines all around has six.
     pub lamp_updates: u32,
+    /// Percent of the blades of grass that are drawn. Models of plants also get simpler that much
+    /// nearer. None of them goes away.
+    pub plants: u32,
 }
 
 impl Quality {
@@ -863,6 +886,7 @@ impl Quality {
         sun_shadows: 1024,
         lamp_shadows: 256,
         lamp_updates: 2,
+        plants: 40,
     };
     pub const MEDIUM: Self = Self {
         soft_shadows: false,
@@ -871,12 +895,14 @@ impl Quality {
         sun_shadows: 1536,
         lamp_shadows: 512,
         lamp_updates: 6,
+        plants: 70,
     };
     pub const HIGH: Self = Self {
         soft_shadows: true,
         sun_shadows: 2048,
         lamp_shadows: 1024,
         lamp_updates: 24,
+        plants: 100,
         ..Self::MEDIUM
     };
     pub const BEST: Self = Self {
@@ -916,12 +942,20 @@ pub struct Frame<'a> {
     pub display: Display,
     pub models: &'a [Placed<'a>],
     pub grounds: &'a [GroundId],
+    pub stands: &'a [super::Stand<'a>],
+    pub meadows: &'a [&'a super::Meadow],
     pub instances: &'a [Instance],
     pub soups: &'a [Soup],
     pub lights: &'a [PointLight],
     pub sprites: &'a [Sprite],
     pub particles: &'a [ParticleBatch<'a>],
     pub ribbons: &'a [RibbonBatch<'a>],
+    /// All that there are, also those out of view. Tens of thousands are fine.
+    pub decals: &'a [super::Decal],
+    /// As in [`Placed::takes`], for every [`super::Ground`] and [`super::WideGround`]. Only the first
+    /// layer unless it says otherwise.
+    pub ground_takes: u8,
+    pub tracks: &'a [super::Track<'a>],
     /// Premultiplied BGRA8 pixels in display space at the target's size, drawn over the scene.
     pub overlay: Option<&'a [u8]>,
     /// Marks for editors, drawn over all of the above at the full size of the target.
@@ -942,12 +976,17 @@ impl Frame<'_> {
             display: Display::Lit,
             models: &[],
             grounds: &[],
+            stands: &[],
+            meadows: &[],
             instances: &[],
             soups: &[],
             lights: &[],
             sprites: &[],
             particles: &[],
             ribbons: &[],
+            decals: &[],
+            ground_takes: 1,
+            tracks: &[],
             overlay: None,
             grid: None,
             lines: &[],

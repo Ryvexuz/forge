@@ -12,6 +12,8 @@
 //! - `--still` leaves out navigation, which tells what everything else costs
 //! - `--driven` leaves out navigation too, and scripts move the characters back and forth, which
 //!   tells what moving them costs
+//! - `--minds` gives the walkers minds in place of scripts, half of them against the other half: they
+//!   look around, chase whom they see, search, and else go about
 //! - `--threads 4` for the surfaces and the walkers
 //! - `--costs` says what the parts of a step cost, and what the longest steps spent their time on
 
@@ -69,6 +71,18 @@ function fixed_update(dt)
 end
 ";
 
+/// Two sides look out for each other.
+const HUNTER: &str = r#"{ "format": "mind", "version": 1, "root": { "do": "first", "children": [
+    { "do": "go", "to": "target", "near": 1.5, "speed": 4, "when": ["target_seen"], "limit": 6, "cooldown": 6 },
+    { "do": "all", "when": ["target", "not target_seen"], "children": [
+        { "do": "go", "to": "target_at", "limit": 10 },
+        { "do": "find", "key": "spot", "around": "target_at", "within": [2, 6] },
+        { "do": "go", "to": "spot" } ] },
+    { "do": "all", "children": [
+        { "do": "find", "key": "spot", "within": [3, 20], "apart": 2 },
+        { "do": "go", "to": "spot" },
+        { "do": "wait", "seconds": 0.5, "spread": 0.5 } ] } ] } }"#;
+
 const ROOM: f32 = 16.0;
 const LOCKED_UP: u64 = 4;
 
@@ -82,6 +96,7 @@ struct Options {
     played: bool,
     still: bool,
     driven: bool,
+    minds: bool,
     threads: Option<usize>,
     costs: bool,
 }
@@ -97,6 +112,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         played: false,
         still: false,
         driven: false,
+        minds: false,
         threads: None,
         costs: false,
     };
@@ -114,6 +130,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--played" => options.played = true,
             "--still" => options.still = true,
             "--driven" => options.driven = true,
+            "--minds" => options.minds = true,
             "--costs" => options.costs = true,
             _ => return Err(format!("`{arg}` is not known").into()),
         }
@@ -230,19 +247,25 @@ fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
     if let Some(parts) = options.parts {
         let _ = writeln!(text, "  parts {parts} far 0");
     }
-    for (name, code) in [
-        ("wanderer", WANDERER),
-        ("driven", DRIVEN),
-        ("runner", RUNNER),
-        ("locked", LOCKED),
+    for (name, kind, code) in [
+        ("wanderer", AssetKind::Script, WANDERER),
+        ("driven", AssetKind::Script, DRIVEN),
+        ("runner", AssetKind::Script, RUNNER),
+        ("locked", AssetKind::Script, LOCKED),
+        ("hunter", AssetKind::Mind, HUNTER),
     ] {
-        let file = format!("{name}.luau");
+        let ending = if kind == AssetKind::Mind {
+            "bsmind"
+        } else {
+            "luau"
+        };
+        let file = format!("{name}.{ending}");
         fs::write(folder.join(&file), code)?;
-        let asset = Asset::from_file(folder, AssetKind::Script, &file)?;
+        let asset = Asset::from_file(folder, kind, &file)?;
         let _ = write!(
             text,
             "asset {name} {} \"{file}\"\n  sha256 {}\n  bytes {}\n",
-            AssetKind::Script.as_str(),
+            kind.as_str(),
             asset.sha256,
             asset.bytes
         );
@@ -333,17 +356,22 @@ fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
             let z = (room / rooms) as f32 * ROOM - edge + 2.0 + (turn / 9) as f32 * 1.5;
             let y = height(x, z) + 0.1;
             let walk = if options.still {
-                ""
+                "\n"
             } else if options.driven {
-                "  script driven\n"
+                "\n  script driven\n"
+            } else if options.minds {
+                match placed % 2 {
+                    0 => " red\n  walker speed 3\n  mind hunter\n  senses of blue\n",
+                    _ => " blue\n  walker speed 3\n  mind hunter\n  senses of red\n",
+                }
             } else {
-                "  walker speed 3\n  script wanderer\n"
+                "\n  walker speed 3\n  script wanderer\n"
             };
             add(
                 &mut text,
                 format!(
                     "  position {x} {y:.3} {z}\n  \
-                     collider capsule 0.3 1.8 character 70 offset 0 0.9 0\n  tags walker\n{walk}"
+                     collider capsule 0.3 1.8 character 70 offset 0 0.9 0\n  tags walker{walk}"
                 ),
             );
             placed += 1;

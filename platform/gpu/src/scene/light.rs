@@ -118,6 +118,11 @@ impl Cascade {
         }
     }
 
+    /// How far from its middle it goes.
+    pub(super) const fn reaches(&self) -> f32 {
+        self.reach
+    }
+
     /// Whether a sphere can cast a shadow onto anything in this cascade.
     pub(super) fn holds(&self, center: Vec3, radius: f32) -> bool {
         (0..2).all(|k| (dot(center, self.axes[k]) - self.center[k]).abs() < self.reach + radius)
@@ -132,7 +137,7 @@ pub(super) struct Tile {
     pub matrix: [f32; 16],
     /// Metres per texel at one metre.
     pub texel: f32,
-    eye: Vec3,
+    pub eye: Vec3,
     axes: [Vec3; 3],
     tan: f32,
     range: f32,

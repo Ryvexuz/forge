@@ -109,6 +109,11 @@ impl Timers {
         self.next_id
     }
 
+    /// Whether a timer or a task still waits.
+    pub fn waits(&self, id: u64) -> bool {
+        self.keys.contains_key(&id)
+    }
+
     pub fn add(&mut self, due: f64, timer: Timer) {
         let key = (microseconds(due), self.next_age);
         self.next_age += 1;
@@ -184,6 +189,8 @@ pub(crate) struct Shared {
     pub stop: RefCell<Option<(FaultKind, Error)>>,
     pub rng: RefCell<Rng>,
     pub timers: RefCell<Timers>,
+    /// Tasks that somebody asks about, and whether they succeeded once they are over.
+    pub watched: RefCell<BTreeMap<u64, (EntityId, Option<bool>)>>,
     /// Sent events, with their target, for the next step.
     pub events: RefCell<Vec<(Option<EntityId>, Event)>>,
     /// Entities that go away at the end of this step.
@@ -221,6 +228,7 @@ impl Shared {
             stop: RefCell::new(None),
             rng: RefCell::new(Rng::from_seed(0)),
             timers: RefCell::new(Timers::default()),
+            watched: RefCell::new(BTreeMap::new()),
             events: RefCell::new(Vec::new()),
             doomed: RefCell::new(BTreeSet::new()),
             spawned: RefCell::new(Vec::new()),

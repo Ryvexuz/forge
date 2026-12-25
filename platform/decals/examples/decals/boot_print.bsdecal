@@ -1,0 +1,14 @@
+{
+  "format": "decal",
+  "version": 1,
+  "color": "boot_print.png",
+  "normal": "boot_print_normal.png",
+  "size": [0.36, 0.36],
+  "depth": 0.3,
+  "roughness": 0.9,
+  "angle_fade": [40, 60],
+  "on": ["world"],
+  "seconds": 45,
+  "fade": 10,
+  "most": 128
+}

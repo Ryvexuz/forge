@@ -57,7 +57,7 @@ fn foundry() {
 #[test]
 fn every_other_example() {
     let forge = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let mut found = 0;
+    let mut found = Vec::new();
     for folder in [
         "domains/game/game-runtime/examples",
         "host/studio/templates",
@@ -69,11 +69,13 @@ fn every_other_example() {
                 scripts(&path, &path, &mut paths);
             }
             if !paths.is_empty() {
-                found += 1;
                 let name = path.file_name().unwrap().to_str().unwrap();
                 check(&format!("{folder}/{name}"));
+                found.push(name.to_owned());
             }
         }
     }
-    assert!(found > 0);
+    for name in ["first_level", "night_watch", "skid_yard", "wood"] {
+        assert!(found.iter().any(|found| found == name), "{found:?}");
+    }
 }

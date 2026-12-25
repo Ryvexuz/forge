@@ -66,6 +66,8 @@ entity 13 \"Both\"
 entity 14 \"Sword\"
   parent 11
   parent-joint \"hand \\\"r\\\"\"
+  grip \"hand.l\" at 0 0.1 -0.3
+  grip \"hand.r\" at 0 -0.1 0 degrees 0 90 0
 
 entity 16 \"Racing car\"
   collider box 1.8 0.6 4 dynamic 900 friction 0.5 bounce 0
@@ -212,6 +214,11 @@ fn mistakes_are_explained() {
             "only be one of the two",
         ),
         (one("  parent-joint \"hand\"\n"), "but has no parent"),
+        (one("  grip \"hand.r\"\n"), "at"),
+        (
+            one("  grip \"hand.r\" at 0 0 0\n  grip \"hand.r\" at 0 1 0\n"),
+            "has two grips",
+        ),
         (
             one(&format!(
                 "{BODY}\nentity 2 \"Car\"\n  parent 1\n  parent-joint \"hand\"\n{BODY}  vehicle\n"

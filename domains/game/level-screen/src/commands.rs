@@ -56,8 +56,14 @@ pub fn all() -> CommandSet {
         new("new_effect", "Create", "Particle Effect…").icon(Icon::Sparks),
         new("new_script", "Create", "Script…").icon(Icon::Script),
         new("edit_script", "Edit", "Edit Script").icon(Icon::Script),
+        new("new_decal", "Create", "Decal…").icon(Icon::Image),
+        new("new_mind", "Create", "Mind…").icon(Icon::Tree),
         new("new_menu", "Create", "Menu or Display…").icon(Icon::Select),
         new("edit_effect", "Edit", "Edit Particle Effect").icon(Icon::Sparks),
+        new("edit_decal", "Edit", "Edit Decal").icon(Icon::Image),
+        new("edit_mind", "Edit", "Edit Mind").icon(Icon::Tree),
+        new("new_sequence", "Create", "Cutscene…").icon(Icon::Camera),
+        new("edit_sequence", "Edit", "Edit Cutscene").icon(Icon::Camera),
         new("move", "Tools", "Move")
             .icon(Icon::Move)
             .shortcut(plain(Key::W))
@@ -140,13 +146,14 @@ pub fn all() -> CommandSet {
         new("part_camera", "Add Part", "Camera").icon(Icon::Camera),
         new("part_start", "Add Part", "Start Place").icon(Icon::Flag),
         new("part_walker", "Add Part", "Walker").icon(Icon::StepForward),
+        new("part_senses", "Add Part", "Senses").icon(Icon::Visible),
         new("part_nav_link", "Add Part", "Nav Link").icon(Icon::Link),
         new("part_nav_volume", "Add Part", "Nav Volume").icon(Icon::Zone),
     ])
 }
 
 /// What can be made from nothing but the menu.
-pub const CREATE: [&str; 16] = [
+pub const CREATE: [&str; 19] = [
     "add_empty",
     "add_start",
     "add_wall",
@@ -162,7 +169,10 @@ pub const CREATE: [&str; 16] = [
     "new_graph",
     "new_bank",
     "new_effect",
+    "new_decal",
+    "new_mind",
     "new_menu",
+    "new_sequence",
 ];
 
 pub fn menus() -> Vec<Menu> {
@@ -200,6 +210,9 @@ pub fn menus() -> Vec<Menu> {
                 Command("edit_graph"),
                 Command("edit_bank"),
                 Command("edit_effect"),
+                Command("edit_decal"),
+                Command("edit_mind"),
+                Command("edit_sequence"),
                 Submenu(Menu::new(
                     "Prefab",
                     list(&["prefab_make", "prefab_reset", "prefab_unpack"]),

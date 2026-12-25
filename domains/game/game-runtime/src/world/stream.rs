@@ -23,6 +23,7 @@ use live_link::level_document::{
 
 use super::assets::{Need, needs};
 use super::kept::{Kept, Member};
+use super::look::is_on_the_way;
 use super::map::{Area, Cell, Home, Map, cell_of, places};
 use super::memory::Memory;
 use super::models::Animation;
@@ -863,7 +864,8 @@ impl World {
                 played.request.clip.is_some() && (played.request.looping || !has_graph)
             });
             let values = self.party.graph_values.get(&id).into_iter().flatten();
-            let values = values.filter(|(_, given)| given.value != GraphValue::Trigger);
+            let values = values
+                .filter(|(name, given)| given.value != GraphValue::Trigger && !is_on_the_way(name));
             let member = Member {
                 place: moved.then_some(local),
                 velocity: velocity.filter(|v| v.length() > STILL),

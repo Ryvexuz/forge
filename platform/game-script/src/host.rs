@@ -77,6 +77,8 @@ pub struct SoundRequest {
     pub volume: f32,
     pub pitch: f32,
     pub looping: bool,
+    /// How many seconds into the sound it begins.
+    pub start: f64,
     /// Initial per-instance numeric parameters (sorted by name for determinism).
     pub params: Vec<(String, f32)>,
     /// Initial per-instance switch states (sorted by name for determinism).
@@ -261,6 +263,8 @@ pub trait GameHost {
     fn exists(&self, entity: EntityId) -> bool;
     fn name(&self, entity: EntityId) -> Option<String>;
     fn has_tag(&self, entity: EntityId, tag: &str) -> bool;
+    /// Gives an entity a tag or takes it away, for everybody. It may be so already.
+    fn set_tag(&mut self, entity: EntityId, tag: &str, on: bool) -> Result<(), String>;
     fn parent(&self, entity: EntityId) -> Option<EntityId>;
     /// The entity with that name, the lowest id if several share it.
     fn find_by_name(&self, name: &str) -> Option<EntityId>;
@@ -585,6 +589,16 @@ pub trait GameHost {
         None
     }
 
+    /// Marks on things, for the library `decals`. A game without them answers `None`.
+    fn decals(&mut self) -> Option<&mut dyn crate::DecalHost> {
+        None
+    }
+
+    /// What grows on the ground, for the library `plants`. A game without it answers `None`.
+    fn plants(&mut self) -> Option<&mut dyn crate::PlantHost> {
+        None
+    }
+
     /// Joints that follow things, for `entity:aim` and `entity:reach`. A game without them answers
     /// `None`.
     fn aiming(&mut self) -> Option<&mut dyn crate::AimHost> {
@@ -616,6 +630,12 @@ pub trait GameHost {
     /// The mouse, the devices and the picture of the player here. A game that nobody sees answers
     /// `None`.
     fn sight(&mut self) -> Option<&mut dyn crate::SightHost> {
+        None
+    }
+
+    /// Characters that decide by themselves, for `entity:notice`, `world.noise` and the like. A game
+    /// without them answers `None`.
+    fn minds(&mut self) -> Option<&mut dyn crate::MindHost> {
         None
     }
 

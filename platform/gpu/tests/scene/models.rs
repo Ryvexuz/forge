@@ -3,7 +3,7 @@ use super::*;
 use gpu::scene::{Backdrop, Model, ModelId, Panorama, Placed, Rows, Surrounded, Tone};
 use std::fmt::Write as _;
 
-const HERE: Rows = [
+pub(super) const HERE: Rows = [
     [1.0, 0.0, 0.0, 0.0],
     [0.0, 1.0, 0.0, 0.0],
     [0.0, 0.0, 1.0, 0.0],
@@ -20,6 +20,8 @@ pub(super) struct File {
     count: usize,
     bin: Vec<u8>,
     attributes: String,
+    /// Properties of its node, each after a comma.
+    pub(super) place: String,
     targets: String,
     /// One or more, with commas between them.
     material: String,
@@ -38,6 +40,7 @@ impl File {
             count: 0,
             bin: Vec::new(),
             attributes: String::new(),
+            place: String::new(),
             targets: String::new(),
             material: material.into(),
             pieces: String::new(),
@@ -94,7 +97,7 @@ impl File {
     }
 
     /// More triangles between the same corners.
-    fn piece(&mut self, indices: &[u32], material: usize) {
+    pub(super) fn piece(&mut self, indices: &[u32], material: usize) {
         let bytes = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
         self.accessor(bytes, 5125, "SCALAR", indices.len(), "");
         let (at, attributes) = (self.count - 1, &self.attributes);
@@ -164,10 +167,11 @@ impl File {
         let nodes = if self.skinned { "0,1,2" } else { "0" };
         let text = format!(
             r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[{nodes}]}}],
-            "nodes":[{{"mesh":0{skin}}}]{more}{},"materials":[{}],
+            "nodes":[{{"mesh":0{}{skin}}}]{more}{},"materials":[{}],
             "meshes":[{{"primitives":[{{"attributes":{{{}}},"indices":0,"material":0{}}}{}]}}],
             "buffers":[{{"uri":"b.bin","byteLength":{}}}],
             "bufferViews":[{}],"accessors":[{}]}}"#,
+            self.place,
             self.more,
             self.material,
             self.attributes,
@@ -245,7 +249,7 @@ fn shot(
     scene.capture(&frame, 128, 128).expect("capture")
 }
 
-fn furthest(a: &CapturedImage, b: &CapturedImage) -> u8 {
+pub(super) fn furthest(a: &CapturedImage, b: &CapturedImage) -> u8 {
     let pairs = a.rgba.iter().zip(&b.rgba);
     pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap()
 }

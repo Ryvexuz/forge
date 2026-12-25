@@ -1,0 +1,58 @@
+{
+  "format": "mind",
+  "root": {
+    "children": [
+      {
+        "do": "go",
+        "keep": true,
+        "name": "Catch up",
+        "near": 2.5,
+        "speed": 5,
+        "to": "friend",
+        "when": [
+          "friend",
+          "distance friend > 5"
+        ]
+      },
+      {
+        "cooldown": 4,
+        "do": "face",
+        "name": "See what is there",
+        "to": "target",
+        "when": [
+          "target"
+        ]
+      },
+      {
+        "children": [
+          {
+            "around": "friend",
+            "do": "find",
+            "key": "spot",
+            "within": [
+              1.5,
+              3
+            ]
+          },
+          {
+            "do": "go",
+            "to": "spot"
+          }
+        ],
+        "do": "all",
+        "name": "Make room",
+        "when": [
+          "friend",
+          "distance friend < 1"
+        ]
+      },
+      {
+        "do": "wait",
+        "name": "Wait"
+      }
+    ],
+    "do": "first",
+    "name": "Companion"
+  },
+  "version": 1
+}

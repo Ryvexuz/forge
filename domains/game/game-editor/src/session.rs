@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use animation_core::graph_def::GraphDef;
 use asset_db::catalog::{gltf_json, resolve_uri};
+use decals::DecalDef;
 use foundation::json::JsonValue;
 use foundation::native::resolve_under_root;
 use foundation::vec::{DVec3, Vec3};
@@ -14,16 +15,19 @@ use game_runtime::world::{Game, GameOptions, Model, Project, SoundBank};
 use game_ui::{FileUse, ScreenDef};
 use live_link::land::{Land, TILE};
 use live_link::level_document::{
-    Asset, AssetKind, Components, Effect, Entity, LevelDocument, Sequence, Sound, Terrain,
+    Asset, AssetKind, Components, Decal, Effect, Entity, LevelDocument, Sequence, Sound, Terrain,
 };
+use minds::MindDef;
 use sequence::SequenceDef;
 use vfx::EffectDef;
 
 use crate::level_edit::{EditError, LevelEditor, ModelShapes, Viewport};
 
 mod files;
+mod moment;
 mod navigation;
 
+pub use moment::{Moment, Reads};
 pub use navigation::{NavShown, SurfaceView};
 
 use files::{Files, Stamp};
@@ -42,6 +46,7 @@ pub struct Session {
     /// Why that file cannot be used.
     land_problem: Option<String>,
     others: Others,
+    rehearsing: moment::Rehearsing,
 }
 
 /// Opens the file of large ground. Tiles are read from it when they are needed.
@@ -177,6 +182,7 @@ impl Session {
             root,
             file,
             others: Others::default(),
+            rehearsing: moment::Rehearsing::default(),
         })
     }
 
@@ -219,6 +225,9 @@ impl Session {
         });
         let figures = figures.collect();
         self.editor.set_figures(figures);
+        if changed {
+            self.forget_rehearsed();
+        }
         changed
     }
 
@@ -333,6 +342,30 @@ impl Session {
                 let picture =
                     |file| Ok((AssetKind::Texture, part(path, file, AssetKind::Texture)?));
                 effect.pictures().into_iter().map(picture).collect()
+            }
+            AssetKind::Decal => {
+                let decal = DecalDef::from_json(&self.text_of(kind, path)?);
+                let decal = decal.map_err(|e| wrong(path, &e))?;
+                let picture =
+                    |file| Ok((AssetKind::Texture, part(path, file, AssetKind::Texture)?));
+                decal.pictures().map(picture).collect()
+            }
+            AssetKind::Mind => {
+                // Those that it goes on in, and those of theirs. One of them may name it again.
+                let mut found: Vec<(AssetKind, String)> = Vec::new();
+                let mut open = vec![path.to_owned()];
+                while let Some(path) = open.pop() {
+                    let mind = MindDef::from_json(&self.text_of(kind, &path)?);
+                    let mind = mind.map_err(|e| wrong(&path, &e))?;
+                    for file in mind.files() {
+                        let file = (kind, part(&path, file, kind)?);
+                        if !found.contains(&file) {
+                            open.push(file.1.clone());
+                            found.push(file);
+                        }
+                    }
+                }
+                Ok(found)
             }
             AssetKind::Screen => {
                 let screen = ScreenDef::from_json(&self.text_of(kind, path)?);
@@ -614,7 +647,7 @@ impl Session {
         })
     }
 
-    /// Place a model, an effect, a sound or a cutscene of the project folder as a new object, and
+    /// Place a model, an effect, a decal, a sound or a cutscene of the project folder as a new object, and
     /// select it. This is what happens when a file is dropped into the view. A sound bank
     /// plays its first event.
     pub fn place(&mut self, path: &str, at: DVec3) -> Result<u64, EditError> {
@@ -646,6 +679,7 @@ impl Session {
                 });
             }
             Some(AssetKind::Effect) => components.effect = Some(Effect::new(asset)),
+            Some(AssetKind::Decal) => components.decal = Some(Decal::new(asset)),
             Some(AssetKind::Sequence) => components.sequence = Some(Sequence::new(asset)),
             _ => return refuse(format!("`{path}` cannot stand in a level by itself")),
         }

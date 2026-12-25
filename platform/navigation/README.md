@@ -7,7 +7,7 @@ example.
 | Type | What it does |
 |---|---|
 | `NavMesh` | The surface for one size of agent, in tiles. `set_source`, `set_volume` and `set_link` change it, `rebuild` builds the tiles a change touched, `to_bytes` saves it |
-| `NavMesh` queries | `nearest`, `find_path`, `raycast`, `random_point`, `random_reachable_point` |
+| `NavMesh` queries | `nearest`, `find_path`, `raycast`, `random_point`, `random_reachable_point`, `random_reachable_points` |
 | `Crowd` | Agents with a goal or a leader. `set_state` takes where each body is, `step` works out the velocity it wants |
 
 A game calls, in every fixed step: move the sources that changed, `rebuild_some`, `set_state` for

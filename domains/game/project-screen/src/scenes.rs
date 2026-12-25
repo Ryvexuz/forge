@@ -1,17 +1,18 @@
-//! Pictures of levels and particle effects, drawn with the renderer of the game.
+//! Pictures of levels, particle effects and decals, drawn with the renderer of the game.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use asset_db::catalog::resolve_uri;
+use decals::Spot;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
 use game_runtime::world::{
-    self, LoadedEffect, Model, Project, ShownEffect, ShownLight, ShownModel, air, lamps_of,
-    place_of, tuning_of,
+    self, LoadedDecal, LoadedEffect, Model, Project, ShownDecal, ShownEffect, ShownLight,
+    ShownModel, air, hung, lamps_of, place_of, tuning_of,
 };
 use game_script::space::place;
 use gpu::scene::Picture;
@@ -44,13 +45,30 @@ fn read_effect(root: &Path, path: &str, pictures: &mut Pictures) -> Result<Loade
         beside.ok_or_else(|| format!("`{file}` points outside the project"))
     })?;
     for path in loaded.pictures.values() {
-        if !pictures.contains_key(path) {
-            // Without its picture a particle is a soft dot, as in the game.
-            let read = fs::read(root.join(path)).map_err(|e| e.to_string());
-            if let Ok(picture) = read.and_then(|bytes| Picture::from_file(&bytes)) {
-                pictures.insert(path.clone(), Arc::new(picture));
-            }
-        }
+        // Without its picture a particle is a soft dot, as in the game.
+        let _ = read_picture(root, path, pictures);
+    }
+    Ok(loaded)
+}
+
+fn read_picture(root: &Path, path: &str, pictures: &mut Pictures) -> Result<(), String> {
+    if !pictures.contains_key(path) {
+        let bytes = fs::read(root.join(path)).map_err(|e| format!("`{path}`: {e}"))?;
+        let picture = Picture::from_file(&bytes).map_err(|e| format!("`{path}`: {e}"))?;
+        pictures.insert(path.to_owned(), Arc::new(picture));
+    }
+    Ok(())
+}
+
+/// The decal at `path` in the project.
+fn read_decal(root: &Path, path: &str, pictures: &mut Pictures) -> Result<LoadedDecal, String> {
+    let bytes = fs::read(root.join(path)).map_err(|e| e.to_string())?;
+    let loaded = LoadedDecal::new(bytes, |file| {
+        let beside = resolve_uri(folder_of(path), file);
+        beside.ok_or_else(|| format!("`{file}` points outside the project"))
+    })?;
+    for path in loaded.pictures.iter().flatten() {
+        read_picture(root, path, pictures)?;
     }
     Ok(loaded)
 }
@@ -116,10 +134,70 @@ impl Painter {
             sky: &sky,
             sun: Some(&sun),
             fog: None,
+            wind: [0.0; 3],
             models: Vec::new(),
             far: Vec::new(),
             lights: lamps_of(&effects).collect(),
             effects,
+            decals: Vec::new(),
+            tracks: Vec::new(),
+            finishing: world::Finishing::default(),
+        };
+        let there = There {
+            models: None,
+            pictures: &pictures,
+            ground: Some(&ground),
+            files: &Files::new(),
+            sky: None,
+        };
+        self.scene(&there, &picture, [side; 2], edge)
+    }
+
+    /// One mark on the ground, by day.
+    pub(crate) fn decal(&mut self, root: &Path, path: &str, edge: usize) -> Result<Small, Failed> {
+        let mut pictures = Pictures::new();
+        let mut decal = read_decal(root, path, &mut pictures).map_err(Failed::File)?;
+        // The size that the file says, whatever the spread.
+        decal.def.size_spread = 0.0;
+        let def = &decal.def;
+        let mark = def.mark(
+            Spot {
+                at: Vec3::ZERO,
+                normal: Vec3::Y,
+                turn: 0.0,
+                size: 1.0,
+            },
+            0,
+        );
+        let decals = vec![ShownDecal {
+            decal: &decal,
+            place: Transform {
+                translation: mark.at,
+                rotation: mark.rotation,
+                scale: def.sides(mark.size),
+            },
+            part: def.part(mark.picture),
+            tint: [1.0; 4],
+        }];
+        let ground = Terrain {
+            surface: "stone".to_owned(),
+            ..Terrain::flat(5000.0)
+        };
+        let side = edge as u32 * 2;
+        let radius = f64::from(def.size[0].hypot(def.size[1]) * 0.45);
+        let view = look_at(DVec3::ZERO, radius, [side; 2]);
+        let picture = world::Picture {
+            view: view.ok_or_else(|| Failed::File(NO_CAMERA.to_owned()))?,
+            sky: &Sky::default(),
+            sun: Some(&Sun::default()),
+            fog: None,
+            wind: [0.0; 3],
+            models: Vec::new(),
+            far: Vec::new(),
+            lights: Vec::new(),
+            effects: Vec::new(),
+            decals,
+            tracks: Vec::new(),
             finishing: world::Finishing::default(),
         };
         let there = There {
@@ -146,7 +224,16 @@ impl Painter {
 
         let mut models: BTreeMap<String, Arc<Model>> = BTreeMap::new();
         let mut effects: BTreeMap<String, LoadedEffect> = BTreeMap::new();
+        let mut decals: BTreeMap<String, LoadedDecal> = BTreeMap::new();
         let mut pictures = Pictures::new();
+        let grown = level.terrain.iter().flat_map(|ground| &ground.plants);
+        for name in grown.filter_map(|plant| plant.model.as_ref()) {
+            if !models.contains_key(name)
+                && let Some(Ok(read)) = path_of(name).map(|path| read_model(root, path))
+            {
+                models.insert(name.clone(), Arc::new(read));
+            }
+        }
         for entity in &entities {
             let parts = &entity.components;
             if let Some(model) = &parts.model
@@ -162,9 +249,16 @@ impl Painter {
             {
                 effects.insert(effect.asset.clone(), read);
             }
+            if let Some(decal) = &parts.decal
+                && !decals.contains_key(&decal.asset)
+                && let Some(Ok(read)) =
+                    path_of(&decal.asset).map(|path| read_decal(root, path, &mut pictures))
+            {
+                decals.insert(decal.asset.clone(), read);
+            }
         }
 
-        let (mut shown, mut lights) = (Vec::new(), Vec::new());
+        let (mut shown, mut lights, mut marks) = (Vec::new(), Vec::new(), Vec::new());
         let mut burning: Vec<(&LoadedEffect, Running)> = Vec::new();
         let begin = Instant::now();
         for entity in &entities {
@@ -184,6 +278,11 @@ impl Painter {
                     color: Vec3::from_array(light.color) * light.intensity,
                     shadows: light.shadows,
                 });
+            }
+            if let Some(decal) = &parts.decal
+                && let Some(loaded) = decals.get(&decal.asset)
+            {
+                marks.push(hung(decal, loaded, at, [1.0; 3]));
             }
             if let Some(effect) = &parts.effect
                 && let Some(loaded) = effects.get(&effect.asset)
@@ -249,10 +348,13 @@ impl Painter {
             sky: &level.world.sky,
             sun: level.world.sun.as_ref(),
             fog: level.world.fog.as_ref(),
+            wind: level.world.wind,
             models: shown,
             far: Vec::new(),
             lights,
             effects,
+            decals: marks,
+            tracks: Vec::new(),
             finishing: world::Finishing::default(),
         };
         let there = There {
@@ -278,9 +380,14 @@ impl Painter {
         // Those that the renderer refuses are left out of the picture.
         let models = there.models.into_iter().flatten();
         show.set_models(models.map(|(name, model)| (name.as_str(), model)), renderer);
+        let puffs: BTreeSet<&str> = (picture.effects.iter())
+            .flat_map(|shown| shown.effect.pictures.values().map(String::as_str))
+            .collect();
         let pictures = there.pictures.iter();
         let pictures = pictures.map(|(name, picture)| (name.as_str(), picture));
-        show.set_pictures(pictures, renderer);
+        show.set_pictures(pictures.filter(|(name, _)| puffs.contains(name)), renderer);
+        let decals = picture.decals.iter().map(|shown| shown.decal);
+        show.set_decals(decals, |name| there.pictures.get(name), renderer);
         let file = |name: &str| there.files.get(name).map(Vec::as_slice);
         let set = (show.set_ground(there.ground, file, renderer)).and_then(|()| {
             show.set_sky(there.sky, renderer)
@@ -301,6 +408,7 @@ impl Painter {
         let renderer = capture.renderer_mut();
         show.set_models(std::iter::empty(), renderer);
         show.set_pictures(std::iter::empty(), renderer);
+        show.set_decals(std::iter::empty(), |_| None, renderer);
         let freed =
             (show.set_ground(None, |_| None, renderer)).and_then(|()| show.set_sky(None, renderer));
         show.take_notes();

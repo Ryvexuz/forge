@@ -15,6 +15,9 @@ impl LevelDocument {
             out.extend(layer.texture.as_deref());
             out.extend(layer.normal.as_deref());
         }
+        for plant in self.terrain.iter().flat_map(|ground| &ground.plants) {
+            out.extend(plant.model.as_deref());
+        }
         for prefab in self.prefabs.values() {
             for node in prefab.nodes.values() {
                 in_components(&node.components, &mut out);
@@ -53,10 +56,13 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
         breakable,
         light: _,
         effect,
+        decal,
         sound,
         reverb: _,
         camera: _,
         spawn: _,
+        mind,
+        senses: _,
         script,
         walker: _,
         nav_link: _,
@@ -66,6 +72,7 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
         wheel: _,
         ragdoll: _,
         parent_joint: _,
+        grips: _,
         sequence,
         tags: _,
         properties,
@@ -86,8 +93,10 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
         out.extend(names.into_iter().flatten().map(String::as_str));
     }
     out.extend(effect.iter().map(|effect| effect.asset.as_str()));
+    out.extend(decal.iter().map(|decal| decal.asset.as_str()));
     out.extend(sound.iter().map(|sound| sound.asset.as_str()));
     out.extend(sequence.iter().map(|sequence| sequence.asset.as_str()));
+    out.extend(mind.iter().map(String::as_str));
     if let Some(script) = script {
         out.insert(&script.asset);
         in_values(&script.params, out);

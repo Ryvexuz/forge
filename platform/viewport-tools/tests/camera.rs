@@ -278,3 +278,42 @@ fn lines_are_cut_at_the_camera_and_keep_their_direction() {
         None
     );
 }
+
+#[test]
+fn a_camera_stands_where_somebody_looks_from() {
+    for camera in cameras() {
+        if camera.orthographic {
+            continue;
+        }
+        let view = camera.view(SIZE).unwrap();
+        // However long the way is that it is told.
+        let same = Camera::standing(
+            camera.up,
+            view.eye(),
+            view.forward() * 7.0,
+            camera.distance(),
+        );
+        let now = same.view(SIZE).unwrap();
+        assert!(close(now.eye(), view.eye()), "{camera:?} {same:?}");
+        assert!(close(now.forward(), view.forward()));
+        // Straight up or down, the way that it looks does not say how it is turned.
+        let sky = match camera.up {
+            Up::Y => DVec3::Y,
+            Up::Z => DVec3::Z,
+        };
+        let steep = view.forward().cross(sky).length() < 1e-9;
+        assert!(steep || close(now.up(), view.up()));
+        assert!(close(same.pivot, camera.pivot));
+    }
+    // Straight down it is still one that can be turned.
+    let mut down = Camera::standing(Up::Y, v(1.0, 5.0, 2.0), v(0.0, -1.0, 0.0), 3.0);
+    let view = down.view(SIZE).unwrap();
+    assert!(close(view.forward(), v(0.0, -1.0, 0.0)) && close(down.pivot, v(1.0, 2.0, 2.0)));
+    down.look([10.0, 10.0]);
+    assert!(close(down.view(SIZE).unwrap().eye(), v(1.0, 5.0, 2.0)));
+    assert!(
+        Camera::standing(Up::Z, v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0), 1.0)
+            .view(SIZE)
+            .is_some()
+    );
+}
