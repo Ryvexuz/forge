@@ -78,6 +78,8 @@ pub enum Reason {
     Closed(String),
     /// Nothing came for too long, or nobody answers at the address.
     TimedOut,
+    /// Nothing came for a while, and no program listens at the address of the server any more.
+    Stopped,
     /// The server has no room, or no more time for new players right now.
     Full,
     /// Another server than expected answered.
@@ -96,6 +98,7 @@ impl std::fmt::Display for Reason {
             Self::Closed(why) if why.is_empty() => f.write_str("the other side left"),
             Self::Closed(why) => f.write_str(why),
             Self::TimedOut => f.write_str("there is no answer"),
+            Self::Stopped => f.write_str("the server is not running any more"),
             Self::Full => f.write_str("the server is full"),
             Self::WrongKey => f.write_str("another server answers at this address"),
             Self::TooMuch => f.write_str("too much data"),
@@ -192,7 +195,12 @@ struct Peer {
     next_split: u16,
     received: Rate,
     counted: u64,
+    /// When something came for the last time.
+    heard: Duration,
 }
+
+/// A server that said nothing for this long is asked in another way whether it still runs.
+const QUIET: Duration = Duration::from_secs(1);
 
 /// One side of any number of connections.
 ///
@@ -200,6 +208,8 @@ struct Peer {
 pub struct Endpoint<L> {
     link: L,
     config: Config,
+    /// Whether it is a client.
+    dials: bool,
     transport: Arc<TransportConfig>,
     quic: quinn_proto::Endpoint,
     peers: BTreeMap<PeerId, Peer>,
@@ -256,6 +266,7 @@ impl<L: Link> Endpoint<L> {
         Self {
             link,
             config,
+            dials: server.is_none(),
             transport,
             // Without finding out longer packets: the socket does not forbid splitting them.
             quic: quinn_proto::Endpoint::new(Arc::new(quic), server, false, None),
@@ -307,6 +318,7 @@ impl<L: Link> Endpoint<L> {
                 next_split: 0,
                 received: Rate::new(rate, rate * 4.0),
                 counted: 0,
+                heard: self.now,
             },
         );
         peer
@@ -444,6 +456,14 @@ impl<L: Link> Endpoint<L> {
         let received = peer.connection.stats().udp_rx.bytes;
         let new = (received - peer.counted) as f64;
         peer.counted = received;
+        if new > 0.0 {
+            peer.heard = now;
+        } else if self.dials && peer.connected && now.saturating_sub(peer.heard) > QUIET {
+            let address = peer.connection.remote_address();
+            if self.link.is_empty_at(now, address) {
+                end = end.or(Some(Reason::Stopped));
+            }
+        }
         if !peer.received.spend(now, new) {
             end = end.or(Some(Reason::TooMuch));
         }
@@ -469,6 +489,12 @@ impl<L: Link> Endpoint<L> {
                 self.peers.remove(&id);
             }
         }
+    }
+
+    /// How long a peer has said nothing.
+    pub fn silence(&self, peer: PeerId) -> Option<Duration> {
+        let peer = self.peers.get(&peer)?;
+        Some(self.now.saturating_sub(peer.heard))
     }
 
     /// Queues a message. It leaves with the next [`Self::flush`].
