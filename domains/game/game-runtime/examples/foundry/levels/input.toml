@@ -12,8 +12,7 @@ use = ["e", "pad:west"]
 run = ["shift", "pad:left_stick", "pad:left_shoulder"]
 jump = ["space", "pad:south"]
 cards = ["c", "pad:north"]
-pause = ["escape", "p", "pad:start"]
+pause = ["p", "pad:start"]
 menu_accept = ["enter", "space", "pad:south"]
 menu_back = ["escape", "pad:east"]
-# Escape opens the pause menu here, so closing the program needs a key of its own.
-quit = ["f10"]
+# Escape is `quit`. During a shift `display.luau` takes it for the pause menu, in `on_quit`.

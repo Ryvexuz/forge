@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use game_script::LogLevel;
+use game_script::{GameHost as _, LogLevel};
 
 use super::game::{Game, GameOptions, Outcome};
 use super::package::Package;
@@ -43,6 +43,7 @@ impl Source<'_> {
 pub struct SmokeReport {
     pub level: String,
     pub frames: usize,
+    pub players: usize,
     pub entities: usize,
     pub scripts: usize,
     /// Most models in one frame.
@@ -61,9 +62,10 @@ impl std::fmt::Display for SmokeReport {
         };
         write!(
             f,
-            "level={} frames={} entities={} scripts={} models={} sounds={} outcome={outcome} checksum={:016x} window=headless",
+            "level={} frames={} players={} entities={} scripts={} models={} sounds={} outcome={outcome} checksum={:016x} window=headless",
             self.level,
             self.frames,
+            self.players,
             self.entities,
             self.scripts,
             self.models,
@@ -73,36 +75,58 @@ impl std::fmt::Display for SmokeReport {
     }
 }
 
-/// Plays `frames` frames without a window, input or sound. Nothing is saved. A script error is a
+/// What there was to see and to hear while nobody watched.
+#[derive(Default)]
+pub(super) struct Watch {
+    models: usize,
+    sounds: usize,
+}
+
+impl Watch {
+    /// Looks at a frame that has just been played. A script error is a failure.
+    pub fn look(&mut self, game: &mut Game, frame: usize) -> Result<(), String> {
+        print_log(game, "");
+        if let Some(fault) = game.take_faults().first() {
+            return Err(format!("frame {frame}: {fault}"));
+        }
+        self.models = self.models.max(game.picture().models.len());
+        let started = |command: &&SoundCommand| matches!(command, SoundCommand::Start(..));
+        self.sounds += game.take_sounds().iter().filter(started).count();
+        Ok(())
+    }
+
+    pub fn report(&self, game: &Game, frames: usize) -> SmokeReport {
+        let entities = game.world().entities();
+        let scripted = entities
+            .iter()
+            .filter(|(_, entity)| entity.components.script.is_some());
+        SmokeReport {
+            level: game.level_name().to_owned(),
+            frames,
+            players: game.world().players().len(),
+            entities: entities.len(),
+            scripts: scripted.count(),
+            models: self.models,
+            sounds: self.sounds,
+            outcome: game.outcome(),
+            checksum: game.checksum(),
+        }
+    }
+}
+
+/// Plays `frames` frames without a window, input or sound, or fewer if a script ends the program. Nothing is saved. A script error is a
 /// failure.
 pub fn smoke(source: Source<'_>, frames: usize) -> Result<SmokeReport, String> {
     let (project, _) = source.open(true)?;
     let mut game = Game::new(project, GameOptions::default())?;
-    let (mut models, mut sounds) = (0, 0);
-    for frame in 0..frames {
+    let mut watch = Watch::default();
+    let mut played = 0;
+    while played < frames && !game.wants_to_quit() {
         game.frame(STEP)?;
-        print_log(&mut game, "");
-        if let Some(fault) = game.take_faults().first() {
-            return Err(format!("frame {frame}: {fault}"));
-        }
-        models = models.max(game.picture().models.len());
-        let started = |command: &&SoundCommand| matches!(command, SoundCommand::Start(..));
-        sounds += game.take_sounds().iter().filter(started).count();
+        watch.look(&mut game, played)?;
+        played += 1;
     }
-    let entities = game.world().entities();
-    let scripted = entities
-        .iter()
-        .filter(|(_, entity)| entity.components.script.is_some());
-    Ok(SmokeReport {
-        level: game.level_name().to_owned(),
-        frames,
-        entities: entities.len(),
-        scripts: scripted.count(),
-        models,
-        sounds,
-        outcome: game.outcome(),
-        checksum: game.checksum(),
-    })
+    Ok(watch.report(&game, played))
 }
 
 /// Shows what scripts print, and their errors, where a developer looks for them. `who` comes before

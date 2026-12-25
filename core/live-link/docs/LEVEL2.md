@@ -72,15 +72,64 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 A child is placed in its parent's space, and the scales are multiplied along the child's own axes. Under a parent that is both turned
 and stretched unevenly this leaves out the skew that an exact product would have.
 
-Components: `model ASSET [animation "clip" | graph ASSET]`, `collider box|sphere|capsule|mesh ... static|dynamic
-MASS|kinematic|character MASS|sensor [friction] [bounce] [offset]`, `breakable ...` (see
-[Breaking](#breaking)), `light directional|point|spot ...`, `effect ASSET [amount A] [size S] [speed S] [tint R G B OPACITY]`,
-`sound ASSET [event "name"] ...`, `reverb sphere R | box X Y Z [decay] [damping] [wet] [send] [fade]
-[priority]`, `camera ...`, `walker ...`, `nav-link ...`, `nav-volume ...` (see
-[Navigation](#navigation)), `joint ...`, `vehicle ...`, `wheel ...`, `ragdoll ...` (see [Joints](#joints),
-[Vehicles](#vehicles) and [Ragdolls](#ragdolls)), `sequence ...` with `role` lines (see [Cutscenes](#cutscenes)), `spawn GROUP`, `script ASSET` followed
-by `param` lines, `tags ...`, `property`. A `character` has to be a capsule. It stays upright, and
-its game moves it.
+## Components
+
+What is in `[ ]` can be left out. **The words of a line come in the order given here**: `offset 0 1 0 friction 1`
+is refused at `friction`, because `friction` comes before `offset`. That holds for every line of the format.
+
+```components
+model ASSET [animation "CLIP" | graph ASSET]
+collider SHAPE BODY [friction F] [bounce B] [offset X Y Z]
+breakable PATTERN [again N] [strength S] [density D] [bears PASCALS] [held HOW] [seed N] [inside TEXTURE] [color R G B] [dust EFFECT] [sound SOUND]
+light directional [color R G B] [intensity I] [shadows]
+light point RANGE [color R G B] [intensity I] [shadows]
+light spot RANGE INNER OUTER [color R G B] [intensity I] [shadows]
+effect ASSET [amount A] [size S] [speed S] [tint R G B OPACITY]
+sound ASSET [event "NAME"] [volume V] [pitch P] [range METRES] [loop] [autoplay]
+reverb sphere RADIUS [decay SECONDS] [damping D] [wet W] [send S] [fade METRES] [priority N]
+reverb box X Y Z [decay SECONDS] [damping D] [wet W] [send S] [fade METRES] [priority N]
+camera [fov DEGREES] [near METRES] [far METRES] [active]
+walker speed S [acceleration A] [priority N] [size NAME]
+nav-link end X Y Z [one-way] [area NAME] [cost N]
+nav-volume box X Y Z (area NAME | blocked)
+joint KIND ...
+vehicle [force N] [top S] [brake N] [steer DEGREES] [grip G] [drag D]
+wheel [radius R] [travel METRES] [hertz H] [damping D] [steered] [driven] [braked]
+ragdoll [mass KILOGRAMS] [limp]
+sequence ASSET [speed S] [start]
+spawn GROUP
+script ASSET
+tags TAG ...
+property NAME TYPE VALUE
+```
+
+| Line | What to know |
+|---|---|
+| `model` | `animation` plays a clip of the model over and over, `graph` an animation graph |
+| `collider` | SHAPE is `box X Y Z` (whole sides), `sphere RADIUS`, `capsule RADIUS HEIGHT` (with both round ends) or `mesh MODEL`. BODY is `static`, `dynamic KILOGRAMS`, `kinematic`, `character KILOGRAMS` or `sensor`. `friction` is 0.5 and `bounce` 0 without the word. A `character` has to be a capsule. It stays upright, and its game moves it |
+| `breakable` | See [Breaking](#breaking) |
+| `light` | Shines along -Z. Angles are from the middle to the side: full within INNER, nothing beyond OUTER. The colour is linear and 1 1 1 without the word, `intensity` 1 |
+| `effect` | Particles from the start. All numbers are factors, 1 without the word |
+| `sound` | A sound, an event of a bank, or a bank with `event`. Without `range` it is as loud everywhere. It waits for a script unless it says `autoplay` |
+| `reverb` | How a room sounds around whoever is in it. 2 seconds, `damping` 0.35, `wet` 0.35, `send` 0.5, `fade` 2 metres, `priority` 0 |
+| `camera` | Looks along -Z. `fov` is upright, 60 degrees; `near` 0.1 and `far` 1000. The level starts with the `active` one, or else the first |
+| `walker`, `nav-link`, `nav-volume` | See [Navigation](#navigation) |
+| `joint`, `vehicle`, `wheel`, `ragdoll` | See [Joints](#joints), [Vehicles](#vehicles) and [Ragdolls](#ragdolls) |
+| `sequence` | See [Cutscenes](#cutscenes). `role "NAME" ENTITY` lines after it say who plays |
+| `script` | `param NAME TYPE VALUE` lines after it set its parameters |
+| `tags` | For `world.find_all` |
+
+The lines of `world` that have several words:
+
+```world
+sun X Y Z [color R G B] [intensity I] [shadows]
+fog R G B [density D] [start METRES]
+parts CELL [reach METRES] [far METRES] [memory MIB]
+layer NAME [off]
+navigation [NAME] radius R height H climb C slope DEGREES [cell S]
+nav-area NAME cost N
+property NAME TYPE VALUE
+```
 
 `property` and `param` values have a type: `bool`, `number`, `text`, `vec3`, `entity` or `asset`.
 Inside a prefab, `entity 2` means node 2 of the same prefab.

@@ -157,7 +157,7 @@ function panels.how(closed)
 			control("Left button", "Right trigger", "Shoot rivets. Let the gun cool before it jams"),
 			control("E", "X", "Take coal and feed the fire. Hold to mend, build and help up"),
 			control("C", "Y", "Choose a card between two waves"),
-			control("Escape", "Start", "Pause"),
+			control("Escape", "Menu", "Pause"),
 			ui.label { "A hot fire makes rivets hit harder and steam guns shoot faster. Breakers have thick fronts: aim for the open fire at their back. A hole in a wall is a short way to the coal, for you and for them.", text_size = 23, color = dim, margin = { 0, 12, 0, 6 } },
 			panels.button("Done", back),
 		},

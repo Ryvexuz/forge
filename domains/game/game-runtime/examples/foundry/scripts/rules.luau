@@ -25,7 +25,6 @@ replicate({
 	heat = "all",
 	iron = "all",
 	iron_most = "all",
-	paused = "all",
 	boss = "all",
 	cards = "all",
 	won = "all",
@@ -150,7 +149,6 @@ function start()
 	entity:set("heat", plan.heat)
 	entity:set("iron", plan.iron)
 	entity:set("iron_most", plan.iron)
-	entity:set("paused", false)
 	entity:set("kills", 0)
 	entity:set("seconds", 0)
 	entity:set("score", 0)
@@ -251,15 +249,6 @@ calls({
 			end
 		end,
 	},
-	pause = {
-		to = "server",
-		from = "anyone",
-		args = { "boolean" },
-		run = function(_, on)
-			-- With company the works go on.
-			entity:set("paused", on and #net.players() == 1)
-		end,
-	},
 	again = {
 		to = "server",
 		from = "anyone",
@@ -326,6 +315,10 @@ function on_player_left(player)
 	local worker = worker_of(player)
 	if worker then
 		worker:destroy()
+	end
+	-- A server without anybody gets ready for the next ones.
+	if entity:get("phase") == "over" and #net.players() == 0 then
+		game.restart()
 	end
 end
 

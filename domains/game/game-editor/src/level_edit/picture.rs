@@ -3,7 +3,7 @@
 
 use foundation::mat::DMat4;
 use foundation::vec::{DVec3, Vec3};
-use game_runtime::world::{Picture, Rows, ShownLight, ShownModel, View as GameView};
+use game_runtime::world::{Finishing, Picture, Rows, ShownLight, ShownModel, View as GameView};
 use live_link::level_document::WorldSettings;
 use viewport_tools::{Lens, View};
 
@@ -31,12 +31,7 @@ impl LevelEditor {
             }
             let at = self.world(entity);
             if let Some(model) = model {
-                models.push(ShownModel {
-                    entity,
-                    model: &model.asset,
-                    place: rows(at.to_mat4()),
-                    pose: None,
-                });
+                models.push(ShownModel::new(entity, &model.asset, rows(at.to_mat4())));
             }
             if let Some(light) = light {
                 lights.push(ShownLight {
@@ -67,6 +62,7 @@ impl LevelEditor {
             far: Vec::new(),
             lights,
             effects: Vec::new(),
+            finishing: Finishing::default(),
         })
     }
 }

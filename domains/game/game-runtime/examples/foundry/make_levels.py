@@ -175,6 +175,7 @@ def shift(name, title, night):
           "script @scripts/crate.luau", "tags crate")
     for x, z in ((-5, -18.6), (5.6, -20), (5.2, 17), (-6, 19.2), (-23.6, 15.4), (23.8, -7.4), (23.2, -16.4), (-17.2, 4.4)):
         e("Barrel", (x, 0, z), 0, "model @models/barrel.glb", solid(0.66, 1.05, 0.66), "script @scripts/barrel.luau", "tags barrel")
+    fire_light(level)
     level.write(name)
 
 
@@ -190,8 +191,14 @@ def menu():
         e("Brick wall", (x, 0, z), turn, "model @models/soft_wall.glb")
     for seat, clip, x, z, turn in ((1, "idle", 5.6, 6.4, 40), (2, "work", 1.4, 5.0, 10), (3, "loaded", -2.6, 6.6, 60)):
         e("Worker", (x, 0, z), turn, f'model @models/worker_{seat}.glb animation "{clip}"')
-    
+    fire_light(level)
     level.write("menu")
+
+
+def fire_light(level):
+    """In front of both mouths of the furnace. Its script makes them as bright as the fire."""
+    for z in (-3.6, 3.6):
+        level.entity("Fire light", (0, 1.3, z), 0, "light point 9 color 1 0.42 0.12 intensity 14", "tags fire_light")
 
 
 def everything(level, ui_only=False):

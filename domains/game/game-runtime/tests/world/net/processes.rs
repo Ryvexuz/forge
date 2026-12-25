@@ -5,7 +5,9 @@ use std::io::{BufRead as _, BufReader, Lines, Write as _};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use game_runtime::world::{Connection, JoinOptions, Outcome, PublicKey, Role, UdpLink};
+use game_runtime::world::{
+    Connection, JoinOptions, Online, Outcome, PublicKey, Role, Source, UdpLink, attend,
+};
 use game_script::GameHost as _;
 use window_input::events::GamepadButton;
 
@@ -253,6 +255,131 @@ fn two_players_and_a_server_in_processes_of_their_own() {
         let saved = std::fs::read_to_string(saved).unwrap();
         assert!(saved.contains("\"wins\" 1"), "{saved}");
     }
+}
+
+/// A title that hosts, or joins the address that it was given.
+const TITLE: &str = r#"
+    local settings = parameters({ address = "" })
+    function client_start()
+        local ok, why
+        if settings.address == "" then
+            ok, why = net.host({ level = "arena", name = "Ada", port = 0, hidden = true })
+        else
+            ok, why = net.join(settings.address, { name = "Bo" })
+        end
+        assert(ok, why)
+    end
+"#;
+/// An arena that says who is there.
+const ARENA: &str = r#"
+    local told
+    function frame_update()
+        local names = {}
+        for _, player in net.players() do table.insert(names, net.player_name(player)) end
+        local now = net.state() .. " " .. table.concat(names, ",")
+        if now ~= told then
+            told = now
+            print(now)
+            local address, key = net.address()
+            if address then print("open " .. address .. '#' .. key) end
+        end
+    end
+"#;
+
+/// Runs the game program for a number of frames, without a window.
+fn program(level: &std::path::Path, frames: u32, more: &[&str]) -> Command {
+    let mut out = Command::new(env!("CARGO_BIN_EXE_broadsword-game"));
+    out.arg("--level").arg(level);
+    out.args(["--smoke-frames", &frames.to_string()]);
+    out.args(more).stdout(Stdio::piped()).stderr(Stdio::piped());
+    out
+}
+
+/// The title and the arena.
+fn both_levels(folder: &Folder, address: &str) -> [PathBuf; 2] {
+    let assets = write_scripts(folder, &[("title", TITLE), ("arena", ARENA)]);
+    let title = format!("entity 1 \"Menu\"\n  script title\n  param address text \"{address}\"\n");
+    let arena = "entity 1 \"Rules\"\n  script arena\n";
+    [
+        folder.level("title", &pairs(&assets), &title),
+        folder.level("arena", &pairs(&assets), arena),
+    ]
+}
+
+/// The first line with these words, without what comes before them.
+fn hear(said: &mut Lines<BufReader<ChildStdout>>, words: &str) -> String {
+    let mut before = Vec::new();
+    for line in said.map_while(Result::ok) {
+        if let Some((_, rest)) = line.split_once(words) {
+            return rest.to_owned();
+        }
+        before.push(line);
+    }
+    panic!("no `{words}` in {before:?}");
+}
+
+/// `--host` and `--join` play without a window, for tests that nobody watches.
+#[test]
+fn two_game_programs_play_together_without_windows() {
+    let folder = Folder::new("net-headless");
+    let [_, arena] = both_levels(&folder, "");
+    let hosts = ["--host", "--listen", "127.0.0.1:0", "--name", "Ada"];
+    let mut host = Running(program(&arena, 100_000, &hosts).spawn().unwrap());
+    let mut said = BufReader::new(host.0.stdout.take().unwrap()).lines();
+    let invitation = &hear(&mut said, "listening: ");
+    hear(&mut said, "hosting Ada");
+    // Without the key it works as well.
+    for address in [invitation, invitation.split('#').next().unwrap()] {
+        let guest = program(&arena, 60, &["--join", address, "--name", "Bo"]).output();
+        let guest = guest.unwrap();
+        let text = String::from_utf8_lossy(&guest.stdout);
+        let wrong = String::from_utf8_lossy(&guest.stderr);
+        assert!(guest.status.success(), "{text}{wrong}");
+        assert!(text.contains("playing Ada,Bo"), "{text}");
+        assert!(text.contains("level=arena frames=60 players=2"), "{text}");
+    }
+    hear(&mut said, "hosting Ada,Bo");
+    host.0.kill().unwrap();
+    host.0.wait().unwrap();
+    // Nobody is there any more.
+    let late = program(&arena, 60, &["--join", invitation])
+        .output()
+        .unwrap();
+    let wrong = String::from_utf8_lossy(&late.stderr);
+    assert!(!late.status.success());
+    assert!(wrong.contains("the connection has ended"), "{wrong}");
+}
+
+/// Tells the second copy which level to play.
+const HOSTS: &str = "FORGE_TEST_HOSTS";
+
+/// Not a test by itself: the second copy runs this.
+#[test]
+fn the_player_who_hosts() {
+    if let Some(level) = std::env::var_os(HOSTS) {
+        let source = Source::Level(std::path::Path::new(&level));
+        // Until the other process ends this one.
+        attend(source, 1_000_000, &Online::default()).unwrap();
+    }
+}
+
+#[test]
+fn a_script_hosts_and_a_script_joins_in_two_processes() {
+    let (folder, other) = (Folder::new("net-script-a"), Folder::new("net-script-b"));
+    let [title, _] = both_levels(&folder, "");
+    let host = Command::new(std::env::current_exe().unwrap())
+        .args(["net::processes::the_player_who_hosts", "--exact"])
+        .arg("--nocapture")
+        .env(HOSTS, title)
+        .stdout(Stdio::piped())
+        .spawn();
+    let mut host = Running(host.unwrap());
+    let mut said = BufReader::new(host.0.stdout.take().unwrap()).lines();
+    let invitation = hear(&mut said, "open ");
+    let [title, _] = both_levels(&other, &invitation);
+    let report = attend(Source::Level(&title), 240, &Online::default()).unwrap();
+    assert_eq!((report.level.as_str(), report.players), ("arena", 2));
+    hear(&mut said, "hosting Ada,Bo");
 }
 
 fn own_figure(game: &Game, player: PlayerId) -> Option<EntityId> {

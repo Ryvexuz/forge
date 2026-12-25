@@ -1,7 +1,8 @@
 //! Things that hang on each other, move, appear and go, under real physics.
 
+use foundation::quat::Quat;
 use foundation::vec::Vec3;
-use game_runtime::world::{Game, SoundCommand};
+use game_runtime::world::{Game, STEP, SoundCommand};
 use game_script::{GameHost as _, ScriptValue};
 
 use crate::support::{Folder, position, start, step, wait};
@@ -19,6 +20,47 @@ fn game(name: &str, scripts: &[(&str, &str)], body: &str) -> (Folder, Game) {
     let level = folder.level(name, &assets, body);
     let game = start(&level);
     (folder, game)
+}
+
+/// Moves in steps, and frames turn it, scale it and shake it.
+#[test]
+fn what_frames_change_does_not_stop_what_steps_move() {
+    let runner = r#"
+        function fixed_update(dt) entity.position += vector.create(2 * dt, 0, 0) end
+        function frame_update(dt)
+            entity.rotation = vector.create(0, entity.rotation.y + 90 * dt, 0)
+            entity.scale = vector.one * (1 + dt)
+        end
+    "#;
+    let walker = r#"
+        function fixed_update() entity.velocity = vector.create(2, entity.velocity.y, 0) end
+        function frame_update() entity:look_at(entity.position + vector.create(0, 0, 1)) end
+    "#;
+    let body = format!(
+        "{FLOOR}\
+         entity 1 \"Runner\"\n  position 0 3 0\n  script runner\n\
+         entity 2 \"Walker\"\n  position 0 0.92 5\n  collider capsule 0.4 1.8 character 70\n  \
+         script walker\n"
+    );
+    let scripts = [("runner", runner), ("walker", walker)];
+    for frames in [1_u32, 3] {
+        let (_folder, mut game) = game("frames-move", &scripts, &body);
+        let mut steps = 0;
+        while steps < 60 {
+            steps += game.frame(STEP / f64::from(frames)).unwrap();
+            assert!(game.take_faults().is_empty());
+        }
+        let runner = position(&game, "Runner");
+        assert!((runner.x - 2.0).abs() < 1e-3, "{frames} frames: {runner:?}");
+        assert!((position(&game, "Walker").x - 2.0).abs() < 0.1);
+        let world = game.world();
+        let turn = world.entities().get(1).unwrap().world().rotation;
+        // A quarter turn in a second, however many frames there were.
+        let quarter = Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2);
+        assert!(turn.dot(quarter).abs() > 0.999, "{frames} frames: {turn:?}");
+        let ahead = world.entities().get(2).unwrap().world().rotation;
+        assert!((ahead.rotate_vec(Vec3::Z) + Vec3::Z).length() < 1e-3);
+    }
 }
 
 #[test]

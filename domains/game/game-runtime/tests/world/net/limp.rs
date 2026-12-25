@@ -5,7 +5,7 @@ use game_runtime::world::NetSettings;
 use game_script::LimpHost as _;
 
 use super::*;
-use crate::limp::{FALLS, GUY, around, corners, tell};
+use crate::limp::{FALLS, GUY, around, corners, farthest, tell};
 use crate::support::key_and_door;
 
 const PREFAB: &str = "prefab hero\n  node 1 \"Hero\"\n";
@@ -113,4 +113,28 @@ fn a_player_who_falls_cannot_walk_until_they_are_up_again() {
     let at = at(&table.guests[0], hero);
     assert!((at.y - 0.9).abs() < 0.05, "{at:?}");
     same_world(&table.server, &table.guests[0]);
+}
+
+#[test]
+fn everybody_sees_somebody_take_a_blow() {
+    let mut table = table("blow");
+    for n in [1, 2] {
+        table.join(n);
+    }
+    table.all_playing();
+    table.wait(60);
+    let calm: Vec<_> = table.guests.iter().map(|guest| corners(guest, 1)).collect();
+    let before = off(&table.server, &table.guests[0], 1);
+    tell(&mut table.server, "Guy", "hit");
+    let mut most = [0.0_f32; 2];
+    for _ in 0..60 {
+        table.frame();
+        for ((most, calm), guest) in most.iter_mut().zip(&calm).zip(&table.guests) {
+            *most = most.max(farthest(calm, &corners(guest, 1)));
+        }
+    }
+    assert!(most.iter().all(|most| *most > 0.06), "{most:?}");
+    table.wait(120);
+    let apart = off(&table.server, &table.guests[0], 1);
+    assert!(apart < before + 0.01, "{before} {apart}");
 }

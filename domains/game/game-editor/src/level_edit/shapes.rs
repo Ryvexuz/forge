@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use animation_core::figure::limbs::{LimbShape, Placed};
 use foundation::aabb::DAabb3;
 use foundation::bvh::DBvh;
 use foundation::intersect::{DRay, DTriangle, dray_aabb};
@@ -15,7 +16,11 @@ use super::{LevelEditor, Shapes};
 pub struct ModelShape {
     triangles: DBvh,
     bounds: DAabb3,
+    limbs: Vec<Limb>,
 }
+
+/// A solid part of a figure that can fall, in the space of its model at rest.
+pub type Limb = (LimbShape, Placed);
 
 impl ModelShape {
     /// `None` if there is nothing to see. Triangles that name missing or
@@ -34,7 +39,16 @@ impl ModelShape {
         });
         let triangles = DBvh::build(triangles.collect());
         let bounds = triangles.bounds()?;
-        Some(Self { triangles, bounds })
+        Some(Self {
+            triangles,
+            bounds,
+            limbs: Vec::new(),
+        })
+    }
+
+    /// With what the game makes of the figure when it falls.
+    pub fn with_limbs(self, limbs: Vec<Limb>) -> Self {
+        Self { limbs, ..self }
     }
 
     pub fn bounds(&self) -> DAabb3 {
@@ -80,6 +94,10 @@ impl Shapes for ModelShapes {
 
     fn model_bounds(&self, asset: &str) -> Option<DAabb3> {
         Some(self.0.get(asset).map_or(UNKNOWN, |s| s.bounds()))
+    }
+
+    fn limbs(&self, asset: &str) -> &[Limb] {
+        self.0.get(asset).map_or(&[], |shape| &shape.limbs)
     }
 
     fn hit(&self, editor: &LevelEditor, id: u64, ray: DRay) -> Option<f64> {
