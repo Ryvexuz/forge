@@ -805,6 +805,7 @@ mod tests {
             carried.free(&carried.sources, "SHOT.MKV"),
             "Sources/SHOT-2.MKV"
         );
+        drop(carried);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -852,6 +853,7 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("a.bin"), "{error}");
+        drop((stale, carried));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
