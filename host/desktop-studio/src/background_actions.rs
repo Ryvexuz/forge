@@ -216,9 +216,15 @@ struct DirectoryIdentity {
     _pin: Option<fs::ReadDir>,
 }
 
+/// The identity of the folder `path` leads to. A link to a folder has its own,
+/// which the link that replaces it can be given again.
+fn folder_id(path: &Path) -> std::io::Result<foundation::file_id::FileId> {
+    foundation::file_id::FileId::from_path(&fs::canonicalize(path)?)
+}
+
 impl DirectoryIdentity {
     fn new(path: &Path, metadata: &fs::Metadata) -> Result<Self, String> {
-        let id = foundation::file_id::FileId::from_path(path)
+        let id = folder_id(path)
             .map_err(|e| format!("inspect output folder {}: {e}", path.display()))?;
         Ok(Self {
             id,
@@ -229,7 +235,7 @@ impl DirectoryIdentity {
     }
 
     fn matches(&self, path: &Path, current: &fs::Metadata) -> bool {
-        let Ok(id) = foundation::file_id::FileId::from_path(path) else {
+        let Ok(id) = folder_id(path) else {
             return false;
         };
         if self.id != id {
@@ -1794,6 +1800,22 @@ mod tests {
 
     use super::*;
     use std::cell::Cell;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_a_link_is_identified_as_that_folder() {
+        let root = crate::scratch::create_dir(std::env::temp_dir(), "linked folder");
+        let target = root.join("target");
+        let link = root.join("link");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let held = DirectoryIdentity::new(&link, &fs::metadata(&link).unwrap()).unwrap();
+        assert_eq!(
+            held.id,
+            foundation::file_id::FileId::from_path(&target).unwrap()
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         crate::scratch::create_dir(foundation::native::resolve_scratch_dir(None), name)
