@@ -476,6 +476,9 @@ declare game: {
 	quit: () -> (),
 	-- How much work a picture is on this computer, for a menu with settings. "high" at first.
 	set_quality: (level: "low" | "medium" | "high" | "best") -> (),
+	-- How many milliseconds the graphics card may take for a picture before it is drawn with fewer
+	-- pixels. 8 at first, which is half of the time at 60 pictures a second. nil is no limit.
+	set_gpu_time: (ms: number?) -> (),
 }
 
 -- Playing together. A player is a number from 1 on.

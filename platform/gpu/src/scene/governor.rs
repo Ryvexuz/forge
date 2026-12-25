@@ -3,8 +3,9 @@
 //! Times say less than they seem to. A graphics card that has little to do lowers its clock, and
 //! then everything takes longer. So a frame that fits says nothing about whether a larger one would
 //! not, and the only way to find out is to try: soon at first, and less often each time it fails.
-use super::timing::GpuTimes;
+use super::timing::{GpuTimes, Part};
 
+const SUN: [Part; 3] = [Part::NearShadow, Part::MiddleShadow, Part::FarShadow];
 /// Sizes to choose from. A few fixed ones keep targets from being rebuilt all the time.
 const SCALES: [f32; 7] = [1.0, 0.88, 0.77, 0.68, 0.6, 0.54, 0.5];
 /// Measurements per decision. The first few after a change belong to the previous size.
@@ -71,8 +72,11 @@ impl Governor {
         if self.seen <= SETTLE {
             return;
         }
-        self.fixed_ms += times.shadow_ms;
-        self.sized_ms += times.total_ms - times.shadow_ms;
+        // The maps of the sun shrink with the picture, and about a quarter of their time does not.
+        let sun: f64 = SUN.map(|part| times.part_ms[part as usize]).iter().sum();
+        let fixed = times.shadow_ms - 0.75 * sun;
+        self.fixed_ms += fixed;
+        self.sized_ms += times.total_ms - fixed;
         let window = if self.trial_from.is_some() {
             TRIAL
         } else {

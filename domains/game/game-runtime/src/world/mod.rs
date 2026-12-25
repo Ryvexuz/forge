@@ -29,6 +29,7 @@ mod kept;
 mod limp;
 mod lives;
 mod look;
+mod looks;
 mod loose;
 mod map;
 mod meet;
@@ -73,6 +74,7 @@ pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimN
 pub use game_physics::Mesh;
 pub use ground::Ground;
 pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
+pub use looks::{GpuTime, Looks};
 pub use meet::Doors;
 pub use models::{Animation, GraphEvent, Model, ReadyGraph, Rig, Rows, ShownPose, Triangles};
 pub use nav_picture::{NAV_AREA_COLORS, nav_area_color};

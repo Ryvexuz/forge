@@ -1096,6 +1096,10 @@ impl SceneRenderer {
         let moved = moving.iter().filter(casts).map(sphere);
         let moved = depth_range(moved.chain(solids.iter().map(ball)), sun);
         let all = [still[0].min(moved[0]), still[1].max(moved[1])];
+        // Shadows finer than the picture would cost time and not be seen.
+        let wanted = self.quality.sun_shadows as f32 * self.governor.scale();
+        let map_size = (wanted / 64.0).ceil() as u32 * 64;
+        let map_size = map_size.clamp(256, MAP_SIZE);
         let maps = if view.parallel {
             let world = loaded.items.iter().chain(&moving);
             let world = world.filter(casts).map(|i| (i.center, i.radius, i.half));
@@ -1103,9 +1107,9 @@ impl SceneRenderer {
             let pieces = spreads.iter().flat_map(|s| &s.pieces);
             let ground = pieces.map(|p| (p.center, p.radius, p.half));
             let all: Vec<_> = world.chain(models).chain(ground).collect();
-            one_cascade(&view, sun, &all)
+            one_cascade(&view, sun, &all, map_size)
         } else {
-            cascades(&view, sun, shadow_distance, still, all)
+            cascades(&view, sun, shadow_distance, still, all, map_size)
         };
 
         let still_models: Vec<_> = frame
@@ -1397,6 +1401,7 @@ impl SceneRenderer {
         globals.finish[2] = f32::from(u8::from(self.encodes_srgb));
         globals.finish[3] = f32::from(u8::from(inner != size));
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
+        globals.air[3] = map_size as f32 / MAP_SIZE as f32;
         if !self.quality.occlusion {
             globals.finish[1] = 0.0;
         }
@@ -1548,6 +1553,9 @@ impl SceneRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            let side = map_size as f32;
+            pass.set_viewport(0.0, 0.0, side, side, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, map_size, map_size);
             pass.set_pipeline(&p.shadow);
             pass.set_bind_group(0, &self.casters[i].1, &[]);
             draw_all(&mut pass, &casters.world);

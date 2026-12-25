@@ -2,7 +2,7 @@
 struct Globals {
     view_proj: mat4x4<f32>,
     shadow: array<mat4x4<f32>, 3>,
-    texels: vec4<f32>,      // metres per shadow texel; w: 1 / map size
+    texels: vec4<f32>,      // metres per shadow texel; w: 1 / side of a layer
     eye: vec4<f32>,         // w: seconds
     right: vec4<f32>,       // scaled to the edge of the view at one metre; w: metres per pixel there
     up: vec4<f32>,          // the same upwards; w: near plane
@@ -20,7 +20,8 @@ struct Globals {
     tint: vec4<f32>,        // how much of its colour the light of the painted sky keeps, 1 for the film curve,
                             // tangent of half the sun's width for soft shadows
     fog: vec4<f32>,         // start, 1 / range, limit, falloff
-    air: vec4<f32>,         // fog floor, wind x, wind z, free
+    air: vec4<f32>,         // fog floor, wind x, wind z, share of a side that a shadow map of the sun
+                            // takes of its layer
     volume_origin: vec4<f32>,   // w: 1 / spacing
     volume_size: vec4<f32>, // w: 1 when there is a volume
     post: vec4<f32>,        // exposure, bloom, saturation, contrast

@@ -342,6 +342,11 @@ pub trait GameHost {
     fn set_quality(&mut self, _level: &str) -> Result<(), String> {
         Ok(())
     }
+    /// How many milliseconds the graphics card may take for a picture before it gets fewer pixels.
+    /// `None` is no limit.
+    fn set_gpu_time(&mut self, _ms: Option<f64>) -> Result<(), String> {
+        Ok(())
+    }
     /// Returns a handle for [`GameHost::stop_effect`].
     fn play_effect(&mut self, request: EffectRequest) -> Result<u64, String>;
     /// Lets no new particles appear. Those that are there live on.

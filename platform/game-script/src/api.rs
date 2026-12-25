@@ -1233,6 +1233,14 @@ fn game(lib: &Library<'_>) -> Result<()> {
         s.host(|host| host.set_quality(&level))?
             .map_err(Error::runtime)
     })?;
+    lib.add("set_gpu_time", |_, s, ms: Option<f64>| {
+        s.need_running("game.set_gpu_time")?;
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.set_gpu_time(ms))?
+            .map_err(Error::runtime)
+    })?;
     crate::clock::library(lib)
 }
 

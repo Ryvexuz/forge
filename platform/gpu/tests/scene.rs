@@ -2,8 +2,8 @@
 use gpu::GpuError;
 use gpu::scene::{
     Blade, Camera, CapturedImage, Clouds, Cone, Cover, Detail, Environment, Frame, Instance,
-    LightVolume, Material, Mesh, PointLight, Projection, SceneCapture, Soup, Sprite, Surface,
-    SurfaceTexture, Texture, Vertex, World,
+    LightVolume, Material, Mesh, PointLight, Projection, Quality, SceneCapture, Soup, Sprite,
+    Surface, SurfaceTexture, Texture, Vertex, World,
 };
 use std::f32::consts::PI;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -376,7 +376,12 @@ fn every_cascade_casts_shadows() {
         ..World::default()
     };
     let mut scene = capture(&world);
-    for height in [6.0, 15.0, 35.0] {
+    let sizes = [Quality::LOW, Quality::HIGH];
+    for (height, quality) in [6.0, 15.0, 35.0]
+        .into_iter()
+        .flat_map(|h| sizes.map(|q| (h, q)))
+    {
+        scene.renderer_mut().set_quality(quality);
         let frame = Frame::new(overhead(0.0, 0.0, height), sunny([1.0, 1.0, 0.0], 3.0));
         let image = scene.capture(&frame, 300, 300).expect("render");
         let at = |x: f32| {
@@ -386,7 +391,7 @@ fn every_cascade_casts_shadows() {
         // The shadow of the two metre post covers x from -2.5 to -0.5.
         assert!(
             at(-1.6) < 0.3 * at(-3.2),
-            "height {height}: {} {}",
+            "height {height}, {quality:?}: {} {}",
             at(-1.6),
             at(-3.2)
         );
