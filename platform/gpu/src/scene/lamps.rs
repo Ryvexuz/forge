@@ -47,7 +47,7 @@ impl Cells {
     pub(super) fn new(view: &View, lights: &[(Vec3, f32)]) -> Self {
         let words = lights.len().div_ceil(32);
         let mut bits = vec![0; CELL_COUNT * words];
-        let [steep, offset] = spread(view, lights, |cell, i| {
+        let [steep, offset] = spread(view, CELLS, lights, |cell, i| {
             bits[cell * words + i / 32] |= 1 << (i % 32);
         });
         Self {
@@ -57,14 +57,14 @@ impl Cells {
     }
 }
 
-/// Finds the cells of the view that spheres may reach, one sphere after the other. Returns the
+/// Finds the cells of a view divided like that which spheres may reach, one sphere after the other. Returns the
 /// factor and offset that lead the shader from a distance to a slice.
 pub(super) fn spread(
     view: &View,
+    [columns, rows, slices]: [u32; 3],
     spheres: &[(Vec3, f32)],
     mut found: impl FnMut(usize, usize),
 ) -> [f32; 2] {
-    let [columns, rows, slices] = CELLS;
     let local: Vec<_> = spheres
         .iter()
         .map(|(center, radius)| {

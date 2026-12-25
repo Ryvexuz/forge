@@ -5,7 +5,7 @@
 //! on it. That needs neither a pass of its own nor buffers of the size of the picture, which is
 //! what the deferred decals of Unreal need and what costs most on a graphics card that shares its
 //! memory. Where there are none the shaders are built without the code.
-use super::lamps::{CELL_BYTES, CELL_COUNT, spread};
+use super::lamps::{CELL_BYTES, spread};
 use super::light::View;
 use super::renderer::{extent, texture};
 use super::texture::{linear_from_srgb, srgb_from_linear};
@@ -35,11 +35,17 @@ const PAGES: usize = 1024;
 const ROWS: usize = 9;
 const POINT_ROWS: usize = 3;
 const POINTS_AT: usize = (MAX_TRACKS + MAX_DECALS) * ROWS;
+/// How many parts of the view have a list of their own, across, up and into the distance. Decals are
+/// often small, so these are finer than those of lamps.
+const CELLS: [u32; 3] = [32, 18, 16];
+const CELL_COUNT: usize = (CELLS[0] * CELLS[1] * CELLS[2]) as usize;
 /// In the buffer with the lamps of each cell: after those where the list of each cell starts, and
 /// then the lists.
 const STARTS_AT: u64 = CELL_BYTES / 4;
 const LIST_AT: u64 = STARTS_AT + CELL_COUNT as u64 + 1;
-const MAX_LISTED: usize = 1 << 16;
+/// Entries beyond this many are left out, those that lie on top first. Two thousand decals have room
+/// for 128 cells each.
+const MAX_LISTED: usize = 1 << 18;
 pub(super) const CELL_WORDS: u64 = LIST_AT + MAX_LISTED as u64;
 pub(super) const DECAL_BYTES: u64 = ((POINTS_AT + PAGES * PAGE * POINT_ROWS) * 16) as u64;
 /// Marks an entry of a list that is a piece of a track.
@@ -494,7 +500,7 @@ impl Decals {
         let balls: Vec<(Vec3, f32)> = seen.iter().map(|s| s.ball).collect();
         // Each cell keeps the order, because entries come one after the other.
         let mut pairs: Vec<(u32, u32)> = Vec::new();
-        let [steep, offset] = spread(view, &balls, |cell, i| {
+        let [steep, offset] = spread(view, CELLS, &balls, |cell, i| {
             if pairs.len() < MAX_LISTED {
                 pairs.push((cell as u32, entries[i]));
             }
@@ -987,6 +993,9 @@ mod tests {
             let line = format!("const {name}: u32 = {value}u;");
             assert!(shader.contains(&line), "{line}");
         }
+        let [columns, rows, _] = CELLS;
+        let grid = format!("DECAL_GRID = vec2<f32>({columns}.0, {rows}.0)");
+        assert!(shader.contains(&grid));
     }
 
     #[test]
