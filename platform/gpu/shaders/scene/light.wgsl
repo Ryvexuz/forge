@@ -13,9 +13,67 @@
 @group(0) @binding(10) var behind: texture_2d<f32>;         // the scene without what lets light through
 @group(0) @binding(11) var panorama: texture_2d<f32>;
 
+@group(0) @binding(12) var<storage, read> lights: array<Light>;
+@group(0) @binding(13) var<storage, read> cells: array<u32>;
+@group(0) @binding(14) var<storage, read> tiles: array<LampTile>;
+
 @group(1) @binding(3) var volume: texture_3d<f32>;
 
 const PI: f32 = 3.14159265;
+
+// These two are in lamps.rs as well.
+struct Light {
+    position: vec4<f32>,    // w: range
+    color: vec4<f32>,       // w: cosine of the outer cone angle
+    axis: vec4<f32>,        // from the light; w: 1 / (cos inner - cos outer)
+    size: vec4<f32>,        // radius, first tile of its shadow or -1, 1 for six tiles, texel at 1 m
+    across: vec4<f32>,      // from the middle of a panel to its edges; w: 1 for a panel
+    along: vec4<f32>,
+};
+
+// One shadow map of a lamp.
+struct LampTile {
+    matrix: mat4x4<f32>,    // from the world
+    place: vec4<f32>,       // corner and side in the texture, layer
+};
+
+// ---- Lamps in reach -----------------------------------------------------------------------------
+
+// Goes through the lamps that may reach a part of the view.
+struct Walk {
+    first: u32,
+    word: u32,
+    last: u32,
+    bits: u32,
+};
+
+fn lamps_at(pos: vec3<f32>) -> Walk {
+    let words = u32(g.cells.z);
+    if (words == 0u) {
+        return Walk(0u, 0u, 0u, 0u);
+    }
+    let clip = g.view_proj * vec4<f32>(pos, 1.0);
+    let deep = max(clip.w, 1e-4);
+    let at = clamp((clip.xy / deep * 0.5 + 0.5) * vec2<f32>(16.0, 9.0), vec2<f32>(0.0),
+        vec2<f32>(15.0, 8.0));
+    let slice = clamp(log2(deep) * g.cells.x + g.cells.y, 0.0, 15.0);
+    let first = ((u32(slice) * 9u + u32(at.y)) * 16u + u32(at.x)) * words;
+    return Walk(first, first, first + words, cells[first]);
+}
+
+// Its place in `lights`, or -1 after the last.
+fn next_lamp(walk: ptr<function, Walk>) -> i32 {
+    while ((*walk).bits == 0u) {
+        (*walk).word = (*walk).word + 1u;
+        if ((*walk).word >= (*walk).last) {
+            return -1;
+        }
+        (*walk).bits = cells[(*walk).word];
+    }
+    let bit = firstTrailingBit((*walk).bits);
+    (*walk).bits = (*walk).bits & ((*walk).bits - 1u);
+    return i32(((*walk).word - (*walk).first) * 32u + bit);
+}
 
 // ---- Air ----------------------------------------------------------------------------------------
 
@@ -99,13 +157,25 @@ struct Field {
     slope: vec2<f32>,
 };
 
+// Twelve points spread evenly over a disc: a golden angle apart, at the root of their share.
+const DISC = array<vec2<f32>, 12>(
+    vec2<f32>(0.204124, 0.000000), vec2<f32>(-0.260699, 0.238822), vec2<f32>(0.039904, -0.454688),
+    vec2<f32>(0.328595, 0.428593), vec2<f32>(-0.603011, -0.106664), vec2<f32>(0.571225, -0.363367),
+    vec2<f32>(-0.191063, 0.710747), vec2<f32>(-0.364379, -0.701589), vec2<f32>(0.790557, 0.288710),
+    vec2<f32>(-0.822442, 0.339493), vec2<f32>(0.396471, -0.847237), vec2<f32>(0.292983, 0.934074),
+);
+
 // Mean depth of what lies before a surface within `reach` texels, and its share of the samples.
 fn casters_near(f: Field, reach: f32, turn: f32) -> vec2<f32> {
     let side = 1.0 / g.texels.w;
+    let wide = reach * g.texels.w;
+    let c = cos(turn * 2.0 * PI) * wide;
+    let s = sin(turn * 2.0 * PI) * wide;
+    var disc = DISC;
     var sum = vec2<f32>(0.0);
     for (var i = 0; i < 12; i = i + 1) {
-        let angle = (f32(i) * 0.381966 + turn) * 2.0 * PI;
-        let off = vec2<f32>(cos(angle), sin(angle)) * (sqrt((f32(i) + 0.5) / 12.0) * reach * g.texels.w);
+        let p = disc[i];
+        let off = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c);
         let tap = clamp(f.at.xy + off, f.low, f.high);
         let depth = textureLoad(shadows, vec2<i32>(tap * side), f.layer, 0);
         if (depth < f.at.z + dot(f.slope, tap - f.at.xy)) {
@@ -113,6 +183,11 @@ fn casters_near(f: Field, reach: f32, turn: f32) -> vec2<f32> {
         }
     }
     return vec2<f32>(sum.x / max(sum.y, 1.0), sum.y / 12.0);
+}
+
+// Whether the samples lie so close together that a place they call open or shut as one is so.
+fn agreed(share: f32, reach: f32) -> bool {
+    return reach < 6.0 && (share <= 0.0 || share >= 1.0);
 }
 
 // A tent `width` texels wide in five by five bilinear fetches.
@@ -171,7 +246,11 @@ fn sun_soft(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, turn: f32) -> 
     // Wide enough for what is twelve metres away.
     let search = g.tint.z * 12.0;
     var f = cascade_field(pos, normal, lift, select(i, 1, wider && search > 24.0 * g.texels[i]));
-    let found = casters_near(f, clamp(search / g.texels[f.layer], 3.0, 24.0), turn);
+    let reach = clamp(search / g.texels[f.layer], 3.0, 24.0);
+    let found = casters_near(f, reach, turn);
+    if (agreed(found.y, reach)) {
+        return 1.0 - found.y;
+    }
     let m = g.shadow[f.layer];
     let depth_per_metre = length(vec3<f32>(m[0].z, m[1].z, m[2].z));
     let width = 2.0 * g.tint.z * (f.at.z - found.x) / depth_per_metre;
@@ -231,7 +310,8 @@ fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 
             tile = tile + select(4, 5, ray.z < 0.0);
         }
     }
-    let m = g.lamps[tile];
+    let m = tiles[tile].matrix;
+    let place = tiles[tile].place;
     let away = length(ray);
     let texel = away * light.size.w;
     let cosine = clamp(-dot(normal, ray) / max(away, 1e-4), 0.0, 1.0);
@@ -240,13 +320,12 @@ fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 
         return 1.0;
     }
     let depth = at.w;
-    let corner = vec2<f32>(f32(tile & 1), f32((tile >> 1u) & 1)) * 0.5;
     let edge = 3.0 * g.texels.w;
     var f: Field;
-    f.low = corner + edge;
-    f.high = corner + 0.5 - edge;
-    f.at = vec3<f32>(clamp(corner + at.xy / at.w * 0.5, f.low, f.high), at.z / at.w);
-    f.layer = 3 + (tile >> 2u);
+    f.low = place.xy + edge;
+    f.high = place.xy + place.z - edge;
+    f.at = vec3<f32>(clamp(place.xy + at.xy / at.w * place.z, f.low, f.high), at.z / at.w);
+    f.layer = 3 + i32(place.w);
     if (turn < 0.0 || g.tint.z <= 0.0) {
         return shadow_tent(f.at.xy, f.at.z, f.layer);
     }
@@ -263,7 +342,11 @@ fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 
     let flat_texel = depth * light.size.w;
     f.slope = slope_of(vec3<f32>(dot(normal, right), dot(normal, down), -dot(normal, forward)),
         vec2<f32>(flat_texel / g.texels.w), b / (depth * depth));
-    let found = casters_near(f, clamp(light.size.x / flat_texel, 3.0, 24.0), turn);
+    let reach = clamp(light.size.x / flat_texel, 3.0, 24.0);
+    let found = casters_near(f, reach, turn);
+    if (agreed(found.y, reach)) {
+        return 1.0 - found.y;
+    }
     let caster = b / max(a - found.x, 1e-5);
     let width = 2.0 * light.size.x * (depth - caster) / max(caster, near) / flat_texel;
     if (found.y <= 0.0 || width < 5.0) {
@@ -308,6 +391,25 @@ fn baked(pos: vec3<f32>, normal: vec3<f32>) -> Indirect {
 fn hemisphere(dir: vec3<f32>, open: f32) -> vec3<f32> {
     let light = textureSampleLevel(matte_cube, clamped, turned(dir), 0.0);
     return (light.rgb * (g.surround.z * open) + g.ground.rgb * light.a) * g.ground.w;
+}
+
+// Where most of what a rough surface reflects comes from. The rougher, the closer to the normal,
+// as light at a low angle is weaker and hidden by more facets. The Fresnel effect favours that
+// light, so its share in the reflection takes from the lean. Fitted to integrals over the GGX lobe
+// under three photographed surroundings, where what is found there is about 30 % closer to them than
+// what the mirror direction finds.
+fn leaning(mirror_dir: vec3<f32>, s: Lit, roughness: f32, table: vec2<f32>) -> vec3<f32> {
+    let grazing = s.f90 * table.y;
+    let steady_part = dot(s.f0, vec3<f32>(1.0 / 3.0)) * table.x;
+    let share = grazing / max(grazing + steady_part, 1e-6);
+    let lean = pow(roughness, 1.2 + 2.0 * s.n_dot_v) * (1.0 - share);
+    return normalize(mix(mirror_dir, s.normal, lean));
+}
+
+// Relief, and smooth normals at an outline, can turn a reflection to below the surface that carries
+// it. Light cannot come from there, so take it from the horizon.
+fn above(dir: vec3<f32>, face: vec3<f32>) -> vec3<f32> {
+    return normalize(dir - face * min(dot(dir, face), 0.0));
 }
 
 // The surroundings as a mirror of the given roughness would show them.
@@ -489,6 +591,12 @@ fn local_light(light: Light, pos: vec3<f32>, mirror: vec3<f32>, alpha: f32) -> R
     let wide = alpha / min(alpha + radius / (2.0 * dist), 1.0);
     out.focus = wide * wide;
     return out;
+}
+
+// Whether light along a ray gets to the front of a surface at all. Most of the time goes into
+// shadows, which make no difference to the rest.
+fn faces(normal: vec3<f32>, ray: Ray) -> bool {
+    return max(dot(normal, ray.matte), dot(normal, ray.shine)) > 0.0;
 }
 
 fn sun_ray() -> Ray {

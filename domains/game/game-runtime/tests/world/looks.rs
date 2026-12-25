@@ -1,8 +1,9 @@
 //! Lights, colours, effects and things that are not seen, as scripts change them.
 
 use foundation::vec::Vec3;
-use game_runtime::world::{Game, GameOptions, Project, Saves, ShownLight, ShownModel};
+use game_runtime::world::{Game, GameOptions, Project, Saves, Show, ShownLight, ShownModel};
 use game_script::{Event, GameHost as _, LogLevel};
+use gpu::scene::SceneCapture;
 use live_link::level_document::LightKind;
 
 use crate::effects::{FILES, count, files};
@@ -24,6 +25,7 @@ pub const SCRIPT: &str = r#"
             entity:set_tint(vector.create(0.5, 0.5, 1))
             entity:set_glow(vector.create(4, 0, 0))
         end
+        if name == "dark" then entity:set_tint(vector.create(1, 1, 0.2)) end
         if name == "off" then
             lamp:set_light({ on = false })
             fire:set_effect({ on = false })
@@ -223,4 +225,56 @@ fn looks_are_in_saved_games() {
     game.save().unwrap();
     drop(game);
     assert_eq!(colors(&play()), None);
+}
+
+/// Draws the post on the GPU as scripts change it.
+#[test]
+fn the_gpu_draws_tints_and_glows() {
+    let folder = Folder::new("looks-drawn");
+    let path = build(&folder);
+    let level = std::fs::read_to_string(&path).unwrap();
+    let camera = "entity 9 \"Eye\"\n  position 0 0.5 6\n  camera fov 40 near 0.1 far 100\n";
+    // The script turns the fire and the lamp off, which would change the picture themselves.
+    std::fs::write(&path, level + camera).unwrap();
+    let mut game = start(&path);
+    let (width, height) = (320, 240);
+    game.set_window(width as usize, height as usize);
+    let mut capture = SceneCapture::new().unwrap();
+    let mut show = Show::default();
+    let mut middle = |game: &Game| {
+        show.sync(game, capture.renderer_mut()).unwrap();
+        let image = show
+            .frame(&game.picture(), 0.0, |frame| {
+                capture.capture_with(frame, width, height, |_, _| Ok(()))
+            })
+            .unwrap();
+        // The picture of the fire is only a name in these files.
+        let notes = show.take_notes();
+        assert!(
+            notes.iter().all(|note| note.contains("`spark`")),
+            "{notes:?}"
+        );
+        image.pixel(width / 2, height / 2 + 20)
+    };
+    say(&mut game, "off");
+    wait(&mut game, 2);
+    let usual = middle(&game);
+    say(&mut game, "red");
+    say(&mut game, "off");
+    wait(&mut game, 2);
+    let red = middle(&game);
+    assert!(red[0] > usual[0].saturating_add(60), "{usual:?} {red:?}");
+    say(&mut game, "usual");
+    say(&mut game, "off");
+    wait(&mut game, 2);
+    let back = middle(&game);
+    // The cube is blue.
+    say(&mut game, "dark");
+    wait(&mut game, 2);
+    let dark = middle(&game);
+    assert!(usual[2] > dark[2] + 60, "{usual:?} {dark:?}");
+    assert!(
+        back.iter().zip(usual).all(|(a, b)| a.abs_diff(b) < 4),
+        "{usual:?} {back:?}"
+    );
 }

@@ -58,10 +58,11 @@ fn around(out: ptr<function, PuffOut>, pos: vec3<f32>, right: vec3<f32>, up: vec
     let toward_sun = g.sun_dir.xyz;
     let sun = g.sun_color.rgb * (sunlight_at(pos) / PI);
     var lamps = vec3<f32>(0.0);
-    for (var i = 0; i < i32(g.air.w); i = i + 1) {
+    var walk = lamps_at(pos);
+    for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
         // Half of what a surface that faces it would get.
-        lamps = lamps + g.lights[i].color.rgb
-            * (local_light(g.lights[i], pos, toward, 1.0).power * 0.5 / PI);
+        lamps = lamps + lights[i].color.rgb
+            * (local_light(lights[i], pos, toward, 1.0).power * 0.5 / PI);
     }
     let above = hemisphere(vec3<f32>(0.0, 1.0, 0.0), 1.0);
     let under = hemisphere(vec3<f32>(0.0, -1.0, 0.0), 1.0);

@@ -13,7 +13,7 @@ use foundation::vec::Vec3;
 use game_net::{Conditions, PublicKey, ServerKey, SimNet};
 use game_script::{EntityId, GameHost as _, HostWish, ScriptValue};
 use game_ui::Shown;
-use gpu::scene::{CapturedImage, GpuTimes, SceneCapture};
+use gpu::scene::{CapturedImage, Detail, GpuTimes, Quality, SceneCapture};
 use window_input::desktop::DesktopEvent;
 use window_input::events::{GamepadAxis, MouseButton};
 
@@ -46,6 +46,16 @@ const PRESS_STEPS: u32 = 60;
 /// How long `until` goes on after the game was lost, for what comes then, such as a menu.
 const LOST_STEPS: u32 = 300;
 
+/// What `measure` does over and over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum What {
+    Steps,
+    /// A step, then a picture of it.
+    Both,
+    /// Pictures of the same moment.
+    Pictures,
+}
+
 /// One line of a rehearsal.
 #[derive(Clone, Debug, PartialEq)]
 enum Act {
@@ -73,10 +83,11 @@ enum Act {
     /// Turns the camera towards a place with the mouse.
     Aim(Target),
     Size(u32, u32),
+    Quality(Quality),
     Picture(PathBuf),
     Show(String),
-    /// Steps whose cost is printed. With `true` each is drawn, too.
-    Measure(u32, bool),
+    /// So often, to print what it costs.
+    Measure(u32, What),
     /// Nobody plays at the computer that decides. Only as the first instruction.
     Serve,
     /// Somebody comes in from another computer.
@@ -383,6 +394,8 @@ impl Act {
                 }
                 Self::Size(width, height)
             }
+            ["quality", level] => Self::Quality(quality(level, &[])?),
+            ["quality", level, "without", ref parts @ ..] => Self::Quality(quality(level, parts)?),
             ["picture", path] => Self::Picture(path.into()),
             ["show", name] => Self::Show(name.to_owned()),
             ["serve"] => Self::Serve,
@@ -390,11 +403,34 @@ impl Act {
             ["computer", name] => Self::Computer(name.to_owned()),
             ["leave", name] => Self::Leave(name.to_owned()),
             ["network", conditions] => Self::Network(conditions.parse()?),
-            ["measure", count] => Self::Measure(steps(count)?.max(1), false),
-            ["measure", count, "drawn"] => Self::Measure(steps(count)?.max(1), true),
+            ["measure", count] => Self::Measure(steps(count)?.max(1), What::Steps),
+            ["measure", count, "drawn"] => Self::Measure(steps(count)?.max(1), What::Both),
+            ["measure", count, "still"] => Self::Measure(steps(count)?.max(1), What::Pictures),
             [first, ..] => return Err(format!("`{first}` is not an instruction, or lacks words")),
         }))
     }
+}
+
+/// A level of quality without some of its parts, to see what they cost.
+fn quality(level: &str, without: &[&str]) -> Result<Quality, String> {
+    let mut quality = Quality::named(level).ok_or_else(|| {
+        let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
+        format!("`{level}` is not one of {known}")
+    })?;
+    for part in without {
+        match *part {
+            "soft-shadows" => quality.soft_shadows = false,
+            "occlusion" => quality.occlusion = false,
+            "bloom" => quality.bloom = false,
+            "lamp-shadows" => quality.lamp_shadows = 0,
+            _ => {
+                return Err(format!(
+                    "`{part}` is not one of soft-shadows, occlusion, bloom, lamp-shadows"
+                ));
+            }
+        }
+    }
+    Ok(quality)
 }
 
 /// A control that can be held.
@@ -803,6 +839,7 @@ impl Rehearsal<'_> {
                 self.step()?;
             }
             Act::Listen => self.seats[self.at].heard.clear(),
+            Act::Quality(quality) => self.game_mut().set_quality(quality),
             Act::Serve => {}
             Act::Join(name) => self.join(&name)?,
             Act::Computer(name) => {
@@ -818,7 +855,7 @@ impl Rehearsal<'_> {
             }
             Act::Picture(path) => self.picture(&path)?,
             Act::Show(name) => self.show(&name),
-            Act::Measure(count, drawn) => self.measure(count, drawn)?,
+            Act::Measure(count, what) => self.measure(count, what)?,
         }
         Ok(())
     }
@@ -1091,11 +1128,16 @@ impl Rehearsal<'_> {
         let seat = &mut self.seats[self.at];
         let stage = match &mut seat.stage {
             Some(stage) => stage,
-            empty => empty.insert(Stage {
-                capture: SceneCapture::new().map_err(wrong)?,
-                show: Show::default(),
-                overlay: Overlay::default(),
-            }),
+            empty => {
+                // As a window on this computer would draw it.
+                let ctx = gpu::shared_context().map_err(wrong)?;
+                let detail = Detail::suited_to(&ctx);
+                empty.insert(Stage {
+                    capture: SceneCapture::with_context(ctx, detail).map_err(wrong)?,
+                    show: Show::default(),
+                    overlay: Overlay::default(),
+                })
+            }
         };
         let (width, height) = seat.size;
         let game = &seat.game;
@@ -1135,7 +1177,8 @@ impl Rehearsal<'_> {
         Ok(capture.renderer_mut().take_gpu_times())
     }
 
-    fn measure(&mut self, count: u32, drawn: bool) -> Result<(), String> {
+    fn measure(&mut self, count: u32, what: What) -> Result<(), String> {
+        let (plays, drawn) = (what != What::Pictures, what != What::Steps);
         let mut pictures = Vec::new();
         if drawn {
             // Loading is not what a player sees over and over.
@@ -1145,19 +1188,23 @@ impl Rehearsal<'_> {
         }
         self.game_mut().count_costs(true);
         for _ in 0..count {
-            self.step()?;
+            if plays {
+                self.step()?;
+            }
             if drawn {
                 pictures.extend(self.draw_unread()?);
             }
         }
         let report = self.game_mut().take_costs();
         self.game_mut().count_costs(false);
-        println!("{report}");
+        if plays {
+            println!("{report}");
+        }
         let seat = &self.seats[self.at];
         let Some(stage) = seat.stage.as_ref().filter(|_| drawn) else {
             return Ok(());
         };
-        let middle = |of: fn(&GpuTimes) -> f64| {
+        let middle = |of: &dyn Fn(&GpuTimes) -> f64| {
             let mut all: Vec<f64> = pictures.iter().map(of).collect();
             all.sort_by(f64::total_cmp);
             let at = |share: f64| all.get(((all.len() as f64 - 1.0) * share) as usize);
@@ -1165,18 +1212,17 @@ impl Rehearsal<'_> {
         };
         let (width, height) = seat.size;
         let stats = stage.capture.renderer().stats();
-        let [median, most] = middle(|t| t.total_ms);
+        let [median, most] = middle(&|t| t.total_ms);
         println!(
             "{} pictures of {width} x {height}: the GPU took {median:.2} ms, 95 % below {most:.2} ms",
             pictures.len()
         );
-        let print = |name: &str, of: fn(&GpuTimes) -> f64| {
-            println!("  {:6.3} ms  {name}", middle(of)[0]);
-        };
-        print("shadows", |t| t.shadow_ms);
-        print("depth and ambient occlusion", |t| t.depth_ms);
-        print("scene", |t| t.scene_ms);
-        print("everything after", |t| t.post_ms);
+        for (i, name) in GpuTimes::PARTS.iter().enumerate() {
+            let [ms, _] = middle(&|t| t.part_ms[i]);
+            if ms > 0.0 {
+                println!("  {ms:6.3} ms  {name}");
+            }
+        }
         println!("  {} triangles, {} draws", stats.triangles, stats.draws);
         Ok(())
     }

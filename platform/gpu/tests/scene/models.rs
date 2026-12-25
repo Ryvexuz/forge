@@ -21,7 +21,10 @@ pub(super) struct File {
     bin: Vec<u8>,
     attributes: String,
     targets: String,
+    /// One or more, with commas between them.
     material: String,
+    /// More primitives after the first, each after a comma.
+    pieces: String,
     /// Properties of the root, each after a comma.
     more: String,
     skinned: bool,
@@ -37,6 +40,7 @@ impl File {
             attributes: String::new(),
             targets: String::new(),
             material: material.into(),
+            pieces: String::new(),
             more: String::new(),
             skinned: false,
         };
@@ -87,6 +91,18 @@ impl File {
         let at = self.floats(values);
         let comma = if self.attributes.is_empty() { "" } else { "," };
         write!(self.attributes, r#"{comma}"{name}":{at}"#).unwrap();
+    }
+
+    /// More triangles between the same corners.
+    fn piece(&mut self, indices: &[u32], material: usize) {
+        let bytes = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        self.accessor(bytes, 5125, "SCALAR", indices.len(), "");
+        let (at, attributes) = (self.count - 1, &self.attributes);
+        write!(
+            self.pieces,
+            r#",{{"attributes":{{{attributes}}},"indices":{at},"material":{material}}}"#
+        )
+        .unwrap();
     }
 
     fn target(&mut self, moves: impl Iterator<Item = Vec3>) {
@@ -149,13 +165,14 @@ impl File {
         let text = format!(
             r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[{nodes}]}}],
             "nodes":[{{"mesh":0{skin}}}]{more}{},"materials":[{}],
-            "meshes":[{{"primitives":[{{"attributes":{{{}}},"indices":0,"material":0{}}}]}}],
+            "meshes":[{{"primitives":[{{"attributes":{{{}}},"indices":0,"material":0{}}}{}]}}],
             "buffers":[{{"uri":"b.bin","byteLength":{}}}],
             "bufferViews":[{}],"accessors":[{}]}}"#,
             self.more,
             self.material,
             self.attributes,
             self.targets,
+            self.pieces,
             self.bin.len(),
             self.views,
             self.accessors,
@@ -509,6 +526,59 @@ fn a_panorama_lights_from_where_its_light_is_and_turns() {
 }
 
 #[test]
+fn rough_surfaces_reflect_what_a_sum_over_all_directions_says() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    // Brighter towards one side, evenly.
+    let light = |to: Vec3| 0.3 + 0.27 * to[0];
+    let (width, height) = (128, 64);
+    let pixels = (0..width * height).map(|i| {
+        let round = (((i % width) as f32 + 0.5) / width as f32 - 0.5) * 2.0 * PI;
+        let up = (0.5 - ((i / width) as f32 + 0.5) / height as f32) * PI;
+        [light([up.cos() * round.cos(), up.sin(), up.cos() * round.sin()]); 3]
+    });
+    let picture = Panorama {
+        width,
+        height,
+        pixels: pixels.collect(),
+    };
+    scene.renderer_mut().set_panorama(Some(&picture)).unwrap();
+    let camera = front(4.0);
+    let kinds = [0.3, 0.5, 0.7, 0.85, 1.0].map(|r| [(1.0, r), (0.0, r)]);
+    for (metallic, roughness) in kinds.into_iter().flatten() {
+        // White metal, or black plastic under brighter light.
+        let strength = 1.0 + 9.0 * (1.0 - metallic);
+        let mut env = surrounded(0.0);
+        env.sky.panorama.as_mut().unwrap().strength = strength;
+        let paint = factors([metallic; 3], metallic, roughness);
+        let model = File::new(&ball(48), &paint).read();
+        let id = scene.renderer_mut().add_model(&model).unwrap();
+        let image = shot(&mut scene, camera, &env, &[Placed::new(id, HERE)]);
+        for x in [36, 42, 50, 64, 78, 86, 92] {
+            let across = ((x as f32 + 0.5) / 128.0 * 2.0 - 1.0) * 0.5;
+            let ray = unit([across, 0.0, -1.0]);
+            let b = dot(camera.eye, ray);
+            let t = -b - (b * b - dot(camera.eye, camera.eye) + 1.0).sqrt();
+            let n: Vec3 = std::array::from_fn(|k| camera.eye[k] + ray[k] * t);
+            let v = ray.map(|v| -v);
+            let mut sent = over_all(n, v, |l| {
+                light(l) * reflect(n, v, l, [metallic; 3], metallic, roughness)[0]
+            });
+            // Later bounces come from all sides, and plastic takes nearly all of them.
+            let later = metallic * (1.0 - first_bounce(n, v, roughness));
+            sent += later * (0.3 + 0.27 * n[0] * 2.0 / 3.0);
+            let expected = shown([sent * strength; 3])[1];
+            let got = f32::from(image.pixel(x, 64)[1]);
+            assert!(
+                (got - expected).abs() <= 4.0,
+                "metallic {metallic} roughness {roughness} at {x}: {got} not {expected}"
+            );
+        }
+        scene.renderer_mut().remove_model(id);
+    }
+}
+
+#[test]
 fn a_clear_backdrop_leaves_the_rest_transparent() {
     let _gpu = serial();
     let mut scene = capture(&World::default());
@@ -642,6 +712,163 @@ fn models_come_and_go_one_by_one() {
 }
 
 #[test]
+fn solid_pieces_of_a_model_hide_and_shade_together() {
+    let _gpu = serial();
+    let floor = World {
+        meshes: vec![plane(6.0)],
+        materials: vec![grey(0.5, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0, -1.2, 0.0])],
+        ..World::default()
+    };
+    let whole = ball(24);
+    // Two that hide, one that is cut away altogether, and one to see through.
+    let part = whole.indices.len() / 4;
+    let pieces: Vec<&[u32]> = whole.indices.chunks(part).collect();
+    let paint = |mode: &str, color: [f32; 4]| {
+        let [r, g, b, a] = color;
+        format!(
+            r#"{{"alphaMode":"{mode}","pbrMetallicRoughness":{{"metallicFactor":0,
+            "baseColorFactor":[{r},{g},{b},{a}]}}}}"#
+        )
+    };
+    let paints = [
+        paint("OPAQUE", [0.7, 0.1, 0.1, 1.0]),
+        paint("OPAQUE", [0.1, 0.1, 0.7, 1.0]),
+        paint("MASK", [0.1, 0.7, 0.1, 0.2]),
+        paint("BLEND", [0.7, 0.7, 0.1, 0.5]),
+    ];
+    let mesh = |indices: &[u32]| Mesh {
+        indices: indices.to_vec(),
+        ..whole.clone()
+    };
+    let mut file = File::new(&mesh(pieces[0]), &paints.join(","));
+    for (i, piece) in pieces.iter().enumerate().skip(1) {
+        file.piece(piece, i);
+    }
+    let one = file.read();
+    let apart = pieces.iter().zip(&paints);
+    let apart: Vec<Model> = apart
+        .map(|(piece, paint)| File::new(&mesh(piece), paint).read())
+        .collect();
+
+    let mut scene = capture(&floor);
+    let env = sunny(unit([0.5, 1.0, 0.4]), 3.0);
+    let camera = Camera::look_at([3.0, 2.5, 5.0], [0.0; 3], 0.8);
+    let mut look = |models: &[Model]| {
+        let renderer = scene.renderer_mut();
+        let ids: Vec<ModelId> = models
+            .iter()
+            .map(|m| renderer.add_model(m).unwrap())
+            .collect();
+        // Turned over, too: the bottom of the ball lets light through then.
+        let mirrored = [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], HERE[2]];
+        [HERE, mirrored].map(|place| {
+            let placed: Vec<Placed> = ids.iter().map(|id| Placed::new(*id, place)).collect();
+            let image = shot(&mut scene, camera, &env, &placed);
+            (image, scene.renderer().stats().draws)
+        })
+    };
+    let (together, apart) = (look(&[one]), look(&apart));
+    for ((a, few), (b, many)) in together.iter().zip(&apart) {
+        assert!(furthest(a, b) <= 1, "{}", furthest(a, b));
+        // One draw less for depth, and one for the shadows. The ball is too near for the maps of
+        // the sun that start farther away.
+        assert_eq!(few + 2, *many);
+    }
+    assert!(furthest(&together[0].0, &together[1].0) > 40);
+}
+
+#[test]
+fn models_with_the_same_picture_share_one_texture() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let paint = |more: &str| {
+        format!(
+            r#"{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}},"metallicFactor":0{more}}}}}"#
+        )
+    };
+    let file = |mesh: &Mesh, more: &str, texels| {
+        let mut file = File::new(mesh, &paint(more));
+        file.picture(texels);
+        file.read()
+    };
+    let [red, blue] = [[200, 20, 20, 255], [20, 20, 200, 255]];
+    // The same picture on the whole thing and on a piece of it.
+    let whole = file(&ball(24), "", [red; 4]);
+    let piece = file(&ball(8), "", [red; 4]);
+    let look = |scene: &mut SceneCapture, id: ModelId| {
+        shot(scene, front(6.0), &uniform(0.6), &[Placed::new(id, HERE)]).rgba
+    };
+    let a = scene.renderer_mut().add_model(&whole).unwrap();
+    assert_eq!(scene.renderer().model_textures(), 1);
+    let b = scene.renderer_mut().add_model(&piece).unwrap();
+    assert_eq!(scene.renderer().model_textures(), 1);
+    let [first, second] = [a, b].map(|id| look(&mut scene, id));
+    assert!(first[4 * (64 * 128 + 64)] > first[4 * (64 * 128 + 64) + 2] + 50);
+
+    // Whichever goes, the other keeps its picture.
+    scene.renderer_mut().remove_model(a);
+    assert_eq!(scene.renderer().model_textures(), 1);
+    assert_eq!(look(&mut scene, b), second);
+    let a = scene.renderer_mut().add_model(&whole).unwrap();
+    scene.renderer_mut().remove_model(b);
+    assert_eq!(look(&mut scene, a), first);
+
+    // Other pixels need a texture of their own, and so does a map that holds no colours.
+    let other = scene
+        .renderer_mut()
+        .add_model(&file(&ball(24), "", [blue; 4]))
+        .unwrap();
+    assert_eq!(scene.renderer().model_textures(), 2);
+    let both = r#","metallicRoughnessTexture":{"index":0}"#;
+    let mixed = file(&ball(24), both, [red; 4]);
+    let mixed = scene.renderer_mut().add_model(&mixed).unwrap();
+    assert_eq!(scene.renderer().model_textures(), 3);
+    assert_eq!(look(&mut scene, a), first);
+
+    // What a model leaves behind when it is replaced goes too.
+    scene.renderer_mut().replace_model(other, &whole).unwrap();
+    assert_eq!(scene.renderer().model_textures(), 2);
+    assert_eq!(look(&mut scene, other), first);
+    for id in [a, other, mixed] {
+        scene.renderer_mut().remove_model(id);
+    }
+    assert_eq!(scene.renderer().model_textures(), 0);
+}
+
+#[test]
+fn models_on_their_way_share_a_picture_that_is_whole_for_both() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let file = |rings| {
+        let paint = r#"{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}"#;
+        let mut file = File::new(&ball(rings), paint);
+        file.image(256, &vec![[200, 20, 20, 255]; 256 * 256], 9729);
+        file.read()
+    };
+    let loader = scene.renderer_mut().loader();
+    let load = |rings| {
+        let (loader, model) = (loader.clone(), file(rings));
+        std::thread::spawn(move || loader.load(&model).unwrap())
+    };
+    let [first, mut second] = [load(24), load(8)].map(|thread| thread.join().unwrap());
+    assert_eq!(scene.renderer().model_textures(), 1);
+    // The first is given up before the card has anything of it.
+    drop(first);
+    let renderer = scene.renderer_mut();
+    let id = renderer.take_model(&mut second, &mut u64::MAX.clone());
+    let id = id.unwrap().unwrap();
+    let image = shot(
+        &mut scene,
+        front(6.0),
+        &uniform(0.6),
+        &[Placed::new(id, HERE)],
+    );
+    let [red, _, blue] = image.pixel(64, 64);
+    assert!(red > blue + 50, "{red} {blue}");
+}
+
+#[test]
 fn models_come_in_pieces_from_another_thread() {
     let _gpu = serial();
     let mut scene = capture(&World::default());
@@ -733,6 +960,89 @@ fn still_models_shade_the_distance_until_they_are_gone() {
     assert_eq!(green(&[raised(0.0)]), shaded);
     let moved = green(&[raised(-9.0)]);
     assert!((moved - open).abs() < 2.0, "{moved} {open}");
+}
+
+#[test]
+fn each_placement_has_its_own_tint_and_glow_and_can_be_hidden() {
+    let _gpu = serial();
+    let mesh = ball(16);
+    let mut scene = capture(&World::default());
+    let env = lamp([0.0, 0.0, 1.0]);
+    let camera = front(6.0);
+    let paint = |base: Vec3, glow: Vec3| {
+        let pbr = factors(base, 0.0, 0.6);
+        let glow = format!(
+            r#","emissiveFactor":[{},{},{}]}}"#,
+            glow[0], glow[1], glow[2]
+        );
+        File::new(&mesh, &(pbr.trim_end_matches('}').to_owned() + "}" + &glow)).read()
+    };
+    let renderer = scene.renderer_mut();
+    let plain = renderer
+        .add_model(&paint([0.8; 3], [0.1, 0.05, 0.0]))
+        .unwrap();
+    let red = renderer
+        .add_model(&paint([0.8, 0.2, 0.4], [0.2, 0.1, 0.3]))
+        .unwrap();
+    // Two of one model, and only one of them is changed.
+    let [left, right] = [-1.2, 1.2].map(|x| at([x, 0.0, 0.0]));
+    let changed = Placed {
+        tint: [1.0, 0.25, 0.5],
+        glow: [0.1, 0.05, 0.3],
+        ..Placed::new(plain, left)
+    };
+    let one = shot(
+        &mut scene,
+        camera,
+        &env,
+        &[changed, Placed::new(plain, right)],
+    );
+    let other = [Placed::new(red, left), Placed::new(plain, right)];
+    let other = shot(&mut scene, camera, &env, &other);
+    assert!(furthest(&one, &other) <= 2, "{}", furthest(&one, &other));
+    let untouched = shot(
+        &mut scene,
+        camera,
+        &env,
+        &[left, right].map(|p| Placed::new(plain, p)),
+    );
+    assert!(furthest(&one, &untouched) > 40);
+
+    // Without light, and with something behind showing through.
+    let flat = |base: [f32; 4]| {
+        let [r, g, b, a] = base;
+        let paint = format!(
+            r#"{{"extensions":{{"KHR_materials_unlit":{{}}}},"alphaMode":"BLEND",
+            "pbrMetallicRoughness":{{"baseColorFactor":[{r},{g},{b},{a}]}}}}"#
+        );
+        File::new(&mesh, &paint).read()
+    };
+    let renderer = scene.renderer_mut();
+    let grey = renderer.add_model(&flat([0.4, 0.4, 0.4, 0.5])).unwrap();
+    let mixed = renderer.add_model(&flat([0.3, 0.1, 0.4, 0.5])).unwrap();
+    let changed = Placed {
+        tint: [0.5, 0.25, 0.0],
+        glow: [0.1, 0.0, 0.4],
+        ..Placed::new(grey, HERE)
+    };
+    let [got, want] = [changed, Placed::new(mixed, HERE)]
+        .map(|front_one| shot(&mut scene, camera, &env, &[front_one]));
+    assert!(furthest(&got, &want) <= 1, "{}", furthest(&got, &want));
+    let [red, green, blue] = got.pixel(64, 64);
+    assert!(blue > red && red > green + 20, "{red} {green} {blue}");
+
+    let hidden = Placed {
+        visible: false,
+        ..Placed::new(plain, left)
+    };
+    let gone = shot(
+        &mut scene,
+        camera,
+        &env,
+        &[hidden, Placed::new(plain, right)],
+    );
+    let alone = shot(&mut scene, camera, &env, &[Placed::new(plain, right)]);
+    assert_eq!(furthest(&gone, &alone), 0);
 }
 
 #[test]

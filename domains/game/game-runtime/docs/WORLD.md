@@ -351,10 +351,12 @@ step is 1/60 s.
 | `type "Ada"` | Letters, for the text fields of menus |
 | `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given. Takes a step |
 | `listen` | Forgets all sounds until now, for `heard` |
+| `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows` |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
 | `show Player` | Prints where an entity is, and its properties. If there are several of that name, all of them |
 | `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, and the hooks of each script |
 | `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it, without menus |
+| `measure 100 still` | Draws the same moment again and again, to compare one quality or place with another |
 
 Controls have the [names that `input.toml` uses](#input). `me` as the name of an entity is the one that belongs to
 the player. If several have the same name, `Crate` is the oldest of them and `Crate#2` the second oldest.

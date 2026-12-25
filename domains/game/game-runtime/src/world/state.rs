@@ -19,6 +19,7 @@ use game_script::{
     ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost, Side, SightHost, SoundRequest,
     Spawned, StingerRequest,
 };
+use gpu::scene::Quality;
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
 };
@@ -88,6 +89,8 @@ pub struct World {
     pub(super) screen: Screen,
     pub(super) saves: Saves,
     pub(super) sounds: Sounds,
+    /// What the player has chosen, for all levels.
+    pub(super) quality: Quality,
     pub(super) effects: Effects,
     pub(super) looks: Looks,
     pub(super) lives: Lives,
@@ -179,6 +182,7 @@ impl World {
             screen: Screen::default(),
             saves,
             sounds: Sounds::new(seed),
+            quality: Quality::default(),
             effects: Effects::default(),
             looks: Looks::default(),
             lives: Lives::default(),
@@ -1337,6 +1341,14 @@ impl GameHost for World {
             ));
         }
         self.sounds.bus_volume(lower, volume, fade);
+        Ok(())
+    }
+
+    fn set_quality(&mut self, level: &str) -> Result<(), String> {
+        self.quality = Quality::named(level).ok_or_else(|| {
+            let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
+            format!("unknown quality `{level}` (expected {known})")
+        })?;
         Ok(())
     }
 

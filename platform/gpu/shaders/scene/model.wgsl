@@ -59,6 +59,8 @@ struct ModelIn {
     @location(4) row_x: vec4<f32>,
     @location(5) row_y: vec4<f32>,
     @location(6) row_z: vec4<f32>,
+    @location(7) tint: vec4<f32>,
+    @location(8) glow: vec4<f32>,
 };
 
 struct ModelOut {
@@ -70,6 +72,7 @@ struct ModelOut {
     @location(3) uv: vec4<f32>,
     @location(4) color: vec4<f32>,
     @location(5) @interpolate(flat) scale: f32,
+    @location(6) @interpolate(flat) glow: vec3<f32>,
 };
 
 fn place(pos: vec3<f32>, x: vec4<f32>, y: vec4<f32>, z: vec4<f32>) -> vec3<f32> {
@@ -95,8 +98,9 @@ fn vs_model(in: ModelIn) -> ModelOut {
     out.tangent = vec4<f32>(normalize(vec3<f32>(dot(x, t.xyz), dot(y, t.xyz), dot(z, t.xyz))),
         t.w * sign(size));
     out.uv = in.uv;
-    out.color = vec4<f32>(in.color.rgb * in.color.rgb, in.color.a);
+    out.color = vec4<f32>(in.color.rgb * in.color.rgb * in.tint.rgb, in.color.a);
     out.scale = pow(abs(size), 1.0 / 3.0);
+    out.glow = in.glow.rgb;
     return out;
 }
 
@@ -239,12 +243,12 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     let alpha = select(1.0, clamp(base.a, 0.0, 1.0), has(BLENDED));
     if (is_flat()) {
-        let own = base.rgb + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
+        let own = base.rgb + in.glow + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
             map_at(finish.maps[4], in.uv)).rgb;
         return vec4<f32>(stored(own * alpha, in.clip.xy), alpha);
     }
     if (has(UNLIT)) {
-        return vec4<f32>(stored(hazed(base.rgb, in.world) * alpha, in.clip.xy), alpha);
+        return vec4<f32>(stored(hazed(base.rgb + in.glow, in.world) * alpha, in.clip.xy), alpha);
     }
 
     let smooth_normal = normalize(in.normal) * select(-1.0, 1.0, front);
@@ -363,23 +367,27 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var color = vec3<f32>(0.0);
     var fuzz_light = vec3<f32>(0.0);
     var coat_light = vec3<f32>(0.0);
-    for (var i = -1; i < i32(g.air.w); i = i + 1) {
+    // The sun first, and then lamps.
+    var walk = lamps_at(in.world);
+    var i = -1;
+    loop {
         var ray = sun_ray();
         var light = g.sun_color.rgb;
         if (i < 0) {
             let facing = dot(smooth_normal, ray.matte);
-            if (facing <= -0.05 || max(light.r, max(light.g, light.b)) <= 0.0) {
+            let shines = max(light.r, max(light.g, light.b)) > 0.0;
+            if (facing <= -0.05 || !shines || !(faces(s.normal, ray) || has(COAT))) {
                 continue;
             }
             light = light * sunlight(in.world, smooth_normal * select(1.0, -1.0, facing < 0.0),
                 turn);
         } else {
-            ray = local_light(g.lights[i], in.world, mirror_dir, sqrt(s.alpha * along));
-            if (ray.power <= 0.0) {
+            ray = local_light(lights[i], in.world, mirror_dir, sqrt(s.alpha * along));
+            if (ray.power <= 0.0 || !(faces(s.normal, ray) || has(COAT))) {
                 continue;
             }
-            light = g.lights[i].color.rgb
-                * (ray.power * lamplight(g.lights[i], in.world, smooth_normal, turn));
+            light = lights[i].color.rgb
+                * (ray.power * lamplight(lights[i], in.world, smooth_normal, turn));
         }
         if (has(GRAIN)) {
             let h = normalize(ray.shine + s.view);
@@ -403,9 +411,13 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
         if (has(COAT)) {
             if (i >= 0) {
-                ray = local_light(g.lights[i], in.world, reflect(-c.view, c.normal), c.alpha);
+                ray = local_light(lights[i], in.world, reflect(-c.view, c.normal), c.alpha);
             }
             coat_light = coat_light + light * reflect_light(c, ray, vec3<f32>(1.0));
+        }
+        continuing {
+            i = next_lamp(&walk);
+            break if i < 0;
         }
     }
 
@@ -414,7 +426,8 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let open = min(baked_open, crevices(in.clip, in.world));
     let around = (hemisphere(s.normal, indirect.open) + indirect.bounce) * open;
     let shut = narrowed(s.n_dot_v, open, roughness);
-    let mirror = reflected(mirror_dir, roughness, indirect.open) * shut;
+    let lobe = above(leaning(mirror_dir, s, roughness, table), smooth_normal);
+    let mirror = reflected(lobe, roughness, indirect.open) * shut;
     let once = s.f0 * table.x + s.f90 * table.y;
     let again = scattered_again(s.f0, table);
     // What the surface layer sends back does not reach the matte body below it.
@@ -440,7 +453,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let passed = exp(-finish.through.rgb * thickness);
         color = color + beyond.rgb * passed * matte * (share_through * left);
     }
-    color = color + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
+    color = color + in.glow + finish.emissive.rgb * textureSample(emissive_map, emissive_way,
         map_at(finish.maps[4], in.uv)).rgb;
 
     if (has(SHEEN)) {
@@ -451,7 +464,9 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (has(COAT)) {
         let coat_rough = sqrt(c.alpha);
         let shine = split_at(coat_rough, c.n_dot_v);
-        let glow = reflected(reflect(-c.view, c.normal), coat_rough, indirect.open)
+        let coat_mirror = reflect(-c.view, c.normal);
+        let coat_lobe = above(leaning(coat_mirror, c, coat_rough, shine.xy), smooth_normal);
+        let glow = reflected(coat_lobe, coat_rough, indirect.open)
             * narrowed(c.n_dot_v, open, coat_rough);
         color = color * (1.0 - coat * schlick(c.f0, c.n_dot_v))
             + coat * (coat_light + glow * (c.f0 * shine.x + shine.y));

@@ -1205,6 +1205,14 @@ fn game(lib: &Library<'_>) -> Result<()> {
     lib.add("restart", |_, s, ()| {
         request(s, "game.restart", LevelRequest::Restart)
     })?;
+    lib.add("set_quality", |_, s, level: String| {
+        s.need_running("game.set_quality")?;
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.set_quality(&level))?
+            .map_err(Error::runtime)
+    })?;
     crate::clock::library(lib)
 }
 

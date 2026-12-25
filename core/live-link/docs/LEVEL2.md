@@ -330,6 +330,22 @@ the moment the entity is there, without it a script has to say `entity:play_sequ
 prefab, `override NODE sequence ...` and `override NODE role ...` set it as a whole. What such a file can hold is
 described in [SEQUENCES.md](../../../platform/sequence/docs/SEQUENCES.md).
 
+## Lamps
+
+A picture shows up to 512 lamps, those that can reach something in view, nearest first. Each part of
+the picture only pays for the lamps that reach it, so a `range` no longer than needed keeps a level
+fast. With `shadows` a lamp casts shadows, which takes six shadow maps for a `point` and one for a
+`spot` whose outer angle is below 68 degrees. The maps stay until something in reach of the lamp
+moves. There is room for 42 point lamps with shadows at once, and beyond that the least important
+ones go without.
+
+## Sky
+
+`sky-texture ASSET` surrounds the level with a picture that is twice as wide as high, and lights it.
+A Radiance `.hdr` file can be brighter than white, so its sun or lamps give as much light as they did
+where it was taken. In a `.png` or `.jpg` nothing is brighter than 1. Without a picture the sky is
+painted from `sky-top` and `sky-horizon`.
+
 ## Ground
 
 Heights are a grid of points over the whole terrain, `row` by row along z, each from low to high x.

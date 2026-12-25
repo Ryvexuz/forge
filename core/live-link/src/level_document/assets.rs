@@ -77,7 +77,8 @@ impl AssetKind {
     pub const fn extensions(self) -> &'static [&'static str] {
         match self {
             Self::Model => &["glb", "gltf"],
-            Self::Texture => &["png", "jpg", "jpeg"],
+            // The last one only for the sky, which can be brighter than white.
+            Self::Texture => &["png", "jpg", "jpeg", "hdr"],
             Self::Sound => &["wav", "ogg", "flac", "mp3"],
             Self::SoundBank => &["bsbank"],
             Self::Script => &["luau"],
