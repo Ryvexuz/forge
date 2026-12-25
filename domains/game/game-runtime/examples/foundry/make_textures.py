@@ -61,7 +61,7 @@ def normals(height, strength):
     return n / np.linalg.norm(n, axis=-1, keepdims=True) * 0.5 + 0.5
 
 
-def save(name, color, height, strength, rough, metal, quality=88):
+def save(name, color, height, strength, rough, metal, quality=84):
     """`color` in sRGB from 0 to 1."""
     size = color.shape[0]
     full = np.broadcast_to
@@ -70,9 +70,9 @@ def save(name, color, height, strength, rough, metal, quality=88):
         data = np.clip(data * 255 + 0.5, 0, 255).astype(np.uint8)
         Image.fromarray(data).save(OUT / f"{name}_{kind}.jpg", quality=q, subsampling=0)
     write("color", color, quality)
-    write("normal", normals(height, strength), 80)
+    write("normal", normals(height, strength), 70)
     hollow = np.clip(1 - 0.5 * ramp(blur(height, size / 128) - height, 0, 0.6), 0, 1)
-    write("rough", np.stack([hollow, full(rough, (size, size)), full(metal, (size, size))], -1), 85)
+    write("rough", np.stack([hollow, full(rough, (size, size)), full(metal, (size, size))], -1), 72)
 
 
 def grid(size):
