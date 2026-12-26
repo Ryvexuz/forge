@@ -9,12 +9,14 @@ use std::sync::Arc;
 
 mod extent;
 mod sheet;
+pub mod solids;
 
 pub use extent::{Extent, Floor, LOOK_STEP, extent};
 pub use sheet::{Sheet, SheetStage};
 
 use game_runtime::world::{
-    self, Model, Show, ShownDecal, ShownEffect, ShownModel, ShownPose, ShownTrack, lamps_of,
+    self, LoadedMaterial, Model, Show, ShownDecal, ShownDress, ShownEffect, ShownModel, ShownPose,
+    ShownTrack, lamps_of,
 };
 use gpu::scene::{Detail, SceneRenderer};
 use live_link::level_document::{Sky, Sun, Terrain};
@@ -101,6 +103,8 @@ impl View {
 pub struct Figure<'a> {
     pub model: &'a Arc<Model>,
     pub pose: Option<ShownPose>,
+    /// What it wears, by the names in [`Scene::materials`].
+    pub dresses: Vec<ShownDress<'a>>,
 }
 
 /// Everything there is to see.
@@ -114,8 +118,11 @@ pub struct Scene<'a> {
     pub effects: Vec<ShownEffect<'a>>,
     pub decals: Vec<ShownDecal<'a>>,
     pub tracks: Vec<ShownTrack<'a>>,
-    /// For the effects and decals, by the names that they give them.
+    pub materials: Vec<(&'a str, &'a Arc<LoadedMaterial>)>,
+    /// For the effects, decals and materials, by the names that they give them.
     pub pictures: Vec<(&'a str, &'a Arc<gpu::scene::Picture>)>,
+    /// What materials take for the time.
+    pub seconds: f64,
 }
 
 const FIGURE: &str = "figure";
@@ -167,17 +174,19 @@ impl PreviewStage {
     }
 
     /// Bring the picture up to date, after the editor was shown. After an error
-    /// make another stage.
-    pub fn draw(&mut self, output: &mut GpuOutput, scene: &Scene<'_>) -> Result<(), String> {
+    /// make another stage. `true` if shaders are still being made, so that the next picture of the
+    /// same scene will be another one.
+    pub fn draw(&mut self, output: &mut GpuOutput, scene: &Scene<'_>) -> Result<bool, String> {
         self.current = false;
         let size = scene.view.pixels;
         let Some(view) = scene.view.camera.view(size.map(f64::from)) else {
-            return Ok(());
+            return Ok(false);
         };
         let Lens::Perspective { fov_y } = view.lens() else {
-            return Ok(());
+            return Ok(false);
         };
         let now = (scene.view.changes, size);
+        let mut waits = false;
         if self.drawn != Some(now) {
             let models = scene.figure.iter().map(|figure| (FIGURE, figure.model));
             let failed = self.show.set_models(models, &mut self.renderer);
@@ -190,6 +199,8 @@ impl PreviewStage {
                     .map(|(_, picture)| *picture)
             };
             let mut failed = self.show.set_decals(decals, picture, &mut self.renderer);
+            let worn = scene.materials.iter().copied();
+            failed.extend(self.show.set_materials(worn, picture, &mut self.renderer));
             let puffs = !scene.effects.is_empty();
             let pictures = scene.pictures.iter().copied().filter(|_| puffs);
             failed.extend(self.show.set_pictures(pictures, &mut self.renderer));
@@ -203,6 +214,7 @@ impl PreviewStage {
             }
             let models = scene.figure.iter().map(|figure| ShownModel {
                 pose: figure.pose.clone(),
+                dresses: figure.dresses.clone(),
                 ..ShownModel::new(1, FIGURE, HERE)
             });
             let picture = world::Picture {
@@ -217,6 +229,8 @@ impl PreviewStage {
                 sky: &scene.sky,
                 sun: scene.sun.as_ref(),
                 fog: None,
+                mist: None,
+                look: Default::default(),
                 wind: [0.0; 3],
                 models: models.collect(),
                 far: Vec::new(),
@@ -228,14 +242,19 @@ impl PreviewStage {
             };
             let target = self.target.view(output, size, "Preview");
             let renderer = &mut self.renderer;
-            let done = self.show.frame(&picture, 0.0, |frame| {
+            let done = self.show.frame(&picture, scene.seconds as f32, |frame| {
                 renderer.render(frame, target, size.into())
             });
             done.map_err(|e| e.to_string())?;
-            self.drawn = Some(now);
+            let (wardrobe, renderer) = (self.show.wardrobe(), &self.renderer);
+            waits = wardrobe.waits(renderer);
+            let faults = wardrobe.faults(renderer).into_iter();
+            self.problems
+                .extend(faults.map(|(name, fault)| format!("{name}: {fault}")));
+            self.drawn = (!waits).then_some(now);
         }
         self.current = true;
-        Ok(())
+        Ok(waits)
     }
 
     /// The next picture is of something else.

@@ -84,6 +84,7 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
         if let Some(Animation::Graph(graph)) = &model.animation {
             out.insert(graph);
         }
+        out.extend(model.materials.values().map(String::as_str));
     }
     if let Some(collider) = collider
         && let Shape::Mesh(mesh) = &collider.shape

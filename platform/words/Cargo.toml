@@ -1,0 +1,13 @@
+[package]
+name = "words"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Texts of a game in several languages: files, plurals, numbers, dates, fallbacks, checks and exchange with translators."
+
+[dependencies]
+foundation = { path = "../../core/foundation" }
+
+[lints]
+workspace = true

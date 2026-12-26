@@ -175,6 +175,11 @@ impl Assets {
             })
     }
 
+    /// Reads what is still to come from other files.
+    pub fn set_files(&mut self, files: Arc<Files>) {
+        self.files = files;
+    }
+
     /// Whether something is there. If not, it is read, unless too much is on its way already. The
     /// first to ask are the first to get theirs.
     pub fn ready(&mut self, need: &Need) -> Result<bool, String> {

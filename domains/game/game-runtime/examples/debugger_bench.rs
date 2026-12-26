@@ -91,7 +91,12 @@ fn compare(
             if let Some((condition, script)) = condition.zip(script) {
                 let line = if condition.is_empty() { 12 } else { 7 };
                 let condition = (!condition.is_empty()).then(|| condition.to_owned());
-                debugger.set_breakpoints(script, vec![Breakpoint { line, condition }]);
+                let stop = Breakpoint {
+                    line,
+                    condition,
+                    ..Breakpoint::default()
+                };
+                debugger.set_breakpoints(script, vec![stop]);
             }
         }
         let options = GameOptions {

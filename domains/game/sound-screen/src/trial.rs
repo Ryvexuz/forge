@@ -1,6 +1,7 @@
 //! Plays parts of the bank while they are made.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use game_audio::{
     AudioEngine, AudioError, AudioEvent, EngineConfig, EventInstanceId, EventPlayOptions,
@@ -41,7 +42,10 @@ struct Playing {
 }
 
 pub struct Trial {
-    open: Open,
+    /// Another engine than that of the computer's output.
+    open: Option<Open>,
+    /// The computer's output, while it is being opened.
+    opening: Option<Receiver<Result<AudioEngine, String>>>,
     playing: Option<Playing>,
     /// Asked for, but its sounds are still being read.
     waiting: Option<Tune>,
@@ -61,16 +65,18 @@ pub struct Trial {
     pub problem: Option<String>,
 }
 
-fn live() -> Result<AudioEngine, String> {
-    let mut config = EngineConfig::default();
-    config.mixer.reverb.wet_level = 0.35;
-    AudioEngine::new_live(config).map_err(|e| e.to_string())
-}
-
-impl Default for Trial {
-    fn default() -> Self {
-        Self::new(Box::new(live))
-    }
+/// Opens the computer's output beside everything else, because that can take more than a second.
+fn live(ctx: &Context) -> Receiver<Result<AudioEngine, String>> {
+    let (done, wait) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let mut config = EngineConfig::default();
+        config.mixer.reverb.wet_level = 0.35;
+        // Nobody waits any more if the editor was closed.
+        let _ = done.send(AudioEngine::new_live(config).map_err(|e| e.to_string()));
+        ctx.request_repaint();
+    });
+    wait
 }
 
 /// The path of a sound, and the sound once it is read.
@@ -192,10 +198,11 @@ pub fn folder(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
-impl Trial {
-    pub fn new(open: Open) -> Self {
+impl Default for Trial {
+    fn default() -> Self {
         Self {
-            open,
+            open: None,
+            opening: None,
             playing: None,
             waiting: None,
             event: None,
@@ -209,6 +216,30 @@ impl Trial {
             loudness: 0.0,
             problem: None,
         }
+    }
+}
+
+impl Trial {
+    pub fn new(open: Open) -> Self {
+        Self {
+            open: Some(open),
+            ..Self::default()
+        }
+    }
+
+    /// Opens an engine. `None` while that takes its time.
+    fn opened(&mut self, ctx: &Context) -> Result<Option<AudioEngine>, String> {
+        if let Some(open) = &mut self.open {
+            return open().map(Some);
+        }
+        let opening = self.opening.get_or_insert_with(|| live(ctx));
+        let opened = match opening.try_recv() {
+            Err(TryRecvError::Empty) => return Ok(None),
+            Ok(opened) => opened.map(Some),
+            Err(TryRecvError::Disconnected) => Err("it did not open".to_owned()),
+        };
+        self.opening = None;
+        opened.map_err(|problem| format!("There is no sound: {problem}"))
     }
 
     /// The event that is heard, or about to be.
@@ -233,6 +264,11 @@ impl Trial {
 
     pub fn waits(&self) -> bool {
         self.waiting.is_some()
+    }
+
+    /// The computer's output is being opened.
+    pub fn opens(&self) -> bool {
+        self.opening.is_some()
     }
 
     pub fn engine(&mut self) -> Option<&mut AudioEngine> {
@@ -477,7 +513,10 @@ impl Trial {
     fn begin(&mut self, now: &mut Now<'_>, tune: &Tune) -> Result<(), String> {
         let shown = |e: AudioError| e.to_string();
         if self.playing.is_none() {
-            let playing = Playing::new((self.open)()?, now.bank).map_err(shown)?;
+            let Some(engine) = self.opened(now.ctx)? else {
+                return Ok(());
+            };
+            let playing = Playing::new(engine, now.bank).map_err(shown)?;
             self.playing = Some(playing);
             self.revision = Some(now.revision);
             self.mix(0.0);

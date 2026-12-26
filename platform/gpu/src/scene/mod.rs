@@ -18,6 +18,8 @@
 //! - A [`DecalPicture`] is what a [`Decal`] or a [`Track`] lays onto the surfaces in its reach, such as
 //!   dirt, cracks or the marks of tyres. It changes the material before light falls on it, so it is in
 //!   shadow where the surface is. What light shines through takes none of them.
+//! - A material made of nodes, from the crate `materials`, is what a thing wears in place of the
+//!   materials of its model, as its [`Dress`]. [`SceneRenderer::add_graph`] takes it.
 //! - A [`World`] is one batch of generated meshes and materials, replaced as a whole by
 //!   [`SceneRenderer::load`].
 //!
@@ -42,10 +44,14 @@ mod capture;
 mod decals;
 mod decoded;
 mod describe;
+mod eyes;
+mod glows;
 mod governor;
+mod graphs;
 mod grass;
 mod ground;
 mod impostor;
+mod keep;
 mod lamps;
 mod levels;
 mod light;
@@ -53,6 +59,7 @@ mod lighter;
 mod loading;
 mod marks;
 mod mirrors;
+mod mist;
 mod model;
 mod models;
 mod particles;
@@ -72,11 +79,13 @@ pub use decals::{
     TrackPoint,
 };
 pub use describe::{
-    Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing, Fog, Frame,
-    Grid, Instance, LightVolume, Line, Material, Mesh, Outline, Paint, Panel, Particle,
-    ParticleBatch, ParticleLook, Placed, PointLight, Post, Projection, Quality, RibbonBatch,
-    RibbonPoint, Sky, Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
+    Adapt, Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing, Fog,
+    Frame, Grid, Instance, LightVolume, Line, Material, Mesh, Mist, Outline, Paint, Panel,
+    Particle, ParticleBatch, ParticleLook, Placed, PointLight, Post, Projection, Quality,
+    RibbonBatch, RibbonPoint, Sky, Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone,
+    Vertex, World,
 };
+pub use graphs::{Dress, GraphId, GraphPicture, GraphState, GraphValue, check_graph};
 pub use grass::Meadow;
 pub use ground::{Ground, GroundId, GroundLayer, GroundMix, MAX_GROUND_LAYERS, Region};
 pub use lamps::MAX_LIGHTS;

@@ -342,12 +342,7 @@ fn limbs_are_drawn_where_the_game_hits_them() {
     let mut guy = Entity::new("Guy", ragdoll);
     guy.transform.translation = Vec3::new(3.0, 1.0, -2.0);
     guy.transform.rotation = turned(&mut Rng::from_seed(3));
-    let model = parts(|parts| {
-        parts.model = Some(Model {
-            asset: "guy".to_owned(),
-            animation: None,
-        })
-    });
+    let model = parts(|parts| parts.model = Some(Model::new("guy")));
     let mut figure = Entity::new("Figure", model);
     figure.parent = Some(1);
     figure.transform.scale = Vec3::new(1.5, 1.5, 1.5);

@@ -633,6 +633,11 @@ pub trait GameHost {
         None
     }
 
+    /// Texts in several languages, for the `text` library. A game with only one answers `None`.
+    fn words(&mut self) -> Option<&mut dyn crate::WordHost> {
+        None
+    }
+
     /// The mouse, the devices and the picture of the player here. A game that nobody sees answers
     /// `None`.
     fn sight(&mut self) -> Option<&mut dyn crate::SightHost> {

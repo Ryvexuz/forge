@@ -7,6 +7,7 @@
 //! written before someone saves.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use game_ui::{Part, PartDef, ScreenDef};
 use preview_stage::Sheet;
@@ -18,6 +19,7 @@ use studio_ui::{
     CentralPanel, Command, CommandSet, Context, Frame, Icon, Id, Key, Margin, Palette, Panel,
     RichText, ScrollArea, Shortcut, TextureId, Ui, theme,
 };
+use words::Book;
 
 mod canvas;
 mod document;
@@ -119,6 +121,8 @@ pub fn create(root: &Path, path: &str) -> Result<(), String> {
 pub struct Available<'a> {
     pub pictures: &'a [String],
     pub fonts: &'a [String],
+    /// The texts of the game in all its languages, if it has some.
+    pub words: Option<&'a Arc<Book>>,
 }
 
 /// A screen that is open.
@@ -134,6 +138,8 @@ pub struct MenuScreen {
     commands: CommandSet,
     /// The keyboard is on the picture or on the tree.
     listens: bool,
+    /// The texts of the game as they were last shown.
+    words: Arc<Book>,
 }
 
 /// Copied parts, for all screens that are open.
@@ -172,6 +178,7 @@ impl MenuScreen {
                     .shortcut(Shortcut::plain(Key::Delete)),
             ]),
             listens: false,
+            words: Arc::default(),
         })
     }
 
@@ -355,6 +362,7 @@ impl MenuScreen {
         }
         self.check();
         self.document.watch(&ctx);
+        self.words = available.words.cloned().unwrap_or_default();
 
         let p = Palette::of(ui);
         // A name that is still being typed among the properties belongs to
@@ -394,6 +402,7 @@ impl MenuScreen {
             state: &mut self.state,
             pictures: available.pictures,
             fonts: available.fonts,
+            words: &self.words,
             place,
         };
         inspector::show(ui, &mut work);
@@ -424,6 +433,7 @@ impl MenuScreen {
             revision: self.document.revision(),
             screen: self.document.now(),
             state: state.filter(|_| !self.trial.playing),
+            words: &self.words,
         };
         let ctx = ui.ctx().clone();
         (self.trial).update(&ctx, &mut self.files, now, size.into(), seconds);
@@ -460,6 +470,24 @@ impl MenuScreen {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(text.0).color(text.1));
         });
+    }
+
+    /// The language that the player would have, or one for finding texts that are cut off.
+    fn language(&mut self, ui: &mut Ui) {
+        if self.words.is_empty() {
+            return;
+        }
+        let all = self.words.shown_languages();
+        let names: Vec<String> = (all.iter())
+            .map(|language| format!("{} ({language})", self.words.name(language)))
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let now = self.trial.language.as_ref().unwrap_or(self.words.source());
+        let mut at = [all.iter().position(|l| l == now).unwrap_or(0)];
+        let edit = choice(ui, "Language", &names, &mut at, 130.0).edit;
+        if edit.value_changed() {
+            self.trial.language = Some(all[at[0]].clone());
+        }
     }
 
     /// How the screen is looked at. None of it is in the file.
@@ -502,6 +530,7 @@ impl MenuScreen {
                 {
                     self.trial.backdrop = Backdrop::ALL[at[0]].1;
                 }
+                self.language(ui);
                 let fits = self.trial.fits();
                 if ui.add(Button::new("Fit").selected(fits)).clicked() {
                     self.trial.fit();

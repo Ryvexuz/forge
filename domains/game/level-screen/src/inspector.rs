@@ -424,6 +424,7 @@ pub fn file_icon(kind: AssetKind) -> Icon {
         AssetKind::Animation => Icon::Curve,
         AssetKind::Effect => Icon::Sparks,
         AssetKind::Decal => Icon::Image,
+        AssetKind::Material => Icon::Material,
         AssetKind::Mind => Icon::Tree,
         AssetKind::Sequence => Icon::Camera,
         AssetKind::Screen => Icon::Select,
@@ -551,6 +552,12 @@ impl Inspector {
                             Icon::Sparks,
                         ),
                         ("edit_decal", "Decal", "Edit Decal", Icon::Image),
+                        (
+                            "edit_material",
+                            "Material of nodes",
+                            "Edit Material",
+                            Icon::Material,
+                        ),
                         ("edit_mind", "Mind file", "Edit Mind", Icon::Tree),
                         (
                             "edit_sequence",
@@ -878,6 +885,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
 
 fn model(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     model_file(rows, work, "Model file");
+    materials(rows, work);
     work.file(
         rows,
         "Animation graph",
@@ -938,6 +946,41 @@ fn model(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     );
 }
 
+/// What it wears in place of the materials in its file: on all of it, and on each that has a name.
+fn materials(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    let shown = work.values(|c| c.model.as_ref().map(|m| m.asset.clone()));
+    let one = shown
+        .first()
+        .filter(|first| shown.iter().all(|m| m == *first));
+    let model = one.and_then(|asset| work.session.model(asset));
+    let named = model.iter().flat_map(|model| &model.document.materials);
+    let mut names: BTreeSet<String> = named.filter_map(|m| m.name.clone()).collect();
+    // One that the file does not have any more can still be taken away.
+    let worn = work.parts.iter().filter_map(|parts| parts.model.as_ref());
+    names.extend(worn.flat_map(|model| model.materials.keys().cloned()));
+    names.remove("");
+    for part in std::iter::once(String::new()).chain(names) {
+        let label = match part.is_empty() {
+            true => "Material".to_owned(),
+            false => format!("Material on “{part}”"),
+        };
+        work.file(
+            rows,
+            &label,
+            AssetKind::Material,
+            |parts| parts.model.as_ref()?.materials.get(&part),
+            |parts, asset| {
+                if let Some(model) = &mut parts.model {
+                    match asset {
+                        Some(asset) => model.materials.insert(part.clone(), asset),
+                        None => model.materials.remove(&part),
+                    };
+                }
+            },
+        );
+    }
+}
+
 fn model_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
     work.file(
         rows,
@@ -946,9 +989,18 @@ fn model_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
         |parts| parts.model.as_ref().map(|model| &model.asset),
         |parts, asset| {
             // A graph may suit the other model too, a clip belongs to its file.
-            let animation = parts.model.take().and_then(|model| model.animation);
-            let animation = animation.filter(|now| matches!(now, Animation::Graph(_)));
-            parts.model = asset.map(|asset| Model { asset, animation });
+            // So does what is on all of it, but not what is on a material by its name.
+            let old = parts.model.take();
+            parts.model = asset.map(|asset| {
+                let mut model = Model::new(asset);
+                if let Some(old) = old {
+                    let graph = |now: &Animation| matches!(now, Animation::Graph(_));
+                    model.animation = old.animation.filter(graph);
+                    model.materials = old.materials;
+                    model.materials.retain(|part, _| part.is_empty());
+                }
+                model
+            });
         },
     );
 }

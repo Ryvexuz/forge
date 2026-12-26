@@ -297,10 +297,13 @@ impl Trial {
             figure: Some(Figure {
                 model: self.model.as_ref()?,
                 pose: self.pose(),
+                dresses: Vec::new(),
             }),
             effects: Vec::new(),
             decals: Vec::new(),
             tracks: Vec::new(),
+            materials: Vec::new(),
+            seconds: 0.0,
             pictures: Vec::new(),
         })
     }

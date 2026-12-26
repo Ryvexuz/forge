@@ -2,9 +2,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use text::breaks::{is_invisible, is_mark};
 use text::font::{FontFace, OutlineCmd};
 use text::layout::{LayoutOptions, StyleSpan, TextLayout, layout_text};
 use text::raster::{RasterCmd, rasterize_coverage};
+use words::Language;
 
 use crate::style::TextStyle;
 
@@ -19,6 +21,10 @@ const LARGEST: f32 = 300.0;
 pub struct Fonts {
     faces: Vec<FontFace>,
     names: BTreeMap<String, usize>,
+    /// Those of the language, which go before the built-in ones.
+    first: Vec<usize>,
+    /// Its tag, and whether it is read from the right.
+    language: (String, bool),
 }
 
 impl Default for Fonts {
@@ -27,6 +33,8 @@ impl Default for Fonts {
         Self {
             faces: faces.into_iter().flatten().collect(),
             names: BTreeMap::new(),
+            first: Vec::new(),
+            language: Default::default(),
         }
     }
 }
@@ -44,6 +52,30 @@ impl Fonts {
             }
         }
         Ok(())
+    }
+
+    /// Fonts that texts in a language use before the built-in one, the most wanted first. Of those
+    /// with the same letters, bold texts take a bold one. Names without a font are left out.
+    pub(crate) fn prefer<'a>(
+        &mut self,
+        names: impl IntoIterator<Item = &'a str>,
+        language: &Language,
+    ) {
+        let known = |name| self.names.get(name).copied();
+        self.first = names.into_iter().filter_map(known).collect();
+        self.language = (language.as_str().to_owned(), language.is_right_to_left());
+    }
+
+    /// Where to look for the letters of a text, the best place first.
+    fn order(&self, style: &TextStyle) -> Vec<usize> {
+        let bold = style.weight >= 600;
+        let mut language = self.first.clone();
+        let fits = |&index: &usize| self.faces.get(index).is_some_and(|f| f.is_bold() == bold);
+        language.sort_by_key(|index| !fits(index));
+        let named = self.names.get(&style.font).copied();
+        let mut order: Vec<usize> = named.into_iter().chain(language).collect();
+        order.extend([usize::from(bold), usize::from(!bold)]);
+        order
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -67,30 +99,45 @@ impl Fonts {
         let mut out = Vec::new();
         let mut at = 0;
         for (number, &(length, style)) in spans.iter().enumerate() {
-            let bold = usize::from(style.weight >= 600);
-            let wanted = *self.names.get(&style.font).unwrap_or(&bold);
-            let end = at + length;
-            // Letters the font does not have are left to the fallback, the rest keeps it.
-            let known = |c: char| {
-                let face = self.faces.get(wanted);
-                c.is_whitespace() || face.is_some_and(|face| face.glyph_index(c).is_some())
+            let order = self.order(style);
+            let has = |font: usize, c: char| {
+                (self.faces.get(font)).is_some_and(|face| face.glyph_index(c).is_some())
             };
-            while at < end {
-                let rest = &text[at..end];
-                let has = rest.chars().next().is_some_and(known);
-                let stop = rest.find(|c| known(c) != has).unwrap_or(rest.len());
-                let mut span = StyleSpan::new(at, at + stop, size(style), [0; 4]);
-                span.color = (number as u32).to_le_bytes();
-                span.font_id = has.then_some(wanted);
-                span.weight = style.weight;
-                span.italic = style.italic;
-                out.push(span);
-                at += stop;
+            // Letters that none of these has are left to the fallback among all fonts.
+            let font_of = |c: char| order.iter().copied().find(|&font| has(font, c));
+            let end = at + length;
+            let mut font = order.first().copied();
+            let mut push = |from: usize, to: usize, font: Option<usize>| {
+                if from < to {
+                    let mut span = StyleSpan::new(from, to, size(style), [0; 4]);
+                    span.color = (number as u32).to_le_bytes();
+                    span.font_id = font;
+                    span.weight = style.weight;
+                    span.italic = style.italic;
+                    out.push(span);
+                }
+            };
+            let mut from = at;
+            for (offset, c) in text[at..end].char_indices() {
+                // Spaces and marks stay with the letter in front of them.
+                let stays = c.is_whitespace()
+                    || is_invisible(c)
+                    || (is_mark(c) && font.is_some_and(|font| has(font, c)));
+                let new = if stays { font } else { font_of(c) };
+                if new != font {
+                    push(from, at + offset, font);
+                    (from, font) = (at + offset, new);
+                }
             }
+            push(from, end, font);
+            at = end;
         }
         let options = LayoutOptions {
             max_width: width.max(1.0),
             default_font_size_px: spans.first().map_or(16.0, |(_, style)| size(style)),
+            // A text of a language that is read from the right is one, whatever it starts with.
+            base_level: self.language.1.then_some(1),
+            language: self.language.0.clone(),
             ..LayoutOptions::default()
         };
         // Sizes and ranges are right by construction. A font that breaks shaping shows no text.

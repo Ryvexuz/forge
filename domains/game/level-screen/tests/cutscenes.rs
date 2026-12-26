@@ -9,8 +9,9 @@ use game_runtime::world::{GameOptions, STEP, View};
 use game_script::{SequenceHost as _, SequenceRequest};
 use level_screen::{Editor, LevelScreen, Request, ScreenOutput};
 use live_link::level_document::{
-    Asset, AssetKind, Camera, Components, Entity, LevelDocument, Light, LightKind, Sequence,
+    Asset, AssetKind, Camera, Components, Entity, LevelDocument, Light, LightKind, Model, Sequence,
 };
+use materials::MaterialFile;
 use sequence::SequenceDef;
 use sequence_screen::SequenceScreen;
 use studio_ui::accesskit::Role;
@@ -403,6 +404,82 @@ fn a_role_offers_what_the_game_can_change_of_it() {
     h.settle();
     let value = h.find(Role::SpinButton, "Guard light.intensity").number;
     assert_eq!(value, Some(2.0));
+}
+
+#[test]
+fn a_cutscene_changes_the_parameters_of_a_material() {
+    let folder = Folder::new("cut-material");
+    let pulse = materials::READY_MADE.iter();
+    let pulse = pulse.clone().find(|ready| ready.name == "pulsing_lines");
+    let pulse = pulse.expect("it is ready made").text;
+    fs::write(folder.0.join("pulse.bsmat"), pulse).unwrap();
+    let MaterialFile::Nodes(def) = MaterialFile::from_json(pulse).unwrap() else {
+        panic!("it has no nodes");
+    };
+    let mut h = open(&folder);
+    let session = h.state.screen.session_mut();
+    let door = session.use_file("models/door.glb", "Model", 1).unwrap();
+    let pulse = session.use_file("pulse.bsmat", "Material", 1).unwrap();
+    (session.editor)
+        .change_components("Model", None, &[GUARD], |_, parts| {
+            let mut model = Model::new(door.clone());
+            model.materials.insert(String::new(), pulse.clone());
+            parts.model = Some(model);
+        })
+        .unwrap();
+    until(&mut h, "the material", |h| {
+        h.state.screen.wearing().loaded().count() == 1
+    });
+    edit(&mut h);
+    let known: Vec<_> = (def.parameters.iter())
+        .filter(|parameter| !parameter.kind.numbers().is_empty())
+        .collect();
+    assert!(known.len() > 1);
+    let session = h.state.screen.session();
+    let found = h.state.screen.wearing().parameters(session, GUARD);
+    assert_eq!(found.len(), known.len());
+
+    let rows = h.nodes().iter().filter(|n| n.name == "Guard");
+    let row = rows.map(|node| node.rect.center());
+    let row = row.max_by(|a, b| a.y.total_cmp(&b.y)).expect("the role");
+    h.click_at(row);
+    h.settle();
+    let number = known.iter().find(|p| p.kind.numbers().len() == 1).unwrap();
+    let name = format!("material.{}", number.name);
+    h.click(Role::ComboBox, "New Track For");
+    h.settle();
+    h.click(Role::ListBoxOption, &name);
+    h.settle();
+    let search = h.find(Role::TextInput, "Search Tracks").rect.center();
+    h.click_at(search);
+    h.type_text(&number.name);
+    h.settle();
+    // Without a key it shows what the file has.
+    let field = format!("Guard {name}");
+    let shown = h.find(Role::SpinButton, &field).number.expect("a number");
+    let usual = number.kind.numbers()[0];
+    assert!((shown as f32 - usual).abs() < 0.01, "{shown} for {usual}");
+    assert_eq!(h.state.screen.session().editor.given(GUARD), []);
+    let at = h.find(Role::SpinButton, &field).rect.center();
+    h.double_click_at(at);
+    h.key_with(Modifiers::CTRL, Key::A);
+    h.type_text("3");
+    h.key(Key::Enter);
+    h.settle();
+    let made = def_of(&mut h, &name);
+    assert_eq!(made, 3.0);
+    let editor = &h.state.screen.session().editor;
+    let given = editor.given(GUARD);
+    assert_eq!(given.len(), 1);
+    assert_eq!(&*given[0].name, number.name);
+    assert_eq!(given[0].numbers[0], made);
+}
+
+/// The first key of a value of the guard.
+fn def_of(h: &mut Screen, of: &str) -> f32 {
+    let values = &def(h).roles[0].values;
+    let value = values.iter().find(|value| value.of == of);
+    value.expect("the track").parts[0].at(0.0).unwrap()
 }
 
 #[test]

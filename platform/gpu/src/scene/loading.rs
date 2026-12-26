@@ -4,7 +4,8 @@
 //! textures and pipelines, copies the bytes to where the card can read them and records what the
 //! card has to do. What is left for the renderer is to submit that, in pieces small enough for the
 //! time between two images.
-use super::decoded::Decoded;
+use super::decoded::content_of;
+use super::graphs::OWN_MAPS;
 use super::levels;
 use super::model::{COLORED, Model, Part, Picture, maps_of};
 use super::models::{Bending, Job, Look, Shelved, key_of, pack_finish, solids};
@@ -242,6 +243,29 @@ impl ModelLoader {
 
     pub(super) const fn pipelines(&self) -> &ModelPipelines {
         &self.pipelines
+    }
+
+    pub(super) const fn layouts(&self) -> &Layouts {
+        &self.layouts
+    }
+
+    pub(super) const fn context(&self) -> &Arc<GpuContext> {
+        &self.ctx
+    }
+
+    pub(super) const fn white(&self) -> &wgpu::TextureView {
+        &self.white
+    }
+
+    /// A texture with this picture, whose bytes are all on their way when this returns.
+    pub(super) fn picture_now(&self, picture: &Picture, colored: bool) -> wgpu::TextureView {
+        let shared = self.share(picture, content_of(picture), colored);
+        let made = (shared.made).get_or_init(|| self.upload(picture, colored));
+        let pieces: Vec<_> = lock(&made.pieces).drain(..).collect();
+        for piece in pieces {
+            crate::submit(&self.ctx.queue, Some(piece.commands));
+        }
+        made.view.clone()
     }
 
     /// How many textures the models have between them.
@@ -510,7 +534,8 @@ impl ModelLoader {
             views.push(match picture {
                 Some((i, picture)) => {
                     let shared = pictures.entry((i, colored));
-                    let shared = shared.or_insert_with(|| self.share(picture, colored));
+                    let shared =
+                        shared.or_insert_with(|| self.share(picture, picture.content(), colored));
                     let made = (shared.made).get_or_init(|| self.upload(picture, colored));
                     made.view.clone()
                 }
@@ -532,9 +557,16 @@ impl ModelLoader {
         let cut = material.alpha_mode == GlbAlphaMode::Mask;
         Look {
             features,
+            maps: std::iter::zip(views.iter().cloned(), ways.iter().cloned())
+                .take(OWN_MAPS)
+                .collect(),
+            finish: uniform.clone(),
             cut,
             blended: material.alpha_mode == GlbAlphaMode::Blend,
             both_sides: material.double_sided,
+            glows: material.emissive_texture.is_none()
+                && material.emissive_strength > 0.0
+                && material.emissive_factor.iter().any(|c| *c > 0.0),
             group: bind(device, "finish", &self.layouts.finish, &all),
             holes: cut.then(|| {
                 let holes = [all[0].clone(), all[1].clone(), all[1 + views.len()].clone()];
@@ -544,8 +576,8 @@ impl ModelLoader {
     }
 
     /// What another model has with the same picture, or something new to fill.
-    fn share(&self, picture: &Decoded, colored: bool) -> Arc<Shared> {
-        let content = (picture.width, picture.height, colored, picture.content());
+    fn share(&self, picture: &Picture, content: u64, colored: bool) -> Arc<Shared> {
+        let content = (picture.width, picture.height, colored, content);
         let mut known = lock(&self.pictures);
         known.retain(|_, shared| shared.strong_count() > 0);
         if let Some(there) = known.get(&content).and_then(Weak::upgrade) {
@@ -577,7 +609,7 @@ impl ModelLoader {
         }
     }
 
-    fn sampler(&self, way: GlbSampler) -> wgpu::Sampler {
+    pub(super) fn sampler(&self, way: GlbSampler) -> wgpu::Sampler {
         let flags = [
             way.nearest_mag,
             way.nearest_min,

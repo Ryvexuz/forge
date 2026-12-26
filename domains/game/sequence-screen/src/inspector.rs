@@ -1,6 +1,9 @@
 //! The properties of what is chosen: things on the timeline, keys, tracks, or
 //! else the sequence itself. Several things of a kind change together.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use live_link::level_document::AssetKind;
 use sequence::{Blend, ClipDef, Ease, Ends, Fill, Past};
 use studio_ui::controls::button::Button;
@@ -9,6 +12,7 @@ use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::{AssetSpec, PropertyGrid, Rows};
 use studio_ui::units::Unit;
 use studio_ui::{Edit, Icon, Palette, RichText, ScrollArea, Ui};
+use words::{Book, Reader};
 
 use crate::film::{Chosen, CurveId, Film, Item, Kind, is_color, is_switch};
 use crate::list::spec_of;
@@ -568,6 +572,59 @@ impl SequenceScreen {
         });
     }
 
+    /// Whether one of these texts is in the files of the languages.
+    fn has_keys(&self, items: &[Item], get: impl Fn(&Film, Item) -> Option<String>) -> bool {
+        let film = self.film();
+        let text = |item: &Item| get(film, *item);
+        (items.iter().filter_map(text)).any(|text| words::taken_apart(&text).is_some())
+    }
+
+    /// Slots for a text that every language has for itself. Without one, the words of the source
+    /// stay.
+    fn keys(
+        &mut self,
+        rows: &mut Rows<'_, '_>,
+        name: &str,
+        items: &[Item],
+        book: Option<&Arc<Book>>,
+        get: impl Fn(&Film, Item) -> Option<String>,
+        set: impl Fn(&mut Film, Item, String),
+    ) {
+        let nothing = Arc::default();
+        let book = book.unwrap_or(&nothing);
+        if book.is_empty() && !self.has_keys(items, &get) {
+            return;
+        }
+        let film = self.document.now();
+        let key = |text: String| words::taken_apart(&text).map(|(key, _)| key);
+        let mut values: Vec<Option<String>> = (items.iter())
+            .map(|&item| get(film, item).and_then(key))
+            .collect();
+        let source = book.table(book.source());
+        let available: Vec<&str> = (source.iter())
+            .flat_map(|table| table.texts.keys().map(String::as_str))
+            .collect();
+        let spec = AssetSpec {
+            kind: "text",
+            icon: Icon::Letter,
+            available: &available,
+        };
+        let edit = rows.asset(name, &mut values, spec);
+        self.document.apply(name, edit, |film| {
+            for (&item, to) in items.iter().zip(values) {
+                match (to, get(film, item)) {
+                    (Some(key), _) => set(film, item, words::live(&key, &BTreeMap::new())),
+                    (None, Some(text)) if words::taken_apart(&text).is_some() => {
+                        let words = Reader::new(book.clone(), None).show(&text).into_owned();
+                        set(film, item, words);
+                    }
+                    (None, _) => {}
+                }
+            }
+            Ok(())
+        });
+    }
+
     /// One of several names. What is chosen but not in the list is shown too.
     fn names(
         &mut self,
@@ -729,7 +786,7 @@ impl SequenceScreen {
             Kind::Shot => self.shot_rows(rows, items, around),
             Kind::Sound => self.sound_rows(rows, items, around),
             Kind::Mark => self.mark_rows(rows, items),
-            Kind::Line => self.line_rows(rows, items),
+            Kind::Line => self.line_rows(rows, items, around.files.words),
             Kind::Note => self.note_rows(rows, items),
         }
     }
@@ -1153,30 +1210,27 @@ impl SequenceScreen {
         );
     }
 
-    fn line_rows(&mut self, rows: &mut Rows<'_, '_>, items: &[Item]) {
+    fn line_rows(&mut self, rows: &mut Rows<'_, '_>, items: &[Item], book: Option<&Arc<Book>>) {
         let get = |film: &Film, item: Item| film.own.lines.get(item.at).cloned();
-        self.texts(
-            rows,
-            "Text",
-            items,
-            |f, i| Some(get(f, i)?.text),
-            |film, item, to| {
-                with!(film, item, lines, line => line.text = to);
-            },
-        );
-        let names = self.film().names();
+        let text = |film: &Film, item: Item| Some(get(film, item)?.text);
+        let set = |film: &mut Film, item: Item, to: String| {
+            with!(film, item, lines, line => line.text = to);
+        };
+        if !self.has_keys(items, text) {
+            self.texts(rows, "Text", items, text, set);
+        }
+        self.keys(rows, "Text Key", items, book, text, set);
         let who = |film: &Film, item: Item| get(film, item)?.who;
-        let nobody = Some(NOBODY);
-        self.names(
-            rows,
-            "Who Says It",
-            (names, nobody),
-            items,
-            who,
-            |film, item, to| {
-                with!(film, item, lines, line => line.who = to);
-            },
-        );
+        let set = |film: &mut Film, item: Item, to: Option<String>| {
+            with!(film, item, lines, line => line.who = to);
+        };
+        if !self.has_keys(items, who) {
+            let names = self.film().names();
+            self.names(rows, "Who Says It", (names, Some(NOBODY)), items, who, set);
+        }
+        self.keys(rows, "Name Key", items, book, who, |film, item, to| {
+            set(film, item, Some(to));
+        });
         self.starts(rows, items);
         self.lengths(rows, items);
     }

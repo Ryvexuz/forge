@@ -5,7 +5,8 @@ mod common;
 use common::{build, cube, fault, no_faults, printed, script, single, steps, warnings};
 use foundation::vec::Vec3;
 use game_script::{
-    Coloring, EffectChange, LightChange, Look, PlantFound, ScriptBinding, ScriptValue, TaskState,
+    Coloring, EffectChange, LightChange, Look, MaterialChange, PlantFound, ScriptBinding,
+    ScriptValue, TaskState,
 };
 use live_link::level_document::{Asset, AssetKind, Body, Components, Value};
 
@@ -386,9 +387,24 @@ function start()
     effects.change(7, { size = 2 })
     entity:set_glow(nil)
     entity:set_glow(vector.create(2, 0, 0), { material = "barrel", seconds = 1.5 })
+    entity:set_material("rust", { on = "barrel" })
+    entity:set_material("")
+    entity:set_material()
+    entity:set_material_value("amount", 1, { seconds = 2 })
+    entity:set_material_value("paint", vector.create(1, 0, 0), { on = "barrel" })
+    entity:set_material_value("paint", { 1, 0, 0, 0.5 })
+    entity:set_material_value("paint")
 end
 function frame_update() if not shown then shown = true entity.visible = true end end"#;
-    let mut game = build().script("a", code).entity(1, "a").start();
+    let mut builder = build().script("a", code).entity(1, "a");
+    let rust = Asset {
+        kind: AssetKind::Material,
+        path: "rust.bsmat".to_owned(),
+        sha256: "0".repeat(64),
+        bytes: 1,
+    };
+    builder.level.assets.insert("rust".to_owned(), rust);
+    let mut game = builder.start();
     steps(&mut game, 1);
     no_faults(&mut game);
     let light = LightChange {
@@ -411,6 +427,18 @@ function frame_update() if not shown then shown = true entity.visible = true end
         material: Some("barrel".to_owned()),
         seconds: 1.5,
     };
+    let wear = |asset: Option<&str>, part: Option<&str>| Look::Material {
+        asset: asset.map(str::to_owned),
+        part: part.map(str::to_owned),
+    };
+    let value = |name: &str, numbers: Option<&[f32]>, part: Option<&str>, seconds| {
+        Look::Parameter(MaterialChange {
+            name: name.to_owned(),
+            numbers: numbers.map(<[f32]>::to_vec),
+            part: part.map(str::to_owned),
+            seconds,
+        })
+    };
     let world = game.world();
     assert_eq!(
         world.looks,
@@ -422,6 +450,21 @@ function frame_update() if not shown then shown = true entity.visible = true end
             (1, Look::Effect(Some((Some(true), effect))), true),
             (1, Look::Glow(Coloring::default()), true),
             (1, Look::Glow(glow), true),
+            (1, wear(Some("rust"), Some("barrel")), true),
+            (1, wear(Some(""), None), true),
+            (1, wear(None, None), true),
+            (1, value("amount", Some(&[1.0]), None, 2.0), true),
+            (
+                1,
+                value("paint", Some(&[1.0, 0.0, 0.0]), Some("barrel"), 0.0),
+                true,
+            ),
+            (
+                1,
+                value("paint", Some(&[1.0, 0.0, 0.0, 0.5]), None, 0.0),
+                true
+            ),
+            (1, value("paint", None, None, 0.0), true),
             (1, Look::Visible(true), false),
         ]
     );
@@ -442,6 +485,23 @@ function frame_update() if not shown then shown = true entity.visible = true end
             "there is no option `part`",
         ),
         ("entity:set_glow(nil, { seconds = 0/0 })", "seconds"),
+        (
+            "entity:set_material_value('rust', 'much')",
+            "`rust` has to be a number, a vector or a list",
+        ),
+        (
+            "entity:set_material_value('rust', { 1, 2, 3, 4, 5 })",
+            "`rust` has to be a number, a vector or a list",
+        ),
+        ("entity:set_material_value('rust', 0/0)", "`rust` must be"),
+        (
+            "entity:set_material('gold')",
+            "the level has no material `gold`",
+        ),
+        (
+            "entity:set_material('rust', { material = 'a' })",
+            "there is no option `material`",
+        ),
     ] {
         let mut game = single(&format!("function start() {code} end"));
         steps(&mut game, 1);

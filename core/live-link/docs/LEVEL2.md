@@ -32,6 +32,8 @@ world
   mirrors 1
   sun -0.4 -1 -0.3 color 1 0.96 0.9 intensity 3 shadows
   fog 0.5 0.5 0.6 density 0.02 start 10
+  mist 0.02 height 4
+  look natural adapt 0.4 even 0.1 0.15
 
 asset coin model "models/coin.glb"
   sha256 <64 hexadecimal digits>
@@ -63,9 +65,9 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 
 | Block | Lines |
 |---|---|
-| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `bounce`, `mirrors`, `sun`, `fog`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
+| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `bounce`, `mirrors`, `sun`, `fog`, `mist`, `look`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `plant`, `mix`, `mix-row` |
-| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
+| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `material`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below. `parent-joint "NAME"` puts a child [on a joint](#on-a-joint) |
 | `entity` | also `always` and `layer NAME`, see [Parts and layers](#parts-and-layers) |
@@ -81,7 +83,7 @@ is refused at `friction`, because `friction` comes before `offset`, and the mess
 holds for every line of the format.
 
 ```components
-model ASSET [animation "CLIP" | graph ASSET]
+model ASSET [animation "CLIP" | graph ASSET] [material MATERIAL [on "PART"]] ...
 collider SHAPE BODY [friction F] [bounce B] [offset X Y Z]
 falling [drag D] [spin-drag D] [gravity G] [center X Y Z] [hold AXES] [hold-turn AXES]
 breakable PATTERN [again N] [strength S] [density D] [bears PASCALS] [held HOW] [seed N] [inside TEXTURE] [color R G B] [dust EFFECT] [sound SOUND]
@@ -115,7 +117,7 @@ property NAME TYPE VALUE
 
 | Line | What to know |
 |---|---|
-| `model` | `animation` plays a clip of the model over and over, `graph` an animation graph |
+| `model` | `animation` plays a clip of the model over and over, `graph` an animation graph. `material` puts a [material of nodes](../../../platform/materials/docs/MATERIALS.md) on all of the model, and with `on` in place of the material of that name in the model's file. There can be several, one for each name |
 | `collider` | SHAPE is `box X Y Z` (whole sides), `sphere RADIUS`, `capsule RADIUS HEIGHT` (with both round ends) or `mesh MODEL`. BODY is `static`, `dynamic KILOGRAMS`, `kinematic`, `character KILOGRAMS` or `sensor`. `friction` is 0.5 and `bounce` 0 without the word. A `character` has to be a capsule. It stays upright, and its game moves it |
 | `falling` | How something `dynamic` moves, where it differs. `drag` and `spin-drag` slow it down, in parts of its speed per second. `gravity` is 1 without the word, 0 floats and less rises. `center` is where its weight is, next to its middle: low makes it hard to tip over. `hold` and `hold-turn` with some of `x y z` keep it from moving along or turning about these axes of the world |
 | `breakable` | See [Breaking](#breaking) |
@@ -140,6 +142,8 @@ The lines of `world` that have several words:
 ```world
 sun X Y Z [color R G B] [intensity I] [shadows]
 fog R G B [density D] [start METRES]
+mist DENSITY [height METRES] [floor Y] [forward SHARE] [color R G B]
+look CURVE [adapt SHARE] [stops DOWN UP] [even DARK BRIGHT]
 parts CELL [reach METRES] [far METRES] [memory MIB]
 layer NAME [off]
 navigation [NAME] radius R height H climb C slope DEGREES [cell S]
@@ -477,6 +481,24 @@ floors and glass. They find it in the picture, so what is outside of that or hid
 mirror, and there they show the light around or the sky, as they do everywhere without the line.
 Surfaces with a roughness above 0.4 are too dull for it. The qualities `low` and `medium` leave it out.
 [How it works and what it costs](../../../platform/gpu/README.md#mirrors).
+
+`mist DENSITY` fills the air with fine drops or dust, so that light can be seen on its way: beams of
+spots and of the sun through windows, with the shadows in them, and a glow around lamps. The density is
+the share of light that a metre takes, 0.01 for a damp night and 0.05 for a smoky room. With `height`
+a third of it is left that far above the `floor`, so it lies on the ground. `forward` says how much of the
+light goes on the way it came, from 0 for dust to 0.8 for drops: then lamps that shine towards the eye
+have a strong glow. `color` below 1 makes dark smoke. It is there up to 128 metres from the eye, and `fog`
+hides what is further. [How it works and what it costs](../../../platform/gpu/README.md#light-in-the-air).
+
+`look CURVE` says how light becomes colours on the screen. `natural` is for lamps, fire and sun: what is
+bright keeps most of its colour on the way to white, and shadows are deep, as on film. `neutral`, as
+without the line, shows things in plain light in exactly their colours, and `film` is soft and pale. With
+`adapt` the exposure follows the picture, as eyes get used to the dark: the share says how far, so at 0.6
+a night is still darker than a day, and `stops` how far down and up it may go, -3 and 2 if nothing is
+said. `even` brings dark and bright parts of one picture that share of the way towards the middle, so
+that shadows show what is in them and bright windows what is behind them. What a script does with
+`screen.finish` comes on top.
+[How it works and what it costs](../../../platform/gpu/README.md#exposure).
 
 ## Ground
 

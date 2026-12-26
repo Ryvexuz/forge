@@ -250,6 +250,69 @@ fn a_wall_that_was_made_to_break_can_break_when_played() {
     assert_eq!(world.broken(other), None);
 }
 
+/// What can be read on the screen of the game.
+fn read(h: &Screen) -> String {
+    let (game, _) = h.state.game().expect("the game runs");
+    let shown = game.world().screen().ui().shown();
+    let texts: Vec<String> = shown.into_iter().map(|shown| shown.text).collect();
+    texts.join("\n")
+}
+
+#[test]
+fn a_level_is_played_in_the_language_of_a_player() {
+    let folder = Folder::new("play-language");
+    let mut h = open(&folder);
+    // The texts are read on another thread.
+    while h.try_find(Role::ComboBox, "Player's Language").is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.frame();
+    }
+    let choose = |h: &mut Screen, language: &str| {
+        h.click(Role::ComboBox, "Player's Language");
+        h.click(Role::ListBoxOption, language);
+    };
+    choose(&mut h, "Deutsch (de)");
+    h.key(Key::F5);
+    key(&mut h, W, true);
+    let mut frames = 0;
+    while !read(&h).contains("Die Tür ist verschlossen.") {
+        frames += 1;
+        assert!(frames < 2000, "the player never comes to the door");
+        h.frame();
+    }
+    key(&mut h, W, false);
+    // While it runs, too.
+    choose(&mut h, "English (en)");
+    h.frame();
+    assert!(read(&h).contains("The door is locked."), "{}", read(&h));
+}
+
+#[test]
+fn texts_are_changed_beside_the_level() {
+    let folder = Folder::new("play-texts");
+    let mut h = open(&folder);
+    // Any of the languages opens all of them.
+    h.state.open_file("words/de.bswords");
+    h.settle();
+    let cell = "The door is locked. Find the key.";
+    let at = h.find(Role::GridCell, cell).rect.center();
+    h.click_at(at);
+    h.key(Key::F2);
+    h.key_with(Modifiers::CTRL, Key::A);
+    h.type_text("Locked!");
+    h.key(Key::Enter);
+    h.settle();
+    let file = folder.0.join("words/en.bswords");
+    assert!(!fs::read_to_string(&file).unwrap().contains("Locked!"));
+    h.key_with(Modifiers::CTRL, Key::S);
+    h.settle();
+    assert!(fs::read_to_string(&file).unwrap().contains("Locked!"));
+    assert!(
+        !h.state.session().editor.is_dirty(),
+        "the level is as it was"
+    );
+}
+
 #[test]
 fn what_a_character_does_and_knows_shows_beside_the_game() {
     let folder = Folder::new("play-mind");

@@ -36,22 +36,22 @@ pub(super) fn reach(light: &PointLight) -> (Vec3, f32) {
 
 /// For each cell of the view the lights that may reach it.
 pub(super) struct Cells {
-    /// Factor and offset from the logarithm of the distance to the place in depth, and how many
-    /// words each cell has.
+    /// Factor and offset from the logarithm of the distance to the place in depth, how many words
+    /// each cell has, and the first light that only counts at what is nearby.
     pub rule: [f32; 4],
     pub bits: Vec<u32>,
 }
 
 impl Cells {
-    /// `lights` are spheres.
-    pub(super) fn new(view: &View, lights: &[(Vec3, f32)]) -> Self {
+    /// `lights` are spheres. From `glowing` on they stand for things that glow.
+    pub(super) fn new(view: &View, lights: &[(Vec3, f32)], glowing: usize) -> Self {
         let words = lights.len().div_ceil(32);
         let mut bits = vec![0; CELL_COUNT * words];
         let [steep, offset] = spread(view, CELLS, lights, |cell, i| {
             bits[cell * words + i / 32] |= 1 << (i % 32);
         });
         Self {
-            rule: [steep, offset, words as f32, 0.0],
+            rule: [steep, offset, words as f32, glowing as f32],
             bits,
         }
     }
@@ -568,7 +568,7 @@ mod tests {
             Camera::orthographic([0.0, 9.0, 40.0], [0.1, -0.2, -1.0], up, 30.0),
         ] {
             let view = View::new(&camera, 16.0 / 9.0);
-            let cells = Cells::new(&view, &spheres);
+            let cells = Cells::new(&view, &spheres, spheres.len());
             let words = cells.rule[2] as usize;
             assert_eq!(words, 3);
             let (mut listed, mut lit, mut places) = (0, 0, 0);

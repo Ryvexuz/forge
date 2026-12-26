@@ -73,7 +73,11 @@ impl SightHost for World {
 
     fn controls(&self, action: &str, device: Device) -> Result<Vec<ControlName>, String> {
         let controls = self.input.controls(action, device);
-        controls.ok_or_else(|| no_action(action))
+        let mut controls = controls.ok_or_else(|| no_action(action))?;
+        for control in &mut controls {
+            control.label = self.control_word(std::mem::take(&mut control.label), device);
+        }
+        Ok(controls)
     }
 
     fn gamepad(&self) -> Option<&'static str> {

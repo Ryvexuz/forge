@@ -1,11 +1,14 @@
 //! What rays of bounced light see of a model or a ground: few triangles, each in one colour.
+use super::super::glows::{self, Panels, Patch, Spot};
 use super::super::levels::Level;
 use super::super::model::{Model, Picture, maps_of, moved, stretch};
 use super::super::{Mesh, Rows, Vec3, cross, dot, sub};
 use super::tree::{Node, Span, grow};
 use bytemuck::{Pod, Zeroable};
+use materials::{Average, Sides};
 use scene::gltf::{GlbAlphaMode, GlbTextureInfo, GlbWrap};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 /// How far it may stray from the model: as a part of its radius, and in metres.
 const STRAYS: (f32, f32) = (0.02, 0.08);
@@ -36,6 +39,16 @@ pub(super) struct Triangle {
 pub(in super::super) struct Shape {
     pub(super) nodes: Vec<Node>,
     pub(super) triangles: Vec<Triangle>,
+    /// Lamps for what glows of itself and is small. The triangles themselves are dark then.
+    pub(in super::super) glows: Vec<Patch>,
+    /// The same if all of it glowed.
+    evenly: OnceLock<Vec<Patch>>,
+    /// What each triangle gives, with those that have a lamp. Empty when none glows.
+    glow: Vec<u32>,
+    /// Which material of the model each triangle has. Empty for what is not a model.
+    materials: Vec<u32>,
+    /// What each material looks like on the whole, once somebody asked.
+    tones: OnceLock<Vec<Average>>,
 }
 
 /// Three numbers with nine bits each and the exponent that they share, as graphics cards have them.
@@ -55,14 +68,31 @@ pub(super) fn pack_light(light: Vec3) -> u32 {
     r | g << 9 | b << 18 | ((exponent + 15) as u32) << 27
 }
 
+/// What [`pack_light`] has packed.
+fn unpack_light(bits: u32) -> Vec3 {
+    let scale = ((bits >> 27) as f32 - 24.0).exp2();
+    [0, 9, 18].map(|shift| (bits >> shift & 511) as f32 * scale)
+}
+
+fn unpack_color(bits: u32) -> Vec3 {
+    let parts = bits.to_le_bytes();
+    std::array::from_fn(|k| (f32::from(parts[k]) / 255.0).powi(2))
+}
+
 pub(super) fn pack_color(color: Vec3, there: f32) -> u32 {
     super::super::renderer::tint(color.map(|v| v.min(1.0)), there)
 }
 
 /// The colour that a picture has on the whole, in linear light.
 pub(in super::super) fn mean(picture: &Picture) -> Vec3 {
-    let [r, g, b, _] = Small::new(picture).whole;
+    let [r, g, b, _] = whole(picture, true);
     [r, g, b]
+}
+
+/// What a picture has on the whole. One with colours counts as linear light.
+pub(in super::super) fn whole(picture: &Picture, colors: bool) -> [f32; 4] {
+    let plain = |value: u8| f32::from(value) / 255.0;
+    Small::new(picture, if colors { linear } else { plain }).whole
 }
 
 /// A picture with so few pixels that one of them stands for the area around it.
@@ -84,10 +114,10 @@ fn linear(value: u8) -> f32 {
 }
 
 impl Small {
-    fn new(picture: &Picture) -> Self {
+    fn new(picture: &Picture, read: fn(u8) -> f32) -> Self {
         let (wide, high) = (picture.width as usize, picture.height as usize);
         let (width, height) = (wide.min(SMALL), high.min(SMALL));
-        let table: [f32; 256] = std::array::from_fn(|i| linear(i as u8));
+        let table: [f32; 256] = std::array::from_fn(|i| read(i as u8));
         let texels = picture.rgba.as_chunks::<4>().0;
         let mut pixels = Vec::with_capacity(width * height);
         for row in 0..height {
@@ -169,7 +199,7 @@ impl Shape {
             });
 
         let mut small: Vec<Option<Small>> = model.images.iter().map(|_| None).collect();
-        let mut triangles = Vec::new();
+        let (mut triangles, mut materials) = (Vec::new(), Vec::new());
         for (at, part) in model.parts.iter().enumerate() {
             let material = &model.materials[part.material];
             let through = material.transmission.is_some_and(|t| t.factor > 0.5);
@@ -185,7 +215,7 @@ impl Shape {
                 if let Some(image) = model.textures[info.index]
                     && let Some(picture) = &model.images[image]
                 {
-                    small[image].get_or_insert_with(|| Small::new(picture));
+                    small[image].get_or_insert_with(|| Small::new(picture, linear));
                 }
             }
             let shown = |map: Option<GlbTextureInfo>, corners: [u32; 3]| {
@@ -240,9 +270,81 @@ impl Shape {
                     c,
                     both: u32::from(material.double_sided),
                 });
+                materials.push(part.material as u32);
             }
         }
-        Self::new(&triangles)
+        Self::with(&triangles, &materials)
+    }
+
+    /// What a triangle gives, even if it has a lamp for that.
+    fn glow_of(&self, triangle: usize) -> u32 {
+        self.glow.get(triangle).copied().unwrap_or(0)
+    }
+
+    /// Lamps for all of it, each as bright as one, whatever its size.
+    pub(in super::super) fn evenly(&self) -> &[Patch] {
+        self.evenly.get_or_init(|| {
+            let spots: Vec<Spot> = self.triangles.iter().map(|t| t.spot([1.0; 3])).collect();
+            glows::patches(&spots, false).all
+        })
+    }
+
+    /// The triangles with some of the materials. With `sides` they are white and do not glow, so
+    /// that whoever places them says what they look like, and whether they have two outsides.
+    pub(in super::super) fn only(
+        &self,
+        which: impl Fn(u32) -> bool,
+        sides: Option<Sides>,
+    ) -> Option<Self> {
+        let all = (0..self.triangles.len()).zip(&self.materials);
+        let (triangles, materials): (Vec<Triangle>, Vec<u32>) = all
+            .filter(|(_, material)| which(**material))
+            .map(|(at, material)| {
+                let triangle = Triangle {
+                    glow: self.glow_of(at),
+                    ..self.triangles[at]
+                };
+                let white = |sides| Triangle {
+                    color: pack_color([1.0; 3], 1.0),
+                    glow: 0,
+                    both: match sides {
+                        Sides::Own => triangle.both,
+                        Sides::Front => 0,
+                        Sides::Both => 1,
+                    },
+                    ..triangle
+                };
+                (sides.map_or(triangle, white), *material)
+            })
+            .unzip();
+        Self::with(&triangles, &materials)
+    }
+
+    /// What one of its materials looks like on the whole.
+    pub(in super::super) fn tone(&self, material: u32) -> Average {
+        let tones = self.tones.get_or_init(|| {
+            let count = self.materials.iter().max().map_or(0, |most| most + 1);
+            let mut sums = vec![([0.0; 3], [0.0; 3], 0.0); count as usize];
+            for (at, (t, material)) in self.triangles.iter().zip(&self.materials).enumerate() {
+                let across = cross(sub(t.b, t.a), sub(t.c, t.a));
+                let area = dot(across, across).sqrt();
+                let (own, light) = (unpack_color(t.color), unpack_light(self.glow_of(at)));
+                let (color, glow, sum) = &mut sums[*material as usize];
+                *color = std::array::from_fn(|k| color[k] + own[k] * area);
+                *glow = std::array::from_fn(|k| glow[k] + light[k] * area);
+                *sum += area;
+            }
+            let of = |(color, glow, sum): (Vec3, Vec3, f32)| match sum > 0.0 {
+                true => Average {
+                    color: color.map(|v| v / sum),
+                    glow: glow.map(|v| v / sum),
+                    there: 1.0,
+                },
+                false => Average::default(),
+            };
+            sums.into_iter().map(of).collect()
+        });
+        tones.get(material as usize).copied().unwrap_or_default()
     }
 
     /// White, for its materials to colour. The back of a triangle counts as the inside of something.
@@ -295,16 +397,45 @@ impl Shape {
     }
 
     pub(super) fn new(triangles: &[Triangle]) -> Option<Self> {
+        Self::with(triangles, &[])
+    }
+
+    /// `materials` has one for each triangle, or none.
+    fn with(triangles: &[Triangle], materials: &[u32]) -> Option<Self> {
         let spans: Vec<Span> = triangles.iter().map(Triangle::span).collect();
         let (nodes, order) = grow(&spans, HELD);
-        (!nodes.is_empty()).then(|| Self {
+        if nodes.is_empty() {
+            return None;
+        }
+        let shining: Vec<usize> = (0..triangles.len())
+            .filter(|i| triangles[*i].glow != 0)
+            .collect();
+        let spots: Vec<Spot> = (shining.iter())
+            .map(|i| triangles[*i].spot(unpack_light(triangles[*i].glow)))
+            .collect();
+        let Panels { all, covered, .. } = glows::patches(&spots, true);
+        let mut own = triangles.to_vec();
+        for (i, _) in shining.iter().zip(covered).filter(|(_, covered)| *covered) {
+            own[*i].glow = 0;
+        }
+        Some(Self {
             nodes,
-            triangles: order.iter().map(|i| triangles[*i as usize]).collect(),
+            triangles: order.iter().map(|i| own[*i as usize]).collect(),
+            glow: match shining.is_empty() {
+                true => Vec::new(),
+                false => order.iter().map(|i| triangles[*i as usize].glow).collect(),
+            },
+            glows: all,
+            evenly: OnceLock::new(),
+            materials: (order.iter())
+                .filter_map(|i| materials.get(*i as usize).copied())
+                .collect(),
+            tones: OnceLock::new(),
         })
     }
 
     /// The box around it where `rows` put it.
-    pub(super) fn span(&self, rows: &Rows) -> Span {
+    pub(in super::super) fn span(&self, rows: &Rows) -> Span {
         let Node { low, high, .. } = self.nodes[0];
         let half: Vec3 = std::array::from_fn(|k| 0.5 * (high[k] - low[k]));
         let center = moved(rows, std::array::from_fn(|k| low[k] + half[k]));
@@ -319,6 +450,14 @@ impl Shape {
 }
 
 impl Triangle {
+    fn spot(&self, light: Vec3) -> Spot {
+        Spot {
+            corners: [self.a, self.b, self.c],
+            light,
+            both: self.both > 0,
+        }
+    }
+
     fn span(&self) -> Span {
         let all = [self.a, self.b, self.c];
         let pick = |pick: fn(f32, f32) -> f32| -> Vec3 {
@@ -368,11 +507,12 @@ mod tests {
             let there = if i / width < height / 2 { 255 } else { 0 };
             [shade, shade, shade, there]
         });
-        let small = Small::new(&Picture {
+        let picture = Picture {
             width,
             height,
             rgba: rgba.collect(),
-        });
+        };
+        let small = Small::new(&picture, linear);
         assert!((small.whole[0] - 0.5).abs() < 0.02 && (small.whole[3] - 0.5).abs() < 0.02);
         let near = |u: f32, v: f32| [[u, v], [u + 0.01, v], [u, v + 0.01]];
         let wrap = [GlbWrap::Repeat; 2];

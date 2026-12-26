@@ -2,6 +2,8 @@
 //! occlusion, replay determinism, and multiplayer replication.
 
 use std::f32::consts::TAU;
+use std::sync::mpsc::channel;
+use std::time::Duration;
 
 use game_audio::{AudioEngine, EngineConfig, LimiterConfig, MixerConfig, ReverbParams};
 use game_runtime::world::{
@@ -16,7 +18,7 @@ use crate::support::{Folder, start, step, tap};
 const SR: u32 = 48_000;
 
 /// Encodes a mono 16-bit PCM WAV sine wave into bytes (zero external files needed).
-fn wav_sine(freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
+pub fn wav_sine(freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
     wav_sine_at(SR, freq_hz, frames, amp)
 }
 
@@ -48,7 +50,11 @@ fn wav_of(rate: u32, samples: impl ExactSizeIterator<Item = f32>) -> Vec<u8> {
     out
 }
 
-fn offline_speaker(reverb_wet: f32) -> Speaker {
+pub fn offline_speaker(reverb_wet: f32) -> Speaker {
+    Speaker::new(offline(reverb_wet))
+}
+
+fn offline(reverb_wet: f32) -> AudioEngine {
     let mixer = MixerConfig {
         sample_rate: SR,
         reverb: ReverbParams {
@@ -66,10 +72,10 @@ fn offline_speaker(reverb_wet: f32) -> Speaker {
         ..EngineConfig::default()
     };
     cfg.mixer.ducking.enabled = false;
-    Speaker::new(AudioEngine::new_offline(cfg))
+    AudioEngine::new_offline(cfg)
 }
 
-fn render_steps(game: &mut Game, speaker: &mut Speaker, count: usize) -> Vec<f32> {
+pub fn render_steps(game: &mut Game, speaker: &mut Speaker, count: usize) -> Vec<f32> {
     let mut pcm = Vec::new();
     let per_step = SR as usize / 60;
     for _ in 0..count {
@@ -77,12 +83,18 @@ fn render_steps(game: &mut Game, speaker: &mut Speaker, count: usize) -> Vec<f32
         let view = game.picture().view;
         let problems = speaker.play(game, &view);
         assert!(problems.is_empty(), "speaker problems: {problems:?}");
-        pcm.extend(speaker.engine_mut().render_frames(per_step).unwrap());
+        pcm.extend(
+            speaker
+                .engine_mut()
+                .unwrap()
+                .render_frames(per_step)
+                .unwrap(),
+        );
     }
     pcm
 }
 
-fn goertzel_left(stereo: &[f32], freq_hz: f32) -> f64 {
+pub fn goertzel_left(stereo: &[f32], freq_hz: f32) -> f64 {
     let mono: Vec<f32> = stereo.iter().step_by(2).copied().collect();
     let n = mono.len();
     if n == 0 {
@@ -464,6 +476,56 @@ fn music_begins_with_the_usual_values_and_loops_without_a_seam_at_any_rate() {
     let step = left.windows(2).map(|two| (two[1] - two[0]).abs());
     let step = step.fold(0.0, f32::max);
     assert!(step < 1.05 * steepest, "a click: {step} over {steepest}");
+}
+
+#[test]
+fn what_begins_while_the_output_opens_is_heard_from_where_it_is_by_then() {
+    let folder = Folder::new("opening");
+    let wave = |i: usize| {
+        let hz = if i < SR as usize / 4 { 480.0 } else { 960.0 };
+        0.5 * (TAU * hz * i as f32 / SR as f32).sin()
+    };
+    let wave = wav_of(SR, (0..SR as usize * 20).map(wave));
+    folder.write("audio/two.wav", &wave);
+    folder.write("audio/short.wav", &wav_sine(1_600.0, 24_000, 0.5));
+    let script = "function start()\n  audio.play(\"two\")\n  \
+                  audio.stop(audio.play(\"short\"))\nend\n";
+    folder.write("scripts/dj.luau", script.as_bytes());
+    let level = folder.level(
+        "dj",
+        &[
+            ("two", "audio/two.wav"),
+            ("short", "audio/short.wav"),
+            ("dj", "scripts/dj.luau"),
+        ],
+        "entity 1 \"Cam\"\n  camera fov 60 near 0.1 far 100 active\n\
+         entity 2 \"DJ\"\n  script dj\n",
+    );
+    let mut game = start(&level);
+    let (opens, wait) = channel();
+    let mut speaker = Speaker::opening(wait);
+    for _ in 0..5 {
+        step(&mut game);
+        let view = game.picture().view;
+        assert_eq!(speaker.play(&mut game, &view), [""; 0]);
+        assert!(speaker.engine_mut().is_none());
+    }
+    // Longer than the first of the two tones.
+    std::thread::sleep(Duration::from_millis(300));
+    opens.send(Ok(offline(0.0))).unwrap();
+    let pcm = render_steps(&mut game, &mut speaker, 12);
+    let [first, second, ended] = [480.0, 960.0, 1_600.0].map(|hz| goertzel_left(&pcm, hz));
+    assert!(second > 0.1, "{second}");
+    assert!(first < 0.01 && ended < 0.01, "{first} {ended}");
+
+    let (opens, wait) = channel();
+    let mut speaker = Speaker::opening(wait);
+    opens.send(Err("nothing is plugged in".to_owned())).unwrap();
+    let view = game.picture().view;
+    let told = speaker.play(&mut game, &view);
+    assert_eq!(told, ["there is no sound: nothing is plugged in"]);
+    step(&mut game);
+    assert_eq!(speaker.play(&mut game, &view), [""; 0], "once is enough");
 }
 
 #[test]

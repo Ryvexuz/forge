@@ -34,14 +34,17 @@ impl Decoded {
         }
     }
 
-    /// A number that is another one for other pixels.
+    /// See [`content_of`].
     pub fn content(&self) -> u64 {
-        *self.hash.get_or_init(|| {
-            let mut hash = DefaultHasher::new();
-            self.picture.rgba.hash(&mut hash);
-            hash.finish()
-        })
+        *self.hash.get_or_init(|| content_of(&self.picture))
     }
+}
+
+/// A number that is another one for other pixels.
+pub(super) fn content_of(picture: &Picture) -> u64 {
+    let mut hash = DefaultHasher::new();
+    picture.rgba.hash(&mut hash);
+    hash.finish()
 }
 
 type Slot = Arc<OnceLock<Result<Arc<Decoded>, String>>>;

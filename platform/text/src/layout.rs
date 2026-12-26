@@ -1,8 +1,10 @@
-use crate::bidi::itemize_runs;
+use crate::bidi::{itemize_runs, paragraph_level};
+pub use crate::breaks::find_break_opportunities;
+use crate::breaks::{SOFT_HYPHEN, cuts, is_invisible};
 use crate::error::TextError;
 use crate::fallback::split_run_by_fallback;
 use crate::font::FontFace;
-use crate::shape::{FeatureSetting, ScriptTag, TextDirection, shape_run};
+use crate::shape::{FeatureSetting, ScriptTag, TextDirection, shape_run_in};
 
 /// Rich-text style span over UTF-8 byte range `[byte_start, byte_end)`.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +42,9 @@ pub struct LayoutOptions {
     pub base_level: Option<u8>,
     pub features: Vec<FeatureSetting>,
     pub disable_bidi: bool,
+    /// The language of the text as a tag like `zh-Hant`, for fonts with forms of their own for it.
+    /// Empty when it is not known.
+    pub language: String,
 }
 
 impl Default for LayoutOptions {
@@ -51,6 +56,7 @@ impl Default for LayoutOptions {
             base_level: None,
             features: Vec::new(),
             disable_bidi: false,
+            language: String::new(),
         }
     }
 }
@@ -95,29 +101,6 @@ pub struct TextLayout {
     pub lines: Vec<LayoutLine>,
 }
 
-/// Computes UAX#14-style line break end byte offsets for a single hard line (no `\n`).
-pub fn find_break_opportunities(line: &str) -> Vec<usize> {
-    let mut breaks = Vec::new();
-    let chars: Vec<(usize, char)> = line.char_indices().collect();
-    for i in 0..chars.len() {
-        let (idx, ch) = chars[i];
-        let end = idx + ch.len_utf8();
-        let next_ch = chars.get(i + 1).map(|&(_, c)| c);
-        // Break after whitespace (when followed by non-whitespace) or after '-' (when followed by non-space).
-        if ch == ' ' || ch == '\t' {
-            if next_ch.is_some_and(|nc| nc != ' ' && nc != '\t') {
-                breaks.push(end);
-            }
-        } else if ch == '-' && next_ch.is_some_and(|nc| nc != ' ' && nc != '\t' && nc != '-') {
-            breaks.push(end);
-        }
-    }
-    if breaks.last().copied() != Some(line.len()) {
-        breaks.push(line.len());
-    }
-    breaks
-}
-
 /// Lays out UTF-8 `text` with optional `spans` across `fonts` using `options`.
 pub fn layout_text(
     text: &str,
@@ -143,14 +126,21 @@ pub fn layout_text(
 
     for (hl_start, hl_end) in hard_lines {
         let hl_slice = &text[hl_start..hl_end];
-        let wrapped_ranges =
-            wrap_hard_line(hl_slice, hl_start, &normalized_spans, fonts, options)?;
+        // The whole paragraph has one direction, also in lines that begin with a foreign word.
+        let level = options.base_level;
+        let options = &LayoutOptions {
+            base_level: level.or_else(|| Some(paragraph_level(hl_slice))),
+            ..options.clone()
+        };
+        let wrapped_ranges = wrap_hard_line(hl_slice, hl_start, &normalized_spans, fonts, options)?;
 
         for (line_start, line_end) in wrapped_ranges {
             let line_str = &text[line_start..line_end];
+            let hyphen = line_end < hl_end && line_str.ends_with(SOFT_HYPHEN);
             let (runs, line_width, asc, desc, gap) = layout_single_line(
                 line_str,
                 line_start,
+                hyphen,
                 &normalized_spans,
                 fonts,
                 options,
@@ -270,97 +260,63 @@ fn wrap_hard_line(
         return Ok(vec![(base_offset, base_offset + line.len())]);
     }
 
-    let breaks = find_break_opportunities(line);
+    let most = options.max_width;
     let mut wrapped = Vec::new();
-    let mut line_start_rel = 0usize;
-    let mut last_fit_break = 0usize;
-    let mut cur_width = 0.0f32;
-    let mut prev_break = 0usize;
+    // The line begins here, its words so far end here, and so wide they are.
+    let mut begin = 0usize;
+    let mut end = 0usize;
+    let mut width = 0.0f32;
 
-    for brk in breaks {
-        let seg = &line[prev_break..brk];
-        let seg_trimmed = seg.trim_end_matches([' ', '\t']);
-        let seg_width = measure_segment_width(seg, base_offset + prev_break, spans, fonts, options)?;
-        let trimmed_width = if seg_trimmed.len() == seg.len() {
-            seg_width
-        } else {
-            measure_segment_width(seg_trimmed, base_offset + prev_break, spans, fonts, options)?
+    for next in find_break_opportunities(line) {
+        let word = &line[end..next];
+        let measure = |part: &str, hyphen| {
+            measure_segment(part, base_offset + end, hyphen, spans, fonts, options)
         };
-
-        if prev_break == line_start_rel {
-            if trimmed_width <= options.max_width {
-                cur_width = seg_width;
-                last_fit_break = brk;
-            } else {
-                // Word alone exceeds max_width: break on char boundaries.
-                let mut pos = line_start_rel;
-                let mut acc = 0.0f32;
-                for (ci, ch) in line[line_start_rel..brk].char_indices() {
-                    let abs_ci = line_start_rel + ci;
-                    let ce = abs_ci + ch.len_utf8();
-                    let cw = measure_segment_width(
-                        &line[abs_ci..ce],
-                        base_offset + abs_ci,
-                        spans,
-                        fonts,
-                        options,
-                    )?;
-                    if abs_ci > pos && acc + cw > options.max_width {
-                        wrapped.push((base_offset + pos, base_offset + abs_ci));
-                        pos = abs_ci;
-                        acc = cw;
-                    } else {
-                        acc += cw;
-                    }
-                }
-                line_start_rel = pos;
-                cur_width = acc;
-                last_fit_break = brk;
-            }
-        } else if cur_width + trimmed_width <= options.max_width {
-            cur_width += seg_width;
-            last_fit_break = brk;
-        } else {
-            let emit_end = trim_trailing_ws(line, line_start_rel, last_fit_break);
-            wrapped.push((base_offset + line_start_rel, base_offset + emit_end));
-            line_start_rel = last_fit_break;
-            // Re-measure segment starting at new line_start_rel.
-            if trimmed_width <= options.max_width {
-                cur_width = seg_width;
-                last_fit_break = brk;
-            } else {
-                let mut pos = line_start_rel;
-                let mut acc = 0.0f32;
-                for (ci, ch) in line[line_start_rel..brk].char_indices() {
-                    let abs_ci = line_start_rel + ci;
-                    let ce = abs_ci + ch.len_utf8();
-                    let cw = measure_segment_width(
-                        &line[abs_ci..ce],
-                        base_offset + abs_ci,
-                        spans,
-                        fonts,
-                        options,
-                    )?;
-                    if abs_ci > pos && acc + cw > options.max_width {
-                        wrapped.push((base_offset + pos, base_offset + abs_ci));
-                        pos = abs_ci;
-                        acc = cw;
-                    } else {
-                        acc += cw;
-                    }
-                }
-                line_start_rel = pos;
-                cur_width = acc;
-                last_fit_break = brk;
-            }
+        let full = measure(word, false)?.0;
+        // A space at the end of a line needs no room, and a soft hyphen there does.
+        let shown = word.trim_end_matches([' ', '\t']);
+        let hyphen = shown.ends_with(SOFT_HYPHEN) && next < line.len();
+        let last = match shown.len() == word.len() && !hyphen {
+            true => full,
+            false => measure(shown, hyphen)?.0,
+        };
+        if end > begin && width + last > most {
+            wrapped.push((
+                base_offset + begin,
+                base_offset + trim_trailing_ws(line, begin, end),
+            ));
+            begin = end;
+            width = 0.0;
         }
-
-        prev_break = brk;
+        if width + last <= most {
+            width += full;
+        } else {
+            // The word alone is wider than the line. Cut it between letters.
+            let runs = measure(shown, hyphen)?.1;
+            let mut advance = vec![0.0f32; shown.len()];
+            for glyph in runs.iter().flat_map(|run| &run.glyphs) {
+                let at = (glyph.cluster as usize).saturating_sub(base_offset + end);
+                if let Some(slot) = advance.get_mut(at) {
+                    *slot += glyph.advance_x;
+                }
+            }
+            for part in cuts(shown).windows(2) {
+                let wide: f32 = advance[part[0]..part[1]].iter().sum();
+                if end + part[0] > begin && width + wide > most {
+                    wrapped.push((base_offset + begin, base_offset + end + part[0]));
+                    begin = end + part[0];
+                    width = 0.0;
+                }
+                width += wide;
+            }
+            width += full - last;
+        }
+        end = next;
     }
 
-    if line_start_rel < line.len() || wrapped.is_empty() {
-        let emit_end = trim_trailing_ws(line, line_start_rel, line.len());
-        wrapped.push((base_offset + line_start_rel, base_offset + emit_end));
+    if begin < line.len() || wrapped.is_empty() {
+        let emit_end = trim_trailing_ws(line, begin, line.len());
+        wrapped.push((base_offset + begin, base_offset + emit_end));
     }
 
     Ok(wrapped)
@@ -376,23 +332,28 @@ fn trim_trailing_ws(line: &str, start: usize, end: usize) -> usize {
     }
 }
 
-fn measure_segment_width(
+/// Width of a part of a line, and its runs.
+fn measure_segment(
     seg: &str,
     abs_offset: usize,
+    hyphen: bool,
     spans: &[StyleSpan],
     fonts: &[FontFace],
     options: &LayoutOptions,
-) -> Result<f32, TextError> {
+) -> Result<(f32, Vec<GlyphRun>), TextError> {
     if seg.is_empty() {
-        return Ok(0.0);
+        return Ok((0.0, Vec::new()));
     }
-    let (_, w, _, _, _) = layout_single_line(seg, abs_offset, spans, fonts, options)?;
-    Ok(w)
+    let (runs, width, _, _, _) =
+        layout_single_line(seg, abs_offset, hyphen, spans, fonts, options)?;
+    Ok((width, runs))
 }
 
+/// `hyphen` shows the soft hyphen that the line ends with.
 fn layout_single_line(
     line: &str,
     line_abs_offset: usize,
+    hyphen: bool,
     spans: &[StyleSpan],
     fonts: &[FontFace],
     options: &LayoutOptions,
@@ -443,7 +404,7 @@ fn layout_single_line(
                 if let Some(font) = fonts.get(explicit_id) {
                     let all_ok = slice
                         .chars()
-                        .filter(|c| !c.is_control())
+                        .filter(|c| !is_invisible(*c))
                         .all(|ch| font.glyph_index(ch).is_some());
                     if all_ok {
                         vec![(0, slice.len(), explicit_id)]
@@ -472,7 +433,16 @@ fn layout_single_line(
                 min_desc = min_desc.min((font.descender() as f32) * scale);
                 max_gap = max_gap.max((font.line_gap() as f32) * scale);
 
-                let shaped = shape_run(font, sub_text, tr.script, tr.direction, &options.features)?;
+                let ends = hyphen && rel_s + fe == line.len();
+                let with_hyphen =
+                    ends.then(|| format!("{}-", sub_text.trim_end_matches(SOFT_HYPHEN)));
+                let shaped = shape_run_in(
+                    font,
+                    with_hyphen.as_deref().unwrap_or(sub_text),
+                    (tr.script, &options.language),
+                    tr.direction,
+                    &options.features,
+                )?;
                 let mut glyphs = Vec::with_capacity(shaped.len());
                 for sg in shaped {
                     let adv_x = (sg.x_advance as f32) * scale;
